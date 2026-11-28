@@ -30,14 +30,17 @@ Rust, at different levels of maturity. This page says exactly which level.
   shape, where the WS media server is the caller's far side. The engine answers
   with its own keying, decrypts the caller's ingress for the server and encrypts
   the server's downlink back, fail-closed while the handshake is still running.
-  `answer_local` only, with the full ICE agent when the caller offers ICE; the
+  `answer_local` only, with ICE served (the full agent under `--ice-full`, the ICE-lite responder otherwise) when the caller offers it; the
   two-leg `offer`/`answer` refuses it rather than answering a call it cannot
   bridge. See [Voice-AI](voice-ai.md#which-callers-a-takeover-supports).
 - A DTLS-SRTP caller answered by the **engine itself** (`answer_local` with no
   `ws_uri`: IVR, announcement, echo, voicemail). The handshake keys the local
-  pipeline, and with `--ice-full` the agent runs on the leg and the pipeline
-  sends only to the selected pair. Without `--ice-full` the answer carries no
-  ICE, which a browser will not accept, so run the agent for browser callers.
+  pipeline. A browser's ICE is served on the leg: with `--ice-full` the agent
+  runs and the pipeline sends only to the selected pair; by default the
+  ICE-lite responder answers the browser's checks (`a=ice-lite` in the answer),
+  the pipeline sends nothing until a nominating check validates a source, and
+  then sends there, following a later nomination. Records and media never go to
+  the browser's signalled `c=`.
 - A DTLS-SRTP caller bridged to a **plain callee** on the two-party
   `offer`/`answer` relay. Ask for a plaintext far leg and the engine terminates
   the caller's DTLS, answers it with its own fingerprint, and relays plaintext

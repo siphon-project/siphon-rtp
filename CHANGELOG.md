@@ -21,6 +21,18 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   frames the engine drops before numbering its egress stream, so the soak also judges the engine's
   own counters and frames sent against frames delivered end to end.
 
+- **A browser is served on a local or takeover leg without `--ice-full`.** `answer_local` (an IVR,
+  an announcement, voicemail) and an `answer_local` with `ws_uri` stripped ICE from the answer to an
+  ICE-offering browser, which rejects it, or refused the takeover with `ws-takeover-ice-unsupported`.
+  The ICE-lite responder now serves both: the answer carries `a=ice-lite` with the engine's
+  credentials and host candidates. Those legs are `Redirect`, so the datapath's latch gates nothing
+  on their egress (RFC 8445 §12.1.1); the media actor and the WebSocket bridge follow the source the
+  datapath publishes for a nominating check instead (`watch_ice_validated`, as the DTLS bridge
+  does). Egress is withheld until a check validates a source, goes there and not to the signalled
+  `c=`, and follows a later nomination. A DTLS-SRTP browser's handshake goes to the validated
+  source. With `--ice-full` the full agent runs as before. The takeover refusal remains only for an
+  offer that carries no ICE credentials.
+
 ## [0.30.3] — 2026-11-30
 
 ### Added

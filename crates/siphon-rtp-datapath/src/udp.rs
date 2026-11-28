@@ -41,6 +41,7 @@ const MAX_DATAGRAM: usize = 2048;
 const FIRST_TICK: u64 = 1;
 
 mod epoll;
+mod ice;
 mod reactor;
 mod route;
 
@@ -235,6 +236,9 @@ struct Inner {
     /// §7.3.1.5): written by a USE-CANDIDATE check that [`crate::nomination_supersedes`] the stored
     /// one, cleared with the credentials (an ICE restart brings new ones, §9.1.1.1).
     ice_nominated: DashMap<EndpointId, u32>,
+    /// The endpoint's ICE session generation: bumped whenever its responder credentials change, and
+    /// what a check's commit is compared against (see `udp/ice.rs`). Kept until the endpoint goes.
+    ice_generation: DashMap<EndpointId, u64>,
     /// Per-endpoint **full-agent** STUN forwarding sink. Present only for endpoints promoted via
     /// [`Datapath::set_ice_agent`]; a STUN datagram on such an endpoint is forwarded here (in
     /// addition to the responder answering inbound checks) so the engine's consent checker can
@@ -702,6 +706,7 @@ impl UdpLoopbackDatapath {
             latched: DashMap::new(),
             ice: DashMap::new(),
             ice_nominated: DashMap::new(),
+            ice_generation: DashMap::new(),
             turn_relay: DashMap::new(),
             turn_relay_count: AtomicUsize::new(0),
             ice_events: DashMap::new(),
@@ -995,7 +1000,7 @@ fn handle_stun(
     endpoint: EndpointId,
     source: SocketAddr,
     datagram: &[u8],
-    ice: &IceConfig,
+    (ice, generation): (&IceConfig, u64),
     inner: &Inner,
     stats: &StatsAtomic,
 ) {
@@ -1017,14 +1022,7 @@ fn handle_stun(
     // so a browser checking from every interface moves the path only for the pair it nominates, and a
     // lower-priority later nomination never moves an established one.
     if let Some(priority) = nomination {
-        let selects = crate::record_nomination(&inner.ice_nominated, endpoint, priority);
-        if selects {
-            inner
-                .latched
-                .insert(endpoint, SourceLatch { source, ssrc: None });
-            inner.touch(endpoint);
-            inner.publish_ice_validated(endpoint);
-        }
+        inner.commit_nomination(endpoint, source, priority, generation);
     }
     // The check also counts as activity so the media-timeout sweep treats the path as alive.
     stats
@@ -1132,8 +1130,18 @@ impl Inner {
             if self.ice_forward_only.contains_key(&endpoint) {
                 return;
             }
+            // The generation first, the credentials second: see `Inner::session_generation`.
+            let generation = self.session_generation(endpoint);
             if let Some(ice) = self.ice.get(&endpoint).map(|config| config.clone()) {
-                handle_stun(socket, endpoint, source, &buffer[..len], &ice, self, stats);
+                handle_stun(
+                    socket,
+                    endpoint,
+                    source,
+                    &buffer[..len],
+                    (&ice, generation),
+                    self,
+                    stats,
+                );
                 return;
             }
             // No ICE credentials: do *not* drop here — fall through to the installed flow. A TURN
@@ -1221,6 +1229,7 @@ impl Datapath for UdpLoopbackDatapath {
         self.inner.latched.remove(&endpoint);
         self.inner.ice.remove(&endpoint);
         self.inner.ice_nominated.remove(&endpoint);
+        self.inner.ice_generation.remove(&endpoint);
         self.inner.ice_events.remove(&endpoint);
         self.inner.ice_validated.remove(&endpoint);
         if self.inner.turn_relay.remove(&endpoint).is_some() {
@@ -1364,29 +1373,12 @@ impl Datapath for UdpLoopbackDatapath {
     }
 
     fn set_ice(&self, endpoint: EndpointId, config: Option<IceConfig>) {
-        match config {
-            Some(config) => {
-                // RFC 8445 §9.1.1.1: new credentials are a new ICE session, so a pair nominated in
-                // the old one no longer orders (or blocks) the new session's nominations. The
-                // latch itself stays: media continues on the old pair until the new session
-                // nominates one (§9.3).
-                let restarted = self
-                    .inner
-                    .ice
-                    .get(&endpoint)
-                    .is_some_and(|previous| previous.local_ufrag != config.local_ufrag);
-                if restarted {
-                    self.inner.ice_nominated.remove(&endpoint);
-                }
-                self.inner.ice.insert(endpoint, config);
-            }
-            None => {
-                self.inner.ice.remove(&endpoint);
-                self.inner.ice_nominated.remove(&endpoint);
-                self.inner.ice_events.remove(&endpoint);
-                self.inner.ice_forward_only.remove(&endpoint);
-                self.inner.ice_validated.remove(&endpoint);
-            }
+        let cleared = config.is_none();
+        self.inner.install_ice(endpoint, config);
+        if cleared {
+            self.inner.ice_events.remove(&endpoint);
+            self.inner.ice_forward_only.remove(&endpoint);
+            self.inner.ice_validated.remove(&endpoint);
         }
         self.inner.touch(endpoint);
     }
@@ -1401,7 +1393,7 @@ impl Datapath for UdpLoopbackDatapath {
         // The credentials stay installed either way: they arm the layer-4 media gate, which forwards
         // media only from the adopted source. What `mode` decides is who answers checks (and so who
         // may adopt) — the datapath's ice-lite responder, or the engine's full agent.
-        self.inner.ice.insert(endpoint, config);
+        self.inner.install_ice(endpoint, Some(config));
         self.inner.ice_events.insert(endpoint, events);
         match mode {
             IceAgentMode::RespondAndForward => {
@@ -1412,6 +1404,19 @@ impl Datapath for UdpLoopbackDatapath {
             }
         }
         self.inner.touch(endpoint);
+    }
+
+    fn ice_generation(&self, endpoint: EndpointId) -> u64 {
+        self.inner.session_generation(endpoint)
+    }
+
+    fn adopt_source_in_session(
+        &self,
+        endpoint: EndpointId,
+        source: SocketAddr,
+        generation: u64,
+    ) -> bool {
+        self.inner.adopt_in_session(endpoint, source, generation)
     }
 
     fn adopt_source(&self, endpoint: EndpointId, source: SocketAddr) {
@@ -1425,9 +1430,7 @@ impl Datapath for UdpLoopbackDatapath {
     }
 
     fn adopt_nominated_source(&self, endpoint: EndpointId, source: SocketAddr, priority: u32) {
-        if crate::record_nomination(&self.inner.ice_nominated, endpoint, priority) {
-            self.adopt_source(endpoint, source);
-        }
+        self.inner.adopt_nominated(endpoint, source, priority);
     }
 
     fn latched_source(&self, endpoint: EndpointId) -> Option<SocketAddr> {
@@ -4098,6 +4101,158 @@ mod tests {
             Some(new_addr),
             "the restarted session starts with no nomination"
         );
+    }
+
+    fn signed_nomination(transaction: u8, username: &str, priority: u32) -> Vec<u8> {
+        stun::client::binding_request_ice(
+            &[transaction; 12],
+            username,
+            b"engpass",
+            priority,
+            stun::client::IceRole::Controlling(1),
+            true,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_validated_under_old_credentials_is_not_committed_into_a_restarted_session() {
+        // The receive thread validates a check, pauses, and the restart's new credentials land
+        // before it commits. Validation and commit are split so the interleaving is exact; the
+        // receive loop commits through the same `commit_nomination`.
+        let datapath = UdpLoopbackDatapath::new();
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        let config = |ufrag: &str| IceConfig {
+            local_ufrag: ufrag.into(),
+            local_pwd: "engpass".into(),
+        };
+        datapath.set_ice(leg.id, Some(config("ENG")));
+        let (_old, old_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (new, new_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+
+        // Generation first, credentials second: what the receive loop does.
+        let generation = datapath.inner.session_generation(leg.id);
+        let stale = config("ENG");
+        let priority = match crate::respond_to_stun_check(
+            &signed_nomination(1, "ENG:remote", 900),
+            &stale,
+            old_addr,
+        ) {
+            crate::StunCheckOutcome::Respond { nomination, .. } => {
+                nomination.expect("a nominating check")
+            }
+            crate::StunCheckOutcome::Drop => {
+                panic!("the check authenticates under the old session")
+            }
+        };
+        // The restart lands between validation and commit.
+        datapath.set_ice(leg.id, Some(config("ENG2")));
+        assert!(
+            !datapath
+                .inner
+                .commit_nomination(leg.id, old_addr, priority, generation),
+            "a check of the old session selects nothing in the new one"
+        );
+        assert_eq!(datapath.ice_validated_source(leg.id), None);
+
+        // Nor did it set the priority later nominations are ordered by: a lower one still selects.
+        new.send_to(&signed_nomination(2, "ENG2:remote", 100), leg.local_addr)
+            .await
+            .expect("nominate in the new session");
+        let _ = recv(&new).await;
+        assert_eq!(datapath.ice_validated_source(leg.id), Some(new_addr));
+
+        // The same split, with no restart in between, commits.
+        let current = datapath.inner.session_generation(leg.id);
+        assert!(
+            datapath
+                .inner
+                .commit_nomination(leg.id, new_addr, 200, current),
+            "a check of the current session commits"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_of_a_session_that_came_back_to_the_same_credentials_is_not_committed() {
+        // A, then B, then A again: the credentials compare equal, the session is not the same.
+        let datapath = UdpLoopbackDatapath::new();
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        let config = |ufrag: &str| IceConfig {
+            local_ufrag: ufrag.into(),
+            local_pwd: "engpass".into(),
+        };
+        datapath.set_ice(leg.id, Some(config("ENG")));
+        let (_peer, peer_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let generation = datapath.inner.session_generation(leg.id);
+
+        datapath.set_ice(leg.id, Some(config("ENG2")));
+        datapath.set_ice(leg.id, Some(config("ENG")));
+        assert!(
+            !datapath
+                .inner
+                .commit_nomination(leg.id, peer_addr, 900, generation),
+            "the first session's check does not commit into its namesake"
+        );
+        assert_eq!(datapath.ice_validated_source(leg.id), None);
+        assert_ne!(datapath.inner.session_generation(leg.id), generation);
+        // A full agent's selection made under the first session is refused the same way, and one
+        // made under the current session is adopted.
+        assert!(!datapath.adopt_source_in_session(leg.id, peer_addr, generation));
+        assert_eq!(datapath.ice_validated_source(leg.id), None);
+        let now = datapath.ice_generation(leg.id);
+        assert!(datapath.adopt_source_in_session(leg.id, peer_addr, now));
+        assert_eq!(datapath.ice_validated_source(leg.id), Some(peer_addr));
+
+        // Re-installing the credentials already installed is not a new session.
+        let current = datapath.inner.session_generation(leg.id);
+        datapath.set_ice(leg.id, Some(config("ENG")));
+        assert_eq!(datapath.inner.session_generation(leg.id), current);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_waits_for_a_commit_in_progress_instead_of_landing_inside_it() {
+        // The check passed the session comparison and is about to write its source. A restart that
+        // arrives right then must wait for the write, never land between the comparison and it
+        // (which would install the old session's source into the new one).
+        let datapath = UdpLoopbackDatapath::new();
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        let config = |ufrag: &str| IceConfig {
+            local_ufrag: ufrag.into(),
+            local_pwd: "engpass".into(),
+        };
+        datapath.set_ice(leg.id, Some(config("ENG")));
+        let (_peer, peer_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let generation = datapath.inner.session_generation(leg.id);
+        let restarted = std::sync::atomic::AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let restarter = std::thread::Builder::new();
+            let handle = restarter
+                .spawn_scoped(scope, || {
+                    datapath.set_ice(leg.id, Some(config("ENG2")));
+                    restarted.store(true, Ordering::SeqCst);
+                })
+                .expect("spawn");
+            let committed = datapath.inner.commit_nomination_between(
+                leg.id,
+                peer_addr,
+                900,
+                generation,
+                || {
+                    // Give the restart every chance to land inside the commit.
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    assert!(
+                        !restarted.load(Ordering::SeqCst),
+                        "the restart landed in the middle of a commit"
+                    );
+                },
+            );
+            assert!(
+                committed,
+                "the check was of the current session when it began"
+            );
+            handle.join().expect("restart thread");
+        });
+        assert!(restarted.load(Ordering::SeqCst));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

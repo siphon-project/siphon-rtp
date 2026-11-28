@@ -280,6 +280,49 @@ fn move_text_address(leg: &mut Leg, info: &sdp::MediaInfo) {
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// The refusal of a re-offer that adds ICE to a single-leg call served without it, or takes ICE
+    /// off one served with it. Neither is a restart (RFC 8445 §9): ICE added to a leg that ran
+    /// without it would need its media owner (the pipeline, the bridge) rebuilt withheld, and ICE
+    /// taken off leaves the responder's layer-4 gate dropping a peer that will never send another
+    /// check. The ice-lite responder of a single-leg call keeps the session it was set up with
+    /// (`answer_local/ice_lite.rs`). Answering as though it were one would advertise a session
+    /// nothing serves, so it is refused by name. `None` for every other re-offer, and always under
+    /// `--ice-full`.
+    ///
+    /// Asked before **anything** is reserved or written (the floor keys a re-offer carries are
+    /// reserved in a ledger the moment the verb is admitted), so a refused re-offer leaves no trace.
+    fn lite_reoffer_ice_refusal(
+        &self,
+        client: ClientId,
+        call_id: &str,
+        from_tag: &str,
+        sdp: &str,
+    ) -> Option<CmdResult> {
+        if self.ice_agents.is_some() {
+            return None;
+        }
+        let offers_ice = sdp::parse(sdp)
+            .ok()
+            .map(|info| peer_ice_credentials(&info).is_some())?;
+        let runs_ice = self.calls.get(call_id).and_then(|call| {
+            (call.admits(client, call_id) && call.far.is_none() && call.from_tag == from_tag)
+                .then(|| call.near_remote_ice.is_some())
+        })?;
+        let reason = match (runs_ice, offers_ice) {
+            (false, true) => {
+                "reoffer-ice-added: the leg runs without ICE, and a re-offer cannot add it"
+            }
+            (true, false) => {
+                "reoffer-ice-removed: the leg runs ICE, and a re-offer cannot take it off; \
+                 restate the offer with its ICE credentials"
+            }
+            _ => return None,
+        };
+        Some(CmdResult::Error {
+            reason: format!("re-offer: {reason}"),
+        })
+    }
+
     /// A re-offer's ICE candidates: the offering leg's, for its rebuilt agent, and the presented
     /// leg's, for the SDP. Both are the ones already advertised when stored — the ports are unchanged,
     /// which is exactly the property that lets media keep flowing across a restart — and are gathered
@@ -357,6 +400,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         sdp: &str,
         profile: &ProfileFlags,
     ) -> CmdResult {
+        if let Some(refusal) = self.lite_reoffer_ice_refusal(client, call_id, from_tag, sdp) {
+            return refusal;
+        }
         // Floor keys the re-offer carries are installed in the SRTCP ledger before anything changes.
         if let Err(reason) = self.reserve_floor_keys(profile) {
             return CmdResult::Error {
@@ -536,10 +582,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         IceAgentMode::ForwardOnly,
                         agents.events(),
                     );
-                    agents.register(endpoint, call_id, local_addr, agent_config, 0);
+                    let session = self.datapath.ice_generation(endpoint);
+                    agents.register(endpoint, call_id, local_addr, agent_config, 0, session);
                 }
             }
         }
+
+        self.restart_lite_responder(
+            state.far.is_none() && ice_restart,
+            offering_leg.endpoint_ids(),
+            ice_creds.as_ref(),
+        );
 
         // Record the offering party's new state on its own leg. Its `received-from` hint moves with
         // it when the re-offer carries one (an app that switched network re-INVITEs from a new public

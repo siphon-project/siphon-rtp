@@ -220,6 +220,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Not live from here on: the TURN server stops relaying to its address before the socket
         // goes, so a port the OS hands to something else next is never reachable through it.
         self.media_endpoints.release(endpoint);
+        // Nothing follows its validated ICE source any more (a seat, or a single-leg ice-lite leg).
+        self.stop_seat_ice_follow(&[endpoint]);
         // The endpoint's ICE agent goes with it: it can never send or receive again, and one left
         // registered (a seat removed after its agent failed or completed, a leg left by its room) is
         // polled for ever.
