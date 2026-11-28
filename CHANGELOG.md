@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [0.30.1] — 2026-11-28
+
 ### Added
 
 - **A DTLS-SRTP caller toward an SDES-SRTP callee is bridged.** A browser (`UDP/TLS/RTP/SAVPF`,
