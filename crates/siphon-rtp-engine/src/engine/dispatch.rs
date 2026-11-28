@@ -308,6 +308,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         Some(CmdResult::Error { reason })
     }
 
+    /// [`Command::AnswerLocal`], then the `ws_tee` the profile asks for, then the record of the
+    /// description the controller actually receives.
+    async fn answer_local_command(
+        &self,
+        client: ClientId,
+        call_id: &str,
+        from_tag: String,
+        sdp: &str,
+        profile: &ProfileFlags,
+    ) -> CmdResult {
+        let result = self
+            .answer_local(client, call_id, from_tag, sdp, profile)
+            .await;
+        let result = self.apply_profile_ws_tee(call_id, profile, result).await;
+        self.commit_local_description(call_id, &result);
+        result
+    }
+
     /// [`Command::Reoffer`]: a far leg `offer_far` offered has no party behind it yet, and the caller
     /// already holds the answer the local pipeline gave it, so there is nothing to renegotiate toward.
     async fn reoffer_command(
@@ -326,6 +344,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             };
         }
         let result = self.reoffer(client, call_id, from_tag, sdp, profile).await;
+        self.commit_local_description(call_id, &result);
         self.sync_ws_peer_receives(call_id);
         result
     }
@@ -526,10 +545,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 sdp,
                 profile,
             } => {
-                let result = self
-                    .answer_local(client, &call_id, from_tag, &sdp, &profile)
-                    .await;
-                self.apply_profile_ws_tee(&call_id, &profile, result).await
+                self.answer_local_command(client, &call_id, from_tag, &sdp, &profile)
+                    .await
             }
             Command::OfferFar {
                 call_id,

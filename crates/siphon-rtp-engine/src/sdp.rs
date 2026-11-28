@@ -26,12 +26,14 @@ mod ice_advertisement;
 mod key_mgmt;
 mod local_offer;
 mod offer;
+mod origin;
 mod stream_identity;
 pub use local_offer::{local_audio_offer, LocalOffer, LocalOfferIce, LocalOfferKeying};
 pub use offer::{
     conference_seat_offer, webrtc_seat_offer, WebrtcOffer, WebrtcVideoOffer, WEBRTC_AUDIO_MID,
     WEBRTC_DATA_CHANNEL_MID, WEBRTC_VIDEO_MID,
 };
+pub use origin::{rewrite_origin, set_origin};
 
 pub(crate) use amr::offered as offered_amr;
 pub use amr::{set_policy as set_amr_policy, AmrFmtp, AmrPolicy};
@@ -2403,43 +2405,6 @@ pub fn add_comfort_noise(sdp: &str, payload_type: u8, clock_rate_hz: u32) -> Str
         rewritten.push_str(CRLF);
     }
     rewritten
-}
-
-/// Rewrite the session origin (`o=`) unicast-address to the engine's advertised `address`, honouring
-/// rtpengine's `replace: [origin]` so the far side never sees the originator's real IP (topology
-/// hiding). Replaces the `<addrtype> <unicast-address>` fields (matching `address`'s family) and
-/// keeps the username / session-id / session-version. Best-effort: returns the SDP unchanged if it
-/// has no well-formed 6-field `o=` line (RFC 4566 §5.2).
-#[must_use]
-pub fn rewrite_origin(sdp: &str, address: IpAddr) -> String {
-    let mut changed = false;
-    let lines: Vec<String> = sdp
-        .split('\n')
-        .map(|line| {
-            let stripped = line.trim_end_matches('\r');
-            if let Some(body) = stripped.strip_prefix("o=") {
-                let fields: Vec<&str> = body.split(' ').collect();
-                // o=<username> <sess-id> <sess-version> <nettype> <addrtype> <unicast-address>
-                if fields.len() == 6 {
-                    changed = true;
-                    return format!(
-                        "o={} {} {} IN {} {}",
-                        fields[0],
-                        fields[1],
-                        fields[2],
-                        addrtype(address),
-                        address
-                    );
-                }
-            }
-            stripped.to_string()
-        })
-        .collect();
-    if changed {
-        lines.join(CRLF)
-    } else {
-        sdp.to_string()
-    }
 }
 
 /// Replace the port (2nd field) of an `m=audio <port> <proto> <fmt...>` line and, when `transport`

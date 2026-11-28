@@ -59,8 +59,11 @@ pub struct LocalOffer<'a> {
     pub rtcp_mux_only: bool,
     /// The address advertised in `o=` and `c=`.
     pub advertised: IpAddr,
-    /// The `o=` session id.
-    pub session_id: u32,
+    /// The `o=` session id (RFC 4566 §5.2).
+    pub session_id: u64,
+    /// The `o=` session version, one above the last description the engine wrote for the session
+    /// (RFC 3264 §8).
+    pub session_version: u64,
     /// The audio codecs, in preference order.
     pub codecs: &'a [CodecSpec],
     /// The telephone-event formats, after the codecs.
@@ -105,9 +108,10 @@ pub fn local_audio_offer(offer: &LocalOffer<'_>) -> String {
     let mut sdp = String::with_capacity(1024);
     let _ = write!(
         sdp,
-        "v=0{CRLF}o=- {session_id} 1 IN {addrtype} {advertised}{CRLF}s=-{CRLF}\
+        "v=0{CRLF}o=- {session_id} {session_version} IN {addrtype} {advertised}{CRLF}s=-{CRLF}\
          c=IN {addrtype} {advertised}{CRLF}t=0 0{CRLF}m=audio {port} {profile} {formats}{CRLF}",
         session_id = offer.session_id,
+        session_version = offer.session_version,
         port = offer.rtp.port(),
         formats = formats.join(" "),
     );
@@ -187,6 +191,7 @@ mod tests {
             rtcp_mux_only: false,
             advertised: "203.0.113.7".parse().expect("ip"),
             session_id: 42,
+            session_version: 7,
             codecs,
             events,
             keying,
@@ -208,7 +213,7 @@ mod tests {
             text,
             concat!(
                 "v=0\r\n",
-                "o=- 42 1 IN IP4 203.0.113.7\r\n",
+                "o=- 42 7 IN IP4 203.0.113.7\r\n",
                 "s=-\r\n",
                 "c=IN IP4 203.0.113.7\r\n",
                 "t=0 0\r\n",
@@ -340,7 +345,7 @@ mod tests {
         local.advertised = "2001:db8::7".parse().expect("ip");
         local.rtp = "[::1]:30000".parse().expect("address");
         let text = local_audio_offer(&local);
-        assert!(text.contains("o=- 42 1 IN IP6 2001:db8::7\r\n"), "{text}");
+        assert!(text.contains("o=- 42 7 IN IP6 2001:db8::7\r\n"), "{text}");
         assert!(text.contains("c=IN IP6 2001:db8::7\r\n"), "{text}");
     }
 }

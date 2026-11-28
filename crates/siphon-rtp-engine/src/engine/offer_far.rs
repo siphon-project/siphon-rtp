@@ -73,6 +73,14 @@ impl Call {
         }));
     }
 
+    /// Keep `answer_sdp`, the description the caller of a call with no far leg just received, as the
+    /// answer to hand back when a far party answers: the caller holds this one, not the first.
+    pub(super) fn refresh_local_answer(&mut self, answer_sdp: &str) {
+        if let Some(local) = self.local_answer.as_deref_mut() {
+            local.answer_sdp = answer_sdp.to_string();
+        }
+    }
+
     /// Whether this is an `answer_local` call with a far leg offered and not yet answered.
     pub(super) fn far_offer_pending(&self) -> bool {
         self.local_answer.is_some() && self.far.is_some() && self.to_tag.is_none()

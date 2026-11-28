@@ -742,13 +742,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let video = self
             .negotiate_call_video(call_id, party, sdp, profile, false)
             .await;
-        match super::negotiate::present_leg(sdp, presentation, &profile.replace, call_id) {
-            Ok(presented) => with_video_declined(
-                super::key_mgmt::ok_sdp_keyed_in_place(&video.rewrite.apply(&presented), profile),
-                video.declined,
-            ),
-            Err(error) => super::error_result("re-offer rewrite", &error),
-        }
+        let advertised = presentation.engine.advertised_ip;
+        let reply =
+            match super::negotiate::present_leg(sdp, presentation, &profile.replace, call_id) {
+                Ok(presented) => with_video_declined(
+                    super::key_mgmt::ok_sdp_keyed_in_place(
+                        &video.rewrite.apply(&presented),
+                        profile,
+                    ),
+                    video.declined,
+                ),
+                Err(error) => super::error_result("re-offer rewrite", &error),
+            };
+        // The description of a call with no far party is the engine's own (RFC 4566 §5.2).
+        self.with_local_origin(call_id, reply, advertised)
     }
 
     /// The datapath counters of `leg`'s video endpoints, or `None` when the leg carries no video.

@@ -43,6 +43,8 @@ mod intercept_seat;
 mod intercept_single_leg;
 mod key_mgmt;
 mod leg;
+mod local_call;
+mod local_origin;
 mod media_started;
 mod negotiate;
 mod ng_offer;
@@ -729,6 +731,10 @@ struct Call {
     /// The engine's own offer of an [`Engine::offer_local`] call that its answer has not yet
     /// completed (see [`offer_local`]); `None` on every other call, and again once the answer lands.
     local_offer: Option<offer_local::LocalOfferState>,
+    /// The `o=` session id and version of the last description the engine wrote as the originator
+    /// of this single-leg call, so the next one continues it (RFC 3264 §8). `None` on a call whose
+    /// descriptions are the parties' own.
+    local_origin: Option<local_origin::LocalOrigin>,
     /// Which creation of this call-id this is. A call-id can be deleted and created again while a
     /// command that began on the first is still awaiting (a WebSocket dial), so that command must
     /// know whether the call it comes back to is still the one it started on.

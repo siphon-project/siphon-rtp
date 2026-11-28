@@ -75,6 +75,7 @@ mod forward_video_webrtc;
 mod full_ice_roles;
 mod ice_force_plain_caller;
 mod joined_seat_owner;
+mod local_origin;
 mod multi_source_recording;
 mod multi_source_tee;
 mod offer_far;

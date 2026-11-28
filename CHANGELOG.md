@@ -20,6 +20,16 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   whatever address they carry; connections awaiting a header are bounded; the TCP and TLS accept
   loops survive an accept error. The allocation and quota-refusal log lines are
   now `info` and carry the client address, transport and quota in force.
+### Fixed
+
+- **A locally answered call carries the engine's own `o=`.** `answer_local` wrote its answer by
+  rewriting the offer, so the answer named the caller as its originator (same username, `sess-id` and
+  `sess-version`, the caller's address under `replace: [origin]`). RFC 4566 §5.2 makes `o=` the
+  originator of that description, which is the engine here, so the answer now has username `-`, a
+  63-bit `sess-id` minted once per call and the advertised address. A re-answer and the answer to a
+  `reoffer` on the same call keep the `sess-id` and raise the `sess-version` by one (RFC 3264 §8), and
+  an `offer_local` call continues the session its offer opened. A conference or forwarding seat is
+  answered with the room's own `o=` the same way. Relays keep the far party's `o=`.
 
 ## [0.30.2] — 2026-11-29
 
