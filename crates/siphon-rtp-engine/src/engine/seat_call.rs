@@ -512,12 +512,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 )
             }
             PipelineKind::Seated => return refuse("the call's leg is already seated"),
-            // A DTLS caller bridged to an SDES callee has two keyings behind it, and a seat takes one
+            // A DTLS party bridged to an SDES one has two keyings behind it, and a seat takes one
             // leg's crypto: the room would be handed the DTLS leg while the peer's SDES leg is left
             // with nothing to relay to.
-            PipelineKind::DtlsOffererTranscrypt | PipelineKind::DtlsOffererTranscryptMedia => {
+            PipelineKind::DtlsOffererTranscrypt
+            | PipelineKind::DtlsOffererTranscryptMedia
+            | PipelineKind::DtlsTranscrypt
+            | PipelineKind::DtlsTranscryptMedia => {
                 return refuse(
-                    "secure-transcrypt-seat-unsupported: a DTLS caller bridged to an SDES callee \
+                    "secure-transcrypt-seat-unsupported: a DTLS party bridged to an SDES one \
                      cannot be seated in a conference yet",
                 )
             }

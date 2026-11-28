@@ -47,7 +47,7 @@ pub(in crate::engine) const ANSWER_LOCAL: &str = "ws-split-answer-local";
 pub(in crate::engine) const ALREADY_BRIDGED: &str = "ws-split-already-bridged";
 /// The refusal token for a call with no far party answered yet.
 pub(in crate::engine) const NOT_ANSWERED: &str = "ws-split-not-answered";
-/// The refusal token for a DTLS caller bridged to an SDES callee, whose two keyings the hold does not
+/// The refusal token for a DTLS party bridged to an SDES one, whose two keyings the hold does not
 /// carry into the actor yet.
 pub(in crate::engine) const TRANSCRYPT_HOLD: &str = "secure-transcrypt-hold-unsupported";
 
@@ -144,11 +144,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     ))
                 } else if matches!(
                     call.pipeline,
-                    PipelineKind::DtlsOffererTranscrypt | PipelineKind::DtlsOffererTranscryptMedia
+                    PipelineKind::DtlsOffererTranscrypt
+                        | PipelineKind::DtlsOffererTranscryptMedia
+                        | PipelineKind::DtlsTranscrypt
+                        | PipelineKind::DtlsTranscryptMedia
                 ) {
                     Some((
                         TRANSCRYPT_HOLD,
-                        "a DTLS caller bridged to an SDES callee cannot be held or split yet (the split of its transcode twin is not proven end to end)",
+                        "a DTLS party bridged to an SDES one cannot be held or split yet (the split of a transcode twin is not proven end to end)",
                     ))
                 } else if call.is_single_leg() || call.far_codec.is_none() {
                     Some((NOT_ANSWERED, "the call has no answered far party"))
@@ -237,8 +240,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             PipelineKind::Dtls | PipelineKind::DtlsOfferer => {
                 self.hold_dtls_bridge(call_id, inputs).await
             }
-            PipelineKind::DtlsOffererTranscrypt => Err(format!(
-                "{TRANSCRYPT_HOLD}: a DTLS caller bridged to an SDES callee cannot be held yet"
+            PipelineKind::DtlsOffererTranscrypt | PipelineKind::DtlsTranscrypt => Err(format!(
+                "{TRANSCRYPT_HOLD}: a DTLS party bridged to an SDES one cannot be held yet"
             )),
             other => Err(format!("a {other:?} call is not on a crypto bridge")),
         }

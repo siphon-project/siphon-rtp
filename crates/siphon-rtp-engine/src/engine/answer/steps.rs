@@ -125,6 +125,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             far_dtls,
             near_dtls.is_some(),
         );
+        refuse_unmuxed_dtls_answer(resolved, info)?;
         // Ahead of everything this answer would change: the reversed exchange refused already, before
         // it wrote A's answer (`refuse_reversed_switch`).
         if !reversed {
@@ -178,7 +179,31 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 }
 
-/// Refuse an answer that would move a live DTLS caller bridged to an SDES callee between its crypto
+/// Refuse a DTLS-SRTP callee that does not multiplex RTCP on a call whose caller is SDES-keyed. B was
+/// offered `a=rtcp-mux` (an SDES caller's own RTCP layout never decides B's), and DTLS-SRTP runs one
+/// association on the RTP port (RFC 5764 §3): the callee's RTCP on a port of its own would have no
+/// keying and no bridge, so the answer is refused rather than left with an RTCP flow that never works
+/// (RFC 5761 §5.1.1: without mux the offerer would have to use separate ports).
+fn refuse_unmuxed_dtls_answer(
+    resolved: PipelineKind,
+    info: &sdp::MediaInfo,
+) -> Result<(), Box<CmdResult>> {
+    if matches!(
+        resolved,
+        PipelineKind::DtlsTranscrypt | PipelineKind::DtlsTranscryptMedia
+    ) && !info.rtcp_mux
+    {
+        return Err(Box::new(CmdResult::Error {
+            reason:
+                "answer: secure-answerer-unsupported: a DTLS-SRTP callee that does not multiplex \
+                     RTCP needs a DTLS association per port (RFC 5764 §3); answer a=rtcp-mux"
+                    .to_string(),
+        }));
+    }
+    Ok(())
+}
+
+/// Refuse an answer that would move a live DTLS-to-SDES transcrypt between its crypto
 /// bridge and its transcode twin (secure-transcrypt-renegotiation-unsupported). The kept
 /// association's flows either relay or feed an actor, and the callee's SDES leg lives in the bridge
 /// or in the actor accordingly; moving both together is not carried. A pure comparison of the live
@@ -188,14 +213,21 @@ fn refuse_transcrypt_switch(
     current: Option<PipelineKind>,
     resolved: PipelineKind,
 ) -> Result<(), Box<CmdResult>> {
-    use PipelineKind::{DtlsOffererTranscrypt as Relay, DtlsOffererTranscryptMedia as Twin};
+    use PipelineKind::{
+        DtlsOffererTranscrypt, DtlsOffererTranscryptMedia, DtlsTranscrypt, DtlsTranscryptMedia,
+    };
+    // The callee's SDES leg of one family and the caller's of the other live in the bridge or in the
+    // actor alike, so the two families are checked the same way.
     if matches!(
         (current, resolved),
-        (Some(Relay), Twin) | (Some(Twin), Relay)
+        (Some(DtlsOffererTranscrypt), DtlsOffererTranscryptMedia)
+            | (Some(DtlsOffererTranscryptMedia), DtlsOffererTranscrypt)
+            | (Some(DtlsTranscrypt), DtlsTranscryptMedia)
+            | (Some(DtlsTranscryptMedia), DtlsTranscrypt)
     ) {
         return Err(Box::new(CmdResult::Error {
             reason: "answer: secure-transcrypt-renegotiation-unsupported: the answer would move a \
-                     live DTLS caller bridged to an SDES callee between the crypto bridge and the \
+                     live DTLS-to-SDES transcrypt between the crypto bridge and the \
                      media pipeline"
                 .to_string(),
         }));
@@ -251,6 +283,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let Some(call) = self.calls.get(call_id) else {
             return Ok(());
         };
+        if let Some(reason) =
+            super::super::reoffer::near_answer_keying_refusal(call.near_local_crypto, answered)
+        {
+            return Err(Box::new(CmdResult::Error {
+                reason: format!("answer: {reason}"),
+            }));
+        }
         let answered_codecs = answered.audio_codecs();
         let offered = if answered_codecs.is_empty() {
             call.near_offered_codecs.clone()

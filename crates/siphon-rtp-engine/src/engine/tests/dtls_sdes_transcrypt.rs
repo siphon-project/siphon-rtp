@@ -14,6 +14,36 @@ use siphon_rtp_dtls::DtlsCertificate;
 use siphon_rtp_srtp::srtcp::SrtcpContext;
 use siphon_rtp_srtp::SrtpContext;
 
+/// The stack of the thread an Opus-carrying test runs on: 64 MiB in a debug build, the 2 MiB a tokio
+/// worker gets in production in a release one, so a release run proves the engine's own path fits.
+pub(super) const OPUS_TEST_STACK: usize = if cfg!(debug_assertions) {
+    64 << 20
+} else {
+    2 << 20
+};
+
+/// Run an Opus-carrying test on a thread with room for it. The 64 MiB is debug-only: a debug build of
+/// the Opus codec keeps kilobytes of state on the stack, which a test thread's 2 MiB does not hold
+/// beside this rig's futures (as in ws_split's Opus tests). A release build runs it at 2 MiB.
+pub(super) fn on_big_stack<F>(future: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    std::thread::Builder::new()
+        .stack_size(OPUS_TEST_STACK)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(future);
+        })
+        .expect("spawn")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
 /// What the call is built from: the codecs each side speaks, whether the desk phone multiplexes RTCP
 /// onto its RTP port, and the far-leg directives of the offer.
 #[derive(Clone)]
@@ -51,15 +81,15 @@ impl Shape {
 
 /// A desk phone's own crypto: one SRTP and one SRTCP context per direction, from the two SDES keys it
 /// knows (the one the engine offered it and the one it answered).
-struct DeskPhone {
-    sends: SrtpContext,
-    receives: SrtpContext,
-    sends_rtcp: SrtcpContext,
-    receives_rtcp: SrtcpContext,
+pub(super) struct DeskPhone {
+    pub(super) sends: SrtpContext,
+    pub(super) receives: SrtpContext,
+    pub(super) sends_rtcp: SrtcpContext,
+    pub(super) receives_rtcp: SrtcpContext,
 }
 
 impl DeskPhone {
-    fn new(own: &CryptoAttribute, engines: &CryptoAttribute) -> Self {
+    pub(super) fn new(own: &CryptoAttribute, engines: &CryptoAttribute) -> Self {
         Self {
             sends: SrtpContext::from_key_material(&own.key),
             receives: SrtpContext::from_key_material(&engines.key),
@@ -68,13 +98,13 @@ impl DeskPhone {
         }
     }
 
-    fn seal(&mut self, plain: &[u8]) -> Vec<u8> {
+    pub(super) fn seal(&mut self, plain: &[u8]) -> Vec<u8> {
         let mut sealed = Vec::new();
         self.sends.protect(plain, &mut sealed).expect("desk seal");
         sealed
     }
 
-    fn open(&mut self, datagram: &[u8]) -> Option<Vec<u8>> {
+    pub(super) fn open(&mut self, datagram: &[u8]) -> Option<Vec<u8>> {
         let mut plain = Vec::new();
         self.receives.unprotect(datagram, &mut plain).ok()?;
         Some(plain)
@@ -396,7 +426,7 @@ impl Rig {
     }
 }
 
-fn receiver_report(ssrc: u32) -> Vec<u8> {
+pub(super) fn receiver_report(ssrc: u32) -> Vec<u8> {
     let mut report = vec![0x80, 201, 0x00, 0x01];
     report.extend_from_slice(&ssrc.to_be_bytes());
     report
@@ -738,101 +768,105 @@ async fn a_dtls_caller_is_transcoded_toward_an_sdes_callee_on_a_different_codec(
     assert_eq!(plain[1] & 0x7f, 0, "B's PCMA arrives at A as PCMU");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_opus_browser_is_transcoded_toward_an_sdes_desk_phone_on_pcma_and_g722() {
-    use siphon_rtp_codec::factory::{decoder_for, encoder_for};
-    if !opus_is_transcodable() {
-        return;
-    }
-    let opus = CodecSpec::new(111, "opus", 48_000, 2, 20);
-    for (call_id, desk_codec, flag, rtpmap) in [
-        (
-            "dtls-sdes-opus-pcma",
-            8u8,
-            "codec-transcode-PCMA",
-            "PCMA/8000",
-        ),
-        (
-            "dtls-sdes-opus-g722",
-            9u8,
-            "codec-transcode-G722",
-            "G722/8000",
-        ),
-    ] {
-        let shape = Shape {
-            call_id,
-            caller_codec: (111, "opus/48000/2"),
-            callee_codec: (desk_codec, rtpmap),
-            flags: vec![flag.into()],
-            callee_muxes_rtcp: true,
-            record: false,
-        };
-        let mut rig = rig(shape).await;
-        assert_eq!(rig.kind(), PipelineKind::DtlsOffererTranscryptMedia);
-        rig.handshake().await;
-        let mut encoder = encoder_for(&opus).expect("opus encoder");
-        let frame = encoder.frame_samples();
-        let mut got = None;
-        for sequence in 0..120u16 {
-            let tone: Vec<i16> = (0..frame)
-                .map(|index| {
-                    let time = (usize::from(sequence) * frame + index) as f64 / 48_000.0;
-                    (8000.0 * (2.0 * std::f64::consts::PI * 440.0 * time).sin()) as i16
-                })
-                .collect();
-            let mut payload = [0u8; 512];
-            let written = encoder.encode(&tone, &mut payload).expect("encode");
-            let mut packet = vec![0x80, 111];
-            packet.extend_from_slice(&sequence.to_be_bytes());
-            packet.extend_from_slice(&(u32::from(sequence) * 960).to_be_bytes());
-            packet.extend_from_slice(&0x0A0A_0A0Au32.to_be_bytes());
-            packet.extend_from_slice(&payload[..written]);
-            let mut sealed = Vec::new();
-            rig.leg().protect(&packet, &mut sealed).expect("A protects");
-            rig.browser
-                .send_to(&sealed, rig.engine_near)
-                .await
-                .expect("a send");
-            if let Some(datagram) = Rig::desk_receive(&rig.desk, Duration::from_millis(30)).await {
-                got = rig.phone.open(&datagram);
-                if got.is_some() {
-                    break;
+#[test]
+fn an_opus_browser_is_transcoded_toward_an_sdes_desk_phone_on_pcma_and_g722() {
+    on_big_stack(async {
+        use siphon_rtp_codec::factory::{decoder_for, encoder_for};
+        if !opus_is_transcodable() {
+            return;
+        }
+        let opus = CodecSpec::new(111, "opus", 48_000, 2, 20);
+        for (call_id, desk_codec, flag, rtpmap) in [
+            (
+                "dtls-sdes-opus-pcma",
+                8u8,
+                "codec-transcode-PCMA",
+                "PCMA/8000",
+            ),
+            (
+                "dtls-sdes-opus-g722",
+                9u8,
+                "codec-transcode-G722",
+                "G722/8000",
+            ),
+        ] {
+            let shape = Shape {
+                call_id,
+                caller_codec: (111, "opus/48000/2"),
+                callee_codec: (desk_codec, rtpmap),
+                flags: vec![flag.into()],
+                callee_muxes_rtcp: true,
+                record: false,
+            };
+            let mut rig = rig(shape).await;
+            assert_eq!(rig.kind(), PipelineKind::DtlsOffererTranscryptMedia);
+            rig.handshake().await;
+            let mut encoder = encoder_for(&opus).expect("opus encoder");
+            let frame = encoder.frame_samples();
+            let mut got = None;
+            for sequence in 0..120u16 {
+                let tone: Vec<i16> = (0..frame)
+                    .map(|index| {
+                        let time = (usize::from(sequence) * frame + index) as f64 / 48_000.0;
+                        (8000.0 * (2.0 * std::f64::consts::PI * 440.0 * time).sin()) as i16
+                    })
+                    .collect();
+                let mut payload = [0u8; 512];
+                let written = encoder.encode(&tone, &mut payload).expect("encode");
+                let mut packet = vec![0x80, 111];
+                packet.extend_from_slice(&sequence.to_be_bytes());
+                packet.extend_from_slice(&(u32::from(sequence) * 960).to_be_bytes());
+                packet.extend_from_slice(&0x0A0A_0A0Au32.to_be_bytes());
+                packet.extend_from_slice(&payload[..written]);
+                let mut sealed = Vec::new();
+                rig.leg().protect(&packet, &mut sealed).expect("A protects");
+                rig.browser
+                    .send_to(&sealed, rig.engine_near)
+                    .await
+                    .expect("a send");
+                if let Some(datagram) =
+                    Rig::desk_receive(&rig.desk, Duration::from_millis(30)).await
+                {
+                    got = rig.phone.open(&datagram);
+                    if got.is_some() {
+                        break;
+                    }
                 }
             }
-        }
-        let opened = got.expect("the desk phone receives the browser's Opus, transcoded");
-        assert_eq!(
-            opened[1] & 0x7f,
-            desk_codec,
-            "{call_id}: Opus arrives at the desk phone as the codec it answered"
-        );
+            let opened = got.expect("the desk phone receives the browser's Opus, transcoded");
+            assert_eq!(
+                opened[1] & 0x7f,
+                desk_codec,
+                "{call_id}: Opus arrives at the desk phone as the codec it answered"
+            );
 
-        // And back: the desk phone's codec reaches the browser as Opus the browser decodes.
-        let mut decoder = decoder_for(&opus).expect("opus decoder");
-        let mut heard = false;
-        for sequence in 200..320u16 {
-            let sealed = rig
-                .phone
-                .seal(&g711_rtp(desk_codec, sequence, 0x0B0B_0B0B, 0xD5));
-            rig.desk
-                .send_to(&sealed, rig.engine_far)
-                .await
-                .expect("b send");
-            if let Some(datagram) = rig.browser_receive(Duration::from_millis(30)).await {
-                let mut plain = Vec::new();
-                if rig.leg().unprotect(&datagram, &mut plain).is_ok() {
-                    assert_eq!(plain[1] & 0x7f, 111, "{call_id}: the browser receives Opus");
-                    let mut pcm = vec![0i16; 5760];
-                    decoder
-                        .decode(&plain[12..], &mut pcm)
-                        .expect("the browser decodes it");
-                    heard = true;
-                    break;
+            // And back: the desk phone's codec reaches the browser as Opus the browser decodes.
+            let mut decoder = decoder_for(&opus).expect("opus decoder");
+            let mut heard = false;
+            for sequence in 200..320u16 {
+                let sealed = rig
+                    .phone
+                    .seal(&g711_rtp(desk_codec, sequence, 0x0B0B_0B0B, 0xD5));
+                rig.desk
+                    .send_to(&sealed, rig.engine_far)
+                    .await
+                    .expect("b send");
+                if let Some(datagram) = rig.browser_receive(Duration::from_millis(30)).await {
+                    let mut plain = Vec::new();
+                    if rig.leg().unprotect(&datagram, &mut plain).is_ok() {
+                        assert_eq!(plain[1] & 0x7f, 111, "{call_id}: the browser receives Opus");
+                        let mut pcm = vec![0i16; 5760];
+                        decoder
+                            .decode(&plain[12..], &mut pcm)
+                            .expect("the browser decodes it");
+                        heard = true;
+                        break;
+                    }
                 }
             }
+            assert!(heard, "{call_id}: the browser hears the desk phone");
         }
-        assert!(heard, "{call_id}: the browser hears the desk phone");
-    }
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1047,10 +1081,10 @@ async fn a_re_answer_with_the_same_sdes_key_under_a_new_tag_keeps_the_replay_win
 
 /// What the call record says about A's leg and the media path, to compare before and after a refused
 /// answer: nothing in it may have moved.
-fn record(rig: &Rig) -> String {
-    let call = rig.engine.calls.get(rig.call_id).expect("call");
+pub(super) fn record_of(engine: &Engine<UdpLoopbackDatapath>, call_id: &str) -> String {
+    let call = engine.calls.get(call_id).expect("call");
     format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
         call.pipeline,
         call.near.remote_rtp,
         call.near_dtls,
@@ -1058,7 +1092,14 @@ fn record(rig: &Rig) -> String {
         call.near_direction,
         call.near_offered_codecs,
         call.far_remote_crypto,
+        call.near_remote_crypto,
+        call.far_dtls_role,
+        call.far.map(|far| far.remote_rtp),
     )
+}
+
+fn record(rig: &Rig) -> String {
+    record_of(&rig.engine, rig.call_id)
 }
 
 /// Re-offer from A on an unchanged association and answer from B under `answer_profile` and `answer`.

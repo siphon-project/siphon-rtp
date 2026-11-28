@@ -171,11 +171,21 @@ impl MediaCall {
         }
     }
 
-    /// Send the RTCP A multiplexes onto its RTP port to B's own RTCP port, for a callee that does not
-    /// multiplex (RFC 5761 §5.1.1). The same destination a held call's resume sets, applied at build.
+    /// Send the RTCP the DTLS party multiplexes onto its RTP port to the plain party's own RTCP port,
+    /// for a plain party that does not multiplex (RFC 5761 §5.1.1): B's port when `toward_b` (the
+    /// caller is the DTLS party), else A's. The same destination a held call's resume sets, applied
+    /// at build.
     #[must_use]
-    pub fn with_rtcp_toward_b(mut self, port: Option<(EndpointId, SocketAddr)>) -> Self {
-        self.a_to_b.rtcp_out = port;
+    pub fn with_plain_rtcp_port(
+        mut self,
+        toward_b: bool,
+        port: Option<(EndpointId, SocketAddr)>,
+    ) -> Self {
+        if toward_b {
+            self.a_to_b.rtcp_out = port;
+        } else {
+            self.b_to_a.rtcp_out = port;
+        }
         self
     }
 

@@ -167,6 +167,13 @@ own `a=crypto`, so neither side sees the other's keying (see
 [Secure media with SRTP](secure-srtp.md)). Video, a hold or split and a
 conference seat are not carried on such a call yet.
 
+The mirror is carried as well: a desk phone offering `RTP/SAVP` toward a browser
+callee (`transport_protocol: "UDP/TLS/RTP/SAVPF"`, `ice: force` behind ICE). The
+engine answers the phone with its own `a=crypto`, offers the browser DTLS-SRTP
+with its own fingerprint (`a=setup:actpass`; the browser's answer picks the
+role) and bridges the two, so a desk phone and a WebRTC client can call each
+other through one call. Video is not carried on such a call.
+
 Refused with `secure-offerer-unsupported`: a DTLS far leg (`UDP/TLS` without
 `dtls: off`), a caller without `a=rtcp-mux`, and an `answer`
 that needs the decoded audio (a codec change, recording, noise suppression, echo

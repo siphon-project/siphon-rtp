@@ -84,6 +84,8 @@ mod record_call_streams;
 mod record_handover;
 mod record_takeover;
 mod redirect_after_register;
+mod sdes_dtls_transcrypt;
+mod sdes_rekey;
 mod secure_hold;
 mod srtcp_ledger;
 mod stream_identity;
@@ -7243,8 +7245,9 @@ async fn a_secure_offerer_is_refused_where_the_bridge_cannot_carry_it() {
     let callee_key =
         CryptoAttribute::generate(1, CryptoSuite::AesCm128HmacSha1_80).expect("callee key");
 
-    // (a) an SDES caller toward a **DTLS** far leg: two keying mechanisms, not two keys, which the
-    // transcrypt does not address. Refused on the OFFER.
+    // (a) an SDES caller toward a **DTLS** far leg is carried (the transcrypt between a key and a
+    // handshake, `PipelineKind::DtlsTranscrypt`): the offer is accepted and B is offered DTLS-SRTP
+    // with the engine's own fingerprint. It used to be refused here. See `sdes_dtls_transcrypt`.
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let (_phone_a, addr_a) = phone().await;
     let result = engine
@@ -7261,18 +7264,12 @@ async fn a_secure_offerer_is_refused_where_the_bridge_cannot_carry_it() {
             },
         )
         .await;
-    match result {
-        CmdResult::Error { reason } => {
-            assert!(reason.contains("secure-offerer-unsupported"), "{reason}");
-            assert!(
-                reason.contains("DTLS-SRTP"),
-                "the refusal names which far posture it cannot key against, got: {reason}"
-            );
-        }
-        other => panic!("expected a refusal for SDES↔DTLS, got {other:?}"),
-    }
-    assert!(!engine.calls.contains_key("sdes-toward-dtls"));
-    assert_eq!(engine.client_call_count(CLIENT), 0, "no quota slot leaked");
+    let toward_b = sdp::parse(&ok_sdp_text(&result)).expect("far offer");
+    assert!(
+        toward_b.dtls && toward_b.fingerprint.is_some() && toward_b.crypto.is_empty(),
+        "B is offered DTLS-SRTP and none of A's key"
+    );
+    assert!(engine.calls.contains_key("sdes-toward-dtls"));
 
     // (c) both parties secure **and** the call wants the audio decoded is no longer refused: it
     // resolves to the transcode twin, which holds both parties' legs in the media actor. Asserted

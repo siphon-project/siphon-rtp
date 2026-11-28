@@ -23,7 +23,7 @@ use super::{Direction, DtlsBridge, Flow, PipelineTarget, PlainRtcp};
 /// Why a DTLS leg whose plain peer is keyed by SDES cannot be held in the decoding actor yet: the
 /// actor takes the DTLS leg alone, and the SDES leg the plain peer needs would have to move with it.
 pub(crate) const TRANSCRYPT_HOLD_REFUSAL: &str =
-    "secure-transcrypt-hold-unsupported: a DTLS caller bridged to an SDES callee cannot be held or \
+    "secure-transcrypt-hold-unsupported: a DTLS party bridged to an SDES one cannot be held or \
      split yet";
 
 /// What a DTLS leg looks like from outside, read without changing it.

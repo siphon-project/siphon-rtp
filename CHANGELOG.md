@@ -11,6 +11,16 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Added
 
+- **An SDES-SRTP caller toward a DTLS-SRTP callee is bridged.** A desk phone (`RTP/SAVP`, RFC 4568)
+  calling a browser (`UDP/TLS/RTP/SAVPF`, RFC 5764) was refused with `secure-offerer-unsupported`;
+  `transport_protocol: UDP/TLS/RTP/SAVPF` on the offer now answers the phone's key with the engine's
+  own and terminates the browser's DTLS association, the mirror of the DTLS-caller bridge. The
+  bridge's plain side carries the phone's SRTP leg, or the media actor holds it when the call needs
+  the decoded audio (`PipelineKind::DtlsTranscrypt` and `DtlsTranscryptMedia`). A phone that keeps
+  RTCP on a port of its own is carried, the callee may sit behind ICE, and the same limits as the
+  DTLS-caller bridge apply (video declined, hold, split and seat refused by name, a switch between
+  the bridge and its twin refused before anything changes).
+
 - **A DTLS-SRTP caller toward an SDES-SRTP callee is bridged.** A browser (`UDP/TLS/RTP/SAVPF`,
   RFC 5764) calling a desk phone that must stay on `RTP/SAVP` (RFC 4568) was refused with
   `secure-offerer-unsupported`; `transport_protocol: RTP/SAVP` on the offer now terminates the

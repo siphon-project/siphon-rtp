@@ -85,9 +85,16 @@ the decoded audio. Video, a hold or split and a conference seat are not carried 
 such a call yet (`secure-transcrypt-hold-unsupported`,
 `secure-transcrypt-seat-unsupported`).
 
+The mirror is carried too: an **SDES caller toward a DTLS callee** (a desk phone
+calling a browser). Ask for `transport_protocol: "UDP/TLS/RTP/SAVPF"` on the `offer`
+of the phone's `RTP/SAVP` offer, usually with `ice: force` for a browser behind ICE.
+The engine answers the phone's `a=crypto` with its own key and offers the browser
+DTLS-SRTP with its own fingerprint, terminating the browser's association, and
+carries a phone that keeps RTCP on a port of its own. The same limits apply: video
+is declined, and a hold, split or conference seat is refused by name.
+
 One shape is refused rather than half-carried, because the media path behind it
-is not built: an SDES caller toward a DTLS far leg, which needs the mirror of that
-transcrypt, and a DTLS caller toward a DTLS one, which would need two associations.
+is not built: a DTLS caller toward a DTLS callee, which would need two associations.
 It is refused on the **`offer`**,
 because the far leg's keying comes from the offer's own `transport_protocol`, so
 the engine knows before it hands back an SDP and declines there rather than after

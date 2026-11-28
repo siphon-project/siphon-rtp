@@ -84,23 +84,17 @@ pub(super) fn take_leg(shared: &Arc<Mutex<SecureLeg>>) -> Option<SecureLeg> {
 }
 
 /// The leg a replacement actor uses for one party: the very object the old actor held, with only the
-/// key(s) that changed replaced (`changed` is `(sending key, receiving key)`), so the send window
-/// of a key that stays is never forgotten (RFC 3711 §9.1).
+/// key(s) that differ from its own replaced, so the send window of a key that stays is never
+/// forgotten (RFC 3711 §9.1). Judged against the leg's own keys, not the call record, which a
+/// re-offer has already moved to the new keys.
 pub(in crate::engine) fn carried_leg(
     carried: Option<&Arc<Mutex<SecureLeg>>>,
-    changed: (bool, bool),
     (local, remote): (&CryptoAttribute, &CryptoAttribute),
 ) -> Option<Arc<Mutex<SecureLeg>>> {
     let live = carried?;
-    if changed.0 || changed.1 {
-        let mut leg = live
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        leg.rekey(
-            changed.0.then_some(&local.key),
-            changed.1.then_some(&remote.key),
-        );
-    }
+    live.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .adopt(Some(&local.key), Some(&remote.key));
     Some(live.clone())
 }
 
@@ -361,7 +355,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return false;
         };
         let (secure, changed) = match pipeline {
-            PipelineKind::Dtls | PipelineKind::DtlsMedia => (far.rtp.id, fingerprints.0),
+            PipelineKind::Dtls
+            | PipelineKind::DtlsMedia
+            | PipelineKind::DtlsTranscrypt
+            | PipelineKind::DtlsTranscryptMedia => (far.rtp.id, fingerprints.0),
             PipelineKind::DtlsOfferer
             | PipelineKind::DtlsOffererMedia
             | PipelineKind::DtlsOffererTranscrypt
@@ -493,8 +490,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     /// The live SDES leg a replacement actor takes over for `party`, or `None` when nothing was
-    /// carried. `recorded` is what the call last negotiated for that party and `now` what this answer
-    /// does; unchanged keys keep the object, new ones get a leg that carries its counters.
+    /// carried. `now` is what this answer negotiated; unchanged keys keep the object, new ones are
+    /// replaced in it.
     pub(in crate::engine) fn carried_sdes_leg(
         &self,
         call_id: &str,
@@ -502,22 +499,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         now: (&CryptoAttribute, &CryptoAttribute),
     ) -> Option<Arc<Mutex<SecureLeg>>> {
         let carry = self.hold_carry(call_id)?;
-        let (recorded_local, recorded_remote) = self.owned_call_internal(call_id, |call| {
-            if far {
-                (call.far_local_crypto, call.far_remote_crypto)
-            } else {
-                (call.near_local_crypto, call.near_remote_crypto)
-            }
-        })?;
         let live = if far { &carry.far_leg } else { &carry.near_leg };
-        carried_leg(
-            live.as_ref(),
-            (
-                recorded_local != Some(*now.0),
-                recorded_remote != Some(*now.1),
-            ),
-            now,
-        )
+        carried_leg(live.as_ref(), now)
     }
 
     /// Put the stream positions, taps and (on a DTLS leg whose plain peer keeps RTCP on a port of its
@@ -797,7 +780,7 @@ mod tests {
         }
         // Only the peer's key changed (what it sends under); the sending key, and with it the record of
         // what was sent, stay.
-        let kept = carried_leg(Some(&live), (false, true), (&key, &third)).expect("kept");
+        let kept = carried_leg(Some(&live), (&key, &third)).expect("kept");
         assert!(Arc::ptr_eq(&kept, &live));
         let mut different = packet(99);
         different[20] ^= 0xFF;
@@ -808,6 +791,6 @@ mod tests {
                 .is_err(),
             "99 was sent under this very key; different bytes there would reuse its keystream"
         );
-        assert!(carried_leg(None, (false, false), (&key, &other)).is_none());
+        assert!(carried_leg(None, (&key, &other)).is_none());
     }
 }

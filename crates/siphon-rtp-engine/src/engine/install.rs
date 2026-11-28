@@ -283,11 +283,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
             PipelineKind::Dtls => self.install_dtls_bridge(wiring)?,
             PipelineKind::DtlsOfferer => self.install_dtls_offerer_bridge(wiring)?,
-            PipelineKind::DtlsOffererTranscrypt => {
-                self.install_dtls_offerer_transcrypt_bridge(wiring, far_local_crypto)?;
+            PipelineKind::DtlsOffererTranscrypt | PipelineKind::DtlsTranscrypt => {
+                let secure_is_near = pipeline == PipelineKind::DtlsOffererTranscrypt;
+                let keys = Self::transcrypt_sdes_keys(
+                    wiring,
+                    secure_is_near,
+                    (far_local_crypto, near_local_crypto, near_remote_crypto),
+                    "DTLS-SRTP transcrypt",
+                )?;
+                self.install_transcrypt_bridge(wiring, secure_is_near, keys)?;
             }
-            PipelineKind::DtlsOffererTranscryptMedia => {
-                self.install_dtls_offerer_transcrypt_media(wiring, far_local_crypto, owner_events)?;
+            PipelineKind::DtlsOffererTranscryptMedia | PipelineKind::DtlsTranscryptMedia => {
+                let secure_is_near = pipeline == PipelineKind::DtlsOffererTranscryptMedia;
+                let keys = Self::transcrypt_sdes_keys(
+                    wiring,
+                    secure_is_near,
+                    (far_local_crypto, near_local_crypto, near_remote_crypto),
+                    "DTLS-SRTP transcrypt transcode",
+                )?;
+                self.install_transcrypt_media(wiring, secure_is_near, keys, owner_events)?;
             }
             PipelineKind::DtlsMedia => self.install_dtls_media(wiring, owner_events)?,
             PipelineKind::DtlsOffererMedia => {
@@ -461,20 +475,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // would start that window empty. New keys are a new stream and get a new leg.
         let keep = |party: BridgeLeg, keys: &Option<(CryptoAttribute, CryptoAttribute)>| {
             let (local, remote) = keys.as_ref()?;
-            let (recorded_local, recorded_remote) =
-                self.owned_call_internal(wiring.call_id, |call| match party {
-                    BridgeLeg::Near => (call.near_local_crypto, call.near_remote_crypto),
-                    BridgeLeg::Far => (call.far_local_crypto, call.far_remote_crypto),
-                })?;
             let live = self.bridge.party_leg(near.rtp.id, party)?;
             // Only the key that changed is replaced, in place: a peer that changes just its own key
             // must not make this leg forget what it already sent under the key it still sends with.
+            // Judged against the live leg's own keys, never the call record: a re-offer writes the
+            // peer's new key to the record before this install runs (RFC 4568 §5.1.2).
             live.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .rekey(
-                    (recorded_local != Some(*local)).then_some(&local.key),
-                    (recorded_remote != Some(*remote)).then_some(&remote.key),
-                );
+                .adopt(Some(&local.key), Some(&remote.key));
             Some(live)
         };
         let near_leg =
@@ -532,7 +540,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             },
         )?;
         let mut redirected = vec![near.rtp.id, far.rtp.id];
-        let leg = self.media_far_sdes_leg(wiring, &far_local, &far_remote);
+        let leg = self.media_sdes_leg(wiring, true, &far_local, &far_remote);
         // Non-muxed companion RTCP: relayed through the shared SecureLeg — A's RTCP encrypted toward
         // secure B, B's SRTCP decrypted toward plaintext A — so a non-muxed secure-transcode leg keeps
         // RTCP flowing (RFC 3711 SRTCP; RFC 5761 keeps it on its own port). Muxed calls leave this empty.

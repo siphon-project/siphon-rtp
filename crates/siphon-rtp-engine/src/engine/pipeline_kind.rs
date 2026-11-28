@@ -29,7 +29,9 @@ impl PipelineKind {
             | Self::DtlsOfferer
             | Self::DtlsOffererMedia
             | Self::DtlsOffererTranscrypt
-            | Self::DtlsOffererTranscryptMedia => Some(
+            | Self::DtlsOffererTranscryptMedia
+            | Self::DtlsTranscrypt
+            | Self::DtlsTranscryptMedia => Some(
                 "a DTLS-SRTP call's keys come from the handshake rather than the SDP, so an \
                  established association cannot move to a standby",
             ),
@@ -56,6 +58,7 @@ impl PipelineKind {
                 | Self::Dtls
                 | Self::DtlsOfferer
                 | Self::DtlsOffererTranscrypt
+                | Self::DtlsTranscrypt
         )
     }
 
@@ -84,6 +87,7 @@ impl PipelineKind {
                 | Self::SrtpOffererMedia
                 | Self::DtlsOffererMedia
                 | Self::DtlsOffererTranscryptMedia
+                | Self::DtlsTranscryptMedia
         )
     }
 }

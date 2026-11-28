@@ -1046,6 +1046,18 @@ enum PipelineKind {
     /// [`SecureLeg`](siphon_rtp_srtp::leg::SecureLeg) from the start and A's once the handshake
     /// delivers it, so A's directions stay pending until then.
     DtlsOffererTranscryptMedia,
+    /// An **SDES-SRTP** offerer (A, a desk phone: RFC 4568) toward a **DTLS-SRTP** callee (B, a
+    /// browser: RFC 5764), the mirror of [`PipelineKind::DtlsOffererTranscrypt`]. The engine answers
+    /// A's key with its own and terminates B's DTLS association on the bridge's secure side; A's plain
+    /// side is re-keyed with A's SDES leg, so what B sends is DTLS-decrypted and SDES-encrypted on its
+    /// way to A and the reverse (RFC 3711 on both). Neither party's keying is shown to the other and
+    /// the payload is never decoded.
+    DtlsTranscrypt,
+    /// The transcode twin of [`PipelineKind::DtlsTranscrypt`], for a call that needs the decoded
+    /// audio. The [`MediaCall`] actor holds A's SDES [`SecureLeg`](siphon_rtp_srtp::leg::SecureLeg)
+    /// from the start and B's once the handshake delivers it, so B's directions stay pending until
+    /// then.
+    DtlsTranscryptMedia,
     /// The call's one remaining leg is a seat in a conference room (`conference_seat`): the room's
     /// actor owns its media, decrypting and mixing it like any participant's, and the call is kept so
     /// the controller's view of it — `delete`, the summary, the events, the timeout — survives the

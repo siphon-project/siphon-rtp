@@ -254,6 +254,8 @@ pub(super) fn settle_secure_offerer(
             | super::PipelineKind::SrtpOffererMedia
             | super::PipelineKind::SrtpTranscrypt
             | super::PipelineKind::SrtpTranscryptMedia
+            | super::PipelineKind::DtlsTranscrypt
+            | super::PipelineKind::DtlsTranscryptMedia
     );
     if (near_sdes && !near_sdes_carried)
         || (near_dtls.is_some()
@@ -270,12 +272,12 @@ pub(super) fn settle_secure_offerer(
         // `SrtpTranscrypt` or its transcode twin, and a secure caller toward a plain callee by an
         // offerer bridge or its transcode twin, whichever keying it used. What is left is two keying
         // *mechanisms* on one call, and of those only two DTLS associations (a DTLS party facing a DTLS
-        // one) and an SDES caller facing a DTLS callee are still uncarried: a DTLS caller toward an
-        // SDES callee is `DtlsOffererTranscrypt` or its transcode twin.
+        // one) is still uncarried: a DTLS caller toward an SDES callee is `DtlsOffererTranscrypt` and
+        // an SDES caller toward a DTLS callee `DtlsTranscrypt`, or their transcode twins.
         let why = "both parties are secure and the pair needs a transcrypt this engine does not \
-                   run: two DTLS associations, or an SDES caller toward a DTLS callee";
+                   run: two DTLS associations";
         let supported = if far_secure {
-            "two SDES parties, or a DTLS caller toward an SDES callee, are bridged as a transcrypt, \
+            "two SDES parties, or an SDES and a DTLS party, are bridged as a transcrypt, \
              and transcoded as one where the call needs the decoded audio"
         } else {
             "a secure caller toward a plain callee is bridged, or transcoded where the call needs \
@@ -1200,6 +1202,18 @@ pub(super) fn resolve_pipeline_kind(
             PipelineKind::DtlsOffererTranscrypt
         };
     }
+    // An **SDES-SRTP** offerer toward a DTLS-SRTP callee (RFC 4568 toward RFC 5764): the mirror of the
+    // arm above. The engine answers A's key with its own and terminates B's association; A's
+    // still-encrypted datagrams must not reach the plain DTLS arm below, which would encrypt them a
+    // second time under B's keys. The bridge when nothing needs the decoded audio, the twin when
+    // something does.
+    if far_dtls && near_local_crypto.is_some() && !near_dtls {
+        return if needs_decoded_audio {
+            PipelineKind::DtlsTranscryptMedia
+        } else {
+            PipelineKind::DtlsTranscrypt
+        };
+    }
     if far_dtls {
         // DTLS-SRTP far leg. Route it through the media pipeline when something actually needs the
         // decoded audio, and through the plain crypto bridge otherwise, which stays cheaper (no
@@ -1405,6 +1419,47 @@ mod tests {
                 true,
             ),
             PipelineKind::DtlsOffererTranscryptMedia
+        );
+    }
+
+    /// An SDES caller toward a DTLS callee is the mirror transcrypt: the bridge when nothing needs
+    /// the decoded audio, its transcode twin when something does. Tested ahead of the plain DTLS
+    /// far-leg arm, which would encrypt A's still-encrypted datagrams a second time.
+    #[test]
+    fn an_sdes_caller_toward_a_dtls_callee_resolves_to_the_sdes_to_dtls_transcrypt() {
+        let sdes_to_dtls = (true, false, false, true);
+        assert_eq!(
+            resolve(&ProfileFlags::default(), sdes_to_dtls),
+            PipelineKind::DtlsTranscrypt
+        );
+        let recorded = ProfileFlags {
+            record_call: true,
+            ..ProfileFlags::default()
+        };
+        assert_eq!(
+            resolve(&recorded, sdes_to_dtls),
+            PipelineKind::DtlsTranscryptMedia
+        );
+        // The neighbours are unchanged: a plain caller toward a DTLS callee, and a DTLS caller
+        // toward a DTLS one (refused later, never mistaken for this).
+        assert_eq!(
+            resolve(&ProfileFlags::default(), (false, false, false, true)),
+            PipelineKind::Dtls
+        );
+        let info = pcmu_answer();
+        let pcma = CodecSpec::new(8, "PCMA", 8000, 1, 20);
+        assert_eq!(
+            resolve_pipeline_kind(
+                Some(&pcma),
+                &info,
+                &ProfileFlags::default(),
+                None,
+                Some(key()),
+                true,
+                false,
+            ),
+            PipelineKind::DtlsTranscryptMedia,
+            "a codec mismatch is a transcode"
         );
     }
 

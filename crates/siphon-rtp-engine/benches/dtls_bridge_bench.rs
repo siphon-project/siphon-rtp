@@ -25,6 +25,8 @@
 //!   call whose plain peer is keyed by SDES (`PipelineKind::DtlsOffererTranscrypt`): a second SRTP
 //!   transform per packet, RFC 3711 under two keyings. The delta against `plain_rtp_to_secure` and
 //!   `secure_rtp_to_plain` is what the second transform costs.
+//! - `transcrypt_plain_rtcp_port_to_secure` and `transcrypt_secure_rtcp_to_plain_port` — the same on
+//!   the plain peer's separate RTCP port (an SDES caller that does not multiplex RTCP).
 //! - `unkeyed_drop` — SRTP arriving before any handshake has keyed the leg. It has to stay cheaper
 //!   than a keyed packet: a peer that floods before the handshake must not cost more than one that
 //!   completes it.
@@ -466,20 +468,24 @@ fn dtls_bridge_transcrypt(criterion: &mut Criterion) {
     let _guard = runtime.enter();
 
     let datapath = UdpLoopbackDatapath::new();
-    let (plain, secure) = runtime.block_on(async {
+    let (plain, plain_rtcp, secure) = runtime.block_on(async {
         (
             datapath.alloc_endpoint().await.expect("plain"),
+            datapath.alloc_endpoint().await.expect("plain rtcp"),
             datapath.alloc_endpoint().await.expect("secure"),
         )
     });
     datapath
         .install_flow(secure.id, FlowAction::Redirect)
         .expect("redirect secure");
-    let (desk, peer_b) = runtime.block_on(async {
+    let (desk, desk_rtcp, peer_b) = runtime.block_on(async {
         (
             UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0))
                 .await
                 .expect("bind desk"),
+            UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0))
+                .await
+                .expect("bind desk rtcp"),
             Arc::new(
                 UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 3), 0))
                     .await
@@ -487,6 +493,7 @@ fn dtls_bridge_transcrypt(criterion: &mut Criterion) {
             ),
         )
     });
+    let addr_desk_rtcp = desk_rtcp.local_addr().expect("addr rtcp");
     let (addr_desk, addr_b) = (
         desk.local_addr().expect("addr"),
         peer_b.local_addr().expect("addr"),
@@ -509,7 +516,11 @@ fn dtls_bridge_transcrypt(criterion: &mut Criterion) {
         peer_fingerprint: peer_cert.fingerprint(),
         gate_on_ice: false,
         ice_validated: None,
-        plain_rtcp: None,
+        plain_rtcp: Some(PlainRtcp {
+            endpoint: plain_rtcp.id,
+            source: SourceFilter::Exact(addr_desk_rtcp.ip()),
+            dst: addr_desk_rtcp,
+        }),
     });
     assert!(bridge.set_plain_leg(
         secure.id,
@@ -553,6 +564,7 @@ fn dtls_bridge_transcrypt(criterion: &mut Criterion) {
     });
 
     let mut desk_out = SrtpContext::from_key_material(&from_desk);
+    let mut desk_rtcp_out = siphon_rtp_srtp::srtcp::SrtcpContext::from_key_material(&from_desk);
     let mut group = criterion.benchmark_group("dtls_bridge_handle");
     let mut sequence = 1_000u16;
     group.bench_function("transcrypt_plain_rtp_to_secure", |bencher| {
@@ -580,6 +592,38 @@ fn dtls_bridge_transcrypt(criterion: &mut Criterion) {
                 peer_leg
                     .protect(&rtp_packet(sequence, 0x0B0B_0B0B), &mut sealed)
                     .expect("peer protect rtp");
+                Bytes::from(sealed)
+            },
+            |sealed| runtime.block_on(bridge.handle(black_box(packet(secure.id, addr_b, sealed)))),
+            BatchSize::SmallInput,
+        )
+    });
+    group.bench_function("transcrypt_plain_rtcp_port_to_secure", |bencher| {
+        bencher.iter_batched(
+            || {
+                let mut sealed = Vec::new();
+                desk_rtcp_out
+                    .protect(&rtcp_receiver_report(0x0A0A_0A0A), &mut sealed)
+                    .expect("desk protect rtcp");
+                Bytes::from(sealed)
+            },
+            |sealed| {
+                runtime.block_on(bridge.handle(black_box(packet(
+                    plain_rtcp.id,
+                    addr_desk_rtcp,
+                    sealed,
+                ))))
+            },
+            BatchSize::SmallInput,
+        )
+    });
+    group.bench_function("transcrypt_secure_rtcp_to_plain_port", |bencher| {
+        bencher.iter_batched(
+            || {
+                let mut sealed = Vec::new();
+                peer_leg
+                    .protect(&rtcp_receiver_report(0x0B0B_0B0B), &mut sealed)
+                    .expect("peer protect rtcp");
                 Bytes::from(sealed)
             },
             |sealed| runtime.block_on(bridge.handle(black_box(packet(secure.id, addr_b, sealed)))),

@@ -1102,7 +1102,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         };
         if flow.plain_leg.is_some() {
             return Err(
-                "secure-transcrypt-seat-unsupported: a DTLS caller bridged to an SDES callee \
+                "secure-transcrypt-seat-unsupported: a DTLS party bridged to an SDES one \
                  cannot be seated in a conference yet",
             );
         }

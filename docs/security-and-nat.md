@@ -772,8 +772,25 @@ is wrong, and encryption defeats A2 eavesdrop.
 > transcode twin (say, `noise_suppression` named on the answer) is refused before anything changes with
 > `secure-transcrypt-renegotiation-unsupported`: the kept association's flows and the callee's SDES leg
 > cannot yet move together. What is still refused is a DTLS caller toward a DTLS callee (two
-> associations) and an SDES caller toward a DTLS callee, which needs the mirror of this bridge; both
-> are `secure-offerer-unsupported`.
+> associations), `secure-offerer-unsupported`.
+>
+> **An SDES-SRTP caller toward a DTLS-SRTP callee is the mirror** (`PipelineKind::DtlsTranscrypt`, and
+> `DtlsTranscryptMedia` when the call needs the decoded audio), asked for with `transport_protocol:
+> UDP/TLS/RTP/SAVPF` on an `RTP/SAVP` offer. The engine answers the caller's `a=crypto` with its own key
+> (it never echoes the caller's) and offers the callee DTLS-SRTP with its own fingerprint and
+> `a=setup:actpass`, so neither keying reaches the other party; the callee's association is
+> terminated on the bridge's secure side and its role comes from the callee's answer. It is the same
+> bridge as above with the sides swapped: the caller's SDES leg sits on the plain side
+> (`DtlsBridge::set_plain_leg`) and is shared by the plain RTP flow and the caller's separate RTCP
+> flow, so a caller that does not multiplex RTCP is carried (RFC 5761 §5.1.1), in the bridge and in
+> the transcode twin alike. Everything above holds unchanged: nothing crosses before the callee's
+> handshake has keyed it, a packet that fails SRTP authentication or replay is dropped before the
+> DTLS protect, a re-answer repeating the caller's key keeps its leg and rollover (RFC 3711 §3.3.1),
+> a changed fingerprint runs a new handshake under the same SDES leg, and the callee behind ICE is
+> held until a validated source exists (RFC 8445 §12.1.1). Bundled video is declined, a hold, split or
+> seat is refused (`secure-transcrypt-hold-unsupported`, `secure-transcrypt-seat-unsupported`), and a
+> re-answer that would move a live call between the bridge and its twin is refused before anything
+> changes, on the reversed exchange too (`secure-transcrypt-renegotiation-unsupported`).
 
 - **Source gate on the bridge path (RTPBleed, restated for `Redirect`).** The SRTP bridge runs on the
   `FlowAction::Redirect` slow path, which **bypasses** the datapath's Forward-path layer-2 gate. The
