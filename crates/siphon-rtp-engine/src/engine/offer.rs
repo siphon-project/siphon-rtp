@@ -265,27 +265,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 &"secure-offerer-unkeyable: the RTP/SAVP offer carries no usable a=crypto",
             )));
         }
-        // An SDES-SRTP offerer toward a **DTLS** far leg, refused here rather than at the answer
-        // because it is already knowable: `far_dtls` is settled from *this* offer's profile and
-        // stored on the `Call`, and `answer` only reads it back. Deciding it at the answer meant
-        // both parties were mid-call before the refusal landed — the callee had been rung, had
-        // picked up, and the caller then got a 500 for a shape the engine could have declined
-        // before the INVITE was ever sent.
-        //
-        // An SDES offerer toward an **SDES** far leg is *not* refused: that is the transcrypt
-        // (`PipelineKind::SrtpTranscrypt`), which re-encrypts from one party's key to the other's.
-        // Bridging SDES to DTLS is a different problem — two keying mechanisms rather than two keys
-        // — and stays unsupported. The answer keeps the checks for what only it knows: a codec
-        // mismatch, a decode-forcing flag first named on the answer profile, and a renegotiation
-        // that changes the posture.
-        if near_sdes && far_dtls {
-            return Err(Box::new(error_result(
-                "offer",
-                &"secure-offerer-unsupported: an SDES-SRTP offerer toward a DTLS-SRTP far leg needs \
-                  a transcrypt between two keying mechanisms; an SDES callee (RTP/SAVP) or a plain \
-                  callee is supported",
-            )));
-        }
+        // An SDES-SRTP offerer toward a **DTLS** far leg is carried: the engine answers A's key with its
+        // own (`near_local_crypto`, above) and offers B DTLS-SRTP with its own fingerprint, terminating
+        // B's association (`PipelineKind::DtlsTranscrypt`, RFC 4568 toward RFC 5764), as it re-encrypts
+        // from one party's key to the other's for an SDES far leg (`SrtpTranscrypt`). The answer keeps
+        // the checks for what only it knows: a codec mismatch, a decode-forcing flag first named on the
+        // answer profile, and a renegotiation that changes the posture.
         // A **DTLS-SRTP** offerer (`UDP/TLS/RTP/SAVP[F]`, RFC 5764). With no far-leg transport and no
         // DTLS directive its keying passes through to B untouched, as before: two DTLS peers may run
         // their association end to end through the relay. Asking for a plaintext far leg (`dtls: off`,
@@ -704,6 +689,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Ok(security) => security,
             Err(result) => return *result,
         };
+        // A DTLS-SRTP callee runs one association on its RTP port (RFC 5764 §3) and a browser requires
+        // `a=rtcp-mux` (RFC 5761, RFC 8829), so B is offered multiplexed RTCP whatever A's layout: A's
+        // own RTCP port stays on A's side, which the bridge relays (RFC 5761 §5.1.1). An answer without
+        // it is refused (`refuse_unmuxed_dtls_answer`).
+        let far_mux = far_mux || (far_dtls && near_local_crypto.is_some());
         // A terminated DTLS-SRTP offerer multiplexes RTCP and B is offered the same, but B may decline
         // `a=rtcp-mux` (RFC 5761 §5.1.1). So B's leg also binds a separate RTCP port, advertised with
         // `a=rtcp` beside `a=rtcp-mux`, which an offer may carry together; the DTLS bridge carries RTCP
@@ -817,7 +807,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
         // RFC 5761: when a `rtcp-mux` directive was given, present the resolved far-side mux to B
         // explicitly (force `a=rtcp-mux` on, or strip it); otherwise mirror the offer (`None`).
-        let far_mux_override = (!profile.rtcp_mux.is_empty()).then_some(far_mux);
+        let far_mux_override =
+            (!profile.rtcp_mux.is_empty() || far_mux != info.rtcp_mux).then_some(far_mux);
         // rtpengine codec manipulation on the SDP offered to the far side: strip/mask/consume remove a
         // codec, transcode/offer add or reorder, except/accept keep it (see `parse_codec_flags`). The
         // far side may then select a transcode/offer codec, engaging the transcoder at answer.

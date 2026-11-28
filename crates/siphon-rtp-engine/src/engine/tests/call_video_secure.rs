@@ -9,12 +9,12 @@ use super::*;
 use crate::srtp_bridge::run_redirect_dispatcher;
 use siphon_rtp_srtp::leg::SecureLeg;
 
-fn key(tag: u32) -> CryptoAttribute {
+pub(super) fn key(tag: u32) -> CryptoAttribute {
     CryptoAttribute::generate(tag, CryptoSuite::AesCm128HmacSha1_80).expect("key")
 }
 
 /// Audio and one `sendrecv` video section; a `Some` key makes that section `RTP/SAVP` with it.
-fn call_sdp(
+pub(super) fn call_sdp(
     audio: (SocketAddr, Option<&CryptoAttribute>),
     video: (SocketAddr, Option<&CryptoAttribute>),
     mux: bool,

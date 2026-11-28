@@ -582,7 +582,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             | PipelineKind::SrtpTranscrypt
             | PipelineKind::Dtls
             | PipelineKind::DtlsOfferer
-            | PipelineKind::DtlsOffererTranscrypt => {
+            | PipelineKind::DtlsOffererTranscrypt
+            | PipelineKind::DtlsTranscrypt => {
                 let Some(b_endpoint) = b_endpoint else {
                     return Err("the call has no answered second leg to intercept".to_string());
                 };
@@ -608,7 +609,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             | PipelineKind::SrtpOffererMedia
             | PipelineKind::DtlsMedia
             | PipelineKind::DtlsOffererMedia
-            | PipelineKind::DtlsOffererTranscryptMedia => {
+            | PipelineKind::DtlsOffererTranscryptMedia
+            | PipelineKind::DtlsTranscryptMedia => {
                 self.hold_in_userspace(call_id, PromotionReason::X3, PromoteMode::RelayOnly)
                     .await?;
                 // Applied, not merely queued: this is also how a detach of one warrant removes its

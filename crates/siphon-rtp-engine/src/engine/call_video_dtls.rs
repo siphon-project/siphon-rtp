@@ -12,9 +12,9 @@
 //!
 //! Anything else is declined with the reason, never relayed unkeyed: unbundled with ICE (ICE would run
 //! per `m=` line), video without `a=rtcp-mux` (an association protects one port pair, RFC 5764 §5.1.2),
-//! video of a DTLS caller toward an SDES callee (the audio is transcrypted, see
-//! `PipelineKind::DtlsOffererTranscrypt`, the video is not), a DTLS leg whose DTLS the engine does
-//! not terminate, and a bundled leg whose audio the media pipeline owns.
+//! video of a DTLS party bridged to an SDES one (the audio is transcrypted, see
+//! `PipelineKind::DtlsOffererTranscrypt` and its mirror `DtlsTranscrypt`, the video is not), a DTLS leg
+//! whose DTLS the engine does not terminate, and a bundled leg whose audio the media pipeline owns.
 
 use siphon_rtp_datapath::{Datapath, EndpointId, FlowAction};
 use siphon_rtp_dtls::{DtlsRole, Fingerprint as DtlsFingerprint};
@@ -119,6 +119,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // The far leg's audio is DTLS-SRTP: its video is offered DTLS-SRTP on an association of
             // its own, which needs the multiplexed RTCP an association protects (RFC 5764 §5.1.2).
             if party == Party::Near && first_offer && far_dtls {
+                // The audio of an SDES caller toward a DTLS callee is carried (a DTLS bridge whose plain
+                // side is keyed by SDES), and the video is not: it would need the same transcrypt on
+                // the video endpoints, which the bundled flow does not run. Declined with the reason
+                // rather than relayed under either keying alone.
+                if call.near_local_crypto.is_some() {
+                    return Err(
+                        "DTLS-SRTP video toward an SDES-SRTP leg needs a transcrypt between two \
+                         keying mechanisms, which is carried for audio only"
+                            .to_string(),
+                    );
+                }
                 if !stream.rtcp_mux {
                     return Err(
                         "DTLS-SRTP video needs a=rtcp-mux: an association protects one port pair \

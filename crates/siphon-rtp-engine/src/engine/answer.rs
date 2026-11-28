@@ -179,6 +179,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }
                 call.near.remote_rtp = Some(answered.remote_rtp);
                 call.near.remote_rtcp = Some(answered.remote_rtcp);
+                call.record_near_answer_crypto(&answered);
                 let answered_codecs = answered.audio_codecs();
                 if !answered_codecs.is_empty() {
                     call.near_offered_codecs = answered_codecs;

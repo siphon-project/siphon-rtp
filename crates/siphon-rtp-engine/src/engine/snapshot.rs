@@ -185,7 +185,9 @@ pub(super) fn pipeline_snapshot(pipeline: PipelineKind) -> crate::ha::PipelineSn
         | PipelineKind::DtlsOfferer
         | PipelineKind::DtlsOffererMedia
         | PipelineKind::DtlsOffererTranscrypt
-        | PipelineKind::DtlsOffererTranscryptMedia => PipelineSnapshot::Dtls,
+        | PipelineKind::DtlsOffererTranscryptMedia
+        | PipelineKind::DtlsTranscrypt
+        | PipelineKind::DtlsTranscryptMedia => PipelineSnapshot::Dtls,
     }
 }
 

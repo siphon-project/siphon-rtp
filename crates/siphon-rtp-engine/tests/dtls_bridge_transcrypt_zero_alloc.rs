@@ -26,9 +26,10 @@ use siphon_rtp_datapath::{Datapath, FlowAction, RxPacket, SourceFilter};
 use siphon_rtp_dtls::{DtlsCertificate, DtlsRole, DtlsSession, Fingerprint};
 use std::sync::Mutex;
 
-use siphon_rtp_engine::dtls_bridge::{DtlsBridge, DtlsCallPlan};
+use siphon_rtp_engine::dtls_bridge::{DtlsBridge, DtlsCallPlan, PlainRtcp};
 use siphon_rtp_srtp::leg::SecureLeg;
 use siphon_rtp_srtp::sdes::SrtpKeyMaterial;
+use siphon_rtp_srtp::srtcp::SrtcpContext;
 use siphon_rtp_srtp::SrtpContext;
 use tokio::net::UdpSocket;
 
@@ -113,12 +114,23 @@ async fn peer_handshake(
 enum Shape {
     SecureToPlain,
     PlainToSecure,
+    /// The DTLS peer's SRTCP toward the plain peer's separate RTCP port.
+    SecureRtcpToPlainPort,
+    /// The plain peer's RTCP from its own port toward the DTLS peer.
+    PlainPortToSecureRtcp,
+}
+
+fn receiver_report(ssrc: u32) -> Vec<u8> {
+    let mut report = vec![0x80, 201, 0x00, 0x01];
+    report.extend_from_slice(&ssrc.to_be_bytes());
+    report
 }
 
 /// Allocations over `FRAMES` relayed packets of `shape`, with the plain peer keyed by SDES or not.
 async fn allocations_over(shape: Shape, sdes_plain_peer: bool) -> usize {
     let datapath = UdpLoopbackDatapath::new();
     let plain = datapath.alloc_endpoint().await.expect("endpoint");
+    let plain_rtcp = datapath.alloc_endpoint().await.expect("endpoint");
     let secure = datapath.alloc_endpoint().await.expect("endpoint");
     datapath
         .install_flow(secure.id, FlowAction::Redirect)
@@ -131,8 +143,12 @@ async fn allocations_over(shape: Shape, sdes_plain_peer: bool) -> usize {
             .await
             .expect("bind"),
     );
-    let (desk_addr, peer_addr) = (
+    let desk_rtcp = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0))
+        .await
+        .expect("bind");
+    let (desk_addr, desk_rtcp_addr, peer_addr) = (
         desk.local_addr().expect("addr"),
+        desk_rtcp.local_addr().expect("addr"),
         peer.local_addr().expect("addr"),
     );
     let engine_cert = DtlsCertificate::generate().expect("cert");
@@ -151,7 +167,11 @@ async fn allocations_over(shape: Shape, sdes_plain_peer: bool) -> usize {
         peer_fingerprint: peer_cert.fingerprint(),
         gate_on_ice: false,
         ice_validated: None,
-        plain_rtcp: None,
+        plain_rtcp: Some(PlainRtcp {
+            endpoint: plain_rtcp.id,
+            source: SourceFilter::Exact(desk_rtcp_addr.ip()),
+            dst: desk_rtcp_addr,
+        }),
     });
     let toward_desk = SrtpKeyMaterial::generate().expect("key");
     let from_desk = SrtpKeyMaterial::generate().expect("key");
@@ -183,6 +203,7 @@ async fn allocations_over(shape: Shape, sdes_plain_peer: bool) -> usize {
         data: Bytes::from(data),
     };
     let mut desk_out = SrtpContext::from_key_material(&from_desk);
+    let mut desk_rtcp_out = SrtcpContext::from_key_material(&from_desk);
     // The packet the desk phone sends: SRTP under its own key when it is keyed, plaintext otherwise.
     let mut from_the_desk = |sequence: u16| {
         let plain_packet = rtp(0, sequence, 0x0B0B_0B0B, 172);
@@ -224,6 +245,25 @@ async fn allocations_over(shape: Shape, sdes_plain_peer: bool) -> usize {
                 packet(secure.id, peer_addr, sealed)
             }
             Shape::PlainToSecure => packet(plain.id, desk_addr, from_the_desk(sequence)),
+            Shape::SecureRtcpToPlainPort => {
+                let mut sealed = Vec::new();
+                leg.protect(&receiver_report(0x0A0A_0A0A), &mut sealed)
+                    .expect("protect");
+                packet(secure.id, peer_addr, sealed)
+            }
+            Shape::PlainPortToSecureRtcp => {
+                let report = receiver_report(0x0B0B_0B0B);
+                let datagram = if sdes_plain_peer {
+                    let mut sealed = Vec::new();
+                    desk_rtcp_out
+                        .protect(&report, &mut sealed)
+                        .expect("protect");
+                    sealed
+                } else {
+                    report
+                };
+                packet(plain_rtcp.id, desk_rtcp_addr, datagram)
+            }
         });
     }
     let timed = measured.split_off(64);
@@ -244,6 +284,14 @@ async fn the_second_transform_of_a_transcrypted_relay_allocates_no_more_than_a_p
     for (label, shape) in [
         ("DTLS peer to SDES peer", Shape::SecureToPlain),
         ("SDES peer to DTLS peer", Shape::PlainToSecure),
+        (
+            "DTLS peer to the SDES peer's RTCP port",
+            Shape::SecureRtcpToPlainPort,
+        ),
+        (
+            "the SDES peer's RTCP port to DTLS peer",
+            Shape::PlainPortToSecureRtcp,
+        ),
     ] {
         let single = allocations_over(shape, false).await;
         let double = allocations_over(shape, true).await;
