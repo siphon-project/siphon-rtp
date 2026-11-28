@@ -37,6 +37,7 @@ mod credentials;
 mod fastpath;
 mod manager;
 mod metrics;
+mod peer_policy;
 mod server;
 pub mod tls;
 
@@ -280,6 +281,23 @@ impl PeerIpPolicy {
     }
 }
 
+/// Which peers a relay may reach (RFC 8656 §21).
+///
+/// A TURN permission names an IP only (RFC 8656 §9), so in either mode the per-packet check on the
+/// full `(IP, port)` is what carries the security.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerMode {
+    /// Only the host's own media: CreatePermission and ChannelBind are accepted toward an IP the
+    /// host has live media endpoints on and refused with 403 for every other peer (RFC 8656 §9.2,
+    /// §11.2), and every relayed datagram, in both directions, must be to or from a live media
+    /// endpoint. Needs [`TurnConfig::own_media_endpoints`]; [`Turn::spawn`] refuses without one.
+    OwnMedia,
+    /// The [`PeerIpPolicy`] denylist: every public peer is allowed, loopback, private, link-local and
+    /// multicast peers are refused (loopback and private ones still reach the host's own live media
+    /// endpoints). A general-purpose relay for any peer on the internet.
+    Denylist,
+}
+
 /// The host's view of its own live media endpoints, handed to the TURN server so a client can reach
 /// the engine's media ports through a relayed candidate without lifting the peer denylist for every
 /// loopback or private peer (RFC 8656 §21, docs/security-and-nat.md §11 R3).
@@ -329,7 +347,10 @@ pub struct TurnConfig {
     pub max_allocations_per_user: usize,
     /// Optional per-allocation relayed-byte cap; `None` is unlimited.
     pub max_bytes_per_allocation: Option<u64>,
-    /// The peer-address denylist (anti-SSRF).
+    /// Which peers a relay may reach. [`TurnConfig::new`] keeps [`PeerMode::Denylist`] so the
+    /// library's own behaviour is unchanged; the daemon defaults to [`PeerMode::OwnMedia`].
+    pub peer_mode: PeerMode,
+    /// The peer-address denylist (anti-SSRF), consulted in [`PeerMode::Denylist`].
     pub denied_peers: PeerIpPolicy,
     /// The host's own live media endpoints, the one exemption to [`denied_peers`](Self::denied_peers)
     /// (see [`OwnMediaEndpoints`]). `None` keeps the denylist exactly as configured.
@@ -354,6 +375,7 @@ impl TurnConfig {
             nonce_lifetime: 3600,
             max_allocations_per_user: 16,
             max_bytes_per_allocation: None,
+            peer_mode: PeerMode::Denylist,
             denied_peers: PeerIpPolicy::default(),
             own_media_endpoints: None,
             include_fingerprint: true,
@@ -370,6 +392,12 @@ pub enum TurnError {
     /// Loading TLS material for the `turns:` listener failed.
     #[error("TURN TLS configuration error: {0}")]
     Tls(String),
+    /// [`PeerMode::OwnMedia`] without the host's own media endpoints to judge peers by.
+    #[error(
+        "TURN peer mode own-media needs the host's own media endpoints \
+         (TurnConfig::own_media_endpoints); refusing to fall back to the denylist"
+    )]
+    OwnMediaWithoutEndpoints,
 }
 
 /// A handle to a running TURN server: a cheap, cloneable sender into the allocation actor. The
@@ -431,6 +459,11 @@ impl Turn {
     where
         D: Datapath + 'static,
     {
+        // RFC 8656 §21: own-media judges every peer by the host's endpoints, so without them it
+        // would refuse everything. Refuse the start rather than quietly run another mode.
+        if config.peer_mode == PeerMode::OwnMedia && config.own_media_endpoints.is_none() {
+            return Err(TurnError::OwnMediaWithoutEndpoints);
+        }
         let mut nonce_secret = [0u8; 32];
         getrandom::fill(&mut nonce_secret).map_err(|e| TurnError::Entropy(e.to_string()))?;
         let nonce = NonceFactory::new(nonce_secret, config.nonce_lifetime);

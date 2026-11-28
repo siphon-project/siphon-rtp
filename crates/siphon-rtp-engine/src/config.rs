@@ -256,6 +256,8 @@ pub struct FileConfig {
     pub turn_tls_key: Option<PathBuf>,
     /// Public IP to advertise in XOR-RELAYED-ADDRESS (`--turn-relay-ip`).
     pub turn_relay_ip: Option<IpAddr>,
+    /// Which peers the TURN server relays to, `own-media` or `denylist` (`--turn-peers`).
+    pub turn_peers: Option<crate::turn_server::TurnPeers>,
     /// Let the TURN server relay to loopback and private peers (`--turn-permit-private-peers`).
     pub turn_permit_private_peers: Option<bool>,
     /// Bound on a WebSocket dial (connect, TLS and upgrade), milliseconds
@@ -522,6 +524,17 @@ mod tests {
             Some(PathBuf::from("/run/secrets/siphon-rtp-turn")),
             "the config file names the secret's *path*, never the secret"
         );
+    }
+
+    /// The TURN peer mode parses from its two spellings and rejects anything else.
+    #[test]
+    fn deserializes_the_turn_peers_key() {
+        use crate::turn_server::TurnPeers;
+        let denylist = FileConfig::parse_yaml("turn_peers: denylist\n").expect("denylist");
+        assert_eq!(denylist.turn_peers, Some(TurnPeers::Denylist));
+        let own_media = FileConfig::parse_yaml("turn_peers: own-media\n").expect("own-media");
+        assert_eq!(own_media.turn_peers, Some(TurnPeers::OwnMedia));
+        assert!(FileConfig::parse_yaml("turn_peers: open\n").is_err());
     }
 
     /// The TURN client keys parse, including the repeatable server list.

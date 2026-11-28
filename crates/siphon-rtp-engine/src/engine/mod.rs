@@ -178,6 +178,26 @@ pub struct ClientGeneration(u64);
 /// Bounded, so an event pushed while no connection is attached is queued for the reconnect rather
 /// than blocking the engine — and dropped once the queue fills, as it already is for a connection
 /// that cannot keep up.
+/// Where one leg's endpoints are bound and what the engine advertises for them: the two halves of
+/// [`Engine::leg_binding`]. Carried to `alloc_endpoints` so the live-endpoint registry enters each
+/// endpoint under its own interface's advertised address and no other.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct LegBind {
+    /// The source IP to bind (`None`: the datapath's own address of the family).
+    pub(super) bind: Option<std::net::IpAddr>,
+    /// The IP the interface advertises (`None`: whatever the datapath bound).
+    pub(super) advertised: Option<std::net::IpAddr>,
+}
+
+impl LegBind {
+    pub(super) fn new(
+        bind: Option<std::net::IpAddr>,
+        advertised: Option<std::net::IpAddr>,
+    ) -> Self {
+        Self { bind, advertised }
+    }
+}
+
 struct ClientSink {
     generation: ClientGeneration,
     sender: flume::Sender<Event>,
@@ -1301,8 +1321,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         count: usize,
         family: AddressFamily,
-        bind: Option<std::net::IpAddr>,
+        leg: LegBind,
     ) -> Result<Vec<Endpoint>, String> {
+        let bind = leg.bind;
         let mut endpoints = Vec::with_capacity(count);
         for _ in 0..count {
             let allocated = match bind {
@@ -1321,9 +1342,21 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         // Only a whole allocation is live: the rollback above never reached the registry.
         for endpoint in &endpoints {
-            self.media_endpoints.register(*endpoint);
+            self.register_media_endpoint(*endpoint, leg.advertised);
         }
         Ok(endpoints)
+    }
+
+    /// Enter a bound endpoint in the live-endpoint registry under the address(es) a peer can name:
+    /// its bound address (when it is not a wildcard) and the address its own interface advertises
+    /// for it (the `c=` / ICE host candidate the engine hands out for this endpoint, which differs
+    /// from the bound one behind NAT). Never another interface's address (RFC 8656 §21).
+    pub(super) fn register_media_endpoint(
+        &self,
+        endpoint: Endpoint,
+        advertised: Option<std::net::IpAddr>,
+    ) {
+        self.media_endpoints.register(endpoint, advertised);
     }
 
     /// Resolve a leg's `(bind, advertised)` addresses for the chosen interface + family. `bind =

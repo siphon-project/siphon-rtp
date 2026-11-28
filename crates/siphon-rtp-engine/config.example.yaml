@@ -339,6 +339,15 @@ control: "127.0.0.1:8080"
 # PEM private-key file for the `turns:` listener (CLI: --turn-tls-key).
 # turn_tls_key: "/etc/siphon-rtp/turn.key"
 
+# Which peers the TURN server relays to (CLI: --turn-peers; env SIPHON_RTP_TURN_PEERS is the fallback).
+#   own-media (default): only this node's own media. CreatePermission and ChannelBind toward any
+#                        other peer get 403 (RFC 8656 §9.2, §11.2), and a datagram to a port that is
+#                        not a live media endpoint is dropped. One credential cannot make the node an
+#                        open relay.
+#   denylist:            any public peer, minus loopback/private/link-local/multicast; a
+#                        general-purpose relay. Set it if you ran TURN that way before.
+# turn_peers: "own-media"
+
 # Public IP to advertise in XOR-RELAYED-ADDRESS when the relay socket's bound IP is not the
 # reachable one, e.g. a NAT'd host (CLI: --turn-relay-ip). Defaults to the datapath-assigned address.
 # turn_relay_ip: "203.0.113.7"

@@ -17,7 +17,8 @@ use std::time::Duration;
 use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
 use siphon_rtp_stun::{self as stun, turn};
 use siphon_rtp_turn::{
-    ChannelRoute, FixedUnixClock, OwnMediaEndpoints, PeerIpPolicy, Turn, TurnConfig, TurnFastPath,
+    ChannelRoute, FixedUnixClock, OwnMediaEndpoints, PeerIpPolicy, PeerMode, Turn, TurnConfig,
+    TurnError, TurnFastPath,
 };
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
@@ -547,4 +548,45 @@ async fn a_mapped_explicit_denial_wins_even_for_a_hosted_ip() {
     let mut session = Session::open(server.addr).await;
     let peer: SocketAddr = "[::ffff:127.0.0.9]:5000".parse().expect("addr");
     assert!(is_forbidden(&session.permit(peer).await));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn own_media_mode_refuses_to_start_without_a_host_view_and_never_falls_back() {
+    let mut config = TurnConfig::new(REALM, SECRET);
+    config.peer_mode = PeerMode::OwnMedia;
+    let outcome = Turn::spawn(
+        Arc::new(UdpLoopbackDatapath::new()),
+        config,
+        Arc::new(FixedUnixClock::new(1_000)),
+    );
+    assert!(matches!(outcome, Err(TurnError::OwnMediaWithoutEndpoints)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn own_media_mode_serves_only_live_endpoints_whatever_the_denylist_says() {
+    let server = start(|config| {
+        config.peer_mode = PeerMode::OwnMedia;
+        config.denied_peers = PeerIpPolicy::permissive();
+    })
+    .await;
+    let (engine_media, engine_addr) = udp().await;
+    let (bystander, bystander_addr) = udp().await;
+    server.host.set_live(engine_addr, true);
+    let mut session = Session::open(server.addr).await;
+
+    // A peer on an address the host has no media on is refused, though the denylist is open.
+    let elsewhere: SocketAddr = "127.0.0.2:40000".parse().expect("addr");
+    assert!(is_forbidden(&session.permit(elsewhere).await));
+    assert!(is_forbidden(&session.bind(0x4020, elsewhere).await));
+
+    assert!(is_success(&session.permit(engine_addr).await));
+    session.send_indication(engine_addr, b"live").await;
+    assert_eq!(received(&engine_media).await.0, b"live");
+    session.send_indication(bystander_addr, b"dead").await;
+    assert!(silent(&bystander).await);
+    bystander
+        .send_to(b"dead-back", session.relay)
+        .await
+        .expect("send");
+    assert!(silent(&session.client).await);
 }

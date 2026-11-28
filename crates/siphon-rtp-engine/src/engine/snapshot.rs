@@ -1152,21 +1152,37 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         snapshot: &crate::ha::CallSnapshot,
     ) -> Result<Vec<(crate::ha::EndpointRole, Endpoint)>, Box<CmdResult>> {
         use crate::ha::EndpointRole;
-        let mut targets: Vec<(EndpointRole, std::net::SocketAddr)> =
-            vec![(EndpointRole::NearRtp, snapshot.near.rtp_local)];
+        let mut targets: Vec<(EndpointRole, std::net::SocketAddr, Option<std::net::IpAddr>)> =
+            vec![(
+                EndpointRole::NearRtp,
+                snapshot.near.rtp_local,
+                snapshot.near.advertised_ip,
+            )];
         if let Some(addr) = snapshot.near.rtcp_local {
-            targets.push((EndpointRole::NearRtcp, addr));
+            targets.push((EndpointRole::NearRtcp, addr, snapshot.near.advertised_ip));
         }
-        targets.push((EndpointRole::FarRtp, snapshot.far.rtp_local));
+        targets.push((
+            EndpointRole::FarRtp,
+            snapshot.far.rtp_local,
+            snapshot.far.advertised_ip,
+        ));
         if let Some(addr) = snapshot.far.rtcp_local {
-            targets.push((EndpointRole::FarRtcp, addr));
+            targets.push((EndpointRole::FarRtcp, addr, snapshot.far.advertised_ip));
         }
         // The floor sockets are re-bound on their ports too: the phones keep sending to them.
         if let Some(floor) = &snapshot.near.floor {
-            targets.push((EndpointRole::NearFloor, floor.local));
+            targets.push((
+                EndpointRole::NearFloor,
+                floor.local,
+                snapshot.near.advertised_ip,
+            ));
         }
         if let Some(floor) = &snapshot.far.floor {
-            targets.push((EndpointRole::FarFloor, floor.local));
+            targets.push((
+                EndpointRole::FarFloor,
+                floor.local,
+                snapshot.far.advertised_ip,
+            ));
         }
         for (leg, rtp_role, rtcp_role) in [
             (
@@ -1181,14 +1197,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             ),
         ] {
             if let Some(video) = &leg.video {
-                targets.push((rtp_role, video.rtp_local));
+                targets.push((rtp_role, video.rtp_local, leg.advertised_ip));
                 if let Some(addr) = video.rtcp_local {
-                    targets.push((rtcp_role, addr));
+                    targets.push((rtcp_role, addr, leg.advertised_ip));
                 }
             }
         }
         let mut bound: Vec<(EndpointRole, Endpoint)> = Vec::new();
-        for (role, addr) in targets {
+        for (role, addr, advertised) in targets {
             // Re-bind the exact source IP *and* port the primary used, so a call pinned to a named
             // interface resumes on the same source address (not just the datapath's default bind IP).
             match self
@@ -1197,7 +1213,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .await
             {
                 Ok(endpoint) => {
-                    self.media_endpoints.register(endpoint);
+                    self.register_media_endpoint(endpoint, advertised);
                     bound.push((role, endpoint));
                 }
                 Err(error) => {

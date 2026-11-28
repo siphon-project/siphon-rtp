@@ -7,6 +7,7 @@
 //! declined with the reason in `video_declined`, never relayed unkeyed. See
 //! docs/security-and-nat.md, "Video on a two-party call".
 
+use super::LegBind;
 use siphon_rtp_datapath::{AddressFamily, Datapath, Endpoint, EndpointId, FlowAction};
 use siphon_rtp_proto::{ProfileFlags, VideoRelay, VideoStats};
 use std::net::{IpAddr, SocketAddr};
@@ -400,7 +401,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Allocate a video endpoint set (one RTP, plus RTCP unless muxed) on `leg`'s interface.
     pub(super) async fn alloc_video_leg(&self, leg: &Leg, muxed: bool) -> Result<VideoLeg, String> {
         let bind = leg.rtp.local_addr.ip();
-        self.alloc_video_endpoints(AddressFamily::of(bind), bind, muxed)
+        self.alloc_video_endpoints(AddressFamily::of(bind), bind, leg.advertised_ip, muxed)
             .await
     }
 
@@ -409,10 +410,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         family: AddressFamily,
         bind: IpAddr,
+        advertised: IpAddr,
         muxed: bool,
     ) -> Result<VideoLeg, String> {
         let mut endpoints = self
-            .alloc_endpoints(if muxed { 1 } else { 2 }, family, Some(bind))
+            .alloc_endpoints(
+                if muxed { 1 } else { 2 },
+                family,
+                LegBind::new(Some(bind), Some(advertised)),
+            )
             .await?;
         let rtcp = (!muxed).then(|| endpoints.remove(1));
         Ok(VideoLeg {

@@ -9,6 +9,7 @@
 //! member, [`Engine::start_seat_dtls`] puts the handshake in front of a DTLS seat, and
 //! [`Engine::answer_seat_sdp`] writes the answer.
 
+use super::LegBind;
 use siphon_rtp_datapath::{AddressFamily, Datapath, Endpoint, FlowAction, IceConfig, SourceFilter};
 use siphon_rtp_dtls::{DtlsCertificate, DtlsRole, Fingerprint as DtlsFingerprint};
 use siphon_rtp_proto::{CmdResult, ForwardMedia, ProfileFlags};
@@ -202,7 +203,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let family = AddressFamily::of(info.remote_rtp.ip());
         let (interface, _) = self.interfaces.resolve_direction(&profile.direction);
         let (bind, advertised_override) = Self::leg_binding(interface, family);
-        let endpoint = match self.alloc_endpoints(1, family, bind).await {
+        let endpoint = match self
+            .alloc_endpoints(1, family, LegBind::new(bind, advertised_override))
+            .await
+        {
             Ok(mut endpoints) => endpoints.remove(0),
             Err(reason) => return Err(boxed_error_result(verb, &reason)),
         };

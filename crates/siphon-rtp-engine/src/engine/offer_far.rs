@@ -14,6 +14,7 @@
 //! answer unchanged. A `delete` with a `to_tag` drops the far leg and puts the local pipeline back, so
 //! the controller can play another prompt or dial someone else.
 
+use super::LegBind;
 use siphon_rtp_codec::factory::CodecSpec;
 use siphon_rtp_datapath::{AddressFamily, Datapath, FlowAction};
 use siphon_rtp_proto::{
@@ -228,7 +229,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let (_, far_interface) = self.interfaces.resolve_direction(&profile.direction);
         let (far_bind, far_advertised_override) = Self::leg_binding(far_interface, far_family);
         let far_endpoints = match self
-            .alloc_endpoints(if far_mux { 1 } else { 2 }, far_family, far_bind)
+            .alloc_endpoints(
+                if far_mux { 1 } else { 2 },
+                far_family,
+                LegBind::new(far_bind, far_advertised_override),
+            )
             .await
         {
             Ok(endpoints) => endpoints,
@@ -249,6 +254,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .alloc_video_endpoints(
                     AddressFamily::of(far_rtp.local_addr.ip()),
                     far_rtp.local_addr.ip(),
+                    far_advertised_override.unwrap_or_else(|| far_rtp.local_addr.ip()),
                     near_video.rtcp.is_none(),
                 )
                 .await

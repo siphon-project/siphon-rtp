@@ -204,8 +204,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         stream: &VideoStream,
         bind: IpAddr,
+        advertised: IpAddr,
     ) -> Result<VideoLeg, String> {
-        self.alloc_video_endpoints(AddressFamily::of(bind), bind, stream.rtcp_mux)
+        self.alloc_video_endpoints(AddressFamily::of(bind), bind, advertised, stream.rtcp_mux)
             .await
     }
 
@@ -216,17 +217,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         decision: LocalVideo,
         bind: IpAddr,
+        advertised: IpAddr,
         endpoints: &mut Vec<Endpoint>,
     ) -> (Option<(VideoLeg, VideoStream)>, Option<String>) {
         match decision {
-            LocalVideo::Anchor(stream) => match self.alloc_local_video(&stream, bind).await {
-                Ok(leg) => {
-                    endpoints.push(leg.rtp);
-                    endpoints.extend(leg.rtcp);
-                    (Some((leg, *stream)), None)
+            LocalVideo::Anchor(stream) => {
+                match self.alloc_local_video(&stream, bind, advertised).await {
+                    Ok(leg) => {
+                        endpoints.push(leg.rtp);
+                        endpoints.extend(leg.rtcp);
+                        (Some((leg, *stream)), None)
+                    }
+                    Err(reason) => (None, Some(format!("video endpoints: {reason}"))),
                 }
-                Err(reason) => (None, Some(format!("video endpoints: {reason}"))),
-            },
+            }
             LocalVideo::Declined(reason) => (None, Some(reason)),
             LocalVideo::Absent => (None, None),
         }

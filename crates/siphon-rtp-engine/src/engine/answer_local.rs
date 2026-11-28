@@ -1,5 +1,6 @@
 //! The `answer_local` verb: the engine answers a single-leg offer itself (IVR, echo, announcement).
 
+use super::LegBind;
 use siphon_rtp_codec::factory::{self, CodecSpec};
 use siphon_rtp_datapath::{AddressFamily, Datapath, IceAgentMode, IceConfig, SourceFilter};
 use siphon_rtp_dtls::{DtlsRole, Fingerprint as DtlsFingerprint};
@@ -948,8 +949,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // second slot has no leg to select here and is ignored.
         let (near_interface, _) = self.interfaces.resolve_direction(&profile.direction);
         let (near_bind, near_advertised_override) = Self::leg_binding(near_interface, near_family);
+        let near_leg = LegBind::new(near_bind, near_advertised_override);
         let near_endpoints = match self
-            .alloc_endpoints(near_per_leg, near_family, near_bind)
+            .alloc_endpoints(near_per_leg, near_family, near_leg)
             .await
         {
             Ok(endpoints) => endpoints,
@@ -961,11 +963,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let mut endpoints: Vec<_> = near_endpoints.to_vec();
         // The MCPTT floor stream, if the offer carries one: terminated on an endpoint of its own.
         let local_floor = self
-            .anchor_local_floor(sdp, profile, near_family, near_bind, &mut endpoints)
+            .anchor_local_floor(sdp, profile, near_family, near_leg, &mut endpoints)
             .await;
         // The caller's video, on endpoints of its own; a bind failure declines it and says why.
         let (anchored_video, video_declined) = self
-            .bind_local_video(local_video, near_rtp.local_addr.ip(), &mut endpoints)
+            .bind_local_video(
+                local_video,
+                near_rtp.local_addr.ip(),
+                near_advertised,
+                &mut endpoints,
+            )
             .await;
 
         // The answer goes back to the offerer and advertises the leg it was allocated for — the socket
