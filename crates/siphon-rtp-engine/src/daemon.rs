@@ -94,6 +94,14 @@ pub struct EngineArgs {
     /// `turn_peers`; `SIPHON_RTP_TURN_PEERS` is the environment form.
     #[arg(long, value_enum)]
     pub turn_peers: Option<crate::turn_server::TurnPeers>,
+    /// Networks of the TLS-terminating proxies in front of the TURN TCP and TLS listeners, CIDR
+    /// blocks or bare addresses, comma separated. A connection from one must open with a PROXY
+    /// protocol v1 or v2 header carrying the client address, read before the TLS handshake; one
+    /// without is closed and counted `siphon_rtp_turn_refused_total{reason="proxy_protocol"}`. A
+    /// header from any other source is never honoured. Config key `turn_proxy_protocol_from`;
+    /// `SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM` is the environment form. A `/0` block is refused.
+    #[arg(long, value_delimiter = ',', value_name = "CIDR")]
+    pub turn_proxy_protocol_from: Vec<String>,
     /// Let the built-in TURN server relay to loopback and private (RFC 1918 / unique-local) peers.
     /// Only with `--turn-peers denylist`.
     ///
@@ -516,6 +524,9 @@ pub struct RunConfig {
     /// Which peers the TURN server relays to (`--turn-peers`); `None` falls back to the
     /// environment, then to own-media.
     pub turn_peers: Option<crate::turn_server::TurnPeers>,
+    /// Proxy networks whose TURN stream connections open with a PROXY protocol header
+    /// (`--turn-proxy-protocol-from`); empty falls back to the environment, then to none.
+    pub turn_proxy_protocol_from: Vec<String>,
     /// Relay to loopback and private peers (`--turn-permit-private-peers`).
     pub turn_permit_private_peers: bool,
     /// Lawful-interception content delivery (ETSI TS 103 221-2 X3). `None` ⇒ this node is not
@@ -701,6 +712,11 @@ impl RunConfig {
             turn_tls_key: resolve_optional(args.turn_tls_key, file.turn_tls_key),
             turn_relay_ip: resolve_optional(args.turn_relay_ip, file.turn_relay_ip),
             turn_peers: resolve_optional(args.turn_peers, file.turn_peers),
+            turn_proxy_protocol_from: if args.turn_proxy_protocol_from.is_empty() {
+                file.turn_proxy_protocol_from.unwrap_or_default()
+            } else {
+                args.turn_proxy_protocol_from
+            },
             turn_permit_private_peers: resolve_defaulted(
                 args.turn_permit_private_peers,
                 explicit("turn_permit_private_peers"),
@@ -2332,6 +2348,7 @@ mod tests {
             turn_tls_key: None,
             turn_relay_ip: None,
             turn_peers: None,
+            turn_proxy_protocol_from: Vec::new(),
             turn_permit_private_peers: false,
             x3: None,
             media_fetch: MediaFetchLimits::default(),

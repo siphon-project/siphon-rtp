@@ -258,6 +258,9 @@ pub struct FileConfig {
     pub turn_relay_ip: Option<IpAddr>,
     /// Which peers the TURN server relays to, `own-media` or `denylist` (`--turn-peers`).
     pub turn_peers: Option<crate::turn_server::TurnPeers>,
+    /// Proxy networks whose TURN TCP and TLS connections open with a PROXY protocol header
+    /// (`--turn-proxy-protocol-from`).
+    pub turn_proxy_protocol_from: Option<Vec<String>>,
     /// Let the TURN server relay to loopback and private peers (`--turn-permit-private-peers`).
     pub turn_permit_private_peers: Option<bool>,
     /// Bound on a WebSocket dial (connect, TLS and upgrade), milliseconds
@@ -527,6 +530,21 @@ mod tests {
     }
 
     /// The TURN peer mode parses from its two spellings and rejects anything else.
+    #[test]
+    fn deserializes_the_turn_proxy_protocol_from_list() {
+        let config = FileConfig::parse_yaml(
+            "turn_proxy_protocol_from: [\"192.0.2.0/24\", \"2001:db8::/32\"]\n",
+        )
+        .expect("list");
+        assert_eq!(
+            config.turn_proxy_protocol_from,
+            Some(vec![
+                "192.0.2.0/24".to_string(),
+                "2001:db8::/32".to_string()
+            ])
+        );
+    }
+
     #[test]
     fn deserializes_the_turn_peers_key() {
         use crate::turn_server::TurnPeers;

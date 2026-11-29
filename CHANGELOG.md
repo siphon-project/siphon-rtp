@@ -7,6 +7,20 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **The TURN TCP and TLS listeners accept the PROXY protocol from trusted proxies.** For `turns:` on
+  443 behind a TLS-terminating proxy, `--turn-proxy-protocol-from <CIDR>[,<CIDR>...]` (config
+  `turn_proxy_protocol_from`, env `SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM`) makes a connection from
+  those networks open with a PROXY protocol v1 or v2 header, read before the TLS handshake, and the
+  carried client address is the one the allocation 5-tuple, the nonce binding, the logs and the
+  metrics use. A trusted source without a valid header is closed and counted
+  `siphon_rtp_turn_refused_total{reason="proxy_protocol"}`; a header from any other source is never
+  honoured, so a client cannot choose its own address. Each TCP or TLS connection is its own transport, so no two connections share an allocation
+  whatever address they carry; connections awaiting a header are bounded; the TCP and TLS accept
+  loops survive an accept error. The allocation and quota-refusal log lines are
+  now `info` and carry the client address, transport and quota in force.
+
 ## [0.30.2] — 2026-11-29
 
 ### Added

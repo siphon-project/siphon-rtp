@@ -30,6 +30,10 @@ pub(crate) const TURN_SECRET_FILE_ENV: &str = "SIPHON_RTP_TURN_SECRET_FILE";
 /// Environment variable carrying the TURN peer mode (`--turn-peers`, config key `turn_peers`).
 pub(crate) const TURN_PEERS_ENV: &str = "SIPHON_RTP_TURN_PEERS";
 
+/// Environment variable carrying the proxy networks (`--turn-proxy-protocol-from`, config key
+/// `turn_proxy_protocol_from`), comma separated.
+pub(crate) const TURN_PROXY_PROTOCOL_FROM_ENV: &str = "SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM";
+
 /// Which peers the built-in TURN server relays to (`--turn-peers`, RFC 8656 §21).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -123,6 +127,15 @@ pub enum TurnServerSettingsError {
         /// The offending value.
         value: String,
     },
+    /// A proxy network that is not an address or a CIDR block, or trusts every source.
+    #[error("invalid TURN proxy network ({TURN_PROXY_PROTOCOL_FROM_ENV} / --turn-proxy-protocol-from): {0}")]
+    ProxyNetworks(#[from] siphon_rtp_turn::ProxyNetworkError),
+    /// A proxy network list with no listener that could receive a PROXY protocol header.
+    #[error(
+        "--turn-proxy-protocol-from is set but neither --turn-tcp nor --turn-tls is: the header \
+         only exists on the stream listeners, so the option would do nothing"
+    )]
+    ProxyNetworksWithoutStreamListener,
     /// `--turn-permit-private-peers` widens the denylist, which own-media does not consult.
     #[error(
         "--turn-permit-private-peers only applies to the denylist: set --turn-peers denylist \
@@ -273,6 +286,32 @@ pub(crate) fn resolve_turn_peers(
     Ok(peers)
 }
 
+/// The proxy networks: `configured` (the flag or the config key) wins over the environment variable,
+/// which wins over none. A list with no TCP or TLS listener is a startup error, not a silent no-op.
+pub(crate) fn resolve_proxy_networks(
+    configured: &[String],
+    environment: Option<&str>,
+    has_stream_listener: bool,
+) -> Result<siphon_rtp_turn::ProxyNetworks, TurnServerSettingsError> {
+    let entries: Vec<&str> = if !configured.is_empty() {
+        configured.iter().map(|entry| entry.trim()).collect()
+    } else {
+        environment
+            .map(|text| {
+                text.split(',')
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let networks = siphon_rtp_turn::ProxyNetworks::parse(entries)?;
+    if !networks.is_empty() && !has_stream_listener {
+        return Err(TurnServerSettingsError::ProxyNetworksWithoutStreamListener);
+    }
+    Ok(networks)
+}
+
 /// [`resolve_turn_peers`] over the merged options of `settings` and the process environment.
 pub(crate) fn turn_peers_for(settings: &RunConfig) -> Result<TurnPeers, TurnServerSettingsError> {
     let environment = env_value(TURN_PEERS_ENV)?;
@@ -301,6 +340,11 @@ pub(crate) fn turn_config(
     let mut config = TurnConfig::new(realm, secret);
     config.own_media_endpoints = Some(own_media);
     config.relay_address = settings.turn_relay_ip;
+    config.proxy_protocol_from = resolve_proxy_networks(
+        &settings.turn_proxy_protocol_from,
+        env_value(TURN_PROXY_PROTOCOL_FROM_ENV)?.as_deref(),
+        settings.turn_tcp.is_some() || settings.turn_tls.is_some(),
+    )?;
     config.peer_mode = match peers {
         TurnPeers::OwnMedia => PeerMode::OwnMedia,
         TurnPeers::Denylist => PeerMode::Denylist,
@@ -350,6 +394,7 @@ where
         engine.own_media_endpoints(),
     )?;
     let peer_mode = config.peer_mode;
+    let proxy_networks_empty = config.proxy_protocol_from.is_empty();
     // TURN's relay packets are fed by the redirect dispatcher (it shares datapath.rx() with the SRTP
     // bridge), not drained by TURN directly. Drop-newest on a full mailbox — late media is worthless.
     let (relay_tx, relay_rx) = flume::bounded(2048);
@@ -362,6 +407,12 @@ where
     )?;
     engine.metrics().attach_turn(turn.metrics());
     tracing::info!(realm, turn_peers = ?peer_mode, "TURN server enabled (coturn replacement)");
+    if !proxy_networks_empty {
+        tracing::info!(
+            "TURN TCP and TLS connections from the configured proxy networks must open with a \
+             PROXY protocol header"
+        );
+    }
 
     if let Some(addr) = settings.turn_udp {
         let socket = UdpSocket::bind(addr).await?;
@@ -404,8 +455,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        resolve_turn_credentials, resolve_turn_peers, TurnPeers, TurnServerSettingsError,
-        TURN_REALM_ENV, TURN_SECRET_ENV, TURN_SECRET_FILE_ENV,
+        resolve_proxy_networks, resolve_turn_credentials, resolve_turn_peers, TurnPeers,
+        TurnServerSettingsError, TURN_REALM_ENV, TURN_SECRET_ENV, TURN_SECRET_FILE_ENV,
     };
 
     #[test]
@@ -458,6 +509,37 @@ mod tests {
         assert_eq!(
             resolve_turn_peers(None, Some("denylist"), true),
             Ok(TurnPeers::Denylist)
+        );
+    }
+
+    #[test]
+    fn the_proxy_networks_flag_wins_over_the_environment() {
+        let flag = vec!["192.0.2.0/24".to_string()];
+        let networks = resolve_proxy_networks(&flag, Some("198.51.100.0/24"), true).unwrap();
+        assert!(networks.contains("192.0.2.1".parse().unwrap()));
+        assert!(!networks.contains("198.51.100.1".parse().unwrap()));
+        let from_environment =
+            resolve_proxy_networks(&[], Some("198.51.100.0/24, 2001:db8::/32 ,"), true).unwrap();
+        assert!(from_environment.contains("198.51.100.1".parse().unwrap()));
+        assert!(from_environment.contains("2001:db8::1".parse().unwrap()));
+        assert!(resolve_proxy_networks(&[], None, false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_bad_or_unusable_proxy_network_list_is_a_startup_error() {
+        let all = vec!["0.0.0.0/0".to_string()];
+        assert!(matches!(
+            resolve_proxy_networks(&all, None, true),
+            Err(TurnServerSettingsError::ProxyNetworks(_))
+        ));
+        assert!(matches!(
+            resolve_proxy_networks(&[], Some("not-an-address"), true),
+            Err(TurnServerSettingsError::ProxyNetworks(_))
+        ));
+        let some = vec!["192.0.2.0/24".to_string()];
+        assert_eq!(
+            resolve_proxy_networks(&some, None, false),
+            Err(TurnServerSettingsError::ProxyNetworksWithoutStreamListener)
         );
     }
 

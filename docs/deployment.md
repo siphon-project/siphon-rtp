@@ -13,6 +13,7 @@ read [Scaling, clustering & HA](scaling-and-ha.md).
 - [Environment variables](#environment-variables)
 - [The config file](#the-config-file)
 - [Production posture](#production-posture)
+- [TURNS on 443 behind a TLS proxy](#turns-on-443-behind-a-tls-proxy)
 - [docker-compose profiles](#docker-compose-profiles)
 - [Operations runbook](#operations-runbook)
 
@@ -100,6 +101,7 @@ the XDP datapath ships as the separate `siphon-rtp-xdp-daemon` binary, which add
 | `--turn-realm <REALM>` / `--turn-secret-file <PATH>` | none | Realm and `static-auth-secret` file of the built-in TURN server; config keys `turn_realm`, `turn_secret_file`. TURN is on when a realm **and** a secret are set; one without the other is a fatal startup error. The file is read once at start, surrounding whitespace is trimmed, and an empty or unreadable file is refused. Mutually exclusive with `SIPHON_RTP_TURN_SECRET`. |
 | `--turn-udp <ADDR>` / `--turn-tcp <ADDR>` / `--turn-tls <ADDR>` | off | Built-in TURN server listeners (`turn:` / `turns:`, RFC 5766/8656). |
 | `--turn-tls-cert <PATH>` / `--turn-tls-key <PATH>` | none | PEM certificate chain and private key for the `turns:` listener. |
+| `--turn-proxy-protocol-from <CIDR>[,<CIDR>...]` | none | Networks of the TLS-terminating proxies in front of `--turn-tcp` / `--turn-tls`; config key `turn_proxy_protocol_from` (a list), env `SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM` (comma separated; the flag or key wins). A connection from one of these must open with a PROXY protocol v1 or v2 header carrying the client address, read before the TLS handshake; one without a valid header is closed and counted `siphon_rtp_turn_refused_total{reason="proxy_protocol"}`. A header from any other source is never honoured. A `/0` block, an unparsable entry, or the option without a TCP or TLS listener is a fatal startup error. See [TURNS on 443 behind a TLS proxy](#turns-on-443-behind-a-tls-proxy). |
 | `--turn-relay-ip <IP>` | datapath-assigned | Public IP advertised in XOR-RELAYED-ADDRESS when the bound IP is not the reachable one (NAT'd host). |
 | `--turn-peers <own-media\|denylist>` | `own-media` | Which peers the built-in TURN server relays to; config key `turn_peers`, env `SIPHON_RTP_TURN_PEERS` (the flag or key wins). `own-media` permits only hosts that carry this node's media and relays only to its live media ports: any other peer is refused with 403 (RFC 8656 §9.2, §11.2, counted `siphon_rtp_turn_refused_total{reason="peer_denied"}`) and any datagram to a port that is not a live endpoint is dropped, so one credential cannot turn the node into a UDP relay or reflector (RFC 8656 §21). `denylist` relays to any public peer and refuses loopback, private, link-local and multicast ones, a general-purpose relay (logs a warning). **Changed default:** a node that served TURN as a general-purpose relay sets `turn_peers: denylist`. An unknown value is a fatal startup error. |
 | `--turn-permit-private-peers` | off | Let the built-in TURN server relay to loopback and RFC 1918 / unique-local peers, which it refuses by default (anti-SSRF, RFC 8656 §21). Link-local and multicast stay refused. Only with `--turn-peers denylist` (with `own-media` it is a fatal startup error). For a private lab or CI only, never a TURN server reachable by untrusted clients; logs a warning at startup. Not needed for a TURN-only client to reach this engine's own media ports: those are always reachable through a relayed candidate, per packet and only while the call's endpoint is live (security-and-nat.md §11 R3). |
@@ -124,6 +126,7 @@ world-readable file:
 | `SIPHON_RTP_CONTROL_SECRET_FILE` | The same secret, read from a file instead — the `*_FILE` convention container images use. Equivalent to `--control-secret-file`, which wins if both are given. Setting it **and** `SIPHON_RTP_CONTROL_SECRET` is a fatal startup error rather than a silent preference: the two would be different secrets in every case worth worrying about, and quietly picking one means the controller authenticates against a secret you did not think was in use. An empty file is refused, so a provisioning mistake cannot silently turn authentication off. |
 | `SIPHON_RTP_TURN_REALM` + `SIPHON_RTP_TURN_SECRET` | Enable the built-in TURN server (coturn `static-auth-secret` REST credential profile). At least one `--turn-*` listener must then be given. A realm without a secret, or the reverse, is a fatal startup error. `--turn-realm` wins over the realm variable. |
 | `SIPHON_RTP_TURN_PEERS` | The TURN peer mode, `own-media` or `denylist` (equivalent to `--turn-peers` / `turn_peers`, which win if given). Unset means `own-media`. |
+| `SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM` | The proxy networks, comma separated (equivalent to `--turn-proxy-protocol-from` / `turn_proxy_protocol_from`, which win if given). Unset means no network sends a header. |
 | `SIPHON_RTP_TURN_SECRET_FILE` | The TURN secret read from a file instead (equivalent to `--turn-secret-file`, which wins if both are given). Setting it **and** `SIPHON_RTP_TURN_SECRET` is a fatal startup error, for the same reason as the control secret. |
 | `SIPHON_RTP_HEP_COLLECTOR` (+ optional `SIPHON_RTP_HEP_AGENT_ID`) | Export relayed RTCP as HEP3 to a Homer / VoIPmonitor collector, as `host:port`. The host is a DNS name or an IP literal (IPv6 in brackets). Unset or empty leaves export off. A value that is not a usable `host:port`, or an agent id that is not a number, **fails the start**. A well-formed collector that does not resolve or connect yet does not: the engine starts, logs it once at `error`, and retries every 10 s until export begins. The name is resolved once, when the export connects. |
 | `RUST_LOG` | `tracing` env-filter directive (e.g. `info,siphon_rtp_engine=debug`). Wins over the config file's `log_filter`. |
@@ -236,6 +239,60 @@ WantedBy=multi-user.target
 ```
 
 No capabilities are needed: the UDP datapath is plain sockets on unprivileged ports.
+
+## TURNS on 443 behind a TLS proxy
+
+Browsers behind a restrictive firewall only reach `turns:` on port 443. The usual shape is a TLS
+proxy on 443 that selects the backend by SNI (a per-node TURN name), terminates TLS, and forwards the
+plain TCP stream to this node's `--turn-tcp` listener. Without help every client would look like the
+proxy: one allocation 5-tuple, one nonce binding, one bucket for every per-client limit. The proxy
+therefore writes a PROXY protocol header (v1 or v2) in front of each connection, and this server
+takes the client address from it.
+
+```
+browser --TLS--> proxy :443 (SNI turn-a.example.com) --TCP + PROXY v2--> siphon-rtp --turn-tcp 10.0.0.5:3478
+                                                                         --UDP--> peers (this node's own media)
+```
+
+```
+siphon-rtp --turn-realm turn.example.com --turn-secret-file /run/secrets/siphon-rtp-turn \
+           --turn-tcp 10.0.0.5:3478 --turn-proxy-protocol-from 10.0.0.0/28
+```
+
+No `--turn-udp` is needed: the client leg is TCP, the relay leg to the node's media is UDP (RFC 8656),
+and the default `--turn-peers own-media` limits it to this node's live media ports. A generic proxy
+stanza, with HAProxy as the example (any proxy that can send PROXY protocol v2 does the same):
+
+```
+frontend turns
+    bind :443
+    mode tcp
+    tcp-request inspect-delay 5s
+    tcp-request content accept if { req.ssl_hello_type 1 }
+    use_backend siphon_rtp_turn if { req.ssl_sni -i turn-a.example.com }
+
+backend siphon_rtp_turn
+    mode tcp
+    server node-a 10.0.0.5:3478 send-proxy-v2
+```
+
+Rules the server enforces:
+
+- **Only the proxy's networks may send a header.** `--turn-proxy-protocol-from` lists them, as tightly
+  as you can (a `/0` block is refused). A connection from inside them must open with a valid header
+  within 5 seconds, or it is closed and counted under `reason="proxy_protocol"`. A connection from
+  anywhere else is served as before and is never parsed for a header, so a client cannot choose the
+  address it is accounted under by sending one. Do not expose the `--turn-tcp` port to the internet
+  and list the proxy's networks too: bind it on the private network the proxy reaches.
+- **The same applies to `--turn-tls`**, where the header comes before the TLS handshake (the proxy
+  forwards the encrypted stream and prefixes it). For 443 with TLS terminated at the proxy, use
+  `--turn-tcp` and keep the certificate on the proxy.
+- At most 1024 connections from the proxy's networks may be waiting for their header at once;
+  further ones are closed at once and counted `proxy_protocol`.
+- A PROXY v2 `LOCAL` command (the proxy's own health check) is accepted and uses the real connection
+  address. Only TCP over IPv4 or IPv6 is accepted as a carried address: `UNSPEC`, UNIX sockets and
+  datagram transports are refused. TLVs are skipped.
+- Logs carry the carried client address; credentials never.
 
 ## docker-compose profiles
 

@@ -348,6 +348,14 @@ control: "127.0.0.1:8080"
 #                        general-purpose relay. Set it if you ran TURN that way before.
 # turn_peers: "own-media"
 
+# Networks of the TLS-terminating proxies in front of the TURN TCP and TLS listeners (CLI:
+# --turn-proxy-protocol-from, comma separated; env SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM is the
+# fallback). A connection from one of these must open with a PROXY protocol v1 or v2 header carrying
+# the client's address (before the TLS handshake on turn_tls), and a connection without one is closed
+# and counted siphon_rtp_turn_refused_total{reason="proxy_protocol"}. A header from any other source is
+# never honoured. A /0 block is refused. Needs turn_tcp or turn_tls. Default: none.
+# turn_proxy_protocol_from: ["192.0.2.0/24"]
+
 # Public IP to advertise in XOR-RELAYED-ADDRESS when the relay socket's bound IP is not the
 # reachable one, e.g. a NAT'd host (CLI: --turn-relay-ip). Defaults to the datapath-assigned address.
 # turn_relay_ip: "203.0.113.7"

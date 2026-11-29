@@ -2564,6 +2564,47 @@ void, and bound the resources.
 
 What this does **not** do: the relayed packet arrives at the media endpoint from the engine's own relay address, so it passes that endpoint's own source gate (§4) only if the call signalled that address. A call whose leg accepts any source (`symmetric` latching) accepts a packet from any TURN client that holds a valid credential and a permission on the engine's IP, which is the same exposure that leg has from the open network. The registry holds an endpoint under its bound address; one bound to a wildcard address is held under each address the engine advertises for media in its family (the SDP `c=` / ICE host candidate a peer is told) with the socket's own port, and nothing else, so `0.0.0.0` media is reachable on its advertised address only. A wildcard endpoint with no advertised address of its family is not held, and no TURN peer can reach it. Own-media covers the engine's bound and advertised media addresses and nothing gathered: server-reflexive candidates (a NAT mapping that can change) and relayed candidates from an external TURN server (an allocation with its own lifetime) are deliberately not reachable through the built-in relay. The built-in server runs on the node, so it reaches the engine's bound and advertised addresses directly, and ICE pairs a browser's relayed candidate with the host candidate the engine always offers; allowing the engine's srflx or external relayed address through this relay would add no reachability and only a stale-allowance risk (RFC 8656 §21). The in-kernel XDP datapath is not covered: a packet the relay sends to a local address is delivered by the host's loopback path, which the XDP program does not see, and this has only been exercised on the UDP datapath.
 
+**R9: PROXY protocol from a TLS proxy (`--turn-proxy-protocol-from`).** Behind a TLS-terminating proxy
+(`turns:` on 443) the TCP peer of every connection is the proxy, so the allocation 5-tuple (RFC 8656
+§5), the nonce binding (R7) and every per-client limit would all key on one address. The proxy writes
+a PROXY protocol v1 or v2 header first, and `proxy_protocol::read_header` takes the client address from
+it. The rules, and why each is there:
+
+- **A header is honoured only from a configured network.** `ProxyNetworks::contains` is checked on the
+  connection's real source before a byte is read. From any other source nothing is parsed, the bytes
+  go to the normal TURN framing (RFC 8656 §3.1 and §12.5: a STUN message or ChannelData) and a header
+  fails it. If it were honoured anywhere, any client could pick the address it is accounted under and
+  walk around the per-client limits and the nonce binding. A `/0` block is refused at startup for the
+  same reason.
+- **A trusted source must send one.** Missing, malformed, truncated, wrong family or late (5 s) means
+  the connection is closed before any TURN byte is read and counted
+  `siphon_rtp_turn_refused_total{reason="proxy_protocol"}`. It is not treated as a plain client:
+  falling back would let a misconfigured proxy silently key everything on its own address.
+- **Bounded, allocation-free.** The reader asks the parser how many bytes it needs and reads exactly
+  that, so nothing behind the header (the TURN stream, or the TLS handshake on `turns:`) is consumed.
+  v1 is at most 107 bytes, v2 at most 536 including TLVs (the specification's own bound); a length
+  beyond that is refused before the body is awaited. The buffer is on the stack and the header is read
+  once per connection.
+- **One connection, one transport.** `FiveTuple::connection` is a process-unique number per TCP or
+  TLS connection (0 for UDP), and the carried destination is the 5-tuple's server address. Two
+  connections can therefore never share or address each other's allocation, whatever header they
+  carry: a hostile or buggy proxy sending the same source and destination twice gets two
+  allocations, and ChannelData (which carries no credentials) on one never rides the other's
+  channels. The same holds without a proxy, where a closed connection's reused address used to
+  select the old connection's allocation.
+- **Nonces are per connection.** On a stream transport the nonce MAC covers the connection number as well as the client IP, so an authenticated request captured on one connection is stale on any other: replaying it is answered with a fresh challenge and spends no quota. UDP nonces are MACed as before.
+- **Bounded waiting.** Only `max_pending_proxy_headers` (1024) connections from the trusted networks
+  may be waiting for their header at once; one more is closed at once and counted `proxy_protocol`.
+  The accept loops of the TCP and TLS listeners survive an accept error (descriptor exhaustion, an
+  aborted connection) with a 50 ms to 1 s backoff and a warning, where they used to end on the first.
+- **One client address.** The carried source becomes `FiveTuple::client` and nothing else is used
+  afterwards: the allocation key, the 401 nonce binding, XOR-MAPPED-ADDRESS, logs and metrics. A
+  per-client limit added later keys on the same field.
+- **Only TCP over IPv4/IPv6 carries a client.** v2 `PROXY` with `UNSPEC`, a UNIX socket or a datagram
+  transport is refused. A carried source with port 0 or an unspecified address is refused. `LOCAL`
+  (v2) and `UNKNOWN` (v1) are the proxy's own connection (a health check): accepted, real address.
+- Parser: `crates/siphon-rtp-turn/src/proxy_protocol.rs`, fuzzed by `turn_proxy_protocol_fuzz`.
+
 ### 11.3 Scope / deviations
 - **Credentials:** the RFC 5766 long-term mechanism (MESSAGE-INTEGRITY = HMAC-SHA1, key =
   `MD5(username:realm:password)`). RFC 8656 MESSAGE-INTEGRITY-SHA256 is a deferred seam.

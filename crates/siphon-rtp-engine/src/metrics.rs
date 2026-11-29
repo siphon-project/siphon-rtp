@@ -1017,6 +1017,7 @@ mod tests {
             "siphon_rtp_turn_refused_total{reason=\"stale_nonce\"} 0\n",
             "siphon_rtp_turn_refused_total{reason=\"quota\"} 0\n",
             "siphon_rtp_turn_refused_total{reason=\"peer_denied\"} 0\n",
+            "siphon_rtp_turn_refused_total{reason=\"proxy_protocol\"} 0\n",
         ] {
             assert!(body.contains(expected), "missing {expected:?} in:\n{body}");
         }

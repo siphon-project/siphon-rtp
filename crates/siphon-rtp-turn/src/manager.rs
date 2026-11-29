@@ -254,7 +254,15 @@ impl<D: Datapath> AllocationManager<D> {
         let txid = message.transaction_id;
         let method = turn::METHOD_ALLOCATE;
         let Some((username, key)) = self
-            .require_auth(method, &txid, five_tuple.client, &transport, message, raw)
+            .require_auth(
+                method,
+                &txid,
+                five_tuple.client,
+                five_tuple.connection,
+                &transport,
+                message,
+                raw,
+            )
             .await
         else {
             return;
@@ -313,6 +321,13 @@ impl<D: Datapath> AllocationManager<D> {
         // Per-credential allocation quota → 486 (docs/security-and-nat.md §11, R4).
         if self.quota.get(&username).copied().unwrap_or(0) >= self.config.max_allocations_per_user {
             self.metrics.refused(RefusalReason::Quota);
+            tracing::info!(
+                client = %five_tuple.client,
+                transport = five_tuple.transport.label(),
+                reason = "quota",
+                quota = self.config.max_allocations_per_user,
+                "TURN allocation refused: credential quota reached"
+            );
             self.send_error(
                 method,
                 &txid,
@@ -391,7 +406,13 @@ impl<D: Datapath> AllocationManager<D> {
         self.allocations.insert(five_tuple, allocation);
         *self.quota.entry(username).or_insert(0) += 1;
         self.metrics.allocation_opened(five_tuple.transport);
-        tracing::debug!(client = %five_tuple.client, relay = %relay_addr, "TURN allocation created");
+        tracing::info!(
+            client = %five_tuple.client,
+            transport = five_tuple.transport.label(),
+            relay = %relay_addr,
+            quota = self.config.max_allocations_per_user,
+            "TURN allocation created"
+        );
         transport.send(&response).await;
     }
 
@@ -406,7 +427,15 @@ impl<D: Datapath> AllocationManager<D> {
         let txid = message.transaction_id;
         let method = turn::METHOD_REFRESH;
         let Some((_username, key)) = self
-            .require_auth(method, &txid, five_tuple.client, &transport, message, raw)
+            .require_auth(
+                method,
+                &txid,
+                five_tuple.client,
+                five_tuple.connection,
+                &transport,
+                message,
+                raw,
+            )
             .await
         else {
             return;
@@ -453,7 +482,15 @@ impl<D: Datapath> AllocationManager<D> {
         let txid = message.transaction_id;
         let method = turn::METHOD_CREATE_PERMISSION;
         let Some((_username, key)) = self
-            .require_auth(method, &txid, five_tuple.client, &transport, message, raw)
+            .require_auth(
+                method,
+                &txid,
+                five_tuple.client,
+                five_tuple.connection,
+                &transport,
+                message,
+                raw,
+            )
             .await
         else {
             return;
@@ -529,7 +566,15 @@ impl<D: Datapath> AllocationManager<D> {
         let txid = message.transaction_id;
         let method = turn::METHOD_CHANNEL_BIND;
         let Some((_username, key)) = self
-            .require_auth(method, &txid, five_tuple.client, &transport, message, raw)
+            .require_auth(
+                method,
+                &txid,
+                five_tuple.client,
+                five_tuple.connection,
+                &transport,
+                message,
+                raw,
+            )
             .await
         else {
             return;
@@ -799,16 +844,22 @@ impl<D: Datapath> AllocationManager<D> {
         method: u16,
         txid: &[u8; 12],
         client: SocketAddr,
+        connection: u64,
         transport: &ClientTransport,
         message: &StunMessage,
         raw: &[u8],
     ) -> Option<(String, [u8; 16])> {
         let now_tick = self.datapath.now_ticks();
         let unix_now = self.unix_clock.now_unix();
-        match self
-            .verifier
-            .authenticate(message, raw, unix_now, &self.nonce, now_tick, client)
-        {
+        match self.verifier.authenticate(
+            message,
+            raw,
+            unix_now,
+            &self.nonce,
+            now_tick,
+            client,
+            connection,
+        ) {
             AuthResult::Ok { username, key } => Some((username, key)),
             AuthResult::Unauthorized => {
                 self.metrics.refused(RefusalReason::Unauthorized);
@@ -816,6 +867,7 @@ impl<D: Datapath> AllocationManager<D> {
                     method,
                     txid,
                     client,
+                    connection,
                     transport,
                     turn::ERROR_UNAUTHORIZED,
                     "Unauthorized",
@@ -829,6 +881,7 @@ impl<D: Datapath> AllocationManager<D> {
                     method,
                     txid,
                     client,
+                    connection,
                     transport,
                     turn::ERROR_STALE_NONCE,
                     "Stale Nonce",
@@ -846,11 +899,14 @@ impl<D: Datapath> AllocationManager<D> {
         method: u16,
         txid: &[u8; 12],
         client: SocketAddr,
+        connection: u64,
         transport: &ClientTransport,
         code: u16,
         reason: &str,
     ) {
-        let nonce = self.nonce.issue(client, self.datapath.now_ticks());
+        let nonce = self
+            .nonce
+            .issue(client, connection, self.datapath.now_ticks());
         let response = self
             .message_builder(turn::message_type(method, turn::CLASS_ERROR), txid)
             .attribute(turn::ATTR_ERROR_CODE, &turn::error_code_value(code, reason))
