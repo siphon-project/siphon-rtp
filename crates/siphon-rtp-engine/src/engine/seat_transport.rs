@@ -21,6 +21,7 @@ use crate::dtls_bridge::{DtlsCallPlan, PipelineTarget};
 use crate::ice::{self, IceCredentials};
 use crate::sdp::{self, EngineMedia, IceRewrite, ImageRewrite, SecurityAdvertisement, TextRewrite};
 
+use super::local_origin::LocalOrigin;
 use super::negotiate::{ice_directive, peer_media_address, IceDirective};
 use super::{boxed_error_result, Engine, Leg};
 
@@ -471,6 +472,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         let security = transport.security.take();
         let ice = transport.ice_rewrite(profile, self.advertises_lite());
+        let origin = LocalOrigin::mint();
         sdp::rewrite(offer, engine, ice, security, None, text, ImageRewrite::None)
             // The answer is written from the offer, which describes the offerer: drop its own
             // `a=ssrc` / `a=msid` / `a=extmap` (RFC 5576 §4.1, RFC 8830 §2, RFC 8285 §5) so it is
@@ -479,5 +481,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .map(|rewritten| sdp::own_stream_identity(&rewritten.sdp, own))
             // `a=key-mgmt` is the controller's (RFC 4567): the offerer's is never echoed.
             .map(|stripped| sdp::apply_key_mgmt(&stripped, profile.key_mgmt.as_deref()))
+            // RFC 4566 §5.2: the room is the originator of this answer, so `o=` is the room's own
+            // and not the seat's, which the rewrite copies from the offer.
+            .map(|answer| origin.apply(&answer, transport.advertised))
     }
 }

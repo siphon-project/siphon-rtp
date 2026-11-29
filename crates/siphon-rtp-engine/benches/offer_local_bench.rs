@@ -51,6 +51,7 @@ fn write_offer(criterion: &mut Criterion) {
                     rtcp_mux_only: false,
                     advertised,
                     session_id: 1,
+                    session_version: 1,
                     codecs: &codecs,
                     events: &events,
                     keying,

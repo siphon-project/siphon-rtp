@@ -30,9 +30,10 @@ use super::answer_local::{
     WsTakeoverSecurity,
 };
 use super::dial_out::{candidate_codecs, offered_events};
+use super::local_origin::LocalOrigin;
 use super::negotiate::{
     dtls_directive, generate_tls_id, ice_directive, offered_dtls_setup, parse_codec_flags,
-    random_ssrc, same_codec, DtlsDirective, IceDirective, SourcePosture,
+    same_codec, DtlsDirective, IceDirective, SourcePosture,
 };
 use super::offer::far_address_family;
 use super::{
@@ -611,13 +612,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 return error_result("offer_local", &"keying lost between its steps (internal)");
             }
         };
+        // RFC 4566 §5.2: the offer is the engine's own description, the first of this call's session.
+        let origin = LocalOrigin::mint();
         let offer_text = sdp::local_audio_offer(&sdp::LocalOffer {
             rtp: rtp.local_addr,
             rtcp_port: rtcp.map(|endpoint| endpoint.local_addr.port()),
             rtcp_mux: shape.mux != MuxPosture::Separate,
             rtcp_mux_only: shape.mux == MuxPosture::Required,
             advertised,
-            session_id: random_ssrc(),
+            session_id: origin.session_id(),
+            session_version: origin.session_version(),
             codecs: &offered,
             events: &events,
             keying: wire_keying,
@@ -648,6 +652,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // The caller sends nothing before it has answered: silence until then is setup, not a
             // dead path (see `Call::anchored_before_answer`).
             anchored_before_answer: true,
+            origin: Some(origin),
         });
         call.local_offer = Some(LocalOfferState::Pending(Box::new(PendingLocalOffer {
             offer_sdp: offer_text.clone(),
