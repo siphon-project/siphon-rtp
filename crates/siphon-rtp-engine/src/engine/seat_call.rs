@@ -512,18 +512,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 )
             }
             PipelineKind::Seated => return refuse("the call's leg is already seated"),
-            // A DTLS party bridged to an SDES one has two keyings behind it, and a seat takes one
-            // leg's crypto: the room would be handed the DTLS leg while the peer's SDES leg is left
-            // with nothing to relay to.
-            PipelineKind::DtlsOffererTranscrypt
-            | PipelineKind::DtlsOffererTranscryptMedia
-            | PipelineKind::DtlsTranscrypt
-            | PipelineKind::DtlsTranscryptMedia => {
-                return refuse(
-                    "secure-transcrypt-seat-unsupported: a DTLS party bridged to an SDES one \
-                     cannot be seated in a conference yet",
-                )
-            }
             _ => {}
         }
         if call.fax_passthrough {
@@ -793,7 +781,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .get_mut(call_id)
                 .and_then(|mut call| call.near_secure_key.take());
             let secure = match retained {
-                Some(NearSecureKey(leg)) => Some(owned_leg(leg, None)?),
+                Some(NearSecureKey(leg)) => Some(owned_leg(leg)?),
                 None => None,
             };
             return Ok(TakenOver {
@@ -849,7 +837,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.bridge
                 .deregister(plan.peer.iter().flat_map(Leg::endpoint_ids));
             let secure = match leg_arc {
-                Some(leg) => Some(owned_leg(leg, plan.sdes.as_ref())?),
+                Some(leg) => Some(owned_leg(leg)?),
                 None => None,
             };
             return Ok(TakenOver {
@@ -873,7 +861,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 let relayed_ssrc = peer_endpoint.and_then(|peer| self.bridge.latched_ssrc(peer));
                 self.bridge.deregister(all_endpoints.iter().copied());
                 let secure = match leg_arc {
-                    Some(leg) => Some(owned_leg(leg, plan.sdes.as_ref())?),
+                    Some(leg) => Some(owned_leg(leg)?),
                     None => None,
                 };
                 Ok(TakenOver {
@@ -882,7 +870,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     relayed_ssrc,
                 })
             }
-            PipelineKind::Dtls | PipelineKind::DtlsOfferer => {
+            PipelineKind::Dtls
+            | PipelineKind::DtlsOfferer
+            | PipelineKind::DtlsOffererTranscrypt
+            | PipelineKind::DtlsTranscrypt => {
                 let dtls = self.dtls_bridge();
                 let accepted_source = dtls
                     .accepted_source(endpoint)
@@ -901,10 +892,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         relayed_ssrc: None,
                     })
                 } else {
-                    // The plain party: the DTLS side is the peer and leaves with its association.
+                    // The plain party: the DTLS side is the peer and leaves with its association. A
+                    // party keyed by SDES (a transcrypted call) takes its own leg with it, read off
+                    // the association's flow before that goes (RFC 3711 §3.3.1).
+                    let sdes_leg = peer_endpoint.and_then(|peer| dtls.plain_leg(peer));
                     self.bridge.deregister(all_endpoints.iter().copied());
+                    let secure = match (sdes_leg, plan.pipeline) {
+                        (Some(leg), _) => Some(owned_leg(leg)?),
+                        (
+                            None,
+                            PipelineKind::DtlsOffererTranscrypt | PipelineKind::DtlsTranscrypt,
+                        ) => {
+                            return Err("the transcrypted call's bridge holds no SDES leg for the \
+                                 seated party"
+                                .to_string())
+                        }
+                        (None, _) => None,
+                    };
                     Ok(TakenOver {
-                        secure: None,
+                        secure,
                         accepted_source,
                         relayed_ssrc: None,
                     })
@@ -1158,28 +1164,72 @@ fn record_seat(call: &mut super::Call, plan: &SeatPlan, seat: CallSeat) {
     call.seat = Some(seat);
 }
 
-/// The one owned copy of a leg's SRTP contexts once every other holder has let go of it. Should a
-/// holder linger, an SDES leg is rebuilt from its keys and seeded with the live rollover and replay
-/// state (RFC 3711 §3.3.1), which is the same state; a DTLS leg has no keys to rebuild from.
-fn owned_leg(
-    leg: Arc<Mutex<SecureLeg>>,
-    sdes: Option<&(CryptoAttribute, CryptoAttribute)>,
-) -> Result<SecureLeg, String> {
+/// The one owned copy of a leg's SRTP contexts. Every other holder is left with an inert leg: the
+/// contexts themselves move (master keys, rollover, replay windows, SRTCP index), never a rebuild
+/// from a snapshot, so a handler still holding a clone cannot use them beside the new owner and
+/// nothing a leg accepted is accepted again (RFC 3711 §3.3.1, §3.3.2).
+fn owned_leg(leg: Arc<Mutex<SecureLeg>>) -> Result<SecureLeg, String> {
     match Arc::try_unwrap(leg) {
         Ok(mutex) => mutex
             .into_inner()
             .map_err(|_| "the leg's SRTP contexts are poisoned".to_string()),
-        Err(shared) => {
-            let Some((local, remote)) = sdes else {
-                return Err("the leg's DTLS key is still held by another owner".to_string());
-            };
-            let rollover = shared
+        Err(shared) => super::promote::secure_release::take_leg(&shared)
+            .ok_or_else(|| "the leg's SRTP contexts could not be taken".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use siphon_rtp_srtp::sdes::CryptoSuite;
+
+    fn packet(sequence: u16) -> Vec<u8> {
+        let mut packet = vec![0x80, 0x00];
+        packet.extend_from_slice(&sequence.to_be_bytes());
+        packet.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 7]);
+        packet.extend_from_slice(&[0xAA; 20]);
+        packet
+    }
+
+    /// A handler that cloned the leg before its flows went must not make the seat rebuild it: the
+    /// live context moves, replay window and all (RFC 3711 §3.3.2), and the straggler is left inert.
+    #[test]
+    fn a_leg_still_held_by_a_straggler_is_moved_not_rebuilt() {
+        let ours = CryptoAttribute::generate(1, CryptoSuite::AesCm128HmacSha1_80).expect("key");
+        let theirs = CryptoAttribute::generate(1, CryptoSuite::AesCm128HmacSha1_80).expect("key");
+        let shared = Arc::new(Mutex::new(SecureLeg::new(&ours.key, &theirs.key)));
+        let mut peer = SecureLeg::new(&theirs.key, &ours.key);
+        let mut sealed = Vec::new();
+        peer.protect(&packet(10), &mut sealed).expect("protect");
+        let mut clear = Vec::new();
+        shared
+            .lock()
+            .expect("lock")
+            .unprotect(&sealed, &mut clear)
+            .expect("accepted once");
+        let straggler = shared.clone();
+        let mut moved = owned_leg(shared).expect("moved");
+        assert!(
+            moved.unprotect(&sealed, &mut clear).is_err(),
+            "what the leg accepted before is still a replay after the move"
+        );
+        assert!(
+            straggler
                 .lock()
-                .map_err(|_| "the leg's SRTP contexts are poisoned".to_string())?
-                .rollover_snapshot();
-            let mut rebuilt = SecureLeg::new(&local.key, &remote.key);
-            rebuilt.seed_rollover(&rollover);
-            Ok(rebuilt)
-        }
+                .expect("lock")
+                .unprotect(&sealed, &mut clear)
+                .is_err(),
+            "the straggler holds nothing live"
+        );
+        let mut fresh = Vec::new();
+        peer.protect(&packet(11), &mut fresh).expect("protect");
+        assert!(
+            straggler
+                .lock()
+                .expect("lock")
+                .unprotect(&fresh, &mut clear)
+                .is_err(),
+            "nor does it keep a live context beside the moved one"
+        );
     }
 }

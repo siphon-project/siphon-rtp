@@ -129,7 +129,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Ahead of everything this answer would change: the reversed exchange refused already, before
         // it wrote A's answer (`refuse_reversed_switch`).
         if !reversed {
-            let current = self.calls.get(call_id).map(|call| call.pipeline);
+            // A call held for a split is on its twin by the hold, not by a choice the answer is
+            // making: the answer keeps it there (`settle_held_pipeline`) and the release returns it.
+            let current = self
+                .calls
+                .get(call_id)
+                .filter(|call| call.secure_hold.is_none())
+                .map(|call| call.pipeline);
             refuse_transcrypt_switch(current, resolved)?;
         }
         let pipeline = resolve_pipeline(
@@ -162,6 +168,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 reason: "answer: ws-split-renegotiation: a DTLS re-handshake cannot be followed \
                          while a split holds the call (the parties stay isolated); send \
                          detach_ws_split first"
+                    .to_string(),
+            }));
+        }
+        if matches!(held, HeldAnswer::SwitchRefused(_)) {
+            return Err(Box::new(CmdResult::Error {
+                reason: "answer: secure-transcrypt-renegotiation-unsupported: a new DTLS \
+                         association together with the transcode twin would replace the SDES \
+                         party's leg of a held call; answer them separately"
                     .to_string(),
             }));
         }
@@ -314,6 +328,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             call.far_dtls,
             call.near_dtls.is_some(),
         );
-        refuse_transcrypt_switch(Some(call.pipeline), resolved)
+        // Held for a split, the call is on its twin by the hold (see the forward exchange).
+        let current = call.secure_hold.is_none().then_some(call.pipeline);
+        refuse_transcrypt_switch(current, resolved)
     }
 }

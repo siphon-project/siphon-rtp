@@ -943,22 +943,52 @@ async fn a_dtls_caller_toward_an_sdes_callee_is_offered_and_answered_by_the_nego
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_transcrypted_call_is_refused_a_split_and_a_seat_by_name_not_answered_ok_and_ignored() {
-    // The bridge holds the DTLS leg and the SDES leg apart, and a hold or a seat moves one leg's
-    // crypto into another owner: the call is refused, by a token the controller can match on, rather
-    // than answered `ok` with the other leg left unkeyed.
+async fn a_transcrypted_call_is_split_and_seated_not_refused_by_name() {
+    // The bridge holds the DTLS leg and the SDES leg apart; a hold moves both into the actor and a
+    // seat moves one leg's crypto to the room while the other party is released, so neither is
+    // refused for its keying any more (the end-to-end cycles are in `transcrypt_hold`).
     for (call_id, shape) in [
         (
-            "dtls-sdes-refuse-relay",
-            Shape::same_codec("dtls-sdes-refuse-relay"),
+            "dtls-sdes-split-relay",
+            Shape::same_codec("dtls-sdes-split-relay"),
         ),
         (
-            "dtls-sdes-refuse-twin",
-            Shape::transcoded("dtls-sdes-refuse-twin"),
+            "dtls-sdes-split-twin",
+            Shape::transcoded("dtls-sdes-split-twin"),
         ),
     ] {
         let mut rig = rig(shape).await;
         rig.handshake().await;
+        // The bot named here is unreachable, so the split fails at its dial with the call untouched.
+        let split = rig
+            .engine
+            .handle(
+                CLIENT,
+                Command::AttachWsSplit(siphon_rtp_proto::WsSplitAttach {
+                    call_id: call_id.into(),
+                    from_tag: "a".into(),
+                    ws_uri: "ws://127.0.0.1:9/bot".into(),
+                    sample_rate: None,
+                    offerer_profile: None,
+                    answerer_profile: None,
+                }),
+            )
+            .await;
+        match split {
+            CmdResult::Error { reason } => assert!(
+                !reason.contains("secure-transcrypt"),
+                "{call_id}: no longer refused for its keying: {reason}"
+            ),
+            other => panic!("{call_id}: an unreachable bot fails the split, got {other:?}"),
+        }
+        // The failed split changed nothing: the call still relays.
+        let packet = g711_rtp(0, 5, 0x0A0A_0A0A, 0x20);
+        let heard = if rig.kind() == PipelineKind::DtlsOffererTranscrypt {
+            rig.browser_to_desk(&packet).await
+        } else {
+            packet.clone()
+        };
+        assert_eq!(heard.len(), packet.len(), "{call_id}: media still flows");
         let seat = rig
             .engine
             .handle(
@@ -972,44 +1002,11 @@ async fn a_transcrypted_call_is_refused_a_split_and_a_seat_by_name_not_answered_
                 },
             )
             .await;
-        match seat {
-            CmdResult::Error { reason } => assert!(
-                reason.contains("secure-transcrypt-seat-unsupported"),
-                "{call_id}: {reason}"
-            ),
-            other => panic!("{call_id}: a seat must be refused, got {other:?}"),
-        }
-        {
-            let split = rig
-                .engine
-                .handle(
-                    CLIENT,
-                    Command::AttachWsSplit(siphon_rtp_proto::WsSplitAttach {
-                        call_id: call_id.into(),
-                        from_tag: "a".into(),
-                        ws_uri: "ws://127.0.0.1:9/bot".into(),
-                        sample_rate: None,
-                        offerer_profile: None,
-                        answerer_profile: None,
-                    }),
-                )
-                .await;
-            match split {
-                CmdResult::Error { reason } => assert!(
-                    reason.contains("secure-transcrypt-hold-unsupported"),
-                    "{call_id}: {reason}"
-                ),
-                other => panic!("{call_id}: a split must be refused, got {other:?}"),
-            }
-        }
-        // The refusal changed nothing: the call still relays.
-        let packet = g711_rtp(0, 5, 0x0A0A_0A0A, 0x20);
-        let heard = if rig.kind() == PipelineKind::DtlsOffererTranscrypt {
-            rig.browser_to_desk(&packet).await
-        } else {
-            packet.clone()
-        };
-        assert_eq!(heard.len(), packet.len(), "{call_id}: media still flows");
+        assert!(
+            matches!(seat, CmdResult::Ok { .. }),
+            "{call_id}: the browser's leg is seated: {seat:?}"
+        );
+        assert_eq!(rig.kind(), PipelineKind::Seated, "{call_id}");
     }
 }
 
