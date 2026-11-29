@@ -125,6 +125,7 @@ pub struct TurnMetrics {
     allocations: [AtomicU64; 3],
     relayed_bytes: [AtomicU64; 2],
     refused: [AtomicU64; 5],
+    cluster_relayed_packets: [AtomicU64; 2],
 }
 
 impl TurnMetrics {
@@ -157,6 +158,11 @@ impl TurnMetrics {
         self.relayed_bytes[direction.index()].fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
+    /// One datagram was relayed to (`ClientToPeer`) or from (`PeerToClient`) another cluster node.
+    pub(crate) fn cluster_relayed(&self, direction: RelayDirection) {
+        self.cluster_relayed_packets[direction.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
     /// A request was refused, or a packet dropped, for `reason`.
     pub(crate) fn refused(&self, reason: RefusalReason) {
         self.refused[reason.index()].fetch_add(1, Ordering::Relaxed);
@@ -180,6 +186,10 @@ impl TurnMetrics {
                 read(&self.refused[3]),
                 read(&self.refused[4]),
             ],
+            cluster_relayed_packets: [
+                read(&self.cluster_relayed_packets[0]),
+                read(&self.cluster_relayed_packets[1]),
+            ],
         }
     }
 }
@@ -190,6 +200,7 @@ pub struct TurnMetricsSnapshot {
     allocations: [u64; 3],
     relayed_bytes: [u64; 2],
     refused: [u64; 5],
+    cluster_relayed_packets: [u64; 2],
 }
 
 impl TurnMetricsSnapshot {
@@ -203,6 +214,13 @@ impl TurnMetricsSnapshot {
     #[must_use]
     pub fn relayed_bytes(&self, direction: RelayDirection) -> u64 {
         self.relayed_bytes[direction.index()]
+    }
+
+    /// Datagrams relayed to another cluster node (`ClientToPeer`) or from one (`PeerToClient`)
+    /// since start.
+    #[must_use]
+    pub fn cluster_relayed_packets(&self, direction: RelayDirection) -> u64 {
+        self.cluster_relayed_packets[direction.index()]
     }
 
     /// Requests refused and packets dropped for `reason` since start.
@@ -249,6 +267,23 @@ mod tests {
         assert_eq!(snapshot.refused(RefusalReason::PeerDenied), 2);
         assert_eq!(snapshot.refused(RefusalReason::Unauthorized), 0);
         assert_eq!(snapshot.refused(RefusalReason::StaleNonce), 0);
+    }
+
+    #[test]
+    fn cluster_relayed_packets_count_per_direction() {
+        let metrics = TurnMetrics::default();
+        metrics.cluster_relayed(RelayDirection::ClientToPeer);
+        metrics.cluster_relayed(RelayDirection::ClientToPeer);
+        metrics.cluster_relayed(RelayDirection::PeerToClient);
+        let snapshot = metrics.snapshot();
+        assert_eq!(
+            snapshot.cluster_relayed_packets(RelayDirection::ClientToPeer),
+            2
+        );
+        assert_eq!(
+            snapshot.cluster_relayed_packets(RelayDirection::PeerToClient),
+            1
+        );
     }
 
     #[test]

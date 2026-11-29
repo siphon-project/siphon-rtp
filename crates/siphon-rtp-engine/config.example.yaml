@@ -356,6 +356,17 @@ control: "127.0.0.1:8080"
 # never honoured. A /0 block is refused. Needs turn_tcp or turn_tls. Default: none.
 # turn_proxy_protocol_from: ["192.0.2.0/24"]
 
+# The other nodes of a cluster whose media the TURN server may also relay to (CLI:
+# --turn-cluster-peers, comma-separated; env SIPHON_RTP_TURN_CLUSTER_PEERS is the fallback). For one
+# TURNS name that resolves to every node: a browser's allocation can land on a node that does not
+# hold its call's media. Only with turn_peers own-media (the denylist refuses the combination).
+# Each entry is <IP or CIDR>[:<port-min>-<port-max>]; IPv6 with a range takes brackets. An entry
+# without a range covers this node's media range (port_min / port_max), and startup is refused when
+# neither is set: an entry never means every port. A CIDR may be no wider than an IPv4 /16 or an
+# IPv6 /48. The addresses must be the ones the browsers' candidates target, the nodes' advertised
+# media addresses. This node's own entry may be in the list.
+# turn_cluster_peers: ["198.51.100.20", "198.51.100.21:30000-40000", "[2001:db8::20]:30000-40000"]
+
 # Public IP to advertise in XOR-RELAYED-ADDRESS when the relay socket's bound IP is not the
 # reachable one, e.g. a NAT'd host (CLI: --turn-relay-ip). Defaults to the datapath-assigned address.
 # turn_relay_ip: "203.0.113.7"

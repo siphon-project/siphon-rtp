@@ -263,6 +263,8 @@ pub struct FileConfig {
     pub turn_proxy_protocol_from: Option<Vec<String>>,
     /// Let the TURN server relay to loopback and private peers (`--turn-permit-private-peers`).
     pub turn_permit_private_peers: Option<bool>,
+    /// The other cluster nodes' media the TURN server may also relay to (`--turn-cluster-peers`).
+    pub turn_cluster_peers: Option<Vec<String>>,
     /// Bound on a WebSocket dial (connect, TLS and upgrade), milliseconds
     /// (`--ws-connect-timeout-ms`).
     pub ws_connect_timeout_ms: Option<u64>,
@@ -409,6 +411,15 @@ pub fn resolve_optional<T>(cli_value: Option<T>, file_value: Option<T>) -> Optio
     cli_value.or(file_value)
 }
 
+/// Resolve a repeatable list flag: a non-empty CLI list wins, else the file's list, else empty.
+pub fn resolve_list<T>(cli_values: Vec<T>, file_values: Option<Vec<T>>) -> Vec<T> {
+    if cli_values.is_empty() {
+        file_values.unwrap_or_default()
+    } else {
+        cli_values
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,6 +554,31 @@ mod tests {
                 "2001:db8::/32".to_string()
             ])
         );
+    }
+
+    #[test]
+    fn a_list_flag_wins_over_the_file_which_wins_over_empty() {
+        let cli = vec!["a".to_string()];
+        let file = Some(vec!["b".to_string()]);
+        assert_eq!(resolve_list(cli.clone(), file.clone()), cli);
+        assert_eq!(resolve_list(Vec::new(), file), vec!["b".to_string()]);
+        assert!(resolve_list::<String>(Vec::new(), None).is_empty());
+    }
+
+    #[test]
+    fn deserializes_the_turn_cluster_peers_key_as_a_list() {
+        let config = FileConfig::parse_yaml(
+            "turn_cluster_peers: [\"198.51.100.20\", \"[2001:db8::21]:30000-40000\"]\n",
+        )
+        .expect("list");
+        assert_eq!(
+            config.turn_cluster_peers,
+            Some(vec![
+                "198.51.100.20".to_string(),
+                "[2001:db8::21]:30000-40000".to_string()
+            ])
+        );
+        assert!(FileConfig::parse_yaml("turn_cluster_peers: \"198.51.100.20\"\n").is_err());
     }
 
     #[test]
