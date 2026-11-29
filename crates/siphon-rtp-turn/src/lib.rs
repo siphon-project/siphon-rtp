@@ -38,6 +38,7 @@ mod fastpath;
 mod manager;
 mod metrics;
 mod peer_policy;
+pub mod proxy_protocol;
 mod server;
 pub mod tls;
 
@@ -45,6 +46,7 @@ pub use credentials::{CredentialVerifier, NonceFactory};
 pub use fastpath::{ChannelRoute, NoFastPath, TurnFastPath};
 pub use manager::AllocationManager;
 pub use metrics::{RefusalReason, RelayDirection, TurnMetrics, TurnMetricsSnapshot};
+pub use proxy_protocol::{ProxyNetworkError, ProxyNetworks};
 
 use manager::Message;
 
@@ -70,6 +72,12 @@ pub struct FiveTuple {
     pub server: SocketAddr,
     /// The client→server transport protocol.
     pub transport: TransportProtocol,
+    /// Which stream connection this is: 0 for UDP, a process-unique number for every TCP or TLS
+    /// connection. A stream allocation belongs to its connection and to no other, whatever address
+    /// the connection claims (a PROXY protocol header is the proxy's word, and a closed
+    /// connection's address can be reused), so two connections never share or reach each other's
+    /// allocation (RFC 8656 §5: the allocation is bound to the transport it was made over).
+    pub connection: u64,
 }
 
 /// How the server writes back to a client — transport-agnostic so the allocation actor is unit-
@@ -355,6 +363,14 @@ pub struct TurnConfig {
     /// The host's own live media endpoints, the one exemption to [`denied_peers`](Self::denied_peers)
     /// (see [`OwnMediaEndpoints`]). `None` keeps the denylist exactly as configured.
     pub own_media_endpoints: Option<Arc<dyn OwnMediaEndpoints>>,
+    /// Networks whose TCP and TLS connections must open with a PROXY protocol v1 or v2 header
+    /// carrying the client's address (a TLS-terminating proxy in front). Empty (the default) expects
+    /// no header from anyone; a header from a source outside these networks is never honoured.
+    pub proxy_protocol_from: ProxyNetworks,
+    /// How many connections from [`proxy_protocol_from`](Self::proxy_protocol_from) networks may be
+    /// waiting for their PROXY protocol header at once; one more is closed at once and counted
+    /// `proxy_protocol`. Each costs a socket and a task for up to 5 seconds.
+    pub max_pending_proxy_headers: usize,
     /// Whether to append FINGERPRINT to responses (harmless; some clients expect it).
     pub include_fingerprint: bool,
 }
@@ -378,6 +394,8 @@ impl TurnConfig {
             peer_mode: PeerMode::Denylist,
             denied_peers: PeerIpPolicy::default(),
             own_media_endpoints: None,
+            proxy_protocol_from: ProxyNetworks::default(),
+            max_pending_proxy_headers: 1024,
             include_fingerprint: true,
         }
     }
@@ -406,6 +424,8 @@ pub enum TurnError {
 pub struct Turn {
     pub(crate) client_tx: flume::Sender<Message>,
     metrics: Arc<TurnMetrics>,
+    proxy_networks: Arc<ProxyNetworks>,
+    pending_headers: Arc<tokio::sync::Semaphore>,
 }
 
 impl Turn {
@@ -468,10 +488,15 @@ impl Turn {
         getrandom::fill(&mut nonce_secret).map_err(|e| TurnError::Entropy(e.to_string()))?;
         let nonce = NonceFactory::new(nonce_secret, config.nonce_lifetime);
 
+        let config_proxy_networks = config.proxy_protocol_from.clone();
+        let pending_headers = Arc::new(tokio::sync::Semaphore::new(
+            config.max_pending_proxy_headers,
+        ));
         let (client_tx, client_rx) = flume::bounded::<Message>(2048);
         let manager =
             AllocationManager::new(datapath.clone(), config, unix_clock, nonce, fast_path);
         let metrics = manager.metrics();
+        let proxy_networks = Arc::new(config_proxy_networks);
         tokio::spawn(manager.run(client_rx));
 
         // Drain redirected peer datagrams into the allocation actor. Drop-newest on a full mailbox —
@@ -490,7 +515,12 @@ impl Turn {
             }
         });
 
-        Ok(Self { client_tx, metrics })
+        Ok(Self {
+            client_tx,
+            metrics,
+            proxy_networks,
+            pending_headers,
+        })
     }
 
     /// Serve TURN over UDP on `socket` (the `turn:` UDP front door) until the socket errors. All UDP
@@ -501,7 +531,7 @@ impl Turn {
 
     /// Serve TURN over TCP (`turn:` on TCP, RFC 6062 client↔server framing) on `listener`.
     pub async fn serve_tcp(&self, listener: TcpListener) -> std::io::Result<()> {
-        server::serve_tcp(self.client_tx.clone(), listener).await
+        server::serve_tcp(self.stream_context(), listener).await
     }
 
     /// Serve TURN over TLS (`turns:`) on `listener`, completing a rustls handshake per connection with
@@ -511,7 +541,16 @@ impl Turn {
         listener: TcpListener,
         acceptor: TlsAcceptor,
     ) -> std::io::Result<()> {
-        server::serve_tls(self.client_tx.clone(), listener, acceptor).await
+        server::serve_tls(self.stream_context(), listener, acceptor).await
+    }
+
+    fn stream_context(&self) -> server::StreamContext {
+        server::StreamContext {
+            client_tx: self.client_tx.clone(),
+            proxy_networks: self.proxy_networks.clone(),
+            metrics: self.metrics.clone(),
+            pending_headers: self.pending_headers.clone(),
+        }
     }
 
     /// The server's live counters (allocations per client transport, relayed bytes, refusals), for

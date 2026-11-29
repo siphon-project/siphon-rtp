@@ -53,15 +53,19 @@ pub enum RefusalReason {
     /// 403 Forbidden for a peer the denylist refuses (RFC 8656 §9.2, §11.2, §21), and every relayed
     /// packet dropped for the same reason.
     PeerDenied,
+    /// A connection from a trusted proxy that did not open with a valid PROXY protocol header
+    /// (missing, malformed, truncated or late), closed before any TURN byte was read.
+    ProxyProtocol,
 }
 
 impl RefusalReason {
     /// Every reason, in the order [`TurnMetricsSnapshot`] reports them.
-    pub const ALL: [RefusalReason; 4] = [
+    pub const ALL: [RefusalReason; 5] = [
         RefusalReason::Unauthorized,
         RefusalReason::StaleNonce,
         RefusalReason::Quota,
         RefusalReason::PeerDenied,
+        RefusalReason::ProxyProtocol,
     ];
 
     /// The metric label value.
@@ -72,6 +76,7 @@ impl RefusalReason {
             RefusalReason::StaleNonce => "stale_nonce",
             RefusalReason::Quota => "quota",
             RefusalReason::PeerDenied => "peer_denied",
+            RefusalReason::ProxyProtocol => "proxy_protocol",
         }
     }
 
@@ -81,6 +86,7 @@ impl RefusalReason {
             RefusalReason::StaleNonce => 1,
             RefusalReason::Quota => 2,
             RefusalReason::PeerDenied => 3,
+            RefusalReason::ProxyProtocol => 4,
         }
     }
 }
@@ -118,7 +124,7 @@ impl TransportProtocol {
 pub struct TurnMetrics {
     allocations: [AtomicU64; 3],
     relayed_bytes: [AtomicU64; 2],
-    refused: [AtomicU64; 4],
+    refused: [AtomicU64; 5],
 }
 
 impl TurnMetrics {
@@ -172,6 +178,7 @@ impl TurnMetrics {
                 read(&self.refused[1]),
                 read(&self.refused[2]),
                 read(&self.refused[3]),
+                read(&self.refused[4]),
             ],
         }
     }
@@ -182,7 +189,7 @@ impl TurnMetrics {
 pub struct TurnMetricsSnapshot {
     allocations: [u64; 3],
     relayed_bytes: [u64; 2],
-    refused: [u64; 4],
+    refused: [u64; 5],
 }
 
 impl TurnMetricsSnapshot {
@@ -253,7 +260,13 @@ mod tests {
         let reasons: Vec<_> = RefusalReason::ALL.iter().map(|r| r.label()).collect();
         assert_eq!(
             reasons,
-            ["unauthorized", "stale_nonce", "quota", "peer_denied"]
+            [
+                "unauthorized",
+                "stale_nonce",
+                "quota",
+                "peer_denied",
+                "proxy_protocol"
+            ]
         );
         // Every index is distinct and in range, so no two labels share a counter.
         for (position, transport) in TransportProtocol::ALL.iter().enumerate() {
