@@ -1139,6 +1139,37 @@ mod tests {
     }
 
     #[test]
+    fn responder_ignores_a_use_candidate_spliced_after_message_integrity() {
+        // RFC 8489 §14.5: a captured plain consent check with USE-CANDIDATE and PRIORITY appended
+        // after MESSAGE-INTEGRITY still passes the HMAC, but must not nominate (RTPBleed class).
+        let config = responder_config();
+        let mut forged =
+            siphon_rtp_stun::MessageBuilder::new(siphon_rtp_stun::BINDING_REQUEST, &[4u8; 12])
+                .attribute(
+                    0x0006,
+                    format!("{}:peerUfrag", config.local_ufrag).as_bytes(),
+                )
+                .finish(Some(config.local_pwd.as_bytes()), false);
+        forged.extend_from_slice(&[0x00, 0x24, 0x00, 0x04, 0xFF, 0xFF, 0xFF, 0xFF]);
+        forged.extend_from_slice(&[0x00, 0x25, 0x00, 0x00]);
+        let length = (forged.len() - 20) as u16;
+        forged[2..4].copy_from_slice(&length.to_be_bytes());
+        assert!(siphon_rtp_stun::verify_message_integrity(
+            &forged,
+            config.local_pwd.as_bytes()
+        ));
+        let StunCheckOutcome::Respond { nomination, .. } =
+            respond_to_stun_check(&forged, &config, responder_peer())
+        else {
+            panic!("the authenticated part of the check is still answered");
+        };
+        assert_eq!(
+            nomination, None,
+            "unauthenticated USE-CANDIDATE nominates nothing"
+        );
+    }
+
+    #[test]
     fn a_nomination_supersedes_nothing_lower_and_everything_equal_or_higher() {
         // RFC 8445 §8.1.1: the highest-priority nominated pair wins; equal may move (aggressive
         // nomination re-nominates on every check).

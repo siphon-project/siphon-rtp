@@ -332,6 +332,10 @@ Latch state machine, per direction:
 ### Layer 4 — ICE supersedes blind latching where offered
 When SDP carries ICE, **connectivity checks replace latching** as the address-learning mechanism.
 
+The STUN parser ignores every attribute after `MESSAGE-INTEGRITY` except `MESSAGE-INTEGRITY-SHA256` and
+`FINGERPRINT`, and everything after `FINGERPRINT` (RFC 8489 §14.5, §14.7): the HMAC covers only the
+bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check can never nominate.
+
 > **Status (responder landed):** the **STUN codec** (`siphon-rtp-stun` — pure Rust, hand-rolled
 > SHA-1 / HMAC / CRC-32, validated against the SHA-1, HMAC (RFC 2202), and CRC-32 known-answer
 > vectors) **plus the datapath connectivity-check responder**: on an ICE endpoint
@@ -2492,6 +2496,9 @@ relay address and forwards traffic between that address and arbitrary peers — 
 construction, **the open-relay / reflection primitive the rest of this document defends against**.
 The same discipline applies: authenticate before relaying, gate every packet, never forward into the
 void, and bound the resources.
+
+Requests are read through the same STUN parser, so attributes spliced after `MESSAGE-INTEGRITY` (a
+`LIFETIME` or `XOR-PEER-ADDRESS` on a captured Allocate or Refresh) are ignored, never acted on.
 
 ### 11.1 Relay model
 - **Standalone listeners, shared relay pool.** Clients reach the server directly on its own ports

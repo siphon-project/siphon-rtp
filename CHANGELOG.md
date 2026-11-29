@@ -22,6 +22,15 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   now `info` and carry the client address, transport and quota in force.
 ### Fixed
 
+- **STUN attributes after `MESSAGE-INTEGRITY` are ignored (security).** The HMAC covers only the
+  bytes up to the integrity attribute, but the parser exposed attributes after it, so a captured
+  authenticated request with extra attributes appended (e.g. `USE-CANDIDATE`, `PRIORITY`, TURN
+  `LIFETIME` or `XOR-PEER-ADDRESS`) was acted on by the ICE-lite responder, the full ICE agent and the
+  TURN server. RFC 8489 §14.5 and §14.7: everything after `MESSAGE-INTEGRITY` other than
+  `MESSAGE-INTEGRITY-SHA256` and `FINGERPRINT`, and everything after `FINGERPRINT`, is dropped at
+  parse time. MESSAGE-INTEGRITY verification uses the same boundary, a present `FINGERPRINT` must
+  match its CRC-32 or the message is dropped (RFC 8489 §14.7), and a TURN Allocate without a
+  `REQUESTED-TRANSPORT` is answered 400 instead of 442.
 - **A locally answered call carries the engine's own `o=`.** `answer_local` wrote its answer by
   rewriting the offer, so the answer named the caller as its originator (same username, `sess-id` and
   `sess-version`, the caller's address under `replace: [origin]`). RFC 4566 §5.2 makes `o=` the
