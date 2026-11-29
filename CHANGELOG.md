@@ -7,7 +7,7 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
-## [0.30.1] — 2026-11-28
+## [0.30.2] — 2026-11-29
 
 ### Added
 
@@ -20,6 +20,30 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   RTCP on a port of its own is carried, the callee may sit behind ICE, and the same limits as the
   DTLS-caller bridge apply (video declined, hold, split and seat refused by name, a switch between
   the bridge and its twin refused before anything changes).
+
+### Changed
+
+- **The built-in TURN server relays only to this node's own media by default (`--turn-peers`,
+  `turn_peers`, `SIPHON_RTP_TURN_PEERS`).** It used to allow every public peer, so one valid
+  credential made the node a UDP relay and reflector for any host on the internet (RFC 8656 §21),
+  and a browser holds a credential by construction. In the new default, `own-media`,
+  CreatePermission and ChannelBind toward a peer whose IP does not host this node's media get 403
+  Forbidden (RFC 8656 §9.2, §11.2, counted `siphon_rtp_turn_refused_total{reason="peer_denied"}`),
+  and every relayed datagram, Send indication, ChannelData and peer to client, must reach or come
+  from a live media endpoint, or it is dropped and counted. A permission names an IP only
+  (RFC 8656 §9), so that per-packet check is what holds. **Behaviour change:** an operator who ran
+  the built-in TURN server as a general-purpose relay sets `turn_peers: denylist` for the old
+  behaviour (it logs a warning). `--turn-permit-private-peers` only widens the denylist, so it now
+  needs `--turn-peers denylist` and is a fatal startup error beside `own-media`.
+  A media socket bound to a wildcard address counts as the node's media on each address the engine
+  advertises for it (and only there), so a `0.0.0.0` deployment is not locked out.
+  Own-media covers the engine's bound and advertised media addresses only; server-reflexive and
+  externally relayed candidates are deliberately not reachable through the built-in relay (RFC 8656
+  §21).
+
+## [0.30.1] — 2026-11-28
+
+### Added
 
 - **A DTLS-SRTP caller toward an SDES-SRTP callee is bridged.** A browser (`UDP/TLS/RTP/SAVPF`,
   RFC 5764) calling a desk phone that must stay on `RTP/SAVP` (RFC 4568) was refused with
@@ -47,24 +71,6 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   it. Zero is refused.
 
 ### Changed
-
-- **The built-in TURN server relays only to this node's own media by default (`--turn-peers`,
-  `turn_peers`, `SIPHON_RTP_TURN_PEERS`).** It used to allow every public peer, so one valid
-  credential made the node a UDP relay and reflector for any host on the internet (RFC 8656 §21),
-  and a browser holds a credential by construction. In the new default, `own-media`,
-  CreatePermission and ChannelBind toward a peer whose IP does not host this node's media get 403
-  Forbidden (RFC 8656 §9.2, §11.2, counted `siphon_rtp_turn_refused_total{reason="peer_denied"}`),
-  and every relayed datagram, Send indication, ChannelData and peer to client, must reach or come
-  from a live media endpoint, or it is dropped and counted. A permission names an IP only
-  (RFC 8656 §9), so that per-packet check is what holds. **Behaviour change:** an operator who ran
-  the built-in TURN server as a general-purpose relay sets `turn_peers: denylist` for the old
-  behaviour (it logs a warning). `--turn-permit-private-peers` only widens the denylist, so it now
-  needs `--turn-peers denylist` and is a fatal startup error beside `own-media`.
-  A media socket bound to a wildcard address counts as the node's media on each address the engine
-  advertises for it (and only there), so a `0.0.0.0` deployment is not locked out.
-  Own-media covers the engine's bound and advertised media addresses only; server-reflexive and
-  externally relayed candidates are deliberately not reachable through the built-in relay (RFC 8656
-  §21).
 
 - **The userspace relay receives on its own threads instead of a Tokio task per socket.** Each relay
   thread waits on a level-triggered epoll over its share of the media sockets, reads one datagram per
