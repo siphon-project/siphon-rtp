@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use siphon_rtp_datapath::pktinfo::{self, Received};
 use siphon_rtp_stun::turn;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -32,11 +33,19 @@ pub(crate) async fn serve_udp(
     client_tx: flume::Sender<Message>,
     socket: UdpSocket,
 ) -> std::io::Result<()> {
+    // RFC 8489 §6.3: a response is sent from the transport address the request was received on. A
+    // wildcard-bound socket would otherwise answer from whatever source the routing table prefers,
+    // which the client discards when it differs from the address it asked.
+    pktinfo::enable(&socket)?;
     let socket = Arc::new(socket);
     let server = socket.local_addr()?;
     let mut buffer = vec![0u8; MAX_DATAGRAM];
     loop {
-        let (len, client) = socket.recv_from(&mut buffer).await?;
+        let Received {
+            length: len,
+            source: client,
+            local,
+        } = pktinfo::recv_from(&socket, &mut buffer).await?;
         let message = Message::Client {
             five_tuple: FiveTuple {
                 client,
@@ -47,6 +56,7 @@ pub(crate) async fn serve_udp(
             transport: ClientTransport::Udp {
                 socket: socket.clone(),
                 peer: client,
+                local,
             },
             datagram: Bytes::copy_from_slice(&buffer[..len]),
         };

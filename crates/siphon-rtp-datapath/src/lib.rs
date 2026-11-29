@@ -24,6 +24,7 @@ use bytes::Bytes;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 pub mod dscp;
+pub mod pktinfo;
 pub mod udp;
 mod udp_relay;
 
