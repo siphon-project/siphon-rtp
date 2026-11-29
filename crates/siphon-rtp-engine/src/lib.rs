@@ -55,6 +55,7 @@ pub mod srtcp_ledger;
 pub mod srtp_bridge;
 pub mod text_pipeline;
 pub mod turn_client_settings;
+pub mod turn_limits;
 pub mod turn_server;
 pub mod udptl_pipeline;
 pub mod video_injector;

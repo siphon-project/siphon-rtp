@@ -1165,6 +1165,7 @@ mod tests {
             "siphon_rtp_turn_refused_total{reason=\"quota\"} 0\n",
             "siphon_rtp_turn_refused_total{reason=\"peer_denied\"} 0\n",
             "siphon_rtp_turn_refused_total{reason=\"proxy_protocol\"} 0\n",
+            "siphon_rtp_turn_refused_total{reason=\"byte_cap\"} 0\n",
             "# HELP siphon_rtp_turn_cluster_relayed_packets_total ",
             "# TYPE siphon_rtp_turn_cluster_relayed_packets_total counter\n",
             "siphon_rtp_turn_cluster_relayed_packets_total{direction=\"to_peer\"} 0\n",

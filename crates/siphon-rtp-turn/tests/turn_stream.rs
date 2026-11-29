@@ -47,9 +47,13 @@ struct Server {
 }
 
 async fn start(transport: Listener) -> (Server, SocketAddr) {
+    start_with(transport, config()).await
+}
+
+async fn start_with(transport: Listener, config: TurnConfig) -> (Server, SocketAddr) {
     let datapath = UdpLoopbackDatapath::new();
     let clock = Arc::new(FixedUnixClock::new(1_000));
-    let turn = Turn::spawn(Arc::new(datapath.clone()), config(), clock).expect("spawn");
+    let turn = Turn::spawn(Arc::new(datapath.clone()), config, clock).expect("spawn");
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let serving = turn.clone();
@@ -254,6 +258,109 @@ async fn turn_over_tls_relays_both_ways() {
     let mut stream = connector.connect(domain, tcp).await.expect("tls handshake");
     drive_session(&mut stream, &peer, peer_addr).await;
     assert_allocation_counted_under(&server, TransportProtocol::Tls);
+}
+
+/// Challenge then Allocate over `stream`; the Allocate's response.
+async fn allocate_over<S>(stream: &mut S) -> stun::StunMessage
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let challenge = request(stream, &allocate_unauth()).await;
+    let nonce = turn::nonce(&challenge).expect("nonce").to_vec();
+    let key = rest_key();
+    let allocate = authed(turn::METHOD_ALLOCATE, &[1u8; 12], &nonce)
+        .attribute(
+            turn::ATTR_REQUESTED_TRANSPORT,
+            &turn::requested_transport_value(turn::TRANSPORT_UDP),
+        )
+        .finish(Some(&key[..]), true);
+    request(stream, &allocate).await
+}
+
+/// Every quota at 1: any slot a closed connection leaks refuses the next allocation with 486.
+fn single_slot_config() -> TurnConfig {
+    let mut config = config();
+    config.max_allocations = Some(1);
+    config.max_allocations_per_user = 1;
+    config.max_allocations_per_client = Some(1);
+    config
+}
+
+/// Wait until the allocation gauge for `transport` reads `expected`.
+async fn gauge_settles(server: &Server, transport: TransportProtocol, expected: u64) -> bool {
+    for _ in 0..100 {
+        if server.turn.metrics().snapshot().allocations(transport) == expected {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_a_tcp_connection_frees_its_allocation_and_every_quota_slot() {
+    // RFC 8656 §5: the 5-tuple identifies the allocation, and a TCP 5-tuple cannot recur once the
+    // connection is gone, so the allocation is unusable and its slots must be reclaimed at close.
+    let (server, addr) = start_with(Listener::Tcp, single_slot_config()).await;
+    let mut first = TcpStream::connect(addr).await.expect("connect");
+    let response = allocate_over(&mut first).await;
+    assert_eq!(turn::class_of(response.message_type), turn::CLASS_SUCCESS);
+    assert_eq!(server.turn.allocation_count().await, 1);
+    drop(first);
+
+    assert!(gauge_settles(&server, TransportProtocol::Tcp, 0).await);
+    assert_eq!(server.turn.allocation_count().await, 0);
+    let mut second = TcpStream::connect(addr).await.expect("reconnect");
+    let response = allocate_over(&mut second).await;
+    assert_eq!(turn::class_of(response.message_type), turn::CLASS_SUCCESS);
+    assert_eq!(
+        server
+            .turn
+            .metrics()
+            .snapshot()
+            .allocations(TransportProtocol::Tcp),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_a_tls_connection_frees_its_allocation_and_every_quota_slot() {
+    let (acceptor, connector) = tls_pair();
+    let (server, addr) = start_with(Listener::Tls(acceptor), single_slot_config()).await;
+    let connect = || async {
+        let tcp = TcpStream::connect(addr).await.expect("connect tcp");
+        let domain = ServerName::try_from("localhost").expect("server name");
+        connector.connect(domain, tcp).await.expect("tls handshake")
+    };
+    let mut first = connect().await;
+    let response = allocate_over(&mut first).await;
+    assert_eq!(turn::class_of(response.message_type), turn::CLASS_SUCCESS);
+    drop(first);
+
+    assert!(gauge_settles(&server, TransportProtocol::Tls, 0).await);
+    assert_eq!(server.turn.allocation_count().await, 0);
+    let mut second = connect().await;
+    let response = allocate_over(&mut second).await;
+    assert_eq!(turn::class_of(response.message_type), turn::CLASS_SUCCESS);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_one_connection_leaves_another_clients_allocation_alone() {
+    let (server, addr) = start(Listener::Tcp).await;
+    let mut keeper = TcpStream::connect(addr).await.expect("connect");
+    assert_eq!(
+        turn::class_of(allocate_over(&mut keeper).await.message_type),
+        turn::CLASS_SUCCESS
+    );
+    let mut leaver = TcpStream::connect(addr).await.expect("connect");
+    assert_eq!(
+        turn::class_of(allocate_over(&mut leaver).await.message_type),
+        turn::CLASS_SUCCESS
+    );
+    assert_eq!(server.turn.allocation_count().await, 2);
+    drop(leaver);
+    assert!(gauge_settles(&server, TransportProtocol::Tcp, 1).await);
+    assert_eq!(server.turn.allocation_count().await, 1);
 }
 
 /// The one allocation of `drive_session` is on the gauge of the transport its client used, and of

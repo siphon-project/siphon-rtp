@@ -277,6 +277,16 @@ pub struct FileConfig {
     pub turn_permit_private_peers: Option<bool>,
     /// The other cluster nodes' media the TURN server may also relay to (`--turn-cluster-peers`).
     pub turn_cluster_peers: Option<Vec<String>>,
+    /// Most allocations one TURN credential holds (`--turn-max-allocations-per-credential`).
+    pub turn_max_allocations_per_credential: Option<usize>,
+    /// Most allocations on the TURN server as a whole (`--turn-max-allocations`).
+    pub turn_max_allocations: Option<usize>,
+    /// Most allocations one client source IP holds (`--turn-max-allocations-per-client`).
+    pub turn_max_allocations_per_client: Option<usize>,
+    /// Longest TURN allocation lifetime granted, seconds (`--turn-max-lifetime`).
+    pub turn_max_lifetime: Option<u32>,
+    /// Most bytes one TURN allocation may relay (`--turn-max-bytes-per-allocation`).
+    pub turn_max_bytes_per_allocation: Option<u64>,
     /// Bound on a WebSocket dial (connect, TLS and upgrade), milliseconds
     /// (`--ws-connect-timeout-ms`).
     pub ws_connect_timeout_ms: Option<u64>,
@@ -626,6 +636,33 @@ mod tests {
         let own_media = FileConfig::parse_yaml("turn_peers: own-media\n").expect("own-media");
         assert_eq!(own_media.turn_peers, Some(TurnPeers::OwnMedia));
         assert!(FileConfig::parse_yaml("turn_peers: open\n").is_err());
+    }
+
+    /// The five TURN limit keys parse in both formats, and a negative or fractional one does not.
+    #[test]
+    fn deserializes_the_turn_limit_keys() {
+        let from_yaml = FileConfig::parse_yaml(concat!(
+            "turn_max_allocations_per_credential: 3\n",
+            "turn_max_allocations: 100\n",
+            "turn_max_allocations_per_client: 5\n",
+            "turn_max_lifetime: 1200\n",
+            "turn_max_bytes_per_allocation: 1048576\n",
+        ))
+        .expect("yaml");
+        let from_toml = FileConfig::parse_toml(concat!(
+            "turn_max_allocations_per_credential = 3\n",
+            "turn_max_allocations = 100\n",
+            "turn_max_allocations_per_client = 5\n",
+            "turn_max_lifetime = 1200\n",
+            "turn_max_bytes_per_allocation = 1048576\n",
+        ))
+        .expect("toml");
+        assert_eq!(from_yaml, from_toml);
+        assert_eq!(from_yaml.turn_max_allocations, Some(100));
+        assert_eq!(from_yaml.turn_max_lifetime, Some(1200));
+        assert_eq!(from_yaml.turn_max_bytes_per_allocation, Some(1_048_576));
+        assert!(FileConfig::parse_yaml("turn_max_allocations: -1\n").is_err());
+        assert!(FileConfig::parse_yaml("turn_max_lifetime: 1.5\n").is_err());
     }
 
     /// The TURN client keys parse, including the repeatable server list.
