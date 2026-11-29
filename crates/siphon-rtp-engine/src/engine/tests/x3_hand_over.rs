@@ -359,11 +359,20 @@ async fn a_detach_in_the_real_gap_ends_only_the_withdrawn_warrant_and_the_other_
         arrival: 0,
         data: bytes::Bytes::from(packet.clone()),
     });
-    let delivered = tokio::time::timeout(Duration::from_secs(5), kept.packets.recv_async())
-        .await
-        .expect("the carried warrant keeps delivering")
-        .expect("open");
-    assert_eq!(delivered.payload, packet);
+    // The replacement's own egress (its idle frames toward the party) is intercepted too, and it can
+    // reach the delivery before or after the packet dispatched above, so the test waits for that packet
+    // rather than taking whatever comes first.
+    let carried = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let delivered = kept.packets.recv_async().await.expect("open");
+            if delivered.payload == packet {
+                break delivered;
+            }
+        }
+    })
+    .await
+    .expect("the carried warrant keeps delivering the party's audio");
+    assert_eq!(carried.payload, packet);
     assert!(
         withdrawn.packets.try_recv().is_err(),
         "the withdrawn warrant is given nothing by the replacement"
