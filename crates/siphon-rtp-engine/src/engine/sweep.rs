@@ -135,7 +135,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// 50 ms and its initial RTO 500 ms — far finer than the 1 Hz media sweep), which is why it takes
     /// an explicit millisecond rather than reading the datapath's logical tick.
     pub async fn drive_ice_agents(&self, now_ms: u64) -> Vec<String> {
+        // The checks an offered leg receives before its answer are answered under ICE-lite too.
         let Some(agents) = self.ice_agents.clone() else {
+            self.drive_early_ice(now_ms).await;
             return Vec::new();
         };
         // Ingest first, so a check that arrived this tick is answered on this tick.

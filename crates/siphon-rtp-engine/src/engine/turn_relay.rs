@@ -226,6 +226,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(agents) = &self.ice_agents {
             agents.unregister(endpoint);
         }
+        self.early_ice.unregister(endpoint);
         self.release_turn_allocation(endpoint).await;
         self.datapath.remove_endpoint(endpoint).await;
     }

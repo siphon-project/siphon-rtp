@@ -1017,19 +1017,7 @@ fn handle_stun(
     // so a browser checking from every interface moves the path only for the pair it nominates, and a
     // lower-priority later nomination never moves an established one.
     if let Some(priority) = nomination {
-        let selects = match inner.ice_nominated.entry(endpoint) {
-            dashmap::mapref::entry::Entry::Occupied(mut selected) => {
-                let supersedes = crate::nomination_supersedes(Some(*selected.get()), priority);
-                if supersedes {
-                    selected.insert(priority);
-                }
-                supersedes
-            }
-            dashmap::mapref::entry::Entry::Vacant(vacant) => {
-                vacant.insert(priority);
-                true
-            }
-        };
+        let selects = crate::record_nomination(&inner.ice_nominated, endpoint, priority);
         if selects {
             inner
                 .latched
@@ -1434,6 +1422,12 @@ impl Datapath for UdpLoopbackDatapath {
             .insert(endpoint, SourceLatch { source, ssrc: None });
         self.inner.touch(endpoint);
         self.inner.publish_ice_validated(endpoint);
+    }
+
+    fn adopt_nominated_source(&self, endpoint: EndpointId, source: SocketAddr, priority: u32) {
+        if crate::record_nomination(&self.inner.ice_nominated, endpoint, priority) {
+            self.adopt_source(endpoint, source);
+        }
     }
 
     fn latched_source(&self, endpoint: EndpointId) -> Option<SocketAddr> {

@@ -73,6 +73,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             if let Some(agents) = &self.ice_agents {
                 agents.unregister_call(call_id);
             }
+            self.early_ice.unregister_call(call_id);
             for endpoint in endpoints {
                 self.release_endpoint(endpoint).await;
                 self.endpoint_calls.remove(&endpoint);
@@ -368,6 +369,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(agents) = &self.ice_agents {
             agents.unregister_call(call_id);
         }
+        self.early_ice.unregister_call(call_id);
         for endpoint in endpoints {
             self.release_endpoint(endpoint).await;
             self.endpoint_calls.remove(&endpoint);

@@ -27,6 +27,7 @@ mod call_video_secure;
 mod configure;
 mod dial_out;
 mod dispatch;
+mod early_ice;
 mod fax;
 mod floor;
 mod floor_keys;
@@ -1216,6 +1217,10 @@ pub struct Engine<D: Datapath> {
     /// The full RFC 8445 agents, when the operator enabled `--ice full`. `None` ⇒ the ICE-lite
     /// responder posture. Shared with the driver task, which polls them on a sub-second clock.
     ice_agents: Option<Arc<AgentSupervisor>>,
+    /// Answers the connectivity checks of an offered leg before its answer (RFC 8445 §7.3), under
+    /// ICE-lite and the full agent alike. It is the same supervisor as `ice_agents` when that runs, so
+    /// the handover to an agent is one structure's, not two.
+    early_ice: Arc<AgentSupervisor>,
     /// STUN servers asked for a server-reflexive candidate during gathering (RFC 8445 §5.1.1.2).
     /// Empty (the default) ⇒ host-only gathering, which is correct for a directly-addressable engine
     /// and costs no network round trip at call setup.

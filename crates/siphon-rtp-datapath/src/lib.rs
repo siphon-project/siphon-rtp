@@ -398,6 +398,31 @@ pub fn nomination_supersedes(current: Option<u32>, candidate: u32) -> bool {
     current.is_none_or(|selected| candidate >= selected)
 }
 
+/// Record a nomination of PRIORITY `candidate` in `nominated` when it [`nomination_supersedes`] the one
+/// held for `endpoint`, and say whether it did, so the caller moves the path only for the pair that wins
+/// (RFC 8445 §8.1.1). The same decision the responder takes on a nominating check, for the engine to
+/// take when it adopts a source on the strength of one.
+#[must_use]
+pub fn record_nomination(
+    nominated: &dashmap::DashMap<EndpointId, u32>,
+    endpoint: EndpointId,
+    candidate: u32,
+) -> bool {
+    match nominated.entry(endpoint) {
+        dashmap::mapref::entry::Entry::Occupied(mut held) => {
+            let supersedes = nomination_supersedes(Some(*held.get()), candidate);
+            if supersedes {
+                held.insert(candidate);
+            }
+            supersedes
+        }
+        dashmap::mapref::entry::Entry::Vacant(vacant) => {
+            vacant.insert(candidate);
+            true
+        }
+    }
+}
+
 /// The ice-lite STUN responder (RFC 8445 §7.3, RFC 5389), as a pure function of the datagram and the
 /// endpoint's credentials — no socket, no state.
 ///
@@ -793,6 +818,16 @@ pub trait Datapath: Send + Sync {
     ///
     /// Default: no-op, for a backend with no ICE support at all.
     fn adopt_source(&self, _endpoint: EndpointId, _source: SocketAddr) {}
+
+    /// Adopt `source` on the strength of a nomination of PRIORITY `priority` that the engine
+    /// authenticated itself (an ice-lite leg's check answered before its answer, RFC 8445 §7.3.1.5).
+    /// It is recorded as the responder records one, so a delayed nomination of a lower priority from
+    /// another candidate does not move the path afterwards (§8.1.1), and a lower one than an
+    /// established nomination adopts nothing. Default: [`adopt_source`](Self::adopt_source), for a
+    /// backend that keeps no nomination state.
+    fn adopt_nominated_source(&self, endpoint: EndpointId, source: SocketAddr, _priority: u32) {
+        self.adopt_source(endpoint, source);
+    }
 
     /// Follow the source ICE validates for `endpoint`: the push side of
     /// [`ice_validated_source`](Self::ice_validated_source), for a consumer that owns a leg's egress

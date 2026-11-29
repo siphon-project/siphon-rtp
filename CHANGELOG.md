@@ -20,6 +20,7 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   whatever address they carry; connections awaiting a header are bounded; the TCP and TLS accept
   loops survive an accept error. The allocation and quota-refusal log lines are
   now `info` and carry the client address, transport and quota in force.
+
 ### Fixed
 
 - **STUN attributes after `MESSAGE-INTEGRITY` are ignored (security).** The HMAC covers only the
@@ -52,6 +53,21 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   path. Startup is fatal on a malformed entry, port 0, an inverted range, an unspecified, multicast
   or broadcast address, or a network wider than an IPv4 `/16` or IPv6 `/48`, and beside
   `--turn-peers denylist`. New counter `siphon_rtp_turn_cluster_relayed_packets_total{direction}`.
+
+- **Connectivity checks that reach an offered ICE leg before its answer are answered.** A browser
+  checks as soon as it holds the engine's offer, which is before `answer`, and the far endpoint
+  dropped every one of them unanswered (counted `packets_dropped`). The offer now arms the far
+  endpoints with the credentials it advertised (RFC 8445 §7.3), under ice-lite and `--ice-full`
+  alike. The phase is respond-only: authenticated checks are answered (or refused with 487 on a role
+  conflict), and each source is remembered with the peer ufrag it claimed, but nothing is latched or
+  nominated and nothing counts as activity, so an unanswered call still meets the setup timeout. At
+  `answer` only the sources that claimed its ufrag are kept: the full agent starts with them in its
+  checklist as peer-reflexive candidates and triggered checks queued (§7.3.1.3, §7.3.1.4), and
+  ice-lite adopts the nominating one with its priority, so a later lower-priority nomination does not
+  move it, and a consent check after a nomination keeps it. Checks authenticated under engine credentials a
+  re-offer has since rotated count for nothing. An answer without ICE, or a delete, adopts nothing and clears
+  the state. Why: the first check is all a relayed browser may get through, and a source the SDP never
+  carried is only learnable from its check.
 
 ## [0.30.2] — 2026-11-29
 

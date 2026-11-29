@@ -1148,6 +1148,21 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
         }
 
+        // An endpoint armed at offer to answer early checks (`arm_early_ice`) that no agent took over
+        // is the lite or consent path's now. Its datapath state is cleared first: the early arming
+        // left it forward-only, which would keep the responder below silent. What it remembered is
+        // kept for the end: the lite responder adopts the nominating source that claimed this answer's
+        // ufrag, and only that one (RFC 8445 §7.3.1.5); a leg answered without ICE adopts nothing.
+        let mut early_held = Vec::new();
+        for endpoint in far.endpoint_ids() {
+            if let Some(held) = self.early_ice.take_early(endpoint) {
+                if !agent_endpoints.contains(&endpoint) {
+                    self.datapath.set_ice(endpoint, None);
+                    early_held.push((endpoint, held));
+                }
+            }
+        }
+
         for (endpoints, remote) in sides {
             for endpoint in endpoints {
                 if agent_endpoints.contains(&endpoint) {
@@ -1176,6 +1191,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     // the ice-lite responder alone (RFC 7675 §4 — a lite agent answers checks
                     // and never initiates them).
                     _ => self.datapath.set_ice(endpoint, Some(config.clone())),
+                }
+            }
+        }
+        if let (true, Some(remote)) = (far_uses_ice, &far_remote_ice) {
+            for (endpoint, held) in &early_held {
+                if let Some((source, priority)) =
+                    Self::early_nominated_source(held, creds, &remote.ufrag)
+                {
+                    // With its nomination priority, so a delayed lower one cannot move the path.
+                    self.datapath
+                        .adopt_nominated_source(*endpoint, source, priority);
                 }
             }
         }

@@ -127,6 +127,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // Off unless the operator opts in — see `with_consent`.
             consent: None,
             ice_agents: None,
+            early_ice: Arc::new(AgentSupervisor::new()),
             // Host-only gathering unless the operator names a STUN server.
             stun_servers: Vec::new(),
             turn_client: None,
@@ -257,7 +258,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// routable address. Builder-style consuming setter.
     #[must_use]
     pub fn with_full_ice(mut self) -> Self {
-        self.ice_agents = Some(Arc::new(AgentSupervisor::new()));
+        let agents = Arc::new(AgentSupervisor::new());
+        self.early_ice = agents.clone();
+        self.ice_agents = Some(agents);
         self
     }
 
