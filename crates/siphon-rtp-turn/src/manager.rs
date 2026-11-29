@@ -290,7 +290,20 @@ impl<D: Datapath> AllocationManager<D> {
             return;
         }
 
-        // REQUESTED-TRANSPORT must be UDP (RFC 5766 §6.2).
+        // RFC 5766 §6.2 / RFC 8656 §7.2: a missing REQUESTED-TRANSPORT is 400 (this includes one the
+        // parser ignored for sitting after MESSAGE-INTEGRITY); a present, non-UDP one is 442.
+        if message.attribute(turn::ATTR_REQUESTED_TRANSPORT).is_none() {
+            self.send_error(
+                method,
+                &txid,
+                &transport,
+                turn::ERROR_BAD_REQUEST,
+                "Bad Request",
+                Some(&key),
+            )
+            .await;
+            return;
+        }
         if turn::requested_transport(message) != Some(turn::TRANSPORT_UDP) {
             self.send_error(
                 method,
