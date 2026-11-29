@@ -1063,6 +1063,13 @@ pub struct DirectionQuality {
     pub packets_received: u64,
     pub packets_expected: u32,
     pub packets_lost: u32,
+    /// Ingress frames this direction's decoder rejected. Each is audio the engine dropped *before*
+    /// it numbered its egress stream, so the far party sees no gap: this counter is the only place
+    /// the loss shows.
+    pub decode_errors: u64,
+    /// Ingress packets refused because they were on an audio payload type the one decoder does not
+    /// take, likewise dropped before the egress stream is numbered.
+    pub payload_refusals: u64,
     pub loss_percent: f64,
     pub jitter_ms: f64,
     /// Peak interarrival jitter (ms) / packet loss (%) sampled across the call (worst instant), the
@@ -2148,6 +2155,8 @@ impl Direction {
             packets_received: self.ingress.received(),
             packets_expected: self.ingress.expected(),
             packets_lost: self.ingress.cumulative_lost(),
+            decode_errors: self.decode_errors,
+            payload_refusals: self.ingress_payload_refused,
             loss_percent: self.ingress.loss_percent(),
             jitter_ms: self.ingress.jitter_ms(),
             jitter_ms_max: self.quality.jitter_ms_max(),
@@ -4431,6 +4440,19 @@ struct CallHandle {
 }
 
 impl MediaRegistry {
+    /// Media-call actors currently registered, relay-only promotions included. A read-only leak probe:
+    /// it drains to zero once every call is gone, which the loadgen soak asserts after its drain.
+    #[must_use]
+    pub fn call_count(&self) -> usize {
+        self.calls.len()
+    }
+
+    /// Endpoints currently routed to a media actor. Drains with the calls, like [`Self::call_count`].
+    #[must_use]
+    pub fn route_count(&self) -> usize {
+        self.routes.len()
+    }
+
     /// Whether the registry routes datagrams for `endpoint` (the dispatcher's predicate).
     #[must_use]
     pub fn owns(&self, endpoint: EndpointId) -> bool {
@@ -5293,6 +5315,21 @@ mod tests {
         assert!(!registry.owns(endpoint(11)), "routes released on teardown");
     }
 
+    /// The leak probes the loadgen soak reads: one registered call is one call and two routes, and
+    /// both drain to zero with the call.
+    #[tokio::test]
+    async fn call_and_route_counts_follow_registration_and_teardown() {
+        use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
+
+        let registry = MediaRegistry::default();
+        assert_eq!((registry.call_count(), registry.route_count()), (0, 0));
+        registry.register(ulaw_alaw_call(), UdpLoopbackDatapath::new(), None);
+        assert_eq!(registry.call_count(), 1, "one actor");
+        assert_eq!(registry.route_count(), 2, "one route per party endpoint");
+        registry.deregister("call-1");
+        assert_eq!((registry.call_count(), registry.route_count()), (0, 0));
+    }
+
     fn ulaw_rtp(sequence: u16, payload_byte: u8) -> Vec<u8> {
         let header = RtpHeader {
             marker: false,
@@ -5636,6 +5673,11 @@ mod tests {
         );
         assert_eq!(out.len(), 1);
         assert_eq!(call.a_to_b.decode_errors, 2);
+        // The end-of-call snapshot carries it, so a harness reading the call's quality sees frames the
+        // engine dropped before numbering its egress stream.
+        let snapshot = call.final_quality();
+        assert_eq!(snapshot.a_to_b.decode_errors, 2);
+        assert_eq!(snapshot.b_to_a.decode_errors, 0);
     }
 
     #[test]
