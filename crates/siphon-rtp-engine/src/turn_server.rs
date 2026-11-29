@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use siphon_rtp_datapath::{Datapath, RxPacket};
 use siphon_rtp_turn::{
-    tls, NoFastPath, OwnMediaEndpoints, PeerIpPolicy, SystemUnixClock, Turn, TurnConfig,
+    tls, NoFastPath, OwnMediaEndpoints, PeerIpPolicy, PeerMode, SystemUnixClock, Turn, TurnConfig,
 };
 use tokio::net::{TcpListener, UdpSocket};
 
@@ -26,6 +26,46 @@ pub(crate) const TURN_SECRET_ENV: &str = "SIPHON_RTP_TURN_SECRET";
 /// Environment variable naming a file that holds the TURN static-auth-secret, the `*_FILE`
 /// convention for a container whose secrets live on a volume (no shell wrapper to read them).
 pub(crate) const TURN_SECRET_FILE_ENV: &str = "SIPHON_RTP_TURN_SECRET_FILE";
+
+/// Environment variable carrying the TURN peer mode (`--turn-peers`, config key `turn_peers`).
+pub(crate) const TURN_PEERS_ENV: &str = "SIPHON_RTP_TURN_PEERS";
+
+/// Which peers the built-in TURN server relays to (`--turn-peers`, RFC 8656 §21).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TurnPeers {
+    /// Only this node's own media: a permission or channel toward any other peer is refused with 403
+    /// and every relayed datagram must reach or come from a live media endpoint. The default.
+    #[default]
+    OwnMedia,
+    /// The anti-SSRF denylist: every public peer is allowed. A general-purpose relay.
+    Denylist,
+}
+
+impl TurnPeers {
+    /// The spelling the flag, the config key and the environment variable take.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TurnPeers::OwnMedia => "own-media",
+            TurnPeers::Denylist => "denylist",
+        }
+    }
+}
+
+impl std::str::FromStr for TurnPeers {
+    type Err = TurnServerSettingsError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "own-media" => Ok(TurnPeers::OwnMedia),
+            "denylist" => Ok(TurnPeers::Denylist),
+            other => Err(TurnServerSettingsError::UnknownPeers {
+                value: other.to_string(),
+            }),
+        }
+    }
+}
 
 /// Why the TURN server's realm and secret were refused at startup.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -77,6 +117,19 @@ pub enum TurnServerSettingsError {
          --turn-realm, turn_realm or {TURN_REALM_ENV}, or remove the secret to run without TURN"
     )]
     SecretWithoutRealm,
+    /// `SIPHON_RTP_TURN_PEERS` (or a peer mode given as text) is neither spelling.
+    #[error("unknown TURN peer mode {value:?}: expected own-media or denylist ({TURN_PEERS_ENV})")]
+    UnknownPeers {
+        /// The offending value.
+        value: String,
+    },
+    /// `--turn-permit-private-peers` widens the denylist, which own-media does not consult.
+    #[error(
+        "--turn-permit-private-peers only applies to the denylist: set --turn-peers denylist \
+         (turn_peers: denylist, {TURN_PEERS_ENV}=denylist) to keep it, or drop the flag; refusing \
+         to ignore it silently"
+    )]
+    PermitPrivatePeersWithOwnMedia,
 }
 
 /// The realm and secret the built-in TURN server authenticates REST credentials against.
@@ -161,6 +214,19 @@ pub(crate) fn turn_credentials_for(
     )
 }
 
+/// Everything about the TURN settings that can refuse the start: the realm and secret, and, when
+/// TURN is on, the peer mode (an unknown spelling, or the private-peer flag beside own-media). The
+/// peer mode means nothing without TURN, so it is not checked then.
+pub(crate) fn turn_startup_settings(
+    settings: &RunConfig,
+) -> Result<Option<TurnCredentials>, TurnServerSettingsError> {
+    let credentials = turn_credentials_for(settings)?;
+    if credentials.is_some() {
+        turn_peers_for(settings)?;
+    }
+    Ok(credentials)
+}
+
 /// The value of environment variable `name`: `None` when unset. A value that is not Unicode is a
 /// startup error that names the variable and never prints the value, which may be the secret.
 fn env_value(name: &'static str) -> Result<Option<String>, TurnServerSettingsError> {
@@ -188,23 +254,64 @@ fn read_secret_file(path: &Path) -> Result<String, TurnServerSettingsError> {
     Ok(secret.to_string())
 }
 
+/// The peer mode: `configured` (the flag or the config key) wins over `SIPHON_RTP_TURN_PEERS`, which
+/// wins over the default, own-media (RFC 8656 §21). `--turn-permit-private-peers` widens only the
+/// denylist, so it with own-media is a startup error instead of a flag that does nothing.
+pub(crate) fn resolve_turn_peers(
+    configured: Option<TurnPeers>,
+    environment: Option<&str>,
+    permit_private_peers: bool,
+) -> Result<TurnPeers, TurnServerSettingsError> {
+    let peers = match (configured, environment) {
+        (Some(peers), _) => peers,
+        (None, Some(text)) => text.parse()?,
+        (None, None) => TurnPeers::default(),
+    };
+    if peers == TurnPeers::OwnMedia && permit_private_peers {
+        return Err(TurnServerSettingsError::PermitPrivatePeersWithOwnMedia);
+    }
+    Ok(peers)
+}
+
+/// [`resolve_turn_peers`] over the merged options of `settings` and the process environment.
+pub(crate) fn turn_peers_for(settings: &RunConfig) -> Result<TurnPeers, TurnServerSettingsError> {
+    let environment = env_value(TURN_PEERS_ENV)?;
+    resolve_turn_peers(
+        settings.turn_peers,
+        environment.as_deref(),
+        settings.turn_permit_private_peers,
+    )
+}
+
 /// The built-in TURN server's configuration for `settings`: the realm and secret, the advertised
 /// relay address, and the peer denylist.
 ///
-/// The denylist is the secure default (loopback, private, link-local and multicast peers refused,
-/// RFC 8656 §21) unless `--turn-permit-private-peers` is set, which lifts only the loopback and
-/// private-range denials; link-local and multicast stay refused. Independently of that flag,
-/// `own_media` lets a client reach the engine's own live media endpoints (and only those) through
-/// a relayed candidate, per packet (docs/security-and-nat.md §11 R3).
+/// The peer mode ([`turn_peers_for`]) is own-media unless the operator chose the denylist. In
+/// own-media the relay reaches this node's live media endpoints and nothing else (RFC 8656 §21,
+/// docs/security-and-nat.md §11). In the denylist mode loopback, private, link-local and multicast
+/// peers are refused, unless `--turn-permit-private-peers` is set, which lifts only the loopback and
+/// private-range denials; the engine's own live media endpoints stay reachable either way (R3).
 pub(crate) fn turn_config(
     realm: String,
     secret: Vec<u8>,
     settings: &RunConfig,
     own_media: Arc<dyn OwnMediaEndpoints>,
-) -> TurnConfig {
+) -> Result<TurnConfig, TurnServerSettingsError> {
+    let peers = turn_peers_for(settings)?;
     let mut config = TurnConfig::new(realm, secret);
     config.own_media_endpoints = Some(own_media);
     config.relay_address = settings.turn_relay_ip;
+    config.peer_mode = match peers {
+        TurnPeers::OwnMedia => PeerMode::OwnMedia,
+        TurnPeers::Denylist => PeerMode::Denylist,
+    };
+    if peers == TurnPeers::Denylist {
+        tracing::warn!(
+            "--turn-peers denylist: the TURN server relays to any public peer, so one valid \
+             credential makes this node a general-purpose UDP relay (RFC 8656 §21); the default, \
+             own-media, relays only to this node's own media"
+        );
+    }
     if settings.turn_permit_private_peers {
         config.denied_peers = PeerIpPolicy {
             deny_loopback: false,
@@ -217,7 +324,7 @@ pub(crate) fn turn_config(
              R3). Never enable it on a server reachable by untrusted clients."
         );
     }
-    config
+    Ok(config)
 }
 
 /// Build and start the TURN server for the resolved `credentials`,
@@ -241,7 +348,8 @@ where
         secret,
         settings,
         engine.own_media_endpoints(),
-    );
+    )?;
+    let peer_mode = config.peer_mode;
     // TURN's relay packets are fed by the redirect dispatcher (it shares datapath.rx() with the SRTP
     // bridge), not drained by TURN directly. Drop-newest on a full mailbox — late media is worthless.
     let (relay_tx, relay_rx) = flume::bounded(2048);
@@ -253,7 +361,7 @@ where
         relay_rx,
     )?;
     engine.metrics().attach_turn(turn.metrics());
-    tracing::info!(realm, "TURN server enabled (coturn replacement)");
+    tracing::info!(realm, turn_peers = ?peer_mode, "TURN server enabled (coturn replacement)");
 
     if let Some(addr) = settings.turn_udp {
         let socket = UdpSocket::bind(addr).await?;
@@ -296,9 +404,69 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        resolve_turn_credentials, TurnServerSettingsError, TURN_REALM_ENV, TURN_SECRET_ENV,
-        TURN_SECRET_FILE_ENV,
+        resolve_turn_credentials, resolve_turn_peers, TurnPeers, TurnServerSettingsError,
+        TURN_REALM_ENV, TURN_SECRET_ENV, TURN_SECRET_FILE_ENV,
     };
+
+    #[test]
+    fn the_peer_mode_defaults_to_own_media() {
+        assert_eq!(
+            resolve_turn_peers(None, None, false),
+            Ok(TurnPeers::OwnMedia)
+        );
+    }
+
+    #[test]
+    fn the_peer_mode_flag_wins_over_the_environment_which_wins_over_the_default() {
+        assert_eq!(
+            resolve_turn_peers(Some(TurnPeers::OwnMedia), Some("denylist"), false),
+            Ok(TurnPeers::OwnMedia)
+        );
+        assert_eq!(
+            resolve_turn_peers(None, Some("denylist"), false),
+            Ok(TurnPeers::Denylist)
+        );
+        assert_eq!(
+            resolve_turn_peers(None, Some("own-media"), false),
+            Ok(TurnPeers::OwnMedia)
+        );
+    }
+
+    #[test]
+    fn an_unknown_peer_mode_in_the_environment_is_fatal() {
+        for value in ["", "open", "Own-Media", "denylist "] {
+            assert_eq!(
+                resolve_turn_peers(None, Some(value), false),
+                Err(TurnServerSettingsError::UnknownPeers {
+                    value: value.to_string()
+                }),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_private_peer_flag_needs_the_denylist() {
+        assert_eq!(
+            resolve_turn_peers(None, None, true),
+            Err(TurnServerSettingsError::PermitPrivatePeersWithOwnMedia)
+        );
+        assert_eq!(
+            resolve_turn_peers(Some(TurnPeers::Denylist), None, true),
+            Ok(TurnPeers::Denylist)
+        );
+        assert_eq!(
+            resolve_turn_peers(None, Some("denylist"), true),
+            Ok(TurnPeers::Denylist)
+        );
+    }
+
+    #[test]
+    fn the_peer_mode_spellings_round_trip() {
+        for mode in [TurnPeers::OwnMedia, TurnPeers::Denylist] {
+            assert_eq!(mode.as_str().parse(), Ok(mode));
+        }
+    }
 
     /// These tests mutate process-wide environment variables, so they run under one mutex and
     /// always restore what they found. Nothing else reads these three variables outside

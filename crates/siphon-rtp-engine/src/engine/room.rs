@@ -1,5 +1,6 @@
 //! Conference verbs: join, leave, route, bridge, and room-wide playback and recording.
 
+use super::LegBind;
 use siphon_rtp_codec::factory::{self, CodecSpec};
 use siphon_rtp_codec::{Decoder, Encoder};
 use siphon_rtp_datapath::{
@@ -149,7 +150,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // Anchorable iff it has a usable `t140` PT and — for a secure leg — a usable peer key.
                 match text.t140_payload_type {
                     Some(t140_pt) if !text.secure || text_remote_crypto.is_some() => {
-                        let text_endpoint = match self.alloc_endpoints(1, family, bind).await {
+                        let text_endpoint = match self
+                            .alloc_endpoints(1, family, LegBind::new(bind, Some(advertised)))
+                            .await
+                        {
                             Ok(mut endpoints) => endpoints.remove(0),
                             Err(reason) => {
                                 self.free(&[endpoint]).await;

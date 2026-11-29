@@ -45,7 +45,7 @@ per connection, never blocking the engine. Routes: `GET /metrics`, `GET /healthz
 | `siphon_rtp_jemalloc_allocated_bytes` | gauge | live heap (jemalloc `stats.allocated`) |
 | `siphon_rtp_turn_allocations{transport}` | gauge | live built-in TURN allocations by the transport the client reached the server over (`udp`, `tcp`, `tls`); back to 0 when they are deleted or expire |
 | `siphon_rtp_turn_relayed_bytes_total{direction}` | counter | payload bytes the built-in TURN server relayed (`client_to_peer`, `peer_to_client`) |
-| `siphon_rtp_turn_refused_total{reason}` | counter | TURN requests refused and relayed packets dropped: `unauthorized` (401, including the one that opens every long-term-credential exchange), `stale_nonce` (438), `quota` (486), `peer_denied` (403 for a peer the denylist refuses, and every relayed packet dropped for the same reason, RFC 8656 §21) |
+| `siphon_rtp_turn_refused_total{reason}` | counter | TURN requests refused and relayed packets dropped: `unauthorized` (401, including the one that opens every long-term-credential exchange), `stale_nonce` (438), `quota` (486), `peer_denied` (403 for a peer the peer policy refuses, which in the default `own-media` mode is every peer that is not this node's own media, and every relayed packet dropped for the same reason, RFC 8656 §9.2, §11.2, §21) |
 
 Gauges are read on demand at scrape time from the live registries (`Metrics::render` takes a
 [`LiveGauges`]); counters are monotonic and incremented on the control path. The jemalloc gauge is

@@ -14,6 +14,7 @@
 //! the void (docs/security-and-nat.md, layer 2). The latch is drawn only when the answer names the
 //! address the caller will send from, exactly as for every other leg.
 
+use super::LegBind;
 use std::net::SocketAddr;
 
 use siphon_rtp_codec::factory::{self, CodecSpec};
@@ -555,7 +556,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     2
                 },
                 family,
-                bind,
+                LegBind::new(bind, advertised_override),
             )
             .await
         {

@@ -11,6 +11,7 @@
 //! endpoint: it is answered (and seated, or refused), it leaves, or it expires on the sweep after the
 //! setup timeout, the same ceiling an offered call awaiting its answer gets.
 
+use super::LegBind;
 use siphon_rtp_codec::factory::{self, CodecSpec};
 use siphon_rtp_datapath::{AddressFamily, Datapath, Endpoint, FlowAction, SourceFilter};
 use siphon_rtp_proto::{CmdResult, ProfileFlags};
@@ -253,7 +254,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let family = far_address_family(&profile).unwrap_or(AddressFamily::V4);
         let (interface, _) = self.interfaces.resolve_direction(&profile.direction);
         let (bind, advertised_override) = Self::leg_binding(interface, family);
-        let endpoint = match self.alloc_endpoints(1, family, bind).await {
+        let endpoint = match self
+            .alloc_endpoints(1, family, LegBind::new(bind, advertised_override))
+            .await
+        {
             Ok(mut endpoints) => endpoints.remove(0),
             Err(reason) => return error_result("conference_offer", &reason),
         };

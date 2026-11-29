@@ -31,7 +31,7 @@ use crate::config::{resolve_defaulted, resolve_optional, FileConfig, InterfaceCo
 use crate::interface::{InterfaceEntry, InterfaceTable};
 use crate::media_fetch::{self, MediaFetchLimits};
 use crate::srtp_bridge::run_redirect_dispatcher_with_text;
-use crate::turn_server::{spawn_turn, turn_credentials_for};
+use crate::turn_server::{spawn_turn, turn_startup_settings};
 use crate::{cluster, metrics, server, shutdown, ClientId, Engine};
 
 /// The engine's shared CLI surface, common to every datapath binary. Kept a **flattenable**
@@ -87,7 +87,15 @@ pub struct EngineArgs {
     /// reachable one (e.g. a NAT'd host). Defaults to the datapath-assigned address.
     #[arg(long)]
     pub turn_relay_ip: Option<IpAddr>,
+    /// Which peers the built-in TURN server relays to (RFC 8656 §21): `own-media` (the default)
+    /// permits only hosts that carry this node's media and relays only to its live media ports,
+    /// refusing every other peer with 403; `denylist` relays to any public peer and refuses
+    /// loopback, private, link-local and multicast ones, a general-purpose relay. Config key
+    /// `turn_peers`; `SIPHON_RTP_TURN_PEERS` is the environment form.
+    #[arg(long, value_enum)]
+    pub turn_peers: Option<crate::turn_server::TurnPeers>,
     /// Let the built-in TURN server relay to loopback and private (RFC 1918 / unique-local) peers.
+    /// Only with `--turn-peers denylist`.
     ///
     /// Off by default: the server refuses those peers so a client cannot steer the relay at the
     /// operator's own network (RFC 8656 §21 / docs/security-and-nat.md §11, R3). Turn it on only
@@ -505,6 +513,9 @@ pub struct RunConfig {
     pub turn_tls_key: Option<PathBuf>,
     /// Public IP advertised in XOR-RELAYED-ADDRESS when the bound IP differs.
     pub turn_relay_ip: Option<IpAddr>,
+    /// Which peers the TURN server relays to (`--turn-peers`); `None` falls back to the
+    /// environment, then to own-media.
+    pub turn_peers: Option<crate::turn_server::TurnPeers>,
     /// Relay to loopback and private peers (`--turn-permit-private-peers`).
     pub turn_permit_private_peers: bool,
     /// Lawful-interception content delivery (ETSI TS 103 221-2 X3). `None` ⇒ this node is not
@@ -689,6 +700,7 @@ impl RunConfig {
             turn_tls_cert: resolve_optional(args.turn_tls_cert, file.turn_tls_cert),
             turn_tls_key: resolve_optional(args.turn_tls_key, file.turn_tls_key),
             turn_relay_ip: resolve_optional(args.turn_relay_ip, file.turn_relay_ip),
+            turn_peers: resolve_optional(args.turn_peers, file.turn_peers),
             turn_permit_private_peers: resolve_defaulted(
                 args.turn_permit_private_peers,
                 explicit("turn_permit_private_peers"),
@@ -1050,8 +1062,9 @@ where
     // Read before anything is bound, so a malformed collector fails the start instead of leaving
     // a node that runs without the telemetry it was configured to send.
     let hep = crate::hep_export::HepSettings::from_env()?;
-    // Likewise TURN's realm and secret: half of the pair refuses the start (see `turn_server`).
-    let credentials = turn_credentials_for(&config)?;
+    // Likewise TURN's realm, secret and peer mode: half of the pair, an unknown peer spelling, or
+    // the private-peer flag beside own-media refuses the start (see `turn_server`).
+    let credentials = turn_startup_settings(&config)?;
 
     // Cluster state for the `load` / `node_info` / `drain` control commands. The node id falls back to
     // the host's `HOSTNAME` (else `siphon-rtp`); the advertised media addresses are the interfaces'
@@ -1872,12 +1885,17 @@ mod tests {
         let unique_local = IpAddr::V6("fd00::7".parse().expect("ula"));
         let link_local = IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1));
         let multicast = IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1));
+        let registry = || std::sync::Arc::new(crate::media_endpoints::MediaEndpointRegistry::new());
         let secure = crate::turn_server::turn_config(
             "realm".into(),
             b"secret".to_vec(),
-            &resolve_from(&["siphon-rtp"], FileConfig::default()),
-            std::sync::Arc::new(crate::media_endpoints::MediaEndpointRegistry::new()),
-        );
+            &resolve_from(
+                &["siphon-rtp", "--turn-peers", "denylist"],
+                FileConfig::default(),
+            ),
+            registry(),
+        )
+        .expect("denylist config");
         for peer in [loopback, private, unique_local] {
             assert!(
                 !secure.denied_peers.permits(peer),
@@ -1888,11 +1906,17 @@ mod tests {
             "realm".into(),
             b"secret".to_vec(),
             &resolve_from(
-                &["siphon-rtp", "--turn-permit-private-peers"],
+                &[
+                    "siphon-rtp",
+                    "--turn-peers",
+                    "denylist",
+                    "--turn-permit-private-peers",
+                ],
                 FileConfig::default(),
             ),
-            std::sync::Arc::new(crate::media_endpoints::MediaEndpointRegistry::new()),
-        );
+            registry(),
+        )
+        .expect("denylist lab config");
         assert!(
             secure.own_media_endpoints.is_some(),
             "the daemon hands TURN the engine's live media endpoints"
@@ -1906,6 +1930,60 @@ mod tests {
         for peer in [link_local, multicast] {
             assert!(!lab.denied_peers.permits(peer), "{peer} stays denied");
         }
+    }
+
+    #[test]
+    fn the_built_in_turn_server_relays_only_to_own_media_unless_the_denylist_is_chosen() {
+        use siphon_rtp_turn::PeerMode;
+        let registry = || std::sync::Arc::new(crate::media_endpoints::MediaEndpointRegistry::new());
+        let build = |arguments: &[&str], file: FileConfig| {
+            crate::turn_server::turn_config(
+                "realm".into(),
+                b"secret".to_vec(),
+                &resolve_from(arguments, file),
+                registry(),
+            )
+        };
+        let default = build(&["siphon-rtp"], FileConfig::default()).expect("default");
+        assert_eq!(default.peer_mode, PeerMode::OwnMedia);
+        let from_file = build(
+            &["siphon-rtp"],
+            FileConfig {
+                turn_peers: Some(crate::turn_server::TurnPeers::Denylist),
+                ..FileConfig::default()
+            },
+        )
+        .expect("file");
+        assert_eq!(from_file.peer_mode, PeerMode::Denylist);
+        let flag_beats_file = build(
+            &["siphon-rtp", "--turn-peers", "own-media"],
+            FileConfig {
+                turn_peers: Some(crate::turn_server::TurnPeers::Denylist),
+                ..FileConfig::default()
+            },
+        )
+        .expect("flag");
+        assert_eq!(flag_beats_file.peer_mode, PeerMode::OwnMedia);
+        assert!(default.own_media_endpoints.is_some());
+    }
+
+    #[test]
+    fn the_private_peer_flag_beside_own_media_is_refused_not_ignored() {
+        let Err(error) = crate::turn_server::turn_config(
+            "realm".into(),
+            b"secret".to_vec(),
+            &resolve_from(
+                &["siphon-rtp", "--turn-permit-private-peers"],
+                FileConfig::default(),
+            ),
+            std::sync::Arc::new(crate::media_endpoints::MediaEndpointRegistry::new()),
+        ) else {
+            panic!("own-media is the default, so the flag has nothing to widen");
+        };
+        assert_eq!(
+            error,
+            crate::turn_server::TurnServerSettingsError::PermitPrivatePeersWithOwnMedia
+        );
     }
 
     /// Resolve a `RunConfig` from a command line + a config file, the way the binaries do.
@@ -2253,6 +2331,7 @@ mod tests {
             turn_tls_cert: None,
             turn_tls_key: None,
             turn_relay_ip: None,
+            turn_peers: None,
             turn_permit_private_peers: false,
             x3: None,
             media_fetch: MediaFetchLimits::default(),

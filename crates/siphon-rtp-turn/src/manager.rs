@@ -8,7 +8,7 @@
 //! injected logical clock so the reaper is deterministic.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -19,6 +19,7 @@ use siphon_rtp_stun::{self as stun, turn, StunMessage};
 use crate::credentials::{AuthResult, CredentialVerifier, NonceFactory};
 use crate::fastpath::{ChannelRoute, TurnFastPath};
 use crate::metrics::{RefusalReason, RelayDirection, TurnMetrics};
+use crate::peer_policy::PeerAccess;
 use crate::{ClientTransport, FiveTuple, TransportProtocol, TurnConfig, UnixClock};
 
 /// A message into the allocation actor.
@@ -57,18 +58,6 @@ pub(crate) enum Message {
 /// cannot address a mapped IPv6 destination.
 fn canonical(peer: SocketAddr) -> SocketAddr {
     SocketAddr::new(peer.ip().to_canonical(), peer.port())
-}
-
-/// How the peer denylist treats one peer IP (see `AllocationManager::peer_access`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PeerAccess {
-    /// The policy permits it: every port.
-    Open,
-    /// Denied as loopback or private, but the host has live media endpoints on it: only those
-    /// `(IP, port)` pairs, checked per packet.
-    OwnEndpointsOnly,
-    /// Refused.
-    Forbidden,
 }
 
 /// One channel binding (RFC 5766 §11): the peer it targets and when it expires.
@@ -497,12 +486,13 @@ impl<D: Datapath> AllocationManager<D> {
             .await;
             return;
         }
-        // Any denied peer rejects the whole request (anti-SSRF, R3) — install nothing. A host IP of
-        // the engine's own media endpoints passes (RFC 8656 §21 exemption, `peer_access`); only its
-        // live ports get packets.
+        // Any refused peer rejects the whole request with 403 (RFC 8656 §9.2, §21) — install nothing.
+        // In own-media mode that is every peer the host has no media endpoint on; in denylist mode a
+        // denied range (a host IP of the engine's own endpoints passes). Either way only live
+        // ports get packets (`TurnConfig::peer_access`).
         if peers
             .iter()
-            .any(|peer| self.peer_access(peer.ip()) == PeerAccess::Forbidden)
+            .any(|peer| self.config.peer_access(peer.ip()) == PeerAccess::Forbidden)
         {
             self.metrics.refused(RefusalReason::PeerDenied);
             self.send_error(
@@ -596,7 +586,8 @@ impl<D: Datapath> AllocationManager<D> {
             .await;
             return;
         }
-        let access = self.peer_access(peer.ip());
+        // 403 Forbidden for a peer the peer policy refuses (RFC 8656 §11.2, §21).
+        let access = self.config.peer_access(peer.ip());
         if access == PeerAccess::Forbidden {
             self.metrics.refused(RefusalReason::PeerDenied);
             self.send_error(
@@ -791,54 +782,15 @@ impl<D: Datapath> AllocationManager<D> {
         }
     }
 
-    /// How the denylist treats `ip` at CreatePermission / ChannelBind (RFC 8656 §9, §11, §21).
-    ///
-    /// An IP the policy permits is [`PeerAccess::Open`]. One it denies only as loopback or private
-    /// is [`PeerAccess::OwnEndpointsOnly`] when the host reports live media endpoints on it, and
-    /// [`PeerAccess::Forbidden`] otherwise, as is anything the policy denies for another reason
-    /// (explicit entry, link-local, multicast, unspecified).
-    fn peer_access(&self, ip: IpAddr) -> PeerAccess {
-        let policy = &self.config.denied_peers;
-        if policy.permits(ip) {
-            return PeerAccess::Open;
-        }
-        let hosted = policy.denied_only_by_range(ip)
-            && self
-                .config
-                .own_media_endpoints
-                .as_ref()
-                .is_some_and(|own| own.hosts_media_on(ip));
-        if hosted {
-            PeerAccess::OwnEndpointsOnly
-        } else {
-            PeerAccess::Forbidden
-        }
-    }
-
-    /// Whether a relayed packet to or from `peer` may pass, checked on **every** packet (RFC 8656 §21).
-    ///
-    /// A permitted peer always passes. A peer in the denied loopback or private range passes only
-    /// while it is a live media endpoint of the host, so the permission (IP-only, RFC 8656 §9) a
-    /// client holds on the engine's address opens exactly the ports the engine has bound for calls
-    /// right now, and none of its other ports, nor a port a finished call has released. Allocation-free:
-    /// a policy check and, for a denied-range peer, one sharded-map read (a shard read lock, held for
-    /// the lookup alone, never across an `.await`).
+    /// Whether a relayed packet to or from `peer` may pass, checked on **every** packet (RFC 8656 §21;
+    /// the rule is [`TurnConfig::relay_peer_permitted`]). A refused packet is dropped and counted.
     fn relay_peer_allowed(&self, peer: SocketAddr) -> bool {
-        let policy = &self.config.denied_peers;
-        if policy.permits(peer.ip()) {
-            return true;
-        }
-        let live = policy.denied_only_by_range(peer.ip())
-            && self
-                .config
-                .own_media_endpoints
-                .as_ref()
-                .is_some_and(|own| own.is_live_media_endpoint(peer));
-        if !live {
+        let allowed = self.config.relay_peer_permitted(peer);
+        if !allowed {
             self.metrics.refused(RefusalReason::PeerDenied);
-            tracing::debug!(%peer, "TURN dropped a relayed packet: not a permitted peer, not a live own media endpoint");
+            tracing::debug!(%peer, "TURN dropped a relayed packet: peer not permitted by the peer policy");
         }
-        live
+        allowed
     }
 
     /// Authenticate a request; on failure, send the 401/438 challenge and return `None`.

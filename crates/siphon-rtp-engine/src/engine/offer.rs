@@ -1,5 +1,6 @@
 //! The `offer` verb: allocate a call's legs and present the far leg to the answerer.
 
+use super::LegBind;
 use siphon_rtp_datapath::{AddressFamily, Datapath, IceConfig};
 use siphon_rtp_proto::{CmdResult, ProfileFlags};
 use siphon_rtp_srtp::sdes::{CryptoAttribute, CryptoSuite};
@@ -454,9 +455,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         profile: &ProfileFlags,
         info: &sdp::MediaInfo,
         near_family: AddressFamily,
-        near_bind: Option<std::net::IpAddr>,
+        near_bind: LegBind,
         far_family: AddressFamily,
-        far_bind: Option<std::net::IpAddr>,
+        far_bind: LegBind,
         endpoints: &mut Vec<siphon_rtp_datapath::Endpoint>,
     ) -> Result<OfferText, Box<CmdResult>> {
         // RFC 4103 Real-Time Text: when the offer carries an `m=text` stream (and this is not a WS
@@ -536,9 +537,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         offer: &str,
         info: &sdp::MediaInfo,
         near_family: AddressFamily,
-        near_bind: Option<std::net::IpAddr>,
+        near_bind: LegBind,
         far_family: AddressFamily,
-        far_bind: Option<std::net::IpAddr>,
+        far_bind: LegBind,
         endpoints: &mut Vec<siphon_rtp_datapath::Endpoint>,
     ) -> Result<(OfferText, OfferImage, super::floor::OfferFloor), Box<CmdResult>> {
         let text = self
@@ -583,9 +584,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         profile: &ProfileFlags,
         info: &sdp::MediaInfo,
         near_family: AddressFamily,
-        near_bind: Option<std::net::IpAddr>,
+        near_bind: LegBind,
         far_family: AddressFamily,
-        far_bind: Option<std::net::IpAddr>,
+        far_bind: LegBind,
         endpoints: &mut Vec<siphon_rtp_datapath::Endpoint>,
     ) -> Result<OfferImage, Box<CmdResult>> {
         let relayable = info
@@ -629,6 +630,32 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Bind the near leg's endpoints, then the far leg's; each side is `(count, family, bind)`. A far
+    /// refusal frees the near endpoints, so a refused offer holds nothing.
+    async fn alloc_offer_legs(
+        &self,
+        near: (usize, AddressFamily, LegBind),
+        far: (usize, AddressFamily, LegBind),
+    ) -> Result<
+        (
+            Vec<siphon_rtp_datapath::Endpoint>,
+            Vec<siphon_rtp_datapath::Endpoint>,
+        ),
+        Box<CmdResult>,
+    > {
+        let near_endpoints = self
+            .alloc_endpoints(near.0, near.1, near.2)
+            .await
+            .map_err(|reason| Box::new(CmdResult::Error { reason }))?;
+        match self.alloc_endpoints(far.0, far.1, far.2).await {
+            Ok(far_endpoints) => Ok((near_endpoints, far_endpoints)),
+            Err(reason) => {
+                self.free(&near_endpoints).await;
+                Err(Box::new(CmdResult::Error { reason }))
+            }
+        }
+    }
+
     pub(super) async fn offer(
         &self,
         client: ClientId,
@@ -708,22 +735,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let (near_interface, far_interface) = self.interfaces.resolve_direction(&profile.direction);
         let (near_bind, near_advertised_override) = Self::leg_binding(near_interface, near_family);
         let (far_bind, far_advertised_override) = Self::leg_binding(far_interface, far_family);
-        let near_endpoints = match self
-            .alloc_endpoints(near_per_leg, near_family, near_bind)
+        let near_leg = LegBind::new(near_bind, near_advertised_override);
+        let far_leg_bind = LegBind::new(far_bind, far_advertised_override);
+        let (near_endpoints, far_endpoints) = match self
+            .alloc_offer_legs(
+                (near_per_leg, near_family, near_leg),
+                (far_per_leg, far_family, far_leg_bind),
+            )
             .await
         {
-            Ok(endpoints) => endpoints,
-            Err(reason) => return CmdResult::Error { reason },
-        };
-        let far_endpoints = match self
-            .alloc_endpoints(far_per_leg, far_family, far_bind)
-            .await
-        {
-            Ok(endpoints) => endpoints,
-            Err(reason) => {
-                self.free(&near_endpoints).await;
-                return CmdResult::Error { reason };
-            }
+            Ok(legs) => legs,
+            Err(result) => return *result,
         };
         let near_rtp = near_endpoints[0];
         let far_rtp = far_endpoints[0];
@@ -755,9 +777,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 sdp,
                 &info,
                 near_family,
-                near_bind,
+                near_leg,
                 far_family,
-                far_bind,
+                far_leg_bind,
                 &mut endpoints,
             )
             .await

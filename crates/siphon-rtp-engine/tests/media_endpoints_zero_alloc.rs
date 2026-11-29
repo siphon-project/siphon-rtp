@@ -47,10 +47,13 @@ static GLOBAL: CountingAllocator = CountingAllocator;
 fn the_per_packet_liveness_check_allocates_nothing() {
     let registry = MediaEndpointRegistry::new();
     let live: SocketAddr = "192.0.2.10:30000".parse().expect("address");
-    registry.register(Endpoint {
-        id: EndpointId(1),
-        local_addr: live,
-    });
+    registry.register(
+        Endpoint {
+            id: EndpointId(1),
+            local_addr: live,
+        },
+        None,
+    );
     let dead_port: SocketAddr = "192.0.2.10:30002".parse().expect("address");
     let other_ip: SocketAddr = "192.0.2.11:30000".parse().expect("address");
 
