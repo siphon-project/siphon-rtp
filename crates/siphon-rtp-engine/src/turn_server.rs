@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use siphon_rtp_datapath::{Datapath, RxPacket};
 use siphon_rtp_turn::{
-    tls, NoFastPath, OwnMediaEndpoints, PeerIpPolicy, PeerMode, SystemUnixClock, Turn, TurnConfig,
+    tls, ClusterPeer, ClusterPeerError, ClusterPeerSpec, NoFastPath, OwnMediaEndpoints,
+    PeerIpPolicy, PeerMode, SystemUnixClock, Turn, TurnConfig,
 };
 use tokio::net::{TcpListener, UdpSocket};
 
@@ -33,6 +34,10 @@ pub(crate) const TURN_PEERS_ENV: &str = "SIPHON_RTP_TURN_PEERS";
 /// Environment variable carrying the proxy networks (`--turn-proxy-protocol-from`, config key
 /// `turn_proxy_protocol_from`), comma separated.
 pub(crate) const TURN_PROXY_PROTOCOL_FROM_ENV: &str = "SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM";
+
+/// Environment variable carrying the cluster media peers (`--turn-cluster-peers`, config key
+/// `turn_cluster_peers`), comma-separated.
+pub(crate) const TURN_CLUSTER_PEERS_ENV: &str = "SIPHON_RTP_TURN_CLUSTER_PEERS";
 
 /// Which peers the built-in TURN server relays to (`--turn-peers`, RFC 8656 §21).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Deserialize)]
@@ -143,6 +148,16 @@ pub enum TurnServerSettingsError {
          to ignore it silently"
     )]
     PermitPrivatePeersWithOwnMedia,
+    /// A cluster peer entry that is malformed or unbounded (RFC 8656 §21).
+    #[error("--turn-cluster-peers: {0}")]
+    ClusterPeer(#[from] ClusterPeerError),
+    /// `--turn-cluster-peers` beside the denylist, which never consults it.
+    #[error(
+        "--turn-cluster-peers only applies to --turn-peers own-media: the denylist never consults \
+         the list, so it would look like a restriction that is not applied; set own-media (the \
+         default) or drop the list; refusing to ignore it silently"
+    )]
+    ClusterPeersWithDenylist,
 }
 
 /// The realm and secret the built-in TURN server authenticates REST credentials against.
@@ -235,7 +250,8 @@ pub(crate) fn turn_startup_settings(
 ) -> Result<Option<TurnCredentials>, TurnServerSettingsError> {
     let credentials = turn_credentials_for(settings)?;
     if credentials.is_some() {
-        turn_peers_for(settings)?;
+        let peers = turn_peers_for(settings)?;
+        turn_cluster_peers_for(settings, peers)?;
     }
     Ok(credentials)
 }
@@ -322,6 +338,54 @@ pub(crate) fn turn_peers_for(settings: &RunConfig) -> Result<TurnPeers, TurnServ
     )
 }
 
+/// The cluster media peers: `configured` (the flag or the config key) wins over
+/// `SIPHON_RTP_TURN_CLUSTER_PEERS` (comma-separated). An entry without a port range takes
+/// `media_ports`, the engine's `--port-min` / `--port-max`; with neither the start is refused, so an
+/// entry never means every port. Beside the denylist a non-empty list is refused, not ignored
+/// (RFC 8656 §21).
+pub(crate) fn resolve_turn_cluster_peers(
+    configured: &[String],
+    environment: Option<&str>,
+    peers: TurnPeers,
+    media_ports: Option<(u16, u16)>,
+) -> Result<Vec<ClusterPeer>, TurnServerSettingsError> {
+    let from_environment: Vec<String>;
+    let entries: &[String] = if configured.is_empty() {
+        from_environment = match environment {
+            Some(text) if !text.trim().is_empty() => text.split(',').map(str::to_string).collect(),
+            _ => Vec::new(),
+        };
+        &from_environment
+    } else {
+        configured
+    };
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    if peers == TurnPeers::Denylist {
+        return Err(TurnServerSettingsError::ClusterPeersWithDenylist);
+    }
+    entries
+        .iter()
+        .map(|entry| Ok(ClusterPeerSpec::parse(entry)?.resolve(media_ports)?))
+        .collect()
+}
+
+/// [`resolve_turn_cluster_peers`] over the merged options of `settings` and the process environment.
+pub(crate) fn turn_cluster_peers_for(
+    settings: &RunConfig,
+    peers: TurnPeers,
+) -> Result<Vec<ClusterPeer>, TurnServerSettingsError> {
+    let environment = env_value(TURN_CLUSTER_PEERS_ENV)?;
+    let media_ports = settings.port_min.zip(settings.port_max);
+    resolve_turn_cluster_peers(
+        &settings.turn_cluster_peers,
+        environment.as_deref(),
+        peers,
+        media_ports,
+    )
+}
+
 /// The built-in TURN server's configuration for `settings`: the realm and secret, the advertised
 /// relay address, and the peer denylist.
 ///
@@ -345,6 +409,14 @@ pub(crate) fn turn_config(
         env_value(TURN_PROXY_PROTOCOL_FROM_ENV)?.as_deref(),
         settings.turn_tcp.is_some() || settings.turn_tls.is_some(),
     )?;
+    config.cluster_peers = turn_cluster_peers_for(settings, peers)?;
+    if !config.cluster_peers.is_empty() {
+        tracing::info!(
+            cluster_peers = ?config.cluster_peers,
+            "TURN relays to the other cluster nodes' media as well as this node's own \
+             (--turn-cluster-peers, RFC 8656 §21)"
+        );
+    }
     config.peer_mode = match peers {
         TurnPeers::OwnMedia => PeerMode::OwnMedia,
         TurnPeers::Denylist => PeerMode::Denylist,
@@ -455,9 +527,109 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        resolve_proxy_networks, resolve_turn_credentials, resolve_turn_peers, TurnPeers,
-        TurnServerSettingsError, TURN_REALM_ENV, TURN_SECRET_ENV, TURN_SECRET_FILE_ENV,
+        resolve_proxy_networks, resolve_turn_cluster_peers, resolve_turn_credentials,
+        resolve_turn_peers, TurnPeers, TurnServerSettingsError, TURN_REALM_ENV, TURN_SECRET_ENV,
+        TURN_SECRET_FILE_ENV,
     };
+    use siphon_rtp_turn::ClusterPeerError;
+
+    fn entries(list: &[&str]) -> Vec<String> {
+        list.iter().map(|entry| entry.to_string()).collect()
+    }
+
+    #[test]
+    fn no_cluster_peers_is_the_default_and_needs_no_media_range() {
+        let none = resolve_turn_cluster_peers(&[], None, TurnPeers::OwnMedia, None);
+        assert_eq!(none.expect("empty").len(), 0);
+        // The denylist is fine without a list, and an empty environment value is no list.
+        assert!(
+            resolve_turn_cluster_peers(&[], Some("  "), TurnPeers::Denylist, None)
+                .expect("empty")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_cluster_peer_flag_wins_over_the_environment() {
+        let peers = resolve_turn_cluster_peers(
+            &entries(&["198.51.100.20:30000-30010"]),
+            Some("203.0.113.5:40000-40010"),
+            TurnPeers::OwnMedia,
+            None,
+        )
+        .expect("flag");
+        assert_eq!(peers.len(), 1);
+        assert!(peers[0].contains("198.51.100.20:30005".parse().expect("endpoint")));
+        assert!(!peers[0].contains("203.0.113.5:40005".parse().expect("endpoint")));
+    }
+
+    #[test]
+    fn the_cluster_peer_environment_is_comma_separated_and_an_entry_takes_the_media_range() {
+        let peers = resolve_turn_cluster_peers(
+            &[],
+            Some("198.51.100.20, [2001:db8::21]:50000-50010"),
+            TurnPeers::OwnMedia,
+            Some((30000, 30100)),
+        )
+        .expect("environment");
+        assert_eq!(peers.len(), 2);
+        assert!(peers[0].contains("198.51.100.20:30100".parse().expect("endpoint")));
+        assert!(!peers[0].contains("198.51.100.20:30101".parse().expect("endpoint")));
+        assert!(peers[1].contains("[2001:db8::21]:50005".parse().expect("endpoint")));
+    }
+
+    #[test]
+    fn an_entry_without_ports_and_no_media_range_is_fatal() {
+        let error = resolve_turn_cluster_peers(
+            &entries(&["198.51.100.20"]),
+            None,
+            TurnPeers::OwnMedia,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            TurnServerSettingsError::ClusterPeer(ClusterPeerError::NoPortRange { .. })
+        ));
+    }
+
+    #[test]
+    fn a_malformed_cluster_entry_is_fatal_even_among_good_ones_and_even_empty_between_commas() {
+        for environment in [
+            "198.51.100.20:1-2,nonsense",
+            "198.51.100.20:1-2,,198.51.100.21:1-2",
+        ] {
+            assert!(
+                matches!(
+                    resolve_turn_cluster_peers(&[], Some(environment), TurnPeers::OwnMedia, None),
+                    Err(TurnServerSettingsError::ClusterPeer(_))
+                ),
+                "{environment}"
+            );
+        }
+    }
+
+    #[test]
+    fn cluster_peers_beside_the_denylist_are_refused() {
+        assert_eq!(
+            resolve_turn_cluster_peers(
+                &entries(&["198.51.100.20:30000-30010"]),
+                None,
+                TurnPeers::Denylist,
+                None
+            ),
+            Err(TurnServerSettingsError::ClusterPeersWithDenylist)
+        );
+        assert_eq!(
+            resolve_turn_cluster_peers(
+                &[],
+                Some("198.51.100.20:30000-30010"),
+                TurnPeers::Denylist,
+                None
+            ),
+            Err(TurnServerSettingsError::ClusterPeersWithDenylist)
+        );
+    }
 
     #[test]
     fn the_peer_mode_defaults_to_own_media() {

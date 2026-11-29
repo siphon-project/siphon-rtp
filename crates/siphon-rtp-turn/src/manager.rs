@@ -19,7 +19,7 @@ use siphon_rtp_stun::{self as stun, turn, StunMessage};
 use crate::credentials::{AuthResult, CredentialVerifier, NonceFactory};
 use crate::fastpath::{ChannelRoute, TurnFastPath};
 use crate::metrics::{RefusalReason, RelayDirection, TurnMetrics};
-use crate::peer_policy::PeerAccess;
+use crate::peer_policy::{PeerAccess, RelayPeer};
 use crate::{ClientTransport, FiveTuple, TransportProtocol, TurnConfig, UnixClock};
 
 /// A message into the allocation actor.
@@ -692,9 +692,9 @@ impl<D: Datapath> AllocationManager<D> {
         ) else {
             return;
         };
-        if !self.relay_peer_allowed(peer) {
+        let Some(route) = self.relay_peer_allowed(peer) else {
             return;
-        }
+        };
         let now_tick = self.datapath.now_ticks();
         let relay_id = {
             let Some(allocation) = self.allocations.get(&five_tuple) else {
@@ -710,7 +710,8 @@ impl<D: Datapath> AllocationManager<D> {
             }
             allocation.relay.id
         };
-        self.relay_to_peer(&five_tuple, relay_id, peer, data).await;
+        self.relay_to_peer(&five_tuple, relay_id, peer, route, data)
+            .await;
     }
 
     /// Handle a ChannelData message (RFC 5766 §11.5): client → peer over a bound channel.
@@ -733,10 +734,10 @@ impl<D: Datapath> AllocationManager<D> {
         let Some((relay_id, peer)) = target else {
             return;
         };
-        if !self.relay_peer_allowed(peer) {
+        let Some(route) = self.relay_peer_allowed(peer) else {
             return;
-        }
-        self.relay_to_peer(&five_tuple, relay_id, peer, channel_data.data)
+        };
+        self.relay_to_peer(&five_tuple, relay_id, peer, route, channel_data.data)
             .await;
     }
 
@@ -746,6 +747,7 @@ impl<D: Datapath> AllocationManager<D> {
         five_tuple: &FiveTuple,
         relay_id: EndpointId,
         peer: SocketAddr,
+        route: RelayPeer,
         data: &[u8],
     ) {
         if !self.within_budget(five_tuple, data.len()) {
@@ -760,6 +762,9 @@ impl<D: Datapath> AllocationManager<D> {
         }
         self.metrics
             .relayed(RelayDirection::ClientToPeer, data.len());
+        if route == RelayPeer::Cluster {
+            self.metrics.cluster_relayed(RelayDirection::ClientToPeer);
+        }
     }
 
     /// Handle a peer's datagram arriving on a relay endpoint (RFC 5766 §8/§10): permission-gate it,
@@ -787,9 +792,9 @@ impl<D: Datapath> AllocationManager<D> {
             {
                 return;
             }
-            if !self.relay_peer_allowed(peer) {
+            let Some(route) = self.relay_peer_allowed(peer) else {
                 return;
-            }
+            };
             if !self.within_budget(&five_tuple, data.len()) {
                 return;
             }
@@ -808,9 +813,10 @@ impl<D: Datapath> AllocationManager<D> {
                 allocation.transport.clone(),
                 frame,
                 allocation.transport.is_stream(),
+                route,
             )
         };
-        let (transport, frame, pad) = routed;
+        let (transport, frame, pad, route) = routed;
         let message = match frame {
             // ChannelData is padded to 4 bytes only on a stream (TCP/TLS) transport (RFC 5766 §11.5).
             Frame::Channel(channel) => turn::encode_channel_data(channel, data, pad),
@@ -824,18 +830,22 @@ impl<D: Datapath> AllocationManager<D> {
             }
             self.metrics
                 .relayed(RelayDirection::PeerToClient, data.len());
+            if route == RelayPeer::Cluster {
+                self.metrics.cluster_relayed(RelayDirection::PeerToClient);
+            }
         }
     }
 
     /// Whether a relayed packet to or from `peer` may pass, checked on **every** packet (RFC 8656 §21;
-    /// the rule is [`TurnConfig::relay_peer_permitted`]). A refused packet is dropped and counted.
-    fn relay_peer_allowed(&self, peer: SocketAddr) -> bool {
-        let allowed = self.config.relay_peer_permitted(peer);
-        if !allowed {
+    /// the rule is [`TurnConfig::relay_peer_permitted`]) and by which rule. A refused packet is
+    /// dropped and counted.
+    fn relay_peer_allowed(&self, peer: SocketAddr) -> Option<RelayPeer> {
+        let route = self.config.relay_peer_route(peer);
+        if route.is_none() {
             self.metrics.refused(RefusalReason::PeerDenied);
             tracing::debug!(%peer, "TURN dropped a relayed packet: peer not permitted by the peer policy");
         }
-        allowed
+        route
     }
 
     /// Authenticate a request; on failure, send the 401/438 challenge and return `None`.

@@ -27,7 +27,9 @@ use siphon_rtp_datapath::{Datapath, Dscp};
 use tokio::net::{TcpListener, UdpSocket};
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{resolve_defaulted, resolve_optional, FileConfig, InterfaceConfig};
+use crate::config::{
+    resolve_defaulted, resolve_list, resolve_optional, FileConfig, InterfaceConfig,
+};
 use crate::interface::{InterfaceEntry, InterfaceTable};
 use crate::media_fetch::{self, MediaFetchLimits};
 use crate::srtp_bridge::run_redirect_dispatcher_with_text;
@@ -111,6 +113,10 @@ pub struct EngineArgs {
     /// on a TURN server reachable by untrusted clients. Link-local and multicast stay refused.
     #[arg(long, default_value_t = false)]
     pub turn_permit_private_peers: bool,
+    /// Other cluster nodes' media the TURN server may also relay to: `<IP or CIDR>[:<port-min>-<port-max>]`,
+    /// comma-separated (RFC 8656 §21). Only with `--turn-peers own-media`; see docs/deployment.md.
+    #[arg(long, value_delimiter = ',', value_name = "ENTRY")]
+    pub turn_cluster_peers: Vec<String>,
     /// PEM certificate chain presented to the lawful-interception Mediation Function (ETSI
     /// TS 103 221-2 X3). Interception needs this, `--x3-client-key` and `--x3-ca`; without all
     /// three, `attach_x3` is refused rather than silently delivering nowhere.
@@ -529,6 +535,8 @@ pub struct RunConfig {
     pub turn_proxy_protocol_from: Vec<String>,
     /// Relay to loopback and private peers (`--turn-permit-private-peers`).
     pub turn_permit_private_peers: bool,
+    /// Cluster media peers for TURN (`--turn-cluster-peers`), as written.
+    pub turn_cluster_peers: Vec<String>,
     /// Lawful-interception content delivery (ETSI TS 103 221-2 X3). `None` ⇒ this node is not
     /// provisioned for interception and `attach_x3` is refused.
     pub x3: Option<crate::x3::X3Config>,
@@ -666,11 +674,7 @@ impl RunConfig {
                 args.stun_server
             },
             ice_full: resolve_defaulted(args.ice_full, explicit("ice_full"), file.ice_full, false),
-            turn_client: if args.turn_client.is_empty() {
-                file.turn_client.unwrap_or_default()
-            } else {
-                args.turn_client
-            },
+            turn_client: resolve_list(args.turn_client, file.turn_client),
             turn_client_secret_file: resolve_optional(
                 args.turn_client_secret_file,
                 file.turn_client_secret_file,
@@ -712,17 +716,17 @@ impl RunConfig {
             turn_tls_key: resolve_optional(args.turn_tls_key, file.turn_tls_key),
             turn_relay_ip: resolve_optional(args.turn_relay_ip, file.turn_relay_ip),
             turn_peers: resolve_optional(args.turn_peers, file.turn_peers),
-            turn_proxy_protocol_from: if args.turn_proxy_protocol_from.is_empty() {
-                file.turn_proxy_protocol_from.unwrap_or_default()
-            } else {
-                args.turn_proxy_protocol_from
-            },
+            turn_proxy_protocol_from: resolve_list(
+                args.turn_proxy_protocol_from,
+                file.turn_proxy_protocol_from,
+            ),
             turn_permit_private_peers: resolve_defaulted(
                 args.turn_permit_private_peers,
                 explicit("turn_permit_private_peers"),
                 file.turn_permit_private_peers,
                 false,
             ),
+            turn_cluster_peers: resolve_list(args.turn_cluster_peers, file.turn_cluster_peers),
             // Interception is provisioned only when all three PEM paths are present. Anything less
             // is treated as "not configured" rather than half-configured: a partially-provisioned
             // node would accept a warrant it cannot deliver on.
@@ -2002,6 +2006,81 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cluster_peers_come_from_the_flag_or_the_file_and_reach_the_turn_config() {
+        let registry = || -> std::sync::Arc<dyn siphon_rtp_turn::OwnMediaEndpoints> {
+            std::sync::Arc::new(crate::media_endpoints::MediaEndpointRegistry::new())
+        };
+        let build = |arguments: &[&str], file: FileConfig| {
+            crate::turn_server::turn_config(
+                "realm".into(),
+                b"secret".to_vec(),
+                &resolve_from(arguments, file),
+                registry(),
+            )
+        };
+        let from_flag = build(
+            &[
+                "siphon-rtp",
+                "--turn-cluster-peers",
+                "198.51.100.20:30000-30010,[2001:db8::21]:30000-30010",
+            ],
+            FileConfig {
+                turn_cluster_peers: Some(vec!["203.0.113.5:40000-40010".to_string()]),
+                ..FileConfig::default()
+            },
+        )
+        .expect("flag");
+        assert_eq!(
+            from_flag.cluster_peers.len(),
+            2,
+            "the flag wins over the file"
+        );
+        let from_file = build(
+            &["siphon-rtp"],
+            FileConfig {
+                turn_cluster_peers: Some(vec!["203.0.113.5:40000-40010".to_string()]),
+                ..FileConfig::default()
+            },
+        )
+        .expect("file");
+        assert_eq!(from_file.cluster_peers.len(), 1);
+        assert!(from_file.relay_peer_permitted("203.0.113.5:40005".parse().expect("endpoint")));
+        assert!(!from_file.relay_peer_permitted("203.0.113.5:40011".parse().expect("endpoint")));
+        // An entry with no range and no --port-min/--port-max is a refused start.
+        assert!(build(
+            &["siphon-rtp", "--turn-cluster-peers", "198.51.100.20"],
+            FileConfig::default()
+        )
+        .is_err());
+        let media_range = build(
+            &[
+                "siphon-rtp",
+                "--turn-cluster-peers",
+                "198.51.100.20",
+                "--port-min",
+                "30000",
+                "--port-max",
+                "30100",
+            ],
+            FileConfig::default(),
+        )
+        .expect("media range");
+        assert!(media_range.relay_peer_permitted("198.51.100.20:30100".parse().expect("endpoint")));
+        // Beside the denylist the list is refused, not ignored.
+        assert!(build(
+            &[
+                "siphon-rtp",
+                "--turn-peers",
+                "denylist",
+                "--turn-cluster-peers",
+                "198.51.100.20:30000-30010",
+            ],
+            FileConfig::default()
+        )
+        .is_err());
+    }
+
     /// Resolve a `RunConfig` from a command line + a config file, the way the binaries do.
     fn resolve_from(argv: &[&str], file: FileConfig) -> RunConfig {
         let matches = <TestCommandLine as clap::CommandFactory>::command()
@@ -2350,6 +2429,7 @@ mod tests {
             turn_peers: None,
             turn_proxy_protocol_from: Vec::new(),
             turn_permit_private_peers: false,
+            turn_cluster_peers: Vec::new(),
             x3: None,
             media_fetch: MediaFetchLimits::default(),
             ws_connect_timeout: crate::engine::DEFAULT_WS_CONNECT_TIMEOUT,

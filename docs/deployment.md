@@ -105,6 +105,7 @@ the XDP datapath ships as the separate `siphon-rtp-xdp-daemon` binary, which add
 | `--turn-relay-ip <IP>` | datapath-assigned | Public IP advertised in XOR-RELAYED-ADDRESS when the bound IP is not the reachable one (NAT'd host). |
 | `--turn-peers <own-media\|denylist>` | `own-media` | Which peers the built-in TURN server relays to; config key `turn_peers`, env `SIPHON_RTP_TURN_PEERS` (the flag or key wins). `own-media` permits only hosts that carry this node's media and relays only to its live media ports: any other peer is refused with 403 (RFC 8656 §9.2, §11.2, counted `siphon_rtp_turn_refused_total{reason="peer_denied"}`) and any datagram to a port that is not a live endpoint is dropped, so one credential cannot turn the node into a UDP relay or reflector (RFC 8656 §21). `denylist` relays to any public peer and refuses loopback, private, link-local and multicast ones, a general-purpose relay (logs a warning). **Changed default:** a node that served TURN as a general-purpose relay sets `turn_peers: denylist`. An unknown value is a fatal startup error. |
 | `--turn-permit-private-peers` | off | Let the built-in TURN server relay to loopback and RFC 1918 / unique-local peers, which it refuses by default (anti-SSRF, RFC 8656 §21). Link-local and multicast stay refused. Only with `--turn-peers denylist` (with `own-media` it is a fatal startup error). For a private lab or CI only, never a TURN server reachable by untrusted clients; logs a warning at startup. Not needed for a TURN-only client to reach this engine's own media ports: those are always reachable through a relayed candidate, per packet and only while the call's endpoint is live (security-and-nat.md §11 R3). |
+| `--turn-cluster-peers <ENTRY>[,<ENTRY>...]` | none | The other nodes' media the built-in TURN server may also relay to, for a multi-node TURNS name (see [Multi-node TURNS](#multi-node-turns)); config key `turn_cluster_peers` (a list), env `SIPHON_RTP_TURN_CLUSTER_PEERS` (comma-separated; the flag or key wins). An entry is `<IP or CIDR>[:<port-min>-<port-max>]`, IPv6 with a range in brackets; without a range it covers `--port-min` / `--port-max`, and startup is refused when neither is set. Fatal on a malformed entry, port 0, an inverted range, an unspecified / multicast / broadcast address, a network wider than an IPv4 /16 or IPv6 /48, and beside `--turn-peers denylist`. |
 | `--stun-server <ADDR>` | none | STUN server probed for a server-reflexive ICE candidate (RFC 8445 §5.1.1). Repeatable. |
 | `--turn-client <URI>` | none | TURN server to allocate relayed ICE candidates from, `turn:host[:port]` (UDP), `turn:host[:port]?transport=tcp` (TCP) or `turns:host[:port]` (TLS, default port 5349). Repeatable, raced; the first to allocate wins and the others are deleted. The leg to peers is UDP whichever you pick. `turns:` is verified against the hostname in the URI; `turns:...?transport=udp` (DTLS) is refused. Requires `--ice-full` and `--turn-client-secret-file`. |
 | `--turn-client-secret-file <PATH>` | none | File holding the TURN server's `static-auth-secret` (coturn `use-auth-secret`); each allocation mints `<expiry>:<node id>` credentials from it. |
@@ -127,6 +128,7 @@ world-readable file:
 | `SIPHON_RTP_TURN_REALM` + `SIPHON_RTP_TURN_SECRET` | Enable the built-in TURN server (coturn `static-auth-secret` REST credential profile). At least one `--turn-*` listener must then be given. A realm without a secret, or the reverse, is a fatal startup error. `--turn-realm` wins over the realm variable. |
 | `SIPHON_RTP_TURN_PEERS` | The TURN peer mode, `own-media` or `denylist` (equivalent to `--turn-peers` / `turn_peers`, which win if given). Unset means `own-media`. |
 | `SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM` | The proxy networks, comma separated (equivalent to `--turn-proxy-protocol-from` / `turn_proxy_protocol_from`, which win if given). Unset means no network sends a header. |
+| `SIPHON_RTP_TURN_CLUSTER_PEERS` | Comma-separated cluster media peers for the TURN server (equivalent to `--turn-cluster-peers` / `turn_cluster_peers`, which win if given). |
 | `SIPHON_RTP_TURN_SECRET_FILE` | The TURN secret read from a file instead (equivalent to `--turn-secret-file`, which wins if both are given). Setting it **and** `SIPHON_RTP_TURN_SECRET` is a fatal startup error, for the same reason as the control secret. |
 | `SIPHON_RTP_HEP_COLLECTOR` (+ optional `SIPHON_RTP_HEP_AGENT_ID`) | Export relayed RTCP as HEP3 to a Homer / VoIPmonitor collector, as `host:port`. The host is a DNS name or an IP literal (IPv6 in brackets). Unset or empty leaves export off. A value that is not a usable `host:port`, or an agent id that is not a number, **fails the start**. A well-formed collector that does not resolve or connect yet does not: the engine starts, logs it once at `error`, and retries every 10 s until export begins. The name is resolved once, when the export connects. |
 | `RUST_LOG` | `tracing` env-filter directive (e.g. `info,siphon_rtp_engine=debug`). Wins over the config file's `log_filter`. |
@@ -441,6 +443,24 @@ exists.
   cannot query, delete, checkpoint or otherwise touch it (it sees `unknown call`), so a
   compromised or misbehaving second controller cannot enumerate calls. A call anchored under a
   scope is shared on purpose with every client that names the scope; see the next section.
+
+### Multi-node TURNS
+
+A deployment that publishes one TURNS name resolving to every node lets a browser's TURN allocation land on a node that is not the one holding its call's media. The default `own-media` peer policy relays only to this node's own media, so that allocation would be refused with 403 (RFC 8656 §9.2, §11.2). Give each node the other nodes' media:
+
+```yaml
+turn_peers: "own-media"
+port_min: 30000
+port_max: 40000
+# Two other nodes, on the media range this node uses too, and one with its own range.
+turn_cluster_peers: ["198.51.100.20", "198.51.100.21:30000-40000", "[2001:db8::22]:30000-40000"]
+```
+
+The same on the command line: `--turn-cluster-peers 198.51.100.20,198.51.100.21:30000-40000`, or `SIPHON_RTP_TURN_CLUSTER_PEERS=198.51.100.20,198.51.100.21:30000-40000`. A config shared by every node may list the node's own address too; that is harmless.
+
+The list must match the addresses the browsers' ICE candidates actually target, that is each node's advertised media address (`advertise_ip` or the interface's advertised address). The relay reaches a peer on whatever address the entry names, so if the media legs advertise the VPC or private addresses, list those and not the public ones.
+
+Security note: every relayed packet, both directions, is checked against the entry's address **and** its port range, so listing a host never opens its other ports, and a channel toward a listed address never takes the kernel fast path. A packet outside is dropped and counted `siphon_rtp_turn_refused_total{reason="peer_denied"}`; relayed traffic is counted `siphon_rtp_turn_cluster_relayed_packets_total{direction}`. The list is read once at startup and never learned from a client. See [security-and-nat.md](security-and-nat.md), section 11.2 (R3).
 
 ### Sharing one engine between functions
 

@@ -21,6 +21,19 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   loops survive an accept error. The allocation and quota-refusal log lines are
   now `info` and carry the client address, transport and quota in force.
 
+- **The built-in TURN server relays to the other nodes of a cluster (`--turn-cluster-peers`,
+  `turn_cluster_peers`, `SIPHON_RTP_TURN_CLUSTER_PEERS`).** A deployment that publishes one TURNS
+  name for every node can land a browser's allocation on a node that is not the one holding its
+  call's media, and the default `own-media` peer policy refused that allocation with 403. A static
+  list of `<IP or CIDR>[:<port-min>-<port-max>]` entries names the other nodes' media (an entry
+  without a range takes `--port-min` / `--port-max`, and startup is refused when there is neither).
+  Permission and ChannelBind accept an IP inside an entry; every relayed packet, both directions,
+  must be a live own endpoint or lie inside an entry and its port range, and anything else is
+  dropped and counted `peer_denied` (RFC 8656 §9, §21). Such a channel never uses the kernel fast
+  path. Startup is fatal on a malformed entry, port 0, an inverted range, an unspecified, multicast
+  or broadcast address, or a network wider than an IPv4 `/16` or IPv6 `/48`, and beside
+  `--turn-peers denylist`. New counter `siphon_rtp_turn_cluster_relayed_packets_total{direction}`.
+
 ## [0.30.2] — 2026-11-29
 
 ### Added

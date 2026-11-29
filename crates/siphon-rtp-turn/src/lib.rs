@@ -33,6 +33,7 @@ use siphon_rtp_datapath::{Datapath, RxPacket};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio_rustls::TlsAcceptor;
 
+mod cluster_peers;
 mod credentials;
 mod fastpath;
 mod manager;
@@ -42,6 +43,9 @@ pub mod proxy_protocol;
 mod server;
 pub mod tls;
 
+pub use cluster_peers::{
+    ClusterPeer, ClusterPeerError, ClusterPeerSpec, MAX_IPV4_NETWORK_SIZE, MAX_IPV6_NETWORK_SIZE,
+};
 pub use credentials::{CredentialVerifier, NonceFactory};
 pub use fastpath::{ChannelRoute, NoFastPath, TurnFastPath};
 pub use manager::AllocationManager;
@@ -371,6 +375,10 @@ pub struct TurnConfig {
     /// waiting for their PROXY protocol header at once; one more is closed at once and counted
     /// `proxy_protocol`. Each costs a socket and a task for up to 5 seconds.
     pub max_pending_proxy_headers: usize,
+    /// The other nodes of a cluster: addresses and port ranges of media the relay may also reach in
+    /// [`PeerMode::OwnMedia`] (see [`ClusterPeer`], RFC 8656 §21). Empty means this node's own media
+    /// only. Ignored in [`PeerMode::Denylist`].
+    pub cluster_peers: Vec<ClusterPeer>,
     /// Whether to append FINGERPRINT to responses (harmless; some clients expect it).
     pub include_fingerprint: bool,
 }
@@ -396,6 +404,7 @@ impl TurnConfig {
             own_media_endpoints: None,
             proxy_protocol_from: ProxyNetworks::default(),
             max_pending_proxy_headers: 1024,
+            cluster_peers: Vec::new(),
             include_fingerprint: true,
         }
     }

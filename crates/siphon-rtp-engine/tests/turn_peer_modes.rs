@@ -22,7 +22,7 @@ use siphon_rtp_engine::interface::InterfaceTable;
 use siphon_rtp_engine::{sdp, ClientId, Engine};
 use siphon_rtp_proto::{CmdResult, Command};
 use siphon_rtp_stun::{hmac_sha1, turn};
-use siphon_rtp_turn::{FixedUnixClock, PeerIpPolicy, PeerMode, Turn, TurnConfig};
+use siphon_rtp_turn::{ClusterPeerSpec, FixedUnixClock, PeerIpPolicy, PeerMode, Turn, TurnConfig};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
@@ -218,9 +218,29 @@ async fn rig_over(
     mode: PeerMode,
     policy: PeerIpPolicy,
 ) -> Rig {
+    rig_with_cluster(engine, datapath, mode, policy, &[]).await
+}
+
+/// As [`rig_over`], with `cluster` entries (`<IP or CIDR>[:ports]`, no media range to fall back to).
+async fn rig_with_cluster(
+    engine: Arc<Engine<UdpLoopbackDatapath>>,
+    datapath: UdpLoopbackDatapath,
+    mode: PeerMode,
+    policy: PeerIpPolicy,
+    cluster: &[String],
+) -> Rig {
     let mut config = TurnConfig::new(REALM, SECRET);
     config.peer_mode = mode;
     config.denied_peers = policy;
+    config.cluster_peers = cluster
+        .iter()
+        .map(|entry| {
+            ClusterPeerSpec::parse(entry)
+                .expect("entry")
+                .resolve(None)
+                .expect("ports")
+        })
+        .collect();
     config.own_media_endpoints = Some(engine.own_media_endpoints());
     let turn = Turn::spawn(
         Arc::new(datapath),
@@ -812,4 +832,162 @@ async fn a_wildcard_bind_with_no_advertised_address_offers_the_wildcard_and_is_n
     let loopback = SocketAddr::new(IpAddr::from([127, 0, 0, 1]), near_leg.port());
     assert_eq!(browser.permit(loopback).await.error_code(), Some(403));
     assert_eq!(browser.permit(near_leg).await.error_code(), Some(403));
+}
+
+/// The value of the unlabelled-by-test series `series` (a full `name{labels}` prefix).
+fn series_value(engine: &Engine<UdpLoopbackDatapath>, series: &str) -> u64 {
+    let body = engine.metrics().render(Default::default(), 0);
+    body.lines()
+        .find(|line| line.starts_with(series))
+        .unwrap_or_else(|| panic!("no {series} in:\n{body}"))
+        .rsplit(' ')
+        .next()
+        .expect("value")
+        .parse()
+        .expect("number")
+}
+
+/// A UDP socket on `127.0.0.2`, the stand-in for another cluster node's media.
+async fn cluster_node() -> (UdpSocket, SocketAddr) {
+    let socket = UdpSocket::bind(("127.0.0.2", 0)).await.expect("bind");
+    let address = socket.local_addr().expect("address");
+    (socket, address)
+}
+
+async fn cluster_rig(entries: &[String]) -> Rig {
+    let datapath = UdpLoopbackDatapath::new();
+    let engine = Arc::new(Engine::new(datapath.clone()));
+    rig_with_cluster(
+        engine,
+        datapath,
+        PeerMode::OwnMedia,
+        PeerIpPolicy::default(),
+        entries,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cluster_peer_in_range_is_reached_both_ways_over_indications_and_a_channel() {
+    let (node, node_address) = cluster_node().await;
+    let entry = format!("127.0.0.2:{port}-{port}", port = node_address.port());
+    let rig = cluster_rig(&[entry]).await;
+    let mut browser = Browser::allocate(rig.turn_address).await;
+
+    let permission = browser.permit(node_address).await;
+    assert_eq!(permission.message_type, CREATE_PERMISSION_SUCCESS);
+    browser.send_indication(node_address, &rtp(0x11)).await;
+    assert_eq!(received(&node).await, rtp(0x11));
+    node.send_to(&rtp(0x12), browser.relay).await.expect("send");
+    let data = parse(&received(&browser.socket).await);
+    assert_eq!(data.message_type, DATA_INDICATION);
+    assert_eq!(data.xor_address(XOR_PEER_ADDRESS), Some(node_address));
+    assert_eq!(data.attribute(DATA), Some(&rtp(0x12)[..]));
+
+    assert_eq!(
+        browser.bind(0x4010, node_address).await.message_type,
+        CHANNEL_BIND_SUCCESS
+    );
+    browser.send_channel_data(0x4010, &rtp(0x13)).await;
+    assert_eq!(received(&node).await, rtp(0x13));
+    node.send_to(&rtp(0x14), browser.relay).await.expect("send");
+    assert_eq!(
+        received(&browser.socket).await,
+        channel_data(0x4010, &rtp(0x14))
+    );
+    assert_eq!(peer_denied(&rig.engine), 0);
+    assert_eq!(
+        series_value(
+            &rig.engine,
+            "siphon_rtp_turn_cluster_relayed_packets_total{direction=\"to_peer\"}"
+        ),
+        2
+    );
+    assert_eq!(
+        series_value(
+            &rig.engine,
+            "siphon_rtp_turn_cluster_relayed_packets_total{direction=\"to_client\"}"
+        ),
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cluster_ip_on_a_port_outside_its_range_is_dropped_and_counted() {
+    let (node, node_address) = cluster_node().await;
+    let (stray, stray_address) = cluster_node().await;
+    assert_ne!(node_address.port(), stray_address.port());
+    let entry = format!("127.0.0.2:{port}-{port}", port = node_address.port());
+    let rig = cluster_rig(&[entry]).await;
+    let mut browser = Browser::allocate(rig.turn_address).await;
+
+    // The permission is IP-only, so it is granted; the per-packet range check refuses the port.
+    assert_eq!(
+        browser.permit(stray_address).await.message_type,
+        CREATE_PERMISSION_SUCCESS
+    );
+    browser.send_indication(stray_address, &rtp(0x21)).await;
+    assert!(silent(&stray).await, "Send indication out of range");
+    assert_eq!(counted(&rig.engine, 1).await, 1);
+    stray
+        .send_to(&rtp(0x22), browser.relay)
+        .await
+        .expect("send");
+    assert!(silent(&browser.socket).await, "peer to client out of range");
+    assert_eq!(counted(&rig.engine, 2).await, 2);
+    assert_eq!(
+        browser.bind(0x4011, stray_address).await.message_type,
+        CHANNEL_BIND_SUCCESS
+    );
+    browser.send_channel_data(0x4011, &rtp(0x23)).await;
+    assert!(silent(&stray).await, "ChannelData out of range");
+    assert_eq!(counted(&rig.engine, 3).await, 3);
+    // The in-range port of the same host still works, and nothing was counted as cluster traffic.
+    browser.send_indication(node_address, &rtp(0x24)).await;
+    assert_eq!(received(&node).await, rtp(0x24));
+    assert_eq!(
+        series_value(
+            &rig.engine,
+            "siphon_rtp_turn_cluster_relayed_packets_total{direction=\"to_client\"}"
+        ),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_in_no_cluster_entry_still_gets_403() {
+    let (_node, node_address) = cluster_node().await;
+    let entry = format!("127.0.0.2:{port}-{port}", port = node_address.port());
+    let rig = cluster_rig(&[entry]).await;
+    let mut browser = Browser::allocate(rig.turn_address).await;
+    let unlisted: SocketAddr = "127.0.0.3:40000".parse().expect("address");
+    let public: SocketAddr = "203.0.113.9:40000".parse().expect("address");
+    assert_eq!(browser.permit(unlisted).await.error_code(), Some(403));
+    assert_eq!(browser.permit(public).await.error_code(), Some(403));
+    assert_eq!(browser.bind(0x4012, unlisted).await.error_code(), Some(403));
+    assert_eq!(peer_denied(&rig.engine), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_own_live_endpoint_still_works_beside_a_cluster_list() {
+    let (_node, node_address) = cluster_node().await;
+    let entry = format!("127.0.0.2:{port}-{port}", port = node_address.port());
+    let rig = cluster_rig(&[entry]).await;
+    let mut browser = Browser::allocate(rig.turn_address).await;
+    let (far_phone, far_address) = udp().await;
+    let (near_leg, _) = call(&rig, "cluster-own", browser.relay, far_address).await;
+    assert_eq!(
+        browser.permit(near_leg).await.message_type,
+        CREATE_PERMISSION_SUCCESS
+    );
+    browser.send_indication(near_leg, &rtp(0x31)).await;
+    assert_eq!(received(&far_phone).await, rtp(0x31));
+    assert_eq!(
+        series_value(
+            &rig.engine,
+            "siphon_rtp_turn_cluster_relayed_packets_total{direction=\"to_peer\"}"
+        ),
+        0,
+        "own media is not cluster traffic"
+    );
 }

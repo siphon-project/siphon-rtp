@@ -598,6 +598,26 @@ fn render_turn(output: &mut String, turn: &TurnMetricsSnapshot) {
         "reason",
         RefusalReason::ALL.map(|reason| (reason.label(), turn.refused(reason))),
     );
+    labeled_series(
+        output,
+        (
+            "siphon_rtp_turn_cluster_relayed_packets_total",
+            "Datagrams the TURN server relayed to (to_peer) or from (to_client) another cluster \
+             node's media (--turn-cluster-peers).",
+            "counter",
+        ),
+        "direction",
+        [
+            (
+                "to_peer",
+                turn.cluster_relayed_packets(RelayDirection::ClientToPeer),
+            ),
+            (
+                "to_client",
+                turn.cluster_relayed_packets(RelayDirection::PeerToClient),
+            ),
+        ],
+    );
 }
 
 /// Append one labelled series: `# HELP` and `# TYPE` from `(name, help, kind)`, then one
@@ -954,9 +974,9 @@ mod tests {
         }
         assert!(body.contains("# TYPE siphon_rtp_scoped_offers_total counter\n"));
         assert!(body.contains("siphon_rtp_scoped_offers_total 0\n"));
-        // Every series carries a HELP + TYPE line (40 with the CPU sample present).
-        assert_eq!(body.matches("# HELP ").count(), 40);
-        assert_eq!(body.matches("# TYPE ").count(), 40);
+        // Every series carries a HELP + TYPE line (41 with the CPU sample present).
+        assert_eq!(body.matches("# HELP ").count(), 41);
+        assert_eq!(body.matches("# TYPE ").count(), 41);
     }
 
     #[test]
@@ -978,8 +998,8 @@ mod tests {
         );
         assert!(body.contains("siphon_rtp_load_permille 500\n"));
         assert!(body.contains("siphon_rtp_draining 0\n"));
-        // One fewer series than the CPU-present case (39 vs 40).
-        assert_eq!(body.matches("# TYPE ").count(), 39);
+        // One fewer series than the CPU-present case (40 vs 41).
+        assert_eq!(body.matches("# TYPE ").count(), 40);
     }
 
     #[test]
@@ -1018,6 +1038,10 @@ mod tests {
             "siphon_rtp_turn_refused_total{reason=\"quota\"} 0\n",
             "siphon_rtp_turn_refused_total{reason=\"peer_denied\"} 0\n",
             "siphon_rtp_turn_refused_total{reason=\"proxy_protocol\"} 0\n",
+            "# HELP siphon_rtp_turn_cluster_relayed_packets_total ",
+            "# TYPE siphon_rtp_turn_cluster_relayed_packets_total counter\n",
+            "siphon_rtp_turn_cluster_relayed_packets_total{direction=\"to_peer\"} 0\n",
+            "siphon_rtp_turn_cluster_relayed_packets_total{direction=\"to_client\"} 0\n",
         ] {
             assert!(body.contains(expected), "missing {expected:?} in:\n{body}");
         }
