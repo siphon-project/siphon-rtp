@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use siphon_rtp_datapath::pktinfo::{self, LocalAddress};
 use siphon_rtp_datapath::{Datapath, RxPacket};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio_rustls::TlsAcceptor;
@@ -94,6 +95,10 @@ pub enum ClientTransport {
         socket: Arc<UdpSocket>,
         /// The client's transport address — the reply target.
         peer: SocketAddr,
+        /// The local address the request reached, when the listener is bound to the wildcard: the
+        /// source every reply must carry (RFC 8489 §6.3). `None` for a specifically bound listener,
+        /// whose source is already fixed.
+        local: Option<LocalAddress>,
     },
     /// A reply written to a per-connection stream (TCP/TLS) via its writer task's mailbox.
     Stream {
@@ -116,7 +121,11 @@ impl ClientTransport {
     /// only what was delivered.
     pub(crate) async fn send(&self, message: &[u8]) -> bool {
         match self {
-            ClientTransport::Udp { socket, peer } => match socket.send_to(message, *peer).await {
+            ClientTransport::Udp {
+                socket,
+                peer,
+                local,
+            } => match pktinfo::send_from(socket, message, *peer, *local).await {
                 Ok(_) => true,
                 Err(error) => {
                     tracing::debug!(%peer, %error, "TURN UDP reply failed");
