@@ -330,6 +330,10 @@ frame). That is a soak, not every deployment. These are the things we know are n
   picks. On a multi-homed host or behind a VIP, bind media to a concrete address.
 - The XDP redirect for floor-control RTCP compiles and is unit-tested but has not carried real
   traffic. The userspace path is the tested one.
+- Seating the DTLS-SRTP side of a call bridged to an SDES-SRTP party in a conference failed once in CI
+  (the seated party could not decrypt part of the room's audio) and has not reproduced since. It is
+  being traced; treat that combination as less proven than the rest until a fix or an explanation
+  lands.
 - SIPREC forking (`subscribe_request`) is refused on SRTP- and WebSocket-bridged calls, the engine
   always makes the offer to the recorder, and both directions arrive on one m-line told apart by SSRC
   rather than as two streams.
