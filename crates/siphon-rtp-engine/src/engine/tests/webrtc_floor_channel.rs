@@ -81,7 +81,7 @@ async fn join(engine: &Engine<UdpLoopbackDatapath>, tag: &str, offer: String) ->
     join_with(engine, tag, offer, ProfileFlags::default()).await
 }
 
-async fn join_with(
+pub(super) async fn join_with(
     engine: &Engine<UdpLoopbackDatapath>,
     tag: &str,
     offer: String,
@@ -143,6 +143,9 @@ pub(super) struct BrowserOptions {
     /// Where datagrams that are not DTLS (STUN, RFC 7983 §7) are handed, with the address they came
     /// from, so a test can run an ICE agent over the browser's one socket.
     pub(super) stun: Option<flume::Sender<(SocketAddr, Vec<u8>)>>,
+    /// A channel the SDP mapped (RFC 8864): open on that stream with no DATA_CHANNEL_OPEN, and the
+    /// stream [`Order::Binary`] and [`Order::Text`] write to.
+    pub(super) negotiated: Option<(u16, &'static str)>,
 }
 
 impl Browser {
@@ -188,6 +191,10 @@ impl Browser {
             .expect("browser session");
             let mut host = DataChannelHost::new(role);
             let mut stream = 0u16;
+            if let Some((stream_id, label)) = options.negotiated {
+                host.negotiate_channel(stream_id, label);
+                stream = stream_id;
+            }
             session.start(Instant::now()).expect("first flight");
             let mut buffer = [0u8; 2048];
             loop {

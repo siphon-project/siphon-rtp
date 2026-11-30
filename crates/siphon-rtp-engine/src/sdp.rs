@@ -19,6 +19,7 @@ use siphon_rtp_srtp::sdes::CryptoAttribute;
 
 mod amr;
 mod data_channel;
+pub mod data_channel_map;
 mod decline;
 mod direction;
 mod evs;

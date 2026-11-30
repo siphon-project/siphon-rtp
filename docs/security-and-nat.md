@@ -2022,6 +2022,13 @@ association the seat's audio already runs, on the same `Redirect` endpoint:
   cannot be delivered is reset (RFC 8831 §6.7) and reported `overflow` rather than shed from the
   queue or buffered without bound. A peer cannot starve another controller: the queue is per
   controller, and the per-channel rate limit (10 000 a second) and size limit are the SCTP host's.
+- **A negotiated stream opens without DCEP.** A stream the SDP mapped with `a=dcmap` (RFC 8864 §6.5,
+  `webrtc_floor_dcsa`) is open once the association is, on the same authenticated DTLS association, so
+  no new ingress and no earlier acceptance: only a stream id the signalled offer (or the answer to
+  the engine's own offer) named is accepted without a DATA_CHANNEL_OPEN, and only for the floor
+  label. Any other stream still needs its DATA_CHANNEL_OPEN or its messages are counted and dropped.
+  A DATA_CHANNEL_OPEN on a negotiated stream is ignored and counted, never a reopen. A mapping with
+  `max-retr` or `max-time` is not answered.
 - **Teardown.** The channel lives and dies with the leg's endpoint: `forward_leave`, `delete` and a
   room's end drop the driver (and with it the association) and the channel plan together.
 - **What is relaxed.** A leg with a data channel keeps its DTLS driver for the life of the leg, not for

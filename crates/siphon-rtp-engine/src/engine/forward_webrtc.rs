@@ -24,7 +24,7 @@ use siphon_rtp_codec::factory::CodecSpec;
 use siphon_rtp_datapath::{AddressFamily, Datapath, Endpoint, IceConfig, SourceFilter};
 use siphon_rtp_dtls::{DtlsCertificate, DtlsRole};
 use siphon_rtp_ice::Candidate;
-use siphon_rtp_proto::{ForwardMedia, ProfileFlags};
+use siphon_rtp_proto::{ControlFormat, ForwardMedia, ProfileFlags};
 use std::net::{IpAddr, SocketAddr};
 
 use crate::dtls_bridge::PipelineTarget;
@@ -75,6 +75,69 @@ pub(super) fn requested(profile: &ProfileFlags, media: ForwardMedia) -> Result<b
     }
 }
 
+/// The stream id a `forward_offer` maps the floor channel on (RFC 8864 §6.1): the engine offers
+/// `a=setup:actpass` and a browser answers `active`, which makes the engine the DTLS server, and the
+/// server takes the odd identifiers. A browser that answers `passive` makes the engine the client:
+/// the offered id is kept (the floor channel is the only channel on the association, so it cannot
+/// collide with another side's; RFC 8864 §6.1 would give the client an even id, which the
+/// answerer cannot move once offered, §6.4) and the seat logs it.
+pub(super) const OFFERED_FLOOR_STREAM: u16 = 1;
+
+/// The floor channel a `forward_offer` maps in its data channel section (RFC 8864 §5).
+pub(super) struct OfferedFloor<'a> {
+    /// The channel label, [`crate::floor_channel::channel_label`].
+    pub(super) label: String,
+    /// The format token of the subprotocol and of `a=dcsa:<id> fmtp:`.
+    pub(super) format: ControlFormat,
+    /// The profile's `floor_fmtp`, validated by the caller.
+    pub(super) fmtp: &'a str,
+}
+
+/// The floor channel mapping a `forward_join` offer asks for that the engine answers (RFC 8864
+/// §6.4): the offer's `a=dcmap` for the floor label, when the profile has a `floor_fmtp`. A mapping
+/// with `max-retr` or `max-time` is refused (floor control needs an ordered reliable channel,
+/// RFC 8831 §6.4), so is answered without, and the floor channel opens by DCEP as before.
+pub(super) fn negotiated_floor_channel(
+    offer: &str,
+    profile: &ProfileFlags,
+) -> Option<sdp::data_channel_map::DataChannelMap> {
+    profile.floor_fmtp.as_ref()?;
+    match sdp::data_channel_map::offered_floor_channel(
+        offer,
+        &crate::floor_channel::channel_label(profile),
+    ) {
+        sdp::data_channel_map::FloorChannelOffer::Accepted(map) => Some(map),
+        sdp::data_channel_map::FloorChannelOffer::Refused => {
+            tracing::warn!(
+                "the offer maps the floor channel with max-retr or max-time; not answered \
+                 (floor control needs an ordered reliable channel, RFC 8864 §6.5)"
+            );
+            None
+        }
+        sdp::data_channel_map::FloorChannelOffer::Absent => None,
+    }
+}
+
+/// The answer's data channel section with the floor channel `map` echoed and the profile's
+/// `floor_fmtp` as its `a=dcsa` (RFC 8864 §6.4, §5.2.1). Every other mapping of the offer is left
+/// out, which declines it (§6.5).
+pub(super) fn anchor_negotiated_floor(
+    answer: &str,
+    map: &sdp::data_channel_map::DataChannelMap,
+    profile: &ProfileFlags,
+    max_message_size: usize,
+) -> String {
+    let format = sdp::data_channel_map::floor_channel_format(map, profile.control_formats());
+    sdp::anchor_data_channel_with_floor(
+        answer,
+        &sdp::data_channel_map::FloorChannelSdp {
+            map,
+            fmtp: profile.floor_fmtp.as_deref().map(|fmtp| (format, fmtp)),
+        },
+        max_message_size,
+    )
+}
+
 /// What a WebRTC `forward_offer` fixed, kept until the member answers.
 pub(super) struct OfferedWebrtc {
     /// The engine's certificate, whose fingerprint the offer carried.
@@ -85,6 +148,8 @@ pub(super) struct OfferedWebrtc {
     pub(super) candidates: Vec<Candidate>,
     /// The offer carried a data channel section for the MCPTT floor control.
     pub(super) data_channel: bool,
+    /// The stream id and label of the floor channel the offer mapped (RFC 8864 §5), when it did.
+    pub(super) floor_channel: Option<(u16, String)>,
     /// The offer carried a video section bundled with the audio (RFC 8843).
     pub(super) video: bool,
     /// The address the offer advertised.
@@ -102,6 +167,10 @@ pub(super) struct AnsweredWebrtc {
     pub(super) peer_fingerprint: sdp::Fingerprint,
     /// The answer kept the data channel section: floor control rides it.
     pub(super) data_channel: bool,
+    /// The stream the answer accepted the floor channel mapping on (RFC 8864 §6.5): the same id the
+    /// offer mapped. `None` when the answer declined the mapping, or the offer made none; the
+    /// browser then opens the channel by DCEP.
+    pub(super) negotiated_stream: Option<u16>,
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
@@ -118,7 +187,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         advertised: IpAddr,
         codecs: &[CodecSpec],
         events: &[TelephoneEvent],
-        data_channel: bool,
+        floor: Option<OfferedFloor<'_>>,
         video: Option<sdp::WebrtcVideoOffer<'_>>,
     ) -> Result<(String, OfferedWebrtc), String> {
         let Some(certificate) = self.dtls_certificate.clone() else {
@@ -149,6 +218,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             borrowed: false,
         };
         let candidates = self.gather_leg_candidates(&leg, &config).await;
+        // RFC 8864 §5: the floor channel is mapped in the offer, with the controller's floor fmtp.
+        let map = floor
+            .as_ref()
+            .map(|floor| sdp::data_channel_map::DataChannelMap {
+                stream_id: OFFERED_FLOOR_STREAM,
+                label: Some(floor.label.clone()),
+                subprotocol: Some(floor.format.token().to_string()),
+                ordered: true,
+                partially_reliable: false,
+            });
+        let data_channel = floor.is_some();
         let fingerprint = sdp::Fingerprint {
             hash_function: certificate.fingerprint().hash_function,
             bytes: certificate.fingerprint().bytes,
@@ -167,6 +247,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 fingerprint: &fingerprint,
                 data_channel,
                 max_message_size: self.data_channel_settings.limits.max_message_size,
+                floor_channel: map.as_ref().zip(floor.as_ref()).map(|(map, floor)| {
+                    sdp::data_channel_map::FloorChannelSdp {
+                        map,
+                        fmtp: Some((floor.format, floor.fmtp)),
+                    }
+                }),
                 video,
             },
         );
@@ -177,6 +263,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 credentials,
                 candidates,
                 data_channel,
+                floor_channel: floor.map(|floor| (OFFERED_FLOOR_STREAM, floor.label)),
                 video: video.is_some(),
                 advertised,
             },
@@ -224,6 +311,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 },
                 self.channel_config(),
             );
+            // RFC 8864 §6.5: the answer accepted the mapping, so the channel is open without DCEP.
+            let plan = match answered.negotiated_stream {
+                Some(stream_id) => {
+                    if answered.role == DtlsRole::Client {
+                        tracing::info!(
+                            room_id, tag = %from_tag, stream_id,
+                            "the member answered passive, so the engine is the DTLS client: the offered \
+                             odd floor stream id is kept (RFC 8864 §6.1)"
+                        );
+                    }
+                    plan.with_negotiated_stream(stream_id)
+                }
+                None => plan,
+            };
             self.dtls_bridge().attach_floor_channel(endpoint.id, plan);
             if !forward.attach_floor_channel(room_id, from_tag, handle) {
                 tracing::warn!(room_id, tag = %from_tag, "floor data channel for a seat that already left");
@@ -293,11 +394,31 @@ impl OfferedWebrtc {
         let role = offerer_dtls_role(info.setup)?;
         // RFC 8841 §5: the answer keeps the section (a port, bundled) or declines it with port 0.
         let data_channel = self.data_channel && sdp::parse_data_channel(answer).is_some();
+        // RFC 8864 §6.5: the answer accepts a mapping by repeating it, §6.4 with the same stream id.
+        // No mapping, or one on another id, is a declined one; the browser opens by DCEP (§6.5).
+        let negotiated_stream = self
+            .floor_channel
+            .as_ref()
+            .filter(|_| data_channel)
+            .and_then(|(offered, label)| {
+                let answered = sdp::data_channel_map::floor_channel_stream(answer, label)?;
+                if answered == *offered {
+                    Some(answered)
+                } else {
+                    tracing::debug!(
+                        offered,
+                        answered,
+                        "the answer maps the floor channel on another stream id; not negotiated"
+                    );
+                    None
+                }
+            });
         Ok(AnsweredWebrtc {
             info,
             role,
             peer_fingerprint,
             data_channel,
+            negotiated_stream,
         })
     }
 }
@@ -384,6 +505,7 @@ mod tests {
             },
             candidates: Vec::new(),
             data_channel: true,
+            floor_channel: None,
             video: false,
             advertised: "127.0.0.1".parse().unwrap(),
         }
