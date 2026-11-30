@@ -8,6 +8,7 @@
 //! and is forwarded to untouched, or offers a codec the engine can transcode to and from the room's,
 //! and is transcoded for) and that a seat is never freed for silence.
 
+use super::LegBind;
 use siphon_rtp_codec::factory::CodecSpec;
 use siphon_rtp_datapath::{Datapath, Endpoint, FlowAction, SourceFilter};
 use siphon_rtp_proto::{CmdResult, Command, ForwardMedia, ProfileFlags};
@@ -409,7 +410,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return Ok(None);
         }
         let endpoint = match self
-            .alloc_endpoints(1, transport.family, transport.bind)
+            .alloc_endpoints(
+                1,
+                transport.family,
+                LegBind::new(transport.bind, Some(transport.advertised)),
+            )
             .await
         {
             Ok(mut endpoints) => endpoints.remove(0),

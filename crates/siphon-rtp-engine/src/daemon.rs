@@ -23,15 +23,17 @@ use std::time::Duration;
 use clap::parser::ValueSource;
 use clap::ArgMatches;
 use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
-use siphon_rtp_datapath::{Datapath, Dscp, RxPacket};
-use siphon_rtp_turn::{tls, NoFastPath, PeerIpPolicy, SystemUnixClock, Turn, TurnConfig};
+use siphon_rtp_datapath::{Datapath, Dscp};
 use tokio::net::{TcpListener, UdpSocket};
 use tracing_subscriber::EnvFilter;
 
-use crate::config::{resolve_defaulted, resolve_optional, FileConfig, InterfaceConfig};
+use crate::config::{
+    resolve_defaulted, resolve_list, resolve_optional, FileConfig, InterfaceConfig,
+};
 use crate::interface::{InterfaceEntry, InterfaceTable};
 use crate::media_fetch::{self, MediaFetchLimits};
 use crate::srtp_bridge::run_redirect_dispatcher_with_text;
+use crate::turn_server::{spawn_turn, turn_startup_settings};
 use crate::{cluster, metrics, server, shutdown, ClientId, Engine};
 
 /// The engine's shared CLI surface, common to every datapath binary. Kept a **flattenable**
@@ -56,8 +58,19 @@ pub struct EngineArgs {
     #[arg(long)]
     pub ng: Option<SocketAddr>,
 
-    /// TURN UDP listen address (`turn:`). TURN is enabled when `SIPHON_RTP_TURN_REALM` and
-    /// `SIPHON_RTP_TURN_SECRET` are set; at least one `--turn-*` listener must then be given.
+    /// Realm of the built-in TURN server (RFC 8656 §7.2). TURN is enabled when a realm and a secret
+    /// (`SIPHON_RTP_TURN_SECRET` or `--turn-secret-file`) are both set; one without the other is a
+    /// fatal startup error. `SIPHON_RTP_TURN_REALM` is the environment form.
+    #[arg(long)]
+    pub turn_realm: Option<String>,
+    /// File holding the built-in TURN server's `static-auth-secret` (coturn `use-auth-secret`), for
+    /// a deployment that keeps secrets as files on a volume (also `SIPHON_RTP_TURN_SECRET_FILE`).
+    /// One trailing newline is trimmed; an empty file, or this together with
+    /// `SIPHON_RTP_TURN_SECRET`, is a fatal startup error.
+    #[arg(long, value_name = "PATH")]
+    pub turn_secret_file: Option<PathBuf>,
+    /// TURN UDP listen address (`turn:`). At least one `--turn-*` listener must be given once TURN
+    /// is enabled (see `--turn-realm`).
     #[arg(long)]
     pub turn_udp: Option<SocketAddr>,
     /// TURN TCP listen address (`turn:` over TCP, RFC 6062).
@@ -76,7 +89,23 @@ pub struct EngineArgs {
     /// reachable one (e.g. a NAT'd host). Defaults to the datapath-assigned address.
     #[arg(long)]
     pub turn_relay_ip: Option<IpAddr>,
+    /// Which peers the built-in TURN server relays to (RFC 8656 §21): `own-media` (the default)
+    /// permits only hosts that carry this node's media and relays only to its live media ports,
+    /// refusing every other peer with 403; `denylist` relays to any public peer and refuses
+    /// loopback, private, link-local and multicast ones, a general-purpose relay. Config key
+    /// `turn_peers`; `SIPHON_RTP_TURN_PEERS` is the environment form.
+    #[arg(long, value_enum)]
+    pub turn_peers: Option<crate::turn_server::TurnPeers>,
+    /// Networks of the TLS-terminating proxies in front of the TURN TCP and TLS listeners, CIDR
+    /// blocks or bare addresses, comma separated. A connection from one must open with a PROXY
+    /// protocol v1 or v2 header carrying the client address, read before the TLS handshake; one
+    /// without is closed and counted `siphon_rtp_turn_refused_total{reason="proxy_protocol"}`. A
+    /// header from any other source is never honoured. Config key `turn_proxy_protocol_from`;
+    /// `SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM` is the environment form. A `/0` block is refused.
+    #[arg(long, value_delimiter = ',', value_name = "CIDR")]
+    pub turn_proxy_protocol_from: Vec<String>,
     /// Let the built-in TURN server relay to loopback and private (RFC 1918 / unique-local) peers.
+    /// Only with `--turn-peers denylist`.
     ///
     /// Off by default: the server refuses those peers so a client cannot steer the relay at the
     /// operator's own network (RFC 8656 §21 / docs/security-and-nat.md §11, R3). Turn it on only
@@ -84,6 +113,10 @@ pub struct EngineArgs {
     /// on a TURN server reachable by untrusted clients. Link-local and multicast stay refused.
     #[arg(long, default_value_t = false)]
     pub turn_permit_private_peers: bool,
+    /// Other cluster nodes' media the TURN server may also relay to: `<IP or CIDR>[:<port-min>-<port-max>]`,
+    /// comma-separated (RFC 8656 §21). Only with `--turn-peers own-media`; see docs/deployment.md.
+    #[arg(long, value_delimiter = ',', value_name = "ENTRY")]
+    pub turn_cluster_peers: Vec<String>,
     /// PEM certificate chain presented to the lawful-interception Mediation Function (ETSI
     /// TS 103 221-2 X3). Interception needs this, `--x3-client-key` and `--x3-ca`; without all
     /// three, `attach_x3` is refused rather than silently delivering nowhere.
@@ -132,6 +165,21 @@ pub struct EngineArgs {
     /// Highest media port the datapath may bind. Set together with `--port-min`.
     #[arg(long)]
     pub port_max: Option<u16>,
+
+    /// Threads that receive and relay media on the userspace datapath. Endpoints are spread over
+    /// them; each waits on its own level-triggered epoll and relays what arrives synchronously, so
+    /// this is the relay's parallelism. Default: one per CPU this process may run on (its affinity
+    /// mask, so `taskset` or a cgroup cpuset narrows it).
+    #[arg(long, value_name = "N")]
+    pub relay_threads: Option<std::num::NonZeroUsize>,
+
+    /// Microseconds a relay thread that just found work waits before looking for more, so a busy
+    /// thread serves many sockets per wake-up instead of being woken for every packet. Idle threads
+    /// still block, so this adds latency only under load, at most the window. A thread reads one
+    /// datagram per socket per pass, so the window also caps one socket at one datagram per window
+    /// (10 000 per second at 100). `0` turns batching off.
+    #[arg(long, value_name = "MICROSECONDS", default_value_t = default_relay_batch_window_us())]
+    pub relay_batch_window_us: u64,
 
     /// DiffServ code point (RFC 2474) stamped on outbound media — the QoS marking a network polices
     /// voice on. Accepts a name (`EF`, `CS3`, `AF41`, `VA`, `BE`, …) or a raw `0`–`63`.
@@ -351,7 +399,7 @@ pub struct EngineArgs {
     /// checks, tearing a call down when its peer stops responding on the validated path.
     ///
     /// Off by default on purpose: RFC 7675 §4 says an ICE-**lite** agent does not generate consent
-    /// checks, and `a=ice-lite` is what the engine advertises today, so initiating them is a
+    /// checks, and `a=ice-lite` is what the engine advertises without `--ice-full`, so initiating them is a
     /// deviation the operator opts into. Requires a datapath with the full-agent seam (the UDP
     /// backend); the XDP fast path logs a warning and keeps responder-only behaviour.
     #[arg(long, default_value_t = false)]
@@ -406,6 +454,10 @@ pub struct RunConfig {
     pub port_min: Option<u16>,
     /// Highest media port the datapath may bind (paired with [`Self::port_min`]).
     pub port_max: Option<u16>,
+    /// Userspace relay threads; `None` = one per CPU this process may run on.
+    pub relay_threads: Option<std::num::NonZeroUsize>,
+    /// The relay threads' batching window in microseconds; `0` = off.
+    pub relay_batch_window_us: u64,
     /// DiffServ code point (RFC 2474) stamped on outbound media on every egress path. Defaults to
     /// [`Dscp::EF`]; [`Dscp::BE`] disables marking.
     pub media_dscp: Dscp,
@@ -459,6 +511,10 @@ pub struct RunConfig {
     pub consent_interval_secs: u64,
     /// Seconds without a correlated consent response before the pair is declared dead.
     pub consent_timeout_secs: u64,
+    /// Realm of the built-in TURN server (`--turn-realm`); `None` falls back to the environment.
+    pub turn_realm: Option<String>,
+    /// File holding the TURN static-auth-secret (`--turn-secret-file`).
+    pub turn_secret_file: Option<PathBuf>,
     /// TURN UDP listen address (`turn:`); `None` = off.
     pub turn_udp: Option<SocketAddr>,
     /// TURN TCP listen address (`turn:` over TCP); `None` = off.
@@ -471,8 +527,16 @@ pub struct RunConfig {
     pub turn_tls_key: Option<PathBuf>,
     /// Public IP advertised in XOR-RELAYED-ADDRESS when the bound IP differs.
     pub turn_relay_ip: Option<IpAddr>,
+    /// Which peers the TURN server relays to (`--turn-peers`); `None` falls back to the
+    /// environment, then to own-media.
+    pub turn_peers: Option<crate::turn_server::TurnPeers>,
+    /// Proxy networks whose TURN stream connections open with a PROXY protocol header
+    /// (`--turn-proxy-protocol-from`); empty falls back to the environment, then to none.
+    pub turn_proxy_protocol_from: Vec<String>,
     /// Relay to loopback and private peers (`--turn-permit-private-peers`).
     pub turn_permit_private_peers: bool,
+    /// Cluster media peers for TURN (`--turn-cluster-peers`), as written.
+    pub turn_cluster_peers: Vec<String>,
     /// Lawful-interception content delivery (ETSI TS 103 221-2 X3). `None` ⇒ this node is not
     /// provisioned for interception and `attach_x3` is refused.
     pub x3: Option<crate::x3::X3Config>,
@@ -516,6 +580,13 @@ impl RunConfig {
             default_interface: file.default_interface,
             port_min: resolve_optional(args.port_min, file.port_min),
             port_max: resolve_optional(args.port_max, file.port_max),
+            relay_threads: resolve_optional(args.relay_threads, file.relay_threads),
+            relay_batch_window_us: resolve_defaulted(
+                args.relay_batch_window_us,
+                explicit("relay_batch_window_us"),
+                file.relay_batch_window_us,
+                default_relay_batch_window_us(),
+            ),
             media_dscp: resolve_defaulted(
                 args.media_dscp,
                 explicit("media_dscp"),
@@ -603,11 +674,7 @@ impl RunConfig {
                 args.stun_server
             },
             ice_full: resolve_defaulted(args.ice_full, explicit("ice_full"), file.ice_full, false),
-            turn_client: if args.turn_client.is_empty() {
-                file.turn_client.unwrap_or_default()
-            } else {
-                args.turn_client
-            },
+            turn_client: resolve_list(args.turn_client, file.turn_client),
             turn_client_secret_file: resolve_optional(
                 args.turn_client_secret_file,
                 file.turn_client_secret_file,
@@ -640,18 +707,26 @@ impl RunConfig {
                 file.consent_timeout_secs,
                 DEFAULT_CONSENT_TIMEOUT_SECS,
             ),
+            turn_realm: resolve_optional(args.turn_realm, file.turn_realm),
+            turn_secret_file: resolve_optional(args.turn_secret_file, file.turn_secret_file),
             turn_udp: resolve_optional(args.turn_udp, file.turn_udp),
             turn_tcp: resolve_optional(args.turn_tcp, file.turn_tcp),
             turn_tls: resolve_optional(args.turn_tls, file.turn_tls),
             turn_tls_cert: resolve_optional(args.turn_tls_cert, file.turn_tls_cert),
             turn_tls_key: resolve_optional(args.turn_tls_key, file.turn_tls_key),
             turn_relay_ip: resolve_optional(args.turn_relay_ip, file.turn_relay_ip),
+            turn_peers: resolve_optional(args.turn_peers, file.turn_peers),
+            turn_proxy_protocol_from: resolve_list(
+                args.turn_proxy_protocol_from,
+                file.turn_proxy_protocol_from,
+            ),
             turn_permit_private_peers: resolve_defaulted(
                 args.turn_permit_private_peers,
                 explicit("turn_permit_private_peers"),
                 file.turn_permit_private_peers,
                 false,
             ),
+            turn_cluster_peers: resolve_list(args.turn_cluster_peers, file.turn_cluster_peers),
             // Interception is provisioned only when all three PEM paths are present. Anything less
             // is treated as "not configured" rather than half-configured: a partially-provisioned
             // node would accept a warrant it cannot deliver on.
@@ -804,6 +879,11 @@ pub fn resolve_port_range(
 /// routable IP instead of loopback; neither set falls back to OS-ephemeral loopback ports (the
 /// NIC-free default). This is the engine's default backend and the `siphon-rtp-xdp-daemon`'s
 /// graceful fallback when the kernel fast path is unavailable.
+/// The relay batching window's default, in the microseconds the flag and the file take.
+pub(crate) fn default_relay_batch_window_us() -> u64 {
+    u64::try_from(siphon_rtp_datapath::udp::DEFAULT_RELAY_BATCH_WINDOW.as_micros()).unwrap_or(0)
+}
+
 #[must_use]
 pub fn build_udp_datapath(
     config: &RunConfig,
@@ -821,7 +901,16 @@ pub fn build_udp_datapath(
     };
     // The DSCP marking (RFC 2474) every media socket this backend binds carries — see
     // `RunConfig::media_dscp`.
-    datapath.with_dscp(config.media_dscp)
+    let datapath = datapath
+        .with_dscp(config.media_dscp)
+        .with_relay_batch_window(std::time::Duration::from_micros(
+            config.relay_batch_window_us,
+        ));
+    // The relay's parallelism — see `RunConfig::relay_threads`. Set before any endpoint exists.
+    match config.relay_threads {
+        Some(threads) => datapath.with_relay_threads(threads),
+        None => datapath,
+    }
 }
 
 /// Install the global `tracing` subscriber, applying the log-filter precedence: the process
@@ -993,6 +1082,9 @@ where
     // Read before anything is bound, so a malformed collector fails the start instead of leaving
     // a node that runs without the telemetry it was configured to send.
     let hep = crate::hep_export::HepSettings::from_env()?;
+    // Likewise TURN's realm, secret and peer mode: half of the pair, an unknown peer spelling, or
+    // the private-peer flag beside own-media refuses the start (see `turn_server`).
+    let credentials = turn_startup_settings(&config)?;
 
     // Cluster state for the `load` / `node_info` / `drain` control commands. The node id falls back to
     // the host's `HOSTNAME` (else `siphon-rtp`); the advertised media addresses are the interfaces'
@@ -1025,7 +1117,9 @@ where
     }
     crate::sdp::set_amr_policy(false, config.amr);
     crate::sdp::set_amr_policy(true, config.amr_wb);
-    let mut engine = Engine::new(datapath.clone())
+    // No randomness for the SRTCP ledger: refuse to start rather than run a ledger that cannot tell
+    // its own checkpoint from a forged one (RFC 7714 section 8).
+    let mut engine = Engine::try_new(datapath.clone())?
         .with_cluster(cluster.clone())
         .with_interfaces(interfaces)
         .with_prompt_cache_bytes(usize::try_from(config.prompt_cache_bytes).unwrap_or(usize::MAX))
@@ -1124,7 +1218,8 @@ where
 
     // The built-in TURN server (coturn replacement), if configured. It no longer drains the
     // datapath's Redirect stream itself — the unified dispatcher below feeds it its relay packets.
-    let (turn, turn_relay) = spawn_turn(Arc::new(datapath.clone()), &config).await?;
+    let (turn, turn_relay) =
+        spawn_turn(Arc::new(datapath.clone()), &config, credentials, &engine).await?;
 
     // The single redirect dispatcher: own `datapath.rx()` and route each redirected datagram by
     // EndpointId to the SRTP bridge or (when running) the TURN relay — the sole consumer of the
@@ -1142,8 +1237,8 @@ where
 
     // Full-ICE driver: the RFC's `Ta` pacing is 50 ms and its initial RTO 500 ms, so the agents need
     // a sub-second clock of their own — the 1 Hz media sweep below is far too coarse. Idle (one
-    // no-op poll per tick) unless `--ice full` is set.
-    if config.ice_full {
+    // no-op poll per tick) without `--ice full`, which only answers pre-answer checks (RFC 8445 §7.3).
+    {
         let ice_engine = engine.clone();
         tokio::spawn(async move {
             let started = tokio::time::Instant::now();
@@ -1209,6 +1304,10 @@ where
             // The one keyframe request each sending video party gets when a locally answered call's
             // relay goes live, once its stream's SSRC is known from its SDP or the relay (RFC 4585 §6.3.1).
             sweeper.request_video_keyframes().await;
+            // An answer_local call's far video is held back for its first IDR so the caller can be
+            // handed the far party's out-of-band parameter sets (RFC 6184 §8.1); this returns it to
+            // the kernel path once it has been.
+            sweeper.sweep_video_injectors();
             // RFC 7675 consent freshness on ICE legs: probe each validated pair and tear down a call
             // whose peer stopped answering. A no-op unless `--ice-consent` is set. Runs *before* the
             // idle reap so a call the peer just refreshed is not also evaluated as idle this tick.
@@ -1397,98 +1496,6 @@ where
             return;
         }
     }
-}
-
-/// The built-in TURN server's configuration for `settings`: the realm and secret, the advertised
-/// relay address, and the peer denylist.
-///
-/// The denylist is the secure default (loopback, private, link-local and multicast peers refused,
-/// RFC 8656 §21) unless `--turn-permit-private-peers` is set, which lifts only the loopback and
-/// private-range denials; link-local and multicast stay refused.
-fn turn_config(realm: String, secret: Vec<u8>, settings: &RunConfig) -> TurnConfig {
-    let mut config = TurnConfig::new(realm, secret);
-    config.relay_address = settings.turn_relay_ip;
-    if settings.turn_permit_private_peers {
-        config.denied_peers = PeerIpPolicy {
-            deny_loopback: false,
-            deny_private: false,
-            ..PeerIpPolicy::default()
-        };
-        tracing::warn!(
-            "--turn-permit-private-peers: the TURN server will relay to loopback and private \
-             peers, which weakens the anti-SSRF default (RFC 8656 §21, security-and-nat.md §11 \
-             R3). Never enable it on a server reachable by untrusted clients."
-        );
-    }
-    config
-}
-
-/// Build and start the TURN server when `SIPHON_RTP_TURN_REALM` + `SIPHON_RTP_TURN_SECRET` are set,
-/// spawning whichever of the UDP/TCP/TLS listeners are configured. Returns `None` when TURN is off.
-/// Generic over the datapath backend so TURN shares whichever one the daemon selected.
-async fn spawn_turn<D>(
-    datapath: Arc<D>,
-    settings: &RunConfig,
-) -> Result<(Option<Turn>, Option<flume::Sender<RxPacket>>), Box<dyn std::error::Error>>
-where
-    D: Datapath + 'static,
-{
-    let (Some(realm), Some(secret)) = (
-        std::env::var("SIPHON_RTP_TURN_REALM").ok(),
-        std::env::var("SIPHON_RTP_TURN_SECRET").ok(),
-    ) else {
-        return Ok((None, None));
-    };
-
-    let config = turn_config(realm.clone(), secret.into_bytes(), settings);
-    // TURN's relay packets are fed by the redirect dispatcher (it shares datapath.rx() with the SRTP
-    // bridge), not drained by TURN directly. Drop-newest on a full mailbox — late media is worthless.
-    let (relay_tx, relay_rx) = flume::bounded(2048);
-    let turn = Turn::spawn_with_relay_source(
-        datapath,
-        config,
-        Arc::new(SystemUnixClock),
-        Box::new(NoFastPath),
-        relay_rx,
-    )?;
-    tracing::info!(realm, "TURN server enabled (coturn replacement)");
-
-    if let Some(addr) = settings.turn_udp {
-        let socket = UdpSocket::bind(addr).await?;
-        tracing::info!(turn_udp = %addr, "TURN UDP listening");
-        let turn = turn.clone();
-        tokio::spawn(async move {
-            let _ = turn.serve_udp(socket).await;
-        });
-    }
-    if let Some(addr) = settings.turn_tcp {
-        let tcp = TcpListener::bind(addr).await?;
-        tracing::info!(turn_tcp = %addr, "TURN TCP listening");
-        let turn = turn.clone();
-        tokio::spawn(async move {
-            let _ = turn.serve_tcp(tcp).await;
-        });
-    }
-    if let Some(addr) = settings.turn_tls {
-        let (Some(cert), Some(key)) = (&settings.turn_tls_cert, &settings.turn_tls_key) else {
-            return Err("turns: (--turn-tls) requires --turn-tls-cert and --turn-tls-key".into());
-        };
-        tls::install_crypto_provider();
-        let acceptor = tls::acceptor_from_pem(cert, key)?;
-        let tls_listener = TcpListener::bind(addr).await?;
-        tracing::info!(turn_tls = %addr, "TURN TLS listening");
-        let turn = turn.clone();
-        tokio::spawn(async move {
-            let _ = turn.serve_tls(tls_listener, acceptor).await;
-        });
-    }
-
-    if settings.turn_udp.is_none() && settings.turn_tcp.is_none() && settings.turn_tls.is_none() {
-        tracing::warn!(
-            "TURN is configured but no --turn-udp/--turn-tcp/--turn-tls listener was given"
-        );
-    }
-    Ok((Some(turn), Some(relay_tx)))
 }
 
 #[cfg(test)]
@@ -1787,6 +1794,110 @@ mod tests {
         assert!(from_flag.turn_permit_private_peers);
     }
 
+    #[tokio::test]
+    async fn spawn_turn_feeds_the_turn_counters_into_the_engine_metrics() {
+        use crate::turn_server::{spawn_turn, TurnCredentials};
+        use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
+        use siphon_rtp_stun::{self as stun, turn};
+
+        let datapath = UdpLoopbackDatapath::new();
+        let engine = crate::Engine::new(datapath.clone());
+        let config = resolve_from(&["siphon-rtp"], FileConfig::default());
+
+        // Without credentials TURN stays off and nothing is attached.
+        let (off, _) = spawn_turn(
+            std::sync::Arc::new(datapath.clone()),
+            &config,
+            None,
+            &engine,
+        )
+        .await
+        .expect("spawn");
+        assert!(off.is_none());
+
+        let credentials = TurnCredentials {
+            realm: "turn.example.com".into(),
+            secret: b"secret".to_vec(),
+        };
+        let (turn_server, _) = spawn_turn(
+            std::sync::Arc::new(datapath),
+            &config,
+            Some(credentials),
+            &engine,
+        )
+        .await
+        .expect("spawn");
+        let turn_server = turn_server.expect("enabled");
+        let listener = tokio::net::UdpSocket::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind listener");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            let _ = turn_server.serve_udp(listener).await;
+        });
+
+        // An Allocate without credentials is answered 401, which the server counts as refused.
+        let client = tokio::net::UdpSocket::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind client");
+        let request = stun::MessageBuilder::new(
+            turn::message_type(turn::METHOD_ALLOCATE, turn::CLASS_REQUEST),
+            &[7u8; 12],
+        )
+        .attribute(
+            turn::ATTR_REQUESTED_TRANSPORT,
+            &turn::requested_transport_value(turn::TRANSPORT_UDP),
+        )
+        .finish(None, true);
+        client.send_to(&request, address).await.expect("send");
+        let mut buffer = [0u8; 2048];
+        let (length, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.recv_from(&mut buffer),
+        )
+        .await
+        .expect("response in time")
+        .expect("recv");
+        let response = stun::parse(&buffer[..length]).expect("parse");
+        assert_eq!(turn::error_code(&response), Some(turn::ERROR_UNAUTHORIZED));
+
+        let body = engine.metrics().render(Default::default(), 0);
+        assert!(
+            body.contains("siphon_rtp_turn_refused_total{reason=\"unauthorized\"} 1\n"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn the_turn_realm_and_secret_file_resolve_flag_over_config_file() {
+        let file = FileConfig {
+            turn_realm: Some("from-file".into()),
+            turn_secret_file: Some(PathBuf::from("/run/secrets/file")),
+            ..FileConfig::default()
+        };
+        let from_file = resolve_from(&["siphon-rtp"], file.clone());
+        assert_eq!(from_file.turn_realm.as_deref(), Some("from-file"));
+        assert_eq!(
+            from_file.turn_secret_file,
+            Some(PathBuf::from("/run/secrets/file"))
+        );
+        let from_flag = resolve_from(
+            &[
+                "siphon-rtp",
+                "--turn-realm",
+                "from-flag",
+                "--turn-secret-file",
+                "/run/secrets/flag",
+            ],
+            file,
+        );
+        assert_eq!(from_flag.turn_realm.as_deref(), Some("from-flag"));
+        assert_eq!(
+            from_flag.turn_secret_file,
+            Some(PathBuf::from("/run/secrets/flag"))
+        );
+    }
+
     #[test]
     fn the_built_in_turn_server_denies_private_peers_by_default_and_permits_them_with_the_flag() {
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
@@ -1794,24 +1905,41 @@ mod tests {
         let unique_local = IpAddr::V6("fd00::7".parse().expect("ula"));
         let link_local = IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1));
         let multicast = IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1));
-        let secure = super::turn_config(
+        let registry = || std::sync::Arc::new(crate::media_endpoints::MediaEndpointRegistry::new());
+        let secure = crate::turn_server::turn_config(
             "realm".into(),
             b"secret".to_vec(),
-            &resolve_from(&["siphon-rtp"], FileConfig::default()),
-        );
+            &resolve_from(
+                &["siphon-rtp", "--turn-peers", "denylist"],
+                FileConfig::default(),
+            ),
+            registry(),
+        )
+        .expect("denylist config");
         for peer in [loopback, private, unique_local] {
             assert!(
                 !secure.denied_peers.permits(peer),
                 "{peer} denied by default"
             );
         }
-        let lab = super::turn_config(
+        let lab = crate::turn_server::turn_config(
             "realm".into(),
             b"secret".to_vec(),
             &resolve_from(
-                &["siphon-rtp", "--turn-permit-private-peers"],
+                &[
+                    "siphon-rtp",
+                    "--turn-peers",
+                    "denylist",
+                    "--turn-permit-private-peers",
+                ],
                 FileConfig::default(),
             ),
+            registry(),
+        )
+        .expect("denylist lab config");
+        assert!(
+            secure.own_media_endpoints.is_some(),
+            "the daemon hands TURN the engine's live media endpoints"
         );
         for peer in [loopback, private, unique_local] {
             assert!(
@@ -1822,6 +1950,135 @@ mod tests {
         for peer in [link_local, multicast] {
             assert!(!lab.denied_peers.permits(peer), "{peer} stays denied");
         }
+    }
+
+    #[test]
+    fn the_built_in_turn_server_relays_only_to_own_media_unless_the_denylist_is_chosen() {
+        use siphon_rtp_turn::PeerMode;
+        let registry = || std::sync::Arc::new(crate::media_endpoints::MediaEndpointRegistry::new());
+        let build = |arguments: &[&str], file: FileConfig| {
+            crate::turn_server::turn_config(
+                "realm".into(),
+                b"secret".to_vec(),
+                &resolve_from(arguments, file),
+                registry(),
+            )
+        };
+        let default = build(&["siphon-rtp"], FileConfig::default()).expect("default");
+        assert_eq!(default.peer_mode, PeerMode::OwnMedia);
+        let from_file = build(
+            &["siphon-rtp"],
+            FileConfig {
+                turn_peers: Some(crate::turn_server::TurnPeers::Denylist),
+                ..FileConfig::default()
+            },
+        )
+        .expect("file");
+        assert_eq!(from_file.peer_mode, PeerMode::Denylist);
+        let flag_beats_file = build(
+            &["siphon-rtp", "--turn-peers", "own-media"],
+            FileConfig {
+                turn_peers: Some(crate::turn_server::TurnPeers::Denylist),
+                ..FileConfig::default()
+            },
+        )
+        .expect("flag");
+        assert_eq!(flag_beats_file.peer_mode, PeerMode::OwnMedia);
+        assert!(default.own_media_endpoints.is_some());
+    }
+
+    #[test]
+    fn the_private_peer_flag_beside_own_media_is_refused_not_ignored() {
+        let Err(error) = crate::turn_server::turn_config(
+            "realm".into(),
+            b"secret".to_vec(),
+            &resolve_from(
+                &["siphon-rtp", "--turn-permit-private-peers"],
+                FileConfig::default(),
+            ),
+            std::sync::Arc::new(crate::media_endpoints::MediaEndpointRegistry::new()),
+        ) else {
+            panic!("own-media is the default, so the flag has nothing to widen");
+        };
+        assert_eq!(
+            error,
+            crate::turn_server::TurnServerSettingsError::PermitPrivatePeersWithOwnMedia
+        );
+    }
+
+    #[test]
+    fn cluster_peers_come_from_the_flag_or_the_file_and_reach_the_turn_config() {
+        let registry = || -> std::sync::Arc<dyn siphon_rtp_turn::OwnMediaEndpoints> {
+            std::sync::Arc::new(crate::media_endpoints::MediaEndpointRegistry::new())
+        };
+        let build = |arguments: &[&str], file: FileConfig| {
+            crate::turn_server::turn_config(
+                "realm".into(),
+                b"secret".to_vec(),
+                &resolve_from(arguments, file),
+                registry(),
+            )
+        };
+        let from_flag = build(
+            &[
+                "siphon-rtp",
+                "--turn-cluster-peers",
+                "198.51.100.20:30000-30010,[2001:db8::21]:30000-30010",
+            ],
+            FileConfig {
+                turn_cluster_peers: Some(vec!["203.0.113.5:40000-40010".to_string()]),
+                ..FileConfig::default()
+            },
+        )
+        .expect("flag");
+        assert_eq!(
+            from_flag.cluster_peers.len(),
+            2,
+            "the flag wins over the file"
+        );
+        let from_file = build(
+            &["siphon-rtp"],
+            FileConfig {
+                turn_cluster_peers: Some(vec!["203.0.113.5:40000-40010".to_string()]),
+                ..FileConfig::default()
+            },
+        )
+        .expect("file");
+        assert_eq!(from_file.cluster_peers.len(), 1);
+        assert!(from_file.relay_peer_permitted("203.0.113.5:40005".parse().expect("endpoint")));
+        assert!(!from_file.relay_peer_permitted("203.0.113.5:40011".parse().expect("endpoint")));
+        // An entry with no range and no --port-min/--port-max is a refused start.
+        assert!(build(
+            &["siphon-rtp", "--turn-cluster-peers", "198.51.100.20"],
+            FileConfig::default()
+        )
+        .is_err());
+        let media_range = build(
+            &[
+                "siphon-rtp",
+                "--turn-cluster-peers",
+                "198.51.100.20",
+                "--port-min",
+                "30000",
+                "--port-max",
+                "30100",
+            ],
+            FileConfig::default(),
+        )
+        .expect("media range");
+        assert!(media_range.relay_peer_permitted("198.51.100.20:30100".parse().expect("endpoint")));
+        // Beside the denylist the list is refused, not ignored.
+        assert!(build(
+            &[
+                "siphon-rtp",
+                "--turn-peers",
+                "denylist",
+                "--turn-cluster-peers",
+                "198.51.100.20:30000-30010",
+            ],
+            FileConfig::default()
+        )
+        .is_err());
     }
 
     /// Resolve a `RunConfig` from a command line + a config file, the way the binaries do.
@@ -1861,6 +2118,83 @@ mod tests {
             "64",
         ]);
         assert!(parsed.is_err(), "64 is out of range for a 6-bit DSCP");
+    }
+
+    #[test]
+    fn the_relay_threads_come_from_the_file_and_the_flag_overrides_it() {
+        assert_eq!(
+            resolve_from(&["siphon-rtp"], FileConfig::default()).relay_threads,
+            None,
+            "unset: one per CPU"
+        );
+        let file = FileConfig {
+            relay_threads: std::num::NonZeroUsize::new(3),
+            ..FileConfig::default()
+        };
+        assert_eq!(
+            resolve_from(&["siphon-rtp"], file.clone()).relay_threads,
+            std::num::NonZeroUsize::new(3)
+        );
+        assert_eq!(
+            resolve_from(&["siphon-rtp", "--relay-threads", "5"], file).relay_threads,
+            std::num::NonZeroUsize::new(5)
+        );
+    }
+
+    #[test]
+    fn the_relay_batch_window_comes_from_the_file_and_the_flag_overrides_it() {
+        assert_eq!(
+            resolve_from(&["siphon-rtp"], FileConfig::default()).relay_batch_window_us,
+            crate::daemon::default_relay_batch_window_us()
+        );
+        let file = FileConfig {
+            relay_batch_window_us: Some(250),
+            ..FileConfig::default()
+        };
+        assert_eq!(
+            resolve_from(&["siphon-rtp"], file.clone()).relay_batch_window_us,
+            250
+        );
+        assert_eq!(
+            resolve_from(&["siphon-rtp", "--relay-batch-window-us", "0"], file)
+                .relay_batch_window_us,
+            0
+        );
+    }
+
+    #[test]
+    fn the_built_datapath_batches_over_the_configured_window() {
+        let mut config = bare_run_config();
+        config.relay_batch_window_us = 175;
+        assert_eq!(
+            crate::daemon::build_udp_datapath(&config, None).relay_batch_window(),
+            std::time::Duration::from_micros(175)
+        );
+    }
+
+    #[test]
+    fn zero_relay_threads_is_refused_at_the_command_line() {
+        let parsed = <TestCommandLine as clap::CommandFactory>::command().try_get_matches_from([
+            "siphon-rtp",
+            "--relay-threads",
+            "0",
+        ]);
+        assert!(parsed.is_err(), "a relay with no threads relays nothing");
+    }
+
+    #[test]
+    fn the_built_datapath_runs_the_configured_relay_threads() {
+        let mut config = bare_run_config();
+        config.relay_threads = std::num::NonZeroUsize::new(3);
+        assert_eq!(
+            crate::daemon::build_udp_datapath(&config, None).relay_threads(),
+            3
+        );
+        config.relay_threads = None;
+        assert_eq!(
+            crate::daemon::build_udp_datapath(&config, None).relay_threads(),
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+        );
     }
 
     #[test]
@@ -2059,6 +2393,8 @@ mod tests {
             default_interface: None,
             port_min: None,
             port_max: None,
+            relay_threads: None,
+            relay_batch_window_us: crate::daemon::default_relay_batch_window_us(),
             media_dscp: Dscp::DEFAULT,
             metrics_addr: None,
             max_control_rps: 0,
@@ -2066,6 +2402,8 @@ mod tests {
             amr: crate::sdp::AmrPolicy::default(),
             amr_wb: crate::sdp::AmrPolicy::default(),
             control_secret_file: None,
+            turn_realm: None,
+            turn_secret_file: None,
             media_timeout_secs: 30,
             held_media_timeout_secs: super::DEFAULT_HELD_MEDIA_TIMEOUT_SECS,
             setup_timeout_secs: super::DEFAULT_SETUP_TIMEOUT_SECS,
@@ -2088,7 +2426,10 @@ mod tests {
             turn_tls_cert: None,
             turn_tls_key: None,
             turn_relay_ip: None,
+            turn_peers: None,
+            turn_proxy_protocol_from: Vec::new(),
             turn_permit_private_peers: false,
+            turn_cluster_peers: Vec::new(),
             x3: None,
             media_fetch: MediaFetchLimits::default(),
             ws_connect_timeout: crate::engine::DEFAULT_WS_CONNECT_TIMEOUT,

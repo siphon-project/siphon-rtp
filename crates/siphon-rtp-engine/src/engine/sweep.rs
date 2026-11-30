@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 
 use crate::ice::driver::{AgentOutcome, ConsentOutcome};
 
-use super::Engine;
+use super::{Engine, PromotionReason};
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Reap calls whose media has been idle for at least `idle_ticks`, freeing their ports/FDs and
@@ -135,7 +135,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// 50 ms and its initial RTO 500 ms — far finer than the 1 Hz media sweep), which is why it takes
     /// an explicit millisecond rather than reading the datapath's logical tick.
     pub async fn drive_ice_agents(&self, now_ms: u64) -> Vec<String> {
+        // The checks an offered leg receives before its answer are answered under ICE-lite too.
         let Some(agents) = self.ice_agents.clone() else {
+            self.drive_early_ice(now_ms).await;
             return Vec::new();
         };
         // Ingest first, so a check that arrived this tick is answered on this tick.
@@ -552,6 +554,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // same rule as the audio relay (a NATed peer's text or picture needs the learned address
             // as much as its voice does).
             let call = &mut *call;
+            // A call a split holds keeps its endpoints on the actor: its stored `Forward` rules are
+            // for the detach to install, not for a latch refresh to.
+            if call.promotion_reasons.contains(&PromotionReason::WsSplit) {
+                continue;
+            }
             let flows = call
                 .relay_flows
                 .iter_mut()

@@ -49,17 +49,23 @@ use siphon_rtp_proto::{Event, PlayEndReason, ProfileFlags, RtcpAppStream};
 
 use crate::app_events::{surface_app_packets, AppEventQueue, AppScope};
 use crate::ingress::{Ingress, Refusal, RefusalContext, RefusalLog};
+use crate::plain_tap::PlainTaps;
 use crate::reply_latch::{ReplyLatch, SymmetricLatch};
 use crate::x3::X3Taps;
 
 mod ingress_clock;
 mod relay_tap;
+mod secure_hold;
+mod split;
 mod surrender;
 mod x3_single_leg;
+mod x3_split;
 use ingress_clock::IngressClock;
 pub use relay_tap::CarriedAttachments;
 use relay_tap::TapDecode;
-pub use surrender::SurrenderedCall;
+pub use secure_hold::{HeldBack, HeldEgress, HeldResume, HeldTaps};
+pub use split::{ConfirmError, DetachOutcome, SplitAttach, CONTROL_CONFIRM_TIMEOUT};
+pub use surrender::{SecureLegs, SurrenderedCall};
 
 /// The playout-clock tick driving injected media (PlayMedia / PlayDtmf): one egress packet per
 /// 20 ms, the telephony default ptime (RFC 3551).
@@ -754,6 +760,14 @@ pub struct Direction {
     /// Lawful-interception tap on what this direction **sends** toward the party, set only on the
     /// one direction of a single-leg call that faces its caller (media_pipeline/x3_single_leg.rs).
     x3_egress: X3Taps,
+    /// The taps of this direction's ingress that carry what the target hears, re-stamped for this
+    /// direction's own egress, which delivers them while the call is split (media_pipeline/x3_split.rs).
+    x3_toward: X3Taps,
+    /// Plaintext-RTP taps of a tee or decoded recording moved over from a crypto bridge flow while
+    /// the call is held here (media_pipeline/secure_hold.rs). Empty otherwise.
+    plain_taps: PlainTaps,
+    /// Where RTCP goes when the party it faces keeps it on a port of its own (secure_hold.rs).
+    rtcp_out: Option<(EndpointId, SocketAddr)>,
     decoder: Box<dyn Decoder>,
     encoder: Box<dyn Encoder>,
     /// Audio channels the decoder emits per frame (`decoder.params().channels`) — 1 for every
@@ -839,6 +853,13 @@ pub struct Direction {
     telephone_event_in: Option<u8>,
     /// Egress RFC 4733 telephone-event payload type (what the receiving party expects).
     telephone_event_out: Option<u8>,
+    /// The one audio payload type this direction's decoder takes, when the peer may legally send
+    /// others (RFC 3264 §6.1: any format it answered). A packet on another payload type is refused
+    /// and counted in `ingress_payload_refused`, never fed to the decoder of the wrong codec. `None`
+    /// (the default) decodes whatever arrives.
+    ingress_audio_payload_type: Option<u8>,
+    /// How many ingress packets `ingress_audio_payload_type` refused.
+    ingress_payload_refused: u64,
     dtmf: DtmfDetector,
     /// Fork sinks fed the decoded ingress audio (post-decode, pre-encode): SIPREC / monitor
     /// subscribers, each re-encoding for a send-only Session Recording Server (RFC 7866 §6), and the
@@ -936,6 +957,9 @@ pub struct Direction {
     /// whole call, for the end-of-call CDR ([`Event::CallSummary`]). Folded one sample per periodic
     /// quality tick (~5 s) by [`Direction::accumulate_quality`]; never touched on the per-packet path.
     quality: QualityAggregate,
+    /// Isolated for a split bridge (media_pipeline/split.rs): nothing decoded here is re-encoded toward
+    /// the other party, and this party's egress plays the bot's audio on the playout tick instead.
+    split: Option<Box<split::SplitEgress>>,
 }
 
 /// One periodic quality reading for a direction: an ITU-T G.107 MOS and the RFC 3550 loss/jitter it
@@ -1589,6 +1613,9 @@ impl Direction {
             raw_tee: Vec::new(),
             x3: X3Taps::default(),
             x3_egress: X3Taps::default(),
+            x3_toward: X3Taps::default(),
+            plain_taps: PlainTaps::default(),
+            rtcp_out: None,
             decoder: config.decoder,
             encoder: config.encoder,
             ingress_channels,
@@ -1625,6 +1652,8 @@ impl Direction {
             pending_marker: false,
             telephone_event_in: config.telephone_event_in,
             telephone_event_out: config.telephone_event_out,
+            ingress_audio_payload_type: None,
+            ingress_payload_refused: 0,
             dtmf: DtmfDetector::new(),
             forks: Vec::new(),
             egress_taps: Vec::new(),
@@ -1653,6 +1682,7 @@ impl Direction {
             ingress: IngressStats::new(ingress_rtp_clock_rate_hz),
             ingress_mos_codec: config.ingress_mos_codec,
             quality: QualityAggregate::default(),
+            split: None,
         }
     }
 
@@ -1674,6 +1704,9 @@ impl Direction {
             raw_tee: Vec::new(),
             x3: X3Taps::default(),
             x3_egress: X3Taps::default(),
+            x3_toward: X3Taps::default(),
+            plain_taps: PlainTaps::default(),
+            rtcp_out: None,
             decoder: Box::new(siphon_rtp_codec::g711::G711::ulaw()),
             encoder: Box::new(siphon_rtp_codec::g711::G711::ulaw()),
             // A relay-only direction never decodes, so the channel fold and the decode-error counter
@@ -1709,6 +1742,8 @@ impl Direction {
             // leg never repacketizes; it drops or forwards the packet whole.
             telephone_event_in: config.telephone_event,
             telephone_event_out: None,
+            ingress_audio_payload_type: None,
+            ingress_payload_refused: 0,
             dtmf: DtmfDetector::new(),
             forks: Vec::new(),
             egress_taps: Vec::new(),
@@ -1740,6 +1775,7 @@ impl Direction {
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
             // A relay-only direction never samples quality (see above), so the aggregate stays empty.
             quality: QualityAggregate::default(),
+            split: None,
         }
     }
 
@@ -1960,6 +1996,10 @@ impl Direction {
         if self.injection.is_some() {
             // The superseding prompt is tick-clocked and mixes any overlay in on the way out.
             return self.tick_injection(out);
+        }
+        if self.split.is_some() {
+            self.tick_split(out);
+            return None;
         }
         if comfort_enabled && !self.blocked && self.comfort.is_some() {
             self.emit_comfort(out);
@@ -2206,8 +2246,10 @@ impl Direction {
         // It is also before the `relay_only` early return below, so an intercepted plain relay is
         // covered without being forced into a transcode. RTCP is filtered inside the tap (a PDU
         // declares payload format 8, "RTP packet").
-        if !self.x3.is_empty() {
-            self.x3.deliver(source, data);
+        self.deliver_x3_ingress(source, data);
+        // A tee's or a recording's copy, taken off the bridge while this call is held (RTCP is not audio).
+        if !self.plain_taps.is_empty() && !(64..=95).contains(&(data[1] & 0x7f)) {
+            self.plain_taps.offer(data);
         }
 
         // Telemetry: the party's RTCP, as plaintext, for the HEP export. A leg carried here never
@@ -2251,19 +2293,19 @@ impl Direction {
                     // then drop the packet — the peer never hears the tone. A malformed telephone-event
                     // still drops (never forward a blocked DTMF PT).
                     if let Ok(parsed) = RtpPacket::parse(data) {
-                        if let Ok(Some(event)) =
-                            self.dtmf.on_packet(parsed.timestamp, parsed.payload)
-                        {
-                            events.push(Event::Dtmf {
-                                call_id: leg_meta.call_id.to_string(),
-                                from_tag: leg_meta.from_tag.to_string(),
-                                to_tag: leg_meta.to_tag.map(str::to_string),
-                                conference_id: None,
-                                digit: event.digit.to_string(),
-                                duration_ms: u32::from(event.duration) / 8,
-                                volume: -i32::from(event.volume),
-                                source: None,
-                            });
+                        if let Ok(presses) = self.dtmf.on_packet(parsed.timestamp, parsed.payload) {
+                            for event in presses {
+                                events.push(Event::Dtmf {
+                                    call_id: leg_meta.call_id.to_string(),
+                                    from_tag: leg_meta.from_tag.to_string(),
+                                    to_tag: leg_meta.to_tag.map(str::to_string),
+                                    conference_id: None,
+                                    digit: event.digit.to_string(),
+                                    duration_ms: u32::from(event.duration) / 8,
+                                    volume: -i32::from(event.volume),
+                                    source: None,
+                                });
+                            }
                         }
                     }
                     return Ok(admitted);
@@ -2333,30 +2375,35 @@ impl Direction {
 
         // RFC 4733 telephone-event: extract a DTMF event and repacketize onto the egress stream.
         if Some(parsed.payload_type) == self.telephone_event_in {
-            if let Ok(Some(event)) = self.dtmf.on_packet(parsed.timestamp, parsed.payload) {
-                events.push(Event::Dtmf {
-                    call_id: leg_meta.call_id.to_string(),
-                    from_tag: leg_meta.from_tag.to_string(),
-                    to_tag: leg_meta.to_tag.map(str::to_string),
-                    conference_id: None,
-                    digit: event.digit.to_string(),
-                    // RTP timestamp units are samples at the 8 kHz telephone-event clock (RFC 4733).
-                    duration_ms: u32::from(event.duration) / 8,
-                    volume: -i32::from(event.volume),
-                    source: None,
-                });
+            if let Ok(presses) = self.dtmf.on_packet(parsed.timestamp, parsed.payload) {
+                for event in presses {
+                    events.push(Event::Dtmf {
+                        call_id: leg_meta.call_id.to_string(),
+                        from_tag: leg_meta.from_tag.to_string(),
+                        to_tag: leg_meta.to_tag.map(str::to_string),
+                        conference_id: None,
+                        digit: event.digit.to_string(),
+                        // RTP timestamp units are samples at the 8 kHz telephone-event clock (RFC 4733).
+                        duration_ms: u32::from(event.duration) / 8,
+                        volume: -i32::from(event.volume),
+                        source: None,
+                    });
+                }
             }
             // `block DTMF`: still detect + emit the event above (the controller sees the digit), but
             // do not relay it to the peer — the far side never hears the tone. v1 = drop mode.
             // A comfort-idle single-leg leg (`comfort.is_some()`) also never relays: it faces the
             // caller on both directions, so repacketizing the event onto this egress would echo the
             // caller's own DTMF tone back to it. The `Event::Dtmf` above still fired.
-            if !self.dtmf_blocked && self.comfort.is_none() {
+            if !self.dtmf_blocked && self.comfort.is_none() && self.split.is_none() {
                 self.relay_telephone_event(&parsed, out);
             }
             return Ok(admitted);
         }
 
+        if self.refuses_payload_type(parsed.payload_type) {
+            return Ok(admitted);
+        }
         if self.blocked {
             return Ok(admitted);
         }
@@ -2564,7 +2611,13 @@ impl Direction {
         // detector / reception stats, and the stream still latches (`Some(stream_ssrc)`); the idle
         // egress is a continuous comfort-noise stream driven by the playout tick instead (see
         // `tick_egress`). A player overrides it; the `echo` verb reflects via `echo_into`.
+        // A split bridge isolates the parties the same way: what was decoded fed the forks above and
+        // goes no further; the party hears the bot on the playout tick (media_pipeline/split.rs).
         if self.comfort.is_some() {
+            return;
+        }
+        if self.split.is_some() {
+            self.feed_split_taps(decoded);
             return;
         }
 
@@ -2641,13 +2694,20 @@ impl Direction {
             return;
         }
         let data = if let Some(leg) = self.secure_egress.as_ref() {
-            let mut sealed = Vec::new();
             let Ok(mut guard) = leg.lock() else { return };
-            if guard.protect(plaintext, &mut sealed).is_err() {
-                return;
+            // Sealed into the leg's own reusable buffer; the one allocation left is the datagram's
+            // owned bytes, exactly what a plaintext leg pays.
+            match guard.protect_buffered(plaintext) {
+                Ok(sealed) => Bytes::copy_from_slice(sealed),
+                Err(error) => {
+                    crate::egress_track::log_protect_failure(
+                        &error,
+                        "media-pipeline",
+                        guard.reuse_refusals(),
+                    );
+                    return;
+                }
             }
-            drop(guard);
-            Bytes::from(sealed)
         } else {
             Bytes::copy_from_slice(plaintext)
         };
@@ -2655,9 +2715,14 @@ impl Direction {
         if !self.x3_egress.is_empty() {
             self.x3_egress.deliver_egress(self.egress_dst, plaintext);
         }
+        self.deliver_x3_toward(plaintext);
+        let (endpoint, dst) = match self.rtcp_out {
+            Some(rtcp) if (64..=95).contains(&(plaintext[1] & 0x7f)) => rtcp,
+            _ => (self.egress_endpoint, self.egress_dst),
+        };
         out.push(Outbound {
-            endpoint: self.egress_endpoint,
-            dst: self.egress_dst,
+            endpoint,
+            dst,
             data,
         });
     }
@@ -2770,18 +2835,23 @@ impl Direction {
         let stream_ssrc = parsed.ssrc;
         // Detect DTMF so the caller can end the echo test on a digit; do not echo the tone itself.
         if Some(parsed.payload_type) == self.telephone_event_in {
-            if let Ok(Some(event)) = self.dtmf.on_packet(parsed.timestamp, parsed.payload) {
-                events.push(Event::Dtmf {
-                    call_id: leg_meta.call_id.to_string(),
-                    from_tag: leg_meta.from_tag.to_string(),
-                    to_tag: leg_meta.to_tag.map(str::to_string),
-                    conference_id: None,
-                    digit: event.digit.to_string(),
-                    duration_ms: u32::from(event.duration) / 8,
-                    volume: -i32::from(event.volume),
-                    source: None,
-                });
+            if let Ok(presses) = self.dtmf.on_packet(parsed.timestamp, parsed.payload) {
+                for event in presses {
+                    events.push(Event::Dtmf {
+                        call_id: leg_meta.call_id.to_string(),
+                        from_tag: leg_meta.from_tag.to_string(),
+                        to_tag: leg_meta.to_tag.map(str::to_string),
+                        conference_id: None,
+                        digit: event.digit.to_string(),
+                        duration_ms: u32::from(event.duration) / 8,
+                        volume: -i32::from(event.volume),
+                        source: None,
+                    });
+                }
             }
+            return admitted;
+        }
+        if self.refuses_payload_type(parsed.payload_type) {
             return admitted;
         }
         // The same preallocated decode scratch `handle` uses (`egress` is a different `Direction`, so no
@@ -2826,6 +2896,18 @@ impl Direction {
         egress.emit_pcm(&decoded[..samples], parsed.marker, out);
         std::mem::swap(&mut self.decode_scratch, &mut decoded);
         admitted
+    }
+
+    /// Whether `payload_type` is an audio payload type this direction's decoder does not take
+    /// (`ingress_audio_payload_type`), counting the refusal.
+    fn refuses_payload_type(&mut self, payload_type: u8) -> bool {
+        match self.ingress_audio_payload_type {
+            Some(expected) if expected != payload_type => {
+                self.ingress_payload_refused += 1;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Repacketize a telephone-event onto the egress stream: keep the event's RTP timestamp (RFC 4733
@@ -3029,9 +3111,12 @@ impl MediaCall {
     /// `a=rtcp-mux`), so there is no companion relay to key.
     pub fn attach_caller_secure_leg(&mut self, leg: Arc<Mutex<SecureLeg>>) {
         self.a_to_b.secure_ingress = Some(leg.clone());
-        self.b_to_a.secure_egress = Some(leg);
+        self.b_to_a.secure_egress = Some(leg.clone());
         self.a_to_b.secure_pending = false;
         self.b_to_a.secure_pending = false;
+        for relay in &mut self.rtcp {
+            relay.attach_secure_leg(&leg);
+        }
     }
 
     /// Mark a **single-leg** call's one party as secure, keyed later by the DTLS handshake.
@@ -3527,6 +3612,22 @@ impl MediaCall {
         self.b_to_a.silenced = silenced;
     }
 
+    /// Hold the decoders to the one audio payload type the call's offer numbered: the pipeline has a
+    /// single decoder per direction, and RFC 3264 §6.1 lets the peer send any format it answered.
+    /// A packet on another payload type is refused and counted rather than decoded as the wrong
+    /// codec, which is a stated limitation of a call answered with several formats.
+    pub fn set_ingress_audio_payload_type(&mut self, payload_type: Option<u8>) {
+        self.a_to_b.ingress_audio_payload_type = payload_type;
+        self.b_to_a.ingress_audio_payload_type = payload_type;
+    }
+
+    /// How many ingress packets the audio payload type filter
+    /// ([`Self::set_ingress_audio_payload_type`]) has refused, across both directions.
+    #[must_use]
+    pub fn ingress_payload_refusals(&self) -> u64 {
+        self.a_to_b.ingress_payload_refused + self.b_to_a.ingress_payload_refused
+    }
+
     /// Whether the party faced by both egress directions will receive media at all; when not, every
     /// egress datagram is withheld at the send while the decode carries on. Set on a single-leg call, where both directions face the one
     /// caller; a two-party call never changes it.
@@ -3581,6 +3682,7 @@ impl MediaCall {
         let (leg_a, leg_b) = taps;
         self.a_to_b.x3 = leg_a;
         self.b_to_a.x3 = leg_b;
+        self.derive_x3_toward();
     }
 
     /// Stop lawful-interception content delivery (`Command::DetachX3`): drop both taps so the
@@ -3590,6 +3692,7 @@ impl MediaCall {
         self.a_to_b.x3 = X3Taps::default();
         self.b_to_a.x3 = X3Taps::default();
         self.a_to_b.x3_egress = X3Taps::default();
+        self.derive_x3_toward();
     }
 
     /// Whether this call is under lawful-interception content delivery (test/observability helper).
@@ -4067,7 +4170,10 @@ impl MediaCall {
     /// that is the only clock carrying it.
     #[must_use]
     pub fn needs_egress_tick(&self) -> bool {
-        self.has_injection() || self.has_overlay() || (!self.echo && self.a_to_b.comfort.is_some())
+        self.has_injection()
+            || self.has_overlay()
+            || self.is_split()
+            || (!self.echo && self.a_to_b.comfort.is_some())
     }
 
     /// Mark this call as a **single-leg** local-answer / IVR call whose caller-facing egress idles on
@@ -4242,6 +4348,28 @@ pub enum MediaControl {
         endpoint: EndpointId,
         remote: SocketAddr,
     },
+    /// The bridge has let go of a held call: continue its egress streams, adopt its taps and, unless a
+    /// DTLS key is still to come, start taking media (media_pipeline/secure_hold.rs).
+    ResumeHeld(Box<HeldResume>),
+    /// Isolate the two parties and play each its playout queue (media_pipeline/split.rs).
+    SplitAttach(Box<split::SplitAttach>),
+    /// Take a split's forks (labelled `tag`) off and end the isolation, **if** the split is still the
+    /// one `epoch` was issued under; a stale one, applied late after its sender gave up, is ignored
+    /// (media_pipeline/split.rs).
+    SplitDetach {
+        epoch: u64,
+        tag: String,
+        reply: Option<tokio::sync::oneshot::Sender<split::DetachOutcome>>,
+    },
+    /// Isolate both parties now, silent until [`MediaControl::SplitAttach`] arrives. `epoch` is the
+    /// split's generation, read by every later control that would lift the isolation.
+    SplitIsolate {
+        epoch: Arc<std::sync::atomic::AtomicU64>,
+    },
+    /// Reply once every control sent before this one has been applied (media_pipeline/split.rs).
+    Barrier {
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
     /// Tear the call down: flush recordings and exit the actor loop.
     Stop,
 }
@@ -4272,6 +4400,8 @@ pub struct MediaRegistry {
     /// one `media` handle the redirect dispatcher already holds reaches them; kept apart from
     /// `calls` so a relay is never mistaken for a media actor (`is_media_call`, promotion).
     rtcp_relays: crate::rtcp_relay::RtcpRelayRegistry,
+    /// Calls with a split bridge on them: an actor registered for one starts isolated.
+    split_calls: DashMap<String, Arc<std::sync::atomic::AtomicU64>>,
     /// Test probe: whether each call's actor was registered with its egress already withheld, which is
     /// the state it takes its first playout tick in.
     #[cfg(test)]
@@ -4363,6 +4493,9 @@ impl MediaRegistry {
         let mut call = call;
         call.set_rtcp_tap(datapath.rtcp_tap());
         let call_id = call.call_id.clone();
+        if let Some(epoch) = self.split_calls.get(&call_id) {
+            call.begin_split(epoch.clone());
+        }
         #[cfg(test)]
         self.started_withholding
             .insert(call_id.clone(), !call.a_to_b.peer_receives);
@@ -4753,6 +4886,20 @@ async fn run_media_call<D>(
                         call.attach_secure_leg(leg);
                         tracing::debug!(target: "siphon_rtp::media", "DTLS-SRTP key installed on the media pipeline");
                     }
+                    MediaInput::Control(MediaControl::ResumeHeld(resume)) => call.resume_held(*resume),
+                    MediaInput::Control(MediaControl::SplitAttach(attach)) => call.attach_split(*attach),
+                    MediaInput::Control(MediaControl::SplitDetach { epoch, tag, reply }) => {
+                        let outcome = call.end_split(epoch, &tag);
+                        if let Some(reply) = reply {
+                            let _ = reply.send(outcome);
+                        }
+                    }
+                    MediaInput::Control(MediaControl::SplitIsolate { epoch }) => {
+                        call.begin_split(epoch);
+                    }
+                    MediaInput::Control(MediaControl::Barrier { reply }) => {
+                        let _ = reply.send(());
+                    }
                     MediaInput::Control(MediaControl::Surrender { reply }) => {
                         let _ = reply.send(call.surrender());
                         break;
@@ -4899,7 +5046,7 @@ mod tests {
     }
 
     /// Build a µ-law(A) ↔ A-law(B) transcoding call, both legs 8 kHz/20 ms.
-    fn ulaw_alaw_call() -> MediaCall {
+    pub(crate) fn ulaw_alaw_call() -> MediaCall {
         ulaw_alaw_call_on(1, 2)
     }
 
@@ -5489,6 +5636,83 @@ mod tests {
         );
         assert_eq!(out.len(), 1);
         assert_eq!(call.a_to_b.decode_errors, 2);
+    }
+
+    #[test]
+    fn a_lost_end_and_the_next_events_only_end_packet_are_both_reported_to_the_controller() {
+        // A's End is lost; B's only surviving packet is its End. The controller must get both digits
+        // from that one packet: nothing may be left waiting for an event packet that never comes.
+        let mut call = ulaw_alaw_call();
+        let event = |sequence: u16, timestamp: u32, code: u8, end: bool, duration: u16| {
+            let header = RtpHeader {
+                marker: false,
+                payload_type: 101,
+                sequence,
+                timestamp,
+                ssrc: 0x1234_5678,
+            };
+            let [high, low] = duration.to_be_bytes();
+            let payload = [code, if end { 0x8A } else { 0x0A }, high, low];
+            let mut buffer = vec![0u8; 12 + payload.len()];
+            let len = write_packet(&header, &payload, &mut buffer).expect("write");
+            buffer.truncate(len);
+            buffer
+        };
+        let (mut out, mut events) = (Vec::new(), Vec::new());
+        call.process(
+            &rx(1, A_ADDR, event(1, 1000, 1, false, 160)),
+            &mut out,
+            &mut events,
+        );
+        call.process(
+            &rx(1, A_ADDR, event(2, 1000, 1, false, 480)),
+            &mut out,
+            &mut events,
+        );
+        call.process(
+            &rx(1, A_ADDR, event(3, 2000, 2, true, 800)),
+            &mut out,
+            &mut events,
+        );
+        let digits: Vec<(String, u32)> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Dtmf {
+                    digit, duration_ms, ..
+                } => Some((digit.clone(), *duration_ms)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(digits, [("1".to_string(), 60), ("2".to_string(), 100)]);
+    }
+
+    #[test]
+    fn audio_on_a_payload_type_the_decoder_does_not_take_is_refused_and_counted() {
+        // RFC 3264 §6.1 lets a peer send any format it answered, and the pipeline holds one decoder:
+        // a packet on another payload type must never reach it.
+        let mut call = ulaw_alaw_call();
+        call.set_ingress_audio_payload_type(Some(0));
+        let on = |payload_type: u8, sequence: u16| {
+            let header = RtpHeader {
+                marker: false,
+                payload_type,
+                sequence,
+                timestamp: u32::from(sequence) * 160,
+                ssrc: 0x1234_5678,
+            };
+            let mut buffer = vec![0u8; 12 + 160];
+            let len = write_packet(&header, &[0x55; 160], &mut buffer).expect("write");
+            buffer.truncate(len);
+            buffer
+        };
+        let (mut out, mut events) = (Vec::new(), Vec::new());
+        call.process(&rx(1, A_ADDR, on(8, 1)), &mut out, &mut events);
+        call.process(&rx(1, A_ADDR, on(8, 2)), &mut out, &mut events);
+        assert!(out.is_empty(), "a PCMA packet is not decoded as PCMU");
+        assert_eq!(call.ingress_payload_refusals(), 2);
+        call.process(&rx(1, A_ADDR, on(0, 3)), &mut out, &mut events);
+        assert_eq!(out.len(), 1, "the selected payload type still transcodes");
+        assert_eq!(call.ingress_payload_refusals(), 2);
     }
 
     /// A µ-law RTP packet with a caller-chosen SSRC (RFC 3550 §5.1) — drives the SSRC-consistent

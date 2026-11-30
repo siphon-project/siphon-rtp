@@ -175,6 +175,11 @@ pub struct FileConfig {
     pub port_min: Option<u16>,
     /// Highest media port the datapath may bind (`--port-max`). Set together with `port_min`.
     pub port_max: Option<u16>,
+    /// Userspace relay threads (`--relay-threads`); unset = one per CPU this process may run on.
+    /// Zero is refused: a relay with no threads relays nothing.
+    pub relay_threads: Option<std::num::NonZeroUsize>,
+    /// Relay batching window in microseconds (`--relay-batch-window-us`); `0` turns it off.
+    pub relay_batch_window_us: Option<u64>,
     /// DiffServ code point stamped on outbound media (`--media-dscp`). A name (`EF`, `CS3`, `AF41`,
     /// `VA`, `BE`, …) or a raw `0`-`63`; defaults to `EF`. `BE`/`0` disables marking.
     #[serde(default, deserialize_with = "deserialize_media_dscp")]
@@ -235,6 +240,10 @@ pub struct FileConfig {
     pub consent_interval_secs: Option<u64>,
     /// Seconds without a consent response before the pair is dead (`--consent-timeout-secs`).
     pub consent_timeout_secs: Option<u64>,
+    /// Realm of the built-in TURN server (`--turn-realm`).
+    pub turn_realm: Option<String>,
+    /// File holding the built-in TURN server's static-auth-secret (`--turn-secret-file`).
+    pub turn_secret_file: Option<PathBuf>,
     /// TURN UDP listen address (`--turn-udp`).
     pub turn_udp: Option<SocketAddr>,
     /// TURN TCP listen address (`--turn-tcp`).
@@ -247,8 +256,15 @@ pub struct FileConfig {
     pub turn_tls_key: Option<PathBuf>,
     /// Public IP to advertise in XOR-RELAYED-ADDRESS (`--turn-relay-ip`).
     pub turn_relay_ip: Option<IpAddr>,
+    /// Which peers the TURN server relays to, `own-media` or `denylist` (`--turn-peers`).
+    pub turn_peers: Option<crate::turn_server::TurnPeers>,
+    /// Proxy networks whose TURN TCP and TLS connections open with a PROXY protocol header
+    /// (`--turn-proxy-protocol-from`).
+    pub turn_proxy_protocol_from: Option<Vec<String>>,
     /// Let the TURN server relay to loopback and private peers (`--turn-permit-private-peers`).
     pub turn_permit_private_peers: Option<bool>,
+    /// The other cluster nodes' media the TURN server may also relay to (`--turn-cluster-peers`).
+    pub turn_cluster_peers: Option<Vec<String>>,
     /// Bound on a WebSocket dial (connect, TLS and upgrade), milliseconds
     /// (`--ws-connect-timeout-ms`).
     pub ws_connect_timeout_ms: Option<u64>,
@@ -395,6 +411,15 @@ pub fn resolve_optional<T>(cli_value: Option<T>, file_value: Option<T>) -> Optio
     cli_value.or(file_value)
 }
 
+/// Resolve a repeatable list flag: a non-empty CLI list wins, else the file's list, else empty.
+pub fn resolve_list<T>(cli_values: Vec<T>, file_values: Option<Vec<T>>) -> Vec<T> {
+    if cli_values.is_empty() {
+        file_values.unwrap_or_default()
+    } else {
+        cli_values
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,6 +516,79 @@ mod tests {
         assert_eq!(config.max_sessions, Some(4000));
         assert_eq!(config.xdp_interface.as_deref(), Some("eth0"));
         assert_eq!(config.xdp_queue, Some(2));
+    }
+
+    /// The TURN server realm and secret-file keys parse in both formats.
+    #[test]
+    fn deserializes_the_turn_server_realm_and_secret_file_keys() {
+        let from_toml = FileConfig::parse_toml(concat!(
+            "turn_realm = \"turn.example.com\"\n",
+            "turn_secret_file = \"/run/secrets/siphon-rtp-turn\"\n",
+        ))
+        .expect("valid TOML deserializes");
+        let from_yaml = FileConfig::parse_yaml(concat!(
+            "turn_realm: turn.example.com\n",
+            "turn_secret_file: /run/secrets/siphon-rtp-turn\n",
+        ))
+        .expect("valid YAML deserializes");
+        assert_eq!(from_toml, from_yaml);
+        assert_eq!(from_toml.turn_realm.as_deref(), Some("turn.example.com"));
+        assert_eq!(
+            from_toml.turn_secret_file,
+            Some(PathBuf::from("/run/secrets/siphon-rtp-turn")),
+            "the config file names the secret's *path*, never the secret"
+        );
+    }
+
+    /// The TURN peer mode parses from its two spellings and rejects anything else.
+    #[test]
+    fn deserializes_the_turn_proxy_protocol_from_list() {
+        let config = FileConfig::parse_yaml(
+            "turn_proxy_protocol_from: [\"192.0.2.0/24\", \"2001:db8::/32\"]\n",
+        )
+        .expect("list");
+        assert_eq!(
+            config.turn_proxy_protocol_from,
+            Some(vec![
+                "192.0.2.0/24".to_string(),
+                "2001:db8::/32".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn a_list_flag_wins_over_the_file_which_wins_over_empty() {
+        let cli = vec!["a".to_string()];
+        let file = Some(vec!["b".to_string()]);
+        assert_eq!(resolve_list(cli.clone(), file.clone()), cli);
+        assert_eq!(resolve_list(Vec::new(), file), vec!["b".to_string()]);
+        assert!(resolve_list::<String>(Vec::new(), None).is_empty());
+    }
+
+    #[test]
+    fn deserializes_the_turn_cluster_peers_key_as_a_list() {
+        let config = FileConfig::parse_yaml(
+            "turn_cluster_peers: [\"198.51.100.20\", \"[2001:db8::21]:30000-40000\"]\n",
+        )
+        .expect("list");
+        assert_eq!(
+            config.turn_cluster_peers,
+            Some(vec![
+                "198.51.100.20".to_string(),
+                "[2001:db8::21]:30000-40000".to_string()
+            ])
+        );
+        assert!(FileConfig::parse_yaml("turn_cluster_peers: \"198.51.100.20\"\n").is_err());
+    }
+
+    #[test]
+    fn deserializes_the_turn_peers_key() {
+        use crate::turn_server::TurnPeers;
+        let denylist = FileConfig::parse_yaml("turn_peers: denylist\n").expect("denylist");
+        assert_eq!(denylist.turn_peers, Some(TurnPeers::Denylist));
+        let own_media = FileConfig::parse_yaml("turn_peers: own-media\n").expect("own-media");
+        assert_eq!(own_media.turn_peers, Some(TurnPeers::OwnMedia));
+        assert!(FileConfig::parse_yaml("turn_peers: open\n").is_err());
     }
 
     /// The TURN client keys parse, including the repeatable server list.
@@ -661,6 +759,20 @@ mod tests {
     }
 
     /// An unknown/mistyped key is rejected (`deny_unknown_fields`) so a config typo is loud.
+    #[test]
+    fn zero_relay_threads_is_refused_in_the_file() {
+        assert_eq!(
+            FileConfig::parse_yaml("relay_threads: 4\n")
+                .expect("four")
+                .relay_threads,
+            std::num::NonZeroUsize::new(4)
+        );
+        assert!(
+            FileConfig::parse_yaml("relay_threads: 0\n").is_err(),
+            "a relay with no threads relays nothing"
+        );
+    }
+
     #[test]
     fn unknown_key_is_rejected() {
         let result = FileConfig::parse_toml("relay_bind_up = \"127.0.0.1\"\n");

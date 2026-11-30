@@ -14,6 +14,7 @@
 //! answer unchanged. A `delete` with a `to_tag` drops the far leg and puts the local pipeline back, so
 //! the controller can play another prompt or dial someone else.
 
+use super::LegBind;
 use siphon_rtp_codec::factory::CodecSpec;
 use siphon_rtp_datapath::{AddressFamily, Datapath, FlowAction};
 use siphon_rtp_proto::{
@@ -72,6 +73,14 @@ impl Call {
         }));
     }
 
+    /// Keep `answer_sdp`, the description the caller of a call with no far leg just received, as the
+    /// answer to hand back when a far party answers: the caller holds this one, not the first.
+    pub(super) fn refresh_local_answer(&mut self, answer_sdp: &str) {
+        if let Some(local) = self.local_answer.as_deref_mut() {
+            local.answer_sdp = answer_sdp.to_string();
+        }
+    }
+
     /// Whether this is an `answer_local` call with a far leg offered and not yet answered.
     pub(super) fn far_offer_pending(&self) -> bool {
         self.local_answer.is_some() && self.far.is_some() && self.to_tag.is_none()
@@ -100,6 +109,36 @@ fn far_offer_refusal(call: &Call) -> Option<&'static str> {
             "offer_far: near-leg-not-plain: the caller is on SRTP, and only a plain RTP caller can \
              be grown into a relay",
         );
+    }
+    // An `offer_local` call whose answer renumbered a format (RFC 3264 §5.1, §6.1): the caller sends
+    // on the payload types of the engine's offer and receives on those of its own answer. A plain
+    // relay forwards the payload type unchanged, so the far party would be sent numbers it never
+    // negotiated, and the two-party install has no separate ingress mapping to honour. Refused,
+    // rather than relayed wrong. The same for an answer that listed several formats, of which the
+    // caller may send any (the far offer lists only the one the call runs on).
+    if let Some(ingress) = call.local_ingress() {
+        let audio_renumbered = call
+            .near_codec
+            .as_ref()
+            .is_some_and(|codec| codec.payload_type != ingress.audio_payload_type);
+        let event_renumbered = matches!(
+            (ingress.event_payload_type, call.near_telephone_event),
+            (Some(offered), Some(answered)) if offered != answered.payload_type
+        );
+        if audio_renumbered || event_renumbered {
+            return Some(
+                "offer_far: renumbered-payload-types: the caller answered the engine's offer with \
+                 other payload numbers (audio or telephone-event) than the ones offered, and a \
+                 relay to a far party cannot carry that mapping; answer with the offered numbers",
+            );
+        }
+        if ingress.other_formats_answered {
+            return Some(
+                "offer_far: several-formats-answered: the caller's answer listed more formats than \
+                 the one the call runs on, and a relay would forward the others unchanged; answer \
+                 with one format",
+            );
+        }
     }
     if call.caller_source_posture == SourcePosture::Ice {
         return Some(
@@ -198,7 +237,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let (_, far_interface) = self.interfaces.resolve_direction(&profile.direction);
         let (far_bind, far_advertised_override) = Self::leg_binding(far_interface, far_family);
         let far_endpoints = match self
-            .alloc_endpoints(if far_mux { 1 } else { 2 }, far_family, far_bind)
+            .alloc_endpoints(
+                if far_mux { 1 } else { 2 },
+                far_family,
+                LegBind::new(far_bind, far_advertised_override),
+            )
             .await
         {
             Ok(endpoints) => endpoints,
@@ -219,6 +262,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .alloc_video_endpoints(
                     AddressFamily::of(far_rtp.local_addr.ip()),
                     far_rtp.local_addr.ip(),
+                    far_advertised_override.unwrap_or_else(|| far_rtp.local_addr.ip()),
                     near_video.rtcp.is_none(),
                 )
                 .await
@@ -349,20 +393,37 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // The caller's video was answered up front and cannot change, so a far video stream that
         // does not keep the offered formats is declined alone: the audio relay is unaffected.
         let video_problem = far_video_answer_problem(&local.offer_sdp, sdp_text);
-        if sdp::parse_video_stream(sdp_text).is_some_and(|stream| {
-            stream
-                .fmtps
-                .iter()
-                .any(|(_, parameters)| parameters.contains("sprop-parameter-sets"))
-        }) {
-            // The caller's answer is frozen and a verbatim relay cannot add packets, so the far
-            // party's out-of-band parameter sets are not conveyed (RFC 6184 §8.4); the caller relies
-            // on the in-band SPS and PPS that come with the IDR, which the go-live PLI asks for.
+        // RFC 6184 §8.1: the far party's out-of-band parameter sets. The caller's answer is frozen
+        // (RFC 3264 §8) so it cannot be told them; the engine sends them in-band ahead of the first
+        // IDR instead ([`crate::video_injector`]). Packetization mode 2 forbids single NAL unit packets
+        // (RFC 6184 §5.4), so a mode 2 stream keeps relying on the in-band sets and the go-live PLI.
+        let far_sprop = if video_problem.is_none() {
+            sdp::parse_video_stream(sdp_text).and_then(|stream| {
+                stream
+                    .fmtps
+                    .iter()
+                    .find_map(|(_, parameters)| sdp::video::sprop_parameter_sets(parameters))
+            })
+        } else {
+            None
+        };
+        if far_sprop.is_none()
+            && video_problem.is_none()
+            && sdp::parse_video_stream(sdp_text).is_some_and(|stream| {
+                stream
+                    .fmtps
+                    .iter()
+                    .any(|(_, parameters)| parameters.contains("sprop-parameter-sets"))
+            })
+        {
             tracing::debug!(
                 target: "siphon_rtp::media",
                 call_id = %call_id,
-                "the far party's sprop-parameter-sets are not conveyed to the caller; in-band SPS/PPS with the IDR are relied on"
+                "the far party's sprop-parameter-sets are not conveyed to the caller (packetization mode 2 or unusable); in-band SPS/PPS with the IDR are relied on"
             );
+        }
+        if let Some(mut call) = self.calls.get_mut(call_id) {
+            call.video.far_sprop = far_sprop;
         }
         let declined_video_answer;
         let sdp_text = if video_problem.is_some() {
@@ -478,7 +539,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // actor being stopped, and the pipeline that replaces it (the relay the far answer installs,
         // or the local one again) is tapped from the same session, so the delivery connection,
         // Correlation ID and sequence carry straight on.
-        self.stop_x3_call_taps(call_id);
+        self.stop_x3_call_taps(call_id).await;
         // Awaited, so the old actor never sends on the caller's endpoint beside the new one.
         self.media.stop(call_id).await;
         let near = self.calls.get(call_id).map(|call| call.near);
@@ -517,6 +578,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(mut call) = self.calls.get_mut(call_id) {
             call.video.far_direction = sdp::MediaDirection::default();
             call.video.keyframe = super::call_video_local::KeyframeRequests::default();
+            call.video.far_sprop = None;
         }
         if let Err(reason) = self.park_video(call_id) {
             tracing::warn!(target: "siphon_rtp::media", call_id = %call_id, %reason, "could not park the call's video");
@@ -576,6 +638,9 @@ fn forget_far_party(call: &mut Call) {
     call.video.far_direction = sdp::MediaDirection::default();
     call.video.far_picture_loss = false;
     call.video.keyframe = super::call_video_local::KeyframeRequests::default();
+    call.video.far_sprop = None;
+    call.video.injector = None;
+    call.video.sprop_spent = false;
     call.video.declined = None;
     if let Some(local) = call.local_answer.as_deref_mut() {
         local.far_offered_codecs.clear();

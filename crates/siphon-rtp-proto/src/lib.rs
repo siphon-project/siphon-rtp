@@ -240,6 +240,9 @@ pub enum Command {
     /// On a call grown by [`Command::OfferFar`] it answers the far leg: the local pipeline stops, the
     /// caller and the far party are relayed (transcoded when they use different codecs), and the SDP
     /// returned is the caller's original `answer_local` answer, unchanged.
+    ///
+    /// On a call made by [`Command::OfferLocal`] it carries the caller's answer: the SDP returned is
+    /// the engine's own offer, unchanged, and the call then runs as an `answer_local` one.
     Answer {
         call_id: String,
         from_tag: String,
@@ -280,6 +283,21 @@ pub enum Command {
     /// RTP `answer_local` call (a WebSocket takeover, or a caller on SRTP or ICE), and on one that
     /// already has a far leg.
     OfferFar {
+        call_id: String,
+        from_tag: String,
+        #[serde(default)]
+        profile: ProfileFlags,
+    },
+    /// Single-leg UAS **offer**: the engine makes its own SDP offer for a call whose INVITE carried no
+    /// SDP (a delayed offer, RFC 3261 §13.2.1), to be answered by the controller itself (a voice bot,
+    /// a prompt, a menu, voicemail, a recording). Allocates the one leg toward the caller and returns
+    /// the engine's **offer** on [`CmdResult::Ok`], to go in the 2xx. The caller's answer comes back
+    /// in the ACK and is completed with [`Command::Answer`] (`from_tag` is the caller's tag, `to_tag`
+    /// the one the controller put in its 2xx), after which the call behaves exactly like an
+    /// [`Command::AnswerLocal`] call. One audio stream (no video); security, ICE and the codec policy
+    /// come from `profile`. Until the answer arrives nothing is sent and nothing received is
+    /// forwarded.
+    OfferLocal {
         call_id: String,
         from_tag: String,
         #[serde(default)]
@@ -1007,6 +1025,11 @@ pub enum Command {
     /// so detaching one is refused rather than answered with a call that has no audio path at all.
     /// Re-point it with [`Command::AttachWsBridge`], or end it with [`Command::Delete`].
     DetachWsBridge { call_id: String, from_tag: String },
+    /// Stream both legs of a live two-party call to one duplex stereo WebSocket and isolate the
+    /// parties from each other ([`ws_split`]).
+    AttachWsSplit(WsSplitAttach),
+    /// End a split and put the direct path back, without a re-INVITE ([`ws_split`]).
+    DetachWsSplit(WsSplitDetach),
     /// Begin **lawful-interception content delivery** (ETSI TS 103 221-2 X3) for a call: the engine
     /// frames every accepted media packet on both legs as an X3 PDU and ships it to the Mediation
     /// Function over its own mutually-authenticated TLS connection.
@@ -1256,6 +1279,10 @@ pub enum WsTeeEndReason {
     CallEnded,
     /// A WebSocket/transport error ended the stream.
     TransportError,
+    /// A reason this build does not know: what a newer engine's reason decodes to here, so the event
+    /// still arrives and still means "the stream ended". This engine never sends it.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Why a WebSocket **takeover** bridge ended, carried by [`Event::WsBridgeEnded`].
@@ -1281,6 +1308,10 @@ pub enum WsBridgeEndReason {
     CallEnded,
     /// A WebSocket/transport error ended it.
     TransportError,
+    /// A reason this build does not know: what a newer engine's reason decodes to here, so the event
+    /// still arrives and still means "the bridge ended". This engine never sends it.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A participant's role in a conference — the audio routing matrix (call-centre / PBX). Tagged on
@@ -2270,6 +2301,10 @@ pub enum PlayEndReason {
     Superseded,
     /// Playback aborted — a decode / source error, or the leg was torn down mid-play.
     Error,
+    /// A reason this build does not know: what a newer engine's reason decodes to here, so the event
+    /// still arrives and still means "not completed". This engine never sends it.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Which idle rule tore a call down ([`Event::MediaTimeout`]).
@@ -2299,6 +2334,10 @@ pub enum MediaTimeoutReason {
     /// definition and its silence is not a fault. A controller should treat this as a call that never
     /// connected — the same class as its own ring timeout — not as a dead path on a live call.
     SetupTimeout,
+    /// A reason this build does not know: what a newer engine's reason decodes to here, so the event
+    /// still arrives and still means "the call is gone". This engine never sends it.
+    #[serde(other)]
+    Unknown,
 }
 
 /// An asynchronous event pushed from the engine to SIPhon (no request correlation).
@@ -2711,6 +2750,10 @@ pub enum Event {
         stream_id: String,
         reason: WsBridgeEndReason,
     },
+    /// A split started ([`Command::AttachWsSplit`]); see [`ws_split`].
+    WsSplitStarted(WsSplitStarted),
+    /// A split ended, once per started one ([`ws_split`]).
+    WsSplitEnded(WsSplitEnded),
     /// Unknown / future event kind (forward-compat).
     #[serde(other)]
     Unknown,
@@ -2733,6 +2776,10 @@ pub enum X3EndReason {
     MediationClosed,
     /// The delivery connection failed and could not be re-established.
     TransportError,
+    /// A reason this build does not know: what a newer engine's reason decodes to here, so the event
+    /// still arrives and still means "delivery stopped". This engine never sends it.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Errors from the framing helpers.
@@ -2825,7 +2872,15 @@ pub use recording::{
 pub use video::{VideoProfile, VideoProfileError, VideoRelay, VideoStats};
 pub mod scope;
 pub mod vq_rtcpxr;
+pub mod ws_split;
 pub use scope::{normalize_scope, validate_scope, ScopeError, Scoped, MAX_SCOPE_LEN};
+pub use ws_split::{
+    resolve_ws_split_sample_rate, WsSplitAttach, WsSplitDetach, WsSplitEndReason, WsSplitEnded,
+    WsSplitRateError, WsSplitStarted, WS_SPLIT_DEFAULT_SAMPLE_RATE, WS_SPLIT_SAMPLE_RATES,
+};
+
+#[cfg(test)]
+mod forward_compat_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4019,6 +4074,11 @@ mod tests {
                 sdp: "v=0".into(),
                 profile: ProfileFlags::default(),
             },
+            Command::OfferLocal {
+                call_id: "c".into(),
+                from_tag: "f".into(),
+                profile: ProfileFlags::default(),
+            },
             Command::Delete {
                 call_id: "c".into(),
                 from_tag: "f".into(),
@@ -4865,6 +4925,46 @@ mod tests {
         assert_eq!(value["profile"]["flags"][0], "codec-transcode-PCMA");
         assert!(value.get("sdp").is_none(), "offer_far carries no sdp");
         assert!(value.get("to_tag").is_none(), "offer_far carries no to_tag");
+    }
+
+    #[test]
+    fn offer_local_wire_shape_carries_no_sdp_and_no_to_tag() {
+        let json = r#"{"command":"offer_local","call_id":"c","from_tag":"f"}"#;
+        match serde_json::from_str::<Command>(json).expect("deserialize") {
+            Command::OfferLocal {
+                call_id,
+                from_tag,
+                profile,
+            } => {
+                assert_eq!(call_id, "c");
+                assert_eq!(from_tag, "f");
+                assert_eq!(profile, ProfileFlags::default());
+            }
+            other => panic!("expected offer_local, got {other:?}"),
+        }
+
+        let request = Request {
+            id: 13,
+            command: Command::OfferLocal {
+                call_id: "abc@host".into(),
+                from_tag: "ft".into(),
+                profile: ProfileFlags {
+                    transport_protocol: Some("UDP/TLS/RTP/SAVPF".into()),
+                    ice: Some("force".into()),
+                    ws_uri: Some("wss://bot.example.net/stream".into()),
+                    ..Default::default()
+                },
+            },
+        };
+        roundtrip(&request);
+        let value = serde_json::to_value(&request).expect("to_value");
+        assert_eq!(value["command"], "offer_local");
+        assert_eq!(value["profile"]["transport_protocol"], "UDP/TLS/RTP/SAVPF");
+        assert!(value.get("sdp").is_none(), "offer_local carries no sdp");
+        assert!(
+            value.get("to_tag").is_none(),
+            "offer_local carries no to_tag"
+        );
     }
 
     #[test]

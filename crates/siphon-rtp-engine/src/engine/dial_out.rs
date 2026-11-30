@@ -11,6 +11,7 @@
 //! endpoint: it is answered (and seated, or refused), it leaves, or it expires on the sweep after the
 //! setup timeout, the same ceiling an offered call awaiting its answer gets.
 
+use super::LegBind;
 use siphon_rtp_codec::factory::{self, CodecSpec};
 use siphon_rtp_datapath::{AddressFamily, Datapath, Endpoint, FlowAction, SourceFilter};
 use siphon_rtp_proto::{CmdResult, ProfileFlags};
@@ -159,6 +160,15 @@ pub(super) fn answered_codec(
     let Some(answered) = info.audio_codecs().into_iter().next() else {
         return Err("the answer has no audio codec".to_string());
     };
+    answered_format(answered, offered)
+}
+
+/// Whether `answered` is one of the `offered` formats: the payload type the offer listed, under the
+/// same encoding, clock rate and (for AMR) payload format (RFC 3264 §6.1, RFC 4867 §8.3.1).
+pub(super) fn answered_format(
+    answered: CodecSpec,
+    offered: &[CodecSpec],
+) -> Result<CodecSpec, String> {
     let Some(offered) = offered
         .iter()
         .find(|offered| offered.payload_type == answered.payload_type)
@@ -244,7 +254,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let family = far_address_family(&profile).unwrap_or(AddressFamily::V4);
         let (interface, _) = self.interfaces.resolve_direction(&profile.direction);
         let (bind, advertised_override) = Self::leg_binding(interface, family);
-        let endpoint = match self.alloc_endpoints(1, family, bind).await {
+        let endpoint = match self
+            .alloc_endpoints(1, family, LegBind::new(bind, advertised_override))
+            .await
+        {
             Ok(mut endpoints) => endpoints.remove(0),
             Err(reason) => return error_result("conference_offer", &reason),
         };

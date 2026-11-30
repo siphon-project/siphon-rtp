@@ -19,6 +19,7 @@
 //! transport of its own is declined, and so is SDES-SRTP video: a plain answer to a secure offer
 //! would send the seat video it cannot decrypt.
 
+use super::LegBind;
 use siphon_rtp_datapath::{AddressFamily, Datapath, Endpoint, FlowAction, SourceFilter};
 use siphon_rtp_proto::{CmdResult, ForwardMedia, ProfileFlags};
 
@@ -313,7 +314,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             ));
         }
         let endpoint = match self
-            .alloc_endpoints(1, join.transport.family, join.transport.bind)
+            .alloc_endpoints(
+                1,
+                join.transport.family,
+                LegBind::new(join.transport.bind, Some(join.transport.advertised)),
+            )
             .await
         {
             Ok(mut endpoints) => endpoints.remove(0),
@@ -407,7 +412,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 bandwidth_kbps: video.bandwidth_kbps,
             });
         }
-        let endpoint = match self.alloc_endpoints(1, request.family, request.bind).await {
+        let endpoint = match self
+            .alloc_endpoints(
+                1,
+                request.family,
+                LegBind::new(request.bind, request.advertised_override),
+            )
+            .await
+        {
             Ok(mut endpoints) => endpoints.remove(0),
             Err(reason) => return Err(reason.to_string()),
         };

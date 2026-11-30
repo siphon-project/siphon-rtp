@@ -8,6 +8,9 @@ use crate::text_pipeline::{TextCall, TextDirectionConfig};
 use super::negotiate::{apply_received_from, build_direction};
 use super::{Engine, PipelineKind, PromoteMode, PromotionReason};
 
+pub(in crate::engine) mod secure_hold;
+pub(in crate::engine) mod secure_release;
+
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Promote a plain passthrough relay (the in-kernel `FlowAction::Forward` fast path) to a
     /// userspace **relay-only** [`MediaCall`], so a SIPREC raw tee has an actor to attach to. The
@@ -139,6 +142,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             comfort_noise_pt,
             near_secure,
             caller_source_posture,
+            local_ingress,
         )) = self.owned_call_internal(call_id, |call| {
             (
                 call.owner,
@@ -164,6 +168,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // case — see the `with_near_secure_pending` call below.
                 call.near_secure,
                 call.caller_source_posture,
+                // What an answered `offer_local` call receives on, in the numbering of its offer
+                // (the answer renumbers what the engine sends).
+                call.local_ingress(),
             )
         })
         else {
@@ -256,6 +263,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // same here as on every two-leg path. An exact gate on a NATed UA's private `c=` would
                 // refuse every packet it sends.
                 let accepted_source = caller_source_posture.gate(caller);
+                // The caller sends events on the offer's number and the engine on the answer's.
+                let near_te_in =
+                    local_ingress.map_or(near_te, |ingress| ingress.event_payload_type);
                 let a_to_b = build_direction(
                     caller_facing_endpoint,
                     accepted_source,
@@ -263,7 +273,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     caller,
                     &near_codec,
                     &near_codec,
-                    near_te,
+                    near_te_in,
                     near_te,
                     false,                                         // noise_suppression
                     crate::media_pipeline::EchoProfile::default(), // echo (a reflect path wants the echo)
@@ -277,7 +287,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     caller,
                     &near_codec,
                     &near_codec,
-                    near_te,
+                    near_te_in,
                     near_te,
                     false,                                         // noise_suppression
                     crate::media_pipeline::EchoProfile::default(), // echo (a reflect path wants the echo)
@@ -338,6 +348,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // §5.2): an intercepted caller (a bot handing the leg back to the engine) on its own, an
         // intercepted two-party call on both of its legs.
         if offer_only_restore.is_some() {
+            // One decoder: audio on another payload type than the one offered is refused (RFC 3264
+            // §6.1 lets an answer list several formats the caller may then send).
+            if let Some(ingress) = local_ingress {
+                call.set_ingress_audio_payload_type(Some(ingress.audio_payload_type));
+            }
             // A caller that only sends (`sendonly`, `inactive`) is sent nothing (RFC 3264 §6.1). The
             // actor's first playout tick fires the moment it is registered, so a control message sent
             // after the promotion can lose the race and let one comfort-noise frame out: the actor
@@ -417,6 +432,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let (pipeline, fax_passthrough) = self
             .owned_call_internal(call_id, |call| (call.pipeline, call.fax_passthrough))
             .ok_or_else(|| "call no longer exists".to_string())?;
+        if reason == PromotionReason::WsSplit {
+            self.ws_split_refusal(call_id)?;
+        }
         // A call pinned to opaque relay (`fax_passthrough`) cannot host a feature that decodes it.
         // The offer/answer refused the profile-driven ones; this is the mid-call half of the same
         // rule, and it has to live here rather than in each verb because every one of them funnels
@@ -440,7 +458,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         // Mirror `subscribe_request`'s guard: promote only a plain relay not already in the pipeline.
         // After promotion the call's pipeline is `Media`, so a second hold skips this and just records.
-        if pipeline == PipelineKind::Passthrough && !self.media.is_media_call(call_id) {
+        if reason == PromotionReason::WsSplit && pipeline.is_crypto_bridge() {
+            // A crypto bridge relays ciphertext it cannot decode: its legs move into the actor, keys and
+            // stream positions with them (promote/secure_hold.rs). Other reasons keep their refusals.
+            self.hold_secure(call_id).await?;
+        } else if pipeline == PipelineKind::Passthrough && !self.media.is_media_call(call_id) {
             match mode {
                 PromoteMode::RelayOnly => self.promote_passthrough(call_id).await?,
                 PromoteMode::Processing => {
@@ -575,6 +597,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         // A lawful interception belongs to the call: put its taps on the path just installed.
         self.carry_x3_across_answer(call_id).await;
+        self.clear_hold_carry(call_id);
         self.start_record_call_streams(call_id, profile).await;
         self.maybe_promote_text_for_events(call_id).await;
     }
@@ -604,7 +627,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // A tee and a decoded recording decode beside a relay-only actor; only echo and a
                 // prompt need the call itself decoded and re-encoded.
                 let processing = reasons.iter().any(|reason| {
-                    matches!(reason, PromotionReason::Echo | PromotionReason::MediaOp)
+                    matches!(
+                        reason,
+                        PromotionReason::Echo | PromotionReason::MediaOp | PromotionReason::WsSplit
+                    )
                 });
                 let promoted = if processing {
                     self.promote_to_processing(call_id, reasons.contains(&PromotionReason::Echo))
@@ -627,6 +653,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         if self.ws_tees.contains_key(call_id) {
             self.retap_ws_tee(call_id).await;
+        }
+        // …and the split bridge, onto the actor the answer registered (already isolated).
+        if self.ws_splits.contains_key(call_id) {
+            self.retap_ws_split(call_id).await;
         }
         // Decoded recordings, the same way: their sinks lived on the actor the answer replaced.
         // `answer` pinned their assemblers before it installed, so the files are still open here.
@@ -666,6 +696,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// echo promotes to a **processing** (non-relay-only) actor that must still demote when it clears.
     pub(super) async fn demote_if_idle(&self, call_id: &str) {
         if self.call_has_userspace_hold(call_id) {
+            return;
+        }
+        if self.is_secure_held(call_id) {
+            // Boxed: the release re-taps the call's tees, whose own teardown can release a hold.
+            if let Err(reason) = Box::pin(self.release_secure_hold(call_id)).await {
+                tracing::error!(target: "siphon_rtp::media", call_id, reason, "held call could not go back to its bridge");
+            }
             return;
         }
         let promoted_from_passthrough = self.media.is_media_call(call_id)

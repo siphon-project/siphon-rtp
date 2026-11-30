@@ -52,6 +52,16 @@ control: "127.0.0.1:8080"
 # port_min: 30000
 # port_max: 40000
 
+# Threads that receive and relay media on the userspace datapath (CLI: --relay-threads). Default: one
+# per CPU this process may run on, so a taskset or cgroup cpuset narrows it.
+# relay_threads: 8
+
+# Microseconds a relay thread that just found work waits before looking for more (CLI:
+# --relay-batch-window-us), so a busy thread serves many sockets per wake-up. Idle threads still
+# block. Caps one socket at one datagram per window, so keep it well under the fastest stream's
+# packet interval. Default: 100. 0 turns batching off.
+# relay_batch_window_us: 100
+
 # DiffServ marking on outbound media (CLI: --media-dscp). A name (EF, CS3, AF41, VA, BE, ...) or a
 # raw 0-63. Default: EF (46, RFC 3246; RFC 4594 §4.1 Telephony) = TOS byte 184, the same value as
 # Asterisk's tos_audio and rtpengine's tos. BE (or 0) disables marking and leaves the TOS byte
@@ -222,7 +232,7 @@ control: "127.0.0.1:8080"
 # answering (CLI: --ice-consent). Default: false.
 #
 # Off by default on purpose: RFC 7675 §4 says an ICE-LITE agent responds to consent checks and does
-# not generate them, and `a=ice-lite` is what the engine advertises today — so initiating them is a
+# not generate them, and `a=ice-lite` is what the engine advertises without `ice_full` — so initiating them is a
 # deviation you opt into. Checks are always sent to the STUN-VALIDATED source, never to the peer's
 # signalled c= address (which for a NATed peer is unusable, and probing it would reap live calls).
 # Needs a datapath with the full-agent seam: the UDP backend has it; the XDP fast path logs a warning
@@ -301,8 +311,18 @@ control: "127.0.0.1:8080"
 
 # --- TURN server (coturn replacement) -----------------------------------------------------------
 #
-# TURN is enabled when SIPHON_RTP_TURN_REALM and SIPHON_RTP_TURN_SECRET are set in the environment;
-# at least one turn_* listener must then be configured (here or via --turn-*).
+# TURN is enabled when a realm and a secret are both set; one without the other is a fatal startup
+# error. At least one turn_* listener must then be configured (here or via --turn-*).
+# The secret is never a config value: SIPHON_RTP_TURN_SECRET in the environment, or a file (below).
+# Giving both is a fatal startup error.
+
+# Realm of the TURN server (CLI: --turn-realm; env SIPHON_RTP_TURN_REALM is the fallback).
+# turn_realm: "turn.example.com"
+
+# File holding the TURN static-auth-secret, for a deployment that keeps secrets as files on a volume
+# (CLI: --turn-secret-file; env SIPHON_RTP_TURN_SECRET_FILE is the fallback). A trailing newline is
+# trimmed; an empty file is refused.
+# turn_secret_file: "/run/secrets/siphon-rtp-turn"
 
 # TURN UDP listen address, `turn:` (CLI: --turn-udp).
 # turn_udp: "0.0.0.0:3478"
@@ -318,6 +338,34 @@ control: "127.0.0.1:8080"
 
 # PEM private-key file for the `turns:` listener (CLI: --turn-tls-key).
 # turn_tls_key: "/etc/siphon-rtp/turn.key"
+
+# Which peers the TURN server relays to (CLI: --turn-peers; env SIPHON_RTP_TURN_PEERS is the fallback).
+#   own-media (default): only this node's own media. CreatePermission and ChannelBind toward any
+#                        other peer get 403 (RFC 8656 §9.2, §11.2), and a datagram to a port that is
+#                        not a live media endpoint is dropped. One credential cannot make the node an
+#                        open relay.
+#   denylist:            any public peer, minus loopback/private/link-local/multicast; a
+#                        general-purpose relay. Set it if you ran TURN that way before.
+# turn_peers: "own-media"
+
+# Networks of the TLS-terminating proxies in front of the TURN TCP and TLS listeners (CLI:
+# --turn-proxy-protocol-from, comma separated; env SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM is the
+# fallback). A connection from one of these must open with a PROXY protocol v1 or v2 header carrying
+# the client's address (before the TLS handshake on turn_tls), and a connection without one is closed
+# and counted siphon_rtp_turn_refused_total{reason="proxy_protocol"}. A header from any other source is
+# never honoured. A /0 block is refused. Needs turn_tcp or turn_tls. Default: none.
+# turn_proxy_protocol_from: ["192.0.2.0/24"]
+
+# The other nodes of a cluster whose media the TURN server may also relay to (CLI:
+# --turn-cluster-peers, comma-separated; env SIPHON_RTP_TURN_CLUSTER_PEERS is the fallback). For one
+# TURNS name that resolves to every node: a browser's allocation can land on a node that does not
+# hold its call's media. Only with turn_peers own-media (the denylist refuses the combination).
+# Each entry is <IP or CIDR>[:<port-min>-<port-max>]; IPv6 with a range takes brackets. An entry
+# without a range covers this node's media range (port_min / port_max), and startup is refused when
+# neither is set: an entry never means every port. A CIDR may be no wider than an IPv4 /16 or an
+# IPv6 /48. The addresses must be the ones the browsers' candidates target, the nodes' advertised
+# media addresses. This node's own entry may be in the list.
+# turn_cluster_peers: ["198.51.100.20", "198.51.100.21:30000-40000", "[2001:db8::20]:30000-40000"]
 
 # Public IP to advertise in XOR-RELAYED-ADDRESS when the relay socket's bound IP is not the
 # reachable one, e.g. a NAT'd host (CLI: --turn-relay-ip). Defaults to the datapath-assigned address.
