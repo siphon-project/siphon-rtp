@@ -11,20 +11,12 @@
   <img src="https://img.shields.io/badge/Tokio-actor%20model-blue" alt="Tokio">
   <img src="https://img.shields.io/badge/codecs-pure%20Rust%2C%20zero%20C-success" alt="Pure Rust codecs">
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License">
-  <img src="https://img.shields.io/badge/status-experimental-orange" alt="Status: experimental">
 </p>
 
 <p align="center">
   A pure-Rust, kernel-accelerated <b>media engine</b> for
   <a href="https://github.com/siphon-project/siphon-sip">SIPhon</a>.
 </p>
-
-> **Experimental, and staying that way through 1.0.0.** The feature surface is huge (kernel XDP datapath,
-> a dozen-plus codecs, ICE/TURN/DTLS, conferencing, real-time text, voice-AI bridging), and breadth like
-> that does not settle quickly. Expect rough edges and breaking changes between releases. Nothing here is
-> called production-ready until it has been through real-traffic **production soak testing** (the
-> per-commit leak-soak in CI is a unit check, not that), and a 1.0.0 tag will not mean "hardened across
-> every feature". Run it in production only if you are ready to read the code and track releases closely.
 
 <p align="center">
   <a href="#why-siphon-rtp">Why</a> &middot;
@@ -310,7 +302,7 @@ paired perf + memory-leak check before every commit.
 
 ## Status
 
-Pre-1.0, but the core is built and wired end-to-end. Shipping today: both control front-ends (native
+1.0.0. The core is built, wired end-to-end and soak-tested. Shipping today: both control front-ends (native
 JSON-over-TCP and rtpengine NG/bencode), the userspace relay on the UDP datapath (with symmetric-RTP
 latching), the IMS-priority codecs (G.711, G.722, G.726, GSM-FR, comfort noise, and bit-exact
 AMR-NB/AMR-WB behind the `amr` feature), G.729 behind the `g729` feature, Opus (SILK / CELT / Hybrid,
@@ -324,6 +316,24 @@ runtime pcap recording, and cluster load / drain with warm-standby checkpoint/re
 
 On the forward track: the OpenAI-Realtime / gRPC / direct-WebRTC voice-AI adapters, and the EVS
 codec. See the [docs](https://rtp.siphon-sip.org/) for the full picture.
+
+## Known limits
+
+1.0.0 came out of a multi-hour soak of the release candidate (call churn over relay, transcode,
+SRTP and DTLS shapes, jemalloc `allocated` flat, every registry back to zero, no failed call or
+frame). That is a soak, not every deployment. These are the things we know are not there yet:
+
+- DTLS-SRTP to DTLS-SRTP (two browser associations on one call) is refused.
+- A DTLS-SRTP to SDES-SRTP call carries audio only; bundled video on it is declined.
+- HA checkpoint/restore does not cover DTLS or transcrypted calls; those are refused at checkpoint.
+- Media relay sockets bound to a wildcard address answer from whatever source the routing table
+  picks. On a multi-homed host or behind a VIP, bind media to a concrete address.
+- The XDP redirect for floor-control RTCP compiles and is unit-tested but has not carried real
+  traffic. The userspace path is the tested one.
+- SIPREC forking (`subscribe_request`) is refused on SRTP- and WebSocket-bridged calls, the engine
+  always makes the offer to the recorder, and both directions arrive on one m-line told apart by SSRC
+  rather than as two streams.
+- EVS is not finished: see the forward track above.
 
 ## License
 

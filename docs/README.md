@@ -10,12 +10,9 @@
 **A pure-Rust, kernel-accelerated media engine for [SIPhon](https://github.com/siphon-project/siphon-sip)
 and for existing Kamailio / OpenSIPS deployments.**
 
-> **Experimental, and staying that way through 1.0.0.** The feature surface is huge (kernel XDP datapath,
-> a dozen-plus codecs, ICE/TURN/DTLS, conferencing, real-time text, voice-AI bridging), and breadth like
-> that does not settle quickly. Expect rough edges and breaking changes between releases. Nothing is
-> called production-ready until it has been through real-traffic **production soak testing** (the
-> per-commit leak-soak in CI is a unit check, not that); a 1.0.0 tag will not mean "hardened across every
-> feature".
+> **1.0.0, no longer experimental.** The release candidate went through a multi-hour soak with
+> continuous call churn before the tag. The known limits are listed in the
+> [README](https://github.com/siphon-project/siphon-rtp#known-limits).
 
 siphon-rtp is the media plane SIPhon owns: an RTP/SRTP relay, a bit-exact VoLTE codec stack, a
 transcoder, an N-party conferencing MCU, and a bidirectional RTP↔WebSocket bridge for voice-AI. It
