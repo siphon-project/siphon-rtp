@@ -41,6 +41,23 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   state across the hand-over and the release (RFC 3711 §3.3.1). A seat takes one party's leg into the
   room and releases the other. Both tokens are gone.
 
+- **A TURN credential can be bound to one call (`turn_tag`).** Under the default `own-media` peer
+  policy any valid credential reaches every live media endpoint of the node, and a browser holds its
+  credential by construction, so a credential issued for call A could relay into call B. A new
+  optional `profile.turn_tag` (1 to 64 bytes of `[A-Za-z0-9._~-]`) on `offer`, `answer`, `reoffer`,
+  `answer_local`, `offer_local` and `offer_far` names the call; the controller mints the credential
+  `<unix-expiry>:tag.<turn_tag>`, at any time, and an allocation made with it is call-bound for life
+  (even when it allocates before the call exists) and reaches that call's endpoints only
+  (CreatePermission and ChannelBind 403 toward any other IP, every relayed packet to or from any other
+  `(IP, port)` dropped and counted `peer_denied`), follows the call's endpoints as legs change, and
+  relays nothing once the call ends, never falling back to node-wide. One tag names one call
+  (`turn-tag-in-use`); `turn-tag-invalid`, `turn-tag-mismatch` and `turn-tag-unsupported` (any other
+  verb that takes a profile) refuse the rest. A credential without the `tag.` id prefix keeps
+  the node-wide behaviour, so existing controllers are unchanged. A call bound to a tag is refused by
+  `checkpoint`, and the NG front-end has no key for it. A tag is single-use: once a call that held it ends, no call under another call-id can claim it for `--turn-tag-retention` (`turn_tag_retention`, `SIPHON_RTP_TURN_TAG_RETENTION`, default 24 h), so a credential minted for one call never reaches another; the claim binds the exact call the command acted on (a call-id deleted and made again meanwhile is answered `call-replaced`), and binding, unbinding and endpoint release are atomic per call. New series
+  `siphon_rtp_turn_allocations_total{binding="call|node"}`. The proto crate gains a field
+  (`ProfileFlags::turn_tag`) and `is_valid_turn_tag`: a minor bump.
+
 ## [0.30.3] — 2026-11-30
 
 ### Added

@@ -34,7 +34,10 @@ use crate::interface::{InterfaceEntry, InterfaceTable};
 use crate::media_fetch::{self, MediaFetchLimits};
 use crate::srtp_bridge::run_redirect_dispatcher_with_text;
 use crate::turn_server::{spawn_turn, turn_startup_settings};
+
+mod x3_resolve;
 use crate::{cluster, metrics, server, shutdown, ClientId, Engine};
+use x3_resolve::resolve_x3;
 
 /// The engine's shared CLI surface, common to every datapath binary. Kept a **flattenable**
 /// `clap::Args` (not a top-level `Parser`) so both the default UDP `siphon-rtp` binary and the
@@ -117,6 +120,10 @@ pub struct EngineArgs {
     /// comma-separated (RFC 8656 §21). Only with `--turn-peers own-media`; see docs/deployment.md.
     #[arg(long, value_delimiter = ',', value_name = "ENTRY")]
     pub turn_cluster_peers: Vec<String>,
+    /// How long a TURN tag stays taken after its call ends: seconds or `<n>s|m|h|d`, default 24 h
+    /// (config `turn_tag_retention`, env `SIPHON_RTP_TURN_TAG_RETENTION`; docs/deployment.md).
+    #[arg(long, value_name = "DURATION")]
+    pub turn_tag_retention: Option<String>,
     /// PEM certificate chain presented to the lawful-interception Mediation Function (ETSI
     /// TS 103 221-2 X3). Interception needs this, `--x3-client-key` and `--x3-ca`; without all
     /// three, `attach_x3` is refused rather than silently delivering nowhere.
@@ -537,6 +544,8 @@ pub struct RunConfig {
     pub turn_permit_private_peers: bool,
     /// Cluster media peers for TURN (`--turn-cluster-peers`), as written.
     pub turn_cluster_peers: Vec<String>,
+    /// How long a retired TURN tag stays taken (`--turn-tag-retention`), as written.
+    pub turn_tag_retention: Option<String>,
     /// Lawful-interception content delivery (ETSI TS 103 221-2 X3). `None` ⇒ this node is not
     /// provisioned for interception and `attach_x3` is refused.
     pub x3: Option<crate::x3::X3Config>,
@@ -727,6 +736,11 @@ impl RunConfig {
                 false,
             ),
             turn_cluster_peers: resolve_list(args.turn_cluster_peers, file.turn_cluster_peers),
+            turn_tag_retention: resolve_optional(
+                args.turn_tag_retention,
+                file.turn_tag_retention
+                    .map(crate::turn_server::TurnTagRetention::into_text),
+            ),
             // Interception is provisioned only when all three PEM paths are present. Anything less
             // is treated as "not configured" rather than half-configured: a partially-provisioned
             // node would accept a warrant it cannot deliver on.
@@ -816,42 +830,6 @@ impl RunConfig {
             .collect();
         InterfaceTable::from_entries(entries, self.default_interface.as_deref())
     }
-}
-
-/// Resolve the lawful-interception (ETSI TS 103 221-2 X3) delivery configuration from the CLI args
-/// and the config file, CLI winning.
-///
-/// Returns `None` unless **all three** PEM paths are present. A node with, say, a client certificate
-/// but no CA is treated as unprovisioned rather than half-provisioned, because the alternative is
-/// accepting a warrant onto a delivery connection that can never complete a handshake — an
-/// interception that looks wired and delivers nothing.
-///
-/// The two identity strings default to empty (the attributes are still emitted, carrying no value)
-/// and the buffer depth and keepalive to [`crate::x3::X3Config::default`].
-fn resolve_x3(args: &EngineArgs, file: &FileConfig) -> Option<crate::x3::X3Config> {
-    let defaults = crate::x3::X3Config::default();
-    let client_cert = resolve_optional(args.x3_client_cert.clone(), file.x3_client_cert.clone())?;
-    let client_key = resolve_optional(args.x3_client_key.clone(), file.x3_client_key.clone())?;
-    let ca = resolve_optional(args.x3_ca.clone(), file.x3_ca.clone())?;
-    Some(crate::x3::X3Config {
-        client_cert,
-        client_key,
-        ca,
-        network_function_id: resolve_optional(
-            args.x3_network_function_id.clone(),
-            file.x3_network_function_id.clone(),
-        )
-        .unwrap_or_default(),
-        interception_point_id: resolve_optional(
-            args.x3_interception_point_id.clone(),
-            file.x3_interception_point_id.clone(),
-        )
-        .unwrap_or_default(),
-        buffer_packets: resolve_optional(args.x3_buffer_packets, file.x3_buffer_packets)
-            .unwrap_or(defaults.buffer_packets),
-        keepalive: resolve_optional(args.x3_keepalive_secs, file.x3_keepalive_secs)
-            .map_or(defaults.keepalive, Duration::from_secs),
-    })
 }
 
 /// Validate the optional media-port range: both `--port-min` and `--port-max` must be set together
@@ -1124,7 +1102,8 @@ where
         .with_interfaces(interfaces)
         .with_prompt_cache_bytes(usize::try_from(config.prompt_cache_bytes).unwrap_or(usize::MAX))
         .with_ws_connect_timeout(config.ws_connect_timeout)
-        .with_media_fetch_limits(config.media_fetch.clone());
+        .with_media_fetch_limits(config.media_fetch.clone())
+        .with_turn_tag_retention_secs(crate::turn_server::turn_tag_retention_for(&config)?);
     // 0, the default, never drops a key's SRTCP send-index counter (RFC 7714 §8).
     engine
         .conference()
@@ -1312,6 +1291,8 @@ where
             // whose peer stopped answering. A no-op unless `--ice-consent` is set. Runs *before* the
             // idle reap so a call the peer just refreshed is not also evaluated as idle this tick.
             sweeper.drive_consent().await;
+            // Retired TURN tags whose retention window has ended are forgotten (RFC 8656 §21).
+            sweeper.prune_turn_tags();
             for call_id in sweeper
                 .reap_idle(timeout_ticks, held_timeout_ticks, setup_timeout_ticks)
                 .await
@@ -1792,6 +1773,37 @@ mod tests {
             FileConfig::default(),
         );
         assert!(from_flag.turn_permit_private_peers);
+    }
+
+    #[test]
+    fn the_turn_tag_retention_comes_from_the_flag_then_the_file_and_a_bad_one_refuses_the_start() {
+        use crate::turn_server::{turn_startup_settings, TurnTagRetention};
+        let none = resolve_from(&["siphon-rtp"], FileConfig::default());
+        assert_eq!(none.turn_tag_retention, None);
+        let from_file = resolve_from(
+            &["siphon-rtp"],
+            FileConfig {
+                turn_tag_retention: Some(TurnTagRetention::Seconds(7200)),
+                ..FileConfig::default()
+            },
+        );
+        assert_eq!(from_file.turn_tag_retention.as_deref(), Some("7200"));
+        let from_flag = resolve_from(
+            &["siphon-rtp", "--turn-tag-retention", "36h"],
+            FileConfig {
+                turn_tag_retention: Some(TurnTagRetention::Seconds(7200)),
+                ..FileConfig::default()
+            },
+        );
+        assert_eq!(from_flag.turn_tag_retention.as_deref(), Some("36h"));
+        assert!(turn_startup_settings(&from_flag).is_ok());
+        for bad in ["0", "", "soon"] {
+            let refused = resolve_from(
+                &["siphon-rtp", "--turn-tag-retention", bad],
+                FileConfig::default(),
+            );
+            assert!(turn_startup_settings(&refused).is_err(), "{bad:?}");
+        }
     }
 
     #[tokio::test]
@@ -2430,6 +2442,7 @@ mod tests {
             turn_proxy_protocol_from: Vec::new(),
             turn_permit_private_peers: false,
             turn_cluster_peers: Vec::new(),
+            turn_tag_retention: None,
             x3: None,
             media_fetch: MediaFetchLimits::default(),
             ws_connect_timeout: crate::engine::DEFAULT_WS_CONNECT_TIMEOUT,

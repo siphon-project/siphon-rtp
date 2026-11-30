@@ -312,6 +312,7 @@ struct Browser {
     socket: UdpSocket,
     server: SocketAddr,
     relay: SocketAddr,
+    user: String,
     nonce: Vec<u8>,
     key: [u8; 16],
     counter: u8,
@@ -319,13 +320,19 @@ struct Browser {
 
 impl Browser {
     async fn allocate(server: SocketAddr) -> Self {
+        Self::allocate_as(server, USER).await
+    }
+
+    /// An allocation made with the REST username `user` (whose id may name a call, RFC 8656 §21).
+    async fn allocate_as(server: SocketAddr, user: &str) -> Self {
         let (socket, _) = udp().await;
-        let password = turn::base64_encode(&hmac_sha1(SECRET, USER.as_bytes()));
-        let key = turn::long_term_key(USER, REALM, &password);
+        let password = turn::base64_encode(&hmac_sha1(SECRET, user.as_bytes()));
+        let key = turn::long_term_key(user, REALM, &password);
         let mut browser = Self {
             socket,
             server,
             relay: server,
+            user: user.to_string(),
             nonce: Vec::new(),
             key,
             counter: 1,
@@ -357,7 +364,7 @@ impl Browser {
         let transaction = [self.counter; 12];
         self.counter += 1;
         let mut all = vec![
-            (USERNAME, USER.as_bytes().to_vec()),
+            (USERNAME, self.user.as_bytes().to_vec()),
             (REALM_ATTRIBUTE, REALM.as_bytes().to_vec()),
             (NONCE, self.nonce.clone()),
         ];
@@ -454,8 +461,21 @@ async fn call_on(
     far_media: SocketAddr,
     direction: &[&str],
 ) -> (SocketAddr, SocketAddr) {
+    call_tagged(rig, call_id, near_media, far_media, direction, None).await
+}
+
+/// As [`call_on`], bound to the TURN tag `tag` (`turn_tag` on the offer and the answer).
+async fn call_tagged(
+    rig: &Rig,
+    call_id: &str,
+    near_media: SocketAddr,
+    far_media: SocketAddr,
+    direction: &[&str],
+    tag: Option<&str>,
+) -> (SocketAddr, SocketAddr) {
     let profile = || siphon_rtp_proto::ProfileFlags {
         direction: direction.iter().map(|name| name.to_string()).collect(),
+        turn_tag: tag.map(str::to_string),
         ..Default::default()
     };
 
@@ -1006,4 +1026,435 @@ async fn an_own_live_endpoint_still_works_beside_a_cluster_list() {
         0,
         "own media is not cluster traffic"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// A credential bound to one call (`turn_tag`, RFC 8656 §21, docs/security-and-nat.md §11).
+// ---------------------------------------------------------------------------------------------
+
+/// The REST username a controller mints for the call tagged `tag`: `<expiry>:tag.<tag>`.
+fn tagged_user(tag: &str) -> String {
+    format!("2000000000:tag.{tag}")
+}
+
+/// Two interfaces on loopback (`a` is 127.0.0.1, `b` is 127.0.0.2), as a node with two media
+/// addresses, with TURN in own-media mode.
+async fn two_interface_rig() -> Rig {
+    use siphon_rtp_engine::interface::InterfaceEntry;
+    let wildcard = IpAddr::from([0, 0, 0, 0]);
+    let table = InterfaceTable::from_entries(
+        vec![
+            InterfaceEntry::new("a", wildcard, Some(IpAddr::from([127, 0, 0, 1]))),
+            InterfaceEntry::new("b", wildcard, Some(IpAddr::from([127, 0, 0, 2]))),
+        ],
+        Some("a"),
+    )
+    .expect("table");
+    let datapath = UdpLoopbackDatapath::with_bind_ip(wildcard);
+    // A retired tag stays taken for 30 logical seconds, short enough for a test to run it out.
+    let engine = Arc::new(
+        Engine::new(datapath.clone())
+            .with_interfaces(table)
+            .with_turn_tag_retention_secs(30),
+    );
+    rig_over(
+        engine,
+        datapath,
+        PeerMode::OwnMedia,
+        PeerIpPolicy::default(),
+    )
+    .await
+}
+
+/// Three calls on one engine, each with its own TURN tag: `call-a` and `call-b` on interface `a`
+/// (one IP), `call-c` on interface `b` (another IP). A credential is bound to a call only when its
+/// tag is registered at Allocate, so the calls come first and the browser allocates after them;
+/// [`Calls::point_at`] then makes the browser's relay the near party of a call.
+struct Calls {
+    _near_phones: Vec<UdpSocket>,
+    near_a: SocketAddr,
+    far_a_leg: SocketAddr,
+    far_a_phone: UdpSocket,
+    far_a: SocketAddr,
+    near_b: SocketAddr,
+    far_b_leg: SocketAddr,
+    far_b_phone: UdpSocket,
+    far_b: SocketAddr,
+    near_c: SocketAddr,
+    far_c_phone: UdpSocket,
+}
+
+async fn three_calls(rig: &Rig) -> Calls {
+    let (near_a_phone, near_a_phone_address) = udp().await;
+    let (far_a_phone, far_a) = udp().await;
+    let (near_a, far_a_leg) = call_tagged(
+        rig,
+        "call-a-id",
+        near_a_phone_address,
+        far_a,
+        &["a", "a"],
+        Some("call-a"),
+    )
+    .await;
+    let (near_b_phone, near_b_phone_address) = udp().await;
+    let (far_b_phone, far_b) = udp().await;
+    let (near_b, far_b_leg) = call_tagged(
+        rig,
+        "call-b-id",
+        near_b_phone_address,
+        far_b,
+        &["a", "a"],
+        Some("call-b"),
+    )
+    .await;
+    let (near_c_phone, near_c_phone_address) = udp().await;
+    let (far_c_phone, far_c) = udp().await;
+    let (near_c, _) = call_tagged(
+        rig,
+        "call-c-id",
+        near_c_phone_address,
+        far_c,
+        &["b", "b"],
+        Some("call-c"),
+    )
+    .await;
+    assert_eq!(near_a.ip(), IpAddr::from([127, 0, 0, 1]));
+    assert_eq!(near_b.ip(), IpAddr::from([127, 0, 0, 1]));
+    assert_eq!(near_c.ip(), IpAddr::from([127, 0, 0, 2]));
+    Calls {
+        _near_phones: vec![near_a_phone, near_b_phone, near_c_phone],
+        near_a,
+        far_a_leg,
+        far_a_phone,
+        far_a,
+        near_b,
+        far_b_leg,
+        far_b_phone,
+        far_b,
+        near_c,
+        far_c_phone,
+    }
+}
+
+impl Calls {
+    /// Re-offer `call_id` with `relay` (a browser's relayed address) as its near party, on the ports
+    /// the call already has, and complete the exchange with the far party's answer (which is what
+    /// re-wires the media path, RFC 3264 §8). The tag rides both, as a controller would send it.
+    async fn point_at(rig: &Rig, call_id: &str, tag: &str, relay: SocketAddr, far: SocketAddr) {
+        let relayed_from = SocketAddr::from(([127, 0, 0, 1], relay.port()));
+        let profile = || siphon_rtp_proto::ProfileFlags {
+            direction: vec!["a".into(), "a".into()],
+            turn_tag: Some(tag.to_string()),
+            ..Default::default()
+        };
+        let reoffered = rig
+            .engine
+            .handle(
+                CLIENT,
+                Command::Reoffer {
+                    call_id: call_id.into(),
+                    from_tag: "a".into(),
+                    sdp: audio_sdp(relayed_from),
+                    profile: profile(),
+                },
+            )
+            .await;
+        assert!(matches!(reoffered, CmdResult::Ok { .. }), "{reoffered:?}");
+        let answered = rig
+            .engine
+            .handle(
+                CLIENT,
+                Command::Answer {
+                    call_id: call_id.into(),
+                    from_tag: "a".into(),
+                    to_tag: "b".into(),
+                    sdp: audio_sdp(far),
+                    profile: profile(),
+                },
+            )
+            .await;
+        assert!(matches!(answered, CmdResult::Ok { .. }), "{answered:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_credential_tagged_for_one_call_reaches_that_calls_endpoints_and_no_other() {
+    let rig = two_interface_rig().await;
+    let calls = three_calls(&rig).await;
+    let mut browser = Browser::allocate_as(rig.turn_address, &tagged_user("call-a")).await;
+    // Call A sends toward the browser's relay. The re-offer keeps the call's ports and its tag.
+    Calls::point_at(&rig, "call-a-id", "call-a", browser.relay, calls.far_a).await;
+
+    // Call A: permission, a Send indication and a channel, both ways.
+    assert_eq!(
+        browser.permit(calls.near_a).await.message_type,
+        CREATE_PERMISSION_SUCCESS
+    );
+    browser.send_indication(calls.near_a, &rtp(0xA1)).await;
+    assert_eq!(received(&calls.far_a_phone).await, rtp(0xA1));
+    calls
+        .far_a_phone
+        .send_to(&rtp(0xA2), calls.far_a_leg)
+        .await
+        .expect("send");
+    let data = parse(&received(&browser.socket).await);
+    assert_eq!(data.message_type, DATA_INDICATION);
+    assert_eq!(data.xor_address(XOR_PEER_ADDRESS), Some(calls.near_a));
+    assert_eq!(data.attribute(DATA), Some(&rtp(0xA2)[..]));
+    assert_eq!(
+        browser.bind(0x4010, calls.near_a).await.message_type,
+        CHANNEL_BIND_SUCCESS
+    );
+    browser.send_channel_data(0x4010, &rtp(0xA3)).await;
+    assert_eq!(received(&calls.far_a_phone).await, rtp(0xA3));
+    assert_eq!(peer_denied(&rig.engine), 0);
+
+    // Call C is on an IP that hosts none of call A's media: 403 at CreatePermission and ChannelBind
+    // (RFC 8656 §9.2, §11.2), where a node-wide credential would have been let through.
+    let permission = browser.permit(calls.near_c).await;
+    assert_eq!(permission.message_type, CREATE_PERMISSION_ERROR);
+    assert_eq!(permission.error_code(), Some(403));
+    assert_eq!(peer_denied(&rig.engine), 1);
+    let binding = browser.bind(0x4011, calls.near_c).await;
+    assert_eq!(binding.message_type, CHANNEL_BIND_ERROR);
+    assert_eq!(binding.error_code(), Some(403));
+    assert_eq!(peer_denied(&rig.engine), 2);
+    assert!(silent(&calls.far_c_phone).await);
+
+    // Call B shares call A's IP, so the permission (IP only, RFC 8656 §9) is granted; its port is
+    // what the per-packet check refuses, in both directions.
+    assert_eq!(
+        browser.permit(calls.near_b).await.message_type,
+        CREATE_PERMISSION_SUCCESS
+    );
+    browser.send_indication(calls.near_b, &rtp(0xB1)).await;
+    assert!(
+        silent(&calls.far_b_phone).await,
+        "Send indication toward call B"
+    );
+    assert_eq!(counted(&rig.engine, 3).await, 3);
+    assert_eq!(
+        browser.bind(0x4012, calls.near_b).await.message_type,
+        CHANNEL_BIND_SUCCESS
+    );
+    browser.send_channel_data(0x4012, &rtp(0xB2)).await;
+    assert!(
+        silent(&calls.far_b_phone).await,
+        "ChannelData toward call B"
+    );
+    assert_eq!(counted(&rig.engine, 4).await, 4);
+    // Call B's media, arriving at a call-A client's relay from B's own port, is dropped. A second
+    // allocation made with the same credential is that relay; B is pointed at it.
+    let mut second = Browser::allocate_as(rig.turn_address, &tagged_user("call-a")).await;
+    assert_eq!(
+        second.permit(calls.near_b).await.message_type,
+        CREATE_PERMISSION_SUCCESS
+    );
+    Calls::point_at(&rig, "call-b-id", "call-b", second.relay, calls.far_b).await;
+    calls
+        .far_b_phone
+        .send_to(&rtp(0xB3), calls.far_b_leg)
+        .await
+        .expect("send");
+    assert!(
+        silent(&second.socket).await,
+        "call B toward a call A client"
+    );
+    assert_eq!(counted(&rig.engine, 5).await, 5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn once_its_call_is_deleted_a_tagged_allocation_relays_nothing() {
+    let rig = two_interface_rig().await;
+    let calls = three_calls(&rig).await;
+    let mut browser = Browser::allocate_as(rig.turn_address, &tagged_user("call-a")).await;
+    assert_eq!(
+        browser.permit(calls.near_a).await.message_type,
+        CREATE_PERMISSION_SUCCESS
+    );
+    assert_eq!(
+        browser.bind(0x4020, calls.near_a).await.message_type,
+        CHANNEL_BIND_SUCCESS
+    );
+    browser.send_indication(calls.near_a, &rtp(1)).await;
+    assert_eq!(received(&calls.far_a_phone).await, rtp(1));
+
+    let deleted = rig
+        .engine
+        .handle(
+            CLIENT,
+            Command::Delete {
+                call_id: "call-a-id".into(),
+                from_tag: "a".into(),
+                to_tag: None,
+            },
+        )
+        .await;
+    assert!(matches!(deleted, CmdResult::Ok { .. }), "{deleted:?}");
+
+    // Nothing in either direction, and no fall-back to the node's other calls: the permission it
+    // already holds names an IP that still hosts call B, and call B's port is still refused.
+    browser.send_indication(calls.near_a, &rtp(2)).await;
+    browser.send_channel_data(0x4020, &rtp(3)).await;
+    browser.send_indication(calls.near_b, &rtp(4)).await;
+    assert!(silent(&calls.far_a_phone).await);
+    assert!(silent(&calls.far_b_phone).await);
+    assert_eq!(counted(&rig.engine, 3).await, 3);
+    assert_eq!(
+        browser.permit(calls.near_b).await.error_code(),
+        Some(403),
+        "an ended call's tag is bound to the empty set, never node-wide"
+    );
+    assert_eq!(counted(&rig.engine, 4).await, 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_untagged_credential_still_reaches_every_call_on_the_node() {
+    let rig = two_interface_rig().await;
+    // `USER` carries the id `browser`, which names no call: the compatibility path.
+    let calls = three_calls(&rig).await;
+    let mut browser = Browser::allocate(rig.turn_address).await;
+    for near in [calls.near_a, calls.near_b, calls.near_c] {
+        assert_eq!(
+            browser.permit(near).await.message_type,
+            CREATE_PERMISSION_SUCCESS,
+            "{near}"
+        );
+    }
+    browser.send_indication(calls.near_a, &rtp(0xA1)).await;
+    assert_eq!(received(&calls.far_a_phone).await, rtp(0xA1));
+    browser.send_indication(calls.near_b, &rtp(0xB1)).await;
+    assert_eq!(received(&calls.far_b_phone).await, rtp(0xB1));
+    browser.send_indication(calls.near_c, &rtp(0xC1)).await;
+    assert_eq!(received(&calls.far_c_phone).await, rtp(0xC1));
+    assert_eq!(peer_denied(&rig.engine), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tagged_allocation_made_before_the_call_exists_reaches_only_that_call_once_it_registers()
+{
+    let rig = two_interface_rig().await;
+    // The browser gathers before it offers: its credential allocates while the tag is unregistered.
+    let mut early = Browser::allocate_as(rig.turn_address, &tagged_user("call-a")).await;
+    let calls = three_calls(&rig).await;
+    // The calls registered their tags after the Allocate; the allocation is bound all the same.
+    assert_eq!(
+        early.permit(calls.near_a).await.message_type,
+        CREATE_PERMISSION_SUCCESS
+    );
+    early.send_indication(calls.near_a, &rtp(0xA1)).await;
+    assert_eq!(received(&calls.far_a_phone).await, rtp(0xA1));
+    assert_eq!(early.permit(calls.near_c).await.error_code(), Some(403));
+    early.send_indication(calls.near_b, &rtp(0xB1)).await;
+    assert!(silent(&calls.far_b_phone).await);
+    assert_eq!(counted(&rig.engine, 2).await, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tagged_allocation_for_an_unregistered_tag_is_refused_403_not_node_wide() {
+    let rig = two_interface_rig().await;
+    let mut early = Browser::allocate_as(rig.turn_address, &tagged_user("call-a")).await;
+    let (_far_phone, far_address) = udp().await;
+    let (_near_phone, near_address) = udp().await;
+    // A call that exists, but under another tag.
+    let (near, _) = call_tagged(
+        &rig,
+        "other-id",
+        near_address,
+        far_address,
+        &["a", "a"],
+        Some("other"),
+    )
+    .await;
+    assert_eq!(early.permit(near).await.error_code(), Some(403));
+    assert_eq!(early.bind(0x4030, near).await.error_code(), Some(403));
+    assert_eq!(peer_denied(&rig.engine), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allocations_are_counted_by_binding_in_the_metrics() {
+    let rig = two_interface_rig().await;
+    let _early = Browser::allocate_as(rig.turn_address, &tagged_user("call-a")).await;
+    let _calls = three_calls(&rig).await;
+    let _bound = Browser::allocate_as(rig.turn_address, &tagged_user("call-a")).await;
+    let _node = Browser::allocate(rig.turn_address).await;
+    // Both tagged allocations are call-bound, the one made before the calls existed included.
+    assert_eq!(
+        series_value(
+            &rig.engine,
+            "siphon_rtp_turn_allocations_total{binding=\"call\"}"
+        ),
+        2
+    );
+    assert_eq!(
+        series_value(
+            &rig.engine,
+            "siphon_rtp_turn_allocations_total{binding=\"node\"}"
+        ),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tag_reused_by_another_call_is_refused_and_no_credential_of_the_first_call_reaches_it() {
+    let rig = two_interface_rig().await;
+    let calls = three_calls(&rig).await;
+    // Call A's credential allocates and uses the call (which pins its generation).
+    let mut old = Browser::allocate_as(rig.turn_address, &tagged_user("call-a")).await;
+    assert_eq!(
+        old.permit(calls.near_a).await.message_type,
+        CREATE_PERMISSION_SUCCESS
+    );
+    let deleted = rig
+        .engine
+        .handle(
+            CLIENT,
+            Command::Delete {
+                call_id: "call-a-id".into(),
+                from_tag: "a".into(),
+                to_tag: None,
+            },
+        )
+        .await;
+    assert!(matches!(deleted, CmdResult::Ok { .. }), "{deleted:?}");
+
+    // Another call tries to take the tag inside the window: refused, and not created.
+    let (_d_near, d_near_address) = udp().await;
+    let (_d_far, d_far_address) = udp().await;
+    let reuse = |tag: &str| Command::Offer {
+        call_id: "call-d-id".into(),
+        from_tag: "a".into(),
+        sdp: audio_sdp(d_near_address),
+        profile: siphon_rtp_proto::ProfileFlags {
+            direction: vec!["a".into(), "a".into()],
+            turn_tag: Some(tag.to_string()),
+            ..Default::default()
+        },
+    };
+    match rig.engine.handle(CLIENT, reuse("call-a")).await {
+        CmdResult::Error { reason } => assert!(reason.contains("turn-tag-in-use"), "{reason}"),
+        other => panic!("expected turn-tag-in-use, got {other:?}"),
+    }
+    // A fresh allocation from A's credential reaches nothing of any call, B and C included.
+    let mut fresh = Browser::allocate_as(rig.turn_address, &tagged_user("call-a")).await;
+    for near in [calls.near_b, calls.near_c] {
+        assert_eq!(fresh.permit(near).await.error_code(), Some(403), "{near}");
+    }
+
+    // The window runs out on the logical clock: the tag is free, and the new call takes it.
+    rig.engine.datapath().advance_clock(31);
+    rig.engine.prune_turn_tags();
+    let (near_d, _) = call_tagged(
+        &rig,
+        "call-d-id",
+        d_near_address,
+        d_far_address,
+        &["a", "a"],
+        Some("call-a"),
+    )
+    .await;
+    // The allocation that used call A is pinned to call A: it reaches nothing of call D.
+    assert_eq!(old.permit(near_d).await.error_code(), Some(403));
+    old.send_indication(near_d, &rtp(0xD1)).await;
+    assert!(silent(&_d_far).await);
 }
