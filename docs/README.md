@@ -1,5 +1,12 @@
 # siphon-rtp
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/header/siphon-rtp-reversed.svg">
+    <img src="assets/header/siphon-rtp.svg" alt="SIPhon /rtp" width="800">
+  </picture>
+</p>
+
 **A pure-Rust, kernel-accelerated media engine for [SIPhon](https://github.com/siphon-project/siphon-sip)
 and for existing Kamailio / OpenSIPS deployments.**
 

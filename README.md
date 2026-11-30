@@ -1,4 +1,11 @@
 <p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/header/siphon-rtp-reversed.svg">
+    <img src="docs/assets/header/siphon-rtp.svg" alt="SIPhon /rtp" width="800">
+  </picture>
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/eBPF%2FXDP-kernel%20datapath-orange" alt="eBPF/XDP">
   <img src="https://img.shields.io/badge/Tokio-actor%20model-blue" alt="Tokio">
@@ -6,8 +13,6 @@
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License">
   <img src="https://img.shields.io/badge/status-experimental-orange" alt="Status: experimental">
 </p>
-
-<h1 align="center">siphon-rtp</h1>
 
 <p align="center">
   A pure-Rust, kernel-accelerated <b>media engine</b> for
