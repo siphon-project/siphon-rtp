@@ -245,6 +245,23 @@ pub enum LoadgenError {
         /// The engine's stated reason.
         reason: String,
     },
+    /// A soak phone could not build its codec.
+    #[error("build soak phone: {0}")]
+    Peer(String),
+    /// The soak's allocator readings cannot be trusted, or could not be read.
+    #[error("allocator: {0}")]
+    Allocator(String),
+    /// The soak plan cannot produce a verdict (for example, too short to yield enough samples).
+    #[error("invalid soak plan: {0}")]
+    InvalidPlan(String),
+    /// A call shape failed its pre-flight canary, before the soak clock started.
+    #[error("soak canary for the {shape} shape failed: {reason}")]
+    Canary {
+        /// The shape that failed.
+        shape: &'static str,
+        /// What went wrong.
+        reason: String,
+    },
     /// The engine accepted a verb but returned SDP the harness could not read an address from.
     #[error("no media address in the engine's {verb} answer for call {call}")]
     NoMediaAddress {

@@ -7,6 +7,20 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **`siphon-rtp-loadgen --soak`: a leak soak for the release gate (development tool).** Holds N
+  concurrent calls for hours, each a full offer, answer, real media and delete, over plain relay,
+  G.711 to Opus (and AMR-WB with `--features amr`) transcode, SDES-SRTP transcrypt and SDES to plain,
+  conference rooms with seats leaving and rejoining, and a DTLS-SRTP caller with a real handshake.
+  It samples jemalloc `allocated`, every per-call registry and the descriptor table, then drains
+  and exits non-zero unless every registry is back to 0, `allocated` is flat (least-squares slope
+  under a threshold), and no call or frame failed. Adds read-only leak probes
+  (`MediaRegistry::call_count`/`route_count`, `SrtpBridge::flow_count`/`latched_count`) and puts the
+  media actor's decode-failure and payload-refusal counts on `DirectionQuality`. A phone cannot see
+  frames the engine drops before numbering its egress stream, so the soak also judges the engine's
+  own counters and frames sent against frames delivered end to end.
+
 ## [0.30.3] — 2026-11-30
 
 ### Added

@@ -433,6 +433,19 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
         self.latched.get(&endpoint).map(|latched| *latched)
     }
 
+    /// Endpoints with a registered bridge flow. A read-only leak probe: it drains to zero once every
+    /// secure call has been deregistered, which the loadgen soak asserts after its drain.
+    #[must_use]
+    pub fn flow_count(&self) -> usize {
+        self.flows.len()
+    }
+
+    /// Endpoints with a latched source address. Drains with the flows, like [`Self::flow_count`].
+    #[must_use]
+    pub fn latched_count(&self) -> usize {
+        self.latched.len()
+    }
+
     /// The shared SRTP contexts of `party` as `endpoint`'s flow holds them, on either side of it. What
     /// a caller handing that party's leg to another owner reads before it deregisters the flows, so
     /// the leg moves with its rollover and replay state rather than restarting (RFC 3711 §3.3.1).
@@ -1746,8 +1759,11 @@ mod tests {
             }],
         });
         assert!(bridge.owns(endpoint.id));
+        assert_eq!(bridge.flow_count(), 1, "one registered flow");
         bridge.deregister([endpoint.id]);
         assert!(!bridge.owns(endpoint.id));
+        assert_eq!(bridge.flow_count(), 0, "the flow drains with the endpoint");
+        assert_eq!(bridge.latched_count(), 0, "nothing was ever latched");
     }
 
     // --- Lawful-interception content delivery (ETSI TS 103 221-2 X3) --------------------------
