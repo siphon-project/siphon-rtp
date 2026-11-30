@@ -21,11 +21,13 @@ mod answer;
 mod answer_local;
 mod call_video;
 mod call_video_dtls;
+mod call_video_inject;
 mod call_video_local;
 mod call_video_secure;
 mod configure;
 mod dial_out;
 mod dispatch;
+mod early_ice;
 mod fax;
 mod floor;
 mod floor_keys;
@@ -42,6 +44,8 @@ mod intercept_seat;
 mod intercept_single_leg;
 mod key_mgmt;
 mod leg;
+mod local_call;
+mod local_origin;
 mod media_started;
 mod negotiate;
 mod ng_offer;
@@ -51,6 +55,8 @@ mod multi_source;
 mod near_dtls;
 mod offer;
 mod offer_far;
+mod offer_local;
+mod pipeline_kind;
 mod play;
 mod promote;
 mod record;
@@ -64,9 +70,12 @@ mod seat_call;
 mod seat_transport;
 mod snapshot;
 mod snapshot_floor;
+mod split;
 mod srtcp_indices;
 use near_dtls::NearDtls;
 use results::{ok_empty, ok_sdp};
+/// Parse a `restore_srtcp_indices` blob (exposed for the fuzz target of that parser).
+pub use srtcp_indices::decode as decode_srtcp_indices_blob;
 mod sweep;
 mod takeover;
 mod teardown;
@@ -117,6 +126,7 @@ use snapshot::{
     codec_snapshot, crypto_snapshot, latch_snapshot, leg_snapshot, pipeline_snapshot,
     source_filter_snapshot,
 };
+use split::WsSplit;
 use takeover::WsBridge;
 use tee::WsTee;
 use telemetry::HepExport;
@@ -171,6 +181,26 @@ pub struct ClientGeneration(u64);
 /// Bounded, so an event pushed while no connection is attached is queued for the reconnect rather
 /// than blocking the engine — and dropped once the queue fills, as it already is for a connection
 /// that cannot keep up.
+/// Where one leg's endpoints are bound and what the engine advertises for them: the two halves of
+/// [`Engine::leg_binding`]. Carried to `alloc_endpoints` so the live-endpoint registry enters each
+/// endpoint under its own interface's advertised address and no other.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct LegBind {
+    /// The source IP to bind (`None`: the datapath's own address of the family).
+    pub(super) bind: Option<std::net::IpAddr>,
+    /// The IP the interface advertises (`None`: whatever the datapath bound).
+    pub(super) advertised: Option<std::net::IpAddr>,
+}
+
+impl LegBind {
+    pub(super) fn new(
+        bind: Option<std::net::IpAddr>,
+        advertised: Option<std::net::IpAddr>,
+    ) -> Self {
+        Self { bind, advertised }
+    }
+}
+
 struct ClientSink {
     generation: ClientGeneration,
     sender: flume::Sender<Event>,
@@ -696,6 +726,26 @@ struct Call {
     /// A `conference_seat` is moving this call's leg right now. Held for the whole move so a second
     /// seat, or anything else that would rebuild the call's media path, cannot interleave with it.
     seating: bool,
+    /// Set while a crypto-bridged call is held in the decoding media actor (see
+    /// [`promote::secure_hold`]); `None` on every other call.
+    secure_hold: Option<promote::secure_hold::SecureHold>,
+    /// The engine's own offer of an [`Engine::offer_local`] call that its answer has not yet
+    /// completed (see [`offer_local`]); `None` on every other call, and again once the answer lands.
+    local_offer: Option<offer_local::LocalOfferState>,
+    /// The `o=` session id and version of the last description the engine wrote as the originator
+    /// of this single-leg call, so the next one continues it (RFC 3264 §8). `None` on a call whose
+    /// descriptions are the parties' own.
+    local_origin: Option<local_origin::LocalOrigin>,
+    /// Which creation of this call-id this is. A call-id can be deleted and created again while a
+    /// command that began on the first is still awaiting (a WebSocket dial), so that command must
+    /// know whether the call it comes back to is still the one it started on.
+    instance: u64,
+}
+
+/// A process-unique [`Call::instance`].
+fn next_call_instance() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A runtime reason a plain passthrough relay is held in the userspace media pipeline (promoted off
@@ -742,6 +792,11 @@ enum PromotionReason {
     /// the rest of its dialog and is torn down by `delete` (an IVR call does not fall back to a
     /// kernel relay). Harmless on an already-transcoding call (demotion is gated on `relay_flows`).
     MediaOp,
+    /// A split bridge holds this call in the decoding actor so both of its legs can be taken to one
+    /// stereo stream. Unlike the reasons above it reaches a **crypto bridge** (`Srtp*`, `Dtls*`) too,
+    /// whose legs move into the actor with their keys and stream positions
+    /// ([`promote::secure_hold`]).
+    WsSplit,
 }
 
 /// How [`Engine::hold_in_userspace`] promotes a plain passthrough relay into the userspace media
@@ -916,6 +971,7 @@ impl Call {
             to_tag: self.to_tag.clone(),
             pipeline: pipeline_snapshot(self.pipeline),
             fax_passthrough: self.fax_passthrough,
+            split_isolated: self.promotion_reasons.contains(&PromotionReason::WsSplit),
             near_sip_call_id: self.near_sip_call_id.clone(),
             far_sip_call_id: self.far_sip_call_id.clone(),
             ice: self.ice.as_ref().map(|ice| ha::IceSnapshot {
@@ -1005,86 +1061,35 @@ enum PipelineKind {
     /// endpoint; the [`MediaCall`] actor holds A's leg once the handshake delivers it, and both of its
     /// directions stay pending until then.
     DtlsOffererMedia,
+    /// A DTLS-SRTP **offerer** (A, a browser: RFC 5764) toward an **SDES-SRTP** callee (B, a desk
+    /// phone: RFC 4568), the engine keying each side under its own mechanism. The DTLS bridge
+    /// terminates A's association exactly as for [`PipelineKind::DtlsOfferer`]; B's plain side is
+    /// re-keyed with the engine's own SDES key, so A's media is DTLS-decrypted and SDES-encrypted on
+    /// its way to B and the reverse (RFC 3711 on both). Neither party's keying is ever shown to the
+    /// other, and the payload is never decoded.
+    DtlsOffererTranscrypt,
+    /// The transcode twin of [`PipelineKind::DtlsOffererTranscrypt`], for a call that needs the
+    /// decoded audio (a codec mismatch, a recording, a tee). The [`MediaCall`] actor holds B's SDES
+    /// [`SecureLeg`](siphon_rtp_srtp::leg::SecureLeg) from the start and A's once the handshake
+    /// delivers it, so A's directions stay pending until then.
+    DtlsOffererTranscryptMedia,
+    /// An **SDES-SRTP** offerer (A, a desk phone: RFC 4568) toward a **DTLS-SRTP** callee (B, a
+    /// browser: RFC 5764), the mirror of [`PipelineKind::DtlsOffererTranscrypt`]. The engine answers
+    /// A's key with its own and terminates B's DTLS association on the bridge's secure side; A's plain
+    /// side is re-keyed with A's SDES leg, so what B sends is DTLS-decrypted and SDES-encrypted on its
+    /// way to A and the reverse (RFC 3711 on both). Neither party's keying is shown to the other and
+    /// the payload is never decoded.
+    DtlsTranscrypt,
+    /// The transcode twin of [`PipelineKind::DtlsTranscrypt`], for a call that needs the decoded
+    /// audio. The [`MediaCall`] actor holds A's SDES [`SecureLeg`](siphon_rtp_srtp::leg::SecureLeg)
+    /// from the start and B's once the handshake delivers it, so B's directions stay pending until
+    /// then.
+    DtlsTranscryptMedia,
     /// The call's one remaining leg is a seat in a conference room (`conference_seat`): the room's
     /// actor owns its media, decrypting and mixing it like any participant's, and the call is kept so
     /// the controller's view of it — `delete`, the summary, the events, the timeout — survives the
     /// move. Also the kind of a seated leg the controller has taken back out with `conference_leave`.
     Seated,
-}
-
-impl PipelineKind {
-    /// Why this call's media path cannot be replicated to a standby, or `None` when it can.
-    ///
-    /// The HA snapshot record describes exactly one topology: a two-party call whose **far** (B) side
-    /// may be secure. Everything else has state it has nowhere to put — the caller's own keying, a
-    /// second secure leg, keys that came from a handshake rather than from SDP. `restore` has always
-    /// rejected those, but it rejected them *at failover*, having accepted a `checkpoint` that looked
-    /// like it worked; and because a secure **offerer** is recorded as a plain `Srtp` bridge, the
-    /// rejection it eventually produced named a kind the call never was. Refusing here instead means
-    /// the operator learns at checkpoint time, while they can still act on it, and the reason names
-    /// the real obstacle. `restore`'s own checks stay as defence in depth.
-    fn checkpoint_refusal(self) -> Option<&'static str> {
-        match self {
-            Self::Passthrough | Self::Srtp | Self::Media | Self::SrtpMedia => None,
-            Self::SrtpOfferer | Self::SrtpOffererMedia => Some(
-                "a secure caller's own keying is not carried in the snapshot record, so a standby \
-                 would resume the call with the caller demoted to plaintext",
-            ),
-            Self::SrtpTranscrypt | Self::SrtpTranscryptMedia => Some(
-                "a secure↔secure (transcrypt) call has two secure legs and the snapshot record \
-                 carries one",
-            ),
-            Self::Dtls | Self::DtlsMedia | Self::DtlsOfferer | Self::DtlsOffererMedia => Some(
-                "a DTLS-SRTP call's keys come from the handshake rather than the SDP, so an \
-                 established association cannot move to a standby",
-            ),
-            // Deliberately `None`: a WebSocket takeover has no far leg at all, so `to_snapshot`
-            // yields nothing and the single-leg refusal declines it with a more specific reason
-            // than this function could give.
-            Self::Ws => None,
-            Self::Seated => Some(
-                "the call's leg is seated in a conference room, whose mixer state the snapshot \
-                 record does not carry",
-            ),
-        }
-    }
-
-    /// Whether the call's media runs through a crypto bridge, which relays SRTP without decoding it.
-    /// Nothing that needs the decoded audio (a recording, a tee, a SIPREC fork, a DTMF block) has
-    /// anything to attach to on such a call.
-    fn is_crypto_bridge(self) -> bool {
-        matches!(
-            self,
-            Self::Srtp | Self::SrtpOfferer | Self::SrtpTranscrypt | Self::Dtls | Self::DtlsOfferer
-        )
-    }
-
-    /// Whether the call's media is decoded to PCM and re-encoded on its way through the engine — the
-    /// complement of the payload leaving exactly as it arrived. The relay and the crypto bridges
-    /// forward the payload verbatim (a bridge re-encrypts, it does not re-encode); the rest run a
-    /// [`MediaCall`] actor over decoded samples.
-    ///
-    /// Used to refuse a call that asked for opaque relay (`fax_passthrough`) and then resolved to a
-    /// pipeline that would requantize it.
-    fn decodes_audio(self) -> bool {
-        self.is_transcode() || self == Self::Ws
-    }
-
-    /// Whether A↔B runs through a [`MediaCall`] actor that decodes what each party sends and
-    /// re-encodes it for the other, so each party is presented its own codec. The one list every
-    /// "is this call transcoded" decision reads — three copies of it had drifted, each missing the
-    /// secure↔secure kind.
-    fn is_transcode(self) -> bool {
-        matches!(
-            self,
-            Self::Media
-                | Self::SrtpMedia
-                | Self::DtlsMedia
-                | Self::SrtpTranscryptMedia
-                | Self::SrtpOffererMedia
-                | Self::DtlsOffererMedia
-        )
-    }
 }
 
 /// The session engine, generic over a [`Datapath`] backend.
@@ -1114,6 +1119,10 @@ pub struct Engine<D: Datapath> {
     controller_ids: DashMap<ClientId, Arc<str>>,
     /// Reverse index endpoint → call-id, correlating observed RTCP back to its call (HEP telemetry).
     endpoint_calls: DashMap<EndpointId, String>,
+    /// Every live media endpoint by bound address, the view the built-in TURN server checks per
+    /// packet before it relays to a loopback or private peer. Entered by `alloc_endpoints` (and a
+    /// snapshot restore), left through `release_endpoint`.
+    media_endpoints: Arc<crate::media_endpoints::MediaEndpointRegistry>,
     /// The WebRTC data channel that carries the MCPTT floor of a two-party call's DTLS leg
     /// (`(call key, leg tag)`), where `send_rtcp_app` finds it. Drained with the call.
     call_floor_channels: DashMap<(String, String), floor::CallFloorChannel>,
@@ -1139,6 +1148,9 @@ pub struct Engine<D: Datapath> {
     /// an ICE seat has one, and it is aborted wherever the seat is dropped (leave, ICE failure, idle
     /// reap), so it never outlives the participant.
     seat_ice_followers: DashMap<EndpointId, tokio::task::JoinHandle<()>>,
+    /// Per single-leg ice-lite endpoint, the turn its followers take their deliveries in: the number
+    /// of the follower currently entitled to deliver (`answer_local/ice_lite.rs`).
+    lite_follow_turns: DashMap<EndpointId, Arc<std::sync::Mutex<u64>>>,
     /// Conference seats the engine offered (`conference_offer`) and the participant has not yet
     /// answered, by room and from-tag. Each holds one endpoint until it is answered, left or expired.
     pending_seats: DashMap<(String, String), dial_out::PendingSeat>,
@@ -1208,6 +1220,10 @@ pub struct Engine<D: Datapath> {
     /// The full RFC 8445 agents, when the operator enabled `--ice full`. `None` ⇒ the ICE-lite
     /// responder posture. Shared with the driver task, which polls them on a sub-second clock.
     ice_agents: Option<Arc<AgentSupervisor>>,
+    /// Answers the connectivity checks of an offered leg before its answer (RFC 8445 §7.3), under
+    /// ICE-lite and the full agent alike. It is the same supervisor as `ice_agents` when that runs, so
+    /// the handover to an agent is one structure's, not two.
+    early_ice: Arc<AgentSupervisor>,
     /// STUN servers asked for a server-reflexive candidate during gathering (RFC 8445 §5.1.1.2).
     /// Empty (the default) ⇒ host-only gathering, which is correct for a directly-addressable engine
     /// and costs no network round trip at call setup.
@@ -1226,6 +1242,9 @@ pub struct Engine<D: Datapath> {
     /// one. Held here (not in the media actor) because the transport task, the WS socket and the
     /// dropped/forwarded counters outlive individual control ops and must be torn down on `delete`.
     ws_tees: DashMap<String, WsTee>,
+    /// Live split bridges, keyed by call-id: both legs of the call on one duplex stereo WebSocket
+    /// (`attach_ws_split`). One per call; held here for the same reason `ws_tees` is.
+    ws_splits: DashMap<String, WsSplit>,
     /// Decoded host-file prompts, so a bed played to many callers is decoded once
     /// ([`crate::prompt_cache`]).
     prompts: Arc<crate::prompt_cache::PromptCache>,
@@ -1316,8 +1335,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         count: usize,
         family: AddressFamily,
-        bind: Option<std::net::IpAddr>,
+        leg: LegBind,
     ) -> Result<Vec<Endpoint>, String> {
+        let bind = leg.bind;
         let mut endpoints = Vec::with_capacity(count);
         for _ in 0..count {
             let allocated = match bind {
@@ -1334,7 +1354,23 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }
             }
         }
+        // Only a whole allocation is live: the rollback above never reached the registry.
+        for endpoint in &endpoints {
+            self.register_media_endpoint(*endpoint, leg.advertised);
+        }
         Ok(endpoints)
+    }
+
+    /// Enter a bound endpoint in the live-endpoint registry under the address(es) a peer can name:
+    /// its bound address (when it is not a wildcard) and the address its own interface advertises
+    /// for it (the `c=` / ICE host candidate the engine hands out for this endpoint, which differs
+    /// from the bound one behind NAT). Never another interface's address (RFC 8656 §21).
+    pub(super) fn register_media_endpoint(
+        &self,
+        endpoint: Endpoint,
+        advertised: Option<std::net::IpAddr>,
+    ) {
+        self.media_endpoints.register(endpoint, advertised);
     }
 
     /// Resolve a leg's `(bind, advertised)` addresses for the chosen interface + family. `bind =

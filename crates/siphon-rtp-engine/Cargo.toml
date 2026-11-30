@@ -35,20 +35,20 @@ name = "siphon_rtp_engine"
 path = "src/lib.rs"
 
 [dependencies]
-siphon-rtp-proto = { path = "../siphon-rtp-proto", version = "0.28.0" }
-siphon-rtp-datapath = { path = "../siphon-rtp-datapath", version = "0.28.0" }
-siphon-rtp-stun = { path = "../siphon-rtp-stun", version = "0.28.0" }
-siphon-rtp-ice = { path = "../siphon-rtp-ice", version = "0.28.0" }
-siphon-rtp-srtp = { path = "../siphon-rtp-srtp", version = "0.28.0" }
-siphon-rtp-dtls = { path = "../siphon-rtp-dtls", version = "0.28.0" }
-siphon-rtp-turn = { path = "../siphon-rtp-turn", version = "0.28.0" }
-siphon-rtp-hep = { path = "../siphon-rtp-hep", version = "0.28.0" }
+siphon-rtp-proto = { path = "../siphon-rtp-proto", version = "0.30.3" }
+siphon-rtp-datapath = { path = "../siphon-rtp-datapath", version = "0.30.3" }
+siphon-rtp-stun = { path = "../siphon-rtp-stun", version = "0.30.3" }
+siphon-rtp-ice = { path = "../siphon-rtp-ice", version = "0.30.3" }
+siphon-rtp-srtp = { path = "../siphon-rtp-srtp", version = "0.30.3" }
+siphon-rtp-dtls = { path = "../siphon-rtp-dtls", version = "0.30.3" }
+siphon-rtp-turn = { path = "../siphon-rtp-turn", version = "0.30.3" }
+siphon-rtp-hep = { path = "../siphon-rtp-hep", version = "0.30.3" }
 # ETSI TS 103 221-2 X3 framing for lawful-interception content delivery.
-siphon-rtp-li = { path = "../siphon-rtp-li", version = "0.28.0" }
-siphon-rtp-ngcompat = { path = "../siphon-rtp-ngcompat", version = "0.28.0" }
-siphon-rtp-codec = { path = "../siphon-rtp-codec", version = "0.28.0" }
-siphon-rtp-media = { path = "../siphon-rtp-media", version = "0.28.0" }
-siphon-rtp-dsp = { path = "../siphon-rtp-dsp", version = "0.28.0" }
+siphon-rtp-li = { path = "../siphon-rtp-li", version = "0.30.3" }
+siphon-rtp-ngcompat = { path = "../siphon-rtp-ngcompat", version = "0.30.3" }
+siphon-rtp-codec = { path = "../siphon-rtp-codec", version = "0.30.3" }
+siphon-rtp-media = { path = "../siphon-rtp-media", version = "0.30.3" }
+siphon-rtp-dsp = { path = "../siphon-rtp-dsp", version = "0.30.3" }
 tokio = { workspace = true }
 # `rustls-tls-webpki-roots` gives the WebSocket bridge a `wss://` client (RFC 6455 over RFC 8446).
 # Pure Rust: it pulls tokio-rustls/rustls with `default-features = false`, so no aws-lc-rs — the
@@ -95,15 +95,15 @@ tikv-jemalloc-ctl = { workspace = true }
 [dev-dependencies]
 # `start_paused` for the room actor's keyframe timers.
 tokio = { workspace = true, features = ["test-util"] }
-siphon-rtp-proto = { path = "../siphon-rtp-proto", version = "0.28.0" }
-siphon-rtp-datapath = { path = "../siphon-rtp-datapath", version = "0.28.0" }
+siphon-rtp-proto = { path = "../siphon-rtp-proto", version = "0.30.3" }
+siphon-rtp-datapath = { path = "../siphon-rtp-datapath", version = "0.30.3" }
 # Construct a `MediaCall`'s two `DirectionConfig`s directly (codecs, MOS class) and build RTP fixtures
 # for the media-pipeline echo-cancellation zero-allocation soak (tests/media_aec_zero_alloc.rs).
-siphon-rtp-codec = { path = "../siphon-rtp-codec", version = "0.28.0" }
-siphon-rtp-media = { path = "../siphon-rtp-media", version = "0.28.0" }
-siphon-rtp-hep = { path = "../siphon-rtp-hep", version = "0.28.0" }
+siphon-rtp-codec = { path = "../siphon-rtp-codec", version = "0.30.3" }
+siphon-rtp-media = { path = "../siphon-rtp-media", version = "0.30.3" }
+siphon-rtp-hep = { path = "../siphon-rtp-hep", version = "0.30.3" }
 # The DTLS bridge bench drives a peer `DtlsSession` and protects RTP with the leg it derives.
-siphon-rtp-srtp = { path = "../siphon-rtp-srtp", version = "0.28.0" }
+siphon-rtp-srtp = { path = "../siphon-rtp-srtp", version = "0.30.3" }
 bytes = { workspace = true }
 tikv-jemallocator = { workspace = true }
 tikv-jemalloc-ctl = { workspace = true }
@@ -128,16 +128,33 @@ harness = false
 name = "ws_takeover_bench"
 harness = false
 
+# The per-tick cost of a split bridge (both parties' playout tick, both uplink forks and the downlink
+# queues) against the plain transcode of the same call.
+[[bench]]
+name = "ws_split_bench"
+harness = false
+
 # The per-call control-plane cost of rewriting an offer's SDP — the call-setup serialize, across
 # both connection-line layouts and the configurations that differ in how much the engine adds.
 [[bench]]
 name = "sdp_rewrite_bench"
 harness = false
 
+# The call-setup cost of `offer_local`: writing the engine's offer, and offer, completing answer and
+# delete of a one-legged call over the UDP-loopback datapath.
+[[bench]]
+name = "offer_local_bench"
+harness = false
+
 # The per-packet cost of the DTLS-SRTP bridge relay — keyed SRTP and SRTCP in both directions, the
 # RTCP split onto a plain peer's separate RTCP port, and the unkeyed drop before the handshake.
 [[bench]]
 name = "dtls_bridge_bench"
+harness = false
+
+# The per-packet cost of the TURN own-media-endpoint check: one sharded-map read against a busy node.
+[[bench]]
+name = "media_endpoints_bench"
 harness = false
 
 # The forwarding room's fan-out cost per inbound packet at 10 to 1000 seats, with no sockets.
@@ -198,6 +215,10 @@ harness = false
 
 [[bench]]
 name = "conference_x3_bench"
+harness = false
+
+[[bench]]
+name = "video_injector_bench"
 harness = false
 
 [lints]

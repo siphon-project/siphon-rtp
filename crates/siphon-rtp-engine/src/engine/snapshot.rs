@@ -183,7 +183,11 @@ pub(super) fn pipeline_snapshot(pipeline: PipelineKind) -> crate::ha::PipelineSn
         PipelineKind::Dtls
         | PipelineKind::DtlsMedia
         | PipelineKind::DtlsOfferer
-        | PipelineKind::DtlsOffererMedia => PipelineSnapshot::Dtls,
+        | PipelineKind::DtlsOffererMedia
+        | PipelineKind::DtlsOffererTranscrypt
+        | PipelineKind::DtlsOffererTranscryptMedia
+        | PipelineKind::DtlsTranscrypt
+        | PipelineKind::DtlsTranscryptMedia => PipelineSnapshot::Dtls,
     }
 }
 
@@ -391,7 +395,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }
             }
         }
-        snapshot.version = if snapshot.has_video() {
+        snapshot.version = if snapshot.split_isolated || snapshot.has_video() {
             snapshot.expected_version()
         } else {
             crate::ha::CallSnapshot::version_for(call_scope, snapshot.floor_format())
@@ -502,6 +506,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Supported: a plain relay, a secure SDES-SRTP bridge (`Srtp`), a plaintext transcode (`Media`),
         // and a secure transcode (`SrtpMedia`). `Ws` (external WS-bridge session, unrecoverable from a
         // snapshot) and `Dtls` (handshake-derived keys, not signalled) keep their rejection.
+        // A call a split held restores onto the decoding actor, isolated, or not at all: a relay or a
+        // bridge would hand the parties to each other.
+        if snapshot.split_isolated
+            && !matches!(
+                snapshot.pipeline,
+                PipelineSnapshot::Media | PipelineSnapshot::SrtpMedia
+            )
+        {
+            return CmdResult::Error {
+                reason: format!(
+                    "restore of a split call as {:?} is refused: only the decoding actor can keep \
+                     its parties isolated",
+                    snapshot.pipeline
+                ),
+            };
+        }
         match snapshot.pipeline {
             PipelineSnapshot::Passthrough => {}
             PipelineSnapshot::Srtp if snapshot.secure.is_some() => {}
@@ -549,10 +569,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Ok(bound) => bound,
             Err(reason) => return *reason,
         };
+        // A call a split held comes back isolated: marked before its actor is registered, so the
+        // actor starts isolated and silent.
+        let split = snapshot
+            .split_isolated
+            .then(|| (snapshot.call_id.clone(), snapshot.from_tag.clone()));
+        if let Some((call_id, _)) = &split {
+            self.media.mark_split(call_id);
+        }
         // Whichever step refuses from here on, the endpoints bound above are rolled back.
         if let Err(result) = self.restore_bound(client, snapshot, &bound, floors) {
+            if let Some((call_id, _)) = &split {
+                self.media.unmark_split(call_id);
+            }
             self.free_bound(&bound).await;
             return *result;
+        }
+        if let Some((call_id, from_tag)) = split {
+            self.adopt_restored_split(client, &call_id, &from_tag);
         }
         ok_empty()
     }
@@ -826,6 +860,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 local_answer: None,
                 seat: None,
                 seating: false,
+                secure_hold: None,
+                local_offer: None,
+                local_origin: None,
+                instance: super::next_call_instance(),
             },
         );
         // Register the reconstructed call under the requesting (standby) client.
@@ -1115,21 +1153,37 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         snapshot: &crate::ha::CallSnapshot,
     ) -> Result<Vec<(crate::ha::EndpointRole, Endpoint)>, Box<CmdResult>> {
         use crate::ha::EndpointRole;
-        let mut targets: Vec<(EndpointRole, std::net::SocketAddr)> =
-            vec![(EndpointRole::NearRtp, snapshot.near.rtp_local)];
+        let mut targets: Vec<(EndpointRole, std::net::SocketAddr, Option<std::net::IpAddr>)> =
+            vec![(
+                EndpointRole::NearRtp,
+                snapshot.near.rtp_local,
+                snapshot.near.advertised_ip,
+            )];
         if let Some(addr) = snapshot.near.rtcp_local {
-            targets.push((EndpointRole::NearRtcp, addr));
+            targets.push((EndpointRole::NearRtcp, addr, snapshot.near.advertised_ip));
         }
-        targets.push((EndpointRole::FarRtp, snapshot.far.rtp_local));
+        targets.push((
+            EndpointRole::FarRtp,
+            snapshot.far.rtp_local,
+            snapshot.far.advertised_ip,
+        ));
         if let Some(addr) = snapshot.far.rtcp_local {
-            targets.push((EndpointRole::FarRtcp, addr));
+            targets.push((EndpointRole::FarRtcp, addr, snapshot.far.advertised_ip));
         }
         // The floor sockets are re-bound on their ports too: the phones keep sending to them.
         if let Some(floor) = &snapshot.near.floor {
-            targets.push((EndpointRole::NearFloor, floor.local));
+            targets.push((
+                EndpointRole::NearFloor,
+                floor.local,
+                snapshot.near.advertised_ip,
+            ));
         }
         if let Some(floor) = &snapshot.far.floor {
-            targets.push((EndpointRole::FarFloor, floor.local));
+            targets.push((
+                EndpointRole::FarFloor,
+                floor.local,
+                snapshot.far.advertised_ip,
+            ));
         }
         for (leg, rtp_role, rtcp_role) in [
             (
@@ -1144,14 +1198,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             ),
         ] {
             if let Some(video) = &leg.video {
-                targets.push((rtp_role, video.rtp_local));
+                targets.push((rtp_role, video.rtp_local, leg.advertised_ip));
                 if let Some(addr) = video.rtcp_local {
-                    targets.push((rtcp_role, addr));
+                    targets.push((rtcp_role, addr, leg.advertised_ip));
                 }
             }
         }
         let mut bound: Vec<(EndpointRole, Endpoint)> = Vec::new();
-        for (role, addr) in targets {
+        for (role, addr, advertised) in targets {
             // Re-bind the exact source IP *and* port the primary used, so a call pinned to a named
             // interface resumes on the same source address (not just the datapath's default bind IP).
             match self
@@ -1159,7 +1213,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .alloc_endpoint_on_port_at(addr.ip(), addr.port())
                 .await
             {
-                Ok(endpoint) => bound.push((role, endpoint)),
+                Ok(endpoint) => {
+                    self.register_media_endpoint(endpoint, advertised);
+                    bound.push((role, endpoint));
+                }
                 Err(error) => {
                     self.free_bound(&bound).await;
                     return Err(Box::new(error_result(

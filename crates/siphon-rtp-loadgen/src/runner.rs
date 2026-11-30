@@ -16,7 +16,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
+use siphon_rtp_datapath::udp::{self, UdpLoopbackDatapath};
 use siphon_rtp_engine::{sdp, ClientId, Engine};
 use siphon_rtp_proto::{CmdResult, Command};
 use tokio::net::UdpSocket;
@@ -243,6 +243,23 @@ pub enum LoadgenError {
         /// The call it was refused for.
         call: String,
         /// The engine's stated reason.
+        reason: String,
+    },
+    /// A soak phone could not build its codec.
+    #[error("build soak phone: {0}")]
+    Peer(String),
+    /// The soak's allocator readings cannot be trusted, or could not be read.
+    #[error("allocator: {0}")]
+    Allocator(String),
+    /// The soak plan cannot produce a verdict (for example, too short to yield enough samples).
+    #[error("invalid soak plan: {0}")]
+    InvalidPlan(String),
+    /// A call shape failed its pre-flight canary, before the soak clock started.
+    #[error("soak canary for the {shape} shape failed: {reason}")]
+    Canary {
+        /// The shape that failed.
+        shape: &'static str,
+        /// What went wrong.
         reason: String,
     },
     /// The engine accepted a verb but returned SDP the harness could not read an address from.
@@ -756,7 +773,9 @@ pub fn run(plan: &RunPlan) -> Result<RunOutcome, LoadgenError> {
         measured,
         delivery,
         latency,
-        engine_cpu: cpu_delta.bucket_starting_with(ENGINE_THREAD_PREFIX),
+        // The relay threads do the per-packet receive and send; the runtime does everything else.
+        engine_cpu: cpu_delta
+            .bucket_starting_with_any(&[ENGINE_THREAD_PREFIX, udp::RELAY_THREAD_PREFIX]),
         generator_cpu: cpu_delta.bucket_starting_with(LOADGEN_THREAD_PREFIX),
         total_cpu: cpu_delta.total(),
         engine_sessions,

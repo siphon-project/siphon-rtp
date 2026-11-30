@@ -18,10 +18,15 @@ repository.workspace = true
 homepage.workspace = true
 description = "Relay capacity harness for siphon-rtp (development tool, not published)"
 publish = false
+default-run = "siphon-rtp-loadgen"
 
 [[bin]]
 name = "siphon-rtp-loadgen"
 path = "src/main.rs"
+
+[[bin]]
+name = "siphon-rtp-sipload"
+path = "src/bin/sipload.rs"
 
 [lib]
 name = "siphon_rtp_loadgen"
@@ -34,12 +39,24 @@ path = "src/lib.rs"
 # `siphon_rtp_engine`, which is what the `use` paths below name.
 siphon-rtp = { path = "../siphon-rtp-engine" }
 siphon-rtp-datapath = { path = "../siphon-rtp-datapath" }
+siphon-rtp-stun = { path = "../siphon-rtp-stun" }
 siphon-rtp-proto = { path = "../siphon-rtp-proto" }
 tokio = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+# The soak mode's synthetic phones. All three are workspace crates the engine already links, so they
+# add no new crate to the dependency graph: the codecs synthesise and decode real frames (the
+# engine's own encoders, never a reimplementation), the SRTP crate keys the SDES legs, and the DTLS
+# crate is the peer side of a real handshake.
+siphon-rtp-codec = { path = "../siphon-rtp-codec" }
+siphon-rtp-srtp = { path = "../siphon-rtp-srtp" }
+siphon-rtp-dtls = { path = "../siphon-rtp-dtls" }
+# The soak reads jemalloc `stats.allocated` (the leak gate's own surface), so the binary must run on
+# jemalloc exactly as the engine does. Already pinned by the workspace and linked by the engine.
+tikv-jemallocator = { workspace = true }
+tikv-jemalloc-ctl = { workspace = true }
 # `join_all` only, to drive a shard's sockets concurrently inside one task. Already a workspace
 # dependency (the engine's WebSocket bridge pulls it), so this adds no new supply-chain surface.
 futures-util = { workspace = true }
@@ -55,8 +72,15 @@ futures-util = { workspace = true }
 # `libc` is needed directly for the syscall-mode control arm (setsockopt/recvfrom/sendto) and for the
 # msghdr/iovec/sockaddr plumbing io_uring submissions point at.
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 io-uring = { version = "0.7", default-features = false }
 libc = "0.2"
+
+[features]
+# Build the AMR-NB/AMR-WB codecs into the engine this harness boots, which adds the G.711 to AMR-WB
+# transcode shape to the soak mix. Off by default for the same licensing reason as the engine's own
+# `amr` feature (docs/codec-licensing.md); without it that shape is reported as unavailable.
+amr = ["siphon-rtp/amr", "siphon-rtp-codec/amr"]
 
 [lints]
 workspace = true

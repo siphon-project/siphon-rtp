@@ -81,6 +81,12 @@ pub const SNAPSHOT_VERSION_VIDEO: u16 = 8;
 /// unencrypted picture on a secure leg. Under its own version such a standby refuses the blob.
 pub const SNAPSHOT_VERSION_VIDEO_SECURE: u16 = 9;
 
+/// The version of a snapshot of a call a split bridge holds ([`CallSnapshot::split_isolated`]), which
+/// takes precedence over every other. A standby from before splits would ignore the flag and restore
+/// the call as an ordinary one, reconnecting two parties who were kept apart; under its own version
+/// such a standby refuses the blob instead.
+pub const SNAPSHOT_VERSION_SPLIT: u16 = 10;
+
 /// A portable snapshot of one live call's negotiated state (see the module docs). All fields are
 /// plain data (strings / integers / enums / `std::net` addresses), so the whole thing round-trips
 /// through JSON and compares exactly.
@@ -107,6 +113,11 @@ pub struct CallSnapshot {
     /// snapshot written before this field restores as unpinned — the behaviour it was written with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fax_passthrough: bool,
+    /// Whether a split bridge holds the call: its parties are isolated from each other and must
+    /// still be after a restore. The restored call registers its actor isolated and silent, with no
+    /// socket, and the restoring engine reports `ws_split_ended` (`restored`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub split_isolated: bool,
     /// Each leg's SIP `Call-ID`, the correlation id of its HEP captures — carried so a restored call
     /// keeps filing its media under the call's signalling. Defaulted: an older snapshot restores
     /// correlated by the engine `call_id`, as it was written.
@@ -694,7 +705,9 @@ impl CallSnapshot {
     /// else the one its scope and floor stream call for ([`Self::version_for`]).
     #[must_use]
     pub fn expected_version(&self) -> u16 {
-        if self
+        if self.split_isolated {
+            SNAPSHOT_VERSION_SPLIT
+        } else if self
             .video
             .as_ref()
             .is_some_and(|video| video.secure.is_some())
@@ -772,22 +785,90 @@ pub fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Decode a lowercase/uppercase hex string, or `None` on an odd length or a non-hex digit.
+/// Decode a lowercase/uppercase hex string, or `None` on an odd length or any byte that is not an
+/// ASCII hex digit. It reads bytes and never slices the `str`: input is hostile (a restore blob), and
+/// slicing at a byte offset panics inside a multi-byte character. `u8::from_str_radix` is not used
+/// either, since it accepts a leading `+`.
 #[must_use]
 pub fn from_hex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
-    (0..text.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+    let digit = |byte: u8| match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    };
+    // The length is even, so the remainder of the split into pairs is empty.
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|[high, low]| Some(digit(*high)? << 4 | digit(*low)?))
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn from_hex_decodes_ascii_hex_and_rejects_everything_else_without_panicking() {
+        assert_eq!(from_hex(""), Some(Vec::new()));
+        assert_eq!(from_hex("00ff7F"), Some(vec![0x00, 0xFF, 0x7F]));
+        assert_eq!(from_hex("aBcD"), Some(vec![0xAB, 0xCD]), "mixed case");
+        assert_eq!(from_hex("abc"), None, "odd length");
+        assert_eq!(from_hex("zz"), None);
+        assert_eq!(
+            from_hex("+f"),
+            None,
+            "from_str_radix would take a plus sign"
+        );
+        assert_eq!(from_hex("-f"), None);
+        assert_eq!(from_hex(" f"), None);
+        // Multi-byte characters: even byte length, boundaries inside a character.
+        for hostile in [
+            "\u{1F4A3}",
+            "a\u{e9}b",
+            "\u{e9}\u{e9}",
+            "00\u{1F4A3}00",
+            "\u{0}\u{0}",
+        ] {
+            assert_eq!(from_hex(hostile), None, "{hostile:?}");
+        }
+        // Every two-byte pair, including all non-ASCII leading bytes, never panics.
+        for first in 0u8..=255 {
+            for second in 0u8..=255 {
+                if let Ok(text) = std::str::from_utf8(&[first, second]) {
+                    let expected = text
+                        .chars()
+                        .all(|character| character.is_ascii_hexdigit())
+                        .then(|| u8::from_str_radix(text, 16).ok())
+                        .flatten();
+                    assert_eq!(from_hex(text), expected.map(|byte| vec![byte]));
+                }
+            }
+        }
+    }
+
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn a_snapshot_of_a_split_call_has_its_own_version_and_round_trips() {
+        let mut snapshot = sample();
+        assert!(!snapshot.to_json().expect("json").contains("split_isolated"));
+        snapshot.split_isolated = true;
+        assert_eq!(snapshot.expected_version(), SNAPSHOT_VERSION_SPLIT);
+        snapshot.version = SNAPSHOT_VERSION_SPLIT;
+        let blob = snapshot.to_json().expect("serialises");
+        assert!(blob.contains("\"split_isolated\":true"));
+        assert_eq!(CallSnapshot::from_json(&blob).expect("parses"), snapshot);
+        // A standby that does not know splits reads another version and refuses it; this one
+        // refuses the flag under any other.
+        snapshot.version = SNAPSHOT_VERSION;
+        assert!(CallSnapshot::from_json(&snapshot.to_json().expect("json")).is_err());
+    }
 
     fn sample() -> CallSnapshot {
         CallSnapshot {
@@ -799,6 +880,7 @@ mod tests {
             to_tag: Some("bob-tag".into()),
             pipeline: PipelineSnapshot::Passthrough,
             fax_passthrough: false,
+            split_isolated: false,
             near_sip_call_id: Some("a84b4c76e66710@pc33.example.com".into()),
             far_sip_call_id: None,
             ice: Some(IceSnapshot {

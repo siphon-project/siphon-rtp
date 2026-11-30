@@ -10,6 +10,9 @@
 //! The harness boots the real engine on the real userspace UDP datapath, allocates N plain relay
 //! calls through the engine's own control surface, and drives real RTP through all of them.
 //!
+//! The [`soak`] module is the other half: a leak soak that churns every call shape for hours and
+//! judges whether the engine gave everything back.
+//!
 //! # The number this produces
 //!
 //! The headline output is **engine CPU microseconds per relayed packet**, not "N calls worked".
@@ -31,4 +34,7 @@ pub mod cpu;
 pub mod probe;
 pub mod report;
 pub mod runner;
+pub mod sip;
+pub mod sipload;
+pub mod soak;
 pub mod stats;

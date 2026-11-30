@@ -5,9 +5,13 @@
 use siphon_rtp_datapath::{Datapath, SourceFilter};
 use siphon_rtp_dtls::{DtlsCertificate, DtlsRole, Fingerprint as DtlsFingerprint};
 use siphon_rtp_proto::{CmdResult, Event};
+use siphon_rtp_srtp::leg::SecureLeg;
+use siphon_rtp_srtp::sdes::CryptoAttribute;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 use crate::dtls_bridge::DtlsCallPlan;
+use crate::media_pipeline::{RtcpRelay, SecureSide};
 use crate::sdp;
 
 use super::super::negotiate::{bridge_source_filter, build_transcode_pair, RtcpKeying};
@@ -49,19 +53,31 @@ impl AnswerWiring<'_> {
             ice_validated,
             // A's separate RTCP port when A does not multiplex, gated to A's effective RTCP source
             // like the RTP side. B, the DTLS peer, multiplexes (see `PlainRtcp`).
-            plain_rtcp: self
-                .near
-                .rtcp
-                .zip(self.near.remote_rtcp)
-                .map(|(endpoint, a_rtcp)| crate::dtls_bridge::PlainRtcp {
-                    endpoint: endpoint.id,
-                    source: bridge_source_filter(
-                        self.profile,
-                        self.near_gate_rtcp.unwrap_or(a_rtcp),
-                    ),
-                    dst: self.near_rtcp_dst.unwrap_or(a_rtcp),
-                }),
+            plain_rtcp: self.near_plain_rtcp(),
         }
+    }
+
+    /// A's separate RTCP port, when A does not multiplex, gated to A's effective RTCP source and
+    /// aimed at the address this answer settled. Read by the plan above and by a held call's
+    /// re-offer, which takes its RTCP routing from the new answer.
+    pub(super) fn near_plain_rtcp(&self) -> Option<crate::dtls_bridge::PlainRtcp> {
+        self.near
+            .rtcp
+            .zip(self.near.remote_rtcp)
+            .map(|(endpoint, a_rtcp)| crate::dtls_bridge::PlainRtcp {
+                endpoint: endpoint.id,
+                source: bridge_source_filter(self.profile, self.near_gate_rtcp.unwrap_or(a_rtcp)),
+                dst: self.near_rtcp_dst.unwrap_or(a_rtcp),
+            })
+    }
+
+    /// B's separate RTCP port, when B does not multiplex: [`Self::near_plain_rtcp`]'s twin.
+    pub(super) fn far_plain_rtcp(&self) -> Option<crate::dtls_bridge::PlainRtcp> {
+        self.far.rtcp.map(|endpoint| crate::dtls_bridge::PlainRtcp {
+            endpoint: endpoint.id,
+            source: bridge_source_filter(self.profile, self.far_gate_rtcp),
+            dst: self.far_rtcp_dst,
+        })
     }
 
     /// The DTLS-SRTP plan for a terminated DTLS **offerer**: A's leg is keyed by the handshake the
@@ -99,11 +115,7 @@ impl AnswerWiring<'_> {
             gate_on_ice: ice_validated.is_some()
                 || self.agent_endpoints.contains(&self.near.rtp.id),
             ice_validated,
-            plain_rtcp: self.far.rtcp.map(|endpoint| crate::dtls_bridge::PlainRtcp {
-                endpoint: endpoint.id,
-                source: bridge_source_filter(self.profile, self.far_gate_rtcp),
-                dst: self.far_rtcp_dst,
-            }),
+            plain_rtcp: self.far_plain_rtcp(),
         }
     }
 }
@@ -303,6 +315,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .media_call(directions)
             .with_far_secure_pending()
             .with_rtcp_relays(rtcp_relays);
+        // A call held for a split carries its stream positions, taps and plain RTCP port across.
+        let call = self.apply_hold_carry(
+            wiring.call_id,
+            call,
+            Some((
+                far.rtp.id,
+                wiring.far_media_dst,
+                false,
+                wiring.near_plain_rtcp(),
+            )),
+            (wiring.near.remote_rtp, Some(wiring.info.remote_rtp)),
+        );
         // A rebuilt actor on an intercepted call is tapped before it can take its first packet, not
         // once the carry that follows the answer puts the taps back (ETSI TS 103 221-2 §5.2).
         let mut call = call;
@@ -379,6 +403,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // registry.
         let redirected = [near.rtp.id, far.rtp.id];
         let call = wiring.media_call(directions).with_caller_secure_pending();
+        let call = self.apply_hold_carry(
+            wiring.call_id,
+            call,
+            Some((
+                near.rtp.id,
+                wiring.near_media_dst.unwrap_or(inputs.a_rtp),
+                true,
+                wiring.far_plain_rtcp(),
+            )),
+            (wiring.near.remote_rtp, Some(wiring.info.remote_rtp)),
+        );
         // A rebuilt actor on an intercepted call is tapped before it can take its first packet, not
         // once the carry that follows the answer puts the taps back (ETSI TS 103 221-2 §5.2).
         let mut call = call;
@@ -411,6 +446,313 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             || {
                 self.media.deregister(wiring.call_id);
                 self.dtls_bridge().deregister(redirected);
+            },
+        )
+    }
+
+    /// The engine's SDES-SRTP leg toward one party of a transcoding call (`far`: B, else A): the live
+    /// actor's own when the answer repeats its keys (so its send window survives, RFC 3711 §9.1),
+    /// adopted in place for a key that changed, the leg a held call handed over, or a new one seeded
+    /// with the rollover of whatever ran before (RFC 3711 §3.3.1: a renegotiation must not restart
+    /// either counter at 0).
+    pub(super) fn media_sdes_leg(
+        &self,
+        wiring: &AnswerWiring<'_>,
+        far: bool,
+        local: &CryptoAttribute,
+        remote: &CryptoAttribute,
+    ) -> Arc<Mutex<SecureLeg>> {
+        // A call held for a split hands its live leg to the replacement (promote/secure_release.rs).
+        self.carried_sdes_leg(wiring.call_id, far, (local, remote))
+            .or_else(|| {
+                let (near_live, far_live) = self.media.secure_legs(wiring.call_id);
+                let live = if far { far_live } else { near_live }?;
+                live.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .adopt(Some(&local.key), Some(&remote.key));
+                Some(live)
+            })
+            .unwrap_or_else(|| {
+                let mut secure_leg = SecureLeg::new(&local.key, &remote.key);
+                let rollover = if far {
+                    self.media.rollover_snapshot(wiring.call_id)
+                } else {
+                    self.media.near_rollover_snapshot(wiring.call_id)
+                };
+                if let Some(rollover) = rollover {
+                    secure_leg.seed_rollover(&rollover);
+                }
+                Arc::new(Mutex::new(secure_leg))
+            })
+    }
+
+    /// The SDES keys of the party that is **not** keyed by DTLS on a transcrypted call, as
+    /// `(engine key toward it, its own key)` (RFC 4568): B's on a DTLS caller toward an SDES callee
+    /// (the key minted at the offer and the one B answered), A's on an SDES caller toward a DTLS
+    /// callee (the key the engine answered A with and the one A offered). The refusal is under
+    /// `context`.
+    pub(super) fn transcrypt_sdes_keys(
+        wiring: &AnswerWiring<'_>,
+        secure_is_near: bool,
+        (far_local, near_local, near_remote): (
+            Option<CryptoAttribute>,
+            Option<CryptoAttribute>,
+            Option<CryptoAttribute>,
+        ),
+        context: &str,
+    ) -> Result<(CryptoAttribute, CryptoAttribute), Box<CmdResult>> {
+        // `resolve_pipeline_kind` only yields a transcrypt kind when the SDES party has a key of the
+        // engine's own, so its absence is an internal invariant: refuse rather than key against nothing.
+        let (local, remote) = if secure_is_near {
+            (far_local, wiring.info.crypto.first().copied())
+        } else {
+            (near_local, near_remote)
+        };
+        let Some(local) = local else {
+            return Err(boxed_error_result(
+                context,
+                &"the SDES party has no engine key (internal)",
+            ));
+        };
+        let Some(remote) = remote else {
+            return Err(boxed_error_result(
+                "SAVP answer",
+                &"missing a=crypto in the answer",
+            ));
+        };
+        Ok((local, remote))
+    }
+
+    /// The DTLS party's call plan and secure endpoint on a transcrypted call: A's terminated
+    /// association (`secure_is_near`, a DTLS offerer: the engine's role against A's offered
+    /// fingerprint, RFC 5763 §5) or B's (the role B's answer settled against B's answered
+    /// fingerprint). The plan's plain side is the SDES party, and its separate RTCP port, when it has
+    /// one, rides the plain side (RFC 5761 §5.1.1).
+    fn transcrypt_dtls_plan(
+        &self,
+        wiring: &AnswerWiring<'_>,
+        secure_is_near: bool,
+        a_rtp: SocketAddr,
+        context: &str,
+    ) -> Result<(DtlsCallPlan, siphon_rtp_datapath::EndpointId), Box<CmdResult>> {
+        let Some(certificate) = self.dtls_certificate.clone() else {
+            return Err(boxed_error_result(
+                context,
+                &"engine has no DTLS certificate",
+            ));
+        };
+        if secure_is_near {
+            // `answer` sets this whenever it resolved a DTLS offerer; its absence is an internal
+            // invariant, refused rather than keyed against nothing.
+            let Some((peer_fingerprint, role)) = wiring.near_dtls else {
+                return Err(boxed_error_result(
+                    context,
+                    &"no stored keying for the offerer (internal)",
+                ));
+            };
+            let secure_endpoint = wiring.near.rtp.id;
+            let plan = wiring.offerer_dtls_call_plan(
+                a_rtp,
+                certificate,
+                peer_fingerprint,
+                role,
+                self.datapath.watch_ice_validated(secure_endpoint),
+            );
+            return Ok((plan, secure_endpoint));
+        }
+        let Some(peer_fingerprint) = wiring.info.fingerprint.clone() else {
+            return Err(boxed_error_result(
+                context,
+                &"missing a=fingerprint in the answer",
+            ));
+        };
+        let secure_endpoint = wiring.far.rtp.id;
+        let plan = wiring.dtls_call_plan(
+            a_rtp,
+            certificate,
+            peer_fingerprint,
+            self.datapath.watch_ice_validated(secure_endpoint),
+        );
+        Ok((plan, secure_endpoint))
+    }
+
+    /// A DTLS-SRTP party bridged to an SDES-SRTP one → the DTLS bridge whose plain side is re-keyed by
+    /// the SDES party's leg: `PipelineKind::DtlsOffererTranscrypt` (`secure_is_near`: a browser
+    /// calling a desk phone) and `PipelineKind::DtlsTranscrypt` (a desk phone calling a browser). The
+    /// handshake keys the DTLS party's leg as for [`Self::install_dtls_offerer_bridge`] or
+    /// [`Self::install_dtls_bridge`], and the SDES leg (RFC 4568) is installed on the association so
+    /// each datagram is unprotected under one keying and protected under the other (RFC 3711), the
+    /// plaintext between them seen only by the taps. The SDES party's separate RTCP port, when it
+    /// does not multiplex, is bridged on the same leg (RFC 5761 §5.1.1).
+    pub(super) fn install_transcrypt_bridge(
+        &self,
+        wiring: &AnswerWiring<'_>,
+        secure_is_near: bool,
+        (local, remote): (CryptoAttribute, CryptoAttribute),
+    ) -> Result<(), Box<CmdResult>> {
+        const CONTEXT: &str = "DTLS-SRTP transcrypt";
+        let Some(a_rtp) = wiring.near.remote_rtp else {
+            return Err(boxed_error_result(
+                "DTLS bridge",
+                &"near leg has no signalled address",
+            ));
+        };
+        if secure_is_near {
+            self.attach_offerer_data_channel(wiring);
+        }
+        let (plan, secure_endpoint) =
+            self.transcrypt_dtls_plan(wiring, secure_is_near, a_rtp, CONTEXT)?;
+        let redirected: Vec<siphon_rtp_datapath::EndpointId> =
+            [wiring.near.rtp.id, wiring.far.rtp.id]
+                .into_iter()
+                .chain(plan.plain_rtcp.map(|rtcp| rtcp.endpoint))
+                .collect();
+        // The SDES leg belongs to the call, not to one association: a re-answer that repeats its keys
+        // keeps the live leg and with it its send window and rollover (RFC 3711 §3.3.1, §9.1), and only
+        // a key that changed is replaced, in place. It is read before the association is registered,
+        // which rebuilds the flows but carries the leg.
+        let leg = match self.dtls_bridge().plain_leg(secure_endpoint) {
+            Some(live) => {
+                // Key identity, not the whole `a=crypto` line: the replay state belongs to the key
+                // (RFC 3711 §3.3.2, §3.4), so the same master key and salt under another tag, or with
+                // another MKI, keeps its contexts and only a changed key is replaced.
+                live.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .adopt(Some(&local.key), Some(&remote.key));
+                live
+            }
+            None => Arc::new(Mutex::new(SecureLeg::new(&local.key, &remote.key))),
+        };
+        // A renegotiation that keeps the DTLS peer's association re-points it rather than waiting for
+        // a handshake the peer will never start again (RFC 8842 §5.5).
+        if !self.dtls_bridge().renegotiate(&plan) {
+            self.dtls_bridge().register(plan);
+        }
+        // Before the redirect: a datagram relayed without the SDES party's transform would reach it in
+        // the clear (or the DTLS peer as its ciphertext).
+        if !self.dtls_bridge().set_plain_leg(secure_endpoint, leg) {
+            self.dtls_bridge().deregister(redirected.iter().copied());
+            return Err(boxed_error_result(
+                CONTEXT,
+                &"the association did not take the SDES leg (internal)",
+            ));
+        }
+        self.redirect_registered(
+            redirected.iter().copied(),
+            "install DTLS transcrypt redirect",
+            || self.dtls_bridge().deregister(redirected.iter().copied()),
+        )
+    }
+
+    /// The transcode twin of [`Self::install_transcrypt_bridge`]
+    /// (`PipelineKind::DtlsOffererTranscryptMedia`, `PipelineKind::DtlsTranscryptMedia`):
+    /// [`Self::install_dtls_offerer_media`] or [`Self::install_dtls_media`] with the SDES party's leg
+    /// held by the actor from the start. The DTLS party's directions stay pending until the handshake
+    /// delivers its leg; the SDES leg is keyed already, so its ingress is decrypted from the first
+    /// packet but nothing is relayed either way before the DTLS party is keyed (RFC 5764: no key, no
+    /// traffic).
+    ///
+    /// The SDES party's separate RTCP port, when it does not multiplex, is relayed here too: its SRTCP
+    /// is opened under its key and sealed for the DTLS party once that leg arrives, and the DTLS
+    /// party's multiplexed RTCP is sent to that port (RFC 5761 §5.1.1), which the plain-peer twins
+    /// leave to a held call's carry.
+    pub(super) fn install_transcrypt_media(
+        &self,
+        wiring: &AnswerWiring<'_>,
+        secure_is_near: bool,
+        (local, remote): (CryptoAttribute, CryptoAttribute),
+        owner_events: Option<flume::Sender<Event>>,
+    ) -> Result<(), Box<CmdResult>> {
+        const CONTEXT: &str = "DTLS-SRTP transcrypt transcode";
+        let AnswerWiring { near, far, .. } = *wiring;
+        let inputs = wiring.transcode_inputs(CONTEXT)?;
+        let (plan, secure_endpoint) =
+            self.transcrypt_dtls_plan(wiring, secure_is_near, inputs.a_rtp, CONTEXT)?;
+        let directions = build_transcode_pair(&wiring.transcode_pair(&inputs)).map_err(
+            |(direction, reason)| boxed_error_result(&format!("{CONTEXT} ({direction})"), &reason),
+        )?;
+        let mut redirected = vec![near.rtp.id, far.rtp.id];
+        // Where the DTLS party is, and the SDES party's own RTCP port.
+        let (secure_destination, plain_rtcp) = if secure_is_near {
+            (
+                wiring.near_media_dst.unwrap_or(inputs.a_rtp),
+                wiring.far_plain_rtcp(),
+            )
+        } else {
+            (wiring.far_media_dst, wiring.near_plain_rtcp())
+        };
+        let sdes_leg = self.media_sdes_leg(wiring, secure_is_near, &local, &remote);
+        // One builder chain, not a rebuild per step: `MediaCall` is moved by value through each
+        // `with_*`, and in a debug build every step is a copy on this (test or worker) thread's stack.
+        let mut relays = Vec::new();
+        if let Some(plain_rtcp) = plain_rtcp {
+            redirected.push(plain_rtcp.endpoint);
+            relays.push(
+                RtcpRelay::new(
+                    plain_rtcp.endpoint,
+                    plain_rtcp.source,
+                    secure_endpoint,
+                    secure_destination,
+                )
+                .with_secure_ingress(sdes_leg.clone())
+                .with_pending_secure(SecureSide::Egress),
+            );
+        }
+        let call = wiring.media_call(directions);
+        let call = if secure_is_near {
+            call.with_far_secure_leg(sdes_leg)
+                .with_caller_secure_pending()
+        } else {
+            call.with_near_secure_leg(sdes_leg)
+                .with_far_secure_pending()
+        }
+        .with_rtcp_relays(relays)
+        .with_plain_rtcp_port(
+            secure_is_near,
+            plain_rtcp.map(|rtcp| (rtcp.endpoint, rtcp.dst)),
+        );
+        let call = self.apply_hold_carry(
+            wiring.call_id,
+            call,
+            Some((
+                secure_endpoint,
+                secure_destination,
+                secure_is_near,
+                plain_rtcp,
+            )),
+            (wiring.near.remote_rtp, Some(wiring.info.remote_rtp)),
+        );
+        // A rebuilt actor on an intercepted call is tapped before it can take its first packet, not
+        // once the carry that follows the answer puts the taps back (ETSI TS 103 221-2 §5.2).
+        let mut call = call;
+        self.pretap_relay(wiring.call_id, &mut call);
+        self.media
+            .register(call, self.datapath.clone(), owner_events);
+        if secure_is_near {
+            self.attach_offerer_data_channel(wiring);
+        }
+        // A renegotiation that keeps the DTLS party's association re-keys the actor this answer just
+        // rebuilt, rather than waiting for a handshake it will never start again (RFC 8842 §5.5).
+        if !self.dtls_bridge().renegotiate(&plan) {
+            self.dtls_bridge().register_for_pipeline(
+                plan,
+                crate::dtls_bridge::PipelineTarget::Call {
+                    media: self.media.clone(),
+                    call_id: wiring.call_id.to_string(),
+                    party: if secure_is_near {
+                        crate::dtls_bridge::KeyedParty::Caller
+                    } else {
+                        crate::dtls_bridge::KeyedParty::Callee
+                    },
+                },
+            );
+        }
+        self.redirect_registered(
+            redirected.clone(),
+            "install DTLS transcrypt transcode redirect",
+            || {
+                self.media.deregister(wiring.call_id);
+                self.dtls_bridge().deregister(redirected.iter().copied());
             },
         )
     }

@@ -9,6 +9,7 @@
 //! member, [`Engine::start_seat_dtls`] puts the handshake in front of a DTLS seat, and
 //! [`Engine::answer_seat_sdp`] writes the answer.
 
+use super::LegBind;
 use siphon_rtp_datapath::{AddressFamily, Datapath, Endpoint, FlowAction, IceConfig, SourceFilter};
 use siphon_rtp_dtls::{DtlsCertificate, DtlsRole, Fingerprint as DtlsFingerprint};
 use siphon_rtp_proto::{CmdResult, ForwardMedia, ProfileFlags};
@@ -20,6 +21,7 @@ use crate::dtls_bridge::{DtlsCallPlan, PipelineTarget};
 use crate::ice::{self, IceCredentials};
 use crate::sdp::{self, EngineMedia, IceRewrite, ImageRewrite, SecurityAdvertisement, TextRewrite};
 
+use super::local_origin::LocalOrigin;
 use super::negotiate::{ice_directive, peer_media_address, IceDirective};
 use super::{boxed_error_result, Engine, Leg};
 
@@ -117,9 +119,10 @@ impl SeatTransport {
     }
 
     /// How the answer presents the offer's ICE (RFC 8839 §5).
-    fn ice_rewrite(&self, profile: &ProfileFlags) -> IceRewrite<'_> {
+    fn ice_rewrite(&self, profile: &ProfileFlags, lite: bool) -> IceRewrite<'_> {
         match (self.ice_credentials.as_ref(), ice_directive(profile)) {
             (Some(credentials), _) => IceRewrite::Reoriginate(sdp::IceAdvertisement {
+                lite,
                 ufrag: credentials.ufrag.as_str(),
                 pwd: credentials.pwd.as_str(),
                 candidates: &self.ice_candidates,
@@ -174,11 +177,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // signalled address rather than negotiate ICE we cannot trust.
         let ice_mismatch = siphon_rtp_ice::is_ice_mismatch(info.remote_rtp, &info.candidates)
             && ice_directive(profile) != Some(IceDirective::Force);
+        // ICE is answered only to a participant that offered it with usable credentials (RFC 8839
+        // §4.2), so `ice: force` cannot arm a seat whose participant never sends a check: the layer-4
+        // gate would drop all of its media, and a full engine would say "full" while the lite
+        // responder ran. Credentials are what the seat's full agent (or responder) is armed against.
+        let offered_ice = super::negotiate::peer_ice_credentials(info).is_some();
         let want_ice = match ice_directive(profile) {
             _ if ice_mismatch => false,
-            Some(IceDirective::Force) => true,
             Some(IceDirective::Remove) => false,
-            None => info.is_ice(),
+            Some(IceDirective::Force) | None => offered_ice,
         };
         let ice_credentials = if want_ice {
             ice::generate_credentials()
@@ -197,7 +204,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let family = AddressFamily::of(info.remote_rtp.ip());
         let (interface, _) = self.interfaces.resolve_direction(&profile.direction);
         let (bind, advertised_override) = Self::leg_binding(interface, family);
-        let endpoint = match self.alloc_endpoints(1, family, bind).await {
+        let endpoint = match self
+            .alloc_endpoints(1, family, LegBind::new(bind, advertised_override))
+            .await
+        {
             Ok(mut endpoints) => endpoints.remove(0),
             Err(reason) => return Err(boxed_error_result(verb, &reason)),
         };
@@ -278,6 +288,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             info,
             ice_config.as_ref(),
             &ice_candidates,
+            false,
         );
 
         // SDES-SRTP (RTP/SAVP): mint our own key, build the secure leg (decrypt inbound with theirs,
@@ -460,7 +471,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             advertised_ip: transport.advertised,
         };
         let security = transport.security.take();
-        let ice = transport.ice_rewrite(profile);
+        let ice = transport.ice_rewrite(profile, self.advertises_lite());
+        let origin = LocalOrigin::mint();
         sdp::rewrite(offer, engine, ice, security, None, text, ImageRewrite::None)
             // The answer is written from the offer, which describes the offerer: drop its own
             // `a=ssrc` / `a=msid` / `a=extmap` (RFC 5576 §4.1, RFC 8830 §2, RFC 8285 §5) so it is
@@ -469,5 +481,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .map(|rewritten| sdp::own_stream_identity(&rewritten.sdp, own))
             // `a=key-mgmt` is the controller's (RFC 4567): the offerer's is never echoed.
             .map(|stripped| sdp::apply_key_mgmt(&stripped, profile.key_mgmt.as_deref()))
+            // RFC 4566 §5.2: the room is the originator of this answer, so `o=` is the room's own
+            // and not the seat's, which the rewrite copies from the offer.
+            .map(|answer| origin.apply(&answer, transport.advertised))
     }
 }
