@@ -112,6 +112,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         endpoint.local_addr,
                         agent_config,
                         0,
+                        self.datapath.ice_generation(endpoint.id),
                     );
                     ice_pending = true;
                 }
@@ -564,6 +565,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             if let Some((_, follower)) = self.seat_ice_followers.remove(endpoint) {
                 follower.abort();
             }
+            self.lite_follow_turns.remove(endpoint);
         }
     }
 

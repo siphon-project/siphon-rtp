@@ -25,6 +25,8 @@ use super::{
     PromoteMode, PromotionReason,
 };
 
+mod ice_lite;
+
 /// What bridging a single-leg answer to a WebSocket server reads: the negotiated codec and SDP,
 /// the caller's keying and ICE, and the endpoint the answer advertised.
 /// The locally answered leg [`Engine::key_local_pipeline`] keys.
@@ -361,7 +363,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.teardown_call_instance(call_id, Some(instance)).await;
             return error_result("ws bridge", &reason);
         }
-        // Arm the full RFC 8445 agent on the takeover endpoint. `ForwardOnly`: the agent owns
+        // Arm ICE on the takeover endpoint: the ice-lite responder without `--ice-full` (see
+        // `ice_lite.rs`), else the full RFC 8445 agent. `ForwardOnly`: the agent owns
         // request handling (the §7.3.1.1 role conflict, §7.3.1.3 peer-reflexive discovery and
         // §7.3.1.5 nomination all need state the datapath does not have), so the datapath answers
         // nothing here. Done after the bridge is registered so a selection always finds its route.
@@ -380,7 +383,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 self.teardown_call_instance(call_id, Some(instance)).await;
                 return error_result(
                     "ws bridge",
-                    &"ws-takeover-ice-unsupported: no ICE agent available (internal)",
+                    &"ws-takeover-ice-unsupported: ICE could not be armed on the takeover leg (internal)",
                 );
             }
         }
@@ -441,14 +444,19 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Arm the full RFC 8445 agent on a single-leg call's one endpoint (`ForwardOnly`: the agent owns
     /// request handling — the §7.3.1.1 role conflict, §7.3.1.3 peer-reflexive discovery and §7.3.1.5
     /// nomination all need state the datapath does not have — so the datapath answers nothing).
-    /// Returns `false` when no agent is running or the offer carried no credentials, both of which
-    /// the callers check before anything is allocated.
+    /// Without `--ice-full` the leg is the ice-lite responder's instead. Returns `false` when the
+    /// full agent has no credentials to run on, which the callers check before anything is
+    /// allocated.
     fn arm_single_leg_ice(
         &self,
         call_id: &str,
         near_rtp: siphon_rtp_datapath::Endpoint,
         arming: IceArming<'_>,
     ) -> bool {
+        // Without `--ice-full` the leg is the ice-lite responder's (`ice_lite.rs`).
+        if self.ice_agents.is_none() {
+            return self.arm_single_leg_ice_lite(call_id, near_rtp, arming);
+        }
         let IceArming {
             config,
             peer,
@@ -478,7 +486,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             IceAgentMode::ForwardOnly,
             agents.events(),
         );
-        agents.register(near_rtp.id, call_id, near_rtp.local_addr, agent_config, 0);
+        let session = self.datapath.ice_generation(near_rtp.id);
+        agents.register(
+            near_rtp.id,
+            call_id,
+            near_rtp.local_addr,
+            agent_config,
+            0,
+            session,
+        );
         true
     }
 
@@ -517,7 +533,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // RFC 8445 §12: key the pair ICE chose, but only when an agent is actually running —
                 // otherwise no selection is coming and the handshake would hang.
                 gate_on_ice: dtls.gate_on_ice,
-                ice_validated: None,
+                // An ice-lite leg keys the source its check validated (RFC 8445 §12.1.1); a full
+                // agent re-points the bridge itself, through `set_ice_selected`.
+                ice_validated: self.lite_validated_source(dtls.near_rtp.id, dtls.gate_on_ice),
                 plain_rtcp: None,
             },
             target,
@@ -636,10 +654,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     ///
     /// A secure caller is terminated on whichever of the two carries the call: SDES keyed at answer
     /// time, DTLS-SRTP by a handshake in front of the endpoint. An ICE caller runs the full agent on
-    /// its leg when the engine runs agents (`--ice-full`), and the media goes to the pair it selects
-    /// (RFC 8445 §12); with no agent the answer declines ICE (RFC 8839 §5.1). A takeover on an ICE
-    /// caller has no such fallback, since the bridge cannot follow a selection nobody makes, and is
-    /// refused instead.
+    /// its leg when the engine runs agents (`--ice-full`), and the ice-lite responder otherwise; the
+    /// media goes to the pair that is selected or the source the nominating check validated (RFC 8445
+    /// §12). An offer that carries no ICE credentials to serve is declined on a local leg (RFC 8839
+    /// §5.1) and refused on a takeover leg.
     pub(super) async fn answer_local(
         &self,
         client: ClientId,
@@ -717,38 +735,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Some(IceDirective::Remove) => false,
             None => info.is_ice(),
         };
-        // A takeover leg runs ICE only as a **full** RFC 8445 agent. The ice-lite responder adopts the
-        // validated source into the datapath's own latch, which gates a `Forward` rule — and a
-        // takeover leg is `Redirect`, so that gate never runs and the bridge's egress would keep going
-        // to the signalled `c=`. Rather than ship a leg that is open at layer 2 and deaf at layer 4,
-        // refuse: the controller learns it before it commits to the dialog.
+        // ICE on a single-leg call is served by the full agent under `--ice-full` and by the
+        // ice-lite responder otherwise (`ice_lite.rs`); an offer neither can serve is declined on a
+        // local leg and refused on a takeover leg.
         let peer_ice = peer_ice_credentials(&info);
-        // Whether a full agent can run on the leg: the engine runs agents, and the offer carries
-        // credentials and candidates for it to check against.
-        let agent_possible =
-            self.ice_agents.is_some() && peer_ice.is_some() && !info.candidates.is_empty();
-        // A local leg (IVR / announcement / echo / voicemail) runs the agent when it can, exactly as a
-        // takeover leg does. When it cannot, it declines ICE in its answer (RFC 8839 §5.1: an answer
-        // without ICE attributes means ICE is not used) and runs on the signalled address — which is
-        // how a SIP phone that attaches candidates to plain RTP keeps working on an engine without
-        // `--ice-full`. It used to echo the offerer's own credentials back and run nothing.
-        let want_ice = offered_ice && (takeover || agent_possible);
-        if want_ice {
-            if self.ice_agents.is_none() {
-                return CmdResult::Error {
-                    reason: "ws-takeover-ice-unsupported: an ICE offerer needs the full RFC 8445 \
-                             agent for a WebSocket takeover (start the engine with --ice-full)"
-                        .to_string(),
-                };
-            }
-            if peer_ice.is_none() || info.candidates.is_empty() {
-                return CmdResult::Error {
-                    reason: "ws-takeover-ice-unsupported: the ICE offer carries no usable \
-                             credentials or candidates, so no agent can run on the takeover leg"
-                        .to_string(),
-                };
-            }
-        }
+        let want_ice = match self.single_leg_ice_wanted(takeover, offered_ice, &peer_ice, &info) {
+            Ok(wanted) => wanted,
+            Err(reason) => return CmdResult::Error { reason },
+        };
 
         // The caller's video, decided before anything is bound so a refusal has no side effect.
         let plain_caller =

@@ -425,6 +425,8 @@ struct Inner {
     /// PRIORITY of the pair the ice-lite responder selected per endpoint (RFC 8445 §7.3.1.5, §8.1.1):
     /// shared with the datapath thread, cleared with the credentials (an ICE restart, §9.1.1.1).
     ice_nominated: Arc<DashMap<EndpointId, u32>>,
+    /// The ICE session generation per endpoint (see `ice_demux::swap_credentials`).
+    ice_generation: Arc<DashMap<EndpointId, u64>>,
     /// Tick of the last **validated** connectivity check per ICE endpoint, folded into
     /// [`Datapath::last_activity`]. The kernel stamps `last_seen_ns` only on accepted *media*, so
     /// without this an ICE leg that is exchanging checks but has not started media yet — the whole
@@ -531,6 +533,7 @@ impl XdpDatapath {
         let ice_adopted: Arc<DashMap<EndpointId, SocketAddr>> = Arc::new(DashMap::new());
         let ice_last_check: Arc<DashMap<EndpointId, u64>> = Arc::new(DashMap::new());
         let ice_nominated: Arc<DashMap<EndpointId, u32>> = Arc::new(DashMap::new());
+        let ice_generation: Arc<DashMap<EndpointId, u64>> = Arc::new(DashMap::new());
         let ice_validated: Arc<
             DashMap<EndpointId, tokio::sync::watch::Sender<Option<SocketAddr>>>,
         > = Arc::new(DashMap::new());
@@ -552,6 +555,7 @@ impl XdpDatapath {
             ice_agents: ice_agents.clone(),
             ice_adopted: ice_adopted.clone(),
             ice_nominated: ice_nominated.clone(),
+            ice_generation: ice_generation.clone(),
             ice_last_check: ice_last_check.clone(),
             userspace_dropped: DashMap::new(),
             ice_validated: ice_validated.clone(),
@@ -596,6 +600,7 @@ impl XdpDatapath {
                         ice_agents,
                         adopted: ice_adopted,
                         nominated: ice_nominated,
+                        generation: ice_generation,
                         last_check: ice_last_check,
                         validated: ice_validated,
                     },
@@ -1031,14 +1036,17 @@ fn datapath_loop(
             // reach the kernel relay), and it belongs to the agent — never to the media consumer,
             // which would see a connectivity check as if it were a media frame.
             if classify(payload) == PacketClass::Stun {
-                match ice.classify(endpoint, source, payload, arrival) {
-                    StunDisposition::Consumed { respond, adopt } => {
+                // The kernel flow write and the publication happen inside the classification, under
+                // the lock a restart takes, so a source of an earlier session never lands in a new one.
+                let disposition =
+                    ice.classify_with(endpoint, source, payload, arrival, |adopted| {
+                        adopt_source_in_kernel(&loader, &endpoints, endpoint, adopted);
+                        publish_adopted(&ice.adopted, &ice.validated, endpoint);
+                    });
+                match disposition {
+                    StunDisposition::Consumed { respond, adopt: _ } => {
                         if let Some(response) = respond {
                             stun_responses.push((endpoint, source, response));
-                        }
-                        if let Some(adopted) = adopt {
-                            adopt_source_in_kernel(&loader, &endpoints, endpoint, adopted);
-                            publish_adopted(&ice.adopted, &ice.validated, endpoint);
                         }
                         continue;
                     }
@@ -1321,6 +1329,7 @@ impl Datapath for XdpDatapath {
         self.inner.userspace_dropped.remove(&endpoint);
         self.inner.ice_adopted.remove(&endpoint);
         self.inner.ice_nominated.remove(&endpoint);
+        self.inner.ice_generation.remove(&endpoint);
         self.inner.ice_last_check.remove(&endpoint);
         self.inner.ice_validated.remove(&endpoint);
     }
@@ -1442,29 +1451,20 @@ impl Datapath for XdpDatapath {
     }
 
     fn set_ice(&self, endpoint: EndpointId, config: Option<IceConfig>) {
-        match config {
-            Some(config) => {
-                // RFC 8445 §9.1.1.1: new credentials are a new ICE session, so the old session's
-                // nomination no longer orders the new one's. The adopted source stays: media
-                // continues on the old pair until the new session nominates one (§9.3).
-                let restarted = self
-                    .inner
-                    .ice
-                    .get(&endpoint)
-                    .is_some_and(|previous| previous.local_ufrag != config.local_ufrag);
-                if restarted {
-                    self.inner.ice_nominated.remove(&endpoint);
-                }
-                self.inner.ice.insert(endpoint, config);
-            }
-            None => {
-                self.inner.ice.remove(&endpoint);
-                self.inner.ice_nominated.remove(&endpoint);
-                self.inner.ice_agents.remove(&endpoint);
-                self.inner.ice_adopted.remove(&endpoint);
-                self.inner.ice_last_check.remove(&endpoint);
-                self.inner.ice_validated.remove(&endpoint);
-            }
+        let cleared = config.is_none();
+        let inner = &self.inner;
+        ice_demux::swap_credentials(
+            &inner.ice,
+            &inner.ice_nominated,
+            &inner.ice_generation,
+            endpoint,
+            config,
+        );
+        if cleared {
+            self.inner.ice_agents.remove(&endpoint);
+            self.inner.ice_adopted.remove(&endpoint);
+            self.inner.ice_last_check.remove(&endpoint);
+            self.inner.ice_validated.remove(&endpoint);
         }
         // Flip the kernel flow's ICE byte. That is what makes the classifier redirect STUN here
         // instead of dropping it, and gate media on the adopted source instead of the signalled one —
@@ -1493,6 +1493,26 @@ impl Datapath for XdpDatapath {
         // the *media* latch and on a non-ICE flow would hand back a blind-latched source as though a
         // check had authenticated it.
         self.inner.ice_adopted.get(&endpoint).map(|entry| *entry)
+    }
+
+    fn ice_generation(&self, endpoint: EndpointId) -> u64 {
+        ice_demux::session_generation(&self.inner.ice_generation, endpoint)
+    }
+
+    fn adopt_source_in_session(
+        &self,
+        endpoint: EndpointId,
+        source: SocketAddr,
+        generation: u64,
+    ) -> bool {
+        let inner = &self.inner;
+        ice_demux::adopt_in_session(
+            (&inner.ice, &inner.ice_nominated),
+            &inner.ice_generation,
+            endpoint,
+            generation,
+            || self.adopt_source(endpoint, source),
+        )
     }
 
     fn adopt_source(&self, endpoint: EndpointId, source: SocketAddr) {
@@ -1895,6 +1915,7 @@ mod tests {
     fn demux() -> IceDemux {
         IceDemux {
             nominated: Arc::new(DashMap::new()),
+            generation: Arc::new(DashMap::new()),
             ice: Arc::new(DashMap::new()),
             ice_agents: Arc::new(DashMap::new()),
             adopted: Arc::new(DashMap::new()),
@@ -1938,6 +1959,73 @@ mod tests {
 
     fn source_at(last_octet: u8) -> SocketAddr {
         SocketAddr::from(([198, 51, 100, last_octet], 5000))
+    }
+
+    #[test]
+    fn a_check_validated_under_old_credentials_is_not_committed_into_a_restarted_session() {
+        // The thread validated a check, and the restart's credentials landed before it committed.
+        let demux = demux();
+        let old = ice_config();
+        let swap = |config: &IceConfig| {
+            ice_demux::swap_credentials(
+                &demux.ice,
+                &demux.nominated,
+                &demux.generation,
+                ICE_ENDPOINT,
+                Some(config.clone()),
+            );
+        };
+        swap(&old);
+        let session = ice_demux::session_generation(&demux.generation, ICE_ENDPOINT);
+        let restarted = IceConfig {
+            local_ufrag: format!("{}2", old.local_ufrag),
+            local_pwd: old.local_pwd.clone(),
+        };
+        swap(&restarted);
+
+        let mut written = Vec::new();
+        assert!(
+            !demux.commit_nomination(ICE_ENDPOINT, (peer(), 900), session, |source| {
+                written.push(source)
+            }),
+            "a check of the old session selects nothing in the new one"
+        );
+        assert!(written.is_empty(), "and writes nothing to the kernel");
+        assert_eq!(demux.adopted.get(&ICE_ENDPOINT).map(|entry| *entry), None);
+        assert_eq!(
+            demux.nominated.get(&ICE_ENDPOINT).map(|entry| *entry),
+            None,
+            "nor does it set the priority later nominations are ordered by"
+        );
+        let current = ice_demux::session_generation(&demux.generation, ICE_ENDPOINT);
+        assert!(
+            demux.commit_nomination(ICE_ENDPOINT, (peer(), 100), current, |source| {
+                written.push(source)
+            }),
+            "the current session commits, at a lower priority than the stale check had"
+        );
+        assert_eq!(
+            written,
+            vec![peer()],
+            "the kernel write is made once, in the commit"
+        );
+
+        // A, then B, then A again: equal credentials, but not the same session.
+        swap(&restarted);
+        swap(&old);
+        swap(&restarted);
+        assert!(
+            !demux.commit_nomination(ICE_ENDPOINT, (source_at(9), 900), current, |_| {}),
+            "a check of an earlier session does not commit into its namesake"
+        );
+        // A full agent's selection of that session is refused the same way.
+        assert!(!ice_demux::adopt_in_session(
+            (&demux.ice, &demux.nominated),
+            &demux.generation,
+            ICE_ENDPOINT,
+            current,
+            || panic!("a stale selection must not be adopted"),
+        ));
     }
 
     #[test]

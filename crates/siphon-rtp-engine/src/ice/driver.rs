@@ -524,6 +524,10 @@ pub enum AgentOutcome {
         call_id: String,
         /// The peer transport address media must use.
         remote: SocketAddr,
+        /// The datapath's ICE session generation the agent was started under
+        /// ([`siphon_rtp_datapath::Datapath::ice_generation`]): an outcome queued before a restart
+        /// carries the old one, and the datapath refuses to adopt it.
+        session: u64,
     },
     /// A datagram from this endpoint's TURN server (RFC 5766), not from an ICE peer. The allocation
     /// shares the endpoint's 5-tuple with the checks, so the two are told apart by source: only the
@@ -602,6 +606,8 @@ struct AgentEntry {
     agent: IceAgent,
     /// Whether a `Selected` outcome has already been reported (so it is reported exactly once).
     announced: bool,
+    /// The datapath ICE session this agent runs in, carried on its `Selected` outcome.
+    session: u64,
     /// The TURN server this endpoint relays through, when it gathered a relayed candidate. Traffic
     /// from this address is the allocation's, not a peer's.
     turn_server: Option<SocketAddr>,
@@ -678,6 +684,7 @@ impl AgentSupervisor {
         local: SocketAddr,
         config: AgentConfig,
         now_ms: u64,
+        session: u64,
     ) {
         let local = config
             .local_candidates
@@ -700,6 +707,7 @@ impl AgentSupervisor {
                 local,
                 agent: IceAgent::new(config, now_ms),
                 announced: false,
+                session,
                 turn_server,
             },
         );
@@ -1037,6 +1045,7 @@ impl AgentSupervisor {
                             endpoint,
                             call_id: entry.call_id.clone(),
                             remote,
+                            session: entry.session,
                         });
                     }
                 }
@@ -1108,6 +1117,7 @@ mod agent_supervisor_tests {
             "call",
             bound,
             agent_config(advertised, "ENGINE", peer_address, "PEER", false),
+            0,
             0,
         );
         // The peer, controlling, probes the advertised address.

@@ -398,31 +398,6 @@ pub fn nomination_supersedes(current: Option<u32>, candidate: u32) -> bool {
     current.is_none_or(|selected| candidate >= selected)
 }
 
-/// Record a nomination of PRIORITY `candidate` in `nominated` when it [`nomination_supersedes`] the one
-/// held for `endpoint`, and say whether it did, so the caller moves the path only for the pair that wins
-/// (RFC 8445 §8.1.1). The same decision the responder takes on a nominating check, for the engine to
-/// take when it adopts a source on the strength of one.
-#[must_use]
-pub fn record_nomination(
-    nominated: &dashmap::DashMap<EndpointId, u32>,
-    endpoint: EndpointId,
-    candidate: u32,
-) -> bool {
-    match nominated.entry(endpoint) {
-        dashmap::mapref::entry::Entry::Occupied(mut held) => {
-            let supersedes = nomination_supersedes(Some(*held.get()), candidate);
-            if supersedes {
-                held.insert(candidate);
-            }
-            supersedes
-        }
-        dashmap::mapref::entry::Entry::Vacant(vacant) => {
-            vacant.insert(candidate);
-            true
-        }
-    }
-}
-
 /// The ice-lite STUN responder (RFC 8445 §7.3, RFC 5389), as a pure function of the datagram and the
 /// endpoint's credentials — no socket, no state.
 ///
@@ -827,6 +802,36 @@ pub trait Datapath: Send + Sync {
     /// backend that keeps no nomination state.
     fn adopt_nominated_source(&self, endpoint: EndpointId, source: SocketAddr, _priority: u32) {
         self.adopt_source(endpoint, source);
+    }
+
+    /// The endpoint's ICE session generation: it changes whenever the endpoint's responder
+    /// credentials do (an ICE restart, RFC 8445 §9.1.1.1, or the credentials being cleared), and
+    /// never repeats, so a pair selected under one session can be told from one selected under
+    /// another even if the credentials come back to what they were. `0` for a backend with no ICE
+    /// support, or an endpoint that never had any.
+    fn ice_generation(&self, _endpoint: EndpointId) -> u64 {
+        0
+    }
+
+    /// [`adopt_source`](Self::adopt_source) for a selection made under session `generation` (read
+    /// with [`ice_generation`](Self::ice_generation) when the agent was started), refused when the
+    /// endpoint has moved on to another session since. An agent's selection can sit in a queue
+    /// while a restart lands, and adopting it afterwards would put the old session's pair on the new
+    /// one. Returns whether the source was adopted.
+    ///
+    /// The default checks and adopts in two steps; a backend that can must make them one, as both of
+    /// ours do.
+    fn adopt_source_in_session(
+        &self,
+        endpoint: EndpointId,
+        source: SocketAddr,
+        generation: u64,
+    ) -> bool {
+        if self.ice_generation(endpoint) != generation {
+            return false;
+        }
+        self.adopt_source(endpoint, source);
+        true
     }
 
     /// Follow the source ICE validates for `endpoint`: the push side of

@@ -439,8 +439,17 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
     Its pipeline starts with the layer-2 gate open (the datapath's layer-4 gate admits only the
     validated pair) and its egress **held**: comfort noise, prompts and echo go nowhere until the
     agent selects, then to the selected pair, never to the signalled `c=` (§12). The selection
-    narrows the pipeline's own gate to the pair as well. Without `--ice-full` the answer strips ICE
-    (RFC 8839 §5.1) instead of echoing the caller's credentials back with no agent behind them.
+    narrows the pipeline's own gate to the pair as well. Without `--ice-full` the **ice-lite responder**
+    serves the leg: the answer carries `a=ice-lite` with the engine's credentials and host candidates,
+    the endpoint is armed with `Datapath::set_ice`, and `answer_local/ice_lite.rs` follows
+    `Datapath::watch_ice_validated`, handing each source a nominating check validates (§7.3.1.5) to the
+    media actor (or, on a `ws_uri` takeover, to the bridge) as the same `ice_selected` a full agent's
+    selection is. The leg is `Redirect`, so the datapath's latch gates nothing on egress: the egress
+    follows the published source instead, held until the first one (§12) and re-pointed by a later
+    nomination (§12.1.1, an ICE restart included). Ingress stays gated at layer 4 to that same source.
+    A DTLS-SRTP caller's handshake follows it through `DtlsCallPlan::ice_validated`. A hand-over of the leg between the pipeline and a bridge (`attach_ws_bridge`, `detach_ws_bridge`) builds the new owner withheld on an ice-lite leg exactly as on a full-agent one (`Engine::runs_ice`), and a fresh follower replays the validated source to it. A re-offer with new credentials is an ICE restart (RFC 8445 §9.1.1.1): the new credentials are installed on the responder, so the old ones validate nothing, the old nomination order is cleared, and the validated source stays in use until the new session nominates one (§9.3); unchanged credentials keep everything. A refused selection (a full mailbox) is retried with a growing wait for as long as the leg lives, only an endpoint with no owner for several seconds ends the follower. An ICE offer with
+    no credentials is declined on a local leg (RFC 8839 §5.1) and refused on a takeover leg
+    (`ws-takeover-ice-unsupported`); `ICE=remove` strips it. Tests: `tests/ice_lite_local.rs`.
     Enforcement: `MediaCall::{with_egress_awaiting_ice, ice_selected}`, `SourcePosture::Ice`,
     `MediaRegistry::ice_selected` from the sweep's `Selected` arm.
   - **A failed checklist tears the call down** (§8.1.2, CDR reason `ice_failed`): if no pair works,
@@ -2120,7 +2129,7 @@ old path.
   | **SDES** offerer, no `ws_uri` (single-leg IVR/echo/voicemail) | `answer_local` | terminated on the single-leg media pipeline — the engine answers its own `a=crypto` and holds the `SecureLeg` |
   | **DTLS** offerer, no `ws_uri` (single-leg IVR/echo/voicemail) | `answer_local` | terminated on the single-leg media pipeline — the handshake runs in front of the endpoint (held for the ICE selection when an agent runs) and keys both directions, which send nothing until then |
   | `RTP/SAVP` with no usable `a=crypto`; `UDP/TLS/RTP/SAVPF` with no `a=fingerprint`; no engine certificate | `answer_local` | `ws-takeover-unkeyable` |
-  | ICE offerer with no full agent available | `answer_local` | `ws-takeover-ice-unsupported` |
+  | ICE offer with no credentials to serve (`ICE=force` on a plain offer) | `answer_local` | `ws-takeover-ice-unsupported` |
 
   The class of bug being closed is "accepted silently", not "DTLS specifically": every one of these
   used to return `ok` on a call whose media went nowhere.

@@ -1148,6 +1148,9 @@ pub struct Engine<D: Datapath> {
     /// an ICE seat has one, and it is aborted wherever the seat is dropped (leave, ICE failure, idle
     /// reap), so it never outlives the participant.
     seat_ice_followers: DashMap<EndpointId, tokio::task::JoinHandle<()>>,
+    /// Per single-leg ice-lite endpoint, the turn its followers take their deliveries in: the number
+    /// of the follower currently entitled to deliver (`answer_local/ice_lite.rs`).
+    lite_follow_turns: DashMap<EndpointId, Arc<std::sync::Mutex<u64>>>,
     /// Conference seats the engine offered (`conference_offer`) and the participant has not yet
     /// answered, by room and from-tag. Each holds one endpoint until it is answered, left or expired.
     pending_seats: DashMap<(String, String), dial_out::PendingSeat>,
