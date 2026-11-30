@@ -75,6 +75,7 @@ mod forward_video;
 mod forward_video_webrtc;
 mod full_ice_roles;
 mod ice_force_plain_caller;
+mod ice_lite_local;
 mod joined_seat_owner;
 mod local_origin;
 mod multi_source_recording;
@@ -8048,11 +8049,11 @@ async fn answer_local_runs_ice_on_the_local_pipeline() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn answer_local_strips_ice_when_the_engine_runs_no_agent() {
-    // Without `--ice-full` there is nothing to answer ICE with. Echoing the caller's candidates back,
-    // or inventing credentials no agent will answer checks for, would leave a WebRTC caller waiting
-    // for a pair that never completes; stripping ICE falls back to plain RTP on the `c=` address
-    // (RFC 8839 §5.1), which the source gate then anchors as usual.
+async fn answer_local_strips_ice_on_ice_remove() {
+    // `ICE=remove` takes ICE off the leg: echoing the caller's candidates back would leave a WebRTC
+    // caller waiting for a pair that never completes, so ICE is stripped and the leg runs plain RTP
+    // on the `c=` address (RFC 8839 §5.1), which the source gate then anchors as usual. (Without
+    // the directive the ice-lite responder serves the caller: see `ice_lite_local`.)
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let (_phone_a, addr_a) = phone().await;
     let result = engine
@@ -8062,7 +8063,10 @@ async fn answer_local_strips_ice_when_the_engine_runs_no_agent() {
                 call_id: "ice-none".into(),
                 from_tag: "tag-a".into(),
                 sdp: ice_offer_with_candidate(addr_a),
-                profile: Default::default(),
+                profile: ProfileFlags {
+                    ice: Some("remove".into()),
+                    ..Default::default()
+                },
             },
         )
         .await;
@@ -8070,7 +8074,7 @@ async fn answer_local_strips_ice_when_the_engine_runs_no_agent() {
     let answer = sdp::parse(&text).expect("answer sdp");
     assert!(
         answer.ice_ufrag.is_none(),
-        "no credentials without an agent: {text}"
+        "no credentials on a leg without ICE: {text}"
     );
     assert!(answer.candidates.is_empty(), "no candidates either: {text}");
     assert!(
@@ -8149,11 +8153,10 @@ async fn answer_local_refuses_a_secure_takeover_it_cannot_key() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn answer_local_refuses_a_ws_takeover_on_an_ice_offerer_without_the_full_agent() {
-    // A takeover leg's egress belongs to the bridge's drain task, and only the full RFC 8445
-    // agent's selection re-points it. The ice-lite responder adopts into the datapath's own latch,
-    // which gates a `Forward` rule — and a takeover leg is `Redirect`, so that gate never runs.
-    // Refuse rather than ship a leg that is open at layer 2 and deaf at layer 4.
+async fn answer_local_refuses_a_ws_takeover_forced_onto_ice_without_credentials() {
+    // The ice-lite responder serves an ICE offerer (see `ice_lite_local`), but it authenticates the
+    // peer's checks against the credentials the offer carries. `ICE=force` on an offer that carries
+    // none leaves a leg no peer could ever validate, so it is refused rather than left deaf.
     let (ws_uri, _frames, _downlink) = takeover_ws_server().await;
     let engine = Engine::new(UdpLoopbackDatapath::new()); // no `--ice-full`
     let (_phone_a, addr_a) = phone().await;
@@ -8163,9 +8166,10 @@ async fn answer_local_refuses_a_ws_takeover_on_an_ice_offerer_without_the_full_a
             Command::AnswerLocal {
                 call_id: "al-ice-lite".into(),
                 from_tag: "tag-a".into(),
-                sdp: ice_offer_with_candidate(addr_a),
+                sdp: nated_offer_sdp(&addr_a.ip().to_string(), addr_a.port()),
                 profile: ProfileFlags {
                     ws_uri: Some(ws_uri.clone()),
+                    ice: Some("force".into()),
                     ..Default::default()
                 },
             },
@@ -8173,7 +8177,7 @@ async fn answer_local_refuses_a_ws_takeover_on_an_ice_offerer_without_the_full_a
         .await;
     match result {
         CmdResult::Error { reason } => assert!(
-            reason.contains("ws-takeover-ice-unsupported"),
+            reason.contains("ws-takeover-ice-unsupported") && reason.contains("credentials"),
             "the refusal must name the reason, got: {reason}"
         ),
         other => panic!("expected a refusal, got {other:?}"),

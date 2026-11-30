@@ -64,7 +64,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return Err("call no longer exists".to_string());
         };
         let (near_secure, sdes_keyed) = secure;
-        let has_ice = self.runs_ice_agent(caller);
+        let has_ice = self.runs_ice(caller);
         // A DTLS leg's key lives with the bridge that ran its handshake, not on the call.
         let dtls = self.dtls_bridge().owns(caller);
         let keyed = sdes_keyed || (dtls && self.dtls_bridge().is_keyed(caller));
@@ -234,6 +234,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             if let Some(remote) = self.datapath.ice_validated_source(caller) {
                 self.ws.ice_selected(caller, remote);
             }
+            // As on a detach: an ice-lite leg's new owner is told by a follower that replays.
+            self.follow_single_leg_ice(caller);
         }
         if let Some(mut call) = self.calls.get_mut(call_id) {
             // The WS server is the far side now, as on a negotiated takeover.
@@ -280,7 +282,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let endpoint = self
             .owned_call_internal(call_id, |call| call.caller_leg().rtp.id)
             .ok_or_else(|| format!("ws-takeover-anchor: {reason}; the call is gone"))?;
-        let has_ice = self.runs_ice_agent(endpoint);
+        let has_ice = self.runs_ice(endpoint);
         if let Some(mut call) = self.calls.get_mut(call_id) {
             // The state `promote_to_processing` builds a single-leg anchor from: no far codec (a
             // far codec selects its two-leg branch) and a passthrough pipeline to promote.
@@ -344,10 +346,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 (call.is_single_leg(), call.caller_leg().rtp.id)
             })
             .ok_or_else(|| "call no longer exists".to_string())?;
-        // Asked of the agent supervisor, not of `call.ice`: `answer_local` arms the agent without
-        // recording credentials on the call, which is how a detach of an ICE leg once went through
-        // unnoticed and aimed the pipeline at the signalled `c=`.
-        let has_ice = self.runs_ice_agent(endpoint);
+        // Asked of the leg's ICE state (agent or ice-lite responder), not of `call.ice`:
+        // `answer_local` once armed the agent without recording credentials on the call, which is how
+        // a detach of an ICE leg went through unnoticed and aimed the pipeline at the signalled `c=`.
+        let has_ice = self.runs_ice(endpoint);
         if !single_leg {
             return Err(
                 "ws-bridge-negotiated-two-leg: this bridge was negotiated on a two-leg call, which \
@@ -524,18 +526,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
     }
 
-    /// Whether an RFC 8445 agent owns `endpoint`'s transport.
-    pub(super) fn runs_ice_agent(&self, endpoint: siphon_rtp_datapath::EndpointId) -> bool {
-        self.ice_agents
-            .as_ref()
-            .is_some_and(|agents| agents.runs(endpoint))
-    }
-
     /// Tell the pipeline on `endpoint` the pair its RFC 8445 agent has already selected, if any. A
     /// selection that lands later reaches it through the sweep, like any other.
     pub(super) fn follow_ice_selection(&self, endpoint: siphon_rtp_datapath::EndpointId) {
         if let Some(remote) = self.datapath.ice_validated_source(endpoint) {
             self.media.ice_selected(endpoint, remote);
         }
+        // An ice-lite leg has no agent whose selection the sweep would carry to the new owner: a
+        // fresh follower replays the validated source to it, and goes on to follow the next.
+        self.follow_single_leg_ice(endpoint);
     }
 }

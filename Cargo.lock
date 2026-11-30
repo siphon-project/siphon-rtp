@@ -2352,10 +2352,15 @@ dependencies = [
  "serde",
  "serde_json",
  "siphon-rtp",
+ "siphon-rtp-codec",
  "siphon-rtp-datapath",
+ "siphon-rtp-dtls",
  "siphon-rtp-proto",
+ "siphon-rtp-srtp",
  "siphon-rtp-stun",
  "thiserror 2.0.21",
+ "tikv-jemalloc-ctl",
+ "tikv-jemallocator",
  "tokio",
 ]
 

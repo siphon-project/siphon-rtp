@@ -718,3 +718,80 @@ async fn an_early_nomination_under_rotated_credentials_is_not_adopted() {
         }
     }
 }
+
+/// What a Redirect leg's follower sees (`Datapath::watch_ice_validated`, the signal the ice-lite leg's
+/// egress follows, RFC 8445 §12.1.1): a source nominated before the answer is published only once the
+/// answer has installed the session, the single nomination path then orders it by PRIORITY (§8.1.1),
+/// and a stranger's check never reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_follower_sees_an_early_nomination_only_at_the_answer_and_only_in_priority_order() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let (phone_a, addr_a) = phone().await;
+    let (_phone_b, addr_b) = phone().await;
+    let (stranger, _) = phone().await;
+    let (first, first_addr) = phone().await;
+    let (lower, _) = phone().await;
+    let (higher, higher_addr) = phone().await;
+    let far = offer_ice(&engine, "early-follow", addr_a).await;
+    let far_endpoint = far_rtp(&engine, "early-follow");
+    let mut follower = engine
+        .datapath()
+        .watch_ice_validated(far_endpoint)
+        .expect("the offer armed ICE on the far leg");
+
+    // A stranger signs with a password it cannot know: unanswered, never published.
+    let forged = siphon_rtp_stun::client::binding_request_ice(
+        &[20; 12],
+        &format!("{}:{B_UFRAG}", far.ice_ufrag.clone().expect("ufrag")),
+        b"not-the-engine-password",
+        9_000,
+        siphon_rtp_stun::client::IceRole::Controlling(1),
+        true,
+    );
+    stranger
+        .send_to(&forged, far.remote_rtp)
+        .await
+        .expect("forged check");
+    // The browser's own nominating check, before its answer reaches the controller.
+    check_with_priority(&engine, &first, &far, B_UFRAG, true, 21, 2_000).await;
+    settle_then_drive(&engine).await;
+    assert!(
+        response_to(&first).await.is_some(),
+        "answered before the answer"
+    );
+    assert_eq!(
+        *follower.borrow_and_update(),
+        None,
+        "nothing is published to a follower before the answer"
+    );
+    assert!(no_datagram(&phone_a).await, "and nothing is sent anywhere");
+
+    answer(&engine, "early-follow", browser_ice_answer(addr_b)).await;
+    // The answer installs the leg's own session, which ends the offer-time one: a leg's follower
+    // subscribes after it, and replays what was nominated.
+    let mut follower = engine
+        .datapath()
+        .watch_ice_validated(far_endpoint)
+        .expect("the answer's session runs ICE");
+    assert_eq!(
+        *follower.borrow_and_update(),
+        Some(first_addr),
+        "the answer publishes the source whose check claimed it"
+    );
+
+    // A later nomination of a lower PRIORITY moves nothing and so wakes nobody.
+    check_with_priority(&engine, &lower, &far, B_UFRAG, true, 22, 1_000).await;
+    assert!(
+        response_to(&lower).await.is_some(),
+        "answered like any check"
+    );
+    assert_eq!(*follower.borrow_and_update(), Some(first_addr));
+    // A higher one is the lite responder's own commit and moves the follower.
+    check_with_priority(&engine, &higher, &far, B_UFRAG, true, 23, 3_000).await;
+    assert!(response_to(&higher).await.is_some());
+    assert_eq!(*follower.borrow_and_update(), Some(higher_addr));
+    assert_ne!(
+        engine.datapath().ice_validated_source(far_endpoint),
+        Some(first_addr)
+    );
+}

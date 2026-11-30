@@ -71,7 +71,7 @@ a takeover call has no B. So the verb decides what a takeover can carry:
 | Caller's `m=audio` | `offer` + `answer` | `answer_local` |
 |---|---|---|
 | `RTP/AVP` (plaintext) | supported | supported |
-| `RTP/AVP` + ICE | refused (`ws-takeover-ice-offerer`) | supported with `--ice-full`; refused otherwise (`ws-takeover-ice-unsupported`) |
+| `RTP/AVP` + ICE | refused (`ws-takeover-ice-offerer`) | supported: the full agent under `--ice-full`, the ICE-lite responder otherwise; refused (`ws-takeover-ice-unsupported`) only when the offer carries no ICE credentials (`ICE=force` on a plain offer) |
 | `RTP/SAVP` + `a=crypto` (SDES-SRTP, RFC 4568) | refused (`ws-takeover-secure-offerer`) | supported |
 | `UDP/TLS/RTP/SAVPF` (DTLS-SRTP, RFC 5764) | refused (`ws-takeover-secure-offerer`) | supported |
 
@@ -87,14 +87,17 @@ sending it. It is fail-closed: while a DTLS handshake is still running, or if a 
 authentication, the frame is dropped — the downlink is never emitted in the clear toward a peer
 that negotiated encryption. Two further consequences on a secure takeover:
 
-- `ICE=remove` is the escape hatch when you want a takeover on an ICE offerer without running the
-  full agent: the caller's ICE is stripped and the leg falls back to the signalled address.
+- A browser behind NAT needs nothing extra: without `--ice-full` the ICE-lite responder answers the
+  caller's checks, and the bridge sends nothing until a nominating check (`USE-CANDIDATE`, RFC 8445
+  §7.3.1.5) validates a source, then sends the downlink there (§12.1.1) and follows a later
+  nomination. `ICE=remove` still strips the caller's ICE and runs the leg on the signalled address.
 - An **SDES-SRTP** caller with no `ws_uri` is terminated by `answer_local` on the single-leg media
   pipeline: the engine answers its own `a=crypto` and holds the `SecureLeg`, so an IVR, announcement,
   echo test or voicemail box works for a secure caller directly.
 - A **DTLS-SRTP** caller with no `ws_uri` is terminated the same way: the handshake runs in front of
-  the single-leg pipeline and keys it, and nothing is sent toward the caller until it has. With
-  `--ice-full` the leg runs the agent too, and the pipeline sends only to the selected pair.
+  the single-leg pipeline and keys it, and nothing is sent toward the caller until it has. An ICE
+  caller is served on the leg too (the full agent under `--ice-full`, the ICE-lite responder
+  otherwise), and the handshake and the pipeline's egress go only to the pair ICE chose.
 
 ## The WebSocket wire
 

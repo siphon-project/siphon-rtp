@@ -1142,7 +1142,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         IceAgentMode::ForwardOnly,
                         agents.events(),
                     );
-                    agents.register(endpoint, call_id, local_addr, agent_config, 0);
+                    let session = self.datapath.ice_generation(endpoint);
+                    agents.register(endpoint, call_id, local_addr, agent_config, 0, session);
                     agent_endpoints.push(endpoint);
                 }
             }
