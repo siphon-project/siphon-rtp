@@ -847,6 +847,18 @@ fn series_value(engine: &Engine<UdpLoopbackDatapath>, series: &str) -> u64 {
         .expect("number")
 }
 
+/// `series` once it reaches `expected`, or its value after about a second. The relay counts a
+/// packet only after its send succeeded, so the receiver can hold the packet before the count lands.
+async fn settled_series(engine: &Engine<UdpLoopbackDatapath>, series: &str, expected: u64) -> u64 {
+    for _ in 0..100 {
+        if series_value(engine, series) == expected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    series_value(engine, series)
+}
+
 /// A UDP socket on `127.0.0.2`, the stand-in for another cluster node's media.
 async fn cluster_node() -> (UdpSocket, SocketAddr) {
     let socket = UdpSocket::bind(("127.0.0.2", 0)).await.expect("bind");
@@ -897,17 +909,21 @@ async fn a_cluster_peer_in_range_is_reached_both_ways_over_indications_and_a_cha
     );
     assert_eq!(peer_denied(&rig.engine), 0);
     assert_eq!(
-        series_value(
+        settled_series(
             &rig.engine,
-            "siphon_rtp_turn_cluster_relayed_packets_total{direction=\"to_peer\"}"
-        ),
+            "siphon_rtp_turn_cluster_relayed_packets_total{direction=\"to_peer\"}",
+            2
+        )
+        .await,
         2
     );
     assert_eq!(
-        series_value(
+        settled_series(
             &rig.engine,
-            "siphon_rtp_turn_cluster_relayed_packets_total{direction=\"to_client\"}"
-        ),
+            "siphon_rtp_turn_cluster_relayed_packets_total{direction=\"to_client\"}",
+            2
+        )
+        .await,
         2
     );
 }
