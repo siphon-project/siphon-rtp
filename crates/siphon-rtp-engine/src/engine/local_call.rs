@@ -68,7 +68,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     pub(super) fn register_local_call(&self, spec: LocalCallSpec<'_>) {
         let (client, call_id) = (spec.client, spec.call_id);
         let call = self.new_local_call(spec);
-        self.calls.insert(call_id.to_string(), call);
+        self.calls.insert(call_id.to_string(), Box::new(call));
         self.index_new_call(call_id, client);
     }
 

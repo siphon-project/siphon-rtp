@@ -50,6 +50,7 @@ mod actor_reply;
 mod answer_local_sprop;
 mod answer_local_video;
 mod call_floor;
+mod call_table;
 mod call_video;
 mod call_video_dtls;
 mod call_video_secure;

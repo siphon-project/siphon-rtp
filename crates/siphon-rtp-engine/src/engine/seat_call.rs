@@ -99,7 +99,7 @@ struct TakenOver {
 /// Clears a call's `seating` flag however the move ends, so a refused or failed seat never leaves the
 /// call locked against the next command.
 struct SeatingGuard<'a> {
-    calls: &'a dashmap::DashMap<String, super::Call>,
+    calls: &'a dashmap::DashMap<String, Box<super::Call>>,
     key: String,
 }
 
