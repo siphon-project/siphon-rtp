@@ -37,6 +37,7 @@ pub const BINDING_SUCCESS: u16 = 0x0101;
 const ATTR_USERNAME: u16 = 0x0006;
 const ATTR_MESSAGE_INTEGRITY: u16 = 0x0008;
 const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
+const ATTR_MESSAGE_INTEGRITY_SHA256: u16 = 0x001C;
 const ATTR_FINGERPRINT: u16 = 0x8028;
 
 /// XOR applied to the CRC-32 for the `FINGERPRINT` attribute (RFC 5389 §15.5).
@@ -54,6 +55,9 @@ pub enum StunError {
     /// An attribute (or the declared message length) overran the buffer.
     #[error("STUN attribute length overruns the message")]
     BadLength,
+    /// A FINGERPRINT attribute is present but its CRC-32 does not match (RFC 8489 §14.7).
+    #[error("STUN FINGERPRINT does not match the message")]
+    BadFingerprint,
 }
 
 /// A parsed STUN message: its type, transaction id, and raw attributes (type, value).
@@ -63,7 +67,8 @@ pub struct StunMessage {
     pub message_type: u16,
     /// The 96-bit transaction id.
     pub transaction_id: [u8; 12],
-    /// Attributes in wire order, as `(type, value)` (padding stripped).
+    /// Attributes in wire order, as `(type, value)` (padding stripped). Attributes the RFC 8489
+    /// §14.5 / §14.7 rules say to ignore (after MESSAGE-INTEGRITY / FINGERPRINT) are never present.
     pub attributes: Vec<(u16, Vec<u8>)>,
 }
 
@@ -99,7 +104,36 @@ impl StunMessage {
     }
 }
 
-/// Parse a STUN message. Validates the cookie and that every attribute fits the declared length;
+/// Whether the FINGERPRINT attribute at `attr_offset` carries the CRC-32 of the bytes before it
+/// (RFC 8489 §14.7: length field adjusted to end at the FINGERPRINT, XOR `0x5354554e`).
+fn fingerprint_matches(data: &[u8], attr_offset: usize) -> bool {
+    let mut prefix = data[..attr_offset].to_vec();
+    set_length(&mut prefix, attr_offset - HEADER_LEN + 8);
+    let expected = (crc32(&prefix) ^ FINGERPRINT_XOR).to_be_bytes();
+    data.get(attr_offset + 4..attr_offset + 8) == Some(&expected[..])
+}
+
+/// Offset of the MESSAGE-INTEGRITY attribute that counts, found by the same boundary rules as
+/// [`parse`]: the first MESSAGE-INTEGRITY, provided no MESSAGE-INTEGRITY-SHA256 or FINGERPRINT
+/// precedes it (RFC 8489 §14.5: anything after those is ignored). Shared by the verifier so it never
+/// authenticates an attribute the parser would not expose.
+fn integrity_offset(raw: &[u8], end: usize) -> Option<usize> {
+    let mut offset = HEADER_LEN;
+    while offset + 4 <= end {
+        let attr_type = u16::from_be_bytes([raw[offset], raw[offset + 1]]);
+        let attr_len = u16::from_be_bytes([raw[offset + 2], raw[offset + 3]]) as usize;
+        match attr_type {
+            ATTR_MESSAGE_INTEGRITY => return Some(offset),
+            ATTR_MESSAGE_INTEGRITY_SHA256 | ATTR_FINGERPRINT => return None,
+            _ => {}
+        }
+        offset = offset + 4 + attr_len + padding(attr_len);
+    }
+    None
+}
+
+/// Parse a STUN message. Validates the cookie, that every attribute fits the declared length, and a
+/// present FINGERPRINT's CRC-32 (RFC 8489 §14.7);
 /// never panics on malformed input.
 pub fn parse(data: &[u8]) -> Result<StunMessage, StunError> {
     if data.len() < HEADER_LEN {
@@ -119,6 +153,7 @@ pub fn parse(data: &[u8]) -> Result<StunMessage, StunError> {
     transaction_id.copy_from_slice(&data[8..20]);
 
     let mut attributes = Vec::new();
+    let mut integrity_seen = false;
     let mut offset = HEADER_LEN;
     while offset + 4 <= end {
         let attr_type = u16::from_be_bytes([data[offset], data[offset + 1]]);
@@ -128,8 +163,32 @@ pub fn parse(data: &[u8]) -> Result<StunMessage, StunError> {
         if value_end > end {
             return Err(StunError::BadLength);
         }
-        attributes.push((attr_type, data[value_start..value_end].to_vec()));
         offset = value_end + padding(attr_len);
+        // RFC 8489 §14.5: "agents MUST ignore all other attributes that follow MESSAGE-INTEGRITY,
+        // with the exception of the MESSAGE-INTEGRITY-SHA256 and FINGERPRINT attributes" — the HMAC
+        // covers only the bytes up to MESSAGE-INTEGRITY, so anything after it is unauthenticated
+        // and an on-path attacker could splice e.g. USE-CANDIDATE onto a captured check. Dropped
+        // silently (ignored, not rejected), so no consumer can read them.
+        if integrity_seen
+            && attr_type != ATTR_MESSAGE_INTEGRITY_SHA256
+            && attr_type != ATTR_FINGERPRINT
+        {
+            continue;
+        }
+        attributes.push((attr_type, data[value_start..value_end].to_vec()));
+        if attr_type == ATTR_MESSAGE_INTEGRITY || attr_type == ATTR_MESSAGE_INTEGRITY_SHA256 {
+            integrity_seen = true;
+        }
+        // RFC 8489 §14.7: FINGERPRINT MUST be the last attribute; whatever follows is ignored.
+        if attr_type == ATTR_FINGERPRINT {
+            // RFC 8489 §14.7: the CRC-32 covers the message up to the attribute, with the header
+            // length counting FINGERPRINT itself; a mismatch means a corrupted or tampered message.
+            let attr_offset = value_start - 4;
+            if attr_len != 4 || !fingerprint_matches(data, attr_offset) {
+                return Err(StunError::BadFingerprint);
+            }
+            break;
+        }
     }
     Ok(StunMessage {
         message_type,
@@ -236,24 +295,19 @@ pub fn verify_message_integrity(raw: &[u8], key: &[u8]) -> bool {
         Some(end) if end <= raw.len() => end,
         _ => return false,
     };
-    let mut offset = HEADER_LEN;
-    while offset + 4 <= end {
-        let attr_type = u16::from_be_bytes([raw[offset], raw[offset + 1]]);
-        let attr_len = u16::from_be_bytes([raw[offset + 2], raw[offset + 3]]) as usize;
-        if attr_type == ATTR_MESSAGE_INTEGRITY {
-            if attr_len != 20 || offset + 4 + 20 > raw.len() {
-                return false;
-            }
-            let provided = &raw[offset + 4..offset + 24];
-            // Recompute over the bytes before the attribute, with the length field rewound to what
-            // it was when the HMAC was taken (covering through MESSAGE-INTEGRITY).
-            let mut prefix = raw[..offset].to_vec();
-            set_length(&mut prefix, offset - HEADER_LEN + 24);
-            return constant_time_eq(provided, &hmac_sha1(key, &prefix));
-        }
-        offset = offset + 4 + attr_len + padding(attr_len);
+    let Some(offset) = integrity_offset(raw, end) else {
+        return false;
+    };
+    let attr_len = u16::from_be_bytes([raw[offset + 2], raw[offset + 3]]) as usize;
+    if attr_len != 20 || offset + 4 + 20 > raw.len() {
+        return false;
     }
-    false
+    let provided = &raw[offset + 4..offset + 24];
+    // Recompute over the bytes before the attribute, with the length field rewound to what it was
+    // when the HMAC was taken (covering through MESSAGE-INTEGRITY, RFC 8489 §14.5).
+    let mut prefix = raw[..offset].to_vec();
+    set_length(&mut prefix, offset - HEADER_LEN + 24);
+    constant_time_eq(provided, &hmac_sha1(key, &prefix))
 }
 
 /// Bytes of zero padding that follow an attribute value of `len` bytes (4-byte alignment).
@@ -668,6 +722,170 @@ mod tests {
         );
         assert!(verify_message_integrity(&vector, RFC5769_PASSWORD));
         assert!(fingerprint_matches(&vector));
+    }
+
+    // --- RFC 8489 §14.5 / §14.7: attributes after MESSAGE-INTEGRITY are ignored -----------------
+
+    const ATTR_PRIORITY_TEST: u16 = 0x0024;
+    const ATTR_USE_CANDIDATE_TEST: u16 = 0x0025;
+    const ATTR_MESSAGE_INTEGRITY_SHA256_TEST: u16 = 0x001C;
+
+    /// Append `attributes` to a finished message and fix the header length, the way an on-path
+    /// attacker splices onto a captured authenticated request.
+    fn splice(mut message: Vec<u8>, attributes: &[(u16, &[u8])]) -> Vec<u8> {
+        for (attr_type, value) in attributes {
+            push_attribute(&mut message, *attr_type, value);
+        }
+        let length = message.len() - HEADER_LEN;
+        set_length(&mut message, length);
+        message
+    }
+
+    fn signed_request_without_fingerprint(key: &[u8]) -> Vec<u8> {
+        MessageBuilder::new(BINDING_REQUEST, &[3u8; 12])
+            .attribute(ATTR_USERNAME, b"local:remote")
+            .finish(Some(key), false)
+    }
+
+    #[test]
+    fn attributes_spliced_after_message_integrity_still_verify_but_are_not_exposed() {
+        let key = b"short-term-password";
+        let forged = splice(
+            signed_request_without_fingerprint(key),
+            &[
+                (ATTR_USE_CANDIDATE_TEST, &[]),
+                (ATTR_PRIORITY_TEST, &u32::MAX.to_be_bytes()),
+            ],
+        );
+        // The attack shape: the HMAC covers only the bytes through MESSAGE-INTEGRITY, so it holds.
+        assert!(verify_message_integrity(&forged, key));
+        let message = parse(&forged).expect("parse");
+        assert_eq!(message.username(), Some("local:remote"));
+        // RFC 8489 §14.5: everything after MESSAGE-INTEGRITY is ignored.
+        assert_eq!(message.attribute(ATTR_USE_CANDIDATE_TEST), None);
+        assert_eq!(message.attribute(ATTR_PRIORITY_TEST), None);
+        assert!(message
+            .attributes
+            .iter()
+            .all(|(typ, _)| *typ != ATTR_USE_CANDIDATE_TEST));
+    }
+
+    #[test]
+    fn fingerprint_after_message_integrity_stays_and_anything_after_it_is_ignored() {
+        let key = b"short-term-password";
+        let signed = MessageBuilder::new(BINDING_REQUEST, &[3u8; 12])
+            .attribute(ATTR_USERNAME, b"local:remote")
+            .finish(Some(key), true);
+        let message = parse(&signed).expect("parse");
+        assert!(message.attribute(ATTR_FINGERPRINT).is_some());
+        assert!(message.attribute(ATTR_MESSAGE_INTEGRITY).is_some());
+
+        // RFC 8489 §14.7: FINGERPRINT is last; attributes after it are ignored too.
+        let trailing = splice(signed, &[(ATTR_USE_CANDIDATE_TEST, &[])]);
+        let message = parse(&trailing).expect("parse");
+        assert!(message.attribute(ATTR_FINGERPRINT).is_some());
+        assert_eq!(message.attribute(ATTR_USE_CANDIDATE_TEST), None);
+    }
+
+    #[test]
+    fn message_integrity_sha256_after_message_integrity_is_kept() {
+        // RFC 8489 §14.5: MESSAGE-INTEGRITY-SHA256 is the one other attribute that may follow.
+        let key = b"short-term-password";
+        let message = parse(&splice(
+            signed_request_without_fingerprint(key),
+            &[
+                (ATTR_MESSAGE_INTEGRITY_SHA256_TEST, &[0u8; 32]),
+                (ATTR_USE_CANDIDATE_TEST, &[]),
+            ],
+        ))
+        .expect("parse");
+        assert!(message
+            .attribute(ATTR_MESSAGE_INTEGRITY_SHA256_TEST)
+            .is_some());
+        assert_eq!(message.attribute(ATTR_USE_CANDIDATE_TEST), None);
+    }
+
+    #[test]
+    fn attributes_before_message_integrity_stay_readable() {
+        let message = parse(
+            &MessageBuilder::new(BINDING_REQUEST, &[3u8; 12])
+                .attribute(ATTR_PRIORITY_TEST, &7u32.to_be_bytes())
+                .attribute(ATTR_USE_CANDIDATE_TEST, &[])
+                .finish(Some(b"k"), true),
+        )
+        .expect("parse");
+        assert!(message.attribute(ATTR_PRIORITY_TEST).is_some());
+        assert!(message.attribute(ATTR_USE_CANDIDATE_TEST).is_some());
+    }
+
+    #[test]
+    fn integrity_after_message_integrity_sha256_or_fingerprint_is_not_verified() {
+        // The verifier must use the parser's boundary: an MI the parser ignores never verifies.
+        let key = b"short-term-password";
+        let signed = signed_request_without_fingerprint(key);
+        let mi_attribute = signed[signed.len() - 24..].to_vec();
+        let mut username_only = signed[..signed.len() - 24].to_vec();
+        let length = username_only.len() - HEADER_LEN;
+        set_length(&mut username_only, length);
+
+        // USERNAME, MI-SHA256, MI(valid over the prefix) : the parser drops the MI.
+        let mut sha_first = username_only.clone();
+        push_attribute(&mut sha_first, ATTR_MESSAGE_INTEGRITY_SHA256, &[0u8; 32]);
+        let mac_prefix_len = sha_first.len();
+        let mut hmac_input = sha_first.clone();
+        set_length(&mut hmac_input, mac_prefix_len - HEADER_LEN + 24);
+        push_attribute(
+            &mut sha_first,
+            ATTR_MESSAGE_INTEGRITY,
+            &hmac_sha1(key, &hmac_input),
+        );
+        let length = sha_first.len() - HEADER_LEN;
+        set_length(&mut sha_first, length);
+        assert!(parse(&sha_first)
+            .expect("parse")
+            .attribute(ATTR_MESSAGE_INTEGRITY)
+            .is_none());
+        assert!(!verify_message_integrity(&sha_first, key));
+
+        // USERNAME, FINGERPRINT, MI: same.
+        let mut fingerprint_first = username_only.clone();
+        push_attribute(&mut fingerprint_first, ATTR_FINGERPRINT, &[0u8; 4]);
+        let mut hmac_input = fingerprint_first.clone();
+        set_length(&mut hmac_input, fingerprint_first.len() - HEADER_LEN + 24);
+        push_attribute(
+            &mut fingerprint_first,
+            ATTR_MESSAGE_INTEGRITY,
+            &hmac_sha1(key, &hmac_input),
+        );
+        let length = fingerprint_first.len() - HEADER_LEN;
+        set_length(&mut fingerprint_first, length);
+        assert!(!verify_message_integrity(&fingerprint_first, key));
+
+        // Control: the well-formed order still verifies.
+        assert_eq!(mi_attribute.len(), 24);
+        assert!(verify_message_integrity(&signed, key));
+    }
+
+    #[test]
+    fn a_corrupted_fingerprint_is_rejected_and_a_missing_one_is_fine() {
+        // RFC 8489 §14.7: when FINGERPRINT is present its CRC-32 must match.
+        let key = b"short-term-password";
+        let good = MessageBuilder::new(BINDING_REQUEST, &[3u8; 12])
+            .attribute(ATTR_USERNAME, b"local:remote")
+            .finish(Some(key), true);
+        assert!(parse(&good).is_ok());
+        let mut corrupted = good.clone();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0x01;
+        assert_eq!(parse(&corrupted), Err(StunError::BadFingerprint));
+        // A flipped bit elsewhere that the CRC covers is rejected too.
+        let mut body = good.clone();
+        body[HEADER_LEN + 5] ^= 0x01;
+        assert_eq!(parse(&body), Err(StunError::BadFingerprint));
+        // No FINGERPRINT (a TURN request may omit it): accepted.
+        assert!(parse(&signed_request_without_fingerprint(key)).is_ok());
+        // Attributes ignored after FINGERPRINT do not disturb the CRC check.
+        assert!(parse(&splice(good, &[(ATTR_USE_CANDIDATE_TEST, &[])])).is_ok());
     }
 
     use proptest::prelude::*;

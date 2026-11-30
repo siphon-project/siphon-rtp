@@ -57,6 +57,7 @@ impl CredentialVerifier {
         nonce: &NonceFactory,
         now_tick: u64,
         client: SocketAddr,
+        connection: u64,
     ) -> AuthResult {
         // The long-term mechanism requires USERNAME + REALM + NONCE + MESSAGE-INTEGRITY; any missing
         // ⇒ this is the first (unauthenticated) request — challenge it.
@@ -73,7 +74,7 @@ impl CredentialVerifier {
         if realm != self.realm {
             return AuthResult::Unauthorized;
         }
-        match nonce.check(nonce_value, client, now_tick) {
+        match nonce.check(nonce_value, client, connection, now_tick) {
             NonceStatus::Invalid => return AuthResult::Unauthorized,
             NonceStatus::Stale => return AuthResult::StaleNonce,
             NonceStatus::Valid => {}
@@ -130,9 +131,9 @@ impl NonceFactory {
 
     /// Issue a fresh nonce for `client` stamped at `now_tick`.
     #[must_use]
-    pub fn issue(&self, client: SocketAddr, now_tick: u64) -> String {
+    pub fn issue(&self, client: SocketAddr, connection: u64, now_tick: u64) -> String {
         let payload = now_tick.to_be_bytes();
-        let mac = self.stamp(&payload, client);
+        let mac = self.stamp(&payload, client, connection);
         let mut raw = Vec::with_capacity(16);
         raw.extend_from_slice(&payload);
         raw.extend_from_slice(&mac[..8]);
@@ -144,6 +145,7 @@ impl NonceFactory {
         &self,
         nonce_value: &[u8],
         client: SocketAddr,
+        connection: u64,
         now_tick: u64,
     ) -> NonceStatus {
         let Ok(text) = std::str::from_utf8(nonce_value) else {
@@ -158,7 +160,7 @@ impl NonceFactory {
         let Ok(payload) = <[u8; 8]>::try_from(&raw[0..8]) else {
             return NonceStatus::Invalid;
         };
-        let expected = self.stamp(&payload, client);
+        let expected = self.stamp(&payload, client, connection);
         if !constant_time_eq(&raw[8..16], &expected[..8]) {
             return NonceStatus::Invalid;
         }
@@ -170,13 +172,19 @@ impl NonceFactory {
         }
     }
 
-    /// The 8-byte truncated HMAC binding `payload` (the issue tick) to the client's IP.
-    fn stamp(&self, payload: &[u8; 8], client: SocketAddr) -> [u8; 20] {
-        let mut data = Vec::with_capacity(8 + 16);
+    /// The 8-byte truncated HMAC binding `payload` (the issue tick) to the client's IP and, on a
+    /// stream transport, to the connection it was issued on: an authenticated request captured on
+    /// one connection is stale on any other, so replaying it cannot allocate (RFC 5389 §10.2: the
+    /// nonce is the server's to scope). UDP (`connection` 0) is MACed exactly as before.
+    fn stamp(&self, payload: &[u8; 8], client: SocketAddr, connection: u64) -> [u8; 20] {
+        let mut data = Vec::with_capacity(8 + 16 + 8);
         data.extend_from_slice(payload);
         match client.ip() {
             IpAddr::V4(ip) => data.extend_from_slice(&ip.octets()),
             IpAddr::V6(ip) => data.extend_from_slice(&ip.octets()),
+        }
+        if connection != 0 {
+            data.extend_from_slice(&connection.to_be_bytes());
         }
         stun::hmac_sha1(&self.secret, &data)
     }
@@ -205,14 +213,14 @@ mod tests {
     #[test]
     fn nonce_round_trips_within_lifetime_and_goes_stale() {
         let factory = NonceFactory::new([7u8; 32], 100);
-        let nonce = factory.issue(client(), 1_000);
+        let nonce = factory.issue(client(), 0, 1_000);
         assert_eq!(
-            factory.check(nonce.as_bytes(), client(), 1_050),
+            factory.check(nonce.as_bytes(), client(), 0, 1_050),
             NonceStatus::Valid
         );
         // Past its lifetime → stale (the 438 trigger).
         assert_eq!(
-            factory.check(nonce.as_bytes(), client(), 1_101),
+            factory.check(nonce.as_bytes(), client(), 0, 1_101),
             NonceStatus::Stale
         );
     }
@@ -220,25 +228,52 @@ mod tests {
     #[test]
     fn nonce_is_bound_to_the_client_and_unforgeable() {
         let factory = NonceFactory::new([3u8; 32], 100);
-        let nonce = factory.issue(client(), 10);
+        let nonce = factory.issue(client(), 0, 10);
         // A different client cannot reuse it.
         let other: SocketAddr = "203.0.113.9:40000".parse().expect("addr");
         assert_eq!(
-            factory.check(nonce.as_bytes(), other, 11),
+            factory.check(nonce.as_bytes(), other, 0, 11),
             NonceStatus::Invalid
         );
         // A different secret rejects it (no shared MAC key).
         let attacker = NonceFactory::new([4u8; 32], 100);
         assert_eq!(
-            attacker.check(nonce.as_bytes(), client(), 11),
+            attacker.check(nonce.as_bytes(), client(), 0, 11),
             NonceStatus::Invalid
         );
         // Garbage is rejected, not panicked on.
         assert_eq!(
-            factory.check(b"not-base64!!", client(), 11),
+            factory.check(b"not-base64!!", client(), 0, 11),
             NonceStatus::Invalid
         );
-        assert_eq!(factory.check(b"", client(), 11), NonceStatus::Invalid);
+        assert_eq!(factory.check(b"", client(), 0, 11), NonceStatus::Invalid);
+    }
+
+    #[test]
+    fn a_stream_nonce_is_bound_to_its_connection_and_udp_is_connection_zero() {
+        let factory = NonceFactory::new([7u8; 32], 100);
+        let on_five = factory.issue(client(), 5, 10);
+        assert_eq!(
+            factory.check(on_five.as_bytes(), client(), 5, 11),
+            NonceStatus::Valid
+        );
+        assert_eq!(
+            factory.check(on_five.as_bytes(), client(), 6, 11),
+            NonceStatus::Invalid
+        );
+        assert_eq!(
+            factory.check(on_five.as_bytes(), client(), 0, 11),
+            NonceStatus::Invalid
+        );
+        let udp = factory.issue(client(), 0, 10);
+        assert_eq!(
+            factory.check(udp.as_bytes(), client(), 0, 11),
+            NonceStatus::Valid
+        );
+        assert_eq!(
+            factory.check(udp.as_bytes(), client(), 5, 11),
+            NonceStatus::Invalid
+        );
     }
 
     /// Build an authenticated Allocate the way a coturn REST client does, and check the verifier
@@ -250,7 +285,7 @@ mod tests {
         let verifier = CredentialVerifier::new(secret.clone(), realm.clone());
         let nonce_factory = NonceFactory::new([9u8; 32], 600);
         let client = client();
-        let nonce = nonce_factory.issue(client, 0);
+        let nonce = nonce_factory.issue(client, 0, 0);
 
         let username = "2000000000:webrtc";
         let password = turn::base64_encode(&stun::hmac_sha1(&secret, username.as_bytes()));
@@ -258,7 +293,7 @@ mod tests {
 
         let request = build_authed_allocate(username, &realm, nonce.as_bytes(), &key);
         let parsed = stun::parse(&request).expect("parse");
-        match verifier.authenticate(&parsed, &request, 1_000, &nonce_factory, 1, client) {
+        match verifier.authenticate(&parsed, &request, 1_000, &nonce_factory, 1, client, 0) {
             AuthResult::Ok {
                 username: u,
                 key: k,
@@ -276,7 +311,7 @@ mod tests {
         let request2 = build_authed_allocate(expired, &realm, nonce.as_bytes(), &key2);
         let parsed2 = stun::parse(&request2).expect("parse");
         assert!(matches!(
-            verifier.authenticate(&parsed2, &request2, 1_000, &nonce_factory, 1, client),
+            verifier.authenticate(&parsed2, &request2, 1_000, &nonce_factory, 1, client, 0),
             AuthResult::Unauthorized
         ));
 
@@ -284,7 +319,7 @@ mod tests {
         let forged = build_authed_allocate(username, &realm, nonce.as_bytes(), &[0u8; 16]);
         let forged_parsed = stun::parse(&forged).expect("parse");
         assert!(matches!(
-            verifier.authenticate(&forged_parsed, &forged, 1_000, &nonce_factory, 1, client),
+            verifier.authenticate(&forged_parsed, &forged, 1_000, &nonce_factory, 1, client, 0),
             AuthResult::Unauthorized
         ));
     }
@@ -305,7 +340,7 @@ mod tests {
         .finish(None, false);
         let parsed = stun::parse(&bare).expect("parse");
         assert!(matches!(
-            verifier.authenticate(&parsed, &bare, 1_000, &nonce_factory, 1, client()),
+            verifier.authenticate(&parsed, &bare, 1_000, &nonce_factory, 1, client(), 0),
             AuthResult::Unauthorized
         ));
     }

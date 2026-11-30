@@ -17,7 +17,7 @@ use crate::ice::IceCredentials;
 use crate::media_pipeline::{DirectionConfig, EchoProfile, MediaCall, RtcpRelay};
 use crate::rtcp_relay::{RtcpRelayCall, RtcpRelayLeg};
 use crate::sdp;
-use crate::srtp_bridge::{BridgeCallPlan, BridgeFlowPlan, BridgeLeg};
+use crate::srtp_bridge::{BridgeFlowPlan, BridgeLeg};
 use crate::text_pipeline::{TextCall, TextDirectionConfig};
 
 use super::answer::{ingress_rule, with_ptime_override};
@@ -283,6 +283,26 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
             PipelineKind::Dtls => self.install_dtls_bridge(wiring)?,
             PipelineKind::DtlsOfferer => self.install_dtls_offerer_bridge(wiring)?,
+            PipelineKind::DtlsOffererTranscrypt | PipelineKind::DtlsTranscrypt => {
+                let secure_is_near = pipeline == PipelineKind::DtlsOffererTranscrypt;
+                let keys = Self::transcrypt_sdes_keys(
+                    wiring,
+                    secure_is_near,
+                    (far_local_crypto, near_local_crypto, near_remote_crypto),
+                    "DTLS-SRTP transcrypt",
+                )?;
+                self.install_transcrypt_bridge(wiring, secure_is_near, keys)?;
+            }
+            PipelineKind::DtlsOffererTranscryptMedia | PipelineKind::DtlsTranscryptMedia => {
+                let secure_is_near = pipeline == PipelineKind::DtlsOffererTranscryptMedia;
+                let keys = Self::transcrypt_sdes_keys(
+                    wiring,
+                    secure_is_near,
+                    (far_local_crypto, near_local_crypto, near_remote_crypto),
+                    "DTLS-SRTP transcrypt transcode",
+                )?;
+                self.install_transcrypt_media(wiring, secure_is_near, keys, owner_events)?;
+            }
             PipelineKind::DtlsMedia => self.install_dtls_media(wiring, owner_events)?,
             PipelineKind::DtlsOffererMedia => {
                 self.install_dtls_offerer_media(wiring, owner_events)?;
@@ -448,13 +468,33 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             if let Some(rollover) = previous.as_ref() {
                 leg.seed_rollover(rollover);
             }
-            Some(leg)
+            Some(Arc::new(Mutex::new(leg)))
         };
-        self.bridge.register(BridgeCallPlan {
-            near_leg: build(keying.near, previous_near),
-            far_leg: build(keying.far, previous_far),
-            flows,
-        });
+        // A re-offer that keeps a party's keys keeps that party's live `SecureLeg`: its send window is
+        // what stops an SRTP index being sent twice under one key (RFC 3711 §9.1), and a rebuilt leg
+        // would start that window empty. New keys are a new stream and get a new leg.
+        let keep = |party: BridgeLeg, keys: &Option<(CryptoAttribute, CryptoAttribute)>| {
+            let (local, remote) = keys.as_ref()?;
+            let live = self.bridge.party_leg(near.rtp.id, party)?;
+            // Only the key that changed is replaced, in place: a peer that changes just its own key
+            // must not make this leg forget what it already sent under the key it still sends with.
+            // Judged against the live leg's own keys, never the call record: a re-offer writes the
+            // peer's new key to the record before this install runs (RFC 4568 §5.1.2).
+            live.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .adopt(Some(&local.key), Some(&remote.key));
+            Some(live)
+        };
+        let near_leg =
+            keep(BridgeLeg::Near, &keying.near).or_else(|| build(keying.near, previous_near));
+        let far_leg = keep(BridgeLeg::Far, &keying.far).or_else(|| build(keying.far, previous_far));
+        self.bridge
+            .register_shared(crate::srtp_bridge::hold::SharedBridgePlan {
+                near_leg,
+                far_leg,
+                flows,
+                carried: Vec::new(),
+            });
         // Redirected only now that the flows (each with its source gate and latch) are registered.
         self.redirect_registered(
             redirected.iter().copied(),
@@ -500,13 +540,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             },
         )?;
         let mut redirected = vec![near.rtp.id, far.rtp.id];
-        // Carry the live actor's SRTP rollover into the rebuilt leg (RFC 3711 §3.3.1) — see the SDES
-        // bridge; a renegotiation must not restart either counter at 0.
-        let mut secure_leg = SecureLeg::new(&far_local.key, &far_remote.key);
-        if let Some(rollover) = self.media.rollover_snapshot(wiring.call_id) {
-            secure_leg.seed_rollover(&rollover);
-        }
-        let leg = Arc::new(Mutex::new(secure_leg));
+        let leg = self.media_sdes_leg(wiring, true, &far_local, &far_remote);
         // Non-muxed companion RTCP: relayed through the shared SecureLeg — A's RTCP encrypted toward
         // secure B, B's SRTCP decrypted toward plaintext A — so a non-muxed secure-transcode leg keeps
         // RTCP flowing (RFC 3711 SRTCP; RFC 5761 keeps it on its own port). Muxed calls leave this empty.
@@ -527,6 +561,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .with_far_secure_leg(leg)
             .with_rtcp_relays(rtcp_relays);
         let call = call.with_app_events(self.call_app_queue(wiring.call_id));
+        let call = self.apply_hold_carry(
+            wiring.call_id,
+            call,
+            None,
+            (wiring.near.remote_rtp, Some(wiring.info.remote_rtp)),
+        );
         // A rebuilt actor on an intercepted call is tapped before it can take its first packet, not
         // once the carry that follows the answer puts the taps back (ETSI TS 103 221-2 §5.2).
         let mut call = call;
@@ -584,18 +624,40 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             },
         )?;
         let mut redirected = vec![near.rtp.id, far.rtp.id];
-        let mut near_leg = SecureLeg::new(&near_local.key, &near_remote.key);
-        if let Some(rollover) = self.media.near_rollover_snapshot(wiring.call_id) {
-            near_leg.seed_rollover(&rollover);
-        }
+        // A call held for a split hands its live legs to the replacement (promote/secure_release.rs).
+        let near_leg = self
+            .carried_sdes_leg(wiring.call_id, false, (&near_local, &near_remote))
+            .or_else(|| {
+                let live = self.media.secure_legs(wiring.call_id).0?;
+                live.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .adopt(Some(&near_local.key), Some(&near_remote.key));
+                Some(live)
+            })
+            .unwrap_or_else(|| {
+                let mut near_leg = SecureLeg::new(&near_local.key, &near_remote.key);
+                if let Some(rollover) = self.media.near_rollover_snapshot(wiring.call_id) {
+                    near_leg.seed_rollover(&rollover);
+                }
+                Arc::new(Mutex::new(near_leg))
+            });
         let far_leg = far_keys.map(|(far_local, far_remote)| {
-            let mut far_leg = SecureLeg::new(&far_local.key, &far_remote.key);
-            if let Some(rollover) = self.media.rollover_snapshot(wiring.call_id) {
-                far_leg.seed_rollover(&rollover);
-            }
-            Arc::new(Mutex::new(far_leg))
+            self.carried_sdes_leg(wiring.call_id, true, (&far_local, &far_remote))
+                .or_else(|| {
+                    let live = self.media.secure_legs(wiring.call_id).1?;
+                    live.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .adopt(Some(&far_local.key), Some(&far_remote.key));
+                    Some(live)
+                })
+                .unwrap_or_else(|| {
+                    let mut far_leg = SecureLeg::new(&far_local.key, &far_remote.key);
+                    if let Some(rollover) = self.media.rollover_snapshot(wiring.call_id) {
+                        far_leg.seed_rollover(&rollover);
+                    }
+                    Arc::new(Mutex::new(far_leg))
+                })
         });
-        let near_leg = Arc::new(Mutex::new(near_leg));
         // Non-muxed companion RTCP, keyed on both sides for the same reason the RTP directions are.
         let mut rtcp_relays = Vec::new();
         if let (Some(near_rtcp), Some(far_rtcp), Some(a_rtcp)) =
@@ -618,6 +680,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         .with_rtcp_relays(rtcp_relays);
         let call = call.with_app_events(self.call_app_queue(wiring.call_id));
+        let call = self.apply_hold_carry(
+            wiring.call_id,
+            call,
+            None,
+            (wiring.near.remote_rtp, Some(wiring.info.remote_rtp)),
+        );
         // A rebuilt actor on an intercepted call is tapped before it can take its first packet, not
         // once the carry that follows the answer puts the taps back (ETSI TS 103 221-2 §5.2).
         let mut call = call;
@@ -695,6 +763,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         })
     }
 
+    /// Put one of a plain relay's `Forward` rules on the datapath, unless a split bridge holds the
+    /// call. Then the endpoints are the actor's `Redirect`, and a `Forward` rule would take them back
+    /// and cross the two parties for as long as it took to put the actor back; the rule is only
+    /// recorded (in the call's `relay_flows`), for the detach to install.
+    fn install_relay_flow(
+        &self,
+        call_id: &str,
+        endpoint: EndpointId,
+        action: FlowAction,
+    ) -> Result<(), siphon_rtp_datapath::DatapathError> {
+        if self.has_split_verb(call_id) {
+            return Ok(());
+        }
+        self.datapath.install_flow(endpoint, action)
+    }
+
     /// Plain relay: the in-datapath Forward fast path. Each endpoint's rule gates its ingress to the
     /// peer's effective source and latches per policy (RTPBleed fix — docs/security-and-nat.md §4):
     /// `near` receives from A (`near_gate_rtp`, A's `received-from` public IP when supplied, else the
@@ -752,7 +836,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             near_rule
         };
         let near_action = FlowAction::Forward(near_rule);
-        if let Err(error) = self.datapath.install_flow(near.rtp.id, near_action) {
+        if let Err(error) = self.install_relay_flow(call_id, near.rtp.id, near_action) {
             return Err(boxed_error_result("install near->far RTP flow", &error));
         }
         relay_flows.push((near.rtp.id, near_action));
@@ -765,7 +849,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         );
         let far_rule = if muxed { rtcp_rule(far_rule) } else { far_rule };
         let far_action = FlowAction::Forward(far_rule);
-        if let Err(error) = self.datapath.install_flow(far.rtp.id, far_action) {
+        if let Err(error) = self.install_relay_flow(call_id, far.rtp.id, far_action) {
             return Err(boxed_error_result("install far->near RTP flow", &error));
         }
         relay_flows.push((far.rtp.id, far_action));
@@ -802,7 +886,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 near_ice,
             ));
             let near_rtcp_action = FlowAction::Forward(near_rtcp_rule);
-            if let Err(error) = self.datapath.install_flow(near_rtcp.id, near_rtcp_action) {
+            if let Err(error) = self.install_relay_flow(call_id, near_rtcp.id, near_rtcp_action) {
                 return Err(boxed_error_result("install near->far RTCP flow", &error));
             }
             relay_flows.push((near_rtcp.id, near_rtcp_action));
@@ -814,7 +898,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 far_ice,
             ));
             let far_rtcp_action = FlowAction::Forward(far_rtcp_rule);
-            if let Err(error) = self.datapath.install_flow(far_rtcp.id, far_rtcp_action) {
+            if let Err(error) = self.install_relay_flow(call_id, far_rtcp.id, far_rtcp_action) {
                 return Err(boxed_error_result("install far->near RTCP flow", &error));
             }
             relay_flows.push((far_rtcp.id, far_rtcp_action));
@@ -937,8 +1021,23 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 self.datapath.set_ice(endpoint, None);
             }
         }
+        // A's leg uses ICE only when A itself offered it: the engine mints credentials for the call
+        // under `ice: force` too, toward B, and A's plain endpoints must not be armed on that account
+        // — the layer-4 gate would drop every packet of a peer that never sends a check.
+        if near_remote_ice.is_none() {
+            for endpoint in near.endpoint_ids() {
+                self.datapath.set_ice(endpoint, None);
+            }
+        }
         let sides = [
-            (near.endpoint_ids().collect::<Vec<_>>(), near_remote_ice),
+            (
+                if near_remote_ice.is_some() {
+                    near.endpoint_ids().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                },
+                near_remote_ice,
+            ),
             (
                 if far_uses_ice {
                     far.endpoint_ids().collect::<Vec<_>>()
@@ -985,7 +1084,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             for (endpoints, remote, remote_candidates, local_candidates, controlling) in
                 full_ice_sides
             {
-                let (Some(remote), false) = (remote, remote_candidates.is_empty()) else {
+                // A peer with credentials and no candidates yet (RFC 8838 trickle) still gets the
+                // agent: the SDP said "full", so the agent must be there. It waits for a trickled
+                // candidate or a peer-reflexive one from the peer's own checks (RFC 8445 §7.3.1.3).
+                let Some(remote) = remote else {
                     continue;
                 };
                 for endpoint in endpoints {
@@ -998,22 +1100,38 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     } else {
                         2
                     };
+                    let local_credentials = siphon_rtp_ice::agent::Credentials::new(
+                        creds.ufrag.clone(),
+                        creds.pwd.clone(),
+                    );
+                    let remote_credentials = siphon_rtp_ice::agent::Credentials::new(
+                        remote.ufrag.clone(),
+                        remote.pwd.clone(),
+                    );
+                    // The same credentials are the same session (RFC 8445 §9): a re-answer keeps the
+                    // running agent, with what it has learned and selected, and only adds candidates.
+                    if agents.keep_running(
+                        endpoint,
+                        &local_credentials,
+                        &remote_credentials,
+                        &filter_component(remote_candidates, component),
+                    ) {
+                        agent_endpoints.push(endpoint);
+                        continue;
+                    }
                     let agent_config = siphon_rtp_ice::agent::AgentConfig::new(
-                        siphon_rtp_ice::agent::Credentials::new(
-                            creds.ufrag.clone(),
-                            creds.pwd.clone(),
-                        ),
-                        siphon_rtp_ice::agent::Credentials::new(
-                            remote.ufrag.clone(),
-                            remote.pwd.clone(),
-                        ),
+                        local_credentials,
+                        remote_credentials,
                         controlling,
                         ice_tie_breaker(),
                     )
                     .with_candidates(
                         filter_component(local_candidates, component),
                         filter_component(remote_candidates, component),
-                    );
+                    )
+                    // No candidate at all yet (RFC 8838 trickle) is waited for; a component the
+                    // peer's candidates simply do not cover (RTCP against an RTP-only offer) is not.
+                    .awaiting_candidates(remote_candidates.is_empty());
                     self.datapath.set_ice_agent(
                         endpoint,
                         config.clone(),
@@ -1024,8 +1142,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         IceAgentMode::ForwardOnly,
                         agents.events(),
                     );
-                    agents.register(endpoint, call_id, local_addr, agent_config, 0);
+                    let session = self.datapath.ice_generation(endpoint);
+                    agents.register(endpoint, call_id, local_addr, agent_config, 0, session);
                     agent_endpoints.push(endpoint);
+                }
+            }
+        }
+
+        // An endpoint armed at offer to answer early checks (`arm_early_ice`) that no agent took over
+        // is the lite or consent path's now. Its datapath state is cleared first: the early arming
+        // left it forward-only, which would keep the responder below silent. What it remembered is
+        // kept for the end: the lite responder adopts the nominating source that claimed this answer's
+        // ufrag, and only that one (RFC 8445 §7.3.1.5); a leg answered without ICE adopts nothing.
+        let mut early_held = Vec::new();
+        for endpoint in far.endpoint_ids() {
+            if let Some(held) = self.early_ice.take_early(endpoint) {
+                if !agent_endpoints.contains(&endpoint) {
+                    self.datapath.set_ice(endpoint, None);
+                    early_held.push((endpoint, held));
                 }
             }
         }
@@ -1058,6 +1192,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     // the ice-lite responder alone (RFC 7675 §4 — a lite agent answers checks
                     // and never initiates them).
                     _ => self.datapath.set_ice(endpoint, Some(config.clone())),
+                }
+            }
+        }
+        if let (true, Some(remote)) = (far_uses_ice, &far_remote_ice) {
+            for (endpoint, held) in &early_held {
+                if let Some((source, priority)) =
+                    Self::early_nominated_source(held, creds, &remote.ufrag)
+                {
+                    // With its nomination priority, so a delayed lower one cannot move the path.
+                    self.datapath
+                        .adopt_nominated_source(*endpoint, source, priority);
                 }
             }
         }
@@ -1239,15 +1384,28 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     // renegotiation re-registers the text actor, and restarting either counter at 0
                     // breaks a stream that has already run past a sequence wrap, exactly as it does
                     // on the audio legs above.
-                    let previous_rollover = self.text.rollover_snapshots(call_id);
-                    let mut near_secure = SecureLeg::new(&near_local.key, &near_remote.key);
-                    let mut far_secure = SecureLeg::new(&far_local.key, &far_remote.key);
-                    if let Some((near_rollover, far_rollover)) = previous_rollover.as_ref() {
-                        near_secure.seed_rollover(near_rollover);
-                        far_secure.seed_rollover(far_rollover);
-                    }
-                    let near_leg = Arc::new(Mutex::new(near_secure));
-                    let far_leg = Arc::new(Mutex::new(far_secure));
+                    // A renegotiation that repeats a key keeps the actor's live leg and its send window
+                    // (RFC 3711 §9.1); only a changed key is replaced, in place.
+                    let (near_leg, far_leg) = match self.text.secure_legs(call_id) {
+                        Some((near_live, far_live)) => {
+                            near_live
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .adopt(Some(&near_local.key), Some(&near_remote.key));
+                            far_live
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .adopt(Some(&far_local.key), Some(&far_remote.key));
+                            (near_live, far_live)
+                        }
+                        None => (
+                            Arc::new(Mutex::new(SecureLeg::new(
+                                &near_local.key,
+                                &near_remote.key,
+                            ))),
+                            Arc::new(Mutex::new(SecureLeg::new(&far_local.key, &far_remote.key))),
+                        ),
+                    };
                     let a_to_b = TextDirectionConfig {
                         ingress_endpoint: near_text.id,
                         accepted_source: near_rule.accepted_source,

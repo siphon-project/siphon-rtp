@@ -37,6 +37,46 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     where
         D: Clone,
     {
+        // No system randomness: the ledger is poisoned (it refuses every key and every seal), never
+        // one with a guessable epoch or secret. The daemon uses `try_new` and refuses to start.
+        Self::build(
+            datapath,
+            max_calls_per_client,
+            Arc::new(ConferenceRegistry::default()),
+        )
+    }
+
+    /// [`Self::new`] that reports a failure to build the SRTCP send-index ledger (no system
+    /// randomness) instead of aborting: the daemon refuses to start on it.
+    ///
+    /// # Errors
+    /// [`crate::srtcp_ledger::LedgerInitError`] when the system gives no randomness.
+    pub fn try_new(datapath: D) -> Result<Self, crate::srtcp_ledger::LedgerInitError>
+    where
+        D: Clone,
+    {
+        Self::try_with_max_calls_per_client(datapath, usize::MAX)
+    }
+
+    /// [`Self::with_max_calls_per_client`] that reports a ledger failure (see [`Self::try_new`]).
+    ///
+    /// # Errors
+    /// [`crate::srtcp_ledger::LedgerInitError`] when the system gives no randomness.
+    pub fn try_with_max_calls_per_client(
+        datapath: D,
+        max_calls_per_client: usize,
+    ) -> Result<Self, crate::srtcp_ledger::LedgerInitError>
+    where
+        D: Clone,
+    {
+        let conference = Arc::new(ConferenceRegistry::try_new()?);
+        Ok(Self::build(datapath, max_calls_per_client, conference))
+    }
+
+    fn build(datapath: D, max_calls_per_client: usize, conference: Arc<ConferenceRegistry>) -> Self
+    where
+        D: Clone,
+    {
         let bridge = Arc::new(SrtpBridge::new(datapath.clone()));
         // Mint the engine's DTLS-SRTP certificate once; its fingerprint is stable across all legs.
         let dtls_certificate = match DtlsCertificate::generate() {
@@ -56,13 +96,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             controllers: DashMap::new(),
             controller_ids: DashMap::new(),
             endpoint_calls: DashMap::new(),
+            media_endpoints: Arc::new(crate::media_endpoints::MediaEndpointRegistry::new()),
             call_floor_channels: DashMap::new(),
             awaiting_media: DashMap::new(),
             bridge,
             media: Arc::new(MediaRegistry::default()),
             ws: Arc::new(WsRegistry::default()),
-            conference: Arc::new(ConferenceRegistry::default()),
+            conference,
             seat_ice_followers: DashMap::new(),
+            lite_follow_turns: DashMap::new(),
             pending_seats: DashMap::new(),
             pending_forward_seats: DashMap::new(),
             text: Arc::new(TextRegistry::default()),
@@ -86,11 +128,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // Off unless the operator opts in — see `with_consent`.
             consent: None,
             ice_agents: None,
+            early_ice: Arc::new(AgentSupervisor::new()),
             // Host-only gathering unless the operator names a STUN server.
             stun_servers: Vec::new(),
             turn_client: None,
             ice_relays: Arc::new(DashMap::new()),
             ws_tees: DashMap::new(),
+            ws_splits: DashMap::new(),
             prompts: Arc::new(crate::prompt_cache::PromptCache::new(
                 DEFAULT_PROMPT_CACHE_BYTES,
             )),
@@ -181,12 +225,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         })
     }
 
-    /// Run a full RFC 8445 ICE agent on every ICE leg instead of the ICE-lite responder: the engine
-    /// forms checklists, sends connectivity checks, resolves role conflicts, discovers peer-reflexive
-    /// candidates, and nominates a pair — and media only starts once a pair is selected.
-    ///
-    /// Off by default: `a=ice-lite` is what the engine advertises, and a lite agent is a valid and
-    /// simpler posture for a server on a routable address. Builder-style consuming setter.
+    /// Whether the SDP the engine writes says `a=ice-lite`: it does while the ICE-lite responder
+    /// serves its legs, and does not once [`Self::with_full_ice`] puts a full agent on them. The
+    /// attribute is a statement about the implementation on the leg (RFC 8445 §5.1.1, RFC 8839
+    /// §5.3), and the peer's role follows from it (§6.1.1: a full agent facing a lite peer
+    /// controls), so claiming lite while running a full agent makes both ends controlling.
+    pub(super) fn advertises_lite(&self) -> bool {
+        self.ice_agents.is_none()
+    }
+
     /// Size the decoded-prompt cache, in bytes. `0` disables caching — every `play_media` on a file
     /// then reads and decodes it afresh, which is exactly the behaviour before the cache existed.
     ///
@@ -203,9 +250,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self.prompts
     }
 
+    /// Run a full RFC 8445 ICE agent on every ICE leg instead of the ICE-lite responder: the engine
+    /// forms checklists, sends connectivity checks, resolves role conflicts, discovers peer-reflexive
+    /// candidates, and nominates a pair — and media only starts once a pair is selected. The SDP the
+    /// engine writes then no longer says `a=ice-lite`.
+    ///
+    /// Off by default: a lite agent (`a=ice-lite`) is a valid and simpler posture for a server on a
+    /// routable address. Builder-style consuming setter.
     #[must_use]
     pub fn with_full_ice(mut self) -> Self {
-        self.ice_agents = Some(Arc::new(AgentSupervisor::new()));
+        let agents = Arc::new(AgentSupervisor::new());
+        self.early_ice = agents.clone();
+        self.ice_agents = Some(agents);
         self
     }
 
@@ -215,9 +271,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     ///
     /// **Off by default, deliberately.** RFC 7675 §4 is explicit that an ICE-**lite** agent does not
     /// generate consent checks, it only responds to them — and ice-lite is what the engine advertises
-    /// (`a=ice-lite`) until the full agent lands. Initiating checks while advertising lite is a
-    /// deviation, so it is the operator's opt-in rather than the default; the full-agent work turns it
-    /// on unconditionally for legs that no longer claim lite. Builder-style consuming setter,
+    /// (`a=ice-lite`) unless [`Self::with_full_ice`] is set. Initiating checks while advertising lite
+    /// is a deviation, so it is the operator's opt-in rather than the default. Builder-style consuming setter,
     /// mirroring [`Self::with_cluster`].
     #[must_use]
     pub fn with_consent(mut self, config: crate::ice::driver::ConsentConfig) -> Self {
@@ -283,6 +338,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Borrow the underlying datapath (used by tests and, later, the media pipeline).
     pub fn datapath(&self) -> &D {
         &self.datapath
+    }
+
+    /// The engine's live media endpoints, for the built-in TURN server to check per packet before it
+    /// relays to a loopback or private peer (`TurnConfig::own_media_endpoints`, RFC 8656 §21).
+    pub fn own_media_endpoints(&self) -> Arc<dyn siphon_rtp_turn::OwnMediaEndpoints> {
+        self.media_endpoints.clone()
     }
 
     /// The shared SRTP bridge — handed to the redirect dispatcher so it can route bridge-owned

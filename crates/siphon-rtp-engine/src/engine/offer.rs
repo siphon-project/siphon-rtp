@@ -1,5 +1,6 @@
 //! The `offer` verb: allocate a call's legs and present the far leg to the answerer.
 
+use super::LegBind;
 use siphon_rtp_datapath::{AddressFamily, Datapath, IceConfig};
 use siphon_rtp_proto::{CmdResult, ProfileFlags};
 use siphon_rtp_srtp::sdes::{CryptoAttribute, CryptoSuite};
@@ -11,8 +12,8 @@ use std::net::IpAddr;
 
 use super::negotiate::{
     bridge_source_filter, dtls_directive, far_security, held_on_withheld_codec, ice_directive,
-    offer_ice_rewrite, offered_dtls_setup, parse_codec_flags, peer_ice_credentials, present_leg,
-    resolve_rtcp_mux, same_codec, CodecPresentation, DtlsDirective, IceDirective, LegPresentation,
+    offered_dtls_setup, parse_codec_flags, peer_ice_credentials, present_leg, resolve_rtcp_mux,
+    same_codec, CodecPresentation, DtlsDirective, IceDirective, LegPresentation,
 };
 use super::takeover::{ws_takeover_media_address, WsBridgeProcessing, WsBridgeSetup};
 use super::{
@@ -265,45 +266,32 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 &"secure-offerer-unkeyable: the RTP/SAVP offer carries no usable a=crypto",
             )));
         }
-        // An SDES-SRTP offerer toward a **DTLS** far leg, refused here rather than at the answer
-        // because it is already knowable: `far_dtls` is settled from *this* offer's profile and
-        // stored on the `Call`, and `answer` only reads it back. Deciding it at the answer meant
-        // both parties were mid-call before the refusal landed — the callee had been rung, had
-        // picked up, and the caller then got a 500 for a shape the engine could have declined
-        // before the INVITE was ever sent.
-        //
-        // An SDES offerer toward an **SDES** far leg is *not* refused: that is the transcrypt
-        // (`PipelineKind::SrtpTranscrypt`), which re-encrypts from one party's key to the other's.
-        // Bridging SDES to DTLS is a different problem — two keying mechanisms rather than two keys
-        // — and stays unsupported. The answer keeps the checks for what only it knows: a codec
-        // mismatch, a decode-forcing flag first named on the answer profile, and a renegotiation
-        // that changes the posture.
-        if near_sdes && far_dtls {
-            return Err(Box::new(error_result(
-                "offer",
-                &"secure-offerer-unsupported: an SDES-SRTP offerer toward a DTLS-SRTP far leg needs \
-                  a transcrypt between two keying mechanisms; an SDES callee (RTP/SAVP) or a plain \
-                  callee is supported",
-            )));
-        }
+        // An SDES-SRTP offerer toward a **DTLS** far leg is carried: the engine answers A's key with its
+        // own (`near_local_crypto`, above) and offers B DTLS-SRTP with its own fingerprint, terminating
+        // B's association (`PipelineKind::DtlsTranscrypt`, RFC 4568 toward RFC 5764), as it re-encrypts
+        // from one party's key to the other's for an SDES far leg (`SrtpTranscrypt`). The answer keeps
+        // the checks for what only it knows: a codec mismatch, a decode-forcing flag first named on the
+        // answer profile, and a renegotiation that changes the posture.
         // A **DTLS-SRTP** offerer (`UDP/TLS/RTP/SAVP[F]`, RFC 5764). With no far-leg transport and no
         // DTLS directive its keying passes through to B untouched, as before: two DTLS peers may run
         // their association end to end through the relay. Asking for a plaintext far leg (`dtls: off`,
         // or a transport that is not a secure profile) terminates it instead: the engine becomes A's
-        // DTLS peer, answers A with its own fingerprint, and presents B plain RTP. Asking for a secure
-        // far leg is refused: SDES toward B would need a transcrypt between two keys, and a DTLS far leg
-        // a second association, and neither exists.
+        // DTLS peer, answers A with its own fingerprint, and presents B plain RTP. Asking for an SDES
+        // far leg (`RTP/SAVP`, RFC 4568) terminates it the same way and keys B with the engine's own
+        // SDES key (`PipelineKind::DtlsOffererTranscrypt`), so neither party's keying reaches the
+        // other. Only a DTLS far leg is refused: that would be a second association.
         let near_dtls = if info.dtls {
-            if far_sdes || far_dtls {
+            if far_dtls {
                 return Err(Box::new(error_result(
                     "offer",
-                    &"secure-offerer-unsupported: a DTLS-SRTP offerer toward a secure far leg needs a \
-                      transcrypt between two keys; a DTLS caller toward a plain callee is supported",
+                    &"secure-offerer-unsupported: a DTLS-SRTP offerer toward a DTLS-SRTP far leg \
+                      needs a second DTLS association; a DTLS caller toward an SDES (RTP/SAVP) or a \
+                      plain callee is supported",
                 )));
             }
             let plain_far =
                 dtls_off || (!far_transport.is_empty() && !far_transport.contains("SAVP"));
-            if plain_far {
+            if plain_far || far_sdes {
                 // RFC 5763 §5: "The endpoint MUST use the certificate fingerprint attribute". Without
                 // one there is nothing to authenticate the handshake against.
                 let Some(peer_fingerprint) = info.fingerprint.clone() else {
@@ -467,9 +455,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         profile: &ProfileFlags,
         info: &sdp::MediaInfo,
         near_family: AddressFamily,
-        near_bind: Option<std::net::IpAddr>,
+        near_bind: LegBind,
         far_family: AddressFamily,
-        far_bind: Option<std::net::IpAddr>,
+        far_bind: LegBind,
         endpoints: &mut Vec<siphon_rtp_datapath::Endpoint>,
     ) -> Result<OfferText, Box<CmdResult>> {
         // RFC 4103 Real-Time Text: when the offer carries an `m=text` stream (and this is not a WS
@@ -549,9 +537,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         offer: &str,
         info: &sdp::MediaInfo,
         near_family: AddressFamily,
-        near_bind: Option<std::net::IpAddr>,
+        near_bind: LegBind,
         far_family: AddressFamily,
-        far_bind: Option<std::net::IpAddr>,
+        far_bind: LegBind,
         endpoints: &mut Vec<siphon_rtp_datapath::Endpoint>,
     ) -> Result<(OfferText, OfferImage, super::floor::OfferFloor), Box<CmdResult>> {
         let text = self
@@ -596,9 +584,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         profile: &ProfileFlags,
         info: &sdp::MediaInfo,
         near_family: AddressFamily,
-        near_bind: Option<std::net::IpAddr>,
+        near_bind: LegBind,
         far_family: AddressFamily,
-        far_bind: Option<std::net::IpAddr>,
+        far_bind: LegBind,
         endpoints: &mut Vec<siphon_rtp_datapath::Endpoint>,
     ) -> Result<OfferImage, Box<CmdResult>> {
         let relayable = info
@@ -642,6 +630,32 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Bind the near leg's endpoints, then the far leg's; each side is `(count, family, bind)`. A far
+    /// refusal frees the near endpoints, so a refused offer holds nothing.
+    async fn alloc_offer_legs(
+        &self,
+        near: (usize, AddressFamily, LegBind),
+        far: (usize, AddressFamily, LegBind),
+    ) -> Result<
+        (
+            Vec<siphon_rtp_datapath::Endpoint>,
+            Vec<siphon_rtp_datapath::Endpoint>,
+        ),
+        Box<CmdResult>,
+    > {
+        let near_endpoints = self
+            .alloc_endpoints(near.0, near.1, near.2)
+            .await
+            .map_err(|reason| Box::new(CmdResult::Error { reason }))?;
+        match self.alloc_endpoints(far.0, far.1, far.2).await {
+            Ok(far_endpoints) => Ok((near_endpoints, far_endpoints)),
+            Err(reason) => {
+                self.free(&near_endpoints).await;
+                Err(Box::new(CmdResult::Error { reason }))
+            }
+        }
+    }
+
     pub(super) async fn offer(
         &self,
         client: ClientId,
@@ -702,6 +716,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Ok(security) => security,
             Err(result) => return *result,
         };
+        // A DTLS-SRTP callee runs one association on its RTP port (RFC 5764 §3) and a browser requires
+        // `a=rtcp-mux` (RFC 5761, RFC 8829), so B is offered multiplexed RTCP whatever A's layout: A's
+        // own RTCP port stays on A's side, which the bridge relays (RFC 5761 §5.1.1). An answer without
+        // it is refused (`refuse_unmuxed_dtls_answer`).
+        let far_mux = far_mux || (far_dtls && near_local_crypto.is_some());
         // A terminated DTLS-SRTP offerer multiplexes RTCP and B is offered the same, but B may decline
         // `a=rtcp-mux` (RFC 5761 §5.1.1). So B's leg also binds a separate RTCP port, advertised with
         // `a=rtcp` beside `a=rtcp-mux`, which an offer may carry together; the DTLS bridge carries RTCP
@@ -716,22 +735,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let (near_interface, far_interface) = self.interfaces.resolve_direction(&profile.direction);
         let (near_bind, near_advertised_override) = Self::leg_binding(near_interface, near_family);
         let (far_bind, far_advertised_override) = Self::leg_binding(far_interface, far_family);
-        let near_endpoints = match self
-            .alloc_endpoints(near_per_leg, near_family, near_bind)
+        let near_leg = LegBind::new(near_bind, near_advertised_override);
+        let far_leg_bind = LegBind::new(far_bind, far_advertised_override);
+        let (near_endpoints, far_endpoints) = match self
+            .alloc_offer_legs(
+                (near_per_leg, near_family, near_leg),
+                (far_per_leg, far_family, far_leg_bind),
+            )
             .await
         {
-            Ok(endpoints) => endpoints,
-            Err(reason) => return CmdResult::Error { reason },
-        };
-        let far_endpoints = match self
-            .alloc_endpoints(far_per_leg, far_family, far_bind)
-            .await
-        {
-            Ok(endpoints) => endpoints,
-            Err(reason) => {
-                self.free(&near_endpoints).await;
-                return CmdResult::Error { reason };
-            }
+            Ok(legs) => legs,
+            Err(result) => return *result,
         };
         let near_rtp = near_endpoints[0];
         let far_rtp = far_endpoints[0];
@@ -763,9 +777,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 sdp,
                 &info,
                 near_family,
-                near_bind,
+                near_leg,
                 far_family,
-                far_bind,
+                far_leg_bind,
                 &mut endpoints,
             )
             .await
@@ -806,7 +820,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let far_ice_candidates = self
             .far_offer_candidates(&far_leg, ice_creds.as_ref(), far_ice_removed)
             .await;
-        let ice_rewrite = offer_ice_rewrite(
+        let ice_rewrite = self.offer_ice_presentation(
             ice_creds.as_ref(),
             &far_ice_candidates,
             ice_mismatch,
@@ -815,7 +829,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
         // RFC 5761: when a `rtcp-mux` directive was given, present the resolved far-side mux to B
         // explicitly (force `a=rtcp-mux` on, or strip it); otherwise mirror the offer (`None`).
-        let far_mux_override = (!profile.rtcp_mux.is_empty()).then_some(far_mux);
+        let far_mux_override =
+            (!profile.rtcp_mux.is_empty() || far_mux != info.rtcp_mux).then_some(far_mux);
         // rtpengine codec manipulation on the SDP offered to the far side: strip/mask/consume remove a
         // codec, transcode/offer add or reorder, except/accept keep it (see `parse_codec_flags`). The
         // far side may then select a transcode/offer codec, engaging the transcoder at answer.
@@ -919,7 +934,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 started_at_unix_ms: super::unix_time_ms(),
                 near_media_started_at_unix_ms: None,
                 far_media_started_at_unix_ms: None,
-                ice: ice_creds,
+                ice: ice_creds.clone(),
                 // A's own credentials, from the offer — needed to *address* checks to A later
                 // (RFC 8445 §7.1.2); B's arrive with its answer.
                 near_remote_ice: peer_ice_credentials(&info),
@@ -1008,13 +1023,21 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 local_answer: None,
                 seat: None,
                 seating: false,
+                secure_hold: None,
+                local_offer: None,
+                local_origin: None,
+                instance: super::next_call_instance(),
             },
         );
         self.index_new_call(&call_id, client);
+        self.arm_early_ice(&call_id, &far_leg, ice_creds.as_ref(), far_ice_removed);
 
         // Stand the WS bridge up now that the call is recorded (so a dispatch can find its route). On
         // any failure (no codec, redirect install, or dial), tear the half-built call back down.
         if let Some(ws_uri) = ws_uri {
+            // The creation of the call this takeover began on: the dial is a long await, after which
+            // the call-id may name a replacement that must not be torn down for this one's failure.
+            let instance = self.call_instance(&call_id);
             // Aim the downlink at leg A's `received-from` public IP when the offer supplied one, and
             // gate its ingress on the same address — one value for both, see the helper.
             let a_media = ws_takeover_media_address(info.remote_rtp, profile.received_from);
@@ -1039,7 +1062,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 })
                 .await
             {
-                self.teardown_call(&call_id).await;
+                // `None`: the call is already gone, and whatever holds the id now is not this one's.
+                if instance.is_some() {
+                    self.teardown_call_instance(&call_id, instance).await;
+                }
                 return error_result("ws bridge", &reason);
             }
         }

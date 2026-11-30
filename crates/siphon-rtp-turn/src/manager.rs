@@ -18,6 +18,8 @@ use siphon_rtp_stun::{self as stun, turn, StunMessage};
 
 use crate::credentials::{AuthResult, CredentialVerifier, NonceFactory};
 use crate::fastpath::{ChannelRoute, TurnFastPath};
+use crate::metrics::{RefusalReason, RelayDirection, TurnMetrics};
+use crate::peer_policy::{PeerAccess, RelayPeer};
 use crate::{ClientTransport, FiveTuple, TransportProtocol, TurnConfig, UnixClock};
 
 /// A message into the allocation actor.
@@ -46,6 +48,16 @@ pub(crate) enum Message {
     Count(tokio::sync::oneshot::Sender<usize>),
     /// Stop the actor.
     Shutdown,
+}
+
+/// A peer address in its canonical form: an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) becomes the
+/// IPv4 address it wraps. Every peer address the client names or the datapath reports passes through
+/// this before the denylist, the permission and channel tables, the own-endpoint lookup and the
+/// fast-path offer, so one peer has one spelling everywhere and the mapped form cannot dodge a check
+/// made on the plain one (RFC 8656 §21). It also keeps the relay socket sending: an IPv4 socket
+/// cannot address a mapped IPv6 destination.
+fn canonical(peer: SocketAddr) -> SocketAddr {
+    SocketAddr::new(peer.ip().to_canonical(), peer.port())
 }
 
 /// One channel binding (RFC 5766 §11): the peer it targets and when it expires.
@@ -88,6 +100,7 @@ pub struct AllocationManager<D> {
     quota: HashMap<String, usize>,
     indication_counter: u64,
     fast_path: Box<dyn TurnFastPath>,
+    metrics: Arc<TurnMetrics>,
 }
 
 impl<D: Datapath> AllocationManager<D> {
@@ -113,7 +126,14 @@ impl<D: Datapath> AllocationManager<D> {
             quota: HashMap::new(),
             indication_counter: 0,
             fast_path,
+            metrics: Arc::new(TurnMetrics::default()),
         }
+    }
+
+    /// The counters this manager feeds (shared with [`crate::Turn::metrics`]).
+    #[must_use]
+    pub fn metrics(&self) -> Arc<TurnMetrics> {
+        self.metrics.clone()
     }
 
     /// Run the actor until the mailbox closes or a [`Message::Shutdown`] arrives.
@@ -136,6 +156,12 @@ impl<D: Datapath> AllocationManager<D> {
                 }
                 Message::Shutdown => break,
             }
+        }
+        // The actor is stopping (shutdown, or every handle dropped): free what is left through the
+        // one removal path, so the gauge, the quota and the relay endpoints do not outlive it.
+        let remaining: Vec<FiveTuple> = self.allocations.keys().copied().collect();
+        for five_tuple in remaining {
+            self.delete_allocation(&five_tuple).await;
         }
     }
 
@@ -228,7 +254,15 @@ impl<D: Datapath> AllocationManager<D> {
         let txid = message.transaction_id;
         let method = turn::METHOD_ALLOCATE;
         let Some((username, key)) = self
-            .require_auth(method, &txid, five_tuple.client, &transport, message, raw)
+            .require_auth(
+                method,
+                &txid,
+                five_tuple.client,
+                five_tuple.connection,
+                &transport,
+                message,
+                raw,
+            )
             .await
         else {
             return;
@@ -256,7 +290,20 @@ impl<D: Datapath> AllocationManager<D> {
             return;
         }
 
-        // REQUESTED-TRANSPORT must be UDP (RFC 5766 §6.2).
+        // RFC 5766 §6.2 / RFC 8656 §7.2: a missing REQUESTED-TRANSPORT is 400 (this includes one the
+        // parser ignored for sitting after MESSAGE-INTEGRITY); a present, non-UDP one is 442.
+        if message.attribute(turn::ATTR_REQUESTED_TRANSPORT).is_none() {
+            self.send_error(
+                method,
+                &txid,
+                &transport,
+                turn::ERROR_BAD_REQUEST,
+                "Bad Request",
+                Some(&key),
+            )
+            .await;
+            return;
+        }
         if turn::requested_transport(message) != Some(turn::TRANSPORT_UDP) {
             self.send_error(
                 method,
@@ -286,6 +333,14 @@ impl<D: Datapath> AllocationManager<D> {
         }
         // Per-credential allocation quota → 486 (docs/security-and-nat.md §11, R4).
         if self.quota.get(&username).copied().unwrap_or(0) >= self.config.max_allocations_per_user {
+            self.metrics.refused(RefusalReason::Quota);
+            tracing::info!(
+                client = %five_tuple.client,
+                transport = five_tuple.transport.label(),
+                reason = "quota",
+                quota = self.config.max_allocations_per_user,
+                "TURN allocation refused: credential quota reached"
+            );
             self.send_error(
                 method,
                 &txid,
@@ -363,7 +418,14 @@ impl<D: Datapath> AllocationManager<D> {
         self.relay_index.insert(relay.id, five_tuple);
         self.allocations.insert(five_tuple, allocation);
         *self.quota.entry(username).or_insert(0) += 1;
-        tracing::debug!(client = %five_tuple.client, relay = %relay_addr, "TURN allocation created");
+        self.metrics.allocation_opened(five_tuple.transport);
+        tracing::info!(
+            client = %five_tuple.client,
+            transport = five_tuple.transport.label(),
+            relay = %relay_addr,
+            quota = self.config.max_allocations_per_user,
+            "TURN allocation created"
+        );
         transport.send(&response).await;
     }
 
@@ -378,7 +440,15 @@ impl<D: Datapath> AllocationManager<D> {
         let txid = message.transaction_id;
         let method = turn::METHOD_REFRESH;
         let Some((_username, key)) = self
-            .require_auth(method, &txid, five_tuple.client, &transport, message, raw)
+            .require_auth(
+                method,
+                &txid,
+                five_tuple.client,
+                five_tuple.connection,
+                &transport,
+                message,
+                raw,
+            )
             .await
         else {
             return;
@@ -425,7 +495,15 @@ impl<D: Datapath> AllocationManager<D> {
         let txid = message.transaction_id;
         let method = turn::METHOD_CREATE_PERMISSION;
         let Some((_username, key)) = self
-            .require_auth(method, &txid, five_tuple.client, &transport, message, raw)
+            .require_auth(
+                method,
+                &txid,
+                five_tuple.client,
+                five_tuple.connection,
+                &transport,
+                message,
+                raw,
+            )
             .await
         else {
             return;
@@ -442,7 +520,10 @@ impl<D: Datapath> AllocationManager<D> {
             .await;
             return;
         }
-        let peers = turn::xor_peer_addresses(message);
+        let peers: Vec<SocketAddr> = turn::xor_peer_addresses(message)
+            .into_iter()
+            .map(canonical)
+            .collect();
         if peers.is_empty() {
             self.send_error(
                 method,
@@ -455,11 +536,15 @@ impl<D: Datapath> AllocationManager<D> {
             .await;
             return;
         }
-        // Any denied peer rejects the whole request (anti-SSRF, R3) — install nothing.
+        // Any refused peer rejects the whole request with 403 (RFC 8656 §9.2, §21) — install nothing.
+        // In own-media mode that is every peer the host has no media endpoint on; in denylist mode a
+        // denied range (a host IP of the engine's own endpoints passes). Either way only live
+        // ports get packets (`TurnConfig::peer_access`).
         if peers
             .iter()
-            .any(|peer| !self.config.denied_peers.permits(peer.ip()))
+            .any(|peer| self.config.peer_access(peer.ip()) == PeerAccess::Forbidden)
         {
+            self.metrics.refused(RefusalReason::PeerDenied);
             self.send_error(
                 method,
                 &txid,
@@ -494,7 +579,15 @@ impl<D: Datapath> AllocationManager<D> {
         let txid = message.transaction_id;
         let method = turn::METHOD_CHANNEL_BIND;
         let Some((_username, key)) = self
-            .require_auth(method, &txid, five_tuple.client, &transport, message, raw)
+            .require_auth(
+                method,
+                &txid,
+                five_tuple.client,
+                five_tuple.connection,
+                &transport,
+                message,
+                raw,
+            )
             .await
         else {
             return;
@@ -513,7 +606,7 @@ impl<D: Datapath> AllocationManager<D> {
         }
         let (Some(channel), Some(peer)) = (
             turn::channel_number(message),
-            turn::xor_peer_address(message),
+            turn::xor_peer_address(message).map(canonical),
         ) else {
             self.send_error(
                 method,
@@ -551,7 +644,10 @@ impl<D: Datapath> AllocationManager<D> {
             .await;
             return;
         }
-        if !self.config.denied_peers.permits(peer.ip()) {
+        // 403 Forbidden for a peer the peer policy refuses (RFC 8656 §11.2, §21).
+        let access = self.config.peer_access(peer.ip());
+        if access == PeerAccess::Forbidden {
+            self.metrics.refused(RefusalReason::PeerDenied);
             self.send_error(
                 method,
                 &txid,
@@ -581,8 +677,12 @@ impl<D: Datapath> AllocationManager<D> {
             relay_addr = Some(allocation.relay.local_addr);
         }
         // Offer the bound channel to the kernel fast path — UDP client legs only, since the kernel
-        // rewrite is UDP-to-UDP (M-T8). The default NoFastPath ignores it.
-        if let (TransportProtocol::Udp, Some(relay)) = (five_tuple.transport, relay_addr) {
+        // rewrite is UDP-to-UDP (M-T8). The default NoFastPath ignores it. Never for a peer that is
+        // exempt as an own media endpoint: the kernel rewrite is fixed at bind time and cannot check
+        // that the endpoint is still live on each packet.
+        if let (TransportProtocol::Udp, Some(relay), PeerAccess::Open) =
+            (five_tuple.transport, relay_addr, access)
+        {
             self.fast_path.install_channel(ChannelRoute {
                 channel,
                 client: five_tuple.client,
@@ -599,13 +699,15 @@ impl<D: Datapath> AllocationManager<D> {
 
     /// Handle a Send indication (RFC 5766 §10): client → peer, no auth, no response.
     async fn handle_send_indication(&mut self, five_tuple: FiveTuple, message: &StunMessage) {
-        let (Some(peer), Some(data)) = (turn::xor_peer_address(message), turn::data(message))
-        else {
+        let (Some(peer), Some(data)) = (
+            turn::xor_peer_address(message).map(canonical),
+            turn::data(message),
+        ) else {
             return;
         };
-        if !self.config.denied_peers.permits(peer.ip()) {
+        let Some(route) = self.relay_peer_allowed(peer) else {
             return;
-        }
+        };
         let now_tick = self.datapath.now_ticks();
         let relay_id = {
             let Some(allocation) = self.allocations.get(&five_tuple) else {
@@ -621,7 +723,8 @@ impl<D: Datapath> AllocationManager<D> {
             }
             allocation.relay.id
         };
-        self.relay_to_peer(&five_tuple, relay_id, peer, data).await;
+        self.relay_to_peer(&five_tuple, relay_id, peer, route, data)
+            .await;
     }
 
     /// Handle a ChannelData message (RFC 5766 §11.5): client → peer over a bound channel.
@@ -644,10 +747,10 @@ impl<D: Datapath> AllocationManager<D> {
         let Some((relay_id, peer)) = target else {
             return;
         };
-        if !self.config.denied_peers.permits(peer.ip()) {
+        let Some(route) = self.relay_peer_allowed(peer) else {
             return;
-        }
-        self.relay_to_peer(&five_tuple, relay_id, peer, channel_data.data)
+        };
+        self.relay_to_peer(&five_tuple, relay_id, peer, route, channel_data.data)
             .await;
     }
 
@@ -657,6 +760,7 @@ impl<D: Datapath> AllocationManager<D> {
         five_tuple: &FiveTuple,
         relay_id: EndpointId,
         peer: SocketAddr,
+        route: RelayPeer,
         data: &[u8],
     ) {
         if !self.within_budget(five_tuple, data.len()) {
@@ -669,11 +773,17 @@ impl<D: Datapath> AllocationManager<D> {
         if let Some(allocation) = self.allocations.get_mut(five_tuple) {
             allocation.bytes_relayed += data.len() as u64;
         }
+        self.metrics
+            .relayed(RelayDirection::ClientToPeer, data.len());
+        if route == RelayPeer::Cluster {
+            self.metrics.cluster_relayed(RelayDirection::ClientToPeer);
+        }
     }
 
     /// Handle a peer's datagram arriving on a relay endpoint (RFC 5766 §8/§10): permission-gate it,
     /// then deliver to the client as ChannelData (if a channel is bound) or a Data indication.
     async fn handle_relay_inbound(&mut self, endpoint: EndpointId, peer: SocketAddr, data: &[u8]) {
+        let peer = canonical(peer);
         let Some(&five_tuple) = self.relay_index.get(&endpoint) else {
             return;
         };
@@ -695,9 +805,9 @@ impl<D: Datapath> AllocationManager<D> {
             {
                 return;
             }
-            if !self.config.denied_peers.permits(peer.ip()) {
+            let Some(route) = self.relay_peer_allowed(peer) else {
                 return;
-            }
+            };
             if !self.within_budget(&five_tuple, data.len()) {
                 return;
             }
@@ -716,18 +826,39 @@ impl<D: Datapath> AllocationManager<D> {
                 allocation.transport.clone(),
                 frame,
                 allocation.transport.is_stream(),
+                route,
             )
         };
-        let (transport, frame, pad) = routed;
+        let (transport, frame, pad, route) = routed;
         let message = match frame {
             // ChannelData is padded to 4 bytes only on a stream (TCP/TLS) transport (RFC 5766 §11.5).
             Frame::Channel(channel) => turn::encode_channel_data(channel, data, pad),
             Frame::Indication => self.data_indication(peer, data),
         };
-        transport.send(&message).await;
-        if let Some(allocation) = self.allocations.get_mut(&five_tuple) {
-            allocation.bytes_relayed += data.len() as u64;
+        // Counted only when the message reached the client's transport: a closed connection relays
+        // nothing, and the budget and the metric must not say it did.
+        if transport.send(&message).await {
+            if let Some(allocation) = self.allocations.get_mut(&five_tuple) {
+                allocation.bytes_relayed += data.len() as u64;
+            }
+            self.metrics
+                .relayed(RelayDirection::PeerToClient, data.len());
+            if route == RelayPeer::Cluster {
+                self.metrics.cluster_relayed(RelayDirection::PeerToClient);
+            }
         }
+    }
+
+    /// Whether a relayed packet to or from `peer` may pass, checked on **every** packet (RFC 8656 §21;
+    /// the rule is [`TurnConfig::relay_peer_permitted`]) and by which rule. A refused packet is
+    /// dropped and counted.
+    fn relay_peer_allowed(&self, peer: SocketAddr) -> Option<RelayPeer> {
+        let route = self.config.relay_peer_route(peer);
+        if route.is_none() {
+            self.metrics.refused(RefusalReason::PeerDenied);
+            tracing::debug!(%peer, "TURN dropped a relayed packet: peer not permitted by the peer policy");
+        }
+        route
     }
 
     /// Authenticate a request; on failure, send the 401/438 challenge and return `None`.
@@ -736,22 +867,30 @@ impl<D: Datapath> AllocationManager<D> {
         method: u16,
         txid: &[u8; 12],
         client: SocketAddr,
+        connection: u64,
         transport: &ClientTransport,
         message: &StunMessage,
         raw: &[u8],
     ) -> Option<(String, [u8; 16])> {
         let now_tick = self.datapath.now_ticks();
         let unix_now = self.unix_clock.now_unix();
-        match self
-            .verifier
-            .authenticate(message, raw, unix_now, &self.nonce, now_tick, client)
-        {
+        match self.verifier.authenticate(
+            message,
+            raw,
+            unix_now,
+            &self.nonce,
+            now_tick,
+            client,
+            connection,
+        ) {
             AuthResult::Ok { username, key } => Some((username, key)),
             AuthResult::Unauthorized => {
+                self.metrics.refused(RefusalReason::Unauthorized);
                 self.send_challenge(
                     method,
                     txid,
                     client,
+                    connection,
                     transport,
                     turn::ERROR_UNAUTHORIZED,
                     "Unauthorized",
@@ -760,10 +899,12 @@ impl<D: Datapath> AllocationManager<D> {
                 None
             }
             AuthResult::StaleNonce => {
+                self.metrics.refused(RefusalReason::StaleNonce);
                 self.send_challenge(
                     method,
                     txid,
                     client,
+                    connection,
                     transport,
                     turn::ERROR_STALE_NONCE,
                     "Stale Nonce",
@@ -781,11 +922,14 @@ impl<D: Datapath> AllocationManager<D> {
         method: u16,
         txid: &[u8; 12],
         client: SocketAddr,
+        connection: u64,
         transport: &ClientTransport,
         code: u16,
         reason: &str,
     ) {
-        let nonce = self.nonce.issue(client, self.datapath.now_ticks());
+        let nonce = self
+            .nonce
+            .issue(client, connection, self.datapath.now_ticks());
         let response = self
             .message_builder(turn::message_type(method, turn::CLASS_ERROR), txid)
             .attribute(turn::ATTR_ERROR_CODE, &turn::error_code_value(code, reason))
@@ -879,6 +1023,7 @@ impl<D: Datapath> AllocationManager<D> {
         if let Some(allocation) = self.allocations.swap_remove(five_tuple) {
             self.relay_index.remove(&allocation.relay.id);
             self.datapath.remove_endpoint(allocation.relay.id).await;
+            self.metrics.allocation_closed(five_tuple.transport);
             // Withdraw every fast-path channel route this allocation installed.
             if five_tuple.transport == TransportProtocol::Udp {
                 for (channel, binding) in &allocation.channels {

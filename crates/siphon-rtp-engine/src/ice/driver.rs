@@ -524,6 +524,10 @@ pub enum AgentOutcome {
         call_id: String,
         /// The peer transport address media must use.
         remote: SocketAddr,
+        /// The datapath's ICE session generation the agent was started under
+        /// ([`siphon_rtp_datapath::Datapath::ice_generation`]): an outcome queued before a restart
+        /// carries the old one, and the datapath refuses to adopt it.
+        session: u64,
     },
     /// A datagram from this endpoint's TURN server (RFC 5766), not from an ICE peer. The allocation
     /// shares the endpoint's 5-tuple with the checks, so the two are told apart by source: only the
@@ -545,6 +549,54 @@ pub enum AgentOutcome {
     },
 }
 
+/// How many distinct sources an endpoint remembers from its early checks. A browser checks from a
+/// handful of candidate pairs before its answer; the cap only bounds a peer that sprays sources.
+const EARLY_SOURCE_CAP: usize = 16;
+
+/// RFC 8445 §7.3.1.1 / RFC 8489 §14.8: the error code of a role conflict.
+const ERROR_ROLE_CONFLICT: u16 = 487;
+
+/// One authenticated check answered before the peer's answer.
+#[derive(Debug, Clone)]
+pub struct EarlyCheck {
+    /// Where the check came from: a peer-reflexive candidate when the SDP never carried it.
+    pub source: SocketAddr,
+    /// The peer's ufrag the check claimed, the second half of its USERNAME (RFC 8445 §7.2.2). A check
+    /// is only evidence of the session the answer then names, so the answer's ufrag must equal it.
+    pub remote_ufrag: String,
+    /// The engine's own ufrag and password the check was authenticated under. A re-offer before the
+    /// first answer can rotate them, and a nomination proved under the old pair proves nothing under
+    /// the new one, so only a check stamped with the credentials in force at the answer counts.
+    pub local: siphon_rtp_ice::agent::Credentials,
+    /// A check of this source and session carried USE-CANDIDATE (§7.3.1.5). Recorded, never acted on
+    /// before the answer, and kept when a later check of the same session carries none: a
+    /// controlling agent keeps checking a nominated pair (consent) without nominating it again.
+    pub nominating: bool,
+    /// The highest PRIORITY a nominating check of this source and session carried (§7.3.1.3), which
+    /// orders competing nominations (§8.1.1); the latest check's when none nominated.
+    pub priority: u32,
+    datagram: bytes::Bytes,
+}
+
+/// An endpoint the engine offered ICE on, answering the checks that arrive before its answer.
+///
+/// RFC 8445 §7.3: an agent answers a check without knowing the peer's candidates, authenticated with
+/// its **own** credentials, which the offer minted. Until the answer there is no agent to do it (it
+/// needs the peer's credentials and candidates), so this answers in its place and remembers what it
+/// authenticated. That is all it does: it never latches a source, never nominates, and never counts as
+/// activity, because before the answer there is no peer to latch to and an unanswered call must still
+/// meet its setup timeout (docs/security-and-nat.md, layer 2).
+#[derive(Debug)]
+struct EarlyEntry {
+    call_id: String,
+    local: siphon_rtp_ice::agent::Credentials,
+    /// The role the engine will hold: controlling under the full agent, which offered; controlled
+    /// under ICE-lite, where the peer controls (RFC 8445 §6.1.1).
+    engine_controls: bool,
+    /// One entry per source, the latest check winning, oldest source first.
+    held: Vec<EarlyCheck>,
+}
+
 /// One endpoint's registered agent.
 #[derive(Debug)]
 struct AgentEntry {
@@ -554,6 +606,8 @@ struct AgentEntry {
     agent: IceAgent,
     /// Whether a `Selected` outcome has already been reported (so it is reported exactly once).
     announced: bool,
+    /// The datapath ICE session this agent runs in, carried on its `Selected` outcome.
+    session: u64,
     /// The TURN server this endpoint relays through, when it gathered a relayed candidate. Traffic
     /// from this address is the allocation's, not a peer's.
     turn_server: Option<SocketAddr>,
@@ -571,6 +625,8 @@ pub struct AgentSupervisor {
     /// made while gathering, before the endpoint's agent is registered (and re-registered on a
     /// re-offer), so the routing must survive and attach to whichever agent is registered later.
     turn_servers: DashMap<EndpointId, SocketAddr>,
+    /// Endpoints offered ICE whose answer has not come: checks are answered here, not by an agent.
+    early: DashMap<EndpointId, EarlyEntry>,
     events_tx: flume::Sender<IceDatapathEvent>,
     events_rx: flume::Receiver<IceDatapathEvent>,
 }
@@ -589,6 +645,7 @@ impl AgentSupervisor {
         Self {
             agents: DashMap::new(),
             turn_servers: DashMap::new(),
+            early: DashMap::new(),
             events_tx,
             events_rx,
         }
@@ -612,7 +669,14 @@ impl AgentSupervisor {
         self.agents.is_empty()
     }
 
-    /// Start an agent on `endpoint`.
+    /// Start an agent on `endpoint`, whose socket is bound at `local`.
+    ///
+    /// The agent knows the endpoint by its **host candidate**, which carries the *advertised*
+    /// address (RFC 8445 §5.1.1.1), not by the socket's bound address: behind a 1:1 NAT or on an
+    /// interface with an advertised override the two differ. A datagram that reached the socket
+    /// reached that candidate (the socket is its base, RFC 8445 §5.1.1.2), so the agent is told it
+    /// arrived there. Left as the bound address, no inbound check would match a pair or a local
+    /// candidate and every one would be dropped unanswered (§7.3.1.3).
     pub fn register(
         &self,
         endpoint: EndpointId,
@@ -620,10 +684,22 @@ impl AgentSupervisor {
         local: SocketAddr,
         config: AgentConfig,
         now_ms: u64,
+        session: u64,
     ) {
+        let local = config
+            .local_candidates
+            .iter()
+            .find(|candidate| candidate.kind == siphon_rtp_ice::CandidateKind::Host)
+            .map_or(local, |host| host.address);
         // RFC 8656: an allocation gathered before this agent existed shares its 5-tuple, so its
         // responses must reach the allocation, not this agent's checklist.
         let turn_server = self.turn_servers.get(&endpoint).map(|server| *server);
+        // The ufrag the answer names: an early check only counts toward this session if it claimed it.
+        let remote_ufrag = config.remote_credentials.ufrag.clone();
+        let local_credentials = config.local_credentials.clone();
+        // Handover without a gap: the agent goes in first, and `drain_events` prefers an agent, so a
+        // check dequeued from here on is the agent's. Only then is the early entry removed (so nothing
+        // more is held), and what it held is replayed.
         self.agents.insert(
             endpoint,
             AgentEntry {
@@ -631,20 +707,112 @@ impl AgentSupervisor {
                 local,
                 agent: IceAgent::new(config, now_ms),
                 announced: false,
+                session,
                 turn_server,
             },
         );
+        let Some((_, early)) = self.early.remove(&endpoint) else {
+            return;
+        };
+        // RFC 8445 §7.3.1.3: the checks answered before this agent existed revealed the peer's
+        // peer-reflexive candidates. Feeding them in puts each source into the checklist and queues
+        // the triggered check (§7.3.1.4); the answers they need were already sent, so the actions are
+        // not. A check that claimed another ufrag than the answer's belongs to another session.
+        if let Some(mut entry) = self.agents.get_mut(&endpoint) {
+            for check in early
+                .held
+                .iter()
+                .filter(|c| c.remote_ufrag == remote_ufrag && c.local == local_credentials)
+            {
+                let _ = entry
+                    .agent
+                    .on_datagram(local, check.source, &check.datagram, now_ms);
+            }
+        }
+    }
+
+    /// Answer the connectivity checks arriving on `endpoint` before the peer's answer, with the
+    /// engine's own credentials (RFC 8445 §7.3). Binding responses are sent from here; the sources
+    /// that authenticated are kept for [`Self::register`]. Nothing is adopted and no media path
+    /// opens: only the agent, once it exists, may choose a pair.
+    pub fn arm_early(
+        &self,
+        endpoint: EndpointId,
+        call_id: &str,
+        ufrag: &str,
+        pwd: &str,
+        engine_controls: bool,
+    ) {
+        self.early.insert(
+            endpoint,
+            EarlyEntry {
+                call_id: call_id.to_string(),
+                local: siphon_rtp_ice::agent::Credentials::new(ufrag, pwd),
+                engine_controls,
+                held: Vec::new(),
+            },
+        );
+    }
+
+    /// The call's engine credentials changed while `endpoint` still awaits its answer (a re-offer
+    /// before the first answer rotated them): answer under the new pair from now on and forget what
+    /// the old one authenticated. A no-op on an endpoint that is not armed.
+    pub fn rekey_early(&self, endpoint: EndpointId, ufrag: &str, pwd: &str) {
+        if let Some(mut early) = self.early.get_mut(&endpoint) {
+            if early.local.ufrag != ufrag || early.local.pwd != pwd {
+                early.local = siphon_rtp_ice::agent::Credentials::new(ufrag, pwd);
+                early.held.clear();
+            }
+        }
+    }
+
+    /// Stop answering early checks on `endpoint` and hand back what it remembered, or `None` when it
+    /// was not armed (an agent already took it over, or it never was).
+    pub fn take_early(&self, endpoint: EndpointId) -> Option<Vec<EarlyCheck>> {
+        self.early.remove(&endpoint).map(|(_, early)| early.held)
+    }
+
+    /// How many endpoints are answering early checks (the leak assertion's hook).
+    #[must_use]
+    pub fn early_len(&self) -> usize {
+        self.early.len()
+    }
+
+    /// Keep the agent already running on `endpoint` when the exchange has not restarted (RFC 8839
+    /// §4.4.1.1, RFC 8445 §9): the same local and remote credentials mean the same session, so its
+    /// checklist, learned peer-reflexive pairs and selected pair must survive a re-answer. Any
+    /// `remote_candidates` the re-answer signals are added to it. Returns whether such an agent
+    /// existed (and so whether a new one must not replace it).
+    pub fn keep_running(
+        &self,
+        endpoint: EndpointId,
+        local: &siphon_rtp_ice::agent::Credentials,
+        remote: &siphon_rtp_ice::agent::Credentials,
+        remote_candidates: &[siphon_rtp_ice::Candidate],
+    ) -> bool {
+        let Some(mut entry) = self.agents.get_mut(&endpoint) else {
+            return false;
+        };
+        if !entry.agent.runs_session(local, remote) {
+            return false;
+        }
+        for candidate in remote_candidates {
+            entry.agent.add_remote_candidate(candidate);
+        }
+        true
     }
 
     /// Stop every agent belonging to `call_id`.
     pub fn unregister_call(&self, call_id: &str) {
         self.agents.retain(|_, entry| entry.call_id != call_id);
+        self.early.retain(|_, entry| entry.call_id != call_id);
     }
 
     /// Stop the agent on one endpoint, leaving the call's others running — a leg released while its
     /// call lives on (the peer of a leg moved into a conference room).
     pub fn unregister(&self, endpoint: EndpointId) {
         self.agents.remove(&endpoint);
+        self.early.remove(&endpoint);
     }
 
     /// Whether an agent runs on `endpoint`: its transport is the agent's to decide, whoever owns the
@@ -724,6 +892,7 @@ impl AgentSupervisor {
         let mut outcomes = Vec::new();
         while let Ok(event) = self.events_rx.try_recv() {
             let Some(mut entry) = self.agents.get_mut(&event.endpoint) else {
+                self.answer_early(&event, &mut outcomes);
                 continue;
             };
             // RFC 5766: the allocation shares this 5-tuple with the connectivity checks, so tell them
@@ -744,6 +913,103 @@ impl AgentSupervisor {
             Self::translate(&mut entry, endpoint, actions, &mut outcomes);
         }
         outcomes
+    }
+
+    /// An event on an endpoint with no agent: answer it when the endpoint is armed for early checks
+    /// (RFC 8445 §7.3), discard it otherwise. An unauthenticated check proves nothing and changes
+    /// nothing: it is neither answered nor remembered.
+    fn answer_early(&self, event: &IceDatapathEvent, outcomes: &mut Vec<AgentOutcome>) {
+        let Some(mut early) = self.early.get_mut(&event.endpoint) else {
+            return;
+        };
+        // The allocation's own traffic shares the 5-tuple (RFC 5766), as it does for an agent.
+        if self.turn_servers.get(&event.endpoint).map(|server| *server) == Some(event.source) {
+            outcomes.push(AgentOutcome::TurnDatagram {
+                endpoint: event.endpoint,
+                datagram: event.datagram.to_vec(),
+            });
+            return;
+        }
+        let Ok(message) = siphon_rtp_stun::parse(&event.datagram) else {
+            return;
+        };
+        // §7.3: the USERNAME addresses us (`local:remote`) and MESSAGE-INTEGRITY verifies with OUR
+        // password.
+        let mut username = message.username().unwrap_or_default().splitn(2, ':');
+        let (local_ufrag, remote_ufrag) = (username.next(), username.next());
+        let Some(remote_ufrag) = remote_ufrag.filter(|_| local_ufrag == Some(&early.local.ufrag))
+        else {
+            return;
+        };
+        if !message.is_binding_request()
+            || !siphon_rtp_stun::verify_message_integrity(
+                &event.datagram,
+                early.local.pwd.as_bytes(),
+            )
+        {
+            return;
+        }
+        // RFC 8445 §7.3.1.1: a check claiming the role the engine holds is a role conflict. It is
+        // refused so the peer switches; a refused check reveals nothing, so it is not remembered.
+        let conflicting = if early.engine_controls {
+            siphon_rtp_stun::client::ice_controlling(&message).is_some()
+        } else {
+            siphon_rtp_stun::client::ice_controlled(&message).is_some()
+        };
+        if conflicting {
+            outcomes.push(AgentOutcome::Send {
+                endpoint: event.endpoint,
+                dst: event.source,
+                datagram: siphon_rtp_stun::client::binding_error_response(
+                    &message.transaction_id,
+                    ERROR_ROLE_CONFLICT,
+                    "Role Conflict",
+                    Some(early.local.pwd.as_bytes()),
+                ),
+            });
+            return;
+        }
+        outcomes.push(AgentOutcome::Send {
+            endpoint: event.endpoint,
+            dst: event.source,
+            datagram: siphon_rtp_stun::binding_success_response(
+                &message.transaction_id,
+                event.source,
+                Some(early.local.pwd.as_bytes()),
+            ),
+        });
+        let mut check = EarlyCheck {
+            source: event.source,
+            remote_ufrag: remote_ufrag.to_string(),
+            local: early.local.clone(),
+            nominating: siphon_rtp_stun::client::has_use_candidate(&message),
+            priority: siphon_rtp_stun::client::priority(&message).unwrap_or(0),
+            datagram: event.datagram.clone(),
+        };
+        // One entry per source, the latest check winning, so a replayed check cannot push another
+        // source out; the number of distinct sources is bounded, the oldest source going first. A
+        // later check of the same session only refreshes what the earlier one nominated: it keeps
+        // the nomination and the highest nominating PRIORITY, and a check of another session
+        // replaces the entry outright.
+        if let Some(previous) = early.held.iter().find(|held| {
+            held.source == check.source
+                && held.remote_ufrag == check.remote_ufrag
+                && held.local == check.local
+        }) {
+            if previous.nominating {
+                if check.nominating {
+                    check.priority = check.priority.max(previous.priority);
+                } else {
+                    check.nominating = true;
+                    check.priority = previous.priority;
+                }
+            }
+        }
+        early.held.retain(|held| held.source != check.source);
+        if early.held.len() == EARLY_SOURCE_CAP {
+            early.held.remove(0);
+        }
+        early.held.push(check);
     }
 
     /// Drive every agent at `now_ms`.
@@ -779,6 +1045,7 @@ impl AgentSupervisor {
                             endpoint,
                             call_id: entry.call_id.clone(),
                             remote,
+                            session: entry.session,
                         });
                     }
                 }
@@ -791,5 +1058,97 @@ impl AgentSupervisor {
                 AgentAction::StateChanged(_) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod agent_supervisor_tests {
+    use super::*;
+    use siphon_rtp_ice::agent::Credentials;
+    use siphon_rtp_ice::{Candidate, CandidateKind};
+
+    fn address(text: &str) -> SocketAddr {
+        text.parse().expect("socket address")
+    }
+
+    fn agent_config(
+        local: &str,
+        local_ufrag: &str,
+        remote: &str,
+        remote_ufrag: &str,
+        controlling: bool,
+    ) -> AgentConfig {
+        AgentConfig::new(
+            Credentials::new(local_ufrag, format!("{local_ufrag}passwordpasswordpw")),
+            Credentials::new(remote_ufrag, format!("{remote_ufrag}passwordpasswordpw")),
+            controlling,
+            if controlling { 1 } else { 2 },
+        )
+        .with_candidates(
+            vec![Candidate::new(
+                "h".to_string(),
+                1,
+                address(local),
+                CandidateKind::Host,
+                65535,
+            )],
+            vec![Candidate::new(
+                "h".to_string(),
+                1,
+                address(remote),
+                CandidateKind::Host,
+                65535,
+            )],
+        )
+    }
+
+    /// RFC 8445 §5.1.1.1 / §7.3.1.3: the host candidate carries the advertised address while the
+    /// socket is bound elsewhere (a 1:1 NAT). A check that reached the socket reached that
+    /// candidate, so the agent must answer it rather than drop it for matching no local candidate.
+    #[test]
+    fn a_check_on_a_socket_bound_away_from_its_advertised_candidate_is_answered() {
+        let supervisor = AgentSupervisor::new();
+        let endpoint = EndpointId(7);
+        let advertised = "203.0.113.7:40000";
+        let bound = address("192.0.2.5:40000");
+        let peer_address = "198.51.100.9:50000";
+        supervisor.register(
+            endpoint,
+            "call",
+            bound,
+            agent_config(advertised, "ENGINE", peer_address, "PEER", false),
+            0,
+            0,
+        );
+        // The peer, controlling, probes the advertised address.
+        let mut peer = IceAgent::new(
+            agent_config(peer_address, "PEER", advertised, "ENGINE", true),
+            0,
+        );
+        let check = peer
+            .poll(0)
+            .into_iter()
+            .find_map(|action| match action {
+                AgentAction::Send { datagram, .. } => Some(datagram),
+                _ => None,
+            })
+            .expect("the peer probes");
+        supervisor
+            .events()
+            .send(IceDatapathEvent {
+                endpoint,
+                source: address(peer_address),
+                arrival_tick: 0,
+                datagram: check.into(),
+            })
+            .expect("queue");
+        let outcomes = supervisor.drain_events(0);
+        assert!(
+            outcomes.iter().any(|outcome| matches!(
+                outcome,
+                AgentOutcome::Send { dst, .. } if *dst == address(peer_address)
+            )),
+            "the check is answered: {outcomes:?}"
+        );
     }
 }

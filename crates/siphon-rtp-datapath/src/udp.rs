@@ -8,16 +8,17 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use dashmap::{DashMap, DashSet};
-use tokio::net::UdpSocket;
-use tokio::task::JoinHandle;
+use std::net::UdpSocket;
 
 use crate::dscp::Dscp;
+use crate::udp::reactor::{Reactor, Shard};
+use crate::udp::route::Route;
 use crate::udp_relay::{
-    emit, is_data_indication, relay_egress, relay_unwrap, RelayEgress, RelayIngress,
+    emit, emit_now, is_data_indication, relay_egress, relay_unwrap, RelayEgress, RelayIngress,
 };
 use crate::{
     classify, rtp_media_ssrc, signalled_peer_moved, source_latch_verdict, AddressFamily, Datapath,
@@ -25,6 +26,8 @@ use crate::{
     IceConfig, IceDatapathEvent, LatchPolicy, ObservedRtcp, PacketClass, RxPacket, SourceLatch,
     SourceLatchVerdict,
 };
+pub(crate) use reactor::MediaSocket;
+pub use reactor::{DEFAULT_RELAY_BATCH_WINDOW, RELAY_THREAD_PREFIX};
 
 /// Receive buffer size. RTP/RTCP/STUN/DTLS media datagrams sit well under a 1500-byte MTU; this
 /// leaves headroom without paying for jumbo frames the media plane never sees.
@@ -36,6 +39,11 @@ const MAX_DATAGRAM: usize = 2048;
 /// indistinguishable from never having arrived. The origin itself is arbitrary (nothing reads an
 /// absolute tick, only differences), so making it one costs nothing and keeps the sentinel exact.
 const FIRST_TICK: u64 = 1;
+
+mod epoll;
+mod ice;
+mod reactor;
+mod route;
 
 /// Lock-free per-endpoint counters, mutated from the endpoint's single receive task and snapshotted
 /// by `stats`.
@@ -56,6 +64,9 @@ struct StatsAtomic {
     /// written only by the endpoint's single receive task (`recv_loop` awaits each `dispatch` before
     /// the next `recv_from`), so a plain `Relaxed` load/store carries no read-modify-write race.
     last_rtp_seq: AtomicU64,
+    /// Bumped by every control write that changes what a receive task's cached [`Route`] reads
+    /// about this endpoint (`Inner::touch`), so the route is resolved again on the next packet.
+    generation: AtomicU64,
 }
 
 impl Default for StatsAtomic {
@@ -71,6 +82,7 @@ impl Default for StatsAtomic {
             // No RTP sequence observed yet — the loss estimate establishes its baseline on the first
             // accepted media packet, not on a spurious 0 -> first-seq gap.
             last_rtp_seq: AtomicU64::new(siphon_rtp_ebpf_common::loss::RTP_SEQ_NONE),
+            generation: AtomicU64::new(0),
         }
     }
 }
@@ -88,11 +100,11 @@ impl StatsAtomic {
     }
 }
 
-/// One allocated endpoint: its socket, counters, and receive task.
+/// One allocated endpoint: its socket, counters, and the relay shard receiving on it.
 struct EndpointEntry {
-    socket: Arc<UdpSocket>,
+    socket: Arc<MediaSocket>,
     stats: Arc<StatsAtomic>,
-    task: JoinHandle<()>,
+    shard: Arc<Shard>,
 }
 
 /// A deterministic media-port allocator over a closed `[min, max]` range.
@@ -224,6 +236,9 @@ struct Inner {
     /// §7.3.1.5): written by a USE-CANDIDATE check that [`crate::nomination_supersedes`] the stored
     /// one, cleared with the credentials (an ICE restart brings new ones, §9.1.1.1).
     ice_nominated: DashMap<EndpointId, u32>,
+    /// The endpoint's ICE session generation: bumped whenever its responder credentials change, and
+    /// what a check's commit is compared against (see `udp/ice.rs`). Kept until the endpoint goes.
+    ice_generation: DashMap<EndpointId, u64>,
     /// Per-endpoint **full-agent** STUN forwarding sink. Present only for endpoints promoted via
     /// [`Datapath::set_ice_agent`]; a STUN datagram on such an endpoint is forwarded here (in
     /// addition to the responder answering inbound checks) so the engine's consent checker can
@@ -243,23 +258,23 @@ struct Inner {
     observe_enabled: AtomicBool,
     observe_tx: flume::Sender<ObservedRtcp>,
     observe_rx: flume::Receiver<ObservedRtcp>,
+    /// The threads receiving on every endpoint socket.
+    reactor: Reactor,
 }
 
 impl Inner {
-    /// Apply the installed flow to one received datagram. Holds no map guard across an `.await`.
-    async fn dispatch(
+    /// Apply the installed flow to one received datagram, as `route` resolved it.
+    fn dispatch(
         &self,
         endpoint: EndpointId,
         source: SocketAddr,
         payload: &[u8],
         in_stats: &StatsAtomic,
+        route: &Route,
     ) {
-        let action = match self.flows.get(&endpoint) {
-            Some(action) => *action,
-            None => {
-                in_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
+        let Some(action) = route.flow else {
+            in_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
         };
         match action {
             FlowAction::Forward(rule) => {
@@ -272,7 +287,7 @@ impl Inner {
                 // Layer 4 — ICE supersedes blind latching (docs/security-and-nat.md §4 layer 4;
                 // RFC 8445 §7). On an ICE endpoint the signalled-source gate (layer 2) and the SSRC
                 // re-latch (layer 3) are subsumed by the authenticated connectivity check.
-                match self.ice_gate(endpoint, source) {
+                match ice_gate(route, source) {
                     IceGate::Reject => {
                         in_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
                         return;
@@ -291,8 +306,12 @@ impl Inner {
                         // carries the same RTP SSRC (a genuine NAT rebind), never a hijack spray.
                         // (docs/security-and-nat.md §4 layer 3; RFC 3550 §8.)
                         if rule.latch != LatchPolicy::Off
-                            && self.update_latch(endpoint, source, rtp_media_ssrc(payload))
-                                == LatchOutcome::Reject
+                            && self.update_latch(
+                                endpoint,
+                                route.latch,
+                                source,
+                                rtp_media_ssrc(payload),
+                            ) == LatchOutcome::Reject
                         {
                             in_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
                             return;
@@ -339,41 +358,41 @@ impl Inner {
 
                 // Forward toward the peer endpoint: prefer its latched source (symmetric RTP) over
                 // its configured destination; drop if neither resolves (never forward into the void).
-                let destination = self
-                    .latched
-                    .get(&rule.out_endpoint)
-                    .map(|latch| latch.source)
-                    .or(rule.out_dst);
-                let Some(destination) = destination else {
+                // A removed out leg (no entry, or its socket already closed) sends nothing.
+                let Some(out) = &route.out else {
                     in_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
                     return;
                 };
-                let out = match self.endpoints.get(&rule.out_endpoint) {
-                    Some(entry) => (entry.socket.clone(), entry.stats.clone()),
-                    None => {
-                        in_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
+                let Some(destination) = out.latched.or(rule.out_dst) else {
+                    in_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                let Some(socket) = out.socket.upgrade() else {
+                    in_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
+                    return;
                 };
                 // RFC 8656 §11.1 / §12: a destination behind the out leg's allocation is reached
                 // through the TURN server, so it goes out framed and addressed to the server, the
                 // same framing `send` applies. Free when no allocation is installed.
-                let egress = if self.turn_relay_count.load(Ordering::Relaxed) == 0 {
-                    RelayEgress::Direct
-                } else {
+                let egress = if out.turn {
                     match self.turn_relay.get(&rule.out_endpoint) {
                         Some(relay) => relay_egress(&relay, destination, payload),
                         None => RelayEgress::Direct,
                     }
+                } else {
+                    RelayEgress::Direct
                 };
-                match emit(&out.0, egress, destination, payload).await {
+                match emit_now(socket.get_ref(), egress, destination, payload) {
                     Ok(sent) => {
-                        out.1.packets_out.fetch_add(1, Ordering::Relaxed);
-                        out.1.bytes_out.fetch_add(sent as u64, Ordering::Relaxed);
+                        out.stats.packets_out.fetch_add(1, Ordering::Relaxed);
+                        out.stats
+                            .bytes_out
+                            .fetch_add(sent as u64, Ordering::Relaxed);
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        // A stalled TURN stream sheds media instead of queueing it.
-                        tracing::debug!(?endpoint, "forward dropped: TURN stream queue full");
+                        // A full send buffer or a stalled TURN stream sheds media instead of queueing
+                        // it: by the time there is room the packet is late, and late media is loss.
+                        tracing::debug!(?endpoint, "forward dropped: out leg cannot take it now");
                         in_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
                     }
                     Err(error) => {
@@ -409,7 +428,7 @@ impl Inner {
                 // and a TURN allocation's own STUN must reach its client (RFC 5766 §11). STUN never
                 // reaches this arm on an ICE endpoint: `recv_loop` hands it to the responder or the
                 // full agent first, which is what lets a check through and lets the latch form.
-                if self.ice_gate(endpoint, source) == IceGate::Reject {
+                if ice_gate(route, source) == IceGate::Reject {
                     in_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
@@ -429,35 +448,6 @@ impl Inner {
             FlowAction::Drop => {
                 in_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
             }
-        }
-    }
-
-    /// The layer-4 ICE verdict for one datagram arriving on `endpoint` from `source`
-    /// (docs/security-and-nat.md §4 layer 4; RFC 8445 §7).
-    ///
-    /// On an endpoint carrying ICE credentials the connectivity-check responder ([`handle_stun`]) —
-    /// or, for a full RFC 8445 agent, the engine through [`Datapath::adopt_source`] — is the **only**
-    /// thing that adopts a media source. Traffic is accepted only from that adopted source: nothing
-    /// before a check has validated one, and nothing from a different source afterwards, so an ICE
-    /// leg never blind-latches its first sender the way a plain relay's layer 3 may. The signalled
-    /// address is deliberately not consulted; a peer-reflexive candidate legitimately sends from a
-    /// transport the SDP never carried (RFC 8445 §7.3.1.3).
-    ///
-    /// One definition, consulted by both delivery paths — the in-kernel-style relay
-    /// ([`FlowAction::Forward`]) and the userspace slow path ([`FlowAction::Redirect`]) — so the two
-    /// cannot drift on what an ICE leg is allowed to receive.
-    fn ice_gate(&self, endpoint: EndpointId, source: SocketAddr) -> IceGate {
-        if !self.ice.contains_key(&endpoint) {
-            return IceGate::NotIce;
-        }
-        if self
-            .latched
-            .get(&endpoint)
-            .is_some_and(|latch| latch.source == source)
-        {
-            IceGate::Accept
-        } else {
-            IceGate::Reject
         }
     }
 
@@ -514,22 +504,32 @@ impl Inner {
         }
     }
 
+    /// Mark `endpoint` written, so every receive task's [`Route`] that reads it (its own, and the
+    /// peer leg's that forwards through it) is resolved again on its next packet. Called after the
+    /// write it announces, never before, so a route resolved past this bump sees the new state.
+    fn touch(&self, endpoint: EndpointId) {
+        if let Some(entry) = self.endpoints.get(&endpoint) {
+            entry.stats.generation.fetch_add(1, Ordering::Release);
+        }
+    }
+
     /// Apply the SSRC-consistent latch ([`source_latch_verdict`]) to a packet arriving on `endpoint`
     /// from `source`, storing what it learns. Returns [`LatchOutcome::Reject`] for a likely hijack (a
     /// new source that cannot prove it is the latched stream); the caller then drops it.
-    /// (docs/security-and-nat.md §4 layer 3.)
+    /// `current` is the latch the receive task's route holds. (docs/security-and-nat.md §4 layer 3.)
     fn update_latch(
         &self,
         endpoint: EndpointId,
+        current: Option<SourceLatch<SocketAddr>>,
         source: SocketAddr,
         ssrc: Option<u32>,
     ) -> LatchOutcome {
-        // Copy the current latch out and drop the read guard before any insert (no re-entrant lock).
-        let current = self.latched.get(&endpoint).map(|latch| *latch);
         match source_latch_verdict(current, source, ssrc) {
             SourceLatchVerdict::Keep => LatchOutcome::Accept,
             SourceLatchVerdict::Learn(latch) => {
                 self.latched.insert(endpoint, latch);
+                // Both legs' routes read this latch (the reply destination is the peer's latch).
+                self.touch(endpoint);
                 LatchOutcome::Accept
             }
             SourceLatchVerdict::Reject => LatchOutcome::Reject,
@@ -537,13 +537,40 @@ impl Inner {
     }
 }
 
-impl Drop for Inner {
+/// The layer-4 ICE verdict for one datagram arriving on `endpoint` from `source`
+/// (docs/security-and-nat.md §4 layer 4; RFC 8445 §7).
+///
+/// On an endpoint carrying ICE credentials the connectivity-check responder ([`handle_stun`]) —
+/// or, for a full RFC 8445 agent, the engine through [`Datapath::adopt_source`] — is the **only**
+/// thing that adopts a media source. Traffic is accepted only from that adopted source: nothing
+/// before a check has validated one, and nothing from a different source afterwards, so an ICE
+/// leg never blind-latches its first sender the way a plain relay's layer 3 may. The signalled
+/// address is deliberately not consulted; a peer-reflexive candidate legitimately sends from a
+/// transport the SDP never carried (RFC 8445 §7.3.1.3).
+///
+/// One definition, consulted by both delivery paths — the in-kernel-style relay
+/// ([`FlowAction::Forward`]) and the userspace slow path ([`FlowAction::Redirect`]) — so the two
+/// cannot drift on what an ICE leg is allowed to receive. Read from the receive task's [`Route`].
+fn ice_gate(route: &Route, source: SocketAddr) -> IceGate {
+    if !route.ice {
+        return IceGate::NotIce;
+    }
+    if route.latch.is_some_and(|latch| latch.source == source) {
+        IceGate::Accept
+    } else {
+        IceGate::Reject
+    }
+}
+
+/// Stops the relay reactor when the last [`UdpLoopbackDatapath`] handle is dropped. Its threads hold
+/// the backend strongly (a per-packet `Weak::upgrade` would be a read-modify-write on the one count
+/// every thread shares) and sit in `epoll_wait` with no way to notice teardown, so shutting them down
+/// is what lets the backend, its sockets and its maps go.
+struct Teardown(Arc<Inner>);
+
+impl Drop for Teardown {
     fn drop(&mut self) {
-        // The receive tasks hold only a `Weak<Inner>`, so they are parked on `recv_from` with no
-        // way to notice teardown — abort them explicitly.
-        for entry in self.endpoints.iter() {
-            entry.value().task.abort();
-        }
+        self.0.reactor.shutdown();
     }
 }
 
@@ -551,6 +578,8 @@ impl Drop for Inner {
 #[derive(Clone)]
 pub struct UdpLoopbackDatapath {
     inner: Arc<Inner>,
+    /// Shared by every clone of this handle; dropping the last one tears the backend down.
+    _teardown: Arc<Teardown>,
 }
 
 impl Default for UdpLoopbackDatapath {
@@ -614,6 +643,46 @@ impl UdpLoopbackDatapath {
         self
     }
 
+    /// Set how many relay threads receive on the endpoint sockets (one per CPU this process may run
+    /// on, by default). Endpoints are spread over them by id; each thread waits on its own
+    /// level-triggered epoll and relays synchronously, so this is the relay's parallelism.
+    ///
+    /// Applies only before the first endpoint is allocated (the threads start with it), which for
+    /// the daemon is always the case.
+    #[must_use]
+    pub fn with_relay_threads(self, threads: std::num::NonZeroUsize) -> Self {
+        if !self.inner.reactor.set_threads(threads.get()) {
+            tracing::warn!(
+                threads,
+                "relay thread count set after the relay started; keeping {}",
+                self.inner.reactor.threads()
+            );
+        }
+        self
+    }
+
+    /// Set the relay's batching window ([`DEFAULT_RELAY_BATCH_WINDOW`] by default): how long a relay
+    /// thread whose last pass found little work sleeps before looking again, so a loaded thread
+    /// serves many sockets per wake-up. It caps one socket at one datagram per window, so keep it
+    /// well under the fastest stream's packet interval. `Duration::ZERO` turns it off.
+    #[must_use]
+    pub fn with_relay_batch_window(self, window: std::time::Duration) -> Self {
+        self.inner.reactor.set_batch_window(window);
+        self
+    }
+
+    /// The relay's batching window.
+    #[must_use]
+    pub fn relay_batch_window(&self) -> std::time::Duration {
+        self.inner.reactor.batch_window()
+    }
+
+    /// How many relay threads endpoints are spread over.
+    #[must_use]
+    pub fn relay_threads(&self) -> usize {
+        self.inner.reactor.threads()
+    }
+
     /// The DSCP currently applied to newly bound media sockets.
     #[must_use]
     pub fn dscp(&self) -> Dscp {
@@ -624,31 +693,35 @@ impl UdpLoopbackDatapath {
     fn build(bind_ip: IpAddr, max_endpoints: usize, port_range: Option<(u16, u16)>) -> Self {
         let (redirect_tx, redirect_rx) = flume::unbounded();
         let (observe_tx, observe_rx) = flume::bounded(256);
+        let inner = Arc::new(Inner {
+            next_id: AtomicU64::new(0),
+            clock: AtomicU64::new(FIRST_TICK),
+            live: AtomicUsize::new(0),
+            max_endpoints,
+            bind_ip,
+            dscp: AtomicU8::new(Dscp::DEFAULT.value()),
+            ports: port_range.map(|(min, max)| PortAllocator::new(min, max)),
+            endpoints: DashMap::new(),
+            flows: DashMap::new(),
+            latched: DashMap::new(),
+            ice: DashMap::new(),
+            ice_nominated: DashMap::new(),
+            ice_generation: DashMap::new(),
+            turn_relay: DashMap::new(),
+            turn_relay_count: AtomicUsize::new(0),
+            ice_events: DashMap::new(),
+            ice_forward_only: DashMap::new(),
+            ice_validated: DashMap::new(),
+            redirect_tx,
+            redirect_rx,
+            observe_enabled: AtomicBool::new(false),
+            observe_tx,
+            observe_rx,
+            reactor: Reactor::new(Reactor::default_threads()),
+        });
         Self {
-            inner: Arc::new(Inner {
-                next_id: AtomicU64::new(0),
-                clock: AtomicU64::new(FIRST_TICK),
-                live: AtomicUsize::new(0),
-                max_endpoints,
-                bind_ip,
-                dscp: AtomicU8::new(Dscp::DEFAULT.value()),
-                ports: port_range.map(|(min, max)| PortAllocator::new(min, max)),
-                endpoints: DashMap::new(),
-                flows: DashMap::new(),
-                latched: DashMap::new(),
-                ice: DashMap::new(),
-                ice_nominated: DashMap::new(),
-                turn_relay: DashMap::new(),
-                turn_relay_count: AtomicUsize::new(0),
-                ice_events: DashMap::new(),
-                ice_forward_only: DashMap::new(),
-                ice_validated: DashMap::new(),
-                redirect_tx,
-                redirect_rx,
-                observe_enabled: AtomicBool::new(false),
-                observe_tx,
-                observe_rx,
-            }),
+            _teardown: Arc::new(Teardown(inner.clone())),
+            inner,
         }
     }
 
@@ -709,14 +782,21 @@ impl UdpLoopbackDatapath {
             Some(pool) => Self::bind_in_range(bind_ip, pool, dscp).await,
             None => Self::bind_ephemeral(bind_ip, 0, dscp).await,
         };
-        let (socket, local_addr) = match bound {
-            Ok(pair) => pair,
-            Err(error) => {
-                self.inner.live.fetch_sub(1, Ordering::AcqRel);
-                return Err(error);
-            }
-        };
-        Ok(self.register_socket(socket, local_addr))
+        let registered = bound.and_then(|(socket, local_addr)| {
+            self.register_socket(socket, local_addr)
+                .inspect_err(|_| self.release_port(local_addr))
+        });
+        if registered.is_err() {
+            self.inner.live.fetch_sub(1, Ordering::AcqRel);
+        }
+        registered
+    }
+
+    /// Return a range port to the pool after a failed allocation (no-op without a range).
+    fn release_port(&self, local_addr: SocketAddr) {
+        if let Some(pool) = &self.inner.ports {
+            pool.release(local_addr.port());
+        }
     }
 
     /// Allocate an endpoint bound to a **specific** port — the HA-restore primitive: a standby
@@ -757,8 +837,9 @@ impl UdpLoopbackDatapath {
                 return Err(DatapathError::PortUnavailable { port });
             }
         }
-        match Self::bind_ephemeral(bind_ip, port, self.dscp()).await {
-            Ok((socket, local_addr)) => Ok(self.register_socket(socket, local_addr)),
+        let bound = Self::bind_ephemeral(bind_ip, port, self.dscp()).await;
+        match bound.and_then(|(socket, local_addr)| self.register_socket(socket, local_addr)) {
+            Ok(endpoint) => Ok(endpoint),
             Err(error) => {
                 if let Some(pool) = &self.inner.ports {
                     pool.release(port);
@@ -775,12 +856,13 @@ impl UdpLoopbackDatapath {
         bind_ip: IpAddr,
         port: u16,
         dscp: Dscp,
-    ) -> Result<(UdpSocket, SocketAddr), DatapathError> {
-        let socket = UdpSocket::bind((bind_ip, port))
-            .await
-            .map_err(DatapathError::Bind)?;
+    ) -> Result<(MediaSocket, SocketAddr), DatapathError> {
+        let socket = UdpSocket::bind((bind_ip, port)).map_err(DatapathError::Bind)?;
+        socket.set_nonblocking(true).map_err(DatapathError::Bind)?;
         let local_addr = socket.local_addr().map_err(DatapathError::Bind)?;
         apply_dscp(&socket, local_addr, dscp);
+        // Writability only: the relay reactor does every read (see `MediaSocket`).
+        let socket = epoll::register_writable(socket).map_err(DatapathError::Bind)?;
         Ok((socket, local_addr))
     }
 
@@ -800,7 +882,7 @@ impl UdpLoopbackDatapath {
         bind_ip: IpAddr,
         pool: &PortAllocator,
         dscp: Dscp,
-    ) -> Result<(UdpSocket, SocketAddr), DatapathError> {
+    ) -> Result<(MediaSocket, SocketAddr), DatapathError> {
         for _ in 0..pool.span() {
             let Some(port) = pool.reserve_next() else {
                 return Err(DatapathError::PoolExhausted { limit: pool.span() });
@@ -819,25 +901,30 @@ impl UdpLoopbackDatapath {
     }
 
     /// Register a freshly bound socket: assign an id, start its receive loop, and record it.
-    fn register_socket(&self, socket: UdpSocket, local_addr: SocketAddr) -> Endpoint {
+    /// A packet arriving before the entry is in the table finds no flow (none can be installed
+    /// before this returns) and is dropped, as it would be on an endpoint with no flow.
+    fn register_socket(
+        &self,
+        socket: MediaSocket,
+        local_addr: SocketAddr,
+    ) -> Result<Endpoint, DatapathError> {
         let socket = Arc::new(socket);
         let id = EndpointId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
         let stats = Arc::new(StatsAtomic::default());
-        let task = tokio::spawn(recv_loop(
-            Arc::downgrade(&self.inner),
-            id,
-            socket.clone(),
-            stats.clone(),
-        ));
+        let shard = self
+            .inner
+            .reactor
+            .register(&self.inner, id, socket.clone(), stats.clone())
+            .map_err(DatapathError::Bind)?;
         self.inner.endpoints.insert(
             id,
             EndpointEntry {
                 socket,
                 stats,
-                task,
+                shard,
             },
         );
-        Endpoint { id, local_addr }
+        Ok(Endpoint { id, local_addr })
     }
 }
 
@@ -908,12 +995,12 @@ fn is_rtcp(payload: &[u8]) -> bool {
 /// Answer a STUN connectivity check on an ICE-enabled endpoint: validate the request against our
 /// local credentials, adopt the validated source as the media path, and reply with a Binding
 /// success response (RFC 8445 §7.3 / RFC 5389). Invalid checks are dropped silently.
-async fn handle_stun(
+fn handle_stun(
     socket: &UdpSocket,
     endpoint: EndpointId,
     source: SocketAddr,
     datagram: &[u8],
-    ice: &IceConfig,
+    (ice, generation): (&IceConfig, u64),
     inner: &Inner,
     stats: &StatsAtomic,
 ) {
@@ -935,25 +1022,7 @@ async fn handle_stun(
     // so a browser checking from every interface moves the path only for the pair it nominates, and a
     // lower-priority later nomination never moves an established one.
     if let Some(priority) = nomination {
-        let selects = match inner.ice_nominated.entry(endpoint) {
-            dashmap::mapref::entry::Entry::Occupied(mut selected) => {
-                let supersedes = crate::nomination_supersedes(Some(*selected.get()), priority);
-                if supersedes {
-                    selected.insert(priority);
-                }
-                supersedes
-            }
-            dashmap::mapref::entry::Entry::Vacant(vacant) => {
-                vacant.insert(priority);
-                true
-            }
-        };
-        if selects {
-            inner
-                .latched
-                .insert(endpoint, SourceLatch { source, ssrc: None });
-            inner.publish_ice_validated(endpoint);
-        }
+        inner.commit_nomination(endpoint, source, priority, generation);
     }
     // The check also counts as activity so the media-timeout sweep treats the path as alive.
     stats
@@ -964,7 +1033,8 @@ async fn handle_stun(
         Some(relay) => relay_egress(&relay, source, &response),
         None => RelayEgress::Direct,
     };
-    match emit(socket, egress, source, &response).await {
+    // Shed on a full send buffer, like media: the peer retransmits an unanswered check.
+    match emit_now(socket, egress, source, &response) {
         Ok(sent) => {
             stats.packets_out.fetch_add(1, Ordering::Relaxed);
             stats.bytes_out.fetch_add(sent as u64, Ordering::Relaxed);
@@ -981,15 +1051,24 @@ impl Inner {
     /// the ICE-lite responder, and the installed flow. Shared by the UDP receive loop and by
     /// [`Datapath::ingest_relayed`], so a datagram that reached us over a TURN stream passes the
     /// same ICE gate, source gate, latch, stats and flows as one that arrived on the socket.
-    async fn receive(
+    ///
+    /// `route` is the caller's cached [`Route`] for `endpoint`, refreshed here when stale.
+    /// Synchronous: it runs on a relay shard thread, which has no executor to yield to.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one datagram's context, passed by reference rather than bundled per packet"
+    )]
+    fn receive(
         &self,
         endpoint: EndpointId,
         socket: &UdpSocket,
         stats: &StatsAtomic,
+        route: &mut Option<Route>,
         source: SocketAddr,
         buffer: &mut [u8],
         len: usize,
     ) {
+        let route = Route::current(route, self, endpoint, stats);
         // RFC 5766 §11 de-encapsulation, **before every other layer**. On a leg relaying through a
         // TURN allocation the peer's traffic arrives from the TURN server wrapped in ChannelData, so
         // unwrapping here — and rewriting the source back to the peer the channel belongs to — is
@@ -999,7 +1078,11 @@ impl Inner {
         // Scoped to datagrams actually from the allocation's server: ChannelData-shaped bytes from
         // anywhere else are left alone, so this can never be used to spoof a peer address.
         let ingress = {
-            let relay = self.turn_relay.get(&endpoint);
+            let relay = if route.turn {
+                self.turn_relay.get(&endpoint)
+            } else {
+                None
+            };
             relay_unwrap(relay.as_deref(), source, &buffer[..len])
         };
         let (payload_range, source) = match ingress {
@@ -1047,8 +1130,18 @@ impl Inner {
             if self.ice_forward_only.contains_key(&endpoint) {
                 return;
             }
+            // The generation first, the credentials second: see `Inner::session_generation`.
+            let generation = self.session_generation(endpoint);
             if let Some(ice) = self.ice.get(&endpoint).map(|config| config.clone()) {
-                handle_stun(socket, endpoint, source, &buffer[..len], &ice, self, stats).await;
+                handle_stun(
+                    socket,
+                    endpoint,
+                    source,
+                    &buffer[..len],
+                    (&ice, generation),
+                    self,
+                    stats,
+                );
                 return;
             }
             // No ICE credentials: do *not* drop here — fall through to the installed flow. A TURN
@@ -1057,37 +1150,7 @@ impl Inner {
             // media `Forward` endpoint still drops non-RTP inside `dispatch` (the layer-1 demux), so
             // this never lets STUN reach the media latch.
         }
-        self.dispatch(endpoint, source, &buffer[..len], stats).await;
-    }
-}
-
-/// Per-endpoint receive loop: drain the socket and apply the installed flow (which gates the source
-/// and latches it per policy — see [`Inner::dispatch`]).
-async fn recv_loop(
-    inner: Weak<Inner>,
-    endpoint: EndpointId,
-    socket: Arc<UdpSocket>,
-    stats: Arc<StatsAtomic>,
-) {
-    let mut buffer = vec![0u8; MAX_DATAGRAM];
-    loop {
-        let (len, source) = match socket.recv_from(&mut buffer).await {
-            Ok(received) => received,
-            Err(error) => {
-                tracing::debug!(?endpoint, %error, "endpoint receive loop ending");
-                return;
-            }
-        };
-        stats.packets_in.fetch_add(1, Ordering::Relaxed);
-        stats.bytes_in.fetch_add(len as u64, Ordering::Relaxed);
-
-        let Some(inner) = inner.upgrade() else {
-            return;
-        };
-
-        inner
-            .receive(endpoint, &socket, &stats, source, &mut buffer, len)
-            .await;
+        self.dispatch(endpoint, source, &buffer[..len], stats, route);
     }
 }
 
@@ -1127,29 +1190,37 @@ impl Datapath for UdpLoopbackDatapath {
         let previous = self.inner.flows.insert(endpoint, action);
         if let FlowAction::Forward(rule) = action {
             self.inner.forget_stale_latches(endpoint, previous, &rule);
+            // `forget_stale_latches` may have dropped the peer's latch, which the peer's route reads.
+            self.inner.touch(rule.out_endpoint);
         }
+        self.inner.touch(endpoint);
         Ok(())
     }
 
     fn remove_flow(&self, endpoint: EndpointId) {
         self.inner.flows.remove(&endpoint);
+        self.inner.touch(endpoint);
     }
 
     async fn remove_endpoint(&self, endpoint: EndpointId) {
+        // The entry is gone from the map before the per-endpoint state below, so `touch` cannot find
+        // it: keep its counters to announce the removal to every route that forwards through it.
+        let mut removed_stats = None;
         if let Some((_, entry)) = self.inner.endpoints.remove(&endpoint) {
+            removed_stats = Some(entry.stats.clone());
             // Release the range port back to the pool (if a range is configured), reading the bound
             // port off the socket before it is dropped, so the port can be re-allocated.
             if let Some(pool) = &self.inner.ports {
-                if let Ok(local) = entry.socket.local_addr() {
+                if let Ok(local) = entry.socket.get_ref().local_addr() {
                     pool.release(local.port());
                 }
             }
-            // Stop the receive task and wait for it to drop its socket clone, then drop ours, so the
-            // OS socket is fully closed before we return. A range port is then immediately
-            // re-bindable — needed for a same-port HA restore and for tight port-churn.
-            let EndpointEntry { socket, task, .. } = entry;
-            task.abort();
-            let _ = task.await;
+            // Stop the relay shard receiving on it and wait for the shard to drop its socket clone,
+            // then drop ours, so the OS socket is fully closed before we return. A range port is
+            // then immediately re-bindable — needed for a same-port HA restore and for tight
+            // port-churn. (A peer's cached route holds the socket only weakly.)
+            let EndpointEntry { socket, shard, .. } = entry;
+            shard.unregister(endpoint, &socket).await;
             drop(socket);
             // Release the pool slot only when an endpoint was actually removed (idempotent).
             self.inner.live.fetch_sub(1, Ordering::AcqRel);
@@ -1158,10 +1229,14 @@ impl Datapath for UdpLoopbackDatapath {
         self.inner.latched.remove(&endpoint);
         self.inner.ice.remove(&endpoint);
         self.inner.ice_nominated.remove(&endpoint);
+        self.inner.ice_generation.remove(&endpoint);
         self.inner.ice_events.remove(&endpoint);
         self.inner.ice_validated.remove(&endpoint);
         if self.inner.turn_relay.remove(&endpoint).is_some() {
             self.inner.turn_relay_count.fetch_sub(1, Ordering::Relaxed);
+        }
+        if let Some(stats) = removed_stats {
+            stats.generation.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -1256,9 +1331,17 @@ impl Datapath for UdpLoopbackDatapath {
             .bytes_in
             .fetch_add(frame.len() as u64, Ordering::Relaxed);
         let mut buffer = frame.to_vec();
-        self.inner
-            .receive(endpoint, &socket, &stats, server, &mut buffer, frame.len())
-            .await;
+        // A stream frame does not arrive on a relay shard, so it resolves a route of its own.
+        let mut route = None;
+        self.inner.receive(
+            endpoint,
+            socket.get_ref(),
+            &stats,
+            &mut route,
+            server,
+            &mut buffer,
+            frame.len(),
+        );
         true
     }
 
@@ -1275,6 +1358,7 @@ impl Datapath for UdpLoopbackDatapath {
                 }
             }
         }
+        self.inner.touch(endpoint);
     }
 
     fn turn_relay(&self, endpoint: EndpointId) -> Option<crate::TurnRelay> {
@@ -1289,30 +1373,14 @@ impl Datapath for UdpLoopbackDatapath {
     }
 
     fn set_ice(&self, endpoint: EndpointId, config: Option<IceConfig>) {
-        match config {
-            Some(config) => {
-                // RFC 8445 §9.1.1.1: new credentials are a new ICE session, so a pair nominated in
-                // the old one no longer orders (or blocks) the new session's nominations. The
-                // latch itself stays: media continues on the old pair until the new session
-                // nominates one (§9.3).
-                let restarted = self
-                    .inner
-                    .ice
-                    .get(&endpoint)
-                    .is_some_and(|previous| previous.local_ufrag != config.local_ufrag);
-                if restarted {
-                    self.inner.ice_nominated.remove(&endpoint);
-                }
-                self.inner.ice.insert(endpoint, config);
-            }
-            None => {
-                self.inner.ice.remove(&endpoint);
-                self.inner.ice_nominated.remove(&endpoint);
-                self.inner.ice_events.remove(&endpoint);
-                self.inner.ice_forward_only.remove(&endpoint);
-                self.inner.ice_validated.remove(&endpoint);
-            }
+        let cleared = config.is_none();
+        self.inner.install_ice(endpoint, config);
+        if cleared {
+            self.inner.ice_events.remove(&endpoint);
+            self.inner.ice_forward_only.remove(&endpoint);
+            self.inner.ice_validated.remove(&endpoint);
         }
+        self.inner.touch(endpoint);
     }
 
     fn set_ice_agent(
@@ -1325,7 +1393,7 @@ impl Datapath for UdpLoopbackDatapath {
         // The credentials stay installed either way: they arm the layer-4 media gate, which forwards
         // media only from the adopted source. What `mode` decides is who answers checks (and so who
         // may adopt) — the datapath's ice-lite responder, or the engine's full agent.
-        self.inner.ice.insert(endpoint, config);
+        self.inner.install_ice(endpoint, Some(config));
         self.inner.ice_events.insert(endpoint, events);
         match mode {
             IceAgentMode::RespondAndForward => {
@@ -1335,6 +1403,20 @@ impl Datapath for UdpLoopbackDatapath {
                 self.inner.ice_forward_only.insert(endpoint, ());
             }
         }
+        self.inner.touch(endpoint);
+    }
+
+    fn ice_generation(&self, endpoint: EndpointId) -> u64 {
+        self.inner.session_generation(endpoint)
+    }
+
+    fn adopt_source_in_session(
+        &self,
+        endpoint: EndpointId,
+        source: SocketAddr,
+        generation: u64,
+    ) -> bool {
+        self.inner.adopt_in_session(endpoint, source, generation)
     }
 
     fn adopt_source(&self, endpoint: EndpointId, source: SocketAddr) {
@@ -1343,7 +1425,12 @@ impl Datapath for UdpLoopbackDatapath {
         self.inner
             .latched
             .insert(endpoint, SourceLatch { source, ssrc: None });
+        self.inner.touch(endpoint);
         self.inner.publish_ice_validated(endpoint);
+    }
+
+    fn adopt_nominated_source(&self, endpoint: EndpointId, source: SocketAddr, priority: u32) {
+        self.inner.adopt_nominated(endpoint, source, priority);
     }
 
     fn latched_source(&self, endpoint: EndpointId) -> Option<SocketAddr> {
@@ -1417,10 +1504,18 @@ mod tests {
     use super::*;
     use crate::{ForwardRule, IceConfig, SourceFilter};
     use std::time::Duration;
+    // The test phones are ordinary async sockets; the endpoints under test are the reactor's.
+    use tokio::net::UdpSocket;
     use tokio::time::timeout;
 
     const SHORT: Duration = Duration::from_secs(1);
     const NEGATIVE: Duration = Duration::from_millis(150);
+
+    // Tests that bind a fixed port use 28000-29010, below Linux's ephemeral range (32768-60999 by
+    // default) and clear of the well-known services that sit there (Syncthing's 21027/22000), and
+    // each test its own window. A fixed port inside the ephemeral range can be taken
+    // at any moment by a `bind(:0)` in a test running in parallel, which fails the fixed bind with
+    // `EADDRINUSE` (or a one-port pool with `PoolExhausted`) for a reason that is not the code's.
 
     /// A test "phone": a loopback UDP socket standing in for a SIP endpoint.
     async fn phone() -> (UdpSocket, SocketAddr) {
@@ -1473,7 +1568,7 @@ mod tests {
     async fn a_port_range_endpoint_is_marked_too() {
         // The HA/firewallable bind path is a different branch from the ephemeral one; both mark.
         let datapath =
-            UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), 41000, 41010);
+            UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), 28000, 28010);
         let endpoint = datapath.alloc_endpoint().await.expect("alloc");
         assert_eq!(readback_tos(&datapath, endpoint.id), 184);
     }
@@ -1482,12 +1577,12 @@ mod tests {
     async fn a_restored_specific_port_endpoint_is_marked_too() {
         // `alloc_specific` is the HA-takeover bind; a standby's media must not lose its marking.
         let datapath =
-            UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), 41100, 41110);
+            UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), 28100, 28110);
         let endpoint = datapath
-            .alloc_specific(AddressFamily::V4, 41105)
+            .alloc_specific(AddressFamily::V4, 28105)
             .await
             .expect("alloc specific");
-        assert_eq!(endpoint.local_addr.port(), 41105);
+        assert_eq!(endpoint.local_addr.port(), 28105);
         assert_eq!(readback_tos(&datapath, endpoint.id), 184);
     }
 
@@ -1952,8 +2047,9 @@ mod tests {
         let framed = siphon_rtp_stun::turn::parse_channel_data(&wire).expect("ChannelData");
         assert_eq!(framed.channel, channel);
         assert_eq!(framed.data, &payload[..]);
-        let stats = datapath.stats(leg_b.id).expect("stats");
-        assert_eq!(stats.packets_out, 1);
+        // The relay thread counts a send once `send_to` has returned, which can be after the server
+        // already holds the datagram: wait for the count rather than read it once.
+        let stats = settled_stats(&datapath, leg_b.id, |stats| stats.packets_out == 1).await;
         assert_eq!(stats.bytes_out, wire.len() as u64, "counts the wire bytes");
     }
 
@@ -3031,7 +3127,7 @@ mod tests {
     async fn port_range_allocates_within_the_configured_window() {
         // Every media port comes from the operator-configured [min, max] window (rtpengine
         // port-min/port-max parity — firewallable), not an arbitrary OS-ephemeral port.
-        let (min, max) = (40_000u16, 40_009u16);
+        let (min, max) = (28_900u16, 28_909u16);
         let datapath =
             UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), min, max);
         for _ in 0..6 {
@@ -3049,11 +3145,11 @@ mod tests {
         // The documented reason `bind_in_range` retries at all: a port reservable in our range but
         // already bound on the host (another process, or another siphon-rtp instance sharing the
         // range) is released and skipped, and the allocation lands on the next one.
-        let held = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 43_100))
+        let held = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 28_200))
             .expect("hold the first port of the range");
 
         let datapath =
-            UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), 43_100, 43_101);
+            UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), 28_200, 28_201);
         let endpoint = datapath
             .alloc_endpoint()
             .await
@@ -3061,7 +3157,7 @@ mod tests {
 
         assert_eq!(
             endpoint.local_addr.port(),
-            43_101,
+            28_201,
             "the held port is skipped, not reported as a failure"
         );
         drop(held);
@@ -3076,8 +3172,8 @@ mod tests {
         // address (RFC 5737 §3) is the deterministic stand-in: unassigned on any conforming host.
         let datapath = UdpLoopbackDatapath::with_port_range(
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-            43_200,
-            43_209,
+            28_300,
+            28_309,
         );
 
         let error = datapath
@@ -3109,7 +3205,7 @@ mod tests {
     async fn port_range_exhaustion_is_clean() {
         // A two-port range admits exactly two endpoints; the third fails cleanly (no host-FD spray).
         let datapath =
-            UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), 41_000, 41_001);
+            UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), 28_400, 28_401);
         let _a = datapath.alloc_endpoint().await.expect("alloc a");
         let _b = datapath.alloc_endpoint().await.expect("alloc b");
         assert!(matches!(
@@ -3122,9 +3218,9 @@ mod tests {
     async fn port_range_releases_the_port_on_remove() {
         // A single-port range: the port is reusable once the endpoint that held it is removed.
         let datapath =
-            UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), 42_000, 42_000);
+            UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), 28_500, 28_500);
         let first = datapath.alloc_endpoint().await.expect("first alloc");
-        assert_eq!(first.local_addr.port(), 42_000);
+        assert_eq!(first.local_addr.port(), 28_500);
         assert!(
             matches!(
                 datapath.alloc_endpoint().await,
@@ -3134,30 +3230,30 @@ mod tests {
         );
         datapath.remove_endpoint(first.id).await;
         let reused = datapath.alloc_endpoint().await.expect("alloc after free");
-        assert_eq!(reused.local_addr.port(), 42_000, "the freed port is reused");
+        assert_eq!(reused.local_addr.port(), 28_500, "the freed port is reused");
     }
 
     #[tokio::test]
     async fn alloc_specific_binds_the_exact_port() {
         // The HA-restore primitive: a standby re-binds the exact port a primary advertised.
         let datapath =
-            UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), 43_000, 43_010);
+            UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), 28_600, 28_610);
         let endpoint = datapath
-            .alloc_specific(AddressFamily::V4, 43_005)
+            .alloc_specific(AddressFamily::V4, 28_605)
             .await
             .expect("bind the exact port");
-        assert_eq!(endpoint.local_addr.port(), 43_005);
+        assert_eq!(endpoint.local_addr.port(), 28_605);
         // The reserved port is now unavailable to the range allocator and to a second exact request.
         assert!(matches!(
-            datapath.alloc_specific(AddressFamily::V4, 43_005).await,
-            Err(DatapathError::PortUnavailable { port: 43_005 })
+            datapath.alloc_specific(AddressFamily::V4, 28_605).await,
+            Err(DatapathError::PortUnavailable { port: 28_605 })
         ));
     }
 
     #[tokio::test]
     async fn alloc_specific_rejects_out_of_range_ports() {
         let datapath =
-            UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), 44_000, 44_002);
+            UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), 28_700, 28_702);
         assert!(matches!(
             datapath.alloc_specific(AddressFamily::V4, 50_000).await,
             Err(DatapathError::PortUnavailable { port: 50_000 })
@@ -3166,12 +3262,10 @@ mod tests {
 
     #[tokio::test]
     async fn alloc_specific_without_a_range_binds_the_requested_port() {
-        // No configured range: the exact port is bound directly (any free OS port is accepted).
-        let scratch = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("scratch bind");
-        let free_port = scratch.local_addr().expect("addr").port();
-        drop(scratch);
+        // No configured range: the exact port is bound directly (any free port is accepted). A
+        // fixed one below the ephemeral range, not one a scratch bind found free and released: a
+        // parallel test's `bind(:0)` can take a released ephemeral port before it is bound again.
+        let free_port = 28_950;
         let datapath = UdpLoopbackDatapath::new();
         let endpoint = datapath
             .alloc_specific(AddressFamily::V4, free_port)
@@ -3312,7 +3406,7 @@ mod tests {
         );
 
         // The HA-restore path selects its bind IP the same way and must refuse the same way.
-        let restored = datapath.alloc_specific(AddressFamily::V6, 40_000).await;
+        let restored = datapath.alloc_specific(AddressFamily::V6, 28_800).await;
         assert!(
             matches!(
                 restored,
@@ -4009,6 +4103,158 @@ mod tests {
         );
     }
 
+    fn signed_nomination(transaction: u8, username: &str, priority: u32) -> Vec<u8> {
+        stun::client::binding_request_ice(
+            &[transaction; 12],
+            username,
+            b"engpass",
+            priority,
+            stun::client::IceRole::Controlling(1),
+            true,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_validated_under_old_credentials_is_not_committed_into_a_restarted_session() {
+        // The receive thread validates a check, pauses, and the restart's new credentials land
+        // before it commits. Validation and commit are split so the interleaving is exact; the
+        // receive loop commits through the same `commit_nomination`.
+        let datapath = UdpLoopbackDatapath::new();
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        let config = |ufrag: &str| IceConfig {
+            local_ufrag: ufrag.into(),
+            local_pwd: "engpass".into(),
+        };
+        datapath.set_ice(leg.id, Some(config("ENG")));
+        let (_old, old_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (new, new_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+
+        // Generation first, credentials second: what the receive loop does.
+        let generation = datapath.inner.session_generation(leg.id);
+        let stale = config("ENG");
+        let priority = match crate::respond_to_stun_check(
+            &signed_nomination(1, "ENG:remote", 900),
+            &stale,
+            old_addr,
+        ) {
+            crate::StunCheckOutcome::Respond { nomination, .. } => {
+                nomination.expect("a nominating check")
+            }
+            crate::StunCheckOutcome::Drop => {
+                panic!("the check authenticates under the old session")
+            }
+        };
+        // The restart lands between validation and commit.
+        datapath.set_ice(leg.id, Some(config("ENG2")));
+        assert!(
+            !datapath
+                .inner
+                .commit_nomination(leg.id, old_addr, priority, generation),
+            "a check of the old session selects nothing in the new one"
+        );
+        assert_eq!(datapath.ice_validated_source(leg.id), None);
+
+        // Nor did it set the priority later nominations are ordered by: a lower one still selects.
+        new.send_to(&signed_nomination(2, "ENG2:remote", 100), leg.local_addr)
+            .await
+            .expect("nominate in the new session");
+        let _ = recv(&new).await;
+        assert_eq!(datapath.ice_validated_source(leg.id), Some(new_addr));
+
+        // The same split, with no restart in between, commits.
+        let current = datapath.inner.session_generation(leg.id);
+        assert!(
+            datapath
+                .inner
+                .commit_nomination(leg.id, new_addr, 200, current),
+            "a check of the current session commits"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_of_a_session_that_came_back_to_the_same_credentials_is_not_committed() {
+        // A, then B, then A again: the credentials compare equal, the session is not the same.
+        let datapath = UdpLoopbackDatapath::new();
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        let config = |ufrag: &str| IceConfig {
+            local_ufrag: ufrag.into(),
+            local_pwd: "engpass".into(),
+        };
+        datapath.set_ice(leg.id, Some(config("ENG")));
+        let (_peer, peer_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let generation = datapath.inner.session_generation(leg.id);
+
+        datapath.set_ice(leg.id, Some(config("ENG2")));
+        datapath.set_ice(leg.id, Some(config("ENG")));
+        assert!(
+            !datapath
+                .inner
+                .commit_nomination(leg.id, peer_addr, 900, generation),
+            "the first session's check does not commit into its namesake"
+        );
+        assert_eq!(datapath.ice_validated_source(leg.id), None);
+        assert_ne!(datapath.inner.session_generation(leg.id), generation);
+        // A full agent's selection made under the first session is refused the same way, and one
+        // made under the current session is adopted.
+        assert!(!datapath.adopt_source_in_session(leg.id, peer_addr, generation));
+        assert_eq!(datapath.ice_validated_source(leg.id), None);
+        let now = datapath.ice_generation(leg.id);
+        assert!(datapath.adopt_source_in_session(leg.id, peer_addr, now));
+        assert_eq!(datapath.ice_validated_source(leg.id), Some(peer_addr));
+
+        // Re-installing the credentials already installed is not a new session.
+        let current = datapath.inner.session_generation(leg.id);
+        datapath.set_ice(leg.id, Some(config("ENG")));
+        assert_eq!(datapath.inner.session_generation(leg.id), current);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_waits_for_a_commit_in_progress_instead_of_landing_inside_it() {
+        // The check passed the session comparison and is about to write its source. A restart that
+        // arrives right then must wait for the write, never land between the comparison and it
+        // (which would install the old session's source into the new one).
+        let datapath = UdpLoopbackDatapath::new();
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        let config = |ufrag: &str| IceConfig {
+            local_ufrag: ufrag.into(),
+            local_pwd: "engpass".into(),
+        };
+        datapath.set_ice(leg.id, Some(config("ENG")));
+        let (_peer, peer_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let generation = datapath.inner.session_generation(leg.id);
+        let restarted = std::sync::atomic::AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let restarter = std::thread::Builder::new();
+            let handle = restarter
+                .spawn_scoped(scope, || {
+                    datapath.set_ice(leg.id, Some(config("ENG2")));
+                    restarted.store(true, Ordering::SeqCst);
+                })
+                .expect("spawn");
+            let committed = datapath.inner.commit_nomination_between(
+                leg.id,
+                peer_addr,
+                900,
+                generation,
+                || {
+                    // Give the restart every chance to land inside the commit.
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    assert!(
+                        !restarted.load(Ordering::SeqCst),
+                        "the restart landed in the middle of a commit"
+                    );
+                },
+            );
+            assert!(
+                committed,
+                "the check was of the current session when it began"
+            );
+            handle.join().expect("restart thread");
+        });
+        assert!(restarted.load(Ordering::SeqCst));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ice_validated_source_never_reports_a_plain_media_latch() {
         // A non-ICE endpoint latches on media (layer 3). That latch is not authenticated by any
@@ -4310,5 +4556,583 @@ mod tests {
         datapath.remove_endpoint(endpoint.id).await;
         datapath.note_dropped(endpoint.id);
         assert!(datapath.stats(endpoint.id).is_none());
+    }
+
+    // --- The receive loop's cached route (`udp/route.rs`) ---------------------------------------
+    //
+    // Each receive task resolves what its endpoint's flow needs once and reuses it until a control
+    // write moves either endpoint. These tests change that state *after* media has flowed, so the
+    // route is already cached, and require the very next packet to see the change.
+
+    /// What `at` receives within [`NEGATIVE`], or `None` when nothing arrives.
+    async fn delivered(at: &UdpSocket) -> Option<(Vec<u8>, SocketAddr)> {
+        let mut buffer = [0u8; MAX_DATAGRAM];
+        match timeout(NEGATIVE, at.recv_from(&mut buffer)).await {
+            Ok(Ok((len, from))) => Some((buffer[..len].to_vec(), from)),
+            _ => None,
+        }
+    }
+
+    /// A rule with no gate and no latch, so only the flow, the ICE gate and the out leg decide.
+    fn open_rule(out_endpoint: EndpointId, out_dst: SocketAddr) -> ForwardRule {
+        ForwardRule {
+            out_endpoint,
+            out_dst: Some(out_dst),
+            accepted_source: SourceFilter::Any,
+            latch: LatchPolicy::Off,
+            rtcp_to_userspace: false,
+        }
+    }
+
+    /// `endpoint`'s stats once `settled` holds for them (a relay thread counts after it acts).
+    async fn settled_stats(
+        datapath: &UdpLoopbackDatapath,
+        endpoint: EndpointId,
+        settled: impl Fn(&EndpointStats) -> bool,
+    ) -> EndpointStats {
+        timeout(SHORT, async {
+            loop {
+                if let Some(stats) = datapath.stats(endpoint).filter(|stats| settled(stats)) {
+                    return stats;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the counters settled")
+    }
+
+    /// Wait until `endpoint` has counted `count` drops: a dropped packet leaves nothing to receive.
+    async fn dropped_reaches(datapath: &UdpLoopbackDatapath, endpoint: EndpointId, count: u64) {
+        timeout(SHORT, async {
+            while datapath
+                .stats(endpoint)
+                .map_or(0, |stats| stats.packets_dropped)
+                < count
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("the drop was counted");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_flow_replaced_after_media_flowed_applies_to_the_next_packet() {
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let other = datapath.alloc_endpoint().await.expect("alloc other");
+        let (caller, _) = phone().await;
+        let (callee, callee_addr) = phone().await;
+        let (third, third_addr) = phone().await;
+        datapath
+            .install_flow(near.id, FlowAction::Forward(open_rule(far.id, callee_addr)))
+            .expect("flow");
+        caller
+            .send_to(&rtp(1, 1), near.local_addr)
+            .await
+            .expect("send");
+        assert_eq!(recv(&callee).await.0, rtp(1, 1));
+
+        datapath
+            .install_flow(near.id, FlowAction::Drop)
+            .expect("drop");
+        caller
+            .send_to(&rtp(1, 2), near.local_addr)
+            .await
+            .expect("send");
+        dropped_reaches(&datapath, near.id, 1).await;
+        assert!(
+            delivered(&callee).await.is_none(),
+            "a Drop flow forwards nothing"
+        );
+
+        datapath
+            .install_flow(
+                near.id,
+                FlowAction::Forward(open_rule(other.id, third_addr)),
+            )
+            .expect("re-point");
+        caller
+            .send_to(&rtp(1, 3), near.local_addr)
+            .await
+            .expect("send");
+        let (data, from) = recv(&third).await;
+        assert_eq!(data, rtp(1, 3));
+        assert_eq!(from, other.local_addr, "leaves through the new out leg");
+        assert!(delivered(&callee).await.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ice_armed_after_media_flowed_gates_the_next_packet() {
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let (caller, _) = phone().await;
+        let (callee, callee_addr) = phone().await;
+        datapath
+            .install_flow(near.id, FlowAction::Forward(open_rule(far.id, callee_addr)))
+            .expect("flow");
+        caller
+            .send_to(&rtp(1, 1), near.local_addr)
+            .await
+            .expect("send");
+        assert_eq!(recv(&callee).await.0, rtp(1, 1));
+
+        // Credentials arrive (an ICE re-offer): from now on only a check-validated source passes,
+        // and the caller has validated nothing (docs/security-and-nat.md §4 layer 4).
+        datapath.set_ice(
+            near.id,
+            Some(IceConfig {
+                local_ufrag: "ENG".into(),
+                local_pwd: "engpass".into(),
+            }),
+        );
+        caller
+            .send_to(&rtp(1, 2), near.local_addr)
+            .await
+            .expect("send");
+        dropped_reaches(&datapath, near.id, 1).await;
+        assert!(
+            delivered(&callee).await.is_none(),
+            "no validated source yet"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_peer_relatching_after_media_flowed_moves_the_reply_destination() {
+        let datapath = UdpLoopbackDatapath::new();
+        let leg_a = datapath.alloc_endpoint().await.expect("alloc a");
+        let leg_b = datapath.alloc_endpoint().await.expect("alloc b");
+        let (phone_a, _) = phone().await;
+        let (phone_b, addr_b) = phone().await;
+        datapath
+            .install_flow(
+                leg_a.id,
+                FlowAction::Forward(ForwardRule::symmetric(leg_b.id, Some(addr_b))),
+            )
+            .expect("flow a");
+        datapath
+            .install_flow(
+                leg_b.id,
+                FlowAction::Forward(ForwardRule::symmetric(leg_a.id, None)),
+            )
+            .expect("flow b");
+        phone_a
+            .send_to(&rtp(0xA, 1), leg_a.local_addr)
+            .await
+            .expect("a");
+        assert_eq!(recv(&phone_b).await.0, rtp(0xA, 1));
+        phone_b
+            .send_to(&rtp(0xB, 1), leg_b.local_addr)
+            .await
+            .expect("b");
+        assert_eq!(recv(&phone_a).await.0, rtp(0xB, 1));
+
+        // A's NAT rebinds: same SSRC from a new port, so leg A re-latches (RFC 3550 §8). leg B's
+        // receive task resolved its destination from A's old latch and must follow the move.
+        let (rebound, _) = phone().await;
+        rebound
+            .send_to(&rtp(0xA, 2), leg_a.local_addr)
+            .await
+            .expect("a");
+        assert_eq!(recv(&phone_b).await.0, rtp(0xA, 2));
+        phone_b
+            .send_to(&rtp(0xB, 2), leg_b.local_addr)
+            .await
+            .expect("b");
+        assert_eq!(
+            recv(&rebound).await.0,
+            rtp(0xB, 2),
+            "the reply follows the re-latch"
+        );
+        assert!(
+            delivered(&phone_a).await.is_none(),
+            "nothing to the old binding"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_relay_set_on_the_peer_after_media_flowed_wraps_the_next_packet() {
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let (caller, _) = phone().await;
+        let (peer, peer_addr) = phone().await;
+        datapath
+            .install_flow(near.id, FlowAction::Forward(open_rule(far.id, peer_addr)))
+            .expect("flow");
+        caller
+            .send_to(&rtp(1, 1), near.local_addr)
+            .await
+            .expect("send");
+        assert_eq!(
+            recv(&peer).await.0,
+            rtp(1, 1),
+            "direct before the allocation"
+        );
+
+        // ICE selects a relayed candidate on the far leg (RFC 8656 §12).
+        let (server, relay, channel) = turn_relay_for(peer_addr).await;
+        datapath.set_turn_relay(far.id, Some(relay));
+        caller
+            .send_to(&rtp(1, 2), near.local_addr)
+            .await
+            .expect("send");
+        let (wire, _) = recv(&server).await;
+        let framed = siphon_rtp_stun::turn::parse_channel_data(&wire).expect("ChannelData");
+        assert_eq!(framed.channel, channel);
+        assert_eq!(framed.data, &rtp(1, 2)[..]);
+        assert!(
+            delivered(&peer).await.is_none(),
+            "never direct once relayed"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removing_the_peer_after_media_flowed_drops_and_frees_its_port_at_once() {
+        // `remove_endpoint` promises the OS socket is closed when it returns (a same-port HA restore
+        // re-binds it straight away), so no other leg's cached route may keep it open.
+        let datapath =
+            UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), 29000, 29010);
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let (caller, _) = phone().await;
+        let (callee, callee_addr) = phone().await;
+        datapath
+            .install_flow(near.id, FlowAction::Forward(open_rule(far.id, callee_addr)))
+            .expect("flow");
+        caller
+            .send_to(&rtp(1, 1), near.local_addr)
+            .await
+            .expect("send");
+        assert_eq!(recv(&callee).await.0, rtp(1, 1));
+
+        datapath.remove_endpoint(far.id).await;
+        let restored = datapath
+            .alloc_specific(AddressFamily::V4, far.local_addr.port())
+            .await
+            .expect("the removed port re-binds immediately");
+        assert_eq!(restored.local_addr.port(), far.local_addr.port());
+
+        caller
+            .send_to(&rtp(1, 2), near.local_addr)
+            .await
+            .expect("send");
+        dropped_reaches(&datapath, near.id, 1).await;
+        assert!(
+            delivered(&callee).await.is_none(),
+            "the removed leg sends nothing"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_last_handle_ends_every_receive_task_and_frees_the_backend() {
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let (caller, _) = phone().await;
+        let (callee, callee_addr) = phone().await;
+        datapath
+            .install_flow(near.id, FlowAction::Forward(open_rule(far.id, callee_addr)))
+            .expect("flow");
+        let backend = Arc::downgrade(&datapath.inner);
+
+        // A clone keeps the backend running: only the last handle tears it down.
+        let clone = datapath.clone();
+        drop(datapath);
+        caller
+            .send_to(&rtp(1, 1), near.local_addr)
+            .await
+            .expect("send");
+        assert_eq!(recv(&callee).await.0, rtp(1, 1), "still relaying");
+
+        drop(clone);
+        timeout(SHORT, async {
+            while backend.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("every receive task released the backend");
+        caller
+            .send_to(&rtp(1, 2), near.local_addr)
+            .await
+            .expect("send");
+        assert!(
+            delivered(&callee).await.is_none(),
+            "nothing relays after teardown"
+        );
+    }
+
+    // --- The relay reactor (`udp/reactor.rs`) ----------------------------------------------------
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn allocating_and_removing_in_a_tight_loop_never_loses_a_removal() {
+        // Every removal waits for its shard to acknowledge. A wake-up consumed after the command
+        // queue was drained, but before the removal was queued, would leave the shard asleep and the
+        // removal waiting for ever. One shard, so every command meets the same thread.
+        let datapath = UdpLoopbackDatapath::new().with_relay_threads(std::num::NonZeroUsize::MIN);
+        timeout(Duration::from_secs(20), async {
+            for _ in 0..3000 {
+                let endpoint = datapath.alloc_endpoint().await.expect("alloc");
+                datapath.remove_endpoint(endpoint.id).await;
+            }
+        })
+        .await
+        .expect("every removal was acknowledged");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_relay_forwards_while_the_runtime_that_allocated_it_is_blocked() {
+        // The relay runs on its own threads, not on Tokio tasks: a runtime busy with something else
+        // (here, this test blocking its only thread) delays no media.
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let caller = std::net::UdpSocket::bind("127.0.0.1:0").expect("caller");
+        let callee = std::net::UdpSocket::bind("127.0.0.1:0").expect("callee");
+        let callee_addr = callee.local_addr().expect("callee addr");
+        datapath
+            .install_flow(near.id, FlowAction::Forward(open_rule(far.id, callee_addr)))
+            .expect("flow");
+
+        callee.set_read_timeout(Some(SHORT)).expect("timeout");
+        let mut buffer = [0u8; MAX_DATAGRAM];
+        for sequence in 1..=3 {
+            caller
+                .send_to(&rtp(1, sequence), near.local_addr)
+                .expect("send");
+            let (len, from) = callee
+                .recv_from(&mut buffer)
+                .expect("relayed with the runtime blocked");
+            assert_eq!(&buffer[..len], &rtp(1, sequence)[..]);
+            assert_eq!(from, far.local_addr);
+        }
+    }
+
+    #[tokio::test]
+    async fn endpoints_spread_over_the_configured_relay_threads() {
+        let threads = std::num::NonZeroUsize::new(2).expect("non-zero");
+        let datapath = UdpLoopbackDatapath::new().with_relay_threads(threads);
+        assert_eq!(datapath.relay_threads(), 2);
+        assert_eq!(
+            datapath.inner.reactor.started(),
+            0,
+            "nothing starts before an endpoint"
+        );
+        let first = datapath.alloc_endpoint().await.expect("alloc");
+        assert_eq!(
+            datapath.inner.reactor.started(),
+            1,
+            "a shard starts with its first endpoint"
+        );
+        for _ in 0..4 {
+            datapath.alloc_endpoint().await.expect("alloc");
+        }
+        assert_eq!(
+            datapath.inner.reactor.started(),
+            2,
+            "never more than configured"
+        );
+
+        // Too late to change once relaying: the count stays, so endpoints keep their shard.
+        let datapath = datapath.with_relay_threads(std::num::NonZeroUsize::MIN);
+        assert_eq!(datapath.relay_threads(), 2);
+        datapath.remove_endpoint(first.id).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_datagram_waiting_on_a_socket_is_relayed_too() {
+        // Level-triggered: the reactor reads one datagram per readiness report and relies on the
+        // next wait to report the socket again while anything is left queued on it.
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let (caller, _) = phone().await;
+        let (callee, callee_addr) = phone().await;
+        datapath
+            .install_flow(near.id, FlowAction::Forward(open_rule(far.id, callee_addr)))
+            .expect("flow");
+        for sequence in 1..=32 {
+            caller
+                .send_to(&rtp(1, sequence), near.local_addr)
+                .await
+                .expect("send");
+        }
+        for sequence in 1..=32 {
+            assert_eq!(
+                recv(&callee).await.0,
+                rtp(1, sequence),
+                "in order, none lost"
+            );
+        }
+        assert_eq!(datapath.stats(near.id).expect("stats").packets_in, 32);
+    }
+
+    // --- The relay's batching window ---------------------------------------------------------------
+
+    /// `count` near legs on a one-thread relay, each forwarding to `callee` through `far`.
+    async fn fan_in(
+        datapath: &UdpLoopbackDatapath,
+        count: usize,
+        callee: SocketAddr,
+    ) -> Vec<Endpoint> {
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let mut nears = Vec::new();
+        for _ in 0..count {
+            let near = datapath.alloc_endpoint().await.expect("alloc near");
+            datapath
+                .install_flow(near.id, FlowAction::Forward(open_rule(far.id, callee)))
+                .expect("flow");
+            nears.push(near);
+        }
+        nears
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batch_window_serves_several_sockets_per_wake_up() {
+        let datapath = UdpLoopbackDatapath::new()
+            .with_relay_threads(std::num::NonZeroUsize::MIN)
+            .with_relay_batch_window(Duration::from_millis(5));
+        let (caller, _) = phone().await;
+        let (callee, callee_addr) = phone().await;
+        let nears = fan_in(&datapath, 20, callee_addr).await;
+        let before = datapath.inner.reactor.counters();
+
+        // Twenty legs, one packet each, a quarter of a millisecond apart: five milliseconds of
+        // arrivals, which a 5 ms window gathers into a handful of passes instead of twenty.
+        for (sequence, near) in nears.iter().enumerate() {
+            caller
+                .send_to(&rtp(1, sequence as u16), near.local_addr)
+                .await
+                .expect("send");
+            tokio::time::sleep(Duration::from_micros(250)).await;
+        }
+        for _ in 0..nears.len() {
+            recv(&callee).await;
+        }
+        let (waits, datagrams) = datapath.inner.reactor.counters();
+        let (waits, datagrams) = (waits - before.0, datagrams - before.1);
+        assert_eq!(datagrams, 20, "every datagram was read");
+        assert!(
+            waits <= 10,
+            "{waits} waits for {datagrams} datagrams: not batched"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn without_a_window_an_idle_relay_takes_one_wake_up_per_packet() {
+        let datapath = UdpLoopbackDatapath::new()
+            .with_relay_threads(std::num::NonZeroUsize::MIN)
+            .with_relay_batch_window(Duration::ZERO);
+        assert_eq!(datapath.relay_batch_window(), Duration::ZERO);
+        let (caller, _) = phone().await;
+        let (callee, callee_addr) = phone().await;
+        let nears = fan_in(&datapath, 5, callee_addr).await;
+        let before = datapath.inner.reactor.counters();
+        for (sequence, near) in nears.iter().enumerate() {
+            caller
+                .send_to(&rtp(1, sequence as u16), near.local_addr)
+                .await
+                .expect("send");
+            recv(&callee).await;
+        }
+        let (waits, datagrams) = datapath.inner.reactor.counters();
+        assert_eq!(datagrams - before.1, 5);
+        assert!(waits - before.0 >= 5, "one blocking wait per spaced packet");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_batching_relay_delays_a_packet_by_at_most_the_window_and_loses_none() {
+        let window = Duration::from_millis(2);
+        let datapath = UdpLoopbackDatapath::new()
+            .with_relay_threads(std::num::NonZeroUsize::MIN)
+            .with_relay_batch_window(window);
+        let (caller, _) = phone().await;
+        let (callee, callee_addr) = phone().await;
+        let nears = fan_in(&datapath, 3, callee_addr).await;
+        // 3 streams at 500 pps each: busy enough to keep the thread batching, under the one
+        // datagram per socket per window the window allows.
+        let mut worst = Duration::ZERO;
+        for sequence in 0..60u16 {
+            for near in &nears {
+                let sent = std::time::Instant::now();
+                caller
+                    .send_to(&rtp(1, sequence), near.local_addr)
+                    .await
+                    .expect("send");
+                recv(&callee).await;
+                worst = worst.max(sent.elapsed());
+            }
+        }
+        assert_eq!(
+            datapath.stats(nears[0].id).expect("stats").packets_in,
+            60,
+            "none lost"
+        );
+        // The window plus scheduling slack on a loaded CI runner.
+        assert!(
+            worst < window + Duration::from_millis(50),
+            "worst delay {worst:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_is_acknowledged_while_the_relay_batches() {
+        let datapath = UdpLoopbackDatapath::new()
+            .with_relay_threads(std::num::NonZeroUsize::MIN)
+            .with_relay_batch_window(Duration::from_millis(20));
+        let (caller, _) = phone().await;
+        let (callee, callee_addr) = phone().await;
+        let nears = fan_in(&datapath, 2, callee_addr).await;
+        caller
+            .send_to(&rtp(1, 1), nears[0].local_addr)
+            .await
+            .expect("send");
+        recv(&callee).await;
+        timeout(SHORT, datapath.remove_endpoint(nears[1].id))
+            .await
+            .expect("removed within a window, not stuck behind the sleep");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_backlog_is_drained_without_waiting_out_the_window_again() {
+        // The window is for a thread whose wake-ups are not amortised. One that finds a full pass
+        // of work is already batching, and sleeping then would only shrink its capacity while the
+        // backlog grows: that feedback overflowed socket buffers under load.
+        let window = Duration::from_millis(200);
+        let datapath = UdpLoopbackDatapath::new()
+            .with_relay_threads(std::num::NonZeroUsize::MIN)
+            .with_relay_batch_window(window);
+        let (caller, _) = phone().await;
+        let (callee, callee_addr) = phone().await;
+        // More ready sockets than one wait returns.
+        let nears = fan_in(&datapath, 300, callee_addr).await;
+        let started = std::time::Instant::now();
+        // One datagram: a small pass, so the thread sleeps the window...
+        caller
+            .send_to(&rtp(1, 0), nears[0].local_addr)
+            .await
+            .expect("send");
+        recv(&callee).await;
+        // ...while a backlog bigger than a pass builds up behind it.
+        for near in &nears {
+            caller
+                .send_to(&rtp(1, 1), near.local_addr)
+                .await
+                .expect("send");
+        }
+        for _ in 0..nears.len() {
+            recv(&callee).await;
+        }
+        // One window, then the backlog at full speed: two full passes with no sleep between.
+        // Sleeping after each pass, as a full pass must not, takes three windows.
+        assert!(
+            started.elapsed() < window * 3 / 2,
+            "the backlog took {:?}: the thread slept between full passes",
+            started.elapsed()
+        );
     }
 }

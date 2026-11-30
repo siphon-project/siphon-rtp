@@ -7,11 +7,14 @@ use siphon_rtp_proto::{CmdResult, ProfileFlags};
 use siphon_rtp_srtp::sdes::CryptoAttribute;
 
 use crate::engine::install::{AnswerText, AnswerWiring, AnsweredText};
-use crate::engine::negotiate::{resolve_pipeline, settle_secure_offerer, NearDtlsAnswer};
+use crate::engine::negotiate::{
+    resolve_pipeline, resolve_pipeline_kind, settle_secure_offerer, NearDtlsAnswer,
+};
+use crate::engine::promote::secure_release::HeldAnswer;
 use crate::engine::{Engine, Leg, PipelineKind};
 use crate::sdp;
 
-use super::{log_answer_applied, ReversedAnswer};
+use super::{lead_with_codec, log_answer_applied, negotiated_near_codec, ReversedAnswer};
 
 /// What an applied answer still needs to settle, log and present.
 pub(super) struct AnswerFinish<'a> {
@@ -101,8 +104,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// presented because a transcoding call presents each party only its own codec; and, where a
     /// pipeline carries a secure offerer's keying, that offerer's settled DTLS answer (see
     /// `settle_secure_offerer`).
-    pub(super) fn resolve_answer_pipeline(
+    pub(super) async fn resolve_answer_pipeline(
         &self,
+        call_id: &str,
         near_codec: Option<&CodecSpec>,
         (info, profile, reversed): (&sdp::MediaInfo, &ProfileFlags, bool),
         (far_local_crypto, near_local_crypto, far_dtls): (
@@ -112,6 +116,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         ),
         near_dtls: Option<&crate::engine::NearDtls>,
     ) -> Result<(PipelineKind, Option<NearDtlsAnswer>), Box<CmdResult>> {
+        let resolved = resolve_pipeline_kind(
+            near_codec,
+            info,
+            profile,
+            far_local_crypto,
+            near_local_crypto,
+            far_dtls,
+            near_dtls.is_some(),
+        );
+        refuse_unmuxed_dtls_answer(resolved, info)?;
+        // Ahead of everything this answer would change: the reversed exchange refused already, before
+        // it wrote A's answer (`refuse_reversed_switch`).
+        if !reversed {
+            let current = self.calls.get(call_id).map(|call| call.pipeline);
+            refuse_transcrypt_switch(current, resolved)?;
+        }
         let pipeline = resolve_pipeline(
             near_codec,
             info,
@@ -126,6 +146,29 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 reason: format!("answer: {reason}"),
             })
         })?;
+        // A call held for a split stays on the actor's kind (promote/secure_hold.rs).
+        let held = self
+            .settle_held_pipeline(
+                call_id,
+                pipeline,
+                (
+                    info.fingerprint.as_ref(),
+                    near_dtls.map(|keying| &keying.peer_fingerprint),
+                ),
+            )
+            .await;
+        if matches!(held, HeldAnswer::SplitRefusesRekey(_)) {
+            return Err(Box::new(CmdResult::Error {
+                reason: "answer: ws-split-renegotiation: a DTLS re-handshake cannot be followed \
+                         while a split holds the call (the parties stay isolated); send \
+                         detach_ws_split first"
+                    .to_string(),
+            }));
+        }
+        let pipeline = held.pipeline();
+        // A split on a call that was plain when it began cannot go back to a crypto bridge because
+        // the re-offer made a leg secure: the bridge would relay one party to the other.
+        let pipeline = self.keep_split_on_actor(call_id, pipeline);
         let settled = settle_secure_offerer(
             pipeline,
             (near_local_crypto.is_some(), near_dtls),
@@ -133,5 +176,144 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             (reversed, profile, self.engine_fingerprint()),
         )?;
         Ok((pipeline, settled))
+    }
+}
+
+/// Refuse a DTLS-SRTP callee that does not multiplex RTCP on a call whose caller is SDES-keyed. B was
+/// offered `a=rtcp-mux` (an SDES caller's own RTCP layout never decides B's), and DTLS-SRTP runs one
+/// association on the RTP port (RFC 5764 §3): the callee's RTCP on a port of its own would have no
+/// keying and no bridge, so the answer is refused rather than left with an RTCP flow that never works
+/// (RFC 5761 §5.1.1: without mux the offerer would have to use separate ports).
+fn refuse_unmuxed_dtls_answer(
+    resolved: PipelineKind,
+    info: &sdp::MediaInfo,
+) -> Result<(), Box<CmdResult>> {
+    if matches!(
+        resolved,
+        PipelineKind::DtlsTranscrypt | PipelineKind::DtlsTranscryptMedia
+    ) && !info.rtcp_mux
+    {
+        return Err(Box::new(CmdResult::Error {
+            reason:
+                "answer: secure-answerer-unsupported: a DTLS-SRTP callee that does not multiplex \
+                     RTCP needs a DTLS association per port (RFC 5764 §3); answer a=rtcp-mux"
+                    .to_string(),
+        }));
+    }
+    Ok(())
+}
+
+/// Refuse an answer that would move a live DTLS-to-SDES transcrypt between its crypto
+/// bridge and its transcode twin (secure-transcrypt-renegotiation-unsupported). The kept
+/// association's flows either relay or feed an actor, and the callee's SDES leg lives in the bridge
+/// or in the actor accordingly; moving both together is not carried. A pure comparison of the live
+/// kind with the one the answer resolves to, so it can run ahead of every side effect of the answer
+/// (ICE, the call record) and leave the call as it was.
+fn refuse_transcrypt_switch(
+    current: Option<PipelineKind>,
+    resolved: PipelineKind,
+) -> Result<(), Box<CmdResult>> {
+    use PipelineKind::{
+        DtlsOffererTranscrypt, DtlsOffererTranscryptMedia, DtlsTranscrypt, DtlsTranscryptMedia,
+    };
+    // The callee's SDES leg of one family and the caller's of the other live in the bridge or in the
+    // actor alike, so the two families are checked the same way.
+    if matches!(
+        (current, resolved),
+        (Some(DtlsOffererTranscrypt), DtlsOffererTranscryptMedia)
+            | (Some(DtlsOffererTranscryptMedia), DtlsOffererTranscrypt)
+            | (Some(DtlsTranscrypt), DtlsTranscryptMedia)
+            | (Some(DtlsTranscryptMedia), DtlsTranscrypt)
+    ) {
+        return Err(Box::new(CmdResult::Error {
+            reason: "answer: secure-transcrypt-renegotiation-unsupported: the answer would move a \
+                     live DTLS-to-SDES transcrypt between the crypto bridge and the \
+                     media pipeline"
+                .to_string(),
+        }));
+    }
+    Ok(())
+}
+
+impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// A re-offer from the far party being answered by A: each party stays on the codec it
+    /// negotiated. On a relay both share one, and it is the one A's answer selected from B's list
+    /// (RFC 3264 §6.1); on a transcode A was shown only its own codec, so B's is the one B already
+    /// had. Leading B's list with it lets the codec machinery read it as B's primary, so the pipeline
+    /// decision does not move on a renegotiation that changes no codec.
+    pub(super) fn lead_far_reoffer(
+        &self,
+        call_id: &str,
+        answered: &sdp::MediaInfo,
+        far: &mut sdp::MediaInfo,
+    ) {
+        let Some((transcoding, stored)) = self
+            .calls
+            .get(call_id)
+            .map(|call| (call.pipeline.is_transcode(), call.far_codec.clone()))
+        else {
+            return;
+        };
+        let far_codec = match answered.primary_codec() {
+            Some(selected)
+                if !transcoding
+                    && far.audio_codecs().iter().any(|offered| {
+                        crate::engine::negotiate::same_codec(offered, &selected)
+                    }) =>
+            {
+                Some(selected)
+            }
+            _ => stored,
+        };
+        if let Some(far_codec) = far_codec.as_ref() {
+            lead_with_codec(far, far_codec);
+        }
+    }
+
+    /// [`refuse_transcrypt_switch`] for A's answer to B's re-offer, predicted from what the answer
+    /// would settle (A's codec as `negotiated_near_codec` would pick it from A's answered list), before
+    /// that answer is written to the call.
+    pub(super) fn refuse_reversed_switch(
+        &self,
+        call_id: &str,
+        answered: &sdp::MediaInfo,
+        far: &sdp::MediaInfo,
+        profile: &ProfileFlags,
+    ) -> Result<(), Box<CmdResult>> {
+        let Some(call) = self.calls.get(call_id) else {
+            return Ok(());
+        };
+        if let Some(reason) =
+            super::super::reoffer::near_answer_keying_refusal(call.near_local_crypto, answered)
+        {
+            return Err(Box::new(CmdResult::Error {
+                reason: format!("answer: {reason}"),
+            }));
+        }
+        let answered_codecs = answered.audio_codecs();
+        let offered = if answered_codecs.is_empty() {
+            call.near_offered_codecs.clone()
+        } else {
+            answered_codecs
+        };
+        // A codec the answer cannot settle is refused later, with its own reason.
+        let Ok(near_codec) = negotiated_near_codec(
+            &offered,
+            call.near_codec.clone(),
+            far.primary_codec().as_ref(),
+            call.near_codec_withheld,
+        ) else {
+            return Ok(());
+        };
+        let resolved = resolve_pipeline_kind(
+            near_codec.as_ref(),
+            far,
+            profile,
+            call.far_local_crypto,
+            call.near_local_crypto,
+            call.far_dtls,
+            call.near_dtls.is_some(),
+        );
+        refuse_transcrypt_switch(Some(call.pipeline), resolved)
     }
 }
