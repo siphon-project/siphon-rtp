@@ -265,6 +265,8 @@ pub struct FileConfig {
     pub turn_permit_private_peers: Option<bool>,
     /// The other cluster nodes' media the TURN server may also relay to (`--turn-cluster-peers`).
     pub turn_cluster_peers: Option<Vec<String>>,
+    /// How long a retired TURN tag stays taken (`--turn-tag-retention`).
+    pub turn_tag_retention: Option<crate::turn_server::TurnTagRetention>,
     /// Bound on a WebSocket dial (connect, TLS and upgrade), milliseconds
     /// (`--ws-connect-timeout-ms`).
     pub ws_connect_timeout_ms: Option<u64>,

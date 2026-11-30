@@ -1955,6 +1955,14 @@ pub struct ProfileFlags {
     /// the forwarding-room [`ProfileFlags::video`]. Honoured on `offer`, `answer` and `reoffer`.
     #[serde(default, skip_serializing_if = "VideoRelay::is_passthrough")]
     pub video_relay: VideoRelay,
+    /// Binds the TURN credential of this call's WebRTC party to this call (RFC 8656 §21), at most
+    /// [`MAX_TURN_TAG_LEN`] bytes of `[A-Za-z0-9._~-]`: the controller mints the credential
+    /// `<unix-expiry>:tag.<turn_tag>` and an allocation made with it reaches this call's media endpoints
+    /// only. One tag names one call. Honoured on `offer`, `answer`, `reoffer`, `answer_local`,
+    /// `offer_local` and `offer_far`; any other verb refuses it. See `docs/control/json.md`. A native
+    /// extension: the NG/bencode front-end does not set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_tag: Option<String>,
 }
 
 impl ProfileFlags {
@@ -2859,6 +2867,7 @@ pub mod frame {
 mod base64;
 mod floor_key;
 mod recording;
+mod turn_tag;
 mod video;
 use floor_key::deserialize_floor_keys;
 pub use floor_key::{
@@ -2869,6 +2878,7 @@ pub use recording::{
     MAX_RECORDING_SOURCES, RECORDING_OPUS_BITRATE_BPS_MAX, RECORDING_OPUS_BITRATE_BPS_MIN,
     RECORDING_OPUS_BITRATE_BPS_PER_CHANNEL_DEFAULT,
 };
+pub use turn_tag::{is_valid_turn_tag, MAX_TURN_TAG_LEN};
 pub use video::{VideoProfile, VideoProfileError, VideoRelay, VideoStats};
 pub mod scope;
 pub mod vq_rtcpxr;

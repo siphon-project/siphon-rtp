@@ -39,6 +39,78 @@ pub(crate) const TURN_PROXY_PROTOCOL_FROM_ENV: &str = "SIPHON_RTP_TURN_PROXY_PRO
 /// `turn_cluster_peers`), comma-separated.
 pub(crate) const TURN_CLUSTER_PEERS_ENV: &str = "SIPHON_RTP_TURN_CLUSTER_PEERS";
 
+/// Environment variable carrying how long a retired TURN tag stays taken (`--turn-tag-retention`,
+/// config key `turn_tag_retention`).
+pub(crate) const TURN_TAG_RETENTION_ENV: &str = "SIPHON_RTP_TURN_TAG_RETENTION";
+
+/// How long a retired TURN tag stays taken when nothing is configured: one day, in seconds.
+pub const DEFAULT_TURN_TAG_RETENTION_SECS: u64 = 86_400;
+
+/// A TURN tag retention as the config file writes it: a number of seconds or a duration string.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(untagged)]
+pub enum TurnTagRetention {
+    /// Seconds.
+    Seconds(u64),
+    /// `<n>`, `<n>s`, `<n>m`, `<n>h` or `<n>d`.
+    Text(String),
+}
+
+impl TurnTagRetention {
+    /// The value as the flag and the environment spell it.
+    #[must_use]
+    pub fn into_text(self) -> String {
+        match self {
+            Self::Seconds(seconds) => seconds.to_string(),
+            Self::Text(text) => text,
+        }
+    }
+}
+
+/// Parse a retention: whole seconds, or a number with a unit `s`, `m`, `h` or `d`. Zero, an empty
+/// value, an unknown unit or an overflow is refused.
+///
+/// # Errors
+/// [`TurnServerSettingsError::TagRetention`] naming the value.
+pub fn parse_turn_tag_retention(text: &str) -> Result<u64, TurnServerSettingsError> {
+    let invalid = || TurnServerSettingsError::TagRetention {
+        value: text.to_string(),
+    };
+    let trimmed = text.trim();
+    let (digits, unit) = match trimmed.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((index, _)) => trimmed.split_at(index),
+        None => (trimmed, "s"),
+    };
+    let multiplier: u64 = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => return Err(invalid()),
+    };
+    let seconds = digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|count| count.checked_mul(multiplier))
+        .filter(|seconds| *seconds > 0)
+        .ok_or_else(invalid)?;
+    Ok(seconds)
+}
+
+/// The tag retention in seconds: the flag or config key, else `SIPHON_RTP_TURN_TAG_RETENTION`, else
+/// a day. Checked at every start, whether or not TURN is on, because the engine holds it.
+pub(crate) fn turn_tag_retention_for(settings: &RunConfig) -> Result<u64, TurnServerSettingsError> {
+    let environment = env_value(TURN_TAG_RETENTION_ENV)?;
+    match settings
+        .turn_tag_retention
+        .as_deref()
+        .or(environment.as_deref())
+    {
+        Some(text) => parse_turn_tag_retention(text),
+        None => Ok(DEFAULT_TURN_TAG_RETENTION_SECS),
+    }
+}
+
 /// Which peers the built-in TURN server relays to (`--turn-peers`, RFC 8656 §21).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -151,6 +223,15 @@ pub enum TurnServerSettingsError {
     /// A cluster peer entry that is malformed or unbounded (RFC 8656 §21).
     #[error("--turn-cluster-peers: {0}")]
     ClusterPeer(#[from] ClusterPeerError),
+    /// A TURN tag retention that is zero, empty, overflows or has an unknown unit.
+    #[error(
+        "invalid TURN tag retention {value:?} ({TURN_TAG_RETENTION_ENV} / --turn-tag-retention): \
+         expected a positive number of seconds or <n>s, <n>m, <n>h, <n>d"
+    )]
+    TagRetention {
+        /// The offending value.
+        value: String,
+    },
     /// `--turn-cluster-peers` beside the denylist, which never consults it.
     #[error(
         "--turn-cluster-peers only applies to --turn-peers own-media: the denylist never consults \
@@ -249,6 +330,7 @@ pub(crate) fn turn_startup_settings(
     settings: &RunConfig,
 ) -> Result<Option<TurnCredentials>, TurnServerSettingsError> {
     let credentials = turn_credentials_for(settings)?;
+    turn_tag_retention_for(settings)?;
     if credentials.is_some() {
         let peers = turn_peers_for(settings)?;
         turn_cluster_peers_for(settings, peers)?;
@@ -535,6 +617,64 @@ mod tests {
 
     fn entries(list: &[&str]) -> Vec<String> {
         list.iter().map(|entry| entry.to_string()).collect()
+    }
+
+    #[test]
+    fn a_tag_retention_is_seconds_or_a_number_with_a_unit() {
+        use super::parse_turn_tag_retention as parse;
+        assert_eq!(parse("90").expect("seconds"), 90);
+        assert_eq!(parse("90s").expect("s"), 90);
+        assert_eq!(parse("15m").expect("m"), 900);
+        assert_eq!(parse("24h").expect("h"), 86_400);
+        assert_eq!(parse("2d").expect("d"), 172_800);
+        assert_eq!(parse(" 5m ").expect("trimmed"), 300);
+    }
+
+    #[test]
+    fn a_zero_empty_or_nonsense_tag_retention_is_refused() {
+        use super::parse_turn_tag_retention as parse;
+        for bad in [
+            "",
+            "0",
+            "0h",
+            "-5",
+            "1w",
+            "h",
+            "1.5h",
+            "ten",
+            "1 h",
+            "99999999999999999999d",
+            "18446744073709551615d",
+        ] {
+            assert!(
+                matches!(
+                    parse(bad),
+                    Err(TurnServerSettingsError::TagRetention { .. })
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_config_file_writes_a_retention_as_a_number_or_a_string() {
+        use crate::config::FileConfig;
+        let number = FileConfig::parse_yaml("turn_tag_retention: 3600\n").expect("number");
+        assert_eq!(
+            number.turn_tag_retention.map(|r| r.into_text()).as_deref(),
+            Some("3600")
+        );
+        let text = FileConfig::parse_yaml("turn_tag_retention: 24h\n").expect("string");
+        assert_eq!(
+            text.turn_tag_retention.map(|r| r.into_text()).as_deref(),
+            Some("24h")
+        );
+        assert_eq!(
+            FileConfig::parse_yaml("{}\n")
+                .expect("empty")
+                .turn_tag_retention,
+            None
+        );
     }
 
     #[test]

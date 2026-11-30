@@ -84,6 +84,7 @@ mod telemetry;
 mod turn_gather;
 mod turn_relay;
 mod turn_stream;
+mod turn_tag;
 mod ws_dial;
 
 pub use ws_dial::DEFAULT_WS_CONNECT_TIMEOUT;
@@ -745,7 +746,9 @@ struct Call {
 /// A process-unique [`Call::instance`].
 fn next_call_instance() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    let instance = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    turn_tag::note_created_instance(instance);
+    instance
 }
 
 /// A runtime reason a plain passthrough relay is held in the userspace media pipeline (promoted off

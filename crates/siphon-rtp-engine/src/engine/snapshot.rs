@@ -300,6 +300,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// the SIP proxy stores and hands back to `restore` on a standby. Ownership-gated like `query`: a
     /// non-owner gets `unknown_call`, so it cannot even probe for a call's existence (A3 — docs §5).
     pub(super) async fn checkpoint(&self, client: ClientId, call_id: &str) -> CmdResult {
+        // RFC 8656 §21: a call bound to a TURN tag cannot be rebuilt by a restore (the snapshot does
+        // not carry the tag), and a restored call would run node-wide while its controller believes
+        // its credential is bound. Refused loudly, to the owner only (A3: a non-owner learns nothing).
+        if self.media_endpoints.call_tag(call_id).is_some()
+            && self.owned_call(client, call_id, |_| ()).is_some()
+        {
+            return CmdResult::Error {
+                reason: "checkpoint: turn-tag-unsupported: a call bound to a turn_tag cannot be \
+                         checkpointed, a restore would drop the binding"
+                    .to_string(),
+            };
+        }
         // `to_snapshot` only sees the `Call`; a secure call's live SRTP rollover lives in a running
         // component — the SRTP bridge for a plain secure leg (`Srtp`), the media actor for a secure
         // *transcode* leg (`SrtpMedia`) — so the closure also hands back what that later query needs

@@ -513,6 +513,10 @@ fn parse_profile(request: &Value) -> ProfileFlags {
         floor_channel_label: None,
         // rtpengine has no per-stream video anchoring switch; the default carries it through.
         video_relay: siphon_rtp_proto::VideoRelay::Passthrough,
+        // Binding a TURN credential to a call is a native siphon-rtp (JSON control) extension:
+        // rtpengine's NG dictionary has no per-call TURN key, so an NG-controlled call keeps the
+        // node-wide own-media credential (docs/security-and-nat.md §11).
+        turn_tag: None,
     }
 }
 

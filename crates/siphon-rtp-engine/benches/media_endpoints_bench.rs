@@ -92,5 +92,58 @@ fn relay_allow_check(criterion: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, liveness_check, host_check, relay_allow_check);
+/// The per-packet allow check of a call-bound allocation (`turn_tag`, RFC 8656 §21), against the
+/// same busy node with a quarter of its calls tagged: the tag lookup plus the call's own endpoint
+/// scan plus the node's live-set backstop, next to the node-wide check above.
+fn call_bound_check(criterion: &mut Criterion) {
+    let registry: Arc<MediaEndpointRegistry> = Arc::new(registry());
+    // 2 500 calls of two endpoints each (RTP and RTCP), tagged `call-<n>`.
+    for call in 0..2_500u64 {
+        let first = EndpointId(call * 2);
+        let second = EndpointId(call * 2 + 1);
+        registry
+            .bind_call(
+                &format!("call-key-{call}"),
+                1,
+                &format!("call-{call}"),
+                &[first, second],
+                0,
+            )
+            .expect("bind");
+    }
+    let generation = registry.call_binding("call-1250").expect("bound");
+    // Call 1250 owns endpoints 2500 and 2501: ports 12500 and 12501.
+    let own: SocketAddr = "192.0.2.10:12500".parse().expect("address");
+    let mapped_own: SocketAddr = "[::ffff:192.0.2.10]:12500".parse().expect("address");
+    let another_call: SocketAddr = "192.0.2.10:20000".parse().expect("address");
+    let dead_port: SocketAddr = "192.0.2.10:9000".parse().expect("address");
+    let binding = siphon_rtp_turn::CallBinding::pinned_to("call-1250", generation);
+    let mut config = TurnConfig::new("realm", b"secret".to_vec());
+    config.peer_mode = PeerMode::OwnMedia;
+    config.own_media_endpoints = Some(registry.clone());
+    let mut group = criterion.benchmark_group("turn_peers/relay_peer_permitted_bound");
+    for (case, peer) in [
+        ("own_call", own),
+        ("own_call_ipv4_mapped", mapped_own),
+        ("another_call", another_call),
+        ("dead_port_same_ip", dead_port),
+    ] {
+        group.bench_function(case, |bencher| {
+            bencher.iter(|| config.relay_peer_permitted_bound(&binding, black_box(peer)));
+        });
+    }
+    group.finish();
+    criterion.bench_function("turn_own_endpoints/call_hosts_media_on", |bencher| {
+        let ip = "192.0.2.10".parse().expect("ip");
+        bencher.iter(|| registry.call_hosts_media_on("call-1250", generation, black_box(ip)));
+    });
+}
+
+criterion_group!(
+    benches,
+    liveness_check,
+    host_check,
+    relay_allow_check,
+    call_bound_check
+);
 criterion_main!(benches);

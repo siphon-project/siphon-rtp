@@ -67,3 +67,50 @@ fn a_split_end_with_a_newer_reason_still_arrives_as_an_end() {
     assert_eq!(ended.call_id, "c1");
     assert_eq!(ended.reason, WsSplitEndReason::Unknown);
 }
+
+/// `turn_tag` is additive: an older decoder, which has no such field, must still read the command
+/// (serde ignores a field it does not know), and a newer one must read a command without it.
+#[test]
+fn an_offer_with_a_turn_tag_and_a_field_from_a_newer_engine_still_decodes() {
+    use crate::Command;
+    let frame = r#"{"command":"offer","call_id":"c1","from_tag":"a","sdp":"v=0\r\n","profile":{"turn_tag":"call-1","a_field_added_by_a_newer_engine":true}}"#;
+    let Command::Offer { profile, .. } = serde_json::from_str(frame).expect("decodes") else {
+        panic!("an offer");
+    };
+    assert_eq!(profile.turn_tag.as_deref(), Some("call-1"));
+}
+
+#[test]
+fn an_answer_without_a_turn_tag_decodes_to_none_and_serializes_without_the_key() {
+    use crate::Command;
+    let frame =
+        r#"{"command":"answer","call_id":"c1","from_tag":"a","to_tag":"b","sdp":"v=0\r\n"}"#;
+    let command: Command = serde_json::from_str(frame).expect("decodes");
+    let Command::Answer { profile, .. } = &command else {
+        panic!("an answer");
+    };
+    assert_eq!(profile.turn_tag, None);
+    let json = serde_json::to_string(&command).expect("serializes");
+    assert!(!json.contains("turn_tag"), "{json}");
+}
+
+#[test]
+fn a_turn_tag_survives_a_round_trip_on_the_wire() {
+    use crate::{Command, ProfileFlags};
+    let command = Command::Answer {
+        call_id: "c1".into(),
+        from_tag: "a".into(),
+        to_tag: "b".into(),
+        sdp: "v=0\r\n".into(),
+        profile: ProfileFlags {
+            turn_tag: Some("call-1".into()),
+            ..Default::default()
+        },
+    };
+    let json = serde_json::to_string(&command).expect("serializes");
+    assert!(json.contains(r#""turn_tag":"call-1""#), "{json}");
+    assert_eq!(
+        serde_json::from_str::<Command>(&json).expect("decodes"),
+        command
+    );
+}

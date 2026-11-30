@@ -34,6 +34,7 @@ use siphon_rtp_datapath::{Datapath, RxPacket};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio_rustls::TlsAcceptor;
 
+mod call_binding;
 mod cluster_peers;
 mod credentials;
 mod fastpath;
@@ -44,13 +45,16 @@ pub mod proxy_protocol;
 mod server;
 pub mod tls;
 
+pub use call_binding::CallBinding;
 pub use cluster_peers::{
     ClusterPeer, ClusterPeerError, ClusterPeerSpec, MAX_IPV4_NETWORK_SIZE, MAX_IPV6_NETWORK_SIZE,
 };
 pub use credentials::{CredentialVerifier, NonceFactory};
 pub use fastpath::{ChannelRoute, NoFastPath, TurnFastPath};
 pub use manager::AllocationManager;
-pub use metrics::{RefusalReason, RelayDirection, TurnMetrics, TurnMetricsSnapshot};
+pub use metrics::{
+    AllocationBinding, RefusalReason, RelayDirection, TurnMetrics, TurnMetricsSnapshot,
+};
 pub use proxy_protocol::{ProxyNetworkError, ProxyNetworks};
 
 use manager::Message;
@@ -337,6 +341,29 @@ pub trait OwnMediaEndpoints: Send + Sync {
     fn hosts_media_on(&self, ip: IpAddr) -> bool;
     /// Whether `endpoint` is a live media endpoint of the host right now.
     fn is_live_media_endpoint(&self, endpoint: SocketAddr) -> bool;
+
+    /// The generation of the call the host has registered under `tag`, `None` when no live call
+    /// carries it. Asked while a call-bound allocation ([`CallBinding`]; its username id is
+    /// `tag.<tag>`) has not yet resolved its tag: the first `Some` is pinned to the allocation, and
+    /// only that generation counts from then on. `None` means the allocation reaches nothing yet.
+    /// A host that does not name its calls keeps the default, so a bound allocation reaches nothing.
+    fn call_binding(&self, _tag: &str) -> Option<u64> {
+        None
+    }
+    /// Whether the call `tag` (as of the pinned `generation`) has a live media endpoint bound to
+    /// `ip`. Asked at CreatePermission and ChannelBind for a call-bound allocation, instead of
+    /// [`hosts_media_on`](Self::hosts_media_on). `false` once the call has ended or the tag belongs
+    /// to another generation, never a fall-back to the node's endpoints.
+    fn call_hosts_media_on(&self, _tag: &str, _generation: u64, _ip: IpAddr) -> bool {
+        false
+    }
+    /// Whether `endpoint` is a live media endpoint of the call `tag` (as of `generation`) right now.
+    /// Asked on every relayed packet of a call-bound allocation, instead of
+    /// [`is_live_media_endpoint`](Self::is_live_media_endpoint); same cost rules (no blocking, no
+    /// allocation). `false` once the call has ended.
+    fn is_call_media_endpoint(&self, _tag: &str, _generation: u64, _endpoint: SocketAddr) -> bool {
+        false
+    }
 }
 
 /// Static configuration for the TURN server. Lifetimes are in seconds (the logical clock advances

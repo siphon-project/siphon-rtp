@@ -411,7 +411,31 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let started = std::time::Instant::now();
         // From here on the command names its call by key (see [`super::scope`]).
         let result = match key_command(scope, &mut command) {
-            Ok(scope) => self.dispatch(client, scope, command).await,
+            Ok(scope) => match self.turn_tag_gate(&command) {
+                Ok(claim) => {
+                    let key = command_call_id(&command).map(str::to_owned);
+                    // The creation this command acts on: read before a verb on a live call, taken
+                    // from the call a creating verb makes (see `turn_tag`).
+                    let creates = super::turn_tag::creates_call(&command);
+                    let acted = key
+                        .as_deref()
+                        .filter(|_| claim.is_some() && !creates)
+                        .and_then(|key| self.calls.get(key).map(|call| call.instance));
+                    let (result, created) =
+                        self.dispatch_noting_instance(client, scope, command).await;
+                    // Follows the call's TURN tag (RFC 8656 §21): claims it, or re-reads the call's
+                    // endpoints, bound to the creation the command acted on.
+                    self.settle_turn_tag(
+                        verb,
+                        key.as_deref(),
+                        claim.as_deref(),
+                        if creates { created } else { acted },
+                        result,
+                    )
+                    .await
+                }
+                Err(refusal) => *refusal,
+            },
             Err(reason) => CmdResult::Error { reason },
         };
         if scope.is_some_and(|scope| !scope.is_empty()) && anchors && !is_error(&result) {
@@ -428,6 +452,19 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             tracing::info!(target: "siphon_rtp::control", verb, call_id = call_id_field, scope, client = client.0, elapsed_us, "control command handled");
         }
         result
+    }
+
+    /// [`Self::dispatch`], also reporting the creation of the call the command made, if any.
+    pub(super) async fn dispatch_noting_instance(
+        &self,
+        client: ClientId,
+        scope: Option<&str>,
+        command: Command,
+    ) -> (CmdResult, Option<u64>) {
+        // Boxed: the dispatch future is large, and moving it by value into the task-local scope would
+        // put another copy of it on the stack of every command.
+        super::turn_tag::tracking_created_instance(Box::pin(self.dispatch(client, scope, command)))
+            .await
     }
 
     /// Dispatch one control command to its handler (the metric-free inner of [`Self::handle`]).
