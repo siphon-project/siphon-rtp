@@ -30,7 +30,7 @@ const TONE_AMPLITUDE: f64 = 6000.0;
 
 /// A deliberate fault, for proving the soak's criteria bite. A gate that has only ever been shown a
 /// healthy engine has not been shown to fail, so the harness can break itself on purpose and the
-/// tests (and `--soak-inject-fault` on a devbox) check that the verdict goes red.
+/// tests (and `--soak-inject-fault` on a soak host) check that the verdict goes red.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     /// Every `every`th Opus frame a phone sends is malformed (RFC 6716 §3.2.5: a code 3 packet whose
