@@ -649,6 +649,14 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             .flows
             .get(&plan.secure_endpoint)
             .and_then(|previous| previous.plain_leg.clone());
+        // The stream toward that SDES peer is the call's too: the new association's flow numbers what
+        // the DTLS peer sends after the last packet the SDES leg sent, or the index it reuses is
+        // refused (RFC 3711 §3.3.1).
+        let carried_track = carried_leg.as_ref().and_then(|_| {
+            self.flows
+                .get(&plan.secure_endpoint)
+                .map(|previous| previous.track.clone())
+        });
         let (plain_side_x3, plain_side_taps) = carried_taps(plan.plain_endpoint);
         let (secure_side_x3, secure_side_taps) = carried_taps(plan.secure_endpoint);
         self.flows.insert(
@@ -703,7 +711,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 rtp_closed: false,
                 // Decrypted RTCP goes to the plain peer's own RTCP port when it has one.
                 rtcp_out: plan.plain_rtcp.map(|rtcp| (rtcp.endpoint, rtcp.dst)),
-                track: Arc::default(),
+                track: carried_track.unwrap_or_default(),
             },
         );
         self.sessions.insert(plan.secure_endpoint, session);
@@ -1100,12 +1108,6 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         let Some(mut flow) = self.flows.get_mut(&endpoint) else {
             return Err("no DTLS flow on the endpoint");
         };
-        if flow.plain_leg.is_some() {
-            return Err(
-                "secure-transcrypt-seat-unsupported: a DTLS party bridged to an SDES one \
-                 cannot be seated in a conference yet",
-            );
-        }
         match &mut flow.direction {
             Direction::Pipeline {
                 target: current,
@@ -1139,6 +1141,9 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 flow.rtcp_only = false;
                 flow.x3 = X3Taps::default();
                 flow.plain_taps = PlainTaps::default();
+                // The SDES peer of a transcrypted call leaves with the seat (the room is the DTLS
+                // party's only counterpart), so the leg that re-keyed toward it goes too.
+                flow.plain_leg = None;
                 Ok(Some(leg))
             }
             Direction::Encrypt => Err("the endpoint faces the plain party, not the DTLS one"),
@@ -2699,6 +2704,7 @@ mod tests {
                     positions_lost: false,
                     secure_taps: crate::media_pipeline::HeldTaps::default(),
                     plain_taps: crate::media_pipeline::HeldTaps::default(),
+                    plain_leg: None,
                 },
             )
             .expect("released");

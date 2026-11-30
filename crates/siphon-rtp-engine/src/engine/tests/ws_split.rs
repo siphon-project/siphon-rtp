@@ -492,11 +492,16 @@ pub(super) async fn assert_split_cycle(mut rig: Rig) {
     assert_eq!(after_a.rejected + after_b.rejected, 0);
 
     // A plain relay cannot renumber a stream, so its actor numbers its own (RFC 3550 §8.2); every
-    // crypto bridge keeps one SSRC and one contiguous sequence through attach and detach.
+    // crypto bridge keeps one SSRC and one contiguous sequence through attach and detach. A call that
+    // was on a decoding actor from the start originates its own stream, which the split keeps.
     let (at_a, at_b) = log;
-    if rig.original != PipelineKind::Passthrough {
+    if rig.original.is_crypto_bridge() {
         assert_stream_continuity(&at_b, rig.a.ssrc, "B hears A");
         assert_stream_continuity(&at_a, rig.b.ssrc, "A hears B");
+    } else if rig.original != PipelineKind::Passthrough {
+        let first = |heard: &Heard| heard.media.first().expect("heard media").ssrc;
+        assert_stream_continuity(&at_b, first(&at_b), "B hears the actor's stream");
+        assert_stream_continuity(&at_a, first(&at_a), "A hears the actor's stream");
     }
     assert_eq!(at_a.rejected + at_b.rejected, 0, "every datagram decrypts");
 }
@@ -1303,7 +1308,7 @@ async fn a_recording_keeps_the_original_voices_and_never_the_bots() {
 
 /// Deleting a call while it is split closes the bot's socket, ends the split once, and leaves no
 /// registry, mark, actor or task behind.
-async fn assert_delete_while_split_drains(mut rig: Rig) {
+pub(super) async fn assert_delete_while_split_drains(mut rig: Rig) {
     let events = rig.engine.register_client(CLIENT);
     rig.warm_up().await;
     let bot = bot().await;

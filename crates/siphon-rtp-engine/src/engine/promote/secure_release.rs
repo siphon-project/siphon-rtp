@@ -54,6 +54,10 @@ pub(in crate::engine) enum HeldAnswer {
     /// A DTLS re-handshake on a call a split holds: refused, the call keeps its association and its
     /// isolation.
     SplitRefusesRekey(PipelineKind),
+    /// A DTLS re-handshake on a held transcrypted call whose answer also needs the transcode twin:
+    /// refused before the hold is released, because the twin would install a fresh SDES leg over the
+    /// restored bridge flows' kept one. The call stays held, as it was.
+    SwitchRefused(PipelineKind),
 }
 
 impl HeldAnswer {
@@ -63,7 +67,8 @@ impl HeldAnswer {
             Self::Unheld(kind)
             | Self::Kept(kind)
             | Self::ReleasedForRekey(kind)
-            | Self::SplitRefusesRekey(kind) => kind,
+            | Self::SplitRefusesRekey(kind)
+            | Self::SwitchRefused(kind) => kind,
         }
     }
 }
@@ -72,7 +77,7 @@ impl HeldAnswer {
 /// zero, which authenticates nothing real). It cannot fail for want of being the last holder, and a
 /// holder that outlives the release finds a leg that refuses everything instead of one that shares
 /// the index space of the real one.
-pub(super) fn take_leg(shared: &Arc<Mutex<SecureLeg>>) -> Option<SecureLeg> {
+pub(in crate::engine) fn take_leg(shared: &Arc<Mutex<SecureLeg>>) -> Option<SecureLeg> {
     let inert = SrtpKeyMaterial::from_inline_bytes(&[0u8; 30]).ok()?;
     let mut guard = shared
         .lock()
@@ -276,7 +281,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         near: Leg,
         far: Leg,
     ) -> Result<(), String> {
-        let secure_is_near = hold.original == PipelineKind::DtlsOfferer;
+        let secure_is_near = hold.original.dtls_party_is_near();
         let (secure, plain) = if secure_is_near {
             (near, far)
         } else {
@@ -285,10 +290,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let (plain_gate, plain_dst, plain_rtcp) = hold
             .plain
             .ok_or_else(|| "the held DTLS call has no plain side to give back".to_string())?;
+        let plain_leg = self.held_plain_leg(call_id, hold.original)?;
         let dtls = self.dtls_bridge();
         // Registered first: the plain endpoint belongs to the bridge from here, forwarding nothing.
-        dtls.release_begin(secure.rtp.id, plain.rtp.id, plain_gate, plain_rtcp)
-            .map_err(str::to_string)?;
+        dtls.release_begin(
+            secure.rtp.id,
+            plain.rtp.id,
+            plain_gate,
+            plain_rtcp,
+            plain_leg.clone(),
+        )
+        .map_err(str::to_string)?;
         let surrendered = self.media.surrender(call_id).await;
         if surrendered.is_none() {
             tracing::error!(
@@ -332,8 +344,34 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .map(|back| back.taps.clone())
                 .unwrap_or_default(),
             plain_taps: plain_back.map(|back| back.taps.clone()).unwrap_or_default(),
+            plain_leg,
         };
         dtls.release(secure.rtp.id, give).map_err(str::to_string)
+    }
+
+    /// The SDES leg of a held transcrypted call's plain party, as its actor holds it, which the
+    /// bridge's flows take back whole on release (RFC 3711 §3.3.1). `None` for a DTLS bridge whose
+    /// plain party is plaintext; an error for a transcrypted one whose actor holds none, read before
+    /// anything is registered so a failure changes nothing.
+    fn held_plain_leg(
+        &self,
+        call_id: &str,
+        original: PipelineKind,
+    ) -> Result<Option<Arc<Mutex<SecureLeg>>>, String> {
+        if !matches!(
+            original,
+            PipelineKind::DtlsOffererTranscrypt | PipelineKind::DtlsTranscrypt
+        ) {
+            return Ok(None);
+        }
+        let (near_leg, far_leg) = self.media.secure_legs(call_id);
+        let leg = if original.dtls_party_is_near() {
+            far_leg
+        } else {
+            near_leg
+        };
+        leg.map(Some)
+            .ok_or_else(|| "the held call's actor holds no SDES leg to give back".to_string())
     }
 
     // ---- A re-offer while held -----------------------------------------------------------------
@@ -403,8 +441,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return HeldAnswer::Unheld(resolved);
         };
         let (secure, changed) = match hold.original {
-            PipelineKind::Dtls => (far.rtp.id, fingerprints.0),
-            PipelineKind::DtlsOfferer => (near.rtp.id, fingerprints.1),
+            PipelineKind::Dtls | PipelineKind::DtlsTranscrypt => (far.rtp.id, fingerprints.0),
+            PipelineKind::DtlsOfferer | PipelineKind::DtlsOffererTranscrypt => {
+                (near.rtp.id, fingerprints.1)
+            }
             _ => (far.rtp.id, None),
         };
         let rekeyed = changed.is_some_and(|fingerprint| {
@@ -420,6 +460,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // actor cannot carry an association it does not have, so the answer is refused and the
             // call stays as it is, on its old association, until the controller detaches.
             return HeldAnswer::SplitRefusesRekey(resolved);
+        }
+        if rekeyed
+            && matches!(
+                hold.original,
+                PipelineKind::DtlsOffererTranscrypt | PipelineKind::DtlsTranscrypt
+            )
+            && resolved.is_transcode()
+        {
+            return HeldAnswer::SwitchRefused(resolved);
         }
         if rekeyed {
             tracing::info!(
@@ -542,11 +591,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         let rtcp = match (dtls.and_then(|(_, _, _, rtcp)| rtcp), dtls) {
             (Some(rtcp), Some((secure_endpoint, secure_destination, secure_is_near, _))) => {
-                call = call.with_rtcp_relays(vec![Self::plain_rtcp_relay(
-                    &rtcp,
-                    secure_endpoint,
-                    secure_destination,
-                )]);
+                // A transcrypted call's install built this relay already, keyed with the SDES party's
+                // leg (RFC 3711 §3.4); replacing it would leave that party's SRTCP unopened.
+                if !call.rtcp_endpoints().contains(&rtcp.endpoint) {
+                    call = call.with_rtcp_relays(vec![Self::plain_rtcp_relay(
+                        &rtcp,
+                        secure_endpoint,
+                        secure_destination,
+                        None,
+                    )]);
+                }
                 Some(((rtcp.endpoint, rtcp.dst), secure_is_near))
             }
             _ => None,
@@ -680,7 +734,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }
             }
             _ => {
-                let secure_is_near = hold.original == PipelineKind::DtlsOfferer;
+                let secure_is_near = hold.original.dtls_party_is_near();
                 let secure = if secure_is_near {
                     inputs.near
                 } else {
@@ -690,8 +744,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     .dtls_bridge()
                     .retained(secure.rtp.id)
                     .ok_or_else(|| "the DTLS leg is no longer retained".to_string())?;
-                let mut call = self
-                    .held_media_call(call_id, &inputs, &directions, true)?
+                // A transcrypted call's SDES leg is the carried one: the very object, not a rebuild.
+                let sdes = match hold.original {
+                    PipelineKind::DtlsOffererTranscrypt => Some(carry.far_leg.clone()),
+                    PipelineKind::DtlsTranscrypt => Some(carry.near_leg.clone()),
+                    _ => None,
+                }
+                .map(|carried| {
+                    carried.ok_or_else(|| "the old actor reported no SDES leg".to_string())
+                })
+                .transpose()?;
+                let mut call = self.held_media_call(call_id, &inputs, &directions, true)?;
+                if let Some(leg) = &sdes {
+                    call = if secure_is_near {
+                        call.with_far_secure_leg(leg.clone())
+                    } else {
+                        call.with_near_secure_leg(leg.clone())
+                    };
+                }
+                let mut call = call
                     .with_app_events(self.call_app_queue(call_id))
                     .gated_for_hold();
                 if let Some((_, _, Some(rtcp))) = hold.plain {
@@ -703,6 +774,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         } else {
                             directions.far_dst
                         },
+                        sdes.as_ref(),
                     )]);
                 }
                 self.media

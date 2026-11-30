@@ -18,13 +18,7 @@ use crate::egress_track::{EgressTrack, LastForwarded, StreamPosition};
 use crate::media_pipeline::HeldTaps;
 use crate::x3::X3Taps;
 
-use super::{Direction, DtlsBridge, Flow, PipelineTarget, PlainRtcp};
-
-/// Why a DTLS leg whose plain peer is keyed by SDES cannot be held in the decoding actor yet: the
-/// actor takes the DTLS leg alone, and the SDES leg the plain peer needs would have to move with it.
-pub(crate) const TRANSCRYPT_HOLD_REFUSAL: &str =
-    "secure-transcrypt-hold-unsupported: a DTLS party bridged to an SDES one cannot be held or \
-     split yet";
+use super::{Direction, DtlsBridge, Flow, PipelineTarget, PlainRtcp, SharedPlainLeg};
 
 /// What a DTLS leg looks like from outside, read without changing it.
 pub(crate) struct DtlsView {
@@ -39,6 +33,9 @@ pub(crate) struct DtlsView {
     /// The plain peer's separate RTCP port, when it has one: its endpoint, its gate and the address
     /// the peer's RTCP goes to.
     pub(crate) plain_rtcp: Option<PlainRtcp>,
+    /// The plain peer's own SDES leg, when it is keyed by SDES rather than plaintext (RFC 4568): the
+    /// very object the relaying flows unprotect and protect under, which the actor takes as it is.
+    pub(crate) plain_leg: Option<SharedPlainLeg>,
 }
 
 /// A leg the bridge let go of.
@@ -51,6 +48,9 @@ pub(crate) struct DtlsHeld {
     pub(crate) toward_secure: Option<LastForwarded>,
     pub(crate) secure_taps: HeldTaps,
     pub(crate) plain_taps: HeldTaps,
+    /// The plain peer's SDES leg, taken off the relaying flow with the key: it moves with the call's
+    /// media into the actor, whole (RFC 3711 §3.3.1), and comes back through [`DtlsGiveBack`].
+    pub(crate) plain_leg: Option<SharedPlainLeg>,
 }
 
 /// What the bridge takes back from the actor that held a leg.
@@ -69,6 +69,8 @@ pub(crate) struct DtlsGiveBack {
     pub(crate) positions_lost: bool,
     pub(crate) secure_taps: HeldTaps,
     pub(crate) plain_taps: HeldTaps,
+    /// The plain peer's SDES leg, as the actor stopped holding it.
+    pub(crate) plain_leg: Option<SharedPlainLeg>,
 }
 
 impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
@@ -124,9 +126,6 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         if secure.video.is_some() {
             return Err("the DTLS leg carries bundled video");
         }
-        if secure.plain_leg.is_some() {
-            return Err(TRANSCRYPT_HOLD_REFUSAL);
-        }
         let keyed = secure.secure.lock().is_ok_and(|leg| leg.is_some());
         if !keyed {
             return Err("the DTLS handshake has not completed");
@@ -146,6 +145,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         });
         Ok(DtlsView {
             plain_rtcp,
+            plain_leg: secure.plain_leg.clone(),
             secure_gate: secure.accepted_source,
             plain_gate,
             plain_dst: secure
@@ -175,7 +175,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             .destinations
             .get(&secure_endpoint)
             .map(|destination| destination.clone());
-        let (leg, toward_plain, secure_taps, rtcp_endpoint) = {
+        let (leg, toward_plain, secure_taps, rtcp_endpoint, plain_leg) = {
             let mut flow = self
                 .flows
                 .get_mut(&secure_endpoint)
@@ -185,9 +185,6 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             };
             if flow.video.is_some() {
                 return Err("the DTLS leg carries bundled video");
-            }
-            if flow.plain_leg.is_some() {
-                return Err(TRANSCRYPT_HOLD_REFUSAL);
             }
             let dtls_in = dtls_in.clone();
             let leg = flow
@@ -213,7 +210,9 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             flow.secure_dst = destination;
             flow.rtcp_out = None;
             flow.rtcp_only = false;
-            (leg, toward_plain, secure_taps, rtcp_endpoint)
+            // The SDES leg moves with the call's media: a pipeline flow never relays through it.
+            let plain_leg = flow.plain_leg.take();
+            (leg, toward_plain, secure_taps, rtcp_endpoint, plain_leg)
         };
         let (toward_secure, plain_taps) = match self.flows.remove(&plain_endpoint) {
             Some((_, flow)) => (
@@ -239,6 +238,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             toward_secure,
             secure_taps,
             plain_taps,
+            plain_leg,
         })
     }
 
@@ -251,6 +251,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         plain_endpoint: EndpointId,
         plain_gate: SourceFilter,
         plain_rtcp: Option<PlainRtcp>,
+        plain_leg: Option<SharedPlainLeg>,
     ) -> Result<(), &'static str> {
         let destination = self
             .destinations
@@ -267,7 +268,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 out_dst: None,
                 secure_dst: Some(destination.clone()),
                 secure: shared.clone(),
-                plain_leg: None,
+                plain_leg: plain_leg.clone(),
                 x3: X3Taps::default(),
                 plain_taps: crate::plain_tap::PlainTaps::default(),
                 rtcp_only: false,
@@ -284,7 +285,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         if let Some(rtcp) = plain_rtcp {
             self.flows.insert(
                 rtcp.endpoint,
-                Self::plain_rtcp_flow(rtcp, secure_endpoint, destination, (shared, None)),
+                Self::plain_rtcp_flow(rtcp, secure_endpoint, destination, (shared, plain_leg)),
             );
         }
         Ok(())
@@ -328,6 +329,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             flow.out_dst = Some(give.plain_dst);
             flow.secure_dst = None;
             flow.secure = shared.clone();
+            flow.plain_leg = give.plain_leg.clone();
             flow.rtcp_out = give.plain_rtcp.map(|rtcp| (rtcp.endpoint, rtcp.dst));
             flow.x3 = give.secure_taps.x3;
             flow.plain_taps = give.secure_taps.plain;
@@ -364,7 +366,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                         out_dst: None,
                         secure_dst: Some(destination.clone()),
                         secure: shared.clone(),
-                        plain_leg: None,
+                        plain_leg: give.plain_leg.clone(),
                         x3: give.plain_taps.x3,
                         plain_taps: give.plain_taps.plain,
                         rtcp_only: false,
@@ -384,7 +386,12 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             if !self.flows.contains_key(&rtcp.endpoint) {
                 self.flows.insert(
                     rtcp.endpoint,
-                    Self::plain_rtcp_flow(rtcp, secure_endpoint, destination, (shared, None)),
+                    Self::plain_rtcp_flow(
+                        rtcp,
+                        secure_endpoint,
+                        destination,
+                        (shared, give.plain_leg),
+                    ),
                 );
             }
         }

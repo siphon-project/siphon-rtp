@@ -47,9 +47,6 @@ pub(in crate::engine) const ANSWER_LOCAL: &str = "ws-split-answer-local";
 pub(in crate::engine) const ALREADY_BRIDGED: &str = "ws-split-already-bridged";
 /// The refusal token for a call with no far party answered yet.
 pub(in crate::engine) const NOT_ANSWERED: &str = "ws-split-not-answered";
-/// The refusal token for a DTLS party bridged to an SDES one, whose two keyings the hold does not
-/// carry into the actor yet.
-pub(in crate::engine) const TRANSCRYPT_HOLD: &str = "secure-transcrypt-hold-unsupported";
 
 /// What a call remembers while a crypto bridge is held in the decoding actor.
 #[derive(Clone)]
@@ -92,8 +89,16 @@ impl PipelineKind {
             Self::SrtpTranscrypt => Self::SrtpTranscryptMedia,
             Self::Dtls => Self::DtlsMedia,
             Self::DtlsOfferer => Self::DtlsOffererMedia,
+            Self::DtlsOffererTranscrypt => Self::DtlsOffererTranscryptMedia,
+            Self::DtlsTranscrypt => Self::DtlsTranscryptMedia,
             _ => return None,
         })
+    }
+
+    /// Whether a DTLS bridge's DTLS-keyed party is the caller (A) rather than the callee (B). The
+    /// transcrypt kinds are the same two shapes with the plain party keyed by SDES.
+    pub(super) fn dtls_party_is_near(self) -> bool {
+        matches!(self, Self::DtlsOfferer | Self::DtlsOffererTranscrypt)
     }
 }
 
@@ -141,17 +146,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     Some((
                         ALREADY_BRIDGED,
                         "the call already has a WebSocket takeover or a split",
-                    ))
-                } else if matches!(
-                    call.pipeline,
-                    PipelineKind::DtlsOffererTranscrypt
-                        | PipelineKind::DtlsOffererTranscryptMedia
-                        | PipelineKind::DtlsTranscrypt
-                        | PipelineKind::DtlsTranscryptMedia
-                ) {
-                    Some((
-                        TRANSCRYPT_HOLD,
-                        "a DTLS party bridged to an SDES one cannot be held or split yet (the split of a transcode twin is not proven end to end)",
                     ))
                 } else if call.is_single_leg() || call.far_codec.is_none() {
                     Some((NOT_ANSWERED, "the call has no answered far party"))
@@ -237,12 +231,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             PipelineKind::Srtp | PipelineKind::SrtpOfferer | PipelineKind::SrtpTranscrypt => {
                 self.hold_sdes_bridge(call_id, inputs).await
             }
-            PipelineKind::Dtls | PipelineKind::DtlsOfferer => {
-                self.hold_dtls_bridge(call_id, inputs).await
-            }
-            PipelineKind::DtlsOffererTranscrypt | PipelineKind::DtlsTranscrypt => Err(format!(
-                "{TRANSCRYPT_HOLD}: a DTLS party bridged to an SDES one cannot be held yet"
-            )),
+            PipelineKind::Dtls
+            | PipelineKind::DtlsOfferer
+            | PipelineKind::DtlsOffererTranscrypt
+            | PipelineKind::DtlsTranscrypt => self.hold_dtls_bridge(call_id, inputs).await,
             other => Err(format!("a {other:?} call is not on a crypto bridge")),
         }
     }
@@ -432,28 +424,37 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// The relay that carries a DTLS leg's plain peer's separate RTCP port toward the DTLS peer, as
     /// SRTCP on the leg's key once it is delivered (RFC 5761 §5.1.1: the plain peer keeps RTCP on a
     /// port of its own; the DTLS peer multiplexes).
+    ///
+    /// A plain peer keyed by SDES (`sdes`) sends its separate RTCP as SRTCP, opened under its own leg
+    /// first (RFC 3711 §3.4).
     pub(super) fn plain_rtcp_relay(
         plain_rtcp: &PlainRtcp,
         secure_endpoint: EndpointId,
         secure_destination: SocketAddr,
+        sdes: Option<&Arc<Mutex<SecureLeg>>>,
     ) -> RtcpRelay {
-        RtcpRelay::new(
+        let relay = RtcpRelay::new(
             plain_rtcp.endpoint,
             plain_rtcp.source,
             secure_endpoint,
             secure_destination,
         )
-        .with_pending_secure(SecureSide::Egress)
+        .with_pending_secure(SecureSide::Egress);
+        match sdes {
+            Some(leg) => relay.with_secure_ingress(leg.clone()),
+            None => relay,
+        }
     }
 
     async fn hold_dtls_bridge(&self, call_id: &str, inputs: HoldInputs) -> Result<(), String> {
         let (near, far) = (inputs.near, inputs.far);
         let kind = inputs.pipeline;
         // The DTLS party is B on a `Dtls` call and A on a `DtlsOfferer` one.
-        let (secure, plain, secure_is_near) = if kind == PipelineKind::Dtls {
-            (far, near, false)
+        let secure_is_near = kind.dtls_party_is_near();
+        let (secure, plain) = if secure_is_near {
+            (near, far)
         } else {
-            (near, far, true)
+            (far, near)
         };
         let dtls = self.dtls_bridge();
         let view = dtls
@@ -478,8 +479,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 far_dst: secure_destination,
             }
         };
-        let mut call = self
-            .held_media_call(call_id, &inputs, &directions, true)?
+        let mut call = self.held_media_call(call_id, &inputs, &directions, true)?;
+        // A plain party keyed by SDES: the actor takes its leg as the bridge's flows had it.
+        if let Some(leg) = &view.plain_leg {
+            call = if secure_is_near {
+                call.with_far_secure_leg(leg.clone())
+            } else {
+                call.with_near_secure_leg(leg.clone())
+            };
+        }
+        let mut call = call
             .with_app_events(self.call_app_queue(call_id))
             .gated_for_hold();
         if let Some(rtcp) = &view.plain_rtcp {
@@ -487,6 +496,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 rtcp,
                 secure.rtp.id,
                 secure_destination,
+                view.plain_leg.as_ref(),
             )]);
         }
         self.media
@@ -518,6 +528,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             toward_secure,
             secure_taps,
             plain_taps,
+            plain_leg,
         } = held;
         let (toward_a, toward_b, taps_a, taps_b) = if secure_is_near {
             (toward_secure, toward_plain, secure_taps, plain_taps)
@@ -561,6 +572,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 secure.rtp.id,
                 (view.plain_gate, view.plain_dst, view.plain_rtcp),
                 &leg,
+                plain_leg,
             );
             return Err("media actor unavailable".to_string());
         }
@@ -598,6 +610,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         secure: EndpointId,
         (gate, dst, rtcp): (SourceFilter, SocketAddr, Option<PlainRtcp>),
         leg: &Arc<Mutex<SecureLeg>>,
+        plain_leg: Option<Arc<Mutex<SecureLeg>>>,
     ) {
         let dtls = self.dtls_bridge();
         let _ = dtls.take_retained(secure);
@@ -619,6 +632,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             next_toward_secure: None,
             secure_taps: HeldTaps::default(),
             plain_taps: HeldTaps::default(),
+            plain_leg,
         };
         if let Err(reason) = dtls.release(secure, give) {
             tracing::error!(target: "siphon_rtp::media", reason, "DTLS leg restore failed");

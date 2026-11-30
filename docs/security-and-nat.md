@@ -812,9 +812,9 @@ is wrong, and encryption defeats A2 eavesdrop.
 > delivers it; both directions are pending until then, and the callee's separate RTCP port is relayed
 > by the actor (callee's SRTCP opened and sealed for the caller, caller's multiplexed RTCP sent to
 > the port). **Bundled video is declined** on such a call (audio only), a **hold or split** and a
-> **conference seat** are refused with `secure-transcrypt-hold-unsupported` and
-> `secure-transcrypt-seat-unsupported` until the bridge can move both keyings, and `checkpoint`
-> refuses it like every DTLS kind. A re-answer that would move a live call between the bridge and its
+> **conference seat** move both keyings (Layer 5d-ii: the actor takes the SDES leg and the DTLS leg as
+> they are; a seat takes one party's leg and releases the other), and `checkpoint` refuses it like
+> every DTLS kind. A re-answer that would move a live call between the bridge and its
 > transcode twin (say, `noise_suppression` named on the answer) is refused before anything changes with
 > `secure-transcrypt-renegotiation-unsupported`: the kept association's flows and the callee's SDES leg
 > cannot yet move together. What is still refused is a DTLS caller toward a DTLS callee (two
@@ -834,7 +834,7 @@ is wrong, and encryption defeats A2 eavesdrop.
 > DTLS protect, a re-answer repeating the caller's key keeps its leg and rollover (RFC 3711 §3.3.1),
 > a changed fingerprint runs a new handshake under the same SDES leg, and the callee behind ICE is
 > held until a validated source exists (RFC 8445 §12.1.1). Bundled video is declined, a hold, split or
-> seat is refused (`secure-transcrypt-hold-unsupported`, `secure-transcrypt-seat-unsupported`), and a
+> seat is carried as for the DTLS caller above (Layer 5d-ii), and a
 > re-answer that would move a live call between the bridge and its twin is refused before anything
 > changes, on the reversed exchange too (`secure-transcrypt-renegotiation-unsupported`).
 
@@ -1118,8 +1118,8 @@ is the same shape SDES secure-transcode (`SrtpMedia`) already had; DTLS now join
 ### Layer 5d-ii — Holding a crypto-bridged call in the decoding actor, and releasing it
 
 > **Status (landed — `PromotionReason::WsSplit`, no control verb yet):** a call on a crypto bridge
-> (`Srtp`, `SrtpOfferer`, `SrtpTranscrypt`, `Dtls`, `DtlsOfferer`; not yet `DtlsOffererTranscrypt`,
-> which is refused with `secure-transcrypt-hold-unsupported`) can be moved at runtime into the
+> (`Srtp`, `SrtpOfferer`, `SrtpTranscrypt`, `Dtls`, `DtlsOfferer`, `DtlsOffererTranscrypt`,
+> `DtlsTranscrypt`) can be moved at runtime into the
 > decoding `MediaCall` actor and moved back, **with no re-INVITE and no rebuilt crypto state**. It is
 > the foundation a split bridge (both legs to one stereo stream) stands on; this change adds no wire
 > verb, only the engine's `hold_in_userspace(WsSplit, Processing)` and `release_userspace_hold`.
@@ -1135,6 +1135,23 @@ Holding moves the two legs' media into an actor that decodes it. What changes ow
 | The DTLS association (handshake driver, retransmission answers, ICE destination watch) | never leaves the bridge; the secure flow becomes a *pipeline flow*, which keeps the RFC 7983 demux and hands media on still encrypted | the flow turns back into the relaying flow |
 | Each party's egress RTP stream | the actor continues the **SSRC** the bridge was sending, with `sequence + 1` and a timestamp advanced by the elapsed clock in whole frames (RFC 3550 §5.1) | the rebuilt flow numbers the peer's stream so it continues the actor's, by a constant sequence/timestamp offset for the rest of the call |
 | The taps a flow carried (X3, a tee's or a recording's plaintext tap) | the same senders move to the actor's direction | and back |
+
+**A DTLS party bridged to an SDES one** (`DtlsOffererTranscrypt`, `DtlsTranscrypt`) is held the same
+way, with both keyings moving together: the bridge's flows share the SDES party's leg
+(`DtlsBridge::set_plain_leg`), and a hold takes it off the secure flow (`DtlsHeld::plain_leg`) and gives
+**that object** to the actor as the party's leg, beside the DTLS key (`with_far_secure_leg` for a DTLS
+caller, `with_near_secure_leg` for a DTLS callee), so master key, rollover, replay window and SRTCP
+index of both parties carry on (RFC 3711 §3.3.1). The SDES party's own RTCP port, when it keeps one,
+is relayed by the actor with SRTCP opened under that leg first. Release reads the leg back off the
+actor before it stops and registers it on the rebuilt flows, ahead of the redirect like every other
+release; a call whose actor holds no SDES leg to give back is refused before anything is registered. A
+re-offer answered while held rebuilds the actor from the carried leg (the same object, so a replay is
+still a replay), and a DTLS re-handshake releases the hold first, as for any DTLS bridge.
+`attach_ws_split` and the prompt verbs ride this hold; the transcode twins (`DtlsOffererTranscryptMedia`,
+`DtlsTranscryptMedia`) are actors already, so a split attaches to them directly. A **conference seat**
+takes one party: the DTLS party's key moves to the room (the association stays on the bridge) and the
+SDES party's leg is read off the bridge before its flows go, and the other party is released with its
+keying, as on every other bridge kind.
 
 **Why continuity, and not a new SSRC.** On an SRTP leg the receiver estimates the rollover counter
 from the sequence numbers of one SSRC (RFC 3711 §3.3.1). Continuing the SSRC with a contiguous sequence

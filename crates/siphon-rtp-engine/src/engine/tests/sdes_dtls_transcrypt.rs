@@ -825,37 +825,19 @@ fn the_transcoded_twin_carries_the_desk_phones_separate_rtcp_port_both_ways() {
 }
 
 #[test]
-fn a_transcrypted_sdes_to_dtls_call_is_refused_a_split_and_a_seat_by_name() {
+fn a_transcrypted_sdes_to_dtls_call_is_split_and_seated_not_refused_by_name() {
     on_big_stack(async {
         for shape in [
-            Shape::same_codec("sdes-dtls-refuse-relay"),
-            Shape::transcoded("sdes-dtls-refuse-twin"),
+            Shape::same_codec("sdes-dtls-split-relay"),
+            Shape::transcoded("sdes-dtls-split-twin"),
         ] {
             let call_id = shape.call_id;
             if shape.callee_codec.0 == 111 && !opus_available() {
                 continue;
             }
             let rig = rig(shape).await;
-            let seat = rig
-                .engine
-                .handle(
-                    CLIENT,
-                    Command::ConferenceSeat {
-                        call_id: call_id.into(),
-                        from_tag: "a".into(),
-                        conference_id: "room".into(),
-                        role: siphon_rtp_proto::ConferenceRole::Talker,
-                        dtmf: siphon_rtp_proto::ConferenceDtmf::Events,
-                    },
-                )
-                .await;
-            match seat {
-                CmdResult::Error { reason } => assert!(
-                    reason.contains("secure-transcrypt-seat-unsupported"),
-                    "{call_id}: {reason}"
-                ),
-                other => panic!("{call_id}: a seat must be refused, got {other:?}"),
-            }
+            // A split dials its bot first: the one named here is unreachable, so it fails at the dial
+            // with the call untouched, not by a token about the call's keying.
             let split = rig
                 .engine
                 .handle(
@@ -872,11 +854,29 @@ fn a_transcrypted_sdes_to_dtls_call_is_refused_a_split_and_a_seat_by_name() {
                 .await;
             match split {
                 CmdResult::Error { reason } => assert!(
-                    reason.contains("secure-transcrypt-hold-unsupported"),
-                    "{call_id}: {reason}"
+                    !reason.contains("secure-transcrypt"),
+                    "{call_id}: no longer refused for its keying: {reason}"
                 ),
-                other => panic!("{call_id}: a split must be refused, got {other:?}"),
+                other => panic!("{call_id}: an unreachable bot fails the split, got {other:?}"),
             }
+            let seat = rig
+                .engine
+                .handle(
+                    CLIENT,
+                    Command::ConferenceSeat {
+                        call_id: call_id.into(),
+                        from_tag: "a".into(),
+                        conference_id: "room".into(),
+                        role: siphon_rtp_proto::ConferenceRole::Talker,
+                        dtmf: siphon_rtp_proto::ConferenceDtmf::Events,
+                    },
+                )
+                .await;
+            assert!(
+                matches!(seat, CmdResult::Ok { .. }),
+                "{call_id}: the desk phone's leg is seated: {seat:?}"
+            );
+            assert_eq!(rig.kind(), PipelineKind::Seated, "{call_id}");
         }
     });
 }
