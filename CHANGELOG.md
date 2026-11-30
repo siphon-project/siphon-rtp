@@ -7,6 +7,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Fixed
+
+- **The live-call table no longer ratchets memory up under churn.** Each slot of the engine's call
+  table held a whole call (about 3.6 KB) inline, and a table shard never gives capacity back, so every
+  time a shard met a new peak of live calls it kept one more step of whole-call slots for good. A long
+  soak read that as roughly 15 bytes per call that never came back, at a flat number of live calls.
+  Calls are now held behind a pointer, so a slot is the call-id and one pointer (32 bytes).
+
 ### Added
 
 - **`siphon-rtp-loadgen --soak`: a leak soak for the release gate (development tool).** Holds N
