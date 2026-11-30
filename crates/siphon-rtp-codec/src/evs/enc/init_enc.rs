@@ -39,6 +39,7 @@ use crate::evs::enc::fd_cng_enc::{
 };
 use crate::evs::enc::gp_clip::init_gp_clip;
 use crate::evs::enc::hf_cod_amrwb::hf_cod_init;
+use crate::evs::enc::igf_enc::IgfConfiguration;
 use crate::evs::enc::mdct_selector::mdct_selector_reset;
 use crate::evs::enc::nois_est::noise_est_init;
 use crate::evs::enc::pitch_ol::pitch_ol_init;
@@ -50,9 +51,33 @@ use crate::evs::macros::{ns2sa, ns2sa_fx2};
 use crate::evs::rom::{GEWB_AVE_FX, MEAN_ISF_AMR_WB_FX, SWB_LSP_PREV_INTERP_INIT};
 use crate::itu::basic_ops::{add, extract_l, sub};
 
-/// `init_encoder_fx`: initialise the encoder state (see the module documentation).
+/// What `init_encoder` reports where the reference prints a diagnostic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InitOutcome {
+    /// Channel-aware mode was requested but the configuration cannot run it (it is 13.2 kbit/s
+    /// WB or SWB only), so it was switched off: the reference prints "Warning: Channel-aware mode
+    /// only available for 13.2 kbps WB/SWB. Switched to normal mode!".
+    pub channel_aware_switched_off: Option<ChannelAwareRefused>,
+    /// IGF is on for the rate but has no configuration: the reference prints
+    /// "IGFEncSetMode: initialization error!".
+    pub igf_configuration_failed: bool,
+}
+
+/// The configuration a channel-aware request was refused for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelAwareRefused {
+    /// `total_brate_fx`.
+    pub total_brate: i32,
+    /// `bwidth_fx`.
+    pub bandwidth: i16,
+}
+
+/// `init_encoder_fx`: initialise the encoder state (see the module documentation). The
+/// diagnostics the reference prints come back in the [`InitOutcome`].
 #[allow(clippy::too_many_lines)] // one statement per field the reference initialises
-pub fn init_encoder(st: &mut EncoderState) {
+#[must_use]
+pub fn init_encoder(st: &mut EncoderState) -> InitOutcome {
+    let mut outcome = InitOutcome::default();
     st.nb_bits_tot = 0;
     st.last_core = -1;
     if st.opt_amr_wb != 0 {
@@ -588,6 +613,10 @@ pub fn init_encoder(st: &mut EncoderState) {
         || st.total_brate != i32::from(ACELP_13K20)
     {
         if sub(st.opt_rf_on, 1) == 0 {
+            outcome.channel_aware_switched_off = Some(ChannelAwareRefused {
+                total_brate: st.total_brate,
+                bandwidth: st.bwidth,
+            });
             st.opt_rf_on = 0;
             st.rf_fec_offset = 0;
         }
@@ -619,7 +648,7 @@ pub fn init_encoder(st: &mut EncoderState) {
     st.last_total_noise = 0;
     set16(&mut st.total_noise_increase_hist, 0, TOTALNOISE_HIST_SIZE);
     st.total_noise_increase_len = 0;
-    init_coder_ace_plus(st, 0);
+    outcome.igf_configuration_failed = init_coder_ace_plus(st, 0) == IgfConfiguration::Failed;
     init_transient_detection(
         extract_l(mult_32_16(st.input_fs, 0x0290)),
         ns2sa_fx2(st.input_fs, DELAY_FIR_RESAMPL_NS),
@@ -637,6 +666,7 @@ pub fn init_encoder(st: &mut EncoderState) {
     st.sharp_flag = 0;
     st.local_vad = 0;
     set16(&mut st.nelp_lp_fit_mem, 0, NELP_LP_ORDER * 2);
+    outcome
 }
 
 /// `destroy_encoder_fx`: release the CLDFB banks and the FD-CNG encoder allocated by
@@ -645,4 +675,50 @@ pub fn destroy_encoder(st: &mut EncoderState) {
     delete_cldfb(&mut st.cldfb_ana_fx);
     delete_cldfb(&mut st.cldfb_syn_fx);
     delete_fd_cng_enc(&mut st.h_fd_cng_enc);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evs::cnst::MODE1;
+
+    fn configured(total_brate: i32, bwidth: i16, opt_rf_on: i16) -> Box<EncoderState> {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.input_fs = 16000;
+        st.input_frame = 320;
+        st.total_brate = total_brate;
+        st.max_bwidth = bwidth;
+        st.codec_mode = MODE1;
+        st.last_codec_mode = MODE1;
+        st.opt_rf_on = opt_rf_on;
+        st.rf_fec_offset = if opt_rf_on != 0 { 3 } else { 0 };
+        st.var_sid_rate_flag = 1;
+        st.interval_sid = 8;
+        st
+    }
+
+    #[test]
+    fn channel_aware_mode_outside_13_2_kbit_s_wb_is_switched_off_and_reported() {
+        let mut st = configured(24400, WB, 1);
+        let outcome = init_encoder(&mut st);
+        assert_eq!(
+            outcome.channel_aware_switched_off,
+            Some(ChannelAwareRefused {
+                total_brate: 24400,
+                bandwidth: WB
+            })
+        );
+        assert_eq!((st.opt_rf_on, st.rf_fec_offset, st.rf_mode), (0, 0, 0));
+        assert!(!outcome.igf_configuration_failed);
+    }
+
+    #[test]
+    fn a_supported_channel_aware_request_or_none_reports_nothing() {
+        let mut st = configured(13200, WB, 1);
+        let outcome = init_encoder(&mut st);
+        assert_eq!(outcome, InitOutcome::default());
+        assert_eq!((st.opt_rf_on, st.rf_mode), (1, 1));
+        let mut st = configured(24400, WB, 0);
+        assert_eq!(init_encoder(&mut st), InitOutcome::default());
+    }
 }

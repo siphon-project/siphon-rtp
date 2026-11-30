@@ -54,10 +54,10 @@ fn init_coder_ace_plus_matches_the_reference_when_switching_rate_bandwidth_or_mo
 
             let mut st = Box::new(EncoderState::zeroed());
             case.config.apply(&mut st);
-            init_encoder(&mut st);
+            let _ = init_encoder(&mut st);
             enc_state_dump::load(&mut st, &reference.inputs, "in.");
             let shift = reference.i16("shift");
-            init_coder_ace_plus(&mut st, shift);
+            let _ = init_coder_ace_plus(&mut st, shift);
             enc_state_dump::check(&mut st, &reference.outputs, "st.", &context);
 
             switches += 1;

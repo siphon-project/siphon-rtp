@@ -33,7 +33,7 @@ use crate::evs::com::tec_com::reset_tec_enc;
 use crate::evs::com::tools::{copy, copy_scale_sig, set16};
 use crate::evs::com::weight_a::weight_a;
 use crate::evs::enc::core_enc_reconf::core_coder_reconfig;
-use crate::evs::enc::igf_enc::igf_enc_set_mode;
+use crate::evs::enc::igf_enc::{igf_enc_set_mode, IgfConfiguration};
 use crate::evs::enc::state::EncoderState;
 use crate::evs::enc::vad_proc::vad_init;
 use crate::evs::macros::ns2sa_fx2;
@@ -47,8 +47,10 @@ const ENC: i16 = 0;
 /// `init_coder_ace_plus`: initialise (or, once `ini_frame` is non-zero, reconfigure after a rate
 /// or core switch) the ACELP / TCX core: core sampling rate and frame lengths, lookahead, LPC
 /// quantisation, TCX / IGF / TNS configuration, signal buffers, ACELP memories, TEC, DTX and the
-/// permitted core modes. `shift` is the current scaling of the weighted speech.
-pub fn init_coder_ace_plus(st: &mut EncoderState, shift: i16) {
+/// permitted core modes. `shift` is the current scaling of the weighted speech. Returns
+/// [`IgfConfiguration::Failed`] when IGF is on but has no configuration for the rate and bandwidth
+/// (the reference prints an error), else `Configured` (also when IGF is off).
+pub fn init_coder_ace_plus(st: &mut EncoderState, shift: i16) -> IgfConfiguration {
     // Bitrate
     st.tcxonly = get_tcxonly(st.total_brate);
 
@@ -112,8 +114,10 @@ pub fn init_coder_ace_plus(st: &mut EncoderState, shift: i16) {
 
     // Initialize IGF
     st.h_igf_enc.info_stop_frequency = -1;
+    let mut igf_configuration = IgfConfiguration::Configured;
     if st.igf != 0 {
-        igf_enc_set_mode(&mut st.h_igf_enc, st.total_brate, st.bwidth, st.rf_mode);
+        igf_configuration =
+            igf_enc_set_mode(&mut st.h_igf_enc, st.total_brate, st.bwidth, st.rf_mode);
     }
 
     // Initialize TCX
@@ -192,6 +196,7 @@ pub fn init_coder_ace_plus(st: &mut EncoderState, shift: i16) {
     st.prev_lsf4_mean = 0;
 
     st.last_stab_fac = 0;
+    igf_configuration
 }
 
 /// `init_tcx`: the TCX window configuration, memories, TNS configurations and TCX-LTP / residual
@@ -751,7 +756,7 @@ mod tests {
     #[test]
     fn a_first_init_derives_the_frame_lengths_and_signal_offsets_from_the_core_rate() {
         let mut st = fresh(13200, 16000, WB, MODE1);
-        init_coder_ace_plus(&mut st, 0);
+        let _ = init_coder_ace_plus(&mut st, 0);
         assert_eq!(i32::from(st.l_frame), st.sr_core / 50);
         assert_eq!(st.l_frame_tcx, 320);
         let past = shr(imult1616(st.l_frame, 9), 4);
@@ -774,9 +779,29 @@ mod tests {
     }
 
     #[test]
+    fn an_igf_rate_without_a_configuration_is_reported_and_one_with_it_is_not() {
+        let mut st = fresh(24400, 32000, SWB, MODE2);
+        st.igf = 1;
+        assert_eq!(
+            init_coder_ace_plus(&mut st, 0),
+            IgfConfiguration::Configured
+        );
+        assert!(st.h_igf_enc.info_stop_frequency > 0);
+        let mut st = fresh(7200, 32000, SWB, MODE1);
+        st.igf = 1;
+        assert_eq!(init_coder_ace_plus(&mut st, 0), IgfConfiguration::Failed);
+        assert_eq!(st.h_igf_enc.info_stop_frequency, -1);
+        st.igf = 0;
+        assert_eq!(
+            init_coder_ace_plus(&mut st, 0),
+            IgfConfiguration::Configured
+        );
+    }
+
+    #[test]
     fn an_swb_input_at_48_kbit_s_runs_tcx_only_at_25_6_khz() {
         let mut st = fresh(48000, 48000, SWB, MODE2);
-        init_coder_ace_plus(&mut st, 0);
+        let _ = init_coder_ace_plus(&mut st, 0);
         assert_eq!(st.tcxonly, 1);
         assert_eq!(st.sr_core, 25600);
         assert_eq!(st.l_frame, 512);
@@ -788,7 +813,7 @@ mod tests {
     #[test]
     fn a_rate_switch_to_a_shorter_core_frame_converts_the_lsps() {
         let mut st = fresh(13200, 16000, WB, MODE1);
-        init_coder_ace_plus(&mut st, 0);
+        let _ = init_coder_ace_plus(&mut st, 0);
         let old_l_frame = st.l_frame;
         st.ini_frame = 1;
         st.last_core = ACELP_CORE;
@@ -796,7 +821,7 @@ mod tests {
         st.total_brate = 9600;
         st.codec_mode = MODE2;
         st.last_codec_mode = MODE2;
-        init_coder_ace_plus(&mut st, 0);
+        let _ = init_coder_ace_plus(&mut st, 0);
         assert_eq!((old_l_frame, st.l_frame), (320, 256));
         assert_eq!(st.lp_dmem.acelp_zir, Some(128));
         assert_eq!(st.tcxonly, 0);

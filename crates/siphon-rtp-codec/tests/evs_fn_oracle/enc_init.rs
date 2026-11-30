@@ -98,7 +98,16 @@ fn init_encoder_matches_the_reference_on_the_whole_state() {
                 &format!("{context}: before init"),
             );
 
-            init_encoder(&mut st);
+            let outcome = init_encoder(&mut st);
+            // the reference prints the channel-aware warning exactly when it clears the option
+            let cleared = reference.inputs["in.Opt_RF_ON"][0] != 0
+                && reference.outputs["st.Opt_RF_ON"][0] == 0;
+            assert_eq!(
+                outcome.channel_aware_switched_off.is_some(),
+                cleared,
+                "{context}"
+            );
+            assert!(!outcome.igf_configuration_failed, "{context}");
             enc_state_dump::check(&mut st, &reference.outputs, "st.", &context);
 
             destroy_encoder(&mut st);

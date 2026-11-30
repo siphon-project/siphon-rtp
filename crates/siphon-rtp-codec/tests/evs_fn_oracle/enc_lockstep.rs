@@ -41,7 +41,7 @@ fn root_and_cases() -> Option<(std::path::PathBuf, Vec<EncCase>)> {
 fn initialised(case: &EncCase) -> Box<EncoderState> {
     let mut st = Box::new(EncoderState::zeroed());
     case.config.apply(&mut st);
-    init_encoder(&mut st);
+    let _ = init_encoder(&mut st);
     st
 }
 
@@ -129,7 +129,7 @@ fn the_frame_drivers_configuration_follows_the_reference_over_many_frames() {
         case.config.apply(&mut st);
         let inputs = case.inputs(&root).expect("case inputs");
         let mut driver = FrameDriver::new(&case.config, inputs, frame_count, &st);
-        init_encoder(&mut st);
+        let _ = init_encoder(&mut st);
         for dump in run {
             // AMR-WB IO frames do not go through pre_proc_fx, so frames can be missing from the dumps
             while i64::try_from(driver.frames_prepared()).unwrap() <= dump.frame {
@@ -177,7 +177,7 @@ fn frame_zero_enters_pre_proc_in_lockstep() {
         )[0]
         .to_vec();
         let mut driver = FrameDriver::new(&case.config, inputs, 1, &st);
-        init_encoder(&mut st);
+        let _ = init_encoder(&mut st);
         driver.prepare(&case.config, &mut st);
         begin_frame(&mut st, &first_frame);
         if let Some(divergence) = first_divergence(&mut st, &dumps[0]) {
