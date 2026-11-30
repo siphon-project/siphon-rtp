@@ -137,6 +137,21 @@ impl AuthedBuilder {
     fn finish(self) -> Vec<u8> {
         self.builder.finish(Some(&self.key[..]), true)
     }
+    /// Sign without FINGERPRINT, then splice `extra` after MESSAGE-INTEGRITY and fix the header
+    /// length: the HMAC still verifies (it covers only the bytes through MESSAGE-INTEGRITY), but
+    /// RFC 8489 §14.5 says the receiver must ignore the spliced attributes.
+    fn finish_with_unsigned_tail(self, extra: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut message = self.builder.finish(Some(&self.key[..]), false);
+        for (attr_type, value) in extra {
+            message.extend_from_slice(&attr_type.to_be_bytes());
+            message.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            message.extend_from_slice(value);
+            message.resize(message.len() + (4 - value.len() % 4) % 4, 0);
+        }
+        let length = (message.len() - 20) as u16;
+        message[2..4].copy_from_slice(&length.to_be_bytes());
+        message
+    }
 }
 
 /// Complete the 401 challenge and return the issued NONCE.
@@ -622,4 +637,79 @@ async fn refresh_zero_deletes_allocation_and_frees_the_relay() {
     // Keep the handle alive until the end so the server task isn't dropped early.
     let _ = &server.turn;
     let _ = &server.clock;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attributes_after_message_integrity_do_not_take_effect() {
+    // RFC 8489 §14.5: a captured, authenticated request with LIFETIME / XOR-PEER-ADDRESS spliced
+    // on after MESSAGE-INTEGRITY still passes the HMAC, but those attributes must be ignored.
+    let server = start(permissive_config()).await;
+    let (client, _) = udp().await;
+    let (peer, peer_addr) = udp().await;
+    let (relay, nonce, key) = allocate(&client, server.addr).await;
+
+    // A Refresh with LIFETIME 0 spliced after the integrity must not delete the allocation.
+    let refresh = authed(turn::METHOD_REFRESH, &[6u8; 12], USER, &nonce, &key)
+        .finish_with_unsigned_tail(&[(turn::ATTR_LIFETIME, &turn::lifetime_value(0))]);
+    assert!(stun::verify_message_integrity(&refresh, &key));
+    let response = exchange(&client, server.addr, &refresh).await;
+    assert_eq!(turn::class_of(response.message_type), turn::CLASS_SUCCESS);
+    assert_ne!(
+        turn::lifetime(&response),
+        Some(0),
+        "spliced LIFETIME ignored"
+    );
+
+    // A CreatePermission whose only XOR-PEER-ADDRESS sits after the integrity installs nothing.
+    let permission = authed(
+        turn::METHOD_CREATE_PERMISSION,
+        &[2u8; 12],
+        USER,
+        &nonce,
+        &key,
+    )
+    .finish_with_unsigned_tail(&[(
+        turn::ATTR_XOR_PEER_ADDRESS,
+        &turn::xor_address_value(peer_addr, &[2u8; 12]),
+    )]);
+    assert!(stun::verify_message_integrity(&permission, &key));
+    let _ = exchange(&client, server.addr, &permission).await;
+    peer.send_to(b"unpermitted", relay).await.expect("send");
+    let mut buffer = [0u8; 2048];
+    assert!(
+        timeout(NEGATIVE, client.recv_from(&mut buffer))
+            .await
+            .is_err(),
+        "a peer named only after MESSAGE-INTEGRITY got no permission"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requested_transport_missing_is_400_and_unsupported_is_442() {
+    // RFC 5766 §6.2 / RFC 8656 §7.2: a missing REQUESTED-TRANSPORT is 400; a present but
+    // unsupported one is 442. A REQUESTED-TRANSPORT only after MESSAGE-INTEGRITY counts as missing.
+    let server = start(permissive_config()).await;
+    let (client, _) = udp().await;
+    let nonce = obtain_nonce(&client, server.addr).await;
+    let key = rest_key(USER);
+
+    let after_integrity = authed(turn::METHOD_ALLOCATE, &[7u8; 12], USER, &nonce, &key)
+        .finish_with_unsigned_tail(&[(
+            turn::ATTR_REQUESTED_TRANSPORT,
+            &turn::requested_transport_value(turn::TRANSPORT_UDP),
+        )]);
+    let response = exchange(&client, server.addr, &after_integrity).await;
+    assert_eq!(turn::error_code(&response), Some(turn::ERROR_BAD_REQUEST));
+
+    let tcp = authed(turn::METHOD_ALLOCATE, &[8u8; 12], USER, &nonce, &key)
+        .attribute(
+            turn::ATTR_REQUESTED_TRANSPORT,
+            &turn::requested_transport_value(6),
+        )
+        .finish();
+    let response = exchange(&client, server.addr, &tcp).await;
+    assert_eq!(
+        turn::error_code(&response),
+        Some(turn::ERROR_UNSUPPORTED_TRANSPORT)
+    );
 }

@@ -9,7 +9,8 @@ Rust, at different levels of maturity. This page says exactly which level.
 
 - DTLS-SRTP termination on a call leg: the offer advertises `a=fingerprint` +
   `a=setup:actpass`, the handshake keys the leg (webrtc-dtls, pure RustCrypto).
-- ICE-lite server posture: per-call credentials, `a=ice-lite` plus a gathered
+- ICE-lite server posture (the default; under `--ice-full` the engine is a full agent and says no
+  `a=ice-lite`): per-call credentials, `a=ice-lite` plus a gathered
   candidate list in the rewritten SDP (host per component, and a server-reflexive
   candidate per `--stun-server` that answers), and a STUN Binding responder on the
   media port (MESSAGE-INTEGRITY + FINGERPRINT validated and returned).
@@ -29,14 +30,17 @@ Rust, at different levels of maturity. This page says exactly which level.
   shape, where the WS media server is the caller's far side. The engine answers
   with its own keying, decrypts the caller's ingress for the server and encrypts
   the server's downlink back, fail-closed while the handshake is still running.
-  `answer_local` only, with the full ICE agent when the caller offers ICE; the
+  `answer_local` only, with ICE served (the full agent under `--ice-full`, the ICE-lite responder otherwise) when the caller offers it; the
   two-leg `offer`/`answer` refuses it rather than answering a call it cannot
   bridge. See [Voice-AI](voice-ai.md#which-callers-a-takeover-supports).
 - A DTLS-SRTP caller answered by the **engine itself** (`answer_local` with no
   `ws_uri`: IVR, announcement, echo, voicemail). The handshake keys the local
-  pipeline, and with `--ice-full` the agent runs on the leg and the pipeline
-  sends only to the selected pair. Without `--ice-full` the answer carries no
-  ICE, which a browser will not accept, so run the agent for browser callers.
+  pipeline. A browser's ICE is served on the leg: with `--ice-full` the agent
+  runs and the pipeline sends only to the selected pair; by default the
+  ICE-lite responder answers the browser's checks (`a=ice-lite` in the answer),
+  the pipeline sends nothing until a nominating check validates a source, and
+  then sends there, following a later nomination. Records and media never go to
+  the browser's signalled `c=`.
 - A DTLS-SRTP caller bridged to a **plain callee** on the two-party
   `offer`/`answer` relay. Ask for a plaintext far leg and the engine terminates
   the caller's DTLS, answers it with its own fingerprint, and relays plaintext
@@ -160,8 +164,21 @@ a=setup:active
   passes through to the callee untouched, for a callee that is itself a DTLS
   peer.
 
-Refused with `secure-offerer-unsupported`: a secure far leg (`RTP/SAVP`, or
-`UDP/TLS` without `dtls: off`), a caller without `a=rtcp-mux`, and an `answer`
+A callee that must stay on SDES-SRTP (`transport_protocol: "RTP/SAVP"`) is
+carried too: the engine terminates the browser's DTLS and keys the callee with its
+own `a=crypto`, so neither side sees the other's keying (see
+[Secure media with SRTP](secure-srtp.md)). Video, a hold or split and a
+conference seat are not carried on such a call yet.
+
+The mirror is carried as well: a desk phone offering `RTP/SAVP` toward a browser
+callee (`transport_protocol: "UDP/TLS/RTP/SAVPF"`, `ice: force` behind ICE). The
+engine answers the phone with its own `a=crypto`, offers the browser DTLS-SRTP
+with its own fingerprint (`a=setup:actpass`; the browser's answer picks the
+role) and bridges the two, so a desk phone and a WebRTC client can call each
+other through one call. Video is not carried on such a call.
+
+Refused with `secure-offerer-unsupported`: a DTLS far leg (`UDP/TLS` without
+`dtls: off`), a caller without `a=rtcp-mux`, and an `answer`
 that needs the decoded audio (a codec change, recording, noise suppression, echo
 cancellation or beep detection). An offer without `a=fingerprint` is refused
 with `secure-offerer-unkeyable`, and its ports are freed.
@@ -178,6 +195,13 @@ a=ice-ufrag:mJq2X9dK
 a=ice-pwd:H7f2kQ91bXcR3sT8wLpZv0Ay
 a=candidate:1 1 UDP 2130706431 203.0.113.10 40002 typ host
 ```
+
+Under `--ice-full` the engine runs the full RFC 8445 agent instead, and the same SDP is written
+**without** `a=ice-lite`: the attribute is a statement about the implementation on the leg
+(RFC 8445 §5.1.1, RFC 8839 §5.3), and a peer that reads it takes the controlling role against a
+"lite" engine (§6.1.1), which would leave both ends controlling. The offerer controls: when the engine
+offers (a call that rings a browser, a dial-out seat) it is controlling, and when the browser offers the
+engine is controlled.
 
 An ICE-lite engine answers every valid connectivity check but selects only the
 pair a check nominates with `USE-CANDIDATE` (RFC 8445 §7.3.1.5). A browser with
@@ -361,9 +385,9 @@ the controller gets the same `Event::MediaTimeout` it already handles for a dead
 path.
 
 Why off by default: RFC 7675 §4 says an ICE-lite agent responds to consent checks
-and does not generate them, and `a=ice-lite` is what the engine advertises. So
-initiating them is a deliberate deviation you opt into, not something we do
-behind your back. It becomes the default for legs that stop claiming lite.
+and does not generate them, and `a=ice-lite` is what the engine advertises without
+`--ice-full`. So initiating them there is a deliberate deviation you opt into, not
+something we do behind your back. Under `--ice-full` the legs no longer claim lite.
 
 Two limits worth knowing. A datapath backend without the full-agent seam (the XDP
 fast path) logs a warning per endpoint and stays responder-only — no silent

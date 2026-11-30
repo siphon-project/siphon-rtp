@@ -12,9 +12,9 @@ use crate::sdp::{self, IceRewrite, SecurityAdvertisement, TextRewrite};
 
 use super::install::{AnswerIce, AnswerText, AnswerWiring, AnsweredText};
 use super::negotiate::{
-    answer_gate_addresses, answer_ice_rewrite, cannot_bridge, describe_codec,
-    far_received_from_hint, far_security, near_security, peer_ice_credentials, present_leg,
-    same_codec, setup_for_role, CodecPresentation, LegPresentation, NearDtlsAnswer,
+    answer_gate_addresses, answered_ice, cannot_bridge, describe_codec, far_received_from_hint,
+    far_security, near_security, peer_ice_credentials, present_leg, same_codec, setup_for_role,
+    CodecPresentation, LegPresentation, NearDtlsAnswer,
 };
 use super::takeover::AnswerTakeover;
 
@@ -153,6 +153,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         )));
                     }
                 };
+                // Each party stays on the codec it negotiated, and a switch of the media path the
+                // kept DTLS association cannot follow is refused, both before A's answer is written
+                // to the call (answer/steps.rs).
+                self.lead_far_reoffer(call_id, &answered, &mut far);
+                self.refuse_reversed_switch(call_id, &answered, &far, profile)?;
                 // A's answer is A's new state: record it on A's leg, exactly as a re-offer from A
                 // records A's offer. Its `received-from` is the address A's answer arrived from.
                 let Some(mut call) = self.calls.get_mut(call_id) else {
@@ -174,6 +179,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }
                 call.near.remote_rtp = Some(answered.remote_rtp);
                 call.near.remote_rtcp = Some(answered.remote_rtcp);
+                call.record_near_answer_crypto(&answered);
                 let answered_codecs = answered.audio_codecs();
                 if !answered_codecs.is_empty() {
                     call.near_offered_codecs = answered_codecs;
@@ -202,27 +208,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     if let Some(key) = text.crypto.first().filter(|_| text.secure) {
                         call.near_text_remote_crypto = Some(*key);
                     }
-                }
-                // Each party stays on the codec it negotiated. On a relay both share one, and it is
-                // the one A's answer selected from B's list (RFC 3264 §6.1); on a transcode A was shown
-                // only its own codec, so B's is the one B already had. Leading B's list with it lets
-                // the codec machinery below read it as B's primary, so the pipeline decision does not
-                // move on a renegotiation that changes no codec.
-                let transcoding = call.pipeline.is_transcode();
-                let far_codec = match answered.primary_codec() {
-                    Some(selected)
-                        if !transcoding
-                            && far
-                                .audio_codecs()
-                                .iter()
-                                .any(|offered| same_codec(offered, &selected)) =>
-                    {
-                        Some(selected)
-                    }
-                    _ => call.far_codec.clone(),
-                };
-                if let Some(far_codec) = far_codec.as_ref() {
-                    lead_with_codec(&mut far, far_codec);
                 }
                 let context = ReversedAnswer {
                     carries_text: answered.text.is_some(),
@@ -365,7 +350,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // secure (SDES or DTLS) far leg A's side is plain.
             None => LegPresentation {
                 engine: near.engine_media(),
-                ice: answer_ice_rewrite(ice_creds, near_ice_candidates),
+                ice: self.answer_ice_presentation(ice_creds, near_ice_candidates),
                 security: near_security(
                     near_local_crypto,
                     near_dtls_presentation.cloned(),
@@ -426,7 +411,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     ice: if far_ice_removed {
                         IceRewrite::Strip
                     } else {
-                        answer_ice_rewrite(ice_creds, far_ice_candidates)
+                        self.answer_ice_presentation(ice_creds, far_ice_candidates)
                     },
                     // A's answer is rewritten for B, so when the engine terminates A's keying (SDES or
                     // DTLS) none of it may reach B: B's leg is plaintext unless B has keying of its own,
@@ -1089,12 +1074,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
         }
 
-        let (pipeline, near_dtls_settled) = match self.resolve_answer_pipeline(
-            near_codec.as_ref(),
-            (&info, profile, reversed.is_some()),
-            (far_local_crypto, near_local_crypto, far_dtls),
-            near_dtls.as_ref(),
-        ) {
+        let (pipeline, near_dtls_settled) = match self
+            .resolve_answer_pipeline(
+                call_id,
+                near_codec.as_ref(),
+                (&info, profile, reversed.is_some()),
+                (far_local_crypto, near_local_crypto, far_dtls),
+                near_dtls.as_ref(),
+            )
+            .await
+        {
             Ok(resolved) => resolved,
             Err(result) => return *result,
         };
@@ -1151,7 +1140,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             ptime_override,
             near_telephone_event,
             transcoding,
-            ice_creds: ice_creds.as_ref(),
+            ice_creds: answered_ice(&ice_creds, reversed.is_some(), &near_remote_ice, &info),
             near_ice_candidates: &near_ice_candidates,
             far_ice_candidates: &far_ice_candidates,
             far_ice_removed,
@@ -1199,10 +1188,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .await;
         }
 
-        // ICE applies to a leg only when both ends use it: `near` faces A (which offered ICE iff we
-        // minted creds), `far` faces B (ICE iff its answer carries ICE and `ice: remove` left ICE on
-        // B's leg — the credentials alone do not say, since `remove` still mints them for A).
-        let near_ice = ice_creds.is_some();
+        // ICE applies to a leg only when both ends use it: `near` faces A (ICE iff A offered it, since
+        // `ice: force` mints creds for B alone), `far` faces B (ICE iff its answer carries ICE and
+        // `ice: remove` left ICE on B's leg — the credentials alone do not say).
+        let near_ice = ice_creds.is_some() && near_remote_ice.is_some();
         let far_ice = ice_creds.is_some() && info.is_ice() && !far_ice_removed;
 
         // Enable the ICE connectivity-check responder on the endpoints facing an ICE peer *before*
@@ -1260,6 +1249,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let pinned = self.pin_call_recordings(call_id, answered_before);
         // For a passthrough relay, remember the installed forward actions so `block` can flip the
         // endpoints to `Drop` and `unblock` can restore them.
+        // A held call's old actor stops here, right before its replacement is installed.
+        self.carry_held_actor(call_id).await;
         let relay_flows = match self.install_answer_pipeline(
             pipeline,
             &wiring,
@@ -1269,7 +1260,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             owner_events,
         ) {
             Ok(flows) => flows,
-            Err(result) => return *result,
+            Err(result) => {
+                self.restore_held_actor(call_id).await;
+                return *result;
+            }
         };
 
         let AnsweredStreams {

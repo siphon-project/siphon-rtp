@@ -29,19 +29,29 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use siphon_rtp_datapath::pktinfo::{self, LocalAddress};
 use siphon_rtp_datapath::{Datapath, RxPacket};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio_rustls::TlsAcceptor;
 
+mod cluster_peers;
 mod credentials;
 mod fastpath;
 mod manager;
+mod metrics;
+mod peer_policy;
+pub mod proxy_protocol;
 mod server;
 pub mod tls;
 
+pub use cluster_peers::{
+    ClusterPeer, ClusterPeerError, ClusterPeerSpec, MAX_IPV4_NETWORK_SIZE, MAX_IPV6_NETWORK_SIZE,
+};
 pub use credentials::{CredentialVerifier, NonceFactory};
 pub use fastpath::{ChannelRoute, NoFastPath, TurnFastPath};
 pub use manager::AllocationManager;
+pub use metrics::{RefusalReason, RelayDirection, TurnMetrics, TurnMetricsSnapshot};
+pub use proxy_protocol::{ProxyNetworkError, ProxyNetworks};
 
 use manager::Message;
 
@@ -67,6 +77,12 @@ pub struct FiveTuple {
     pub server: SocketAddr,
     /// The client→server transport protocol.
     pub transport: TransportProtocol,
+    /// Which stream connection this is: 0 for UDP, a process-unique number for every TCP or TLS
+    /// connection. A stream allocation belongs to its connection and to no other, whatever address
+    /// the connection claims (a PROXY protocol header is the proxy's word, and a closed
+    /// connection's address can be reused), so two connections never share or reach each other's
+    /// allocation (RFC 8656 §5: the allocation is bound to the transport it was made over).
+    pub connection: u64,
 }
 
 /// How the server writes back to a client — transport-agnostic so the allocation actor is unit-
@@ -79,6 +95,10 @@ pub enum ClientTransport {
         socket: Arc<UdpSocket>,
         /// The client's transport address — the reply target.
         peer: SocketAddr,
+        /// The local address the request reached, when the listener is bound to the wildcard: the
+        /// source every reply must carry (RFC 8489 §6.3). `None` for a specifically bound listener,
+        /// whose source is already fixed.
+        local: Option<LocalAddress>,
     },
     /// A reply written to a per-connection stream (TCP/TLS) via its writer task's mailbox.
     Stream {
@@ -97,22 +117,30 @@ impl ClientTransport {
 
     /// Write one already-framed message back to the client. Best-effort: a failed UDP send or a
     /// closed stream writer is logged, not propagated (the reaper / connection teardown handles a
-    /// dead client).
-    pub(crate) async fn send(&self, message: &[u8]) {
+    /// dead client). Returns whether the message was handed to the transport, so a caller counts
+    /// only what was delivered.
+    pub(crate) async fn send(&self, message: &[u8]) -> bool {
         match self {
-            ClientTransport::Udp { socket, peer } => {
-                if let Err(error) = socket.send_to(message, *peer).await {
+            ClientTransport::Udp {
+                socket,
+                peer,
+                local,
+            } => match pktinfo::send_from(socket, message, *peer, *local).await {
+                Ok(_) => true,
+                Err(error) => {
                     tracing::debug!(%peer, %error, "TURN UDP reply failed");
+                    false
                 }
-            }
+            },
             ClientTransport::Stream { writer } => {
-                if writer
+                let queued = writer
                     .send_async(Bytes::copy_from_slice(message))
                     .await
-                    .is_err()
-                {
+                    .is_ok();
+                if !queued {
                     tracing::debug!("TURN stream writer closed");
                 }
+                queued
             }
         }
     }
@@ -210,7 +238,26 @@ impl PeerIpPolicy {
     /// Whether the relay may exchange traffic with `peer` (RFC 5766 §8/§9 permission target).
     #[must_use]
     pub fn permits(&self, peer: IpAddr) -> bool {
-        if self.denied.contains(&peer) {
+        self.permits_with(peer, self.deny_loopback, self.deny_private)
+    }
+
+    /// Whether `peer` is denied **only** for being a loopback or private address, so that a host
+    /// which knows `peer` is one of its own live media endpoints may still accept it
+    /// ([`OwnMediaEndpoints`]). An explicitly [`denied`](Self::denied) address, the unspecified
+    /// address, and link-local or multicast addresses (where those are denied) stay refused: RFC 8656
+    /// §21 has no reason to relay to them, own endpoint or not.
+    #[must_use]
+    pub fn denied_only_by_range(&self, peer: IpAddr) -> bool {
+        !self.permits(peer) && self.permits_with(peer, false, false)
+    }
+
+    /// [`permits`](Self::permits) with the loopback and private denials set explicitly.
+    fn permits_with(&self, peer: IpAddr, deny_loopback: bool, deny_private: bool) -> bool {
+        // An IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is the IPv4 address it wraps for every
+        // range and list check, or `::ffff:127.0.0.1` would pass the IPv6 branch as a public address
+        // (RFC 8656 §21).
+        let peer = peer.to_canonical();
+        if self.denied.iter().any(|entry| entry.to_canonical() == peer) {
             return false;
         }
         // The unspecified address (0.0.0.0 / ::) is never a valid relay peer.
@@ -219,10 +266,10 @@ impl PeerIpPolicy {
         }
         match peer {
             IpAddr::V4(ip) => {
-                if self.deny_loopback && ip.is_loopback() {
+                if deny_loopback && ip.is_loopback() {
                     return false;
                 }
-                if self.deny_private && ip.is_private() {
+                if deny_private && ip.is_private() {
                     return false;
                 }
                 if self.deny_link_local && ip.is_link_local() {
@@ -234,12 +281,12 @@ impl PeerIpPolicy {
                 true
             }
             IpAddr::V6(ip) => {
-                if self.deny_loopback && ip.is_loopback() {
+                if deny_loopback && ip.is_loopback() {
                     return false;
                 }
                 // Unique-local fc00::/7 and link-local fe80::/10 by prefix (no stable std helpers).
                 let first = ip.octets()[0];
-                if self.deny_private && (first & 0xfe) == 0xfc {
+                if deny_private && (first & 0xfe) == 0xfc {
                     return false;
                 }
                 let segs = ip.segments();
@@ -253,6 +300,43 @@ impl PeerIpPolicy {
             }
         }
     }
+}
+
+/// Which peers a relay may reach (RFC 8656 §21).
+///
+/// A TURN permission names an IP only (RFC 8656 §9), so in either mode the per-packet check on the
+/// full `(IP, port)` is what carries the security.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerMode {
+    /// Only the host's own media: CreatePermission and ChannelBind are accepted toward an IP the
+    /// host has live media endpoints on and refused with 403 for every other peer (RFC 8656 §9.2,
+    /// §11.2), and every relayed datagram, in both directions, must be to or from a live media
+    /// endpoint. Needs [`TurnConfig::own_media_endpoints`]; [`Turn::spawn`] refuses without one.
+    OwnMedia,
+    /// The [`PeerIpPolicy`] denylist: every public peer is allowed, loopback, private, link-local and
+    /// multicast peers are refused (loopback and private ones still reach the host's own live media
+    /// endpoints). A general-purpose relay for any peer on the internet.
+    Denylist,
+}
+
+/// The host's view of its own live media endpoints, handed to the TURN server so a client can reach
+/// the engine's media ports through a relayed candidate without lifting the peer denylist for every
+/// loopback or private peer (RFC 8656 §21, docs/security-and-nat.md §11 R3).
+///
+/// A TURN permission names an IP only (RFC 8656 §9), so the denylist exemption is two-part. An IP the
+/// default policy denies for being loopback or private is accepted at CreatePermission and
+/// ChannelBind only when [`hosts_media_on`](Self::hosts_media_on) says the host has media endpoints
+/// there; and every relayed packet to or from such a peer, in both directions, is then checked
+/// against [`is_live_media_endpoint`](Self::is_live_media_endpoint) at that moment, so a permitted
+/// host IP never opens its other ports and a torn-down call's port stops being reachable at once.
+///
+/// `is_live_media_endpoint` runs on every packet toward a denylisted-range peer and must not block or
+/// allocate: a sharded-map read. Peers the policy already permits never reach this trait.
+pub trait OwnMediaEndpoints: Send + Sync {
+    /// Whether at least one live media endpoint of the host is bound to `ip`.
+    fn hosts_media_on(&self, ip: IpAddr) -> bool;
+    /// Whether `endpoint` is a live media endpoint of the host right now.
+    fn is_live_media_endpoint(&self, endpoint: SocketAddr) -> bool;
 }
 
 /// Static configuration for the TURN server. Lifetimes are in seconds (the logical clock advances
@@ -284,8 +368,26 @@ pub struct TurnConfig {
     pub max_allocations_per_user: usize,
     /// Optional per-allocation relayed-byte cap; `None` is unlimited.
     pub max_bytes_per_allocation: Option<u64>,
-    /// The peer-address denylist (anti-SSRF).
+    /// Which peers a relay may reach. [`TurnConfig::new`] keeps [`PeerMode::Denylist`] so the
+    /// library's own behaviour is unchanged; the daemon defaults to [`PeerMode::OwnMedia`].
+    pub peer_mode: PeerMode,
+    /// The peer-address denylist (anti-SSRF), consulted in [`PeerMode::Denylist`].
     pub denied_peers: PeerIpPolicy,
+    /// The host's own live media endpoints, the one exemption to [`denied_peers`](Self::denied_peers)
+    /// (see [`OwnMediaEndpoints`]). `None` keeps the denylist exactly as configured.
+    pub own_media_endpoints: Option<Arc<dyn OwnMediaEndpoints>>,
+    /// Networks whose TCP and TLS connections must open with a PROXY protocol v1 or v2 header
+    /// carrying the client's address (a TLS-terminating proxy in front). Empty (the default) expects
+    /// no header from anyone; a header from a source outside these networks is never honoured.
+    pub proxy_protocol_from: ProxyNetworks,
+    /// How many connections from [`proxy_protocol_from`](Self::proxy_protocol_from) networks may be
+    /// waiting for their PROXY protocol header at once; one more is closed at once and counted
+    /// `proxy_protocol`. Each costs a socket and a task for up to 5 seconds.
+    pub max_pending_proxy_headers: usize,
+    /// The other nodes of a cluster: addresses and port ranges of media the relay may also reach in
+    /// [`PeerMode::OwnMedia`] (see [`ClusterPeer`], RFC 8656 §21). Empty means this node's own media
+    /// only. Ignored in [`PeerMode::Denylist`].
+    pub cluster_peers: Vec<ClusterPeer>,
     /// Whether to append FINGERPRINT to responses (harmless; some clients expect it).
     pub include_fingerprint: bool,
 }
@@ -306,7 +408,12 @@ impl TurnConfig {
             nonce_lifetime: 3600,
             max_allocations_per_user: 16,
             max_bytes_per_allocation: None,
+            peer_mode: PeerMode::Denylist,
             denied_peers: PeerIpPolicy::default(),
+            own_media_endpoints: None,
+            proxy_protocol_from: ProxyNetworks::default(),
+            max_pending_proxy_headers: 1024,
+            cluster_peers: Vec::new(),
             include_fingerprint: true,
         }
     }
@@ -321,6 +428,12 @@ pub enum TurnError {
     /// Loading TLS material for the `turns:` listener failed.
     #[error("TURN TLS configuration error: {0}")]
     Tls(String),
+    /// [`PeerMode::OwnMedia`] without the host's own media endpoints to judge peers by.
+    #[error(
+        "TURN peer mode own-media needs the host's own media endpoints \
+         (TurnConfig::own_media_endpoints); refusing to fall back to the denylist"
+    )]
+    OwnMediaWithoutEndpoints,
 }
 
 /// A handle to a running TURN server: a cheap, cloneable sender into the allocation actor. The
@@ -328,6 +441,9 @@ pub enum TurnError {
 #[derive(Clone)]
 pub struct Turn {
     pub(crate) client_tx: flume::Sender<Message>,
+    metrics: Arc<TurnMetrics>,
+    proxy_networks: Arc<ProxyNetworks>,
+    pending_headers: Arc<tokio::sync::Semaphore>,
 }
 
 impl Turn {
@@ -381,13 +497,24 @@ impl Turn {
     where
         D: Datapath + 'static,
     {
+        // RFC 8656 §21: own-media judges every peer by the host's endpoints, so without them it
+        // would refuse everything. Refuse the start rather than quietly run another mode.
+        if config.peer_mode == PeerMode::OwnMedia && config.own_media_endpoints.is_none() {
+            return Err(TurnError::OwnMediaWithoutEndpoints);
+        }
         let mut nonce_secret = [0u8; 32];
         getrandom::fill(&mut nonce_secret).map_err(|e| TurnError::Entropy(e.to_string()))?;
         let nonce = NonceFactory::new(nonce_secret, config.nonce_lifetime);
 
+        let config_proxy_networks = config.proxy_protocol_from.clone();
+        let pending_headers = Arc::new(tokio::sync::Semaphore::new(
+            config.max_pending_proxy_headers,
+        ));
         let (client_tx, client_rx) = flume::bounded::<Message>(2048);
         let manager =
             AllocationManager::new(datapath.clone(), config, unix_clock, nonce, fast_path);
+        let metrics = manager.metrics();
+        let proxy_networks = Arc::new(config_proxy_networks);
         tokio::spawn(manager.run(client_rx));
 
         // Drain redirected peer datagrams into the allocation actor. Drop-newest on a full mailbox —
@@ -406,7 +533,12 @@ impl Turn {
             }
         });
 
-        Ok(Self { client_tx })
+        Ok(Self {
+            client_tx,
+            metrics,
+            proxy_networks,
+            pending_headers,
+        })
     }
 
     /// Serve TURN over UDP on `socket` (the `turn:` UDP front door) until the socket errors. All UDP
@@ -417,7 +549,7 @@ impl Turn {
 
     /// Serve TURN over TCP (`turn:` on TCP, RFC 6062 client↔server framing) on `listener`.
     pub async fn serve_tcp(&self, listener: TcpListener) -> std::io::Result<()> {
-        server::serve_tcp(self.client_tx.clone(), listener).await
+        server::serve_tcp(self.stream_context(), listener).await
     }
 
     /// Serve TURN over TLS (`turns:`) on `listener`, completing a rustls handshake per connection with
@@ -427,7 +559,23 @@ impl Turn {
         listener: TcpListener,
         acceptor: TlsAcceptor,
     ) -> std::io::Result<()> {
-        server::serve_tls(self.client_tx.clone(), listener, acceptor).await
+        server::serve_tls(self.stream_context(), listener, acceptor).await
+    }
+
+    fn stream_context(&self) -> server::StreamContext {
+        server::StreamContext {
+            client_tx: self.client_tx.clone(),
+            proxy_networks: self.proxy_networks.clone(),
+            metrics: self.metrics.clone(),
+            pending_headers: self.pending_headers.clone(),
+        }
+    }
+
+    /// The server's live counters (allocations per client transport, relayed bytes, refusals), for
+    /// the host's metrics exposition. Cheap to read from any task.
+    #[must_use]
+    pub fn metrics(&self) -> Arc<TurnMetrics> {
+        self.metrics.clone()
     }
 
     /// Tick the allocation actor's reaper (frees expired allocations/permissions/channels against the
@@ -455,5 +603,92 @@ impl Turn {
             return 0;
         }
         response.await.unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PeerIpPolicy;
+    use std::net::IpAddr;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().expect("ip")
+    }
+
+    #[test]
+    fn only_loopback_and_private_are_denied_by_range() {
+        let policy = PeerIpPolicy::default();
+        for denied_by_range in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.0.9",
+            "172.16.0.1",
+            "::1",
+            "fd00::7",
+        ] {
+            assert!(
+                policy.denied_only_by_range(ip(denied_by_range)),
+                "{denied_by_range}"
+            );
+        }
+        for refused_for_good in [
+            "169.254.1.1",
+            "fe80::1",
+            "224.0.0.1",
+            "ff02::1",
+            "255.255.255.255",
+            "0.0.0.0",
+            "::",
+        ] {
+            assert!(
+                !policy.denied_only_by_range(ip(refused_for_good)),
+                "{refused_for_good}"
+            );
+        }
+        // A public address is permitted, not "denied by range".
+        assert!(!policy.denied_only_by_range(ip("203.0.113.9")));
+    }
+
+    #[test]
+    fn an_explicit_entry_is_never_denied_only_by_range() {
+        let policy = PeerIpPolicy {
+            denied: vec![ip("127.0.0.1")],
+            ..PeerIpPolicy::default()
+        };
+        assert!(!policy.denied_only_by_range(ip("127.0.0.1")));
+        assert!(policy.denied_only_by_range(ip("127.0.0.2")));
+    }
+
+    #[test]
+    fn an_ipv4_mapped_address_is_judged_as_the_ipv4_address_it_wraps() {
+        let policy = PeerIpPolicy {
+            denied: vec![ip("203.0.113.9")],
+            ..PeerIpPolicy::default()
+        };
+        for mapped in [
+            "::ffff:127.0.0.1",
+            "::ffff:10.1.2.3",
+            "::ffff:169.254.1.1",
+            "::ffff:224.0.0.1",
+        ] {
+            assert!(!policy.permits(ip(mapped)), "{mapped}");
+        }
+        assert!(policy.denied_only_by_range(ip("::ffff:127.0.0.1")));
+        assert!(policy.denied_only_by_range(ip("::ffff:10.1.2.3")));
+        assert!(!policy.denied_only_by_range(ip("::ffff:169.254.1.1")));
+        // An explicit entry matches in either spelling.
+        assert!(!policy.permits(ip("::ffff:203.0.113.9")));
+        let mapped_entry = PeerIpPolicy {
+            denied: vec![ip("::ffff:203.0.113.9")],
+            ..PeerIpPolicy::default()
+        };
+        assert!(!mapped_entry.permits(ip("203.0.113.9")));
+        // A mapped public address stays permitted.
+        assert!(policy.permits(ip("::ffff:203.0.113.77")));
+    }
+
+    #[test]
+    fn a_permissive_policy_denies_nothing_by_range() {
+        assert!(!PeerIpPolicy::permissive().denied_only_by_range(ip("127.0.0.1")));
     }
 }

@@ -47,6 +47,7 @@ use super::*;
 const CLIENT: ClientId = ClientId(1);
 
 mod actor_reply;
+mod answer_local_sprop;
 mod answer_local_video;
 mod call_floor;
 mod call_video;
@@ -57,6 +58,8 @@ mod conference_dtmf;
 mod conference_received_from;
 mod conference_seat;
 mod conference_seat_call;
+mod dtls_sdes_transcrypt;
+mod early_ice_checks;
 mod evs_decode_only;
 mod floor_call_rtcp;
 mod floor_checkpoint;
@@ -71,28 +74,39 @@ mod forward_room;
 mod forward_stream_identity;
 mod forward_video;
 mod forward_video_webrtc;
+mod full_ice_roles;
+mod ice_force_plain_caller;
+mod ice_lite_local;
 mod joined_seat_owner;
+mod local_origin;
 mod multi_source_recording;
 mod multi_source_tee;
 mod offer_far;
+mod offer_local;
 mod ogg_opus_recording;
 mod record_call_streams;
 mod record_handover;
 mod record_takeover;
 mod redirect_after_register;
+mod sdes_dtls_transcrypt;
+mod sdes_rekey;
+mod secure_hold;
 mod srtcp_ledger;
 mod stream_identity;
 mod tee_sendonly;
 mod tee_undecodable;
 mod transcode_offer;
+mod transcrypt_hold;
 mod transmission_control;
 mod turn_client;
 mod turn_client_stream;
 mod webrtc_floor_channel;
+mod ws_split;
 mod ws_takeover_order;
 mod x3_hand_over;
 mod x3_rebuilt_pipeline;
 mod x3_single_leg_ice;
+mod x3_split;
 
 /// A connectivity check that nominates its pair (USE-CANDIDATE, RFC 8445 §7.1.1): the only kind an
 /// ice-lite leg selects a media path from (§7.3.1.5). Plain `binding_request` checks are answered
@@ -722,6 +736,8 @@ struct LatchLearningDatapath {
     fail_drops: Arc<std::sync::atomic::AtomicBool>,
     /// When set, every `Redirect` install fails.
     fail_redirects: Arc<std::sync::atomic::AtomicBool>,
+    /// How many of the next datagram sends fail, as a socket that refuses a datagram does.
+    fail_sends: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl LatchLearningDatapath {
@@ -738,7 +754,14 @@ impl LatchLearningDatapath {
             on_redirect: Arc::new(Mutex::new(None)),
             fail_drops: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_redirects: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_sends: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+
+    /// Make the next `count` datagram sends fail.
+    fn fail_next_sends(&self, count: usize) {
+        self.fail_sends
+            .store(count, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Call `hook` with the endpoint each time a `Redirect` is installed on one.
@@ -845,7 +868,23 @@ impl Datapath for LatchLearningDatapath {
         data: &[u8],
     ) -> impl std::future::Future<Output = Result<usize, siphon_rtp_datapath::DatapathError>> + Send
     {
-        self.inner.send(endpoint, dst, data)
+        use std::sync::atomic::Ordering;
+        let refused = self
+            .fail_sends
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        let sent = self.inner.send(endpoint, dst, data);
+        async move {
+            if refused {
+                Err(siphon_rtp_datapath::DatapathError::UnknownEndpoint(
+                    endpoint,
+                ))
+            } else {
+                sent.await
+            }
+        }
     }
 
     fn stats(&self, endpoint: EndpointId) -> Option<siphon_rtp_datapath::EndpointStats> {
@@ -7243,8 +7282,9 @@ async fn a_secure_offerer_is_refused_where_the_bridge_cannot_carry_it() {
     let callee_key =
         CryptoAttribute::generate(1, CryptoSuite::AesCm128HmacSha1_80).expect("callee key");
 
-    // (a) an SDES caller toward a **DTLS** far leg: two keying mechanisms, not two keys, which the
-    // transcrypt does not address. Refused on the OFFER.
+    // (a) an SDES caller toward a **DTLS** far leg is carried (the transcrypt between a key and a
+    // handshake, `PipelineKind::DtlsTranscrypt`): the offer is accepted and B is offered DTLS-SRTP
+    // with the engine's own fingerprint. It used to be refused here. See `sdes_dtls_transcrypt`.
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let (_phone_a, addr_a) = phone().await;
     let result = engine
@@ -7261,18 +7301,12 @@ async fn a_secure_offerer_is_refused_where_the_bridge_cannot_carry_it() {
             },
         )
         .await;
-    match result {
-        CmdResult::Error { reason } => {
-            assert!(reason.contains("secure-offerer-unsupported"), "{reason}");
-            assert!(
-                reason.contains("DTLS-SRTP"),
-                "the refusal names which far posture it cannot key against, got: {reason}"
-            );
-        }
-        other => panic!("expected a refusal for SDES↔DTLS, got {other:?}"),
-    }
-    assert!(!engine.calls.contains_key("sdes-toward-dtls"));
-    assert_eq!(engine.client_call_count(CLIENT), 0, "no quota slot leaked");
+    let toward_b = sdp::parse(&ok_sdp_text(&result)).expect("far offer");
+    assert!(
+        toward_b.dtls && toward_b.fingerprint.is_some() && toward_b.crypto.is_empty(),
+        "B is offered DTLS-SRTP and none of A's key"
+    );
+    assert!(engine.calls.contains_key("sdes-toward-dtls"));
 
     // (c) both parties secure **and** the call wants the audio decoded is no longer refused: it
     // resolves to the transcode twin, which holds both parties' legs in the media actor. Asserted
@@ -8049,11 +8083,11 @@ async fn answer_local_runs_ice_on_the_local_pipeline() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn answer_local_strips_ice_when_the_engine_runs_no_agent() {
-    // Without `--ice-full` there is nothing to answer ICE with. Echoing the caller's candidates back,
-    // or inventing credentials no agent will answer checks for, would leave a WebRTC caller waiting
-    // for a pair that never completes; stripping ICE falls back to plain RTP on the `c=` address
-    // (RFC 8839 §5.1), which the source gate then anchors as usual.
+async fn answer_local_strips_ice_on_ice_remove() {
+    // `ICE=remove` takes ICE off the leg: echoing the caller's candidates back would leave a WebRTC
+    // caller waiting for a pair that never completes, so ICE is stripped and the leg runs plain RTP
+    // on the `c=` address (RFC 8839 §5.1), which the source gate then anchors as usual. (Without
+    // the directive the ice-lite responder serves the caller: see `ice_lite_local`.)
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let (_phone_a, addr_a) = phone().await;
     let result = engine
@@ -8063,7 +8097,10 @@ async fn answer_local_strips_ice_when_the_engine_runs_no_agent() {
                 call_id: "ice-none".into(),
                 from_tag: "tag-a".into(),
                 sdp: ice_offer_with_candidate(addr_a),
-                profile: Default::default(),
+                profile: ProfileFlags {
+                    ice: Some("remove".into()),
+                    ..Default::default()
+                },
             },
         )
         .await;
@@ -8071,7 +8108,7 @@ async fn answer_local_strips_ice_when_the_engine_runs_no_agent() {
     let answer = sdp::parse(&text).expect("answer sdp");
     assert!(
         answer.ice_ufrag.is_none(),
-        "no credentials without an agent: {text}"
+        "no credentials on a leg without ICE: {text}"
     );
     assert!(answer.candidates.is_empty(), "no candidates either: {text}");
     assert!(
@@ -8150,11 +8187,10 @@ async fn answer_local_refuses_a_secure_takeover_it_cannot_key() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn answer_local_refuses_a_ws_takeover_on_an_ice_offerer_without_the_full_agent() {
-    // A takeover leg's egress belongs to the bridge's drain task, and only the full RFC 8445
-    // agent's selection re-points it. The ice-lite responder adopts into the datapath's own latch,
-    // which gates a `Forward` rule — and a takeover leg is `Redirect`, so that gate never runs.
-    // Refuse rather than ship a leg that is open at layer 2 and deaf at layer 4.
+async fn answer_local_refuses_a_ws_takeover_forced_onto_ice_without_credentials() {
+    // The ice-lite responder serves an ICE offerer (see `ice_lite_local`), but it authenticates the
+    // peer's checks against the credentials the offer carries. `ICE=force` on an offer that carries
+    // none leaves a leg no peer could ever validate, so it is refused rather than left deaf.
     let (ws_uri, _frames, _downlink) = takeover_ws_server().await;
     let engine = Engine::new(UdpLoopbackDatapath::new()); // no `--ice-full`
     let (_phone_a, addr_a) = phone().await;
@@ -8164,9 +8200,10 @@ async fn answer_local_refuses_a_ws_takeover_on_an_ice_offerer_without_the_full_a
             Command::AnswerLocal {
                 call_id: "al-ice-lite".into(),
                 from_tag: "tag-a".into(),
-                sdp: ice_offer_with_candidate(addr_a),
+                sdp: nated_offer_sdp(&addr_a.ip().to_string(), addr_a.port()),
                 profile: ProfileFlags {
                     ws_uri: Some(ws_uri.clone()),
+                    ice: Some("force".into()),
                     ..Default::default()
                 },
             },
@@ -8174,7 +8211,7 @@ async fn answer_local_refuses_a_ws_takeover_on_an_ice_offerer_without_the_full_a
         .await;
     match result {
         CmdResult::Error { reason } => assert!(
-            reason.contains("ws-takeover-ice-unsupported"),
+            reason.contains("ws-takeover-ice-unsupported") && reason.contains("credentials"),
             "the refusal must name the reason, got: {reason}"
         ),
         other => panic!("expected a refusal, got {other:?}"),
@@ -13376,11 +13413,12 @@ async fn dtls_srtp_offer_answer_bridges_media_end_to_end() {
     // B → engine SRTP is decrypted and relayed to A as plaintext. Retry to absorb the tiny window
     // between B finishing and the engine installing its leg.
     let media = rtp(0x0B0B_0B0B);
+    // Sealed once: a retry resends the same ciphertext, as a real sender resends a lost datagram. Sealing
+    // the same packet again would reuse its SRTP index, which the sender refuses (RFC 3711 §9.1).
     let mut sealed = Vec::new();
+    peer_leg.protect(&media, &mut sealed).expect("peer protect");
     let mut relayed = None;
     for _ in 0..25 {
-        sealed.clear();
-        peer_leg.protect(&media, &mut sealed).expect("peer protect");
         peer_b.send_to(&sealed, engine_far).await.expect("b send");
         let mut buffer = [0u8; 2048];
         if let Ok(Ok((len, _))) =
@@ -13891,40 +13929,35 @@ async fn a_dtls_offerer_that_does_not_multiplex_rtcp_is_refused_and_frees_its_po
 }
 
 #[tokio::test]
-async fn a_dtls_offerer_toward_a_secure_callee_is_refused() {
-    // Terminating A's DTLS toward a secure B would need a transcrypt between two keys, which does not
-    // exist; offering B the engine's own keying while answering A in plain is worse. Refuse both.
-    for transport in ["RTP/SAVP", "UDP/TLS/RTP/SAVPF"] {
-        let engine = Engine::new(UdpLoopbackDatapath::new());
-        let (_phone_a, addr_a) = phone().await;
-        let caller = siphon_rtp_dtls::DtlsCertificate::generate().expect("caller cert");
-        let offer = engine
-            .handle(
-                CLIENT,
-                Command::Offer {
-                    call_id: "dtls-to-secure".into(),
-                    from_tag: "a".into(),
-                    sdp: dtls_offerer_sdp(addr_a, &caller.fingerprint(), "actpass"),
-                    profile: ProfileFlags {
-                        transport_protocol: Some(transport.into()),
-                        ..Default::default()
-                    },
+async fn a_dtls_offerer_toward_a_dtls_callee_is_refused() {
+    // Terminating A's DTLS toward a DTLS B would need two associations, which the engine does not
+    // run. (An SDES callee, `RTP/SAVP`, is carried: see `dtls_sdes_transcrypt`.)
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let (_phone_a, addr_a) = phone().await;
+    let caller = siphon_rtp_dtls::DtlsCertificate::generate().expect("caller cert");
+    let offer = engine
+        .handle(
+            CLIENT,
+            Command::Offer {
+                call_id: "dtls-to-dtls".into(),
+                from_tag: "a".into(),
+                sdp: dtls_offerer_sdp(addr_a, &caller.fingerprint(), "actpass"),
+                profile: ProfileFlags {
+                    transport_protocol: Some("UDP/TLS/RTP/SAVPF".into()),
+                    ..Default::default()
                 },
-            )
-            .await;
-        match offer {
-            CmdResult::Error { reason } => assert!(
-                reason.contains("secure-offerer-unsupported"),
-                "{transport}: {reason}"
-            ),
-            other => panic!("{transport}: expected a refusal, got {other:?}"),
-        }
-        assert_eq!(
-            engine.session_count(),
-            0,
-            "{transport}: nothing left behind"
-        );
+            },
+        )
+        .await;
+    match offer {
+        CmdResult::Error { reason } => assert!(
+            reason.contains("secure-offerer-unsupported"),
+            "refused by name: {reason}"
+        ),
+        other => panic!("expected a refusal, got {other:?}"),
     }
+    assert_eq!(engine.session_count(), 0, "nothing left behind");
+    assert!(engine.endpoint_calls.is_empty(), "and no port is held");
 }
 
 #[tokio::test]
@@ -14281,11 +14314,12 @@ async fn a_dtls_offerer_is_bridged_to_a_plain_callee_end_to_end() {
     let media = rtp(0x0A0A_0A0A);
     let mut buffer = [0u8; 2048];
     let mut at_b = None;
+    // Sealed once and resent: sealing the same packet again would reuse its SRTP index (RFC 3711 §9.1).
+    let mut sealed = Vec::new();
+    caller_leg
+        .protect(&media, &mut sealed)
+        .expect("caller protect");
     for _ in 0..25 {
-        let mut sealed = Vec::new();
-        caller_leg
-            .protect(&media, &mut sealed)
-            .expect("caller protect");
         socket_a
             .send_to(&sealed, engine_near)
             .await
@@ -20998,11 +21032,12 @@ async fn assert_offerer_bridge_relays_both_ways(
     let media = rtp(0x0A0A_0A0A);
     let mut buffer = [0u8; 2048];
     let mut at_b = None;
+    // Sealed once and resent: sealing the same packet again would reuse its SRTP index (RFC 3711 §9.1).
+    let mut sealed = Vec::new();
+    caller_leg
+        .protect(&media, &mut sealed)
+        .expect("caller protect");
     for _ in 0..25 {
-        let mut sealed = Vec::new();
-        caller_leg
-            .protect(&media, &mut sealed)
-            .expect("caller protect");
         socket_a
             .send_to(&sealed, engine_near)
             .await

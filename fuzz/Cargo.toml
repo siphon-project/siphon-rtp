@@ -22,6 +22,7 @@ siphon-rtp-engine = { package = "siphon-rtp", path = "../crates/siphon-rtp-engin
 siphon-rtp-ngcompat = { path = "../crates/siphon-rtp-ngcompat" }
 siphon-rtp-proto = { path = "../crates/siphon-rtp-proto" }
 siphon-rtp-stun = { path = "../crates/siphon-rtp-stun" }
+siphon-rtp-turn = { path = "../crates/siphon-rtp-turn" }
 siphon-rtp-ice = { path = "../crates/siphon-rtp-ice" }
 siphon-rtp-codec = { path = "../crates/siphon-rtp-codec", features = ["amr", "evs"] }
 siphon-rtp-li = { path = "../crates/siphon-rtp-li" }
@@ -65,6 +66,15 @@ bench = false
 [[bin]]
 name = "stun_fuzz"
 path = "fuzz_targets/stun_fuzz.rs"
+test = false
+doc = false
+bench = false
+
+# HAProxy PROXY protocol v1/v2 (the TURN TCP and TLS listeners behind a TLS-terminating proxy), and the
+# trusted-proxy network list that gates it.
+[[bin]]
+name = "turn_proxy_protocol_fuzz"
+path = "fuzz_targets/turn_proxy_protocol_fuzz.rs"
 test = false
 doc = false
 bench = false
@@ -169,6 +179,16 @@ bench = false
 [[bin]]
 name = "h264_scan_fuzz"
 path = "fuzz_targets/h264_scan_fuzz.rs"
+test = false
+doc = false
+bench = false
+
+# The SRTCP send-index ledger restore blob (`restore_srtcp_indices`): JSON from the controller with hex
+# fields. Hostile text (multi-byte characters inside a hex field, odd lengths, huge counts) must decode
+# or error and import or refuse, never panic.
+[[bin]]
+name = "srtcp_ledger_blob_fuzz"
+path = "fuzz_targets/srtcp_ledger_blob_fuzz.rs"
 test = false
 doc = false
 bench = false

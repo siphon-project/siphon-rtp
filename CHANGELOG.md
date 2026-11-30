@@ -5,6 +5,380 @@ All notable changes to siphon-rtp are documented here. The format loosely follow
 [Semantic Versioning](https://semver.org/). Versioning is one number across the whole
 workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
+## [Unreleased]
+
+### Added
+
+- **`siphon-rtp-loadgen --soak`: a leak soak for the release gate (development tool).** Holds N
+  concurrent calls for hours, each a full offer, answer, real media and delete, over plain relay,
+  G.711 to Opus (and AMR-WB with `--features amr`) transcode, SDES-SRTP transcrypt and SDES to plain,
+  conference rooms with seats leaving and rejoining, and a DTLS-SRTP caller with a real handshake.
+  It samples jemalloc `allocated`, every per-call registry and the descriptor table, then drains
+  and exits non-zero unless every registry is back to 0, `allocated` is flat (least-squares slope
+  under a threshold), and no call or frame failed. Adds read-only leak probes
+  (`MediaRegistry::call_count`/`route_count`, `SrtpBridge::flow_count`/`latched_count`) and puts the
+  media actor's decode-failure and payload-refusal counts on `DirectionQuality`. A phone cannot see
+  frames the engine drops before numbering its egress stream, so the soak also judges the engine's
+  own counters and frames sent against frames delivered end to end.
+
+- **A browser is served on a local or takeover leg without `--ice-full`.** `answer_local` (an IVR,
+  an announcement, voicemail) and an `answer_local` with `ws_uri` stripped ICE from the answer to an
+  ICE-offering browser, which rejects it, or refused the takeover with `ws-takeover-ice-unsupported`.
+  The ICE-lite responder now serves both: the answer carries `a=ice-lite` with the engine's
+  credentials and host candidates. Those legs are `Redirect`, so the datapath's latch gates nothing
+  on their egress (RFC 8445 §12.1.1); the media actor and the WebSocket bridge follow the source the
+  datapath publishes for a nominating check instead (`watch_ice_validated`, as the DTLS bridge
+  does). Egress is withheld until a check validates a source, goes there and not to the signalled
+  `c=`, and follows a later nomination. A DTLS-SRTP browser's handshake goes to the validated
+  source. With `--ice-full` the full agent runs as before. The takeover refusal remains only for an
+  offer that carries no ICE credentials.
+
+- **A DTLS-SRTP party bridged to an SDES-SRTP one is held, split and seated.** A browser to desk
+  phone call (either direction) can now take music on hold, prompts, an `attach_ws_split` bot and a
+  conference seat; they were refused with `secure-transcrypt-hold-unsupported` and
+  `secure-transcrypt-seat-unsupported`. A hold hands the media actor the SDES party's leg and the DTLS
+  key as they are, so each party keeps one SSRC, a contiguous sequence and its own SRTP/SRTCP
+  state across the hand-over and the release (RFC 3711 §3.3.1). A seat takes one party's leg into the
+  room and releases the other. Both tokens are gone.
+
+## [0.30.3] — 2026-11-30
+
+### Added
+
+- **The TURN TCP and TLS listeners accept the PROXY protocol from trusted proxies.** For `turns:` on
+  443 behind a TLS-terminating proxy, `--turn-proxy-protocol-from <CIDR>[,<CIDR>...]` (config
+  `turn_proxy_protocol_from`, env `SIPHON_RTP_TURN_PROXY_PROTOCOL_FROM`) makes a connection from
+  those networks open with a PROXY protocol v1 or v2 header, read before the TLS handshake, and the
+  carried client address is the one the allocation 5-tuple, the nonce binding, the logs and the
+  metrics use. A trusted source without a valid header is closed and counted
+  `siphon_rtp_turn_refused_total{reason="proxy_protocol"}`; a header from any other source is never
+  honoured, so a client cannot choose its own address. Each TCP or TLS connection is its own transport, so no two connections share an allocation
+  whatever address they carry; connections awaiting a header are bounded; the TCP and TLS accept
+  loops survive an accept error. The allocation and quota-refusal log lines are
+  now `info` and carry the client address, transport and quota in force.
+
+- **The built-in TURN server relays to the other nodes of a cluster (`--turn-cluster-peers`,
+  `turn_cluster_peers`, `SIPHON_RTP_TURN_CLUSTER_PEERS`).** A deployment that publishes one TURNS
+  name for every node can land a browser's allocation on a node that is not the one holding its
+  call's media, and the default `own-media` peer policy refused that allocation with 403. A static
+  list of `<IP or CIDR>[:<port-min>-<port-max>]` entries names the other nodes' media (an entry
+  without a range takes `--port-min` / `--port-max`, and startup is refused when there is neither).
+  Permission and ChannelBind accept an IP inside an entry; every relayed packet, both directions,
+  must be a live own endpoint or lie inside an entry and its port range, and anything else is
+  dropped and counted `peer_denied` (RFC 8656 §9, §21). Such a channel never uses the kernel fast
+  path. Startup is fatal on a malformed entry, port 0, an inverted range, an unspecified, multicast
+  or broadcast address, or a network wider than an IPv4 `/16` or IPv6 `/48`, and beside
+  `--turn-peers denylist`. New counter `siphon_rtp_turn_cluster_relayed_packets_total{direction}`.
+
+- **`sipload`, a SIP/UDP call generator in `siphon-rtp-loadgen`.** It registers, places and answers
+  calls against a SIP front-end with digest auth and RFC 3261 retransmission timers, sends two-way RTP
+  on every call and reports setup and BYE latency, failures by reason, packet loss, latency and jitter,
+  for load and soak runs through a whole stack.
+
+### Fixed
+
+- **A wildcard-bound TURN UDP listener answers from the address the request reached.** It answered
+  from whatever source the routing table preferred, so on a multi-homed host, a VIP or a secondary
+  address the client saw the response come from the wrong address, discarded it and retransmitted
+  until it gave up (RFC 8489 §6.3). The listener now learns each request's destination with
+  `IP_PKTINFO` / `IPV6_RECVPKTINFO` and sends the response from it. A specifically bound listener is
+  unchanged. The media relay sockets are not covered yet: bind media to a concrete address on such
+  hosts.
+
+- **STUN attributes after `MESSAGE-INTEGRITY` are ignored (security).** The HMAC covers only the
+  bytes up to the integrity attribute, but the parser exposed attributes after it, so a captured
+  authenticated request with extra attributes appended (e.g. `USE-CANDIDATE`, `PRIORITY`, TURN
+  `LIFETIME` or `XOR-PEER-ADDRESS`) was acted on by the ICE-lite responder, the full ICE agent and the
+  TURN server. RFC 8489 §14.5 and §14.7: everything after `MESSAGE-INTEGRITY` other than
+  `MESSAGE-INTEGRITY-SHA256` and `FINGERPRINT`, and everything after `FINGERPRINT`, is dropped at
+  parse time. MESSAGE-INTEGRITY verification uses the same boundary, a present `FINGERPRINT` must
+  match its CRC-32 or the message is dropped (RFC 8489 §14.7), and a TURN Allocate without a
+  `REQUESTED-TRANSPORT` is answered 400 instead of 442.
+- **A locally answered call carries the engine's own `o=`.** `answer_local` wrote its answer by
+  rewriting the offer, so the answer named the caller as its originator (same username, `sess-id` and
+  `sess-version`, the caller's address under `replace: [origin]`). RFC 4566 §5.2 makes `o=` the
+  originator of that description, which is the engine here, so the answer now has username `-`, a
+  63-bit `sess-id` minted once per call and the advertised address. A re-answer and the answer to a
+  `reoffer` on the same call keep the `sess-id` and raise the `sess-version` by one (RFC 3264 §8), and
+  an `offer_local` call continues the session its offer opened. A conference or forwarding seat is
+  answered with the room's own `o=` the same way. Relays keep the far party's `o=`.
+
+- **Connectivity checks that reach an offered ICE leg before its answer are answered.** A browser
+  checks as soon as it holds the engine's offer, which is before `answer`, and the far endpoint
+  dropped every one of them unanswered (counted `packets_dropped`). The offer now arms the far
+  endpoints with the credentials it advertised (RFC 8445 §7.3), under ice-lite and `--ice-full`
+  alike. The phase is respond-only: authenticated checks are answered (or refused with 487 on a role
+  conflict), and each source is remembered with the peer ufrag it claimed, but nothing is latched or
+  nominated and nothing counts as activity, so an unanswered call still meets the setup timeout. At
+  `answer` only the sources that claimed its ufrag are kept: the full agent starts with them in its
+  checklist as peer-reflexive candidates and triggered checks queued (§7.3.1.3, §7.3.1.4), and
+  ice-lite adopts the nominating one with its priority, so a later lower-priority nomination does not
+  move it, and a consent check after a nomination keeps it. Checks authenticated under engine credentials a
+  re-offer has since rotated count for nothing. An answer without ICE, or a delete, adopts nothing and clears
+  the state. Why: the first check is all a relayed browser may get through, and a source the SDP never
+  carried is only learnable from its check.
+
+## [0.30.2] — 2026-11-29
+
+### Added
+
+- **An SDES-SRTP caller toward a DTLS-SRTP callee is bridged.** A desk phone (`RTP/SAVP`, RFC 4568)
+  calling a browser (`UDP/TLS/RTP/SAVPF`, RFC 5764) was refused with `secure-offerer-unsupported`;
+  `transport_protocol: UDP/TLS/RTP/SAVPF` on the offer now answers the phone's key with the engine's
+  own and terminates the browser's DTLS association, the mirror of the DTLS-caller bridge. The
+  bridge's plain side carries the phone's SRTP leg, or the media actor holds it when the call needs
+  the decoded audio (`PipelineKind::DtlsTranscrypt` and `DtlsTranscryptMedia`). A phone that keeps
+  RTCP on a port of its own is carried, the callee may sit behind ICE, and the same limits as the
+  DTLS-caller bridge apply (video declined, hold, split and seat refused by name, a switch between
+  the bridge and its twin refused before anything changes).
+
+### Changed
+
+- **The built-in TURN server relays only to this node's own media by default (`--turn-peers`,
+  `turn_peers`, `SIPHON_RTP_TURN_PEERS`).** It used to allow every public peer, so one valid
+  credential made the node a UDP relay and reflector for any host on the internet (RFC 8656 §21),
+  and a browser holds a credential by construction. In the new default, `own-media`,
+  CreatePermission and ChannelBind toward a peer whose IP does not host this node's media get 403
+  Forbidden (RFC 8656 §9.2, §11.2, counted `siphon_rtp_turn_refused_total{reason="peer_denied"}`),
+  and every relayed datagram, Send indication, ChannelData and peer to client, must reach or come
+  from a live media endpoint, or it is dropped and counted. A permission names an IP only
+  (RFC 8656 §9), so that per-packet check is what holds. **Behaviour change:** an operator who ran
+  the built-in TURN server as a general-purpose relay sets `turn_peers: denylist` for the old
+  behaviour (it logs a warning). `--turn-permit-private-peers` only widens the denylist, so it now
+  needs `--turn-peers denylist` and is a fatal startup error beside `own-media`.
+  A media socket bound to a wildcard address counts as the node's media on each address the engine
+  advertises for it (and only there), so a `0.0.0.0` deployment is not locked out.
+  Own-media covers the engine's bound and advertised media addresses only; server-reflexive and
+  externally relayed candidates are deliberately not reachable through the built-in relay (RFC 8656
+  §21).
+
+## [0.30.1] — 2026-11-28
+
+### Added
+
+- **A DTLS-SRTP caller toward an SDES-SRTP callee is bridged.** A browser (`UDP/TLS/RTP/SAVPF`,
+  RFC 5764) calling a desk phone that must stay on `RTP/SAVP` (RFC 4568) was refused with
+  `secure-offerer-unsupported`; `transport_protocol: RTP/SAVP` on the offer now terminates the
+  caller's DTLS and keys the callee with the engine's own `a=crypto`. The DTLS bridge's plain side
+  carries the callee's SRTP leg (a second RFC 3711 transform per datagram, no allocation), or the
+  media actor holds it when the call needs the decoded audio (`PipelineKind::DtlsOffererTranscrypt`
+  and `DtlsOffererTranscryptMedia`). The callee's separate RTCP port is carried, the SDES leg keeps
+  its rollover across a re-offer, and a changed fingerprint runs a new handshake under it. A hold
+  or split and a conference seat are refused with `secure-transcrypt-hold-unsupported` and
+  `secure-transcrypt-seat-unsupported`, and bundled video is declined; an SDES caller toward a DTLS
+  callee stays refused.
+
+- **`--relay-batch-window-us` (`relay_batch_window_us`): relay threads batch their wake-ups.** A
+  relay thread whose last pass found only a few datagrams now waits this long (100 us by default)
+  before looking again, so a busy thread serves many sockets per wake-up instead of being woken for
+  every packet. An idle thread still blocks, and one that finds a full pass looks again at once, so
+  a backlog drains at full speed. On a six-CPU relay carrying ~3,000 G.711 calls, engine CPU per
+  relayed packet fell 4.5% and call setup on the shared CPUs stopped failing. A thread reads one
+  datagram per socket per pass, so the window caps one socket at 10 000 packets/s at 100 us. `0`
+  turns batching off.
+
+- **`--relay-threads` (`relay_threads`): how many threads receive and relay media on the userspace
+  datapath.** One per CPU the process may run on by default, so `taskset` or a cgroup cpuset narrows
+  it. Zero is refused.
+
+### Changed
+
+- **The userspace relay receives on its own threads instead of a Tokio task per socket.** Each relay
+  thread waits on a level-triggered epoll over its share of the media sockets, reads one datagram per
+  readiness report and relays it before waiting again. A relayed packet no longer pays a task wake
+  and reschedule, nor the empty `recvfrom` a read-until-`EAGAIN` loop needs, so it takes two kernel
+  crossings instead of three, and a busy Tokio runtime no longer delays media. A forwarded packet
+  that meets a full socket send buffer is dropped and counted rather than waited for: by the time
+  there is room it is late. Sends the engine makes itself still wait. Tokio 1.54 is now the minimum.
+- **A relayed packet no longer looks its endpoint up in shared maps.** The userspace relay keeps,
+  per endpoint, what its flow needs (the flow, the ICE and TURN state, both latches, the out leg)
+  and reads it again only after a control write changes either leg, where every packet used to take
+  six map read locks shared by every receive task, plus a reference-count round trip on the backend.
+  Engine CPU per relayed packet fell 7% (12.8 to 11.9 us) at 3,200 concurrent G.711 calls.
+
+### Fixed
+
+- **`--ice-full` no longer writes `a=ice-lite`.** The engine kept advertising lite in every SDP it
+  originated while a full RFC 8445 agent ran on the leg, so a browser that read it took the controlling
+  role against a "lite" peer (§6.1.1) and the engine's own agent, controlling as the offerer, contended
+  with it. `a=ice-lite` is now written only for a leg the lite responder serves (RFC 8445 §5.1.1), in
+  offers, answers, re-offers and the WebRTC seat offer. A full-agent dial-out seat now controls, as the
+  offerer. A peer that gives ICE credentials but no
+  candidates yet (trickle, RFC 8838) now gets the full agent too, which waits for a trickled or
+  peer-reflexive candidate, so the SDP and the implementation on the leg agree. Such an agent
+  fails after 30 s (the RFC 7675 consent expiry) if no candidate arrives and no check reveals one, and
+  the call or seat is torn down like any other ICE failure. A re-answer with unchanged credentials keeps the
+  running agent and what it learned, an ICE restart always replaces it (with a fresh deadline), and a
+  removed seat's agent is unregistered with its endpoint instead of being polled for ever.
+- **A full agent answered no connectivity check on a leg advertised at a different address than it is
+  bound.** The agent knew the endpoint by its bound address while its host candidate carries the
+  advertised one (a 1:1 NAT, an interface with an advertised override), so every inbound check matched
+  no pair and no local candidate and was dropped without an answer, not even a 487. Nothing was ever
+  selected, so media and DTLS never started. The agent now takes the endpoint to be its host candidate.
+- **`ice: force` toward a callee no longer blackholes a caller that offered no ICE.** The engine mints
+  ICE credentials for the call to present to the callee, and arming the caller's endpoints on that
+  account put the datapath's layer-4 ICE gate on a leg that never sends a check, so every one of the
+  caller's packets was dropped. A leg is now armed (and any responder from the offer cleared) only when
+  its own party offered ICE, and the answer to a caller that offered none no longer carries ICE, the
+  callee's included (RFC 8839 §4.2). The caller's leg uses the signalled-source gate. The same rule
+  holds for a conference or forwarding participant that joins with `ice: force` without having
+  offered ICE: it is answered without ICE and its media is not ICE-gated.
+- **`detach_x3` no longer answers before the media actor has dropped the withdrawn warrant's taps.**
+  The taps were removed by a `try_send` into the call's mailbox whose result was ignored, and the
+  reply did not wait for the actor, so the actor could still deliver content to a withdrawn warrant
+  after `detach_x3` returned `ok` (and under load a full mailbox lost the removal altogether). The
+  removal, and the install of the remaining deliveries' taps, now wait for the actor to apply it;
+  attach on a single-leg call does the same.
+
+## [0.30.0] — 2026-11-27
+
+### Added
+
+- **`offer_local`: the engine makes its own offer for an INVITE that carries no SDP.** A carrier
+  that sends a delayed offer (RFC 3261 §13.2.1) is answered anchored: `offer_local` binds the one leg
+  toward the caller and returns the engine's SDP offer for the 2xx, and `answer` with the caller's
+  answer from the ACK completes it, after which the call is an `answer_local` one (`play_media`,
+  recording, a `ws_uri` takeover dialled at the answer, X3 single-leg taps, a re-answer, `offer_far`
+  on a plain caller, `delete`). The offer is one audio stream: the codecs this build runs both ways,
+  ordered by the codec flags, then telephone-event, as plain RTP, SDES-SRTP, DTLS-SRTP (`a=setup:actpass`)
+  or ICE (full agent, the engine controlling), alone or DTLS over ICE. The answer must pick from the
+  offered formats; a refused one (`codec-not-offered`, `answer-rejected`, `security-mismatch`,
+  `sdes-no-acceptable-crypto`, `dtls-fingerprint-missing`, `dtls-setup-invalid`, `ice-no-candidates`,
+  `rtcp-mux-not-accepted`, and more) is an error that leaves the call pending for the controller to
+  delete. Until the answer nothing is sent and nothing received is forwarded or latched. An X3
+  interception attached at the offer delivers from the answer on. Video is not offered. `checkpoint`
+  is refused on a pending call. `node_info` lists `offer_local`.
+
+### Fixed
+
+- **A WebSocket takeover now honours the caller's direction.** `answer_local` with `ws_uri` (and
+  `offer`, and `attach_ws_bridge`) answered a `sendonly` or `inactive` caller with the bot's audio and
+  comfort idle all the same; the downlink is withheld now, as the local pipeline already did
+  (RFC 3264 §6.1), and follows the caller's direction across a later hold or resume (`reoffer`, the
+  answer to one, a re-pointed bridge). The same holds for the answer of an `offer_local` takeover.
+- **A digit on a WebSocket takeover is no longer decoded as audio.** `answer_local` with `ws_uri` (and
+  `offer`, `attach_ws_bridge`) fed RFC 4733 telephone-event packets to the codec's decoder, so a
+  digit became a burst of bogus PCM for the server. Events are now demultiplexed before the audio
+  path, their sequence numbers stepped over by the jitter buffer (a digit no longer costs about
+  200 ms of concealment), and each press is reported to the server once as a `dtmf` control message,
+  timed by the event stream's own clock. The shared RFC 4733 detector also stops counting a
+  reordered End retransmission as a second press, and completes a press whose End was lost (when
+  the next event starts, when audio resumes, or after 500 ms without an update), for every path
+  that uses it; timestamps compare in serial arithmetic, so a reordered older packet never completes
+  the open event and a sender whose timeline restarted is a new press. `DtmfDetector::on_packet`
+  now returns every press the packet completed (the lost-End press of the previous event as well as
+  its own), which the media pipeline and the conference report together.
+- **A failed WebSocket dial no longer ends a replacement call, and a dial that returns for a call
+  that is gone no longer takes over its replacement.** `answer_local` and `offer` with `ws_uri` tore
+  the call down by its call-id after a failed dial, and a runtime attach or re-point of a bridge
+  carried on after its dial without checking the call was still the one it began on, so a call-id
+  deleted and created again meanwhile lost or was taken over by the stale command. The teardown and
+  the setup that follows the dial now apply only to the call the command began on.
+- **An end reason a consumer does not know no longer loses the whole event.** Every reason enum an
+  event carries (`ws_split_ended`, `ws_tee_ended`, `ws_bridge_ended`, `play_finished`,
+  `media_timeout`, `x3_ended`, `recording_finished`) gains an `Unknown` variant that an unrecognised
+  reason string decodes to (`#[serde(other)]`). Before, a controller built against an older proto
+  failed to decode the event, so a split left isolated or a bridge gone one-way was never reported.
+  `#[non_exhaustive]` only ever covered a Rust `match`, never the wire. The engine never sends
+  `unknown`.
+- The `ws_split_ended` docs now say that `restored` arrives on the connection that sent the restore,
+  with no `ws_split_started` before it, and that `attach_ws_split`'s `from_tag` does not choose a
+  party (channel 0 is always the offerer).
+
+### Added
+
+- **The built-in TURN server exports metrics.** `siphon_rtp_turn_allocations{transport="udp|tcp|tls"}`
+  (live allocations by the client's transport, back to 0 on delete or expiry),
+  `siphon_rtp_turn_relayed_bytes_total{direction="client_to_peer|peer_to_client"}` and
+  `siphon_rtp_turn_refused_total{reason="unauthorized|stale_nonce|quota|peer_denied"}` (401, 438, 486,
+  and 403 plus every relayed packet dropped for a denied peer), on `/metrics` beside the engine's own
+  series. The counters are atomics in `siphon-rtp-turn` (`Turn::metrics`), read at scrape time.
+- **A TURN-only client can reach the engine's own media endpoints, and nothing else private.** The
+  built-in TURN server used to refuse every loopback and private peer, so on a LAN deployment (or an
+  RFC 1918 engine address behind 1:1 NAT) a relayed candidate could not reach the engine's media
+  port. A peer IP the denylist refuses only as loopback or private is now accepted at CreatePermission
+  and ChannelBind when the engine has a live media endpoint on it, and every relayed packet toward or
+  from it is checked against the engine's live endpoints per `(IP, port)`: any other port, a relay
+  socket, or a port a finished call released is dropped. Other private IPs, link-local, multicast and
+  explicit denials stay 403 (RFC 8656 §21). `siphon-rtp-turn` takes the view as
+  `TurnConfig::own_media_endpoints` (`OwnMediaEndpoints`); without it nothing changes.
+- **The built-in TURN server reads its secret from a file.** `--turn-secret-file` (env
+  `SIPHON_RTP_TURN_SECRET_FILE`, config key `turn_secret_file`) and `--turn-realm` (config key
+  `turn_realm`; `SIPHON_RTP_TURN_REALM` keeps working) enable TURN on a deployment that keeps its
+  secrets as files on a volume and cannot wrap the entrypoint in a shell. The file is trimmed and an
+  empty or unreadable one is refused; a file together with `SIPHON_RTP_TURN_SECRET` is refused
+  rather than preferring one. A realm without a secret, or a secret without a realm, now fails the
+  start instead of silently leaving TURN off.
+
+## [0.29.0] — 2026-11-26
+
+### Added
+
+- **A call on a crypto bridge can be held in the decoding actor and released back, with no re-INVITE.**
+  `Srtp`, `SrtpOfferer`, `SrtpTranscrypt`, `Dtls` and `DtlsOfferer` calls move into the media actor
+  (`PromotionReason::WsSplit`, engine-internal for now) with the same `SecureLeg`s (keys, rollover,
+  replay windows, SRTCP index) and the DTLS association kept; each egress stream continues under the
+  SSRC the bridge was sending with the next sequence number, and the bridge renumbers its flows to
+  continue the actor's stream on release, so a receiver's SRTP estimate never slips (RFC 3711 §3.3.1).
+  Taps (X3, tee, recording) ride along. A re-offer while held keeps the hold and the keys; a DTLS
+  re-handshake releases it first. Refused with `ws-split-seated`, `ws-split-answer-local`,
+  `ws-split-already-bridged` or `ws-split-not-answered`. The SRTP sender now refuses to send an
+  `(SSRC, index)` it has already sent under a key (RFC 3711 §9.1), whoever relays the stream, and
+  refuses to wrap the SRTCP index; bridge flows renumber a plain source whose sequence restarts or
+  jumps, so that never becomes an outage. A renegotiation that repeats a key keeps the live SRTP leg
+  (video, text and decoded SDES calls included) and re-keys only the side that changed, a leg that
+  has to be rebuilt closes everything at or below its restored mark, and the sender's own record
+  places a stream a flow no longer follows.
+- **`attach_ws_split` / `detach_ws_split`: both legs of a live call on one duplex stereo WebSocket,
+  the parties isolated from each other.** For live interpreting and coaching. Channel 0 is the
+  offerer and channel 1 the answerer, both ways; each party is played only its own channel, on a
+  20 ms clock (silence when the bot is quiet, one bounded second of queue per party, oldest dropped),
+  encoded in its leg's own codec on the stream it was already receiving. Works on a plain relay, a
+  transcoding call and every crypto bridge (SDES, SDES to SDES, DTLS-SRTP with or without ICE, either
+  leg), with no re-INVITE and the same SSRC and contiguous sequence numbers across attach and detach.
+  Recordings, a tee and SIPREC keep the parties' own voices; interception delivers what is on each
+  wire (below). A re-offer is followed; a
+  DTLS re-handshake is refused while split. `ws_split_started` / `ws_split_ended` (once, with a
+  reason); once isolated, a call's parties hear each other again only after a `detach_ws_split` the
+  controller sent has succeeded: not after the bot goes, a re-offer, a failure, a failover (a checkpoint
+  carries the isolation, `restored`) or a delete.
+  Refused with `ws-split-secondary-source`, `ws-split-sample-rate` and `ws-split-profile` besides the
+  tokens above. `node_info` features gain `ws_split`.
+- **X3 interception of a split call delivers what is on each wire.** The interception is not refused
+  and keeps delivering through attach, detach, a re-offer, the bot going away, a restore (the
+  warrant is attached again on the restored call) and a delete. While the call is split, `from_target`
+  stays the target's own voice and `to_target` is what the target's leg is actually sent (the bot's
+  audio, or the silence the playout clock sends when the bot is quiet or gone), taken from that leg's
+  egress as sent; the other party's own voice, which the target no longer hears, is not delivered as
+  audio the target heard. On detach `to_target` goes back to the other party's ingress, switched in
+  the same step as the isolation, so no packet is delivered twice or skipped. Several warrants, on
+  either party, each get their own side; the delivery connection's PDU sequence runs on unbroken.
+
+## [0.28.1] — 2026-11-24
+
+### Fixed
+
+- **An `answer_local` caller now gets the far party's out-of-band H.264 parameter sets.** When the far
+  answer carries `sprop-parameter-sets` (RFC 6184 §8.1, packetization mode 0 or 1) the caller's frozen
+  answer cannot, so the engine holds the far video back for its first IDR and sends the SPS and PPS that
+  IDR lacks just ahead of it, as single NAL unit packets under the two preceding sequence numbers (no
+  renumbering, nothing to rewrite in reports), then returns the stream to the kernel path. In-band sets
+  win over the SDP ones, and if no IDR arrives in about 2 seconds the stream is forwarded unchanged and
+  the far party asked for one more keyframe. Packetization mode 2 keeps the old behaviour. The go-live
+  keyframe request now also finds the far stream's SSRC while it rides the bridge.
+
+- **A reconnecting controller no longer stops the SRTCP keys a live engine serves.**
+  `restore_srtcp_indices` gated every key on the engine until the controller's next confirmed
+  checkpoint, so a controller that restores its stored blob on each connection broke the floor and RTCP
+  sealing of every live room on an engine that never restarted. A blob this same process exported is now
+  a no-op (a plain `ok`, logged as "same engine, nothing to restore"): every checkpoint blob (now version
+  2) carries an `origin_tag`, an HMAC under a per-process secret, and only a verifying tag counts. A
+  blob that only names this engine's epoch, has no tag, or comes from another process still gates every
+  key until the engine's own export is confirmed, as before, and re-restoring a blob already restored is
+  a no-op too. The ledger's epoch and secret come from the operating system with no fallback: the
+  daemon refuses to start without them, and an embedded engine gets a poisoned ledger that refuses every
+  key and every seal. No nonce is repeated (RFC 7714 §8).
+
 ## [0.28.0] — 2026-11-23
 
 ### Changed
