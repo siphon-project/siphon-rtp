@@ -33,6 +33,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   source. With `--ice-full` the full agent runs as before. The takeover refusal remains only for an
   offer that carries no ICE credentials.
 
+- **A DTLS-SRTP party bridged to an SDES-SRTP one is held, split and seated.** A browser to desk
+  phone call (either direction) can now take music on hold, prompts, an `attach_ws_split` bot and a
+  conference seat; they were refused with `secure-transcrypt-hold-unsupported` and
+  `secure-transcrypt-seat-unsupported`. A hold hands the media actor the SDES party's leg and the DTLS
+  key as they are, so each party keeps one SSRC, a contiguous sequence and its own SRTP/SRTCP
+  state across the hand-over and the release (RFC 3711 §3.3.1). A seat takes one party's leg into the
+  room and releases the other. Both tokens are gone.
+
 ## [0.30.3] — 2026-11-30
 
 ### Added

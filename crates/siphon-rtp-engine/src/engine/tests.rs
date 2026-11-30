@@ -95,6 +95,7 @@ mod stream_identity;
 mod tee_sendonly;
 mod tee_undecodable;
 mod transcode_offer;
+mod transcrypt_hold;
 mod transmission_control;
 mod turn_client;
 mod turn_client_stream;
