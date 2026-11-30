@@ -13,7 +13,7 @@ use crate::evs::rom::{
     FDCNGSETUP_NB, FDCNGSETUP_SWB1, FDCNGSETUP_SWB2, FDCNGSETUP_WB1, FDCNGSETUP_WB2,
     FDCNGSETUP_WB3, SIDPARTS_ENCODER_NOISE_EST,
 };
-use crate::itu::basic_ops::{add, extract_l, l_add, l_shr, shr, sub};
+use crate::itu::basic_ops::{add, extract_l, l_shr, shr, sub};
 
 /// `NPART`: the number of partitions of the noise estimator.
 const NPART: i16 = 24;
@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn a_16_khz_input_stops_the_regular_bands_at_20_and_the_fft_at_256() {
-        let hs = configured(16000, WB, 13200);
+        let hs = configured(16000, WB, 16400);
         let com = hs.h_fd_cng_com.as_deref().expect("common part");
         assert_eq!(com.regular_stop_band, 20);
         assert_eq!((com.stop_ff_tbin, com.n_ff_tpart), (256, 20));

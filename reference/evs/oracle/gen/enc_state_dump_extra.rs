@@ -8,7 +8,14 @@ impl StateVisitor<'_> {
         let bits_key = format!("{pre}{name}.nb_bits");
         match &mut self.mode {
             Mode::Dump(out) => {
-                out.push((value_key, list.iter().map(|i| i64::from(i.value)).collect()));
+                // The value of a free slot (`nb_bits == -1`) is not defined: the reference's list is
+                // an uninitialised array on `main`'s stack. Both sides print it as 0.
+                out.push((
+                    value_key,
+                    list.iter()
+                        .map(|i| if i.nb_bits == -1 { 0 } else { i64::from(i.value) })
+                        .collect(),
+                ));
                 out.push((bits_key, list.iter().map(|i| i64::from(i.nb_bits)).collect()));
             }
             Mode::Fill(pattern) => {

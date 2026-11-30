@@ -1020,7 +1020,7 @@ pub fn write_indices<W: std::io::Write>(
     frame_size: i16,
 ) -> std::io::Result<()> {
     let mut stream = [0i16; 2 + MAX_BITS_PER_FRAME as usize];
-    let mut written = 0;
+    let mut written;
 
     if st.bitstreamformat == G192 {
         // Encode Sync Header and Frame Length
@@ -1069,7 +1069,12 @@ pub fn write_indices<W: std::io::Write>(
             .unwrap_or(0)
             .min(stream.len());
         let mut bytes = [0u8; 2 * (2 + MAX_BITS_PER_FRAME as usize)];
-        for (pair, word) in bytes.chunks_exact_mut(2).zip(&stream[..words]) {
+        for (pair, word) in bytes
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(&stream[..words])
+        {
             pair.copy_from_slice(&word.to_le_bytes());
         }
         out.write_all(&bytes[..2 * words])?;

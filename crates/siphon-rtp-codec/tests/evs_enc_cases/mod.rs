@@ -501,8 +501,10 @@ pub fn all_cases(root: &Path) -> Result<Vec<EncCase>, String> {
 pub fn read_pcm(path: &Path) -> Result<Vec<i16>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(bytes
-        .chunks_exact(2)
-        .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| i16::from_le_bytes(*pair))
         .collect())
 }
 
@@ -534,8 +536,10 @@ impl RateSchedule {
     pub fn read(path: &Path) -> Result<Self, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let rates: Vec<i32> = bytes
-            .chunks_exact(4)
-            .map(|v| i32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| i32::from_le_bytes(*word))
             .collect();
         if rates.is_empty() {
             return Err(format!("{}: no rates", path.display()));
@@ -670,5 +674,107 @@ impl EncCase {
                 .map(|p| RfSchedule::read(&p))
                 .transpose()?,
         })
+    }
+}
+
+/// What `encoder.c`'s frame loop does to the encoder state before it calls the encoder for a frame:
+/// the next channel-aware parameters, bit rate and maximum bandwidth from their schedule files, the
+/// channel-aware fall-backs and the 24.4 kbit/s limit at 8 kHz or narrowband. Frames are numbered
+/// from 0 in the order [`FrameDriver::prepare`] is called.
+pub struct FrameDriver {
+    inputs_rates: Option<RateSchedule>,
+    bandwidths: Option<Vec<i16>>,
+    rf: Option<RfSchedule>,
+    /// `Opt_RF_ON_loc`: the option as the command line set it, before `init_encoder_fx` may clear it.
+    opt_rf_on_loc: i16,
+    /// `rf_fec_offset_loc`.
+    rf_fec_offset_loc: i16,
+    frame: usize,
+}
+
+impl FrameDriver {
+    /// A driver for a case. `frames` bounds how many frames' bandwidth schedule is expanded; call
+    /// before `init_encoder` (it records the options the command line set).
+    pub fn new(
+        config: &EncoderConfig,
+        inputs: CaseInputs,
+        frames: usize,
+        st: &siphon_rtp_codec::evs::enc::state::EncoderState,
+    ) -> Self {
+        Self {
+            inputs_rates: inputs.rates,
+            bandwidths: inputs
+                .bandwidths
+                .map(|b| b.per_frame(frames, config.input_fs)),
+            rf: inputs.rf,
+            opt_rf_on_loc: st.opt_rf_on,
+            rf_fec_offset_loc: st.rf_fec_offset,
+            frame: 0,
+        }
+    }
+
+    /// Frames prepared so far; the next [`prepare`](Self::prepare) is for this frame number.
+    pub fn frames_prepared(&self) -> usize {
+        self.frame
+    }
+
+    /// The per-frame steps of `encoder.c` for the next frame.
+    pub fn prepare(
+        &mut self,
+        config: &EncoderConfig,
+        st: &mut siphon_rtp_codec::evs::enc::state::EncoderState,
+    ) {
+        use siphon_rtp_codec::evs::cnst::ACELP_24K40;
+        use siphon_rtp_codec::evs::enc::enc_gen_voic_rf::reset_rf_indices;
+        let frame = self.frame;
+        self.frame += 1;
+        let acelp_13k20 = i32::from(ACELP_13K20);
+
+        if let Some(rf) = &self.rf {
+            let (indicator, offset) = rf.entry(frame);
+            st.rf_fec_indicator = indicator;
+            st.rf_fec_offset = offset;
+            self.rf_fec_offset_loc = offset;
+        }
+        if let Some(rates) = &self.inputs_rates {
+            let (rate, amr_wb, sc_vbr, mode) = config.frame_rate(rates.rate(frame), st.codec_mode);
+            st.total_brate = rate;
+            st.opt_amr_wb = i16::from(amr_wb);
+            st.opt_sc_vbr = i16::from(sc_vbr);
+            st.codec_mode = mode;
+        }
+        if let Some(bandwidths) = &self.bandwidths {
+            st.max_bwidth = bandwidths[frame.min(bandwidths.len() - 1)];
+        }
+
+        if (st.opt_rf_on != 0
+            && (st.total_brate != acelp_13k20 || st.input_fs == 8000 || st.max_bwidth == NB))
+            || st.rf_fec_offset == 0
+        {
+            if st.total_brate == acelp_13k20 {
+                st.codec_mode = MODE1;
+                reset_rf_indices(st);
+            }
+            st.opt_rf_on = 0;
+            st.rf_fec_offset = 0;
+        }
+        if self.opt_rf_on_loc != 0
+            && self.rf_fec_offset_loc != 0
+            && st.total_brate == acelp_13k20
+            && st.input_fs != 8000
+            && st.max_bwidth != NB
+        {
+            st.codec_mode = MODE2;
+            if st.opt_rf_on == 0 {
+                reset_rf_indices(st);
+            }
+            st.opt_rf_on = 1;
+            st.rf_fec_offset = self.rf_fec_offset_loc;
+        }
+        // in case of 8 kHz sampling rate or when in "max_band NB" mode, limit the total bitrate to 24.40 kbps
+        if (st.input_fs == 8000 || st.max_bwidth == NB) && st.total_brate > i32::from(ACELP_24K40) {
+            st.total_brate = i32::from(ACELP_24K40);
+            st.codec_mode = MODE2;
+        }
     }
 }

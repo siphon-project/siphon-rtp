@@ -44,10 +44,16 @@ build_encoder_library() {
 build_harnesses() {
   local enc_library=()
   [[ -f "${build_dir}/libevsenc.a" ]] && enc_library=("${build_dir}/libevsenc.a")
+  # Link-time hooks for the encoder lockstep driver, built from the reference's own prototypes.
+  python3 -I "${evs_dir}/oracle/gen/lockstep_wrappers.py" "${source_dir}" "${build_dir}/enc_lockstep_wrappers.h"
   for harness in "${evs_dir}"/oracle/fn/*.c; do
     [[ -e "${harness}" ]] || continue
     module="$(basename "${harness}" .c)"
-    gcc -O1 -g -fwrapv -w -DRELEASE -I"${evs_dir}/oracle/fn" \
+    # A harness may ask for extra link flags in a leading `/* build-flags: ... */` line.
+    local extra
+    extra="$(sed -n 's#^/\* build-flags: \(.*\) \*/$#\1#p' "${harness}")"
+    # shellcheck disable=SC2086
+    gcc -O1 -g -fwrapv -w -DRELEASE -I"${evs_dir}/oracle/fn" -I"${build_dir}" ${extra} \
       -I"${source_dir}/basic_op" -I"${source_dir}/basic_math" -I"${source_dir}/lib_com" \
       -I"${source_dir}/lib_dec" -I"${source_dir}/lib_enc" \
       -o "${build_dir}/fn_${module}" "${harness}" "${enc_library[@]}" "${build_dir}/libevsref.a" -lm
@@ -81,9 +87,10 @@ gcc -O2 -fwrapv -w \
   -o "${build_dir}/basop_oracle" \
   "${evs_dir}/oracle/basop_oracle.c" \
   "${source_dir}/basic_op/basop32.c" "${source_dir}/basic_op/enh1632.c" \
-  "${source_dir}/basic_op/enhUL32.c" "${source_dir}/basic_op/enh40.c" \
+  "${source_dir}/basic_op/enhUL32.c" "${source_dir}/basic_op/enh40.c" "${evs_dir}/oracle/basop40_wrappers.c" \
   "${source_dir}/basic_op/control.c" "${source_dir}/basic_op/count.c" \
   "${source_dir}/basic_math/oper_32b.c" "${source_dir}/basic_math/math_32.c" \
+  "${source_dir}/basic_math/log2.c" "${source_dir}/basic_math/rom_basic_math.c" \
   "${source_dir}/lib_com/basop_mpy.c"
 
 echo "building libevsref.a (the reference decoder and shared code, without main)"

@@ -67,6 +67,10 @@ it, `build/EVS_cod` reproduces all 818 encoder cases (EVS and AMR-WB IO) and `bu
 2569 decoder cases, byte for byte. Reproduce the vectors with your own build before trusting it as
 an oracle for anything.
 
+`build/libevsenc.a` is `lib_enc` without `encoder.c` (its `main`), for the encoder oracles under
+`oracle/fn/enc_*.c`; `sh oracle/build.sh enc` rebuilds it and the harnesses. `fn_enc_lockstep` runs the
+unchanged `encoder.c` and dumps the encoder state at stages of every frame (see `PORTING.md`).
+
 `build/basop_oracle` links the reference's STL2009 operators (`basop32.c`, `enh1632.c`,
 `enhUL32.c`, `enh40.c`) and EVS's multiply/divide helpers (`basop_mpy.c`, `oper_32b.c`,
 `math_32.c`). `basop_oracle eval OP ARG...` prints one reference result; `basop_oracle corpus N SEED`

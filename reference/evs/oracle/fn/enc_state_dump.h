@@ -1077,7 +1077,7 @@ static void rd_dump_EncoderState(const char *pre, Encoder_State_fx *p)
     rd_put_i16(pre, "last_enerBuffer_exp", (Word16 *)&p->last_enerBuffer_exp, 1);
     rd_put_i16(pre, "nb_bits_tot_fx", (Word16 *)&p->nb_bits_tot_fx, 1);
     rd_put_i16(pre, "next_bit_pos_fx", (Word16 *)&p->next_bit_pos_fx, 1);
-    if (p->ind_list_fx != NULL) { rd_key(pre, "ind_list_fx.value"); for (int i = 0; i < MAX_NUM_INDICES; i++) printf(i ? ",%u" : "%u", (unsigned)p->ind_list_fx[i].value); rd_key(pre, "ind_list_fx.nb_bits"); for (int i = 0; i < MAX_NUM_INDICES; i++) printf(i ? ",%d" : "%d", (int)p->ind_list_fx[i].nb_bits); }
+    if (p->ind_list_fx != NULL) { rd_key(pre, "ind_list_fx.value"); for (int i = 0; i < MAX_NUM_INDICES; i++) printf(i ? ",%u" : "%u", p->ind_list_fx[i].nb_bits == -1 ? 0u : (unsigned)p->ind_list_fx[i].value); rd_key(pre, "ind_list_fx.nb_bits"); for (int i = 0; i < MAX_NUM_INDICES; i++) printf(i ? ",%d" : "%d", (int)p->ind_list_fx[i].nb_bits); }
     rd_put_i16(pre, "next_ind_fx", (Word16 *)&p->next_ind_fx, 1);
     rd_put_i16(pre, "last_ind_fx", (Word16 *)&p->last_ind_fx, 1);
     rd_put_i16(pre, "bitstreamformat", (Word16 *)&p->bitstreamformat, 1);

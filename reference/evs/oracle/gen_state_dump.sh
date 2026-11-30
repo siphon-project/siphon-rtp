@@ -31,18 +31,25 @@ STATE_DUMP_ROOT="${root}" STATE_DUMP_C_OUT="${work}/dump.c" STATE_DUMP_RUST_OUT=
 with_runtime() {
   python3 -I -c 'import sys; print(open(sys.argv[1]).read().replace("@@RUNTIME@@\n", open(sys.argv[2]).read()), end="")' "$1" "${gen}/state_dump_runtime.c"
 }
+# The Rust walk's head, with the state's names filled in.
+rust_head() {
+  python3 -I - "${gen}/state_dump_head.rs" "$1" "$2" "$3" "$4" "$5" "$6" <<'PY'
+import sys
+path, state, visit, module, noun, root, cfile = sys.argv[1:]
+text = open(path).read()
+for key, value in (("STATE", state), ("VISIT", visit), ("MODULE", module), ("NOUN", noun), ("ROOT", root), ("CFILE", cfile)):
+    text = text.replace(f"@@{key}@@", value)
+print(text, end="")
+PY
+}
 if [[ "${mode}" == dec ]]; then
   { with_runtime "${gen}/init_dec_head.c"; cat "${work}/dump.c" "${gen}/init_dec_tail.c"; } > "${evs_dir}/oracle/fn/init_dec.c"
-  cat "${gen}/state_dump_head.rs" "${work}/dump.rs" > "${crate_dir}/tests/evs_fn_oracle/state_dump.rs"
+  { rust_head DecoderState visit_decoder_state dec decoder Decoder_State_fx reference/evs/oracle/fn/init_dec.c; cat "${work}/dump.rs"; } > "${crate_dir}/tests/evs_fn_oracle/state_dump.rs"
   rustfmt --edition 2021 "${crate_dir}/tests/evs_fn_oracle/state_dump.rs"
   echo "wrote fn/init_dec.c and tests/evs_fn_oracle/state_dump.rs"
 else
   { with_runtime "${gen}/enc_state_dump_head.h"; cat "${work}/dump.c" "${gen}/enc_state_dump_tail.h"; } > "${evs_dir}/oracle/fn/enc_state_dump.h"
-  sed -e 's/DecoderState/EncoderState/g' -e 's/visit_decoder_state/visit_encoder_state/g' \
-    -e 's/evs::dec::state/evs::enc::state/g' -e 's/decoder state/encoder state/g' -e 's/Decoder_State_fx/Encoder_State_fx/g' \
-    -e 's#fn/init_dec.c#fn/enc_state_dump.h#g' \
-    "${gen}/state_dump_head.rs" > "${work}/head.rs"
-  cat "${work}/head.rs" "${gen}/enc_state_dump_extra.rs" "${work}/dump.rs" > "${crate_dir}/tests/evs_fn_oracle/enc_state_dump.rs"
+  { rust_head EncoderState visit_encoder_state enc encoder Encoder_State_fx reference/evs/oracle/fn/enc_state_dump.h; cat "${gen}/enc_state_dump_extra.rs" "${work}/dump.rs"; } > "${crate_dir}/tests/evs_fn_oracle/enc_state_dump.rs"
   rustfmt --edition 2021 "${crate_dir}/tests/evs_fn_oracle/enc_state_dump.rs"
   echo "wrote fn/enc_state_dump.h and tests/evs_fn_oracle/enc_state_dump.rs"
 fi

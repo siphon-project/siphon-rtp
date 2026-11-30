@@ -279,9 +279,14 @@ pub fn load(st: &mut EncoderState, side: &BTreeMap<String, Vec<i64>>, pre: &str)
     visit_encoder_state(&mut v, pre, st);
 }
 
-/// Compare the whole state with an oracle dump printed with prefix `pre`; panics listing the
-/// first differing fields (and any field one side has and the other lacks).
-pub fn check(st: &mut EncoderState, side: &BTreeMap<String, Vec<i64>>, pre: &str, context: &str) {
+/// Compare the whole state with an oracle dump printed with prefix `pre` and list every difference
+/// as `(field key, description)`, in the order of the walk (the order of the reference's struct), so
+/// the first entry is the first diverging field. A field one side has and the other lacks is one too.
+pub fn differences(
+    st: &mut EncoderState,
+    side: &BTreeMap<String, Vec<i64>>,
+    pre: &str,
+) -> Vec<(String, String)> {
     let mut v = StateVisitor {
         mode: Mode::Dump(Vec::new()),
         rom_keys: std::collections::BTreeSet::new(),
@@ -296,7 +301,7 @@ pub fn check(st: &mut EncoderState, side: &BTreeMap<String, Vec<i64>>, pre: &str
     for (key, values) in &rust {
         seen.insert(key.as_str());
         match side.get(key) {
-            None => differences.push(format!("{key}: missing from the oracle dump")),
+            None => differences.push((key.clone(), format!("{key}: missing from the oracle dump"))),
             Some(reference)
                 if rom_keys.contains(key)
                     && reference.starts_with(values)
@@ -307,12 +312,15 @@ pub fn check(st: &mut EncoderState, side: &BTreeMap<String, Vec<i64>>, pre: &str
                     .zip(reference)
                     .position(|(a, b)| a != b)
                     .unwrap_or(values.len().min(reference.len()));
-                differences.push(format!(
-                    "{key}: first difference at [{first}] (len rust {} ref {}): rust {:?} ref {:?}",
-                    values.len(),
-                    reference.len(),
-                    values.get(first..(first + 8).min(values.len())),
-                    reference.get(first..(first + 8).min(reference.len())),
+                differences.push((
+                    key.clone(),
+                    format!(
+                        "{key}: first difference at [{first}] (len rust {} ref {}): rust {:?} ref {:?}",
+                        values.len(),
+                        reference.len(),
+                        values.get(first..(first + 8).min(values.len())),
+                        reference.get(first..(first + 8).min(reference.len())),
+                    ),
                 ));
             }
             Some(_) => {}
@@ -320,9 +328,19 @@ pub fn check(st: &mut EncoderState, side: &BTreeMap<String, Vec<i64>>, pre: &str
     }
     for key in side.keys() {
         if key.starts_with(pre) && !seen.contains(key.as_str()) {
-            differences.push(format!("{key}: in the oracle dump, not in the Rust walk"));
+            differences.push((
+                key.clone(),
+                format!("{key}: in the oracle dump, not in the Rust walk"),
+            ));
         }
     }
+    differences
+}
+
+/// Compare the whole state with an oracle dump printed with prefix `pre`; panics listing the
+/// first differing fields (and any field one side has and the other lacks).
+pub fn check(st: &mut EncoderState, side: &BTreeMap<String, Vec<i64>>, pre: &str, context: &str) {
+    let differences = differences(st, side, pre);
     assert!(
         differences.is_empty(),
         "{context}: {} fields differ:\n  {}",
@@ -330,7 +348,7 @@ pub fn check(st: &mut EncoderState, side: &BTreeMap<String, Vec<i64>>, pre: &str
         differences
             .iter()
             .take(40)
-            .cloned()
+            .map(|(_, description)| description.clone())
             .collect::<Vec<_>>()
             .join("\n  ")
     );
@@ -347,7 +365,20 @@ impl StateVisitor<'_> {
         let bits_key = format!("{pre}{name}.nb_bits");
         match &mut self.mode {
             Mode::Dump(out) => {
-                out.push((value_key, list.iter().map(|i| i64::from(i.value)).collect()));
+                // The value of a free slot (`nb_bits == -1`) is not defined: the reference's list is
+                // an uninitialised array on `main`'s stack. Both sides print it as 0.
+                out.push((
+                    value_key,
+                    list.iter()
+                        .map(|i| {
+                            if i.nb_bits == -1 {
+                                0
+                            } else {
+                                i64::from(i.value)
+                            }
+                        })
+                        .collect(),
+                ));
                 out.push((
                     bits_key,
                     list.iter().map(|i| i64::from(i.nb_bits)).collect(),

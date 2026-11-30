@@ -258,7 +258,7 @@ def emit():
                     rust.append(f'    v.offset_opt(pre, "{key}", &mut p.{rf});')
                 elif kind == "indice_list":
                     dump.append(f'    if (p->{cf} != NULL) {{ rd_key(pre, "{key}.value"); '
-                                f'for (int i = 0; i < {extra}; i++) printf(i ? ",%u" : "%u", (unsigned)p->{cf}[i].value); '
+                                f'for (int i = 0; i < {extra}; i++) printf(i ? ",%u" : "%u", p->{cf}[i].nb_bits == -1 ? 0u : (unsigned)p->{cf}[i].value); '
                                 f'rd_key(pre, "{key}.nb_bits"); '
                                 f'for (int i = 0; i < {extra}; i++) printf(i ? ",%d" : "%d", (int)p->{cf}[i].nb_bits); }}')
                     fill.append(f'    if (p->{cf} != NULL) for (int i = 0; i < {extra}; i++) {{ '

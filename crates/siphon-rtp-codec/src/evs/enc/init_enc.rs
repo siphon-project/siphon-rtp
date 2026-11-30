@@ -140,17 +140,14 @@ pub fn init_encoder(st: &mut EncoderState) {
     st.set_ppp_generic = 0;
     st.dm.prev_state = 0;
     st.dm.prev_gain_code = 0;
-    for i in 2..8 {
-        st.dm.prev_gain_pit[i - 2] = 0;
-    }
+    st.dm.prev_gain_pit[..6].fill(0);
     st.seed2_enc = RANDOM_INITSEED;
     st.old_hpfilt_in = 0;
     st.old_hpfilt_out = 0;
     st.energy_lt = 0;
     st.prev_q_new = 0;
-    for i in 0..GAIN_PRED_ORDER as usize {
-        st.past_qua_en[i] = -14336;
-    }
+    // Q10 gain quantization memory (used also in AMR-WB IO mode)
+    st.past_qua_en[..GAIN_PRED_ORDER as usize].fill(-14336);
     if st.input_fs == 8000 {
         st.min_band = 1;
         st.max_band = 16;
@@ -324,9 +321,7 @@ pub fn init_encoder(st: &mut EncoderState) {
     st.last_input_bwidth = st.bwidth;
     st.last_bwidth = st.bwidth;
     st.last_bwidth_cng = st.bwidth;
-    for i in 0..(L_FFT / 2) as usize {
-        st.old_s[i] = 1;
-    }
+    st.old_s[..(L_FFT / 2) as usize].fill(1);
     set16(&mut st.cor_map, 0, L_FFT / 2);
     st.act_pred = 32767;
     st.noise_char = 0;
@@ -412,9 +407,7 @@ pub fn init_encoder(st: &mut EncoderState) {
     st.last_sid_bwidth = st.max_bwidth.min(SWB);
     st.last_vad = 0;
     st.last_clas = UNVOICED_CLAS;
-    for i in 0..(2 * NB_SUBFR16K) as usize {
-        st.old_pitch_buf[i] = L_SUBFR_Q6;
-    }
+    st.old_pitch_buf[..(2 * NB_SUBFR16K) as usize].fill(L_SUBFR_Q6);
     st.old_es_pred = 0;
     set16(&mut st.old_aq_12_8[1..], 0, M);
     st.old_aq_12_8[0] = 4096;

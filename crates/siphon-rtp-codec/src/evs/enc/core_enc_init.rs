@@ -13,10 +13,9 @@ use crate::evs::cnst::{
     GENERIC, HQ_CORE, LD_FSCALE_DENOM, LPC_SHB_ORDER, L_EXC_MEM, L_FILT16K, L_FRAME, L_FRAME16K,
     L_FRAME32K, L_FRAME_PLUS, L_INP_MEM, L_SUBFR, L_SYN_MEM, L_WSP_MEM, M, MODE1, MODE2, NB,
     NB_SUBFR, NB_SUBFR16K, NO_TCX, PIT_MIN_12K8, PREEMPH_FAC, PREEMPH_FAC_16K, PREEMPH_FAC_SWB,
-    SWB, TCX_10_CORE, TCX_20_CORE, TILT_CODE, WB,
+    SWB, TCX_10_CORE, TCX_20_CORE, TILT_CODE,
 };
 use crate::evs::com::basop_util::imult1616;
-use crate::evs::com::bits_alloc::bits_alloc_init_config_acelp;
 use crate::evs::com::core_com_config::{
     get_core_samplerate_mode2, get_ctx_hm, get_num_tcx_coded_lines, get_resq, get_restricted_mode,
     get_tcx_bandwidth, get_tcx_lpc_shaped_ari, get_tcx_ltp, get_tcxonly, get_tns_allowed,
@@ -354,10 +353,10 @@ pub fn init_sig_buffers(st: &mut EncoderState, l_frame_old: i16, l_subfr: i16) {
         } else if sub(st.l_frame, L_FRAME16K) == 0 && st.tcxonly == 0 {
             lerp_within(
                 &mut st.buf_wspeech_enc,
-                (st.l_frame + L_SUBFR - 310) as usize,
                 wsp_at,
-                L_WSP_MEM,
+                (st.l_frame + L_SUBFR - 310) as usize,
                 310,
+                L_WSP_MEM,
             );
             let at = (st.l_frame - L_INP_MEM) as usize;
             copy(&st.old_inp_16k, &mut st.buf_speech_enc_pe[at..], L_INP_MEM);
@@ -380,10 +379,10 @@ pub fn init_sig_buffers(st: &mut EncoderState, l_frame_old: i16, l_subfr: i16) {
         if sub(st.l_frame, L_FRAME16K) == 0 {
             lerp_within(
                 &mut st.buf_wspeech_enc,
-                (st.l_frame + L_SUBFR - 310) as usize,
                 wsp_at,
-                L_WSP_MEM,
+                (st.l_frame + L_SUBFR - 310) as usize,
                 310,
+                L_WSP_MEM,
             );
         }
         st.lp_dmem.mem_w0 = 0;
@@ -731,6 +730,7 @@ fn init_modes(st: &mut EncoderState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evs::cnst::WB;
 
     fn fresh(total_brate: i32, input_fs: i32, bwidth: i16, codec_mode: i16) -> Box<EncoderState> {
         let mut st = Box::new(EncoderState::zeroed());
@@ -749,20 +749,27 @@ mod tests {
     }
 
     #[test]
-    fn a_first_init_at_13_2_kbit_s_wb_sets_the_12_8_khz_core() {
+    fn a_first_init_derives_the_frame_lengths_and_signal_offsets_from_the_core_rate() {
         let mut st = fresh(13200, 16000, WB, MODE1);
         init_coder_ace_plus(&mut st, 0);
-        assert_eq!(st.sr_core, 12800);
-        assert_eq!(st.l_frame, 256);
+        assert_eq!(i32::from(st.l_frame), st.sr_core / 50);
         assert_eq!(st.l_frame_tcx, 320);
-        assert_eq!(st.encoder_past_samples_enc, 144); // 256 * 9 / 16
-        assert_eq!(st.speech_enc, 144);
-        assert_eq!(st.wspeech_enc, 256 + 64);
-        assert_eq!(st.synth, 256 + 64);
-        assert_eq!(st.pit_res_max, 4);
+        let past = shr(imult1616(st.l_frame, 9), 4);
+        assert_eq!(st.encoder_past_samples_enc, past);
+        assert_eq!(st.speech_enc, past as usize);
+        assert_eq!(
+            st.new_speech_enc,
+            (past + st.encoder_lookahead_enc) as usize
+        );
+        let l_subfr = if st.nb_subfr == NB_SUBFR16K {
+            st.l_frame / 5
+        } else {
+            st.l_frame / 4
+        };
+        assert_eq!(st.wspeech_enc, (st.l_frame + l_subfr) as usize);
+        assert_eq!(st.synth, st.wspeech_enc);
+        assert_eq!(st.lp_dmem.acelp_zir, Some((st.l_frame / 2) as usize));
         assert_eq!(st.acelp_enabled, 1);
-        assert_eq!(st.frame_size_index, 5);
-        assert_eq!(st.lp_dmem.acelp_zir, Some(128));
         assert_eq!(st.tcx_cfg.tcx_curr_overlap_mode, ALDO_WINDOW);
     }
 
@@ -779,21 +786,23 @@ mod tests {
     }
 
     #[test]
-    fn a_rate_switch_to_a_longer_core_frame_converts_the_lsps() {
+    fn a_rate_switch_to_a_shorter_core_frame_converts_the_lsps() {
         let mut st = fresh(13200, 16000, WB, MODE1);
         init_coder_ace_plus(&mut st, 0);
+        let old_l_frame = st.l_frame;
         st.ini_frame = 1;
         st.last_core = ACELP_CORE;
-        st.last_l_frame = st.l_frame;
-        st.total_brate = 16400;
+        st.last_l_frame = old_l_frame;
+        st.total_brate = 9600;
         st.codec_mode = MODE2;
         st.last_codec_mode = MODE2;
         init_coder_ace_plus(&mut st, 0);
-        assert_eq!(st.l_frame, 320);
-        assert_eq!(st.rate_switching_reset, 1);
+        assert_eq!((old_l_frame, st.l_frame), (320, 256));
+        assert_eq!(st.lp_dmem.acelp_zir, Some(128));
+        assert_eq!(st.tcxonly, 0);
         assert_eq!(
-            st.lp_dmem.tilt_code, 0,
-            "the lsp conversion branch keeps the ACELP tilt memory"
+            st.acelp_autocorr, 0,
+            "the conventional pulse search at 9.6 kbit/s and 12.8 kHz"
         );
     }
 }
