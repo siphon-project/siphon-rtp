@@ -10,6 +10,7 @@
 //! set ([`super::Leg::all_endpoint_ids`]), which is what frees them with the call, keeps them in the
 //! media-timeout sweep's liveness reading, and carries them through a re-offer unchanged.
 
+use super::LegBind;
 use std::net::{IpAddr, SocketAddr};
 
 use siphon_rtp_datapath::{AddressFamily, Datapath, Endpoint, FlowAction};
@@ -141,10 +142,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         profile: &ProfileFlags,
         offer: &str,
-        families: (
-            (AddressFamily, Option<IpAddr>),
-            (AddressFamily, Option<IpAddr>),
-        ),
+        families: ((AddressFamily, LegBind), (AddressFamily, LegBind)),
         endpoints: &mut Vec<Endpoint>,
     ) -> OfferFloor {
         let ((near_family, near_bind), (far_family, far_bind)) = families;
@@ -186,11 +184,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     /// One redirected floor endpoint, or `None` (logged) when the datapath cannot give one.
-    async fn alloc_floor_endpoint(
-        &self,
-        family: AddressFamily,
-        bind: Option<IpAddr>,
-    ) -> Option<Endpoint> {
+    async fn alloc_floor_endpoint(&self, family: AddressFamily, bind: LegBind) -> Option<Endpoint> {
         let endpoint = match self.alloc_endpoints(1, family, bind).await {
             Ok(mut allocated) => allocated.remove(0),
             Err(reason) => {
@@ -217,7 +211,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         offer: &str,
         profile: &ProfileFlags,
         family: AddressFamily,
-        bind: Option<IpAddr>,
+        bind: LegBind,
         endpoints: &mut Vec<Endpoint>,
     ) -> Option<(Endpoint, SocketAddr, ControlFormat)> {
         let offered = sdp::parse_floor(offer, profile.control_formats())?;

@@ -13,7 +13,9 @@
 //! - [`FlowAction::Redirect`] pushes the datagram onto the [`RxPacket`] stream for a userspace
 //!   actor (the SRTP/decode/WS slow path).
 //! - [`FlowAction::Drop`] discards it (e.g. a blocked or held leg).
-#![forbid(unsafe_code)]
+// Denied, not forbidden: the relay reactor's level-triggered epoll (`udp/epoll.rs`) has no safe
+// binding, and that one module opts back in with every unsafe call carrying its SAFETY argument.
+#![deny(unsafe_code)]
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -22,6 +24,7 @@ use bytes::Bytes;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 pub mod dscp;
+pub mod pktinfo;
 pub mod udp;
 mod udp_relay;
 
@@ -393,6 +396,31 @@ pub enum StunCheckOutcome {
 #[must_use]
 pub fn nomination_supersedes(current: Option<u32>, candidate: u32) -> bool {
     current.is_none_or(|selected| candidate >= selected)
+}
+
+/// Record a nomination of PRIORITY `candidate` in `nominated` when it [`nomination_supersedes`] the one
+/// held for `endpoint`, and say whether it did, so the caller moves the path only for the pair that wins
+/// (RFC 8445 §8.1.1). The same decision the responder takes on a nominating check, for the engine to
+/// take when it adopts a source on the strength of one.
+#[must_use]
+pub fn record_nomination(
+    nominated: &dashmap::DashMap<EndpointId, u32>,
+    endpoint: EndpointId,
+    candidate: u32,
+) -> bool {
+    match nominated.entry(endpoint) {
+        dashmap::mapref::entry::Entry::Occupied(mut held) => {
+            let supersedes = nomination_supersedes(Some(*held.get()), candidate);
+            if supersedes {
+                held.insert(candidate);
+            }
+            supersedes
+        }
+        dashmap::mapref::entry::Entry::Vacant(vacant) => {
+            vacant.insert(candidate);
+            true
+        }
+    }
 }
 
 /// The ice-lite STUN responder (RFC 8445 §7.3, RFC 5389), as a pure function of the datagram and the
@@ -791,6 +819,16 @@ pub trait Datapath: Send + Sync {
     /// Default: no-op, for a backend with no ICE support at all.
     fn adopt_source(&self, _endpoint: EndpointId, _source: SocketAddr) {}
 
+    /// Adopt `source` on the strength of a nomination of PRIORITY `priority` that the engine
+    /// authenticated itself (an ice-lite leg's check answered before its answer, RFC 8445 §7.3.1.5).
+    /// It is recorded as the responder records one, so a delayed nomination of a lower priority from
+    /// another candidate does not move the path afterwards (§8.1.1), and a lower one than an
+    /// established nomination adopts nothing. Default: [`adopt_source`](Self::adopt_source), for a
+    /// backend that keeps no nomination state.
+    fn adopt_nominated_source(&self, endpoint: EndpointId, source: SocketAddr, _priority: u32) {
+        self.adopt_source(endpoint, source);
+    }
+
     /// Follow the source ICE validates for `endpoint`: the push side of
     /// [`ice_validated_source`](Self::ice_validated_source), for a consumer that owns a leg's egress
     /// in userspace and has to aim it at the valid pair without polling. RFC 8445 §12.1.1: a lite
@@ -1133,6 +1171,37 @@ mod tests {
             panic!("a valid check must be answered");
         };
         assert_eq!(nomination, None, "PRIORITY alone is not a nomination");
+    }
+
+    #[test]
+    fn responder_ignores_a_use_candidate_spliced_after_message_integrity() {
+        // RFC 8489 §14.5: a captured plain consent check with USE-CANDIDATE and PRIORITY appended
+        // after MESSAGE-INTEGRITY still passes the HMAC, but must not nominate (RTPBleed class).
+        let config = responder_config();
+        let mut forged =
+            siphon_rtp_stun::MessageBuilder::new(siphon_rtp_stun::BINDING_REQUEST, &[4u8; 12])
+                .attribute(
+                    0x0006,
+                    format!("{}:peerUfrag", config.local_ufrag).as_bytes(),
+                )
+                .finish(Some(config.local_pwd.as_bytes()), false);
+        forged.extend_from_slice(&[0x00, 0x24, 0x00, 0x04, 0xFF, 0xFF, 0xFF, 0xFF]);
+        forged.extend_from_slice(&[0x00, 0x25, 0x00, 0x00]);
+        let length = (forged.len() - 20) as u16;
+        forged[2..4].copy_from_slice(&length.to_be_bytes());
+        assert!(siphon_rtp_stun::verify_message_integrity(
+            &forged,
+            config.local_pwd.as_bytes()
+        ));
+        let StunCheckOutcome::Respond { nomination, .. } =
+            respond_to_stun_check(&forged, &config, responder_peer())
+        else {
+            panic!("the authenticated part of the check is still answered");
+        };
+        assert_eq!(
+            nomination, None,
+            "unauthenticated USE-CANDIDATE nominates nothing"
+        );
     }
 
     #[test]

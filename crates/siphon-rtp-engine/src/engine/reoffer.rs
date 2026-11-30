@@ -11,9 +11,9 @@ use crate::ice::{self, IceCredentials};
 use crate::sdp::{self, TextRewrite};
 
 use super::negotiate::{
-    answer_ice_rewrite, dtls_directive, far_security, filter_component, ice_directive,
-    ice_tie_breaker, near_security, offer_ice_rewrite, offered_dtls_setup, parse_codec_flags,
-    peer_ice_credentials, same_codec, CodecPresentation, IceDirective, LegPresentation,
+    dtls_directive, far_security, filter_component, ice_directive, ice_tie_breaker, near_security,
+    offered_dtls_setup, parse_codec_flags, peer_ice_credentials, same_codec, CodecPresentation,
+    IceDirective, LegPresentation,
 };
 use super::{error_result, unknown_call, Call, ClientId, Engine, Leg, Party};
 
@@ -97,6 +97,28 @@ impl ReofferState {
     }
 }
 
+/// The refusal of a re-offer that no longer lists the codec its party negotiated, or `None`.
+fn dropped_codec_refusal(
+    state: &ReofferState,
+    reoffered: &[siphon_rtp_codec::factory::CodecSpec],
+) -> Option<CmdResult> {
+    let previous = state.previous_codec.as_ref()?;
+    (!reoffered.is_empty()
+        && !reoffered
+            .iter()
+            .any(|offered| same_codec(offered, previous)))
+    .then(|| CmdResult::Error {
+        reason: format!(
+            "re-offer drops the negotiated codec ({} → {}); not supported on a live call — \
+                 replace it with a fresh offer instead",
+            previous.encoding_name,
+            reoffered
+                .first()
+                .map_or("none", |offered| offered.encoding_name.as_str()),
+        ),
+    })
+}
+
 /// Why a re-offer from B cannot be taken on a secure far leg, or `None` when it keeps the leg keyed
 /// the way it is keyed. The answer that completes the exchange re-presents the engine's own key or
 /// fingerprint and re-keys the leg from B's SDP, so B must still offer something that answer can
@@ -136,6 +158,15 @@ fn far_reoffer_security_refusal(state: &ReofferState, info: &sdp::MediaInfo) -> 
 /// bridge keys (RFC 5764 §3). Anything else would bridge A in the clear or leave the bridge with no
 /// certificate to verify.
 fn near_reoffer_security_refusal(state: &ReofferState, info: &sdp::MediaInfo) -> Option<String> {
+    // An SDES-keyed A must restate a key the answer can echo (RFC 4568 §5.1.2).
+    if state.near_local_crypto.is_some() && !(info.secure && !info.dtls && !info.crypto.is_empty())
+    {
+        return Some(
+            "the caller's leg is SDES-SRTP (RFC 4568) and A's re-offer carries no usable a=crypto; \
+             not supported on a live call"
+                .to_string(),
+        );
+    }
     (state.near_dtls.is_some() && !(info.dtls && info.fingerprint.is_some() && info.rtcp_mux)).then(
         || {
             "the caller's DTLS-SRTP leg (RFC 5764) is terminated by the engine, and A's re-offer does \
@@ -144,6 +175,72 @@ fn near_reoffer_security_refusal(state: &ReofferState, info: &sdp::MediaInfo) ->
                 .to_string()
         },
     )
+}
+
+/// A's SDES keying as a re-offer from A restates it, as `(the engine's key toward A, A's key)`, or
+/// `None` when A's leg is not SDES-keyed here or the re-offer carries no usable line. The first
+/// keyable `a=crypto` is the one accepted; the answer to it echoes that line's tag and suite
+/// (RFC 4568 §5.1.2), and the engine's own key is restated rather than re-minted unless the suite
+/// moved, since a re-offer restates the session (RFC 3264 §8). The key material is what the leg's
+/// contexts follow (`SecureLeg::adopt`): the same keys under another tag keep them.
+fn near_sdes_after_reoffer(
+    state: &ReofferState,
+    info: &sdp::MediaInfo,
+) -> Result<Option<(CryptoAttribute, CryptoAttribute)>, siphon_rtp_srtp::sdes::SdesError> {
+    let (Party::Near, Some(local), Some(accepted)) = (
+        state.party,
+        state.near_local_crypto,
+        info.crypto.first().copied(),
+    ) else {
+        return Ok(None);
+    };
+    let answering = if local.suite == accepted.suite {
+        CryptoAttribute {
+            tag: accepted.tag,
+            ..local
+        }
+    } else {
+        CryptoAttribute::answer_to(&accepted)?
+    };
+    Ok(Some((answering, accepted)))
+}
+
+impl Call {
+    /// Record A's keying as [`near_sdes_after_reoffer`] settled it.
+    fn record_near_sdes(&mut self, keys: Option<(CryptoAttribute, CryptoAttribute)>) {
+        if let Some((local, remote)) = keys {
+            self.near_local_crypto = Some(local);
+            self.near_remote_crypto = Some(remote);
+        }
+    }
+
+    /// Record A's keying from its answer to a re-offer from B: the line it accepted is the key it now
+    /// sends under (RFC 4568 §5.1.2). The engine's own key toward A is the one that re-offer carried,
+    /// so only A's side changes. Without a usable line the answer is refused earlier
+    /// (`near_answer_keying_refusal`), so a stale key is never kept.
+    pub(super) fn record_near_answer_crypto(&mut self, answered: &sdp::MediaInfo) {
+        if self.near_local_crypto.is_some() {
+            if let Some(accepted) = answered.crypto.first() {
+                self.near_remote_crypto = Some(*accepted);
+            }
+        }
+    }
+}
+
+/// Why A's answer to a re-offer from B cannot be taken on an SDES-keyed near leg, or `None`: the
+/// answer must still carry a keyable `a=crypto` (RFC 4568 §5.1.2), or the engine would go on
+/// decrypting A under a key A has dropped, or bridge A in the clear.
+pub(super) fn near_answer_keying_refusal(
+    near_local_crypto: Option<CryptoAttribute>,
+    answered: &sdp::MediaInfo,
+) -> Option<String> {
+    (near_local_crypto.is_some()
+        && !(answered.secure && !answered.dtls && !answered.crypto.is_empty()))
+    .then(|| {
+        "the caller's leg is SDES-SRTP (RFC 4568) and its answer carries no usable a=crypto; \
+             not supported on a live call"
+            .to_string()
+    })
 }
 
 /// Why this re-offer cannot be taken on the re-offering party's secure leg, or `None`: B's re-offer
@@ -323,23 +420,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // order on every re-INVITE (RFC 3264 §8 — a re-offer restates the whole session), and holding
         // it to its first entry would reject a re-offer that renegotiates nothing.
         let reoffered_codecs = info.audio_codecs();
-        if let Some(previous) = state.previous_codec.as_ref() {
-            if !reoffered_codecs.is_empty()
-                && !reoffered_codecs
-                    .iter()
-                    .any(|offered| same_codec(offered, previous))
-            {
-                return CmdResult::Error {
-                    reason: format!(
-                        "re-offer drops the negotiated codec ({} → {}); not supported on a live \
-                         call — replace it with a fresh offer instead",
-                        previous.encoding_name,
-                        reoffered_codecs
-                            .first()
-                            .map_or("none", |offered| offered.encoding_name.as_str()),
-                    ),
-                };
-            }
+        if let Some(refusal) = dropped_codec_refusal(&state, &reoffered_codecs) {
+            return refusal;
         }
         // A secure far leg stays secure: B's re-offer must keep keying it the way it is keyed, or the
         // engine would have to bridge B in the clear or invent keying it cannot answer with — never
@@ -353,6 +435,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             };
         }
 
+        let near_sdes = match near_sdes_after_reoffer(&state, &info) {
+            Ok(keys) => keys,
+            Err(error) => return error_result("generate SDES key", &error),
+        };
         // B's leg carries no ICE once `ice: remove` took it off: at offer, and kept so a re-offer
         // presents B's leg as B last saw it, or by this re-offer toward B restating the directive. A's
         // own leg keeps the engine's ICE either way (RFC 8839 §4.2.5).
@@ -412,7 +498,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             ice_creds.as_ref(),
             new_remote_ice.as_ref(),
         ) {
-            if ice_restart && !info.candidates.is_empty() {
+            // A restart always replaces the agent, with or without candidates (RFC 8839 §4.4.1.1): a
+            // candidate-less one starts a fresh wait (RFC 8838), not the old exchange's deadline.
+            if ice_restart {
                 let config = IceConfig {
                     local_ufrag: creds.ufrag.clone(),
                     local_pwd: creds.pwd.clone(),
@@ -421,11 +509,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     let Some(local_addr) = self.endpoint_address(endpoint) else {
                         continue;
                     };
-                    let component = if endpoint == offering_leg.rtp.id {
-                        1
-                    } else {
-                        2
-                    };
+                    // RFC 5245 §4.1.2.1 component id: 1 = RTP, 2 = RTCP.
+                    let component = 1 + u16::from(endpoint != offering_leg.rtp.id);
                     let agent_config = siphon_rtp_ice::agent::AgentConfig::new(
                         siphon_rtp_ice::agent::Credentials::new(
                             creds.ufrag.clone(),
@@ -443,7 +528,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     .with_candidates(
                         filter_component(&offering_candidates, component),
                         filter_component(&info.candidates, component),
-                    );
+                    )
+                    .awaiting_candidates(info.candidates.is_empty());
                     self.datapath.set_ice_agent(
                         endpoint,
                         config.clone(),
@@ -474,6 +560,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         call.near_offered_codecs = reoffered_codecs;
                         call.near_offered_telephone_events = info.telephone_events();
                     }
+                    call.record_near_sdes(near_sdes);
                     call.near_remote_ice = new_remote_ice;
                     call.near_remote_candidates = info.candidates.clone();
                     call.near_peer_is_lite = info.ice_lite;
@@ -511,6 +598,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }
             }
             call.ice = ice_creds.clone();
+            // A far leg still awaiting its first answer answers early checks under the credentials
+            // the offer advertised (`arm_early_ice`): when they rotate, so do those, and what the old
+            // pair authenticated is forgotten.
+            if let (Some(creds), Some(far)) = (ice_creds.as_ref(), call.far.as_ref()) {
+                for endpoint in far.endpoint_ids() {
+                    self.early_ice
+                        .rekey_early(endpoint, &creds.ufrag, &creds.pwd);
+                }
+            }
             // Kept for the answer that completes this exchange, which must not arm B's leg either.
             call.far_ice_removed = far_ice_removed;
             // Both legs' candidates, as now advertised or about to be: the presented leg's are what its
@@ -573,7 +669,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     engine: presented_media,
                     image: presented_leg.image_rewrite(info.image.is_some()),
                     floor: presented_leg.floor_rewrite(floor_fmtp),
-                    ice: offer_ice_rewrite(
+                    ice: self.offer_ice_presentation(
                         ice_creds.as_ref(),
                         &presented_candidates,
                         ice_mismatch,
@@ -619,7 +715,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     engine: presented_media,
                     image: presented_leg.image_rewrite(info.image.is_some()),
                     floor: presented_leg.floor_rewrite(floor_fmtp),
-                    ice: answer_ice_rewrite(ice_creds.as_ref(), &presented_candidates),
+                    ice: self.answer_ice_presentation(ice_creds.as_ref(), &presented_candidates),
                     security: near_security(
                         state.near_local_crypto,
                         // A terminated DTLS offerer is offered the engine's own fingerprint again

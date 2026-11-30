@@ -347,6 +347,11 @@ function restCredentials(secret) {
 // An engine of its own for the relay scenario: a full ICE agent (a lite one advertises host candidates
 // only), the built-in TURN server on loopback, and the engine's TURN client pointed at it. Peers of the
 // relay are on this host's private network, which the server refuses unless told otherwise.
+//
+// Both ends are relayed through the same server here (the engine's own TURN client allocates on it), so
+// each peer of the relay is another allocation's relayed address, not the engine's own media: a
+// general-purpose relay, which is `denylist` mode. The default `own-media` mode refuses that by design
+// (RFC 8656 §21); its own coverage is crates/siphon-rtp-engine/tests/turn_peer_modes.rs.
 async function startRelayEngine(address) {
   const secret = crypto.randomBytes(16).toString("hex");
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "floor-turn-"));
@@ -360,6 +365,7 @@ async function startRelayEngine(address) {
     [
       "--ice-full",
       "--turn-udp", turnAddress,
+      "--turn-peers", "denylist",
       "--turn-permit-private-peers",
       "--turn-client", `turn:${turnAddress}`,
       "--turn-client-secret-file", secretFile,

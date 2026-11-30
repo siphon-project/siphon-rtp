@@ -220,6 +220,29 @@ Only **accept** (and only latch from) media whose source matches the address lea
 - **Effect on A1:** with `SignalledOnly`, a blind attacker must *also* spoof the signalled source IP
   to land a packet — collapses the off-path attack for non-NAT and full-cone-NAT peers.
 
+- **An engine offer has no signalled source until its answer (`offer_local`).** The engine binds the
+  leg and writes the offer (RFC 3264 §5) before the caller has said where it sends from, so there is
+  nothing to gate on. Until the answer the call is *pending* and holds its endpoints and nothing
+  else: the endpoints carry the `Drop` flow, and no pipeline, bridge, DTLS driver or ICE agent is
+  registered. A datagram from anywhere is dropped (never forwarded into the void, never latched),
+  and nothing is sent. Gathering against a STUN server leaves the datapath's ICE-lite responder on
+  the endpoint, which would latch the source of an authenticated nominating check and stamp the call
+  alive; the engine therefore clears the endpoint's datapath ICE state as soon as gathering ends, so
+  a holder of the offered credentials can neither latch before the answer nor keep the call out of
+  the setup reap. The full agent is armed from the answer's credentials, and an answer without ICE
+  (RFC 8839 §5.1) leaves no ICE state behind to gate the legitimate caller. The answer is validated
+  against the offer first (the RFC 3264 §6.1 codec, the offered transport, the SDES line by tag and suite, the DTLS fingerprint and `a=setup`
+  role, ICE credentials with candidates) and a refused answer leaves the call pending, so a spoofed
+  or malformed answer cannot open a path, and an answer consumes only the exact offer it was
+  validated against (`offer-local-superseded` otherwise), so a call-id deleted and offered again
+  meanwhile is never completed with the old validation. Only then is the gate drawn: on the address the answer
+  signalled, with the same `received-from`, `subnet-source` and `symmetric` postures as every other
+  leg, or on the pair ICE selects (Layer 4) with DTLS or SDES keying the path (Layer 5). The
+  answering source is the controller's, so the engine trusts it as it trusts an `answer_local`
+  offer. A repeated answer is refused (`offer-local-already-answered`), so a second SDP cannot move
+  the gate of a live call; only a re-answer through `answer_local`, which replaces the call on fresh
+  ports, can.
+
 ### Layer 3 — Sticky, SSRC-consistent latch (the NAT-rebind vs hijack reconciliation)
 Replace the permanent `or_insert` with a lifecycle that follows a real rebind but resists a spray.
 
@@ -309,6 +332,10 @@ Latch state machine, per direction:
 ### Layer 4 — ICE supersedes blind latching where offered
 When SDP carries ICE, **connectivity checks replace latching** as the address-learning mechanism.
 
+The STUN parser ignores every attribute after `MESSAGE-INTEGRITY` except `MESSAGE-INTEGRITY-SHA256` and
+`FINGERPRINT`, and everything after `FINGERPRINT` (RFC 8489 §14.5, §14.7): the HMAC covers only the
+bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check can never nominate.
+
 > **Status (responder landed):** the **STUN codec** (`siphon-rtp-stun` — pure Rust, hand-rolled
 > SHA-1 / HMAC / CRC-32, validated against the SHA-1, HMAC (RFC 2202), and CRC-32 known-answer
 > vectors) **plus the datapath connectivity-check responder**: on an ICE endpoint
@@ -320,7 +347,13 @@ When SDP carries ICE, **connectivity checks replace latching** as the address-le
 > mints credentials from the OS CSPRNG, and at offer/answer the engine re-originates ICE as
 > **ICE-lite** — advertising `a=ice-lite` + its own ufrag/pwd + a host candidate and calling
 > `set_ice` on the ICE legs, which then answer checks and adopt the nominated source; end-to-end
-> tested. **Consent freshness (RFC 7675) is now wired and runnable** — see the bullet below.
+> tested. **`a=ice-lite` is only ever advertised for a leg the lite responder serves**
+> (RFC 8445 §5.1.1, RFC 8839 §5.3): under `--ice-full` the engine writes the same credentials and
+> candidates without it, because a peer that reads `a=ice-lite` takes the controlling role against a
+> "lite" engine (§6.1.1) and the full agent, controlling as the offerer, then contends with it for the
+> role. The emitters take the fact as data (`IceAdvertisement::lite`, `WebrtcOffer::lite`) from
+> `Engine::advertises_ice_lite`, and a full-agent seat the engine offered to controls
+> (`arm_seat_ice`). **Consent freshness (RFC 7675) is now wired and runnable** — see the bullet below.
 > **Candidate gathering (RFC 8445 §5.1.1) is wired**: the advertised candidate list is gathered per
 > leg and per component rather than being one hardcoded host line — host always, plus a
 > server-reflexive candidate per `--stun-server` that answers. **The full RFC 8445 agent is wired too**
@@ -415,6 +448,39 @@ When SDP carries ICE, **connectivity checks replace latching** as the address-le
   - **Enforcement:** `siphon-rtp-ice/src/{checklist,agent}.rs` (the pure state machine),
     `ice/driver.rs` `AgentSupervisor` + `Engine::drive_ice_agents` (its I/O), `IceAgentMode` and
     `adopt_source` in `datapath`.
+- **Checks before the answer are answered; they neither latch nor keep a call alive (RFC 8445 §7.3).**
+  An offer that presents ICE to the far party arms the far endpoints with the credentials it
+  advertised, because the party checks as soon as it holds the offer and the check is authenticated
+  with the engine's own password, which the engine already has. The phase is respond-only, under
+  ice-lite and `--ice-full` alike: the datapath runs the endpoint forward-only (it adopts nothing and
+  stamps nothing) and hands the STUN to `AgentSupervisor::arm_early`, driven on the same sub-second
+  tick as the agents (`drive_ice_agents`, which the daemon runs without `--ice-full` too). It answers
+  an authenticated check (success with XOR-MAPPED-ADDRESS, or 487 to a peer claiming the engine's
+  role, §6.1.1) and remembers the source with the peer ufrag the check claimed. It never latches a
+  source, never nominates and never counts as activity, so an unanswered call still meets its setup
+  timeout, and a holder of the offered credentials gains nothing before the answer (`offer_local`
+  clears its ICE state for the same reason). The endpoint keeps the pre-answer `Drop` flow, a Binding
+  response installs nothing, and a check that does not authenticate is neither answered nor
+  remembered. Memory is one entry per source, at most 16 sources: a later check of the same source
+  and session (same claimed peer ufrag, same engine credentials) only refreshes it, keeping a
+  nomination and the highest nominating PRIORITY, since a controlling agent keeps checking a
+  nominated pair without nominating it again; a check of another session replaces it.
+  Each entry is stamped with the engine credentials it was authenticated under. A re-offer before
+  the first answer can rotate them: the far endpoints are re-keyed (what the old pair authenticated is
+  forgotten) and at the answer only checks stamped with the credentials in force count.
+  At the answer only checks that claimed the answer's ufrag count; any other session's are dropped.
+  Under `--ice-full` `register` inserts the agent first and then removes the early entry, so a check
+  dequeued meanwhile is the agent's, and replays what was held: each source is in the checklist with a
+  triggered check queued (§7.3.1.3, §7.3.1.4). Under ice-lite the answer adopts the nominating source
+  with the highest priority among them (§7.3.1.5, §8.1.1) through `Datapath::adopt_nominated_source`,
+  which records that priority as the responder records a nomination, so a delayed lower-priority one
+  from another candidate cannot move the path afterwards. An answer without ICE adopts nothing
+  and clears the endpoints, so the answered address, not an earlier port, carries media. Teardown
+  removes the state. Not covered: the XDP backend adopts that early nomination without recording its priority (its
+  `adopt_nominated_source` is the default, `adopt_source`), so there a delayed lower-priority nomination
+  can still move the path; the new credentials of an ICE restart toward the presented party,
+  and a WebRTC seat offer, are armed at their answer.
+  Enforcement: `engine/early_ice.rs`, `ice/driver.rs`, `arm_answer_ice` in `engine/install.rs`.
 - **No blind pre-check latch on a plaintext-RTP + ICE relay leg.** On the `Forward` fast path an ICE
   endpoint's media is gated to the STUN-validated latch: the connectivity-check responder
   (`handle_stun`) is the **only** writer of an ICE endpoint's latch, so media arriving *before* any
@@ -542,9 +608,9 @@ When SDP carries ICE, **connectivity checks replace latching** as the address-le
     still covers a leg that never comes up). A *media* latch on a non-ICE endpoint is never reported
     as validated — only an authenticated check moves that source.
   - **Off by default, deliberately.** RFC 7675 §4 states that an ICE-lite agent does not generate
-    consent checks, only responds to them, and `a=ice-lite` is what the engine advertises today.
-    Initiating them while claiming lite is a deviation, so it is an operator opt-in; the full-agent
-    work turns it on for legs that no longer claim lite.
+    consent checks, only responds to them, and `a=ice-lite` is what the engine advertises without
+    `--ice-full`. Initiating them while claiming lite is a deviation, so it is an operator opt-in;
+    under `--ice-full` the legs no longer claim lite.
   - **Backend support.** Both datapaths implement the seam — the UDP one in its `recv_loop` (`Inner::receive`), the XDP
     one in the datapath thread's ICE demux, on STUN the kernel redirects up for exactly this purpose.
     A backend that did not would take the defaulted `set_ice_agent`, which **logs a warning per
@@ -634,7 +700,7 @@ is wrong, and encryption defeats A2 eavesdrop.
 > any crypto, exactly as on the far-leg bridge, except that an ICE-gated caller's endpoint runs that
 > filter open and leaves the discrimination to the datapath's layer-4 gate (see the source gate below).
 > The handshake, and the records and SRTP toward the caller, go to the pair ICE selected (nominated) rather than
-> to the caller's `c=`. A secure far leg, a caller that does not multiplex
+> to the caller's `c=`. A DTLS far leg (a second association), a caller that does not multiplex
 > RTCP, and a call that needs the decoded audio are refused (`secure-offerer-unsupported`), and a
 > caller with no `a=fingerprint` is refused as unkeyable, rather than any of them being relayed in
 > the clear. A renegotiation from either party restates the caller's keying on `Call.near_dtls`: the
@@ -711,9 +777,57 @@ is wrong, and encryption defeats A2 eavesdrop.
 > reason the bridge does — seeding one and restarting the other leaves that party's ROC at 0 on every
 > re-INVITE, which its peer cannot verify (RFC 3711 §3.3.1).
 >
-> What is still refused is two keying *mechanisms* on one call (a DTLS party facing an SDES or DTLS
-> one), which needs a transcrypt between a handshake and a key; the refusal says that rather than
-> blaming the transcrypt.
+> **A DTLS-SRTP caller toward an SDES-SRTP callee is a transcrypt between a handshake and a key**
+> (`PipelineKind::DtlsOffererTranscrypt`, and `DtlsOffererTranscryptMedia` when the call needs the
+> decoded audio). A browser (RFC 5764, `UDP/TLS/RTP/SAVPF`) calling a desk phone that must stay on
+> `RTP/SAVP` (RFC 4568) is asked for with `transport_protocol: RTP/SAVP` on the offer. The engine is
+> the caller's DTLS peer exactly as for a plain callee, and the callee's SDES peer: it offers the
+> callee its **own** `a=crypto` (minted at the offer, never the caller's keying, which has none to
+> give) and answers the caller with its own fingerprint, so neither party's keying reaches the other.
+> The bridge's plain side carries the callee's `SecureLeg` (`DtlsBridge::set_plain_leg`, installed
+> after `register` and before the endpoints are redirected): what the caller sends is unprotected
+> under the handshake's keys and protected under the callee's key (RFC 3711 §3.1, §3.4), and the
+> reverse, both through the bridge's own scratch buffers, so the second transform allocates nothing.
+> The plaintext between the two transforms is the only plaintext the call has, and it is what an X3
+> tap, a tee or a recording reads. Every refusal the bridge makes on a plain peer holds here: nothing
+> crosses in either direction until the handshake has keyed the caller (never plaintext, and never
+> SDES-protected media toward an unkeyed caller), a callee packet that fails SRTP authentication or
+> replay (RFC 3711 §3.3.2) is dropped before the DTLS protect and counted as a failed unprotect, and
+> both endpoints re-enforce `bridge_source_filter` before any crypto. The callee's separate RTCP
+> port, when it declines `a=rtcp-mux`, rides the plain side as SRTCP under the callee's key
+> (RFC 5761 §5.1.1). A renegotiation keeps the DTLS association as before (RFC 8842 §5.5), and keeps
+> the callee's SDES leg across it: an answer that repeats the callee's keys keeps the live leg and its
+> send window, a changed key is replaced in place with the stream's rollover carried over (RFC 3711
+> §3.3.1, §9.1), and a changed fingerprint runs a new handshake under the same SDES leg. The transcode
+> twin holds the callee's leg in the media actor from the start and the caller's once the handshake
+> delivers it; both directions are pending until then, and the callee's separate RTCP port is relayed
+> by the actor (callee's SRTCP opened and sealed for the caller, caller's multiplexed RTCP sent to
+> the port). **Bundled video is declined** on such a call (audio only), a **hold or split** and a
+> **conference seat** are refused with `secure-transcrypt-hold-unsupported` and
+> `secure-transcrypt-seat-unsupported` until the bridge can move both keyings, and `checkpoint`
+> refuses it like every DTLS kind. A re-answer that would move a live call between the bridge and its
+> transcode twin (say, `noise_suppression` named on the answer) is refused before anything changes with
+> `secure-transcrypt-renegotiation-unsupported`: the kept association's flows and the callee's SDES leg
+> cannot yet move together. What is still refused is a DTLS caller toward a DTLS callee (two
+> associations), `secure-offerer-unsupported`.
+>
+> **An SDES-SRTP caller toward a DTLS-SRTP callee is the mirror** (`PipelineKind::DtlsTranscrypt`, and
+> `DtlsTranscryptMedia` when the call needs the decoded audio), asked for with `transport_protocol:
+> UDP/TLS/RTP/SAVPF` on an `RTP/SAVP` offer. The engine answers the caller's `a=crypto` with its own key
+> (it never echoes the caller's) and offers the callee DTLS-SRTP with its own fingerprint and
+> `a=setup:actpass`, so neither keying reaches the other party; the callee's association is
+> terminated on the bridge's secure side and its role comes from the callee's answer. It is the same
+> bridge as above with the sides swapped: the caller's SDES leg sits on the plain side
+> (`DtlsBridge::set_plain_leg`) and is shared by the plain RTP flow and the caller's separate RTCP
+> flow, so a caller that does not multiplex RTCP is carried (RFC 5761 §5.1.1), in the bridge and in
+> the transcode twin alike. Everything above holds unchanged: nothing crosses before the callee's
+> handshake has keyed it, a packet that fails SRTP authentication or replay is dropped before the
+> DTLS protect, a re-answer repeating the caller's key keeps its leg and rollover (RFC 3711 §3.3.1),
+> a changed fingerprint runs a new handshake under the same SDES leg, and the callee behind ICE is
+> held until a validated source exists (RFC 8445 §12.1.1). Bundled video is declined, a hold, split or
+> seat is refused (`secure-transcrypt-hold-unsupported`, `secure-transcrypt-seat-unsupported`), and a
+> re-answer that would move a live call between the bridge and its twin is refused before anything
+> changes, on the reversed exchange too (`secure-transcrypt-renegotiation-unsupported`).
 
 - **Source gate on the bridge path (RTPBleed, restated for `Redirect`).** The SRTP bridge runs on the
   `FlowAction::Redirect` slow path, which **bypasses** the datapath's Forward-path layer-2 gate. The
@@ -992,6 +1106,184 @@ is the same shape SDES secure-transcode (`SrtpMedia`) already had; DTLS now join
     `a_conference_leave_retires_the_seats_dtls_bridge` and
     `reaping_an_idle_conference_seat_retires_its_dtls_bridge`.
 
+### Layer 5d-ii — Holding a crypto-bridged call in the decoding actor, and releasing it
+
+> **Status (landed — `PromotionReason::WsSplit`, no control verb yet):** a call on a crypto bridge
+> (`Srtp`, `SrtpOfferer`, `SrtpTranscrypt`, `Dtls`, `DtlsOfferer`; not yet `DtlsOffererTranscrypt`,
+> which is refused with `secure-transcrypt-hold-unsupported`) can be moved at runtime into the
+> decoding `MediaCall` actor and moved back, **with no re-INVITE and no rebuilt crypto state**. It is
+> the foundation a split bridge (both legs to one stereo stream) stands on; this change adds no wire
+> verb, only the engine's `hold_in_userspace(WsSplit, Processing)` and `release_userspace_hold`.
+> Code: `engine/promote/secure_hold.rs`, `srtp_bridge/hold.rs`, `dtls_bridge/hold.rs`,
+> `media_pipeline/secure_hold.rs`, `egress_track.rs`.
+
+A bridge relays ciphertext it never decodes, so nothing that needs the audio can attach to such a call.
+Holding moves the two legs' media into an actor that decodes it. What changes owner, and what must not:
+
+| What | On hold | On release |
+|---|---|---|
+| The `SecureLeg`s (master key, per-SSRC rollover, replay window, SRTCP index) | the **same objects** go to the actor (SDES: the bridge flows' shared handles; DTLS: the leg moves out of the relaying flow, the bridge keeping a retained copy for a renegotiation) | the same objects go back (`surrender` hands them over, the flows are rebuilt around them) |
+| The DTLS association (handshake driver, retransmission answers, ICE destination watch) | never leaves the bridge; the secure flow becomes a *pipeline flow*, which keeps the RFC 7983 demux and hands media on still encrypted | the flow turns back into the relaying flow |
+| Each party's egress RTP stream | the actor continues the **SSRC** the bridge was sending, with `sequence + 1` and a timestamp advanced by the elapsed clock in whole frames (RFC 3550 §5.1) | the rebuilt flow numbers the peer's stream so it continues the actor's, by a constant sequence/timestamp offset for the rest of the call |
+| The taps a flow carried (X3, a tee's or a recording's plaintext tap) | the same senders move to the actor's direction | and back |
+
+**Why continuity, and not a new SSRC.** On an SRTP leg the receiver estimates the rollover counter
+from the sequence numbers of one SSRC (RFC 3711 §3.3.1). Continuing the SSRC with a contiguous sequence
+keeps that estimate right; a restarted sequence under the same SSRC would make every packet past it
+fail authentication at the receiver. A *different* SSRC is legitimate (RFC 3550 §8.2) and is what the
+plain `Passthrough` relay does, because a kernel `Forward` cannot renumber a stream: its actor sends
+under a fresh SSRC and the release returns the carrier's own, verbatim. The bridge flows record the
+position of what they forward (`EgressTrack`: one short mutex per packet, no allocation, proven by
+`tests/egress_track_zero_alloc.rs`) and are **sealed** when the hold takes them: a packet a flow had
+already begun forwarding is either recorded (and so included in the position the actor continues from)
+or refused, never sent twice. The offset applies only to the SSRC the actor was sending; any other SSRC
+is a new source and numbers itself.
+
+**No handler-less window (§4 layer 2), in either direction.** On hold the actor is registered **first**,
+inert (both directions gated until it has the final stream position, so it cannot emit under the
+wrong SSRC), and only then do the flows let go. On release it is mirrored: the bridge's flows are
+registered **first**, refusing everything (`EgressTrack::awaiting`) until they know where each stream
+stands; the dispatcher checks the bridge before the media registry, so the endpoints are never
+ownerless. Only then is the actor stopped, its final positions, gates, destinations and taps read, and
+the flows told, which starts them. If the actor cannot report (a wedged mailbox), the flows start under a
+**fresh random SSRC** per peer stream (peer sequence and timestamp kept) rather than leave the call
+without a media path: the actor sends on a clock of its own, so under the old SSRC it may be past the
+peer's numbering and resuming that numbering could reuse an SRTP index. A new SSRC is a new SRTP
+context at ROC 0 on both ends (RFC 3711 §3.2.1, §3.3.1) and a legitimate change (RFC 3550 §8.2). A DTLS key is taken out of its shared handle by swapping, never by unwrapping the
+`Arc`, so a straggling holder cannot make the release fail.
+
+**No index is ever used twice (RFC 3711 §3.3.1, §9.1) — by construction.** The sender context of every
+`SecureLeg` (`siphon-rtp-srtp`) keeps, per SSRC, the highest index it sent and a 64-wide bitmap below
+it (the §3.3.2 replay list applied outbound), and `protect` refuses with `SrtpError::IndexReused`
+anything already sent or older than the window; a reordered packet whose index was never sent still
+goes. It also refuses (`SequenceJump`, nothing recorded) a sequence number that a receiver would place
+in a rollover that never was: at rollover counter 0 an estimate below 0 would wrap to 2^32-1 and anchor
+the window there for good. It is one fixed-size record per SSRC (allocated when the SSRC first
+appears), it lives in the one leg every owner shares, and so it survives hold, release and re-offer
+without anyone cooperating. A re-offer that changes only the peer's key keeps the leg and its send
+window (`SecureLeg::rekey` replaces only the side whose key changed, carrying that side's counters). The
+SRTCP index never wraps either: used up (2^31), `protect` refuses (`IndexExhausted`) until a new key
+(§3.4, §9.2). Refusals are counted (`SecureLeg::reuse_refusals`) and logged at `error!` with their
+context. It is the safety net, never the way a stream is meant to behave: **a refusal must not become
+an outage**, so each flow that feeds an SRTP leg also numbers its stream correctly.
+
+- A flow records the **high-water** mark of each of its last eight SSRCs, committed only once the
+  packet was protected (a refused packet leaves no mark, and the stream that advanced least recently is
+  the one given up), keeps the position it was to resume until **its own** SSRC shows up, and after a
+  release refuses any packet of the continued SSRC from before the first it took over.
+- A **discontinuity** in what a plain peer sends (its sequence jumps back beyond reordering, or forward
+  by half the space or more, which a receiver reads as a jump back: a restart after a re-INVITE to
+  another media server, an SSRC reused after a gap) is renumbered: the flow carries on from its own
+  high-water mark + 1 with a timestamp moved on by the quiet in whole frames, for that stream epoch. A
+  translator may renumber a stream (RFC 3550 §7.1, §8.2). Normal loss and reordering keep the peer's
+  numbering verbatim, and the no-discontinuity path allocates nothing.
+- The record and the offset follow the flow across a re-registration for as long as its key is
+  unchanged.
+- **The SRTP sender is the authority on where a stream stands.** A stream the flow is not following
+  (its epoch given up, a restart renumbered earlier, a leg restored with its window closed) whose first
+  packet is at or below what the leg has sent under that SSRC is renumbered from the leg's position at
+  once, not from the peer's numbering, so a peer resuming below a restored mark is heard immediately; epochs that renumber are the last to be given up; and a packet
+  the sender refuses as a reused index or an unplaceable jump, far from where it stands, renumbers the
+  stream from the sender's position (a duplicate inside the send window is the window's to refuse).
+  The timestamp step is learned only from consecutive packets less than a second apart and may change
+  by a few frames at a time, so a suppressed silence is never mistaken for a frame.
+- **A renegotiation that repeats a key keeps the live leg** (a key is its master key and salt: an MKI
+  that alone changes only changes the MKI emitted; SDES audio, video, text, a decoded
+  call's re-answer): only a side whose key changed is re-keyed, in place, so the send window survives.
+  A leg that has to be rebuilt (an HA restore, a seat whose leg is still shared) closes every index at
+  or below the restored mark, so nothing sent before may be sent again under the same key (RFC 3711
+  §9.1).
+- A NACK is answered with **the datagram that was sent**, from a bounded, preallocated per-receiver
+  history keyed on the packet's extended index (rollover and sequence number, RFC 3711 §3.3.1)
+  (RFC 4585 §6.2.1); a packet that has left it is not answered, and the history is emptied when the
+  seat's key is replaced. The sender never encrypts a second time at an index it has used.
+
+**The latch is carried, so a stranger does not win a race (RTPBleed).** On a symmetric plain leg
+(`SourceFilter::Any`, no ICE) the learned source and SSRC are all that keep a stranger from becoming the
+reply destination. The latch of each party's ingress moves with the call, bridge flow to actor on
+hold, actor to bridge flow on release and actor to replacement on a re-offer carry. A bridge flow that
+is registered awaiting its stream forwards nothing and learns nothing (checked before the latch), and
+the actor starts gated, so no first-packet race exists in a hand-over. A latch is carried only while the
+address the peer signalled is the same: a re-offer that moves the peer starts from the gate its new SDP
+draws, as any re-offer does, so the moved peer is served and nothing is opened. Proven by
+`a_stranger_who_sends_first_after_a_hold_or_a_release_meets_the_established_latch`.
+
+**RTPBleed.** The actor re-enforces exactly the gate the flow carried (the signalled source, or open on
+an ICE leg whose gate the datapath's layer 4 owns, narrowed to the selected pair by `IceSelected`), and
+latches symmetrically only on an authenticated packet. A stranger is dropped while held as it is on the
+bridge (`secure_hold::*` tests send a valid-looking packet of another SSRC from another address while
+held). Packets that arrive before the actor is keyed are dropped, never decoded as plaintext.
+
+**Re-offer while held.** The answer keeps the actor's kind (`settle_held_pipeline`), so it rebuilds
+the *actor* the way every transcoding call's re-answer does, but the old actor is **stopped first**
+(`carry_held_actor`, right before the install) and its live `SecureLeg`s, final stream positions,
+taps and plain-RTCP route go to the replacement: the same SDES leg objects when the keys did not
+change (a new key gets a new leg that carries the old counters), the DTLS leg re-keying the replacement
+from the bridge's retained handle. Snapshotting counters off a running actor and rebuilding would let
+two contexts under one key number the same SRTCP index, and would restart the replay window. An install
+that fails restores the old actor from what it left (`restore_held_actor`). A DTLS re-handshake (a
+changed peer certificate, RFC 8842 §3.1) cannot be kept: the hold is released first, back onto the
+bridge, and the answer then installs the new association the ordinary way, so there is never a
+half-keyed leg. The release returns `HeldAnswer::ReleasedForRekey`, which a later change turns into an
+event.
+
+**Refusals.** `ws-split-seated`, `ws-split-answer-local`, `ws-split-already-bridged` (a WebSocket
+takeover or a hold already on the call) and `ws-split-not-answered`; a DTLS leg that is not keyed yet,
+or that carries bundled video (RFC 8843), is refused with its reason rather than half-moved. A
+plain peer's separate RTCP port on a DTLS leg is carried while held: its RTCP goes out as SRTCP on the leg's key, and the DTLS peer's decrypted RTCP goes to that port. A re-offer takes that routing from its new answer, so a plain peer that moved its RTCP port is followed.
+
+
+### Layer 5d-iii — The split bridge: two parties and a bot, nothing between them
+
+`attach_ws_split` holds a call in the decoding actor (5d-ii) and plays each party a bot instead of
+the other party. What it adds to the media path is an *isolation*, and the rule is that it fails
+closed:
+
+- **Isolation is a property of the direction, set before the direction is fed.** An isolated
+  direction still goes through every ingress check (source gate, reply latch, SRTP authentication,
+  replay window) and still decodes, which is what feeds the uplink to the bot, the recordings and
+  the interception taps, but what it decoded is never encoded toward the other party
+  (RFC 3550 §5.1: the party's egress stream is the engine's own, so nothing of the other party's
+  audio is in it). DTMF telephone-events are detected and reported and not relayed.
+- **A replacement actor starts isolated.** A re-offer, a promotion or a rebuild registers a new
+  actor for the call; `MediaRegistry::mark_split` makes `register` begin every actor registered for
+  a split call isolated and silent, before it takes a packet, and the split's queues are attached
+  afterwards. There is no interval in which one party's audio reaches the other because the
+  actor that carried the isolation was replaced.
+- **Interception follows the wires.** The target's own voice is still the ingress tap (taken after
+  the gate and the SRTP authentication, so a refused packet is never delivered). What the target
+  *hears* is no longer the other party's ingress, which is isolated, so the `to_target` stream comes
+  from the egress of the direction facing the target, on the plaintext just sent and only once the
+  datagram is really going out. The switch rides the same per-direction state as the isolation, read
+  by one actor at both tap sites, so a packet reaches the interception from exactly one of the two
+  and the other party's original voice is never delivered as what the target heard.
+- **The gate does not move.** The bot is not a media source: it has no flow, no endpoint and no
+  address on the datapath, only a WebSocket the engine dialled. A stranger is refused by the same
+  gate and latch as on a held call (layers 1 to 3; no RTPbleed: a split never latches to whatever
+  sends first), and a stranger's packet reaches neither the other party nor the bot.
+- **The playout is the engine's own egress.** What the bot sends is rendered on the actor's tick as
+  the direction's egress stream, protected by the leg's own SRTP context (the sender refuses an
+  `(SSRC, index)` it already sent, RFC 3711 §9.1), so a secure leg stays secure and the receiver
+  sees one SSRC with contiguous sequence numbers across attach and detach.
+- **Nothing but a detach lifts it, once the attach has succeeded.** Until then a refused or failed
+  attach puts the previous path back (and, if the actor does not answer the undo, leaves the call
+  isolated for a detach to clean up). After it, a bot that goes away, a re-offer the split cannot be
+  re-attached to, a failure, a failover and a delete all leave the parties apart. The end is
+  reported once (`ws_split_ended`) and the controller detaches; the engine never reconnects two
+  people who were relying on an intermediary. A detach is confirmed by the actor before anything
+  changes, and one the engine gave up on is never applied late: the split's generation moves on
+  first, and the actor ignores a control issued under an earlier one.
+- **A checkpoint carries it.** A snapshot of a split call has its own version and a
+  `split_isolated` flag, and restores only onto the decoding actor, registered isolated and silent
+  (an actor registered for a marked call always starts so); a standby that does not know splits
+  refuses the version rather than reconnect the parties.
+- **A delete lifts nothing.** The transport and the registry entry go; the actor keeps the parties
+  apart until it stops, however long recordings and interception take to finish, and the mark is
+  cleared once it has, so the call-id can be used again.
+- **A DTLS re-handshake is refused while split.** A new certificate is a new association the actor
+  does not have, and releasing the hold would put it on a bridge that relays one party to the
+  other (RFC 8842 §3.1), so the answer fails and the call keeps its association and isolation.
+
 ### Layer 5c — The conference (MCU) Redirect path
 The N-party conference mixer (`engine/src/conference.rs`) is another `FlowAction::Redirect` consumer,
 so it carries the **same** RTPBleed posture as Layers 5a/5b — and, unlike the send-only SIPREC tee,
@@ -1106,7 +1398,7 @@ the routing order is unchanged: bridge → media → text → udptl → ws → c
   answer is accepted. Every path out of the pending state frees its endpoints (answer, refusal,
   `forward_leave`, setup-timeout sweep). A dial-out seat whose profile asks for
   `transport_protocol: "UDP/TLS/RTP/SAVPF"` is the engine-offers form of the DTLS-SRTP join: the offer is
-  ICE-lite (RFC 8445 §2.5, the browser controls) with `a=setup:actpass` and the engine's fingerprint
+  ICE-lite (RFC 8445 §2.5, the browser controls; under `--ice-full` no `a=ice-lite` and the engine controls as the offerer) with `a=setup:actpass` and the engine's fingerprint
   (RFC 5763 §5), and the pending seat keeps the certificate and ICE credentials it advertised. The answer
   is accepted only as `UDP/TLS/RTP/SAVPF` with an `a=fingerprint` (the handshake is trusted against it,
   RFC 5763 §5) and an `active`/`passive` `a=setup` (the engine's DTLS role is its complement); a plain
@@ -1308,14 +1600,41 @@ two-party floor legs.
   key installed after its first checkpoint from creation, capping it at index 0 plus the margin, so a
   key absent from a blob has sent below the blob's `unlisted_ceiling` (the margin on a primary; what the
   last standby seeded after a chain of failovers). A standby that restores a blob raises every key it
-  already holds that the blob does not list to that ceiling, and seeds every key installed later at it
-  with a lease a margin above, so such a key never restarts at 0 under an index the primary used. The
+  already holds that the blob does not list to at least that ceiling, and seeds every key installed later
+  at it, so such a key never restarts at 0 under an index the primary used. The
   counter holds the index and the lease in one atomic word and a checkpoint reads the one and sets the
   other in a single compare-and-swap, so a send that raced a checkpoint cannot be handed the standby's
   first index; installing a key and taking or restoring a checkpoint are serialised by one ledger-wide
   `std::sync::Mutex` (control path only, never held across an `.await`, never taken by the per-packet
   take), so a key installed during a checkpoint is in the blob or leased from its first index. A two-party floor
-  call restored from `checkpoint` also raises the ledger through its resumed send index. A standby that
+  call restored from `checkpoint` also raises the ledger through its resumed send index.
+  **A restore of the engine's own blob is a no-op; any other restore gates every key.** A controller
+  restores its stored blob on every connection, a reconnect to an engine that never restarted included, so
+  that must not stop the keys the engine serves. Every exported blob carries an origin tag,
+  `HMAC-SHA1(secret, canonical bytes)` (SHA-1 because `hmac` and `sha1` are already dependencies, and an HMAC
+  does not rest on collision resistance), under a random 32-byte secret generated when the ledger is built
+  and never exported. A blob whose tag verifies (constant time) under this ledger's secret was exported by this
+  very ledger, whose counters only rise and are already at or above it: the restore changes nothing. The epoch
+  in the generation token is not proof, since any blob shows it: a blob that names this epoch without a
+  verifying tag (forged, edited, from an earlier process whose epoch collided, or from before the tag existed,
+  blob version 1) is another engine's and is gated like any other, with a warning. A blob whose whole bytes
+  (tag included) were imported here before is skipped as well: the first import raised everything it could,
+  counters never lower, and re-closing the window would stop keys installed since. The last 8 are remembered.
+  Any other blob closes the send window of **every** key (the lease is set to the counter, so the per-packet
+  take gains no flag) until one of this engine's own exports, taken after the restore, is confirmed: each
+  listed key is seeded a margin past its index, each key the engine held that the blob does not list is raised
+  to at least the ceiling, and each key installed afterwards starts at the ceiling. An export taken before
+  the restore can no longer be confirmed. **Why a held, unlisted key must be gated too (RFC 7714 §8):** A
+  exports a checkpoint without K; B holds K and has sent nothing under it. B restores A's blob and raises K to
+  the ceiling M. Were K left open, B could seal M and fail before its own checkpoint is durably stored; a
+  standby C restoring the still-current A blob installs K at M too and seals M again, one nonce twice. Only a
+  confirmed checkpoint of B bounds what B sends after a restore, so until one is, B sends nothing under any
+  key. Raising a counter never repeats a nonce; it is the sending that needs a durable bound. The epoch and
+  the secret come from the operating system with no fallback: a daemon that cannot get them refuses to start,
+  and an embedder that builds an engine without the daemon gets a **poisoned** ledger that refuses every key
+  install (counted in `siphon_rtp_srtcp_ledger_install_refused_total`), seals nothing, and refuses export,
+  confirm and restore. What no restore can repair is one key live on two engines at once before the failure:
+  that is the controller issuing the same key twice. A standby that
   restores no ledger knows nothing of what the primary sent, so the controller must issue **fresh keys**
   (RFC 7714 §8). Forward rooms are not checkpointed; rejoining seats on a seeded ledger is what is safe.
 - **The MKI is a label, not a context.** Send counters and replay state are keyed by the key material
@@ -1459,6 +1778,31 @@ inbound surface, so it has its own gate and latch and none is inherited from the
   plain RTP caller is accepted: a secure, ICE or WebSocket-bridged caller is refused, since the answer cannot be
   revised once sent. The keyframe request sent when the relay goes live names a media SSRC the party declared in its own SDP or the relay latched from
   its admitted packets, never one the engine guessed, and goes to the address the relay forwards to.
+  - **The far party's `sprop-parameter-sets` (RFC 6184 §8.1).** The caller cannot be told them in its frozen
+    answer, so a far answer that carries a usable list in packetization mode 0 or 1 arms a first-IDR injector
+    (`video_injector`) on the far-to-caller flow. The flow is a plain `SrtpBridge` flow registered **before**
+    the far endpoint is redirected, so the first redirected datagram already finds its owner
+    (`an_injected_far_video_leg_owns_its_endpoint_before_it_is_redirected`) and the gate below runs first: the
+    bridge re-enforces the signalled-source gate and the latch, and a stranger is dropped before the injector
+    sees it, so it can neither start the injection nor reach the caller
+    (`a_stranger_cannot_drive_the_injector_or_reach_the_caller`). Order inside the bridge: source gate, latch,
+    liveness stamp, injector, send; the injector never relaxes a gate, only withholds. Before the first IDR it
+    drops every far RTP packet that does not begin one (RTCP, muxed on the port, passes); at the IDR it sends the
+    sets that packet lacks under the two sequence numbers before it, so nothing is renumbered. While the flow is
+    in userspace every packet at or before the number before the IDR is dropped (wrap-aware), and it stays there
+    until the sequence is 64 packets past the IDR (RFC 3550 §A.1 reordering tolerance) or the timeout, so a late
+    original cannot reach the caller under a number the sets used. The far endpoint is never given a `Forward`
+    rule first: it goes from parked straight to the redirect the bridge owns, so no packet is relayed ahead of
+    the injector. A set that cannot be sent holds the whole IDR back and the far party is asked for another.
+    Each sweep acts on an injector only while it is still the call's, under the call's map entry, so a
+    renegotiation or park that replaced the flow is never overwritten. Where the
+    flow forwards to is the signalled caller address, the bridge's own latch for the caller's endpoint, or the
+    datapath's latched source for it, in that order, so a NATed caller is still reached (an XDP backend keeps
+    no latched source, and the signalled address is used). Once settled (or, when no IDR comes, three sweeps after arming, the stream then
+    forwarding unchanged) the sweep returns the endpoint to the recorded
+    `Forward` rule and a sweep later removes the bridge flow. The injection is cancelled by a renegotiation,
+    by parking the video, by deleting the far leg and by teardown. Not covered: packetization mode 2, and a
+    secure caller (refused on this path anyway).
 - **HA.** The video sockets re-bind on their ports at restore, with the same gate and latch policy and the
   same directions. A secure stream also records its keys and each secure leg's rollover, so the standby's
   first packet past a wrap authenticates; its snapshot has a version of its own, so an older standby refuses
@@ -2186,6 +2530,9 @@ construction, **the open-relay / reflection primitive the rest of this document 
 The same discipline applies: authenticate before relaying, gate every packet, never forward into the
 void, and bound the resources.
 
+Requests are read through the same STUN parser, so attributes spliced after `MESSAGE-INTEGRITY` (a
+`LIFETIME` or `XOR-PEER-ADDRESS` on a captured Allocate or Refresh) are ignored, never acted on.
+
 ### 11.1 Relay model
 - **Standalone listeners, shared relay pool.** Clients reach the server directly on its own ports
   (UDP `turn:`, TCP, TLS `turns:`), independent of the JSON control plane. Each allocation's **relay**
@@ -2227,7 +2574,7 @@ void, and bound the resources.
 |---|---|---|---|
 | R1 | **Mandatory auth on Allocate** — no anonymous allocations; a missing/invalid credential gets a 401 challenge with REALM + a fresh NONCE. Credentials are the coturn REST profile (`username = <unix-expiry>[:id]`, `password = base64(HMAC-SHA1(secret, username))`, key = `MD5(username:realm:password)`); the server recomputes the password and **enforces the embedded expiry**, so it stores no per-user secrets. | RFC 5766 §4, RFC 5389 §10.2 | `credentials::CredentialVerifier`; `manager::require_auth` |
 | R2 | **Permission-gate every relayed packet, both directions** — a peer datagram with no live permission for its IP is dropped; a Send/ChannelData to an unpermitted peer is dropped. This *is* the relay's source gate; there is **no blind latch** (contrast layers 2–3). | RFC 5766 §8/§9/§10 | `handle_relay_inbound`, `handle_send_indication`, `handle_channel_data` |
-| R3 | **Peer-IP denylist** (anti-SSRF / anti-reflection): loopback / link-local / multicast / private ranges / the server's own IPs are refused at CreatePermission and ChannelBind with 403, and re-checked on every relayed packet. | (coturn `denied-peer-ip`) | `PeerIpPolicy::permits` |
+| R3 | **Peer policy** (anti-SSRF / anti-reflection / open-relay), one of two modes (`--turn-peers`, below). `own-media` (default): CreatePermission and ChannelBind are accepted only toward an IP this node has live media endpoints on, every other peer, public or private, gets 403, and every relayed packet, both directions, must be to or from a live media endpoint. `denylist`: loopback / link-local / multicast / private ranges / the server's own IPs are refused with 403, public peers are allowed, and the packets are re-checked. The one exemption in `denylist` is the engine's own live media endpoints (below). | RFC 8656 §9.2, §11.2, §21 (coturn `denied-peer-ip`) | `PeerMode`, `TurnConfig::peer_access`, `TurnConfig::relay_peer_permitted` (`peer_policy.rs`), `PeerIpPolicy::permits`, `manager::relay_peer_allowed` |
 | R4 | **Resource bounds:** relay ports come from the bounded pool → 508 on exhaustion; a per-credential allocation quota → 486. | §5, RFC 5766 §6.2 | `AllocationManager` quota; `Datapath::alloc_endpoint` |
 | R5 | **Lifetimes + explicit teardown:** allocation (600 s), permission (300 s), channel (600 s) all expire on the **logical clock**, swept by the TURN reaper (the analogue of the media-timeout sweep — *not* `Engine::reap_idle`, which would mistake a relay for an idle call); a Refresh with LIFETIME 0 deletes and frees the relay port. | RFC 5766 §6.2/§7/§8/§11 | `reap`, `delete_allocation` |
 | R6 | **Per-allocation bandwidth cap** (optional) bounds a single allocation's relayed bytes. | — | `within_budget` |
@@ -2235,7 +2582,77 @@ void, and bound the resources.
 | R8 | **Allocation isolation** — 437 Allocation Mismatch for a second Allocate on a live 5-tuple or a non-Allocate verb without one; an Allocate retransmission (same transaction id) replays the cached response, never a 437. The 5-tuple includes the server transport + protocol, so a client's UDP/TCP/TLS allocations never collide. | RFC 5766 §6.2 | `handle_allocate` |
 
 
-**R3 opt-out.** `--turn-permit-private-peers` (config key `turn_permit_private_peers`) lifts only the loopback and private-range (RFC 1918 / unique-local) denials, for a lab or CI run where the peers genuinely live on a private network (the browser-in-CI relay-only scenario is one). Link-local and multicast stay refused, and the daemon logs a warning at startup because the flag weakens the default. It is off unless set, and must not be set on a server untrusted clients can reach.
+**R3 mode: `--turn-peers own-media|denylist`** (config key `turn_peers`, environment `SIPHON_RTP_TURN_PEERS`; the flag wins over the key's environment fallback, default `own-media`). A TURN server that relays to any public address is an open UDP relay and reflector for whoever holds one valid credential, and a browser holds one by construction (RFC 8656 §21). So the default relays to this node's own media and nothing else:
+
+- At **CreatePermission and ChannelBind**, the peer IP (canonicalised, `IpAddr::to_canonical`) must be one `OwnMediaEndpoints::hosts_media_on` reports. Anything else, public addresses included, is refused with 403 Forbidden (RFC 8656 §9.2, §11.2), installs nothing (a request with one refused peer installs none of its peers), and is counted `siphon_rtp_turn_refused_total{reason="peer_denied"}`.
+- On **every relayed packet** (Send indication, ChannelData, and peer-to-client) the `(IP, port)` must be a live media endpoint right now (`OwnMediaEndpoints::is_live_media_endpoint`), else the packet is dropped and counted `peer_denied`. The permission is IP-only on the wire (RFC 8656 §9), so this per-packet check carries the security; there is no fast path that skips it, and a channel is never offered to the kernel fast path.
+- With several nodes each node relays only to itself unless it is given the other nodes' media (`--turn-cluster-peers`, below), because each knows only its own endpoints.
+- The daemon refuses to start in this mode without the engine's endpoint registry (the library refuses `Turn::spawn` the same way, `TurnError::OwnMediaWithoutEndpoints`); it never falls back to the denylist. `--turn-permit-private-peers` only widens the denylist, so it beside `own-media` is a fatal startup error instead of a flag that does nothing.
+- `denylist` is today's behaviour: every public peer is allowed, so it is a general-purpose relay. An operator who ran this server as one sets `turn_peers: denylist`; the daemon logs a warning at start.
+
+**R3 widening: `--turn-cluster-peers` (`own-media` only; config key `turn_cluster_peers`, environment `SIPHON_RTP_TURN_CLUSTER_PEERS`, comma-separated).** A multi-node deployment publishes one TURNS name that resolves to every node, so a browser's allocation can land on a node that is not the one holding its call's media. Without help that allocation is refused with 403 (RFC 8656 §9.2, §11.2). The list names the other nodes' media as `<IP or CIDR>[:<port-min>-<port-max>]` (IPv6 with a range in brackets); an entry without a range takes the engine's own media range (`--port-min` / `--port-max`), and with neither set startup is refused, so an entry never means every port.
+
+- **The threat it widens.** The relay may now reach an address that is not this node's. A credential holder can aim this node's relay at any listed address, and an attacker who can get a bad address into the list reaches that network. The list is operator-supplied static config, read once at startup, and is never learned from a client, an SDP or the network.
+- **How the per-packet check bounds it.** A permission is IP-only on the wire (RFC 8656 §9), so CreatePermission and ChannelBind judge the IP alone: it must host this node's media or fall inside an entry. The security is the per-packet check on every relayed datagram, both directions (Send indication, ChannelData, peer-to-client): the `(IP, port)` must be a live own media endpoint, or lie inside an entry **and** inside that entry's port range (`ClusterPeer::contains`, canonicalised with `IpAddr::to_canonical`). Any other port of a listed host, a listed host's SSH or TURN port included, is dropped and counted `peer_denied`, as in the default mode. Nothing is checked per call on a peer node: this node cannot know whether the far port is a live endpoint, so the range is the bound, and the operator's media port range plus the peer node's own source gate (§4) are what stop the rest.
+- **Bounds on the list.** Startup is fatal on an unparsable entry, `port-min` above `port-max`, port 0, an unspecified, multicast or broadcast address, an address with host bits set below its prefix, or a network wider than an IPv4 `/16` or an IPv6 `/48`. The combination with `--turn-peers denylist` is also fatal: the denylist never consults the list, so accepting the option would look like a restriction that is not applied.
+- **No kernel fast path.** A channel toward a cluster address is not offered to the fast path, for the reason an own-media channel is not: the in-kernel rewrite is fixed at bind time and cannot apply the per-packet range check.
+- **The node's own entry** may sit in a list shared by every node: a live own endpoint passes as own media first, and the other ports of the entry's range pass as cluster peers, which is no wider than the range this node already hands out for calls.
+- Relayed packets toward or from a cluster peer are counted `siphon_rtp_turn_cluster_relayed_packets_total{direction}`.
+
+**R3 opt-out (denylist only).** `--turn-permit-private-peers` (config key `turn_permit_private_peers`) lifts only the loopback and private-range (RFC 1918 / unique-local) denials, for a lab or CI run where the peers genuinely live on a private network (the browser-in-CI relay-only scenario is one). Link-local and multicast stay refused, and the daemon logs a warning at startup because the flag weakens the default. It is off unless set, and must not be set on a server untrusted clients can reach.
+
+**R3 exemption: the engine's own media endpoints (`denylist` mode; `own-media` applies the same two checks to every peer).** A TURN-only client on the engine's own network (a LAN deployment, or an RFC 1918 engine address behind 1:1 NAT) is handed a relayed candidate, and the engine's media port that candidate has to reach is on an address the denylist refuses, so without an exemption no media flows. `--turn-permit-private-peers` fixes that by opening every loopback and private peer, far more than the port needs. The rule is narrower, and it is two checks because a TURN permission names an IP only (RFC 8656 §9), so the IP alone cannot say which ports are meant:
+
+- At **CreatePermission and ChannelBind**, an IP the policy denies *only* as loopback or private (`PeerIpPolicy::denied_only_by_range`) is accepted when the engine has a live media endpoint bound on it (`OwnMediaEndpoints::hosts_media_on`). Any other private IP is still 403. An address in `denied`, the unspecified address, and link-local and multicast stay 403 even when the engine is bound there, since RFC 8656 §21 gives no reason to relay to them.
+- On **every relayed packet toward or from such a peer** (Send indication, ChannelData, and the peer-to-client direction) the `(IP, port)` pair must be a live engine media endpoint at that moment (`OwnMediaEndpoints::is_live_media_endpoint`, the engine's `MediaEndpointRegistry`, a sharded-map read that takes a shard read lock for the lookup and allocates nothing, about 26 ns). A packet for any other port of the host, including the TURN listeners and the relay sockets of every allocation (relay-to-relay hairpin), is dropped and logged at debug. A call that ends drops out of the registry on the release funnel, before its socket closes, so the permission a client still holds (it lasts 300 s) never reaches whatever binds that port next.
+- Every peer address is canonicalised (`IpAddr::to_canonical`) on arrival, before the policy, the permission and channel tables, the registry lookup and the fast-path offer, so an IPv4-mapped IPv6 spelling (`::ffff:127.0.0.1`) gets exactly the rule of the plain IPv4 form: it cannot slip past the loopback, private or explicit `denied` checks, and a mapped engine endpoint gets the same per-port rule, no wider. Canonical rather than refused, because the relay socket is IPv4 and could not send to the mapped form anyway.
+- A channel to such a peer is never offered to the kernel fast path: the in-kernel rewrite is fixed at bind time and cannot check liveness per packet.
+- Peers the policy already permits skip all of this. With no registry configured the denylist is exactly as before.
+
+**Residual window.** The liveness check and the send are not one atomic step across tasks. On the client-to-peer path (Send indication, ChannelData) there is no `.await` between `relay_peer_allowed` and the call to `datapath.send`, so the window is the time between the check and the datagram being handed to the kernel; a call torn down on another thread inside it can still have one packet addressed to a port that something else has meanwhile bound. The peer-to-client path checks the peer before the packet is delivered to the client and sends nothing to the peer, so it has no such window. The registry entry is removed before the socket is closed (`release_endpoint`), which keeps the window to that one in-flight packet.
+
+What this does **not** do: the relayed packet arrives at the media endpoint from the engine's own relay address, so it passes that endpoint's own source gate (§4) only if the call signalled that address. A call whose leg accepts any source (`symmetric` latching) accepts a packet from any TURN client that holds a valid credential and a permission on the engine's IP, which is the same exposure that leg has from the open network. The registry holds an endpoint under its bound address; one bound to a wildcard address is held under each address the engine advertises for media in its family (the SDP `c=` / ICE host candidate a peer is told) with the socket's own port, and nothing else, so `0.0.0.0` media is reachable on its advertised address only. A wildcard endpoint with no advertised address of its family is not held, and no TURN peer can reach it. Own-media covers the engine's bound and advertised media addresses and nothing gathered: server-reflexive candidates (a NAT mapping that can change) and relayed candidates from an external TURN server (an allocation with its own lifetime) are deliberately not reachable through the built-in relay. The built-in server runs on the node, so it reaches the engine's bound and advertised addresses directly, and ICE pairs a browser's relayed candidate with the host candidate the engine always offers; allowing the engine's srflx or external relayed address through this relay would add no reachability and only a stale-allowance risk (RFC 8656 §21). The in-kernel XDP datapath is not covered: a packet the relay sends to a local address is delivered by the host's loopback path, which the XDP program does not see, and this has only been exercised on the UDP datapath.
+
+**R9: PROXY protocol from a TLS proxy (`--turn-proxy-protocol-from`).** Behind a TLS-terminating proxy
+(`turns:` on 443) the TCP peer of every connection is the proxy, so the allocation 5-tuple (RFC 8656
+§5), the nonce binding (R7) and every per-client limit would all key on one address. The proxy writes
+a PROXY protocol v1 or v2 header first, and `proxy_protocol::read_header` takes the client address from
+it. The rules, and why each is there:
+
+- **A header is honoured only from a configured network.** `ProxyNetworks::contains` is checked on the
+  connection's real source before a byte is read. From any other source nothing is parsed, the bytes
+  go to the normal TURN framing (RFC 8656 §3.1 and §12.5: a STUN message or ChannelData) and a header
+  fails it. If it were honoured anywhere, any client could pick the address it is accounted under and
+  walk around the per-client limits and the nonce binding. A `/0` block is refused at startup for the
+  same reason.
+- **A trusted source must send one.** Missing, malformed, truncated, wrong family or late (5 s) means
+  the connection is closed before any TURN byte is read and counted
+  `siphon_rtp_turn_refused_total{reason="proxy_protocol"}`. It is not treated as a plain client:
+  falling back would let a misconfigured proxy silently key everything on its own address.
+- **Bounded, allocation-free.** The reader asks the parser how many bytes it needs and reads exactly
+  that, so nothing behind the header (the TURN stream, or the TLS handshake on `turns:`) is consumed.
+  v1 is at most 107 bytes, v2 at most 536 including TLVs (the specification's own bound); a length
+  beyond that is refused before the body is awaited. The buffer is on the stack and the header is read
+  once per connection.
+- **One connection, one transport.** `FiveTuple::connection` is a process-unique number per TCP or
+  TLS connection (0 for UDP), and the carried destination is the 5-tuple's server address. Two
+  connections can therefore never share or address each other's allocation, whatever header they
+  carry: a hostile or buggy proxy sending the same source and destination twice gets two
+  allocations, and ChannelData (which carries no credentials) on one never rides the other's
+  channels. The same holds without a proxy, where a closed connection's reused address used to
+  select the old connection's allocation.
+- **Nonces are per connection.** On a stream transport the nonce MAC covers the connection number as well as the client IP, so an authenticated request captured on one connection is stale on any other: replaying it is answered with a fresh challenge and spends no quota. UDP nonces are MACed as before.
+- **Bounded waiting.** Only `max_pending_proxy_headers` (1024) connections from the trusted networks
+  may be waiting for their header at once; one more is closed at once and counted `proxy_protocol`.
+  The accept loops of the TCP and TLS listeners survive an accept error (descriptor exhaustion, an
+  aborted connection) with a 50 ms to 1 s backoff and a warning, where they used to end on the first.
+- **One client address.** The carried source becomes `FiveTuple::client` and nothing else is used
+  afterwards: the allocation key, the 401 nonce binding, XOR-MAPPED-ADDRESS, logs and metrics. A
+  per-client limit added later keys on the same field.
+- **Only TCP over IPv4/IPv6 carries a client.** v2 `PROXY` with `UNSPEC`, a UNIX socket or a datagram
+  transport is refused. A carried source with port 0 or an unspecified address is refused. `LOCAL`
+  (v2) and `UNKNOWN` (v1) are the proxy's own connection (a health check): accepted, real address.
+- Parser: `crates/siphon-rtp-turn/src/proxy_protocol.rs`, fuzzed by `turn_proxy_protocol_fuzz`.
 
 ### 11.3 Scope / deviations
 - **Credentials:** the RFC 5766 long-term mechanism (MESSAGE-INTEGRITY = HMAC-SHA1, key =

@@ -20,20 +20,29 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use siphon_rtp_datapath::{
-    classify, Datapath, EndpointId, ObservedRtcp, PacketClass, RxPacket, SourceFilter,
-};
+#[cfg(doc)]
+use siphon_rtp_datapath::PacketClass;
+#[cfg(test)]
+use siphon_rtp_datapath::RxPacket;
+use siphon_rtp_datapath::{Datapath, EndpointId, SourceFilter};
 use siphon_rtp_dtls::{DtlsCertificate, DtlsRole, Fingerprint};
-use siphon_rtp_srtp::leg::{is_rtcp, PacketKind, SecureLeg};
+use siphon_rtp_srtp::leg::{PacketKind, SecureLeg};
 use tokio::task::JoinHandle;
 
 use crate::dtls_session::{spawn_session, DriverPlan, SessionOutcome};
+use crate::egress_track::EgressTrack;
 use crate::floor_channel::FloorChannelPlan;
-use crate::ingress::{Refusal, RefusalContext, RefusalLog};
+use crate::ingress::RefusalLog;
 use crate::plain_tap::{PlainTapSender, PlainTaps};
 use crate::seat_gate::rtcp_is_about_video;
 use crate::srtp_bridge::ScratchPool;
 use crate::x3::X3Taps;
+
+mod handle;
+pub(crate) mod hold;
+mod pipeline_target;
+
+pub use pipeline_target::{KeyedParty, PipelineTarget};
 
 /// How many inbound DTLS records a leg's driver will queue. Bounded so a stalled association cannot
 /// grow an unbounded queue on a traffic spike; [`DtlsBridge::handle`] drops the newest when it is
@@ -42,6 +51,10 @@ const INBOUND_CAPACITY: usize = 64;
 
 /// A shared secure leg that is `None` until the DTLS handshake installs it.
 pub(crate) type SharedSecureLeg = Arc<Mutex<Option<SecureLeg>>>;
+
+/// The SDES-SRTP leg of the plain peer on a transcrypted call (RFC 4568 keys it from the SDP, so it
+/// exists from the start, unlike the DTLS leg). Shared by every flow of the association.
+pub(crate) type SharedPlainLeg = Arc<Mutex<SecureLeg>>;
 
 /// Where a DTLS leg's encrypted traffic goes, published so it can change under the tasks reading it.
 ///
@@ -83,141 +96,6 @@ enum Direction {
     },
 }
 
-/// Which party of a media-pipeline call a DTLS leg keys — the topologies
-/// [`crate::media_pipeline::MediaCall`] threads a `SecureLeg` into.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum KeyedParty {
-    /// The callee of a two-party call (`PipelineKind::DtlsMedia`): A plaintext, B keyed.
-    Callee,
-    /// The one party of a single-leg call the engine answered itself: both directions face it.
-    SoleParty,
-    /// The caller of a two-party call (`PipelineKind::DtlsOffererMedia`): A keyed, B plaintext.
-    Caller,
-}
-
-/// Which slow-path owner a keyed DTLS leg's media belongs to. Both own the `SecureLeg` themselves and
-/// decrypt on their own ingress, so the bridge forwards the datagram untouched either way — the only
-/// difference is which mailbox it lands in and which control message keys it.
-#[derive(Clone)]
-pub enum PipelineTarget {
-    /// A 2-party call's [`crate::media_pipeline::MediaCall`] actor (`PipelineKind::DtlsMedia`).
-    Call {
-        media: Arc<crate::media_pipeline::MediaRegistry>,
-        call_id: String,
-        party: KeyedParty,
-    },
-    /// A conference seat — the room actor mixes this participant once its handshake keys the seat.
-    Conference {
-        conference: Arc<crate::conference::ConferenceRegistry>,
-        conference_id: String,
-        tag: String,
-    },
-    /// A forwarding-room seat: the room actor forwards this member's source once its handshake keys
-    /// the seat.
-    Forward {
-        forward: Arc<crate::forward::ForwardRegistry>,
-        room_id: String,
-        tag: String,
-    },
-    /// A WebSocket-**takeover** leg (`PipelineKind::Ws`): the WS media server is this leg's far side,
-    /// so the leg's own [`crate::ws_bridge::WsSecureLeg`] decrypts its ingress and encrypts the
-    /// bridge's downlink. Until the handshake keys it the registry drops ingress and refuses egress.
-    Ws {
-        ws: Arc<crate::ws_bridge::WsRegistry>,
-        call_id: String,
-    },
-}
-
-impl KeyedParty {
-    /// The control that threads `leg` into a media actor for this party.
-    fn attach(self, leg: Arc<Mutex<SecureLeg>>) -> crate::media_pipeline::MediaControl {
-        match self {
-            Self::Callee => crate::media_pipeline::MediaControl::AttachSecureLeg { leg },
-            Self::SoleParty => crate::media_pipeline::MediaControl::AttachNearSecureLeg { leg },
-            Self::Caller => crate::media_pipeline::MediaControl::AttachCallerSecureLeg { leg },
-        }
-    }
-}
-
-impl PipelineTarget {
-    /// Route one accepted media datagram to the owning actor.
-    fn dispatch(&self, packet: RxPacket) {
-        match self {
-            Self::Call { media, .. } => media.dispatch(packet),
-            Self::Conference { conference, .. } => conference.dispatch(packet),
-            Self::Forward { forward, .. } => forward.dispatch(packet),
-            Self::Ws { ws, .. } => ws.dispatch(packet),
-        }
-    }
-
-    /// Hand the handshake's key to the owning actor. Returns `false` when it is already gone, in
-    /// which case the caller leaves the leg unkeyed so media keeps being dropped.
-    ///
-    /// A [`Self::Call`] target's leg is also **retained** under its secure endpoint, because that
-    /// actor is rebuilt by every renegotiation of the call: without a copy here, the rebuilt actor
-    /// would sit pending forever waiting for a handshake the peer has no reason to repeat (RFC 8842
-    /// §5.5 — it keeps the association). The other two targets own legs that no re-offer rebuilds.
-    pub(crate) fn key(
-        &self,
-        leg: SecureLeg,
-        retained: &DashMap<EndpointId, Arc<Mutex<SecureLeg>>>,
-        secure_endpoint: EndpointId,
-    ) -> bool {
-        match self {
-            Self::Call {
-                media,
-                call_id,
-                party,
-            } => {
-                let leg = Arc::new(Mutex::new(leg));
-                retained.insert(secure_endpoint, leg.clone());
-                media.control(call_id, party.attach(leg))
-            }
-            Self::Conference {
-                conference,
-                conference_id,
-                tag,
-            } => conference.control(
-                conference_id,
-                crate::conference::ConferenceControl::AttachSecureLeg {
-                    tag: tag.clone(),
-                    leg: Box::new(leg),
-                },
-            ),
-            Self::Forward {
-                forward,
-                room_id,
-                tag,
-            } => forward.control(
-                room_id,
-                crate::forward::ForwardControl::AttachSecureLeg {
-                    tag: tag.clone(),
-                    leg: Box::new(leg),
-                },
-            ),
-            // No mailbox hop: the WS leg's crypto is shared state the registry writes synchronously,
-            // so the key is in place before `keyed` is published and therefore before this bridge
-            // releases the first media packet.
-            Self::Ws { ws, call_id } => ws.attach_secure_leg(call_id, leg),
-        }
-    }
-
-    /// Re-key an actor the caller has just rebuilt, with the leg its predecessor was using — the
-    /// renegotiation counterpart of [`Self::key`]. Only a [`Self::Call`] target is rebuilt that way
-    /// (a conference seat and a WS takeover leg are re-registered through their own verbs, which
-    /// handshake afresh), so the others report `false` and keep whatever key they hold.
-    fn reattach(&self, leg: Arc<Mutex<SecureLeg>>) -> bool {
-        match self {
-            Self::Call {
-                media,
-                call_id,
-                party,
-            } => media.control(call_id, party.attach(leg)),
-            Self::Conference { .. } | Self::Forward { .. } | Self::Ws { .. } => false,
-        }
-    }
-}
-
 /// The identity of a live DTLS association: the peer certificate it authenticated and the role the
 /// engine took. RFC 8842 §3.1 makes a change to either (or to the `tls-id`, which this engine does
 /// not signal) the definition of a *new* association — so while both hold, a renegotiation keeps the
@@ -248,6 +126,12 @@ struct Flow {
     secure_dst: Option<SecureDestination>,
     /// Shared with the call's other direction; `None` until the handshake completes.
     secure: SharedSecureLeg,
+    /// The plain peer's own SDES-SRTP leg, when that peer is keyed by SDES rather than plaintext (a
+    /// DTLS caller toward an SDES callee, `PipelineKind::DtlsOffererTranscrypt`). Set on the three
+    /// flows that face it: the secure flow re-keys what it decrypts for it (DTLS unprotect, then SDES
+    /// protect, RFC 3711) and the plain flows unprotect what it sends before the DTLS protect.
+    /// `None` on a plain peer, where the datagram is relayed as it is.
+    plain_leg: Option<SharedPlainLeg>,
     /// Lawful-interception content tap for this endpoint's ingress (ETSI TS 103 221-2 X3).
     ///
     /// Only the two *relaying* directions consult it. A [`Direction::Pipeline`] flow hands its
@@ -273,6 +157,9 @@ struct Flow {
     /// RTP on this flow is dropped: the direction a video stream was negotiated closed (RFC 3264
     /// §6.1). RTCP still flows, as receiver feedback travels against the media.
     rtp_closed: bool,
+    /// The RTP stream this flow forwards toward its peer, so a hold in the decoding actor and the
+    /// release after it continue one stream (`crate::egress_track`).
+    track: Arc<EgressTrack>,
 }
 
 /// The two SSRCs a bundled video stream is told apart by in RTCP: the DTLS peer's own video sender
@@ -558,7 +445,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         rtcp: PlainRtcp,
         secure_endpoint: EndpointId,
         destination: SecureDestination,
-        secure: SharedSecureLeg,
+        (secure, plain_leg): (SharedSecureLeg, Option<SharedPlainLeg>),
     ) -> Flow {
         Flow {
             direction: Direction::Encrypt,
@@ -567,6 +454,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             out_dst: None,
             secure_dst: Some(destination),
             secure,
+            plain_leg,
             // X3 content is the call's media, tapped on the RTP endpoints; RTCP is not content.
             x3: X3Taps::default(),
             plain_taps: PlainTaps::default(),
@@ -575,6 +463,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             video: None,
             rtp_closed: false,
             rtcp_out: None,
+            track: Arc::default(),
         }
     }
 
@@ -585,7 +474,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         &self,
         plan: &DtlsCallPlan,
         previous: Option<EndpointId>,
-        secure: SharedSecureLeg,
+        legs: (SharedSecureLeg, Option<SharedPlainLeg>),
     ) {
         let current = plan.plain_rtcp.map(|rtcp| rtcp.endpoint);
         if let Some(previous) = previous.filter(|previous| Some(*previous) != current) {
@@ -607,7 +496,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         };
         self.flows.insert(
             rtcp.endpoint,
-            Self::plain_rtcp_flow(rtcp, plan.secure_endpoint, destination, secure),
+            Self::plain_rtcp_flow(rtcp, plan.secure_endpoint, destination, legs),
         );
     }
 
@@ -644,11 +533,11 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             if matches!(flow.direction, Direction::Decrypt { .. }) {
                 let previous = flow.rtcp_out.map(|(endpoint, _)| endpoint);
                 flow.rtcp_out = plan.plain_rtcp.map(|rtcp| (rtcp.endpoint, rtcp.dst));
-                relayed_rtcp = Some((previous, flow.secure.clone()));
+                relayed_rtcp = Some((previous, (flow.secure.clone(), flow.plain_leg.clone())));
             }
         }
-        if let Some((previous, secure)) = relayed_rtcp {
-            self.follow_plain_rtcp(plan, previous, secure);
+        if let Some((previous, legs)) = relayed_rtcp {
+            self.follow_plain_rtcp(plan, previous, legs);
         }
         // Where the DTLS peer is now. On an ICE leg the agent owns this and re-selects for itself, so
         // a signalled address must never clobber a selected pair (RFC 8445 §12).
@@ -753,6 +642,13 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 .map(|previous| (previous.x3.clone(), previous.plain_taps.clone()))
                 .unwrap_or_default()
         };
+        // The plain peer's SDES leg belongs to the call, not to one association (RFC 4568 keys it from
+        // the SDP): a new association keeps it, so no datagram of the rebuilt flows is ever relayed
+        // without the transform that keys the plain peer.
+        let carried_leg = self
+            .flows
+            .get(&plan.secure_endpoint)
+            .and_then(|previous| previous.plain_leg.clone());
         let (plain_side_x3, plain_side_taps) = carried_taps(plan.plain_endpoint);
         let (secure_side_x3, secure_side_taps) = carried_taps(plan.secure_endpoint);
         self.flows.insert(
@@ -765,6 +661,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 out_dst: None,
                 secure_dst: Some(destination.clone()),
                 secure: secure.clone(),
+                plain_leg: carried_leg.clone(),
                 x3: plain_side_x3,
                 plain_taps: plain_side_taps,
                 rtcp_only: false,
@@ -772,6 +669,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 video: None,
                 rtp_closed: false,
                 rtcp_out: None,
+                track: Arc::new(EgressTrack::guarded()),
             },
         );
         // The plain peer's separate RTCP port, when it has one: RTCP only, as SRTCP on the same leg.
@@ -782,7 +680,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                     rtcp,
                     plan.secure_endpoint,
                     destination.clone(),
-                    secure.clone(),
+                    (secure.clone(), carried_leg.clone()),
                 ),
             );
         }
@@ -796,6 +694,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 out_dst: Some(plan.plain_dst),
                 secure_dst: None,
                 secure,
+                plain_leg: carried_leg,
                 x3: secure_side_x3,
                 plain_taps: secure_side_taps,
                 rtcp_only: false,
@@ -804,6 +703,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 rtp_closed: false,
                 // Decrypted RTCP goes to the plain peer's own RTCP port when it has one.
                 rtcp_out: plan.plain_rtcp.map(|rtcp| (rtcp.endpoint, rtcp.dst)),
+                track: Arc::default(),
             },
         );
         self.sessions.insert(plan.secure_endpoint, session);
@@ -879,6 +779,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 out_dst: None,
                 secure_dst: Some(destination.clone()),
                 secure: Arc::new(Mutex::new(None)),
+                plain_leg: None,
                 x3: X3Taps::default(),
                 plain_taps: PlainTaps::default(),
                 // The per-call actor relays RTCP itself (`plan.plain_rtcp` is not used here).
@@ -887,6 +788,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 video: None,
                 rtp_closed: false,
                 rtcp_out: None,
+                track: Arc::default(),
             },
         );
         self.sessions.insert(plan.secure_endpoint, session);
@@ -952,6 +854,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 out_dst: None,
                 secure_dst: Some(destination),
                 secure,
+                plain_leg: None,
                 // X3 content is audio for now (docs/security-and-nat.md), and a tee or recording
                 // decodes audio: neither is offered the video.
                 x3: X3Taps::default(),
@@ -961,6 +864,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 refusals: Arc::new(RefusalLog::default()),
                 video: Some(route),
                 rtp_closed: !plan.to_secure,
+                track: Arc::new(EgressTrack::guarded()),
             },
         );
         drop(previous);
@@ -1051,6 +955,46 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             matches!(&flow.direction, Direction::Pipeline { keyed, .. }
                 if keyed.load(std::sync::atomic::Ordering::Acquire))
         })
+    }
+
+    /// Key the plain peer of `secure_endpoint`'s association with its own SDES-SRTP leg (RFC 4568): a
+    /// DTLS-SRTP peer (RFC 5764) bridged to an SDES-SRTP one, which is
+    /// `PipelineKind::DtlsOffererTranscrypt`. From now on what the DTLS peer sends is unprotected
+    /// under the DTLS keys and protected under `leg` before it reaches the plain peer, and what the
+    /// plain peer sends is unprotected under `leg` before it is protected for the DTLS peer (RFC 3711
+    /// on both), so neither party's keying is ever shown to the other. The leg is shared by the
+    /// secure flow, the plain RTP flow and the plain peer's separate RTCP flow.
+    ///
+    /// Call it after [`Self::register`] and before the endpoints are redirected: a datagram handled
+    /// in between would be relayed without the transform. Returns `false`, changing nothing, when
+    /// `secure_endpoint` has no relaying association (none registered, or one whose media belongs to a
+    /// pipeline actor, which holds its own legs).
+    pub fn set_plain_leg(&self, secure_endpoint: EndpointId, leg: SharedPlainLeg) -> bool {
+        let relays = self
+            .flows
+            .get(&secure_endpoint)
+            .is_some_and(|flow| matches!(flow.direction, Direction::Decrypt { .. }));
+        if !relays {
+            return false;
+        }
+        for mut flow in self.flows.iter_mut() {
+            let faces_plain_peer = flow.out_endpoint == secure_endpoint
+                && matches!(flow.direction, Direction::Encrypt)
+                && flow.video.is_none();
+            if faces_plain_peer || *flow.key() == secure_endpoint {
+                flow.plain_leg = Some(leg.clone());
+            }
+        }
+        true
+    }
+
+    /// The plain peer's SDES leg on `secure_endpoint`'s association, when it has one, so a
+    /// renegotiation can re-key it in place and keep what it sent (RFC 3711 §3.3.1).
+    #[must_use]
+    pub fn plain_leg(&self, secure_endpoint: EndpointId) -> Option<SharedPlainLeg> {
+        self.flows
+            .get(&secure_endpoint)
+            .and_then(|flow| flow.plain_leg.clone())
     }
 
     /// Take back the leg retained for a media-pipeline owner of `endpoint` (see
@@ -1156,6 +1100,12 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         let Some(mut flow) = self.flows.get_mut(&endpoint) else {
             return Err("no DTLS flow on the endpoint");
         };
+        if flow.plain_leg.is_some() {
+            return Err(
+                "secure-transcrypt-seat-unsupported: a DTLS party bridged to an SDES one \
+                 cannot be seated in a conference yet",
+            );
+        }
         match &mut flow.direction {
             Direction::Pipeline {
                 target: current,
@@ -1239,218 +1189,6 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     pub fn clear_x3_tap(&self, endpoint: EndpointId) {
         if let Some(mut flow) = self.flows.get_mut(&endpoint) {
             flow.x3 = X3Taps::default();
-        }
-    }
-
-    /// Handle one redirected datagram: gate the source, then either feed the DTLS handshake or apply
-    /// the flow's SRTP crypto and forward it. Anything unkeyed, un-gated, or un-decryptable is dropped.
-    pub async fn handle(&self, packet: RxPacket) {
-        let Some((
-            direction,
-            accepted_source,
-            out_endpoint,
-            out_dst,
-            secure,
-            x3,
-            plain_taps,
-            rtcp_only,
-            rtcp_out,
-            refusals,
-            (video, rtp_closed),
-        )) = self.flows.get(&packet.endpoint).map(|flow| {
-            (
-                flow.direction.clone(),
-                flow.accepted_source,
-                flow.out_endpoint,
-                // Toward the DTLS peer the destination follows ICE, so read the published one;
-                // toward the plain peer it is the signalled address.
-                flow.out_dst
-                    .or_else(|| flow.secure_dst.as_ref().and_then(|dst| *dst.borrow())),
-                flow.secure.clone(),
-                flow.x3.clone(),
-                flow.plain_taps.clone(),
-                flow.rtcp_only,
-                flow.rtcp_out,
-                flow.refusals.clone(),
-                (flow.video.clone(), flow.rtp_closed),
-            )
-        })
-        else {
-            return; // not a DTLS-bridge endpoint
-        };
-        // A relaying flow needs a destination; a pipeline flow forwards into the actor's mailbox and
-        // has none. On a gated leg with no pair selected yet there is nowhere ICE has approved, and
-        // the leg is unkeyed anyway (docs/security-and-nat.md §4 layer 4).
-        let pipeline_mode = matches!(direction, Direction::Pipeline { .. });
-        if out_dst.is_none() && !pipeline_mode {
-            self.datapath.note_dropped(packet.endpoint);
-            return;
-        }
-        // The plan carries no call id; the endpoint identifies the flow.
-        let context = RefusalContext {
-            component: "dtls-bridge",
-            call_id: "",
-            endpoint: packet.endpoint,
-            source: packet.source,
-            expected: accepted_source,
-        };
-
-        // RTPBleed gate: Redirect skips the datapath's source check, so re-enforce it here.
-        if !accepted_source.accepts(packet.source.ip()) {
-            refusals.log(Refusal::UnsignalledSource, context);
-            self.datapath.note_dropped(packet.endpoint);
-            return;
-        }
-
-        // On the secure endpoint a DTLS record drives the handshake, never SRTP crypto. Both
-        // secure-side modes demux the same way — that is precisely what stays in the bridge.
-        match &direction {
-            Direction::Decrypt { dtls_in } | Direction::Pipeline { dtls_in, .. }
-                if classify(&packet.data) == PacketClass::Dtls =>
-            {
-                // Drop-newest on a full handshake mailbox → DTLS retransmits; never block the datapath.
-                let _ = dtls_in.try_send(packet.data);
-                return;
-            }
-            _ => {}
-        }
-
-        // Media path: only relay RTP/RTCP, and only once the handshake has keyed the leg.
-        if classify(&packet.data) != PacketClass::Media {
-            return;
-        }
-        // A plain peer's separate RTCP port relays RTCP only (RFC 5761 §4 packet-type demux), so it
-        // cannot be used to inject RTP toward the DTLS peer.
-        if rtcp_only && !is_rtcp(&packet.data) {
-            self.datapath.note_dropped(packet.endpoint);
-            return;
-        }
-
-        // RTP on a direction negotiated closed is dropped before any crypto (RFC 3264 §6.1); RTCP, which
-        // carries receiver feedback against the media's direction, still flows. The video endpoint of
-        // a bundled leg also learns the stream it sends, which the DTLS peer's RTCP will speak of.
-        if matches!(direction, Direction::Encrypt) && !is_rtcp(&packet.data) {
-            if rtp_closed {
-                self.datapath.note_dropped(packet.endpoint);
-                return;
-            }
-            if let Some(route) = &video {
-                VideoSsrcs::learn(&route.ssrcs.egress, &packet.data);
-            }
-        }
-
-        // Pipeline mode: hand the still-encrypted media to the per-call actor, which owns the
-        // `SecureLeg` and decrypts it on its own `secure_ingress` — the same path SDES secure
-        // transcode takes. Before the handshake keys it, drop (the actor could not decrypt anyway,
-        // and its own `secure_pending` gate would drop it a second time).
-        if let Direction::Pipeline { target, keyed, .. } = &direction {
-            if !keyed.load(std::sync::atomic::Ordering::SeqCst) {
-                // Handshake not complete — no key, drop the media.
-                self.datapath.note_dropped(packet.endpoint);
-                return;
-            }
-            target.dispatch(packet);
-            return;
-        }
-        let Some(out_dst) = out_dst else { return };
-        let mut scratch = self.scratch.take();
-        let out = &mut scratch.decrypted;
-        let transformed = {
-            let Ok(mut guard) = secure.lock() else {
-                tracing::error!("DTLS secure-leg mutex poisoned; dropping packet");
-                return;
-            };
-            let Some(leg) = guard.as_mut() else {
-                // Handshake not complete yet — no key, drop the media.
-                drop(guard);
-                self.datapath.note_dropped(packet.endpoint);
-                return;
-            };
-            match direction {
-                Direction::Encrypt => leg.protect(&packet.data, out),
-                // `Pipeline` returned above; only the two relaying directions reach the crypto here.
-                Direction::Decrypt { .. } | Direction::Pipeline { .. } => {
-                    leg.unprotect(&packet.data, out)
-                }
-            }
-        };
-        let kind = match transformed {
-            Ok(kind) => kind,
-            Err(error) => {
-                if matches!(direction, Direction::Decrypt { .. }) {
-                    refusals.log_undecryptable(&error, &packet.data, "secure", context);
-                } else {
-                    tracing::debug!(?error, "DTLS bridge encrypt failed; dropping packet");
-                }
-                self.datapath.note_dropped(packet.endpoint);
-                return;
-            }
-        };
-        // A bundled leg's video is told from its audio now that it is plaintext (RFC 8843 §9.2) and goes
-        // out of the video endpoint. A closed direction drops the video RTP, not its RTCP.
-        let mut is_video = false;
-        let (out_endpoint, out_dst) = match video.as_deref().filter(|route| {
-            matches!(direction, Direction::Decrypt { .. }) && route.claims(kind, out.as_slice())
-        }) {
-            Some(route) => {
-                if kind == PacketKind::Rtp && !route.rtp_open {
-                    self.datapath.note_dropped(packet.endpoint);
-                    return;
-                }
-                is_video = true;
-                (route.out_endpoint, route.out_dst)
-            }
-            None => (out_endpoint, out_dst),
-        };
-        // The same for a leg of an association of its own, whose direction was negotiated closed.
-        if rtp_closed && kind == PacketKind::Rtp && matches!(direction, Direction::Decrypt { .. }) {
-            self.datapath.note_dropped(packet.endpoint);
-            return;
-        }
-        // Decrypted RTCP goes to the plain peer's separate RTCP port when it has one (RFC 5761
-        // §5.1.1); RTP, and RTCP toward a multiplexing plain peer, go where the flow forwards.
-        let (out_endpoint, out_dst) = match (kind, rtcp_out) {
-            (PacketKind::Rtcp, Some(rtcp)) if !is_video => rtcp,
-            _ => (out_endpoint, out_dst),
-        };
-
-        // Accepted: past the source gate, past the keyed check and past the crypto. Stamp liveness for
-        // the idle sweep, exactly as the SDES bridge does and for the same reason — a `Redirect` leg
-        // gets no `last_seen` from the datapath (docs/security-and-nat.md §4 layer 6). `Pipeline`-mode
-        // media returned above and is stamped by the per-call actor it was handed to.
-        self.datapath.note_activity(packet.endpoint);
-
-        // Lawful-interception content (ETSI TS 103 221-2 X3), taken from whichever side of the
-        // transform is plaintext — the same placement as the SDES bridge. Reached only after the
-        // source gate, after the leg is keyed, and after the crypto succeeded, so an unkeyed,
-        // forged or replayed packet is never delivered.
-        let plaintext = match direction {
-            Direction::Encrypt => packet.data.as_ref(),
-            Direction::Decrypt { .. } | Direction::Pipeline { .. } => out.as_slice(),
-        };
-        // Audio only: interception, a tee and a recording take the call's audio, and a bundled
-        // video stream is none of it (docs/security-and-nat.md, "Video on a two-party call").
-        if !is_video {
-            x3.deliver(packet.source, plaintext);
-            // A tee's or a recording's copy of the same plaintext (the SDES bridge taps identically).
-            if !plain_taps.is_empty() && kind != PacketKind::Rtcp {
-                plain_taps.offer(plaintext);
-            }
-        }
-        // Telemetry: the plaintext RTCP either party sent, which the datapath's relay tap never sees
-        // on a bridged leg.
-        if kind == PacketKind::Rtcp {
-            ObservedRtcp::offer(
-                self.datapath.rtcp_tap().as_ref(),
-                packet.endpoint,
-                packet.source,
-                out_dst,
-                plaintext,
-            );
-        }
-
-        if let Err(error) = self.datapath.send(out_endpoint, out_dst, out).await {
-            tracing::debug!(%error, "DTLS bridge forward send failed");
         }
     }
 }
@@ -1964,9 +1702,11 @@ mod tests {
         /// Seal `plain` as the DTLS peer and send it to the leg's one address, retrying across the
         /// window between the peer keying and the engine installing its leg.
         async fn peer_sends(&mut self, plain: &[u8], to_audio_phone: bool) -> Option<Vec<u8>> {
+            // Sealed once: a real peer never sends one index twice (RFC 3711 §9.1), so the retry
+            // resends the same datagram, which the engine drops until it is keyed.
+            let mut sealed = Vec::new();
+            self.peer_leg.protect(plain, &mut sealed).expect("protect");
             for _ in 0..25 {
-                let mut sealed = Vec::new();
-                self.peer_leg.protect(plain, &mut sealed).expect("protect");
                 self.peer
                     .send_to(&sealed, self.audio.local_addr)
                     .await
@@ -2700,5 +2440,300 @@ mod tests {
             !bridge.owns(plain_rtcp.id),
             "and released when the plain peer multiplexes again"
         );
+    }
+    // ---- Holding a keyed leg in the decoding actor and taking it back (dtls_bridge/hold.rs) ----
+
+    /// A registered DTLS bridge whose peer B has completed its handshake, with phone A beside it.
+    struct KeyedBridge {
+        _datapath: UdpLoopbackDatapath,
+        bridge: Arc<DtlsBridge<UdpLoopbackDatapath>>,
+        plain: Endpoint,
+        secure: Endpoint,
+        phone_a: UdpSocket,
+        addr_a: SocketAddr,
+        peer_b: Arc<UdpSocket>,
+        peer_leg: SecureLeg,
+        peer_cert: DtlsCertificate,
+    }
+
+    async fn keyed_bridge() -> KeyedBridge {
+        let datapath = UdpLoopbackDatapath::new();
+        let plain = datapath.alloc_endpoint().await.expect("alloc plain");
+        let secure = datapath.alloc_endpoint().await.expect("alloc secure");
+        for endpoint in [plain.id, secure.id] {
+            datapath
+                .install_flow(endpoint, FlowAction::Redirect)
+                .expect("redirect");
+        }
+        let phone_a = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0))
+            .await
+            .expect("bind a");
+        let addr_a = phone_a.local_addr().expect("addr a");
+        let peer_b = Arc::new(
+            UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 3), 0))
+                .await
+                .expect("bind b"),
+        );
+        let addr_b = peer_b.local_addr().expect("addr b");
+        let engine_cert = DtlsCertificate::generate().expect("engine cert");
+        let peer_cert = DtlsCertificate::generate().expect("peer cert");
+        let bridge = Arc::new(DtlsBridge::new(datapath.clone()));
+        bridge.register(DtlsCallPlan {
+            plain_endpoint: plain.id,
+            plain_source: SourceFilter::Exact(addr_a.ip()),
+            plain_dst: addr_a,
+            secure_endpoint: secure.id,
+            secure_source: SourceFilter::Exact(addr_b.ip()),
+            secure_dst: addr_b,
+            secure_local: secure.local_addr,
+            certificate: engine_cert.clone(),
+            role: DtlsRole::Server,
+            peer_fingerprint: peer_cert.fingerprint(),
+            gate_on_ice: false,
+            ice_validated: None,
+            plain_rtcp: None,
+        });
+        let rx = datapath.rx();
+        let dispatch = bridge.clone();
+        tokio::spawn(async move {
+            while let Ok(packet) = rx.recv_async().await {
+                dispatch.handle(packet).await;
+            }
+        });
+        let peer_leg = peer_handshake(
+            peer_b.clone(),
+            secure.local_addr,
+            &peer_cert,
+            &engine_cert.fingerprint(),
+        )
+        .await;
+        // The engine installs its half of the key a moment after the peer finishes.
+        for _ in 0..100 {
+            if bridge.has_key(secure.id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        KeyedBridge {
+            _datapath: datapath,
+            bridge,
+            plain,
+            secure,
+            phone_a,
+            addr_a,
+            peer_b,
+            peer_leg,
+            peer_cert,
+        }
+    }
+
+    fn call_target() -> PipelineTarget {
+        PipelineTarget::Call {
+            media: Arc::new(crate::media_pipeline::MediaRegistry::default()),
+            call_id: "held".to_string(),
+            party: KeyedParty::Callee,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leg_that_is_not_keyed_or_not_relaying_cannot_be_held() {
+        let datapath = UdpLoopbackDatapath::new();
+        let plain = datapath.alloc_endpoint().await.expect("alloc plain");
+        let secure = datapath.alloc_endpoint().await.expect("alloc secure");
+        let addr: SocketAddr = "127.0.0.2:5000".parse().expect("addr");
+        let peer_cert = DtlsCertificate::generate().expect("cert");
+        let bridge = DtlsBridge::new(datapath.clone());
+        bridge.register(DtlsCallPlan {
+            plain_endpoint: plain.id,
+            plain_source: SourceFilter::Any,
+            plain_dst: addr,
+            secure_endpoint: secure.id,
+            secure_source: SourceFilter::Any,
+            secure_dst: addr,
+            secure_local: secure.local_addr,
+            certificate: DtlsCertificate::generate().expect("engine cert"),
+            role: DtlsRole::Server,
+            peer_fingerprint: peer_cert.fingerprint(),
+            gate_on_ice: false,
+            ice_validated: None,
+            plain_rtcp: None,
+        });
+        assert_eq!(
+            bridge.hold_view(secure.id, plain.id).err(),
+            Some("the DTLS handshake has not completed")
+        );
+        assert_eq!(
+            bridge.hold(secure.id, plain.id, call_target()).err(),
+            Some("the DTLS handshake has not completed")
+        );
+        assert!(bridge.owns(plain.id), "a refused hold changes nothing");
+        assert_eq!(
+            bridge.hold_view(plain.id, secure.id).err(),
+            Some("the DTLS leg is not relaying"),
+            "the plain side of a bridge is not the DTLS leg"
+        );
+        assert_eq!(
+            bridge.hold_view(EndpointId(9_999), plain.id).err(),
+            Some("no DTLS flow on the endpoint")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_association_fingerprint_decides_whether_a_held_leg_can_be_kept() {
+        let keyed = keyed_bridge().await;
+        let fingerprint = keyed.peer_cert.fingerprint();
+        assert!(!keyed.bridge.fingerprint_differs(
+            keyed.secure.id,
+            &fingerprint.hash_function,
+            &fingerprint.bytes
+        ));
+        let other = DtlsCertificate::generate().expect("other").fingerprint();
+        assert!(keyed.bridge.fingerprint_differs(
+            keyed.secure.id,
+            &other.hash_function,
+            &other.bytes
+        ));
+        assert!(
+            !keyed.bridge.fingerprint_differs(
+                EndpointId(9_999),
+                &other.hash_function,
+                &other.bytes
+            ),
+            "no association, nothing to differ from"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_keyed_leg_is_held_and_released_around_the_same_key_and_stream() {
+        use crate::egress_track::StreamPosition;
+        let mut keyed = keyed_bridge().await;
+        // Media crosses before the hold, so each flow has a position to hand over.
+        let mut buffer = [0u8; 2048];
+        for sequence in 10..13 {
+            let mut sealed = Vec::new();
+            keyed
+                .peer_leg
+                .protect(&rtp(sequence, 0x0B0B_0B0B), &mut sealed)
+                .expect("protect");
+            keyed
+                .peer_b
+                .send_to(&sealed, keyed.secure.local_addr)
+                .await
+                .expect("send");
+            let _ = timeout(RECV_TIMEOUT, keyed.phone_a.recv_from(&mut buffer))
+                .await
+                .expect("A hears B")
+                .expect("recv");
+        }
+        let view = keyed
+            .bridge
+            .hold_view(keyed.secure.id, keyed.plain.id)
+            .expect("a keyed relaying leg");
+        assert_eq!(view.plain_dst, keyed.addr_a);
+
+        let held = keyed
+            .bridge
+            .hold(keyed.secure.id, keyed.plain.id, call_target())
+            .expect("held");
+        assert_eq!(
+            held.toward_plain.expect("B was heard").position.sequence,
+            12
+        );
+        assert!(held.toward_secure.is_none(), "A had sent nothing");
+        assert!(
+            !keyed.bridge.owns(keyed.plain.id),
+            "the plain side is the actor's"
+        );
+        assert!(
+            keyed.bridge.is_keyed(keyed.secure.id),
+            "the DTLS leg now feeds a pipeline"
+        );
+        assert!(
+            keyed.bridge.take_retained(keyed.secure.id).is_some(),
+            "kept for a renegotiation"
+        );
+
+        // While held the bridge does not relay: the media goes to the (here empty) pipeline.
+        let mut sealed = Vec::new();
+        keyed
+            .peer_leg
+            .protect(&rtp(13, 0x0B0B_0B0B), &mut sealed)
+            .expect("protect");
+        keyed
+            .peer_b
+            .send_to(&sealed, keyed.secure.local_addr)
+            .await
+            .expect("send");
+        assert!(
+            timeout(
+                Duration::from_millis(150),
+                keyed.phone_a.recv_from(&mut buffer)
+            )
+            .await
+            .is_err(),
+            "a held leg is not relayed by the bridge"
+        );
+
+        // Released: the same key relays again, and the DTLS peer's next packet continues the stream the
+        // actor left (next sequence 40), whatever number the peer itself used.
+        let leg = Arc::try_unwrap(held.leg)
+            .ok()
+            .and_then(|leg| leg.into_inner().ok())
+            .expect("the bridge's retained copy was taken, so the leg has one owner");
+        keyed
+            .bridge
+            .release(
+                keyed.secure.id,
+                hold::DtlsGiveBack {
+                    leg,
+                    plain_endpoint: keyed.plain.id,
+                    plain_gate: SourceFilter::Exact(keyed.addr_a.ip()),
+                    plain_dst: keyed.addr_a,
+                    plain_rtcp: None,
+                    next_toward_plain: Some(StreamPosition {
+                        ssrc: 0x0B0B_0B0B,
+                        sequence: 40,
+                        timestamp: 6_400,
+                    }),
+                    next_toward_secure: None,
+                    positions_lost: false,
+                    secure_taps: crate::media_pipeline::HeldTaps::default(),
+                    plain_taps: crate::media_pipeline::HeldTaps::default(),
+                },
+            )
+            .expect("released");
+        assert!(keyed.bridge.owns(keyed.plain.id));
+        let mut sealed = Vec::new();
+        keyed
+            .peer_leg
+            .protect(&rtp(14, 0x0B0B_0B0B), &mut sealed)
+            .expect("protect");
+        keyed
+            .peer_b
+            .send_to(&sealed, keyed.secure.local_addr)
+            .await
+            .expect("send");
+        let (len, _) = timeout(RECV_TIMEOUT, keyed.phone_a.recv_from(&mut buffer))
+            .await
+            .expect("A hears B again")
+            .expect("recv");
+        assert_eq!(u16::from_be_bytes([buffer[2], buffer[3]]), 40);
+        assert_eq!(len, rtp(14, 0).len());
+        // And the plain side encrypts under the same key, which B's own context decrypts.
+        keyed
+            .phone_a
+            .send_to(&rtp(900, 0x0A0A_0A0A), keyed.plain.local_addr)
+            .await
+            .expect("A sends");
+        let (len, _) = timeout(RECV_TIMEOUT, keyed.peer_b.recv_from(&mut buffer))
+            .await
+            .expect("B hears A")
+            .expect("recv");
+        let mut clear = Vec::new();
+        keyed
+            .peer_leg
+            .unprotect(&buffer[..len], &mut clear)
+            .expect("B decrypts under the same association");
+        assert_eq!(u16::from_be_bytes([clear[2], clear[3]]), 900);
     }
 }
