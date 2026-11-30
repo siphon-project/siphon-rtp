@@ -16,7 +16,7 @@ const B_PWD: &str = "bpasswordbpasswordbpas";
 /// A browser-like peer: `engine_sdp` is the SDP the engine sent it, `offerer` is whether the peer
 /// made the offer. RFC 8445 §6.1.1: the offerer controls unless the other side is lite; a peer
 /// facing a lite engine always controls; the answerer of a full agent is controlled.
-fn browser_agent(
+pub(super) fn browser_agent(
     engine_sdp: &sdp::MediaInfo,
     local: SocketAddr,
     credentials: (&str, &str),
@@ -48,7 +48,7 @@ fn browser_agent(
 }
 
 /// The answer a browser sends: ICE credentials and its one host candidate.
-fn browser_ice_answer(addr: SocketAddr) -> String {
+pub(super) fn browser_ice_answer(addr: SocketAddr) -> String {
     format!(
         "v=0\r\no=- 1 1 IN IP4 {ip}\r\ns=-\r\nc=IN IP4 {ip}\r\nt=0 0\r\n\
          a=ice-ufrag:{B_UFRAG}\r\na=ice-pwd:{B_PWD}\r\n\
@@ -88,7 +88,7 @@ impl OneToOneNat {
 
 /// Run `peer` against the engine's agents until both have selected a pair (or the budget ends).
 /// Returns whether the peer's agent completed and the engine's datapath adopted `addr`.
-async fn run_ice(
+pub(super) async fn run_ice(
     engine: &Engine<UdpLoopbackDatapath>,
     peer: &mut IceAgent,
     socket: &UdpSocket,

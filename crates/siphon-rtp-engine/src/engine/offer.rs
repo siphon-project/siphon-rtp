@@ -934,7 +934,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 started_at_unix_ms: super::unix_time_ms(),
                 near_media_started_at_unix_ms: None,
                 far_media_started_at_unix_ms: None,
-                ice: ice_creds,
+                ice: ice_creds.clone(),
                 // A's own credentials, from the offer — needed to *address* checks to A later
                 // (RFC 8445 §7.1.2); B's arrive with its answer.
                 near_remote_ice: peer_ice_credentials(&info),
@@ -1030,6 +1030,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             },
         );
         self.index_new_call(&call_id, client);
+        self.arm_early_ice(&call_id, &far_leg, ice_creds.as_ref(), far_ice_removed);
 
         // Stand the WS bridge up now that the call is recorded (so a dispatch can find its route). On
         // any failure (no codec, redirect install, or dial), tear the half-built call back down.

@@ -448,6 +448,39 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
   - **Enforcement:** `siphon-rtp-ice/src/{checklist,agent}.rs` (the pure state machine),
     `ice/driver.rs` `AgentSupervisor` + `Engine::drive_ice_agents` (its I/O), `IceAgentMode` and
     `adopt_source` in `datapath`.
+- **Checks before the answer are answered; they neither latch nor keep a call alive (RFC 8445 §7.3).**
+  An offer that presents ICE to the far party arms the far endpoints with the credentials it
+  advertised, because the party checks as soon as it holds the offer and the check is authenticated
+  with the engine's own password, which the engine already has. The phase is respond-only, under
+  ice-lite and `--ice-full` alike: the datapath runs the endpoint forward-only (it adopts nothing and
+  stamps nothing) and hands the STUN to `AgentSupervisor::arm_early`, driven on the same sub-second
+  tick as the agents (`drive_ice_agents`, which the daemon runs without `--ice-full` too). It answers
+  an authenticated check (success with XOR-MAPPED-ADDRESS, or 487 to a peer claiming the engine's
+  role, §6.1.1) and remembers the source with the peer ufrag the check claimed. It never latches a
+  source, never nominates and never counts as activity, so an unanswered call still meets its setup
+  timeout, and a holder of the offered credentials gains nothing before the answer (`offer_local`
+  clears its ICE state for the same reason). The endpoint keeps the pre-answer `Drop` flow, a Binding
+  response installs nothing, and a check that does not authenticate is neither answered nor
+  remembered. Memory is one entry per source, at most 16 sources: a later check of the same source
+  and session (same claimed peer ufrag, same engine credentials) only refreshes it, keeping a
+  nomination and the highest nominating PRIORITY, since a controlling agent keeps checking a
+  nominated pair without nominating it again; a check of another session replaces it.
+  Each entry is stamped with the engine credentials it was authenticated under. A re-offer before
+  the first answer can rotate them: the far endpoints are re-keyed (what the old pair authenticated is
+  forgotten) and at the answer only checks stamped with the credentials in force count.
+  At the answer only checks that claimed the answer's ufrag count; any other session's are dropped.
+  Under `--ice-full` `register` inserts the agent first and then removes the early entry, so a check
+  dequeued meanwhile is the agent's, and replays what was held: each source is in the checklist with a
+  triggered check queued (§7.3.1.3, §7.3.1.4). Under ice-lite the answer adopts the nominating source
+  with the highest priority among them (§7.3.1.5, §8.1.1) through `Datapath::adopt_nominated_source`,
+  which records that priority as the responder records a nomination, so a delayed lower-priority one
+  from another candidate cannot move the path afterwards. An answer without ICE adopts nothing
+  and clears the endpoints, so the answered address, not an earlier port, carries media. Teardown
+  removes the state. Not covered: the XDP backend adopts that early nomination without recording its priority (its
+  `adopt_nominated_source` is the default, `adopt_source`), so there a delayed lower-priority nomination
+  can still move the path; the new credentials of an ICE restart toward the presented party,
+  and a WebRTC seat offer, are armed at their answer.
+  Enforcement: `engine/early_ice.rs`, `ice/driver.rs`, `arm_answer_ice` in `engine/install.rs`.
 - **No blind pre-check latch on a plaintext-RTP + ICE relay leg.** On the `Forward` fast path an ICE
   endpoint's media is gated to the STUN-validated latch: the connectivity-check responder
   (`handle_stun`) is the **only** writer of an ICE endpoint's latch, so media arriving *before* any

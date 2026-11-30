@@ -1237,8 +1237,8 @@ where
 
     // Full-ICE driver: the RFC's `Ta` pacing is 50 ms and its initial RTO 500 ms, so the agents need
     // a sub-second clock of their own — the 1 Hz media sweep below is far too coarse. Idle (one
-    // no-op poll per tick) unless `--ice full` is set.
-    if config.ice_full {
+    // no-op poll per tick) without `--ice full`, which only answers pre-answer checks (RFC 8445 §7.3).
+    {
         let ice_engine = engine.clone();
         tokio::spawn(async move {
             let started = tokio::time::Instant::now();

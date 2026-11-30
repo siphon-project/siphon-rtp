@@ -598,6 +598,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }
             }
             call.ice = ice_creds.clone();
+            // A far leg still awaiting its first answer answers early checks under the credentials
+            // the offer advertised (`arm_early_ice`): when they rotate, so do those, and what the old
+            // pair authenticated is forgotten.
+            if let (Some(creds), Some(far)) = (ice_creds.as_ref(), call.far.as_ref()) {
+                for endpoint in far.endpoint_ids() {
+                    self.early_ice
+                        .rekey_early(endpoint, &creds.ufrag, &creds.pwd);
+                }
+            }
             // Kept for the answer that completes this exchange, which must not arm B's leg either.
             call.far_ice_removed = far_ice_removed;
             // Both legs' candidates, as now advertised or about to be: the presented leg's are what its

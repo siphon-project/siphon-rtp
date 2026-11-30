@@ -59,6 +59,7 @@ mod conference_received_from;
 mod conference_seat;
 mod conference_seat_call;
 mod dtls_sdes_transcrypt;
+mod early_ice_checks;
 mod floor_call_rtcp;
 mod floor_checkpoint;
 mod floor_security_refusals;
