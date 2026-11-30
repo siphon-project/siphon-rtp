@@ -5,7 +5,9 @@
 //! instead. **3GPP TS 24.380 defines no WebRTC binding; this is siphon-rtp's own convention**, kept
 //! as small as possible:
 //!
-//! * the browser opens a data channel labelled [`FLOOR_CHANNEL_LABEL`] (`"mcptt-floor"`, or the
+//! * the channel is either negotiated in SDP (RFC 8864 `a=dcmap`, see [`crate::sdp::data_channel_map::offered_floor_channel`]:
+//!   open once SCTP is up, no DATA_CHANNEL_OPEN, and `a=dcsa` carries the floor `a=fmtp`), or the
+//!   browser opens a data channel labelled [`FLOOR_CHANNEL_LABEL`] (`"mcptt-floor"`, or the
 //!   profile's `floor_channel_label`) on the SCTP
 //!   association that rides the seat's DTLS association (RFC 8831, RFC 8261). The engine opens none
 //!   itself and accepts the channel the browser opens whatever its ordering and reliability;
@@ -221,6 +223,18 @@ pub struct FloorChannelPlan {
     sink: FloorSink,
     shared: Arc<Shared>,
     writer: flume::Receiver<Outbound>,
+    /// The SCTP stream the SDP negotiated for the floor channel (RFC 8864 `a=dcmap`), when it did.
+    negotiated_stream: Option<u16>,
+}
+
+impl FloorChannelPlan {
+    /// The floor channel is a stream the SDP negotiated (RFC 8864 §6.5): the driver opens it without
+    /// DCEP when the association is up, and binds it as it binds a channel the browser opens.
+    #[must_use]
+    pub fn with_negotiated_stream(mut self, stream_id: u16) -> Self {
+        self.negotiated_stream = Some(stream_id);
+        self
+    }
 }
 
 /// A new floor channel: the handle the engine sends through, and the plan the DTLS driver runs.
@@ -240,6 +254,7 @@ pub fn floor_channel(sink: FloorSink) -> (FloorChannelHandle, FloorChannelPlan) 
             sink,
             shared,
             writer: receiver,
+            negotiated_stream: None,
         },
     )
 }
@@ -258,8 +273,13 @@ pub struct ChannelDriver {
 
 impl ChannelDriver {
     pub fn new(role: DtlsRole, plan: FloorChannelPlan) -> Self {
+        let mut host = DataChannelHost::new(role);
+        // RFC 8864 §6.5: a mapped channel is open once SCTP is up; its `ChannelOpened` binds it.
+        if let Some(stream_id) = plan.negotiated_stream {
+            host.negotiate_channel(stream_id, &plan.sink.label);
+        }
         Self {
-            host: DataChannelHost::new(role),
+            host,
             writer: Some(plan.writer.clone()),
             awaiting_wire: Vec::new(),
             plan,
@@ -290,7 +310,14 @@ impl ChannelDriver {
 
     /// An SCTP packet arrived as DTLS application data.
     pub fn on_packet(&mut self, now: Instant, packet: &[u8]) {
+        let ignored = self.host.counters().open_on_negotiated_stream;
         let events = self.host.handle_packet(now, packet);
+        if self.host.counters().open_on_negotiated_stream != ignored {
+            tracing::warn!(
+                target: "siphon_rtp::media", tag = %self.plan.sink.tag,
+                "DATA_CHANNEL_OPEN on a stream the SDP negotiated (RFC 8864 §6.5); ignored"
+            );
+        }
         self.apply(&events);
     }
 
@@ -680,6 +707,83 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(channel_label(&profile), "tc");
+    }
+
+    /// Run a driver (the engine, DTLS server) and a raw peer host (the browser, DTLS client) to a
+    /// settled state, moving every SCTP packet between them.
+    fn settle(driver: &mut ChannelDriver, peer: &mut DataChannelHost, now: Instant) {
+        for _ in 0..32 {
+            let mut moved = 0;
+            while let Some(packet) = peer.poll_transmit(now) {
+                moved += 1;
+                driver.on_packet(now, &packet);
+            }
+            let mut packets = Vec::new();
+            driver.drain_with(now, |packet| packets.push(packet));
+            for packet in packets {
+                moved += 1;
+                peer.handle_packet(now, &packet);
+            }
+            if moved == 0 {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_negotiated_floor_stream_binds_without_a_data_channel_open_and_carries_app_both_ways() {
+        // RFC 8864 §6.5: the client negotiated stream 0 in SDP; no DATA_CHANNEL_OPEN is sent.
+        let queue = AppEventQueue::new(16, Arc::new(Metrics::new()));
+        let (handle, plan) = floor_channel(FloorSink {
+            scope: FloorScope::Room("room".into()),
+            tag: "seat".into(),
+            events: Some(queue.clone()),
+            label: FLOOR_CHANNEL_LABEL.into(),
+        });
+        let mut driver = ChannelDriver::new(DtlsRole::Server, plan.with_negotiated_stream(0));
+        let mut browser = DataChannelHost::new(DtlsRole::Client);
+        browser.negotiate_channel(0, FLOOR_CHANNEL_LABEL);
+        let now = Instant::now();
+        browser.start(now).expect("starts");
+        settle(&mut driver, &mut browser, now);
+        assert!(handle.is_open(), "bound from the negotiated mapping");
+        assert_eq!(driver.floor_stream, Some(0));
+
+        browser
+            .send(now, 0, true, &Bytes::from_static(&FLOOR_REQUEST))
+            .expect("browser sends");
+        settle(&mut driver, &mut browser, now);
+        assert_eq!(
+            queue.receiver().try_iter().count(),
+            1,
+            "Floor Request raised"
+        );
+
+        let _pending =
+            submit_floor_message(&handle, 1, *b"MCPT", 1, &[0, 0, 0, 0]).expect("queued");
+        let outbound = driver
+            .writer()
+            .expect("mailbox")
+            .try_recv()
+            .expect("queued");
+        driver.on_outbound(now, outbound);
+        let mut received = Vec::new();
+        let mut packets = Vec::new();
+        driver.drain_with(now, |packet| packets.push(packet));
+        for packet in packets {
+            received.extend(browser.handle_packet(now, &packet));
+        }
+        assert!(
+            received.iter().any(|event| matches!(
+                event,
+                DataChannelEvent::Message {
+                    stream_id: 0,
+                    binary: true,
+                    ..
+                }
+            )),
+            "{received:?}"
+        );
     }
 
     #[test]

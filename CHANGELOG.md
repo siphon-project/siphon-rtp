@@ -9,6 +9,18 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Added
 
+- **Floor parameters on a WebRTC floor data channel (RFC 8864, feature `webrtc_floor_dcsa`).**
+  TS 24.380 §14 defines `mc_queueing` / `mc_priority` only as `a=fmtp:MCPTT` on a UDP floor section,
+  which a browser seat does not have, so a controller could not rank or queue its floor requests.
+  `forward_join` now answers an `a=dcmap` for the floor label with the same mapping (RFC 8864 §6.4)
+  and `a=dcsa:<id> fmtp:<token> <floor_fmtp>`, `forward_offer` writes the pair (stream id 1, the odd
+  id of the DTLS server) and `forward_answer` takes an answer that repeats it. A mapped stream is
+  open once SCTP is, with no DATA_CHANNEL_OPEN (`DataChannelHost::negotiate_channel`); a
+  DATA_CHANNEL_OPEN on it is ignored and counted. Other mappings and a floor mapping with
+  `max-retr` / `max-time` are left out of the answer (declined, §6.5), and an offer with no
+  `a=dcmap` is answered as before. The subprotocol `MCPTT` / `MCVideo` is an unregistered local
+  value (§5.1.4, §9.1). `answer_local` and the two-party `offer` / `answer` keep the DCEP path.
+
 - **`siphon-rtp-loadgen --soak`: a leak soak for the release gate (development tool).** Holds N
   concurrent calls for hours, each a full offer, answer, real media and delete, over plain relay,
   G.711 to Opus (and AMR-WB with `--features amr`) transcode, SDES-SRTP transcrypt and SDES to plain,

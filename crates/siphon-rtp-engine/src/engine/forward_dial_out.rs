@@ -284,7 +284,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     advertised,
                     &offered,
                     &events,
-                    profile.floor_fmtp.is_some(),
+                    profile
+                        .floor_fmtp
+                        .as_deref()
+                        .map(|fmtp| super::forward_webrtc::OfferedFloor {
+                            label: crate::floor_channel::channel_label(&profile),
+                            format: offered_control_format(&profile),
+                            fmtp,
+                        }),
                     bundled_video
                         .as_ref()
                         .map(|(fmtp, bandwidth_kbps)| sdp::WebrtcVideoOffer {

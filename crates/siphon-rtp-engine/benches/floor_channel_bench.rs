@@ -62,7 +62,8 @@ struct Rig {
     events: AppEventQueue,
 }
 
-fn rig() -> Rig {
+/// `negotiated`: the floor stream is mapped in SDP (RFC 8864) on stream 0, with no DCEP.
+fn rig(negotiated: bool) -> Rig {
     let events = AppEventQueue::new(4096, Arc::new(Metrics::new()));
     let (handle, plan) = floor_channel(FloorSink {
         scope: FloorScope::Room("bench".into()),
@@ -70,14 +71,24 @@ fn rig() -> Rig {
         events: Some(events.clone()),
         label: FLOOR_CHANNEL_LABEL.into(),
     });
+    let plan = if negotiated {
+        plan.with_negotiated_stream(0)
+    } else {
+        plan
+    };
     let mut driver = ChannelDriver::new(DtlsRole::Server, plan);
     let mut browser = DataChannelHost::new(DtlsRole::Client);
+    if negotiated {
+        browser.negotiate_channel(0, FLOOR_CHANNEL_LABEL);
+    }
     browser.start(Instant::now()).unwrap();
     settle(&mut browser, &mut driver);
-    browser
-        .open_channel(Instant::now(), FLOOR_CHANNEL_LABEL)
-        .unwrap();
-    settle(&mut browser, &mut driver);
+    if !negotiated {
+        browser
+            .open_channel(Instant::now(), FLOOR_CHANNEL_LABEL)
+            .unwrap();
+        settle(&mut browser, &mut driver);
+    }
     assert!(handle.is_open(), "the floor channel opened");
     Rig {
         browser,
@@ -87,14 +98,15 @@ fn rig() -> Rig {
     }
 }
 
-fn bench(criterion: &mut Criterion) {
+fn bench_with(criterion: &mut Criterion, negotiated: bool) {
+    let prefix = if negotiated { "negotiated_" } else { "" };
     let mut group = criterion.benchmark_group("floor_channel");
 
     // Browser -> controller: the SCTP packet of a binary floor message to the `rtcp_app` event.
-    let mut inbound = rig();
+    let mut inbound = rig(negotiated);
     let request = Bytes::from_static(&FLOOR_REQUEST);
     let receiver = inbound.events.receiver();
-    group.bench_function("ingress_to_event", |bencher| {
+    group.bench_function(format!("{prefix}ingress_to_event"), |bencher| {
         bencher.iter(|| {
             let now = Instant::now();
             inbound.browser.send(now, 0, true, &request).unwrap();
@@ -114,9 +126,9 @@ fn bench(criterion: &mut Criterion) {
     });
 
     // Controller -> browser: `send_rtcp_app` on the floor stream to the SCTP packet.
-    let mut outbound = rig();
+    let mut outbound = rig(negotiated);
     let writer = outbound.driver.writer().unwrap();
-    group.bench_function("send_to_packet", |bencher| {
+    group.bench_function(format!("{prefix}send_to_packet"), |bencher| {
         bencher.iter(|| {
             let now = Instant::now();
             let pending = submit_floor_message(
@@ -147,6 +159,11 @@ fn bench(criterion: &mut Criterion) {
         });
     });
     group.finish();
+}
+
+fn bench(criterion: &mut Criterion) {
+    bench_with(criterion, false);
+    bench_with(criterion, true);
 }
 
 criterion_group!(benches, bench);

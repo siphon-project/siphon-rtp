@@ -2010,6 +2010,13 @@ association the seat's audio already runs, on the same `Redirect` endpoint:
   `rtcp::app_packets` the UDP floor stream uses, which reads at most the message's own length fields.
   A string message, a malformed binary one, a message on a channel that is not `mcptt-floor`, and a
   message on a stream that never completed its DATA_CHANNEL_OPEN are counted and dropped with no event.
+- **A negotiated stream opens without DCEP.** A stream the SDP mapped with `a=dcmap` (RFC 8864 §6.5,
+  `webrtc_floor_dcsa`) is open once the association is, on the same authenticated DTLS association, so
+  no new ingress and no earlier acceptance: only a stream id the signalled offer (or the answer to
+  the engine's own offer) named is accepted without a DATA_CHANNEL_OPEN, and only for the floor
+  label. Any other stream still needs its DATA_CHANNEL_OPEN or its messages are counted and dropped.
+  A DATA_CHANNEL_OPEN on a negotiated stream is ignored and counted, never a reopen. A mapping with
+  `max-retr` or `max-time` is not answered.
 - **Teardown.** The channel lives and dies with the leg's endpoint: `forward_leave`, `delete` and a
   room's end drop the driver (and with it the association) and the channel plan together.
 - **What is relaxed.** A leg with a data channel keeps its DTLS driver for the life of the leg, not for

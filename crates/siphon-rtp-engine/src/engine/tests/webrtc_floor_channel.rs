@@ -81,7 +81,7 @@ async fn join(engine: &Engine<UdpLoopbackDatapath>, tag: &str, offer: String) ->
     join_with(engine, tag, offer, ProfileFlags::default()).await
 }
 
-async fn join_with(
+pub(super) async fn join_with(
     engine: &Engine<UdpLoopbackDatapath>,
     tag: &str,
     offer: String,
@@ -123,6 +123,19 @@ impl Browser {
         engine_fingerprint: &sdp::Fingerprint,
         role: DtlsRole,
     ) -> Self {
+        Self::start_with(socket, engine, certificate, engine_fingerprint, role, None)
+    }
+
+    /// [`Self::start`], with `negotiated` a channel the SDP mapped (RFC 8864): open on that stream
+    /// with no DATA_CHANNEL_OPEN, and the stream [`Order::Binary`] and [`Order::Text`] write to.
+    pub(super) fn start_with(
+        socket: Arc<UdpSocket>,
+        engine: SocketAddr,
+        certificate: DtlsCertificate,
+        engine_fingerprint: &sdp::Fingerprint,
+        role: DtlsRole,
+        negotiated: Option<(u16, &'static str)>,
+    ) -> Self {
         let expected = siphon_rtp_dtls::Fingerprint::new(
             engine_fingerprint.hash_function.clone(),
             engine_fingerprint.bytes.clone(),
@@ -135,6 +148,10 @@ impl Browser {
                     .expect("browser session");
             let mut host = DataChannelHost::new(role);
             let mut stream = 0u16;
+            if let Some((stream_id, label)) = negotiated {
+                host.negotiate_channel(stream_id, label);
+                stream = stream_id;
+            }
             session.start(Instant::now()).expect("first flight");
             let mut buffer = [0u8; 2048];
             loop {
