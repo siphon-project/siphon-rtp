@@ -2,20 +2,25 @@
 //! with its RX DTX handler, the bit readers every decoding stage calls, the MODE1/MODE2 codec
 //! selection, and the channel-aware (RF) signalling readers.
 //!
-//! The encoder half of the file (`push_indice_fx`, `write_indices_fx`, ...) and the jitter-buffer
-//! reader are not ported. The G.192 reader is here; the RTP / storage-format reader (the
+//! The writer side is here too: the encoder's list of indices (`push_indice_fx`,
+//! `push_next_indice_fx`, `push_next_bits_fx`, `reset_indices_enc_fx`), its serialisation
+//! (`indices_to_serial`, `indices_to_serial_generic`) and `write_indices_fx` (G.192 or the storage
+//! format). The jitter-buffer reader is not ported. The RTP / storage-format reader (the
 //! `read_indices_mime` family) is [`super::bitstream_rtp`].
 
 use crate::evs::cnst::{
     ACELP_13K20, ACELP_16K40, ACELP_24K40, ACELP_64K, ACELP_CORE, ACELP_MODE_MAX, ACTIVE_FRAME,
-    AMR_WB_CORE, FB, FD_CNG, FRAME_NO_DATA, FRAME_SIZE_NB, GENERIC, HQ_CORE, INACTIVE, LP_CNG,
-    LR_MDCT, MAX_BITS_PER_FRAME, MODE1, MODE2, NB, PPP_NELP_2K80, RF_ALLPRED, RF_NO_DATA, RF_TCXFD,
-    RF_TCXTD1, RF_TCXTD2, SID_1K75, SID_2K40, SID_FRAME, SWB, TCX_20_CORE, TRANSITION, WB,
-    ZERO_FRAME,
+    AMR_WB_CORE, FB, FD_CNG, FRAME_NO_DATA, FRAME_SIZE_NB, G192_BIN0, G192_BIN1, GENERIC, HQ_CORE,
+    INACTIVE, LP_CNG, LR_MDCT, MAX_BITS_PER_FRAME, MODE1, MODE2, NB, PPP_NELP_2K80, RF_ALLPRED,
+    RF_NO_DATA, RF_TCXFD, RF_TCXTD1, RF_TCXTD2, SID_1K75, SID_2K40, SID_FRAME, SWB,
+    SYNC_GOOD_FRAME, TCX_20_CORE, TRANSITION, WB, ZERO_FRAME,
 };
+use crate::evs::dec::io_dec::G192;
 use crate::evs::dec::state::DecoderState;
+use crate::evs::enc::state::{EncoderState, Indice};
 use crate::evs::g192::G192Frame;
 use crate::evs::rom::{ACELP_SIG_TBL, BIT_RATES_16K_DIV50, BIT_RATES_DIV50, FRAMESIZECONFIG};
+use crate::evs::rtp::sort::SORT_TABLES;
 use crate::itu::basic_ops::{add, extract_l, l_add, l_shr, shl, shr, sub};
 use crate::itu::stl2009::{l_mac0, l_msu0, lshl, mpy_32_16_ss};
 use crate::CodecError;
@@ -769,6 +774,312 @@ pub fn get_rf_target_bits(rf_frame_type: i16) -> Option<i16> {
         RF_NELP => Some(45),
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The writer side: the encoder's list of indices and its serialisation.
+// ---------------------------------------------------------------------------------------------
+
+/// The encoder's slot `index` of the list of indices. The reference indexes `ind_list_fx` without
+/// a check (an overrun is undefined behaviour there); a slot past `MAX_NUM_INDICES` cannot occur
+/// for a frame the encoder produces, and is skipped here rather than panicking.
+fn slot(st: &mut EncoderState, index: i16) -> Option<&mut Indice> {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| st.ind_list.get_mut(index))
+}
+
+/// `push_indice_fx`: store an indice under `id`. An indice with the same `id` as the previous one
+/// goes to the next free slot; a new `id` takes the first free slot from its own position.
+pub fn push_indice(st: &mut EncoderState, id: i16, value: u16, nb_bits: i16) {
+    let mut i;
+    if sub(st.last_ind, id) == 0 {
+        // indice with the same name as the previous one
+        i = st.next_ind;
+    } else {
+        // new indice - find an empty slot in the list
+        i = id;
+        while slot(st, i).is_some_and(|indice| sub(indice.nb_bits, -1) != 0) {
+            i = add(i, 1);
+        }
+    }
+
+    // store the values in the list
+    if let Some(indice) = slot(st, i) {
+        indice.value = value;
+        indice.nb_bits = nb_bits;
+    }
+    st.next_ind = add(i, 1);
+    st.last_ind = id;
+    st.nb_bits_tot = add(st.nb_bits_tot, nb_bits);
+}
+
+/// `push_next_indice_fx`: store an indice in the next free slot.
+pub fn push_next_indice(st: &mut EncoderState, value: u16, nb_bits: i16) {
+    // store the values in the list
+    let next = st.next_ind;
+    if let Some(indice) = slot(st, next) {
+        indice.value = value;
+        indice.nb_bits = nb_bits;
+    }
+    st.next_ind = add(st.next_ind, 1);
+
+    // update the total number of bits already written
+    st.nb_bits_tot = add(st.nb_bits_tot, nb_bits);
+}
+
+/// `push_next_bits_fx`: pack a sequence of single bits (`bits[..nb_bits]`, each 0 or 1) into
+/// 16-bit indices, then single-bit indices for the remainder.
+pub fn push_next_bits(st: &mut EncoderState, bits: &[i16], nb_bits: i16) {
+    let mut at = st.next_ind;
+    let nb_bits_m15 = sub(nb_bits, 15);
+    let mut i: i16 = 0;
+    if nb_bits_m15 > 0 {
+        while i < nb_bits_m15 {
+            let b = |k: i16| {
+                bits.get(usize::try_from(add(i, k)).unwrap_or(0))
+                    .copied()
+                    .unwrap_or(0)
+            };
+            let mut code = b(15);
+            for k in (0..15).rev() {
+                code |= lshl(b(k), sub(15, k));
+            }
+            if let Some(indice) = slot(st, at) {
+                indice.value = code as u16;
+                indice.nb_bits = 16;
+            }
+            at += 1;
+            i += 16;
+        }
+    }
+    if sub(i, nb_bits) < 0 {
+        while i < nb_bits {
+            let bit = bits
+                .get(usize::try_from(i).unwrap_or(0))
+                .copied()
+                .unwrap_or(0);
+            if let Some(indice) = slot(st, at) {
+                indice.value = bit as u16;
+                indice.nb_bits = 1;
+            }
+            at += 1;
+            i += 1;
+        }
+    }
+    st.next_ind = at;
+    st.nb_bits_tot = add(st.nb_bits_tot, nb_bits);
+}
+
+/// `reset_indices_enc_fx`: empty the list of indices (`nb_bits == -1` marks a free slot).
+pub fn reset_indices_enc(st: &mut EncoderState) {
+    st.nb_bits_tot = 0;
+    st.next_ind = 0;
+    st.last_ind = -1;
+    for indice in &mut st.ind_list {
+        indice.nb_bits = -1;
+    }
+}
+
+/// `pack_bit`: put `bit` at the position `omask` selects (MSB first) of octet `frame[*at]`; an
+/// octet is cleared when its first bit is written, and `*at` advances after its last.
+fn pack_bit(bit: bool, frame: &mut [u8], at: &mut usize, omask: &mut u8) {
+    if let Some(octet) = frame.get_mut(*at) {
+        if *omask == 0x80 {
+            *octet = 0;
+        }
+        if bit {
+            *octet |= *omask;
+        }
+    }
+    *omask >>= 1;
+    if *omask == 0 {
+        *omask = 0x80;
+        *at += 1;
+    }
+}
+
+/// Whether the bit selected by `mask` (a single bit of a 16-bit value) is set in `value`.
+fn bit_of(value: u16, mask: u32) -> bool {
+    u32::from(value) & mask != 0
+}
+
+/// `indices_to_serial_generic`: append the used indices of `ind_list[..num_indices]` to the byte
+/// array `frame` after its first `*frame_size` bits.
+pub fn indices_to_serial_generic(
+    ind_list: &[Indice],
+    num_indices: i16,
+    frame: &mut [u8],
+    frame_size: &mut i16,
+) {
+    let mut omask: u8 = 0x80 >> (*frame_size & 0x7);
+    let mut at = usize::try_from(shr(*frame_size, 3)).unwrap_or(0);
+    let mut nb_bits_tot: i16 = 0;
+
+    // Bitstream packing (conversion of individual indices into a serial stream)
+    for indice in ind_list
+        .iter()
+        .take(usize::try_from(num_indices).unwrap_or(0))
+    {
+        if indice.nb_bits != -1 {
+            // mask from MSB to LSB
+            let mut mask: u32 =
+                1u32.wrapping_shl(u32::try_from(i32::from(indice.nb_bits) - 1).unwrap_or(0));
+            // write bit by bit
+            for _ in 0..indice.nb_bits {
+                pack_bit(bit_of(indice.value, mask), frame, &mut at, &mut omask);
+                mask >>= 1;
+            }
+            nb_bits_tot = add(nb_bits_tot, indice.nb_bits);
+        }
+    }
+    *frame_size = add(*frame_size, nb_bits_tot);
+}
+
+/// `AMRWB_IO_SID`: the AMR-WB IO frame type of a SID_UPDATE frame.
+const AMRWB_IO_SID: i16 = 9;
+
+/// `indices_to_serial`: serialise the list of indices into `frame` (the AMR-WB IO bit order for
+/// `Opt_AMR_WB_fx`, with the SID's STI bit and CMI), and set `*frame_size` to the number of bits.
+pub fn indices_to_serial(st: &EncoderState, frame: &mut [u8], frame_size: &mut i16) {
+    let mut amrwb_bits = [false; (ACELP_23K85 / 50) as usize];
+    let mut cmi: i16 = 0;
+    let mut core_mode: i16 = 0;
+
+    if st.opt_amr_wb != 0 {
+        cmi = rate2evs_mode(st.total_brate);
+        core_mode = rate2evs_mode(i32::from(st.nb_bits_tot) * 50);
+
+        // temporarily save the bits
+        let mut j = 0;
+        for indice in st.ind_list.iter().filter(|indice| indice.nb_bits != -1) {
+            let mut mask: u32 =
+                1u32.wrapping_shl(u32::try_from(i32::from(indice.nb_bits) - 1).unwrap_or(0));
+            for _ in 0..indice.nb_bits {
+                if let Some(slot) = amrwb_bits.get_mut(j) {
+                    *slot = bit_of(indice.value, mask);
+                }
+                j += 1;
+                mask >>= 1;
+            }
+        }
+    }
+
+    *frame_size = st.nb_bits_tot;
+
+    // Bitstream packing (conversion of individual indices into a serial stream)
+    let sort_table = usize::try_from(core_mode)
+        .ok()
+        .and_then(|mode| SORT_TABLES.get(mode))
+        .copied()
+        .unwrap_or(&[]);
+    let mut omask: u8 = 0x80;
+    let mut at = 0;
+    let mut j = 0;
+    for indice in st.ind_list.iter().filter(|indice| indice.nb_bits != -1) {
+        let mut mask: u32 =
+            1u32.wrapping_shl(u32::try_from(i32::from(indice.nb_bits) - 1).unwrap_or(0));
+        // write bit by bit
+        for _ in 0..indice.nb_bits {
+            if st.opt_amr_wb != 0 {
+                let from = sort_table
+                    .get(j)
+                    .and_then(|&k| amrwb_bits.get(usize::from(k)));
+                pack_bit(from.copied().unwrap_or(false), frame, &mut at, &mut omask);
+            } else {
+                pack_bit(bit_of(indice.value, mask), frame, &mut at, &mut omask);
+            }
+            j += 1;
+            mask >>= 1;
+        }
+    }
+
+    if st.opt_amr_wb != 0 && core_mode == AMRWB_IO_SID {
+        // SID UPD frame always written now: insert STI bit and CMI
+        pack_bit(true, frame, &mut at, &mut omask);
+        let mut mask: i16 = 0x08;
+        while mask > 0 {
+            pack_bit(cmi & mask != 0, frame, &mut at, &mut omask);
+            mask >>= 1;
+        }
+    }
+}
+
+/// `write_indices_fx`: write the frame the list of indices holds, in the G.192 serial format
+/// (`Word16` sync word, length, then one `Word16` per bit; little-endian as the reference writes
+/// on its x86 hosts) or, for `-mime`, as the TS 26.445 A.2.6 storage format's table-of-contents
+/// octet and the byte-aligned frame `frame` / `frame_size` (see [`indices_to_serial`]); then empty
+/// the list.
+///
+/// # Errors
+/// An error of `out`.
+pub fn write_indices<W: std::io::Write>(
+    st: &mut EncoderState,
+    out: &mut W,
+    frame: &[u8],
+    frame_size: i16,
+) -> std::io::Result<()> {
+    let mut stream = [0i16; 2 + MAX_BITS_PER_FRAME as usize];
+    let mut written = 0;
+
+    if st.bitstreamformat == G192 {
+        // Encode Sync Header and Frame Length
+        stream[0] = SYNC_GOOD_FRAME;
+        stream[1] = st.nb_bits_tot;
+        written = 2;
+
+        // Bitstream packing (conversion of individual indices into a serial stream)
+        for indice in st.ind_list.iter().filter(|indice| indice.nb_bits != -1) {
+            // mask from MSB to LSB, write bit by bit
+            let mut mask: u32 =
+                1u32.wrapping_shl(u32::try_from(i32::from(indice.nb_bits) - 1).unwrap_or(0));
+            for _ in 0..indice.nb_bits {
+                if let Some(word) = stream.get_mut(written) {
+                    *word = if bit_of(indice.value, mask) {
+                        G192_BIN1
+                    } else {
+                        G192_BIN0
+                    };
+                }
+                written += 1;
+                mask >>= 1;
+            }
+        }
+    } else {
+        // Create and write ToC header: qbit always set to 1 on encoder side for AMRWBIO, no qbit
+        // in use for EVS, but set to 0 (bad)
+        let header = ((st.opt_amr_wb << 5)
+            | (st.opt_amr_wb << 4)
+            | rate2evs_mode(i32::from(st.nb_bits_tot) * 50)) as u8;
+        out.write_all(&[header])?;
+
+        // Write speech bits
+        let octets = usize::try_from(shr(add(frame_size, 7), 3)).unwrap_or(0);
+        out.write_all(frame.get(..octets).unwrap_or(frame))?;
+    }
+
+    // Clearing of indices
+    for indice in &mut st.ind_list {
+        indice.nb_bits = -1;
+    }
+
+    if st.bitstreamformat == G192 {
+        // write the serial stream into file: 2 + stream[1] words
+        let words = usize::try_from(add(2, stream[1]))
+            .unwrap_or(0)
+            .min(stream.len());
+        let mut bytes = [0u8; 2 * (2 + MAX_BITS_PER_FRAME as usize)];
+        for (pair, word) in bytes.chunks_exact_mut(2).zip(&stream[..words]) {
+            pair.copy_from_slice(&word.to_le_bytes());
+        }
+        out.write_all(&bytes[..2 * words])?;
+    }
+
+    // reset index pointers
+    st.nb_bits_tot = 0;
+    st.next_ind = 0;
+    st.last_ind = -1;
+    Ok(())
 }
 
 #[cfg(test)]

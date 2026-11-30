@@ -15,10 +15,19 @@ import re
 import gdb  # noqa
 
 SHARED = set(open(os.environ["STATE_DUMP_ROM_TYPES"]).read().split())
+ROOT = os.environ.get("STATE_DUMP_ROOT", "Decoder_State_fx")  # Decoder_State_fx | Encoder_State_fx
+
 KEYWORDS = {"type", "mod", "fn", "loop", "match", "ref", "box", "move", "use", "impl", "in", "where"}
 
 # Inputs the init oracle sets before init_decoder_fx; the pattern fill leaves them alone.
 NO_FILL = {("Decoder_State_fx", "output_Fs_fx"), ("Decoder_State_fx", "output_frame_fx")}
+# Inputs the encoder harness sets before init_encoder_fx (io_ini_enc_fx and encoder.c's main): the
+# pattern fill leaves them alone.
+NO_FILL |= {("Encoder_State_fx", name) for name in (
+    "input_Fs_fx", "input_frame_fx", "total_brate_fx", "max_bwidth_fx", "Opt_AMR_WB_fx", "Opt_DTX_ON_fx",
+    "Opt_RF_ON", "rf_fec_offset", "rf_fec_indicator", "var_SID_rate_flag_fx", "interval_SID_fx",
+    "Opt_HE_SAD_ON_fx", "Opt_SC_VBR_fx", "last_Opt_SC_VBR_fx", "bitstreamformat", "codec_mode",
+    "last_codec_mode")}
 
 # Pointer fields: (struct C name, field) -> (kind, extra)
 #   rom16 / romp16: ROM table, compared on its first 8 entries (NULL = empty)
@@ -71,7 +80,39 @@ POINTERS = {
     ("IGFSCFDEC_INSTANCE", "cf_se10"): ("rom16", None),
     ("IGFSCFDEC_INSTANCE", "cf_se11"): ("rom16", None),
     ("IGFSCFDEC_INSTANCE", "cf_off_se11"): ("rom16", None),
+    # ---- encoder state ----
+    ("Encoder_State_fx", "ind_list_fx"): ("indice_list", "MAX_NUM_INDICES"),
+    ("Encoder_State_fx", "input"): ("off_usize", "input_buff"),
+    ("Encoder_State_fx", "old_input_signal_fx"): ("off_usize", "input_buff"),
+    ("Encoder_State_fx", "ptr_mem_stp_swb_fx"): ("off_usize", "mem_stp_swb_fx"),
+    ("Encoder_State_fx", "speech_TCX"): ("off_usize", "input_buff"),
+    ("Encoder_State_fx", "new_speech_TCX"): ("off_usize", "input_buff"),
+    ("Encoder_State_fx", "speech_enc"): ("off_usize", "buf_speech_enc"),
+    ("Encoder_State_fx", "speech_enc_pe"): ("off_usize", "buf_speech_enc_pe"),
+    ("Encoder_State_fx", "new_speech_enc"): ("off_usize", "buf_speech_enc"),
+    ("Encoder_State_fx", "new_speech_enc_pe"): ("off_usize", "buf_speech_enc_pe"),
+    ("Encoder_State_fx", "wspeech_enc"): ("off_usize", "buf_wspeech_enc"),
+    ("Encoder_State_fx", "synth"): ("off_usize", "buf_synth"),
+    ("Encoder_State_fx", "speech_ltp"): ("off_usize", "buf_speech_ltp"),
+    ("Encoder_State_fx", "new_speech_ltp"): ("off_usize", "buf_speech_ltp"),
+    ("LPD_state", "acelp_zir"): ("off_opt", "Txnq"),
+    ("TransientDetector", "pSubblockEnergies"): ("flag", None),
+    ("SubblockEnergies", "pDelayBuffer"): ("flag", None),
+    ("PLC_ENC_EVS", "LPDmem"): ("flag", None),
+    ("TransientDetector", "CheckSubblocksForAttack"): ("fn_enum", None),
+    ("IGFSCFENC_INSTANCE", "cf_se00"): ("rom16", None),
+    ("IGFSCFENC_INSTANCE", "cf_se01"): ("rom16", None),
+    ("IGFSCFENC_INSTANCE", "cf_se02"): ("rom16", None),
+    ("IGFSCFENC_INSTANCE", "cf_off_se02"): ("rom16", None),
+    ("IGFSCFENC_INSTANCE", "cf_se10"): ("rom16", None),
+    ("IGFSCFENC_INSTANCE", "cf_se11"): ("rom16", None),
+    ("IGFSCFENC_INSTANCE", "cf_off_se11"): ("rom16", None),
 }
+if ROOT == "Encoder_State_fx":
+    # The encoder never points the shared FD-CNG common state's overlap buffers anywhere (only the
+    # decoder's `fd_cng_dec.c` does); the dump checks they stay NULL.
+    POINTERS[("FD_CNG_COM", "olapBufferAna")] = ("off_opt", None)
+    POINTERS[("FD_CNG_COM", "olapBufferSynth2")] = ("off_opt", None)
 
 
 def camel(name):
@@ -215,6 +256,20 @@ def emit():
                     base = "p" if kind == "row_self" else "rd_parent_tonal"
                     dump.append(f'    rd_put1(pre, "{key}", rd_row((const Word16 *)p->{cf}, (const Word16 *){base}->{extra}[0], (const Word16 *){base}->{extra}[1]));')
                     rust.append(f'    v.offset_opt(pre, "{key}", &mut p.{rf});')
+                elif kind == "indice_list":
+                    dump.append(f'    if (p->{cf} != NULL) {{ rd_key(pre, "{key}.value"); '
+                                f'for (int i = 0; i < {extra}; i++) printf(i ? ",%u" : "%u", (unsigned)p->{cf}[i].value); '
+                                f'rd_key(pre, "{key}.nb_bits"); '
+                                f'for (int i = 0; i < {extra}; i++) printf(i ? ",%d" : "%d", (int)p->{cf}[i].nb_bits); }}')
+                    fill.append(f'    if (p->{cf} != NULL) for (int i = 0; i < {extra}; i++) {{ '
+                                f'p->{cf}[i].value = (UWord16)rd_pattern_next(); p->{cf}[i].nb_bits = (Word16)rd_pattern_next(); }}')
+                    rust.append(f'    v.indice_list(pre, "{key}", &mut p.{rf});')
+                elif kind == "flag":
+                    dump.append(f'    rd_put1(pre, "{key}", p->{cf} != NULL);')
+                    rust.append(f'    v.flag(pre, "{key}", &mut p.{rf});')
+                elif kind == "fn_enum":
+                    dump.append(f'    rd_put1(pre, "{key}", p->{cf} != NULL);')
+                    rust.append(f'    v.check_subblocks(pre, "{key}", &mut p.{rf});')
                 elif kind == "vec":
                     dump.append(f'    if (p->{cf} == NULL) rd_put16(pre, "{key}", NULL, 0); else rd_put16(pre, "{key}", p->{cf}, {extra});')
                     rust.append(f'    v.vec16(pre, "{key}", &mut p.{rf});')
@@ -222,7 +277,7 @@ def emit():
             if ty["k"] == "handle":
                 sub = ty["name"]
                 setp = ""
-                if sub == "FdCngCom":
+                if sub == "FdCngCom" and ROOT == "Decoder_State_fx":
                     setp = "rd_parent_fd_cng_dec = p; "
                 dump.append(f'    {{ char b[256]; snprintf(b, sizeof b, "%s{key}.", pre); rd_put1(pre, "{key}", p->{cf} != NULL); if (p->{cf} != NULL) {{ {setp}rd_dump_{sub}(b, p->{cf}); }} }}')
                 fill.append(f'    if (p->{cf} != NULL) rd_fill_{sub}(p->{cf});')
@@ -300,6 +355,6 @@ def emit():
     print(len(order), "structs")
 
 
-root = gdb.lookup_type("Decoder_State_fx")
-walk(root.strip_typedefs(), "DecoderState", "Decoder_State_fx", "Decoder_State_fx")
+root = gdb.lookup_type(ROOT)
+walk(root.strip_typedefs(), camel(ROOT), ROOT, ROOT)
 emit()

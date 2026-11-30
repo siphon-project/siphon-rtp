@@ -14,7 +14,7 @@ trap 'rm -rf "${work}"' EXIT
 
 includes=(-I"${source_dir}/basic_op" -I"${source_dir}/basic_math" -I"${source_dir}/lib_com"
   -I"${source_dir}/lib_dec" -I"${source_dir}/lib_enc")
-roms=(lib_com/rom_com_fx lib_dec/rom_dec_fx lib_com/rom_basop_util basic_math/rom_basic_math)
+roms=(lib_com/rom_com_fx lib_dec/rom_dec_fx lib_enc/rom_enc_fx lib_com/rom_basop_util basic_math/rom_basic_math)
 for rom in "${roms[@]}"; do
   gcc -c -g -O0 -fwrapv -w -DRELEASE "${includes[@]}" -o "${work}/$(basename "${rom}").o" "${source_dir}/${rom}.c"
 done
@@ -23,7 +23,7 @@ for support in basop32 enh1632 control count; do
 done
 # rom_com_fx.c tables reference TNS coder functions by address; stub them so the binary links.
 {
-  for symbol in $(nm -u "${work}/rom_com_fx.o" | awk '{print $2}'); do echo "void ${symbol}(void) {}"; done
+  for symbol in $(nm -u "${work}/rom_com_fx.o" "${work}/rom_enc_fx.o" | awk 'NF == 2 {print $2}' | sort -u); do echo "void ${symbol}(void) {}"; done
   echo 'int main(void) { return 0; }'
 } > "${work}/stubs.c"
 gcc -c -g -O0 -w -o "${work}/stubs.o" "${work}/stubs.c"

@@ -44,6 +44,7 @@ pub mod codec;
 pub mod com;
 pub mod dec;
 pub mod decoder;
+pub mod enc;
 pub mod error;
 pub mod frame;
 pub mod g192;

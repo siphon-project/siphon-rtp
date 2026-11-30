@@ -82,10 +82,56 @@ DESIGNS = {
     "IGFSCFDEC_INSTANCE.cf_se10": ("&'static [i16]", "&[]", "ROM arithmetic-coder table."),
     "IGFSCFDEC_INSTANCE.cf_se11": ("&'static [i16]", "&[]", "ROM arithmetic-coder table."),
     "IGFSCFDEC_INSTANCE.cf_off_se11": ("&'static [i16]", "&[]", "ROM arithmetic-coder table."),
+
+    # ---- encoder state ----
+    "Encoder_State_fx.ind_list_fx": ("[Indice; {MAX_NUM_INDICES}]", "core::array::from_fn(|_| Indice::zeroed())",
+        "The list of indices. The reference's `encoder.c` owns the array (`Indice_fx ind_list[MAX_NUM_INDICES]`) "
+        "and points the state at it; here the state owns it.", "emit"),
+    "Encoder_State_fx.input": ("usize", "0", "Offset into `input_buff`."),
+    "Encoder_State_fx.old_input_signal_fx": ("usize", "0", "Offset into `input_buff`."),
+    "Encoder_State_fx.ptr_mem_stp_swb_fx": ("usize", "0", "Offset into `mem_stp_swb`."),
+    "Encoder_State_fx.speech_TCX": ("usize", "0", "Offset into `input_buff`."),
+    "Encoder_State_fx.new_speech_TCX": ("usize", "0", "Offset into `input_buff`."),
+    "Encoder_State_fx.speech_enc": ("usize", "0", "Offset into `buf_speech_enc`."),
+    "Encoder_State_fx.speech_enc_pe": ("usize", "0", "Offset into `buf_speech_enc_pe`."),
+    "Encoder_State_fx.new_speech_enc": ("usize", "0", "Offset into `buf_speech_enc`."),
+    "Encoder_State_fx.new_speech_enc_pe": ("usize", "0", "Offset into `buf_speech_enc_pe`."),
+    "Encoder_State_fx.wspeech_enc": ("usize", "0", "Offset into `buf_wspeech_enc`."),
+    "Encoder_State_fx.synth": ("usize", "0", "Offset into `buf_synth`."),
+    "Encoder_State_fx.speech_ltp": ("usize", "0", "Offset into `buf_speech_ltp`."),
+    "Encoder_State_fx.new_speech_ltp": ("usize", "0", "Offset into `buf_speech_ltp`."),
+    "LPD_state.acelp_zir": ("Option<usize>", "None", "Offset into `Txnq`, or NULL."),
+    "TransientDetector.pSubblockEnergies": ("bool", "false",
+        "Set once `InitTransientDetection` has pointed it at the owning `TransientDetection::subblock_energies`; "
+        "a port reads that field directly."),
+    "SubblockEnergies.pDelayBuffer": ("bool", "false",
+        "Set once `InitTransientDetection` has pointed it at the owning `TransientDetection::delay_buffer`; "
+        "a port reads that field directly."),
+    "PLC_ENC_EVS.LPDmem": ("bool", "false",
+        "Set when the reference points it at the encoder's own `LPDmem` (`core_enc_ol.c`); a port reads "
+        "`LPDmem` directly."),
+    "TransientDetector.CheckSubblocksForAttack": (
+        "crate::evs::enc::transient_detection::CheckSubblocksForAttack",
+        "crate::evs::enc::transient_detection::CheckSubblocksForAttack::None",
+        "The function that decides whether a subblock holds an attack: the reference only ever assigns "
+        "`GetAttackForTCXDecision` (`InitTCXTransientDetector`), so the pointer is an enum of that one choice."),
+    "IGFSCFENC_INSTANCE.cf_se00": ("&'static [i16]", "&[]", "ROM arithmetic-coder table."),
+    "IGFSCFENC_INSTANCE.cf_se01": ("&'static [i16]", "&[]", "ROM arithmetic-coder table."),
+    "IGFSCFENC_INSTANCE.cf_se02": ("&'static [i16]", "&[]", "ROM arithmetic-coder table."),
+    "IGFSCFENC_INSTANCE.cf_off_se02": ("&'static [i16]", "&[]", "ROM arithmetic-coder table."),
+    "IGFSCFENC_INSTANCE.cf_se10": ("&'static [i16]", "&[]", "ROM arithmetic-coder table."),
+    "IGFSCFENC_INSTANCE.cf_se11": ("&'static [i16]", "&[]", "ROM arithmetic-coder table."),
+    "IGFSCFENC_INSTANCE.cf_off_se11": ("&'static [i16]", "&[]", "ROM arithmetic-coder table."),
 }
 
 # Fields the Rust state carries that the reference keeps elsewhere: (rust field, type, zero, doc).
 EXTRA = {
+    "Encoder_State_fx": [
+        ("stl", "crate::itu::stl2009::StlFlags", "crate::itu::stl2009::StlFlags::default()",
+         "The reference's process-wide STL `Overflow` / `Carry` globals, scoped to this encoder, as in "
+         "`DecoderState::stl`. The encoder reads `Overflow` at 64 sites and `Carry` in the 64-bit accumulate "
+         "idioms; both persist here exactly as the globals do in the single-instance reference."),
+    ],
     "Decoder_State_fx": [
         ("stl", "crate::itu::stl2009::StlFlags", "crate::itu::stl2009::StlFlags::default()",
          "The reference's process-wide STL `Overflow` / `Carry` globals, scoped to this decoder. A few "
@@ -103,9 +149,18 @@ SHARED_TYPES = {
     for name in open(os.environ["STATE_ROM_TYPES"]).read().split()
 }
 
+# Structs a hand-written module already defines (the decoder's `lib_com` ports take them): the state
+# uses that type instead of generating a second one with the same fields. rust name -> path.
+EXTERNAL = {
+    "STnsData": "crate::evs::com::tns_base::STnsData",
+    "STnsFilter": "crate::evs::com::tns_base::STnsFilter",
+}
+external_used = set()
+
 structs = {}  # rust name -> (fields, c name); fields = [(rust field, rust type, zero, c field)]
 order = []
 pointers = []
+undesigned = []  # pointer fields without a design, reported together at the end
 
 
 def camel(name):
@@ -140,6 +195,20 @@ def scalar(gdb_type):
     return None
 
 
+def resolve(text):
+    """Replace `{NAME}` by the value of the C enumerator / constant NAME."""
+    return re.sub(r"\{(\w+)\}", lambda m: str(int(gdb.parse_and_eval(m.group(1)))), text)
+
+
+def design_of(where, stripped, hint):
+    design = DESIGNS[where]
+    if len(design) > 3 and design[3] == "emit":
+        target = stripped.target().strip_typedefs()
+        name = type_name(stripped.target(), hint)
+        emit_struct(target, name, stripped.target().unqualified().name or stripped.target().unqualified().tag or name)
+    return resolve(design[0]), resolve(design[1])
+
+
 def translate(gdb_type, hint, where):
     """(rust type, zero expression) for a field type."""
     stripped = gdb_type.strip_typedefs()
@@ -157,11 +226,14 @@ def translate(gdb_type, hint, where):
         name = type_name(gdb_type, hint)
         if name in SHARED_TYPES:
             return SHARED_TYPES[name]
+        if name in EXTERNAL:
+            external_used.add(name)
+            return name, f"{name}::zeroed()"
         emit_struct(stripped, name, gdb_type.unqualified().name or gdb_type.unqualified().tag or name)
         return name, f"{name}::zeroed()"
     if stripped.code == gdb.TYPE_CODE_PTR:
         if where in DESIGNS:
-            return DESIGNS[where][0], DESIGNS[where][1]
+            return design_of(where, stripped, hint)
         target = stripped.target()
         if target.strip_typedefs().code == gdb.TYPE_CODE_STRUCT and type_name(target, hint) in SHARED_TYPES:
             # A pointer to a ROM struct type (the sine/ALDO windows) points into a ROM table.
@@ -170,9 +242,8 @@ def translate(gdb_type, hint, where):
             name = type_name(target, hint)
             emit_struct(target.strip_typedefs(), name, target.unqualified().name or target.unqualified().tag or name)
             return f"Option<Box<{name}>>", "None"
-        if where in DESIGNS:
-            return DESIGNS[where][0], DESIGNS[where][1]
-        raise RuntimeError(f"{where}: pointer field without a design ({gdb_type}); add it to DESIGNS")
+        undesigned.append(f"{where} ({gdb_type})")
+        return "()", "()"
     raise RuntimeError(f"{where}: unsupported type {gdb_type}")
 
 
@@ -209,12 +280,46 @@ def emit_struct(stripped, name, c_name):
     order.append(name)
 
 
+def signatures():
+    """name -> the struct's field list as text, for telling shared structs from different ones."""
+    return {name: json.dumps([[r, t, c] for r, t, _z, c in structs[name][0]]) for name in order}
+
+
+def shared_with_decoder(own):
+    """Structs the encoder state may take from the decoder's generated state instead of generating
+    again: same name, same fields and types, and every struct they hold shared too, so one Rust
+    type serves the code that both codecs share (`lib_com`)."""
+    other = json.load(open(os.environ["STATE_SHARED"]))
+    shared = set()
+    for name in order:  # a struct comes after the structs it holds
+        if other.get(name) != own[name]:
+            continue
+        held = {m for _r, t, _z, _c in structs[name][0] for m in re.findall(r"[A-Z][A-Za-z0-9]*", t) if m in structs}
+        if held <= shared:
+            shared.add(name)
+    shared.discard(camel(ROOT))
+    return shared
+
+
 def main():
     root = gdb.lookup_type(ROOT)
     emit_struct(root.strip_typedefs(), camel(ROOT), ROOT)
+    if undesigned:
+        raise RuntimeError("pointer fields without a design; add them to DESIGNS:\n  " + "\n  ".join(undesigned))
+    own = signatures()
+    if os.environ.get("STATE_SIGNATURES_OUT"):
+        json.dump(own, open(os.environ["STATE_SIGNATURES_OUT"], "w"))
+    shared = shared_with_decoder(own) if os.environ.get("STATE_SHARED") else set()
+    if "STnsData" in external_used:
+        external_used.add("STnsFilter")  # held by STnsData, which the whole-state dump walks into
     os.makedirs(OUT, exist_ok=True)
     files = []
+    with open(os.path.join(OUT, "shared.txt"), "w") as handle:
+        handle.write("\n".join(["crate::evs::dec::state::" + n for n in sorted(shared)]
+                               + [EXTERNAL[n] for n in sorted(external_used)]) + "\n")
     for name in reversed(order):
+        if name in shared:
+            continue
         fields, c_name = structs[name]
         module = snake(name)
         files.append(module)

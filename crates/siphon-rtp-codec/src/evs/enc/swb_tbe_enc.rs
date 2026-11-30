@@ -1,0 +1,99 @@
+//! TS 26.442 `lib_enc/swb_tbe_enc_fx.c`: the SWB TBE encoder (buffer initialisation).
+
+use crate::evs::cnst::{
+    ALLPASSSECTIONS_STEEP, FB_TBE, LPC_SHB_ORDER, LPC_SHB_ORDER_WB, L_LOOK_16K, L_SHB_LAHEAD,
+    L_SUBFR16K, NL_BUFF_OFFSET, PIT16K_MAX,
+};
+use crate::evs::com::tools::{set16, set32};
+use crate::evs::enc::state::EncoderState;
+
+/// `InitSWBencBuffer_fx`: reset the SHB encoder's buffers.
+pub fn init_swb_enc_buffer(st: &mut EncoderState) {
+    set16(&mut st.old_speech_shb, 0, L_LOOK_16K + L_SUBFR16K);
+    set16(&mut st.old_bwe_exc, 0, PIT16K_MAX * 2);
+    st.bwe_seed[0] = 23;
+    st.bwe_seed[1] = 59;
+    set16(&mut st.old_bwe_exc_extended, 0, NL_BUFF_OFFSET);
+    st.bwe_non_lin_prev_scale = 0;
+    set16(&mut st.state_ana_filt_shb, 0, 2 * ALLPASSSECTIONS_STEEP + 1);
+    for memory in &mut st.elliptic_bpf_2_48k_mem[..4] {
+        set32(memory, 0, 4);
+    }
+    st.prev_fb_energy = 0;
+    set16(&mut st.elliptic_bpf_2_48k_mem_fx_q, 0, 4);
+    st.prev_fb_energy_fx_q = 0;
+    set16(&mut st.prev_lsp_shb, 0, 10);
+    st.prev_q_bwe_exc = 31;
+    st.prev_q_bwe_syn = 31;
+    set16(&mut st.prev_lsp_wb, 0, 6);
+    set16(&mut st.prev_lsp_wb_temp, 0, 6);
+    set16(&mut st.prev_lpc_wb, 0, LPC_SHB_ORDER_WB);
+}
+
+/// `ResetSHBbuffer_Enc_fx`: reset the SHB encoder's filter memories.
+pub fn reset_shb_buffer_enc(st: &mut EncoderState) {
+    // states for the filters used in generating SHB excitation from WB excitation
+    set16(
+        &mut st.mem_gen_sh_bexc_filt_down_shb,
+        0,
+        2 * ALLPASSSECTIONS_STEEP + 1,
+    );
+    set32(&mut st.mem_csfilt, 0, 2);
+    // states for the filters used in generating SHB signal from SHB excitation
+    set16(&mut st.state_syn_shbexc, 0, L_SHB_LAHEAD);
+    set16(&mut st.state_lpc_syn, 0, LPC_SHB_ORDER);
+    if st.extl == FB_TBE {
+        set16(&mut st.fb_state_lpc_syn, 0, LPC_SHB_ORDER);
+        st.fb_tbe_demph = 0;
+    }
+    // states for the filters used in generating WB signal from WB excitation
+    set16(&mut st.decim_state1, 0, 2 * ALLPASSSECTIONS_STEEP + 1);
+    set16(&mut st.decim_state2, 0, 2 * ALLPASSSECTIONS_STEEP + 1);
+    set16(
+        &mut st.mem_gen_sh_bexc_filt_down_wb2,
+        0,
+        2 * ALLPASSSECTIONS_STEEP + 1,
+    );
+    set16(
+        &mut st.mem_gen_sh_bexc_filt_down_wb3,
+        0,
+        2 * ALLPASSSECTIONS_STEEP + 1,
+    );
+    // overlap buffer used to Adjust SHB Frame Gain
+    set16(&mut st.mem_stp_swb, 0, LPC_SHB_ORDER);
+    st.gain_prec_swb = 16384; // Q14 = 1
+    set16(&mut st.syn_overlap, 0, L_SHB_LAHEAD);
+    st.tbe_demph = 0;
+    st.tbe_premph = 0;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_clears_the_buffers_and_sets_the_seeds() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.old_bwe_exc.fill(5);
+        st.prev_q_bwe_exc = 0;
+        init_swb_enc_buffer(&mut st);
+        assert!(st.old_bwe_exc.iter().all(|&v| v == 0));
+        assert_eq!(st.bwe_seed[..2], [23, 59]);
+        assert_eq!((st.prev_q_bwe_exc, st.prev_q_bwe_syn), (31, 31));
+    }
+
+    #[test]
+    fn reset_clears_the_fb_memories_only_for_fb_tbe() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.fb_state_lpc_syn.fill(5);
+        st.fb_tbe_demph = 5;
+        st.extl = FB_TBE - 1;
+        reset_shb_buffer_enc(&mut st);
+        assert_eq!(st.fb_tbe_demph, 5);
+        st.extl = FB_TBE;
+        reset_shb_buffer_enc(&mut st);
+        assert_eq!(st.fb_tbe_demph, 0);
+        assert!(st.fb_state_lpc_syn.iter().all(|&v| v == 0));
+        assert_eq!(st.gain_prec_swb, 16384);
+    }
+}

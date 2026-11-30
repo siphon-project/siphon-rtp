@@ -12,7 +12,8 @@
 //! init oracle proves that); a pointer into the state's own arrays is an offset (or a row index),
 //! -1 for NULL; an owned buffer (`Vec`) is compared and loaded in full.
 
-#![allow(clippy::too_many_lines, dead_code)]
+// The generated walks index arrays by position because the index is part of each field key.
+#![allow(clippy::too_many_lines, clippy::needless_range_loop, dead_code)]
 
 use std::collections::BTreeMap;
 

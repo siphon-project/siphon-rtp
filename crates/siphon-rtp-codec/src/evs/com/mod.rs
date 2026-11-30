@@ -73,6 +73,7 @@ pub mod math_op;
 pub mod modif_fs;
 pub mod mslvq_com;
 pub mod nelp;
+pub mod parameter_bitmaping;
 pub mod phase_dispersion;
 pub mod ppp;
 pub mod pred_lt4;

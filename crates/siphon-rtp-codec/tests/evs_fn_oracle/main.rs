@@ -13,6 +13,8 @@ mod acelp_core_dec;
 mod acelp_core_switch_dec;
 mod bass_psfilter;
 mod common;
+#[path = "../evs_enc_cases/mod.rs"]
+mod evs_enc_cases;
 mod m2ace_dec_ace;
 mod m2prm_dec_prm;
 mod m2prm_frametype;
@@ -43,6 +45,9 @@ mod dec_uv;
 mod decision_matrix_dec;
 mod deemph;
 mod edct;
+mod enc_init;
+mod enc_params_bit_map;
+mod enc_state_dump;
 mod enhancer;
 mod enr_1_az;
 mod er_sync_exc;

@@ -4,8 +4,8 @@
 
 use crate::evs::basop::mpy_32_16_1;
 use crate::evs::cnst::{
-    ACELP_CORE, CLDFB_NO_COL_MAX, LD_DATA_SCALE, L_FRAME_MAX, MAX_TEC_SMOOTHING_DEG,
-    N_TEC_TFA_SUBFR, WORD32_BITS,
+    ACELP_CORE, CLDFB_NO_COL_MAX, DELAY_TEMP_ENV_BUFF_TEC, EXT_DELAY_HI_TEMP_ENV, LD_DATA_SCALE,
+    L_FRAME_MAX, MAX_TEC_SMOOTHING_DEG, N_TEC_TFA_SUBFR, WORD32_BITS,
 };
 use crate::evs::com::basop_util::{
     basop_util_add_mant_exp, basop_util_divide_mant_exp, basop_util_inv_log2, basop_util_log2,
@@ -14,6 +14,7 @@ use crate::evs::com::basop_util::{
 use crate::evs::com::cldfb::CLDFB_ROW;
 use crate::evs::com::tools::set16;
 use crate::evs::dec::state::TemporalEnvelopeCodingDecoderFx;
+use crate::evs::enc::state::TemporalEnvelopeCodingEncoderFx;
 use crate::evs::rom::{TECLOWBANDTABLE, TECSC_FX};
 use crate::itu::basic_ops::{
     add, extract_h, l_abs, l_add, l_deposit_l, l_mac, l_mult, l_shl, l_shr, l_sub, mult_r, norm_l,
@@ -37,6 +38,27 @@ pub fn reset_tec_dec(h_tec_dec: &mut TemporalEnvelopeCodingDecoderFx) {
         0,
         CLDFB_NO_COL_MAX + MAX_TEC_SMOOTHING_DEG,
     );
+}
+
+/// `resetTecEnc_Fx`: `flag == 0` clears the whole encoder TEC state, otherwise only the smoothing
+/// part of the low-band buffer.
+pub fn reset_tec_enc(h_tec_enc: &mut TemporalEnvelopeCodingEncoderFx, flag: i16) {
+    if flag == 0 {
+        set16(
+            &mut h_tec_enc.lo_buffer,
+            0,
+            CLDFB_NO_COL_MAX + MAX_TEC_SMOOTHING_DEG + DELAY_TEMP_ENV_BUFF_TEC,
+        );
+        set16(&mut h_tec_enc.lo_temp_env, 0, CLDFB_NO_COL_MAX);
+        set16(&mut h_tec_enc.lo_temp_env_ns, 0, CLDFB_NO_COL_MAX);
+        set16(
+            &mut h_tec_enc.hi_temp_env,
+            0,
+            CLDFB_NO_COL_MAX + DELAY_TEMP_ENV_BUFF_TEC + EXT_DELAY_HI_TEMP_ENV,
+        );
+    } else {
+        set16(&mut h_tec_enc.lo_buffer, 0, MAX_TEC_SMOOTHING_DEG);
+    }
 }
 
 /// `calcLoBufferDec_Fx`: the low-band energy (dB-like log scale, Q8) of every slot in
@@ -666,6 +688,32 @@ pub fn proc_tec_tfa_tbe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_tec_enc_clears_everything_for_flag_zero_and_only_the_smoothing_part_otherwise() {
+        let mut tec = TemporalEnvelopeCodingEncoderFx::zeroed();
+        tec.lo_buffer.fill(7);
+        tec.lo_temp_env.fill(7);
+        tec.lo_temp_env_ns.fill(7);
+        tec.hi_temp_env.fill(7);
+        reset_tec_enc(&mut tec, 1);
+        let smoothing = MAX_TEC_SMOOTHING_DEG as usize;
+        assert!(tec.lo_buffer[..smoothing].iter().all(|&v| v == 0));
+        assert!(tec.lo_buffer[smoothing..].iter().all(|&v| v == 7));
+        assert!(tec
+            .lo_temp_env
+            .iter()
+            .chain(&tec.hi_temp_env)
+            .all(|&v| v == 7));
+        reset_tec_enc(&mut tec, 0);
+        assert!(tec
+            .lo_buffer
+            .iter()
+            .chain(&tec.lo_temp_env)
+            .chain(&tec.lo_temp_env_ns)
+            .chain(&tec.hi_temp_env)
+            .all(|&v| v == 0));
+    }
 
     #[test]
     fn clears_gains_and_buffer_but_not_the_exponents() {
