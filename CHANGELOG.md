@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [0.30.3] — 2026-11-30
+
 ### Added
 
 - **The TURN TCP and TLS listeners accept the PROXY protocol from trusted proxies.** For `turns:` on
@@ -21,7 +23,33 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   loops survive an accept error. The allocation and quota-refusal log lines are
   now `info` and carry the client address, transport and quota in force.
 
+- **The built-in TURN server relays to the other nodes of a cluster (`--turn-cluster-peers`,
+  `turn_cluster_peers`, `SIPHON_RTP_TURN_CLUSTER_PEERS`).** A deployment that publishes one TURNS
+  name for every node can land a browser's allocation on a node that is not the one holding its
+  call's media, and the default `own-media` peer policy refused that allocation with 403. A static
+  list of `<IP or CIDR>[:<port-min>-<port-max>]` entries names the other nodes' media (an entry
+  without a range takes `--port-min` / `--port-max`, and startup is refused when there is neither).
+  Permission and ChannelBind accept an IP inside an entry; every relayed packet, both directions,
+  must be a live own endpoint or lie inside an entry and its port range, and anything else is
+  dropped and counted `peer_denied` (RFC 8656 §9, §21). Such a channel never uses the kernel fast
+  path. Startup is fatal on a malformed entry, port 0, an inverted range, an unspecified, multicast
+  or broadcast address, or a network wider than an IPv4 `/16` or IPv6 `/48`, and beside
+  `--turn-peers denylist`. New counter `siphon_rtp_turn_cluster_relayed_packets_total{direction}`.
+
+- **`sipload`, a SIP/UDP call generator in `siphon-rtp-loadgen`.** It registers, places and answers
+  calls against a SIP front-end with digest auth and RFC 3261 retransmission timers, sends two-way RTP
+  on every call and reports setup and BYE latency, failures by reason, packet loss, latency and jitter,
+  for load and soak runs through a whole stack.
+
 ### Fixed
+
+- **A wildcard-bound TURN UDP listener answers from the address the request reached.** It answered
+  from whatever source the routing table preferred, so on a multi-homed host, a VIP or a secondary
+  address the client saw the response come from the wrong address, discarded it and retransmitted
+  until it gave up (RFC 8489 §6.3). The listener now learns each request's destination with
+  `IP_PKTINFO` / `IPV6_RECVPKTINFO` and sends the response from it. A specifically bound listener is
+  unchanged. The media relay sockets are not covered yet: bind media to a concrete address on such
+  hosts.
 
 - **STUN attributes after `MESSAGE-INTEGRITY` are ignored (security).** The HMAC covers only the
   bytes up to the integrity attribute, but the parser exposed attributes after it, so a captured
@@ -40,19 +68,6 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `reoffer` on the same call keep the `sess-id` and raise the `sess-version` by one (RFC 3264 §8), and
   an `offer_local` call continues the session its offer opened. A conference or forwarding seat is
   answered with the room's own `o=` the same way. Relays keep the far party's `o=`.
-
-- **The built-in TURN server relays to the other nodes of a cluster (`--turn-cluster-peers`,
-  `turn_cluster_peers`, `SIPHON_RTP_TURN_CLUSTER_PEERS`).** A deployment that publishes one TURNS
-  name for every node can land a browser's allocation on a node that is not the one holding its
-  call's media, and the default `own-media` peer policy refused that allocation with 403. A static
-  list of `<IP or CIDR>[:<port-min>-<port-max>]` entries names the other nodes' media (an entry
-  without a range takes `--port-min` / `--port-max`, and startup is refused when there is neither).
-  Permission and ChannelBind accept an IP inside an entry; every relayed packet, both directions,
-  must be a live own endpoint or lie inside an entry and its port range, and anything else is
-  dropped and counted `peer_denied` (RFC 8656 §9, §21). Such a channel never uses the kernel fast
-  path. Startup is fatal on a malformed entry, port 0, an inverted range, an unspecified, multicast
-  or broadcast address, or a network wider than an IPv4 `/16` or IPv6 `/48`, and beside
-  `--turn-peers denylist`. New counter `siphon_rtp_turn_cluster_relayed_packets_total{direction}`.
 
 - **Connectivity checks that reach an offered ICE leg before its answer are answered.** A browser
   checks as soon as it holds the engine's offer, which is before `answer`, and the far endpoint
