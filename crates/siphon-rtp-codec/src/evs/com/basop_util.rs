@@ -500,26 +500,6 @@ pub fn copy_word8(src: &[i8], dst: &mut [i8], n: i32) {
     dst[..n].copy_from_slice(&src[..n]);
 }
 
-/// `divide1616`: the saturated Q15 quotient `x / y` of two 16-bit values, `0x7fff` when
-/// `|x| >= |y|`, negated when the signs differ.
-#[must_use]
-pub fn divide1616(x: i16, y: i16) -> i16 {
-    let num = abs_s(x);
-    let den = abs_s(y);
-
-    let sign = (x ^ y) & i16::MIN;
-
-    let mut z = 0x7fff;
-    if sub(num, den) < 0 {
-        z = div_s(num, den);
-    }
-
-    if sign != 0 {
-        z = negate(z);
-    }
-    z
-}
-
 /// `fixp_sin_cos_residual_16`: split the angle `x` (`flag_radix2 == 0`: radians, Q(15-2-scale)
 /// scaled by 1/pi first; otherwise already in units of pi) into a sine-table point, written to
 /// `sine` / `cosine`, and the residual angle it returns (Q15, radians).

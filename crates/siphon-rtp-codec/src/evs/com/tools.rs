@@ -671,36 +671,6 @@ pub fn mean32(in_: &[i32], l: i16) -> i32 {
     mult_32_16(l_tmp, inv_l)
 }
 
-/// `conv_fx` (`lib_com/tools_fx.c`): the first `l` samples of the convolution of `x` and `h`,
-/// rounded to Q(x + 15 - 15).
-pub fn conv(x: &[i16], h: &[i16], y: &mut [i16], l: i16) {
-    if l < 1 {
-        return;
-    }
-    y[0] = mult_r(x[0], h[0]);
-    for n in 1..l as usize {
-        let mut l_sum = l_mult(x[0], h[n]);
-        for i in 1..n {
-            l_sum = l_mac(l_sum, x[i], h[n - i]);
-        }
-        // the reference's `i` is `n` here
-        y[n] = mac_r(l_sum, x[n], h[0]);
-    }
-}
-
-/// `dotp_fx` (`lib_com/tools_fx.c`): the dot product of `x[0..n]` and `y[0..n]` normalised to Q31,
-/// its exponent (`0..=30`) added to `*exp`, which the reference requires to be 0 on entry.
-pub fn dotp(x: &[i16], y: &[i16], n: i16, exp: &mut i16) -> i32 {
-    let mut l_sum = l_add(l_shr(dot_product(x, y, n), 1), 1);
-
-    // Normalize acc in Q31
-    let sft = norm_l(l_sum);
-    l_sum = l_shl(l_sum, sft);
-
-    *exp = sub(30, sft); // exponent = 0..30
-    l_sum
-}
-
 /// `ratio`: the mantissa (Q14) of `numer / denom`, with the exponent difference in `expo` (the
 /// quotient is `result · 2^-(14 + expo)` in the numbers' own Q).
 pub fn ratio(numer: i32, denom: i32, expo: &mut i16) -> i16 {

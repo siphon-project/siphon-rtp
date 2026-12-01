@@ -1,0 +1,211 @@
+//! Conformance of the EVS encoder against the 3GPP TS 26.444 fixed-point sequences.
+//!
+//! TS 26.444 §7.1: for an implementation of the fixed-point reference, encoding each `*.INP` must
+//! reproduce its `*.COD` bit-exactly. The cases are upstream's own, from `Readme_AMRWB_IO_enc.txt`
+//! (parsed as `io_ini_enc_fx` does, `tests/evs_enc_cases/`), run through the frame loop of
+//! `encoder.c`.
+//!
+//! The AMR-WB IO gate covers the 477 sequences that stay inside AMR-WB IO mode: every rate, with
+//! and without DTX, and the rate switching between the AMR-WB IO rates (`sw_amrwb.bin`). The 53
+//! that switch to and from EVS primary modes (`sw_amrwb_evs.bin`) need the EVS primary encoder and
+//! are counted, not run. The number byte-identical per (bit rate, input kHz) is pinned in
+//! [`AMR_WB_IO_IDENTICAL`], like the decoder's gate.
+//!
+//! The sequences are copyrighted and gitignored, so this skips when they are absent and
+//! `SIPHON_RTP_REQUIRE_VECTORS=1` turns that skip into a failure.
+//! `SIPHON_RTP_ENC_FILTER=<text>` restricts the run to the cases whose output name contains it
+//! (and skips the pinned counts).
+
+#![cfg(feature = "evs")]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod evs_enc_cases;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use evs_enc_cases::{
+    cases, frames, required, vectors_dir, BitstreamFormat, EncCase, FrameDriver, SCRIPTS,
+};
+use siphon_rtp_codec::evs::com::bitstream::{indices_to_serial, write_indices};
+use siphon_rtp_codec::evs::enc::amr_wb_enc::amr_wb_enc;
+use siphon_rtp_codec::evs::enc::init_enc::init_encoder;
+use siphon_rtp_codec::evs::enc::state::EncoderState;
+
+/// Cases in `Readme_AMRWB_IO_enc.txt`.
+const AMR_WB_IO_CASES: usize = 530;
+/// Cases that switch between AMR-WB IO and EVS primary modes (`sw_amrwb_evs.bin`).
+const EVS_SWITCHING_CASES: usize = 53;
+
+/// Sequences byte-identical to their `.COD`, per (bit rate in bit/s or `0` for a switching
+/// schedule, input kHz). Exact counts, so a case that gains, loses or moves between buckets is
+/// caught as well.
+const AMR_WB_IO_IDENTICAL: &[((i32, i32), usize)] = &[
+    ((0, 16), 53),
+    ((6600, 16), 53),
+    ((8850, 16), 53),
+    ((12650, 16), 53),
+    ((14250, 16), 53),
+    ((15850, 16), 53),
+    ((19850, 16), 53),
+    ((23050, 16), 53),
+    ((23850, 16), 53),
+];
+
+/// Whether the sequence runs inside AMR-WB IO mode (the AMR-WB IO encoder is the one that runs it).
+fn is_amr_wb_io_only(case: &EncCase) -> bool {
+    case.config.opt_amr_wb
+        && !case
+            .config
+            .rate_schedule
+            .as_deref()
+            .is_some_and(|schedule| schedule.ends_with("sw_amrwb_evs.bin"))
+}
+
+/// The bucket of `case` in [`AMR_WB_IO_IDENTICAL`].
+fn bucket(case: &EncCase) -> (i32, i32) {
+    let rate = if case.config.rate_schedule.is_some() {
+        0
+    } else {
+        case.config.total_brate
+    };
+    (rate, case.config.input_fs / 1000)
+}
+
+/// Encode one sequence the way `encoder.c` does and return the bitstream.
+fn encode(case: &EncCase, root: &Path) -> Result<Vec<u8>, String> {
+    let inputs = case.inputs(root)?;
+    let pcm = inputs.pcm.clone();
+    let mut st = Box::new(EncoderState::zeroed());
+    case.config.apply(&mut st);
+    let _ = init_encoder(&mut st);
+    let frames = frames(
+        &pcm,
+        case.config.input_fs,
+        case.config.input_frame,
+        case.config.no_delay_cmp,
+    );
+    let mut driver = FrameDriver::new(&case.config, inputs, frames.len(), &st);
+
+    let mut out = Vec::new();
+    let mut serial = [0u8; 2048];
+    for (index, frame) in frames.iter().enumerate() {
+        driver.prepare(&case.config, &mut st);
+        if st.opt_amr_wb == 0 {
+            return Err(format!("frame {index}: not an AMR-WB IO frame"));
+        }
+        amr_wb_enc(&mut st, frame, frame.len() as i16);
+        let mut size = 0i16;
+        if case.config.bitstream_format == BitstreamFormat::Mime {
+            indices_to_serial(&st, &mut serial, &mut size);
+        }
+        write_indices(&mut st, &mut out, &serial, size).map_err(|error| error.to_string())?;
+    }
+    Ok(out)
+}
+
+/// `None` when the sequence is byte-identical to the reference, the first difference otherwise.
+fn outcome(case: &EncCase, root: &Path) -> Option<String> {
+    let reference = match std::fs::read(root.join(&case.reference)) {
+        Ok(reference) => reference,
+        Err(error) => return Some(format!("reference: {error}")),
+    };
+    let bitstream = match encode(case, root) {
+        Ok(bitstream) => bitstream,
+        Err(reason) => return Some(reason),
+    };
+    if bitstream == reference {
+        return None;
+    }
+    let at = bitstream
+        .iter()
+        .zip(&reference)
+        .position(|(ours, theirs)| ours != theirs)
+        .unwrap_or(bitstream.len().min(reference.len()));
+    Some(format!(
+        "first difference at byte {at} ({} bytes against {})",
+        bitstream.len(),
+        reference.len()
+    ))
+}
+
+#[test]
+fn every_amr_wb_io_encoder_sequence_is_byte_identical() {
+    let Some(root) = vectors_dir() else {
+        assert!(
+            !required(),
+            "SIPHON_RTP_REQUIRE_VECTORS=1 but reference/evs/testvec is absent"
+        );
+        eprintln!("skipping: EVS conformance sequences not installed (sh reference/evs/fetch.sh)");
+        return;
+    };
+    let all = cases(&root, SCRIPTS[1]).expect("the AMR-WB IO encoder cases parse");
+    assert_eq!(
+        all.len(),
+        AMR_WB_IO_CASES,
+        "the script changed its case count"
+    );
+    let (runnable, switching): (Vec<EncCase>, Vec<EncCase>) =
+        all.into_iter().partition(is_amr_wb_io_only);
+    assert_eq!(switching.len(), EVS_SWITCHING_CASES);
+    assert_eq!(runnable.len(), AMR_WB_IO_CASES - EVS_SWITCHING_CASES);
+
+    let filter = std::env::var("SIPHON_RTP_ENC_FILTER").ok();
+    let selected: Vec<&EncCase> = runnable
+        .iter()
+        .filter(|case| {
+            filter
+                .as_deref()
+                .is_none_or(|text| case.reference.contains(text))
+        })
+        .collect();
+
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::new());
+    let workers = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .min(8);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(case) = selected.get(index) else {
+                    break;
+                };
+                let failure = outcome(case, &root);
+                results
+                    .lock()
+                    .unwrap()
+                    .push((bucket(case), case.reference.clone(), failure));
+            });
+        }
+    });
+
+    let mut identical: BTreeMap<(i32, i32), usize> = BTreeMap::new();
+    let mut failures = Vec::new();
+    for (bucket, name, failure) in results.into_inner().unwrap() {
+        match failure {
+            None => *identical.entry(bucket).or_default() += 1,
+            Some(reason) => failures.push(format!("{name}: {reason}")),
+        }
+    }
+    failures.sort();
+    eprintln!(
+        "{} sequences byte-identical, {} failed",
+        identical.values().sum::<usize>(),
+        failures.len()
+    );
+    for failure in &failures {
+        eprintln!("FAIL {failure}");
+    }
+    assert!(failures.is_empty(), "{} sequences failed", failures.len());
+    if filter.is_none() {
+        let expected: BTreeMap<(i32, i32), usize> = AMR_WB_IO_IDENTICAL.iter().copied().collect();
+        assert_eq!(
+            identical, expected,
+            "byte-identical sequences per (bit rate, input kHz) changed"
+        );
+    }
+}
