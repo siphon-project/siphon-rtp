@@ -63,6 +63,53 @@ fn distinct<'a>(cases: &'a [EncCase], keep: impl Fn(&EncCase) -> bool) -> Vec<&'
         .collect()
 }
 
+/// Run `work` for every case on up to six threads and hand back the results in case order.
+fn par_map<T: Send>(cases: &[&EncCase], work: impl Fn(&EncCase) -> T + Sync) -> Vec<T> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(6);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some(case) = cases.get(index) else {
+                    break;
+                };
+                let result = work(case);
+                results.lock().expect("results").push((index, result));
+            });
+        }
+    });
+    let mut results = results.into_inner().expect("results");
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+/// Counters a test sums over its records to show what the records covered.
+#[derive(Default)]
+struct Tally(Vec<usize>);
+
+impl Tally {
+    fn add(&mut self, slot: usize, amount: usize) {
+        if self.0.len() <= slot {
+            self.0.resize(slot + 1, 0);
+        }
+        self.0[slot] += amount;
+    }
+
+    fn sum(results: Vec<Tally>) -> Vec<usize> {
+        let mut total = Tally::default();
+        for tally in results {
+            for (slot, &amount) in tally.0.iter().enumerate() {
+                total.add(slot, amount);
+            }
+        }
+        total.0
+    }
+}
+
 struct Setup {
     binary: PathBuf,
     root: PathBuf,
@@ -96,12 +143,17 @@ fn state_before(case: &EncCase, record: &Case) -> Box<EncoderState> {
 }
 
 /// Tables the state points at that `init_encoder` selects from the configuration at the start of
-/// the run (the TCX window, the FD-CNG overlap windows). A run that switches rate or bandwidth has
-/// moved on to other ones by the time of the call, and a pointer cannot be loaded; none of the
-/// functions here assign them.
+/// the run (the TCX window, the FD-CNG overlap windows, the IGF context tables). A run that
+/// switches rate or bandwidth has moved on to other ones by the time of the call, and a pointer
+/// cannot be loaded; none of the functions here assign them.
 fn is_configuration_table(key: &str) -> bool {
-    key.starts_with("st.tcx_cfg.tcx_mdct_window")
-        || key.starts_with("st.hFdCngEnc_fx.hFdCngCom.olapWin")
+    [
+        "st.tcx_cfg.tcx_mdct_window",
+        "st.hFdCngEnc_fx.hFdCngCom.olapWin",
+        "st.hIGFEnc.",
+    ]
+    .iter()
+    .any(|prefix| key.starts_with(prefix))
 }
 
 /// [`enc_state_dump::check`] without the tables of [`is_configuration_table`].
@@ -145,10 +197,10 @@ fn hf_cod_matches_the_reference_on_amr_wb_io_encoder_runs() {
     let Some(setup) = setup() else {
         return;
     };
-    let mut records = 0;
-    let mut hangover = 0;
-    for case in distinct(&setup.cases, is_amr_wb_23850_or_switching) {
-        for record in capture(&setup.binary, &setup.root, "hf_cod", 11, 24, case) {
+    let cases = distinct(&setup.cases, is_amr_wb_23850_or_switching);
+    let results = par_map(&cases, |case| {
+        let mut tally = Tally::default();
+        for record in capture(&setup.binary, &setup.root, "hf_cod", 7, 40, case) {
             let mut synth = record.i16s("synth");
             let (mut seed, mut gain_alpha, mut hf_gain) =
                 (record.i16("seed"), record.i16("gain_alpha"), 0);
@@ -189,13 +241,16 @@ fn hf_cod_matches_the_reference_on_amr_wb_io_encoder_runs() {
                 &record.out_i16("gain_alpha"),
             );
             check(&record, "hf_gain", &hf_gain, &record.out_i16("hf_gain"));
-            records += 1;
-            hangover += usize::from(record.i16("hangover") >= 4);
+            tally.add(0, 1);
+            tally.add(1, usize::from(record.i16("hangover") >= 4));
         }
-    }
-    assert!(records > 50, "{records} hf_cod records");
+        tally
+    });
+    let total = Tally::sum(results);
+    eprintln!("hf_cod: {} records, {} in the hangover", total[0], total[1]);
+    assert!(total[0] > 100, "{} hf_cod records", total[0]);
     assert!(
-        hangover > 0,
+        total[1] > 0,
         "no record with the cross-fade hangover active"
     );
 }
@@ -205,10 +260,10 @@ fn dtx_matches_the_reference_on_the_whole_state() {
     let Some(setup) = setup() else {
         return;
     };
-    let mut records = 0;
-    let (mut amr_wb, mut vad_off, mut sid_chosen) = (0, 0, 0);
-    for case in distinct(&setup.cases, |case| case.config.opt_dtx_on) {
-        for (index, record) in capture(&setup.binary, &setup.root, "dtx", 4, 14, case)
+    let cases = distinct(&setup.cases, |case| case.config.opt_dtx_on);
+    let results = par_map(&cases, |case| {
+        let mut tally = Tally::default();
+        for (index, record) in capture(&setup.binary, &setup.root, "dtx", 6, 60, case)
             .iter()
             .enumerate()
         {
@@ -220,16 +275,26 @@ fn dtx_matches_the_reference_on_the_whole_state() {
                 record.i16("q_speech"),
             );
             check_state(&mut st, record, &context(case, index));
-            records += 1;
-            amr_wb += usize::from(case.config.opt_amr_wb);
-            vad_off += usize::from(record.i16("vad") == 0);
-            sid_chosen += usize::from(st.core_brate == 2400 || st.core_brate == 1750);
+            tally.add(0, 1);
+            tally.add(1, usize::from(case.config.opt_amr_wb));
+            tally.add(2, usize::from(record.i16("vad") == 0));
+            tally.add(
+                3,
+                usize::from(st.core_brate == 2400 || st.core_brate == 1750),
+            );
+            tally.add(4, usize::from(st.core_brate == 0));
         }
-    }
-    assert!(records > 300, "{records} dtx records");
+        tally
+    });
+    let total = Tally::sum(results);
+    eprintln!(
+        "dtx: {} records, {} AMR-WB IO, {} inactive, {} SID, {} no-data",
+        total[0], total[1], total[2], total[3], total[4]
+    );
+    assert!(total[0] > 1000, "{} dtx records", total[0]);
     assert!(
-        amr_wb > 50 && vad_off > 50 && sid_chosen > 10,
-        "{amr_wb} AMR-WB IO, {vad_off} inactive, {sid_chosen} SID"
+        total[1] > 100 && total[2] > 300 && total[3] > 50 && total[4] > 50,
+        "{total:?}"
     );
 }
 
@@ -238,9 +303,9 @@ fn cng_reset_enc_matches_the_reference_on_the_whole_state() {
     let Some(setup) = setup() else {
         return;
     };
-    let mut records = 0;
-    let (mut vbr, mut wide) = (0, 0);
-    for case in distinct(&setup.cases, |case| case.config.opt_dtx_on) {
+    let cases = distinct(&setup.cases, |case| case.config.opt_dtx_on);
+    let results = par_map(&cases, |case| {
+        let mut tally = Tally::default();
         for (index, record) in capture(&setup.binary, &setup.root, "cng_reset", 1, 4, case)
             .iter()
             .enumerate()
@@ -268,15 +333,17 @@ fn cng_reset_enc_matches_the_reference_on_the_whole_state() {
                 &voice_factors,
                 &record.out_i16s("voice_factors"),
             );
+            tally.add(0, 1);
+            tally.add(1, usize::from(st.l_frame == 320));
+
             // the same reset with the SC-VBR flag, which the reference only passes from a coder
             // these runs do not use: the oracle ran it on the same state
             let mut st = state_before(case, record);
             let mut pitch_buf = record.i16s("pitch_buf");
             let mut voice_factors = record.i16s("voice_factors");
-            vbr += usize::from(st.lp_dmem.mem_syn != [0; 16]);
+            tally.add(2, usize::from(st.lp_dmem.mem_syn != [0; 16]));
             cng_reset_enc(&mut st, &mut pitch_buf, &mut voice_factors, 1);
-            let differences = enc_state_dump::differences(&mut st, &record.inputs, "v.");
-            let differences: Vec<_> = differences
+            let differences: Vec<_> = enc_state_dump::differences(&mut st, &record.inputs, "v.")
                 .into_iter()
                 .filter(|(key, _)| !is_configuration_table(&key.replacen("v.", "st.", 1)))
                 .collect();
@@ -297,15 +364,16 @@ fn cng_reset_enc_matches_the_reference_on_the_whole_state() {
                 &voice_factors,
                 &record.i16s("vbr_voice_factors"),
             );
-            records += 1;
-            wide += usize::from(st.l_frame == 320);
         }
-    }
-    assert!(records > 100, "{records} cng_reset records");
-    assert!(
-        vbr > 0 && wide > 0,
-        "{vbr} VBR resets, {wide} 16 kHz-core resets"
+        tally
+    });
+    let total = Tally::sum(results);
+    eprintln!(
+        "cng_reset: {} records, {} 16 kHz core, {} with synthesis memory to clear",
+        total[0], total[1], total[2]
     );
+    assert!(total[0] > 100, "{} cng_reset records", total[0]);
+    assert!(total[1] > 0 && total[2] > 0, "{total:?}");
 }
 
 /// The LSF quantiser as the oracle recorded it: checks the arguments `CNG_enc_fx` passes, loads
@@ -377,10 +445,10 @@ fn cng_enc_matches_the_reference_on_the_whole_state() {
     let Some(setup) = setup() else {
         return;
     };
-    let mut records = 0;
-    let (mut sid_amr_wb, mut sid_primary, mut no_data, mut wide, mut allow) = (0, 0, 0, 0, 0);
-    for case in distinct(&setup.cases, |case| case.config.opt_dtx_on) {
-        for (index, record) in capture(&setup.binary, &setup.root, "cng_enc", 3, 12, case)
+    let cases = distinct(&setup.cases, |case| case.config.opt_dtx_on);
+    let results = par_map(&cases, |case| {
+        let mut tally = Tally::default();
+        for (index, record) in capture(&setup.binary, &setup.root, "cng_enc", 4, 60, case)
             .iter()
             .enumerate()
         {
@@ -434,19 +502,26 @@ fn cng_enc_matches_the_reference_on_the_whole_state() {
                 &i16::from(replay.called),
                 &record.out_i16("quantiser_called"),
             );
-            records += 1;
             let sid = replay.called;
-            sid_amr_wb += usize::from(sid && case.config.opt_amr_wb);
-            sid_primary += usize::from(sid && !case.config.opt_amr_wb);
-            no_data += usize::from(!sid);
-            wide += usize::from(l_frame == 320);
-            allow += usize::from(allow_cn_step != 0);
+            tally.add(0, 1);
+            tally.add(1, usize::from(sid && case.config.opt_amr_wb));
+            tally.add(2, usize::from(sid && !case.config.opt_amr_wb));
+            tally.add(3, usize::from(!sid));
+            tally.add(4, usize::from(l_frame == 320));
+            tally.add(5, usize::from(allow_cn_step != 0));
+            tally.add(6, usize::from(record.i16("burst_ho_cnt") > 0));
+            tally.add(7, usize::from(st.num_ho > 1));
         }
-    }
-    assert!(records > 200, "{records} cng_enc records");
-    assert!(
-        sid_amr_wb > 20 && sid_primary > 20 && no_data > 20 && wide > 5,
-        "{sid_amr_wb} AMR-WB IO SID, {sid_primary} primary SID, {no_data} no-data, {wide} 16 kHz"
+        tally
+    });
+    let total = Tally::sum(results);
+    eprintln!(
+        "cng_enc: {} records, {} AMR-WB IO SID, {} primary SID, {} no-data, {} 16 kHz core, {} with allow_cn_step, {} after a burst, {} averaging several hangover frames",
+        total[0], total[1], total[2], total[3], total[4], total[5], total[6], total[7]
     );
-    eprintln!("cng_enc: {records} records, {allow} with allow_cn_step");
+    assert!(total[0] > 500, "{} cng_enc records", total[0]);
+    assert!(
+        total[1] > 50 && total[2] > 50 && total[3] > 50 && total[4] > 5,
+        "{total:?}"
+    );
 }
