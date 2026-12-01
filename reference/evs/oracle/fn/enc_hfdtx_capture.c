@@ -10,6 +10,7 @@
  * format of harness.h; whole encoder states are printed as ` in.` / ` st.` (and, for cng_enc, the
  * state right after the LSF quantiser it called as ` q.`) in the format of enc_state_dump.h. The
  * encoder's own console output is discarded. */
+#include <math.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -96,12 +97,111 @@ static dtx_control dtx_control_of(const Encoder_State_fx *st)
     return c;
 }
 
+/* dtx_synth: dtx_fx on real encoder states whose control fields are drawn at random within their
+ * ranges. The conformance inputs keep most of the SID-interval and mode-switch branches of dtx_fx
+ * out of reach (the SNR never lands between the interval limits, no RF state moves into a DTX
+ * pause at 13.2 kbit/s, ...), so those are proven here instead: the state, the arguments and the
+ * result are recorded exactly like a real call. */
+static const Word32 synth_rates[] = {5900, 7200, 8000, 9600, 13200, 16400, 24400, 32000, 48000, 64000, 96000, 128000};
+
+static Word16 synth_mode_of(Word32 rate)
+{
+    switch (rate) {
+    case 9600: case 16400: case 24400: case 48000: case 96000: case 128000: return MODE2;
+    default: return MODE1;
+    }
+}
+
+static Word32 synth_rate(void) { return synth_rates[next_random() % (sizeof(synth_rates) / sizeof(synth_rates[0]))]; }
+
+static void synth_perturb(Encoder_State_fx *st, Word16 *vad)
+{
+    *vad = (Word16)(next_random() % 5 == 0);
+    st->ini_frame_fx = (Word16)random_range(3, 30);
+    st->Opt_DTX_ON_fx = 1;
+    st->var_SID_rate_flag_fx = (Word16)(next_random() % 4 != 0);
+    st->VarDTX_cnt_voiced_fx = (Word16)(next_random() % 5 ? 50 : random_range(0, 50));
+    st->VarDTX_cnt_noise_fx = (Word16)(next_random() % 5 ? 50 : random_range(0, 50));
+    {
+        double voiced = (double)random_range(1 << 8, 1 << 28) * (double)random_range(1, 64);
+        double snr_db = (double)random_range(250, 650) / 10.0;
+        double noise = voiced * pow(10.0, -snr_db / 10.0);
+        double last_sid = noise * pow(10.0, (double)random_range(-90, 40) / 10.0);
+        st->lt_ener_voiced_fx = (Word32)(voiced > 2147483000.0 ? 2147483000.0 : voiced);
+        st->lt_ener_noise_fx = (Word32)(noise < 1.0 ? 1.0 : noise);
+        st->lt_ener_last_SID_fx = (Word32)(last_sid < 1.0 ? 1.0 : last_sid);
+    }
+    st->interval_SID_fx = (Word16)random_range(8, 50);
+    st->max_SID_fx = (Word16)(next_random() % 4 == 0 ? 3 : random_range(3, 50));
+    st->cnt_SID_fx = (Word16)(next_random() % 3 == 0 ? 0 : random_range(0, st->max_SID_fx));
+    st->cng_hist_size_fx = (Word16)random_range(3, DTX_HIST_SIZE);
+    st->cng_type_fx = (Word16)(next_random() & 1 ? FD_CNG : LP_CNG);
+    st->active_fr_cnt_fx = (Word16)random_range(0, 60);
+    st->bckr_tilt_lt = (Word32)random_range(0, 60 * 65536);
+    st->lp_noise_fx = (Word16)random_range(0, 2000);
+    st->clas_fx = (Word16)(next_random() & 1 ? VOICED_CLAS : UNVOICED_CLAS);
+    st->fd_cng_reset_flag = 0;
+    st->input_bwidth_fx = (Word16)random_range(NB, FB);
+    if (!st->Opt_AMR_WB_fx) {
+        Word32 rate = synth_rate(), last_rate = synth_rate();
+        st->total_brate_fx = rate;
+        st->codec_mode = synth_mode_of(rate);
+        st->last_total_brate_fx = last_rate;
+        st->last_total_brate_cng_fx = next_random() % 3 == 0 ? -1 : synth_rate();
+        st->last_codec_mode_cng = synth_mode_of(st->last_total_brate_cng_fx < 0 ? rate : st->last_total_brate_cng_fx);
+        st->last_core_brate_fx = next_random() & 1 ? (next_random() & 1 ? SID_2k40 : FRAME_NO_DATA) : last_rate;
+        st->last_core_fx = (Word16)(next_random() % 4 ? ACELP_CORE : HQ_CORE);
+        st->bwidth_fx = (Word16)random_range(NB, FB);
+        st->last_bwidth_fx = (Word16)random_range(NB, FB);
+        st->last_bwidth_cng_fx = (Word16)random_range(NB, FB);
+        st->Opt_SC_VBR_fx = (Word16)(next_random() & 1);
+        st->Opt_RF_ON = (Word16)(rate == 13200 && (next_random() & 1));
+        st->rf_mode = (Word16)(next_random() % 3 == 0 ? st->Opt_RF_ON : (next_random() & 1));
+        st->rf_fec_offset = (Word16)(next_random() & 1 ? 3 : 0);
+        st->last_rf_mode_cng = (Word16)(next_random() & 1);
+        st->lp_cng_mode2 = 0;
+    } else {
+        st->last_core_brate_fx = next_random() & 1 ? (next_random() & 1 ? SID_1k75 : FRAME_NO_DATA) : st->total_brate_fx;
+    }
+    st->core_brate_fx = next_random() & 1 ? st->total_brate_fx : (next_random() & 1 ? SID_2k40 : FRAME_NO_DATA);
+}
+
 static Encoder_State_fx *dtx_before, *dtx_after;
 static long capture_transitions = 0;
 
 void __real_dtx_fx(Encoder_State_fx *st_fx, const Word16 vad, const Word16 speech[], Word16 Q_speech);
 void __wrap_dtx_fx(Encoder_State_fx *st_fx, const Word16 vad, const Word16 speech[], Word16 Q_speech)
 {
+    if (!strcmp(capture_function, "dtx_synth")) {
+        if (!dtx_before) { dtx_before = malloc(sizeof(Encoder_State_fx)); dtx_after = malloc(sizeof(Encoder_State_fx)); }
+        if (capture_calls++ % capture_stride == 0 && capture_records < capture_max && st_fx->ini_frame_fx > 2) {
+            Word16 synth_vad;
+            Encoder_State_fx *backup = malloc(sizeof(Encoder_State_fx));
+            memcpy(backup, st_fx, sizeof(Encoder_State_fx));
+            synth_perturb(st_fx, &synth_vad);
+            memcpy(dtx_before, st_fx, sizeof(Encoder_State_fx));
+            __real_dtx_fx(st_fx, synth_vad, speech, Q_speech);
+            memcpy(dtx_after, st_fx, sizeof(Encoder_State_fx));
+            memcpy(st_fx, dtx_before, sizeof(Encoder_State_fx));
+            out_begin();
+            rd_record_cldfb(st_fx);
+            put1("vad", synth_vad);
+            put1("q_speech", Q_speech);
+            put16("speech", speech, L_FRAME);
+            rd_dump_EncoderState(" in.", st_fx);
+            memcpy(st_fx, dtx_after, sizeof(Encoder_State_fx));
+            arrow();
+            rd_record_cldfb(st_fx);
+            rd_dump_EncoderState(" st.", st_fx);
+            end_line();
+            out_end();
+            memcpy(st_fx, backup, sizeof(Encoder_State_fx));
+            free(backup);
+            finished();
+        }
+        __real_dtx_fx(st_fx, vad, speech, Q_speech);
+        return;
+    }
     if (strcmp(capture_function, "dtx")) { __real_dtx_fx(st_fx, vad, speech, Q_speech); return; }
     if (!dtx_before) { dtx_before = malloc(sizeof(Encoder_State_fx)); dtx_after = malloc(sizeof(Encoder_State_fx)); }
     /* every call is a candidate at STRIDE; an inactive frame past the start (the ones DTX acts on)
@@ -287,6 +387,7 @@ int main(int argc, char **argv)
         return 2;
     }
     capture_function = argv[2];
+    seed_random("26442");
     capture_stride = atol(argv[3]);
     capture_max = atol(argv[4]);
     argv[4] = argv[0];

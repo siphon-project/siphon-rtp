@@ -255,15 +255,12 @@ fn hf_cod_matches_the_reference_on_amr_wb_io_encoder_runs() {
     );
 }
 
-#[test]
-fn dtx_matches_the_reference_on_the_whole_state() {
-    let Some(setup) = setup() else {
-        return;
-    };
+/// `dtx_fx` over the records of capture function `function`; the tallies of what they covered.
+fn run_dtx(setup: &Setup, function: &str, stride: u32, max: u32) -> Vec<usize> {
     let cases = distinct(&setup.cases, |case| case.config.opt_dtx_on);
     let results = par_map(&cases, |case| {
         let mut tally = Tally::default();
-        for (index, record) in capture(&setup.binary, &setup.root, "dtx", 8, 30, case)
+        for (index, record) in capture(&setup.binary, &setup.root, function, stride, max, case)
             .iter()
             .enumerate()
         {
@@ -286,7 +283,15 @@ fn dtx_matches_the_reference_on_the_whole_state() {
         }
         tally
     });
-    let total = Tally::sum(results);
+    Tally::sum(results)
+}
+
+#[test]
+fn dtx_matches_the_reference_on_the_whole_state() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    let total = run_dtx(&setup, "dtx", 8, 30);
     eprintln!(
         "dtx: {} records, {} AMR-WB IO, {} inactive, {} SID, {} no-data",
         total[0], total[1], total[2], total[3], total[4]
@@ -294,6 +299,27 @@ fn dtx_matches_the_reference_on_the_whole_state() {
     assert!(total[0] > 1000, "{} dtx records", total[0]);
     assert!(
         total[1] > 100 && total[2] > 300 && total[3] > 50 && total[4] > 50,
+        "{total:?}"
+    );
+}
+
+/// `dtx_fx` on real encoder states with their control fields (rates, bandwidths, SID counters and
+/// energies, RF mode, ...) drawn at random: the conformance inputs leave several of its branches
+/// out of reach (the SNR never lands between the SID interval limits, no RF encoder moves into a
+/// DTX pause, ...).
+#[test]
+fn dtx_matches_the_reference_on_states_with_randomised_control_fields() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    let total = run_dtx(&setup, "dtx_synth", 11, 40);
+    eprintln!(
+        "dtx_synth: {} records, {} AMR-WB IO, {} inactive, {} SID, {} no-data",
+        total[0], total[1], total[2], total[3], total[4]
+    );
+    assert!(total[0] > 1000, "{} dtx_synth records", total[0]);
+    assert!(
+        total[2] > 800 && total[3] > 200 && total[4] > 200,
         "{total:?}"
     );
 }
