@@ -377,7 +377,7 @@ fn amr_wb_enc_start(st: &mut EncoderState, f: &mut AmrWbFrame, input_sp: &[i16],
         1,
     );
 
-    let mut q_exp = sub(f.q_new, st.q_old);
+    let q_exp = sub(f.q_new, st.q_old);
     st.q_old = f.q_new;
 
     f.le_min_scaled = scale_mem_pre_proc(

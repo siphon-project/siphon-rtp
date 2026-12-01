@@ -237,7 +237,7 @@ pub fn updt_io_switch_enc(st: &mut EncoderState, input_frame: i16) {
         if st.old_enr_index >= 0 {
             // old_enr_index is initialized to -1, and may only be updated this way after it has
             // been calculated properly at least once
-            st.old_enr_index = mult(st.old_enr_index, 16384).min(63).max(0);
+            st.old_enr_index = mult(st.old_enr_index, 16384).clamp(0, 63);
         }
         // gain quantization memory
         set16(&mut st.past_qua_en, -14 * 1024, GAIN_PRED_ORDER);

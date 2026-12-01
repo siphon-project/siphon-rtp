@@ -15,7 +15,7 @@ use crate::evs::com::lsp_conv_poly::lsp_convert_poly;
 use crate::evs::com::tools::{copy, set16, set32};
 use crate::evs::enc::gp_clip::init_gp_clip;
 use crate::evs::enc::state::EncoderState;
-use crate::evs::macros::{ns2sa, ns2sa_fx2};
+use crate::evs::macros::ns2sa;
 use crate::evs::rom::{GEWB_AVE_FX, TRWB2_AVE_FX, TRWB_AVE_FX};
 use crate::itu::basic_ops::{add, sub};
 
