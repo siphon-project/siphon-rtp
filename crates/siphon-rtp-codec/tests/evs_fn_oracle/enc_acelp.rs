@@ -26,7 +26,9 @@ use siphon_rtp_codec::evs::enc::inov_enc::inov_encode;
 use siphon_rtp_codec::evs::enc::state::EncoderState;
 use siphon_rtp_codec::evs::rom::PULSECONFTABLE;
 
-use crate::common::{corpus_sized, mismatch, Case};
+use crate::common::{corpus_sized, mismatch, oracle_binary, parse_line, Case};
+use crate::enc_init::distinct_configurations;
+use crate::evs_enc_cases::{all_cases, required, vectors_dir};
 
 const MODULE: &str = "enc_acelp_search";
 const CASES: usize = 3000;
@@ -494,6 +496,61 @@ fn one_track_codebook_matches_the_reference() {
     }
 }
 
+/// One call of `inov_encode_fx` against the reference's outputs.
+fn check_inov(case: &Case) {
+    let mut st = state_from_inputs(case);
+    st.stl.carry = case.i16("carry") != 0;
+    let i_subfr = case.i16("i_subfr");
+    let mut exc = [0i16; 384];
+    exc[i_subfr as usize..i_subfr as usize + 64].copy_from_slice(&case.i16s("exc"));
+    let mut cn = array64(case.i16s("cn"));
+    let mut h2 = array64(case.i16s("h2"));
+    let (mut code, mut y2) = ([0i16; 64], [0i16; 64]);
+    let mut unbits = case.i16("unbits");
+    let ret = inov_encode(
+        &mut st,
+        case.i32("brate"),
+        case.i16("amr"),
+        case.i16("l_frame"),
+        case.i16("last_l_frame"),
+        case.i16("coder_type"),
+        case.i16("bwidth"),
+        case.i16("sharp"),
+        i_subfr,
+        case.i16("tc_subfr"),
+        &case.i16s("p_aq"),
+        case.i16("gain_pit"),
+        &mut cn,
+        &exc,
+        &mut h2,
+        case.i16("tilt"),
+        case.i16("pitch"),
+        &case.i16s("xn2"),
+        &mut code,
+        &mut y2,
+        &mut unbits,
+        case.i16("shift"),
+    );
+    fail(mismatch(case, "cn", &cn.to_vec(), &case.out_i16s("cn")));
+    fail(mismatch(case, "h2", &h2.to_vec(), &case.out_i16s("h2")));
+    fail(mismatch(
+        case,
+        "code",
+        &code.to_vec(),
+        &case.out_i16s("code"),
+    ));
+    fail(mismatch(case, "y2", &y2.to_vec(), &case.out_i16s("y2")));
+    fail(mismatch(case, "unbits", &unbits, &case.out_i16("unbits")));
+    fail(mismatch(case, "ret", &ret, &case.out_i16("ret")));
+    fail(mismatch(
+        case,
+        "carry",
+        &i16::from(st.stl.carry),
+        &case.out_i16("carry"),
+    ));
+    fail(compare_indices(case, &st));
+}
+
 #[test]
 fn innovation_encoding_matches_the_reference_for_amr_wb_io_and_evs_primary() {
     let Some(cases) = corpus_sized(MODULE, "inov_encode", CASES) else {
@@ -501,57 +558,7 @@ fn innovation_encoding_matches_the_reference_for_amr_wb_io_and_evs_primary() {
     };
     let (mut amr, mut evs, mut autocorrelation) = (0, 0, 0);
     for case in &cases {
-        let mut st = state_from_inputs(case);
-        st.stl.carry = case.i16("carry") != 0;
-        let i_subfr = case.i16("i_subfr");
-        let mut exc = [0i16; 256];
-        exc[i_subfr as usize..i_subfr as usize + 64].copy_from_slice(&case.i16s("exc"));
-        let mut cn = array64(case.i16s("cn"));
-        let mut h2 = array64(case.i16s("h2"));
-        let (mut code, mut y2) = ([0i16; 64], [0i16; 64]);
-        let mut unbits = case.i16("unbits");
-        let ret = inov_encode(
-            &mut st,
-            case.i32("brate"),
-            case.i16("amr"),
-            case.i16("l_frame"),
-            case.i16("last_l_frame"),
-            case.i16("coder_type"),
-            case.i16("bwidth"),
-            case.i16("sharp"),
-            i_subfr,
-            case.i16("tc_subfr"),
-            &case.i16s("p_aq"),
-            case.i16("gain_pit"),
-            &mut cn,
-            &exc,
-            &mut h2,
-            case.i16("tilt"),
-            case.i16("pitch"),
-            &case.i16s("xn2"),
-            &mut code,
-            &mut y2,
-            &mut unbits,
-            case.i16("shift"),
-        );
-        fail(mismatch(case, "cn", &cn.to_vec(), &case.out_i16s("cn")));
-        fail(mismatch(case, "h2", &h2.to_vec(), &case.out_i16s("h2")));
-        fail(mismatch(
-            case,
-            "code",
-            &code.to_vec(),
-            &case.out_i16s("code"),
-        ));
-        fail(mismatch(case, "y2", &y2.to_vec(), &case.out_i16s("y2")));
-        fail(mismatch(case, "unbits", &unbits, &case.out_i16("unbits")));
-        fail(mismatch(case, "ret", &ret, &case.out_i16("ret")));
-        fail(mismatch(
-            case,
-            "carry",
-            &i16::from(st.stl.carry),
-            &case.out_i16("carry"),
-        ));
-        fail(compare_indices(case, &st));
+        check_inov(case);
         if case.i16("amr") != 0 {
             amr += 1;
         } else {
@@ -576,6 +583,60 @@ fn quarter_sample_interpolation_matches_the_reference() {
     }
 }
 
+/// One call of `gain_enc_amr_wb_fx` against the reference's outputs.
+fn check_gain(case: &Case) {
+    let mut st = state_from_inputs(case);
+    st.past_qua_en.copy_from_slice(&case.i16s("past"));
+    let mut gain_pit = case.i16("gain_pit");
+    let (mut gain_code, mut gain_inov, mut norm_gain_code) = (0i32, 0i16, 0i32);
+    gain_enc_amr_wb(
+        &mut st,
+        &case.i16s("xn"),
+        case.i16("q_xn"),
+        &case.i16s("yy1"),
+        &case.i16s("y2"),
+        &case.i16s("code"),
+        case.i32("brate"),
+        &mut gain_pit,
+        &mut gain_code,
+        &mut gain_inov,
+        &mut norm_gain_code,
+        &case.i16s("g_corr"),
+        case.i16("clip"),
+    );
+    fail(mismatch(
+        case,
+        "gain_pit",
+        &gain_pit,
+        &case.out_i16("gain_pit"),
+    ));
+    fail(mismatch(
+        case,
+        "gain_code",
+        &gain_code,
+        &case.out_i32("gain_code"),
+    ));
+    fail(mismatch(
+        case,
+        "gain_inov",
+        &gain_inov,
+        &case.out_i16("gain_inov"),
+    ));
+    fail(mismatch(
+        case,
+        "norm_gain_code",
+        &norm_gain_code,
+        &case.out_i32("norm_gain_code"),
+    ));
+    fail(mismatch(
+        case,
+        "past",
+        &st.past_qua_en.to_vec(),
+        &case.out_i16s("past"),
+    ));
+    fail(compare_indices(case, &st));
+}
+
 #[test]
 fn amr_wb_gain_quantisation_matches_the_reference() {
     let Some(cases) = corpus_sized(MODULE, "gain_amr_wb", CASES) else {
@@ -583,56 +644,7 @@ fn amr_wb_gain_quantisation_matches_the_reference() {
     };
     let (mut seven, mut six) = (0, 0);
     for case in &cases {
-        let mut st = state_from_inputs(case);
-        st.past_qua_en.copy_from_slice(&case.i16s("past"));
-        let mut gain_pit = case.i16("gain_pit");
-        let (mut gain_code, mut gain_inov, mut norm_gain_code) = (0i32, 0i16, 0i32);
-        gain_enc_amr_wb(
-            &mut st,
-            &case.i16s("xn"),
-            case.i16("q_xn"),
-            &case.i16s("yy1"),
-            &case.i16s("y2"),
-            &case.i16s("code"),
-            case.i32("brate"),
-            &mut gain_pit,
-            &mut gain_code,
-            &mut gain_inov,
-            &mut norm_gain_code,
-            &case.i16s("g_corr"),
-            case.i16("clip"),
-        );
-        fail(mismatch(
-            case,
-            "gain_pit",
-            &gain_pit,
-            &case.out_i16("gain_pit"),
-        ));
-        fail(mismatch(
-            case,
-            "gain_code",
-            &gain_code,
-            &case.out_i32("gain_code"),
-        ));
-        fail(mismatch(
-            case,
-            "gain_inov",
-            &gain_inov,
-            &case.out_i16("gain_inov"),
-        ));
-        fail(mismatch(
-            case,
-            "norm_gain_code",
-            &norm_gain_code,
-            &case.out_i32("norm_gain_code"),
-        ));
-        fail(mismatch(
-            case,
-            "past",
-            &st.past_qua_en.to_vec(),
-            &case.out_i16s("past"),
-        ));
-        fail(compare_indices(case, &st));
+        check_gain(case);
         if case.i32("brate") >= 12650 {
             seven += 1;
         } else {
@@ -640,4 +652,64 @@ fn amr_wb_gain_quantisation_matches_the_reference() {
         }
     }
     assert!(seven > 500 && six > 500, "{seven} 7-bit, {six} 6-bit");
+}
+
+/// The calls of a real run of the reference encoder (`fn_enc_acelp_capture`) on the first frames of
+/// every distinct configuration of the 818 conformance cases: the innovation encoder (AMR-WB IO and
+/// EVS primary, every codebook width the inputs reach), the AMR-WB gain quantiser and `Interpol_4`.
+#[test]
+fn calls_of_a_real_encoder_run_match_the_reference() {
+    let Some(binary) = oracle_binary("enc_acelp_capture") else {
+        return;
+    };
+    let Some(root) = vectors_dir() else {
+        assert!(
+            !required(),
+            "SIPHON_RTP_REQUIRE_VECTORS=1 but the test sequences are missing"
+        );
+        return;
+    };
+    let cases = all_cases(&root).expect("the 818 encoder cases parse");
+    let (mut amr_inov, mut evs_inov, mut gains, mut interpolations) = (0, 0, 0, 0);
+    let mut widths = std::collections::BTreeSet::new();
+    for case in distinct_configurations(&cases) {
+        let mut args = case.args.clone();
+        *args.last_mut().expect("output argument") = "/dev/null".to_owned();
+        let output = std::process::Command::new(&binary)
+            .current_dir(&root)
+            .args(["run", "5"])
+            .args(&args)
+            .stderr(std::process::Stdio::null())
+            .output()
+            .expect("run fn_enc_acelp_capture");
+        assert!(output.status.success(), "{:?}: capture failed", case.args);
+        for line in String::from_utf8(output.stdout).expect("ASCII").lines() {
+            let call = parse_line(line);
+            match call.i16("call") {
+                1 => {
+                    check_inov(&call);
+                    if call.i16("amr") != 0 {
+                        amr_inov += 1;
+                    } else {
+                        evs_inov += 1;
+                    }
+                    widths.insert((call.i16("amr"), call.i32("brate")));
+                }
+                2 => {
+                    check_gain(&call);
+                    gains += 1;
+                }
+                _ => {
+                    let got = interpol_4(&call.i16s("window"), 3, call.i16("frac"));
+                    fail(mismatch(&call, "ret", &got, &call.out_i16("ret")));
+                    interpolations += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        amr_inov > 500 && evs_inov > 100 && gains > 500 && interpolations > 500,
+        "{amr_inov} AMR-WB IO and {evs_inov} EVS innovations, {gains} gains, {interpolations} interpolations ({} rates)",
+        widths.len()
+    );
 }

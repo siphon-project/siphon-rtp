@@ -100,3 +100,39 @@ pub fn interpol_4(x: &[i16], x_at: usize, frac: i16) -> i16 {
     l_sum = l_shl(l_sum, 1);
     round_word(l_sum)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quarter_sample_interpolation_of_an_impulse_reads_the_filter_taps() {
+        // an impulse at the integer lag x[x_at] meets tap 15 of the filter at fraction 0 (14746
+        // in Q15, the centre of the window) and the neighbouring taps at the other fractions
+        let mut x = [0i16; 16];
+        x[8] = 16384;
+        assert_eq!(interpol_4(&x, 8, 0), 14746);
+        for frac in 1..4i16 {
+            // x[8] is the i = 3 term: its tap is (inter4_1_fx + UP_SAMP - 1)[-(frac - 4 * 3)]
+            let tap = i32::from(INTER4_1_FX[(15 - frac) as usize]);
+            let want = (16384 * tap * 2 * 2 + 0x8000) >> 16;
+            assert_eq!(i32::from(interpol_4(&x, 8, frac)), want);
+        }
+    }
+
+    #[test]
+    fn interpolation_of_a_constant_is_the_sum_of_the_taps() {
+        let x = [1000i16; 16];
+        let sum: i32 = (0..8).map(|i| i32::from(INTER4_1_FX[3 + 4 * i])).sum();
+        // fraction 0 reads the taps 3, 7, ..., 31 of the table
+        let want = (1000 * sum * 2 * 2 + 0x8000) >> 16;
+        assert_eq!(i32::from(interpol_4(&x, 8, 0)), want);
+    }
+
+    #[test]
+    fn a_sample_window_outside_the_array_reads_as_zero() {
+        // a window starting past the array contributes nothing
+        let x = [100i16; 8];
+        assert_eq!(interpol_4(&x, 40, 0), 0);
+    }
+}

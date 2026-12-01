@@ -17,7 +17,7 @@ use crate::evs::enc::cod4t64::acelp_4t64;
 use crate::evs::enc::corr_xh::corr_xh;
 use crate::evs::enc::enc_acelp::e_acelp_hh_corr;
 use crate::evs::enc::state::EncoderState;
-use crate::evs::enc::updt_tar::updt_tar;
+use crate::evs::enc::updt_tar::updt_tar_in_place;
 use crate::evs::rom::{FCB_BITS_16KHZ_TBL, FCB_BITS_TBL};
 use crate::itu::basic_ops::{add, l_sub, shr, sub};
 use crate::itu::stl2009::mac_r;
@@ -109,10 +109,7 @@ pub fn inov_encode(
         e_acelp_toeplitz_mul(&rw, cn, &mut dn, L_SUBFR, 1);
     } else {
         acelpautoc = 0;
-        // the target is updated in place: the reference passes `cn` as input and output
-        let mut cn_in = [0i16; SUBFR];
-        cn_in.copy_from_slice(&cn[..SUBFR]);
-        updt_tar(&cn_in, cn, &exc[i_subfr as usize..], gain_pit, L_SUBFR);
+        updt_tar_in_place(cn, &exc[i_subfr as usize..], gain_pit, L_SUBFR);
         // scaling of cn[] to limit dynamic at 12 bits
         scale_sig(cn, L_SUBFR, shift);
 
