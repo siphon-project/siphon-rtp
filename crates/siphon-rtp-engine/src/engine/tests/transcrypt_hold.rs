@@ -709,6 +709,34 @@ fn audible(payload: &[u8]) -> bool {
     payload.iter().any(|byte| *byte != SILENT)
 }
 
+/// One line per refused datagram, marking those that did not come from the engine's own leg: a
+/// datagram from anywhere else is somebody else's stream on a shared loopback port, not the room's.
+fn describe_refused(
+    refused: &[(u16, Rejection)],
+    seated_at: std::time::Instant,
+    engine: SocketAddr,
+) -> String {
+    refused
+        .iter()
+        .map(|(frame, rejection)| {
+            format!(
+                "frame {frame}, +{} ms, {}: {}",
+                rejection
+                    .arrived
+                    .saturating_duration_since(seated_at)
+                    .as_millis(),
+                if rejection.source == engine {
+                    "from the engine leg"
+                } else {
+                    "FROM ANOTHER SOURCE"
+                },
+                rejection.describe(),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Seat `tag`'s party of the call in a room with a plain third party: the seated party and the
 /// joiner hear each other mixed, the seated party decrypting the mix under its own context (the
 /// association or the SDES key the call had), and the party left behind is released.
@@ -734,11 +762,13 @@ async fn assert_party_seated_and_mixed(mut rig: Rig, tag: &str, kind_before: Pip
         "a leg of a transcrypted call is seated: {seated:?}"
     );
     assert_eq!(rig.kind(), PipelineKind::Seated);
+    let seated_at = std::time::Instant::now();
     let (joiner, engine_joiner) = join_plain_third_party(&rig, "room-transcrypt").await;
     let seated_is_a = tag == "a";
     let mut heard_by_joiner = false;
     let mut heard_by_seated = false;
     let mut rejected = 0usize;
+    let mut refused = Vec::new();
     let mut buffer = [0u8; 2048];
     for frame in 0..80u16 {
         let sequence = 3000 + frame;
@@ -767,13 +797,26 @@ async fn assert_party_seated_and_mixed(mut rig: Rig, tag: &str, kind_before: Pip
         let party = if seated_is_a { &mut rig.a } else { &mut rig.b };
         let heard = party.listen(Duration::from_millis(2)).await;
         rejected += heard.rejected;
+        refused.extend(
+            heard
+                .rejections
+                .iter()
+                .map(|rejection| (frame, rejection.clone())),
+        );
         if heard.media.iter().any(|packet| audible(&packet.payload)) {
             heard_by_seated = true;
         }
     }
+    let party = if seated_is_a { &rig.a } else { &rig.b };
     assert_eq!(
-        rejected, 0,
-        "the seated party decrypts every datagram of the room under its own context"
+        rejected,
+        0,
+        "the seated party decrypts every datagram of the room under its own context. The engine \
+         leg is {} and the party sent ssrc {:#010x}; rejected datagrams, with the frame they \
+         arrived in and how long after the seat:\n{}",
+        party.engine,
+        party.ssrc,
+        describe_refused(&refused, seated_at, party.engine)
     );
     assert!(heard_by_joiner, "the joiner hears the seated party");
     assert!(heard_by_seated, "the seated party hears the joiner");
