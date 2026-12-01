@@ -2,11 +2,11 @@
 //! (TS 26.445 §5.2.3.1.4).
 
 use crate::evs::cnst::{
-    ACELP_13K20, ACELP_6K60, ACELP_7K20, ACELP_8K85, AUDIO, GENERIC, L_FRAME, L_FRAME16K,
-    L_INTERPOL1, L_SUBFR, PIT16K_FR1_EXTEND_9B, PIT16K_FR2_EXTEND_10B, PIT16K_FR2_EXTEND_9B,
-    PIT16K_MAX, PIT16K_MIN, PIT16K_MIN_EXTEND, PIT_FR1_8B, PIT_FR1_9B, PIT_FR1_DOUBLEEXTEND_8B,
-    PIT_FR1_DOUBLEEXTEND_9B, PIT_FR1_EXTEND_8B, PIT_FR1_EXTEND_9B, PIT_FR2_9B,
-    PIT_FR2_DOUBLEEXTEND_9B, PIT_FR2_EXTEND_9B, PIT_MAX, PIT_MIN, PIT_MIN_DOUBLEEXTEND,
+    ACELP_13K20, ACELP_6K60, ACELP_7K20, ACELP_8K85, AUDIO, GENERIC, IND_PITCH, L_FRAME,
+    L_FRAME16K, L_INTERPOL1, L_SUBFR, PIT16K_FR1_EXTEND_9B, PIT16K_FR2_EXTEND_10B,
+    PIT16K_FR2_EXTEND_9B, PIT16K_MAX, PIT16K_MIN, PIT16K_MIN_EXTEND, PIT_FR1_8B, PIT_FR1_9B,
+    PIT_FR1_DOUBLEEXTEND_8B, PIT_FR1_DOUBLEEXTEND_9B, PIT_FR1_EXTEND_8B, PIT_FR1_EXTEND_9B,
+    PIT_FR2_9B, PIT_FR2_DOUBLEEXTEND_9B, PIT_FR2_EXTEND_9B, PIT_MAX, PIT_MIN, PIT_MIN_DOUBLEEXTEND,
     PIT_MIN_EXTEND, VOICED,
 };
 use crate::evs::com::bitstream::{bit_alloc_idx, bit_alloc_idx_16khz, push_indice};
@@ -19,10 +19,6 @@ use crate::evs::rom::{ACB_BITS_16KHZ_TBL, ACB_BITS_TBL};
 use crate::itu::basic_ops::{
     add, extract_h, l_mac, l_mult, l_shl, mult_r, negate, norm_l, round_word, shl, shr, sub,
 };
-
-/// `IND_PITCH`: the first index of the ACELP subframe loop in the list of indices (`cnst_fx.h`'s
-/// `enum`, which `gen_cnst.py` does not export; pinned to the reference by the oracle test).
-pub const IND_PITCH: i16 = 95;
 
 /// The read-only inputs of one subframe's pitch search (`pit_encode_fx`'s parameters that it
 /// does not change): the excitation with its history before `subframe` (the index of the C

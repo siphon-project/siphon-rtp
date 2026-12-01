@@ -6,6 +6,7 @@
 //! Each `replay_*` runs one oracle line through the Rust function and compares every output; the
 //! calls of real encoder runs are replayed through the same functions in `enc_pitch_capture.rs`.
 
+use siphon_rtp_codec::evs::cnst::IND_PITCH;
 use siphon_rtp_codec::evs::com::bitstream::reset_indices_enc;
 use siphon_rtp_codec::evs::enc::cor_shif::correlation_shift;
 use siphon_rtp_codec::evs::enc::find_wsp::find_wsp;
@@ -13,7 +14,6 @@ use siphon_rtp_codec::evs::enc::gp_clip::{gp_clip, gp_clip_test_gain_pit, gp_cli
 use siphon_rtp_codec::evs::enc::lp_exc_e::{corr_xy1_flagged, lp_filt_exc_enc};
 use siphon_rtp_codec::evs::enc::pit_enc::{
     abs_pit_enc, delta_pit_enc, norm_corr, pit16k_q_enc, pit_encode, pit_q_enc, pitch_fr4,
-    IND_PITCH,
 };
 use siphon_rtp_codec::evs::enc::pitch_ol::{
     dot_product12_ol, dot_product12_ol_back, find_mult, lp_decim2_copy, pitch_coherence,

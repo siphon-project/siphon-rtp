@@ -17,12 +17,6 @@ const SUBFR: usize = L_SUBFR as usize;
 /// `_1_Q9`: 1.0 in Q9.
 const ONE_Q9: i16 = 0x200;
 
-/// `TAG_ACELP_SUBFR_LOOP_START` of the bitstream index enum of `lib_com/cnst_fx.h`: the first slot
-/// of the subframe loop, which the indices of the algebraic codebook and of the gains all name
-/// (`IND_ALG_CDBK_1T64`, `IND_ALG_CDBK_2T32`, `IND_ALG_CDBK_4T64`, `IND_ALG_CDBK_4T64_1`,
-/// `IND_ALG_CDBK_4T64_2`, `IND_GAIN`, ... are all this value).
-pub const IND_ACELP_SUBFR_LOOP_START: i16 = 95;
-
 /// `enum TRACKPOS` of `lib_com/cnst_fx.h`.
 pub const TRACKPOS_FIXED_FIRST: i8 = 0;
 pub const TRACKPOS_FIXED_EVEN: i8 = 1;

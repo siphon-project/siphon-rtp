@@ -1,12 +1,13 @@
 //! The 20 to 88 bit algebraic codebook of 4 tracks x 16 positions, AMR-WB IO and EVS pulse
 //! indexing (TS 26.442 `lib_enc/cod4t64_fx.c`; TS 26.445 §5.2.3.1.5).
 
-use crate::evs::cnst::{L_SUBFR, NB_POS_FCB_4T, NB_TRACK_FCB_4T, NPMAXPT};
+use crate::evs::cnst::{
+    IND_ALG_CDBK_4T64, IND_ALG_CDBK_4T64_1, IND_ALG_CDBK_4T64_2, L_SUBFR, NB_POS_FCB_4T,
+    NB_TRACK_FCB_4T, NPMAXPT,
+};
 use crate::evs::com::bitstream::push_indice;
 use crate::evs::com::math_op::i_mult2;
-use crate::evs::enc::acelp_enc_util::{
-    e_acelp_weighted_code, IND_ACELP_SUBFR_LOOP_START, TRACKPOS_FIXED_FIRST,
-};
+use crate::evs::enc::acelp_enc_util::{e_acelp_weighted_code, TRACKPOS_FIXED_FIRST};
 use crate::evs::enc::enc_acelp::{e_acelp_4tsearch, e_acelp_indexing};
 use crate::evs::enc::enc_acelpx::e_acelp_4tsearchx;
 use crate::evs::enc::state::EncoderState;
@@ -17,12 +18,6 @@ use crate::itu::basic_ops::{
 };
 
 const SUBFR: usize = L_SUBFR as usize;
-
-/// `IND_ALG_CDBK_4T64`, `IND_ALG_CDBK_4T64_1` and `IND_ALG_CDBK_4T64_2`: one slot of the list of
-/// indices (they all name `TAG_ACELP_SUBFR_LOOP_START`).
-const IND_ALG_CDBK_4T64: i16 = IND_ACELP_SUBFR_LOOP_START;
-const IND_ALG_CDBK_4T64_1: i16 = IND_ACELP_SUBFR_LOOP_START;
-const IND_ALG_CDBK_4T64_2: i16 = IND_ACELP_SUBFR_LOOP_START;
 
 /// `acelp_4t64_fx`: 20, 36, 44, 52, 64, 72, 88 bit (AMR-WB IO) and 20 .. 87 bit (EVS) algebraic
 /// codebook, 4 tracks x 16 positions = 64 samples (20 bits: 4 pulses, 36: 8, 44: 10, 52: 12, 64:

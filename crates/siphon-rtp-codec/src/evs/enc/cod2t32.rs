@@ -1,10 +1,12 @@
 //! The 12-bit (2 pulses on 2 tracks of 32 positions) and 7-bit (1 pulse on 1 track of 64
 //! positions) algebraic codebook searches (TS 26.442 `lib_enc/cod2t32_fx.c`).
 
-use crate::evs::cnst::{L_SUBFR, NB_POS_FCB_2T, NB_TRACK_FCB_2T};
+use crate::evs::cnst::{
+    IND_ALG_CDBK_1T64, IND_ALG_CDBK_2T32, L_SUBFR, NB_POS_FCB_2T, NB_TRACK_FCB_2T,
+    TAG_ACELP_SUBFR_LOOP_START,
+};
 use crate::evs::com::bitstream::push_indice;
 use crate::evs::com::tools::{emaximum, set16};
-use crate::evs::enc::acelp_enc_util::IND_ACELP_SUBFR_LOOP_START;
 use crate::evs::enc::state::EncoderState;
 use crate::itu::basic_ops::{
     add, extract_h, l_deposit_h, l_mac, l_msu, l_mult, mult, mult_r, negate, round_word, shl, shr,
@@ -15,11 +17,6 @@ const STEP: usize = 2;
 const MSIZE: usize = 1024;
 const SUBFR: usize = L_SUBFR as usize;
 const POSITIONS: usize = NB_POS_FCB_2T as usize;
-
-/// `IND_ALG_CDBK_2T32`.
-const IND_ALG_CDBK_2T32: i16 = IND_ACELP_SUBFR_LOOP_START;
-/// `IND_ALG_CDBK_1T64`.
-const IND_ALG_CDBK_1T64: i16 = IND_ACELP_SUBFR_LOOP_START;
 
 /// `acelp_2t32_fx`: 12-bit algebraic codebook, 2 tracks x 32 positions per track = 64 samples.
 /// 12 bits -> 2 pulses in a frame of 64 samples; every pulse has two possible amplitudes (+1 or
@@ -255,10 +252,10 @@ mod tests {
         assert_eq!(y[17], shr_r(h[0], 3));
         // a positive pulse sets the sign bit above the 6-bit position
         assert_eq!(
-            st.ind_list[IND_ACELP_SUBFR_LOOP_START as usize].value,
+            st.ind_list[TAG_ACELP_SUBFR_LOOP_START as usize].value,
             17 + 64
         );
-        assert_eq!(st.ind_list[IND_ACELP_SUBFR_LOOP_START as usize].nb_bits, 7);
+        assert_eq!(st.ind_list[TAG_ACELP_SUBFR_LOOP_START as usize].nb_bits, 7);
     }
 
     #[test]
@@ -272,7 +269,7 @@ mod tests {
         acelp_1t64(&mut st, &dn, &h, &mut code, &mut y);
         assert_eq!(code[5], -512);
         assert_eq!(y[5], negate(shr_r(h[0], 3)));
-        assert_eq!(st.ind_list[IND_ACELP_SUBFR_LOOP_START as usize].value, 5);
+        assert_eq!(st.ind_list[TAG_ACELP_SUBFR_LOOP_START as usize].value, 5);
     }
 
     #[test]
@@ -292,7 +289,7 @@ mod tests {
         assert_eq!(code[33], -512);
         assert_eq!(code.iter().filter(|&&c| c != 0).count(), 2);
         // index = (20/2 << 6) + 33/2, plus 0x20 for the negative second pulse
-        let entry = &st.ind_list[IND_ACELP_SUBFR_LOOP_START as usize];
+        let entry = &st.ind_list[TAG_ACELP_SUBFR_LOOP_START as usize];
         assert_eq!(entry.value, (10 << 6) + 16 + 0x20);
         assert_eq!(entry.nb_bits, 12);
         // y is the weighted code: h scaled by the Q9 sign

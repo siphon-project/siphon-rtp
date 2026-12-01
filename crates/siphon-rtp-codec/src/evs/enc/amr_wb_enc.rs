@@ -30,7 +30,7 @@ use crate::evs::com::tools::{copy, copy32, copy_scale_sig, mean32, scale_sig, se
 use crate::evs::enc::analy_lp::analy_lp_amr_wb;
 use crate::evs::enc::analy_sp::analy_sp;
 use crate::evs::enc::bw_detect::bw_detect;
-use crate::evs::enc::cng_enc::{cng_enc, CngLsfQuantiser};
+use crate::evs::enc::cng_enc::cng_enc;
 use crate::evs::enc::cor_shif::correlation_shift;
 use crate::evs::enc::core_enc_updt::core_encode_update;
 use crate::evs::enc::core_switching_enc::core_switching_pre_enc;
@@ -51,6 +51,7 @@ use crate::evs::enc::vad_param_updt::vad_param_updt;
 use crate::evs::macros::ns2sa_fx2;
 use crate::evs::rom::{GEWB_AVE_FX, STABLE_ISP_FX};
 use crate::itu::basic_ops::{add, l_add, l_deposit_h, l_shr, l_shr_r, mult_r, sub};
+use crate::CodecError;
 
 const ORDER: usize = M as usize;
 const FRAME: usize = L_FRAME as usize;
@@ -63,33 +64,6 @@ const EXC_MEM: usize = L_EXC_MEM as usize;
 const INP_AT: usize = INP_MEM - L_LOOK_12K8 as usize;
 /// Offset of the current frame's 16 kHz input in `old_inp_16k` (`inp_16k = new_inp_16k - L_LOOK_16k`).
 const INP_16K_AT: usize = INP_MEM - L_LOOK_16K as usize;
-
-/// The LSF quantisers `CNG_enc_fx` calls: in AMR-WB IO mode the ISF quantiser of the encoder.
-/// The primary-mode quantiser (`lsf_enc_fx`) is not reachable from this encoder: `CNG_enc_fx`
-/// only asks for it when `Opt_AMR_WB` is off, and the AMR-WB IO encoder runs with it on.
-struct AmrWbIoQuantiser;
-
-impl CngLsfQuantiser for AmrWbIoQuantiser {
-    fn isf_enc_amr_wb(&mut self, st: &mut EncoderState, lsf_new: &mut [i16], lsp_new: &mut [i16]) {
-        // isf_enc_amr_wb_fx(st, lsf_new, lsp_new, NULL, NULL): the SID path of the quantiser
-        // leaves `aq` and `stab_fac` untouched
-        let mut aq = [0i16; NB_SUBFR as usize * (M as usize + 1)];
-        let mut stab_fac = st.stab_fac;
-        isf_enc_amr_wb(st, lsf_new, lsp_new, &mut aq, &mut stab_fac);
-    }
-
-    fn lsf_enc(
-        &mut self,
-        _st: &mut EncoderState,
-        _l_frame: i16,
-        _lsf_new: &mut [i16],
-        _lsp_new: &mut [i16],
-        _q_new: i16,
-    ) {
-        // Never reached: `cng_enc` asks for this quantiser only when `opt_amr_wb` is off. The
-        // primary-mode quantiser (`lsf_enc_fx`) is ported with the primary-mode encoder.
-    }
-}
 
 /// The frame buffers and scalars of `amr_wb_enc_fx`.
 struct AmrWbFrame {
@@ -200,19 +174,28 @@ impl AmrWbFrame {
 /// `amr_wb_enc_fx`: encode one frame of AMR-WB IO mode. `input_sp[..n_samples]` is the input
 /// frame at the input sampling rate (the rest of the frame is zero filled); the frame's indices
 /// are left in the state's list for the bitstream writer.
-pub fn amr_wb_enc(st: &mut EncoderState, input_sp: &[i16], n_samples: i16) {
+///
+/// # Errors
+/// [`CodecError::Unsupported`] when a SID frame would need the primary-mode LSF quantiser (the state
+/// is not in AMR-WB IO mode).
+pub fn amr_wb_enc(
+    st: &mut EncoderState,
+    input_sp: &[i16],
+    n_samples: i16,
+) -> Result<(), CodecError> {
     let mut f = AmrWbFrame::new();
 
     amr_wb_enc_start(st, &mut f, input_sp, n_samples);
     amr_wb_enc_analysis(st, &mut f);
 
     if st.core_brate == i32::from(SID_1K75) || st.core_brate == i32::from(FRAME_NO_DATA) {
-        amr_wb_enc_sid_frame(st, &mut f);
+        amr_wb_enc_sid_frame(st, &mut f)?;
     } else {
         amr_wb_enc_active_frame(st, &mut f);
     }
 
     amr_wb_enc_finish(st, &mut f);
+    Ok(())
 }
 
 /// `amr_wb_enc_fx` from its start to the scaling of the memories: initialisation, buffering and
@@ -699,7 +682,7 @@ fn amr_wb_enc_analysis(st: &mut EncoderState, f: &mut AmrWbFrame) {
 
 /// Encoding of SID frames and `FRAME_NO_DATA` frames in `amr_wb_enc_fx`: the CNG parameters, the
 /// comfort noise excitation and its synthesis, and the resets of the active-speech coder.
-fn amr_wb_enc_sid_frame(st: &mut EncoderState, f: &mut AmrWbFrame) {
+fn amr_wb_enc_sid_frame(st: &mut EncoderState, f: &mut AmrWbFrame) -> Result<(), CodecError> {
     let q_new = f.q_new;
 
     // encode CNG parameters
@@ -707,7 +690,6 @@ fn amr_wb_enc_sid_frame(st: &mut EncoderState, f: &mut AmrWbFrame) {
     let ener = f.ener;
     cng_enc(
         st,
-        &mut AmrWbIoQuantiser,
         L_FRAME,
         &mut f.aq,
         &f.old_inp,
@@ -720,7 +702,7 @@ fn amr_wb_enc_sid_frame(st: &mut EncoderState, f: &mut AmrWbFrame) {
         sub(q_new, 1),
         &mut f.q_env,
         &mut f.sid_bw,
-    );
+    )?;
 
     // comfort noise generation
     cng_exc(
@@ -794,6 +776,7 @@ fn amr_wb_enc_sid_frame(st: &mut EncoderState, f: &mut AmrWbFrame) {
         &mut st.lp_dmem.syn[ORDER],
     );
     copy(&synthesis[FRAME - ORDER - 1..], &mut st.lp_dmem.syn, M + 1);
+    Ok(())
 }
 
 /// Encoding of all other frames in `amr_wb_enc_fx`: ISF quantisation, the residual, the excitation
@@ -990,7 +973,7 @@ mod tests {
     fn a_silent_frame_codes_the_bits_of_its_rate_and_updates_the_frame_memories() {
         for (rate, bits) in [(6600, 132), (12650, 253), (23850, 477)] {
             let mut st = encoder(rate);
-            amr_wb_enc(&mut st, &[0i16; 320], 320);
+            amr_wb_enc(&mut st, &[0i16; 320], 320).unwrap();
             assert_eq!(st.nb_bits_tot, bits, "{rate}");
             assert_eq!(st.last_core, AMR_WB_CORE);
             assert_eq!(st.last_core_brate, rate);
@@ -1002,13 +985,13 @@ mod tests {
     #[test]
     fn a_short_last_frame_is_padded_with_zeros() {
         let mut st = encoder(6600);
-        amr_wb_enc(&mut st, &[100i16; 320], 320);
+        amr_wb_enc(&mut st, &[100i16; 320], 320).unwrap();
         let mut st_short = encoder(6600);
         let mut padded = [0i16; 320];
         padded[..100].fill(100);
-        amr_wb_enc(&mut st_short, &padded, 100);
+        amr_wb_enc(&mut st_short, &padded, 100).unwrap();
         let mut st_full = encoder(6600);
-        amr_wb_enc(&mut st_full, &padded, 320);
+        amr_wb_enc(&mut st_full, &padded, 320).unwrap();
         assert_eq!(st_short.input_buff, st_full.input_buff);
         assert_eq!(st_short.nb_bits_tot, st_full.nb_bits_tot);
     }

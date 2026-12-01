@@ -2,11 +2,10 @@
 //! one, `gain_enc_amr_wb_fx`. The other quantisers of the file belong to the EVS ACELP modes.
 
 use crate::evs::basop::mult_32_16;
-use crate::evs::cnst::{ACELP_12K65, L_SUBFR, MAX_32, MEAN_ENER, NB_QUA_GAIN7B};
+use crate::evs::cnst::{ACELP_12K65, IND_GAIN, L_SUBFR, MAX_32, MEAN_ENER, NB_QUA_GAIN7B};
 use crate::evs::com::bitstream::push_indice;
 use crate::evs::com::log2::log2_lc;
 use crate::evs::com::math_op::{dot_product12, isqrt_lc, pow2};
-use crate::evs::enc::acelp_enc_util::IND_ACELP_SUBFR_LOOP_START;
 use crate::evs::enc::state::EncoderState;
 use crate::evs::rom::{PRED_GAIN_FX, T_QUA_GAIN6B_FX, T_QUA_GAIN7B_FX};
 use crate::itu::basic_ops::{
@@ -16,8 +15,6 @@ use crate::itu::basic_ops::{
 use crate::itu::oper_32b::{l_extract, mpy_32_16};
 use crate::itu::stl2009::l_mac0;
 
-/// `IND_GAIN`: a slot of the subframe loop of the list of indices.
-const IND_GAIN: i16 = IND_ACELP_SUBFR_LOOP_START;
 /// `RANGE` of `gain_enc_fx.c`: the number of table entries searched around the initial index.
 const RANGE: i16 = 64;
 

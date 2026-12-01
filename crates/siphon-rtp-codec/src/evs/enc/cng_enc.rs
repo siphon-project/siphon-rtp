@@ -5,15 +5,14 @@
 //! `CNG_enc_fx` is one 1100-line function in the reference. It is split here at its own seams, in
 //! its own order, with the locals that live across seams in `CngFrame`.
 //!
-//! Two callees of the reference belong to the LSF quantiser (`isf_enc_amr_wb_fx` of the AMR-WB IO
-//! LP bundle, `lsf_enc_fx` of the primary-mode one): [`cng_enc`] reaches them through
-//! [`CngLsfQuantiser`], whose methods have the reference's signatures with the arguments
-//! `CNG_enc_fx` always passes (null pointers, the `INACTIVE` coder type, 100 frames) fixed.
+//! `CNG_enc_fx` also calls the LSF quantisers. AMR-WB IO mode reaches `isf_enc_amr_wb_fx`; the
+//! primary-mode quantiser is not ported yet, so a primary-mode SID frame is refused (see [`cng_enc`]).
 
 use crate::evs::basop::{l_extract_lc, mpy_32_16_1, mult_32_16};
 use crate::evs::cnst::{
     ACELP_13K20, ACELP_16K40, ACELP_7K20, ACELP_8K00, ACELP_9K60, CNG_ISF_FACT_FX, DTX_HIST_SIZE,
-    FRAME_NO_DATA, HO_HIST_SIZE, HQ_CORE, INT_FS_16K, INT_FS_FX, LOG2_L_FFT, L_FFT, L_FRAME,
+    FRAME_NO_DATA, HO_HIST_SIZE, HQ_CORE, IND_ACELP_16KHZ, IND_CNG_ENV1, IND_CNG_HO, IND_DITHERING,
+    IND_ENERGY, IND_SID_BW, IND_SID_TYPE, INT_FS_16K, INT_FS_FX, LOG2_L_FFT, L_FFT, L_FRAME,
     L_FRAME16K, M, MIN_ACT_CNG_UPD, NB, NUM_ENV_CNG, SID_1K75, SID_2K40, WB,
 };
 use crate::evs::com::bitstream::push_indice;
@@ -25,6 +24,7 @@ use crate::evs::com::math_op::pow2;
 use crate::evs::com::modif_fs::modify_fs_in_place;
 use crate::evs::com::residu::residu3;
 use crate::evs::com::tools::copy;
+use crate::evs::enc::isf_enc_amr_wb::isf_enc_amr_wb;
 use crate::evs::enc::state::EncoderState;
 use crate::evs::rom::{
     CNG_DETAILS_CODEBOOK_FX, ENR_ATT_FX, HO_ATT_FX, W_DTX_HO_FX, W_HIST_FX, W_HIST_S_FX,
@@ -35,42 +35,10 @@ use crate::itu::basic_ops::{
 };
 use crate::itu::oper_32b::l_comp;
 use crate::itu::stl2009::{l_mac0, l_mult0, mac_r};
-
-/// `IND_SID_TYPE` (`lib_com/cnst_fx.h`, an enumerator).
-const IND_SID_TYPE: i16 = 2;
-/// `IND_ACELP_16KHZ`.
-const IND_ACELP_16KHZ: i16 = 3;
-/// `IND_ENERGY`.
-const IND_ENERGY: i16 = 1387;
-/// `IND_CNG_HO`.
-const IND_CNG_HO: i16 = 1388;
-/// `IND_SID_BW`.
-const IND_SID_BW: i16 = 1389;
-/// `IND_CNG_ENV1`.
-const IND_CNG_ENV1: i16 = 1390;
-/// `IND_DITHERING`.
-const IND_DITHERING: i16 = 1472;
+use crate::CodecError;
 
 /// Largest allowed increase of the energy index between SID frames.
 const MAX_DELTA: i16 = 1;
-
-/// The LSF quantisers `CNG_enc_fx` calls in a SID frame.
-pub trait CngLsfQuantiser {
-    /// `isf_enc_amr_wb_fx(st, lsf_new, lsp_new, NULL, NULL)`: AMR-WB IO. `lsf_new` is output (the
-    /// quantised ISFs), `lsp_new` input and output (the ISPs to quantise / the quantised ones).
-    fn isf_enc_amr_wb(&mut self, st: &mut EncoderState, lsf_new: &mut [i16], lsp_new: &mut [i16]);
-
-    /// `lsf_enc_fx(st, L_frame, INACTIVE, lsf_new, lsp_new, NULL, NULL, NULL, 100, Q_new)`:
-    /// primary modes.
-    fn lsf_enc(
-        &mut self,
-        st: &mut EncoderState,
-        l_frame: i16,
-        lsf_new: &mut [i16],
-        lsp_new: &mut [i16],
-        q_new: i16,
-    );
-}
 
 /// The locals of `CNG_enc_fx` that more than one of its phases reads or writes.
 struct CngFrame {
@@ -100,7 +68,7 @@ fn at(index: i16) -> usize {
 }
 
 /// `CNG_enc_fx`: encode the comfort noise parameters of a SID (`SID_2k40`, `SID_1k75`) or no-data
-/// frame: the residual energy index, the LSF vector (through `quantiser`) and, in SID frames of the
+/// frame: the residual energy index, the LSF vector and, in SID frames of the
 /// primary modes, the spectral envelope index; track the hangover and history buffers used to
 /// average the parameters.
 ///
@@ -108,9 +76,12 @@ fn at(index: i16) -> usize {
 /// it (the residual filter reads them). `aq` receives `L_frame / 64` copies of the `A(z)`.
 /// The reference's `exc_mem2` argument is always the state's own `exc_mem2`; `L_enr` (the residual
 /// energy of the Levinson-Durbin recursion) is overwritten before it is read.
+///
+/// # Errors
+/// [`CodecError::Unsupported`] for a SID frame outside AMR-WB IO mode: it needs the primary-mode LSF
+/// quantiser (`lsf_enc_fx`). The check is made before the state is touched.
 pub fn cng_enc(
     st: &mut EncoderState,
-    quantiser: &mut dyn CngLsfQuantiser,
     l_frame: i16,
     aq: &mut [i16],
     speech: &[i16],
@@ -123,7 +94,16 @@ pub fn cng_enc(
     q_new: i16,
     q_env: &mut [i32],
     sid_bw: &mut i16,
-) {
+) -> Result<(), CodecError> {
+    if st.opt_amr_wb == 0
+        && (l_sub(st.core_brate, i32::from(SID_2K40)) == 0
+            || l_sub(st.core_brate, i32::from(SID_1K75)) == 0)
+    {
+        // The primary-mode LSF quantiser is not ported yet.
+        return Err(CodecError::Unsupported(
+            "CNG_enc_fx in a primary-mode SID frame needs lsf_enc_fx, which is not ported yet",
+        ));
+    }
     let mut frame = CngFrame {
         sp_enr: 0,
         st_lp_sp_enr: st.lp_sp_enr,
@@ -180,11 +160,11 @@ pub fn cng_enc(
         || l_sub(st.core_brate, i32::from(SID_1K75)) == 0
     {
         // LSF quantization
-        if st.opt_amr_wb != 0 {
-            quantiser.isf_enc_amr_wb(st, lsf_new, lsp_new);
-        } else {
-            quantiser.lsf_enc(st, l_frame, lsf_new, lsp_new, q_new);
-        }
+        // isf_enc_amr_wb_fx(st, lsf_new, lsp_new, NULL, NULL): with a null `Aq` and `stab_fac` the
+        // quantiser only quantises the vector (the primary-mode case was refused above)
+        let mut unused_aq = [0i16; 4 * (M as usize + 1)];
+        let mut unused_stab_fac = st.stab_fac;
+        isf_enc_amr_wb(st, lsf_new, lsp_new, &mut unused_aq, &mut unused_stab_fac);
         // Reset CNG history if CNG frame length is changed
         if sub(st.bwidth, WB) == 0 && st.first_cng != 0 && sub(st.l_frame, st.last_cng_l_frame) != 0
         {
@@ -253,6 +233,7 @@ pub fn cng_enc(
     } else {
         st.cng_cnt = add(st.cng_cnt, 1);
     }
+    Ok(())
 }
 
 /// `CNG_enc_fx`, first phase: the log2 energy of the frame's speech (Q8) and its smoothed version
@@ -1037,39 +1018,6 @@ fn cng_enc_quantise_envelope(
 mod tests {
     use super::*;
 
-    /// A quantiser that records which of the two the encoder asked for and returns the vector it
-    /// was given, as the quantised one.
-    #[derive(Default)]
-    struct Recorder {
-        isf: usize,
-        lsf: Vec<(i16, i16)>,
-    }
-
-    impl CngLsfQuantiser for Recorder {
-        fn isf_enc_amr_wb(
-            &mut self,
-            _: &mut EncoderState,
-            lsf_new: &mut [i16],
-            lsp_new: &mut [i16],
-        ) {
-            self.isf += 1;
-            lsf_new.copy_from_slice(&[1000; 16]);
-            let _ = lsp_new;
-        }
-
-        fn lsf_enc(
-            &mut self,
-            _: &mut EncoderState,
-            l_frame: i16,
-            lsf_new: &mut [i16],
-            _: &mut [i16],
-            q_new: i16,
-        ) {
-            self.lsf.push((l_frame, q_new));
-            lsf_new.copy_from_slice(&[1000; 16]);
-        }
-    }
-
     /// LSPs falling from near 1 to near 0, as a spectral envelope does.
     fn lsp() -> [i16; 16] {
         core::array::from_fn(|i| 32000 - 1900 * i as i16)
@@ -1098,17 +1046,15 @@ mod tests {
 
     fn run(
         st: &mut EncoderState,
-        recorder: &mut Recorder,
         l_frame: i16,
         speech: &[i16],
-    ) -> ([i16; 85], i16, [i32; 20]) {
+    ) -> Result<([i16; 85], i16, [i32; 20]), CodecError> {
         let mut aq = [0i16; 85];
         let (mut lsp_new, mut lsf_new) = (lsp(), [900i16; 16]);
         let (mut allow_cn_step, mut sid_bw) = (7, -1);
         let mut q_env = [0i32; 20];
         cng_enc(
             st,
-            recorder,
             l_frame,
             &mut aq,
             speech,
@@ -1121,18 +1067,16 @@ mod tests {
             3,
             &mut q_env,
             &mut sid_bw,
-        );
-        (aq, allow_cn_step, q_env)
+        )?;
+        Ok((aq, allow_cn_step, q_env))
     }
 
     #[test]
     fn a_no_data_frame_does_not_quantise_and_counts_up() {
         let mut st = pausing(FRAME_NO_DATA, false, L_FRAME);
         st.cng_cnt = 1;
-        let mut recorder = Recorder::default();
         let speech = [0i16; 16 + 256];
-        let (aq, allow_cn_step, _) = run(&mut st, &mut recorder, L_FRAME, &speech);
-        assert_eq!((recorder.isf, recorder.lsf.len()), (0, 0));
+        let (aq, allow_cn_step, _) = run(&mut st, L_FRAME, &speech).unwrap();
         assert_eq!(st.cng_cnt, 2);
         assert_eq!(allow_cn_step, 0);
         assert_eq!(st.nb_bits_tot, 0, "no indices for a no-data frame");
@@ -1143,38 +1087,56 @@ mod tests {
 
     #[test]
     fn an_amr_wb_io_sid_frame_quantises_the_isfs_and_writes_the_energy_and_dithering_bit() {
+        // the quantiser is isf_enc_amr_wb (proven bit-exact by its oracle and by the conformance
+        // gate): it writes the 28 bits of the SID ISF index before the energy and dithering bits
         let mut st = pausing(SID_1K75, true, L_FRAME);
-        let mut recorder = Recorder::default();
         let speech: Vec<i16> = (0..16 + 256)
             .map(|i| ((i * 37) % 400) as i16 - 200)
             .collect();
-        run(&mut st, &mut recorder, L_FRAME, &speech);
-        assert_eq!((recorder.isf, recorder.lsf.len()), (1, 0));
-        // 6 bits of energy index and the dithering bit, which comes last; counters restart
-        assert_eq!(st.nb_bits_tot, 7);
+        run(&mut st, L_FRAME, &speech).unwrap();
+        // 28 bits of ISF index, 6 of energy index and the dithering bit, which comes last
+        assert_eq!(st.nb_bits_tot, 28 + 6 + 1);
         assert_eq!(st.last_ind, IND_DITHERING);
         assert_eq!((st.cng_cnt, st.cng_hist_ptr), (0, -1));
         assert!(st.enew > 0);
     }
 
     #[test]
-    fn a_primary_mode_sid_frame_quantises_the_lsfs_and_writes_the_envelope() {
+    fn a_primary_mode_sid_frame_is_refused_before_the_state_is_touched() {
         let mut st = pausing(SID_2K40, false, L_FRAME);
         st.last_cng_l_frame = 0;
-        let mut recorder = Recorder::default();
-        let speech: Vec<i16> = (0..16 + 256)
-            .map(|i| ((i * 91) % 600) as i16 - 300)
-            .collect();
-        let (_, _, q_env) = run(&mut st, &mut recorder, L_FRAME, &speech);
-        assert_eq!(recorder.lsf, vec![(L_FRAME, 3)]);
-        // energy (7), 12.8 kHz core flag, hangover, SID type, bandwidth and the envelope index
-        assert_eq!(st.nb_bits_tot, 7 + 1 + 3 + 1 + 1 + 6);
-        assert_eq!(st.last_ind, IND_SID_BW);
-        assert!(
-            q_env.iter().any(|&value| value != 0),
-            "the envelope codebook entry"
+        let speech = [100i16; 16 + 256];
+        let before = (
+            st.cng_cnt,
+            st.cng_hist_ptr,
+            st.cng_hist_size,
+            st.nb_bits_tot,
+            st.last_ind,
+            st.lp_sp_enr,
+            st.lsp_cng,
+            st.cng_lsp_hist,
+            st.last_cng_l_frame,
+            st.num_ho,
+            st.enew,
         );
-        assert_eq!(st.last_cng_l_frame, st.l_frame);
+        let result = run(&mut st, L_FRAME, &speech);
+        assert!(
+            matches!(result, Err(CodecError::Unsupported(text)) if text.contains("lsf_enc_fx"))
+        );
+        let after = (
+            st.cng_cnt,
+            st.cng_hist_ptr,
+            st.cng_hist_size,
+            st.nb_bits_tot,
+            st.last_ind,
+            st.lp_sp_enr,
+            st.lsp_cng,
+            st.cng_lsp_hist,
+            st.last_cng_l_frame,
+            st.num_ho,
+            st.enew,
+        );
+        assert!(before == after, "the refused frame changed the state");
     }
 
     #[test]

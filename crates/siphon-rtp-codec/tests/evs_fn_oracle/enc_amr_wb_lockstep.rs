@@ -43,7 +43,7 @@ fn lockstep_case(root: &std::path::Path, case: &EncCase, frame_count: usize) -> 
     for dump in run {
         let frame = &frames[usize::try_from(dump.frame).expect("frame number")];
         driver.prepare(&case.config, &mut st);
-        amr_wb_enc(&mut st, frame, frame.len() as i16);
+        amr_wb_enc(&mut st, frame, frame.len() as i16).expect("AMR-WB IO frame");
         if let Some(divergence) = first_divergence(&mut st, &dump) {
             let all = crate::enc_state_dump::differences(&mut st, &dump.fields, "st.");
             let names: Vec<&str> = all.iter().map(|(field, _)| field.as_str()).collect();

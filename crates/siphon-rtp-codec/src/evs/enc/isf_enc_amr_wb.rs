@@ -3,9 +3,10 @@
 //! TS 26.192 §5.2).
 
 use crate::evs::cnst::{
-    ACELP_6K60, ACELP_8K85, FS_2, ISF_GAP_FX, L_FRAME, M, MAX_32, MU_MA_FX, SID_1K75, SIZE_BK1,
-    SIZE_BK2, SIZE_BK21, SIZE_BK21_36B, SIZE_BK22, SIZE_BK22_36B, SIZE_BK23, SIZE_BK23_36B,
-    SIZE_BK24, SIZE_BK25,
+    ACELP_6K60, ACELP_8K85, FS_2, IND_ISF_0_0, IND_ISF_0_1, IND_ISF_0_2, IND_ISF_0_3, IND_ISF_0_4,
+    IND_ISF_1_0, IND_ISF_1_1, IND_ISF_1_2, IND_ISF_1_3, IND_ISF_1_4, ISF_GAP_FX, L_FRAME, M,
+    MAX_32, MU_MA_FX, SID_1K75, SIZE_BK1, SIZE_BK2, SIZE_BK21, SIZE_BK21_36B, SIZE_BK22,
+    SIZE_BK22_36B, SIZE_BK23, SIZE_BK23_36B, SIZE_BK24, SIZE_BK25,
 };
 use crate::evs::com::bitstream::push_indice;
 use crate::evs::com::int_lsp::int_lsp;
@@ -24,16 +25,6 @@ use crate::itu::basic_ops::{add, l_add, l_deposit_l, l_mac, l_sub, mult, sub};
 
 // The `IND_*` of the reference's bitstream index enum (`lib_com/cnst_fx.h`) the ISF quantizers
 // write, counted from its `IND_CORE` = 0.
-const IND_ISF_0_0: i16 = 34;
-const IND_ISF_0_1: i16 = 35;
-const IND_ISF_0_2: i16 = 36;
-const IND_ISF_0_3: i16 = 37;
-const IND_ISF_0_4: i16 = 38;
-const IND_ISF_1_0: i16 = 39;
-const IND_ISF_1_1: i16 = 40;
-const IND_ISF_1_2: i16 = 41;
-const IND_ISF_1_3: i16 = 42;
-const IND_ISF_1_4: i16 = 43;
 
 /// The sizes of the codebooks of the SID_1k75 quantizer (`DICO1_NS_28b` .. `DICO5_NS_28b`).
 const DICO1_NS_28B: i16 = 64;

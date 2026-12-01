@@ -96,7 +96,7 @@ fn encode(case: &EncCase, root: &Path) -> Result<Vec<u8>, String> {
         if st.opt_amr_wb == 0 {
             return Err(format!("frame {index}: not an AMR-WB IO frame"));
         }
-        amr_wb_enc(&mut st, frame, frame.len() as i16);
+        amr_wb_enc(&mut st, frame, frame.len() as i16).map_err(|error| error.to_string())?;
         let mut size = 0i16;
         if case.config.bitstream_format == BitstreamFormat::Mime {
             indices_to_serial(&st, &mut serial, &mut size);

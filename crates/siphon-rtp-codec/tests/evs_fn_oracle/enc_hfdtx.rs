@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use siphon_rtp_codec::evs::enc::cng_enc::{cng_enc, CngLsfQuantiser};
+use siphon_rtp_codec::evs::enc::cng_enc::cng_enc;
 use siphon_rtp_codec::evs::enc::dtx::dtx;
 use siphon_rtp_codec::evs::enc::hf_cod_amrwb::hf_cod;
 use siphon_rtp_codec::evs::enc::init_enc::init_encoder;
@@ -402,70 +402,6 @@ fn cng_reset_enc_matches_the_reference_on_the_whole_state() {
     assert!(total[1] > 0 && total[2] > 0, "{total:?}");
 }
 
-/// The LSF quantiser as the oracle recorded it: checks the arguments `CNG_enc_fx` passes, loads
-/// the state the reference had right after the call and hands back the quantised vectors.
-struct Replay<'a> {
-    record: &'a Case,
-    called: bool,
-}
-
-impl Replay<'_> {
-    fn replay(
-        &mut self,
-        kind: i64,
-        lsf_new: &mut [i16],
-        lsp_new: &mut [i16],
-        st: &mut EncoderState,
-    ) {
-        assert!(!self.called, "the quantiser was called twice");
-        assert_eq!(self.record.inputs["quantiser"], [kind], "which quantiser");
-        check(
-            self.record,
-            "qin_lsf",
-            &lsf_new.to_vec(),
-            &self.record.i16s("qin_lsf"),
-        );
-        check(
-            self.record,
-            "qin_lsp",
-            &lsp_new.to_vec(),
-            &self.record.i16s("qin_lsp"),
-        );
-        enc_state_dump::load(st, &self.record.inputs, "q.");
-        lsf_new.copy_from_slice(&self.record.i16s("q_lsf"));
-        lsp_new.copy_from_slice(&self.record.i16s("q_lsp"));
-        self.called = true;
-    }
-}
-
-impl CngLsfQuantiser for Replay<'_> {
-    fn isf_enc_amr_wb(&mut self, st: &mut EncoderState, lsf_new: &mut [i16], lsp_new: &mut [i16]) {
-        self.replay(1, lsf_new, lsp_new, st);
-    }
-
-    fn lsf_enc(
-        &mut self,
-        st: &mut EncoderState,
-        l_frame: i16,
-        lsf_new: &mut [i16],
-        lsp_new: &mut [i16],
-        q_new: i16,
-    ) {
-        check(
-            self.record,
-            "q_l_frame",
-            &l_frame,
-            &self.record.i16("q_l_frame"),
-        );
-        check(self.record, "q_q_new", &q_new, &self.record.i16("q_q_new"));
-        // INACTIVE coder type, 100 frames and no mid-frame, A(z) or stability output
-        assert_eq!(self.record.i16("q_coder_type"), 0);
-        assert_eq!(self.record.i16("q_frames"), 100);
-        assert_eq!(self.record.i16("q_null_mid_aq_stab"), 1);
-        self.replay(2, lsf_new, lsp_new, st);
-    }
-}
-
 #[test]
 fn cng_enc_matches_the_reference_on_the_whole_state() {
     let Some(setup) = setup() else {
@@ -489,13 +425,11 @@ fn cng_enc_matches_the_reference_on_the_whole_state() {
             let (mut lsp_new, mut lsf_new) = (record.i16s("lsp_new"), record.i16s("lsf_new"));
             let (mut allow_cn_step, mut sid_bw) = (0, record.i16("sid_bw"));
             let mut q_env = record.i32s("q_env");
-            let mut replay = Replay {
-                record,
-                called: false,
-            };
-            cng_enc(
+            // a primary-mode SID frame needs the primary-mode LSF quantiser, which is not ported:
+            // the frame is refused and only that is checked
+            let primary_sid = st.opt_amr_wb == 0 && record.out_i16("quantiser_called") != 0;
+            let result = cng_enc(
                 &mut st,
-                &mut replay,
                 l_frame,
                 &mut aq,
                 &record.i16s("speech"),
@@ -509,6 +443,13 @@ fn cng_enc_matches_the_reference_on_the_whole_state() {
                 &mut q_env,
                 &mut sid_bw,
             );
+            if primary_sid {
+                assert!(result.is_err(), "{}", context(case, index));
+                tally.add(0, 1);
+                tally.add(2, 1);
+                continue;
+            }
+            result.expect("the frame is supported");
             check_state(&mut st, record, &context(case, index));
             let used = (l_frame as usize >> 6) * 17;
             check(record, "aq", &aq[..used].to_vec(), &record.out_i16s("aq"));
@@ -522,16 +463,9 @@ fn cng_enc_matches_the_reference_on_the_whole_state() {
             );
             check(record, "q_env", &q_env, &record.out_i32s("q_env"));
             check(record, "sid_bw", &sid_bw, &record.out_i16("sid_bw"));
-            check(
-                record,
-                "quantiser_called",
-                &i16::from(replay.called),
-                &record.out_i16("quantiser_called"),
-            );
-            let sid = replay.called;
+            let sid = record.out_i16("quantiser_called") != 0;
             tally.add(0, 1);
-            tally.add(1, usize::from(sid && case.config.opt_amr_wb));
-            tally.add(2, usize::from(sid && !case.config.opt_amr_wb));
+            tally.add(1, usize::from(sid));
             tally.add(3, usize::from(!sid));
             tally.add(4, usize::from(l_frame == 320));
             tally.add(5, usize::from(allow_cn_step != 0));
