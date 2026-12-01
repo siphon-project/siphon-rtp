@@ -30,6 +30,23 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `allocated_slope_upper_bound`, `checkpoint_samples`, `checkpoint_failures` and `plan.drain_interval_seconds`;
   checkpoint readings are samples with phase `checkpoint`.
 
+### Added
+
+- **Data channel host groundwork (`siphon-rtp-dtls`, no control or SDP change yet).** The DTLS
+  handshake now tells a keyed association (`use_srtp` negotiated, RFC 5764 §4.1.2) from a keyless one
+  (the peer sent no `use_srtp`, RFC 5764 §4.1.1): `DtlsSession::with_keying_policy(.., KeyingPolicy::Optional)`
+  completes with `DtlsEvent::EstablishedUnkeyed` and `is_keyed()` stays false, so a later "add audio"
+  can be refused because SRTP keys only ever come from the first handshake's exporter. A negotiated
+  profile the secure leg cannot do stays an error, and every existing media leg still refuses a
+  keyless handshake with `UnsupportedProfile`. `DataChannelHost` gains `close_channel` (an RFC 6525
+  outgoing SSN reset, RFC 8831 §6.7) and `DataChannelEvent::ChannelClosed { stream_id, label, reason }`,
+  raised once per channel for a local close, a peer reset, a limit, or loss of the association (before
+  `Lost`); a stream id is reusable only after both directions reset. A DATA_CHANNEL_OPEN on the
+  host's own stream-id parity is refused (RFC 8832 §6), and `DataChannelLimits` (message size,
+  messages per second, burst) are host config: an oversize or over-rate peer has its channel closed
+  and counted. The rate is a token bucket driven by the caller's clock. Previously a peer reset of any
+  one stream ended the whole association, because the SCTP stack reports both with one event.
+
 ## [1.0.1] — 2026-12-01
 
 The SIPREC fork records each tapped party as its own stream. EVS decode below is an opt-in build feature; no released binary or image enables it.
