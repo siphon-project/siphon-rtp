@@ -322,8 +322,29 @@ static Word16 traced_wb_vad_fx(Encoder_State_fx *st, const Word32 fr_bands[], Wo
             /* a spectrum a modest factor above the background, in every band: independent draws make either speech or
              * noise in nearly every band, and the decisions in between (stationarity tracking, hangovers) need this */
             for (int i = 0; i < 2 * NB_BANDS; i++) {
-                long long value = (long long)st->bckr_fx[i % NB_BANDS] * (1 + (long long)(next_random() % 40));
+                long long value = (long long)st->bckr_fx[i % NB_BANDS] * (1 + (long long)(next_random() % 10));
                 ((Word32 *)fr_bands)[i] = (Word32)(value > ENERGY_MAX ? ENERGY_MAX : value < 1 ? 1 : value);
+            }
+        }
+        if (fuzz_gate()) st->bcg_flux_fx = (Word16)random_range(0, 300); /* a stationarity measure below the frame's SNR sum */
+        if (next_random() % 6 == 0) {
+            /* background noise well below the long-term speech level, a frame a few dB above the noise: not speech, so the
+             * stationarity tracking of the background runs, on either side of its measure and in either phase */
+            st->lp_speech_fx = (Word16)random_range(11000, 14000);
+            st->lp_noise_fx = (Word16)random_range(0, 3000);
+            st->first_noise_updt_fx = (Word16)random_range(1, 100);
+            st->bcg_flux_init_fx = (Word16)random_range(0, 50);
+            st->hangover_cnt_he1_fx = (Word16)random_range(15, 20);
+            st->soft_hangover_fx = 0;
+            st->voiced_burst_fx = 0;
+            st->bcg_flux_fx = (Word16)random_range(0, 600);
+            for (int i = 0; i < 2 * NB_BANDS; i++) {
+                long long value = (long long)st->bckr_fx[i % NB_BANDS] * (1 + (long long)(next_random() % 4));
+                ((Word32 *)fr_bands)[i] = (Word32)(value > ENERGY_MAX ? ENERGY_MAX : value < 1 ? 1 : value);
+            }
+            for (int i = 0; i < NB_BANDS; i++) {
+                long long value = (long long)st->bckr_fx[i] * (1 + (long long)(next_random() % 4));
+                st->enrO_fx[i] = (Word32)(value > ENERGY_MAX ? ENERGY_MAX : value);
             }
         }
         fz16(&Q_new, 0, 20);

@@ -368,9 +368,9 @@ fn bw_detect_levels_dct(input_fs: i32, spect_bin: &[i16; BWD_N_BINS_MAX]) -> Ban
 
         if l_sub(input_fs, 48000) == 0 {
             // FB: 16.5-19.5kHz (2 bins)
-            let _ = maximum(&spect_bin[10..], 2, &mut levels.max_fb);
-            let mut l_tmp = l_mult(spect_bin[10], 16384);
-            l_tmp = l_mac(l_tmp, spect_bin[11], 16384);
+            let _ = maximum(&spect_bin[11..], 2, &mut levels.max_fb);
+            let mut l_tmp = l_mult(spect_bin[11], 16384);
+            l_tmp = l_mac(l_tmp, spect_bin[12], 16384);
             levels.mean_fb = round_word(l_tmp);
         }
         // for 32kHz sampled inputs, do not check FB
