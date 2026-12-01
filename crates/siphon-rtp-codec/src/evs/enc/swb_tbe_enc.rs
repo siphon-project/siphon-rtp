@@ -30,6 +30,21 @@ pub fn init_swb_enc_buffer(st: &mut EncoderState) {
     set16(&mut st.prev_lpc_wb, 0, LPC_SHB_ORDER_WB);
 }
 
+/// `fb_tbe_reset_enc_fx`: reset the FB TBE encoder's elliptic band-pass memories and energy.
+pub fn fb_tbe_reset_enc(
+    elliptic_bpf_2_48k_mem: &mut [[i32; 4]; 4],
+    prev_fb_energy: &mut i32,
+    elliptic_bpf_2_48k_mem_q: &mut [i16; 4],
+    prev_fb_energy_q: &mut i16,
+) {
+    for row in elliptic_bpf_2_48k_mem.iter_mut() {
+        set32(row, 0, 4);
+    }
+    *prev_fb_energy = 0;
+    set16(elliptic_bpf_2_48k_mem_q, 0, 4);
+    *prev_fb_energy_q = 0;
+}
+
 /// `ResetSHBbuffer_Enc_fx`: reset the SHB encoder's filter memories.
 pub fn reset_shb_buffer_enc(st: &mut EncoderState) {
     // states for the filters used in generating SHB excitation from WB excitation
@@ -70,6 +85,17 @@ pub fn reset_shb_buffer_enc(st: &mut EncoderState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fb_tbe_reset_clears_the_band_pass_memories_and_the_energy() {
+        let mut memory = [[7i32; 4]; 4];
+        let mut energy = 5;
+        let mut memory_q = [3i16; 4];
+        let mut energy_q = 9;
+        fb_tbe_reset_enc(&mut memory, &mut energy, &mut memory_q, &mut energy_q);
+        assert_eq!(memory, [[0; 4]; 4]);
+        assert_eq!((energy, memory_q, energy_q), (0, [0; 4], 0));
+    }
 
     #[test]
     fn init_clears_the_buffers_and_sets_the_seeds() {
