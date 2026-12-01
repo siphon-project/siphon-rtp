@@ -502,10 +502,10 @@ fn spec_word(spec: &[i16], index: i16) -> i16 {
         .unwrap_or(0)
 }
 
-/// `spec2isf`: the ISFs (`lsf`, 7Q8, 16 of them) from the zero crossings of the real and imaginary
+/// `spec2isf` (a `static` of the reference, public for its oracle): the ISFs (`lsf`, 7Q8, 16 of them) from the zero crossings of the real and imaginary
 /// spectra of the sum and difference polynomials, `spec_r` and `spec_i` (`speclen` bins, plus one
 /// guard word each that is written here). Fewer than 16 crossings keep `old_lsf` instead.
-fn spec2isf(
+pub fn spec2isf(
     spec_r: &mut [i16],
     spec_i: &mut [i16],
     speclen: i16,

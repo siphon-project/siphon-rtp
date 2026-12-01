@@ -349,9 +349,9 @@ fn qisf_2s_46b(st: &mut EncoderState, isf: &mut [i16], nb_surv: i16) {
     push_indice(st, IND_ISF_1_4, indice[6] as u16, 5);
 }
 
-/// `VQ_stage1_fx`: the `surv` codebook vectors (of `dim` words, `dico_size` of them in `dico`)
+/// `VQ_stage1_fx` (a `static` of the reference, public for its oracle): the `surv` codebook vectors (of `dim` words, `dico_size` of them in `dico`)
 /// nearest to `x`, best first, into `index`.
-fn vq_stage1(x: &[i16], dico: &[i16], dim: i16, dico_size: i16, index: &mut [i16], surv: i16) {
+pub fn vq_stage1(x: &[i16], dico: &[i16], dim: i16, dico_size: i16, index: &mut [i16], surv: i16) {
     let mut dist_min = [0i32; N_SURV_MAX];
     let surv = surv.max(0) as usize;
 
@@ -385,9 +385,9 @@ fn vq_stage1(x: &[i16], dico: &[i16], dim: i16, dico_size: i16, index: &mut [i16
     }
 }
 
-/// `sub_VQ_fx`: the index of the vector of `dico` (`dico_size` of `dim` words) nearest to `x`,
+/// `sub_VQ_fx` (a `static` of the reference, public for its oracle): the index of the vector of `dico` (`dico_size` of `dim` words) nearest to `x`,
 /// with `x` replaced by that vector and the squared distance in `distance`.
-fn sub_vq(x: &mut [i16], dico: &[i16], dim: i16, dico_size: i16, distance: &mut i32) -> i16 {
+pub fn sub_vq(x: &mut [i16], dico: &[i16], dim: i16, dico_size: i16, distance: &mut i32) -> i16 {
     let mut dist_min = MAX_32;
     let mut p_dico = 0;
     let mut index = 0;

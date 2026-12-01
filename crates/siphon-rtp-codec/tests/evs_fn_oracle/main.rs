@@ -49,6 +49,7 @@ mod enc_bitstream;
 mod enc_core_init;
 mod enc_init;
 mod enc_lockstep;
+mod enc_lpc;
 mod enc_params_bit_map;
 mod enc_rom;
 mod enc_state_dump;
