@@ -5,10 +5,14 @@
 //! concurrent calls for hours, every call a full lifecycle (offer, answer, real media for a hold
 //! time, delete), spread over the topologies a PBX core builds ([`shape::Shape`]). Every few minutes
 //! it records jemalloc's live bytes, every per-call registry, the descriptor table and the call and
-//! packet counters. At the end it stops new calls, lets the live ones finish, and judges:
+//! packet counters. Every `drain_interval` it also pauses new calls, lets the live ones finish, waits
+//! for every registry to read 0 and records a drained checkpoint: that is the reading the flatness
+//! verdict rests on, because `allocated` read under load swings with whichever calls happen to be up.
+//! At the end it stops new calls, lets the live ones finish, and judges:
 //!
 //! - every registry is back to zero,
-//! - jemalloc `allocated` is flat at steady state (a least-squares slope under a threshold),
+//! - jemalloc `allocated` is flat at steady state: a least-squares slope through readings taken at
+//!   drained checkpoints, whose one-sided 95% upper bound is under a threshold,
 //! - no call failed to set up, to tear down, or to carry media,
 //! - no frame failed to decode, and loss is within a bar,
 //! - every shape in the mix actually ran, and the descriptor table came back.
@@ -56,6 +60,10 @@ pub struct SoakPlan {
     pub hold: Duration,
     /// Time between samples.
     pub sample_interval: Duration,
+    /// Time between drained checkpoints: new calls pause, the live ones finish, every registry must
+    /// read 0, `allocated` is read, and churn resumes. The flatness verdict is judged on these
+    /// readings only.
+    pub drain_interval: Duration,
     /// Time before the steady state begins: the engine's tables fill, shards are first touched, and
     /// that bounded growth must not read as a leak.
     pub warmup: Duration,
@@ -84,6 +92,7 @@ impl Default for SoakPlan {
             duration: Duration::from_secs(4 * 3600),
             hold: Duration::from_secs(30),
             sample_interval: Duration::from_secs(300),
+            drain_interval: Duration::from_secs(600),
             warmup: Duration::from_secs(30 * 60),
             mix: ShapeMix::standard(),
             conference_seats: 4,
@@ -162,7 +171,76 @@ impl SoakPlan {
         {
             return invalid("thresholds must not be negative".into());
         }
+        self.validate_checkpoints()
+    }
+
+    /// The checks on the drained checkpoints the flatness verdict rests on.
+    fn validate_checkpoints(&self) -> Result<(), LoadgenError> {
+        let invalid = |reason: String| Err(LoadgenError::InvalidPlan(reason));
+        if self.drain_interval.is_zero() {
+            return invalid("--soak-drain-interval must be positive".into());
+        }
+        if self.drain_interval >= self.duration {
+            return invalid(format!(
+                "the drain interval ({:?}) must be shorter than the soak ({:?})",
+                self.drain_interval, self.duration
+            ));
+        }
+        // A checkpoint pauses new calls and waits out the longest hold; an interval no longer than
+        // that leaves no churn between two checkpoints, and the run would measure only idle.
+        if self.drain_interval < self.checkpoint_margin() {
+            return invalid(format!(
+                "the drain interval ({:?}) must be at least {:?} (twice the hold) so calls churn \
+                 between two checkpoints",
+                self.drain_interval,
+                self.checkpoint_margin()
+            ));
+        }
+        let steady = self.scheduled_steady_checkpoints();
+        if steady < self.thresholds.min_checkpoints.max(3) {
+            return invalid(format!(
+                "only {steady} drained checkpoints fit between the end of the {:?} warm-up and the \
+                 end of the {:?} soak at one per {:?}, fewer than the {} a flatness verdict needs; \
+                 lengthen the soak, shorten the warm-up or the drain interval",
+                self.warmup,
+                self.duration,
+                self.drain_interval,
+                self.thresholds.min_checkpoints.max(3)
+            ));
+        }
         Ok(())
+    }
+
+    /// How long a checkpoint can take before its reading lands: the longest hold (the mean, jittered
+    /// by up to +25%) plus the settle, bounded here as twice the hold. A checkpoint that starts
+    /// closer than this to the end of the soak may be cut off by it.
+    fn checkpoint_margin(&self) -> Duration {
+        self.hold.saturating_mul(2)
+    }
+
+    /// Checkpoints that can start while churn runs: one per interval, the first one interval in.
+    #[must_use]
+    pub fn scheduled_checkpoints(&self) -> usize {
+        usize::try_from(self.duration.as_nanos() / self.drain_interval.as_nanos().max(1))
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Of those, the ones certain to complete (they start at least twice the hold before
+    /// the stop) and to land after the warm-up: the readings the flatness fit can use.
+    #[must_use]
+    pub fn scheduled_steady_checkpoints(&self) -> usize {
+        let interval = self.drain_interval.as_nanos();
+        if interval == 0 {
+            return 0;
+        }
+        let completing = self
+            .duration
+            .saturating_sub(self.checkpoint_margin())
+            .as_nanos()
+            / interval;
+        // Checkpoints k * interval for k >= 1 that start before the warm-up ends.
+        let warming = self.warmup.as_nanos().div_ceil(interval).saturating_sub(1);
+        usize::try_from(completing.saturating_sub(warming)).unwrap_or(usize::MAX)
     }
 
     /// Samples the sampler fires while churn runs: one at the start and then one per interval, each
@@ -266,6 +344,7 @@ mod tests {
             duration: Duration::from_secs(60),
             hold: Duration::from_secs(2),
             sample_interval: Duration::from_secs(5),
+            drain_interval: Duration::from_secs(8),
             warmup: Duration::from_secs(10),
             ..SoakPlan::default()
         }
@@ -331,6 +410,7 @@ mod tests {
         // Ticks at 10, 15, 20, 25 s fall before the stop at 30 s.
         let plan = SoakPlan {
             duration: Duration::from_secs(30),
+            drain_interval: Duration::from_secs(4),
             ..short_plan()
         };
         assert_eq!(plan.scheduled_steady_samples(), 4);
@@ -413,6 +493,92 @@ mod tests {
         };
         assert_eq!(with.descriptors_needed(), 10 * 28 + 256);
         assert_eq!(without.descriptors_needed(), 10 * 6 + 256);
+    }
+
+    #[test]
+    fn the_default_drain_interval_is_ten_minutes_and_leaves_twenty_one_checkpoints() {
+        let plan = SoakPlan::default();
+        assert_eq!(plan.drain_interval, Duration::from_secs(600));
+        // Checkpoints at 30, 40, ..., 230 minutes: the 240 minute one would race the stop.
+        assert_eq!(plan.scheduled_steady_checkpoints(), 21);
+        assert_eq!(plan.scheduled_checkpoints(), 24);
+    }
+
+    #[test]
+    fn a_zero_drain_interval_is_refused() {
+        let plan = SoakPlan {
+            drain_interval: Duration::ZERO,
+            ..short_plan()
+        };
+        let error = plan.validate_shape().expect_err("zero").to_string();
+        assert!(
+            error.contains("--soak-drain-interval must be positive"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_drain_interval_as_long_as_the_soak_is_refused() {
+        for interval in [60, 90] {
+            let plan = SoakPlan {
+                drain_interval: Duration::from_secs(interval),
+                ..short_plan()
+            };
+            let error = plan.validate_shape().expect_err("too long").to_string();
+            assert!(error.contains("shorter than the soak"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_drain_interval_with_no_room_to_churn_between_checkpoints_is_refused() {
+        // Hold 2 s: a checkpoint waits out up to 2.5 s, so 3 s leaves no real churn. Twice the hold
+        // is the floor.
+        let plan = SoakPlan {
+            drain_interval: Duration::from_secs(3),
+            ..short_plan()
+        };
+        let error = plan.validate_shape().expect_err("no churn").to_string();
+        assert!(error.contains("twice the hold"), "{error}");
+        let plan = SoakPlan {
+            drain_interval: Duration::from_secs(4),
+            ..short_plan()
+        };
+        plan.validate_shape().expect("exactly twice the hold");
+    }
+
+    #[test]
+    fn a_plan_with_too_few_checkpoints_after_the_warmup_is_refused() {
+        // Checkpoints at 8, 16, ... 56 s; the stop margin (4 s) leaves 56 -> 7 completing, and the
+        // warm-up (10 s) drops the one at 8 s: six. Stretch the interval until fewer than four fit.
+        let plan = SoakPlan {
+            drain_interval: Duration::from_secs(20),
+            ..short_plan()
+        };
+        // 20, 40 complete in 56 s; the warm-up drops none (20 >= 10): two.
+        assert_eq!(plan.scheduled_steady_checkpoints(), 2);
+        let error = plan.validate_shape().expect_err("two").to_string();
+        assert!(error.contains("only 2 drained checkpoints"), "{error}");
+        assert!(error.contains("fewer than the 4"), "{error}");
+    }
+
+    #[test]
+    fn checkpoints_before_the_warmup_ends_and_one_racing_the_stop_are_not_counted() {
+        let plan = SoakPlan {
+            duration: Duration::from_secs(60),
+            warmup: Duration::from_secs(24),
+            drain_interval: Duration::from_secs(8),
+            ..short_plan()
+        };
+        // Checkpoints at 8, 16 (warm-up), 24, 32, 40, 48, 56 s; the margin is 4 s, so the ones that
+        // complete start at or before 56 s: 7; 8 and 16 are warm-up.
+        assert_eq!(plan.scheduled_checkpoints(), 7);
+        assert_eq!(plan.scheduled_steady_checkpoints(), 5);
+        let racing = SoakPlan {
+            duration: Duration::from_secs(58),
+            ..plan
+        };
+        // The one at 56 s now starts inside the 4 s margin.
+        assert_eq!(racing.scheduled_steady_checkpoints(), 4);
     }
 
     #[test]

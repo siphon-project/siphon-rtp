@@ -4,6 +4,13 @@
 //! including the ones that must FAIL: a leak that is not caught by a criterion is a criterion that
 //! does not work, and the only way to know is to feed it a leak.
 //!
+//! "Allocated is flat" is judged only on the readings taken at drained checkpoints (no call alive,
+//! every registry at 0), never on the readings taken under load. Which calls happen to be up swings
+//! `allocated` by about a megabyte at a hundred calls, which over a few hours is a slope standard error
+//! larger than the bar, so a point estimate on those readings passes or fails on noise. A drained
+//! reading carries no in-flight state, and the verdict is the one-sided 95% upper bound of the slope,
+//! not the point estimate.
+//!
 //! The criteria fail closed. Too few samples to fit, no stream measured for loss, a shape that never
 //! ran: each is a FAIL rather than a vacuous PASS, because a soak that checked nothing must not read
 //! as a soak that found nothing.
@@ -22,8 +29,12 @@ const KIB: f64 = 1024.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Phase {
-    /// While calls were being churned.
+    /// While calls were being churned. Which calls are up swings the readings, so these are
+    /// information only.
     Churn,
+    /// At a drained checkpoint: new calls paused, every live call finished, every registry at 0. The
+    /// flatness verdict rests on these.
+    Checkpoint,
     /// After the drain, with no call alive.
     Drained,
 }
@@ -54,8 +65,12 @@ pub struct Thresholds {
     pub max_loss_ratio: f64,
     /// Descriptors beyond the pre-soak baseline that may remain open after the drain.
     pub descriptor_slack: u64,
-    /// Fewest steady-state samples a flatness verdict may rest on.
+    /// Fewest steady-state samples under load the plan must schedule (information only: the verdict
+    /// no longer rests on them).
     pub min_steady_samples: usize,
+    /// Fewest drained checkpoints after the warm-up a flatness verdict may rest on. Three would leave
+    /// one degree of freedom and a t quantile of 6.3; four is the least that is not absurd.
+    pub min_checkpoints: usize,
 }
 
 impl Default for Thresholds {
@@ -65,6 +80,7 @@ impl Default for Thresholds {
             max_loss_ratio: 0.01,
             descriptor_slack: 8,
             min_steady_samples: 4,
+            min_checkpoints: 4,
         }
     }
 }
@@ -102,8 +118,10 @@ impl Criterion {
 pub struct Evidence<'a> {
     /// Every periodic sample, churn phase and drained.
     pub samples: &'a [Sample],
-    /// Samples before this many seconds are warm-up and excluded from the fit.
+    /// Samples before this many seconds are warm-up and excluded from the fits.
     pub steady_from_seconds: f64,
+    /// Why each checkpoint that could not drain failed, in order. Empty when every one drained.
+    pub checkpoint_failures: &'a [String],
     /// The registries after the drain settled.
     pub final_registries: Registries,
     /// The process readings before the soak started (after the canary pass).
@@ -124,12 +142,19 @@ pub struct Evidence<'a> {
 pub struct Evaluation {
     /// Every criterion, in report order.
     pub criteria: Vec<Criterion>,
-    /// The least-squares line through the steady-state `allocated` samples, when one exists.
+    /// The least-squares line through the steady-state `allocated` samples taken under load, when one
+    /// exists. Information only.
     pub allocated_fit: Option<LinearFit>,
     /// The same for `resident`, for information only.
     pub resident_fit: Option<LinearFit>,
-    /// Steady-state samples the fits used.
+    /// Steady-state samples under load the two fits above used.
     pub steady_samples: usize,
+    /// The line through the post-warm-up drained checkpoints: what the flatness verdict is read from.
+    pub checkpoint_fit: Option<LinearFit>,
+    /// The one-sided 95% upper bound of that slope, in bytes per minute.
+    pub allocated_slope_upper_bound: Option<f64>,
+    /// Post-warm-up drained checkpoints the verdict used.
+    pub checkpoint_samples: usize,
 }
 
 impl Evaluation {
@@ -140,17 +165,16 @@ impl Evaluation {
     }
 }
 
-/// Steady-state `(minutes, bytes)` points of a process reading.
+/// Post-warm-up `(minutes, bytes)` points of a process reading, from the samples of one `phase`.
 fn steady_points(
     samples: &[Sample],
+    phase: Phase,
     steady_from_seconds: f64,
     reading: impl Fn(&ProcessStats) -> u64,
 ) -> Vec<(f64, f64)> {
     samples
         .iter()
-        .filter(|sample| {
-            sample.phase == Phase::Churn && sample.elapsed_seconds >= steady_from_seconds
-        })
+        .filter(|sample| sample.phase == phase && sample.elapsed_seconds >= steady_from_seconds)
         .map(|sample| {
             (
                 sample.elapsed_seconds / 60.0,
@@ -163,20 +187,25 @@ fn steady_points(
 /// Judge a run.
 #[must_use]
 pub fn evaluate(evidence: &Evidence<'_>, thresholds: &Thresholds) -> Evaluation {
-    let allocated_points =
-        steady_points(evidence.samples, evidence.steady_from_seconds, |process| {
-            process.allocated_bytes
-        });
-    let resident_points =
-        steady_points(evidence.samples, evidence.steady_from_seconds, |process| {
-            process.resident_bytes
-        });
+    let from = evidence.steady_from_seconds;
+    let allocated_points = steady_points(evidence.samples, Phase::Churn, from, |process| {
+        process.allocated_bytes
+    });
+    let resident_points = steady_points(evidence.samples, Phase::Churn, from, |process| {
+        process.resident_bytes
+    });
+    let checkpoint_points = steady_points(evidence.samples, Phase::Checkpoint, from, |process| {
+        process.allocated_bytes
+    });
     let allocated_fit = LinearFit::through(&allocated_points);
     let resident_fit = LinearFit::through(&resident_points);
+    let checkpoint_fit = LinearFit::through(&checkpoint_points);
+    let allocated_slope_upper_bound = checkpoint_fit.and_then(|fit| fit.slope_upper_bound_95());
 
     let criteria = vec![
         registries_drained(evidence),
-        allocated_flat(allocated_fit.as_ref(), allocated_points.len(), thresholds),
+        checkpoints_drained(evidence),
+        allocated_flat(checkpoint_fit.as_ref(), checkpoint_points.len(), thresholds),
         no_failed_calls(&evidence.totals),
         no_failed_frames(&evidence.totals),
         no_engine_refusals(&evidence.totals),
@@ -191,7 +220,28 @@ pub fn evaluate(evidence: &Evidence<'_>, thresholds: &Thresholds) -> Evaluation 
         allocated_fit,
         resident_fit,
         steady_samples: allocated_points.len(),
+        checkpoint_fit,
+        allocated_slope_upper_bound,
+        checkpoint_samples: checkpoint_points.len(),
     }
+}
+
+fn checkpoints_drained(evidence: &Evidence<'_>) -> Criterion {
+    let failures = evidence.checkpoint_failures;
+    Criterion::new(
+        "drained checkpoints reached",
+        failures.is_empty(),
+        if failures.is_empty() {
+            "every checkpoint drained to 0 live calls and 0 in every registry".to_owned()
+        } else {
+            format!(
+                "{} checkpoint(s) could not drain: {}",
+                failures.len(),
+                failures.join("; ")
+            )
+        },
+        "every periodic checkpoint drains to 0 live calls and every registry at 0, never skipped",
+    )
 }
 
 fn registries_drained(evidence: &Evidence<'_>) -> Criterion {
@@ -218,38 +268,42 @@ fn registries_drained(evidence: &Evidence<'_>) -> Criterion {
 
 fn allocated_flat(
     fit: Option<&LinearFit>,
-    steady_samples: usize,
+    checkpoints: usize,
     thresholds: &Thresholds,
 ) -> Criterion {
+    const NAME: &str = "allocated flat at steady state";
     let requirement = format!(
-        "steady-state slope of jemalloc allocated <= {:.0} B/min over >= {} samples",
-        thresholds.max_slope_bytes_per_minute, thresholds.min_steady_samples
+        "one-sided 95% upper bound of the slope of jemalloc allocated at drained checkpoints <= {:.0} \
+         B/min, over >= {} checkpoints after the warm-up",
+        thresholds.max_slope_bytes_per_minute, thresholds.min_checkpoints
     );
-    if steady_samples < thresholds.min_steady_samples {
+    // Three points is the least that leaves a degree of freedom for the error bar.
+    if checkpoints < thresholds.min_checkpoints.max(3) {
         return Criterion::new(
-            "allocated flat at steady state",
+            NAME,
             false,
-            format!("only {steady_samples} steady-state samples, too few to judge"),
+            format!("only {checkpoints} drained checkpoints after the warm-up, too few to judge"),
             requirement,
         );
     }
-    match fit {
-        None => Criterion::new(
-            "allocated flat at steady state",
+    let Some((fit, bound)) = fit.and_then(|fit| Some((fit, fit.slope_upper_bound_95()?))) else {
+        return Criterion::new(
+            NAME,
             false,
-            "no line could be fitted through the samples",
+            "no line could be fitted through the checkpoints",
             requirement,
+        );
+    };
+    Criterion::new(
+        NAME,
+        bound <= thresholds.max_slope_bytes_per_minute,
+        format!(
+            "slope {:+.1} B/min (standard error {:.1}, 95% upper bound {:+.1}) over {} drained \
+             checkpoints",
+            fit.slope, fit.slope_standard_error, bound, fit.points
         ),
-        Some(fit) => Criterion::new(
-            "allocated flat at steady state",
-            fit.slope <= thresholds.max_slope_bytes_per_minute,
-            format!(
-                "slope {:+.1} B/min (standard error {:.1}) over {} samples",
-                fit.slope, fit.slope_standard_error, fit.points
-            ),
-            requirement,
-        ),
-    }
+        requirement,
+    )
 }
 
 fn no_failed_calls(totals: &Totals) -> Criterion {
@@ -404,10 +458,11 @@ fn readings_readable(evidence: &Evidence<'_>) -> Criterion {
 mod tests {
     use super::*;
 
+    /// A drained checkpoint reading, the kind the flatness verdict rests on.
     fn sample(minute: f64, allocated: u64) -> Sample {
         Sample {
             elapsed_seconds: minute * 60.0,
-            phase: Phase::Churn,
+            phase: Phase::Checkpoint,
             process: ProcessStats {
                 allocated_bytes: allocated,
                 resident_bytes: allocated * 2,
@@ -417,8 +472,17 @@ mod tests {
                 threads_readable: true,
             },
             registries: Registries::default(),
-            live_calls: 10,
+            live_calls: 0,
             totals: Totals::default(),
+        }
+    }
+
+    /// A reading taken while calls were up.
+    fn under_load(minute: f64, allocated: u64) -> Sample {
+        Sample {
+            phase: Phase::Churn,
+            live_calls: 10,
+            ..sample(minute, allocated)
         }
     }
 
@@ -461,6 +525,7 @@ mod tests {
         Evidence {
             samples,
             steady_from_seconds: 10.0 * 60.0,
+            checkpoint_failures: &[],
             final_registries: Registries::default(),
             baseline: process_with_descriptors(40),
             after_drain: process_with_descriptors(41),
@@ -492,7 +557,8 @@ mod tests {
             &Thresholds::default(),
         );
         assert!(evaluation.passed(), "failed: {:?}", failing(&evaluation));
-        assert_eq!(evaluation.criteria.len(), 10);
+        assert_eq!(evaluation.criteria.len(), 11);
+        assert_eq!(evaluation.checkpoint_samples, 10);
     }
 
     #[test]
@@ -510,7 +576,7 @@ mod tests {
             &Thresholds::default(),
         );
         assert_eq!(failing(&evaluation), vec!["allocated flat at steady state"]);
-        let fit = evaluation.allocated_fit.expect("fit");
+        let fit = evaluation.checkpoint_fit.expect("fit");
         assert!((fit.slope - 4096.0).abs() < 1.0, "slope {}", fit.slope);
     }
 
@@ -537,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn a_slope_exactly_at_the_limit_passes_and_just_over_fails() {
+    fn a_slope_under_the_limit_passes_and_just_over_fails() {
         let thresholds = Thresholds {
             max_slope_bytes_per_minute: 1000.0,
             ..Thresholds::default()
@@ -551,7 +617,7 @@ mod tests {
                 .collect()
         };
         let shapes = one_shape();
-        let at = build(1000.0);
+        let at = build(900.0);
         let over = build(1100.0);
         assert!(evaluate(&evidence(&at, &shapes, healthy_totals()), &thresholds).passed());
         assert!(!evaluate(&evidence(&over, &shapes, healthy_totals()), &thresholds).passed());
@@ -566,7 +632,17 @@ mod tests {
             &Thresholds::default(),
         );
         assert_eq!(failing(&evaluation), vec!["allocated flat at steady state"]);
-        assert!(evaluation.criteria[1].observed.contains("too few"));
+        let flat = evaluation
+            .criteria
+            .iter()
+            .find(|criterion| criterion.name == "allocated flat at steady state")
+            .expect("the flatness criterion");
+        assert!(
+            flat.observed.contains("only 3 drained checkpoints")
+                && flat.observed.contains("too few"),
+            "{}",
+            flat.observed
+        );
     }
 
     #[test]
@@ -583,7 +659,7 @@ mod tests {
             &Thresholds::default(),
         );
         assert!(evaluation.passed(), "failed: {:?}", failing(&evaluation));
-        assert_eq!(evaluation.steady_samples, 10);
+        assert_eq!(evaluation.checkpoint_samples, 10);
     }
 
     #[test]
@@ -794,14 +870,13 @@ mod tests {
 
     #[test]
     fn the_resident_fit_is_reported_but_never_gates() {
-        let samples: Vec<Sample> = (0..12)
-            .map(|index| {
-                let minute = f64::from(index) * 5.0;
-                let mut growing = sample(minute, 50_000_000);
-                growing.process.resident_bytes = 80_000_000 + (minute * 1_000_000.0) as u64;
-                growing
-            })
-            .collect();
+        let mut samples = healthy_samples();
+        samples.extend((0..12).map(|index| {
+            let minute = f64::from(index) * 5.0;
+            let mut growing = under_load(minute, 50_000_000);
+            growing.process.resident_bytes = 80_000_000 + (minute * 1_000_000.0) as u64;
+            growing
+        }));
         let shapes = one_shape();
         let evaluation = evaluate(
             &evidence(&samples, &shapes, healthy_totals()),
@@ -809,6 +884,173 @@ mod tests {
         );
         assert!(evaluation.passed(), "resident retention is not a leak");
         assert!(evaluation.resident_fit.expect("fit").slope > 100_000.0);
+    }
+
+    /// Checkpoints every 5 minutes from minute 0, `allocated` = 50 MB + `per_minute` * minute + noise.
+    fn checkpoint_series(per_minute: f64, noise: &[f64]) -> Vec<Sample> {
+        noise
+            .iter()
+            .enumerate()
+            .map(|(index, wobble)| {
+                let minute = index as f64 * 5.0;
+                sample(minute, (50_000_000.0 + per_minute * minute + wobble) as u64)
+            })
+            .collect()
+    }
+
+    fn flatness(samples: &[Sample], thresholds: &Thresholds) -> Criterion {
+        let shapes = one_shape();
+        evaluate(&evidence(samples, &shapes, healthy_totals()), thresholds)
+            .criteria
+            .into_iter()
+            .find(|criterion| criterion.name == "allocated flat at steady state")
+            .expect("the flatness criterion")
+    }
+
+    /// Hand-picked, roughly +/- 1 MB: the swing a hundred live calls put on `allocated`.
+    const MEGABYTE_NOISE: [f64; 14] = [
+        600_000.0, -900_000.0, 300_000.0, 800_000.0, -400_000.0, 100_000.0, -700_000.0, 900_000.0,
+        -200_000.0, 500_000.0, -800_000.0, 200_000.0, -300_000.0, 700_000.0,
+    ];
+
+    #[test]
+    fn flat_checkpoints_with_small_noise_pass() {
+        let noise: Vec<f64> = (0..14)
+            .map(|index| if index % 2 == 0 { 20_000.0 } else { -20_000.0 })
+            .collect();
+        let criterion = flatness(&checkpoint_series(0.0, &noise), &Thresholds::default());
+        assert!(criterion.passed, "{}", criterion.observed);
+        assert!(criterion.observed.contains("95% upper bound"));
+        assert!(criterion.observed.contains("standard error"));
+        assert!(criterion.observed.contains("12 drained checkpoints"));
+    }
+
+    #[test]
+    fn a_real_leak_at_twice_the_bar_fails() {
+        let noise = vec![0.0; 14];
+        let criterion = flatness(&checkpoint_series(2048.0, &noise), &Thresholds::default());
+        assert!(!criterion.passed, "{}", criterion.observed);
+    }
+
+    #[test]
+    fn a_noisy_series_whose_point_estimate_is_under_the_bar_but_whose_upper_bound_is_over_it_fails()
+    {
+        // A megabyte of swing over an hour of checkpoints: the slope is only known to within several
+        // KiB/min, so "the line says 600 B/min" is not evidence of flatness.
+        let samples = checkpoint_series(600.0, &MEGABYTE_NOISE);
+        let thresholds = Thresholds::default();
+        let evidence_shapes = one_shape();
+        let evaluation = evaluate(
+            &evidence(&samples, &evidence_shapes, healthy_totals()),
+            &thresholds,
+        );
+        let fit = evaluation.checkpoint_fit.expect("fit");
+        let bound = evaluation.allocated_slope_upper_bound.expect("bound");
+        assert!(
+            fit.slope <= thresholds.max_slope_bytes_per_minute,
+            "the point estimate must be under the bar for this to prove anything: {}",
+            fit.slope
+        );
+        assert!(
+            bound > thresholds.max_slope_bytes_per_minute,
+            "bound {bound}"
+        );
+        assert_eq!(failing(&evaluation), vec!["allocated flat at steady state"]);
+    }
+
+    #[test]
+    fn the_same_noise_passes_when_the_bar_clears_the_upper_bound() {
+        let samples = checkpoint_series(600.0, &MEGABYTE_NOISE);
+        let thresholds = Thresholds {
+            max_slope_bytes_per_minute: 1_000_000.0,
+            ..Thresholds::default()
+        };
+        assert!(flatness(&samples, &thresholds).passed);
+    }
+
+    #[test]
+    fn too_few_checkpoints_fail_and_say_so() {
+        // Minutes 10, 15, 20 are after the warm-up: three, one short of the four required.
+        let samples = checkpoint_series(0.0, &[0.0; 5]);
+        let criterion = flatness(&samples, &Thresholds::default());
+        assert!(!criterion.passed);
+        assert!(
+            criterion
+                .observed
+                .contains("only 3 drained checkpoints after the warm-up, too few to judge"),
+            "{}",
+            criterion.observed
+        );
+    }
+
+    #[test]
+    fn checkpoints_in_the_warmup_are_not_counted() {
+        // Four points, but only two after minute 10.
+        let samples = checkpoint_series(0.0, &[0.0; 4]);
+        assert!(!flatness(&samples, &Thresholds::default()).passed);
+    }
+
+    #[test]
+    fn under_load_noise_does_not_affect_the_verdict() {
+        // Flat checkpoints, wild readings under load, in both directions: the verdict is the same.
+        let mut samples = checkpoint_series(0.0, &[0.0; 14]);
+        samples.extend((0..14).map(|index| {
+            let swing = if index % 2 == 0 { 5_000_000 } else { 0 };
+            under_load(f64::from(index) * 5.0, 50_000_000 + swing)
+        }));
+        let shapes = one_shape();
+        let evaluation = evaluate(
+            &evidence(&samples, &shapes, healthy_totals()),
+            &Thresholds::default(),
+        );
+        assert!(evaluation.passed(), "failed: {:?}", failing(&evaluation));
+    }
+
+    #[test]
+    fn an_under_load_leak_alone_does_not_fail_and_stays_in_the_report() {
+        let mut samples = checkpoint_series(0.0, &[0.0; 14]);
+        samples.extend((0..14).map(|index| {
+            let minute = f64::from(index) * 5.0;
+            under_load(minute, 50_000_000 + (minute * 100_000.0) as u64)
+        }));
+        let shapes = one_shape();
+        let evaluation = evaluate(
+            &evidence(&samples, &shapes, healthy_totals()),
+            &Thresholds::default(),
+        );
+        assert!(evaluation.passed(), "failed: {:?}", failing(&evaluation));
+        let under_load_fit = evaluation.allocated_fit.expect("information only");
+        assert!(under_load_fit.slope > 50_000.0, "{}", under_load_fit.slope);
+    }
+
+    #[test]
+    fn a_leak_only_the_checkpoints_show_still_fails_while_load_noise_hides_it() {
+        let mut samples = checkpoint_series(4096.0, &[0.0; 14]);
+        samples.extend((0..14).map(|index| under_load(f64::from(index) * 5.0, 50_000_000)));
+        let shapes = one_shape();
+        let evaluation = evaluate(
+            &evidence(&samples, &shapes, healthy_totals()),
+            &Thresholds::default(),
+        );
+        assert_eq!(failing(&evaluation), vec!["allocated flat at steady state"]);
+    }
+
+    #[test]
+    fn a_checkpoint_that_could_not_drain_fails_and_is_named() {
+        let samples = healthy_samples();
+        let shapes = one_shape();
+        let failures = vec!["checkpoint at 1800s: 3 calls still live".to_owned()];
+        let mut proof = evidence(&samples, &shapes, healthy_totals());
+        proof.checkpoint_failures = &failures;
+        let evaluation = evaluate(&proof, &Thresholds::default());
+        assert_eq!(failing(&evaluation), vec!["drained checkpoints reached"]);
+        let observed = &evaluation
+            .criteria
+            .iter()
+            .find(|criterion| criterion.name == "drained checkpoints reached")
+            .expect("criterion")
+            .observed;
+        assert!(observed.contains("3 calls still live"), "{observed}");
     }
 
     #[test]

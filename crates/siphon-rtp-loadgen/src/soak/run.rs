@@ -1,11 +1,11 @@
 //! The soak's orchestration: boot the engine, prove every shape works, hold the concurrency while
-//! sampling, drain, and judge.
+//! sampling, pause at every drain interval to read `allocated` with nothing alive, drain, and judge.
 //!
 //! One Tokio runtime carries both the engine and the synthetic phones. The capacity harness splits
 //! them to attribute CPU per thread; a soak measures memory and registries, which are
 //! process-global, so there is nothing to attribute and one runtime is the honest shape.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -57,12 +57,35 @@ struct Shared {
     hold: Duration,
     seed: u64,
     next_call: AtomicU64,
+    /// Calls between "admitted" and "recorded". Always read and written `SeqCst`: it pairs with
+    /// [`Self::paused`] so a checkpoint never reads 0 while a slot is slipping a call in.
     live: AtomicU64,
+    /// Set while a checkpoint is draining: no slot starts a call.
+    paused: AtomicBool,
     tallies: Tallies,
     /// The pre-soak canary round, kept apart so "every shape exercised" means under churn, but folded
     /// into the totals the failure criteria judge: a canary frame that failed to decode is a failure.
     canary: Tallies,
     failures: Mutex<Vec<String>>,
+    /// Why each checkpoint that could not drain failed.
+    checkpoint_failures: Mutex<Vec<String>>,
+}
+
+/// One call in flight. Counted from before it starts until after its tally is recorded, and released
+/// on drop, so a panicking call cannot leave `live` above 0 and wedge every later checkpoint.
+struct LiveCall<'a>(&'a AtomicU64);
+
+impl<'a> LiveCall<'a> {
+    fn enter(live: &'a AtomicU64) -> Self {
+        live.fetch_add(1, Ordering::SeqCst);
+        Self(live)
+    }
+}
+
+impl Drop for LiveCall<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Shared {
@@ -309,9 +332,54 @@ async fn take_sample(
     })
 }
 
+/// Whether a slot may start its next call.
+enum Admission {
+    /// Go ahead.
+    Open,
+    /// A checkpoint just ended: go ahead, after spreading out again.
+    Resumed,
+    /// The soak is over.
+    Stopped,
+}
+
+/// Wait while a checkpoint is draining. `shared.paused` is the authority; the watch only wakes waiters.
+async fn admission(
+    shared: &Shared,
+    pause: &mut watch::Receiver<bool>,
+    stop: &mut watch::Receiver<bool>,
+) -> Admission {
+    let mut waited = false;
+    loop {
+        if *stop.borrow() {
+            return Admission::Stopped;
+        }
+        if !shared.paused.load(Ordering::SeqCst) {
+            return if waited {
+                Admission::Resumed
+            } else {
+                Admission::Open
+            };
+        }
+        waited = true;
+        tokio::select! {
+            changed = pause.changed() => {
+                if changed.is_err() {
+                    return Admission::Stopped;
+                }
+            }
+            _ = stop.changed() => {}
+        }
+    }
+}
+
 /// One concurrency slot: run calls back to back until told to stop, so the engine always carries
-/// `calls` of them.
-async fn run_slot(slot: usize, shared: Arc<Shared>, mut stop: watch::Receiver<bool>) {
+/// `calls` of them, except while a checkpoint is draining.
+async fn run_slot(
+    slot: usize,
+    shared: Arc<Shared>,
+    mut stop: watch::Receiver<bool>,
+    mut pause: watch::Receiver<bool>,
+) {
     let mut jitter = Jitter::new(
         shared
             .seed
@@ -323,19 +391,38 @@ async fn run_slot(slot: usize, shared: Arc<Shared>, mut stop: watch::Receiver<bo
         () = tokio::time::sleep(stagger) => {}
         _ = stop.changed() => return,
     }
-    while !*stop.borrow() {
+    loop {
+        match admission(&shared, &mut pause, &mut stop).await {
+            Admission::Stopped => return,
+            Admission::Open => {}
+            Admission::Resumed => {
+                // Every slot wakes at the same instant; spread them again or the calls run in waves.
+                let stagger = shared.hold.mul_f64(jitter.fraction());
+                tokio::select! {
+                    () = tokio::time::sleep(stagger) => {}
+                    _ = stop.changed() => return,
+                }
+                continue;
+            }
+        }
+        // Count the call first, then look at the flag again: a checkpoint sets the flag and then reads
+        // the count, so one of the two always sees the other and no call starts under a drained read.
+        let call = LiveCall::enter(&shared.live);
+        if shared.paused.load(Ordering::SeqCst) {
+            drop(call);
+            continue;
+        }
         let index = shared.next_call.fetch_add(1, Ordering::Relaxed);
         let Some(shape) = shared.mix.pick(index) else {
             return;
         };
         let hold = shared.hold.mul_f64(0.75 + 0.5 * jitter.fraction());
-        shared.live.fetch_add(1, Ordering::Relaxed);
         let report = run_call(&shared.environment, shape, index, hold).await;
-        shared.live.fetch_sub(1, Ordering::Relaxed);
         shared.tallies.record(shape, &report);
         if !report.is_clean() {
             shared.note_failure(shape, &report);
         }
+        drop(call);
     }
 }
 
@@ -369,12 +456,132 @@ async fn run_sampler(
     }
 }
 
+/// How a checkpoint ended.
+enum Checkpoint {
+    /// Nothing alive, every registry at 0, and the reading taken.
+    Taken(Box<Sample>),
+    /// It could not drain, and why.
+    Failed(String),
+}
+
+/// The time bounds of a checkpoint: the same two the final drain uses.
+#[derive(Clone, Copy)]
+struct DrainTimeouts {
+    /// How long the live calls get to finish.
+    calls: Duration,
+    /// How long the registries get to reach 0 once they have.
+    registries: Duration,
+}
+
+/// Wait for the live calls to finish and every registry to read 0, then read `allocated`. Called with
+/// admission already paused. A checkpoint that cannot get there is a failure naming what was left.
+async fn take_checkpoint(
+    shared: &Shared,
+    engine: &Arc<Engine<UdpLoopbackDatapath>>,
+    started: Instant,
+    timeouts: DrainTimeouts,
+) -> Result<Checkpoint, LoadgenError> {
+    let at = started.elapsed().as_secs_f64();
+    let deadline = tokio::time::Instant::now() + timeouts.calls;
+    loop {
+        let live = shared.live.load(Ordering::SeqCst);
+        if live == 0 {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(Checkpoint::Failed(format!(
+                "checkpoint at {at:.0}s: {live} calls still live after {:?}",
+                timeouts.calls
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !wait_drained(engine, timeouts.registries).await {
+        let stranded = read_registries(engine).non_empty();
+        return Ok(Checkpoint::Failed(format!(
+            "checkpoint at {at:.0}s: registries did not drain within {:?}: {stranded:?}",
+            timeouts.registries
+        )));
+    }
+    // The engine reaps the tasks a delete only schedules; give it the same moment the final drain gets.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let sample = take_sample(shared, engine, started, Phase::Checkpoint).await?;
+    // Nothing can have started (admission is paused), so this is a check, not a hope.
+    if sample.live_calls != 0 || !sample.registries.is_drained() {
+        return Ok(Checkpoint::Failed(format!(
+            "checkpoint at {at:.0}s: {} live calls and registries {:?} at the reading",
+            sample.live_calls,
+            sample.registries.non_empty()
+        )));
+    }
+    Ok(Checkpoint::Taken(Box::new(sample)))
+}
+
+/// Every `interval`: stop admitting calls, take a drained checkpoint, resume. The first checkpoint
+/// that cannot drain is recorded as a failure and ends the checkpointing (what failed to drain will
+/// not drain later, and waiting the timeout out again would only burn the rest of the run); churn
+/// carries on to the end so the other criteria still have their evidence.
+#[allow(clippy::too_many_arguments)]
+async fn run_checkpoints(
+    shared: Arc<Shared>,
+    engine: Arc<Engine<UdpLoopbackDatapath>>,
+    started: Instant,
+    interval: Duration,
+    timeouts: DrainTimeouts,
+    samples: Arc<Mutex<Vec<Sample>>>,
+    observer: Option<Observer>,
+    pause: watch::Sender<bool>,
+    mut stop: watch::Receiver<bool>,
+) -> Result<(), LoadgenError> {
+    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let set_paused = |paused: bool| {
+        shared.paused.store(paused, Ordering::SeqCst);
+        pause.send_replace(paused);
+    };
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {}
+            _ = stop.changed() => return Ok(()),
+        }
+        if *stop.borrow() {
+            return Ok(());
+        }
+        set_paused(true);
+        let outcome = tokio::select! {
+            outcome = take_checkpoint(&shared, &engine, started, timeouts) => outcome,
+            _ = stop.changed() => {
+                set_paused(false);
+                return Ok(());
+            }
+        };
+        set_paused(false);
+        match outcome? {
+            Checkpoint::Taken(sample) => {
+                if let Some(observer) = &observer {
+                    observer(&sample);
+                }
+                if let Ok(mut all) = samples.lock() {
+                    all.push(*sample);
+                }
+            }
+            Checkpoint::Failed(reason) => {
+                if let Ok(mut failures) = shared.checkpoint_failures.lock() {
+                    failures.push(reason);
+                }
+                return Ok(());
+            }
+        }
+    }
+}
+
 fn summarise_plan(plan: &SoakPlan) -> PlanSummary {
     PlanSummary {
         calls: plan.calls,
         duration_seconds: plan.duration.as_secs_f64(),
         hold_seconds: plan.hold.as_secs_f64(),
         sample_interval_seconds: plan.sample_interval.as_secs_f64(),
+        drain_interval_seconds: plan.drain_interval.as_secs_f64(),
         warmup_seconds: plan.warmup.as_secs_f64(),
         conference_seats: plan.conference_seats,
         shapes: plan.mix.shapes().into_iter().map(Shape::name).collect(),
@@ -404,9 +611,11 @@ async fn soak(plan: &SoakPlan, observer: Option<Observer>) -> Result<SoakReport,
         seed: plan.seed,
         next_call: AtomicU64::new(0),
         live: AtomicU64::new(0),
+        paused: AtomicBool::new(false),
         tallies: Tallies::default(),
         canary: Tallies::default(),
         failures: Mutex::new(Vec::with_capacity(FAILURE_EXAMPLES)),
+        checkpoint_failures: Mutex::new(Vec::new()),
     });
 
     warm_relay_shards(&engine).await;
@@ -421,6 +630,7 @@ async fn soak(plan: &SoakPlan, observer: Option<Observer>) -> Result<SoakReport,
     let baseline = sample_process().await?;
     let started = Instant::now();
     let (stop_sender, stop_receiver) = watch::channel(false);
+    let (pause_sender, pause_receiver) = watch::channel(false);
 
     let sampler = tokio::spawn(run_sampler(
         Arc::clone(&shared),
@@ -431,8 +641,29 @@ async fn soak(plan: &SoakPlan, observer: Option<Observer>) -> Result<SoakReport,
         observer.clone(),
         stop_receiver.clone(),
     ));
+    let checkpointer = tokio::spawn(run_checkpoints(
+        Arc::clone(&shared),
+        Arc::clone(&engine),
+        started,
+        plan.drain_interval,
+        DrainTimeouts {
+            calls: plan.drain_timeout,
+            registries: plan.settle_timeout,
+        },
+        Arc::clone(&samples),
+        observer.clone(),
+        pause_sender,
+        stop_receiver.clone(),
+    ));
     let slots: Vec<_> = (0..plan.calls)
-        .map(|slot| tokio::spawn(run_slot(slot, Arc::clone(&shared), stop_receiver.clone())))
+        .map(|slot| {
+            tokio::spawn(run_slot(
+                slot,
+                Arc::clone(&shared),
+                stop_receiver.clone(),
+                pause_receiver.clone(),
+            ))
+        })
         .collect();
 
     tokio::time::sleep(plan.duration).await;
@@ -460,6 +691,17 @@ async fn soak(plan: &SoakPlan, observer: Option<Observer>) -> Result<SoakReport,
         }
     }
 
+    match checkpointer.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return Err(error),
+        Err(error) => {
+            return Err(LoadgenError::Runtime {
+                which: "soak checkpointer",
+                detail: error.to_string(),
+            })
+        }
+    }
+
     // Registries are asserted only once every call has finished and the engine has had time to reap
     // the tasks a delete only schedules.
     wait_drained(&engine, plan.settle_timeout).await;
@@ -476,7 +718,14 @@ async fn soak(plan: &SoakPlan, observer: Option<Observer>) -> Result<SoakReport,
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default();
+    // The sampler and the checkpointer push as they fire; the report reads in time order.
+    all_samples.sort_by(|left, right| left.elapsed_seconds.total_cmp(&right.elapsed_seconds));
     all_samples.push(drained);
+    let checkpoint_failures = shared
+        .checkpoint_failures
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
 
     let shapes: Vec<(Shape, _)> = plan
         .mix
@@ -494,6 +743,7 @@ async fn soak(plan: &SoakPlan, observer: Option<Observer>) -> Result<SoakReport,
         &Evidence {
             samples: &all_samples,
             steady_from_seconds: plan.warmup.as_secs_f64(),
+            checkpoint_failures: &checkpoint_failures,
             final_registries: drained.registries,
             baseline,
             after_drain: drained.process,
@@ -518,6 +768,10 @@ async fn soak(plan: &SoakPlan, observer: Option<Observer>) -> Result<SoakReport,
         allocated_fit: evaluation.allocated_fit,
         resident_fit: evaluation.resident_fit,
         steady_samples: evaluation.steady_samples,
+        checkpoint_fit: evaluation.checkpoint_fit,
+        allocated_slope_upper_bound: evaluation.allocated_slope_upper_bound,
+        checkpoint_samples: evaluation.checkpoint_samples,
+        checkpoint_failures,
         totals,
         canary: shared.canary.totals(),
         registries_peak,
@@ -585,9 +839,9 @@ async fn drain_slots(slots: Vec<tokio::task::JoinHandle<()>>, timeout: Duration)
 }
 
 /// An empty sample buffer with room for everything the plan will push: every tick the sampler fires,
-/// the drained sample, and a tick of slack for the stop race.
+/// every checkpoint, the drained sample, and a tick of slack for the stop race.
 fn sample_buffer(plan: &SoakPlan) -> Vec<Sample> {
-    Vec::with_capacity(plan.scheduled_samples() + 2)
+    Vec::with_capacity(plan.scheduled_samples() + plan.scheduled_checkpoints() + 2)
 }
 
 #[cfg(test)]
@@ -609,9 +863,11 @@ mod tests {
             seed: 1,
             next_call: AtomicU64::new(0),
             live: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
             tallies: Tallies::default(),
             canary: Tallies::default(),
             failures: Mutex::new(Vec::new()),
+            checkpoint_failures: Mutex::new(Vec::new()),
         }
     }
 
@@ -703,11 +959,111 @@ mod tests {
         assert!(drain.panics.is_empty(), "{:?}", drain.panics);
     }
 
+    #[tokio::test]
+    async fn admission_is_open_until_a_checkpoint_pauses_it_and_reports_the_resume() {
+        let shared = test_shared();
+        let (stop_sender, mut stop) = watch::channel(false);
+        let (pause_sender, mut pause) = watch::channel(false);
+        assert!(matches!(
+            admission(&shared, &mut pause, &mut stop).await,
+            Admission::Open
+        ));
+
+        shared.paused.store(true, Ordering::SeqCst);
+        pause_sender.send_replace(true);
+        let waiting = tokio::time::timeout(
+            Duration::from_millis(100),
+            admission(&shared, &mut pause, &mut stop),
+        )
+        .await;
+        assert!(waiting.is_err(), "a paused slot must wait");
+
+        shared.paused.store(false, Ordering::SeqCst);
+        pause_sender.send_replace(false);
+        assert!(matches!(
+            admission(&shared, &mut pause, &mut stop).await,
+            Admission::Resumed | Admission::Open
+        ));
+
+        let _ = stop_sender.send(true);
+        assert!(matches!(
+            admission(&shared, &mut pause, &mut stop).await,
+            Admission::Stopped
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_paused_slot_is_released_by_the_resume_and_told_it_resumed() {
+        let shared = Arc::new(test_shared());
+        let (_stop_sender, stop) = watch::channel(false);
+        let (pause_sender, pause) = watch::channel(false);
+        shared.paused.store(true, Ordering::SeqCst);
+        pause_sender.send_replace(true);
+        let waiter = {
+            let shared = Arc::clone(&shared);
+            let (mut stop, mut pause) = (stop.clone(), pause.clone());
+            tokio::spawn(async move { admission(&shared, &mut pause, &mut stop).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        shared.paused.store(false, Ordering::SeqCst);
+        pause_sender.send_replace(false);
+        let admitted = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("released")
+            .expect("joined");
+        assert!(matches!(admitted, Admission::Resumed));
+    }
+
+    #[test]
+    fn a_call_in_flight_is_counted_until_it_is_dropped_even_when_it_panics() {
+        let live = AtomicU64::new(0);
+        {
+            let _first = LiveCall::enter(&live);
+            let _second = LiveCall::enter(&live);
+            assert_eq!(live.load(Ordering::SeqCst), 2);
+        }
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _call = LiveCall::enter(&live);
+            panic!("the call fell over");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(
+            live.load(Ordering::SeqCst),
+            0,
+            "a panic must not strand the count"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_that_cannot_drain_its_calls_fails_and_names_how_many() {
+        let shared = test_shared();
+        shared.live.store(3, Ordering::SeqCst);
+        let engine = Arc::clone(&shared.environment.engine);
+        let outcome = take_checkpoint(
+            &shared,
+            &engine,
+            Instant::now(),
+            DrainTimeouts {
+                calls: Duration::from_millis(150),
+                registries: Duration::from_millis(150),
+            },
+        )
+        .await;
+        match outcome {
+            Ok(Checkpoint::Failed(reason)) => {
+                assert!(reason.contains("3 calls still live"), "{reason}");
+            }
+            _ => panic!("a checkpoint with live calls must fail"),
+        }
+    }
+
     #[test]
     fn the_sample_buffer_holds_every_planned_sample_without_growing() {
         let plan = SoakPlan {
             duration: Duration::from_secs(60),
             sample_interval: Duration::from_secs(5),
+            drain_interval: Duration::from_secs(10),
             warmup: Duration::from_secs(10),
             ..SoakPlan::default()
         };
@@ -726,7 +1082,7 @@ mod tests {
             live_calls: 0,
             totals: Totals::default(),
         };
-        for _ in 0..plan.scheduled_samples() + 1 {
+        for _ in 0..plan.scheduled_samples() + plan.scheduled_checkpoints() + 1 {
             samples.push(template);
         }
         assert_eq!(
