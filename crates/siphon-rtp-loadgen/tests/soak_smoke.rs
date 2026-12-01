@@ -65,6 +65,21 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 pub static malloc_conf: &[u8; 13] = b"tcache:false\0";
 
 #[test]
+fn the_allocator_check_holds_when_memory_is_freed_while_it_probes() {
+    // Another thread winding down while the check runs frees memory inside its window. Here the
+    // free is forced into the window, three times the probe block, so a check that reads the
+    // process-wide net counter sees it go down and refuses a working allocator.
+    let held = std::hint::black_box(vec![1u8; 12 << 20]);
+    let result = siphon_rtp_loadgen::soak::process::verify_allocator_while(move || {
+        drop(std::hint::black_box(held));
+    });
+    assert!(
+        result.is_ok(),
+        "the check must judge this thread's own allocation, not the process net: {result:?}"
+    );
+}
+
+#[test]
 fn a_short_soak_of_every_shape_passes() -> Result<(), Box<dyn std::error::Error>> {
     let _one = serialised();
     let plan = SoakPlan {

@@ -14,6 +14,10 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   time a shard met a new peak of live calls it kept one more step of whole-call slots for good. A long
   soak read that as roughly 15 bytes per call that never came back, at a flat number of live calls.
   Calls are now held behind a pointer, so a slot is the call-id and one pointer (32 bytes).
+- **The soak's allocator self-check no longer refuses a working allocator.** It proved jemalloc was
+  the global allocator by watching the process-wide `stats.allocated` grow by a 4 MiB probe, but that
+  counter is net of frees on every thread, so memory freed elsewhere during the probe cancelled it out.
+  It now reads the probing thread's own allocation counter, which only that thread moves.
 
 ### Added
 
