@@ -86,20 +86,23 @@ The flatness bar is a trend test under noise: a 4 h run sampled every 5 min give
 samples, and the printed standard error of the slope says how much to believe it. Tighten or loosen
 `--soak-max-slope` on evidence, and never lower it to make a run go green.
 
-### Running it on a devbox
+### Running it on a separate host
 
-The release binary links jemalloc and the workspace crates only, so a plain glibc build runs on a
-Debian 13 devbox with no Rust toolchain. Build on the laptop, copy the one file:
+The binary links jemalloc and the workspace crates only, so the soak host needs no Rust toolchain,
+but it does need a glibc at least as new as the one the binary was built against. A build on a
+newer distribution than the soak host will not start there. Build in a container of the host's
+distribution (Debian 13 here) and copy the one file:
 
 ```sh
-cargo build --release -p siphon-rtp-loadgen --features amr   # drop --features amr for a build without AMR
-scp ~/cargo-targets/siphon-rtp/release/siphon-rtp-loadgen devbox-b:
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e CARGO_TARGET_DIR=/src/target/trixie \
+  -v "$PWD:/src" -w /src rust:trixie \
+  cargo build --release -p siphon-rtp-loadgen --features amr   # drop --features amr for a build without AMR
+scp target/trixie/release/siphon-rtp-loadgen soak-host:
 ```
 
-Then on the devbox, inside tmux so the laptop can sleep:
+Then on that host, inside tmux so the run survives your session:
 
 ```sh
-ssh devbox-b
 tmux new -d -s soak 'ulimit -n 65536; ./siphon-rtp-loadgen --soak --calls 100 --soak-duration 4h --soak-warmup 30m --soak-sample-interval 5m --soak-hold 30s --json soak.json 2>&1 | tee soak.log'
 tmux attach -t soak
 ```

@@ -1,8 +1,8 @@
 # Versioning
 
-siphon-rtp follows [Semantic Versioning 2.0.0](https://semver.org/). It is pre-1.0,
-so minor releases may still carry breaking changes; read the
-[CHANGELOG](CHANGELOG.md) before upgrading.
+siphon-rtp follows [Semantic Versioning 2.0.0](https://semver.org/). Since 1.0.0 a
+breaking change to the public contract below needs a new major version; read the
+[CHANGELOG](CHANGELOG.md) before upgrading anyway.
 
 ## One version across the workspace
 
@@ -33,9 +33,18 @@ depend on:
 3. **CLI flags and documented runtime behavior** — the `siphon-rtp` daemon surface.
 4. **The config-file schema** (YAML; the deprecated TOML form takes the same keys) — documented keys and their meaning.
 
-The published library crates additionally follow semver on their `pub` Rust API, but
-while the project is pre-1.0 that API may change with a minor bump; pin exact
-versions if you embed a crate directly.
+Those four are what 1.0.0 promises: nothing on them breaks before 2.0.0. A minor
+release adds to them (a new verb, a new optional field, a new event, a new flag or
+config key) and an existing controller, NG client, command line or config file keeps
+working unchanged.
+
+The `pub` Rust API of the library crates is a narrower promise. Removing or renaming
+an item is still breaking. Adding a field to a `Command` variant or to a `pub` struct
+is not treated as breaking, because that is how almost every feature reaches the
+control protocol, and the JSON wire takes it additively. It does break a struct
+literal in your crate, so if you embed `siphon-rtp-proto` (or any other crate)
+directly, pin the exact version (`=1.2.3`) and expect to add the new field, usually
+as `None`, when you bump.
 
 ### `#[non_exhaustive]` on the control contract
 
