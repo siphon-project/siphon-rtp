@@ -7,6 +7,33 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Removing an `--ice-full` endpoint no longer leaves its forward-only mark behind.** The userspace
+  datapath records which endpoints a full ICE agent owns (so its own responder stays quiet there), and
+  `remove_endpoint` cleared every other per-endpoint ICE map but not that one. Endpoint ids are never
+  reused, so it was one entry per ICE call for the life of the process. The XDP backend already
+  cleared its equivalent.
+
+### Changed
+
+- **`siphon-rtp-loadgen --soak` judges `allocated` at drained checkpoints.** Which calls are up swings
+  `allocated` by about a megabyte at a hundred calls, so the slope through readings taken under load
+  has a standard error of about 1.8 KB/min over four hours against a 1 KiB/min bar, and the 1.0.0 run
+  passed or failed on noise (+1788 B/min, standard error 1819, no per-call leak in the heap profile).
+  Every `--soak-drain-interval` (default 10 min) the soak now pauses new calls, lets the live ones
+  finish, waits for 0 live calls and every registry at 0 (a checkpoint that cannot drain fails the run
+  and names what was left), and reads `allocated`. "Allocated flat" passes only when the one-sided 95%
+  upper bound of the slope through the checkpoints after the warm-up is at or under
+  `--soak-max-slope`, with at least 4 checkpoints. The slope under load stays in the report as
+  information only. The JSON report keeps every field and adds `checkpoint_fit`,
+  `allocated_slope_upper_bound`, `checkpoint_samples`, `checkpoint_failures` and `plan.drain_interval_seconds`;
+  checkpoint readings are samples with phase `checkpoint`.
+
+## [1.0.1] — 2026-12-01
+
+The SIPREC fork records each tapped party as its own stream. EVS decode below is an opt-in build feature; no released binary or image enables it.
+
 ### Added
 
 - **EVS decode (`evs` cargo feature, off by default).** A pure-Rust port of the TS 26.442 fixed-point
@@ -15,6 +42,17 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   the EVS fmtp. EVS is decode-only: an EVS to EVS call relays unchanged, and recordings, `record_call`
   and WS tees decode it, while anything that needs an EVS encoder (transcode, echo, `play_media`, WS
   takeover, conference seats) is refused with a reason. The engine does not offer EVS yet.
+
+### Fixed
+
+- **SIPREC fork sends one RTP stream per tapped leg.** `subscribe_request` with several `from_tags`
+  offered one `m=` line and `subscribe_answer` teed every leg out of that one endpoint to one
+  address, so a recorder got both parties interleaved as two SSRCs on one stream. It now allocates
+  one send-only endpoint per tag and offers one `m=` per tag in `from_tags` order, each with its
+  leg's codec (RFC 7866 §7.1.1). `subscribe_answer` maps `m=` i to leg i, a port-0 `m=` declines
+  that leg (RFC 3264 §6), and a different `m=` count is refused with nothing installed. Answering
+  the same SDP twice is now a no-op instead of an error. `unsubscribe` and call teardown release
+  every endpoint.
 
 ## [1.0.0] — 2026-12-01
 

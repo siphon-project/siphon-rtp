@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use siphon_rtp_loadgen::soak::peer::Fault;
+use siphon_rtp_loadgen::soak::verdict::Phase;
 use siphon_rtp_loadgen::soak::{run_soak, ShapeMix, SoakPlan, SoakReport, Thresholds};
 
 /// The soaks read process-global counters (jemalloc, the descriptor table), so two running in one
@@ -23,14 +24,15 @@ fn serialised() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// A small fast plan over `mix`, wide on flatness (twelve seconds is still on the engine's ramp) and
-/// otherwise at the real bars.
+/// A small fast plan over `mix`, wide on flatness (half a minute is still on the engine's ramp) and
+/// otherwise at the real bars. A drained checkpoint every 3 s leaves seven after the warm-up.
 fn quick_plan(mix: &str, fault: Option<Fault>) -> Result<SoakPlan, Box<dyn std::error::Error>> {
     Ok(SoakPlan {
         calls: 4,
-        duration: Duration::from_secs(12),
-        hold: Duration::from_secs(2),
+        duration: Duration::from_secs(30),
+        hold: Duration::from_millis(1500),
         sample_interval: Duration::from_secs(1),
+        drain_interval: Duration::from_secs(3),
         warmup: Duration::from_secs(3),
         mix: ShapeMix::parse(mix)?,
         conference_seats: 3,
@@ -84,9 +86,11 @@ fn a_short_soak_of_every_shape_passes() -> Result<(), Box<dyn std::error::Error>
     let _one = serialised();
     let plan = SoakPlan {
         calls: 8,
-        duration: Duration::from_secs(20),
+        duration: Duration::from_secs(45),
         hold: Duration::from_secs(3),
         sample_interval: Duration::from_secs(1),
+        // At least twice the hold, so calls churn between two checkpoints.
+        drain_interval: Duration::from_secs(7),
         warmup: Duration::from_secs(5),
         // One of each, so the first cycle of the schedule reaches every shape.
         mix: ShapeMix::parse(
@@ -116,6 +120,63 @@ fn a_short_soak_of_every_shape_passes() -> Result<(), Box<dyn std::error::Error>
     }
     assert!(report.registries_after_drain.is_drained());
     assert!(report.steady_samples >= 4);
+    assert!(report.checkpoint_samples >= 4, "{}", report.to_text());
+    Ok(())
+}
+
+/// The point of the drained checkpoints: each reading is taken with nothing alive and every registry
+/// at 0, and churn really does resume after it.
+#[test]
+fn every_checkpoint_is_read_with_no_live_call_and_every_registry_at_zero(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _one = serialised();
+    let report = run_soak(&quick_plan("relay,conference", None)?, None)?;
+    println!("{}", report.to_text());
+    assert!(report.passed, "{}", report.to_text());
+    let checkpoints: Vec<_> = report
+        .samples
+        .iter()
+        .filter(|sample| sample.phase == Phase::Checkpoint)
+        .collect();
+    assert!(checkpoints.len() >= 5, "{} checkpoints", checkpoints.len());
+    for checkpoint in &checkpoints {
+        assert_eq!(
+            checkpoint.live_calls, 0,
+            "a checkpoint at {:.1}s had calls alive",
+            checkpoint.elapsed_seconds
+        );
+        assert!(
+            checkpoint.registries.is_drained(),
+            "a checkpoint at {:.1}s had {:?} left",
+            checkpoint.elapsed_seconds,
+            checkpoint.registries.non_empty()
+        );
+    }
+    // Calls were genuinely live between them, and churn resumed after each checkpoint.
+    assert!(
+        report
+            .samples
+            .iter()
+            .any(|sample| sample.phase == Phase::Churn && sample.live_calls > 0),
+        "no reading under load saw a live call"
+    );
+    for pair in checkpoints.windows(2) {
+        assert!(
+            pair[1].totals.calls_set_up > pair[0].totals.calls_set_up,
+            "no call started between the checkpoints at {:.1}s and {:.1}s",
+            pair[0].elapsed_seconds,
+            pair[1].elapsed_seconds
+        );
+    }
+    assert!(report.checkpoint_failures.is_empty());
+    assert_eq!(
+        report.checkpoint_samples,
+        checkpoints
+            .iter()
+            .filter(|sample| sample.elapsed_seconds >= report.plan.warmup_seconds)
+            .count()
+    );
+    assert!(report.allocated_slope_upper_bound.is_some());
     Ok(())
 }
 

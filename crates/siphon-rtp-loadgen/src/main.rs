@@ -107,6 +107,12 @@ struct Arguments {
     #[arg(long, default_value = "5m")]
     soak_sample_interval: String,
 
+    /// Time between drained checkpoints: new calls pause, the live ones finish, every registry must
+    /// read 0, and jemalloc allocated is read there. The flatness verdict is judged on those
+    /// readings alone, so it needs at least four of them after the warm-up.
+    #[arg(long, default_value = "10m")]
+    soak_drain_interval: String,
+
     /// Time before the steady state begins; samples before it are excluded from the flatness fit.
     #[arg(long, default_value = "30m")]
     soak_warmup: String,
@@ -122,7 +128,8 @@ struct Arguments {
     soak_conference_seats: usize,
 
     /// Largest steady-state growth of jemalloc allocated that still counts as flat, in bytes per
-    /// minute.
+    /// minute: the one-sided 95% upper bound of the slope through the drained checkpoints must be
+    /// at or under it.
     #[arg(long, default_value_t = 1024.0)]
     soak_max_slope: f64,
 
@@ -164,6 +171,7 @@ fn soak_plan(arguments: &Arguments) -> Result<SoakPlan, runner::LoadgenError> {
         duration: soak::parse_duration(&arguments.soak_duration)?,
         hold: soak::parse_duration(&arguments.soak_hold)?,
         sample_interval: soak::parse_duration(&arguments.soak_sample_interval)?,
+        drain_interval: soak::parse_duration(&arguments.soak_drain_interval)?,
         warmup: soak::parse_duration(&arguments.soak_warmup)?,
         mix,
         conference_seats: arguments.soak_conference_seats,
@@ -202,10 +210,15 @@ fn ensure_exact_allocator_counters() {
 fn print_progress(sample: &soak::Sample) {
     let totals = &sample.totals;
     println!(
-        "[{:>7.0}s] allocated {:>10} B  resident {:>10} B  fds {:>5}  live {:>4}  set up {:>7}  \
+        "[{:>7.0}s] {}allocated {:>10} B  resident {:>10} B  fds {:>5}  live {:>4}  set up {:>7}  \
          torn down {:>7}  failed {:>3}  failed frames {:>3}  sent {:>10}  received {:>10}  \
          registries {}",
         sample.elapsed_seconds,
+        if sample.phase == soak::verdict::Phase::Checkpoint {
+            "CHECKPOINT "
+        } else {
+            ""
+        },
         sample.process.allocated_bytes,
         sample.process.resident_bytes,
         sample.process.open_descriptors,
@@ -241,7 +254,7 @@ fn run_soak(arguments: &Arguments) -> ExitCode {
         }
     };
     println!(
-        "soak: {} concurrent calls for {:?}, shapes {}, one sample per {:?}",
+        "soak: {} concurrent calls for {:?}, shapes {}, one sample per {:?}, a drained checkpoint per {:?}",
         plan.calls,
         plan.duration,
         plan.mix
@@ -250,7 +263,8 @@ fn run_soak(arguments: &Arguments) -> ExitCode {
             .map(Shape::name)
             .collect::<Vec<_>>()
             .join(","),
-        plan.sample_interval
+        plan.sample_interval,
+        plan.drain_interval
     );
     let report = match soak::run_soak(&plan, Some(Arc::new(print_progress))) {
         Ok(report) => report,

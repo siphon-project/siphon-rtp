@@ -1231,6 +1231,7 @@ impl Datapath for UdpLoopbackDatapath {
         self.inner.ice_nominated.remove(&endpoint);
         self.inner.ice_generation.remove(&endpoint);
         self.inner.ice_events.remove(&endpoint);
+        self.inner.ice_forward_only.remove(&endpoint);
         self.inner.ice_validated.remove(&endpoint);
         if self.inner.turn_relay.remove(&endpoint).is_some() {
             self.inner.turn_relay_count.fetch_sub(1, Ordering::Relaxed);
@@ -2737,6 +2738,30 @@ mod tests {
             datapath.install_flow(leg.id, FlowAction::Drop),
             Err(DatapathError::UnknownEndpoint(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn removing_a_full_agent_endpoint_forgets_that_its_agent_owned_the_checks() {
+        // Every `--ice-full` leg marks its endpoint forward-only. Endpoint ids are never reused, so
+        // an entry the removal leaves behind is one map slot per ICE call, for good.
+        let datapath = UdpLoopbackDatapath::new();
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        let (events_tx, _events_rx) = flume::bounded(1);
+        datapath.set_ice_agent(
+            leg.id,
+            IceConfig {
+                local_ufrag: "ENG".into(),
+                local_pwd: "engpass".into(),
+            },
+            IceAgentMode::ForwardOnly,
+            events_tx,
+        );
+        assert!(datapath.inner.ice_forward_only.contains_key(&leg.id));
+        datapath.remove_endpoint(leg.id).await;
+        assert!(
+            !datapath.inner.ice_forward_only.contains_key(&leg.id),
+            "a removed endpoint must leave no forward-only mark behind"
+        );
     }
 
     /// A test phone bound to a specific loopback address (127.0.0.0/8 is all loopback on Linux), so
