@@ -595,30 +595,28 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         Ok(())
     }
 
-    /// Re-attach every answered SIPREC subscription's raw tee to the call's (new) media actor. A
-    /// subscription still awaiting its `subscribe_answer` has no SRS address yet — nothing to
-    /// re-attach; `subscribe_answer` installs it on whichever actor is up by then.
+    /// Re-attach every answered SIPREC subscription's raw tees to the call's (new) media actor, one
+    /// per accepted stream from that stream's own endpoint toward its own SRS address. A subscription
+    /// still awaiting its `subscribe_answer` has no SRS address yet — nothing to re-attach;
+    /// `subscribe_answer` installs it on whichever actor is up by then. A declined stream (no
+    /// address) has no tee to restore.
     pub(super) fn reattach_subscription_raw_tees(&self, call_id: &str) {
         let tees: Vec<(bool, RawTee)> = self
             .subscriptions
             .get(call_id)
             .map(|list| {
                 list.iter()
-                    .filter_map(|subscription| {
-                        let srs_dst = subscription.srs_rtp?;
-                        let tee = RawTee {
-                            subscriber_endpoint: subscription.subscriber_endpoint.id,
-                            srs_dst,
-                        };
-                        Some(
-                            subscription
-                                .taps
-                                .iter()
-                                .map(move |source_a| (*source_a, tee))
-                                .collect::<Vec<_>>(),
-                        )
+                    .flat_map(|subscription| subscription.legs.iter())
+                    .filter_map(|leg| {
+                        let srs_dst = leg.srs_rtp?;
+                        Some((
+                            leg.source_a,
+                            RawTee {
+                                subscriber_endpoint: leg.endpoint.id,
+                                srs_dst,
+                            },
+                        ))
                     })
-                    .flatten()
                     .collect()
             })
             .unwrap_or_default();

@@ -16,6 +16,17 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   and WS tees decode it, while anything that needs an EVS encoder (transcode, echo, `play_media`, WS
   takeover, conference seats) is refused with a reason. The engine does not offer EVS yet.
 
+### Fixed
+
+- **SIPREC fork sends one RTP stream per tapped leg.** `subscribe_request` with several `from_tags`
+  offered one `m=` line and `subscribe_answer` teed every leg out of that one endpoint to one
+  address, so a recorder got both parties interleaved as two SSRCs on one stream. It now allocates
+  one send-only endpoint per tag and offers one `m=` per tag in `from_tags` order, each with its
+  leg's codec (RFC 7866 §7.1.1). `subscribe_answer` maps `m=` i to leg i, a port-0 `m=` declines
+  that leg (RFC 3264 §6), and a different `m=` count is refused with nothing installed. Answering
+  the same SDP twice is now a no-op instead of an error. `unsubscribe` and call teardown release
+  every endpoint.
+
 ## [1.0.0] — 2026-12-01
 
 siphon-rtp is no longer experimental. The release candidate ran a 4 hour soak with 100 concurrent
