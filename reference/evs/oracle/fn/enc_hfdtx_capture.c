@@ -1,0 +1,246 @@
+/* build-flags: -Wl,--wrap=hf_cod_fx -Wl,--wrap=dtx_fx -Wl,--wrap=CNG_enc_fx -Wl,--wrap=CNG_reset_enc_fx -Wl,--wrap=isf_enc_amr_wb_fx -Wl,--wrap=lsf_enc_fx */
+/* Captures the calls of the high-band coder, DTX and CNG functions of a real encoder run
+ * (lib_enc/encoder.c, compiled in unchanged as `reference_encoder_main`), so the Rust port is proven
+ * on the inputs and states the encoder actually produces.
+ *
+ *   fn_enc_hfdtx_capture run FUNCTION STRIDE MAX_RECORDS <EVS_cod arguments>
+ *
+ * FUNCTION is one of hf_cod, dtx, cng_enc, cng_reset. Every STRIDE-th call is recorded (every SID
+ * frame of cng_enc as well), up to MAX_RECORDS records, one line each, `inputs -> outputs` in the
+ * format of harness.h; whole encoder states are printed as ` in.` / ` st.` (and, for cng_enc, the
+ * state right after the LSF quantiser it called as ` q.`) in the format of enc_state_dump.h. The
+ * encoder's own console output is discarded. */
+#include <fcntl.h>
+#include <unistd.h>
+
+#include "enc_state_dump.h"
+
+#define main reference_encoder_main
+#include "../../c-code/lib_enc/encoder.c"
+#undef main
+
+static const char *capture_function;
+static long capture_stride = 1, capture_max = 0, capture_calls = 0, capture_records = 0;
+static int capture_stdout = -1, capture_null = -1;
+static int in_cng_enc = 0, cng_quantiser_called = 0;
+
+static void out_begin(void) { fflush(stdout); dup2(capture_stdout, 1); }
+static void out_end(void) { fflush(stdout); dup2(capture_null, 1); }
+
+static int wanted(int force)
+{
+    int record = capture_calls % capture_stride == 0 || force;
+    capture_calls++;
+    return record && capture_records < capture_max;
+}
+
+static void finished(void)
+{
+    if (++capture_records >= capture_max) { fflush(stdout); exit(0); }
+}
+
+static void put_bytes_words(const char *name, const Word16 *x, int n) { put16(name, x, n); }
+
+void __real_hf_cod_fx(const Word32 core_brate_fx, const Word16 *speech16k_fx, const Word16 Aq_fx[], const Word16 exc_fx[], Word16 synth_fx[], Word16 *seed2_enc_fx, Word16 *mem_hp400_enc_fx, Word16 *mem_syn_hf_enc_fx, Word16 *mem_hf1_enc_fx, Word16 *mem_hf2_enc_fx, const Word16 dtxHangoverCount_fx, Word16 *gain_alpha_fx, Word16 *hf_gain_fx, Word16 Q_exc, Word16 Q_syn);
+void __wrap_hf_cod_fx(const Word32 core_brate_fx, const Word16 *speech16k_fx, const Word16 Aq_fx[], const Word16 exc_fx[], Word16 synth_fx[], Word16 *seed2_enc_fx, Word16 *mem_hp400_enc_fx, Word16 *mem_syn_hf_enc_fx, Word16 *mem_hf1_enc_fx, Word16 *mem_hf2_enc_fx, const Word16 dtxHangoverCount_fx, Word16 *gain_alpha_fx, Word16 *hf_gain_fx, Word16 Q_exc, Word16 Q_syn)
+{
+    int record = !strcmp(capture_function, "hf_cod") && wanted(0);
+    if (record) {
+        out_begin();
+        put1("core_brate", core_brate_fx);
+        put16("speech16k", speech16k_fx, L_SUBFR16k);
+        put16("aq", Aq_fx, M + 1);
+        put16("exc", exc_fx, L_SUBFR);
+        put16("synth", synth_fx, L_SUBFR);
+        put1("seed", *seed2_enc_fx);
+        put16("mem_hp400", mem_hp400_enc_fx, 6);
+        put16("mem_syn_hf", mem_syn_hf_enc_fx, M);
+        put16("mem_hf1", mem_hf1_enc_fx, L_FIR - 1);
+        put16("mem_hf2", mem_hf2_enc_fx, L_FIR - 1);
+        put1("hangover", dtxHangoverCount_fx);
+        put1("gain_alpha", *gain_alpha_fx);
+        put1("q_exc", Q_exc);
+        put1("q_syn", Q_syn);
+        out_end();
+    }
+    __real_hf_cod_fx(core_brate_fx, speech16k_fx, Aq_fx, exc_fx, synth_fx, seed2_enc_fx, mem_hp400_enc_fx, mem_syn_hf_enc_fx, mem_hf1_enc_fx, mem_hf2_enc_fx, dtxHangoverCount_fx, gain_alpha_fx, hf_gain_fx, Q_exc, Q_syn);
+    if (record) {
+        out_begin();
+        arrow();
+        put16("synth", synth_fx, L_SUBFR);
+        put1("seed", *seed2_enc_fx);
+        put16("mem_hp400", mem_hp400_enc_fx, 6);
+        put16("mem_syn_hf", mem_syn_hf_enc_fx, M);
+        put16("mem_hf1", mem_hf1_enc_fx, L_FIR - 1);
+        put16("mem_hf2", mem_hf2_enc_fx, L_FIR - 1);
+        put1("gain_alpha", *gain_alpha_fx);
+        put1("hf_gain", *hf_gain_fx);
+        end_line();
+        out_end();
+        finished();
+    }
+}
+
+void __real_dtx_fx(Encoder_State_fx *st_fx, const Word16 vad, const Word16 speech[], Word16 Q_speech);
+void __wrap_dtx_fx(Encoder_State_fx *st_fx, const Word16 vad, const Word16 speech[], Word16 Q_speech)
+{
+    int record = !strcmp(capture_function, "dtx") && wanted(0);
+    if (record) {
+        out_begin();
+        rd_record_cldfb(st_fx);
+        put1("vad", vad);
+        put1("q_speech", Q_speech);
+        put16("speech", speech, L_FRAME);
+        rd_dump_EncoderState(" in.", st_fx);
+        out_end();
+    }
+    __real_dtx_fx(st_fx, vad, speech, Q_speech);
+    if (record) {
+        out_begin();
+        arrow();
+        rd_dump_EncoderState(" st.", st_fx);
+        end_line();
+        out_end();
+        finished();
+    }
+}
+
+void __real_CNG_reset_enc_fx(Encoder_State_fx *st_fx, LPD_state *mem, Word16 *pitch_buf, Word16 *voice_factors, Word16 VBR_cng_reset_flag);
+void __wrap_CNG_reset_enc_fx(Encoder_State_fx *st_fx, LPD_state *mem, Word16 *pitch_buf, Word16 *voice_factors, Word16 VBR_cng_reset_flag)
+{
+    int record = !strcmp(capture_function, "cng_reset") && wanted(0);
+    if (record) {
+        out_begin();
+        rd_record_cldfb(st_fx);
+        put1("vbr_flag", VBR_cng_reset_flag);
+        put1("mem_is_lpdmem", mem == &st_fx->LPDmem);
+        put16("pitch_buf", pitch_buf, NB_SUBFR16k);
+        put16("voice_factors", voice_factors, NB_SUBFR16k);
+        rd_dump_EncoderState(" in.", st_fx);
+        out_end();
+    }
+    __real_CNG_reset_enc_fx(st_fx, mem, pitch_buf, voice_factors, VBR_cng_reset_flag);
+    if (record) {
+        out_begin();
+        arrow();
+        put16("pitch_buf", pitch_buf, NB_SUBFR16k);
+        put16("voice_factors", voice_factors, NB_SUBFR16k);
+        rd_dump_EncoderState(" st.", st_fx);
+        end_line();
+        out_end();
+        finished();
+    }
+}
+
+/* The LSF quantisers CNG_enc_fx calls are recorded as the state right after them. */
+void __real_isf_enc_amr_wb_fx(Encoder_State_fx *st, Word16 *isf_new, Word16 *isp_new, Word16 *Aq, Word16 *stab_fac);
+void __wrap_isf_enc_amr_wb_fx(Encoder_State_fx *st, Word16 *isf_new, Word16 *isp_new, Word16 *Aq, Word16 *stab_fac)
+{
+    int record = in_cng_enc == 2;
+    if (record) {
+        out_begin();
+        put1("quantiser", 1);
+        put16("qin_lsf", isf_new, M);
+        put16("qin_lsp", isp_new, M);
+        out_end();
+    }
+    __real_isf_enc_amr_wb_fx(st, isf_new, isp_new, Aq, stab_fac);
+    if (record) {
+        cng_quantiser_called = 1;
+        out_begin();
+        rd_record_cldfb(st);
+        put16("q_lsf", isf_new, M);
+        put16("q_lsp", isp_new, M);
+        rd_dump_EncoderState(" q.", st);
+        out_end();
+    }
+}
+
+void __real_lsf_enc_fx(Encoder_State_fx *st_fx, const Word16 L_frame, const Word16 coder_type, Word16 *lsf_new, Word16 *lsp_new, Word16 *lsp_mid, Word16 *Aq, Word16 *stab_fac, const Word16 Nb_ACELP_frames, const Word16 Q_new);
+void __wrap_lsf_enc_fx(Encoder_State_fx *st_fx, const Word16 L_frame, const Word16 coder_type, Word16 *lsf_new, Word16 *lsp_new, Word16 *lsp_mid, Word16 *Aq, Word16 *stab_fac, const Word16 Nb_ACELP_frames, const Word16 Q_new)
+{
+    int record = in_cng_enc == 2;
+    if (record) {
+        out_begin();
+        put1("quantiser", 2);
+        put16("qin_lsf", lsf_new, M);
+        put16("qin_lsp", lsp_new, M);
+        put1("q_coder_type", coder_type);
+        put1("q_frames", Nb_ACELP_frames);
+        put1("q_q_new", Q_new);
+        put1("q_l_frame", L_frame);
+        put1("q_null_mid_aq_stab", lsp_mid == NULL && Aq == NULL && stab_fac == NULL);
+        out_end();
+    }
+    __real_lsf_enc_fx(st_fx, L_frame, coder_type, lsf_new, lsp_new, lsp_mid, Aq, stab_fac, Nb_ACELP_frames, Q_new);
+    if (record) {
+        cng_quantiser_called = 1;
+        out_begin();
+        rd_record_cldfb(st_fx);
+        put16("q_lsf", lsf_new, M);
+        put16("q_lsp", lsp_new, M);
+        rd_dump_EncoderState(" q.", st_fx);
+        out_end();
+    }
+}
+
+void __real_CNG_enc_fx(Encoder_State_fx *st_fx, const Word16 L_frame, Word16 Aq[], const Word16 *speech, Word32 L_enr, Word16 *lsp_new, Word16 *lsf_new, Word16 *allow_cn_step, Word16 burst_ho_cnt, Word16 Q_new, Word32 *q_env, Word16 *sid_bw, Word16 *exc_mem2);
+void __wrap_CNG_enc_fx(Encoder_State_fx *st_fx, const Word16 L_frame, Word16 Aq[], const Word16 *speech, Word32 L_enr, Word16 *lsp_new, Word16 *lsf_new, Word16 *allow_cn_step, Word16 burst_ho_cnt, Word16 Q_new, Word32 *q_env, Word16 *sid_bw, Word16 *exc_mem2)
+{
+    int sid = st_fx->core_brate_fx == SID_2k40 || st_fx->core_brate_fx == SID_1k75;
+    int record = !strcmp(capture_function, "cng_enc") && wanted(sid);
+    Word16 sid_bw_before = *sid_bw;
+    if (record) {
+        out_begin();
+        rd_record_cldfb(st_fx);
+        put1("l_frame", L_frame);
+        put16("speech", speech - M, M + L_frame);
+        put1("l_enr", L_enr);
+        put16("lsp_new", lsp_new, M);
+        put16("lsf_new", lsf_new, M);
+        put1("burst_ho_cnt", burst_ho_cnt);
+        put1("q_new", Q_new);
+        put32("q_env", q_env, NUM_ENV_CNG);
+        put1("sid_bw", sid_bw_before);
+        put1("exc_mem2_is_state", exc_mem2 == st_fx->exc_mem2_fx);
+        rd_dump_EncoderState(" in.", st_fx);
+        out_end();
+        in_cng_enc = 2;
+        cng_quantiser_called = 0;
+    }
+    __real_CNG_enc_fx(st_fx, L_frame, Aq, speech, L_enr, lsp_new, lsf_new, allow_cn_step, burst_ho_cnt, Q_new, q_env, sid_bw, exc_mem2);
+    if (record) {
+        in_cng_enc = 0;
+        out_begin();
+        arrow();
+        put1("quantiser_called", cng_quantiser_called);
+        put16("aq", Aq, (L_frame >> 6) * (M + 1));
+        put16("lsp_new", lsp_new, M);
+        put16("lsf_new", lsf_new, M);
+        put1("allow_cn_step", *allow_cn_step);
+        put32("q_env", q_env, NUM_ENV_CNG);
+        put1("sid_bw", *sid_bw);
+        rd_dump_EncoderState(" st.", st_fx);
+        end_line();
+        out_end();
+        finished();
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 9 || strcmp(argv[1], "run")) {
+        fprintf(stderr, "usage: run FUNCTION STRIDE MAX_RECORDS EVS_cod-arguments\n");
+        return 2;
+    }
+    capture_function = argv[2];
+    capture_stride = atol(argv[3]);
+    capture_max = atol(argv[4]);
+    argv[4] = argv[0];
+    fflush(stdout);
+    capture_stdout = dup(1);
+    capture_null = open("/dev/null", O_WRONLY);
+    dup2(capture_null, 1);
+    reference_encoder_main(argc - 4, argv + 4);
+    return 0;
+}
