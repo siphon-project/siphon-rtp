@@ -314,6 +314,13 @@ fn handle_record(
                     "DTLS application data on a DTLS-SRTP leg with no data channel; dropped"
                 ),
             },
+            // RFC 5764 §4.1.1: the peer negotiated no SRTP profile. A media leg has nothing to run on
+            // without keys, and a session built with `new` refuses this outcome before it gets
+            // here; the arm keeps that refusal if a session were ever built to allow it.
+            DtlsEvent::EstablishedUnkeyed => {
+                tracing::warn!("DTLS handshake negotiated no SRTP profile; media stays dropped");
+                return false;
+            }
             // `DtlsEvent` is deliberately `#[non_exhaustive]`, so a future variant must not silently
             // change this leg's behaviour. A DTLS-SRTP leg expects `Keyed` and nothing else.
             other => {

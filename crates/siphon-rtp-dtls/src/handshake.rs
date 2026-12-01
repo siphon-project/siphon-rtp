@@ -75,17 +75,37 @@ pub(crate) fn verify_peer(state: &State, expected: &Fingerprint) -> Result<(), D
     }
 }
 
+/// Whether the negotiated `profile` keys SRTP: `Ok(true)` for the one profile `SecureLeg` implements,
+/// `Ok(false)` when no profile was negotiated, an error for any other.
+///
+/// RFC 5764 §4.1.1: `use_srtp` is an optional hello extension, so a peer that never sent it (a data-only
+/// WebRTC peer) leaves the profile unset and the association is a plain DTLS association (RFC 8261
+/// carries SCTP over it without SRTP). rtc-dtls reports "none" as `Unsupported`; every other value is
+/// a profile the peers really agreed on (RFC 5764 §4.1.2), and one `SecureLeg` cannot implement is
+/// an error rather than a silent downgrade to no media keys.
+pub(crate) fn classify_profile(profile: SrtpProtectionProfile) -> Result<bool, DtlsError> {
+    match profile {
+        SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80 => Ok(true),
+        SrtpProtectionProfile::Unsupported => Ok(false),
+        _ => Err(DtlsError::UnsupportedProfile),
+    }
+}
+
 /// Export RFC 5764 §4.2 keying material from a completed handshake and split it for `role`.
-pub(crate) fn derive_keying(state: &State, role: DtlsRole) -> Result<SrtpKeying, DtlsError> {
-    // RFC 5764 §4.1.2: the negotiated profile must be one `SecureLeg` implements.
-    if state.srtp_protection_profile() != SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80 {
-        return Err(DtlsError::UnsupportedProfile);
+///
+/// `None` when the peers negotiated no SRTP profile (see [`classify_profile`]): nothing to export.
+pub(crate) fn derive_keying(
+    state: &State,
+    role: DtlsRole,
+) -> Result<Option<SrtpKeying>, DtlsError> {
+    if !classify_profile(state.srtp_protection_profile())? {
+        return Ok(None);
     }
     let keying = state
         .export_keying_material(DTLS_SRTP_LABEL, &[], KEYING_LEN)
         .map_err(|error| DtlsError::KeyExport(error.to_string()))?;
     let (local, remote) = split_keying(keying.as_ref(), role)?;
-    Ok(SrtpKeying { local, remote })
+    Ok(Some(SrtpKeying { local, remote }))
 }
 
 /// Split the RFC 5764 §4.2 keying block into this leg's `(local, remote)` SRTP key material.
@@ -161,6 +181,41 @@ mod tests {
             "client writes with the client key"
         );
         assert_eq!(remote.master_key[0], 0x22, "and reads the server's");
+    }
+
+    #[test]
+    fn the_supported_profile_is_keyed() {
+        assert!(matches!(
+            classify_profile(SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80),
+            Ok(true)
+        ));
+    }
+
+    #[test]
+    fn no_negotiated_profile_is_keyless_not_an_error() {
+        // RFC 5764 §4.1.1: use_srtp is an optional extension; a peer that never sent it leaves the
+        // profile unset, and the association is then a plain DTLS association.
+        assert!(matches!(
+            classify_profile(SrtpProtectionProfile::Unsupported),
+            Ok(false)
+        ));
+    }
+
+    #[test]
+    fn a_negotiated_profile_the_secure_leg_cannot_do_stays_an_error() {
+        for profile in [
+            SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_32,
+            SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm,
+            SrtpProtectionProfile::Srtp_Aead_Aes_256_Gcm,
+        ] {
+            assert!(
+                matches!(
+                    classify_profile(profile),
+                    Err(DtlsError::UnsupportedProfile)
+                ),
+                "{profile:?}"
+            );
+        }
     }
 
     #[test]
