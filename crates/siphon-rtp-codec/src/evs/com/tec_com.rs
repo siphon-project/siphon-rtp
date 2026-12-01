@@ -2,22 +2,23 @@
 //!
 //! `Overflow` and `Carry`: nothing in this file reads them.
 
-use crate::evs::basop::mpy_32_16_1;
+use crate::evs::basop::{mpy_32_16_1, mult_32_32};
 use crate::evs::cnst::{
-    ACELP_CORE, CLDFB_NO_COL_MAX, DELAY_TEMP_ENV_BUFF_TEC, EXT_DELAY_HI_TEMP_ENV, LD_DATA_SCALE,
+    ACELP_CORE, CLDFB_NO_COL_MAX, INACTIVE, DELAY_TEMP_ENV_BUFF_TEC, EXT_DELAY_HI_TEMP_ENV, LD_DATA_SCALE,
     L_FRAME_MAX, MAX_TEC_SMOOTHING_DEG, N_TEC_TFA_SUBFR, WORD32_BITS,
 };
 use crate::evs::com::basop_util::{
     basop_util_add_mant_exp, basop_util_divide_mant_exp, basop_util_inv_log2, basop_util_log2,
-    get_norm_reciprocal_word16_scale, sqrt16,
+    divide3232, get_norm_reciprocal_word16, get_norm_reciprocal_word16_scale, sqrt16,
 };
+use crate::evs::com::math_op::sqrt_l;
 use crate::evs::com::cldfb::CLDFB_ROW;
 use crate::evs::com::tools::set16;
 use crate::evs::dec::state::TemporalEnvelopeCodingDecoderFx;
 use crate::evs::enc::state::TemporalEnvelopeCodingEncoderFx;
 use crate::evs::rom::{TECLOWBANDTABLE, TECSC_FX};
 use crate::itu::basic_ops::{
-    add, extract_h, l_abs, l_add, l_deposit_l, l_mac, l_mult, l_shl, l_shr, l_sub, mult_r, norm_l,
+    abs_s, add, extract_h, l_abs, l_add, l_deposit_l, l_mac, l_mult, l_shl, l_shr, l_sub, mult_r, norm_l,
     norm_s, shl, shr, sub,
 };
 use crate::itu::stl2009::{i_mult, l_mac0, l_mult0};
@@ -683,6 +684,459 @@ pub fn proc_tec_tfa_tbe(
     }
 
     sub(15, exp_syn_frame)
+}
+
+/// `calcVar_Fix`: the variance-like sum `Σ in[i]² - (Σ in[i])² / 16` over `len` values (the only
+/// length the reference supports is 16: any other non-zero `len` gives 0). The sum `Σ in[i]` is
+/// returned in `x`.
+fn calc_var(in_: &[i32], len: i32, x: &mut i32) -> i32 {
+    let mut xx = l_deposit_l(0);
+    *x = l_deposit_l(0);
+
+    for &value in &in_[..len.max(0) as usize] {
+        let exp1 = norm_l(value);
+        let r_sft = sub(add(exp1, exp1), 24);
+        let tmp_x = l_shr(
+            mult_32_32(l_shl(value, exp1), l_shl(value, exp1)),
+            r_sft,
+        );
+        xx = l_add(xx, tmp_x);
+        *x = l_add(*x, value);
+    }
+
+    let exp1 = norm_l(*x);
+    let r_sft = sub(add(exp1, exp1), 24);
+    let mut tmp_x = mult_32_32(l_shl(*x, exp1), l_shl(*x, exp1));
+    tmp_x = l_shr(tmp_x, r_sft);
+
+    if len == 0 {
+        0
+    } else if l_sub(len, 16) == 0 {
+        l_sub(xx, l_shr(tmp_x, 4))
+    } else {
+        // Len = 16 only
+        l_deposit_l(0)
+    }
+}
+
+/// `calcCorrelationCoefficient2_Fix`: the correlation coefficient (Q8) of `in_vec1` and `in_vec2`
+/// (16 values) from their variances `var_x`, `var_y` and sums `x`, `y`; 0 for any other `len`.
+fn calc_correlation_coefficient2(
+    in_vec1: &[i32],
+    in_vec2: &[i32],
+    len: i32,
+    var_x: i32,
+    var_y: i32,
+    x: i32,
+    y: i32,
+) -> i32 {
+    let mut xy = l_deposit_l(0);
+    for i in 0..len.max(0) as usize {
+        let exp1 = norm_l(in_vec1[i]);
+        let exp2 = norm_l(in_vec2[i]);
+        let r_sft = sub(add(exp1, exp2), 24);
+        let tmp_xy = l_shr(
+            mult_32_32(l_shl(in_vec1[i], exp1), l_shl(in_vec2[i], exp2)),
+            r_sft,
+        );
+        xy = l_add(xy, tmp_xy);
+    }
+
+    if l_sub(len, 16) != 0 {
+        return 0;
+    }
+
+    let mut exp1 = norm_l(x);
+    let mut exp2 = norm_l(y);
+    let mut r_sft = sub(add(exp1, exp2), 24);
+    let xy2 = l_shr(
+        mult_32_32(l_shl(x, exp1), l_shl(y, exp2)),
+        r_sft + 4,
+    );
+    let val1 = l_sub(xy, xy2);
+
+    if var_x == 0 || var_y == 0 {
+        return l_deposit_l(0);
+    }
+
+    exp1 = norm_l(var_x);
+    if (exp1 & 0x1) != 0 {
+        exp1 = sub(exp1, 1);
+    }
+    exp2 = norm_l(var_y);
+    if (exp2 & 0x1) != 0 {
+        exp2 = sub(exp2, 1);
+    }
+
+    let mut exp3 = 0;
+    let mut exp4 = 0;
+    let mut sqrt_val1 = sqrt_l(l_shl(var_x, exp1), &mut exp3);
+    sqrt_val1 = l_shr(sqrt_val1, shr(add(exp1, 24), 1));
+    let mut sqrt_val2 = sqrt_l(l_shl(var_y, exp2), &mut exp4);
+    sqrt_val2 = l_shr(sqrt_val2, shr(add(exp2, 24), 1));
+
+    exp1 = norm_l(sqrt_val1);
+    exp2 = norm_l(sqrt_val2);
+    r_sft = sub(add(exp1, exp2), 24);
+    let val2 = l_shr(
+        mult_32_32(l_shl(sqrt_val1, exp1), l_shl(sqrt_val2, exp2)),
+        r_sft,
+    );
+
+    exp1 = sub(norm_l(val1), 1);
+    exp2 = norm_l(val2);
+    let mut tmp_cor = l_deposit_l(0);
+    if val1 != 0 && val2 != 0 {
+        tmp_cor = i32::from(divide3232(l_shl(val1, exp1), l_shl(val2, exp2)));
+    }
+
+    r_sft = sub(8, sub(exp2, exp1));
+    l_shr(tmp_cor, r_sft)
+}
+
+/// `calcLoBufferEnc_Fx`: the low-band energy (Q8, log scale) of every slot in
+/// `start_pos..stop_pos` from the CLDFB energies `p_cldfb_pow`, written to
+/// `lo_buffer[lo_buffer_at + slot]`.
+fn calc_lo_buffer_enc(
+    p_cldfb_pow: &[[i32; CLDFB_ROW]],
+    scale: i16,
+    start_pos: i16,
+    stop_pos: i16,
+    band_offset_bottom: i16,
+    lo_buffer: &mut [i16],
+    lo_buffer_at: usize,
+) {
+    for slot in start_pos..stop_pos {
+        let mut tmp = l_deposit_l(0);
+
+        // scaling nrg: scale - 1 (sum up nrg) + 1 (inv_bw = 0.5)
+        for lb in 0..NB_TEC_LOW_BAND as usize {
+            let li = TECLOWBANDTABLE[lb];
+            let ui = sub(TECLOWBANDTABLE[lb + 1], 1);
+            // the reference asserts ui - li == 1
+
+            // sum up maximum of 2 nrg values, thus leave 1 bits headroom
+            let nrg = l_add(
+                l_shr(p_cldfb_pow[slot as usize][(li + band_offset_bottom) as usize], 1),
+                l_shr(p_cldfb_pow[slot as usize][(ui + band_offset_bottom) as usize], 1),
+            );
+
+            // assemble log2(EPS)
+            let mut nrg_log: i32 = -668_792_462; // -0.31143075889 Q31
+            if nrg != 0 {
+                // assemble log2 value and shift factor
+                nrg_log = l_sub(
+                    l_shr(basop_util_log2(nrg), 1),
+                    l_shl(i32::from(scale), (WORD32_BITS - 1) - (LD_DATA_SCALE + 1)),
+                );
+            }
+            tmp = l_add(tmp, nrg_log);
+        }
+
+        // 0.50171665944 = 10 * log10(2.0) / NbTecLowBand / 2.0
+        lo_buffer[lo_buffer_at + slot as usize] =
+            extract_h(l_shl(mpy_32_16_1(tmp, 16440), 1));
+    }
+}
+
+/// `calcHiTempEnv_Fx`: the high-band energy (Q7, log scale) of every slot in
+/// `start_pos..stop_pos` over the bands `low_subband..high_subband`, written to
+/// `hi_temp_env[hi_temp_env_at + slot]`.
+fn calc_hi_temp_env(
+    p_cldfb_pow: &[[i32; CLDFB_ROW]],
+    scale: i16,
+    start_pos: i16,
+    stop_pos: i16,
+    low_subband: i16,
+    high_subband: i16,
+    hi_temp_env: &mut [i16],
+    hi_temp_env_at: usize,
+) {
+    let s1: i16 = 3;
+    let bw_high = sub(high_subband, low_subband);
+    let norm_fac = get_norm_reciprocal_word16(bw_high);
+    let scale = sub(scale, s1);
+
+    for time_index in start_pos..stop_pos {
+        let mut nrg = l_deposit_l(0);
+        for k in low_subband..high_subband {
+            nrg = l_add(nrg, l_shr(p_cldfb_pow[time_index as usize][k as usize], s1));
+        }
+
+        let s2 = norm_l(nrg);
+        nrg = l_shl(nrg, s2);
+
+        // assemble log2(EPS)
+        let mut nrg_log: i32 = -668_792_462; // -0.31143075889 Q31
+        if nrg != 0 {
+            // assemble log2 value and shift factor
+            nrg_log = l_shr(basop_util_log2(mpy_32_16_1(nrg, norm_fac)), 1);
+            nrg_log = l_sub(
+                nrg_log,
+                l_shl(i32::from(add(scale, s2)), (WORD32_BITS - 1) - (LD_DATA_SCALE + 1)),
+            );
+        }
+
+        // 0.75257498916 = 10 * log10(2.0) / 4.0
+        hi_temp_env[hi_temp_env_at + time_index as usize] =
+            extract_h(l_shr(l_shl(mpy_32_16_1(nrg_log, 24660), 2), 1));
+    }
+}
+
+/// `calcLoTempEnv_Fx`: smooth the low-band energy history `lo_buffer` with `TecSC_Fx` into the Q7
+/// temporal envelope `lo_temp_env[..no_cols]`. `lo_buffer_at` is the offset of slot 0, at least
+/// `TecSmoothingDeg` into the buffer.
+fn calc_lo_temp_env(
+    lo_buffer: &[i16],
+    lo_buffer_at: usize,
+    no_cols: i16,
+    lo_temp_env: &mut [i16],
+    adj_fac: i16,
+) {
+    // TecSC_Fx values are scaled by factor 2.0
+    for slot in 0..no_cols as usize {
+        let mut accu = l_mult0(TECSC_FX[0], lo_buffer[lo_buffer_at + slot]);
+        for i in 1..(TEC_SMOOTHING_DEG + 1) as usize {
+            accu = l_mac0(accu, TECSC_FX[i], lo_buffer[lo_buffer_at + slot - i]);
+        }
+        // adjFac is scaled by factor 0.5
+        lo_temp_env[slot] = extract_h(mpy_32_16_1(accu, adj_fac));
+    }
+}
+
+/// `calcLoTempEnv_ns_Fx`: the unsmoothed low-band temporal envelope (the energy halved).
+fn calc_lo_temp_env_ns(lo_buffer: &[i16], lo_buffer_at: usize, no_cols: i16, lo_temp_env: &mut [i16]) {
+    for slot in 0..no_cols as usize {
+        lo_temp_env[slot] = shr(lo_buffer[lo_buffer_at + slot], 1);
+    }
+}
+
+/// `calcHiEnvLoBuff_Fix`: the high-band temporal envelope `hi_temp_env_orig` and the low-band
+/// energy history `lo_buffer_fix` of `no_cols` slots of CLDFB energies `p_cldfb_pow_fix`
+/// (exponent `p_cldfb_pow_fix_scale`), for the band table `p_freq_band_table[0..=n_sfb]`.
+pub fn calc_hi_env_lo_buff(
+    no_cols: i16,
+    p_freq_band_table: &[i16],
+    n_sfb: i16,
+    p_cldfb_pow_fix: &[[i32; CLDFB_ROW]],
+    lo_buffer_fix: &mut [i16],
+    hi_temp_env_orig_fix: &mut [i16],
+    p_cldfb_pow_fix_scale: i16,
+) {
+    let bw_lo = TECLOWBANDTABLE[NB_TEC_LOW_BAND as usize];
+    let low_subband = p_freq_band_table[0];
+    let high_subband = p_freq_band_table[n_sfb as usize];
+    // the reference asserts bandOffsetBottom > 0 and noCols <= CLDFB_NO_COL_MAX
+    let band_offset_bottom = sub(low_subband, bw_lo);
+
+    // calc hiTempEnv
+    calc_hi_temp_env(
+        p_cldfb_pow_fix,
+        sub(p_cldfb_pow_fix_scale, 30),
+        0,
+        no_cols,
+        low_subband,
+        high_subband,
+        hi_temp_env_orig_fix,
+        (EXT_DELAY_HI_TEMP_ENV + DELAY_TEMP_ENV_BUFF_TEC) as usize,
+    );
+
+    // calc loBuffer
+    calc_lo_buffer_enc(
+        p_cldfb_pow_fix,
+        sub(p_cldfb_pow_fix_scale, 30),
+        0,
+        no_cols,
+        band_offset_bottom,
+        lo_buffer_fix,
+        (MAX_TEC_SMOOTHING_DEG + DELAY_TEMP_ENV_BUFF_TEC) as usize,
+    );
+}
+
+/// `calcLoEnvCheckCorrHiLo_Fix`: the low-band temporal envelopes `lo_temp_env_fix` /
+/// `lo_temp_env_ns_fix` of the buffered energies, and the TEC decision `corr_flag` (0, 1 or 2)
+/// from the correlation of the high-band envelope `hi_temp_env_orig_fix` with them; then the
+/// buffers are shifted by `no_cols` for the next frame.
+pub fn calc_lo_env_check_corr_hi_lo(
+    no_cols: i16,
+    p_freq_band_table: &[i16],
+    lo_buffer_fix: &mut [i16],
+    lo_temp_env_fix: &mut [i16],
+    lo_temp_env_ns_fix: &mut [i16],
+    hi_temp_env_orig_fix: &mut [i16],
+    corr_flag: &mut i16,
+) {
+    const HI: usize = EXT_DELAY_HI_TEMP_ENV as usize;
+    let mut hi_temp_env32_fix = [0i32; (CLDFB_NO_COL_MAX + DELAY_TEMP_ENV_BUFF_TEC) as usize];
+    let mut lo_temp_env32_fix = [0i32; (CLDFB_NO_COL_MAX + DELAY_TEMP_ENV_BUFF_TEC) as usize];
+    let mut lo_temp_env32_ns_fix = [0i32; (CLDFB_NO_COL_MAX + DELAY_TEMP_ENV_BUFF_TEC) as usize];
+    let mut code: i16 = 0; // SET TENTATIVELY
+    let _ = p_freq_band_table; // the reference derives bandOffsetBottom from it, only to assert on it
+
+    for i in 0..(no_cols + DELAY_TEMP_ENV_BUFF_TEC) as usize {
+        hi_temp_env32_fix[i] = l_deposit_l(hi_temp_env_orig_fix[HI + i]);
+    }
+
+    let mut hi_sum_fix = 0;
+    let hi_var_fix = calc_var(&hi_temp_env32_fix, i32::from(no_cols), &mut hi_sum_fix);
+
+    // calc loTempEnv
+    calc_lo_temp_env(
+        lo_buffer_fix,
+        MAX_TEC_SMOOTHING_DEG as usize,
+        no_cols,
+        lo_temp_env_fix,
+        26041, // 0.5 * ratioHiLoFac Q15
+    );
+    calc_lo_temp_env_ns(
+        lo_buffer_fix,
+        MAX_TEC_SMOOTHING_DEG as usize,
+        no_cols,
+        lo_temp_env_ns_fix,
+    );
+
+    for i in 0..no_cols as usize {
+        lo_temp_env32_ns_fix[i] = l_deposit_l(lo_temp_env_ns_fix[i]);
+    }
+    let mut lo_sum_ns_fix = 0;
+    let lo_var_ns_fix = calc_var(&lo_temp_env32_ns_fix, i32::from(no_cols), &mut lo_sum_ns_fix);
+    let diff_hi_lo_sum_fix = l_sub(lo_sum_ns_fix, hi_sum_fix);
+
+    let eq4 = l_sub(l_shr(hi_var_fix, 7), 800);
+    let eq5 = l_sub(l_shr(lo_var_ns_fix, 7), 720);
+    let eq6 = l_sub(l_shr(diff_hi_lo_sum_fix, 7), 100);
+
+    if eq4 > 0 && eq5 > 0 && eq6 < 0 {
+        code = 1;
+    }
+
+    *corr_flag = 0;
+
+    if code != 0 {
+        // code == 1
+        let mut max_hi_fix = hi_temp_env_orig_fix[HI];
+        let mut max_lo_fix = lo_temp_env_ns_fix[0];
+        let mut max_pos_hi: i16 = 0;
+        let mut max_pos_lo: i16 = 0;
+
+        for i in 1..no_cols as usize {
+            if sub(max_hi_fix, hi_temp_env_orig_fix[HI + i]) < 0 {
+                max_pos_hi = i as i16;
+            }
+            max_hi_fix = max_hi_fix.max(hi_temp_env_orig_fix[HI + i]);
+
+            if sub(max_lo_fix, lo_temp_env_ns_fix[i]) < 0 {
+                max_pos_lo = i as i16;
+            }
+            max_lo_fix = max_lo_fix.max(lo_temp_env_ns_fix[i]);
+        }
+
+        if sub(abs_s(sub(max_pos_hi, max_pos_lo)), 2) < 0 {
+            *corr_flag = 2;
+        }
+
+        let mut feature_max_fix: i16 = 0;
+        let mut pos_feature_max: i16 = 0;
+        let len_window = EXT_DELAY_HI_TEMP_ENV + 1;
+        // curr_pos walks up from hiTempEnv (= hiTempEnvOrig + EXT_DELAY_HI_TEMP_ENV) and is read
+        // back up to len_window - 1 slots
+        for i in 0..16usize {
+            let curr_pos = HI + i;
+            let mut max_local_fix = hi_temp_env_orig_fix[curr_pos];
+            let mut min_local_fix = max_local_fix;
+            for j in 1..len_window as usize {
+                let value = hi_temp_env_orig_fix[curr_pos - j];
+                if sub(max_local_fix, value) < 0 {
+                    max_local_fix = value;
+                }
+                if sub(min_local_fix, value) > 0 {
+                    min_local_fix = value;
+                }
+            }
+            let feature_fix = sub(max_local_fix, min_local_fix);
+            if sub(feature_max_fix, feature_fix) < 0 {
+                pos_feature_max = i as i16;
+            }
+            feature_max_fix = feature_max_fix.max(feature_fix);
+        }
+
+        if *corr_flag > 0
+            && (sub(feature_max_fix, shl(20, 7)) <= 0
+                || sub(abs_s(sub(pos_feature_max, max_pos_hi)), 3) >= 0)
+        {
+            *corr_flag = 0;
+        }
+    } else {
+        // code == 0: calc the variance of loTempEnv
+        for i in 0..no_cols as usize {
+            lo_temp_env32_fix[i] = l_deposit_l(lo_temp_env_fix[i]);
+        }
+        let mut lo_sum_fix = 0;
+        let lo_var_fix = calc_var(&lo_temp_env32_fix, i32::from(no_cols), &mut lo_sum_fix);
+
+        // calc correlation coefficient between loTempEnv and hiTempEnv
+        let corr_coef_fix = calc_correlation_coefficient2(
+            &hi_temp_env32_fix,
+            &lo_temp_env32_fix,
+            i32::from(no_cols),
+            hi_var_fix,
+            lo_var_fix,
+            hi_sum_fix,
+            lo_sum_fix,
+        );
+
+        let eq1 = l_sub(l_shl(corr_coef_fix, 8), 28819 /* thCorrCoef Q15 */);
+        let eq2 = l_sub(l_shl(hi_var_fix, 0), mpy_32_16_1(lo_var_fix, 11957 /* thRatio Q15 */));
+        let eq3 = l_sub(l_shr(hi_var_fix, 2), mpy_32_16_1(lo_var_fix, 16620 /* thRatio2 Q13 */));
+
+        if eq1 >= 0 && eq2 > 0 /* ratio > thRatio */ && eq3 < 0 {
+            *corr_flag = 1;
+        }
+    }
+
+    for i in 0..(MAX_TEC_SMOOTHING_DEG + DELAY_TEMP_ENV_BUFF_TEC) as usize {
+        lo_buffer_fix[i] = lo_buffer_fix[no_cols as usize + i];
+    }
+    for i in 0..(DELAY_TEMP_ENV_BUFF_TEC + EXT_DELAY_HI_TEMP_ENV) as usize {
+        hi_temp_env_orig_fix[i] = hi_temp_env_orig_fix[no_cols as usize + i];
+    }
+}
+
+/// `tecEnc_TBE_fx`: the TEC updates of the TBE encoder: the correlation flag is cleared for an
+/// inactive frame or a voicing in the middle of the range (and always for a strongly voiced one).
+pub fn tec_enc_tbe(corr_flag: &mut i16, voicing: &[i16], coder_type: i16) {
+    // voice_sum = voicing[0] + voicing[1]
+    let voice_sum = add(shr(voicing[0], 1), shr(voicing[1], 1));
+    // voice_diff = |voicing[0] - voicing[1]|
+    let mut voice_diff = sub(voicing[0], voicing[1]);
+    if voice_diff < 0 {
+        voice_diff = crate::itu::basic_ops::negate(voice_diff);
+    }
+
+    if sub(*corr_flag, 1) == 0
+        && (sub(coder_type, INACTIVE) == 0
+            || (sub(voice_sum, 11469) > 0 && sub(voice_sum, 18022) < 0 && sub(voice_diff, 6554) < 0))
+    {
+        *corr_flag = 0;
+    }
+
+    if sub(voice_sum, 19661) > 0 {
+        *corr_flag = 0;
+    }
+}
+
+/// `set_TEC_TFA_code_fx`: the TEC and TFA flags of the frame from the correlation flag: TEC is on
+/// for flags 1 and 2, TFA additionally for flag 2, unless TFA was already on.
+pub fn set_tec_tfa_code(corr_flag: i16, tec_flag: &mut i16, tfa_flag: &mut i16) {
+    *tec_flag = 0;
+    if *tfa_flag == 0 {
+        if sub(corr_flag, 1) == 0 || sub(corr_flag, 2) == 0 {
+            *tec_flag = 1;
+        }
+        if sub(corr_flag, 2) == 0 {
+            *tfa_flag = 1;
+        }
+    }
 }
 
 #[cfg(test)]
