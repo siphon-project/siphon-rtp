@@ -749,6 +749,47 @@ as small as it can be:
   the wire: the 12-byte header (RFC 3550 §6.7) then the data. For example a TS 24.380 Floor Request is the
   16 bytes `80 CC 00 03 11 22 33 44 4D 43 50 54 00 02 05 00`.
 
+### Floor parameters on a data channel seat (`webrtc_floor_dcsa`)
+
+TS 24.380 §14 defines `mc_queueing`, `mc_priority` and the other floor parameters only as `a=fmtp:MCPTT` on
+an `m=application <port> udp MCPTT` section, which a browser seat does not have. RFC 8864 carries a
+subprotocol's SDP attributes for one data channel without DCEP: `a=dcmap` maps a SCTP stream to a channel
+and `a=dcsa:<stream-id> <attribute>` carries an attribute for it. siphon-rtp's convention (the
+subprotocol `MCPTT` / `MCVideo` is an unregistered local value, RFC 8864 §5.1.4, §9.1) is, for a client
+that maps the floor channel in its offer:
+
+```
+a=dcmap:0 label="mcptt-floor";subprotocol="MCPTT";ordered=true
+a=dcsa:0 fmtp:MCPTT mc_queueing;mc_priority=8;mc_implicit_request
+```
+
+- **`forward_join`** answers a `a=dcmap` whose label is the floor label (`mcptt-floor`, or
+  `floor_channel_label`) when the profile has a `floor_fmtp`: the same stream id, label, subprotocol
+  and ordering (RFC 8864 §6.4), and `a=dcsa:<id> fmtp:<token> <floor_fmtp>` with the profile's
+  `floor_fmtp` verbatim (the controller derives it per TS 24.380 §14.3; an empty one writes no
+  `a=dcsa`). The token is the mapping's subprotocol when it names one of the profile's
+  `transmission_control_formats`, else the first of them. Every other `a=dcmap` / `a=dcsa` of the offer is
+  left out of the answer, which declines it (§6.5), and a floor mapping with `max-retr` or `max-time`
+  is not answered either (floor control needs an ordered reliable channel). A line break in
+  `floor_fmtp` refuses the command as before. An offer with no `a=dcmap`, or a profile with no
+  `floor_fmtp`, is answered exactly as without the feature and the browser opens the channel by DCEP.
+- **`forward_offer`** with a `floor_fmtp` writes the pair on its data channel section:
+  `a=dcmap:1 label="<floor label>";subprotocol="<token>";ordered=true` and `a=dcsa:1 fmtp:<token>
+  <floor_fmtp>`. The engine offers `a=setup:actpass` and a browser answers `active`, which makes the
+  engine the DTLS server and gives it the odd stream ids (§6.1). If the browser answers `passive` the
+  offered id is kept and the engine logs it. `forward_answer` treats an answer that repeats the
+  `a=dcmap` with the same id as negotiated; an answer with no mapping (or another id) declines it, and
+  the browser may still open the channel by DCEP (§6.5). The controller reads the answer's `a=dcsa` itself.
+- A mapped stream is open as soon as the SCTP association is up: no DATA_CHANNEL_OPEN is sent or
+  expected, user messages are delivered and floor control runs on it exactly as above. A
+  DATA_CHANNEL_OPEN on a negotiated stream is ignored, counted and logged, never a reopen.
+- Applies to the room paths, `forward_join` and `forward_offer` / `forward_answer`. `answer_local` and the
+  two-party `offer` / `answer` keep opening the channel by DCEP and decline a browser's `a=dcmap`. A
+  forward seat has no re-offer command: the answer is a function of the offer's mapping and the profile's
+  current `floor_fmtp`, so answering the same offer again repeats the same stream id (§6.6), and the SCTP
+  stream is never reset. Not covered: other subprotocols, `max-retr` / `max-time` channels, closing or
+  reusing a negotiated stream mid-call (§6.6.1).
+
 Inbound, that message is read with the parser the UDP floor stream uses and raised as `rtcp_app` with
 `stream: "floor"` and the room's `conference_id` (or the call's `call_id`), so a controller has one
 interface for both. A string message, or a binary one that is not an APP packet, is counted and dropped

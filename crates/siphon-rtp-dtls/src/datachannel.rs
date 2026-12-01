@@ -113,7 +113,7 @@ pub enum DataChannelEvent {
     Lost,
 }
 
-/// What a host dropped, by cause. Every drop is also a `debug!`/`warn!` at the point it happens.
+/// What a host dropped, by cause. The caller logs a counter that moves (this crate has no logger).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct DataChannelCounters {
     /// User messages on a stream that never completed a DATA_CHANNEL_OPEN.
@@ -128,14 +128,20 @@ pub struct DataChannelCounters {
     pub extra_associations: u64,
     /// DATA_CHANNEL_ACKs the SCTP stack would not queue.
     pub unsent_acknowledgements: u64,
+    /// DATA_CHANNEL_OPENs on a stream the SDP already negotiated (RFC 8864 §6.5): ignored, never a
+    /// reopen.
+    pub open_on_negotiated_stream: u64,
 }
 
 #[derive(Debug)]
 enum ChannelState {
     /// We sent a DATA_CHANNEL_OPEN and wait for the ACK.
     Pending(String),
-    /// Open both ways.
+    /// Open both ways, by DATA_CHANNEL_OPEN / ACK (RFC 8832 §6).
     Open,
+    /// Open both ways because the SDP negotiated it (RFC 8864 §6.5): no DCEP, and a DATA_CHANNEL_OPEN
+    /// on it is ignored.
+    Negotiated,
 }
 
 /// One SCTP association and its data channels.
@@ -145,6 +151,9 @@ pub struct DataChannelHost {
     handle: Option<AssociationHandle>,
     association: Option<Association>,
     channels: HashMap<u16, ChannelState>,
+    /// Negotiated channels not yet reported as [`DataChannelEvent::ChannelOpened`]: they are reported
+    /// once the association is up.
+    unannounced: Vec<(u16, String)>,
     /// Packets drained from the association, not yet handed out.
     outbox: VecDeque<Bytes>,
     connected: bool,
@@ -169,6 +178,7 @@ impl DataChannelHost {
             handle: None,
             association: None,
             channels: HashMap::new(),
+            unannounced: Vec::new(),
             outbox: VecDeque::new(),
             connected: false,
             lost: false,
@@ -288,7 +298,26 @@ impl DataChannelHost {
     /// Whether `stream_id` is an open channel.
     #[must_use]
     pub fn is_open(&self, stream_id: u16) -> bool {
-        matches!(self.channels.get(&stream_id), Some(ChannelState::Open))
+        matches!(
+            self.channels.get(&stream_id),
+            Some(ChannelState::Open | ChannelState::Negotiated)
+        )
+    }
+
+    /// Register a channel the SDP negotiated (RFC 8864 `a=dcmap`, §6.5): `stream_id` is open without a
+    /// DATA_CHANNEL_OPEN, user messages on it are delivered, and [`Self::send`] writes to it, as soon
+    /// as the association is up. [`DataChannelEvent::ChannelOpened`] with `label` is reported then (on
+    /// the next call that advances the host when the association is already up), and the caller binds
+    /// it as it binds a DCEP channel. The stream is ordered and reliable, as DCEP's default
+    /// (RFC 8832 §5.1). A DATA_CHANNEL_OPEN on it is ignored and counted
+    /// ([`DataChannelCounters::open_on_negotiated_stream`]), never a reopen. A stream already open
+    /// (by DCEP) is left as it is.
+    pub fn negotiate_channel(&mut self, stream_id: u16, label: &str) {
+        if self.channels.contains_key(&stream_id) {
+            return;
+        }
+        self.channels.insert(stream_id, ChannelState::Negotiated);
+        self.unannounced.push((stream_id, label.to_owned()));
     }
 
     /// What this host dropped so far.
@@ -380,9 +409,16 @@ impl DataChannelHost {
             .association
             .as_mut()
             .ok_or(DataChannelError::NotConnected)?;
-        association
-            .stream(stream_id)
-            .and_then(|mut stream| stream.write_sctp(now, &payload, identifier))
+        // A negotiated stream (RFC 8864 §6.5) exists on the association only once one side has used
+        // it: the first send of this side opens it.
+        let mut stream = match association.stream(stream_id) {
+            Ok(stream) => stream,
+            Err(_) => association
+                .open_stream(stream_id, PayloadProtocolIdentifier::Binary)
+                .map_err(|error| DataChannelError::Sctp(error.to_string()))?,
+        };
+        stream
+            .write_sctp(now, &payload, identifier)
             .map(|_| ())
             .map_err(|error| DataChannelError::Sctp(error.to_string()))
     }
@@ -421,6 +457,14 @@ impl DataChannelHost {
                     readable.push(id);
                 }
             }
+        }
+        // RFC 8864 §6.5: a negotiated channel is open as soon as the association is.
+        if self.connected && !self.unannounced.is_empty() {
+            events.extend(
+                self.unannounced
+                    .drain(..)
+                    .map(|(stream_id, label)| DataChannelEvent::ChannelOpened { stream_id, label }),
+            );
         }
         for stream_id in readable {
             self.read_stream(now, stream_id, events);
@@ -507,6 +551,14 @@ impl DataChannelHost {
                     self.counters.malformed_dcep += 1;
                     return;
                 };
+                if matches!(
+                    self.channels.get(&stream_id),
+                    Some(ChannelState::Negotiated)
+                ) {
+                    // RFC 8864 §6.5: the SDP opened this stream, so DCEP does not: no ACK, no reopen.
+                    self.counters.open_on_negotiated_stream += 1;
+                    return;
+                }
                 if self.channels.contains_key(&stream_id) {
                     // A repeated OPEN (the ACK was lost): acknowledge again, report nothing new.
                     self.write_ack(now, stream_id);
@@ -889,6 +941,115 @@ mod tests {
         let (_, server_events) = settle(now, &mut client, &mut server);
         assert!(server_events.is_empty());
         assert_eq!(server.counters().unopened_stream, 1);
+    }
+
+    #[test]
+    fn a_negotiated_stream_delivers_messages_with_no_data_channel_open() {
+        // RFC 8864 §6.5: a channel agreed in SDP is open without a DATA_CHANNEL_OPEN (RFC 8832).
+        let now = Instant::now();
+        let mut client = DataChannelHost::new(DtlsRole::Client);
+        let mut server = DataChannelHost::new(DtlsRole::Server);
+        client.negotiate_channel(0, "mcptt-floor");
+        server.negotiate_channel(0, "mcptt-floor");
+        client.start(now).expect("client starts");
+        let (client_events, server_events) = settle(now, &mut client, &mut server);
+        let opened = DataChannelEvent::ChannelOpened {
+            stream_id: 0,
+            label: "mcptt-floor".to_owned(),
+        };
+        assert!(client_events.contains(&opened) && server_events.contains(&opened));
+        assert!(client.is_open(0) && server.is_open(0));
+        let message = Bytes::from_static(&[0x80, 0xCC, 0x00, 0x03, 0x11, 0x22, 0x33, 0x44]);
+        client.send(now, 0, true, &message).expect("sends");
+        let (_, server_events) = settle(now, &mut client, &mut server);
+        assert_eq!(
+            server_events,
+            vec![DataChannelEvent::Message {
+                stream_id: 0,
+                binary: true,
+                data: message.clone()
+            }]
+        );
+        server.send(now, 0, true, &message).expect("answers");
+        let (client_events, _) = settle(now, &mut client, &mut server);
+        assert_eq!(
+            client_events,
+            vec![DataChannelEvent::Message {
+                stream_id: 0,
+                binary: true,
+                data: message
+            }]
+        );
+        assert_eq!(server.counters().unopened_stream, 0);
+    }
+
+    #[test]
+    fn a_negotiated_stream_opened_after_the_association_is_announced_on_the_next_packet() {
+        let now = Instant::now();
+        let (mut client, mut server) = connected_pair(now);
+        server.negotiate_channel(1, "mcptt-floor");
+        client.negotiate_channel(1, "mcptt-floor");
+        client
+            .send(now, 1, true, &Bytes::from_static(b"first"))
+            .expect("sends");
+        let (_, server_events) = settle(now, &mut client, &mut server);
+        assert_eq!(
+            server_events[0],
+            DataChannelEvent::ChannelOpened {
+                stream_id: 1,
+                label: "mcptt-floor".to_owned()
+            }
+        );
+        assert!(matches!(
+            server_events[1],
+            DataChannelEvent::Message { stream_id: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn a_data_channel_open_on_a_negotiated_stream_is_ignored_and_counted() {
+        // RFC 8864 §6.5: a negotiated stream is never reopened by DCEP.
+        let now = Instant::now();
+        let (mut client, mut server) = connected_pair(now);
+        server.negotiate_channel(0, "mcptt-floor");
+        client.open_channel(now, "mcptt-floor").expect("opens");
+        let (client_events, server_events) = settle(now, &mut client, &mut server);
+        // The one ChannelOpened is the negotiation's own, reported once the host advanced.
+        assert_eq!(
+            server_events
+                .iter()
+                .filter(|event| matches!(event, DataChannelEvent::ChannelOpened { .. }))
+                .count(),
+            1,
+            "{server_events:?}"
+        );
+        assert!(client_events.is_empty(), "no ACK: {client_events:?}");
+        assert_eq!(server.counters().open_on_negotiated_stream, 1);
+        assert!(server.is_open(0));
+    }
+
+    #[test]
+    fn dcep_channels_beside_a_negotiated_one_still_open() {
+        let now = Instant::now();
+        let (mut client, mut server) = connected_pair(now);
+        server.negotiate_channel(1, "mcptt-floor");
+        client.negotiate_channel(1, "mcptt-floor");
+        // The DTLS client's first free even stream.
+        let stream = client.open_channel(now, "other").expect("opens");
+        assert_eq!(stream, 0);
+        let (_, server_events) = settle(now, &mut client, &mut server);
+        assert!(server_events.contains(&DataChannelEvent::ChannelOpened {
+            stream_id: 0,
+            label: "other".to_owned()
+        }));
+    }
+
+    #[test]
+    fn a_negotiated_stream_is_not_handed_out_by_open_channel() {
+        let now = Instant::now();
+        let (mut client, _server) = connected_pair(now);
+        client.negotiate_channel(0, "mcptt-floor");
+        assert_eq!(client.open_channel(now, "other").expect("opens"), 2);
     }
 
     #[test]

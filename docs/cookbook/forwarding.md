@@ -531,6 +531,25 @@ as from a phone, and answer with the same `send_rtcp_app` (`stream: "floor"`). `
 browser is an error until it has opened `mcptt-floor`, so wait for your own `onopen`. Check
 `node_info` `features` for `webrtc_floor_channel` first.
 
+**Floor parameters on the channel (`webrtc_floor_dcsa`).** A browser seat has no `m=application … udp
+MCPTT` section to carry `a=fmtp:MCPTT mc_queueing;mc_priority=…` (TS 24.380 §14), so a room that ranks
+and queues floor requests would never see them. Map the channel in SDP instead (RFC 8864): add
+`pc.createDataChannel("mcptt-floor", { negotiated: true, id: 0 })` before the offer and put
+
+```
+a=dcmap:0 label="mcptt-floor";subprotocol="MCPTT";ordered=true
+a=dcsa:0 fmtp:MCPTT mc_queueing;mc_priority=8;mc_implicit_request
+```
+
+on the data channel section (browsers do not write `a=dcmap` themselves; the page adds the two lines to
+its offer). With `floor_fmtp` in the profile the answer echoes the `a=dcmap` and carries
+`a=dcsa:0 fmtp:MCPTT <floor_fmtp>`; the channel is open once the connection is, with no
+DATA_CHANNEL_OPEN, so the page can send its first Floor Request at once. `forward_offer` writes the same
+pair itself (`a=dcmap:1 …`, the odd id of the DTLS server) and `forward_answer` takes an answer that
+repeats it. Without an `a=dcmap` in the offer, or without `floor_fmtp`, nothing changes and the page
+opens `mcptt-floor` as above. MCVideo uses `label="mcvideo-tx"` (your `floor_channel_label`) and
+`subprotocol="MCVideo"`. The subprotocol is a local convention, not a registered one.
+
 The browser's audio is Opus (or whatever it negotiated) and crosses codecs like any other seat's; an
 Opus seat in an AMR-WB room needs a build with the `amr` feature. The two-party `offer` / `answer` pair
 answers the channel for a browser caller toward a plain callee (see the JSON reference).

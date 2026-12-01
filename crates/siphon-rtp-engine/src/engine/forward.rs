@@ -290,6 +290,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .dtls_pending()
             .then(|| sdp::parse_data_channel(offer))
             .flatten();
+        // RFC 8864: the offer may map the floor channel in SDP, which opens it without DCEP.
+        let negotiated = data_channel
+            .as_ref()
+            .and_then(|_| super::forward_webrtc::negotiated_floor_channel(offer, profile));
         if data_channel.is_some() {
             let (handle, plan) = floor_channel(FloorSink {
                 scope: FloorScope::Room(room_id.to_string()),
@@ -297,6 +301,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 events: self.app_event_queue(client),
                 label: crate::floor_channel::channel_label(profile),
             });
+            let plan = match &negotiated {
+                Some(map) => plan.with_negotiated_stream(map.stream_id),
+                None => plan,
+            };
             self.dtls_bridge().attach_floor_channel(endpoint.id, plan);
             if !forward.attach_floor_channel(room_id, &from_tag, handle) {
                 tracing::warn!(room_id, tag = %from_tag, "floor data channel for a seat that already left");
@@ -342,10 +350,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     None => rewritten,
                 };
                 // RFC 8841: the data channel section is answered on the audio's transport (BUNDLE).
-                let anchored = if data_channel.is_some() {
-                    sdp::anchor_data_channel(&anchored)
-                } else {
-                    anchored
+                let anchored = match (&data_channel, &negotiated) {
+                    (Some(_), Some(map)) => {
+                        super::forward_webrtc::anchor_negotiated_floor(&anchored, map, profile)
+                    }
+                    (Some(_), None) => sdp::anchor_data_channel(&anchored),
+                    (None, _) => anchored,
                 };
                 let anchored = self.anchor_seat_video(anchored, &video, &transport, profile, &own);
                 let streams = answered_streams(

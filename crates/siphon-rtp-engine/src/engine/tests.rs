@@ -101,6 +101,7 @@ mod transmission_control;
 mod turn_client;
 mod turn_client_stream;
 mod webrtc_floor_channel;
+mod webrtc_floor_dcsa;
 mod ws_split;
 mod ws_takeover_order;
 mod x3_hand_over;

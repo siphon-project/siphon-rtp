@@ -19,6 +19,7 @@ use siphon_rtp_srtp::sdes::CryptoAttribute;
 
 mod amr;
 mod data_channel;
+pub mod data_channel_map;
 mod decline;
 mod direction;
 pub(crate) mod floor;
@@ -38,8 +39,8 @@ pub use origin::{rewrite_origin, set_origin};
 pub(crate) use amr::offered as offered_amr;
 pub use amr::{set_policy as set_amr_policy, AmrFmtp, AmrPolicy};
 pub use data_channel::{
-    anchor_data_channel, answer_terminated_data_channel, decline_data_channels, parse_data_channel,
-    DataChannelMedia, DATA_CHANNEL_SCTP_PORT,
+    anchor_data_channel, anchor_data_channel_with_floor, answer_terminated_data_channel,
+    decline_data_channels, parse_data_channel, DataChannelMedia, DATA_CHANNEL_SCTP_PORT,
 };
 pub use decline::{
     decline_unanswered_media, decline_unanswered_streams, decline_unanswered_with_data_channel,
