@@ -7,6 +7,15 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **EVS decode (`evs` cargo feature, off by default).** A pure-Rust port of the TS 26.442 fixed-point
+  decoder, bit-exact against the TS 26.444 decoder sequences (MODE1, the bandwidth extensions, MODE2
+  and AMR-WB IO), reading both RTP payload formats of TS 26.445 Annex A (compact and header-full) and
+  the EVS fmtp. EVS is decode-only: an EVS to EVS call relays unchanged, and recordings, `record_call`
+  and WS tees decode it, while anything that needs an EVS encoder (transcode, echo, `play_media`, WS
+  takeover, conference seats) is refused with a reason. The engine does not offer EVS yet.
+
 ## [1.0.0] — 2026-12-01
 
 siphon-rtp is no longer experimental. The release candidate ran a 4 hour soak with 100 concurrent
