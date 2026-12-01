@@ -7,6 +7,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Removing an `--ice-full` endpoint no longer leaves its forward-only mark behind.** The userspace
+  datapath records which endpoints a full ICE agent owns (so its own responder stays quiet there), and
+  `remove_endpoint` cleared every other per-endpoint ICE map but not that one. Endpoint ids are never
+  reused, so it was one entry per ICE call for the life of the process. The XDP backend already
+  cleared its equivalent.
+
 ## [1.0.1] — 2026-12-01
 
 The SIPREC fork records each tapped party as its own stream. EVS decode below is an opt-in build feature; no released binary or image enables it.
