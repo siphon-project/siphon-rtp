@@ -175,9 +175,11 @@ impl DtlsCall {
     /// Seal `plain` as A and send it to the engine, retrying across the window between A finishing its
     /// handshake and the engine installing its leg, until `to` receives something.
     async fn a_sends(&mut self, plain: &[u8], to_video: bool) -> Option<Vec<u8>> {
+        // Sealed once and resent: sealing the same packet again would reuse its SRTP index (RFC 3711
+        // §9.1), which the sender refuses.
+        let mut sealed = Vec::new();
+        self.a_leg.protect(plain, &mut sealed).expect("protect");
         for _ in 0..25 {
-            let mut sealed = Vec::new();
-            self.a_leg.protect(plain, &mut sealed).expect("protect");
             self.a
                 .send_to(&sealed, self.engine_near)
                 .await
@@ -462,9 +464,10 @@ async fn an_unbundled_dtls_caller_runs_a_second_association_on_the_video_endpoin
     .await;
     let from_a = video_packet(1);
     let mut at_b = None;
+    // Sealed once and resent (RFC 3711 §9.1: the same packet sealed again reuses its index).
+    let mut sealed = Vec::new();
+    video_leg.protect(&from_a, &mut sealed).expect("protect");
     for _ in 0..25 {
-        let mut sealed = Vec::new();
-        video_leg.protect(&from_a, &mut sealed).expect("protect");
         a_video
             .send_to(&sealed, video.remote_rtp)
             .await
@@ -667,9 +670,10 @@ async fn dtls_video_whose_audio_dtls_passes_through_is_declined_with_the_reason(
 }
 
 #[tokio::test]
-async fn a_dtls_caller_toward_an_sdes_callee_is_refused_as_audio_is() {
-    // Audio refuses the posture at the offer, so no video of it is ever negotiated: two keying
-    // mechanisms need a transcrypt, which is not carried.
+async fn a_dtls_callers_video_toward_an_sdes_callee_is_declined_while_its_audio_is_carried() {
+    // The audio of a DTLS caller toward an SDES callee is transcrypted by the DTLS bridge. The video
+    // is not: it would need the same re-keying on the video endpoints, so it is declined with the
+    // reason rather than relayed under either keying alone.
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let (_a, a_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
     let caller = DtlsCertificate::generate().expect("cert");
@@ -687,10 +691,20 @@ async fn a_dtls_caller_toward_an_sdes_callee_is_refused_as_audio_is() {
             },
         )
         .await;
-    let CmdResult::Error { reason } = offered else {
+    let CmdResult::Ok {
+        video_declined,
+        sdp: Some(toward_b),
+        ..
+    } = offered
+    else {
         panic!("{offered:?}");
     };
-    assert!(reason.contains("secure-offerer-unsupported"), "{reason}");
+    let reason = video_declined.expect("the video is declined");
+    assert!(reason.contains("transcrypt"), "{reason}");
+    assert!(
+        !toward_b.contains("m=video") || toward_b.contains("m=video 0 "),
+        "B is offered no live video: {toward_b}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

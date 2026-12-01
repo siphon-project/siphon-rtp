@@ -76,9 +76,9 @@ behind the same dispatcher will reject these, so gate them on the node type:
 | `checkpoint` | `checkpoint` | HA snapshot; the opaque blob comes back under `snapshot`. |
 | `restore` | `restore` | Rebuild a checkpointed call on a standby. Same limits as native: passthrough, SDES-SRTP bridge, plaintext transcode, and secure transcode calls (WebSocket-bridged restore still unsupported). |
 
-`answer_local` and `offer_far` (an announcement in early media, then the callee) have no NG
-spelling: NG has no verb for the engine answering a caller itself, so a call can only be grown
-toward a far party over the [native JSON front-end](json.md#session-lifecycle).
+`answer_local`, `offer_local` and `offer_far` (an announcement in early media, then the callee) have
+no NG spelling: NG has no verb for the engine answering or offering to a caller itself, so a call can
+only be grown toward a far party over the [native JSON front-end](json.md#session-lifecycle).
 
 ## Codec directives
 
@@ -114,7 +114,7 @@ The rest of the rtpengine flag surface the parser maps:
 
 | Key | Meaning |
 |---|---|
-| `transport-protocol` | Far-leg transport (`RTP/AVP`, `RTP/SAVP`, `UDP/TLS/RTP/SAVPF`, ...). |
+| `transport-protocol` | Far-leg transport (`RTP/AVP`, `RTP/SAVP`, `UDP/TLS/RTP/SAVPF`, ...). A DTLS-SRTP caller (`UDP/TLS/RTP/SAVPF`) with `RTP/SAVP` here is terminated and the callee keyed with the engine's own SDES key; with `UDP/TLS/RTP/SAVPF` it is refused (`secure-offerer-unsupported`). An SDES-SRTP caller (`RTP/SAVP`) with `UDP/TLS/RTP/SAVPF` here is carried the other way: the engine answers the caller's key with its own and terminates the callee's DTLS. |
 | `ICE` | `remove` \| `force` \| `force-relay`. |
 | `DTLS` | `passive` \| `active` \| `off`. |
 | `replace` | SDP rewrite list, e.g. `origin`. |

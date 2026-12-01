@@ -1,12 +1,12 @@
 //! The `answer_local` verb: the engine answers a single-leg offer itself (IVR, echo, announcement).
 
+use super::LegBind;
 use siphon_rtp_codec::factory::{self, CodecSpec};
 use siphon_rtp_datapath::{AddressFamily, Datapath, IceAgentMode, IceConfig, SourceFilter};
 use siphon_rtp_dtls::{DtlsRole, Fingerprint as DtlsFingerprint};
 use siphon_rtp_proto::{CmdResult, ProfileFlags};
 use siphon_rtp_srtp::leg::SecureLeg;
 use siphon_rtp_srtp::sdes::CryptoAttribute;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::dtls_bridge::DtlsCallPlan;
@@ -14,15 +14,18 @@ use crate::ice;
 use crate::media_pipeline::MediaControl;
 use crate::sdp::{self, EngineMedia, IceRewrite, ImageRewrite, SecurityAdvertisement, TextRewrite};
 
+use super::local_origin::LocalOrigin;
 use super::negotiate::{
     bridge_source_filter, filter_component, ice_directive, ice_tie_breaker, parse_codec_flags,
     peer_ice_credentials, resolve_rtcp_mux, IceDirective,
 };
 use super::takeover::{ws_takeover_media_address, WsBridgeProcessing, WsBridgeSetup};
 use super::{
-    boxed_error_result, error_result, ok_sdp, unknown_call, Call, CallerMediaLeg, ClientId, Engine,
-    Leg, PipelineKind, PromoteMode, PromotionReason,
+    boxed_error_result, error_result, ok_sdp, unknown_call, ClientId, Engine, Leg, PipelineKind,
+    PromoteMode, PromotionReason,
 };
+
+mod ice_lite;
 
 /// What bridging a single-leg answer to a WebSocket server reads: the negotiated codec and SDP,
 /// the caller's keying and ICE, and the endpoint the answer advertised.
@@ -44,19 +47,40 @@ struct SingleLegDtls<'a> {
     peer_setup: Option<sdp::Setup>,
 }
 
-struct LocalTakeover<'a> {
-    call_id: &'a str,
-    ws_uri: String,
-    chosen: CodecSpec,
-    offerer_security: &'a WsTakeoverSecurity,
-    near_local_crypto: Option<CryptoAttribute>,
-    ice_config: Option<IceConfig>,
-    info: &'a sdp::MediaInfo,
-    profile: &'a ProfileFlags,
-    near_rtp: siphon_rtp_datapath::Endpoint,
-    peer_ice: &'a Option<ice::IceCredentials>,
-    ice_candidates: &'a [siphon_rtp_ice::Candidate],
-    answer_sdp: String,
+pub(super) use super::local_call::{LocalCallSpec, LocalPeer};
+
+/// What arms the RFC 8445 agent of a single-leg call.
+pub(super) struct IceArming<'a> {
+    /// The engine's own credentials.
+    pub(super) config: IceConfig,
+    /// The peer's credentials; without them no agent can run.
+    pub(super) peer: Option<&'a ice::IceCredentials>,
+    /// The peer's candidates.
+    pub(super) remote_candidates: &'a [siphon_rtp_ice::Candidate],
+    /// The candidates the engine advertised.
+    pub(super) local_candidates: &'a [siphon_rtp_ice::Candidate],
+    /// The engine's ICE role. RFC 8445 §6.1.1: the offerer controls, and so does a full agent facing
+    /// a lite one.
+    pub(super) controlling: bool,
+}
+
+pub(super) struct LocalTakeover<'a> {
+    pub(super) call_id: &'a str,
+    pub(super) ws_uri: String,
+    pub(super) chosen: CodecSpec,
+    pub(super) offerer_security: &'a WsTakeoverSecurity,
+    pub(super) near_local_crypto: Option<CryptoAttribute>,
+    pub(super) ice_config: Option<IceConfig>,
+    pub(super) info: &'a sdp::MediaInfo,
+    pub(super) profile: &'a ProfileFlags,
+    pub(super) near_rtp: siphon_rtp_datapath::Endpoint,
+    pub(super) peer_ice: &'a Option<ice::IceCredentials>,
+    pub(super) ice_candidates: &'a [siphon_rtp_ice::Candidate],
+    pub(super) answer_sdp: String,
+    /// The engine's ICE role on the takeover leg (RFC 8445 §6.1.1).
+    pub(super) controlling: bool,
+    /// The creation of the call this takeover was begun on ([`Call::instance`]).
+    pub(super) instance: u64,
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
@@ -149,7 +173,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// The candidates and agent configuration of a single-leg answer that runs ICE, none without
     /// credentials. Neither a single-leg local answer nor a conference seat relays text or fax.
-    async fn gather_local_ice(
+    pub(super) async fn gather_local_ice(
         &self,
         credentials: Option<&ice::IceCredentials>,
         (near_rtp, near_rtcp, near_advertised): (
@@ -217,129 +241,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
     }
 
-    /// Record the half-built call before selecting the codec, so the reject path exercises the same
-    /// teardown as a live call (frees the ports + releases the client quota). `to_tag: None` — there
-    /// is no far leg. `near_codec` is set to the chosen codec below, right before promotion.
-    #[allow(clippy::too_many_arguments)]
-    fn register_local_call(
-        &self,
-        client: ClientId,
-        call_id: &str,
-        from_tag: String,
-        near_rtp: siphon_rtp_datapath::Endpoint,
-        near_rtcp: Option<siphon_rtp_datapath::Endpoint>,
-        near_advertised: std::net::IpAddr,
-        info: &sdp::MediaInfo,
-        profile: &ProfileFlags,
-    ) {
-        self.calls.insert(
-            call_id.to_string(),
-            Call {
-                owner: client,
-                created_tick: self.datapath.now_ticks(),
-                // This command *is* the answer: the caller is already in a live dialog and starts
-                // sending one round trip later, so there is no setup phase to spare it from the
-                // dead-path ceiling.
-                anchored_before_answer: false,
-                started_at_unix_ms: super::unix_time_ms(),
-                near_media_started_at_unix_ms: None,
-                far_media_started_at_unix_ms: None,
-                ice: None,
-                // A single-leg local answer mints no ICE of its own, so there is no pair to keep
-                // consent on either side.
-                near_remote_ice: None,
-                far_remote_ice: None,
-                near_remote_candidates: Vec::new(),
-                near_peer_is_lite: false,
-                far_local_candidates: Vec::new(),
-                near_local_candidates: Vec::new(),
-                // No far leg to take ICE off.
-                far_ice_removed: false,
-                from_tag,
-                to_tag: None,
-                near: Leg {
-                    rtp: near_rtp,
-                    rtcp: near_rtcp,
-                    remote_rtp: Some(info.remote_rtp),
-                    remote_rtcp: Some(info.remote_rtcp),
-                    advertised_ip: near_advertised,
-                    // A single-leg local answer relays no text stream.
-                    text: None,
-                    text_remote_rtp: None,
-                    // Neither a single-leg local answer nor a conference seat relays fax.
-                    image: None,
-                    image_remote: None,
-                    floor: None,
-                    floor_remote: None,
-                    floor_format: siphon_rtp_proto::ControlFormat::Mcptt,
-                    video: None,
-                },
-                // No B-facing leg, and never will be: this verb *is* the answer (see the allocation
-                // comment above). `answer` refuses to run on such a call rather than inventing one.
-                far: None,
-                caller_media_leg: CallerMediaLeg::Near,
-                far_local_crypto: None,
-                far_remote_crypto: None,
-                far_dtls: false,
-                far_dtls_role: None,
-                far_downgraded_to_plain: false,
-                far_rtcp_fallback: false,
-                // Recorded for symmetry; a single-leg call never reaches `answer`.
-                near_secure: info.secure,
-                // A single-leg call's keying lives on the takeover leg, not on the two-party pair.
-                near_local_crypto: None,
-                near_remote_crypto: None,
-                near_dtls: None,
-                near_codec: None,
-                // A single-leg local answer never reaches `answer`, so the offered set is unused.
-                near_offered_codecs: Vec::new(),
-                near_codec_withheld: false,
-                far_codec: None,
-                // The caller's own direction. A single-leg call has no second party, so the far default
-                // never contributes — `legs_expected_to_send` only walks a far leg that exists.
-                near_direction: info.direction,
-                far_direction: sdp::MediaDirection::default(),
-                // Settled with the codec below, like `near_codec`.
-                near_telephone_event: None,
-                near_offered_telephone_events: info.telephone_events(),
-                far_telephone_event: None,
-                pipeline: PipelineKind::Passthrough,
-                // Refused above: a locally answered call synthesizes its own audio, so it can never
-                // be a fax relay.
-                fax_passthrough: false,
-                near_sip_call_id: profile.sip_call_id.clone(),
-                far_sip_call_id: None,
-                caller_source_posture: super::negotiate::SourcePosture::from_profile(profile),
-                near_secure_key: None,
-                relay_flows: Vec::new(),
-                promotion_reasons: HashSet::new(),
-                offer_received_from: profile.received_from,
-                // No far party, so no far hint and no re-offer from one.
-                far_received_from: None,
-                pending_far_reoffer: None,
-                // Set below once the answered codec is known (a single-leg local answer negotiates CN
-                // at the chosen codec's clock rate); left `None` for the reject path.
-                comfort_noise_payload_type: None,
-                text_t140_payload_type: None,
-                text_red_payload_type: None,
-                // A single-leg local answer negotiates no text stream.
-                text_relay_flows: Vec::new(),
-                text_promotion_reasons: HashSet::new(),
-                text_events: false,
-                text_secure: false,
-                near_text_remote_crypto: None,
-                far_text_local_crypto: None,
-                near_text_local_crypto: None,
-                // Set once the local answer is complete (see the end of `answer_local`).
-                video: super::call_video::CallVideo::default(),
-                local_answer: None,
-                seat: None,
-                seating: false,
-            },
-        );
-        self.index_new_call(call_id, client);
-    }
-
     /// WebSocket bridge (mod_audio_stream / voice-AI) on a single-leg answer — the same
     /// `ProfileFlags::ws_uri` takeover `offer` honours, and the shape the voice-AI feature actually
     /// wants: "the AI answers the call". `answer_local` already means *the engine is the far side*,
@@ -355,7 +256,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// A dial failure fails the command: returning `ok` while the requested bridge is not up would
     /// connect a caller to nothing and give the controller no way to notice, so it is torn down and
     /// reported exactly like `no-encodable-codec` (the controller renders a real SIP failure).
-    async fn answer_local_takeover(&self, takeover: LocalTakeover<'_>) -> CmdResult {
+    pub(super) async fn answer_local_takeover(&self, takeover: LocalTakeover<'_>) -> CmdResult {
         let LocalTakeover {
             call_id,
             ws_uri,
@@ -369,12 +270,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             peer_ice,
             ice_candidates,
             answer_sdp,
+            controlling,
+            instance,
         } = takeover;
         // Record the negotiated ingress codec + the takeover pipeline before the bridge is built.
         // `far_codec` stays `None`: the WS server is the far side and it speaks L16, not an RTP
         // codec — a `far_codec` here would claim a far RTP party that does not exist (`offer`'s WS
         // arm records the same shape).
-        if let Some(mut call) = self.calls.get_mut(call_id) {
+        if let Some(mut call) = self
+            .calls
+            .get_mut(call_id)
+            .filter(|call| call.instance == instance)
+        {
             call.near_codec = Some(chosen.clone());
             call.pipeline = PipelineKind::Ws;
         }
@@ -389,7 +296,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // Key direction (RFC 4568 / `SecureLeg::new`): encrypt egress with the key this
                 // answer advertised, decrypt ingress with the key the offer carried.
                 let Some(local) = near_local_crypto else {
-                    self.teardown_call(call_id).await;
+                    self.teardown_call_instance(call_id, Some(instance)).await;
                     return error_result(
                         "ws bridge",
                         &"ws-takeover-unkeyable: no engine SDES key was minted (internal)",
@@ -416,6 +323,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         } else {
             bridge_source_filter(profile, a_media)
         };
+        // The dial is the one long await of the setup, and the call-id can be deleted and created
+        // again meanwhile. Dialled here, ahead of the setup, so that what comes back from it is
+        // checked against the creation of the call this takeover began on: a failed dial then ends
+        // only that call, and a successful one for a call that is gone is dropped unused.
+        let socket = match self.dial_ws(call_id, &ws_uri).await {
+            Ok(socket) => socket,
+            Err(reason) => {
+                self.teardown_call_instance(call_id, Some(instance)).await;
+                return error_result("ws bridge", &reason);
+            }
+        };
+        if !self
+            .calls
+            .get(call_id)
+            .is_some_and(|call| call.instance == instance)
+        {
+            return error_result("ws bridge", &super::takeover::SUPERSEDED_DIAL);
+        }
         if let Err(reason) = self
             .setup_ws_bridge(WsBridgeSetup {
                 call_id,
@@ -431,14 +356,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // yet) — so there is nothing for a detach to put back either.
                 egress: None,
                 takeover: None,
-                socket: None,
+                socket: Some(socket),
             })
             .await
         {
-            self.teardown_call(call_id).await;
+            self.teardown_call_instance(call_id, Some(instance)).await;
             return error_result("ws bridge", &reason);
         }
-        // Arm the full RFC 8445 agent on the takeover endpoint. `ForwardOnly`: the agent owns
+        // Arm ICE on the takeover endpoint: the ice-lite responder without `--ice-full` (see
+        // `ice_lite.rs`), else the full RFC 8445 agent. `ForwardOnly`: the agent owns
         // request handling (the §7.3.1.1 role conflict, §7.3.1.3 peer-reflexive discovery and
         // §7.3.1.5 nomination all need state the datapath does not have), so the datapath answers
         // nothing here. Done after the bridge is registered so a selection always finds its route.
@@ -446,15 +372,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             if !self.arm_single_leg_ice(
                 call_id,
                 near_rtp,
-                config,
-                peer_ice.as_ref(),
-                info,
-                ice_candidates,
+                IceArming {
+                    config,
+                    peer: peer_ice.as_ref(),
+                    remote_candidates: &info.candidates,
+                    local_candidates: ice_candidates,
+                    controlling,
+                },
             ) {
-                self.teardown_call(call_id).await;
+                self.teardown_call_instance(call_id, Some(instance)).await;
                 return error_result(
                     "ws bridge",
-                    &"ws-takeover-ice-unsupported: no ICE agent available (internal)",
+                    &"ws-takeover-ice-unsupported: ICE could not be armed on the takeover leg (internal)",
                 );
             }
         }
@@ -481,7 +410,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 peer_setup: *peer_setup,
             };
             if !self.register_single_leg_dtls(dtls, target) {
-                self.teardown_call(call_id).await;
+                self.teardown_call_instance(call_id, Some(instance)).await;
                 return error_result(
                     "ws bridge",
                     &"ws-takeover-unkeyable: engine has no DTLS certificate",
@@ -515,17 +444,26 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Arm the full RFC 8445 agent on a single-leg call's one endpoint (`ForwardOnly`: the agent owns
     /// request handling — the §7.3.1.1 role conflict, §7.3.1.3 peer-reflexive discovery and §7.3.1.5
     /// nomination all need state the datapath does not have — so the datapath answers nothing).
-    /// Returns `false` when no agent is running or the offer carried no credentials, both of which
-    /// the callers check before anything is allocated.
+    /// Without `--ice-full` the leg is the ice-lite responder's instead. Returns `false` when the
+    /// full agent has no credentials to run on, which the callers check before anything is
+    /// allocated.
     fn arm_single_leg_ice(
         &self,
         call_id: &str,
         near_rtp: siphon_rtp_datapath::Endpoint,
-        config: IceConfig,
-        peer: Option<&ice::IceCredentials>,
-        info: &sdp::MediaInfo,
-        candidates: &[siphon_rtp_ice::Candidate],
+        arming: IceArming<'_>,
     ) -> bool {
+        // Without `--ice-full` the leg is the ice-lite responder's (`ice_lite.rs`).
+        if self.ice_agents.is_none() {
+            return self.arm_single_leg_ice_lite(call_id, near_rtp, arming);
+        }
+        let IceArming {
+            config,
+            peer,
+            remote_candidates,
+            controlling,
+            local_candidates,
+        } = arming;
         let (Some(agents), Some(peer)) = (self.ice_agents.clone(), peer) else {
             return false;
         };
@@ -535,13 +473,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 config.local_pwd.clone(),
             ),
             siphon_rtp_ice::agent::Credentials::new(peer.ufrag.clone(), peer.pwd.clone()),
-            // RFC 8445 §6.1.1: the offerer controls — unless it is a lite agent, which never can.
-            info.ice_lite,
+            controlling,
             ice_tie_breaker(),
         )
         .with_candidates(
-            filter_component(candidates, 1),
-            filter_component(&info.candidates, 1),
+            filter_component(local_candidates, 1),
+            filter_component(remote_candidates, 1),
         );
         self.datapath.set_ice_agent(
             near_rtp.id,
@@ -549,7 +486,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             IceAgentMode::ForwardOnly,
             agents.events(),
         );
-        agents.register(near_rtp.id, call_id, near_rtp.local_addr, agent_config, 0);
+        let session = self.datapath.ice_generation(near_rtp.id);
+        agents.register(
+            near_rtp.id,
+            call_id,
+            near_rtp.local_addr,
+            agent_config,
+            0,
+            session,
+        );
         true
     }
 
@@ -588,7 +533,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // RFC 8445 §12: key the pair ICE chose, but only when an agent is actually running —
                 // otherwise no selection is coming and the handshake would hang.
                 gate_on_ice: dtls.gate_on_ice,
-                ice_validated: None,
+                // An ice-lite leg keys the source its check validated (RFC 8445 §12.1.1); a full
+                // agent re-points the bridge itself, through `set_ice_selected`.
+                ice_validated: self.lite_validated_source(dtls.near_rtp.id, dtls.gate_on_ice),
                 plain_rtcp: None,
             },
             target,
@@ -707,10 +654,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     ///
     /// A secure caller is terminated on whichever of the two carries the call: SDES keyed at answer
     /// time, DTLS-SRTP by a handshake in front of the endpoint. An ICE caller runs the full agent on
-    /// its leg when the engine runs agents (`--ice-full`), and the media goes to the pair it selects
-    /// (RFC 8445 §12); with no agent the answer declines ICE (RFC 8839 §5.1). A takeover on an ICE
-    /// caller has no such fallback, since the bridge cannot follow a selection nobody makes, and is
-    /// refused instead.
+    /// its leg when the engine runs agents (`--ice-full`), and the ice-lite responder otherwise; the
+    /// media goes to the pair that is selected or the source the nominating check validated (RFC 8445
+    /// §12). An offer that carries no ICE credentials to serve is declined on a local leg (RFC 8839
+    /// §5.1) and refused on a takeover leg.
     pub(super) async fn answer_local(
         &self,
         client: ClientId,
@@ -788,38 +735,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Some(IceDirective::Remove) => false,
             None => info.is_ice(),
         };
-        // A takeover leg runs ICE only as a **full** RFC 8445 agent. The ice-lite responder adopts the
-        // validated source into the datapath's own latch, which gates a `Forward` rule — and a
-        // takeover leg is `Redirect`, so that gate never runs and the bridge's egress would keep going
-        // to the signalled `c=`. Rather than ship a leg that is open at layer 2 and deaf at layer 4,
-        // refuse: the controller learns it before it commits to the dialog.
+        // ICE on a single-leg call is served by the full agent under `--ice-full` and by the
+        // ice-lite responder otherwise (`ice_lite.rs`); an offer neither can serve is declined on a
+        // local leg and refused on a takeover leg.
         let peer_ice = peer_ice_credentials(&info);
-        // Whether a full agent can run on the leg: the engine runs agents, and the offer carries
-        // credentials and candidates for it to check against.
-        let agent_possible =
-            self.ice_agents.is_some() && peer_ice.is_some() && !info.candidates.is_empty();
-        // A local leg (IVR / announcement / echo / voicemail) runs the agent when it can, exactly as a
-        // takeover leg does. When it cannot, it declines ICE in its answer (RFC 8839 §5.1: an answer
-        // without ICE attributes means ICE is not used) and runs on the signalled address — which is
-        // how a SIP phone that attaches candidates to plain RTP keeps working on an engine without
-        // `--ice-full`. It used to echo the offerer's own credentials back and run nothing.
-        let want_ice = offered_ice && (takeover || agent_possible);
-        if want_ice {
-            if self.ice_agents.is_none() {
-                return CmdResult::Error {
-                    reason: "ws-takeover-ice-unsupported: an ICE offerer needs the full RFC 8445 \
-                             agent for a WebSocket takeover (start the engine with --ice-full)"
-                        .to_string(),
-                };
-            }
-            if peer_ice.is_none() || info.candidates.is_empty() {
-                return CmdResult::Error {
-                    reason: "ws-takeover-ice-unsupported: the ICE offer carries no usable \
-                             credentials or candidates, so no agent can run on the takeover leg"
-                        .to_string(),
-                };
-            }
-        }
+        let want_ice = match self.single_leg_ice_wanted(takeover, offered_ice, &peer_ice, &info) {
+            Ok(wanted) => wanted,
+            Err(reason) => return CmdResult::Error { reason },
+        };
 
         // The caller's video, decided before anything is bound so a refusal has no side effect.
         let plain_caller =
@@ -844,8 +767,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // second slot has no leg to select here and is ignored.
         let (near_interface, _) = self.interfaces.resolve_direction(&profile.direction);
         let (near_bind, near_advertised_override) = Self::leg_binding(near_interface, near_family);
+        let near_leg = LegBind::new(near_bind, near_advertised_override);
         let near_endpoints = match self
-            .alloc_endpoints(near_per_leg, near_family, near_bind)
+            .alloc_endpoints(near_per_leg, near_family, near_leg)
             .await
         {
             Ok(endpoints) => endpoints,
@@ -857,11 +781,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let mut endpoints: Vec<_> = near_endpoints.to_vec();
         // The MCPTT floor stream, if the offer carries one: terminated on an endpoint of its own.
         let local_floor = self
-            .anchor_local_floor(sdp, profile, near_family, near_bind, &mut endpoints)
+            .anchor_local_floor(sdp, profile, near_family, near_leg, &mut endpoints)
             .await;
         // The caller's video, on endpoints of its own; a bind failure declines it and says why.
         let (anchored_video, video_declined) = self
-            .bind_local_video(local_video, near_rtp.local_addr.ip(), &mut endpoints)
+            .bind_local_video(
+                local_video,
+                near_rtp.local_addr.ip(),
+                near_advertised,
+                &mut endpoints,
+            )
             .await;
 
         // The answer goes back to the offerer and advertises the leg it was allocated for — the socket
@@ -910,6 +839,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let ice_rewrite = local_ice_rewrite(
             ice_credentials.as_ref(),
             &ice_candidates,
+            self.advertises_lite(),
             ice_mismatch,
             &info,
         );
@@ -948,11 +878,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .as_ref()
                 .map(|(leg, _)| leg.engine_media(near_advertised)),
         );
-        // rtpengine `replace: [origin]`: hide the originator's real IP behind the engine's advertised
-        // address (topology hiding).
-        if profile.replace.iter().any(|field| field == "origin") {
-            rewritten.sdp = sdp::rewrite_origin(&rewritten.sdp, engine.advertised_ip);
-        }
+        // RFC 4566 §5.2, RFC 3264 §8: the engine's own `o=`, continuing the last description the
+        // controller received (`commit_local_description`); `replace: [origin]` is redundant here.
+        let previous_origin = self.last_local_origin(call_id, replacing);
+        rewritten.sdp =
+            LocalOrigin::following(previous_origin).apply(&rewritten.sdp, engine.advertised_ip);
 
         // Only now, with the replacement's ports bound and every validation passed, is the call it
         // replaces torn down: a re-answer that fails above leaves the caller's live media alone.
@@ -961,16 +891,21 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return *refusal;
         }
         let floor_channel_tag = from_tag.clone();
-        self.register_local_call(
+        self.register_local_call(LocalCallSpec {
             client,
             call_id,
             from_tag,
             near_rtp,
             near_rtcp,
             near_advertised,
-            &info,
+            peer: LocalPeer::signalled(&info),
             profile,
-        );
+            // This command *is* the answer: the caller is already in a live dialog and starts
+            // sending one round trip later, so there is no setup phase to spare it from the
+            // dead-path ceiling.
+            anchored_before_answer: false,
+            origin: previous_origin,
+        });
         // The re-answer of an intercepted dialog: the interception is the replacement's now, and is
         // tapped onto its pipeline once that is up. A withdrawal that arrived while the old call was
         // going away ends it here. Anything that fails after this ends the call, and with it the
@@ -1050,6 +985,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     peer_ice: &peer_ice,
                     ice_candidates: &ice_candidates,
                     answer_sdp,
+                    // RFC 8445 §6.1.1: the answerer controls only a lite offerer.
+                    controlling: info.ice_lite,
+                    instance: self.calls.get(call_id).map_or(0, |call| call.instance),
                 })
                 .await;
             if matches!(result, CmdResult::Ok { .. }) {
@@ -1072,60 +1010,27 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Err(refusal) => return *refusal,
         };
 
-        // Engage the transcoder now (single-leg, no far side). After this answer the offerer sends the
-        // chosen codec, so set `near_codec = chosen` *before* promoting: `promote_to_processing`'s
-        // single-leg branch (far_codec == None) uses `near_codec` for both decode and encode, yielding
-        // a processing pipeline that decodes the caller's chosen codec and re-encodes prompt/echo PCM
-        // back into it. The negotiated CN payload type rides along so the promote wires comfort-idle.
-        if let Some(mut call) = self.calls.get_mut(call_id) {
-            call.near_codec = Some(chosen.clone());
-            call.comfort_noise_payload_type = comfort_noise_payload_type;
-            if ice_config.is_some() {
-                call.caller_source_posture = super::negotiate::SourcePosture::Ice;
-            }
-        }
-        if let Err(reason) = self
-            .hold_in_userspace(call_id, PromotionReason::MediaOp, PromoteMode::Processing)
-            .await
-        {
-            self.teardown_call(call_id).await;
-            return error_result("answer_local: engage transcoder", &reason);
-        }
-        // Record the chosen egress codec + the promoted pipeline for observability. Promotion already
-        // set `pipeline = Media`; `far_codec` mirrors `near_codec` for a single-leg IVR (encode == the
-        // codec the caller will send).
-        if let Some(mut call) = self.calls.get_mut(call_id) {
-            call.far_codec = Some(chosen);
-            call.pipeline = PipelineKind::Media;
-            // Kept so `offer_far` can grow the call into a relay behind this very answer.
-            call.keep_local_answer(sdp, &answer_sdp);
-        }
-        self.withhold_egress_unless_received(call_id, info.direction);
-
-        let ice_running = ice_config.is_some();
-        if let Some(config) = ice_config {
-            if !self.arm_single_leg_ice(
-                call_id,
-                near_rtp,
-                config,
-                peer_ice.as_ref(),
-                &info,
-                &ice_candidates,
-            ) {
-                self.teardown_call(call_id).await;
-                return error_result("answer_local", &"ice-unsupported: no ICE agent (internal)");
-            }
-        }
         if let Some(refusal) = self
-            .key_local_pipeline(
+            .engage_local_pipeline(
                 call_id,
-                &offerer_security,
-                near_local_crypto,
-                LocalLeg {
-                    near_rtp,
+                LocalEngage {
+                    chosen,
+                    comfort_noise_payload_type,
+                    offerer_security: &offerer_security,
+                    near_local_crypto,
+                    ice: ice_config.map(|config| IceArming {
+                        config,
+                        peer: peer_ice.as_ref(),
+                        remote_candidates: &info.candidates,
+                        local_candidates: &ice_candidates,
+                        // RFC 8445 §6.1.1: the answerer controls only a lite offerer.
+                        controlling: info.ice_lite,
+                    }),
                     info: &info,
                     profile,
-                    ice_running,
+                    near_rtp,
+                    kept_offer: sdp,
+                    kept_answer: &answer_sdp,
                 },
             )
             .await
@@ -1136,6 +1041,102 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // The pipeline is up and keyed: put a carried interception's taps on it.
         self.carry_x3_across_answer(call_id).await;
         super::call_video::with_video_declined(ok_sdp(answer_sdp, None), video_declined)
+    }
+}
+
+/// What [`Engine::engage_local_pipeline`] puts a single-leg call on the engine's own media pipeline
+/// from.
+pub(super) struct LocalEngage<'a> {
+    pub(super) chosen: CodecSpec,
+    pub(super) comfort_noise_payload_type: Option<u8>,
+    pub(super) offerer_security: &'a WsTakeoverSecurity,
+    pub(super) near_local_crypto: Option<CryptoAttribute>,
+    /// The agent to arm, when the leg runs ICE.
+    pub(super) ice: Option<IceArming<'a>>,
+    pub(super) info: &'a sdp::MediaInfo,
+    pub(super) profile: &'a ProfileFlags,
+    pub(super) near_rtp: siphon_rtp_datapath::Endpoint,
+    /// The caller's SDP and the engine's, kept for `offer_far` to grow the call from.
+    pub(super) kept_offer: &'a str,
+    pub(super) kept_answer: &'a str,
+}
+
+impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Put a registered single-leg call, whose codec is settled and whose keying and ICE are known,
+    /// on the engine's own pipeline: the transcoder, the ICE agent and the SRTP or DTLS keying of the
+    /// caller. Shared by `answer_local` (the answer it just wrote) and `offer_local` (the caller's
+    /// answer to the engine's offer), so the two end in the same call. `Some` is the refusal, and the
+    /// call has been torn down.
+    pub(super) async fn engage_local_pipeline(
+        &self,
+        call_id: &str,
+        engage: LocalEngage<'_>,
+    ) -> Option<CmdResult> {
+        let LocalEngage {
+            chosen,
+            comfort_noise_payload_type,
+            offerer_security,
+            near_local_crypto,
+            ice,
+            info,
+            profile,
+            near_rtp,
+            kept_offer,
+            kept_answer,
+        } = engage;
+        let ice_running = ice.is_some();
+        // Engage the transcoder now (single-leg, no far side). After this answer the offerer sends the
+        // chosen codec, so set `near_codec = chosen` *before* promoting: `promote_to_processing`'s
+        // single-leg branch (far_codec == None) uses `near_codec` for both decode and encode, yielding
+        // a processing pipeline that decodes the caller's chosen codec and re-encodes prompt/echo PCM
+        // back into it. The negotiated CN payload type rides along so the promote wires comfort-idle.
+        if let Some(mut call) = self.calls.get_mut(call_id) {
+            call.near_codec = Some(chosen.clone());
+            call.comfort_noise_payload_type = comfort_noise_payload_type;
+            if ice_running {
+                call.caller_source_posture = super::negotiate::SourcePosture::Ice;
+            }
+        }
+        if let Err(reason) = self
+            .hold_in_userspace(call_id, PromotionReason::MediaOp, PromoteMode::Processing)
+            .await
+        {
+            self.teardown_call(call_id).await;
+            return Some(error_result("answer_local: engage transcoder", &reason));
+        }
+        // Record the chosen egress codec + the promoted pipeline for observability. Promotion already
+        // set `pipeline = Media`; `far_codec` mirrors `near_codec` for a single-leg IVR (encode == the
+        // codec the caller will send).
+        if let Some(mut call) = self.calls.get_mut(call_id) {
+            call.far_codec = Some(chosen);
+            call.pipeline = PipelineKind::Media;
+            // Kept so `offer_far` can grow the call into a relay behind this very answer.
+            call.keep_local_answer(kept_offer, kept_answer);
+        }
+        self.withhold_egress_unless_received(call_id, info.direction);
+
+        let ice_config_present = ice.is_some();
+        if let Some(arming) = ice {
+            if !self.arm_single_leg_ice(call_id, near_rtp, arming) {
+                self.teardown_call(call_id).await;
+                return Some(error_result(
+                    "answer_local",
+                    &"ice-unsupported: no ICE agent (internal)",
+                ));
+            }
+        }
+        self.key_local_pipeline(
+            call_id,
+            offerer_security,
+            near_local_crypto,
+            LocalLeg {
+                near_rtp,
+                info,
+                profile,
+                ice_running: ice_config_present,
+            },
+        )
+        .await
     }
 }
 
@@ -1282,11 +1283,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 fn local_ice_rewrite<'a>(
     credentials: Option<&'a ice::IceCredentials>,
     candidates: &'a [siphon_rtp_ice::Candidate],
+    lite: bool,
     ice_mismatch: bool,
     info: &sdp::MediaInfo,
 ) -> IceRewrite<'a> {
     match credentials {
         Some(credentials) => IceRewrite::Reoriginate(sdp::IceAdvertisement {
+            lite,
             ufrag: credentials.ufrag.as_str(),
             pwd: credentials.pwd.as_str(),
             candidates,

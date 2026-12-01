@@ -13,7 +13,9 @@
 //! - [`FlowAction::Redirect`] pushes the datagram onto the [`RxPacket`] stream for a userspace
 //!   actor (the SRTP/decode/WS slow path).
 //! - [`FlowAction::Drop`] discards it (e.g. a blocked or held leg).
-#![forbid(unsafe_code)]
+// Denied, not forbidden: the relay reactor's level-triggered epoll (`udp/epoll.rs`) has no safe
+// binding, and that one module opts back in with every unsafe call carrying its SAFETY argument.
+#![deny(unsafe_code)]
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -22,6 +24,7 @@ use bytes::Bytes;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 pub mod dscp;
+pub mod pktinfo;
 pub mod udp;
 mod udp_relay;
 
@@ -791,6 +794,46 @@ pub trait Datapath: Send + Sync {
     /// Default: no-op, for a backend with no ICE support at all.
     fn adopt_source(&self, _endpoint: EndpointId, _source: SocketAddr) {}
 
+    /// Adopt `source` on the strength of a nomination of PRIORITY `priority` that the engine
+    /// authenticated itself (an ice-lite leg's check answered before its answer, RFC 8445 §7.3.1.5).
+    /// It is recorded as the responder records one, so a delayed nomination of a lower priority from
+    /// another candidate does not move the path afterwards (§8.1.1), and a lower one than an
+    /// established nomination adopts nothing. Default: [`adopt_source`](Self::adopt_source), for a
+    /// backend that keeps no nomination state.
+    fn adopt_nominated_source(&self, endpoint: EndpointId, source: SocketAddr, _priority: u32) {
+        self.adopt_source(endpoint, source);
+    }
+
+    /// The endpoint's ICE session generation: it changes whenever the endpoint's responder
+    /// credentials do (an ICE restart, RFC 8445 §9.1.1.1, or the credentials being cleared), and
+    /// never repeats, so a pair selected under one session can be told from one selected under
+    /// another even if the credentials come back to what they were. `0` for a backend with no ICE
+    /// support, or an endpoint that never had any.
+    fn ice_generation(&self, _endpoint: EndpointId) -> u64 {
+        0
+    }
+
+    /// [`adopt_source`](Self::adopt_source) for a selection made under session `generation` (read
+    /// with [`ice_generation`](Self::ice_generation) when the agent was started), refused when the
+    /// endpoint has moved on to another session since. An agent's selection can sit in a queue
+    /// while a restart lands, and adopting it afterwards would put the old session's pair on the new
+    /// one. Returns whether the source was adopted.
+    ///
+    /// The default checks and adopts in two steps; a backend that can must make them one, as both of
+    /// ours do.
+    fn adopt_source_in_session(
+        &self,
+        endpoint: EndpointId,
+        source: SocketAddr,
+        generation: u64,
+    ) -> bool {
+        if self.ice_generation(endpoint) != generation {
+            return false;
+        }
+        self.adopt_source(endpoint, source);
+        true
+    }
+
     /// Follow the source ICE validates for `endpoint`: the push side of
     /// [`ice_validated_source`](Self::ice_validated_source), for a consumer that owns a leg's egress
     /// in userspace and has to aim it at the valid pair without polling. RFC 8445 §12.1.1: a lite
@@ -1133,6 +1176,37 @@ mod tests {
             panic!("a valid check must be answered");
         };
         assert_eq!(nomination, None, "PRIORITY alone is not a nomination");
+    }
+
+    #[test]
+    fn responder_ignores_a_use_candidate_spliced_after_message_integrity() {
+        // RFC 8489 §14.5: a captured plain consent check with USE-CANDIDATE and PRIORITY appended
+        // after MESSAGE-INTEGRITY still passes the HMAC, but must not nominate (RTPBleed class).
+        let config = responder_config();
+        let mut forged =
+            siphon_rtp_stun::MessageBuilder::new(siphon_rtp_stun::BINDING_REQUEST, &[4u8; 12])
+                .attribute(
+                    0x0006,
+                    format!("{}:peerUfrag", config.local_ufrag).as_bytes(),
+                )
+                .finish(Some(config.local_pwd.as_bytes()), false);
+        forged.extend_from_slice(&[0x00, 0x24, 0x00, 0x04, 0xFF, 0xFF, 0xFF, 0xFF]);
+        forged.extend_from_slice(&[0x00, 0x25, 0x00, 0x00]);
+        let length = (forged.len() - 20) as u16;
+        forged[2..4].copy_from_slice(&length.to_be_bytes());
+        assert!(siphon_rtp_stun::verify_message_integrity(
+            &forged,
+            config.local_pwd.as_bytes()
+        ));
+        let StunCheckOutcome::Respond { nomination, .. } =
+            respond_to_stun_check(&forged, &config, responder_peer())
+        else {
+            panic!("the authenticated part of the check is still answered");
+        };
+        assert_eq!(
+            nomination, None,
+            "unauthenticated USE-CANDIDATE nominates nothing"
+        );
     }
 
     #[test]

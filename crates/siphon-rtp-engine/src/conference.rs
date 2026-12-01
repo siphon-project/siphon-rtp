@@ -898,32 +898,34 @@ impl Conference {
         // detect the key press and surface it on the control channel instead.
         if participant.telephone_event.map(|event| event.payload_type) == Some(parsed.payload_type)
         {
-            if let Ok(Some(event)) = participant.dtmf.on_packet(parsed.timestamp, parsed.payload) {
-                // RFC 4733 §2.3.5: the duration counts in the clock of the seat's event stream,
-                // which is not 8 kHz for a wideband or full-band seat.
-                let clock = u64::from(
-                    participant
-                        .telephone_event
-                        .map_or(crate::sdp::TelephoneEvent::DEFAULT_CLOCK_RATE_HZ, |event| {
-                            event.clock_rate_hz
-                        })
-                        .max(1),
-                );
-                let duration_ms =
-                    u32::try_from(u64::from(event.duration) * 1000 / clock).unwrap_or(u32::MAX);
-                // A seated call leg's digit names its call (the controller's correlation key), with
-                // the room beside it; a joined seat's names the room, as it always has.
-                let digit = Event::Dtmf {
-                    call_id: participant.call_seat.event_call_id(conference_id),
-                    from_tag: participant.tag.clone(),
-                    to_tag: None,
-                    conference_id: Some(conference_id.to_string()),
-                    digit: event.digit.to_string(),
-                    duration_ms,
-                    volume: -i32::from(event.volume),
-                    source: None,
-                };
-                participant.call_seat.route(&mut self.pending_events, digit);
+            if let Ok(presses) = participant.dtmf.on_packet(parsed.timestamp, parsed.payload) {
+                for event in presses {
+                    // RFC 4733 §2.3.5: the duration counts in the clock of the seat's event stream,
+                    // which is not 8 kHz for a wideband or full-band seat.
+                    let clock = u64::from(
+                        participant
+                            .telephone_event
+                            .map_or(crate::sdp::TelephoneEvent::DEFAULT_CLOCK_RATE_HZ, |event| {
+                                event.clock_rate_hz
+                            })
+                            .max(1),
+                    );
+                    let duration_ms =
+                        u32::try_from(u64::from(event.duration) * 1000 / clock).unwrap_or(u32::MAX);
+                    // A seated call leg's digit names its call (the controller's correlation key), with
+                    // the room beside it; a joined seat's names the room, as it always has.
+                    let digit = Event::Dtmf {
+                        call_id: participant.call_seat.event_call_id(conference_id),
+                        from_tag: participant.tag.clone(),
+                        to_tag: None,
+                        conference_id: Some(conference_id.to_string()),
+                        digit: event.digit.to_string(),
+                        duration_ms,
+                        volume: -i32::from(event.volume),
+                        source: None,
+                    };
+                    participant.call_seat.route(&mut self.pending_events, digit);
+                }
             }
             if participant.dtmf_mode == ConferenceDtmf::Forward {
                 let timestamp = parsed.timestamp;
@@ -2449,8 +2451,38 @@ pub struct ConferenceRegistry {
 }
 
 impl Default for ConferenceRegistry {
+    /// A registry with a fresh ledger. The ledger needs system randomness and has no fallback to a
+    /// guessable one: when there is none the registry holds a
+    /// [poisoned](crate::srtcp_ledger::SrtcpLedger::poisoned) ledger that refuses every key and every
+    /// seal. The daemon builds its engine with [`Self::try_new`] and refuses to start instead.
     fn default() -> Self {
-        let srtcp_ledger = std::sync::Arc::<crate::srtcp_ledger::SrtcpLedger>::default();
+        Self::with_ledger(crate::srtcp_ledger::SrtcpLedger::default())
+    }
+}
+
+impl ConferenceRegistry {
+    /// A registry whose SRTCP ledger is built from system randomness.
+    ///
+    /// # Errors
+    /// [`crate::srtcp_ledger::LedgerInitError`] when the system gives no randomness.
+    pub fn try_new() -> Result<Self, crate::srtcp_ledger::LedgerInitError> {
+        Ok(Self::with_ledger(
+            crate::srtcp_ledger::SrtcpLedger::try_new()?,
+        ))
+    }
+
+    /// [`Self::try_new`] with the randomness injected (the test seam of the startup failure).
+    #[cfg(test)]
+    fn try_new_with(
+        fill: impl FnOnce(&mut [u8]) -> Result<(), String>,
+    ) -> Result<Self, crate::srtcp_ledger::LedgerInitError> {
+        Ok(Self::with_ledger(
+            crate::srtcp_ledger::SrtcpLedger::try_new_with(fill)?,
+        ))
+    }
+
+    fn with_ledger(ledger: crate::srtcp_ledger::SrtcpLedger) -> Self {
+        let srtcp_ledger = std::sync::Arc::new(ledger);
         Self {
             routes: DashMap::default(),
             rooms: DashMap::default(),
@@ -2463,9 +2495,7 @@ impl Default for ConferenceRegistry {
             srtcp_ledger,
         }
     }
-}
 
-impl ConferenceRegistry {
     /// The ledger of SRTCP send indices, one counter per key, shared by every forwarding room and
     /// floor leg of the engine ([`crate::srtcp_ledger`]).
     #[must_use]
@@ -2846,6 +2876,13 @@ impl ConferenceRegistry {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_registry_cannot_be_built_without_randomness_and_so_the_engine_cannot_start() {
+        let refused = ConferenceRegistry::try_new_with(|_| Err("no entropy".to_string()));
+        assert!(matches!(refused, Err(ref error) if error.reason == "no entropy"));
+        assert!(ConferenceRegistry::try_new().is_ok());
+    }
+
     // Test seam: reaches the private registry, so it lives here rather than above the gate.
     impl ConferenceRegistry {
         /// Swap a room's control mailbox for one nobody reads and hand back its receiver: a room

@@ -1,5 +1,6 @@
 //! SIPREC / monitor subscriptions (RFC 7866): offer a call's legs to a send-only subscriber.
 
+use super::LegBind;
 use siphon_rtp_codec::factory::CodecSpec;
 use siphon_rtp_datapath::{AddressFamily, Datapath, Endpoint};
 use siphon_rtp_proto::{CmdResult, ProfileFlags};
@@ -138,7 +139,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // advertised (public) address, which the SRS must be able to reach.
         let (bind, advertised_override) =
             Self::leg_binding(self.interfaces.default_interface(), family);
-        let subscriber_endpoint = match self.alloc_endpoints(1, family, bind).await {
+        let subscriber_endpoint = match self
+            .alloc_endpoints(1, family, LegBind::new(bind, advertised_override))
+            .await
+        {
             Ok(mut endpoints) => endpoints.remove(0),
             Err(reason) => return error_result("subscribe_request", &reason),
         };

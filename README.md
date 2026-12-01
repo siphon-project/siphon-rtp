@@ -1,25 +1,22 @@
 <p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/header/siphon-rtp-reversed.svg">
+    <img src="docs/assets/header/siphon-rtp.svg" alt="SIPhon /rtp" width="800">
+  </picture>
+</p>
+
+<p align="center">
   <img src="https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white" alt="Rust">
   <img src="https://img.shields.io/badge/eBPF%2FXDP-kernel%20datapath-orange" alt="eBPF/XDP">
   <img src="https://img.shields.io/badge/Tokio-actor%20model-blue" alt="Tokio">
   <img src="https://img.shields.io/badge/codecs-pure%20Rust%2C%20zero%20C-success" alt="Pure Rust codecs">
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License">
-  <img src="https://img.shields.io/badge/status-experimental-orange" alt="Status: experimental">
 </p>
-
-<h1 align="center">siphon-rtp</h1>
 
 <p align="center">
   A pure-Rust, kernel-accelerated <b>media engine</b> for
   <a href="https://github.com/siphon-project/siphon-sip">SIPhon</a>.
 </p>
-
-> **Experimental, and staying that way through 1.0.0.** The feature surface is huge (kernel XDP datapath,
-> a dozen-plus codecs, ICE/TURN/DTLS, conferencing, real-time text, voice-AI bridging), and breadth like
-> that does not settle quickly. Expect rough edges and breaking changes between releases. Nothing here is
-> called production-ready until it has been through real-traffic **production soak testing** (the
-> per-commit leak-soak in CI is a unit check, not that), and a 1.0.0 tag will not mean "hardened across
-> every feature". Run it in production only if you are ready to read the code and track releases closely.
 
 <p align="center">
   <a href="#why-siphon-rtp">Why</a> &middot;
@@ -111,14 +108,14 @@ streams one core sustains on that operation alone.
   frame in **~28 µs**, i.e. **~720 concurrent VoLTE decodes per core**. The hot kernels (LPC
   synthesis, pitch interpolation, 12.8→16 kHz oversampling) run on runtime-detected **AVX2 SIMD**
   (pure Rust, scalar fallback) — ~1.6× faster than the scalar port, staying byte-exact.
-- **The userspace relay costs ~7–9 µs of CPU per relayed packet**, end to end with sockets, of
-  which **about 70 % is kernel time** — one `recvmsg` plus one `sendmsg` per packet. Profiled at
-  100 000 pps, the engine's **own** relay logic (flow lookup, source gate, latch check, loss counter)
-  is **0.04 %** of that and Tokio is 0.15 %; the rest is the kernel's UDP path and its overheads, the
-  three largest being spinlocks, `epoll` readiness tracking, and `netfilter` connection tracking. The
-  packet handling really is free (parse ~1.9 ns; parse → re-originate SSRC/seq → write ~8 ns, zero
-  per-packet heap) — which is exactly why the syscalls, not the packet handling, are what a kernel
-  fast path buys back. Measured with the `siphon-rtp-loadgen` harness at 100–2 000 concurrent calls;
+- **The userspace relay costs ~8.4 µs of CPU per relayed packet** on a desktop part, end to end
+  with sockets, of which **close to 90 % is kernel time**: one `recvfrom` plus one `sendto` per
+  packet. Relay
+  threads with their own `epoll` and a per-socket flow cache took the engine's own share from about
+  29 % to about 11 % of a relayed packet; the rest is the kernel's UDP, IP, LSM and `netfilter` path.
+  The packet handling itself is cheap (parse ~1.9 ns; parse → re-originate SSRC/seq → write ~8 ns,
+  zero per-packet heap), which is why the syscalls, not the packet handling, are what a kernel fast
+  path buys back. Measured with the `siphon-rtp-loadgen` harness at 100–2 000 concurrent calls;
   see [Capacity & sizing](docs/capacity.md).
 - **A secure (SRTP) leg adds ~0.5 µs of crypto per packet round-trip** over a plaintext leg.
 
@@ -305,7 +302,7 @@ paired perf + memory-leak check before every commit.
 
 ## Status
 
-Pre-1.0, but the core is built and wired end-to-end. Shipping today: both control front-ends (native
+1.0.0. The core is built, wired end-to-end and soak-tested. Shipping today: both control front-ends (native
 JSON-over-TCP and rtpengine NG/bencode), the userspace relay on the UDP datapath (with symmetric-RTP
 latching), the IMS-priority codecs (G.711, G.722, G.726, GSM-FR, comfort noise, and bit-exact
 AMR-NB/AMR-WB behind the `amr` feature), G.729 behind the `g729` feature, Opus (SILK / CELT / Hybrid,
@@ -319,6 +316,28 @@ runtime pcap recording, and cluster load / drain with warm-standby checkpoint/re
 
 On the forward track: the OpenAI-Realtime / gRPC / direct-WebRTC voice-AI adapters, and the EVS
 encoder (the decoder is in, behind the `evs` feature). See the [docs](https://rtp.siphon-sip.org/) for the full picture.
+
+## Known limits
+
+1.0.0 came out of a multi-hour soak of the release candidate (call churn over relay, transcode,
+SRTP and DTLS shapes, every registry back to zero, no failed call or frame, no memory growth we
+could tell from noise). That is a soak, not every deployment. These are the things we know are not there yet:
+
+- DTLS-SRTP to DTLS-SRTP (two browser associations on one call) is refused.
+- A DTLS-SRTP to SDES-SRTP call carries audio only; bundled video on it is declined.
+- HA checkpoint/restore does not cover DTLS or transcrypted calls; those are refused at checkpoint.
+- Media relay sockets bound to a wildcard address answer from whatever source the routing table
+  picks. On a multi-homed host or behind a VIP, bind media to a concrete address.
+- The XDP redirect for floor-control RTCP compiles and is unit-tested but has not carried real
+  traffic. The userspace path is the tested one.
+- Seating the DTLS-SRTP side of a call bridged to an SDES-SRTP party in a conference failed once in CI
+  (the seated party could not decrypt part of the room's audio) and has not reproduced since. It is
+  being traced; treat that combination as less proven than the rest until a fix or an explanation
+  lands.
+- SIPREC forking (`subscribe_request`) is refused on SRTP- and WebSocket-bridged calls, the engine
+  always makes the offer to the recorder, and both directions arrive on one m-line told apart by SSRC
+  rather than as two streams.
+- EVS is not finished: see the forward track above.
 
 ## License
 

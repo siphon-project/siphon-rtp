@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 
 use crate::ice::driver::{AgentOutcome, ConsentOutcome};
 
-use super::Engine;
+use super::{Engine, PromotionReason};
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Reap calls whose media has been idle for at least `idle_ticks`, freeing their ports/FDs and
@@ -135,7 +135,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// 50 ms and its initial RTO 500 ms — far finer than the 1 Hz media sweep), which is why it takes
     /// an explicit millisecond rather than reading the datapath's logical tick.
     pub async fn drive_ice_agents(&self, now_ms: u64) -> Vec<String> {
+        // The checks an offered leg receives before its answer are answered under ICE-lite too.
         let Some(agents) = self.ice_agents.clone() else {
+            self.drive_early_ice(now_ms).await;
             return Vec::new();
         };
         // Ingest first, so a check that arrived this tick is answered on this tick.
@@ -168,13 +170,27 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     endpoint,
                     call_id,
                     remote,
+                    session,
                 } => {
                     // The one write that opens the media path. The datapath's forward rule already
                     // prefers an endpoint's adopted source over the signalled `out_dst`, so this both
                     // gates ingress to the selected pair and re-points the sibling's egress at it —
                     // and RFC 7675 consent, which resolves its target from the same adopted source,
                     // follows the selection without being told.
-                    self.datapath.adopt_source(endpoint, remote);
+                    // Refused when the endpoint has moved on to another ICE session since the agent
+                    // decided (a restart landed while this outcome was queued): the old session's
+                    // pair must not become the new session's path (RFC 8445 §9).
+                    if !self
+                        .datapath
+                        .adopt_source_in_session(endpoint, remote, session)
+                    {
+                        tracing::debug!(
+                            target: "siphon_rtp::media",
+                            %call_id, ?endpoint, %remote,
+                            "ICE selection of a previous session dropped (RFC 8445 §9)"
+                        );
+                        continue;
+                    }
                     // A conference seat is not a relay leg — the room, not a forward rule, owns its
                     // egress — so adopting the source is not enough: the room must be told, or it
                     // would keep sending the mix to the signalled `c=` address (for a NATed ICE peer,
@@ -552,6 +568,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // same rule as the audio relay (a NATed peer's text or picture needs the learned address
             // as much as its voice does).
             let call = &mut *call;
+            // A call a split holds keeps its endpoints on the actor: its stored `Forward` rules are
+            // for the detach to install, not for a latch refresh to.
+            if call.promotion_reasons.contains(&PromotionReason::WsSplit) {
+                continue;
+            }
             let flows = call
                 .relay_flows
                 .iter_mut()

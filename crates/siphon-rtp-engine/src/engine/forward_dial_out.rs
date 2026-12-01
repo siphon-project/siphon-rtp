@@ -26,6 +26,7 @@
 //! A profile with `transport_protocol: "UDP/TLS/RTP/SAVPF"` offers a browser a WebRTC seat instead
 //! ([`super::forward_webrtc`]).
 
+use super::LegBind;
 use siphon_rtp_codec::factory::CodecSpec;
 use siphon_rtp_datapath::{AddressFamily, Datapath, Endpoint, FlowAction, SourceFilter};
 use siphon_rtp_proto::{CmdResult, ForwardMedia, ProfileFlags};
@@ -220,14 +221,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let family = far_address_family(&profile).unwrap_or(AddressFamily::V4);
         let (interface, _) = self.interfaces.resolve_direction(&profile.direction);
         let (bind, advertised_override) = Self::leg_binding(interface, family);
-        let endpoint = match self.alloc_endpoints(1, family, bind).await {
+        let endpoint = match self
+            .alloc_endpoints(1, family, LegBind::new(bind, advertised_override))
+            .await
+        {
             Ok(mut endpoints) => endpoints.remove(0),
             Err(reason) => return error_result("forward_offer", &reason),
         };
         // A WebRTC seat carries its floor control on a data channel of the one transport, not on a
         // UDP stream of its own.
         let floor = if profile.floor_fmtp.is_some() && !want_webrtc {
-            match self.alloc_endpoints(1, family, bind).await {
+            match self
+                .alloc_endpoints(1, family, LegBind::new(bind, advertised_override))
+                .await
+            {
                 Ok(mut endpoints) => Some(endpoints.remove(0)),
                 Err(reason) => {
                     self.free(&[endpoint]).await;
@@ -441,6 +448,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 &answered.info,
                 answered.info.is_ice().then_some(&ice_config),
                 &offered.candidates,
+                true,
             );
         }
         let config = ForwardSeatConfig {
