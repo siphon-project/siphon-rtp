@@ -320,8 +320,8 @@ codec. See the [docs](https://rtp.siphon-sip.org/) for the full picture.
 ## Known limits
 
 1.0.0 came out of a multi-hour soak of the release candidate (call churn over relay, transcode,
-SRTP and DTLS shapes, jemalloc `allocated` flat, every registry back to zero, no failed call or
-frame). That is a soak, not every deployment. These are the things we know are not there yet:
+SRTP and DTLS shapes, every registry back to zero, no failed call or frame, no memory growth we
+could tell from noise). That is a soak, not every deployment. These are the things we know are not there yet:
 
 - DTLS-SRTP to DTLS-SRTP (two browser associations on one call) is refused.
 - A DTLS-SRTP to SDES-SRTP call carries audio only; bundled video on it is declined.
