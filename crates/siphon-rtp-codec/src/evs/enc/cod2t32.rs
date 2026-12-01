@@ -3,7 +3,6 @@
 
 use crate::evs::cnst::{
     IND_ALG_CDBK_1T64, IND_ALG_CDBK_2T32, L_SUBFR, NB_POS_FCB_2T, NB_TRACK_FCB_2T,
-    TAG_ACELP_SUBFR_LOOP_START,
 };
 use crate::evs::com::bitstream::push_indice;
 use crate::evs::com::tools::{emaximum, set16};
@@ -221,6 +220,7 @@ pub fn acelp_1t64(st: &mut EncoderState, dn: &[i16], h: &[i16], code: &mut [i16]
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evs::cnst::TAG_ACELP_SUBFR_LOOP_START;
 
     fn state() -> Box<EncoderState> {
         let mut st = Box::new(EncoderState::zeroed());
