@@ -91,6 +91,18 @@ with tempfile.TemporaryDirectory() as work:
             continue
         candidates.append((name, body))
 
+    # The bitstream index enumerators (`IND_*` and the `TAG_*` they are defined from) are not
+    # macros: the enum of "Bitstream indices" in cnst_fx.h, in the order the compiler numbers them.
+    with open(os.path.join(source, "lib_com", "cnst_fx.h")) as handle:
+        header_text = handle.read()
+    enum_start = header_text.index("Bitstream indices")
+    enum_body = header_text[header_text.index("enum", enum_start):]
+    enum_body = enum_body[:enum_body.index("};")]
+    for enumerator in re.findall(r"^\s*(\w+)\s*(?:=[^,\n]*)?,?\s*(?://.*|/\*.*)?$", enum_body, re.M):
+        if enumerator != "enum" and (enumerator.startswith("IND_") or enumerator.startswith("TAG_")):
+            defined_in.setdefault(enumerator, ("lib_com/cnst_fx.h", "bitstream index enumerator"))
+            candidates.append((enumerator, "bitstream index enumerator"))
+
     # Probe each macro on its own so one that is not an integer constant expression cannot sink the rest.
     program = probe + "#include <stdio.h>\nint main(void) {\n"
     for name, _body in candidates:
