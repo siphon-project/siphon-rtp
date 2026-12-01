@@ -23,6 +23,7 @@ static const char *capture_function;
 static long capture_stride = 1, capture_max = 0, capture_calls = 0, capture_records = 0;
 static int capture_stdout = -1, capture_null = -1;
 static int in_cng_enc = 0, cng_quantiser_called = 0;
+static long capture_inactive_calls = 0;
 
 static void out_begin(void) { fflush(stdout); dup2(capture_stdout, 1); }
 static void out_end(void) { fflush(stdout); dup2(capture_null, 1); }
@@ -84,7 +85,10 @@ void __wrap_hf_cod_fx(const Word32 core_brate_fx, const Word16 *speech16k_fx, co
 void __real_dtx_fx(Encoder_State_fx *st_fx, const Word16 vad, const Word16 speech[], Word16 Q_speech);
 void __wrap_dtx_fx(Encoder_State_fx *st_fx, const Word16 vad, const Word16 speech[], Word16 Q_speech)
 {
-    int record = !strcmp(capture_function, "dtx") && wanted(0);
+    /* every call is a candidate at STRIDE; an inactive frame past the start (the ones DTX acts on)
+     * is also taken at every third such call */
+    int inactive = vad == 0 && st_fx->ini_frame_fx > 2;
+    int record = !strcmp(capture_function, "dtx") && wanted(inactive && capture_inactive_calls++ % 3 == 0);
     if (record) {
         out_begin();
         rd_record_cldfb(st_fx);
@@ -109,7 +113,29 @@ void __real_CNG_reset_enc_fx(Encoder_State_fx *st_fx, LPD_state *mem, Word16 *pi
 void __wrap_CNG_reset_enc_fx(Encoder_State_fx *st_fx, LPD_state *mem, Word16 *pitch_buf, Word16 *voice_factors, Word16 VBR_cng_reset_flag)
 {
     int record = !strcmp(capture_function, "cng_reset") && wanted(0);
+    Encoder_State_fx *backup = NULL;
+    Word16 vbr_pitch_buf[NB_SUBFR16k], vbr_voice_factors[NB_SUBFR16k];
+    Word16 saved_pitch_buf[NB_SUBFR16k], saved_voice_factors[NB_SUBFR16k];
     if (record) {
+        /* the same call with the other flag, on the state as it was (restored afterwards): the
+         * reference only passes 1 from the SC-VBR unvoiced coder, which these runs do not use */
+        backup = malloc(sizeof(Encoder_State_fx));
+        memcpy(backup, st_fx, sizeof(Encoder_State_fx));
+        memcpy(saved_pitch_buf, pitch_buf, sizeof(saved_pitch_buf));
+        memcpy(saved_voice_factors, voice_factors, sizeof(saved_voice_factors));
+        __real_CNG_reset_enc_fx(st_fx, mem, pitch_buf, voice_factors, 1);
+        memcpy(vbr_pitch_buf, pitch_buf, sizeof(vbr_pitch_buf));
+        memcpy(vbr_voice_factors, voice_factors, sizeof(vbr_voice_factors));
+        out_begin();
+        rd_record_cldfb(st_fx);
+        put16("vbr_pitch_buf", vbr_pitch_buf, NB_SUBFR16k);
+        put16("vbr_voice_factors", vbr_voice_factors, NB_SUBFR16k);
+        rd_dump_EncoderState(" v.", st_fx);
+        out_end();
+        memcpy(st_fx, backup, sizeof(Encoder_State_fx));
+        free(backup);
+        memcpy(pitch_buf, saved_pitch_buf, sizeof(saved_pitch_buf));
+        memcpy(voice_factors, saved_voice_factors, sizeof(saved_voice_factors));
         out_begin();
         rd_record_cldfb(st_fx);
         put1("vbr_flag", VBR_cng_reset_flag);

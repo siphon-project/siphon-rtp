@@ -100,6 +100,40 @@ static void case_reset_tec_enc(void)
     put1("tran_flag", tec.tranFlag); put1("corr_flag", tec.corrFlag); end_line();
 }
 
+/* hf_cod_fx on synthetic frames: the encoder only calls it at 23.85 kbit/s, so the branch for the SID
+ * and no-data core rates (and the whole range of the hangover counter) is never reached by a real
+ * run; the signals are random walks of the magnitudes the encoder's buffers have, so every
+ * division in the reference stays inside its domain (energies are normalised before them). */
+static void case_hf_cod(void)
+{
+    static const Word32 brates[] = {23850, 1750, 0, 23850};
+    Word32 core_brate = brates[next_random() % 4];
+    Word16 speech16k[L_SUBFR16k], aq[M + 1], exc[L_SUBFR], synth[L_SUBFR];
+    Word16 seed = random16(), hangover = (Word16)random_range(0, 20), gain_alpha = (Word16)random_range(0, 16384);
+    Word16 mem_hp400[6], mem_syn_hf[M], mem_hf1[L_FIR - 1], mem_hf2[L_FIR - 1], hf_gain = 0;
+    Word16 q_exc = (Word16)random_range(-2, 4), q_syn = (Word16)random_range(-2, 4);
+    random_signal(speech16k, L_SUBFR16k, (int)random_range(100, 12000));
+    random_signal(exc, L_SUBFR, (int)random_range(100, 12000));
+    random_signal(synth, L_SUBFR, (int)random_range(100, 12000));
+    random_signal(mem_hp400, 6, 2000);
+    random_signal(mem_syn_hf, M, 2000);
+    random_signal(mem_hf1, L_FIR - 1, 2000);
+    random_signal(mem_hf2, L_FIR - 1, 2000);
+    aq[0] = 4096;
+    for (int i = 1; i <= M; i++) aq[i] = (Word16)random_range(-3000, 3000);
+    put1("core_brate", core_brate); put16("speech16k", speech16k, L_SUBFR16k); put16("aq", aq, M + 1);
+    put16("exc", exc, L_SUBFR); put16("synth", synth, L_SUBFR); put1("seed", seed);
+    put16("mem_hp400", mem_hp400, 6); put16("mem_syn_hf", mem_syn_hf, M);
+    put16("mem_hf1", mem_hf1, L_FIR - 1); put16("mem_hf2", mem_hf2, L_FIR - 1);
+    put1("hangover", hangover); put1("gain_alpha", gain_alpha); put1("q_exc", q_exc); put1("q_syn", q_syn);
+    hf_cod_fx(core_brate, speech16k, aq, exc, synth, &seed, mem_hp400, mem_syn_hf, mem_hf1, mem_hf2, hangover, &gain_alpha, &hf_gain, q_exc, q_syn);
+    arrow();
+    put16("synth", synth, L_SUBFR); put1("seed", seed);
+    put16("mem_hp400", mem_hp400, 6); put16("mem_syn_hf", mem_syn_hf, M);
+    put16("mem_hf1", mem_hf1, L_FIR - 1); put16("mem_hf2", mem_hf2, L_FIR - 1);
+    put1("gain_alpha", gain_alpha); put1("hf_gain", hf_gain); end_line();
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 5 || strcmp(argv[1], "corpus")) { fprintf(stderr, "usage: corpus FUNCTION COUNT SEED\n"); return 2; }
@@ -113,6 +147,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[2], "dotp")) case_dotp();
         else if (!strcmp(argv[2], "restricted_mode")) case_restricted_mode();
         else if (!strcmp(argv[2], "reset_tec_enc")) case_reset_tec_enc();
+        else if (!strcmp(argv[2], "hf_cod")) case_hf_cod();
         else { fprintf(stderr, "unknown function %s\n", argv[2]); return 2; }
     }
     return 0;

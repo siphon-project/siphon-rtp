@@ -7,6 +7,7 @@ use siphon_rtp_codec::evs::com::core_com_config::get_restricted_mode;
 use siphon_rtp_codec::evs::com::deemph::deemph2;
 use siphon_rtp_codec::evs::com::tec_com::reset_tec_enc;
 use siphon_rtp_codec::evs::com::tools::{conv, dotp, mean32};
+use siphon_rtp_codec::evs::enc::hf_cod_amrwb::hf_cod;
 use siphon_rtp_codec::evs::enc::state::TemporalEnvelopeCodingEncoderFx;
 
 use crate::common::{corpus, mismatch, Case};
@@ -161,4 +162,47 @@ fn reset_tec_enc_matches_the_reference() {
             &case.out_i16("corr_flag"),
         );
     }
+}
+
+/// `hf_cod_fx` on synthetic frames: the encoder only calls it at 23.85 kbit/s (the real runs are in
+/// `enc_hfdtx`), so this reaches the SID / no-data core rate branch and the whole hangover range.
+#[test]
+fn hf_cod_matches_the_reference_on_synthetic_frames() {
+    let Some(cases) = corpus("enc_hfdtx_tools", "hf_cod") else {
+        return;
+    };
+    let mut sid_branch = 0;
+    for case in &cases {
+        let mut synth = case.i16s("synth");
+        let (mut seed, mut gain_alpha, mut hf_gain) = (case.i16("seed"), case.i16("gain_alpha"), 0);
+        let (mut hp400, mut syn_hf) = (case.i16s("mem_hp400"), case.i16s("mem_syn_hf"));
+        let (mut hf1, mut hf2) = (case.i16s("mem_hf1"), case.i16s("mem_hf2"));
+        hf_cod(
+            case.i32("core_brate"),
+            &case.i16s("speech16k"),
+            &case.i16s("aq"),
+            &case.i16s("exc"),
+            &mut synth,
+            &mut seed,
+            &mut hp400,
+            &mut syn_hf,
+            &mut hf1,
+            &mut hf2,
+            case.i16("hangover"),
+            &mut gain_alpha,
+            &mut hf_gain,
+            case.i16("q_exc"),
+            case.i16("q_syn"),
+        );
+        check(case, "synth", &synth, &case.out_i16s("synth"));
+        check(case, "seed", &seed, &case.out_i16("seed"));
+        check(case, "mem_hp400", &hp400, &case.out_i16s("mem_hp400"));
+        check(case, "mem_syn_hf", &syn_hf, &case.out_i16s("mem_syn_hf"));
+        check(case, "mem_hf1", &hf1, &case.out_i16s("mem_hf1"));
+        check(case, "mem_hf2", &hf2, &case.out_i16s("mem_hf2"));
+        check(case, "gain_alpha", &gain_alpha, &case.out_i16("gain_alpha"));
+        check(case, "hf_gain", &hf_gain, &case.out_i16("hf_gain"));
+        sid_branch += usize::from(case.i32("core_brate") == 1750 || case.i32("core_brate") == 0);
+    }
+    assert!(sid_branch > 500, "{sid_branch} SID / no-data cases");
 }
