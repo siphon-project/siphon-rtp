@@ -45,6 +45,7 @@ mod dec_uv;
 mod decision_matrix_dec;
 mod deemph;
 mod edct;
+mod enc_acelp;
 mod enc_bitstream;
 mod enc_core_init;
 mod enc_init;
