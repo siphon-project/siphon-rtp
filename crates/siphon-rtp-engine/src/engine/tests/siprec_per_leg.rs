@@ -283,6 +283,33 @@ async fn a_stream_count_mismatch_is_an_error_and_installs_nothing() {
 }
 
 #[tokio::test]
+async fn an_answer_that_finds_the_media_gone_leaves_no_subscription_to_retry() {
+    // The failed answer frees every subscriber endpoint. A record left behind would let a retry
+    // "succeed" by teeing out of endpoints that no longer exist, and the recorder would get nothing.
+    let rig = rig().await;
+    let (_, to_tag) = rig.subscribe(&["tag-a", "tag-b"]).await;
+    rig.engine.media().stop(CALL).await;
+    let failed = rig
+        .answer(&to_tag, rig.srs_answer([Some(1), Some(1)]))
+        .await;
+    assert!(matches!(failed, CmdResult::Error { .. }), "{failed:?}");
+    let retried = rig
+        .answer(&to_tag, rig.srs_answer([Some(1), Some(1)]))
+        .await;
+    assert!(
+        matches!(retried, CmdResult::Error { .. }),
+        "a retry must not succeed on freed endpoints: {retried:?}"
+    );
+    assert!(
+        rig.engine
+            .subscriptions
+            .get(CALL)
+            .is_none_or(|subscriptions| subscriptions.is_empty()),
+        "the failed subscription must be gone"
+    );
+}
+
+#[tokio::test]
 async fn unsubscribe_releases_every_endpoint_and_stops_every_tee() {
     let rig = rig().await;
     let baseline = rig.engine.media_endpoints.len();

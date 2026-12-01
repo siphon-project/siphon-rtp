@@ -304,6 +304,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             for (_, endpoint, _) in &planned {
                 self.release_endpoint(endpoint.id).await;
             }
+            // The endpoints are gone, so the record must go too: a retry against it would tee out of
+            // freed endpoints and report success while nothing reaches the recorder.
+            if let Some(mut subscriptions) = self.subscriptions.get_mut(call_id) {
+                subscriptions.retain(|subscription| subscription.subscription_id != to_tag);
+            }
+            self.subscriptions
+                .remove_if(call_id, |_, subscriptions| subscriptions.is_empty());
             return error_result("subscribe_answer", &"media call is no longer active");
         }
 
