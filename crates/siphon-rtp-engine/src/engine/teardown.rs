@@ -492,6 +492,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 } else {
                     "loss+jitter"
                 };
+                let sources = quality.sources.len().max(1);
+                let source_detail = format_source_detail(&quality.sources);
                 tracing::info!(
                     target: "siphon_rtp::cdr",
                     call_id = %call_id,
@@ -506,6 +508,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     packets_dropped = counters.packets_dropped,
                     net_lost = counters.packets_lost,
                     ssrc = %ssrc,
+                    sources,
+                    source_detail = %source_detail,
+                    ignored_source_packets = quality.ignored_source_packets,
                     lost = quality.packets_lost,
                     loss_percent = quality.loss_percent,
                     loss_percent_max = quality.loss_percent_max,
@@ -546,6 +551,26 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 /// The `delete`/reap grace window for the CDR quality query: a slow or already-aborted media actor
 /// must never stall call teardown, so beyond this the CDR is logged with the byte/packet counters only.
 const CDR_QUALITY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The per-source figures of a leg that received several sources (RFC 3550 §8), one
+/// `ssrc:received:lost:loss_percent:jitter_ms` group per source, primary first; `-` for the
+/// ordinary leg with one. The CDR's `ssrc`, `lost`, `loss_percent` and `jitter_ms` describe the
+/// primary source, so this is where the others are.
+fn format_source_detail(sources: &[siphon_rtp_media::ingress::SourceReport]) -> String {
+    if sources.is_empty() {
+        return "-".to_string();
+    }
+    sources
+        .iter()
+        .map(|source| {
+            format!(
+                "{:08x}:{}:{}:{:.1}:{:.1}",
+                source.ssrc, source.received, source.lost, source.loss_percent, source.jitter_ms
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 /// Format a MOS value to two decimals, or `-` when no sample was taken on the leg.
 fn format_optional_mos(mos: Option<f64>) -> String {

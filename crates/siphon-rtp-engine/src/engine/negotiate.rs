@@ -758,6 +758,8 @@ pub(super) fn build_direction(
         // The G.107 codec class of the stream this direction decodes (the ingress codec), for the MOS
         // in its periodic quality report — mapped the same way as the HEP QoS / conference paths.
         ingress_mos_codec: crate::conference::hep_codec_for_name(&ingress_codec.encoding_name),
+        // A second source on the stream gets a decoder built from the same codec.
+        ingress_codec: Some(ingress_codec.clone()),
     })
 }
 

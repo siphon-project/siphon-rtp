@@ -261,6 +261,10 @@ pub(super) async fn run_media_call<D>(
             }
         }
     }
+    // What the mix of an interleaved stream still holds is the end of the recording: hand it to the
+    // sinks before they are dropped with the call.
+    call.a_to_b.flush_source_mix(None);
+    call.b_to_a.flush_source_mix(None);
     // Any prompt still in flight when the actor exits ended with the leg — report it as
     // `PlayFinished{Error}` (best-effort) so a controller awaiting it is released. siphon-sip carries
     // its own fallback timeout, since a hard task-abort may pre-empt this teardown.

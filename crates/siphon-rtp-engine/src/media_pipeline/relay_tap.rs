@@ -10,6 +10,7 @@ use siphon_rtp_codec::Decoder;
 use siphon_rtp_media::fanout::MediaSink;
 use siphon_rtp_media::ingress::SsrcWatch;
 use siphon_rtp_media::rtp::RtpPacket;
+use siphon_rtp_media::ssrc_mix::{MixError, SourceMix};
 
 use super::{Direction, LegMeta, MediaCall, PcapCapture, MAX_PCM};
 
@@ -29,12 +30,17 @@ pub(super) struct TapDecode {
     scratch: Vec<i16>,
     /// Ingress frames the decoder rejected. The first is logged at `warn!`, the rest at `debug!`.
     pub(super) undecodable: u64,
+    /// The stream the decoder last decoded, so a new SSRC restarts its repeat tracking.
     pub(super) decoded_ssrc: SsrcWatch,
+    /// Decodes the sources apart and mixes them once the leg shows several interleaved on it (RFC 3550
+    /// §8), so the sinks hear the call and not one source's frames after another's.
+    pub(super) mix: SourceMix,
 }
 
 impl TapDecode {
     pub(super) fn new(codec: CodecSpec) -> Self {
         Self {
+            mix: SourceMix::new(codec.clone()),
             codec,
             decoder: None,
             channels: 1,
@@ -99,7 +105,12 @@ impl Direction {
     ///
     /// A frame the decoder rejects is skipped for the sinks, counted, and reported to each sink as
     /// undecodable (a WS tee counts it in `frames_dropped`). The packet was already forwarded.
-    pub(super) fn feed_relay_sinks(&mut self, data: &[u8], leg_meta: LegMeta<'_>) {
+    pub(super) fn feed_relay_sinks(
+        &mut self,
+        data: &[u8],
+        arrival_micros: u64,
+        leg_meta: LegMeta<'_>,
+    ) {
         let Self {
             tap,
             forks,
@@ -123,6 +134,32 @@ impl Direction {
             return;
         };
         if parsed.payload_type != tap.codec.payload_type {
+            return;
+        }
+        // Several sources interleaved on the leg are decoded apart and mixed on the RTP timeline
+        // (RFC 3550 §8); every ordinary leg pays one comparison here.
+        if tap.mix.mixes(parsed.ssrc) {
+            match tap.mix.push(
+                parsed.ssrc,
+                parsed.timestamp,
+                arrival_micros,
+                parsed.payload,
+            ) {
+                Ok(()) => {
+                    while let Some(pcm) = tap.mix.drain() {
+                        for sink in forks.iter_mut().chain(egress_taps.iter_mut()) {
+                            sink.write_pcm(pcm);
+                        }
+                    }
+                }
+                Err(MixError::Undecodable(_)) => {
+                    tap.undecodable += 1;
+                    for sink in forks.iter_mut().chain(egress_taps.iter_mut()) {
+                        sink.frame_undecodable();
+                    }
+                }
+                Err(MixError::Ignored) => {}
+            }
             return;
         }
         tap.decoded_ssrc.observe(parsed.ssrc, &mut **decoder);

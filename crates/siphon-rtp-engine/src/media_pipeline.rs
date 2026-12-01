@@ -44,6 +44,7 @@ use siphon_rtp_media::playback::{
 use siphon_rtp_media::player::PcmPlayer;
 use siphon_rtp_media::repacketize::Repacketizer;
 use siphon_rtp_media::rtp::{write_packet, RtpHeader, RtpPacket};
+use siphon_rtp_media::ssrc_mix::SourceMix;
 use siphon_rtp_media::tone::{ToneGenerator, ToneSpec};
 use siphon_rtp_proto::{Event, PlayEndReason, ProfileFlags, RtcpAppStream};
 
@@ -56,6 +57,7 @@ use crate::x3::X3Taps;
 mod actor;
 mod direction_gate;
 mod ingress_clock;
+mod per_ssrc;
 mod relay_tap;
 mod secure_hold;
 mod split;
@@ -958,6 +960,11 @@ pub struct Direction {
     /// The G.107 codec class (ITU-T G.107) of this direction's **ingress** stream, for the MOS in its
     /// quality report — the codec the sending party used (what this direction decodes).
     ingress_mos_codec: siphon_rtp_hep::mos::Codec,
+    /// The front that decodes this direction's ingress apart per source once the stream shows several
+    /// interleaved on it (RFC 3550 §8), and mixes them on the RTP timeline. Inert, one comparison per
+    /// packet, for an ordinary one-source stream. `None` when the direction was built without the
+    /// codec to make a second decoder from.
+    source_mix: Option<SourceMix>,
     /// Running min / mean / max of this direction's periodic MOS (and peak jitter / loss) across the
     /// whole call, for the end-of-call CDR ([`Event::CallSummary`]). Folded one sample per periodic
     /// quality tick (~5 s) by [`Direction::accumulate_quality`]; never touched on the per-packet path.
@@ -1065,9 +1072,19 @@ pub struct DirectionQuality {
     /// The SSRC this direction originated its egress stream under, or `None` for a relay-only
     /// direction, which forwards the sender's packets (and its SSRC) without reading them.
     pub egress_ssrc: Option<u32>,
+    /// Reception figures of the **primary** source: the one that carried the most packets (RFC 3550
+    /// §6.4.1, Appendix A.3), so a leg with one source, every ordinary call, reports exactly as it
+    /// always did, and a leg with several reports one stream rather than the sum of unrelated
+    /// sequence spaces. `ssrc`, `loss_percent` and `jitter_ms` below are that source's too.
     pub packets_received: u64,
     pub packets_expected: u32,
     pub packets_lost: u32,
+    /// Every source's own figures, most packets first, when the leg received more than one source
+    /// (RFC 3550 §8); empty for the ordinary single-source leg.
+    pub sources: Vec<siphon_rtp_media::ingress::SourceReport>,
+    /// Packets from sources past the bound on how many one stream tracks, counted and otherwise
+    /// ignored (`siphon_rtp_media::ingress::MAX_RECEIVE_SOURCES`).
+    pub ignored_source_packets: u64,
     /// Ingress frames this direction's decoder rejected. Each is audio the engine dropped *before*
     /// it numbered its egress stream, so the far party sees no gap: this counter is the only place
     /// the loss shows.
@@ -1241,6 +1258,10 @@ pub struct DirectionConfig {
     /// The G.107 codec class of the **ingress** stream (what this direction decodes), for the MOS in
     /// the periodic [`Event::CallQuality`] this direction reports.
     pub ingress_mos_codec: siphon_rtp_hep::mos::Codec,
+    /// The codec `decoder` was built from, so a second source interleaved on this stream (RFC 3550
+    /// §8) gets a decoder of its own and the sources are mixed on the RTP timeline instead of being
+    /// decoded one after another through one decoder. `None` keeps the one decoder for the stream.
+    pub ingress_codec: Option<CodecSpec>,
 }
 
 /// Per-direction parameters for a **relay-only** direction (a promoted passthrough leg): just the
@@ -1693,6 +1714,7 @@ impl Direction {
             // §6.4.1), which the decoder exposes — 8 kHz for G.711, 16 kHz for AMR-WB, etc.
             ingress: IngressStats::new(ingress_rtp_clock_rate_hz),
             ingress_mos_codec: config.ingress_mos_codec,
+            source_mix: config.ingress_codec.map(SourceMix::new),
             quality: QualityAggregate::default(),
             split: None,
         }
@@ -1785,6 +1807,7 @@ impl Direction {
             // via `Engine::run_rtcp_export`), so its reception estimator stays inert — never fed.
             ingress: IngressStats::new(8000),
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            source_mix: None,
             // A relay-only direction never samples quality (see above), so the aggregate stays empty.
             quality: QualityAggregate::default(),
             split: None,
@@ -2160,6 +2183,12 @@ impl Direction {
             packets_received: self.ingress.received(),
             packets_expected: self.ingress.expected(),
             packets_lost: self.ingress.cumulative_lost(),
+            sources: if self.ingress.source_count() > 1 {
+                self.ingress.source_reports()
+            } else {
+                Vec::new()
+            },
+            ignored_source_packets: self.ingress.ignored_packets(),
             decode_errors: self.decode_errors,
             payload_refusals: self.ingress_payload_refused,
             loss_percent: self.ingress.loss_percent(),
@@ -2333,7 +2362,7 @@ impl Direction {
                 });
                 // The packet is on its way, exactly as it arrived. Only now is a copy decoded for
                 // the sinks, so nothing the decode does can reach the forward above.
-                self.feed_relay_sinks(data, leg_meta);
+                self.feed_relay_sinks(data, arrival_micros, leg_meta);
             }
             // A promoted-passthrough leg latches the reply symmetrically too; `admitted` says where.
             return Ok(admitted);
@@ -2435,7 +2464,7 @@ impl Direction {
         self.transcode_frame(
             &mut scratch,
             &parsed,
-            stream_ssrc,
+            (stream_ssrc, arrival_micros),
             echo_reference,
             leg_meta,
             out,
@@ -2514,44 +2543,35 @@ impl Direction {
         &mut self,
         scratch: &mut [i16],
         parsed: &RtpPacket<'_>,
-        stream_ssrc: u32,
+        (stream_ssrc, arrival_micros): (u32, u64),
         echo_reference: Option<&mut EchoReference>,
         leg_meta: LegMeta<'_>,
         out: &mut Vec<Outbound>,
         events: &mut Vec<Event>,
     ) {
+        // Several sources interleaved on this stream (RFC 3550 §8) are decoded apart and mixed on the
+        // RTP timeline; every ordinary stream pays one comparison here and takes the path below.
+        if self
+            .source_mix
+            .as_mut()
+            .is_some_and(|mix| mix.mixes(stream_ssrc))
+        {
+            self.transcode_mixed(
+                scratch,
+                parsed,
+                (stream_ssrc, arrival_micros),
+                echo_reference,
+                leg_meta,
+                out,
+                events,
+            );
+            return;
+        }
         let decoded = scratch;
         let samples = match self.ingress.decode_at(&mut *self.decoder, parsed, decoded) {
             Ok(samples) => samples,
             Err(error) => {
-                // An undecodable frame is a real loss of audio, not a no-op: log it (first occurrence
-                // at `error!`, the rest at `debug!` so a hostile stream cannot flood the log) and
-                // count it. Still an authentic stream member, so the latch below still applies.
-                self.decode_errors += 1;
-                if self.decode_errors == 1 {
-                    tracing::error!(
-                        target: "siphon_rtp::media",
-                        %error,
-                        payload_type = parsed.payload_type,
-                        payload_len = parsed.payload.len(),
-                        ssrc = stream_ssrc,
-                        "ingress frame failed to decode — audio dropped (further failures at debug)"
-                    );
-                } else {
-                    tracing::debug!(
-                        target: "siphon_rtp::media",
-                        %error,
-                        payload_type = parsed.payload_type,
-                        payload_len = parsed.payload.len(),
-                        ssrc = stream_ssrc,
-                        decode_errors = self.decode_errors,
-                        "ingress frame failed to decode — audio dropped"
-                    );
-                }
-                // The forks missed this frame too; a WS tee counts it in its `frames_dropped`.
-                for fork in &mut self.forks {
-                    fork.frame_undecodable();
-                }
+                self.note_undecodable(&error, parsed, stream_ssrc);
                 return;
             }
         };
@@ -2576,103 +2596,15 @@ impl Direction {
             parsed.timestamp.wrapping_add(skipped_ticks),
             samples,
         );
-        // Suppress noise in place first, so the forks (SIPREC, recordings) and the peer all receive the
-        // cleaned audio. Streaming/WOLA — one ingress frame in, the same count out (delayed).
-        if let Some(suppressor) = self.noise_suppressor.as_mut() {
-            suppressor.process(&mut decoded[..samples]);
-        }
-        // Post-decode / post-NS echo cancellation, in the ingress codec's native-rate domain (pre-
-        // resample, pre-encode). The far-end reference is the *opposite* direction's egress toward this
-        // party — the audio the engine sent this party, whose echo returns on this uplink — handed in as
-        // `echo_reference`. Reference and near-end share the party's negotiated codec rate by
-        // construction (offer/answer: a party sends and receives in one codec), so no rate alignment is
-        // needed; `cancel` echo-subtracts in place with zero per-frame heap. A partially-filled
-        // reference frame is zero-padded by `read_into` (a silent far-end ⇒ nothing to cancel).
-        if let (Some(canceller), Some(reference)) = (self.echo_canceller.as_mut(), echo_reference) {
-            debug_assert_eq!(
-                reference.sample_rate_hz,
-                canceller.sample_rate_hz(),
-                "far-end reference and near-end must share the party's codec rate"
-            );
-            // The preallocated far-end frame is the same length as the decode scratch the near-end came
-            // from, so this read is always in bounds; nothing is allocated or zeroed per packet.
-            let far_end = &mut self.echo_scratch[..samples];
-            reference.read_into(far_end);
-            canceller.cancel(&mut decoded[..samples], far_end);
-            // What the bulk-delay estimator concluded, if it concluded anything this frame. Drained
-            // here rather than polled anywhere else because this is the only place that holds both
-            // the canceller and the leg's identity; it is an edge, so a converged leg pays one
-            // `Option` check per frame and logs nothing for the rest of the call. Without this the
-            // canceller's own failure is unobservable — see `siphon_rtp_media::echo`.
-            if let Some(report) = canceller.take_delay_report() {
-                siphon_rtp_media::echo::log_delay_report(
-                    &report,
-                    leg_meta.call_id,
-                    leg_meta.near_tag,
-                );
-            }
-        }
-        // Answering-machine record-tone detection, on the same post-decode / post-NS / post-AEC PCM
-        // the forks (SIPREC, recordings) are about to see — i.e. what this leg actually said, and
-        // pre-silence/hold so a `block`ed egress does not blind the detector. It reads the frame and
-        // never modifies it, so nothing downstream changes when a leg is armed.
-        self.detect_record_tone(&decoded[..samples], leg_meta, events);
-        let decoded = &decoded[..samples];
-        // Fork sinks: SIPREC / monitor subscribers re-encoding toward their SRS, and the decoded
-        // recordings (`start_recording`, `record_call`). Fed the raw decoded audio (pre-silence,
-        // pre-resample) so a fork captures what
-        // the leg actually said, independent of hold/mute state on the A↔B path (RFC 7866 §6). A full
-        // or disconnected subscriber drops the frame inside the sink — it never stalls the transcode.
-        for fork in &mut self.forks {
-            fork.write_pcm(decoded);
-        }
-
-        // Single-leg local-answer / IVR leg (RFC 3264 §6.1 single m-line): both directions face the
-        // caller, so re-encoding the decoded ingress back out this egress would loop the caller's own
-        // audio to it (self-echo). The decode above still fed the forks (SIPREC, recordings) / DTMF
-        // detector / reception stats, and the stream still latches (`Some(stream_ssrc)`); the idle
-        // egress is a continuous comfort-noise stream driven by the playout tick instead (see
-        // `tick_egress`). A player overrides it; the `echo` verb reflects via `echo_into`.
-        // A split bridge isolates the parties the same way: what was decoded fed the forks above and
-        // goes no further; the party hears the bot on the playout tick (media_pipeline/split.rs).
-        if self.comfort.is_some() {
-            return;
-        }
-        if self.split.is_some() {
-            self.feed_split_taps(decoded);
-            return;
-        }
-
-        let silence;
-        let pre_resample: &[i16] = if self.silenced {
-            silence = vec![0i16; samples];
-            &silence
-        } else {
-            decoded
-        };
-
-        let resampled;
-        let egress_pcm: &[i16] = match self.resampler.as_mut() {
-            Some(resampler) => {
-                let mut buffer = Vec::new();
-                resampler.process(pre_resample, &mut buffer);
-                resampled = buffer;
-                &resampled
-            }
-            None => pre_resample,
-        };
-
-        // Re-frame to the egress ptime: accumulate in the egress sample domain (post-resample) and
-        // emit one RTP packet per full egress frame. Resample **then** accumulate — the resampler is
-        // stateful (holds filter history across frames) so it must see the continuous per-ingress-frame
-        // stream, and accumulating in the egress domain makes the drain quantum exactly the encoder's
-        // frame size.
-        // The stretch the sender did not fill is skipped on the egress clock too, so this frame is
-        // stamped where its audio belongs. With an egress ptime other than the ingress one a partial
-        // egress frame may be waiting in the repacketizer; it rides the moved clock, off by at most
-        // that partial frame for one packet.
-        self.egress_timestamp = self.egress_timestamp.wrapping_add(carried_gap);
-        self.repacketize(egress_pcm, parsed.marker, out);
+        self.transcode_decoded(
+            decoded,
+            (samples, carried_gap),
+            parsed.marker,
+            echo_reference,
+            leg_meta,
+            out,
+            events,
+        );
     }
 
     /// Re-frame decoded egress-domain PCM to this direction's egress `ptime` and emit one RTP packet
@@ -2680,7 +2612,12 @@ impl Direction {
     /// packets, so a small ingress frame waits for a full egress frame and a large one emits several —
     /// each with sequence +1 (RFC 3550 §5.1) and timestamp +`egress_timestamp_increment` (in the RTP
     /// clock, RFC 3551 §4.5.2), advanced by [`Direction::emit_pcm`].
-    fn repacketize(&mut self, egress_pcm: &[i16], ingress_marker: bool, out: &mut Vec<Outbound>) {
+    pub(super) fn repacketize(
+        &mut self,
+        egress_pcm: &[i16],
+        ingress_marker: bool,
+        out: &mut Vec<Outbound>,
+    ) {
         // RFC 3550 §5.1: the marker flags the first packet of a talkspurt. Carry the sender's talkspurt
         // boundary to the *first* egress packet that follows (repacketization means one ingress packet
         // maps to zero-or-many egress packets), rather than stamping every egress packet with it.
@@ -4038,6 +3975,7 @@ impl MediaCall {
     /// egress twin of [`MediaCall::remove_forks_tagged`].
     pub fn remove_egress_forks_tagged(&mut self, toward_a: bool, tag: &str) {
         let direction = self.direction_toward(toward_a);
+        direction.flush_source_mix(Some(tag));
         for tap in &mut direction.egress_taps {
             if tap.tag() == Some(tag) {
                 tap.finish();
@@ -4051,6 +3989,7 @@ impl MediaCall {
     /// exits cleanly.
     pub fn remove_forks(&mut self, source_a: bool) {
         let direction = self.ingress_direction(source_a);
+        direction.flush_source_mix(None);
         for fork in &mut direction.forks {
             fork.finish();
         }
@@ -4063,6 +4002,7 @@ impl MediaCall {
     /// — [`Self::remove_forks`] clears them all, which is right at teardown and wrong for a detach.
     pub fn remove_forks_tagged(&mut self, source_a: bool, tag: &str) {
         let direction = self.ingress_direction(source_a);
+        direction.flush_source_mix(Some(tag));
         for fork in &mut direction.forks {
             if fork.tag() == Some(tag) {
                 fork.finish();
@@ -4836,6 +4776,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         let b_to_a = DirectionConfig {
             ingress_endpoint: endpoint(b_endpoint),
@@ -4854,6 +4795,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         MediaCall::new(
             "call-1",
@@ -5235,6 +5177,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::Opus,
+            ingress_codec: None,
         };
         let b_to_a = DirectionConfig {
             ingress_endpoint: endpoint(2),
@@ -5253,6 +5196,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::Opus,
+            ingress_codec: None,
         };
         let call = MediaCall::new(
             "wideband",
@@ -5609,6 +5553,7 @@ mod tests {
                 beep_cadence_guard_ms: None,
                 produce_echo_reference: false,
                 ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+                ingress_codec: None,
             };
         let mut call = MediaCall::new(
             "secure",
@@ -6170,6 +6115,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         let b_to_a = DirectionConfig {
             ingress_endpoint: endpoint(2),
@@ -6188,6 +6134,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         MediaCall::new(
             "call-ptime",
@@ -6349,6 +6296,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         let b_to_a = DirectionConfig {
             ingress_endpoint: endpoint(2),
@@ -6367,6 +6315,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         MediaCall::new(
             "call-g722",
@@ -6543,6 +6492,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         let b_to_a = DirectionConfig {
             ingress_endpoint: endpoint(2),
@@ -6562,6 +6512,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         let mut call = MediaCall::new(
             "amr-call",
@@ -6634,6 +6585,7 @@ mod tests {
                 beep_cadence_guard_ms: None,
                 produce_echo_reference: false,
                 ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+                ingress_codec: None,
             }
         };
         let new_call = || {
@@ -6883,6 +6835,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         let b_to_a = DirectionConfig {
             ingress_endpoint: endpoint(2),
@@ -6901,6 +6854,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         let mut call = MediaCall::new(
             "g729b-call",
@@ -7041,6 +6995,7 @@ mod tests {
                 beep_cadence_guard_ms: None,
                 produce_echo_reference: false,
                 ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+                ingress_codec: None,
             };
 
         // A payload at the default mode; flip its CMR nibble to request mode 0 for the B→A stream.
@@ -7157,6 +7112,7 @@ mod tests {
                 beep_cadence_guard_ms: None,
                 produce_echo_reference: false,
                 ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+                ingress_codec: None,
             };
         MediaCall::new(
             name,
@@ -7299,6 +7255,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::Opus,
+            ingress_codec: None,
         };
         let b_to_a = DirectionConfig {
             ingress_endpoint: endpoint(2),
@@ -7320,6 +7277,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         MediaCall::new(
             "opus-call",
@@ -7688,6 +7646,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::AmrWb,
+            ingress_codec: None,
         };
         let b_to_a = DirectionConfig {
             ingress_endpoint: endpoint(2),
@@ -7708,6 +7667,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::Opus,
+            ingress_codec: None,
         };
         let mut call = MediaCall::new(
             "amr-opus-call",
@@ -7787,6 +7747,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         let a_rtcp = "127.0.0.2:5001";
         let b_rtcp = "127.0.0.3:6001";
@@ -7884,6 +7845,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
 
         // A plaintext transcode call exposes no secure leg — an HA checkpoint has no SRTP rollover to
@@ -7952,6 +7914,7 @@ mod tests {
                 beep_cadence_guard_ms: None,
                 produce_echo_reference: false,
                 ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+                ingress_codec: None,
             };
         let mut call = MediaCall::new(
             "te",
@@ -8022,6 +7985,7 @@ mod tests {
                 beep_cadence_guard_ms: cadence_guard_ms,
                 produce_echo_reference: false,
                 ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+                ingress_codec: None,
             };
         MediaCall::new(
             "call-beep",
@@ -8317,6 +8281,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         let b_to_a = DirectionConfig {
             ingress_endpoint: endpoint(2),
@@ -8335,6 +8300,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         let mut call = MediaCall::new("g722", "tag-a", Some("tag-b".into()), a_to_b, b_to_a, true);
         let mut out = Vec::new();
@@ -8592,6 +8558,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         MediaCall::new("ivr", "tag-a", None, direction(), direction(), true)
             .with_comfort_idle(cn_pt)
@@ -9083,6 +9050,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         let b_to_a = DirectionConfig {
             ingress_endpoint: endpoint(2),
@@ -9101,6 +9069,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         let mut call = MediaCall::new("c", "a", None, a_to_b, b_to_a, true);
         assert_eq!(
@@ -9798,6 +9767,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         let b_to_a = DirectionConfig {
             ingress_endpoint: endpoint(2),
@@ -9816,6 +9786,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: false,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         MediaCall::new("ns-call", "a", None, a_to_b, b_to_a, false)
     }
@@ -9939,6 +9910,7 @@ mod tests {
             beep_cadence_guard_ms: None,
             produce_echo_reference: produce,
             ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
         };
         MediaCall::new(
             "aec-call",
