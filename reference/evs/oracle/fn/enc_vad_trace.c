@@ -327,13 +327,13 @@ static Word16 traced_wb_vad_fx(Encoder_State_fx *st, const Word32 fr_bands[], Wo
             }
         }
         if (fuzz_gate()) st->bcg_flux_fx = (Word16)random_range(0, 300); /* a stationarity measure below the frame's SNR sum */
-        if (next_random() % 6 == 0) {
+        if (next_random() % 3 == 0) {
             /* background noise well below the long-term speech level, a frame a few dB above the noise: not speech, so the
              * stationarity tracking of the background runs, on either side of its measure and in either phase */
             st->lp_speech_fx = (Word16)random_range(11000, 14000);
             st->lp_noise_fx = (Word16)random_range(0, 3000);
             st->first_noise_updt_fx = (Word16)random_range(1, 100);
-            st->bcg_flux_init_fx = (Word16)random_range(0, 50);
+            st->bcg_flux_init_fx = (Word16)(next_random() & 1 ? 0 : random_range(0, 50));
             st->hangover_cnt_he1_fx = (Word16)random_range(15, 20);
             st->soft_hangover_fx = 0;
             st->voiced_burst_fx = 0;
