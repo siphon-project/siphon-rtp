@@ -50,6 +50,20 @@ fn sample(engine: &Engine<UdpLoopbackDatapath>, series: &str) -> u64 {
         .expect("number")
 }
 
+/// `series` once it reaches `expected`, or its value after about a second. The relay counts a packet
+/// only after its send succeeded (a failed send is not relayed), so the receiver can hold the
+/// packet before the count lands: the exposition promises the count once the send returned, not at
+/// the instant the far end reads the datagram.
+async fn settled_sample(engine: &Engine<UdpLoopbackDatapath>, series: &str, expected: u64) -> u64 {
+    for _ in 0..100 {
+        if sample(engine, series) == expected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    sample(engine, series)
+}
+
 /// An engine and a TURN server with the **default** denylist over one datapath.
 async fn rig() -> Rig {
     let datapath = UdpLoopbackDatapath::new();
@@ -452,17 +466,21 @@ async fn the_engine_exposition_follows_the_relay_and_the_refusals() {
     browser.next_data().await;
     let bytes = rtp(5).len() as u64;
     assert_eq!(
-        sample(
+        settled_sample(
             engine,
-            "siphon_rtp_turn_relayed_bytes_total{direction=\"client_to_peer\"}"
-        ),
+            "siphon_rtp_turn_relayed_bytes_total{direction=\"client_to_peer\"}",
+            bytes
+        )
+        .await,
         bytes
     );
     assert_eq!(
-        sample(
+        settled_sample(
             engine,
-            "siphon_rtp_turn_relayed_bytes_total{direction=\"peer_to_client\"}"
-        ),
+            "siphon_rtp_turn_relayed_bytes_total{direction=\"peer_to_client\"}",
+            bytes
+        )
+        .await,
         bytes
     );
 
