@@ -137,7 +137,14 @@ static void synth_perturb(Encoder_State_fx *st, Word16 *vad)
     st->cng_hist_size_fx = (Word16)random_range(3, DTX_HIST_SIZE);
     st->cng_type_fx = (Word16)(next_random() & 1 ? FD_CNG : LP_CNG);
     st->active_fr_cnt_fx = (Word16)random_range(0, 60);
-    st->bckr_tilt_lt = (Word32)random_range(0, 60 * 65536);
+    if (next_random() & 1) {
+        /* near the thresholds (2, 9, 10 and 45 in Q16) that switch between LP and FD CNG */
+        static const int thresholds[] = {2, 9, 10, 45};
+        double t = (double)thresholds[next_random() % 4] * 65536.0;
+        st->bckr_tilt_lt = (Word32)(t * (1.0 + (double)random_range(-200, 200) / 1000.0));
+    } else {
+        st->bckr_tilt_lt = (Word32)random_range(0, 60 * 65536);
+    }
     st->lp_noise_fx = (Word16)random_range(0, 2000);
     st->clas_fx = (Word16)(next_random() & 1 ? VOICED_CLAS : UNVOICED_CLAS);
     st->fd_cng_reset_flag = 0;
@@ -160,6 +167,33 @@ static void synth_perturb(Encoder_State_fx *st, Word16 *vad)
         st->rf_fec_offset = (Word16)(next_random() & 1 ? 3 : 0);
         st->last_rf_mode_cng = (Word16)(next_random() & 1);
         st->lp_cng_mode2 = 0;
+        if (next_random() % 3 == 0) {
+            /* channel-aware (RF) encoding at 13.2 kbit/s moving into a pause */
+            int scenario = (int)(next_random() % 3);
+            st->rf_fec_offset = 3;
+            st->rf_mode = 1;
+            st->bwidth_fx = (Word16)random_range(NB, WB);
+            st->last_bwidth_fx = (Word16)random_range(NB, WB);
+            st->input_bwidth_fx = WB;
+            st->lp_noise_fx = (Word16)random_range(0, 1200);
+            *vad = 0;
+            if (scenario == 0) {
+                /* the rate of the last active frame is restored */
+                st->last_total_brate_fx = 13200;
+                do st->total_brate_fx = synth_rate(); while (st->total_brate_fx == 13200);
+                st->codec_mode = synth_mode_of(st->total_brate_fx);
+                st->last_core_brate_fx = next_random() & 1 ? SID_2k40 : FRAME_NO_DATA;
+                st->Opt_RF_ON = (Word16)(next_random() & 1);
+            } else {
+                /* the pause is coded while RF is on: at 13.2 kbit/s in NB it falls back to MODE1 */
+                st->total_brate_fx = scenario == 1 ? 13200 : synth_rate();
+                st->codec_mode = synth_mode_of(st->total_brate_fx);
+                st->last_total_brate_fx = st->total_brate_fx;
+                st->last_total_brate_cng_fx = next_random() & 1 ? -1 : st->total_brate_fx;
+                st->last_core_brate_fx = next_random() & 1 ? st->total_brate_fx : SID_2k40;
+                st->Opt_RF_ON = 1;
+            }
+        }
     } else {
         st->last_core_brate_fx = next_random() & 1 ? (next_random() & 1 ? SID_1k75 : FRAME_NO_DATA) : st->total_brate_fx;
     }
