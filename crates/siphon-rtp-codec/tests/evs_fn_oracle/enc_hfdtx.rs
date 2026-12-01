@@ -263,7 +263,7 @@ fn dtx_matches_the_reference_on_the_whole_state() {
     let cases = distinct(&setup.cases, |case| case.config.opt_dtx_on);
     let results = par_map(&cases, |case| {
         let mut tally = Tally::default();
-        for (index, record) in capture(&setup.binary, &setup.root, "dtx", 6, 60, case)
+        for (index, record) in capture(&setup.binary, &setup.root, "dtx", 8, 30, case)
             .iter()
             .enumerate()
         {
@@ -448,7 +448,7 @@ fn cng_enc_matches_the_reference_on_the_whole_state() {
     let cases = distinct(&setup.cases, |case| case.config.opt_dtx_on);
     let results = par_map(&cases, |case| {
         let mut tally = Tally::default();
-        for (index, record) in capture(&setup.binary, &setup.root, "cng_enc", 4, 60, case)
+        for (index, record) in capture(&setup.binary, &setup.root, "cng_enc", 10, 100, case)
             .iter()
             .enumerate()
         {

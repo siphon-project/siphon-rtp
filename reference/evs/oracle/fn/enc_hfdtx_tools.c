@@ -115,6 +115,10 @@ static void case_hf_cod(void)
     random_signal(speech16k, L_SUBFR16k, (int)random_range(100, 12000));
     random_signal(exc, L_SUBFR, (int)random_range(100, 12000));
     random_signal(synth, L_SUBFR, (int)random_range(100, 12000));
+    if (next_random() & 1) {
+        /* a high-pass shaped frame: the 400 Hz filtered synthesis has the opposite tilt */
+        for (int i = 1; i < L_SUBFR; i += 2) synth[i] = (Word16)-synth[i];
+    }
     random_signal(mem_hp400, 6, 2000);
     random_signal(mem_syn_hf, M, 2000);
     random_signal(mem_hf1, L_FIR - 1, 2000);

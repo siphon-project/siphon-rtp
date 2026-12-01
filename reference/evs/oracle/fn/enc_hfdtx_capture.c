@@ -82,31 +82,55 @@ void __wrap_hf_cod_fx(const Word32 core_brate_fx, const Word16 *speech16k_fx, co
     }
 }
 
+/* The fields dtx_fx switches modes with. A call that changes any of them is a transition (active to
+ * inactive, a rate or bandwidth switch, CNG type or SID interval change, ...) and is always recorded,
+ * on top of the periodic samples: those are the branches a periodic sample rarely lands on. */
+typedef struct {
+    Word16 cng_type, codec_mode, bwidth, opt_sc_vbr, rf_mode, opt_rf_on, interval_sid, max_sid, cng_hist_size, lp_cng_mode2, last_bwidth_cng, last_codec_mode_cng;
+    Word32 total_brate, last_total_brate_cng;
+} dtx_control;
+
+static dtx_control dtx_control_of(const Encoder_State_fx *st)
+{
+    dtx_control c = {st->cng_type_fx, st->codec_mode, st->bwidth_fx, st->Opt_SC_VBR_fx, st->rf_mode, st->Opt_RF_ON, st->interval_SID_fx, st->max_SID_fx, st->cng_hist_size_fx, st->lp_cng_mode2, st->last_bwidth_cng_fx, st->last_codec_mode_cng, st->total_brate_fx, st->last_total_brate_cng_fx};
+    return c;
+}
+
+static Encoder_State_fx *dtx_before, *dtx_after;
+static long capture_transitions = 0;
+
 void __real_dtx_fx(Encoder_State_fx *st_fx, const Word16 vad, const Word16 speech[], Word16 Q_speech);
 void __wrap_dtx_fx(Encoder_State_fx *st_fx, const Word16 vad, const Word16 speech[], Word16 Q_speech)
 {
+    if (strcmp(capture_function, "dtx")) { __real_dtx_fx(st_fx, vad, speech, Q_speech); return; }
+    if (!dtx_before) { dtx_before = malloc(sizeof(Encoder_State_fx)); dtx_after = malloc(sizeof(Encoder_State_fx)); }
     /* every call is a candidate at STRIDE; an inactive frame past the start (the ones DTX acts on)
      * is also taken at every third such call */
     int inactive = vad == 0 && st_fx->ini_frame_fx > 2;
-    int record = !strcmp(capture_function, "dtx") && wanted(inactive && capture_inactive_calls++ % 3 == 0);
-    if (record) {
-        out_begin();
-        rd_record_cldfb(st_fx);
-        put1("vad", vad);
-        put1("q_speech", Q_speech);
-        put16("speech", speech, L_FRAME);
-        rd_dump_EncoderState(" in.", st_fx);
-        out_end();
-    }
+    int periodic = capture_calls++ % capture_stride == 0 || (inactive && capture_inactive_calls++ % 3 == 0);
+    dtx_control before = dtx_control_of(st_fx);
+    memcpy(dtx_before, st_fx, sizeof(Encoder_State_fx));
     __real_dtx_fx(st_fx, vad, speech, Q_speech);
-    if (record) {
-        out_begin();
-        arrow();
-        rd_dump_EncoderState(" st.", st_fx);
-        end_line();
-        out_end();
-        finished();
-    }
+    dtx_control after = dtx_control_of(st_fx);
+    int transition = memcmp(&before, &after, sizeof(before)) != 0 && capture_transitions < 60;
+    if (!((periodic && capture_records < capture_max) || transition)) return;
+    capture_transitions += transition;
+    memcpy(dtx_after, st_fx, sizeof(Encoder_State_fx));
+    memcpy(st_fx, dtx_before, sizeof(Encoder_State_fx));
+    out_begin();
+    rd_record_cldfb(st_fx);
+    put1("vad", vad);
+    put1("q_speech", Q_speech);
+    put16("speech", speech, L_FRAME);
+    rd_dump_EncoderState(" in.", st_fx);
+    memcpy(st_fx, dtx_after, sizeof(Encoder_State_fx));
+    arrow();
+    rd_record_cldfb(st_fx);
+    rd_dump_EncoderState(" st.", st_fx);
+    end_line();
+    out_end();
+    /* the run goes on to the end of the input for the transitions; the periodic samples have a cap */
+    if (periodic && capture_records < capture_max) capture_records++;
 }
 
 void __real_CNG_reset_enc_fx(Encoder_State_fx *st_fx, LPD_state *mem, Word16 *pitch_buf, Word16 *voice_factors, Word16 VBR_cng_reset_flag);
@@ -213,8 +237,11 @@ void __wrap_lsf_enc_fx(Encoder_State_fx *st_fx, const Word16 L_frame, const Word
 void __real_CNG_enc_fx(Encoder_State_fx *st_fx, const Word16 L_frame, Word16 Aq[], const Word16 *speech, Word32 L_enr, Word16 *lsp_new, Word16 *lsf_new, Word16 *allow_cn_step, Word16 burst_ho_cnt, Word16 Q_new, Word32 *q_env, Word16 *sid_bw, Word16 *exc_mem2);
 void __wrap_CNG_enc_fx(Encoder_State_fx *st_fx, const Word16 L_frame, Word16 Aq[], const Word16 *speech, Word32 L_enr, Word16 *lsp_new, Word16 *lsf_new, Word16 *allow_cn_step, Word16 burst_ho_cnt, Word16 Q_new, Word32 *q_env, Word16 *sid_bw, Word16 *exc_mem2)
 {
+    /* every SID frame after a burst of speech (the hangover history is rebuilt there), every third
+     * other SID frame and, at STRIDE, the no-data frames */
     int sid = st_fx->core_brate_fx == SID_2k40 || st_fx->core_brate_fx == SID_1k75;
-    int record = !strcmp(capture_function, "cng_enc") && wanted(sid);
+    static long sid_calls = 0;
+    int record = !strcmp(capture_function, "cng_enc") && wanted((sid && burst_ho_cnt > 0) || (sid && st_fx->Opt_AMR_WB_fx) || (sid && sid_calls++ % 3 == 0));
     Word16 sid_bw_before = *sid_bw;
     if (record) {
         out_begin();
