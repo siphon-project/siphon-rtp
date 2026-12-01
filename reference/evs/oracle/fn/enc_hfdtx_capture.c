@@ -117,6 +117,7 @@ static Word32 synth_rate(void) { return synth_rates[next_random() % (sizeof(synt
 static void synth_perturb(Encoder_State_fx *st, Word16 *vad)
 {
     *vad = (Word16)(next_random() % 5 == 0);
+    st->core_brate_fx = next_random() & 1 ? st->total_brate_fx : (next_random() & 1 ? SID_2k40 : FRAME_NO_DATA);
     st->ini_frame_fx = (Word16)random_range(3, 30);
     st->Opt_DTX_ON_fx = 1;
     st->var_SID_rate_flag_fx = (Word16)(next_random() % 4 != 0);
@@ -167,6 +168,12 @@ static void synth_perturb(Encoder_State_fx *st, Word16 *vad)
         st->rf_fec_offset = (Word16)(next_random() & 1 ? 3 : 0);
         st->last_rf_mode_cng = (Word16)(next_random() & 1);
         st->lp_cng_mode2 = 0;
+        if (next_random() % 4 == 0) {
+            /* an active frame well after a pause: the counters reset and the CNG type may switch */
+            *vad = 1;
+            st->core_brate_fx = st->total_brate_fx;
+            st->active_fr_cnt_fx = (Word16)random_range(20, 60);
+        }
         if (next_random() % 3 == 0) {
             /* channel-aware (RF) encoding at 13.2 kbit/s moving into a pause */
             int scenario = (int)(next_random() % 3);
@@ -197,7 +204,6 @@ static void synth_perturb(Encoder_State_fx *st, Word16 *vad)
     } else {
         st->last_core_brate_fx = next_random() & 1 ? (next_random() & 1 ? SID_1k75 : FRAME_NO_DATA) : st->total_brate_fx;
     }
-    st->core_brate_fx = next_random() & 1 ? st->total_brate_fx : (next_random() & 1 ? SID_2k40 : FRAME_NO_DATA);
 }
 
 static Encoder_State_fx *dtx_before, *dtx_after;
