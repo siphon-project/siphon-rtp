@@ -184,20 +184,36 @@ pub fn read_allocator() -> Result<(u64, u64), LoadgenError> {
 
 /// Refuse to soak unless the allocator readings mean what the criterion assumes.
 ///
-/// Proves jemalloc is the *global* allocator by allocating a block and watching `stats.allocated`
-/// move by at least that much (the counters of a jemalloc nothing allocates through sit still, and a
-/// flat line from a dead counter would read as a pass), and that the thread cache is off.
+/// Proves jemalloc is the *global* allocator by allocating a block and watching this thread's
+/// jemalloc allocation counter move by at least that much (the counters of a jemalloc nothing
+/// allocates through sit still, and a flat line from a dead counter would read as a pass), and that
+/// the thread cache is off.
 pub fn verify_allocator() -> Result<(), LoadgenError> {
+    verify_allocator_while(|| {})
+}
+
+/// [`verify_allocator`], running `during_probe` while the probe block is live.
+///
+/// The probe reads `thread.allocated`, the bytes this thread has ever allocated, not the
+/// process-wide `stats.allocated`. The process-wide counter is net of frees on every thread, so
+/// another thread freeing memory during the probe (a previous soak's runtime still winding down,
+/// a worker dropping a buffer) cancels the probe block out and the check refuses a working
+/// allocator. The per-thread counter only grows and only this thread moves it. The hook exists so
+/// a test can free memory inside the window and pin that.
+pub fn verify_allocator_while(during_probe: impl FnOnce()) -> Result<(), LoadgenError> {
     const PROBE_BYTES: usize = 4 << 20;
 
-    let (before, _) = read_allocator()?;
+    let counter = tikv_jemalloc_ctl::thread::allocatedp::read()
+        .map_err(|error| LoadgenError::Allocator(format!("read thread.allocatedp: {error}")))?;
+    let before = counter.get();
     let block = std::hint::black_box(vec![1u8; PROBE_BYTES]);
-    let (during, _) = read_allocator()?;
+    during_probe();
+    let during = counter.get();
     drop(std::hint::black_box(block));
     if during.saturating_sub(before) < PROBE_BYTES as u64 {
         return Err(LoadgenError::Allocator(
-            "jemalloc is not the global allocator: allocating 4 MiB did not move stats.allocated, \
-             so a soak would read a counter nothing feeds"
+            "jemalloc is not the global allocator: allocating 4 MiB did not move \
+             thread.allocated, so a soak would read a counter nothing feeds"
                 .into(),
         ));
     }
