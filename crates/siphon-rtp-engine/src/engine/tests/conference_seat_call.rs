@@ -1052,6 +1052,52 @@ fn recording_id_of(result: &CmdResult) -> String {
     }
 }
 
+/// The `recording_finished` events of a recording that was just stopped or deleted.
+///
+/// The verb replies once the writer has closed its file, but only for up to `WRITER_CLOSE_TIMEOUT`;
+/// past that it replies anyway and the writer finalizes in the background (a writer starved on a
+/// loaded runner, or a sink the room has not yet let go of). The event is therefore not promised
+/// before the reply, only after the file is closed, so wait for it (bounded well past that timeout)
+/// and then give a duplicate a short window to show up.
+async fn recordings_finished_after_stop(
+    events: &flume::Receiver<Event>,
+) -> Vec<RecordingFinishedRow> {
+    let mut finished = recordings_finished_until_first(events, Duration::from_secs(10)).await;
+    finished.extend(recordings_finished(events, Duration::from_millis(300)).await);
+    finished
+}
+
+/// One row of a `recording_finished`: call, recording, path, duration, reason.
+type RecordingFinishedRow = (
+    String,
+    String,
+    Option<String>,
+    u64,
+    siphon_rtp_proto::RecordingEndReason,
+);
+
+/// Every `recording_finished` up to and including the first one, waiting at most `limit` for it.
+async fn recordings_finished_until_first(
+    events: &flume::Receiver<Event>,
+    limit: Duration,
+) -> Vec<RecordingFinishedRow> {
+    let deadline = tokio::time::Instant::now() + limit;
+    while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, events.recv_async()).await {
+        if let Event::RecordingFinished {
+            call_id,
+            recording_id,
+            path,
+            duration_ms,
+            reason,
+            ..
+        } = event
+        {
+            return vec![(call_id, recording_id, path, duration_ms, reason)];
+        }
+    }
+    Vec::new()
+}
+
 /// Every `recording_finished` that arrives on `events` within `window`.
 async fn recordings_finished(
     events: &flume::Receiver<Event>,
@@ -1216,7 +1262,7 @@ async fn a_recording_carries_over_a_seat(format: RecordingFormat) {
         )
         .await;
     assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
-    let finished = recordings_finished(&events, Duration::from_millis(300)).await;
+    let finished = recordings_finished_after_stop(&events).await;
     assert_eq!(finished.len(), 1, "one recording_finished: {finished:?}");
     let (call_id, recording_id, path, duration_ms, reason) = finished[0].clone();
     assert_eq!(call_id, "call-x");
@@ -1385,7 +1431,7 @@ async fn a_seated_call_records_and_plays_on_its_seat() {
         )
         .await;
     assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
-    let finished = recordings_finished(&events, Duration::from_millis(300)).await;
+    let finished = recordings_finished_after_stop(&events).await;
     assert_eq!(finished.len(), 1, "{finished:?}");
     assert_eq!(finished[0].1, recording);
     let (channels, samples) = read_wav(finished[0].2.as_deref().expect("path"));
@@ -1451,7 +1497,7 @@ async fn leaving_keeps_a_recording_running_until_delete() {
         )
         .await;
     assert!(matches!(deleted, CmdResult::Ok { .. }));
-    let finished = recordings_finished(&events, Duration::from_millis(300)).await;
+    let finished = recordings_finished_after_stop(&events).await;
     assert_eq!(finished.len(), 1, "{finished:?}");
     assert_eq!(finished[0].1, recording);
     assert_eq!(
@@ -1578,7 +1624,7 @@ async fn a_recording_on_a_secure_bridge_carries_over_a_seat() {
         )
         .await;
     assert!(matches!(deleted, CmdResult::Ok { .. }));
-    let finished = recordings_finished(&events, Duration::from_millis(300)).await;
+    let finished = recordings_finished_after_stop(&events).await;
     assert_eq!(finished.len(), 1, "{finished:?}");
     assert_eq!(finished[0].1, recording);
     assert_eq!(
