@@ -43,6 +43,7 @@ mod rom_com_fx_14;
 mod rom_com_fx_15;
 mod rom_com_fx_16;
 mod rom_dec_fx_01;
+mod rom_enc_fx_01;
 pub mod types;
 
 pub use rom_basic_math_01::*;
@@ -72,4 +73,5 @@ pub use rom_com_fx_14::*;
 pub use rom_com_fx_15::*;
 pub use rom_com_fx_16::*;
 pub use rom_dec_fx_01::*;
+pub use rom_enc_fx_01::*;
 pub use types::*;

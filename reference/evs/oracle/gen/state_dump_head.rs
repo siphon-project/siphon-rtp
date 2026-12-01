@@ -1,8 +1,8 @@
-//! A walk over every field of the decoder state, for oracles that compare the whole state.
+//! A walk over every field of the @@NOUN@@ state, for oracles that compare the whole state.
 //!
 //! The `visit_*` functions below are generated, together with the `rd_dump_*` / `rd_fill_*`
-//! functions of `reference/evs/oracle/fn/init_dec.c`, by one gdb walk over the reference's debug
-//! info for `Decoder_State_fx` (field names by the rules of `oracle/state_export.py`), so both
+//! functions of `@@CFILE@@`, by one gdb walk over the reference's debug
+//! info for `@@ROOT@@` (field names by the rules of `oracle/state_export.py`), so both
 //! sides list the same fields in the same order under the same keys (the C field paths).
 //! Regenerate both together whenever `gen_state.sh` changes the state.
 //! A [`StateVisitor`] either dumps the state as the oracle prints it, fills every integer field
@@ -12,11 +12,12 @@
 //! init oracle proves that); a pointer into the state's own arrays is an offset (or a row index),
 //! -1 for NULL; an owned buffer (`Vec`) is compared and loaded in full.
 
-#![allow(clippy::too_many_lines, dead_code)]
+// The generated walks index arrays by position because the index is part of each field key.
+#![allow(clippy::too_many_lines, clippy::needless_range_loop, dead_code)]
 
 use std::collections::BTreeMap;
 
-use siphon_rtp_codec::evs::dec::state::*;
+use siphon_rtp_codec::evs::@@MODULE@@::state::*;
 use siphon_rtp_codec::evs::rom::types::{PWord16, TnsParameters};
 
 use crate::tns_base::{table_from_id, table_id};
@@ -248,44 +249,49 @@ impl StateVisitor<'_> {
 }
 
 /// The whole state as the oracle prints it, keyed `st.<C path>`.
-pub fn dump(st: &mut DecoderState) -> Vec<(String, Vec<i64>)> {
+pub fn dump(st: &mut @@STATE@@) -> Vec<(String, Vec<i64>)> {
     let mut v = StateVisitor {
         mode: Mode::Dump(Vec::new()),
         rom_keys: std::collections::BTreeSet::new(),
     };
-    visit_decoder_state(&mut v, "st.", st);
+    @@VISIT@@(&mut v, "st.", st);
     match v.mode {
         Mode::Dump(out) => out,
         _ => unreachable!(),
     }
 }
 
-/// Fill every integer field with the oracle's pattern from `seed`, as `rd_fill_DecoderState`.
-pub fn fill(st: &mut DecoderState, seed: u32) {
+/// Fill every integer field with the oracle's pattern from `seed`, as `rd_fill_@@STATE@@`.
+pub fn fill(st: &mut @@STATE@@, seed: u32) {
     let mut v = StateVisitor {
         mode: Mode::Fill(Pattern(seed)),
         rom_keys: std::collections::BTreeSet::new(),
     };
-    visit_decoder_state(&mut v, "st.", st);
+    @@VISIT@@(&mut v, "st.", st);
 }
 
 /// Load a state the oracle printed with prefix `pre` (handles must already exist).
-pub fn load(st: &mut DecoderState, side: &BTreeMap<String, Vec<i64>>, pre: &str) {
+pub fn load(st: &mut @@STATE@@, side: &BTreeMap<String, Vec<i64>>, pre: &str) {
     let mut v = StateVisitor {
         mode: Mode::Load(side),
         rom_keys: std::collections::BTreeSet::new(),
     };
-    visit_decoder_state(&mut v, pre, st);
+    @@VISIT@@(&mut v, pre, st);
 }
 
-/// Compare the whole state with an oracle dump printed with prefix `pre`; panics listing the
-/// first differing fields (and any field one side has and the other lacks).
-pub fn check(st: &mut DecoderState, side: &BTreeMap<String, Vec<i64>>, pre: &str, context: &str) {
+/// Compare the whole state with an oracle dump printed with prefix `pre` and list every difference
+/// as `(field key, description)`, in the order of the walk (the order of the reference's struct), so
+/// the first entry is the first diverging field. A field one side has and the other lacks is one too.
+pub fn differences(
+    st: &mut @@STATE@@,
+    side: &BTreeMap<String, Vec<i64>>,
+    pre: &str,
+) -> Vec<(String, String)> {
     let mut v = StateVisitor {
         mode: Mode::Dump(Vec::new()),
         rom_keys: std::collections::BTreeSet::new(),
     };
-    visit_decoder_state(&mut v, pre, st);
+    @@VISIT@@(&mut v, pre, st);
     let rom_keys = v.rom_keys;
     let Mode::Dump(rust) = v.mode else {
         unreachable!()
@@ -295,7 +301,7 @@ pub fn check(st: &mut DecoderState, side: &BTreeMap<String, Vec<i64>>, pre: &str
     for (key, values) in &rust {
         seen.insert(key.as_str());
         match side.get(key) {
-            None => differences.push(format!("{key}: missing from the oracle dump")),
+            None => differences.push((key.clone(), format!("{key}: missing from the oracle dump"))),
             Some(reference)
                 if rom_keys.contains(key)
                     && reference.starts_with(values)
@@ -306,12 +312,15 @@ pub fn check(st: &mut DecoderState, side: &BTreeMap<String, Vec<i64>>, pre: &str
                     .zip(reference)
                     .position(|(a, b)| a != b)
                     .unwrap_or(values.len().min(reference.len()));
-                differences.push(format!(
-                    "{key}: first difference at [{first}] (len rust {} ref {}): rust {:?} ref {:?}",
-                    values.len(),
-                    reference.len(),
-                    values.get(first..(first + 8).min(values.len())),
-                    reference.get(first..(first + 8).min(reference.len())),
+                differences.push((
+                    key.clone(),
+                    format!(
+                        "{key}: first difference at [{first}] (len rust {} ref {}): rust {:?} ref {:?}",
+                        values.len(),
+                        reference.len(),
+                        values.get(first..(first + 8).min(values.len())),
+                        reference.get(first..(first + 8).min(reference.len())),
+                    ),
                 ));
             }
             Some(_) => {}
@@ -319,9 +328,16 @@ pub fn check(st: &mut DecoderState, side: &BTreeMap<String, Vec<i64>>, pre: &str
     }
     for key in side.keys() {
         if key.starts_with(pre) && !seen.contains(key.as_str()) {
-            differences.push(format!("{key}: in the oracle dump, not in the Rust walk"));
+            differences.push((key.clone(), format!("{key}: in the oracle dump, not in the Rust walk")));
         }
     }
+    differences
+}
+
+/// Compare the whole state with an oracle dump printed with prefix `pre`; panics listing the
+/// first differing fields (and any field one side has and the other lacks).
+pub fn check(st: &mut @@STATE@@, side: &BTreeMap<String, Vec<i64>>, pre: &str, context: &str) {
+    let differences = differences(st, side, pre);
     assert!(
         differences.is_empty(),
         "{context}: {} fields differ:\n  {}",
@@ -329,7 +345,7 @@ pub fn check(st: &mut DecoderState, side: &BTreeMap<String, Vec<i64>>, pre: &str
         differences
             .iter()
             .take(40)
-            .cloned()
+            .map(|(_, description)| description.clone())
             .collect::<Vec<_>>()
             .join("\n  ")
     );

@@ -6,6 +6,7 @@
 !oracle/
 !oracle/build.sh
 !oracle/basop_oracle.c
+!oracle/basop40_wrappers.c
 !PORTING.md
 !oracle/fn/
 !oracle/fn/*.c

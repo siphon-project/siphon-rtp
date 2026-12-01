@@ -293,6 +293,135 @@ pub const fn mpy_32_32_uu(ul_var1: u32, ul_var2: u32) -> (u32, u32) {
     ((product >> 32) as u32, product as u32)
 }
 
+/// Bitwise AND of two unsigned 32-bit values (STL `UL_and`, `(UWord32)L_and((Word32)a, (Word32)b)`).
+#[inline]
+#[must_use]
+pub const fn ul_and(ul_var1: u32, ul_var2: u32) -> u32 {
+    ul_var1 & ul_var2
+}
+
+/// `uvar1 << 16` as an unsigned 32-bit value (STL `UL_deposit_h`).
+#[inline]
+#[must_use]
+pub const fn ul_deposit_h(uvar1: u16) -> u32 {
+    (uvar1 as u32) << 16
+}
+
+/// `uvar` zero-extended to 32 bits (STL `UL_deposit_l`; no sign extension).
+#[inline]
+#[must_use]
+pub const fn ul_deposit_l(uvar: u16) -> u32 {
+    uvar as u32
+}
+
+/// Largest value of the reference's `Word40` operators (`MAX_40`).
+pub const MAX_40: i64 = 0x7f_ffff_ffff;
+/// Smallest value of the reference's `Word40` operators (`MIN_40`).
+pub const MIN_40: i64 = -0x80_0000_0000;
+
+/// The 40-bit operators of `enh40.c` carry a `Word40` (the reference's `long long`) in an `i64` that
+/// holds a sign-extended 40-bit value. The reference's overflow and underflow macros
+/// (`L40_OVERFLOW_OCCURED`, `L40_UNDERFLOW_OCCURED`) set `Overflow` and **exit the program**, so no
+/// conforming caller reaches them; here such a result saturates to [`MAX_40`] / [`MIN_40`].
+#[inline]
+const fn saturate_40(value: i64) -> i64 {
+    if value > MAX_40 {
+        MAX_40
+    } else if value < MIN_40 {
+        MIN_40
+    } else {
+        value
+    }
+}
+
+/// Sign-extend bit 39 (STL `L40_set`).
+#[inline]
+#[must_use]
+pub const fn l40_set(l40_var1: i64) -> i64 {
+    let low = l40_var1 & 0x00_ff_ff_ff_ff_ff;
+    if l40_var1 & 0x80_0000_0000 != 0 {
+        low | -0x100_0000_0000
+    } else {
+        low
+    }
+}
+
+/// `(var1 * var2) << 1` as a 40-bit value (STL `L40_mult`).
+#[inline]
+#[must_use]
+pub const fn l40_mult(var1: i16, var2: i16) -> i64 {
+    // The 32-bit product cannot overflow a `Word32`, and the shift cannot overflow 40 bits.
+    ((var1 as i32 * var2 as i32) as i64) << 1
+}
+
+/// 40-bit addition (STL `L40_add`).
+#[inline]
+#[must_use]
+pub const fn l40_add(l40_var1: i64, l40_var2: i64) -> i64 {
+    saturate_40(l40_var1 + l40_var2)
+}
+
+/// `L40_add(L40_var1, L40_mult(var2, var3))` (STL `L40_mac`).
+#[inline]
+#[must_use]
+pub const fn l40_mac(l40_var1: i64, var2: i16, var3: i16) -> i64 {
+    l40_add(l40_var1, l40_mult(var2, var3))
+}
+
+/// Arithmetic left shift of a 40-bit value by `var2` (a negative count shifts right), stopping at
+/// the first overflow as the reference's macro would (STL `L40_shl`). A count of -32768 recurses
+/// without end in the reference; here it is taken as the shift by 32768.
+#[must_use]
+pub fn l40_shl(l40_var1: i64, var2: i16) -> i64 {
+    l40_shl_by(l40_var1, i32::from(var2))
+}
+
+/// Arithmetic right shift of a 40-bit value by `var2` (a negative count shifts left; STL `L40_shr`).
+#[must_use]
+pub fn l40_shr(l40_var1: i64, var2: i16) -> i64 {
+    l40_shr_by(l40_var1, i32::from(var2))
+}
+
+fn l40_shl_by(l40_var1: i64, count: i32) -> i64 {
+    if count < 0 {
+        return l40_shr_by(l40_var1, -count);
+    }
+    let constant = l40_set(0xc0_0000_0000);
+    let mut out = l40_var1;
+    for _ in 0..count {
+        if out > 0x3f_ffff_ffff {
+            return MAX_40;
+        }
+        if out < constant {
+            return MIN_40;
+        }
+        out <<= 1;
+    }
+    out
+}
+
+fn l40_shr_by(l40_var1: i64, count: i32) -> i64 {
+    if count < 0 {
+        l40_shl_by(l40_var1, -count)
+    } else {
+        l40_var1 >> count.min(63)
+    }
+}
+
+/// Bits 15..0 of a 40-bit value (STL `Extract40_L`).
+#[inline]
+#[must_use]
+pub const fn extract40_l(l40_var1: i64) -> u16 {
+    l40_var1 as u16
+}
+
+/// Bits 31..0 of a 40-bit value (STL `L_Extract40`).
+#[inline]
+#[must_use]
+pub const fn l_extract40(l40_var1: i64) -> u32 {
+    l40_var1 as u32
+}
+
 /// Unsigned 32x32 multiply keeping the low 32 bits (STL `UL_Mpy_32_32`).
 #[inline]
 #[must_use]

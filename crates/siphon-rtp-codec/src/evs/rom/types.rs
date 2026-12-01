@@ -201,6 +201,21 @@ impl IgfMode {
     }
 }
 
+/// The reference's `complex_16`.
+#[derive(Debug, Clone, Copy)]
+pub struct Complex16 {
+    pub r: i16,
+    pub i: i16,
+}
+
+impl Complex16 {
+    /// All fields zero.
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self { r: 0, i: 0 }
+    }
+}
+
 /// The reference's `Resampling_cfg_fx`.
 #[derive(Debug, Clone, Copy)]
 pub struct ResamplingCfgFx {

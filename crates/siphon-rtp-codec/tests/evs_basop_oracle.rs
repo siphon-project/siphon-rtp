@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use siphon_rtp_codec::evs::basop;
+use siphon_rtp_codec::evs::com::log2;
+use siphon_rtp_codec::itu::oper_32b;
 use siphon_rtp_codec::itu::stl2009::{self, StlFlags};
 
 /// Calls per operator. The corpus is deterministic for a given seed.
@@ -96,6 +98,28 @@ fn evaluate(op: &str, a: &[i64], flags_in: StlFlags) -> Option<(Vec<i64>, StlFla
         "Madd_32_16" => vec![basop::madd_32_16(w32(0), w32(1), w16(2)).into()],
         "Msub_32_16" => vec![basop::msub_32_16(w32(0), w32(1), w16(2)).into()],
         "Div_32" => vec![basop::div_32(w32(0), w16(1), w16(2)).into()],
+        "L40_mult" => vec![stl2009::l40_mult(w16(0), w16(1))],
+        "L40_add" => vec![stl2009::l40_add(a[0], a[1])],
+        "L40_mac" => vec![stl2009::l40_mac(a[0], w16(1), w16(2))],
+        "L40_shl" => vec![stl2009::l40_shl(a[0], w16(1))],
+        "L40_shr" => vec![stl2009::l40_shr(a[0], w16(1))],
+        "L40_set" => vec![stl2009::l40_set(a[0])],
+        "Extract40_L" => vec![stl2009::extract40_l(a[0]).into()],
+        "L_Extract40" => vec![stl2009::l_extract40(a[0]).into()],
+        "UL_and" => vec![stl2009::ul_and(u32_(0), u32_(1)).into()],
+        "UL_deposit_h" => vec![stl2009::ul_deposit_h(a[0] as u16).into()],
+        "UL_deposit_l" => vec![stl2009::ul_deposit_l(a[0] as u16).into()],
+        "Sad_32" => vec![oper_32b::sad_32(w32(0), w16(1), w16(2)).into()],
+        "Log2_lc" => {
+            let mut exponent = 0;
+            let fraction = log2::log2_lc(w32(0), &mut exponent);
+            vec![fraction.into(), exponent.into()]
+        }
+        "pow_10" => {
+            let mut q = 0;
+            let value = log2::pow_10(w32(0), &mut q);
+            vec![value.into(), q.into()]
+        }
         _ => return None,
     };
     Some((outputs, flags))
@@ -162,7 +186,7 @@ fn every_operator_matches_the_reference_over_the_oracle_corpus() {
         checked > 600_000,
         "corpus suspiciously small: {checked} calls"
     );
-    assert!(operators.len() >= 33, "corpus covers only {operators:?}");
+    assert!(operators.len() >= 47, "corpus covers only {operators:?}");
     assert!(
         mismatches.is_empty(),
         "{} of {checked} calls differ from the reference; first 20:\n{}",

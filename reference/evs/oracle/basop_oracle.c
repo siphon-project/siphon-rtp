@@ -19,6 +19,18 @@
 #include "basop_mpy.h"
 #include "oper_32b.h"
 #include "math_32.h"
+#include "log2.h"
+#include "enhUL32.h"
+
+/* enh40.c's static operators, exported by basop40_wrappers.c. */
+Word40 oracle_L40_mult(Word16 a, Word16 b);
+Word40 oracle_L40_add(Word40 a, Word40 b);
+Word40 oracle_L40_mac(Word40 a, Word16 b, Word16 c);
+Word40 oracle_L40_shl(Word40 a, Word16 n);
+Word40 oracle_L40_shr(Word40 a, Word16 n);
+Word40 oracle_L40_set(Word40 a);
+UWord16 oracle_Extract40_L(Word40 a);
+UWord32 oracle_L_Extract40(Word40 a);
 
 extern Flag Overflow;
 extern Flag Carry;
@@ -116,6 +128,20 @@ static int eval(const char *op, const long long *a)
     else if (!strcmp(op, "Madd_32_16")) printf("%d", Madd_32_16((Word32)a[0], (Word32)a[1], (Word16)a[2]));
     else if (!strcmp(op, "Msub_32_16")) printf("%d", Msub_32_16((Word32)a[0], (Word32)a[1], (Word16)a[2]));
     else if (!strcmp(op, "Div_32")) printf("%d", Div_32((Word32)a[0], (Word16)a[1], (Word16)a[2]));
+    else if (!strcmp(op, "L40_mult")) printf("%lld", (long long)oracle_L40_mult((Word16)a[0], (Word16)a[1]));
+    else if (!strcmp(op, "L40_add")) printf("%lld", (long long)oracle_L40_add((Word40)a[0], (Word40)a[1]));
+    else if (!strcmp(op, "L40_mac")) printf("%lld", (long long)oracle_L40_mac((Word40)a[0], (Word16)a[1], (Word16)a[2]));
+    else if (!strcmp(op, "L40_shl")) printf("%lld", (long long)oracle_L40_shl((Word40)a[0], (Word16)a[1]));
+    else if (!strcmp(op, "L40_shr")) printf("%lld", (long long)oracle_L40_shr((Word40)a[0], (Word16)a[1]));
+    else if (!strcmp(op, "L40_set")) printf("%lld", (long long)oracle_L40_set((Word40)a[0]));
+    else if (!strcmp(op, "Extract40_L")) printf("%u", oracle_Extract40_L((Word40)a[0]));
+    else if (!strcmp(op, "L_Extract40")) printf("%u", oracle_L_Extract40((Word40)a[0]));
+    else if (!strcmp(op, "UL_and")) printf("%u", UL_and((UWord32)a[0], (UWord32)a[1]));
+    else if (!strcmp(op, "UL_deposit_h")) printf("%u", UL_deposit_h((UWord16)a[0]));
+    else if (!strcmp(op, "UL_deposit_l")) printf("%u", UL_deposit_l((UWord16)a[0]));
+    else if (!strcmp(op, "Sad_32")) printf("%d", Sad_32((Word32)a[0], (Word16)a[1], (Word16)a[2]));
+    else if (!strcmp(op, "Log2_lc")) { Word16 exponent; Word16 fraction = Log2_lc((Word32)a[0], &exponent); printf("%d %d", fraction, exponent); }
+    else if (!strcmp(op, "pow_10")) { Word16 q; Word32 value = pow_10((Word32)a[0], &q); printf("%d %d", value, q); }
     else return 0;
     return 1;
 }
@@ -132,7 +158,30 @@ static const struct shape shapes[] = {
     {"L_sub_c", "33"}, {"L_macNs", "311"}, {"L_msuNs", "311"}, {"Mpy_32_16_1", "31"},
     {"Mpy_32_16_r", "31"}, {"Mpy_32_32", "33"}, {"Mpy_32_32_r", "33"}, {"Madd_32_16", "331"},
     {"Msub_32_16", "331"},
+    {"L40_mult", "11"}, {"Extract40_L", "W"}, {"L_Extract40", "W"}, {"L40_set", "W"},
+    {"UL_and", "uu"}, {"UL_deposit_h", "h"}, {"UL_deposit_l", "h"}, {"Sad_32", "311"},
+    {"Log2_lc", "3"}, {"pow_10", "p"},
 };
+
+/* A Word40: a sign-extended 40-bit value, an edge half the time. */
+static Word40 any40(void)
+{
+    static const Word40 edges[] = {0, 1, -1, 0x7fffffffffLL, -0x8000000000LL, 0x3fffffffffLL, -0x4000000000LL,
+                                   0x7fffffffLL, -0x80000000LL, 0xffffffffLL, 0x100000000LL, -0x100000000LL};
+    Word40 v;
+    if (next_random() & 1) return edges[next_random() % (sizeof(edges) / sizeof(edges[0]))];
+    v = (Word40)((((unsigned long long)next_random() << 24) ^ next_random()) & 0xffffffffffULL);
+    if (v & 0x8000000000LL) v |= ~0xffffffffffLL;
+    return v;
+}
+
+/* 10^x operand of pow_10: Q26 base-10 exponents the PPP gain code produces (about +-3), and edges. */
+static Word32 any_pow10_operand(void)
+{
+    static const Word32 edges[] = {0, 1, -1, 67108864, -67108864, 134217728, -134217728, 33554432, 201326592, -201326592};
+    if (next_random() % 6 == 0) return edges[next_random() % (sizeof(edges) / sizeof(edges[0]))];
+    return (Word32)((int)(next_random() % 402653185u) - 201326592);
+}
 
 static void corpus(long count)
 {
@@ -153,6 +202,8 @@ static void corpus(long count)
                         a[n] = -32767;
                     break;
                 case 'u': a[n] = (UWord32)any32(); break;
+                case 'W': a[n] = any40(); break;
+                case 'p': a[n] = any_pow10_operand(); break;
                 default:  a[n] = (UWord16)any16(); break;
                 }
             }
@@ -176,6 +227,55 @@ static void corpus(long count)
         flags_in(0, 0);
         eval("div_l", a);
         flags_out();
+    }
+    /* The 40-bit operators exit the program on overflow, so the sums and shifts stay in range. */
+    for (i = 0; i < count; i++) {
+        Word40 x = any40(), y;
+        long long a[3];
+        /* y with x + y in [MIN_40, MAX_40] */
+        Word40 low = -0x8000000000LL - (x < 0 ? x : 0), high = 0x7fffffffffLL - (x > 0 ? x : 0);
+        y = low + (Word40)(((unsigned long long)next_random() << 24 ^ next_random()) % (unsigned long long)(high - low + 1));
+        if (next_random() % 8 == 0) y = (next_random() & 1) ? high : low;
+        a[0] = x; a[1] = y;
+        printf("L40_add %lld %lld 0 0 -> ", a[0], a[1]);
+        flags_in(0, 0);
+        eval("L40_add", a);
+        flags_out();
+        /* L40_mac(x, b, c): the product (at most 2^31) must fit above x */
+        {
+            Word16 b = any16(), c = any16();
+            long long product = (long long)b * c * 2;
+            Word40 lo = -0x8000000000LL - (product < 0 ? product : 0), hi2 = 0x7fffffffffLL - (product > 0 ? product : 0);
+            x = lo + (Word40)(((unsigned long long)next_random() << 24 ^ next_random()) % (unsigned long long)(hi2 - lo + 1));
+            a[0] = x; a[1] = b; a[2] = c;
+            printf("L40_mac %lld %lld %lld 0 0 -> ", a[0], a[1], a[2]);
+            flags_in(0, 0);
+            eval("L40_mac", a);
+            flags_out();
+        }
+        /* L40_shl(v, s) with no overflow on the way: each doubling starts from a value in
+         * [-2^38, 2^38 - 1]; L40_shr of any value by 0..48 and by a negative count (a left shift). */
+        {
+            int shift = (int)(next_random() % 40);
+            Word40 limit = shift == 0 ? 0x7fffffffffLL : (0x4000000000LL >> (shift - 1)) - 1;
+            Word40 v = (Word40)(next_random() % (unsigned long long)(2 * limit + 2)) - limit - 1;
+            switch (next_random() % 4) { case 0: v = limit; break; case 1: v = -limit - 1; break; default: break; }
+            a[0] = v; a[1] = shift;
+            printf("L40_shl %lld %lld 0 0 -> ", a[0], a[1]);
+            flags_in(0, 0);
+            eval("L40_shl", a);
+            flags_out();
+            a[0] = v; a[1] = -shift;
+            printf("L40_shr %lld %lld 0 0 -> ", a[0], a[1]);
+            flags_in(0, 0);
+            eval("L40_shr", a);
+            flags_out();
+            a[0] = any40(); a[1] = (long long)(next_random() % 49);
+            printf("L40_shr %lld %lld 0 0 -> ", a[0], a[1]);
+            flags_in(0, 0);
+            eval("L40_shr", a);
+            flags_out();
+        }
     }
     for (i = 0; i < count; i++) {
         long long a[3];

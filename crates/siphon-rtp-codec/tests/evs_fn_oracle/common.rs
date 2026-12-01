@@ -97,6 +97,32 @@ fn oracle_path(module: &str) -> PathBuf {
     build.join(format!("fn_{module}"))
 }
 
+/// The oracle binary `fn_<module>` for oracles that take their own command line instead of the
+/// `corpus FUNCTION COUNT SEED` form, or `None` (after a note) when it is not built and vectors are
+/// not required.
+pub fn oracle_binary(module: &str) -> Option<PathBuf> {
+    let path = oracle_path(module);
+    if !path.is_file() {
+        assert!(
+            !required(),
+            "SIPHON_RTP_REQUIRE_VECTORS=1 but {path:?} is not built"
+        );
+        eprintln!("skipping: {path:?} not built (sh reference/evs/oracle/build.sh)");
+        return None;
+    }
+    Some(path)
+}
+
+/// One oracle output line, `inputs -> outputs`, as a [`Case`].
+pub fn parse_line(line: &str) -> Case {
+    let (inputs, outputs) = line.split_once(" ->").expect("oracle line has an arrow");
+    Case {
+        line: line.to_owned(),
+        inputs: parse_side(inputs),
+        outputs: parse_side(outputs),
+    }
+}
+
 /// The corpus for `function` from oracle `module`, or `None` (after a note) when that oracle is not
 /// built and vectors are not required. `SIPHON_RTP_EVS_ORACLE_DIR` points at a build directory
 /// elsewhere, so one build serves every worktree.

@@ -24,6 +24,14 @@ pub fn l_comp(hi: i16, lo: i16) -> i32 {
     l_mac(l_deposit_h(hi), lo, 1)
 }
 
+/// `Sad_32`: `L_num + hi·hi + 2·(hi·lo)>>15`, the square of a DPF number `(hi, lo)` added to
+/// `l_num` (`basic_math/oper_32b.c`).
+#[must_use]
+pub fn sad_32(l_num: i32, hi: i16, lo: i16) -> i32 {
+    let l_32 = l_mac(l_num, hi, hi);
+    l_mac(l_32, mult(hi, lo), 2)
+}
+
 /// Multiply two DPF numbers (each a Q31), result in Q31 (`(hi1·hi2 + (hi1·lo2 + lo1·hi2)>>15)`).
 #[must_use]
 pub fn mpy_32(hi1: i16, lo1: i16, hi2: i16, lo2: i16) -> i32 {

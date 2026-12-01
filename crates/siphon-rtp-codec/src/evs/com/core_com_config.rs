@@ -17,6 +17,18 @@ pub fn get_tcxonly(bitrate: i32) -> i8 {
     i8::from(bitrate > 32000)
 }
 
+/// `getRestrictedMode`: which of ACELP (bit 0), TCX-20 (bit 1) and TCX-10 (bit 2) the bit rate allows.
+#[must_use]
+pub fn get_restricted_mode(bitrate: i32, opt_amr_wb: i16) -> i8 {
+    if opt_amr_wb == 0 && bitrate > 32000 {
+        6
+    } else if opt_amr_wb != 0 {
+        1
+    } else {
+        3
+    }
+}
+
 /// `getCtxHm`: whether the context-based harmonic model is used.
 #[must_use]
 pub fn get_ctx_hm(bitrate: i32, rf_flag: i16) -> i8 {
@@ -208,6 +220,16 @@ pub fn get_tcx_lpc_shaped_ari(total_brate: i32, _bwidth: i16, rf_mode: i16) -> i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restricted_mode_follows_the_rate_and_the_amr_wb_io_flag() {
+        assert_eq!(get_restricted_mode(13200, 0), 3);
+        assert_eq!(get_restricted_mode(32000, 0), 3);
+        assert_eq!(get_restricted_mode(32001, 0), 6);
+        assert_eq!(get_restricted_mode(48000, 0), 6);
+        assert_eq!(get_restricted_mode(12650, 1), 1);
+        assert_eq!(get_restricted_mode(96000, 1), 1);
+    }
 
     #[test]
     fn mode2_core_rates_follow_the_bandwidth_table() {

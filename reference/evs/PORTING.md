@@ -11,9 +11,11 @@ the preprocessor, the hidden `Overflow` / `Carry` state).
 |---|---|
 | `lib_com/foo_fx.c`, `basic_math/foo.c` | `src/evs/com/foo.rs` (`_fx` dropped from the file name) |
 | `lib_dec/foo_fx.c` | `src/evs/dec/foo.rs` |
+| `lib_enc/foo_fx.c` | `src/evs/enc/foo.rs` |
 | ROM tables (`rom_*.c`) | `src/evs/rom/`, **generated** by `oracle/gen_rom.sh`; never edit |
 | integer `#define`s | `src/evs/cnst/`, **generated** by `oracle/gen_cnst.py`. A macro whose body has an operator outside parentheses (`HIBND_ACB_L_FAC` = `5/2`) has no value of its own and is deliberately absent: `cnst/mod.rs` lists them; write the C expression out at the use site (`L_SUBFR*HIBND_ACB_L_FAC` is `L_SUBFR*5/2` = 160) |
-| `Decoder_State_fx` and the structs it reaches | `src/evs/dec/state/`, **generated** by `oracle/gen_state.sh` |
+| `Decoder_State_fx` and the structs it reaches | `src/evs/dec/state/`, **generated** by `oracle/gen_state.sh dec` |
+| `Encoder_State_fx` and the structs it reaches | `src/evs/enc/state/`, **generated** by `oracle/gen_state.sh enc`. A struct with the same fields in both states is the decoder's type, re-exported (so a `lib_com` function taking one serves both codecs); `STnsData` / `STnsFilter` are the hand-written ones of `com::tns_base` |
 | STL operators | `crate::itu::basic_ops`, `crate::itu::stl2009`, `crate::evs::basop` |
 
 A file-local `static const` table inside a `.c` file is ported into that file's Rust module as a
@@ -104,6 +106,30 @@ Port every expression operator for operator, in the reference's order. Mapping:
   clause where one is obvious. Keep the C's comments where they explain *why*.
 - `cargo fmt --all` and `cargo clippy -p siphon-rtp-codec --all-targets --features evs -- -D warnings`
   clean before every commit.
+
+## The encoder
+
+The encoder follows the same rules. What differs:
+
+- **State.** `Encoder_State_fx` is generated like the decoder's (`gen_state.sh enc`, hand designs in
+  `state_export.py`'s `DESIGNS`). The reference's pointers into the state's own buffers (`speech_enc`,
+  `synth`, `input`, ...) are index offsets into the named array; `ind_list_fx` (an array of `main`) is
+  owned by the state; the siblings a handle points at (`TransientDetector.pSubblockEnergies`, ...) are
+  flags; the one function pointer (`CheckSubblocksForAttack`) is an enum of what the C assigns.
+  Regenerate the decoder state first, then the encoder's, then `gen_state_dump.sh dec` / `enc`.
+- **Configuration.** The caller sets the fields `io_ini_enc_fx` and `encoder.c` set (`input_Fs_fx`,
+  `total_brate_fx`, `Opt_*`, `codec_mode`, `input_frame_fx`, ...) on a zeroed `EncoderState` and calls
+  `init_encoder`. The test-only `tests/evs_enc_cases/` parses the 818 command lines exactly as
+  `io_ini_enc_fx` does and applies them; `FrameDriver` is `encoder.c`'s per-frame loop.
+- **Whole-state oracles.** `fn_enc_init` and `fn_enc_core_init` build the reference's state with its own
+  `io_ini_enc_fx` and print every field before and after; the Rust test loads and compares them
+  (`enc_state_dump.rs`, generated with the C side by `gen_state_dump.sh enc`). Use the same method for
+  any function taking `Encoder_State_fx`.
+- **Lockstep.** `fn_enc_lockstep` runs the unchanged `encoder.c` and dumps the whole state at stages of
+  every frame (after init, entering and after `pre_proc_fx`, after the core, end of frame) through
+  link-time wraps generated from the reference's prototypes; `tests/evs_fn_oracle/lockstep.rs` names the
+  first diverging field and frame. `build.sh enc` builds `libevsenc.a` (`lib_enc` without `main`) and the
+  harnesses.
 
 ## Proving a function: the oracle test
 
