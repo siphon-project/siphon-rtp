@@ -46,6 +46,7 @@ pub mod plc_enc_ext;
 pub mod rst_enc;
 pub mod scale_enc;
 pub mod sig_clas;
+pub mod speech_music_classif;
 pub mod stat_noise_uv_enc;
 pub mod state;
 pub mod swb_pre_proc;
