@@ -658,6 +658,49 @@ pub fn sum32(vec: &[i32], lvec: i16) -> i32 {
     tmp
 }
 
+/// `Mean32` (`lib_com/tools_fx.c`): the mean of the 32-bit vector `in_[0..l]`, as the sum times
+/// 1/9 (Q15) or, for `l == 10`, 1/10 (Q15). The reference only calls it with 9 or 10 elements.
+#[must_use]
+pub fn mean32(in_: &[i32], l: i16) -> i32 {
+    // INV_BANDS10 / INV_BANDS9, file-local constants of tools_fx.c
+    let mut inv_l: i16 = 3641; // 1/9 in Q15
+    if sub(l, 10) == 0 {
+        inv_l = 3277; // 1/10 in Q15
+    }
+    let l_tmp = sum32(in_, l);
+    mult_32_16(l_tmp, inv_l)
+}
+
+/// `conv_fx` (`lib_com/tools_fx.c`): the first `l` samples of the convolution of `x` and `h`,
+/// rounded to Q(x + 15 - 15).
+pub fn conv(x: &[i16], h: &[i16], y: &mut [i16], l: i16) {
+    if l < 1 {
+        return;
+    }
+    y[0] = mult_r(x[0], h[0]);
+    for n in 1..l as usize {
+        let mut l_sum = l_mult(x[0], h[n]);
+        for i in 1..n {
+            l_sum = l_mac(l_sum, x[i], h[n - i]);
+        }
+        // the reference's `i` is `n` here
+        y[n] = mac_r(l_sum, x[n], h[0]);
+    }
+}
+
+/// `dotp_fx` (`lib_com/tools_fx.c`): the dot product of `x[0..n]` and `y[0..n]` normalised to Q31,
+/// its exponent (`0..=30`) added to `*exp`, which the reference requires to be 0 on entry.
+pub fn dotp(x: &[i16], y: &[i16], n: i16, exp: &mut i16) -> i32 {
+    let mut l_sum = l_add(l_shr(dot_product(x, y, n), 1), 1);
+
+    // Normalize acc in Q31
+    let sft = norm_l(l_sum);
+    l_sum = l_shl(l_sum, sft);
+
+    *exp = sub(30, sft); // exponent = 0..30
+    l_sum
+}
+
 /// `ratio`: the mantissa (Q14) of `numer / denom`, with the exponent difference in `expo` (the
 /// quotient is `result · 2^-(14 + expo)` in the numbers' own Q).
 pub fn ratio(numer: i32, denom: i32, expo: &mut i16) -> i16 {
@@ -1103,6 +1146,46 @@ pub fn dot_prod_satcontr(x: &[i16], y: &[i16], qx: i16, qy: i16, qo: &mut i16, l
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mean32_divides_by_nine_or_ten() {
+        let nine = [9000i32 * 32768; 9];
+        // the sum saturates, then scales by 3641/32768
+        assert_eq!(mean32(&nine, 9), mult_32_16(l_add_n(&nine), 3641));
+        let ten = [1000i32; 10];
+        assert_eq!(mean32(&ten, 10), mult_32_16(10_000, 3277));
+        // a sum that saturates is saturated before the scaling
+        let big = [i32::MAX; 9];
+        assert_eq!(mean32(&big, 9), mult_32_16(i32::MAX, 3641));
+    }
+
+    fn l_add_n(v: &[i32]) -> i32 {
+        v.iter().fold(0, |acc, &x| l_add(acc, x))
+    }
+
+    #[test]
+    fn conv_is_the_causal_convolution_rounded_to_the_input_scale() {
+        // x = [1, 1, 1] * 2^14, h = [1, 0.5, 0.25] in Q15: y[n] = sum x[i] h[n-i] (Q15 product)
+        let x = [16384i16; 3];
+        let h = [32767i16, 16384, 8192];
+        let mut y = [0i16; 3];
+        conv(&x, &h, &mut y, 3);
+        assert_eq!(y[0], mult_r(16384, 32767));
+        assert_eq!(y[1], mac_r(l_mult(16384, 16384), 16384, 32767), "two taps");
+        let three = l_mac(l_mac(l_mult(16384, 8192), 16384, 16384), 16384, 32767);
+        assert_eq!(y[2], round_word(three));
+    }
+
+    #[test]
+    fn dotp_normalises_to_q31_and_reports_the_exponent() {
+        let x = [1i16; 4];
+        let mut exp = 0;
+        let sum = dotp(&x, &x, 4, &mut exp);
+        // dot product = 1 + 4 * 2 = 9, halved (4) plus one = 5, normalised by 28
+        assert_eq!(exp, 30 - norm_l(5));
+        assert_eq!(sum, 5 << norm_l(5));
+        assert!(sum >= 0x4000_0000);
+    }
 
     #[test]
     fn copy_and_set_fill_exactly_the_requested_prefix() {
