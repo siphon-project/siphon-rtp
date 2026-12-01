@@ -3,7 +3,7 @@
 use crate::evs::basop::{mpy_32_16_1, mpy_32_32};
 use crate::evs::cnst::L_SUBFR;
 use crate::evs::com::basop_util::divide3232;
-use crate::evs::com::math_op::dot_product12;
+use crate::evs::com::math_op::{dot_product12, energy_scale};
 use crate::itu::basic_ops::{
     abs_s, add, div_s, extract_h, l_add, l_deposit_l, l_mult, l_shl, l_shr, l_sub, mult, mult_r,
     negate, norm_l, norm_s, shl, shr, sub,
@@ -50,6 +50,58 @@ pub fn est_tilt(
         exp = negate(exp);
     }
     *voice_fac = exp;
+    mac_r(8192 * 65536 - 0x8000, *voice_fac, 8192)
+}
+
+/// `Est_tilt2`: [`est_tilt`] with the energy of the adaptive excitation scaled by `Energy_scale`
+/// (`exc` is Q`Q_exc`, the subframe's `L_SUBFR` samples first); returns the tilt of the code for
+/// the next subframe (0.5 voiced, 0 unvoiced, Q15) and writes the voicing factor (Q15, 1 voiced,
+/// -1 unvoiced) to `voice_fac`.
+#[must_use]
+pub fn est_tilt2(
+    exc: &[i16],
+    gain_pit: i16,
+    code: &[i16],
+    gain_code: i32,
+    voice_fac: &mut i16,
+    q_exc: i16,
+) -> i16 {
+    // Scale exc to avoid overflow
+    let mut exp1 = 0;
+    let mut ener1 = extract_h(energy_scale(exc, L_SUBFR, q_exc, &mut exp1));
+
+    exp1 = sub(exp1, add(q_exc, q_exc));
+    let l_tmp = l_mult(gain_pit, gain_pit); // energy of pitch excitation
+    let mut exp = norm_l(l_tmp);
+    let mut tmp = extract_h(l_shl(l_tmp, exp));
+    ener1 = mult(ener1, tmp);
+    exp1 = sub(sub(exp1, exp), 10); // 10 -> gain_pit Q14 to Q9
+
+    let mut exp2 = 0;
+    let mut ener2 = extract_h(dot_product12(code, code, L_SUBFR, &mut exp2));
+
+    exp = norm_l(gain_code);
+    tmp = extract_h(l_shl(gain_code, exp));
+    tmp = mult(tmp, tmp); // energy of innovative code excitation
+    ener2 = mult(ener2, tmp);
+    exp2 = sub(exp2, add(exp, exp));
+
+    let i = sub(exp1, exp2);
+    ener1 = shr(ener1, sub(1, i.min(0)));
+    ener2 = shr(ener2, add(i.max(0), 1));
+
+    tmp = sub(ener1, ener2);
+    ener1 = add(add(ener1, ener2), 1);
+
+    // find voice factor (1=voiced, -1=unvoiced)
+    exp = div_s(abs_s(tmp), ener1);
+    if tmp < 0 {
+        exp = negate(exp);
+    }
+    *voice_fac = exp;
+
+    // tilt of code for next subframe: 0.5=voiced, 0=unvoiced
+    // tilt_code = (float)(0.25*(1.0 + *voice_fac))
     mac_r(8192 * 65536 - 0x8000, *voice_fac, 8192)
 }
 
@@ -153,6 +205,27 @@ pub fn e_util_voice_factor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn est_tilt2_of_a_silent_subframe_has_the_neutral_tilt() {
+        let exc = [0i16; 64];
+        let code = [0i16; 64];
+        let mut voice_fac = 99;
+        let tilt_code = est_tilt2(&exc, 0, &code, 0, &mut voice_fac, 0);
+        assert_eq!(voice_fac, 0);
+        assert_eq!(tilt_code, 8192);
+    }
+
+    #[test]
+    fn est_tilt2_of_a_pitch_only_subframe_is_fully_voiced() {
+        // no innovation: the voicing factor tends to +1 (0x7fff) and the tilt to 0.5
+        let exc = [1000i16; 64];
+        let code = [0i16; 64];
+        let mut voice_fac = 0;
+        let tilt_code = est_tilt2(&exc, 16384, &code, 0, &mut voice_fac, 0);
+        assert!(voice_fac > 32000, "{voice_fac}");
+        assert!(tilt_code > 16000, "{tilt_code}");
+    }
 
     #[test]
     fn silent_subframe_is_unvoiced_with_the_lowest_tilt() {

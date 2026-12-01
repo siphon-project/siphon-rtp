@@ -306,6 +306,25 @@ pub fn basop_util_divide3232_uu_1616_scale(x: i32, y: i32, s: &mut i16) -> i16 {
     z
 }
 
+/// `divide1616`: signed `x / y` in Q15 for `|x| < |y|` (`0x7fff`, negated by the sign, otherwise).
+#[must_use]
+pub fn divide1616(x: i16, y: i16) -> i16 {
+    let num = abs_s(x);
+    let den = abs_s(y);
+
+    let sign = (x ^ y) & -32768;
+
+    let mut z = 0x7fff;
+    if sub(num, den) < 0 {
+        z = div_s(num, den);
+    }
+
+    if sign != 0 {
+        z = negate(z);
+    }
+    z
+}
+
 /// `divide3232`: signed `L_num / L_denom` in Q15 for `|L_num| < |L_denom|`, the denominator
 /// rounded to 16 bits after both are normalised by the smaller headroom.
 #[must_use]
@@ -1344,6 +1363,18 @@ pub fn basop_util_atan(x: i32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn divide1616_is_a_signed_q15_ratio_saturating_at_one() {
+        assert_eq!(divide1616(1, 2), 16384);
+        assert_eq!(divide1616(-1, 2), -16384);
+        assert_eq!(divide1616(1, -2), -16384);
+        assert_eq!(divide1616(-1, -2), 16384);
+        // |x| >= |y| saturates to +1.0 before the sign is applied
+        assert_eq!(divide1616(5, 3), 0x7fff);
+        assert_eq!(divide1616(-5, 3), -0x7fff);
+        assert_eq!(divide1616(0, 7), 0);
+    }
 
     #[test]
     fn set_zero_word8_clears_only_the_prefix() {

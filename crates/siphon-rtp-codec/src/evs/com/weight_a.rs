@@ -28,6 +28,16 @@ pub fn weight_a(a: &[i16], ap: &mut [i16], gamma: i16, m: i16) {
     ap[order] = round_word(l_shl(l_mult0(a[order], fac), shift));
 }
 
+/// `weight_a_subfr_fx`: [`weight_a`] over `nb_subfr` consecutive subframes of `order + 1`
+/// coefficients each (`a` into `aw`, Q12).
+pub fn weight_a_subfr(nb_subfr: i16, a: &[i16], aw: &mut [i16], gamma: i16, order: i16) {
+    let orderp1 = add(order, 1);
+    let stride = orderp1.max(0) as usize;
+    for k in 0..nb_subfr.max(0) as usize {
+        weight_a(&a[k * stride..], &mut aw[k * stride..], gamma, order);
+    }
+}
+
 /// `weight_a_lc_fx`: [`weight_a`] with the powers of gamma taken from a table (`gammatbl[i - 1]` is
 /// `gamma^i`, Q15) instead of computed, as the low-complexity paths do.
 pub fn weight_a_lc(a: &[i16], ap: &mut [i16], gammatbl: &[i16], m: i16) {
@@ -90,23 +100,24 @@ pub fn e_lpc_a_weight_inv(a: &[i16], ap: &mut [i16], inv_gamma: i16, m: i16) {
     }
 }
 
-/// `weight_a_subfr_fx`: weight the LP filters of `nb_subfr` subframes, `ap[i] = a[i] · gamma^i`
-/// for each `order + 1` coefficients, by [`weight_a`].
-pub fn weight_a_subfr(nb_subfr: i16, a: &[i16], aw: &mut [i16], gamma: i16, order: i16) {
-    let orderp1 = add(order, 1) as usize;
-    for k in 0..nb_subfr.max(0) as usize {
-        weight_a(
-            &a[k * orderp1..(k + 1) * orderp1],
-            &mut aw[k * orderp1..(k + 1) * orderp1],
-            gamma,
-            order,
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weight_a_subfr_weights_each_subframe_with_its_own_normalisation() {
+        let a = [4096, -2048, 1024, 4096, 300, -9000, 20];
+        let mut aw = [0; 7];
+        weight_a_subfr(2, &a, &mut aw, 29491, 2);
+        // a subframe of three coefficients each; the second one is not scaled like the first
+        let mut first = [0; 3];
+        let mut second = [0; 3];
+        weight_a(&a[..3], &mut first, 29491, 2);
+        weight_a(&a[3..6], &mut second, 29491, 2);
+        assert_eq!(aw[..3], first);
+        assert_eq!(aw[3..6], second);
+        assert_eq!(aw[6], 0);
+    }
 
     #[test]
     fn zero_gamma_keeps_only_the_normalised_leading_coefficient() {
