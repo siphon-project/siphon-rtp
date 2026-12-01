@@ -227,6 +227,7 @@ mod tbe_synth;
 mod weight;
 mod wi;
 
+mod enc_hfdtx_tools;
 mod m2arith_acctx;
 mod m2arith_ari_dec;
 mod m2arith_arith_dec;

@@ -475,6 +475,32 @@ pub fn set_zero_word8(x: &mut [i8], n: i32) {
     x[..n.max(0) as usize].fill(0);
 }
 
+/// `copyWord8`: `dst[0..n] = src[0..n]`.
+pub fn copy_word8(src: &[i8], dst: &mut [i8], n: i32) {
+    let n = n.max(0) as usize;
+    dst[..n].copy_from_slice(&src[..n]);
+}
+
+/// `divide1616`: the saturated Q15 quotient `x / y` of two 16-bit values, `0x7fff` when
+/// `|x| >= |y|`, negated when the signs differ.
+#[must_use]
+pub fn divide1616(x: i16, y: i16) -> i16 {
+    let num = abs_s(x);
+    let den = abs_s(y);
+
+    let sign = (x ^ y) & i16::MIN;
+
+    let mut z = 0x7fff;
+    if sub(num, den) < 0 {
+        z = div_s(num, den);
+    }
+
+    if sign != 0 {
+        z = negate(z);
+    }
+    z
+}
+
 /// `fixp_sin_cos_residual_16`: split the angle `x` (`flag_radix2 == 0`: radians, Q(15-2-scale)
 /// scaled by 1/pi first; otherwise already in units of pi) into a sine-table point, written to
 /// `sine` / `cosine`, and the residual angle it returns (Q15, radians).
@@ -1350,6 +1376,27 @@ mod tests {
         let mut x = [3i8; 4];
         set_zero_word8(&mut x, 3);
         assert_eq!(x, [0, 0, 0, 3]);
+    }
+
+    #[test]
+    fn copy_word8_copies_only_the_prefix() {
+        let mut dst = [9i8; 4];
+        copy_word8(&[1, -2, 3, 4], &mut dst, 3);
+        assert_eq!(dst, [1, -2, 3, 9]);
+        copy_word8(&[5, 5, 5, 5], &mut dst, -1);
+        assert_eq!(dst, [1, -2, 3, 9]);
+    }
+
+    #[test]
+    fn divide1616_saturates_when_the_numerator_is_not_smaller() {
+        assert_eq!(divide1616(100, 100), 0x7fff);
+        assert_eq!(divide1616(-200, 100), -0x7fff);
+        assert_eq!(divide1616(i16::MIN, 5), -0x7fff);
+        // 1/2 in Q15 and the sign handling
+        assert_eq!(divide1616(1, 2), 16384);
+        assert_eq!(divide1616(-1, 2), -16384);
+        assert_eq!(divide1616(-1, -2), 16384);
+        assert_eq!(divide1616(0, 7), 0);
     }
 
     #[test]
