@@ -45,15 +45,59 @@ pub fn pred_lt4(
     let frac = frac as usize;
     for j in 0..l_subfr {
         let x1 = (x0 + j) as usize;
-        let x2 = x1 + 1;
-        let mut s = 0i32;
-        for i in 0..nb_coef as usize {
-            s = l_mac0(s, exc[x1 - i], win[frac + i * up]);
-            s = l_mac0(s, exc[x2 + i], win[up - frac + i * up]);
-        }
-        // INTERP_EXP is 0
-        s = l_shl(s, 1);
-        exc[exc_at + j as usize] = round_word(s);
+        exc[exc_at + j as usize] = pred_lt4_sample(exc, x1, win, frac, nb_coef as usize, up);
+    }
+}
+
+/// One output sample of `pred_lt4`: the window `win` (phase `frac`, `nb_coef` taps per side, step
+/// `up`) applied around `exc[x1]` backwards and `exc[x1 + 1]` forwards.
+fn pred_lt4_sample(exc: &[i16], x1: usize, win: &[i16], frac: usize, nb_coef: usize, up: usize) -> i16 {
+    let x2 = x1 + 1;
+    let mut s = 0i32;
+    for i in 0..nb_coef {
+        s = l_mac0(s, exc[x1 - i], win[frac + i * up]);
+        s = l_mac0(s, exc[x2 + i], win[up - frac + i * up]);
+    }
+    // INTERP_EXP is 0
+    s = l_shl(s, 1);
+    round_word(s)
+}
+
+/// `pred_lt4` with the interpolated subframe written to a separate buffer `exc_o[0..l_subfr]`
+/// (the open-loop pitch refinement reads the weighted speech and writes elsewhere), `exc_i` being
+/// the buffer and `exc_i_at` the index the reference's `excI` points at. As the output does not
+/// alias the input, every sample reads only input. Returns without writing if the lag reaches
+/// outside `exc_i` (a lag the reference's pitch limits never produce).
+pub fn pred_lt4_to(
+    exc_i: &[i16],
+    exc_i_at: usize,
+    exc_o: &mut [i16],
+    t0: i16,
+    frac: i16,
+    l_subfr: i16,
+    win: &[i16],
+    nb_coef: i16,
+    up_sample: i16,
+) {
+    let mut x0 = exc_i_at as isize - t0 as isize;
+    let mut frac = negate(frac);
+    if frac < 0 {
+        frac = add(frac, up_sample);
+        x0 -= 1;
+    }
+    let nb_coef = nb_coef.max(0) as isize;
+    let l_subfr = l_subfr.max(0) as isize;
+    if x0 - (nb_coef - 1) < 0
+        || x0 + l_subfr + nb_coef > exc_i.len() as isize
+        || l_subfr > exc_o.len() as isize
+    {
+        return;
+    }
+    let up = up_sample as usize;
+    let frac = frac as usize;
+    for j in 0..l_subfr {
+        let x1 = (x0 + j) as usize;
+        exc_o[j as usize] = pred_lt4_sample(exc_i, x1, win, frac, nb_coef as usize, up);
     }
 }
 
