@@ -7,6 +7,10 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.0.1] — 2026-12-01
+
+The SIPREC fork records each tapped party as its own stream. EVS decode below is an opt-in build feature; no released binary or image enables it.
+
 ### Added
 
 - **EVS decode (`evs` cargo feature, off by default).** A pure-Rust port of the TS 26.442 fixed-point
