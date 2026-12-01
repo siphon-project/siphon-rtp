@@ -90,6 +90,20 @@ pub fn e_lpc_a_weight_inv(a: &[i16], ap: &mut [i16], inv_gamma: i16, m: i16) {
     }
 }
 
+/// `weight_a_subfr_fx`: weight the LP filters of `nb_subfr` subframes, `ap[i] = a[i] · gamma^i`
+/// for each `order + 1` coefficients, by [`weight_a`].
+pub fn weight_a_subfr(nb_subfr: i16, a: &[i16], aw: &mut [i16], gamma: i16, order: i16) {
+    let orderp1 = add(order, 1) as usize;
+    for k in 0..nb_subfr.max(0) as usize {
+        weight_a(
+            &a[k * orderp1..(k + 1) * orderp1],
+            &mut aw[k * orderp1..(k + 1) * orderp1],
+            gamma,
+            order,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +118,18 @@ mod tests {
         assert_eq!(ap, [16384, 0, 0, 0]);
         weight_a_lc(&a, &mut ap, &[0, 0, 0], 3);
         assert_eq!(ap, [16384, 0, 0, 0]);
+    }
+
+    #[test]
+    fn weight_a_subfr_weights_each_subframe_on_its_own() {
+        let a = [4096i16, -2048, 1024, 300, 4096, 1000, -500, 200];
+        let mut aw = [0i16; 8];
+        weight_a_subfr(2, &a, &mut aw, 29491, 3);
+        let mut first = [0i16; 4];
+        let mut second = [0i16; 4];
+        weight_a(&a[..4], &mut first, 29491, 3);
+        weight_a(&a[4..], &mut second, 29491, 3);
+        assert_eq!(&aw[..4], &first);
+        assert_eq!(&aw[4..], &second);
     }
 }

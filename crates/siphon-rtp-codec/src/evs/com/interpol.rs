@@ -1,8 +1,11 @@
 //! Polyphase interpolation for the resampler (TS 26.442 `lib_com/interpol_fx.c`).
 //!
-//! Only `Interpol_lc_fx`, the kernel of `modify_Fs_fx`, is ported here.
+//! `Interpol_lc_fx`, the kernel of `modify_Fs_fx`, and `Interpol_4`, the 1/4 resolution
+//! interpolation of the normalised correlation in the closed-loop pitch search.
 
-use crate::itu::basic_ops::l_shl;
+use crate::evs::cnst::{L_INTERPOL1, UP_SAMP};
+use crate::evs::rom::INTER4_1_FX;
+use crate::itu::basic_ops::{l_mac, l_mult, l_shl, round_word};
 use crate::itu::stl2009::{l_mac0, l_mult0};
 
 /// `Interpol_lc_fx`: one output sample of the polyphase filter `win` (Q14) at phase `frac` of
@@ -58,4 +61,48 @@ pub fn interpol_lc(
         x2 += 1;
     }
     l_shl(l_sum, 1)
+}
+
+/// `Interpol_4`: the normalised correlation at `x_at` plus `frac / 4`, `frac` in `0..=3` (the
+/// reference accepts `-4..=3`; a negative one reads past the 32-tap window, which no caller does,
+/// and reads 0 there). `x` is the correlation buffer and `x_at` the index the C pointer
+/// `&corr[t0]` points at; the filter reads `x[x_at - 3..x_at + 5)`.
+#[must_use]
+pub fn interpol_4(x: &[i16], x_at: usize, frac: i16) -> i16 {
+    let tap = |index: i32| -> i16 {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| INTER4_1_FX.get(i))
+            .copied()
+            .unwrap_or(0)
+    };
+    // `(inter4_1_fx + UP_SAMP - 1)[-frac]`
+    let coefficient = |frac: i16| tap(i32::from(UP_SAMP) - 1 - i32::from(frac));
+    let first = x_at + 1 - L_INTERPOL1 as usize;
+    let mut frac = frac;
+    let mut l_sum = l_mult(x[first], coefficient(frac));
+    for i in 1..2 * L_INTERPOL1 as usize {
+        // Here, additions with UP_SAMP are not counted because, the window could easily be
+        // modified so that the values needed are contiguous.
+        frac -= UP_SAMP;
+        l_sum = l_mac(l_sum, x[first + i], coefficient(frac));
+    }
+    // Here, saturation might occur by intention
+    l_sum = l_shl(l_sum, 1);
+    round_word(l_sum)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interpol_4_of_a_constant_is_the_constant_at_every_phase() {
+        let x = [1000i16; 16];
+        for frac in 0..4 {
+            // the 32 taps of a phase sum to 1.0 (Q15): the interpolation keeps the level
+            let value = interpol_4(&x, 8, frac);
+            assert!((i32::from(value) - 1000).abs() <= 2, "{frac}: {value}");
+        }
+    }
 }
