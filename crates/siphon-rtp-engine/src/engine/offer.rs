@@ -925,7 +925,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.hold_offer_floor_keys(&call_id, offer_floor.near_keys);
         self.calls.insert(
             call_id.clone(),
-            Call {
+            Box::new(Call {
                 owner: client,
                 created_tick: self.datapath.now_ticks(),
                 // Anchored before the controller dials, so no media is due until the call is
@@ -1027,7 +1027,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 local_offer: None,
                 local_origin: None,
                 instance: super::next_call_instance(),
-            },
+            }),
         );
         self.index_new_call(&call_id, client);
         self.arm_early_ice(&call_id, &far_leg, ice_creds.as_ref(), far_ice_removed);

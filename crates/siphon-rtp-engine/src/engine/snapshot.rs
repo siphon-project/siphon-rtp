@@ -745,7 +745,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         self.calls.insert(
             snapshot.call_id.clone(),
-            Call {
+            Box::new(Call {
                 owner: client,
                 created_tick: self.datapath.now_ticks(),
                 // A checkpoint is only taken of an answered call, so the standby adopts a live media
@@ -876,7 +876,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 local_offer: None,
                 local_origin: None,
                 instance: super::next_call_instance(),
-            },
+            }),
         );
         // Register the reconstructed call under the requesting (standby) client.
         self.index_new_call(&snapshot.call_id, client);

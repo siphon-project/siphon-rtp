@@ -1098,7 +1098,7 @@ enum PipelineKind {
 /// spawns a per-call actor that owns a datapath handle.
 pub struct Engine<D: Datapath> {
     datapath: D,
-    calls: DashMap<String, Call>,
+    calls: DashMap<String, Box<Call>>,
     /// Maximum concurrent calls per control client; `usize::MAX` is unbounded.
     max_calls_per_client: usize,
     /// Live call count per client, for the per-client quota.

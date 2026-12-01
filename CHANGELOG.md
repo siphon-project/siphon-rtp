@@ -7,6 +7,16 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.0.0] — 2026-12-01
+
+siphon-rtp is no longer experimental. The release candidate ran a 4 hour soak with 100 concurrent
+calls churning over relay, Opus and AMR-WB transcode, SDES transcrypt, SDES to plain, conferencing and
+DTLS to plain: 47,745 calls, every registry back to zero, no failed call or frame. jemalloc
+`allocated` moved +1.8 KB/min with a standard error of 1.8 KB/min, so no slope we can tell from zero,
+and a heap profile of what stayed after the drain (0.7 MiB) is hash-table capacity bounded by the peak
+number of live calls, not per-call objects. What is known not to work yet is listed under Known limits
+in the README.
+
 ### Added
 
 - **`siphon-rtp-loadgen --soak`: a leak soak for the release gate (development tool).** Holds N
@@ -40,6 +50,26 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   key as they are, so each party keeps one SSRC, a contiguous sequence and its own SRTP/SRTCP
   state across the hand-over and the release (RFC 3711 §3.3.1). A seat takes one party's leg into the
   room and releases the other. Both tokens are gone.
+
+### Changed
+
+- **1.0.0 compatibility promise.** The JSON control protocol, the NG front-end, the CLI and the config
+  schema do not break before 2.0.0; minor releases only add to them. In the Rust API of the library
+  crates, a new field on a `Command` variant or a `pub` struct can still arrive in a minor release, so
+  pin the exact version if you embed `siphon-rtp-proto` (see VERSIONING.md).
+- The README and the docs site carry the SIPhon brand (header, logo, favicon, palette, bundled fonts).
+
+### Fixed
+
+- **The live-call table no longer ratchets memory up under churn.** Each slot of the engine's call
+  table held a whole call (about 3.6 KB) inline, and a table shard never gives capacity back, so every
+  time a shard met a new peak of live calls it kept one more step of whole-call slots for good. A long
+  soak read that as roughly 15 bytes per call that never came back, at a flat number of live calls.
+  Calls are now held behind a pointer, so a slot is the call-id and one pointer (32 bytes).
+- **The soak's allocator self-check no longer refuses a working allocator.** It proved jemalloc was
+  the global allocator by watching the process-wide `stats.allocated` grow by a 4 MiB probe, but that
+  counter is net of frees on every thread, so memory freed elsewhere during the probe cancelled it out.
+  It now reads the probing thread's own allocation counter, which only that thread moves.
 
 ## [0.30.3] — 2026-11-30
 

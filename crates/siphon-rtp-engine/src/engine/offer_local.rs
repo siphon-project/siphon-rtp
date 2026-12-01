@@ -668,7 +668,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let inserted = match self.calls.entry(call_id.to_string()) {
             dashmap::mapref::entry::Entry::Occupied(_) => false,
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
-                vacant.insert(call);
+                vacant.insert(Box::new(call));
                 true
             }
         };
