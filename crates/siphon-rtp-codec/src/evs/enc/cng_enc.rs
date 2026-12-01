@@ -3,7 +3,7 @@
 //! (`swb_CNG_enc_fx`) belongs to the super-wideband encoder and is not ported here.
 //!
 //! `CNG_enc_fx` is one 1100-line function in the reference. It is split here at its own seams, in
-//! its own order, with the locals that live across seams in [`CngFrame`].
+//! its own order, with the locals that live across seams in `CngFrame`.
 //!
 //! Two callees of the reference belong to the LSF quantiser (`isf_enc_amr_wb_fx` of the AMR-WB IO
 //! LP bundle, `lsf_enc_fx` of the primary-mode one): [`cng_enc`] reaches them through

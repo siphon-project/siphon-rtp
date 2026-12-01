@@ -2,7 +2,7 @@
 //! (`amr_wb_enc_fx`).
 //!
 //! The reference keeps its frame buffers on the stack of one function; they are in
-//! [`AmrWbFrame`] here, split over helpers at the reference's own section boundaries, with the
+//! `AmrWbFrame` here, split over helpers at the reference's own section boundaries, with the
 //! reference's order of operations. Nothing allocates.
 //!
 //! `Overflow` and `Carry`: nothing in this function reads them.
