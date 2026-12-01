@@ -4,6 +4,13 @@ use crate::evs::cnst::RCF_INIT_SHIFT;
 use crate::itu::basic_ops::{add, extract_l, l_shr, l_sub, shl, sub};
 use crate::itu::stl2009::{l_lshr, mpy_32_16_uu, norm_ul};
 
+/// `rc_get_bits2_fx`: the number of bits needed to finalise the range coder, from the `n` bits
+/// used so far and the `range` of the coder.
+#[must_use]
+pub fn rc_get_bits2(n: i16, range: u32) -> i16 {
+    add(add(n, 2), norm_ul(range))
+}
+
 /// `rangeCoderFinalizationFBits_fx`: the number of fractional (Q3) bits the range coder needs to
 /// finalise, from its bit count `brc` and its interval `int_rc`.
 #[must_use]
@@ -36,6 +43,13 @@ pub fn range_coder_finalization_f_bits(brc: i16, int_rc: u32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rc_get_bits2_adds_two_and_the_leading_zeros_of_the_range() {
+        assert_eq!(rc_get_bits2(10, u32::MAX), 12);
+        assert_eq!(rc_get_bits2(10, 1 << 24), 10 + 2 + 7);
+        assert_eq!(rc_get_bits2(0, 0), 2);
+    }
 
     #[test]
     fn a_full_interval_needs_the_fewest_extra_bits() {
