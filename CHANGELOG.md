@@ -15,6 +15,21 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   reused, so it was one entry per ICE call for the life of the process. The XDP backend already
   cleared its equivalent.
 
+### Changed
+
+- **`siphon-rtp-loadgen --soak` judges `allocated` at drained checkpoints.** Which calls are up swings
+  `allocated` by about a megabyte at a hundred calls, so the slope through readings taken under load
+  has a standard error of about 1.8 KB/min over four hours against a 1 KiB/min bar, and the 1.0.0 run
+  passed or failed on noise (+1788 B/min, standard error 1819, no per-call leak in the heap profile).
+  Every `--soak-drain-interval` (default 10 min) the soak now pauses new calls, lets the live ones
+  finish, waits for 0 live calls and every registry at 0 (a checkpoint that cannot drain fails the run
+  and names what was left), and reads `allocated`. "Allocated flat" passes only when the one-sided 95%
+  upper bound of the slope through the checkpoints after the warm-up is at or under
+  `--soak-max-slope`, with at least 4 checkpoints. The slope under load stays in the report as
+  information only. The JSON report keeps every field and adds `checkpoint_fit`,
+  `allocated_slope_upper_bound`, `checkpoint_samples`, `checkpoint_failures` and `plan.drain_interval_seconds`;
+  checkpoint readings are samples with phase `checkpoint`.
+
 ## [1.0.1] — 2026-12-01
 
 The SIPREC fork records each tapped party as its own stream. EVS decode below is an opt-in build feature; no released binary or image enables it.

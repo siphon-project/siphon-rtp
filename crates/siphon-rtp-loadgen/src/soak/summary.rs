@@ -22,6 +22,8 @@ pub struct PlanSummary {
     pub hold_seconds: f64,
     /// Seconds between samples.
     pub sample_interval_seconds: f64,
+    /// Seconds between drained checkpoints.
+    pub drain_interval_seconds: f64,
     /// Seconds before the steady state begins.
     pub warmup_seconds: f64,
     /// Seats in a conference room.
@@ -62,12 +64,21 @@ pub struct SoakReport {
     pub elapsed_seconds: f64,
     /// Every criterion with its observation.
     pub criteria: Vec<Criterion>,
-    /// The line through the steady-state `allocated` samples.
+    /// The line through the steady-state `allocated` samples taken under load. Information only: it
+    /// swings with whichever calls are up, and the verdict does not rest on it.
     pub allocated_fit: Option<LinearFit>,
     /// The same for `resident`, for information.
     pub resident_fit: Option<LinearFit>,
-    /// Steady-state samples the fits used.
+    /// Steady-state samples under load the two fits above used.
     pub steady_samples: usize,
+    /// The line through the post-warm-up drained checkpoints: what the flatness verdict is read from.
+    pub checkpoint_fit: Option<LinearFit>,
+    /// The one-sided 95% upper bound of the checkpoint slope, in bytes per minute.
+    pub allocated_slope_upper_bound: Option<f64>,
+    /// Post-warm-up drained checkpoints the verdict used.
+    pub checkpoint_samples: usize,
+    /// Why each checkpoint that could not drain failed.
+    pub checkpoint_failures: Vec<String>,
     /// Totals across every call the soak made, the canary round included.
     pub totals: Totals,
     /// The pre-soak canary round on its own (already counted in `totals`).
@@ -209,10 +220,23 @@ impl SoakReport {
         }
 
         let _ = writeln!(text, "\nmemory (jemalloc):");
+        if let Some(fit) = &self.checkpoint_fit {
+            let _ = writeln!(
+                text,
+                "  allocated slope {:+.1} B/min (standard error {:.1}, 95% upper bound {}) over {} \
+                 drained checkpoints (the verdict)",
+                fit.slope,
+                fit.slope_standard_error,
+                self.allocated_slope_upper_bound
+                    .map_or_else(|| "n/a".to_owned(), |bound| format!("{bound:+.1}")),
+                self.checkpoint_samples
+            );
+        }
         if let Some(fit) = &self.allocated_fit {
             let _ = writeln!(
                 text,
-                "  allocated slope {:+.1} B/min (standard error {:.1}) over {} steady samples",
+                "  allocated slope under load {:+.1} B/min (standard error {:.1}) over {} steady \
+                 samples (information only)",
                 fit.slope, fit.slope_standard_error, self.steady_samples
             );
         }
@@ -257,6 +281,7 @@ mod tests {
                 duration_seconds: 14_400.0,
                 hold_seconds: 30.0,
                 sample_interval_seconds: 300.0,
+                drain_interval_seconds: 600.0,
                 warmup_seconds: 1800.0,
                 conference_seats: 4,
                 shapes: vec!["relay", "conference"],
@@ -289,6 +314,15 @@ mod tests {
             }),
             resident_fit: None,
             steady_samples: 43,
+            checkpoint_fit: Some(LinearFit {
+                slope: 4.5,
+                intercept: 1.0,
+                slope_standard_error: 2.0,
+                points: 21,
+            }),
+            allocated_slope_upper_bound: Some(8.0),
+            checkpoint_samples: 21,
+            checkpoint_failures: Vec::new(),
             totals: Totals {
                 calls_set_up: 10,
                 calls_torn_down: 10,
@@ -373,7 +407,16 @@ mod tests {
     #[test]
     fn the_summary_shows_the_slope_and_the_memory_endpoints() {
         let text = report(true).to_text();
-        assert!(text.contains("allocated slope +12.5 B/min"), "{text}");
+        assert!(
+            text.contains(
+                "allocated slope +4.5 B/min (standard error 2.0, 95% upper bound +8.0) over 21 drained checkpoints (the verdict)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("allocated slope under load +12.5 B/min (standard error 3.0) over 43 steady samples (information only)"),
+            "{text}"
+        );
         assert!(text.contains("20.0 MiB before the soak, 21.0 MiB after the drain"));
         assert!(text.contains("descriptors 30 -> 31"));
     }
@@ -388,6 +431,10 @@ mod tests {
             "plan",
             "criteria",
             "allocated_fit",
+            "checkpoint_fit",
+            "allocated_slope_upper_bound",
+            "checkpoint_samples",
+            "checkpoint_failures",
             "totals",
             "canary",
             "registries_peak",
