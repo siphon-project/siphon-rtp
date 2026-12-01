@@ -51,6 +51,7 @@ mod negotiate;
 mod ng_offer;
 
 pub(crate) use media_started::MEDIA_STARTED_POLL_MS;
+mod data_channel;
 mod multi_source;
 mod near_dtls;
 mod offer;
@@ -73,7 +74,7 @@ mod snapshot_floor;
 mod split;
 mod srtcp_indices;
 use near_dtls::NearDtls;
-use results::{ok_empty, ok_sdp};
+use results::{ok_empty, ok_recording, ok_sdp, ok_stream};
 /// Parse a `restore_srtcp_indices` blob (exposed for the fuzz target of that parser).
 pub use srtcp_indices::decode as decode_srtcp_indices_blob;
 mod sweep;
@@ -207,6 +208,8 @@ struct ClientSink {
     receiver: flume::Receiver<Event>,
     /// The client's `rtcp_app` events, which are never shed silently (see [`crate::app_events`]).
     app: crate::app_events::AppEventQueue,
+    /// The client's data channel events, which are never shed (see [`crate::data_events`]).
+    data: crate::data_events::DataEventQueue,
 }
 
 /// A stable controller identity and the connection currently attached to it.

@@ -765,6 +765,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 stats: None,
                 streams: Vec::new(),
                 video_declined: None,
+                stream_id: None,
             },
             Ok(Err(error)) => error_result("conference_play", &error),
             Err(error) => error_result(
@@ -1002,6 +1003,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             stats: None,
             streams: Vec::new(),
             video_declined: None,
+            stream_id: None,
         }
     }
 

@@ -822,6 +822,7 @@ async fn a_forward_offer_on_a_preserve_room_offers_video_too() {
     let CmdResult::Ok {
         sdp: Some(offered),
         video_declined: None,
+        stream_id: None,
         ..
     } = result
     else {

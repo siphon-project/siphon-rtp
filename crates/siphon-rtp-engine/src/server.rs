@@ -12,6 +12,7 @@ use siphon_rtp_proto::{frame, CmdResult, Command, Event, Request, Response, Scop
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use crate::data_events::{DataEventQueue, DataEventReceiver};
 use crate::engine::{ClientGeneration, ClientId, ControllerAttachError, Engine};
 use crate::metrics::RateLimiter;
 use crate::shutdown::Shutdown;
@@ -105,6 +106,8 @@ struct ConnectionIdentity<D: Datapath + Clone + Send + 'static> {
     events: flume::Receiver<Event>,
     /// The client's `rtcp_app` queue, drained beside `events` (see [`crate::app_events`]).
     app_events: flume::Receiver<Event>,
+    /// The client's data channel queue, drained beside both (see [`crate::data_events`]).
+    data_events: DataEventReceiver,
     evicted: Shutdown,
 }
 
@@ -113,6 +116,9 @@ impl<D: Datapath + Clone + Send + 'static> ConnectionIdentity<D> {
     fn refresh_app_events(&mut self) {
         if let Some(receiver) = self.engine.app_event_receiver(self.client) {
             self.app_events = receiver;
+        }
+        if let Some(receiver) = self.engine.data_event_receiver(self.client) {
+            self.data_events = receiver;
         }
     }
 
@@ -190,6 +196,9 @@ where
     let app_events = engine
         .app_event_receiver(client)
         .unwrap_or_else(|| flume::bounded(1).1);
+    let data_events = engine
+        .data_event_receiver(client)
+        .unwrap_or_else(|| DataEventQueue::new(1).receiver());
     let mut identity = ConnectionIdentity {
         engine: engine.clone(),
         client,
@@ -197,6 +206,7 @@ where
         controller: None,
         events,
         app_events,
+        data_events,
         evicted,
     };
     // Split so the inbound-read future and the event/response writes borrow disjoint halves.
@@ -329,8 +339,17 @@ where
                     write_response(&mut write_half, finished.id, finished.result).await?;
                     // Then the events it raised, which were kept back so that they follow the
                     // response as they do for a command served in line.
-                    for event in lanes.take_deferred(&lane) {
-                        write_half.write_all(&event).await?;
+                    let mut parked = lanes.take_deferred(&lane).into_iter();
+                    while let Some((bytes, channel)) = parked.next() {
+                        let written = write_half.write_all(&bytes).await;
+                        lanes.settle(channel, written.is_ok());
+                        if let Err(error) = written {
+                            // The rest never leave: their channels are closed, not resumed.
+                            for (_, channel) in parked {
+                                lanes.settle(channel, false);
+                            }
+                            return Err(error);
+                        }
                     }
                     while let Some((id, scope, command)) = lanes.next_waiting(&lane) {
                         if let Some(result) = lanes.serve(id, scope, command, &lane).await {
@@ -341,18 +360,29 @@ where
                     }
                 }
             }
-            event = next_event(&identity.events, &identity.app_events) => {
+            (event, from_data) = next_event(&identity.events, &identity.app_events, &identity.data_events) => {
                 // The engine's actors name a call by its key; the wire names it by `call_id`
                 // with the scope beside it, and an unscoped event is unchanged by this. A held
                 // lane is named by the key too, so it is looked up before the key is taken out.
                 let lane = lanes.held_lane(&event);
+                // A data channel event keeps its queue slot until it is written, and the channel
+                // it belongs to is remembered until then (see `Lanes::abandon`).
+                let channel = from_data.then(|| ChannelRef::of(&event)).flatten();
+                if from_data {
+                    lanes.data = Some(identity.data_events.clone());
+                }
                 match frame::encode(&crate::engine::scope::scoped_event(event)) {
                     Ok(bytes) => {
-                        if let Some(bytes) = lanes.defer_event(lane, bytes) {
-                            write_half.write_all(&bytes).await?;
+                        if let Some(bytes) = lanes.defer_event(lane, bytes, channel.clone()) {
+                            let written = write_half.write_all(&bytes).await;
+                            lanes.settle(channel, written.is_ok());
+                            written?;
                         }
                     }
-                    Err(error) => tracing::error!(%error, "failed to encode control event"),
+                    Err(error) => {
+                        tracing::error!(%error, "failed to encode control event");
+                        lanes.settle(channel, false);
+                    }
                 }
             }
             _ = refill.tick() => {
@@ -362,9 +392,18 @@ where
     }
 }
 
-/// The next event for the wire, from the ordinary queue or the APP queue, whichever has one.
-/// Cancellation-safe: both arms are `recv_async`, and a receive that loses the race consumes nothing.
-async fn next_event(events: &flume::Receiver<Event>, app_events: &flume::Receiver<Event>) -> Event {
+/// The next event for the wire, from the ordinary queue, the APP queue or the data channel queue,
+/// whichever has one. Cancellation-safe: every arm is a `recv_async`, and a receive that loses the
+/// race consumes nothing.
+///
+/// The flag is whether the event came off the data channel queue: such an event is taken **without**
+/// releasing its slot ([`DataEventReceiver::recv_held`]), which the caller releases once the event is
+/// written or abandoned.
+async fn next_event(
+    events: &flume::Receiver<Event>,
+    app_events: &flume::Receiver<Event>,
+    data_events: &DataEventReceiver,
+) -> (Event, bool) {
     /// A closed queue never yields again; park it rather than spin the loop on its error.
     async fn receive(queue: &flume::Receiver<Event>) -> Event {
         match queue.recv_async().await {
@@ -373,8 +412,9 @@ async fn next_event(events: &flume::Receiver<Event>, app_events: &flume::Receive
         }
     }
     tokio::select! {
-        event = receive(events) => event,
-        event = receive(app_events) => event,
+        event = receive(events) => (event, false),
+        event = receive(app_events) => (event, false),
+        event = data_events.recv_held() => (event, true),
     }
 }
 
@@ -437,13 +477,15 @@ struct Finished {
 ///
 /// A task is not cancelled when the connection goes away: a command half-applied is worse than
 /// one whose answer nobody reads, and the dial inside it is bounded.
-struct Lanes<D: Datapath> {
+struct Lanes<D: Datapath + Clone + Send + 'static> {
     engine: Arc<Engine<D>>,
     client: ClientId,
     /// The lanes held by a running task, each with the commands waiting behind it.
     held: std::collections::HashMap<String, std::collections::VecDeque<Waiting>>,
     /// Encoded events kept back for a held lane, in the order they were raised.
-    deferred: std::collections::HashMap<String, Vec<Vec<u8>>>,
+    deferred: std::collections::HashMap<String, Vec<Parked>>,
+    /// The data channel queue the held slots belong to, once a data event has passed through.
+    data: Option<DataEventReceiver>,
     done: flume::Sender<Finished>,
     finished: flume::Receiver<Finished>,
 }
@@ -459,6 +501,7 @@ where
             client,
             held: std::collections::HashMap::new(),
             deferred: std::collections::HashMap::new(),
+            data: None,
             done,
             finished,
         }
@@ -546,10 +589,18 @@ where
 
     /// Keep an encoded event back when it is about a call whose lane is held ([`Self::held_lane`]),
     /// or hand it back to be written now.
-    fn defer_event(&mut self, lane: Option<String>, bytes: Vec<u8>) -> Option<Vec<u8>> {
+    fn defer_event(
+        &mut self,
+        lane: Option<String>,
+        bytes: Vec<u8>,
+        channel: Option<ChannelRef>,
+    ) -> Option<Vec<u8>> {
         match lane {
             Some(lane) => {
-                self.deferred.entry(lane).or_default().push(bytes);
+                self.deferred
+                    .entry(lane)
+                    .or_default()
+                    .push((bytes, channel));
                 None
             }
             None => Some(bytes),
@@ -557,8 +608,28 @@ where
     }
 
     /// The events kept back for `lane`, to be written after its command's response.
-    fn take_deferred(&mut self, lane: &str) -> Vec<Vec<u8>> {
+    fn take_deferred(&mut self, lane: &str) -> Vec<Parked> {
         self.deferred.remove(lane).unwrap_or_default()
+    }
+
+    /// A data channel event (`channel` is `Some`) has been written (`delivered`) or has not and
+    /// never will be. Either way its queue slot is released; an undelivered one also closes its
+    /// channel with `overflow`, because the controller would otherwise see the channel carry on past
+    /// a message it never got.
+    fn settle(&mut self, channel: Option<ChannelRef>, delivered: bool) {
+        let Some(channel) = channel else {
+            return;
+        };
+        if let Some(queue) = &self.data {
+            queue.release();
+        }
+        if !delivered {
+            self.engine.close_undelivered_data_channel(
+                &channel.call_key,
+                &channel.from_tag,
+                channel.stream_id,
+            );
+        }
     }
 
     /// The next command waiting on `lane`, releasing the lane when there is none.
@@ -571,6 +642,72 @@ where
             self.held.remove(lane);
         }
         next
+    }
+}
+
+impl<D: Datapath + Clone + Send + 'static> Drop for Lanes<D> {
+    fn drop(&mut self) {
+        // The connection ends with events parked behind a held lane that were taken off the queue
+        // and never written: their slots go back, and each channel is closed rather than resumed
+        // with a gap.
+        let parked: Vec<_> = self
+            .deferred
+            .drain()
+            .flat_map(|(_, events)| events)
+            .collect();
+        for (_, channel) in parked {
+            let Some(channel) = channel else { continue };
+            if let Some(queue) = &self.data {
+                queue.release();
+            }
+            self.engine.close_undelivered_data_channel(
+                &channel.call_key,
+                &channel.from_tag,
+                channel.stream_id,
+            );
+        }
+    }
+}
+
+/// An encoded event parked behind a held lane, with its data channel when it is a data event.
+type Parked = (Vec<u8>, Option<ChannelRef>);
+
+/// The data channel an event belongs to, named as the engine names it (the call's key, before the
+/// scope moves to the frame).
+#[derive(Clone, Debug)]
+struct ChannelRef {
+    call_key: String,
+    from_tag: String,
+    stream_id: u16,
+}
+
+impl ChannelRef {
+    fn of(event: &Event) -> Option<Self> {
+        match event {
+            Event::DataChannelOpen {
+                call_id,
+                from_tag,
+                stream_id,
+                ..
+            }
+            | Event::DataChannelMessage {
+                call_id,
+                from_tag,
+                stream_id,
+                ..
+            }
+            | Event::DataChannelClosed {
+                call_id,
+                from_tag,
+                stream_id,
+                ..
+            } => Some(Self {
+                call_key: call_id.clone(),
+                from_tag: from_tag.clone(),
+                stream_id: *stream_id,
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -597,6 +734,7 @@ fn auth_ok() -> CmdResult {
         stats: None,
         streams: Vec::new(),
         video_declined: None,
+        stream_id: None,
     }
 }
 
@@ -630,12 +768,14 @@ mod tests {
     async fn the_connection_drains_the_app_queue_beside_the_ordinary_one_in_order() {
         let (ordinary_tx, events) = flume::bounded(8);
         let (floor, app_events) = flume::bounded(8);
+        let data = DataEventQueue::new(8);
+        let data_events = data.receiver();
         floor.send(app(1)).unwrap();
         floor.send(app(2)).unwrap();
         ordinary_tx.send(ordinary("call")).unwrap();
         let mut heard = Vec::new();
         for _ in 0..3 {
-            heard.push(next_event(&events, &app_events).await);
+            heard.push(next_event(&events, &app_events, &data_events).await.0);
         }
         let subtypes: Vec<u8> = heard
             .iter()
@@ -649,13 +789,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_connection_drains_the_data_channel_queue_in_order() {
+        let (_ordinary_tx, events) = flume::bounded::<Event>(8);
+        let (_floor, app_events) = flume::bounded::<Event>(8);
+        let data = DataEventQueue::new(8);
+        let data_events = data.receiver();
+        for stream_id in [2u16, 4, 6] {
+            data.push_message(Event::DataChannelMessage {
+                call_id: "c".into(),
+                from_tag: "f".into(),
+                label: "chat".into(),
+                stream_id,
+                binary: false,
+                payload: String::new(),
+            })
+            .unwrap();
+        }
+        let mut heard = Vec::new();
+        for _ in 0..3 {
+            match next_event(&events, &app_events, &data_events).await.0 {
+                Event::DataChannelMessage { stream_id, .. } => heard.push(stream_id),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(heard, [2, 4, 6]);
+    }
+
+    fn data_message(stream_id: u16) -> Event {
+        Event::DataChannelMessage {
+            call_id: "held-call".into(),
+            from_tag: "leg".into(),
+            label: "chat".into(),
+            stream_id,
+            binary: false,
+            payload: "x".into(),
+        }
+    }
+
+    /// Lanes over a fresh engine with the lane `held-call` held by a pending dial.
+    fn lanes_holding_a_call() -> Lanes<siphon_rtp_datapath::udp::UdpLoopbackDatapath> {
+        let engine = Arc::new(Engine::new(
+            siphon_rtp_datapath::udp::UdpLoopbackDatapath::new(),
+        ));
+        let mut lanes = Lanes::new(engine, ClientId(1));
+        lanes.held.insert("held-call".into(), Default::default());
+        lanes
+    }
+
+    /// Take every data event off `queue` the way the connection loop does and park it.
+    async fn park_all(
+        lanes: &mut Lanes<siphon_rtp_datapath::udp::UdpLoopbackDatapath>,
+        queue: &DataEventQueue,
+    ) -> usize {
+        let receiver = queue.receiver();
+        let (_ordinary, events) = flume::bounded::<Event>(1);
+        let (_app, app_events) = flume::bounded::<Event>(1);
+        let mut parked = 0;
+        while !receiver.is_empty() {
+            let (event, from_data) = next_event(&events, &app_events, &receiver).await;
+            assert!(from_data);
+            let lane = lanes.held_lane(&event);
+            let channel = ChannelRef::of(&event);
+            lanes.data = Some(receiver.clone());
+            let bytes = frame::encode(&event).unwrap();
+            assert!(lanes.defer_event(lane, bytes, channel).is_none());
+            parked += 1;
+        }
+        parked
+    }
+
+    #[tokio::test]
+    async fn data_events_parked_behind_a_held_lane_keep_their_slots_so_the_bound_holds() {
+        let queue = DataEventQueue::new(4);
+        let mut lanes = lanes_holding_a_call();
+        queue
+            .push_open(Event::DataChannelOpen {
+                call_id: "held-call".into(),
+                from_tag: "leg".into(),
+                label: "chat".into(),
+                stream_id: 2,
+                protocol: String::new(),
+            })
+            .unwrap();
+        queue.push_message(data_message(2)).unwrap();
+        queue.push_message(data_message(2)).unwrap();
+        assert_eq!(park_all(&mut lanes, &queue).await, 3);
+        // Everything is off the queue and parked in the connection, and the bound still says full:
+        // the connection's own memory is not an unbounded second queue.
+        assert!(queue.is_empty());
+        assert!(queue.push_message(data_message(2)).is_err());
+        // Written after the lane's response: the slots come back.
+        for (_, channel) in lanes.take_deferred("held-call") {
+            lanes.settle(channel, true);
+        }
+        queue.push_message(data_message(2)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_ends_with_parked_data_events_releases_their_slots() {
+        let queue = DataEventQueue::new(4);
+        let mut lanes = lanes_holding_a_call();
+        queue.push_message(data_message(2)).unwrap();
+        queue.push_message(data_message(2)).unwrap();
+        assert_eq!(park_all(&mut lanes, &queue).await, 2);
+        assert!(queue.push_message(data_message(2)).is_ok());
+        assert!(queue.push_message(data_message(2)).is_ok());
+        assert!(queue.push_message(data_message(2)).is_err());
+        drop(lanes);
+        queue.push_message(data_message(2)).unwrap();
+        queue.push_message(data_message(2)).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_closed_queue_parks_instead_of_spinning() {
         let (_keep_open, events) = flume::bounded::<Event>(1);
         let (floor, app_events) = flume::bounded::<Event>(1);
         drop(floor);
+        let data_events = DataEventQueue::new(1).receiver();
         let waited = tokio::time::timeout(
             std::time::Duration::from_millis(50),
-            next_event(&events, &app_events),
+            next_event(&events, &app_events, &data_events),
         )
         .await;
         assert!(

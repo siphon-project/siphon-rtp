@@ -32,6 +32,24 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Added
 
+- **General WebRTC data channels on a two-party call's DTLS leg.** Any channel whose label is not the
+  floor's (`mcptt-floor`, or the profile's `floor_channel_label`, which keeps `rtcp_app` exactly) is
+  raised as `data_channel_open {call_id, from_tag, label, stream_id, protocol}`,
+  `data_channel_message {.., binary, payload}` (UTF-8 text for an RFC 8831 string message, base64 for a
+  binary one) and `data_channel_closed {.., reason}` (`peer`, `overflow`, `rate`, `too_large`,
+  `association_lost`, `local`; exactly once per channel, RFC 8831 §6.7). New owner-only verbs
+  `send_data_channel` (by `label` or `stream_id`; refusals are the tokens `not_open`, `too_large` and
+  `congested`) and `open_data_channel` (answers the `stream_id`, even for a DTLS client and odd for a
+  server, RFC 8832 §6; the open event follows the peer's ACK). The events use a queue of their own per
+  controller, 512 events, that never sheds: a message it cannot hold closes that channel with
+  `overflow` after every earlier message was delivered, so signalling is never lost silently, which
+  neither the ordinary queue (64, sheds) nor the `rtcp_app` queue (sheds the oldest) can promise. A
+  call's deletion or a lost association reports each open channel `association_lost`, and a channel
+  whose events a dying control connection took off the queue without writing is closed with
+  `overflow` instead of resumed with a gap; a peer reset of a channel we opened before its ACK
+  now reports it closed too. `node_info`
+  lists `data_channels`. A forwarding room's seat is unchanged.
+
 - **Data channel host groundwork (`siphon-rtp-dtls`, no control or SDP change yet).** The DTLS
   handshake now tells a keyed association (`use_srtp` negotiated, RFC 5764 §4.1.2) from a keyless one
   (the peer sent no `use_srtp`, RFC 5764 §4.1.1): `DtlsSession::with_keying_policy(.., KeyingPolicy::Optional)`

@@ -2008,8 +2008,20 @@ association the seat's audio already runs, on the same `Redirect` endpoint:
 - **Bounded.** The advertised and enforced `a=max-message-size` is 65536, the receive window is twice
   that, and a larger message is dropped and counted. A floor message is parsed by the same
   `rtcp::app_packets` the UDP floor stream uses, which reads at most the message's own length fields.
-  A string message, a malformed binary one, a message on a channel that is not `mcptt-floor`, and a
-  message on a stream that never completed its DATA_CHANNEL_OPEN are counted and dropped with no event.
+  A string message, a malformed binary one, and a message on a stream that never completed its
+  DATA_CHANNEL_OPEN are counted and dropped with no event. A message on another channel of a
+  forwarding room's seat is too; on a two-party call's leg it is a general channel, below.
+- **General channels (a two-party call's leg).** A channel with any label but the floor's is reported
+  to the call's owner as `data_channel_open` / `data_channel_message` / `data_channel_closed` and is
+  written to with `send_data_channel` / `open_data_channel` (owner-only, through the same bounded
+  mailbox). The authenticated-before-parsed rule above covers it unchanged: these bytes are also
+  only SCTP user messages inside the keyed DTLS association, and the controller sees a message only
+  after the SCTP stack has reassembled it within `a=max-message-size`. Nothing here trusts the peer
+  for memory: a leg carries at most 64 general channels, a controller's events for all of them
+  share one bounded queue (512, counting a close slot reserved per open channel), and a channel that
+  cannot be delivered is reset (RFC 8831 §6.7) and reported `overflow` rather than shed from the
+  queue or buffered without bound. A peer cannot starve another controller: the queue is per
+  controller, and the per-channel rate limit (10 000 a second) and size limit are the SCTP host's.
 - **Teardown.** The channel lives and dies with the leg's endpoint: `forward_leave`, `delete` and a
   room's end drop the driver (and with it the association) and the channel plan together.
 - **What is relaxed.** A leg with a data channel keeps its DTLS driver for the life of the leg, not for

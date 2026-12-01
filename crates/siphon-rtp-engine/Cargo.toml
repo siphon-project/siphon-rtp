@@ -190,6 +190,13 @@ harness = false
 name = "floor_channel_bench"
 harness = false
 
+# General WebRTC data channels (RFC 8831) through the channel router, per message with no sockets: the
+# peer's SCTP packet to the controller's `data_channel_message`, and `send_data_channel` to the peer's
+# SCTP packet, with the heap allocations per message counted.
+[[bench]]
+name = "data_channel_router_bench"
+harness = false
+
 # The per-message cost of the generic data channel host in `siphon-rtp-dtls`: `send` on one end to
 # the `Message` event from `handle_packet` on the other, rate limiter included.
 [[bench]]

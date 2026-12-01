@@ -190,6 +190,8 @@ pub enum DataChannelEvent {
         stream_id: u16,
         /// The channel label (RFC 8832 §5.1), UTF-8.
         label: String,
+        /// The channel's sub-protocol (RFC 8832 §5.1), UTF-8; empty when none was given.
+        protocol: String,
     },
     /// One complete user message on an open channel.
     Message {
@@ -238,7 +240,7 @@ pub struct DataChannelCounters {
 #[derive(Debug)]
 enum ChannelState {
     /// We sent a DATA_CHANNEL_OPEN and wait for the ACK.
-    Pending(String),
+    Pending { label: String, protocol: String },
     /// Open both ways.
     Open { label: String, bucket: TokenBucket },
     /// A limit closed the channel (already reported) but messages the peer sent before it saw the
@@ -490,6 +492,20 @@ impl DataChannelHost {
     /// # Errors
     /// [`DataChannelError::NotConnected`] before the association is up, or the SCTP stack's refusal.
     pub fn open_channel(&mut self, now: Instant, label: &str) -> Result<u16, DataChannelError> {
+        self.open_channel_with_protocol(now, label, "")
+    }
+
+    /// As [`Self::open_channel`], naming the channel's sub-protocol (RFC 8832 §5.1, UTF-8; empty for
+    /// none). The peer reports it in its [`DataChannelEvent::ChannelOpened`], and so do we on the ACK.
+    ///
+    /// # Errors
+    /// As [`Self::open_channel`].
+    pub fn open_channel_with_protocol(
+        &mut self,
+        now: Instant,
+        label: &str,
+        protocol: &str,
+    ) -> Result<u16, DataChannelError> {
         if !self.is_connected() {
             return Err(DataChannelError::NotConnected);
         }
@@ -503,7 +519,7 @@ impl DataChannelHost {
             priority: CHANNEL_PRIORITY_NORMAL,
             reliability_parameter: 0,
             label: label.as_bytes().to_vec(),
-            protocol: Vec::new(),
+            protocol: protocol.as_bytes().to_vec(),
         })
         .marshal()
         .map_err(|error| DataChannelError::Sctp(error.to_string()))?;
@@ -521,8 +537,13 @@ impl DataChannelHost {
                 PayloadProtocolIdentifier::Dcep,
             )
             .map_err(|error| DataChannelError::Sctp(error.to_string()))?;
-        self.channels
-            .insert(stream_id, ChannelState::Pending(label.to_owned()));
+        self.channels.insert(
+            stream_id,
+            ChannelState::Pending {
+                label: label.to_owned(),
+                protocol: protocol.to_owned(),
+            },
+        );
         Ok(stream_id)
     }
 
@@ -725,7 +746,7 @@ impl DataChannelHost {
 
     /// RFC 6525: the peer reset `stream_id`. The stack performed it and queued our answering reset, which
     /// the peer has not acknowledged yet, so the identifier is held until it is (RFC 8831 §6.7: reuse
-    /// only after both directions are reset). An open channel is reported closed once; one we were
+    /// only after both directions are reset). An open channel, or one of ours still awaiting its ACK, is reported closed once; one we were
     /// already closing is not reported again.
     fn peer_reset(&mut self, now: Instant, stream_id: u16, events: &mut Vec<DataChannelEvent>) {
         let Some(previous) = self
@@ -735,7 +756,9 @@ impl DataChannelHost {
             self.channels.remove(&stream_id);
             return;
         };
-        if let ChannelState::Open { label, .. } = previous {
+        // A channel we proposed and the peer reset before acknowledging it is closed too: its owner
+        // is tracking the open and has to be told it will never complete.
+        if let ChannelState::Open { label, .. } | ChannelState::Pending { label, .. } = previous {
             events.push(DataChannelEvent::ChannelClosed {
                 stream_id,
                 label,
@@ -891,7 +914,10 @@ impl DataChannelHost {
         let mut cursor = payload.clone();
         match Message::unmarshal(&mut cursor) {
             Ok(Message::DataChannelOpen(open)) => {
-                let Ok(label) = String::from_utf8(open.label) else {
+                let (Ok(label), Ok(protocol)) = (
+                    String::from_utf8(open.label),
+                    String::from_utf8(open.protocol),
+                ) else {
                     self.counters.malformed_dcep += 1;
                     return;
                 };
@@ -922,11 +948,17 @@ impl DataChannelHost {
                     },
                 );
                 self.write_ack(now, stream_id);
-                events.push(DataChannelEvent::ChannelOpened { stream_id, label });
+                events.push(DataChannelEvent::ChannelOpened {
+                    stream_id,
+                    label,
+                    protocol,
+                });
             }
             Ok(Message::DataChannelAck(_)) => {
-                if let Some(ChannelState::Pending(label)) = self.channels.get(&stream_id) {
-                    let label = label.clone();
+                if let Some(ChannelState::Pending { label, protocol }) =
+                    self.channels.get(&stream_id)
+                {
+                    let (label, protocol) = (label.clone(), protocol.clone());
                     self.channels.insert(
                         stream_id,
                         ChannelState::Open {
@@ -934,7 +966,11 @@ impl DataChannelHost {
                             bucket: TokenBucket::new(self.limits.burst, now),
                         },
                     );
-                    events.push(DataChannelEvent::ChannelOpened { stream_id, label });
+                    events.push(DataChannelEvent::ChannelOpened {
+                        stream_id,
+                        label,
+                        protocol,
+                    });
                 }
             }
             Ok(_) | Err(_) => {
@@ -1119,6 +1155,25 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_opened_with_a_protocol_reports_it_to_both_ends() {
+        // RFC 8832 §5.1: the DATA_CHANNEL_OPEN carries a UTF-8 sub-protocol; the opener learns it
+        // back on the ACK, the peer from the OPEN.
+        let now = Instant::now();
+        let (mut client, mut server) = connected_pair(now);
+        let stream = client
+            .open_channel_with_protocol(now, "chat", "v1.example")
+            .expect("opens");
+        let (client_events, server_events) = settle(now, &mut client, &mut server);
+        let expected = DataChannelEvent::ChannelOpened {
+            stream_id: stream,
+            label: "chat".to_owned(),
+            protocol: "v1.example".to_owned(),
+        };
+        assert!(server_events.contains(&expected), "{server_events:?}");
+        assert!(client_events.contains(&expected), "{client_events:?}");
+    }
+
+    #[test]
     fn a_host_that_never_starts_waits_for_the_peers_init() {
         let now = Instant::now();
         let mut server = DataChannelHost::new(DtlsRole::Server);
@@ -1135,11 +1190,13 @@ mod tests {
         let (client_events, server_events) = settle(now, &mut client, &mut server);
         assert!(server_events.contains(&DataChannelEvent::ChannelOpened {
             stream_id: 0,
-            label: "mcptt-floor".to_owned()
+            label: "mcptt-floor".to_owned(),
+            protocol: String::new()
         }));
         assert!(client_events.contains(&DataChannelEvent::ChannelOpened {
             stream_id: 0,
-            label: "mcptt-floor".to_owned()
+            label: "mcptt-floor".to_owned(),
+            protocol: String::new()
         }));
 
         let message = Bytes::from_static(&[
@@ -1457,8 +1514,31 @@ mod tests {
         let (_, server_events) = settle(now, &mut client, &mut server);
         assert!(server_events.contains(&DataChannelEvent::ChannelOpened {
             stream_id: 0,
-            label: "again".to_owned()
+            label: "again".to_owned(),
+            protocol: String::new()
         }));
+    }
+
+    #[test]
+    fn a_peer_reset_of_a_channel_we_opened_before_its_ack_raises_one_close() {
+        // Two hosts that both think they are the DTLS client: the second refuses an OPEN on its own
+        // parity (RFC 8832 §6) with no ACK and resets the stream, which is a peer reset of a channel
+        // the first still has pending.
+        let now = Instant::now();
+        let mut opener = DataChannelHost::new(DtlsRole::Client);
+        let mut refuser = DataChannelHost::new(DtlsRole::Client);
+        opener.start(now).expect("starts");
+        settle(now, &mut opener, &mut refuser);
+        assert_eq!(opener.open_channel(now, "chat").expect("opens"), 0);
+        let (opener_events, _) = settle(now, &mut opener, &mut refuser);
+        assert_eq!(
+            opener_events,
+            vec![DataChannelEvent::ChannelClosed {
+                stream_id: 0,
+                label: "chat".to_owned(),
+                reason: ChannelCloseReason::Peer
+            }]
+        );
     }
 
     #[test]
@@ -1481,7 +1561,8 @@ mod tests {
         let (_, server_events) = settle(now, &mut client, &mut server);
         assert!(server_events.contains(&DataChannelEvent::ChannelOpened {
             stream_id: 0,
-            label: "reuse".to_owned()
+            label: "reuse".to_owned(),
+            protocol: String::new()
         }));
     }
 
@@ -1610,11 +1691,13 @@ mod tests {
         let (client_events, server_events) = settle(now, &mut client, &mut server);
         assert!(server_events.contains(&DataChannelEvent::ChannelOpened {
             stream_id: 0,
-            label: "even".to_owned()
+            label: "even".to_owned(),
+            protocol: String::new()
         }));
         assert!(client_events.contains(&DataChannelEvent::ChannelOpened {
             stream_id: 1,
-            label: "odd".to_owned()
+            label: "odd".to_owned(),
+            protocol: String::new()
         }));
         assert_eq!(client.counters().parity_violation, 0);
         assert_eq!(server.counters().parity_violation, 0);
@@ -2052,7 +2135,8 @@ mod tests {
         let (_, server_events) = settle(now, &mut client, &mut server);
         assert!(server_events.contains(&DataChannelEvent::ChannelOpened {
             stream_id: 0,
-            label: "again".to_owned()
+            label: "again".to_owned(),
+            protocol: String::new()
         }));
     }
 }

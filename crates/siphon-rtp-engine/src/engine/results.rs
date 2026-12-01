@@ -13,6 +13,37 @@ pub(super) fn ok_sdp(sdp: String, to_tag: Option<String>) -> CmdResult {
         stats: None,
         streams: Vec::new(),
         video_declined: None,
+        stream_id: None,
+    }
+}
+
+/// A success that names the recording a `start_recording` began (matched by `recording_finished`).
+pub(super) fn ok_recording(recording_id: String) -> CmdResult {
+    CmdResult::Ok {
+        sdp: None,
+        duration_ms: None,
+        play_id: None,
+        recording_id: Some(recording_id),
+        to_tag: None,
+        stats: None,
+        streams: Vec::new(),
+        video_declined: None,
+        stream_id: None,
+    }
+}
+
+/// A success that names the SCTP stream a data channel was opened on.
+pub(super) fn ok_stream(stream_id: u16) -> CmdResult {
+    CmdResult::Ok {
+        sdp: None,
+        duration_ms: None,
+        play_id: None,
+        recording_id: None,
+        to_tag: None,
+        stats: None,
+        streams: Vec::new(),
+        video_declined: None,
+        stream_id: Some(stream_id),
     }
 }
 
@@ -27,5 +58,6 @@ pub(super) fn ok_empty() -> CmdResult {
         stats: None,
         streams: Vec::new(),
         video_declined: None,
+        stream_id: None,
     }
 }
