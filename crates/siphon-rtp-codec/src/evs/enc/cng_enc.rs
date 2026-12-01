@@ -1032,3 +1032,168 @@ fn cng_enc_quantise_envelope(
         q_env[i] = l_deposit_l(CNG_DETAILS_CODEBOOK_FX[at(min1_idx)][i]);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A quantiser that records which of the two the encoder asked for and returns the vector it
+    /// was given, as the quantised one.
+    #[derive(Default)]
+    struct Recorder {
+        isf: usize,
+        lsf: Vec<(i16, i16)>,
+    }
+
+    impl CngLsfQuantiser for Recorder {
+        fn isf_enc_amr_wb(
+            &mut self,
+            _: &mut EncoderState,
+            lsf_new: &mut [i16],
+            lsp_new: &mut [i16],
+        ) {
+            self.isf += 1;
+            lsf_new.copy_from_slice(&[1000; 16]);
+            let _ = lsp_new;
+        }
+
+        fn lsf_enc(
+            &mut self,
+            _: &mut EncoderState,
+            l_frame: i16,
+            lsf_new: &mut [i16],
+            _: &mut [i16],
+            q_new: i16,
+        ) {
+            self.lsf.push((l_frame, q_new));
+            lsf_new.copy_from_slice(&[1000; 16]);
+        }
+    }
+
+    /// LSPs falling from near 1 to near 0, as a spectral envelope does.
+    fn lsp() -> [i16; 16] {
+        core::array::from_fn(|i| 32000 - 1900 * i as i16)
+    }
+
+    /// An encoder a few frames into a pause.
+    fn pausing(core_brate: i16, amr_wb: bool, l_frame: i16) -> Box<EncoderState> {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.opt_amr_wb = i16::from(amr_wb);
+        st.l_frame = l_frame;
+        st.bwidth = WB;
+        st.core_brate = i32::from(core_brate);
+        st.last_core_brate = i32::from(core_brate);
+        st.cng_hist_size = DTX_HIST_SIZE;
+        st.cng_cnt = DTX_HIST_SIZE;
+        st.cng_hist_ptr = 2;
+        st.input_fs = 16000;
+        st.lsp_old = lsp();
+        st.lsp_cng = lsp();
+        for i in 0..DTX_HIST_SIZE as usize {
+            st.cng_lsp_hist[i * 16..(i + 1) * 16].copy_from_slice(&lsp());
+        }
+        st.ho_circ_size = HO_HIST_SIZE;
+        st
+    }
+
+    fn run(
+        st: &mut EncoderState,
+        recorder: &mut Recorder,
+        l_frame: i16,
+        speech: &[i16],
+    ) -> ([i16; 85], i16, [i32; 20]) {
+        let mut aq = [0i16; 85];
+        let (mut lsp_new, mut lsf_new) = (lsp(), [900i16; 16]);
+        let (mut allow_cn_step, mut sid_bw) = (7, -1);
+        let mut q_env = [0i32; 20];
+        cng_enc(
+            st,
+            recorder,
+            l_frame,
+            &mut aq,
+            speech,
+            16,
+            0,
+            &mut lsp_new,
+            &mut lsf_new,
+            &mut allow_cn_step,
+            0,
+            3,
+            &mut q_env,
+            &mut sid_bw,
+        );
+        (aq, allow_cn_step, q_env)
+    }
+
+    #[test]
+    fn a_no_data_frame_does_not_quantise_and_counts_up() {
+        let mut st = pausing(FRAME_NO_DATA, false, L_FRAME);
+        st.cng_cnt = 1;
+        let mut recorder = Recorder::default();
+        let speech = [0i16; 16 + 256];
+        let (aq, allow_cn_step, _) = run(&mut st, &mut recorder, L_FRAME, &speech);
+        assert_eq!((recorder.isf, recorder.lsf.len()), (0, 0));
+        assert_eq!(st.cng_cnt, 2);
+        assert_eq!(allow_cn_step, 0);
+        assert_eq!(st.nb_bits_tot, 0, "no indices for a no-data frame");
+        // A(z) of the CNG LSPs, repeated for the four subframes
+        assert_eq!(aq[..17], aq[17..34]);
+        assert_ne!(aq[0], 0);
+    }
+
+    #[test]
+    fn an_amr_wb_io_sid_frame_quantises_the_isfs_and_writes_the_energy_and_dithering_bit() {
+        let mut st = pausing(SID_1K75, true, L_FRAME);
+        let mut recorder = Recorder::default();
+        let speech: Vec<i16> = (0..16 + 256)
+            .map(|i| ((i * 37) % 400) as i16 - 200)
+            .collect();
+        run(&mut st, &mut recorder, L_FRAME, &speech);
+        assert_eq!((recorder.isf, recorder.lsf.len()), (1, 0));
+        // 6 bits of energy index and the dithering bit, which comes last; counters restart
+        assert_eq!(st.nb_bits_tot, 7);
+        assert_eq!(st.last_ind, IND_DITHERING);
+        assert_eq!((st.cng_cnt, st.cng_hist_ptr), (0, -1));
+        assert!(st.enew > 0);
+    }
+
+    #[test]
+    fn a_primary_mode_sid_frame_quantises_the_lsfs_and_writes_the_envelope() {
+        let mut st = pausing(SID_2K40, false, L_FRAME);
+        st.last_cng_l_frame = 0;
+        let mut recorder = Recorder::default();
+        let speech: Vec<i16> = (0..16 + 256)
+            .map(|i| ((i * 91) % 600) as i16 - 300)
+            .collect();
+        let (_, _, q_env) = run(&mut st, &mut recorder, L_FRAME, &speech);
+        assert_eq!(recorder.lsf, vec![(L_FRAME, 3)]);
+        // energy (7), 12.8 kHz core flag, hangover, SID type, bandwidth and the envelope index
+        assert_eq!(st.nb_bits_tot, 7 + 1 + 3 + 1 + 1 + 6);
+        assert_eq!(st.last_ind, IND_SID_BW);
+        assert!(
+            q_env.iter().any(|&value| value != 0),
+            "the envelope codebook entry"
+        );
+        assert_eq!(st.last_cng_l_frame, st.l_frame);
+    }
+
+    #[test]
+    fn the_outliers_of_the_lsp_history_are_the_vectors_farthest_from_the_nominal_spacing() {
+        let mut history = [0i16; 3 * 16];
+        for vector in 0..3 {
+            history[vector * 16..(vector + 1) * 16].copy_from_slice(&lsp());
+        }
+        // bunch the lowest LSPs of vector 2 together
+        history[2 * 16 + 1] = history[2 * 16];
+        let max_idx = lsp_outlier_pair(&history, 3, L_FRAME);
+        assert_eq!(max_idx[0], 2);
+    }
+
+    #[test]
+    fn the_cng_mode_selects_a_table_entry_and_stays_within_the_tables() {
+        assert_eq!(cng_mode_index(0), 0);
+        assert_eq!(cng_mode_index(4), 4);
+        assert_eq!(cng_mode_index(9), 4);
+        assert_eq!(cng_mode_index(-1), 0);
+    }
+}

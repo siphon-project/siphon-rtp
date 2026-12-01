@@ -422,3 +422,155 @@ fn update_sid_cnt(st: &mut EncoderState) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A started encoder in DTX mode that has run a few frames.
+    fn running(amr_wb: bool) -> Box<EncoderState> {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.opt_dtx_on = 1;
+        st.opt_amr_wb = i16::from(amr_wb);
+        st.ini_frame = 10;
+        st.codec_mode = MODE1;
+        st.total_brate = if amr_wb { 12650 } else { 13200 };
+        st.last_total_brate = st.total_brate;
+        st.last_total_brate_cng = -1;
+        st.last_core_brate = st.total_brate;
+        st.core_brate = st.total_brate;
+        st.last_core = ACELP_CORE;
+        st.interval_sid = FIXED_SID_RATE;
+        st.max_sid = FIXED_SID_RATE;
+        st.cng_hist_size = DTX_HIST_SIZE;
+        st
+    }
+
+    #[test]
+    fn the_first_frame_picks_the_cng_type_of_the_mode() {
+        // the core bit rate is -1 until the first frame is coded
+        let mut st = Box::new(EncoderState::zeroed());
+        st.core_brate = -1;
+        st.codec_mode = MODE2;
+        st.bckr_tilt_lt = 5 << 16; // above the 2.0 below which FD CNG falls back to LP CNG
+        dtx(&mut st, 1, &[0; 256], 0);
+        assert_eq!(st.cng_type, FD_CNG);
+        assert_eq!(st.active_fr_cnt, add(CNG_TYPE_HO, 1));
+
+        let mut st = Box::new(EncoderState::zeroed());
+        st.core_brate = -1;
+        st.opt_amr_wb = 1;
+        st.codec_mode = MODE2;
+        dtx(&mut st, 1, &[0; 256], 0);
+        assert_eq!(st.cng_type, LP_CNG);
+    }
+
+    #[test]
+    fn an_inactive_frame_is_a_sid_frame_first_and_a_no_data_frame_after() {
+        let mut st = running(false);
+        dtx(&mut st, 0, &[0; 256], 0);
+        assert_eq!(st.core_brate, i32::from(SID_2K40));
+        assert_eq!(st.cnt_sid, 1);
+        assert_eq!(st.active_fr_cnt, 0);
+        assert_eq!(st.last_total_brate_cng, 13200);
+
+        dtx(&mut st, 0, &[0; 256], 0);
+        assert_eq!(st.core_brate, i32::from(FRAME_NO_DATA));
+        assert_eq!(st.cnt_sid, 2);
+        // the SID counter wraps at the update interval
+        for _ in 0..FIXED_SID_RATE {
+            dtx(&mut st, 0, &[0; 256], 0);
+        }
+        assert!(st.cnt_sid < FIXED_SID_RATE);
+    }
+
+    #[test]
+    fn amr_wb_io_uses_its_own_sid_rate_and_never_remembers_a_cng_rate() {
+        let mut st = running(true);
+        dtx(&mut st, 0, &[0; 256], 0);
+        assert_eq!(st.core_brate, i32::from(SID_1K75));
+        assert_eq!(st.last_total_brate_cng, -1);
+    }
+
+    #[test]
+    fn an_active_frame_restarts_the_sid_counters() {
+        let mut st = running(false);
+        st.cnt_sid = 5;
+        st.cng_cnt = 4;
+        st.active_fr_cnt = 199;
+        dtx(&mut st, 1, &[0; 256], 0);
+        assert_eq!((st.cnt_sid, st.cng_cnt), (0, 0));
+        assert_eq!(st.max_sid, FIXED_SID_RATE);
+        assert_eq!(st.active_fr_cnt, 200);
+
+        let mut st = running(true);
+        dtx(&mut st, 1, &[0; 256], 0);
+        assert_eq!(st.max_sid, 3);
+        assert_eq!(st.cng_type, LP_CNG);
+    }
+
+    #[test]
+    fn the_frame_energy_is_the_scaled_sum_of_squares() {
+        let mut st = running(false);
+        // 16 blocks of 16 samples of 100: (16 * 100^2) >> 7 = 1250 per block
+        dtx(&mut st, 1, &[100; 256], 0);
+        assert_eq!(st.frame_ener, 16 * 1250);
+        // voiced frames feed the voiced long-term energy, others the noise one
+        assert_eq!(st.var_dtx_cnt_noise, 1);
+        st.clas = VOICED_CLAS;
+        dtx(&mut st, 1, &[100; 256], 0);
+        assert_eq!(st.var_dtx_cnt_voiced, 1);
+        assert!(st.lt_ener_voiced > 0);
+    }
+
+    #[test]
+    fn the_estimated_snr_in_q8_follows_ten_log_ten_of_the_energy_ratio() {
+        // 20 dB is 5120 in Q8
+        let snr = energy_ratio_db_q8(100 << 10, 1 << 10);
+        assert!((snr - 5120).abs() < 40, "{snr}");
+        assert_eq!(energy_ratio_db_q8(1 << 20, 1 << 20), 0);
+        assert!(energy_ratio_db_q8(1 << 10, 1 << 20) < 0);
+    }
+
+    #[test]
+    fn the_sid_interval_follows_the_snr_between_its_limits() {
+        let mut st = running(false);
+        st.var_sid_rate_flag = 1;
+        st.var_dtx_cnt_voiced = MIN_CNT;
+        st.var_dtx_cnt_noise = MIN_CNT;
+        st.core_brate = i32::from(SID_2K40);
+        // 60 dB: above the upper limit
+        st.lt_ener_voiced = 1_000_000 << 8;
+        st.lt_ener_noise = 1 << 8;
+        update_sid_cnt(&mut st);
+        assert_eq!(st.interval_sid, INT_H);
+        // 20 dB: below the lower limit
+        st.lt_ener_voiced = 100 << 10;
+        st.lt_ener_noise = 1 << 10;
+        update_sid_cnt(&mut st);
+        assert_eq!(st.interval_sid, INT_L);
+        // 43 dB: between them
+        st.lt_ener_voiced = 20_000 << 10;
+        st.lt_ener_noise = 1 << 10;
+        update_sid_cnt(&mut st);
+        assert!(
+            st.interval_sid > INT_L && st.interval_sid < INT_H,
+            "{}",
+            st.interval_sid
+        );
+    }
+
+    #[test]
+    fn a_sid_frame_in_mode2_limits_the_bandwidth_to_the_rate() {
+        let mut st = running(false);
+        st.codec_mode = MODE2;
+        st.total_brate = 9600;
+        st.last_total_brate = 9600;
+        st.last_bwidth = 3; // FB
+        st.last_core_brate = 9600;
+        dtx(&mut st, 0, &[0; 256], 0);
+        assert_eq!(st.core_brate, i32::from(SID_2K40));
+        // 9.6 kbit/s carries at most super-wideband
+        assert!(st.bwidth <= 2, "{}", st.bwidth);
+    }
+}

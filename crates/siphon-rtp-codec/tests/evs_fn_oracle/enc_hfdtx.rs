@@ -54,7 +54,7 @@ fn capture(
 }
 
 /// One case per distinct configuration (command line without the input and output), filtered.
-fn distinct<'a>(cases: &'a [EncCase], keep: impl Fn(&EncCase) -> bool) -> Vec<&'a EncCase> {
+fn distinct(cases: &[EncCase], keep: impl Fn(&EncCase) -> bool) -> Vec<&EncCase> {
     let mut seen = BTreeSet::new();
     cases
         .iter()
