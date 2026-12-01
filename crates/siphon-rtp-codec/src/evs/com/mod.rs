@@ -34,6 +34,7 @@ pub mod fft_rel_sas;
 pub mod fill_spectrum;
 pub mod findpulse;
 pub mod fine_gain_bits;
+pub mod flagged;
 pub mod frame_ener;
 pub mod gain_inov;
 pub mod get_gain;

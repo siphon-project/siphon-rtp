@@ -18,7 +18,8 @@ use crate::itu::basic_ops::{
 };
 use crate::itu::oper_32b::{l_extract, mpy_32, mpy_32_16};
 use crate::itu::stl2009::{
-    l_lshl, l_mac0, l_msu0, l_mult0, lshr, mpy_32_32_uu, msu_r, norm_ul, ul_add_ns, ul_sub_ns,
+    l_lshl, l_mac0, l_msu0, l_mult0, lshr, mac_r, mpy_32_32_uu, msu_r, norm_ul, ul_add_ns,
+    ul_sub_ns,
 };
 
 /// `Sqrt_Ratio32`: `sqrt(val1 / val2)` of two mantissa/exponent pairs (an exponent > 0 means the
@@ -57,6 +58,23 @@ pub fn usdequant(idx: i16, qlow: i16, delta: i16) -> i16 {
     round_word(l_shl(l_tmp, 16))
 }
 
+/// `conv_fx`: the first `l` samples of the convolution `y = x * h` (Q15 `h`, one `mac_r` rounding
+/// per output).
+pub fn conv(x: &[i16], h: &[i16], y: &mut [i16], l: i16) {
+    let l = l.max(0) as usize;
+    if l == 0 {
+        return;
+    }
+    y[0] = mult_r(x[0], h[0]);
+    for n in 1..l {
+        let mut l_sum = l_mult(x[0], h[n]);
+        for i in 1..n {
+            l_sum = l_mac(l_sum, x[i], h[n - i]);
+        }
+        y[n] = mac_r(l_sum, x[n], h[0]);
+    }
+}
+
 /// `Dot_product`: `1 + Σ 2·x[i]·y[i]` over `lg` samples, saturating (`lg >= 1`).
 #[must_use]
 pub fn dot_product(x: &[i16], y: &[i16], lg: i16) -> i32 {
@@ -64,6 +82,21 @@ pub fn dot_product(x: &[i16], y: &[i16], lg: i16) -> i32 {
     for i in 1..lg as usize {
         l_sum = l_mac(l_sum, x[i], y[i]);
     }
+    l_sum
+}
+
+/// `dotp_fx`: the dot product of `x` and `y` over `n` samples, as `1 + (Σ 2·x[i]·y[i]) / 2`,
+/// normalised to Q31; the exponent (0..30) goes to `exp`, which must be 0 on entry (the
+/// reference asserts it).
+#[must_use]
+pub fn dotp(x: &[i16], y: &[i16], n: i16, exp: &mut i16) -> i32 {
+    let mut l_sum = l_add(l_shr(dot_product(x, y, n), 1), 1);
+
+    // Normalize acc in Q31
+    let sft = norm_l(l_sum);
+    l_sum = l_shl(l_sum, sft);
+
+    *exp = sub(30, sft); // exponent = 0..30
     l_sum
 }
 

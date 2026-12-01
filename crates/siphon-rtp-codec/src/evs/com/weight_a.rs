@@ -90,6 +90,20 @@ pub fn e_lpc_a_weight_inv(a: &[i16], ap: &mut [i16], inv_gamma: i16, m: i16) {
     }
 }
 
+/// `weight_a_subfr_fx`: weight the LP filters of `nb_subfr` subframes, `ap[i] = a[i] · gamma^i`
+/// for each `order + 1` coefficients, by [`weight_a`].
+pub fn weight_a_subfr(nb_subfr: i16, a: &[i16], aw: &mut [i16], gamma: i16, order: i16) {
+    let orderp1 = add(order, 1) as usize;
+    for k in 0..nb_subfr.max(0) as usize {
+        weight_a(
+            &a[k * orderp1..(k + 1) * orderp1],
+            &mut aw[k * orderp1..(k + 1) * orderp1],
+            gamma,
+            order,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
