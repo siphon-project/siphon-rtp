@@ -52,6 +52,24 @@ pub enum DtlsEvent {
     /// audio-only leg there is none and the engine drops it; on a leg that negotiated a WebRTC data
     /// channel it is the SCTP packets of RFC 8261 (see [`crate::DataChannelHost`]).
     ApplicationData(Bytes),
+    /// The handshake completed and the peer's certificate matched the signalled fingerprint, but the
+    /// peers negotiated **no** SRTP profile (RFC 5764 §4.1.1: `use_srtp` is optional), so there is no
+    /// keying material. Only a session built with [`KeyingPolicy::Optional`] reports this; the
+    /// association carries application data (SCTP, RFC 8261) and nothing else.
+    EstablishedUnkeyed,
+}
+
+/// What a session does when its handshake negotiates no SRTP profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyingPolicy {
+    /// A media leg: SRTP keys are the point of the handshake, so a keyless outcome is refused with
+    /// [`DtlsError::UnsupportedProfile`]. What [`DtlsSession::new`] uses.
+    Required,
+    /// A data-only leg may run on an association with no SRTP keys; the session reports
+    /// [`DtlsEvent::EstablishedUnkeyed`] and [`DtlsSession::is_keyed`] stays `false`, which is how a
+    /// later "add audio" is refused (the SRTP keys can only come from this handshake's exporter,
+    /// RFC 5764 §4.2).
+    Optional,
 }
 
 /// One DTLS-SRTP association.
@@ -61,6 +79,10 @@ pub struct DtlsSession {
     expected_peer_fingerprint: Fingerprint,
     config: Arc<HandshakeConfig>,
     keying: Option<SrtpKeying>,
+    policy: KeyingPolicy,
+    /// The handshake completed and the peer was verified (keyed or, under
+    /// [`KeyingPolicy::Optional`], keyless).
+    established: bool,
     started: bool,
     failed: bool,
 }
@@ -76,7 +98,44 @@ impl DtlsSession {
         expected_peer_fingerprint: Fingerprint,
         retransmit_interval: Duration,
     ) -> Result<Self, DtlsError> {
-        let config = build_handshake_config(certificate, role, retransmit_interval)?;
+        Self::with_keying_policy(
+            certificate,
+            role,
+            expected_peer_fingerprint,
+            retransmit_interval,
+            KeyingPolicy::Required,
+        )
+    }
+
+    /// As [`Self::new`], choosing what happens when the peers negotiate no SRTP profile. We always
+    /// offer `use_srtp` (RFC 5764 §4.1.1), so a keyless outcome means the *peer* did not.
+    pub fn with_keying_policy(
+        certificate: &DtlsCertificate,
+        role: DtlsRole,
+        expected_peer_fingerprint: Fingerprint,
+        retransmit_interval: Duration,
+        policy: KeyingPolicy,
+    ) -> Result<Self, DtlsError> {
+        Self::with_profiles(
+            certificate,
+            role,
+            expected_peer_fingerprint,
+            retransmit_interval,
+            &[SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80],
+            policy,
+        )
+    }
+
+    /// The constructor behind both, taking the `use_srtp` profiles to offer; empty offers none.
+    fn with_profiles(
+        certificate: &DtlsCertificate,
+        role: DtlsRole,
+        expected_peer_fingerprint: Fingerprint,
+        retransmit_interval: Duration,
+        profiles: &[SrtpProtectionProfile],
+        policy: KeyingPolicy,
+    ) -> Result<Self, DtlsError> {
+        let config = build_handshake_config(certificate, role, retransmit_interval, profiles)?;
         // A server needs its config up front (it answers an inbound ClientHello); a client passes
         // the config to `connect` instead.
         let server_config = (role == DtlsRole::Server).then(|| config.clone());
@@ -86,6 +145,8 @@ impl DtlsSession {
             expected_peer_fingerprint,
             config,
             keying: None,
+            policy,
+            established: false,
             started: false,
             failed: false,
         })
@@ -172,7 +233,7 @@ impl DtlsSession {
         if self.failed {
             return Err(DtlsError::Closed);
         }
-        if self.keying.is_none() {
+        if !self.established {
             return Err(DtlsError::NotEstablished);
         }
         self.endpoint
@@ -186,10 +247,20 @@ impl DtlsSession {
         self.keying.as_ref()
     }
 
-    /// Whether this session has keyed.
+    /// Whether this session has keyed: the handshake negotiated an SRTP profile and the keys were
+    /// derived. A keyless association ([`KeyingPolicy::Optional`], no `use_srtp` from the peer) is
+    /// established but never keyed, and can never grow SRTP media (RFC 5764 §4.2: the keys come from
+    /// this handshake's exporter).
     #[must_use]
     pub fn is_keyed(&self) -> bool {
         self.keying.is_some()
+    }
+
+    /// Whether the handshake completed and the peer was verified against its fingerprint, keyed or
+    /// not. Application data flows from this point.
+    #[must_use]
+    pub fn is_established(&self) -> bool {
+        self.established
     }
 
     /// Consume the session for its keyed [`SecureLeg`].
@@ -203,7 +274,7 @@ impl DtlsSession {
     /// (RFC 6347 §4.2.4), and re-keying would reset the SRTP contexts and their rollover counters
     /// mid-call (RFC 3711 §3.3.1).
     fn on_handshake_complete(&mut self) -> Result<Option<DtlsEvent>, DtlsError> {
-        if self.keying.is_some() {
+        if self.established {
             return Ok(None);
         }
         let state = self
@@ -211,9 +282,20 @@ impl DtlsSession {
             .get_connection_state(ASSOCIATION_REMOTE)
             .ok_or_else(|| DtlsError::Handshake("association vanished on completion".to_owned()))?;
         verify_peer(state, &self.expected_peer_fingerprint)?;
-        let keying = derive_keying(state, self.role)?;
-        self.keying = Some(keying);
-        Ok(Some(DtlsEvent::Keyed))
+        match derive_keying(state, self.role)? {
+            Some(keying) => {
+                self.keying = Some(keying);
+                self.established = true;
+                Ok(Some(DtlsEvent::Keyed))
+            }
+            // RFC 5764 §4.1.1: the peer sent no use_srtp. A media leg has nothing to run on, so it is
+            // refused exactly as an unsupported profile always was; a data-only leg carries on.
+            None if self.policy == KeyingPolicy::Required => Err(DtlsError::UnsupportedProfile),
+            None => {
+                self.established = true;
+                Ok(Some(DtlsEvent::EstablishedUnkeyed))
+            }
+        }
     }
 
     /// Mark the session dead so later calls report [`DtlsError::Closed`] rather than re-entering a
@@ -230,6 +312,7 @@ fn build_handshake_config(
     certificate: &DtlsCertificate,
     role: DtlsRole,
     retransmit_interval: Duration,
+    profiles: &[SrtpProtectionProfile],
 ) -> Result<Arc<HandshakeConfig>, DtlsError> {
     let is_client = role == DtlsRole::Client;
     let mut builder = ConfigBuilder::default()
@@ -237,7 +320,7 @@ fn build_handshake_config(
         // and the one it was parsed by disagree.
         .with_crypto_provider(certificate.provider())
         .with_certificates(vec![certificate.inner()])
-        .with_srtp_protection_profiles(vec![SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80])
+        .with_srtp_protection_profiles(profiles.to_vec())
         .with_insecure_skip_verify(true)
         // Otherwise the builder derives a server name from the remote address, which would put the
         // synthetic association key into the ClientHello SNI.
@@ -516,6 +599,165 @@ mod tests {
             );
         }
         assert!(server.is_keyed(), "and stays keyed");
+    }
+
+    /// A pair whose client offers `client_profiles` and whose server offers `server_profiles`, with
+    /// the server's keying policy set to `policy`.
+    fn pair_with_profiles(
+        client_profiles: &[SrtpProtectionProfile],
+        server_profiles: &[SrtpProtectionProfile],
+        policy: KeyingPolicy,
+    ) -> (DtlsSession, DtlsSession) {
+        let client_certificate = DtlsCertificate::generate().expect("client certificate");
+        let server_certificate = DtlsCertificate::generate().expect("server certificate");
+        let client = DtlsSession::with_profiles(
+            &client_certificate,
+            DtlsRole::Client,
+            server_certificate.fingerprint(),
+            RETRANSMIT,
+            client_profiles,
+            KeyingPolicy::Optional,
+        )
+        .expect("client session");
+        let server = DtlsSession::with_profiles(
+            &server_certificate,
+            DtlsRole::Server,
+            client_certificate.fingerprint(),
+            RETRANSMIT,
+            server_profiles,
+            policy,
+        )
+        .expect("server session");
+        (client, server)
+    }
+
+    const SHA1_80: SrtpProtectionProfile = SrtpProtectionProfile::Srtp_Aes128_Cm_Hmac_Sha1_80;
+
+    /// Drive until `done` or panic; returns every event each side reported.
+    fn run_to(
+        now: Instant,
+        client: &mut DtlsSession,
+        server: &mut DtlsSession,
+        done: impl Fn(&DtlsSession, &DtlsSession) -> bool,
+    ) -> (Vec<DtlsEvent>, Vec<DtlsEvent>) {
+        client.start(now).expect("first flight");
+        let (mut client_events, mut server_events) = (Vec::new(), Vec::new());
+        for _ in 0..32 {
+            server_events.extend(transfer(now, client, server));
+            client_events.extend(transfer(now, server, client));
+            if done(client, server) {
+                return (client_events, server_events);
+            }
+        }
+        panic!("the handshake did not settle");
+    }
+
+    #[test]
+    fn a_handshake_that_negotiates_use_srtp_is_keyed() {
+        let now = Instant::now();
+        let (mut client, mut server) =
+            pair_with_profiles(&[SHA1_80], &[SHA1_80], KeyingPolicy::Optional);
+        let (_, server_events) = run_to(now, &mut client, &mut server, |a, b| {
+            a.is_keyed() && b.is_keyed()
+        });
+        assert!(server_events
+            .iter()
+            .any(|event| matches!(event, DtlsEvent::Keyed)));
+        assert!(server.is_established() && server.is_keyed());
+        assert!(server.keying().is_some());
+    }
+
+    #[test]
+    fn a_handshake_without_use_srtp_is_a_keyless_association_when_allowed() {
+        let now = Instant::now();
+        let (mut client, mut server) = pair_with_profiles(&[], &[SHA1_80], KeyingPolicy::Optional);
+        let (_, server_events) = run_to(now, &mut client, &mut server, |a, b| {
+            a.is_established() && b.is_established()
+        });
+        assert!(server_events
+            .iter()
+            .any(|event| matches!(event, DtlsEvent::EstablishedUnkeyed)));
+        assert!(
+            !server_events
+                .iter()
+                .any(|event| matches!(event, DtlsEvent::Keyed)),
+            "no keys were negotiated"
+        );
+        assert!(server.is_established());
+        assert!(!server.is_keyed(), "so the association says it is unkeyed");
+        assert!(server.keying().is_none());
+        assert!(server.into_secure_leg().is_none());
+    }
+
+    #[test]
+    fn a_keyless_association_still_carries_application_data() {
+        // The SCTP of a data-only leg rides this association with no SRTP keys at all.
+        let now = Instant::now();
+        let (mut client, mut server) = pair_with_profiles(&[], &[SHA1_80], KeyingPolicy::Optional);
+        run_to(now, &mut client, &mut server, |a, b| {
+            a.is_established() && b.is_established()
+        });
+        client
+            .write_application_data(now, b"sctp over a keyless association")
+            .expect("an established session writes");
+        let events = transfer(now, &mut client, &mut server);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            DtlsEvent::ApplicationData(data) if &data[..] == b"sctp over a keyless association"
+        )));
+    }
+
+    #[test]
+    fn a_media_leg_whose_handshake_comes_back_keyless_is_refused_as_before() {
+        // The default policy is the one every existing media leg runs: a handshake that negotiated
+        // no SRTP profile is an UnsupportedProfile error out of handle_datagram, exactly as when
+        // key derivation was unconditional, and the session never becomes established.
+        let now = Instant::now();
+        let (mut client, mut server) = pair_with_profiles(&[], &[SHA1_80], KeyingPolicy::Required);
+        client.start(now).expect("first flight");
+        let mut refused = false;
+        for _ in 0..32 {
+            while let Some(record) = client.poll_transmit() {
+                match server.handle_datagram(now, &record) {
+                    Err(DtlsError::UnsupportedProfile) => refused = true,
+                    Err(other) => panic!("unexpected error: {other}"),
+                    Ok(_) => {}
+                }
+            }
+            while let Some(record) = server.poll_transmit() {
+                let _ = client.handle_datagram(now, &record);
+            }
+            if refused {
+                break;
+            }
+        }
+        assert!(refused, "a keyless media leg is refused");
+        assert!(!server.is_established() && !server.is_keyed());
+        assert!(matches!(
+            server.write_application_data(now, b"x"),
+            Err(DtlsError::NotEstablished)
+        ));
+    }
+
+    #[test]
+    fn a_negotiated_profile_this_engine_cannot_use_is_an_error_even_when_keyless_is_allowed() {
+        let now = Instant::now();
+        let gcm = SrtpProtectionProfile::Srtp_Aead_Aes_128_Gcm;
+        let (mut client, mut server) = pair_with_profiles(&[gcm], &[gcm], KeyingPolicy::Optional);
+        client.start(now).expect("first flight");
+        let mut refused = false;
+        for _ in 0..32 {
+            while let Some(record) = client.poll_transmit() {
+                if let Err(DtlsError::UnsupportedProfile) = server.handle_datagram(now, &record) {
+                    refused = true;
+                }
+            }
+            while let Some(record) = server.poll_transmit() {
+                let _ = client.handle_datagram(now, &record);
+            }
+        }
+        assert!(refused);
+        assert!(!server.is_established());
     }
 
     /// A minimal G.711 RTP packet (V2, PT0, given seq/ssrc, 16-byte payload).

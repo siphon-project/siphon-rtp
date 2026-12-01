@@ -408,6 +408,20 @@ impl ChannelDriver {
                         "SCTP association lost; floor data channel closed"
                     );
                 }
+                DataChannelEvent::ChannelClosed {
+                    stream_id, reason, ..
+                } => {
+                    // RFC 8831 §6.7: the floor channel is gone (peer reset, a limit, or the
+                    // association). Other channels' closes only matter to their own consumers.
+                    if self.floor_stream == Some(*stream_id) {
+                        self.floor_stream = None;
+                        self.plan.shared.open.store(false, Ordering::Release);
+                        tracing::info!(
+                            target: "siphon_rtp::media", tag = %self.plan.sink.tag,
+                            stream = stream_id, ?reason, "floor data channel closed"
+                        );
+                    }
+                }
                 DataChannelEvent::Connected => {
                     tracing::debug!(
                         target: "siphon_rtp::media", tag = %self.plan.sink.tag,
@@ -730,6 +744,29 @@ mod tests {
         open(&mut driver, 0, FLOOR_CHANNEL_LABEL);
         driver.apply(&[DataChannelEvent::Lost]);
         assert!(!handle.is_open());
+    }
+
+    #[test]
+    fn closing_the_floor_stream_closes_the_floor_channel_and_another_stream_does_not() {
+        use siphon_rtp_dtls::ChannelCloseReason;
+        let closed = |stream_id| DataChannelEvent::ChannelClosed {
+            stream_id,
+            label: String::new(),
+            reason: ChannelCloseReason::Peer,
+        };
+        let (mut driver, handle, _queue) = driver();
+        open(&mut driver, 0, FLOOR_CHANNEL_LABEL);
+        open(&mut driver, 2, "chat");
+        driver.apply(&[closed(2)]);
+        assert!(
+            handle.is_open(),
+            "a close of another channel leaves the floor alone"
+        );
+        driver.apply(&[closed(0)]);
+        assert!(
+            !handle.is_open(),
+            "the floor stream's reset closes the floor channel"
+        );
     }
 
     #[test]

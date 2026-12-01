@@ -32,11 +32,12 @@ mod identity;
 mod session;
 
 pub use datachannel::{
-    DataChannelCounters, DataChannelError, DataChannelEvent, DataChannelHost, MAX_MESSAGE_SIZE,
+    ChannelCloseReason, DataChannelCounters, DataChannelError, DataChannelEvent, DataChannelHost,
+    DataChannelLimits, MAX_MESSAGE_SIZE,
 };
 pub use handshake::{DtlsRole, SrtpKeying};
 pub use identity::{DtlsCertificate, Fingerprint};
-pub use session::{DtlsEvent, DtlsSession};
+pub use session::{DtlsEvent, DtlsSession, KeyingPolicy};
 
 /// Errors from DTLS-SRTP keying.
 #[derive(Debug, thiserror::Error)]
