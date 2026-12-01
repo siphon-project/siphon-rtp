@@ -90,7 +90,7 @@ const MAX_SNR_OUTLIER_3_FX: i32 = 800;
 
 /// `vad_snr_log_fx`: `scale * log10(L_snr)` in Q8 for a Q4 `L_snr` and a Q13 `scale`
 /// (`10.0 * log10(2)` or `1.0 * log10(2)`).
-fn vad_snr_log(l_snr: i32, scale: i16) -> i16 {
+pub fn vad_snr_log(l_snr: i32, scale: i16) -> i16 {
     let mut e_snr = norm_l(l_snr);
     let f_snr = log2_norm_lc(l_shl(l_snr, e_snr));
     e_snr = sub(30 - 4, e_snr);
@@ -101,7 +101,7 @@ fn vad_snr_log(l_snr: i32, scale: i16) -> i16 {
 /// `sign_thr_snr_acc_fx`: accumulate `L_snr` into `l_snr_sum` (Q4) when it reaches the
 /// significance threshold, `min_snr` otherwise. The reference marks the sum as one that may
 /// saturate in BASOP (`BASOP_SATURATE_WARNING_OFF`), and `L_add` does.
-fn sign_thr_snr_acc(l_snr_sum: &mut i32, l_snr: i32, sign_thr: i16, min_snr: i16) {
+pub fn sign_thr_snr_acc(l_snr_sum: &mut i32, l_snr: i32, sign_thr: i16, min_snr: i16) {
     let mut l_tmp = l_deposit_l(min_snr);
     if l_sub(l_snr, l_deposit_l(sign_thr)) >= 0 {
         l_tmp = l_add(l_snr, 0);
@@ -1177,5 +1177,115 @@ mod tests {
         assert_eq!(r, [0; 3]);
         assert_eq!((v[0], v[1]), (ACTIVE_FRAMES_FX, 0));
         assert_eq!(v[2], 11520);
+    }
+
+    #[test]
+    fn the_snr_in_db_is_a_base_ten_logarithm_in_q8() {
+        // Known answers of the reference: 10 * log10(10.0) = 10 dB and 10 * log10(100.0) = 20 dB
+        // for a Q4 energy ratio, in Q8; the unit ratio is 0 whatever the scale.
+        assert_eq!(vad_snr_log(16, ONE_LG10), 0);
+        assert_eq!(vad_snr_log(160, LG10), 2560);
+        assert_eq!(vad_snr_log(1600, LG10), 5120);
+    }
+
+    #[test]
+    fn a_band_snr_counts_in_full_only_from_the_significance_threshold() {
+        let mut sum = 100;
+        sign_thr_snr_acc(&mut sum, 40, 28, 4);
+        assert_eq!(sum, 140);
+        sum = 100;
+        sign_thr_snr_acc(&mut sum, 20, 28, 4);
+        assert_eq!(sum, 104);
+    }
+
+    fn quiet_state() -> Box<EncoderState> {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.input_bwidth = WB;
+        st.bckr = [1000; 20];
+        st.enr_o = [1000; 20];
+        st.nb_active_frames = ACTIVE_FRAMES_FX;
+        st.lp_speech = 11520;
+        st.hangover_cnt_dtx = HANGOVER_LONG_FX;
+        st.hangover_cnt_music = HANGOVER_LONG_MUSIC_FX;
+        st.nb_active_frames_he1 = ACTIVE_FRAMES_FX;
+        st.bcg_flux = 1120;
+        st
+    }
+
+    #[test]
+    fn a_signal_at_the_background_level_ends_in_inactive_frames() {
+        let mut st = quiet_state();
+        let bands = [1000i32; 40];
+        let mut flags = Vec::new();
+        for _ in 0..16 {
+            let (mut local, mut noisy, mut clean, mut nb, mut sum_he, mut he_sad) =
+                (7, 7, 7, 7, 7, 7);
+            let flag = wb_vad(
+                &mut st,
+                &bands,
+                &mut local,
+                &mut noisy,
+                &mut clean,
+                &mut nb,
+                &mut sum_he,
+                &mut he_sad,
+                10,
+            );
+            assert_eq!((local, he_sad), (0, 0));
+            flags.push(flag);
+        }
+        // The first frames ride the hangover of the initial state, the last ones are inactive.
+        assert_eq!(flags[0], 1);
+        assert_eq!(flags[15], 0);
+        assert_eq!(st.hangover_cnt, HANGOVER_LONG_FX);
+    }
+
+    #[test]
+    fn speech_far_above_the_background_is_active_and_resets_the_hangover() {
+        let mut st = quiet_state();
+        st.hangover_cnt = HANGOVER_LONG_FX;
+        let bands = [4_000_000i32; 40];
+        let mut last = 0;
+        for _ in 0..6 {
+            let (mut local, mut noisy, mut clean, mut nb, mut sum_he, mut he_sad) =
+                (0, 0, 0, 0, 0, 0);
+            last = wb_vad(
+                &mut st,
+                &bands,
+                &mut local,
+                &mut noisy,
+                &mut clean,
+                &mut nb,
+                &mut sum_he,
+                &mut he_sad,
+                10,
+            );
+            assert_eq!(local, last);
+        }
+        assert_eq!(last, 1);
+        assert_eq!(st.nb_active_frames, ACTIVE_FRAMES_FX);
+        assert_eq!(st.hangover_cnt, 0);
+    }
+
+    #[test]
+    fn the_dtx_hangover_follows_the_activity_history() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.core = AMR_WB_CORE;
+        st.input_bwidth = WB;
+        st.nb_active_frames = ACTIVE_FRAMES_FX;
+        st.hangover_cnt_dtx = 4;
+        st.hangover_terminate_flag = 1;
+        let mut hover = 0;
+        // An active frame with enough active frames before it: speech, the hangover restarts.
+        assert_eq!(dtx_hangover_addition(&mut st, 1, 1, 0, 0, &mut hover), 1);
+        assert_eq!(
+            (st.hangover_cnt_dtx, st.hangover_terminate_flag, hover),
+            (0, 0, 0)
+        );
+        // An inactive frame inside the short hangover is still coded active, and is flagged as a
+        // hangover frame when the plain VAD said inactive.
+        st.hangover_cnt_music = HANGOVER_LONG_MUSIC_FX;
+        assert_eq!(dtx_hangover_addition(&mut st, 0, 0, 0, 0, &mut hover), 1);
+        assert_eq!((st.hangover_cnt_dtx, hover), (1, 1));
     }
 }

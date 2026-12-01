@@ -106,7 +106,7 @@ pub fn noise_est_ar1_qx(x: i16, y: i16, alpha: i16) -> i16 {
 }
 
 /// `noise_est_ln_q8_fx`: `ln(L_enr + add1po * 1.0)` in Q8, for an energy in `q_new_plus_q_scale`.
-fn noise_est_ln_q8(l_enr: i32, flag_add1p0: i16, q_new_plus_q_scale: i16) -> i16 {
+pub fn noise_est_ln_q8(l_enr: i32, flag_add1p0: i16, q_new_plus_q_scale: i16) -> i16 {
     let mut l_tmp = l_add(l_enr, l_shl(1, q_new_plus_q_scale)); // +1.0f
     if flag_add1p0 == 0 {
         l_tmp = l_add(l_enr, 0); // +0, no offset
@@ -123,7 +123,13 @@ fn noise_est_ln_q8(l_enr: i32, flag_add1p0: i16, q_new_plus_q_scale: i16) -> i16
 
 /// `eps_quota_fx`: `eps_num / eps_den` in `q_out` (0 to 15) from two prediction error energies
 /// given as `(high, low)` pairs.
-fn eps_quota(eps_num_h: i16, eps_num_l: i16, eps_den_h: i16, eps_den_l: i16, q_out: i16) -> i32 {
+pub fn eps_quota(
+    eps_num_h: i16,
+    eps_num_l: i16,
+    eps_den_h: i16,
+    eps_den_l: i16,
+    q_out: i16,
+) -> i32 {
     let l_tmp_num = l_comp(eps_num_h, eps_num_l);
     let l_tmp_den = l_comp(eps_den_h, eps_den_l);
 
@@ -1361,5 +1367,94 @@ mod tests {
         assert_eq!(s[..2], [0, 0]); // total noise, first update flag
         assert_eq!(s[2], 6); // aEn
         assert_eq!(s[10..], [5120, 1600]);
+    }
+
+    #[test]
+    fn the_first_frames_reset_the_energy_tracks_to_the_frame_energy() {
+        let (mut l, mut h, mut l_lp, mut last, mut v_h2, mut dyn_lp, mut lp) =
+            (1, 2, 3, 4, 5, 6, 7);
+        noise_est_pre(
+            1500,
+            1,
+            &mut l,
+            &mut h,
+            &mut l_lp,
+            &mut last,
+            &mut v_h2,
+            &mut dyn_lp,
+            0,
+            &mut lp,
+        );
+        assert_eq!([l, h, l_lp, last, lp], [1500; 5]);
+        assert_eq!((v_h2, dyn_lp), (0, 0));
+    }
+
+    #[test]
+    fn a_first_order_recursion_follows_its_driving_value() {
+        // Known answers of the reference: halfway at alpha = 0.5.
+        assert_eq!(noise_est_ar1_qx(1000, 0, 16384), 500);
+        assert_eq!(noise_est_ar1_qx(0, 1000, 16384), 500);
+    }
+
+    #[test]
+    fn the_natural_logarithm_in_q8_has_the_reference_values() {
+        assert_eq!(noise_est_ln_q8(1024, 0, 10), 0);
+        assert_eq!(noise_est_ln_q8(1024, 1, 10), 177); // ln 2 = 0.693 -> 177 / 256
+        assert_eq!(noise_est_ln_q8(1 << 20, 0, 10), 1774); // ln 1024 = 6.93
+        assert_eq!(noise_est_ln_q8(0, 0, 10), -1774); // floored to the energy 1
+    }
+
+    #[test]
+    fn the_prediction_error_ratio_is_a_fixed_point_quotient() {
+        assert_eq!(eps_quota(100, 0, 100, 0, 12), 4096); // 1.0 in Q12
+        assert_eq!(eps_quota(400, 0, 100, 0, 12), 16384);
+        assert_eq!(eps_quota(100, 0, 200, 0, 11), 1024); // 0.5 in Q11
+        assert_eq!(eps_quota(100, 0, 0, 0, 12), 0); // no division by a zero energy
+    }
+
+    #[test]
+    fn the_downward_update_follows_the_energy_but_never_rises() {
+        let mut bands = [0i32; 40];
+        bands[..20].fill(2000);
+        bands[20..].fill(3000);
+        let mut bckr = [4000i32; 20];
+        let (mut tmp_n, mut enr) = ([0i32; 20], [0i32; 20]);
+        let (mut total_noise, mut v_h2) = (0, 300);
+        noise_est_down(
+            &bands,
+            &mut bckr,
+            &mut tmp_n,
+            &mut enr,
+            0,
+            19,
+            &mut total_noise,
+            1000,
+            1200,
+            &mut v_h2,
+            10,
+            1,
+        );
+        assert!(enr.iter().all(|&e| e == 2500));
+        // 0.1 * 2500 + 0.9 * 4000 = 3850: the background estimate drops to it.
+        assert!(tmp_n.iter().all(|&e| (3849..=3851).contains(&e)));
+        assert_eq!(bckr, tmp_n);
+        // A higher input energy does not raise the estimate.
+        let before = bckr;
+        bands.fill(1_000_000);
+        noise_est_down(
+            &bands,
+            &mut bckr,
+            &mut tmp_n,
+            &mut enr,
+            0,
+            19,
+            &mut total_noise,
+            1000,
+            1000,
+            &mut v_h2,
+            10,
+            1,
+        );
+        assert_eq!(bckr, before);
     }
 }

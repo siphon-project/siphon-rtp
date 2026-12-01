@@ -280,3 +280,67 @@ pub fn multi_harm(
 
     harm
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flat_spectrum_has_no_harmonics_and_loosens_the_threshold() {
+        let bin_e = [1000i16; 128];
+        let (mut old_s, mut cor_map_lt) = ([5i16; 128], [0i16; 128]);
+        let (mut limit, mut strong, mut mean_dyn, mut last_sw) = (28000, 0, 0, 0);
+        let (mut cor_map_sum, mut sp_floor) = (0, 0);
+        let harm = multi_harm(
+            &bin_e,
+            &mut old_s,
+            &mut cor_map_lt,
+            &mut limit,
+            13200,
+            1,
+            &mut strong,
+            &mut mean_dyn,
+            &mut last_sw,
+            &mut cor_map_sum,
+            &mut sp_floor,
+        );
+        assert_eq!(harm, 0);
+        assert_eq!(limit, 28000 + THR_CORR_STEP_FX);
+        assert_eq!(sp_floor, mult(1000, 14231)); // the log10 conversion of the lone spectral value
+        assert!(old_s.iter().all(|&v| v == 0)); // no minima: the memory is cleared
+        assert_eq!(cor_map_sum, 0);
+    }
+
+    #[test]
+    fn a_comb_spectrum_has_minima_and_a_floor_below_its_peaks() {
+        // a triangular wave of period 8 bins: strict minima every eighth bin
+        let mut bin_e = [0i16; 128];
+        for (i, value) in bin_e.iter_mut().enumerate() {
+            *value = 1000 + 500 * (4 - ((i % 8) as i16 - 4).abs());
+        }
+        let (mut old_s, mut cor_map_lt) = ([0i16; 128], [0i16; 128]);
+        let (mut limit, mut strong, mut mean_dyn, mut last_sw) = (28000, 0, 0, 0);
+        let (mut cor_map_sum, mut sp_floor) = (0, 0);
+        for _ in 0..3 {
+            multi_harm(
+                &bin_e,
+                &mut old_s,
+                &mut cor_map_lt,
+                &mut limit,
+                13200,
+                1,
+                &mut strong,
+                &mut mean_dyn,
+                &mut last_sw,
+                &mut cor_map_sum,
+                &mut sp_floor,
+            );
+        }
+        assert!(cor_map_sum > 0);
+        assert!(
+            old_s.iter().any(|&v| v > 0),
+            "the peaks are kept as the previous spectrum"
+        );
+        assert!(sp_floor > 0);
+    }
+}

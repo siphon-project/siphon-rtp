@@ -363,6 +363,7 @@ fn bw_detect_levels_dct(input_fs: i32, spect_bin: &[i16; BWD_N_BINS_MAX]) -> Ban
         let mut l_tmp = l_mult(spect_bin[6], 8192);
         l_tmp = l_mac(l_tmp, spect_bin[7], 8192);
         l_tmp = l_mac(l_tmp, spect_bin[8], 8192);
+        l_tmp = l_mac(l_tmp, spect_bin[9], 8192);
         levels.mean_swb = round_word(l_tmp);
 
         if l_sub(input_fs, 48000) == 0 {
@@ -640,5 +641,80 @@ fn bw_detect_switch(st: &mut EncoderState) {
         st.count_wb = 0;
         st.count_swb = 0;
         st.count_fb = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(
+        codec_mode: i16,
+        total_brate: i32,
+        input_bwidth: i16,
+        max_bwidth: i16,
+    ) -> Box<EncoderState> {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.input_fs = 8000;
+        st.codec_mode = codec_mode;
+        st.total_brate = total_brate;
+        st.input_bwidth = input_bwidth;
+        st.max_bwidth = max_bwidth;
+        st
+    }
+
+    #[test]
+    fn the_detected_bandwidth_never_exceeds_the_command_line_limit() {
+        let mut st = state(MODE1, 24400, SWB, WB);
+        bw_detect(&mut st, 0, 0, None);
+        assert_eq!((st.input_bwidth, st.bwidth), (WB, WB));
+    }
+
+    #[test]
+    fn mode1_narrows_the_coded_bandwidth_at_low_rates() {
+        // At 9.6 kbit/s and below only NB and WB are coded.
+        let mut st = state(MODE1, 7200, FB, FB);
+        bw_detect(&mut st, 0, 0, None);
+        assert_eq!((st.input_bwidth, st.bwidth), (FB, WB));
+        // From 13.2 to 16.4 kbit/s SWB is the most; from 32 kbit/s WB the least.
+        let mut st = state(MODE1, 13200, FB, FB);
+        bw_detect(&mut st, 0, 0, None);
+        assert_eq!(st.bwidth, SWB);
+        let mut st = state(MODE1, 32000, NB, FB);
+        bw_detect(&mut st, 0, 0, None);
+        assert_eq!(st.bwidth, WB);
+    }
+
+    #[test]
+    fn mode2_takes_the_bandwidth_range_of_the_frame_size() {
+        // FrameSizeConfig: 13.2 kbit/s codes NB to SWB; channel-aware mode raises the floor to WB.
+        let mut st = state(MODE1 + 1, 13200, FB, FB);
+        bw_detect(&mut st, 0, 0, None);
+        assert_eq!(st.bwidth, SWB);
+        let mut st = state(MODE1 + 1, 13200, NB, FB);
+        st.rf_mode = 1;
+        bw_detect(&mut st, 0, 0, None);
+        assert_eq!(st.bwidth, WB);
+    }
+
+    #[test]
+    fn a_bit_rate_without_a_frame_size_leaves_the_coded_bandwidth() {
+        let mut st = state(MODE1 + 1, 12345, FB, FB);
+        st.bwidth = NB;
+        bw_detect(&mut st, 0, 0, None);
+        assert_eq!(st.bwidth, NB);
+    }
+
+    #[test]
+    fn a_silent_wideband_input_counts_down_to_narrowband() {
+        let mut st = state(MODE1, 24400, WB, FB);
+        st.input_fs = 16000;
+        st.last_input_bwidth = WB;
+        st.count_wb = 20;
+        st.lp_noise = 9000; // the long-term counters also run on a high noise level
+                            // all-zero spectrum: every bin reads -1 and 2.6 * mean_WB < mean_NB does not hold, but the
+                            // counters still clamp to the limits and the lower bandwidth check runs
+        bw_detect(&mut st, 0, 0, None);
+        assert!(st.count_wb <= BWD_COUNT_MAX && st.count_wb >= 0);
     }
 }

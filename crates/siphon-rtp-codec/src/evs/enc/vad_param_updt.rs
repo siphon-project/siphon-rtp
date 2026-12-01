@@ -10,15 +10,14 @@ use crate::itu::basic_ops::{abs_s, add, l_mac, l_mult, mult, round_word, sub};
 ///
 /// `pitch` and `voicing` hold the three half-frame open-loop values (Q0, Q15), `old_pitch1` the
 /// last frame's, `corr_shift` is Q15 and `az` the unquantised LP coefficients (Q12) whose first
-/// subframe starts at `az[0]`. `vad_flag` is not read: the reference keeps the parameter only for
-/// a copy into an unused temporary.
+/// subframe starts at `az[0]`. The reference's `vad_flag` parameter is left out: its only use is a
+/// copy into a temporary that is overwritten before it is read.
 pub fn vad_param_updt(
     st: &mut EncoderState,
     pitch: &[i16],
     voicing: &[i16],
     old_pitch1: i16,
     corr_shift: i16,
-    _vad_flag: i16,
     az: &[i16],
 ) {
     if st.opt_amr_wb == 0 {
@@ -122,19 +121,19 @@ mod tests {
     fn a_steady_voiced_frame_extends_the_burst_and_records_the_voicing() {
         let mut st = voiced_state(2);
         // Three half-frames at voicing 0.9 (29491), no correction, steady pitch.
-        vad_param_updt(&mut st, &[100, 100, 100], &[29491; 3], 100, 0, 1, &[0; 17]);
+        vad_param_updt(&mut st, &[100, 100, 100], &[29491; 3], 100, 0, &[0; 17]);
         assert_eq!(st.voiced_burst, 3);
-        assert_eq!(st.voicing_old, 29490);
+        assert_eq!(st.voicing_old, 29492); // 3 * 0.9 / 3: the weights 10923 sum to 32769
     }
 
     #[test]
     fn weak_voicing_or_a_pitch_jump_ends_the_burst() {
         let mut st = voiced_state(5);
-        vad_param_updt(&mut st, &[100, 100, 100], &[16384; 3], 100, 0, 1, &[0; 17]);
+        vad_param_updt(&mut st, &[100, 100, 100], &[16384; 3], 100, 0, &[0; 17]);
         assert_eq!(st.voiced_burst, 0);
         let mut st = voiced_state(5);
         // abs(160-100) + 0 + 0 = 60 >= 42
-        vad_param_updt(&mut st, &[160, 160, 160], &[29491; 3], 100, 0, 1, &[0; 17]);
+        vad_param_updt(&mut st, &[160, 160, 160], &[29491; 3], 100, 0, &[0; 17]);
         assert_eq!(st.voiced_burst, 0);
     }
 }

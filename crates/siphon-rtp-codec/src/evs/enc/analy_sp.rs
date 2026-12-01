@@ -347,3 +347,107 @@ fn find_enr_band(
 
     band[i] = band[i].max(e_min);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_silent_frame_has_no_band_energy_and_the_floor_everywhere() {
+        let speech = [0i16; 400];
+        let e_min = 1841;
+        let mut fr_bands = [7i32; 40];
+        let mut lf_e = [7i32; 148];
+        let mut etot = 7;
+        let mut scale_fac = [7i16; 2];
+        let mut bin_e = [7i32; 256];
+        let mut bin_e_old = [7i32; 128];
+        let mut especdb = [7i16; 128];
+        let mut band_energies = [7i32; 40];
+        let mut fft_buff = [7i16; 512];
+        analy_sp(
+            &speech,
+            32,
+            12,
+            &mut fr_bands,
+            &mut lf_e,
+            &mut etot,
+            0,
+            19,
+            e_min,
+            &mut scale_fac,
+            &mut bin_e,
+            &mut bin_e_old,
+            None,
+            &mut especdb,
+            &mut band_energies,
+            &mut fft_buff,
+        );
+        // norm_s(0) - 1 = -1: the spectrum is scaled down by one bit, there is nothing to scale.
+        assert_eq!(scale_fac, [-1, -1]);
+        assert!(band_energies.iter().all(|&e| e == 0));
+        assert!(fr_bands.iter().all(|&e| e == e_min));
+        assert!(bin_e.iter().all(|&e| e == 0));
+        assert!(especdb.iter().all(|&e| e == especdb[0]));
+    }
+
+    #[test]
+    fn a_window_that_does_not_fit_the_buffer_leaves_the_outputs_alone() {
+        let speech = [0i16; 100];
+        let mut etot = 7;
+        analy_sp(
+            &speech,
+            32,
+            12,
+            &mut [7; 40],
+            &mut [7; 148],
+            &mut etot,
+            0,
+            19,
+            1,
+            &mut [7; 2],
+            &mut [7; 256],
+            &mut [7; 128],
+            None,
+            &mut [7; 128],
+            &mut [7; 40],
+            &mut [7; 512],
+        );
+        assert_eq!(etot, 7);
+    }
+
+    #[test]
+    fn a_tone_puts_its_energy_in_the_band_that_holds_it() {
+        // 1 kHz at 12.8 kHz: a period of 12.8 samples.
+        let mut speech = [0i16; 400];
+        for (n, sample) in speech.iter_mut().enumerate() {
+            let phase = 2.0 * std::f64::consts::PI * 1000.0 * n as f64 / 12800.0;
+            *sample = (8000.0 * phase.sin()) as i16;
+        }
+        let mut fr_bands = [0i32; 40];
+        let mut band_energies = [0i32; 40];
+        let mut etot = 0;
+        analy_sp(
+            &speech,
+            32,
+            12,
+            &mut fr_bands,
+            &mut [0; 148],
+            &mut etot,
+            0,
+            19,
+            1,
+            &mut [0; 2],
+            &mut [0; 256],
+            &mut [0; 128],
+            None,
+            &mut [0; 128],
+            &mut band_energies,
+            &mut [0; 512],
+        );
+        let strongest = (0..20).max_by_key(|&i| band_energies[i]).expect("bands");
+        // CRIT_BANDS: 1 kHz lies in band 6 (900 to 1080 Hz? the table decides, not this test).
+        assert!((4..=8).contains(&strongest), "strongest band {strongest}");
+        assert!(etot > 0);
+    }
+}
