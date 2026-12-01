@@ -50,12 +50,18 @@ SRTP bridge flows, DTLS sessions, WebSocket and recording stores), open descript
 call and packet counters. A canary round of every shape runs before the clock starts, so a broken
 shape fails in seconds and the one-off startup costs are behind the baseline.
 
+Every `--soak-drain-interval` (default 10 min) it also takes a drained checkpoint: new calls pause, the
+live ones finish their hold and tear down, it waits until no call is alive and every registry reads 0
+(the same wait and timeouts as the final drain), reads `allocated`, and resumes churn. A checkpoint
+that cannot drain is a FAIL naming what was left, never skipped.
+
 At the end it stops new calls, lets the live ones finish, waits for the registries, and judges:
 
 | criterion | bar |
 |---|---|
 | registries drained | every registry at 0 after the drain, and the drain finished inside `--soak-drain-timeout` |
-| allocated flat | least-squares slope of `allocated` over the steady-state samples (after `--soak-warmup`) at most `--soak-max-slope` bytes/min (default 1024), over at least 4 samples |
+| drained checkpoints reached | every checkpoint drained to 0 live calls and every registry at 0 |
+| allocated flat | least-squares slope of `allocated` through the drained checkpoints after `--soak-warmup`, with its one-sided 95% upper bound (slope plus t times the standard error) at most `--soak-max-slope` bytes/min (default 1024), over at least 4 checkpoints |
 | 0 failed calls | no failed setup, no refused teardown, no leg that sent and got almost nothing back, no call slot that panicked (a panic is a failed call and the slot stays dead) |
 | 0 failed frames | every received frame decodes |
 | 0 engine-side refusals | the engine's own counters read 0 for every call: ingress frames a media actor failed to decode, packets it refused for a payload type, and datagrams the datapath dropped (the `packets_dropped` of the call summary) |
@@ -82,8 +88,14 @@ pass. The plan is validated before any call is made, so a soak too short for its
 refused up front. The exit code is 0 on PASS, 1 on FAIL, 2 if the soak could not run. `--json PATH`
 writes the full report with every sample.
 
-The flatness bar is a trend test under noise: a 4 h run sampled every 5 min gives about 42 steady
-samples, and the printed standard error of the slope says how much to believe it. Tighten or loosen
+Flatness is judged at the drained checkpoints, not on the readings taken under load. With a hundred
+calls up, which ones happen to be in flight swings `allocated` by about a megabyte, so over a few
+hours the slope's standard error is bigger than the 1 KiB/min bar and a point estimate passes or fails
+on noise. A drained reading has no in-flight state, and the run passes only when the 95% upper bound
+of the slope is under the bar, so a noisy series cannot pass on a lucky line. A 4 h run at the default
+interval gives about 21 checkpoints after the warm-up. The t quantile comes from the published table
+in `soak/fit.rs`, no new crate. The slope through the readings under load (every
+`--soak-sample-interval`) stays in the report, marked information only. Tighten or loosen
 `--soak-max-slope` on evidence, and never lower it to make a run go green.
 
 ### Running it on a separate host

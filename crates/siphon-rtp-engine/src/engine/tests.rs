@@ -92,6 +92,7 @@ mod redirect_after_register;
 mod sdes_dtls_transcrypt;
 mod sdes_rekey;
 mod secure_hold;
+mod siprec_per_leg;
 mod srtcp_ledger;
 mod stream_identity;
 mod tee_sendonly;

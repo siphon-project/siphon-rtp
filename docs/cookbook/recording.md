@@ -126,6 +126,14 @@ The offer advertises the tapped leg's *negotiated* codec (RFC 4566 §6) and
 `a=sendonly` (RFC 3264 §5.1): the subscriber endpoint transmits only. The
 engine installs no inbound flow on it, so the fork adds no RTPBleed surface.
 
+With several `from_tags` the offer has one `m=` line per tag, in `from_tags`
+order, each on its own port and endpoint with that leg's codec (RFC 7866
+§7.1.1): each party is its own stream, not two SSRCs on one. Add your own
+`a=label` per stream; the order is stable. The answer must have the same
+number of `m=` lines in the same order. A port-0 `m=` declines that stream
+and that leg is not teed; a different count is an error and installs nothing.
+Answering the same SDP twice is a no-op.
+
 Step 2, complete it with the SRS's answer. No media flows before this:
 
 ```json
@@ -136,7 +144,8 @@ Step 2, complete it with the SRS's answer. No media flows before this:
 ```
 
 From that point every accepted ingress packet on each tapped leg is copied
-byte-for-byte out the subscriber endpoint toward the SRS (RFC 7866 §6): RTP
+byte-for-byte out that leg's own subscriber endpoint toward the SRS address of
+its `m=` line (RFC 7866 §6): RTP
 and RFC 4733 telephone-events, plus RTCP where it is muxed on the RTP port, in
 the leg's own codec, no re-encode. The tee is upstream of hold/mute/transcode
 on the A-B path, so the SRS keeps recording a leg you have blocked toward its

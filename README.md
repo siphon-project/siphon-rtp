@@ -334,9 +334,8 @@ could tell from noise). That is a soak, not every deployment. These are the thin
   (the seated party could not decrypt part of the room's audio) and has not reproduced since. It is
   being traced; treat that combination as less proven than the rest until a fix or an explanation
   lands.
-- SIPREC forking (`subscribe_request`) is refused on SRTP- and WebSocket-bridged calls, the engine
-  always makes the offer to the recorder, and both directions arrive on one m-line told apart by SSRC
-  rather than as two streams.
+- SIPREC forking (`subscribe_request`) is refused on SRTP- and WebSocket-bridged calls, and the
+  engine always makes the offer to the recorder. Each tapped leg is its own m-line and stream.
 - EVS is not finished: see the forward track above.
 
 ## License
