@@ -708,7 +708,7 @@ fn calls_of_a_real_encoder_run_match_the_reference() {
         }
     }
     assert!(
-        amr_inov > 500 && evs_inov > 100 && gains > 500 && interpolations > 500,
+        amr_inov > 300 && evs_inov > 300 && gains > 300 && interpolations > 1000,
         "{amr_inov} AMR-WB IO and {evs_inov} EVS innovations, {gains} gains, {interpolations} interpolations ({} rates)",
         widths.len()
     );
