@@ -335,7 +335,7 @@ pub fn replay_correlation_shift(case: &Case) {
 corpus_test!(
     correlation_shift_matches_the_reference,
     "correlation_shift",
-    CASES,
+    70000,
     replay_correlation_shift
 );
 

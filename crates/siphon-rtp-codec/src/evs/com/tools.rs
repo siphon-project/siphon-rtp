@@ -1162,4 +1162,30 @@ mod tests {
     fn sum2_mod_scales_the_energy_down_by_nine_bits() {
         assert_eq!(sum2_mod(&[512, 512], 2), 2 * ((2 * 512 * 512) >> 9));
     }
+
+    #[test]
+    fn conv_of_a_unit_impulse_response_scales_the_input() {
+        // h = [1.0 - 2^-15, 0, ...]: y = x · h in Q15, rounded
+        let x = [1000i16, -2000, 3000, 400];
+        let mut h = [0i16; 4];
+        h[0] = i16::MAX;
+        let mut y = [0i16; 4];
+        conv(&x, &h, &mut y, 4);
+        assert_eq!(y, [1000, -2000, 3000, 400]);
+        // a delayed impulse delays the output
+        let mut h = [0i16; 4];
+        h[1] = i16::MAX;
+        conv(&x, &h, &mut y, 4);
+        assert_eq!(y, [0, 1000, -2000, 3000]);
+    }
+
+    #[test]
+    fn dotp_normalises_half_the_dot_product_plus_one() {
+        let x = [1000i16; 8];
+        let mut exp = 0;
+        let sum = dotp(&x, &x, 8, &mut exp);
+        // 1 + 8 · 1000² = 8_000_001 (the reference halves the doubled sum)
+        assert_eq!(sum >> (30 - exp), 8_000_001);
+        assert!(sum >= 1 << 30);
+    }
 }

@@ -119,4 +119,17 @@ mod tests {
         weight_a_lc(&a, &mut ap, &[0, 0, 0], 3);
         assert_eq!(ap, [16384, 0, 0, 0]);
     }
+
+    #[test]
+    fn weight_a_subfr_weights_each_subframe_on_its_own() {
+        let a = [4096i16, -2048, 1024, 300, 4096, 1000, -500, 200];
+        let mut aw = [0i16; 8];
+        weight_a_subfr(2, &a, &mut aw, 29491, 3);
+        let mut first = [0i16; 4];
+        let mut second = [0i16; 4];
+        weight_a(&a[..4], &mut first, 29491, 3);
+        weight_a(&a[4..], &mut second, 29491, 3);
+        assert_eq!(&aw[..4], &first);
+        assert_eq!(&aw[4..], &second);
+    }
 }

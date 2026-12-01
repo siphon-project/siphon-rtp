@@ -181,4 +181,43 @@ mod tests {
         init_gp_clip(&mut mem);
         assert_eq!(mem, [DIST_ISF_MAX, GAIN_PIT_MIN, 0, 0, 0, 13107]);
     }
+
+    #[test]
+    fn the_gain_memory_low_passes_the_pitch_gain_and_never_drops_below_the_floor() {
+        let mut mem = [0, GAIN_PIT_MIN, 0, 0, 0, 0];
+        gp_clip_test_gain_pit(12650, 0, &mut mem);
+        assert_eq!(mem[1], GAIN_PIT_MIN);
+        // a high gain raises the average
+        mem[1] = 16000;
+        gp_clip_test_gain_pit(12650, 16000, &mut mem);
+        assert!(mem[1] > 15000);
+    }
+
+    #[test]
+    fn the_isf_distance_memory_is_capped_per_rate() {
+        let isf: [i16; 16] = core::array::from_fn(|i| (i as i16) * 1000);
+        let mut mem = [DIST_ISF_MAX_IO, 0, 0, 0, 0, 0];
+        gp_clip_test_isf(6600, &isf, &mut mem, 1);
+        assert_eq!(mem[0], DIST_ISF_MAX_IO);
+        let mut mem = [DIST_ISF_MAX_IO, 0, 0, 0, 0, 0];
+        gp_clip_test_isf(12650, &isf, &mut mem, 1);
+        assert_eq!(mem[0], DIST_ISF_MAX);
+    }
+
+    #[test]
+    fn a_silent_resonant_subframe_clips_and_a_fresh_memory_does_not() {
+        let mut mem = [0i16; 6];
+        init_gp_clip(&mut mem);
+        let voicing = [20000i16; 3];
+        assert_eq!(
+            gp_clip(12650, &voicing, 0, GENERIC, &[100; 64], &mut mem, 0),
+            0
+        );
+        // a narrow ISF distance with a high pitch gain average
+        let mut mem = [100, 16000, 0, 0, 0, 13107];
+        assert_eq!(
+            gp_clip(12650, &voicing, 64, GENERIC, &[0; 64], &mut mem, 0),
+            1
+        );
+    }
 }

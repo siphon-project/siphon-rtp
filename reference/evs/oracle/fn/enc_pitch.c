@@ -110,6 +110,8 @@ static void case_find_mult(void)
     Word16 fac = (Word16)random_range(500, 8000), pitch0 = (Word16)random_range(10, 115), pitch1 = (Word16)random_range(10, 115);
     Word16 pit_max0 = pit_max_set[next_random() % 8];
     Word16 corr = (Word16)random_range(-4096, 8191), old_pitch = (Word16)random_range(0, 115), old_corr = (Word16)random_range(0, 32767);
+    if (next_random() & 1) old_corr = (Word16)random_range(19658, 19662); /* the 0.6 threshold */
+    if (next_random() % 3 == 0) old_pitch = (Word16)((pitch0 * 32768 / 13107) + random_range(-1, 1)); /* pitch0 against 0.4 old_pitch */
     Word16 delta = 2, step = (next_random() & 1) ? 1 : 2;
     put1("fac", fac); put1("pitch0", pitch0); put1("pitch1", pitch1); put1("pit_max0", pit_max0); put1("corr", corr);
     put1("old_pitch", old_pitch); put1("old_corr", old_corr); put1("delta", delta); put1("step", step);
@@ -234,7 +236,10 @@ static void case_find_wsp(void)
 
 static void case_correlation_shift(void)
 {
-    Word16 noise = (Word16)(next_random() % 3 ? random_range(6000, 12000) : random16());
+    /* every 16-bit value once (in a fixed order), then random ones */
+    static long sweep;
+    Word16 noise = (Word16)(sweep < 65536 ? (sweep * 40503) : (next_random() % 3 ? random_range(6000, 12000) : random16()));
+    sweep++;
     put1("noise", noise);
     Word16 r = correlation_shift_fx(noise);
     arrow(); put1("result", r); end_line();
@@ -325,6 +330,13 @@ static void case_gp_clip(void)
     Word32 core_brate = next_random() % 3 ? amr_wb_rate() : acelp_rate();
     for (int i = 0; i < 3; i++) voicing[i] = (Word16)random_range(0, 32767);
     any_signal(xn, L_SUBFR, next_random() % 3 ? 4095 : 32767); random_gp_mem(mem);
+    if (next_random() & 1) {
+        /* put the previous energy exactly at, and one either side of, the 6 dB drop threshold */
+        Word16 probe[6];
+        memcpy(probe, mem, sizeof(probe));
+        gp_clip_fx(core_brate, voicing, i_subfr, coder_type, xn, probe, q_new);
+        mem[2] = (Word16)(probe[2] + 1536 + random_range(-1, 1));
+    }
     put1("core_brate", core_brate); put16("voicing", voicing, 3); put1("i_subfr", i_subfr); put1("coder_type", coder_type); put16("xn", xn, L_SUBFR);
     put16("mem", mem, 6); put1("q_new", q_new);
     Word16 r = gp_clip_fx(core_brate, voicing, i_subfr, coder_type, xn, mem, q_new);

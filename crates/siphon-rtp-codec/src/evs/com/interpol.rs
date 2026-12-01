@@ -91,3 +91,18 @@ pub fn interpol_4(x: &[i16], x_at: usize, frac: i16) -> i16 {
     l_sum = l_shl(l_sum, 1);
     round_word(l_sum)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interpol_4_of_a_constant_is_the_constant_at_every_phase() {
+        let x = [1000i16; 16];
+        for frac in 0..4 {
+            // the 32 taps of a phase sum to 1.0 (Q15): the interpolation keeps the level
+            let value = interpol_4(&x, 8, frac);
+            assert!((i32::from(value) - 1000).abs() <= 2, "{frac}: {value}");
+        }
+    }
+}
