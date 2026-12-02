@@ -6,6 +6,13 @@
 //! `acelp_4t64_fx` and `inov_encode_fx` are here; the adaptive-codebook and gain-correlation
 //! functions of the same C file belong to the LPD (MODE2) encoder.
 
+mod lpd_codebook;
+
+pub use lpd_codebook::{
+    e_acelp_4t, e_acelp_adaptive_codebook, e_acelp_codebook_target_update,
+    e_acelp_innovative_codebook, e_acelp_xh_corr, e_acelp_xy1_corr, e_acelp_xy2_corr, AcelpCbkCorr,
+};
+
 use crate::evs::cnst::{L_SUBFR, NB_POS_FCB_4T, NB_TRACK_FCB_4T, NPMAXPT};
 use crate::evs::com::basop_util::sqrt32;
 use crate::evs::com::tools::{copy_scale_sig, set16};

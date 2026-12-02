@@ -1144,7 +1144,7 @@ pub use lsp_search::{calc_weight, lpc2lsp, lsp_weights, polynomial_eval, root_se
 mod isp_conv;
 mod syn_mem;
 pub use isp_conv::{
-    e_lpc_a_isp_conversion, e_lpc_isp_isf_conversion, isf2lsf, isp2lsp, lsf2isf, lsf_update_memory,
-    lsp2isp, msvq_dec, tcxlpc_get_cdk,
+    depack_4_values, e_lpc_a_isp_conversion, e_lpc_isp_isf_conversion, isf2lsf, isp2lsp, lsf2isf,
+    lsf_update_memory, lsp2isp, msvq_dec, tcxlpc_get_cdk,
 };
 pub use syn_mem::{lsf_syn_mem_backup, LsfSynMemBackup};

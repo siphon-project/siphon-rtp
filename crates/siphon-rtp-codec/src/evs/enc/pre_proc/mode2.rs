@@ -1,7 +1,7 @@
 //! `pre_proc_fx`, the MODE2 / TCX branches: the switch from MODE1 on a TCX_20_CORE decision and
-//! the ACELP / TCX20 / HQ switching decision. Reached only through functions no bundle has ported
-//! (`SetModeIndex`, `core_acelp_tcx20_switching`, `mdct_classifier_fx`, `MDCT_selector`);
-//! [`super::unsupported_configuration`] refuses native MODE2 frames before they get here.
+//! the ACELP / TCX20 / HQ switching decision (`SetModeIndex`, `core_acelp_tcx20_switching`,
+//! `mdct_classifier_fx`, `MDCT_selector`). Native MODE2 frames run through them; only the
+//! channel-aware configuration is refused by [`super::unsupported_configuration`].
 
 use super::{PreProcFrame, Work};
 use crate::evs::cnst::{
@@ -11,7 +11,7 @@ use crate::evs::cnst::{
 use crate::evs::com::basop_util::imult1616;
 use crate::evs::com::core_com_config::{get_core_samplerate_mode2, get_igf_present};
 use crate::evs::com::tools::scale_sig;
-use crate::evs::enc::core_enc_ol::core_acelp_tcx20_switching;
+use crate::evs::enc::core_enc_ol::{core_acelp_tcx20_switching, SwitchingInput};
 use crate::evs::enc::mdct_classifier::mdct_classifier;
 use crate::evs::enc::mdct_selector::{mdct_selector, mdct_selector_reset};
 use crate::evs::enc::setmodeindex::set_mode_index;
@@ -106,7 +106,15 @@ pub(super) fn mode2_switching(
             &mut w.pitch_fr,
             &mut w.voicing_fr,
             &frame.lsp_mid,
-            w.curr_flatness,
+            &SwitchingInput {
+                vad_flag: frame.vad_flag,
+                sp_aud_decision0: w.sp_aud_decision0,
+                non_sta_x: w.non_sta_x,
+                curr_flatness: w.curr_flatness,
+                stab_fac: w.stab_fac,
+                q_new: frame.q_new,
+                shift: frame.shift,
+            },
         )?;
     }
 

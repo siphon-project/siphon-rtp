@@ -1106,4 +1106,38 @@ mod tests {
             (-1, -1, -1, -1)
         );
     }
+
+    /// `enc_prm` writes the IGF bitstream with the transition grid after an ACELP frame and the
+    /// regular grid otherwise. The writer reads only a grid's SFB range and its tile count, so the
+    /// choice cannot change a bit as long as the two grids agree on those for every configuration
+    /// the encoder sets up; this pins that.
+    #[test]
+    fn the_transition_and_regular_grids_agree_on_what_the_writer_reads() {
+        use crate::evs::cnst::{IGF_GRID_LB_NORM, IGF_GRID_LB_TRAN, IGF_MODE_FB, IGF_MODE_WB};
+        let mut configured = 0;
+        for bit_rate in [
+            9600, 13200, 16400, 24400, 32000, 48000, 64000, 96000, 128000,
+        ] {
+            for mode in [IGF_MODE_WB, IGF_MODE_SWB, IGF_MODE_FB] {
+                let mut instance = Box::new(IgfEncInstance::zeroed());
+                if igf_enc_set_mode(&mut instance, bit_rate, mode, 0)
+                    != IgfConfiguration::Configured
+                {
+                    continue;
+                }
+                configured += 1;
+                let grids = &instance.igf_data.igf_info.grid;
+                let (norm, tran) = (
+                    &grids[IGF_GRID_LB_NORM as usize],
+                    &grids[IGF_GRID_LB_TRAN as usize],
+                );
+                assert_eq!(
+                    (norm.start_sfb, norm.stop_sfb, norm.n_tiles),
+                    (tran.start_sfb, tran.stop_sfb, tran.n_tiles),
+                    "{bit_rate} {mode}"
+                );
+            }
+        }
+        assert!(configured >= 8, "{configured}");
+    }
 }

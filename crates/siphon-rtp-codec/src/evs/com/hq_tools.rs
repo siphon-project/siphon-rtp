@@ -2,8 +2,7 @@
 //! §6.2.2.3 HQ high-rate decoding: noise filling, the harmonic / HVQ / generic BWEs, the WB noise
 //! fill and the envelope application).
 //!
-//! The file is split into submodules by topic; everything is re-exported here. The encoder-only
-//! `calc_nor_delta_hf_fx` is not ported.
+//! The file is split into submodules by topic; everything is re-exported here.
 
 mod alloc;
 mod harmonic;
@@ -15,12 +14,13 @@ pub use harmonic::*;
 pub use noisefill::*;
 pub use wb_nf_bwe::*;
 
-use crate::evs::cnst::{HQ_GEN_FB, HQ_HVQ, HVQ_PVQ_COEFS};
-use crate::evs::com::bitstream::get_next_indice;
-use crate::evs::com::logqnorm::logqnorm_2;
+use crate::evs::cnst::{HQ_GEN_FB, HQ_HVQ, HVQ_PVQ_COEFS, IND_DELTA_ENV_HQ};
+use crate::evs::com::bitstream::{get_next_indice, push_indice};
+use crate::evs::com::logqnorm::{calc_norm, logqnorm_2};
 use crate::evs::dec::state::DecoderState;
+use crate::evs::enc::state::EncoderState;
 use crate::evs::rom::{BAND_LEN_HARM, DICNLG2, THREN_FX};
-use crate::itu::basic_ops::{add, extract_l, l_add, l_shl, shl, shr, sub};
+use crate::itu::basic_ops::{add, extract_l, l_add, l_shl, negate, shl, shr, sub};
 use crate::itu::stl2009::l_mult0;
 
 /// `hvq_concat_bands_fx`: the start, width and end of the `pvq_bands` concatenated PVQ bands of
@@ -245,4 +245,204 @@ pub fn get_nor_delta_hf(
         update_rsubband(nb_sfm, rsubband, add_bits_denv);
     }
     add_bits_denv
+}
+
+/// `calc_nor_delta_hf_fx`: the encoder's side of [`get_nor_delta_hf`]. When the core reaches the HQ
+/// generic region (`core_sfm >= num_env_bands`), requantise the norms of the bands with bits, send
+/// the clamped corrections `ynrm_t - ynrm` (`IND_DELTA_ENV_HQ`), apply them to `ynrm` and take the
+/// bits they cost back from `rsubband`. Returns the bits written.
+pub fn calc_nor_delta_hf(
+    st: &mut EncoderState,
+    t_audio: &[i32],
+    ynrm: &mut [i16],
+    rsubband: &mut [i16],
+    num_env_bands: i16,
+    nb_sfm: i16,
+    sfmsize: &[i16],
+    sfm_start: &[i16],
+    core_sfm: i16,
+) -> i16 {
+    let mut ynrm_t = [0i16; 44];
+    let mut normqlg2_t = [0i16; 44];
+    let mut max_delta: i16 = -100;
+
+    calc_norm(
+        t_audio,
+        12,
+        &mut ynrm_t,
+        &mut normqlg2_t,
+        0,
+        nb_sfm,
+        sfmsize,
+        sfm_start,
+    );
+    let mut add_bits_denv: i16 = 0;
+    for i in num_env_bands.max(0) as usize..nb_sfm.max(0) as usize {
+        if rsubband[i] != 0 {
+            let mut delta = sub(ynrm_t[i], ynrm[i]);
+            if delta > 0 {
+                delta = add(delta, 1);
+            } else {
+                delta = negate(delta);
+            }
+            if sub(delta, max_delta) > 0 {
+                max_delta = delta;
+            }
+        }
+    }
+    if sub(core_sfm, num_env_bands) >= 0 {
+        let bits_for_delta: i16 = if sub(max_delta, 16) < 0 {
+            let mut bits = 2;
+            while max_delta >= 2 {
+                bits = add(bits, 1);
+                max_delta >>= 1;
+            }
+            bits
+        } else {
+            5
+        };
+        let max_delta = sub(shl(1, sub(bits_for_delta, 1)), 1);
+        let min_delta = negate(add(max_delta, 1));
+
+        // updating norm & storing delta norm
+        add_bits_denv = 2;
+        push_indice(st, IND_DELTA_ENV_HQ, sub(bits_for_delta, 2) as u16, 2);
+        for i in num_env_bands.max(0) as usize..nb_sfm.max(0) as usize {
+            if rsubband[i] != 0 {
+                let mut delta = sub(ynrm_t[i], ynrm[i]);
+                if sub(delta, max_delta) > 0 {
+                    delta = max_delta;
+                } else if sub(delta, min_delta) < 0 {
+                    delta = min_delta;
+                }
+                // `delta - min_delta` is `int` arithmetic in the reference: 0 to 2 * max_delta + 1
+                push_indice(
+                    st,
+                    IND_DELTA_ENV_HQ,
+                    (i32::from(delta) - i32::from(min_delta)) as u16,
+                    bits_for_delta,
+                );
+                ynrm[i] = add(ynrm[i], delta);
+                add_bits_denv = add(add_bits_denv, bits_for_delta);
+            }
+        }
+
+        // updating bit allocation
+        update_rsubband(nb_sfm, rsubband, add_bits_denv);
+    }
+    add_bits_denv
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evs::com::bitstream::reset_indices_enc;
+    use crate::evs::rom::{BAND_LEN_HQ, BAND_START_HQ};
+
+    fn fresh() -> Box<EncoderState> {
+        let mut st = Box::new(EncoderState::zeroed());
+        reset_indices_enc(&mut st);
+        st
+    }
+
+    fn requantised(t_audio: &[i32]) -> [i16; 44] {
+        let mut ynrm_t = [0i16; 44];
+        let mut normqlg2_t = [0i16; 44];
+        calc_norm(
+            t_audio,
+            12,
+            &mut ynrm_t,
+            &mut normqlg2_t,
+            0,
+            44,
+            &BAND_LEN_HQ,
+            &BAND_START_HQ,
+        );
+        ynrm_t
+    }
+
+    #[test]
+    fn nothing_is_sent_when_the_core_stops_below_the_generic_region() {
+        let mut st = fresh();
+        let t_audio = [3000i32; 960];
+        let mut ynrm = requantised(&t_audio);
+        let mut rsubband = [100i16; 44];
+        let bits = calc_nor_delta_hf(
+            &mut st,
+            &t_audio,
+            &mut ynrm,
+            &mut rsubband,
+            40,
+            44,
+            &BAND_LEN_HQ,
+            &BAND_START_HQ,
+            39,
+        );
+        assert_eq!(bits, 0);
+        assert!(st.ind_list.iter().all(|index| index.nb_bits == -1));
+        assert_eq!(rsubband, [100i16; 44]);
+    }
+
+    #[test]
+    fn matching_norms_cost_two_bits_each_plus_the_width_field() {
+        let mut st = fresh();
+        let t_audio = [3000i32; 960];
+        let mut ynrm = requantised(&t_audio);
+        let expected = ynrm;
+        let mut rsubband = [0i16; 44];
+        rsubband[40..44].fill(100);
+        let bits = calc_nor_delta_hf(
+            &mut st,
+            &t_audio,
+            &mut ynrm,
+            &mut rsubband,
+            40,
+            44,
+            &BAND_LEN_HQ,
+            &BAND_START_HQ,
+            43,
+        );
+        // zero deltas: 2 bits per band (-2..1 around min_delta = -2), the width field in front
+        assert_eq!(bits, 2 + 4 * 2);
+        assert_eq!(ynrm, expected);
+        let used: Vec<_> = st
+            .ind_list
+            .iter()
+            .filter(|index| index.nb_bits != -1)
+            .collect();
+        assert_eq!(used.len(), 5);
+        assert_eq!((used[0].value, used[0].nb_bits), (0, 2));
+        assert!(used[1..]
+            .iter()
+            .all(|index| (index.value, index.nb_bits) == (2, 2)));
+    }
+
+    #[test]
+    fn a_large_difference_is_coded_with_five_bits_and_clamped() {
+        let mut st = fresh();
+        let t_audio = [3000i32; 960];
+        let mut ynrm = requantised(&t_audio);
+        let target = ynrm[41];
+        assert!(
+            target >= 15,
+            "a step of 15 or more needs the wide field: {target}"
+        );
+        ynrm[41] = 0;
+        let mut rsubband = [0i16; 44];
+        rsubband[41] = 100;
+        let bits = calc_nor_delta_hf(
+            &mut st,
+            &t_audio,
+            &mut ynrm,
+            &mut rsubband,
+            40,
+            44,
+            &BAND_LEN_HQ,
+            &BAND_START_HQ,
+            43,
+        );
+        assert_eq!(bits, 2 + 5);
+        // limited to +15 (five bits), or to the difference itself when that is smaller
+        assert_eq!(ynrm[41], target.min(15));
+    }
 }

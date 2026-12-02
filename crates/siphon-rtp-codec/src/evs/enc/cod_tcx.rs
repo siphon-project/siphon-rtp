@@ -15,17 +15,19 @@ pub use quantize::quantize_spectrum;
 
 use crate::evs::basop::{mpy_32_16_1, mpy_32_16_r};
 use crate::evs::cnst::{
-    ACELP_13K20, ACELP_9K60, ACELP_CORE, FDNS_NPTS, L_FRAME_MAX, L_FRAME_PLUS, L_MDCT_OVLP_MAX, M,
-    N_MAX, SWB, TRANSITION_OVERLAP,
+    ACELP_13K20, ACELP_9K60, ACELP_CORE, FDNS_NPTS, LTPSIZE, L_FRAME_MAX, L_FRAME_PLUS,
+    L_MDCT_OVLP_MAX, M, NOISE_FILL_RANGES, N_MAX, SWB, TCX_20, TCX_5, TRANSITION_OVERLAP,
 };
 use crate::evs::com::ari_hm::ContextHmConfig;
 use crate::evs::com::basop_util::{divide3232, imult3216, isqrt16};
 use crate::evs::com::codec_tcx_common::tcx_get_noise_filling_tilt;
 use crate::evs::com::edct::edct;
 use crate::evs::com::tcx_mdct::tcx_mdct;
+use crate::evs::com::tcx_utils::set_tns_config;
 use crate::evs::com::tcx_utils::{
     get_inv_frame_len, lpc2mdct, mdct_shaping, window_signal, Lpc2MdctOutputs,
 };
+use crate::evs::com::tns_base::{apply_tns_filter, STnsData};
 use crate::evs::com::weight_a::weight_a;
 use crate::evs::com::wtda::wtda;
 use crate::evs::dec::state::TcxConfig;
@@ -34,6 +36,8 @@ use crate::evs::enc::tcx_utils_enc::{
     analyze_power_spectrum, attenuate_nb_spectrum, process_igf, psych_adapt_low_freq_emph,
     tcx_encoder_memory_update,
 };
+use crate::evs::enc::tns_base_enc::{detect_tns_filt, encode_tns_data};
+use crate::evs::enc::waveadjust_fec_cod::sfm_cal;
 use crate::itu::basic_ops::{
     add, l_abs, l_add, l_deposit_l, l_shl, l_shr, l_sub, mult_r, norm_l, round_word, shl, shr, sub,
 };
@@ -248,6 +252,88 @@ fn reduce_igf_peaks(
     }
 }
 
+/// `TNSAnalysis`: detect the TNS filters of a frame (`tcx_mode`: `TCX_20`, `TCX_10`, or `TCX_5`
+/// for two TCX5 windows interleaved in one spectrum) and, when one is on, replace `spectrum` by
+/// the residual of the analysis filter. The current TNS configuration of `tcx_cfg` is selected
+/// from the frame kind and whether the last frame was ACELP (`is_after_acelp`); `use_tns` and
+/// `tns_data` receive the decision and the filters, `prediction_gain` (`NULL` as `None`) the
+/// first filter's prediction gain.
+///
+/// The reference's `L_spec` argument is overwritten by the upper border of the selected
+/// configuration before it is read, so it is not used.
+///
+/// For TCX5 the low-frequency lines of the two windows are first rearranged (the first eight
+/// lines of both follow each other) for the analysis and put back after it.
+pub fn tns_analysis(
+    tcx_cfg: &mut TcxConfig,
+    l_frame: i16,
+    _l_spec: i16,
+    tcx_mode: i16,
+    is_after_acelp: i8,
+    spectrum: &mut [i32],
+    tns_data: &mut STnsData,
+    use_tns: &mut i8,
+    prediction_gain: Option<&mut i16>,
+) {
+    let mut buff = [0i32; 8];
+    let mut tmp: i16 = 0;
+    let mut tmp2: i16 = 0;
+
+    // Init TNS
+    *use_tns = 0;
+
+    if tcx_cfg.f_is_tns_allowed != 0 {
+        let current = (
+            usize::from(sub(tcx_mode, TCX_20) == 0),
+            usize::from(is_after_acelp != 0),
+        );
+        tcx_cfg.p_current_tns_config = Some(current);
+        let tns_config = &tcx_cfg.tns_config[current.0][current.1];
+        let l_spec = tns_config.i_filter_borders[0];
+
+        // Temporal Noise Shaping analysis
+        if sub(tcx_mode, TCX_5) == 0 {
+            tmp = shr(l_frame, 2);
+
+            // rearrange LF sub-window lines prior to TNS analysis & filtering
+            tmp2 = shr(l_spec, 1);
+            let (t, t2) = (tmp as usize, tmp2 as usize);
+            if sub(tmp2, tmp) < 0 {
+                spectrum.copy_within(8..t2, 16);
+                spectrum.copy_within(t..t + 8, 8);
+                spectrum.copy_within(t + 8..t + 8 + (t2 - 8), t2 + 8);
+            } else {
+                buff.copy_from_slice(&spectrum[t..t + 8]);
+                spectrum.copy_within(8..t, 16);
+                spectrum[8..16].copy_from_slice(&buff);
+            }
+        }
+
+        *use_tns = detect_tns_filt(tns_config, spectrum, tns_data, prediction_gain) as i8;
+
+        // If TNS should be used then get the residual after applying it inplace in spectrum
+        if *use_tns != 0 {
+            apply_tns_filter(tns_config, tns_data, spectrum, 1);
+        }
+
+        if sub(tcx_mode, TCX_5) == 0 {
+            // undo rearrangement of LF sub-window lines prior to TNS analysis
+            let (t, t2) = (tmp as usize, tmp2 as usize);
+            if sub(tmp2, tmp) < 0 {
+                spectrum.copy_within(t2 + 8..t2 + 8 + (t2 - 8), t + 8);
+                spectrum.copy_within(8..16, t);
+                spectrum.copy_within(16..16 + (t2 - 8), 8);
+                spectrum[t2..t2 + (t - t2)].fill(0);
+                spectrum[t + t2..t + t2 + (t - t2)].fill(0);
+            } else {
+                buff.copy_from_slice(&spectrum[8..16]);
+                spectrum.copy_within(16..16 + (t - 8), 8);
+                spectrum[t..t + 8].copy_from_slice(&buff);
+            }
+        }
+    }
+}
+
 /// `ShapeSpectrum`: pre-shape `spectrum` in the frequency domain with the weighted LPC envelope
 /// `a` (`Wz`): the MDCT gains of the envelope go to `gainlpc` (inverse, for the decoder side)
 /// and are applied to the lines; the noise filling tilt is updated and, for SWB at 9.6 and
@@ -262,10 +348,7 @@ pub fn shape_spectrum(
     l_spec: i16,
     spectrum: &mut [i32],
     pf_use_tns: i8,
-) -> Result<(), CodecError> {
-    if st.enable_plc_waveadjust != 0 {
-        return Err(CodecError::Unsupported("SFM_Cal"));
-    }
+) {
     let mut ap = [0i16; M as usize + 2];
     let mut gainlpc_noinv = [0i16; FDNS_NPTS as usize];
     let mut gainlpc_noinv_e = [0i16; FDNS_NPTS as usize];
@@ -297,6 +380,11 @@ pub fn shape_spectrum(
         &mut st.noise_tilt_factor,
         &mut st.stl,
     );
+
+    // Calculate Spectrum Flatness Measure for the TCX Concealment
+    if st.enable_plc_waveadjust != 0 {
+        st.tcx_cfg.sfm2 = sfm_cal(spectrum, 200.min(l_frame));
+    }
 
     let igf_swb = (st.total_brate == i32::from(ACELP_9K60) && st.bwidth == SWB)
         || (st.total_brate == i32::from(ACELP_13K20) && st.bwidth == SWB);
@@ -350,24 +438,23 @@ pub fn shape_spectrum(
     if st.tcxonly != 0 && st.tcxltp != 0 && st.tcxltp_gain > 0 && pf_use_tns == 0 {
         psych_adapt_low_freq_emph(spectrum, gainlpc, gainlpc_e);
     }
-    Ok(())
 }
 
 /// `coder_tcx`, first half: window the frame, transform it (MDCT, or the ALDO windows' DCT) into
 /// `spectrum` (exponent `spectrum_e`), attenuate the upper end of a narrow-band spectrum and
-/// analyse the power spectrum (`power_spec`, `power_spec_e`) and the noise measure. Returns
-/// `Unsupported` for a frame with TNS, before touching the state.
+/// analyse the power spectrum (`power_spec`, `power_spec_e`) and the noise measure, then the TNS
+/// analysis (`l_frame_glob` the core frame length, `l_spec` the coded lines): with TNS allowed
+/// the filters go to `st.tns_data[0]` (`st.f_use_tns[0]`) and the spectrum becomes the residual.
 pub fn coder_tcx_front(
     st: &mut EncoderState,
+    l_frame_glob: i16,
     l_frame_tcx_glob: i16,
+    l_spec: i16,
     spectrum: &mut [i32],
     spectrum_e: &mut i16,
     power_spec: &mut [i32],
     power_spec_e: &mut i16,
-) -> Result<(), CodecError> {
-    if st.tcx_cfg.f_is_tns_allowed != 0 {
-        return Err(CodecError::Unsupported("DetectTnsFilt"));
-    }
+) {
     let mut win = [0i16; (N_MAX + L_MDCT_OVLP_MAX) as usize];
     let mut win_mdst = [0i16; (N_MAX + L_MDCT_OVLP_MAX) as usize];
     let (mut left_overlap, mut right_overlap) = (-1i16, -1i16);
@@ -488,18 +575,39 @@ pub fn coder_tcx_front(
         power_spec_e,
     );
 
-    st.f_use_tns[0] = 0;
-    st.f_use_tns[1] = 0;
-    Ok(())
+    if st.tcx_cfg.f_is_tns_allowed != 0 {
+        set_tns_config(
+            &mut st.tcx_cfg,
+            i8::from(sub(l_frame_glob, st.l_frame) == 0),
+            i8::from(st.last_core == 0),
+        );
+        tns_analysis(
+            &mut st.tcx_cfg,
+            l_frame,
+            l_spec,
+            TCX_20,
+            i8::from(st.last_core == 0),
+            spectrum,
+            &mut st.tns_data[0],
+            &mut st.f_use_tns[0],
+            Some(&mut st.h_igf_enc.tns_prediction_gain),
+        );
+    } else {
+        st.f_use_tns[0] = 0;
+        st.f_use_tns[1] = 0;
+    }
 }
 
 /// `coder_tcx`, second half (after the reference's `ProcessIGF`): shape the spectrum with the
-/// LPC envelope `a`, quantize it within `nb_bits` (less the IGF bits already written) and run the
-/// internal decoder. `n` is the frame counter in the super-frame, `prm` the TCX parameters.
+/// LPC envelope `a`, encode the TNS data into `prm`, quantize the spectrum within `nb_bits` (less
+/// the IGF and TNS bits) and run the internal decoder. `aqind` is the frame-independent
+/// quantized LPC (`None` is the reference's NULL, which the LPC-shaped arithmetic coder, the only
+/// reader of it, refuses), `n` the frame counter in the super-frame, `prm` the TCX parameters.
 pub fn coder_tcx_back(
     st: &mut EncoderState,
     n: i16,
     a: &[i16],
+    aqind: Option<&[i16]>,
     l_frame_glob: i16,
     l_frame_tcx_glob: i16,
     l_spec: i16,
@@ -512,7 +620,8 @@ pub fn coder_tcx_back(
 ) -> Result<(), CodecError> {
     let mut gainlpc = [0i16; FDNS_NPTS as usize];
     let mut gainlpc_e = [0i16; FDNS_NPTS as usize];
-    let tns_bits: i16 = 0;
+    let mut tns_size: i16 = 0; // number of tns parameters put into prm
+    let mut tns_bits: i16 = 0; // number of tns bits in the frame
     let ltp_bits: i16 = 0;
     let mut nb_bits = nb_bits;
 
@@ -525,16 +634,31 @@ pub fn coder_tcx_back(
         l_spec,
         spectrum,
         st.f_use_tns[0],
-    )?;
+    );
     if st.igf != 0 {
         nb_bits = sub(nb_bits, st.h_igf_enc.info_total_bits_per_frame_written);
     }
 
+    if st.tcx_cfg.f_is_tns_allowed != 0 {
+        encode_frame_tns_data(
+            st,
+            0,
+            prm,
+            1 + NOISE_FILL_RANGES + LTPSIZE,
+            &mut tns_size,
+            &mut tns_bits,
+        );
+    }
+
+    let synth_at = st.synth;
+    let f_use_tns = st.f_use_tns[0];
     quantize_spectrum(
         st,
         a,
+        aqind,
         &gainlpc,
         &gainlpc_e,
+        synth_at,
         l_frame_glob,
         l_frame_tcx_glob,
         l_spec,
@@ -542,6 +666,9 @@ pub fn coder_tcx_back(
         tcxonly,
         spectrum,
         spectrum_e,
+        0,
+        f_use_tns,
+        tns_size,
         prm,
         n,
         hm_cfg,
@@ -551,14 +678,39 @@ pub fn coder_tcx_back(
     Ok(())
 }
 
+/// `EncodeTnsData(st->tcx_cfg.pCurrentTnsConfig, &st->tnsData[frame], prm + at, ...)`: map the
+/// TNS filters of `st.tns_data[frame]` onto the values of the bit stream at `prm[at..]` (`size`
+/// values, `bits` bits). Without a current TNS configuration (the reference would dereference
+/// NULL; the analysis always selects one first) nothing is written.
+pub(crate) fn encode_frame_tns_data(
+    st: &EncoderState,
+    frame: usize,
+    prm: &mut [i16],
+    at: i16,
+    size: &mut i16,
+    bits: &mut i16,
+) {
+    if let Some((i, j)) = st.tcx_cfg.p_current_tns_config {
+        encode_tns_data(
+            &st.tcx_cfg.tns_config[i][j],
+            &st.tns_data[frame],
+            &mut prm[at.max(0) as usize..],
+            size,
+            bits,
+        );
+    }
+}
+
 /// `coder_tcx`: the TCX coder of a frame: [`coder_tcx_front`], `ProcessIGF` (IGF frames) and
 /// [`coder_tcx_back`].
-/// The reference's `Aqind` (the frame-independent quantized LPC) only feeds the new
-/// arithmetic coder, which `quantize_spectrum` refuses, so it is not taken.
+///
+/// `aqind` is the reference's `Aqind` (the quantized LPC of the LPC-shaped arithmetic coder,
+/// `tcx_lpc_shaped_ari`: 9.6 kbit/s and channel-aware frames).
 pub fn coder_tcx(
     st: &mut EncoderState,
     n: i16,
     a: &[i16],
+    aqind: Option<&[i16]>,
     l_frame_glob: i16,
     l_frame_tcx_glob: i16,
     l_spec: i16,
@@ -574,12 +726,14 @@ pub fn coder_tcx(
 
     coder_tcx_front(
         st,
+        l_frame_glob,
         l_frame_tcx_glob,
+        l_spec,
         spectrum,
         spectrum_e,
         &mut power_spec,
         &mut power_spec_e,
-    )?;
+    );
     if st.igf != 0 {
         let is_tns_active = i16::from(st.f_use_tns[0]);
         let is_transition = i16::from(st.last_core == ACELP_CORE);
@@ -599,6 +753,7 @@ pub fn coder_tcx(
         st,
         n,
         a,
+        aqind,
         l_frame_glob,
         l_frame_tcx_glob,
         l_spec,
@@ -623,7 +778,13 @@ pub fn coder_tcx_post(st: &mut EncoderState, a: &[i16], ai: &[i16], q_new: i16, 
 
     // Memory update
     // Update LPDmem (Txnq,syn,syn_pe,old_exc,wsyn,Ai,Aq)
-    let wsig_last = st.buf_wspeech_enc[st.wspeech_enc + l_frame - 1];
+    // (only the rates below TCX-only read the target weighted signal, whose buffer is not even
+    // as long as the frame at the TCX-only rates of the widest bandwidths)
+    let wsig_last = if st.tcxonly == 0 {
+        st.buf_wspeech_enc[st.wspeech_enc + l_frame - 1]
+    } else {
+        0
+    };
     let (l_frame_fx, preemph) = (st.l_frame, st.tcx_cfg.preemph_fac);
     tcx_encoder_memory_update(
         wsig_last, &xn_buf, l_frame_fx, ai, a, preemph, st, q_new, shift,
@@ -635,23 +796,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_frame_with_tns_is_refused() {
+    fn a_frame_without_tns_leaves_the_tns_flags_off() {
         let mut st = Box::new(EncoderState::zeroed());
-        st.tcx_cfg.f_is_tns_allowed = 1;
+        st.f_use_tns = [1, 1];
+        st.tcx_cfg.f_is_tns_allowed = 0;
         let mut spectrum = vec![0i32; N_MAX as usize];
         let (mut spectrum_e, mut power_e) = (0, 0);
         let mut power = vec![0i32; N_MAX as usize];
-        let result = coder_tcx_front(
+        coder_tcx_front(
             &mut st,
+            256,
+            256,
             256,
             &mut spectrum,
             &mut spectrum_e,
             &mut power,
             &mut power_e,
         );
-        assert!(matches!(
-            result,
-            Err(CodecError::Unsupported("DetectTnsFilt"))
-        ));
+        assert_eq!(st.f_use_tns, [0, 0]);
     }
 }

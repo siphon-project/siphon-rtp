@@ -4,13 +4,18 @@
 //! resonance on the LPC filter (lp_disp < 60 Hz) and a good pitch prediction (lp_gp > 0.9), or the
 //! target energy drops by 6 dB and a good pitch prediction (lp_gp > 1.0).
 
-use crate::evs::cnst::{ACELP_6K60, ACELP_8K85, GENERIC, INACTIVE, LG10, L_SUBFR, M, TRANSITION};
+use crate::evs::basop::mpy_32_16_1;
+use crate::evs::cnst::{
+    ACELP_6K60, ACELP_8K85, GENERIC, INACTIVE, LD_DATA_SCALE, LG10, L_SUBFR, M, TRANSITION,
+};
+use crate::evs::com::basop_util::basop_util_log2;
 use crate::evs::com::log2::log2_norm_lc;
 use crate::itu::basic_ops::{
-    add, extract_h, extract_l, l_add, l_mac, l_mult, l_shl, mult, norm_l, round_word, sub,
+    add, extract_h, extract_l, l_add, l_mac, l_mult, l_shl, l_shr, mult, norm_l, round_word, shl,
+    sub,
 };
 use crate::itu::oper_32b::mpy_32_16;
-use crate::itu::stl2009::mac_r;
+use crate::itu::stl2009::{l_mac0, mac_r};
 
 /// `DIST_ISF_MAX_IO`: 150 Hz (6400 Hz = 16384).
 const DIST_ISF_MAX_IO: i16 = 384;
@@ -118,6 +123,80 @@ pub fn gp_clip(
         // mem[5] = (1-ALPHA4) * voicing[1] + ALPHA4 * mem[5]
         // /2 to put voicing from Q15 to Q14
         mem[5] = mac_r(l_tmp, ((32768 - i32::from(ALPHA4)) / 2) as i16, voicing[1]);
+    }
+
+    if sub(mem[3], WINDOW_SIZE) > 0 {
+        if sub(mem[4], THRESH_TYPE) > 0 && sub(mem[5], THRESH_VOICING) > 0 {
+            clip = 1;
+        }
+    } else {
+        mem[3] = add(mem[3], 1);
+    }
+
+    clip
+}
+
+/// `1.0f - ALPHA1` in Q30.
+const ALPHA1_M1: i32 = 21_474_836;
+/// `1.0f - ALPHA4` in Q30.
+const ALPHA4_M1: i32 = 10_737_408;
+
+/// `Mode2_gp_clip`: whether the gain of pitch of the subframe at `i_subfr` of the LPD (MODE2)
+/// encoder has to be clipped (1) or not (0), the same decision as [`gp_clip`] with the energy of
+/// the target `xn` (`l_subfr` samples, Q`q_xn`) measured by `BASOP_Util_Log2`. `voicing` holds the
+/// normalised correlations of the open-loop pitch (Q15) and `mem` the clipping memory (see
+/// [`init_gp_clip`]; `mem[2]` is 8Q7 here).
+#[must_use]
+pub fn mode2_gp_clip(
+    voicing: &[i16],
+    i_subfr: i16,
+    coder_type: i16,
+    xn: &[i16],
+    mem: &mut [i16],
+    l_subfr: i16,
+    q_xn: i16,
+) -> i16 {
+    let mut clip: i16 = 0;
+
+    if sub(mem[0], DIST_ISF_THRES) < 0 && sub(mem[1], GAIN_PIT_THRES) > 0 {
+        clip = 1;
+    }
+
+    // ener_exp = exp_xn * 2 + 1
+    let exp_xn = add(shl(sub(15, q_xn), 1), 1);
+    let mut wener = l_shr(21_474_836, exp_xn.min(31)); // 0.01f Q31
+    wener = wener.max(1);
+
+    for &sample in &xn[..usize::try_from(l_subfr).unwrap_or(0)] {
+        wener = l_mac0(wener, sample, sample);
+    }
+
+    // wener = 10.0f*(float)log10(wener);
+    wener = basop_util_log2(wener);
+    wener = l_add(wener, l_shl(i32::from(exp_xn), 31 - LD_DATA_SCALE));
+    wener = mpy_32_16_1(wener, LG10); // wener in 8Q7
+                                      // GPCLIP_E is 6+2, so the reference's `#if (GPCLIP_E != 6+2)` shift is compiled out
+    let tmp = round_word(wener);
+    // exponent of wener = 6+2
+
+    if sub(tmp, sub(mem[2], 768)) < 0 && sub(mem[1], 16384) > 0 {
+        clip = 1;
+    }
+
+    mem[2] = tmp; // wener in 8Q7 format
+    let mut l_tmp = mpy_32_16_1(i32::from(ALPHA1), mem[4]); // mem[4] in Q14 format, l_tmp in Q14
+
+    if sub(coder_type, GENERIC) == 0 || sub(coder_type, TRANSITION) == 0 {
+        l_tmp = l_add(l_tmp, ALPHA1_M1);
+    }
+    mem[4] = round_word(l_tmp);
+
+    l_tmp = mpy_32_16_1(i32::from(ALPHA4), mem[5]); // mem[5] in Q14 format, l_tmp in Q14
+    if i_subfr == 0 {
+        // voicing: Q15
+        mem[5] = round_word(l_add(mpy_32_16_1(ALPHA4_M1, voicing[0]), l_tmp));
+    } else if sub(i_subfr, shl(l_subfr, 1)) == 0 {
+        mem[5] = round_word(l_add(mpy_32_16_1(ALPHA4_M1, voicing[1]), l_tmp));
     }
 
     if sub(mem[3], WINDOW_SIZE) > 0 {

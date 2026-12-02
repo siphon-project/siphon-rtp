@@ -2,65 +2,84 @@
 //! ([`core_encode_openloop`]) and the ACELP / TCX20 switching of the MODE1 frames that go to TCX
 //! ([`core_acelp_tcx20_switching`]).
 //!
-//! What phase "b" (EVS 13.2 kbit/s, TCX20 selected from MODE1) executes is ported: the LPC
-//! quantisation, the TCX20 encoder (`coder_tcx`, `coder_tcx_post`, the guided PLC side), the LSF
-//! memory update and `enc_prm`. A path that needs a function nobody has ported returns
-//! [`CodecError::Unsupported`] naming it before the state is touched: the ACELP core of MODE2
-//! (`coder_acelp`, `bass_pf_enc`), the channel-aware partial copy (`coder_acelp_rf`,
-//! `BITS_ALLOC_*_config_rf`, `closest_centroid_rf`), the DTX updates (`dtx_hangover_control_fx`),
-//! the TCX-only LPC (`Q_lsf_tcxlpc`) and, in `core_acelp_tcx20_switching`, the SNR based
-//! ACELP / TCX20 decision of MODE2.
+//! Everything the MODE2 rates and the MODE1 TCX20 frames execute is ported: the LPC quantisation
+//! (algebraic, stochastic and the TCX-only LPC), the ACELP core (`coder_acelp`, `bass_pf_enc`),
+//! the TCX20 encoder (`coder_tcx`, `coder_tcx_post`, the guided PLC side), the LSF memory update,
+//! `enc_prm`, and the SNR based ACELP / TCX20 decision of `core_acelp_tcx20_switching`. A path that
+//! needs a function nobody has ported returns [`CodecError::Unsupported`] naming it before the
+//! state is touched: the channel-aware partial copy (`coder_acelp_rf`, `BITS_ALLOC_*_config_rf`,
+//! `closest_centroid_rf`) and the DTX updates (`dtx_hangover_control_fx`).
 //!
 //! `Overflow` and `Carry`: nothing here reads them.
 
+mod snr_switching;
+
 use crate::evs::cnst::{
-    ACELP_CORE, AUDIO, HALF_OVERLAP, LTPSIZE, L_FILT16K, L_FRAME16K, L_SUBFR, M, MIN_OVERLAP,
-    MODE1, NB_SUBFR16K, NOISE_FILL_RANGES, NPRM_DIV, N_MAX, PIT_MIN_SHORTER, Q_SCALE, TCX_20,
-    TCX_20_CORE, VOICED,
+    ACELP_CORE, ALDO_WINDOW, AUDIO, HALF_OVERLAP, LTPSIZE, L_FILT16K, L_FRAME16K, L_SUBFR, M,
+    MIDLSF_NBITS, MIN_OVERLAP, MODE1, NB_SUBFR16K, NOISE_FILL_RANGES, NPRM_DIV, N_MAX,
+    PIT_MIN_SHORTER, Q_SCALE, TCXLPC_IND_NUMBITS, TCXLPC_NUMBITS, TCX_20, TCX_20_CORE, VOICED,
 };
 use crate::evs::com::ari_hm::ContextHmConfig;
+use crate::evs::com::int_lsp::{int_lsp, int_lsp4};
 use crate::evs::com::lpc_tools::{e_lpc_int_lpc_tcx, e_lpc_lsp_unweight};
-use crate::evs::com::lsf_tools::{e_lpc_f_lsp_a_conversion, lsf_stab};
+use crate::evs::com::lsf_tools::{
+    e_lpc_a_lsp_conversion, e_lpc_f_lsp_a_conversion, e_lpc_lsf_lsp_conversion,
+    e_lpc_lsp_lsf_conversion, lsf_stab, lsf_update_memory, tcxlpc_get_cdk,
+};
+use crate::evs::com::swb_tbe_com::get_tbe_bits;
+use crate::evs::com::weight_a::weight_a;
+use crate::evs::enc::bass_psfilter_enc::bass_pf_enc;
+use crate::evs::enc::cod_ace::coder_acelp;
 use crate::evs::enc::cod_tcx::{coder_tcx, coder_tcx_post};
 use crate::evs::enc::decision_matrix_enc::signalling_mode1_tcx20_enc;
 use crate::evs::enc::enc_prm::enc_prm;
-use crate::evs::enc::guided_plc_enc::{encoder_side_loss_simulation, gplc_tcx_enc_setup};
+use crate::evs::enc::gp_clip::gp_clip_test_lsf;
+use crate::evs::enc::guided_plc_enc::{
+    enc_side_spec_pow_diffuse_detector, encoder_side_loss_simulation, gplc_tcx_enc_setup,
+    update_spec_pow_diffuse_idx,
+};
 use crate::evs::enc::lsf_enc::MODE2_PARAMETERS;
+use crate::evs::enc::lsf_msvq_ma_enc::q_lsf_tcxlpc;
 use crate::evs::enc::pitch_ol::pitch_doubling_det;
+use crate::evs::enc::qlpc_avq::NPRM_LPC_NEW;
 use crate::evs::enc::qlpc_stoch::lpc_quantization;
 use crate::evs::enc::state::EncoderState;
+use crate::evs::enc::swb_tbe_enc::tbe_reset_enc;
 use crate::evs::enc::tcx_ltp_enc::tcx_ltp_encode;
-use crate::evs::rom::FRAMESIZECONFIG;
+use crate::evs::rom::{FRAMESIZECONFIG, INTERPOL_FRAC_FX};
 use crate::itu::basic_ops::{add, mult_r, shl, sub};
 use crate::CodecError;
 
-const NEEDS_MODE2_ACELP: &str =
-    "core_encode_openloop with the ACELP core needs coder_acelp, bass_pf_enc and the MODE2 ACELP updates";
 const NEEDS_RF: &str =
     "core_encode_openloop in channel-aware mode needs coder_acelp_rf, BITS_ALLOC_ACELP_config_rf, BITS_ALLOC_TCX_config_rf and closest_centroid_rf";
 const NEEDS_DTX: &str = "core_encode_openloop with DTX needs dtx_hangover_control_fx";
-const NEEDS_TCX_LPC: &str = "core_encode_openloop with the TCX-only LPC needs Q_lsf_tcxlpc";
-const NEEDS_SNR_SWITCHING: &str =
-    "core_acelp_tcx20_switching in MODE2 needs the TCX SNR estimate of the ACELP / TCX20 decision";
+
+/// The frame inputs of `core_acelp_tcx20_switching` that are not the state.
+pub struct SwitchingInput {
+    pub vad_flag: i16,
+    pub sp_aud_decision0: i16,
+    pub non_sta_x: i16,
+    pub curr_flatness: i16,
+    pub stab_fac: i16,
+    pub q_new: i16,
+    pub shift: i16,
+}
 
 /// `core_acelp_tcx20_switching`: the open-loop pitch values are converted to the core rate, a
-/// narrow-band frame looks for a pitch at a fraction of the lag, the TCX LTP is analysed and, when
-/// the frame comes from MODE1 (`mdct_sw == MODE1`), the TCX20 core is forced.
+/// narrow-band frame looks for a pitch at a fraction of the lag, the TCX LTP is analysed and the
+/// core is chosen: TCX20 is forced when the frame comes from MODE1 (`mdct_sw == MODE1`), a MODE2
+/// frame goes through the SNR estimate of both cores.
 ///
-/// The decision between ACELP and TCX20 of MODE2 frames (the TCX SNR estimate) is not ported:
-/// such a frame returns [`CodecError::Unsupported`] before the state is touched.
+/// # Errors
+/// `Malformed` for a frame geometry the reference would index out of its buffers with.
 pub fn core_acelp_tcx20_switching(
     st: &mut EncoderState,
     pitch: &mut [i16],
     pitch_fr: &mut [i16],
     voicing_fr: &mut [i16],
     lsp_mid: &[i16],
-    curr_flatness: i16,
+    input: &SwitchingInput,
 ) -> Result<(), CodecError> {
-    if sub(st.mdct_sw, MODE1) != 0 {
-        return Err(CodecError::Unsupported(NEEDS_SNR_SWITCHING));
-    }
-
     // Check minimum pitch for quantization
     for value in pitch.iter_mut().take(3) {
         let mut tmp16 = *value;
@@ -128,8 +147,26 @@ pub fn core_acelp_tcx20_switching(
         M,
     );
 
-    // Force TCX when TCX20 in MODE1 is selected
-    st.core = TCX_20_CORE;
+    if sub(st.mdct_sw, MODE1) == 0 {
+        // Force TCX when TCX20 in MODE1 is selected
+        st.core = TCX_20_CORE;
+    } else {
+        snr_switching::decide_core(
+            st,
+            &snr_switching::SnrInput {
+                vad_flag: input.vad_flag,
+                sp_aud_decision0: input.sp_aud_decision0,
+                non_sta_x: input.non_sta_x,
+                pitch_fr,
+                voicing_fr,
+                curr_flatness: input.curr_flatness,
+                a_q_tcx: &a_q_tcx,
+                stab_fac: input.stab_fac,
+                q_new: input.q_new,
+                shift: input.shift,
+            },
+        )?;
+    }
 
     // Fixed Decision (using -C)
     if st.acelp_enabled != 0 && st.tcx20_enabled == 0 {
@@ -139,7 +176,7 @@ pub fn core_acelp_tcx20_switching(
         st.core = TCX_20_CORE;
     }
 
-    st.prev_temp_flatness = curr_flatness;
+    st.prev_temp_flatness = input.curr_flatness;
     Ok(())
 }
 
@@ -160,43 +197,71 @@ pub struct OpenLoopInput<'a> {
     pub shift: i16,
 }
 
-/// `core_encode_openloop`: the open-loop encoder of the LPD core for a TCX20 frame (LPC
-/// quantisation, `coder_tcx`, memory updates, the bits of the frame).
+/// The buffers `core_encode_openloop` writes besides the state (`pitch_buf`, `voice_factors`,
+/// `ptr_bwe_exc`; `bwe_exc_at` is the index `ptr_bwe_exc` points at, the excitation before it is
+/// read).
+pub struct OpenLoopBuffers<'a> {
+    pub pitch_buf: &'a mut [i16],
+    pub voice_factors: &'a mut [i16],
+    pub bwe_exc: &'a mut [i16],
+    pub bwe_exc_at: usize,
+}
+
+/// The locals of `core_encode_openloop` that more than one of its stages touches.
+struct OpenLoopFrame {
+    lsf_q: [i16; M as usize],
+    lsp_q: [i16; M as usize],
+    lspmid_q: [i16; M as usize],
+    lsf_tcx_q: [i16; M as usize],
+    lsp_tcx_q: [i16; M as usize],
+    lspq_ind: [i16; M as usize],
+    xsf: [i16; M as usize],
+    rf_mem_ma: [i16; M as usize],
+    a_q: [i16; NB_SUBFR16K as usize * (M as usize + 1)],
+    param_lpc: [i16; NPRM_LPC_NEW],
+    bits_param_lpc: [i16; MODE2_PARAMETERS],
+    nbits_lpc: i16,
+    no_param_lpc: i16,
+    param_core: [i16; 2 * NPRM_DIV as usize],
+    stab_fac: i16,
+}
+
+/// `core_encode_openloop`: the open-loop encoder of the LPD core (LPC quantisation, `coder_acelp`
+/// or `coder_tcx`, memory updates, the bits of the frame).
 ///
 /// # Errors
-/// [`CodecError::Unsupported`], before anything is touched, for the paths listed in the module.
+/// [`CodecError::Unsupported`], before anything is touched, for the channel-aware partial copy and
+/// the DTX updates (see the module).
 pub fn core_encode_openloop(
     st: &mut EncoderState,
     input: &OpenLoopInput<'_>,
+    buffers: &mut OpenLoopBuffers<'_>,
 ) -> Result<(), CodecError> {
-    if st.core == ACELP_CORE {
-        return Err(CodecError::Unsupported(NEEDS_MODE2_ACELP));
-    }
     if st.rf_mode != 0 {
         return Err(CodecError::Unsupported(NEEDS_RF));
     }
     if st.opt_dtx_on != 0 {
         return Err(CodecError::Unsupported(NEEDS_DTX));
     }
-    if st.enable_tcx_lpc != 0 {
-        return Err(CodecError::Unsupported(NEEDS_TCX_LPC));
-    }
     let coder_type = input.coder_type;
-    let (q_new, shift) = (input.q_new, input.shift);
 
-    let mut lsf_q = [0i16; M as usize];
-    let mut lsp_q = [0i16; M as usize];
-    let mut lspmid_q = [0i16; M as usize];
-    let mut lspq_ind = [0i16; M as usize];
-    let mut a_q_ind = [0i16; M as usize + 1];
-    let mut a_q = [0i16; NB_SUBFR16K as usize * (M as usize + 1)];
-    let mut param_lpc = [0i16; MODE2_PARAMETERS];
-    let mut bits_param_lpc = [0i16; MODE2_PARAMETERS];
-    let mut nbits_lpc: i16 = 0;
-    let mut no_param_lpc: i16 = 0;
-    let mut param_core = [0i16; 2 * NPRM_DIV as usize];
-    let mut spectrum_long = [0i32; N_MAX as usize];
-    let mut spectrum_long_e: i16 = 0;
+    let mut frame = OpenLoopFrame {
+        lsf_q: [0; M as usize],
+        lsp_q: [0; M as usize],
+        lspmid_q: [0; M as usize],
+        lsf_tcx_q: [0; M as usize],
+        lsp_tcx_q: [0; M as usize],
+        lspq_ind: [0; M as usize],
+        xsf: [0; M as usize],
+        rf_mem_ma: [0; M as usize],
+        a_q: [0; NB_SUBFR16K as usize * (M as usize + 1)],
+        param_lpc: [0; NPRM_LPC_NEW],
+        bits_param_lpc: [0; MODE2_PARAMETERS],
+        nbits_lpc: 0,
+        no_param_lpc: 0,
+        param_core: [0; 2 * NPRM_DIV as usize],
+        stab_fac: 0,
+    };
     let mut index_buffer = [0i16; N_MAX as usize + 1];
     let mut hm_cfg = ContextHmConfig::new(&mut index_buffer);
 
@@ -219,7 +284,7 @@ pub fn core_encode_openloop(
     // initialization
     let ltp = st.tcxltp_param;
     let ltp_at = 1 + NOISE_FILL_RANGES as usize;
-    param_core[ltp_at..ltp_at + LTPSIZE as usize].copy_from_slice(&ltp);
+    frame.param_core[ltp_at..ltp_at + LTPSIZE as usize].copy_from_slice(&ltp);
 
     // LPC Quantization
     st.acelp_cfg.mid_lpc = st.acelp_cfg.mid_lpc_enable;
@@ -227,7 +292,94 @@ pub fn core_encode_openloop(
         st.acelp_cfg.mid_lpc = 0;
     }
 
-    // `core == ACELP_CORE || !enableTcxLpc` holds: the TCX-only LPC is refused above
+    if st.core == ACELP_CORE || st.enable_tcx_lpc == 0 {
+        open_loop_lpc_quantization(st, input, &mut frame)?;
+    }
+
+    // Run ACELP
+    if st.core == ACELP_CORE {
+        open_loop_acelp(st, input, buffers, &mut frame)?;
+    }
+
+    // Run TCX20
+    if sub(st.core, TCX_20_CORE) == 0 {
+        open_loop_tcx20(st, input, &mut frame, &mut hm_cfg)?;
+    }
+
+    // Update lsp/lsf memory
+    st.lspold_enc.copy_from_slice(&input.lsp_new[..M as usize]);
+
+    if st.enable_tcx_lpc != 0 && st.core != ACELP_CORE {
+        // Update lsf/lsp memory
+        st.lsf_old = frame.lsf_tcx_q;
+        st.lsp_old = frame.lsp_tcx_q;
+        st.env_weighted = 1;
+
+        // Update ACELP quantizer state
+        let old_mem_ma = st.mem_ma;
+        lsf_update_memory(
+            i16::from(st.narrow_band),
+            &st.lsf_old,
+            &old_mem_ma,
+            &mut st.mem_ma,
+            M,
+        );
+
+        st.pstreaklen = 0;
+        st.streaklimit = 32767;
+        // check resonance for pitch clipping algorithm
+        gp_clip_test_lsf(&st.lsf_old, &mut st.clip_var, 0);
+        st.mem_ar = st.lsf_old;
+    } else {
+        // Update ISP/ISF memory
+        st.lsf_old = frame.lsf_q;
+        st.lsp_old = frame.lsp_q;
+    }
+
+    // Adaptive Bass Post-filter
+    if sub(st.core, ACELP_CORE) > 0 || st.rate_switching_reset != 0 {
+        // TCX mode: copy values
+        st.mem_bpf.noise_buf = [0; 2 * L_FILT16K as usize];
+        st.mem_bpf.error_buf = [0; L_FILT16K as usize];
+        st.bpf_gain_param = 0;
+    } else if st.acelp_cfg.bpf_mode > 0 {
+        // ACELP: estimate bpf parameter with delay=0
+        let _ = bass_pf_enc(
+            &st.buf_speech_enc,
+            st.speech_enc,
+            &st.buf_synth,
+            st.synth,
+            &st.bpf_t,
+            &st.bpf_gain_t,
+            st.l_frame,
+            L_SUBFR,
+            &mut st.bpf_gain_param,
+            st.acelp_cfg.bpf_mode,
+            &mut st.mem_bpf,
+        );
+    }
+
+    // Generate Bitstream
+    enc_prm(
+        coder_type,
+        &mut frame.param_core,
+        &frame.param_lpc,
+        st,
+        st.l_frame,
+        &mut hm_cfg,
+        &frame.bits_param_lpc,
+        frame.no_param_lpc,
+    )?;
+    let _ = (input.vad_hover_flag, input.vad_flag_dtx);
+    Ok(())
+}
+
+/// The LPC quantisation of `core_encode_openloop` (ACELP, or TCX without the TCX-only LPC).
+fn open_loop_lpc_quantization(
+    st: &mut EncoderState,
+    input: &OpenLoopInput<'_>,
+    frame: &mut OpenLoopFrame,
+) -> Result<(), CodecError> {
     if st.env_weighted != 0 {
         // Unweight the envelope
         let lsp_old = st.lsp_old;
@@ -241,138 +393,302 @@ pub fn core_encode_openloop(
 
     let (lpc_quantization_mode, narrow_band, mid_lpc) =
         (st.lpc_quantization, st.narrow_band, st.acelp_cfg.mid_lpc);
-    // the core is TCX_20: the LPC coder type is AUDIO
+    // a TCX_20 frame has the LPC coder type AUDIO
+    let lpc_coder_type = if sub(st.core, TCX_20_CORE) == 0 {
+        AUDIO
+    } else {
+        input.coder_type
+    };
     lpc_quantization(
         st,
         st.core,
         lpc_quantization_mode,
         input.lsp_new,
         input.lsp_mid,
-        &mut lsp_q,
-        &mut lsf_q,
-        &mut lspmid_q,
-        Some(&mut lspq_ind),
+        &mut frame.lsp_q,
+        &mut frame.lsf_q,
+        &mut frame.lspmid_q,
+        Some(&mut frame.lspq_ind),
         narrow_band,
-        AUDIO,
+        lpc_coder_type,
         mid_lpc,
-        &mut param_lpc,
-        &mut nbits_lpc,
-        &mut bits_param_lpc,
-        &mut no_param_lpc,
-        add(q_new, Q_SCALE - 2),
+        &mut frame.param_lpc,
+        &mut frame.nbits_lpc,
+        &mut frame.bits_param_lpc,
+        &mut frame.no_param_lpc,
+        add(input.q_new, Q_SCALE - 2),
     )?;
 
     // Rate switching: reset
     if st.rate_switching_reset != 0 {
-        st.lsp_old = lsp_q;
-        st.lsf_old = lsf_q;
-        lspmid_q = lsp_q;
+        st.lsp_old = frame.lsp_q;
+        st.lsf_old = frame.lsf_q;
+        frame.lspmid_q = frame.lsp_q;
     }
 
-    let stab_fac = lsf_stab(&lsf_q, &st.lsf_old, 0, st.l_frame);
+    frame.stab_fac = lsf_stab(&frame.lsf_q, &st.lsf_old, 0, st.l_frame);
+    Ok(())
+}
 
-    // Run TCX20
-    if sub(st.core, TCX_20_CORE) == 0 {
-        e_lpc_int_lpc_tcx(&st.lsp_old, &lsp_q, &mut a_q);
-
-        if st.tcx_lpc_shaped_ari != 0 {
-            e_lpc_f_lsp_a_conversion(&lspq_ind, &mut a_q_ind, M);
-        }
-
-        // Calculate target bits
-        let mut target_bits = sub(sub(st.bits_frame_core, nbits_lpc), st.nb_bits_header_tcx);
-
-        if sub(st.mdct_sw, MODE1) == 0 {
-            // Account for core mode signaling bits difference: bandwidth and ACELP/TCX signaling
-            // bit are replaced
-            let bandwidth_bits = FRAMESIZECONFIG
-                .get(usize::try_from(st.frame_size_index).unwrap_or(usize::MAX))
-                .ok_or(CodecError::Malformed("frame size index out of range"))?
-                .bandwidth_bits;
-            let signalling = signalling_mode1_tcx20_enc(st, false)?;
-            target_bits = add(
-                target_bits,
-                sub(add(i16::from(bandwidth_bits), 1), signalling),
-            );
-        } else if sub(st.mdct_sw_enable, crate::evs::cnst::MODE2) == 0 {
-            target_bits = sub(target_bits, 1);
-        }
-
-        if st.plc_ext.enable_gplc != 0 {
-            target_bits = sub(target_bits, st.plc_ext.n_bits);
-        }
-
-        // subtract bits for TCX overlap mode (1 bit: full, 2 bits: half or no overlap)
-        target_bits = sub(target_bits, 1);
-        if sub(st.tcx_cfg.tcx_curr_overlap_mode, HALF_OVERLAP) == 0
-            || sub(st.tcx_cfg.tcx_curr_overlap_mode, MIN_OVERLAP) == 0
-        {
-            target_bits = sub(target_bits, 1);
-        }
-
-        target_bits = sub(target_bits, st.tcxltp_bits);
-
-        let (l_frame, l_frame_tcx, coded_lines, tcxonly) = (
+/// `Run ACELP` of `core_encode_openloop`: the interpolated LPC, the target bits, `coder_acelp` and
+/// the guided PLC side information.
+fn open_loop_acelp(
+    st: &mut EncoderState,
+    input: &OpenLoopInput<'_>,
+    buffers: &mut OpenLoopBuffers<'_>,
+    frame: &mut OpenLoopFrame,
+) -> Result<(), CodecError> {
+    if st.acelp_cfg.mid_lpc != 0 {
+        int_lsp4(
             st.l_frame,
-            st.l_frame_tcx,
-            st.tcx_cfg.tcx_coded_lines,
-            st.tcxonly,
-        );
-        coder_tcx(
-            st,
+            &st.lsp_old,
+            &frame.lspmid_q,
+            &frame.lsp_q,
+            &mut frame.a_q,
+            M,
             0,
-            &a_q,
-            l_frame,
-            l_frame_tcx,
-            coded_lines,
+        );
+    } else {
+        int_lsp(
+            st.l_frame,
+            &st.lsp_old,
+            &frame.lsp_q,
+            &mut frame.a_q,
+            M,
+            &INTERPOL_FRAC_FX,
+            0,
+        );
+    }
+
+    // Calculate target bits
+    let mut target_bits = sub(
+        sub(st.bits_frame_core, frame.nbits_lpc),
+        st.nb_bits_header_ace,
+    );
+
+    if sub(st.rf_mode, 1) == 0 {
+        // joint bit allocation for redundant frame and TBE
+        target_bits = sub(target_bits, st.rf_target_bits_write);
+    }
+    if st.igf != 0 {
+        target_bits = sub(
             target_bits,
-            tcxonly,
-            &mut spectrum_long,
-            &mut spectrum_long_e,
-            &mut param_core,
-            &mut hm_cfg,
+            get_tbe_bits(st.total_brate, st.bwidth, st.rf_mode),
+        );
+    }
+    if st.acelp_cfg.mid_lpc != 0 {
+        target_bits = sub(target_bits, MIDLSF_NBITS);
+    }
+    if st.plc_ext.enable_gplc != 0 {
+        target_bits = sub(target_bits, st.plc_ext.n_bits);
+    }
+
+    // reset TBE buffers previous frame frame wasn't ACELP
+    if sub(st.last_core, ACELP_CORE) != 0 {
+        let bandwidth = st.bwidth;
+        tbe_reset_enc(st, bandwidth);
+    }
+
+    // Run ACELP encoder
+    let (coder_type, q_new, shift) = (input.coder_type, input.q_new, input.shift);
+    coder_acelp(
+        st,
+        coder_type,
+        input.aw,
+        &frame.a_q,
+        input.voicing,
+        input.pitch,
+        &mut frame.param_core,
+        frame.stab_fac,
+        target_bits,
+        q_new,
+        shift,
+        buffers.pitch_buf,
+        buffers.voice_factors,
+        buffers.bwe_exc,
+        buffers.bwe_exc_at,
+    );
+
+    st.glr_idx[0] = enc_side_spec_pow_diffuse_detector(
+        &st.plc_ext.last_lsf_ref,
+        &st.plc_ext.last_lsf_con,
+        st.last_sr_core,
+        &mut st.prev_lsf4_mean,
+        st.glr,
+        coder_type,
+    );
+    st.plc_ext.last_lsf_ref = frame.lsf_q;
+    st.plc_ext.last_lsf_con = st.plc_ext.lsf_con;
+
+    update_spec_pow_diffuse_idx(st);
+
+    if sub(st.last_stab_fac, 655 /* 0.02f Q15 */) > 0 {
+        st.glr_idx[0] = 0;
+    }
+    st.last_stab_fac = frame.stab_fac;
+
+    st.plc_ext.lp_dmem = true;
+    let (calc_only_lsf, l_frame) = (st.plc_ext.calc_onlylsf, st.l_frame);
+    encoder_side_loss_simulation(st, &frame.lsf_q, frame.stab_fac, calc_only_lsf, l_frame);
+
+    st.tcxltp_norm_corr_past = input.voicing[1];
+
+    st.tcx_cfg.tcx_last_overlap_mode = ALDO_WINDOW;
+    st.tcx_cfg.tcx_curr_overlap_mode = ALDO_WINDOW;
+    Ok(())
+}
+
+/// `Run TCX20` of `core_encode_openloop`: the TCX LPC (quantised with `Q_lsf_tcxlpc` at the
+/// TCX-only LPC rates), the target bits, `coder_tcx` and the guided PLC side information.
+fn open_loop_tcx20(
+    st: &mut EncoderState,
+    input: &OpenLoopInput<'_>,
+    frame: &mut OpenLoopFrame,
+    hm_cfg: &mut ContextHmConfig<'_>,
+) -> Result<(), CodecError> {
+    let (q_new, shift) = (input.q_new, input.shift);
+    let mut a_q_ind = [0i16; M as usize + 1];
+    let mut a_w = [0i16; M as usize + 1];
+
+    if st.enable_tcx_lpc != 0 {
+        if sub(st.rf_mode, 1) == 0 {
+            frame.rf_mem_ma = st.mem_ma;
+        }
+
+        let tcx_lpc_cdk = tcxlpc_get_cdk(st.tcx_cfg.coder_type);
+
+        // Get the envelope corresponding to the current frame
+        e_lpc_int_lpc_tcx(&st.lspold_enc, input.lsp_new, &mut frame.a_q);
+
+        // Weight the envelope
+        let unweighted = frame.a_q;
+        weight_a(&unweighted, &mut frame.a_q, st.gamma, M);
+
+        // Save the weighted envelope
+        a_w.copy_from_slice(&frame.a_q[..M as usize + 1]);
+
+        // Convert to xSP and xSF
+        let mut xsp = [0i16; M as usize];
+        e_lpc_a_lsp_conversion(&frame.a_q, &mut xsp, input.lsp_new, M);
+        e_lpc_lsp_lsf_conversion(&xsp, &mut frame.xsf, M);
+
+        // Quantize
+        let (narrow_band, coder_type, mem_ma) =
+            (i16::from(st.narrow_band), st.tcx_cfg.coder_type, st.mem_ma);
+        q_lsf_tcxlpc(
+            &mut frame.xsf,
+            &mut frame.lsf_tcx_q,
+            Some(&mut frame.lspq_ind),
+            &mut frame.param_lpc,
+            M,
+            narrow_band,
+            tcx_lpc_cdk,
+            &mem_ma,
+            coder_type,
+            &st.bin_e,
+            add(q_new, Q_SCALE - 2),
         )?;
 
-        coder_tcx_post(st, &a_q, input.aw, q_new, shift);
+        // Account for consumed bits
+        frame.nbits_lpc = TCXLPC_NUMBITS;
+        if frame.param_lpc[0] != 0 {
+            frame.nbits_lpc = add(frame.nbits_lpc, TCXLPC_IND_NUMBITS);
+        }
 
-        st.plc_ext.lp_dmem = true;
-
-        gplc_tcx_enc_setup(st, q_new);
-
-        let lsf_q_copy = lsf_q;
-        encoder_side_loss_simulation(st, &lsf_q_copy, stab_fac, 1, st.l_frame);
+        // Convert quantized xSF to xSP and A
+        e_lpc_lsf_lsp_conversion(&frame.lsf_tcx_q, &mut frame.lsp_tcx_q, M);
+        e_lpc_f_lsp_a_conversion(&frame.lsp_tcx_q, &mut frame.a_q, M);
+    } else {
+        e_lpc_int_lpc_tcx(&st.lsp_old, &frame.lsp_q, &mut frame.a_q);
     }
 
-    // Update lsp/lsf memory
-    st.lspold_enc.copy_from_slice(&input.lsp_new[..M as usize]);
+    if st.tcx_lpc_shaped_ari != 0 {
+        e_lpc_f_lsp_a_conversion(&frame.lspq_ind, &mut a_q_ind, M);
+    }
 
-    // `enableTcxLpc` is off: update ISP/ISF memory
-    st.lsf_old = lsf_q;
-    st.lsp_old = lsp_q;
-
-    // Adaptive Bass Post-filter: TCX mode (the ACELP estimate is refused above)
-    st.mem_bpf.noise_buf = [0; 2 * L_FILT16K as usize];
-    st.mem_bpf.error_buf = [0; L_FILT16K as usize];
-    st.bpf_gain_param = 0;
-
-    // Generate Bitstream
-    enc_prm(
-        coder_type,
-        &mut param_core,
-        &param_lpc,
-        st,
-        st.l_frame,
-        &mut hm_cfg,
-        &bits_param_lpc,
-        no_param_lpc,
-    )?;
-    let _ = (
-        input.pitch,
-        input.voicing,
-        input.vad_hover_flag,
-        input.vad_flag_dtx,
-        lspmid_q,
+    // Calculate target bits
+    let mut target_bits = sub(
+        sub(st.bits_frame_core, frame.nbits_lpc),
+        st.nb_bits_header_tcx,
     );
+    if sub(st.rf_mode, 1) == 0 {
+        // joint bit allocation for redundant frame and TBE
+        target_bits = sub(target_bits, st.rf_target_bits_write);
+    }
+
+    if sub(st.mdct_sw, MODE1) == 0 {
+        // Account for core mode signaling bits difference: bandwidth and ACELP/TCX signaling
+        // bit are replaced
+        let bandwidth_bits = FRAMESIZECONFIG
+            .get(usize::try_from(st.frame_size_index).unwrap_or(usize::MAX))
+            .ok_or(CodecError::Malformed("frame size index out of range"))?
+            .bandwidth_bits;
+        let signalling = signalling_mode1_tcx20_enc(st, false)?;
+        target_bits = add(
+            target_bits,
+            sub(add(i16::from(bandwidth_bits), 1), signalling),
+        );
+    } else if sub(st.mdct_sw_enable, crate::evs::cnst::MODE2) == 0 {
+        target_bits = sub(target_bits, 1);
+    }
+
+    if st.plc_ext.enable_gplc != 0 {
+        target_bits = sub(target_bits, st.plc_ext.n_bits);
+    }
+
+    // subtract bits for TCX overlap mode (1 bit: full, 2 bits: half or no overlap)
+    target_bits = sub(target_bits, 1);
+    if sub(st.tcx_cfg.tcx_curr_overlap_mode, HALF_OVERLAP) == 0
+        || sub(st.tcx_cfg.tcx_curr_overlap_mode, MIN_OVERLAP) == 0
+    {
+        target_bits = sub(target_bits, 1);
+    }
+
+    target_bits = sub(target_bits, st.tcxltp_bits);
+
+    let mut spectrum_long = [0i32; N_MAX as usize];
+    let mut spectrum_long_e: i16 = 0;
+    let (l_frame, l_frame_tcx, coded_lines, tcxonly) = (
+        st.l_frame,
+        st.l_frame_tcx,
+        st.tcx_cfg.tcx_coded_lines,
+        st.tcxonly,
+    );
+    coder_tcx(
+        st,
+        0,
+        &frame.a_q,
+        Some(&a_q_ind),
+        l_frame,
+        l_frame_tcx,
+        coded_lines,
+        target_bits,
+        tcxonly,
+        &mut spectrum_long,
+        &mut spectrum_long_e,
+        &mut frame.param_core,
+        hm_cfg,
+    )?;
+
+    coder_tcx_post(st, &frame.a_q, input.aw, q_new, shift);
+
+    st.plc_ext.lp_dmem = true;
+
+    gplc_tcx_enc_setup(st, q_new);
+
+    if st.enable_tcx_lpc != 0 {
+        let lsp_tcx_q = frame.lsp_tcx_q;
+        e_lpc_lsp_unweight(
+            &lsp_tcx_q,
+            &mut frame.lsp_q,
+            &mut frame.lsf_q,
+            st.inv_gamma,
+            M,
+        );
+    }
+
+    let lsf_q = frame.lsf_q;
+    encoder_side_loss_simulation(st, &lsf_q, frame.stab_fac, 1, st.l_frame);
     Ok(())
 }
 
@@ -381,11 +697,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_acelp_core_of_mode2_is_refused_before_the_state_is_touched() {
-        let mut st = Box::new(EncoderState::zeroed());
-        st.core = ACELP_CORE;
-        st.rf_mem_w0 = 5;
-        st.lp_dmem.mem_w0 = 9;
+    fn channel_aware_and_dtx_frames_are_refused_before_the_state_is_touched() {
         let input = OpenLoopInput {
             coder_type: 0,
             pitch: &[0; 3],
@@ -398,58 +710,40 @@ mod tests {
             q_new: 0,
             shift: 0,
         };
-        assert!(matches!(
-            core_encode_openloop(&mut st, &input),
-            Err(CodecError::Unsupported(text)) if text.contains("coder_acelp")
-        ));
-        assert_eq!(st.rf_mem_w0, 5);
-    }
-
-    #[test]
-    fn channel_aware_dtx_and_tcx_lpc_frames_are_refused() {
-        let input = OpenLoopInput {
-            coder_type: 0,
-            pitch: &[0; 3],
-            voicing: &[0; 3],
-            aw: &[0; 85],
-            lsp_new: &[0; 16],
-            lsp_mid: &[0; 16],
-            vad_hover_flag: 0,
-            vad_flag_dtx: 0,
-            q_new: 0,
-            shift: 0,
-        };
-        for (needle, set) in [
-            ("coder_acelp_rf", 0),
-            ("dtx_hangover_control_fx", 1),
-            ("Q_lsf_tcxlpc", 2),
-        ] {
+        for (needle, set) in [("coder_acelp_rf", 0), ("dtx_hangover_control_fx", 1)] {
             let mut st = Box::new(EncoderState::zeroed());
             st.core = TCX_20_CORE;
+            st.rf_mem_w0 = 5;
+            st.lp_dmem.mem_w0 = 9;
             match set {
                 0 => st.rf_mode = 1,
-                1 => st.opt_dtx_on = 1,
-                _ => st.enable_tcx_lpc = 1,
+                _ => st.opt_dtx_on = 1,
             }
+            let (mut pitch_buf, mut voice_factors, mut bwe_exc) = ([0i16; 4], [0i16; 4], [0i16; 8]);
+            let mut buffers = OpenLoopBuffers {
+                pitch_buf: &mut pitch_buf,
+                voice_factors: &mut voice_factors,
+                bwe_exc: &mut bwe_exc,
+                bwe_exc_at: 0,
+            };
             assert!(matches!(
-                core_encode_openloop(&mut st, &input),
+                core_encode_openloop(&mut st, &input, &mut buffers),
                 Err(CodecError::Unsupported(text)) if text.contains(needle)
             ));
+            assert_eq!(st.rf_mem_w0, 5);
         }
     }
 
-    #[test]
-    fn the_snr_switching_of_mode2_is_refused_before_the_state_is_touched() {
-        let mut st = Box::new(EncoderState::zeroed());
-        st.mdct_sw = 0;
-        st.core = ACELP_CORE;
-        let mut pitch = [20i16, 20, 20];
-        assert!(matches!(
-            core_acelp_tcx20_switching(&mut st, &mut pitch, &mut [0; 4], &mut [0; 4], &[0; 16], 0),
-            Err(CodecError::Unsupported(_))
-        ));
-        assert_eq!(pitch, [20, 20, 20]);
-        assert_eq!(st.core, ACELP_CORE);
+    fn input(curr_flatness: i16) -> SwitchingInput {
+        SwitchingInput {
+            vad_flag: 1,
+            sp_aud_decision0: 0,
+            non_sta_x: 0,
+            curr_flatness,
+            stab_fac: 0,
+            q_new: 0,
+            shift: 0,
+        }
     }
 
     #[test]
@@ -459,8 +753,15 @@ mod tests {
         st.l_frame = L_FRAME16K;
         st.core = ACELP_CORE;
         let mut pitch = [100i16, 20, 40];
-        core_acelp_tcx20_switching(&mut st, &mut pitch, &mut [0; 4], &mut [0; 4], &[0; 16], 77)
-            .expect("switching");
+        core_acelp_tcx20_switching(
+            &mut st,
+            &mut pitch,
+            &mut [0; 4],
+            &mut [0; 4],
+            &[0; 16],
+            &input(77),
+        )
+        .expect("switching");
         assert_eq!(st.core, TCX_20_CORE);
         assert_eq!(st.prev_temp_flatness, 77);
         // 100 * 1.25 (mult_r of the quarter rounds 25), 20 doubled to 40 then * 1.25, 40 * 1.25

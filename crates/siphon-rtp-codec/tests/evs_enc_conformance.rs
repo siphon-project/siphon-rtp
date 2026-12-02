@@ -327,3 +327,77 @@ const EVS_13K2_IDENTICAL: &[((i32, i32), usize)] =
 fn every_evs_13k2_encoder_sequence_is_byte_identical() {
     check_evs_sequences(EVS_13K2_SEQUENCES, EVS_13K2_IDENTICAL);
 }
+
+/// The EVS MODE2 sequences (9.6, 16.4, 24.4, 48, 96 and 128 kbit/s; NB, WB and SWB input, no
+/// DTX), `Readme_EVS_enc.txt` phase "c" of the encoder plan.
+const EVS_MODE2_SEQUENCES: &[&str] = &[
+    "stv8c_9600_8kHz",
+    "stv8n1_9600_8kHz",
+    "stv8n2_9600_8kHz",
+    "stv16c_9600_16kHz",
+    "stv16n1_9600_16kHz",
+    "stv16n2_9600_16kHz",
+    "stv32c_9600_32kHz",
+    "stv32n1_9600_32kHz",
+    "stv32n2_9600_32kHz",
+    "stv8c_16400_8kHz",
+    "stv8n1_16400_8kHz",
+    "stv8n2_16400_8kHz",
+    "stv16c_16400_16kHz",
+    "stv16n1_16400_16kHz",
+    "stv16n2_16400_16kHz",
+    "stv32c_16400_32kHz",
+    "stv32n1_16400_32kHz",
+    "stv32n2_16400_32kHz",
+    "stv8c_24400_8kHz",
+    "stv8n1_24400_8kHz",
+    "stv8n2_24400_8kHz",
+    "stv16c_24400_16kHz",
+    "stv16n1_24400_16kHz",
+    "stv16n2_24400_16kHz",
+    "stv32c_24400_32kHz",
+    "stv32n1_24400_32kHz",
+    "stv32n2_24400_32kHz",
+    "stv16c_48000_16kHz",
+    "stv16n1_48000_16kHz",
+    "stv16n2_48000_16kHz",
+    "stv32c_48000_32kHz",
+    "stv32n1_48000_32kHz",
+    "stv32n2_48000_32kHz",
+    "stv16c_96000_16kHz",
+    "stv16n1_96000_16kHz",
+    "stv16n2_96000_16kHz",
+    "stv32c_96000_32kHz",
+    "stv32n1_96000_32kHz",
+    "stv32n2_96000_32kHz",
+    "stv16c_128000_16kHz",
+    "stv16n1_128000_16kHz",
+    "stv16n2_128000_16kHz",
+    "stv32c_128000_32kHz",
+    "stv32n1_128000_32kHz",
+    "stv32n2_128000_32kHz",
+];
+
+/// Sequences of [`EVS_MODE2_SEQUENCES`] byte-identical to their `.COD`, per (bit rate, input kHz).
+const EVS_MODE2_IDENTICAL: &[((i32, i32), usize)] = &[
+    ((9600, 8), 3),
+    ((9600, 16), 3),
+    ((9600, 32), 3),
+    ((16400, 8), 3),
+    ((16400, 16), 3),
+    ((16400, 32), 3),
+    ((24400, 8), 3),
+    ((24400, 16), 3),
+    ((24400, 32), 3),
+    ((48000, 16), 3),
+    ((48000, 32), 3),
+    ((96000, 16), 3),
+    ((96000, 32), 3),
+    ((128000, 16), 3),
+    ((128000, 32), 3),
+];
+
+#[test]
+fn every_evs_mode2_encoder_sequence_is_byte_identical() {
+    check_evs_sequences(EVS_MODE2_SEQUENCES, EVS_MODE2_IDENTICAL);
+}
