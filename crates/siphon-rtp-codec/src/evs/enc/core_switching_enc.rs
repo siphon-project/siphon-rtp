@@ -1,8 +1,12 @@
 //! TS 26.442 `lib_enc/core_switching_enc_fx.c`: preparation of the encoder state for ACELP / HQ
-//! core switching (`core_switching_pre_enc_fx`).
+//! core switching (`core_switching_pre_enc_fx`, `core_switching_hq_prepare_enc_fx`).
 //!
 //! `Overflow` and `Carry`: nothing in this function reads them.
 
+use crate::evs::cnst::{
+    ACELP_11K60, ACELP_14K80, ACELP_22K60, ACELP_24K40, ACELP_8K00, AUDIODELAYBITS, L_FRAME8K,
+    NOOFGAINBITS1, N_ZERO_8, SWITCH_OVERLAP_8K, TRANSITION,
+};
 use crate::evs::cnst::{
     ACELP_CORE, ACELP_LOOK_NS, AMR_WB_CORE, BANDS_MAX, DELAY_CLDFB_NS, DELAY_FD_BWE_ENC_12K8_NS,
     DELAY_FD_BWE_ENC_16K_NS, DELAY_FD_BWE_ENC_NS, DELAY_FIR_RESAMPL_NS, FB_BWE, GENERIC, HQ_CORE,
@@ -10,14 +14,22 @@ use crate::evs::cnst::{
     L_SUBFR, L_SUBFR16K, M, MODE2, NB_SUBFR, NORMAL, PIT16K_MAX, PPP_NELP_2K80, SPT_SHORTEN_SBNUM,
     SWB_BWE, TCX_10_CORE, TCX_20_CORE, WB_BWE,
 };
+use crate::evs::com::bitstream::{bit_alloc_idx, bit_alloc_idx_16khz};
 use crate::evs::com::lsf_tools::lsf2lsp;
 use crate::evs::com::lsp_conv_poly::lsp_convert_poly;
+use crate::evs::com::math_op::i_mult2;
 use crate::evs::com::tools::{copy, set16, set32};
 use crate::evs::enc::gp_clip::init_gp_clip;
 use crate::evs::enc::state::EncoderState;
 use crate::evs::macros::ns2sa;
+use crate::evs::rom::{
+    ACB_BITS_16KHZ_TBL, ACB_BITS_TBL, FCB_BITS_16KHZ_TBL, FCB_BITS_TBL, GAIN_BITS_16KHZ_TBL,
+    GAIN_BITS_TBL, INNER_FRAME_TBL, SIN_SWITCH_16, SIN_SWITCH_32, SIN_SWITCH_48, SIN_SWITCH_8,
+};
 use crate::evs::rom::{GEWB_AVE_FX, TRWB2_AVE_FX, TRWB_AVE_FX};
 use crate::itu::basic_ops::{add, sub};
+use crate::itu::basic_ops::{l_deposit_h, l_negate, l_shr, shr};
+use crate::itu::stl2009::l_mult0;
 
 /// `core_switching_pre_enc_fx`: preprocessing (preparing) for ACELP/HQ core switching. The
 /// reference's `mem` is always `&st->LPDmem`, so the function works on the state's own.
@@ -217,6 +229,123 @@ pub fn core_switching_pre_enc(
         st.prev_l_swb_norm1 = 8; // 8.0 in Q0
         st.energy_lt_fx_exp = 30; // Set to a High Exponent so it is 1^-30
     }
+}
+
+/// `table[index]`, 0 past the table (the bit allocation index of a rate the tables cover).
+fn table_at(table: &[i16], index: i32) -> i16 {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| table.get(index))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// `core_switching_hq_prepare_enc_fx`: the preparation of the first HQ frame after an ACELP frame:
+/// takes the bits of the ACELP switching frame (and of the bandwidth extension) off `num_bits`, puts
+/// the transition window (the last samples of the ACELP frame) into the second half of
+/// `wtda_audio` and resets the overlap memory. `audio` holds the frame at `audio_at`, with the
+/// samples before it (the reference reads up to `N_ZERO_8 * delta` samples before the frame end).
+pub fn core_switching_hq_prepare_enc(
+    st: &mut EncoderState,
+    num_bits: &mut i16,
+    input_frame: i16,
+    wtda_audio: &mut [i32],
+    audio: &[i16],
+    audio_at: usize,
+) {
+    let (delta, pt_cos): (i16, &[i16]) = match input_frame {
+        L_FRAME8K => (1, &SIN_SWITCH_8),
+        L_FRAME16K => (2, &SIN_SWITCH_16),
+        L_FRAME32K => (4, &SIN_SWITCH_32),
+        _ => (6, &SIN_SWITCH_48),
+    };
+
+    // set switching frame bit-rate
+    let cbrate: i32;
+    if sub(st.last_l_frame, L_FRAME) == 0 {
+        cbrate = if st.core_brate > i32::from(ACELP_24K40) {
+            i32::from(ACELP_24K40)
+        } else {
+            st.core_brate
+        };
+
+        // subtract ACELP switching frame bits
+        if st.core_brate >= i32::from(ACELP_11K60) {
+            *num_bits = sub(*num_bits, 1); // LP_FLAG bit
+        }
+        // pitch bits
+        *num_bits = sub(
+            *num_bits,
+            table_at(&ACB_BITS_TBL, bit_alloc_idx(cbrate, GENERIC, 0, 0)),
+        );
+        // gain bits
+        *num_bits = sub(
+            *num_bits,
+            table_at(&GAIN_BITS_TBL, bit_alloc_idx(cbrate, TRANSITION, 0, 0)),
+        );
+        // FCB bits
+        *num_bits = sub(
+            *num_bits,
+            table_at(&FCB_BITS_TBL, bit_alloc_idx(cbrate, GENERIC, 0, 0)),
+        );
+    } else {
+        // L_frame == L_FRAME16k
+        cbrate = if st.core_brate <= i32::from(ACELP_8K00) {
+            i32::from(ACELP_8K00)
+        } else if st.core_brate <= i32::from(ACELP_14K80) {
+            i32::from(ACELP_14K80)
+        } else {
+            st.core_brate.min(i32::from(ACELP_22K60))
+        };
+
+        // subtract ACELP switching frame bits
+        if st.core_brate >= i32::from(ACELP_11K60) {
+            *num_bits = sub(*num_bits, 1); // LP_FLAG bit
+        }
+        let index = bit_alloc_idx_16khz(cbrate, GENERIC, 0, 0);
+        *num_bits = sub(*num_bits, table_at(&ACB_BITS_16KHZ_TBL, index)); // pitch bits
+        *num_bits = sub(*num_bits, table_at(&GAIN_BITS_16KHZ_TBL, index)); // gain bits
+        *num_bits = sub(*num_bits, table_at(&FCB_BITS_16KHZ_TBL, index)); // FCB bits
+    }
+
+    // subtract BWE bits
+    let inner_frame = INNER_FRAME_TBL[(st.bwidth & 3) as usize];
+    if !((sub(inner_frame, L_FRAME16K) == 0 && sub(st.last_l_frame, L_FRAME16K) == 0)
+        || sub(inner_frame, L_FRAME8K) == 0)
+    {
+        *num_bits = sub(*num_bits, NOOFGAINBITS1 + AUDIODELAYBITS);
+    }
+
+    // Transition window at the encoder
+    let n = i_mult2(N_ZERO_8, delta);
+    let l_overlapp = i_mult2(SWITCH_OVERLAP_8K, delta);
+
+    let half = shr(input_frame, 1);
+    let tmp16 = sub(half, l_overlapp);
+    // `wtda_audio[half + i] = -audio[n - i - 1]`; the index into `audio` starts at `n - 1` and
+    // runs down past the start of the frame into the previous one.
+    let sample = |i: i16| {
+        let index = audio_at as isize + isize::from(n) - 1 - isize::from(i);
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| audio.get(index))
+            .copied()
+            .unwrap_or(0)
+    };
+
+    for i in 0..tmp16.max(0) {
+        // Q +16 -1
+        wtda_audio[(half + i) as usize] = l_negate(l_shr(l_deposit_h(sample(i)), 1));
+    }
+
+    // win=cos(): the window runs from `pt_cos[l_overlapp - 1]` down to `pt_cos[0]`
+    for i in tmp16.max(0)..half {
+        let k = (l_overlapp - 1 - (i - tmp16.max(0))) as usize;
+        wtda_audio[(half + i) as usize] = l_negate(l_mult0(sample(i), pt_cos[k]));
+    }
+
+    // reset state of old_out if switching
+    set16(&mut st.old_out, 0, L_FRAME32K);
 }
 
 #[cfg(test)]

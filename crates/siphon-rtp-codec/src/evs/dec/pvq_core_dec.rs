@@ -34,7 +34,7 @@ const SPLITS: usize = MAX_SPLITS as usize;
 const THR_ADD_SPLIT: i32 = 7;
 
 /// `SQRT_DIM_fx[n]`, 0 past the table (a band dimension the decoder never forms).
-fn sqrt_dim(n: i16) -> i32 {
+pub(crate) fn sqrt_dim(n: i16) -> i32 {
     usize::try_from(n)
         .ok()
         .and_then(|n| SQRT_DIM_FX.get(n))
@@ -45,7 +45,7 @@ fn sqrt_dim(n: i16) -> i32 {
 /// `Mpy_32_16_ss` with the 48-bit product's high 32 bits and low 16 bits folded back into one
 /// Word32 (`L_or(L_shl(acc, 16), L_and(lsb, 0xffff))`), as the reference does it, saturating
 /// shift included.
-fn mpy_fold(acc: i32, x: i16) -> i32 {
+pub(crate) fn mpy_fold(acc: i32, x: i16) -> i32 {
     let (acc, lsb) = mpy_32_16_ss(acc, x);
     l_shl(acc, 16) | i32::from(lsb)
 }

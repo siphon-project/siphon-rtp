@@ -1091,6 +1091,29 @@ pub fn vquant(x: &mut [i16], x_mean: Option<&[i16]>, cb: &[i16], dim: i16, cbsiz
     idx
 }
 
+
+/// `squant_fx`: the index of the entry of codebook `cb[0..cbsize]` nearest to `x` (the first on a
+/// tie); the entry is written to `xq`.
+pub fn squant(x: i16, xq: &mut i16, cb: &[i16], cbsize: i16) -> i16 {
+    let mut idx: i16 = 0;
+    let mut l_mindist = i32::MAX;
+
+    for c in 0..cbsize.max(0) {
+        let tmp = sub(x, cb[c as usize]);
+
+        let l_dist = l_mac(l_deposit_l(0), tmp, tmp);
+
+        if l_sub(l_dist, l_mindist) < 0 {
+            idx = c;
+        }
+        l_mindist = l_mindist.min(l_dist);
+    }
+
+    *xq = cb[idx as usize];
+
+    idx
+}
+
 /// `Exp32Array`: the headroom (`norm_l` of the largest magnitude, 31 if all zero) of `sx[0..n]`.
 #[must_use]
 pub fn exp32_array(n: i16, sx: &[i32]) -> i16 {
