@@ -145,6 +145,8 @@ impl Command {
             | Command::DetachWsBridge { call_id, .. }
             | Command::AttachX3 { call_id, .. }
             | Command::DetachX3 { call_id, .. }
+            | Command::SendDataChannel { call_id, .. }
+            | Command::OpenDataChannel { call_id, .. }
             // Names a call (the leg it moves) as well as a room, so the frame's scope keys it.
             | Command::ConferenceSeat { call_id, .. } => Some(call_id),
             // A two-party send names a call; a room-wide one names a room and has no call.
@@ -242,7 +244,10 @@ impl Event {
             | Event::X3Loss { call_id, .. }
             | Event::X3Ended { call_id, .. }
             | Event::WsBridgeStarted { call_id, .. }
-            | Event::WsBridgeEnded { call_id, .. } => Some(call_id),
+            | Event::WsBridgeEnded { call_id, .. }
+            | Event::DataChannelOpen { call_id, .. }
+            | Event::DataChannelMessage { call_id, .. }
+            | Event::DataChannelClosed { call_id, .. } => Some(call_id),
             Event::WsSplitStarted(started) => Some(&mut started.call_id),
             Event::WsSplitEnded(ended) => Some(&mut ended.call_id),
             Event::CallQuality { call_id, .. } | Event::RtcpApp { call_id, .. } => call_id.as_mut(),
@@ -492,5 +497,28 @@ mod tests {
             from_tag: "f".into(),
         };
         assert_eq!(inactive.call_id_mut(), None);
+    }
+    #[test]
+    fn data_channel_verbs_and_events_name_a_call() {
+        let mut send: Command = serde_json::from_str(
+            r#"{"command":"send_data_channel","call_id":"c1","from_tag":"f","label":"chat","payload":"x"}"#,
+        )
+        .expect("decode");
+        assert_eq!(send.call_id_mut().map(|id| id.as_str()), Some("c1"));
+        assert!(!send.is_conference());
+        let mut open: Command = serde_json::from_str(
+            r#"{"command":"open_data_channel","call_id":"c2","from_tag":"f","label":"chat"}"#,
+        )
+        .expect("decode");
+        assert_eq!(open.call_id_mut().map(|id| id.as_str()), Some("c2"));
+        let mut message = Event::DataChannelMessage {
+            call_id: "c1".into(),
+            from_tag: "f".into(),
+            label: "chat".into(),
+            stream_id: 2,
+            binary: false,
+            payload: "x".into(),
+        };
+        assert_eq!(message.call_id_mut().map(|id| id.as_str()), Some("c1"));
     }
 }

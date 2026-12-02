@@ -308,6 +308,7 @@ pub fn serialize_result(result: &CmdResult) -> Value {
             // dictionary has no forwarding room verbs.
             streams: _,
             video_declined: _,
+            stream_id: _,
         } => {
             dict.insert(b"result".to_vec(), Value::string("ok"));
             if let Some(sdp) = sdp {
@@ -1315,6 +1316,7 @@ mod tests {
             stats: None,
             streams: Vec::new(),
             video_declined: None,
+            stream_id: None,
         });
         assert_eq!(ok.get("result").and_then(Value::as_str), Some("ok"));
         assert!(ok
@@ -1343,6 +1345,7 @@ mod tests {
             }),
             streams: Vec::new(),
             video_declined: None,
+            stream_id: None,
         });
         let totals = ok.get("totals").and_then(Value::as_dict).expect("totals");
         assert_eq!(

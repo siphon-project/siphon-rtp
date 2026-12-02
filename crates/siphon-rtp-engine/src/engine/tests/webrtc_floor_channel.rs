@@ -105,6 +105,10 @@ pub(super) enum Order {
     Open(&'static str),
     Binary(Vec<u8>),
     Text(&'static str),
+    /// Many string messages, numbered `0..count`, back to back on the current channel.
+    Numbered(usize),
+    /// Close the current channel (RFC 8831 §6.7).
+    Close,
 }
 
 /// The in-process browser: DTLS + SCTP + DCEP over `socket`, driven by [`Order`]s, reporting what the
@@ -172,6 +176,11 @@ impl Browser {
                                 DtlsEvent::Keyed => host.start(Instant::now()).expect("SCTP starts"),
                                 DtlsEvent::ApplicationData(data) => {
                                     for event in host.handle_packet(Instant::now(), &data) {
+                                        // A channel the engine opened becomes the one the next
+                                        // orders write to.
+                                        if let DataChannelEvent::ChannelOpened { stream_id, .. } = &event {
+                                            stream = *stream_id;
+                                        }
                                         let _ = event_sink.send(event);
                                     }
                                 }
@@ -191,6 +200,15 @@ impl Browser {
                             }
                             Order::Text(text) => {
                                 host.send(now, stream, false, &Bytes::from(text)).expect("send text");
+                            }
+                            Order::Numbered(count) => {
+                                for number in 0..count {
+                                    host.send(now, stream, false, &Bytes::from(number.to_string()))
+                                        .expect("send numbered");
+                                }
+                            }
+                            Order::Close => {
+                                host.close_channel(now, stream).expect("close channel");
                             }
                         }
                     }

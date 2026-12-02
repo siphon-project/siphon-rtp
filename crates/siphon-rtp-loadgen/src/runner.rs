@@ -888,6 +888,7 @@ mod tests {
             stats: None,
             streams: Vec::new(),
             video_declined: None,
+            stream_id: None,
         };
         assert_eq!(
             media_address(&result),

@@ -2,8 +2,10 @@
 //! The MCPTT floor data channel (docs/control/json.md): a DTLS-authenticated browser peer is still
 //! hostile input. Bring up an SCTP association and a `mcptt-floor` channel between a peer host and the
 //! engine's channel driver, then send the fuzz input as binary and string messages and as a channel
-//! label. Whatever it is, the driver must decode-or-drop: never panic, never read out of bounds, and
-//! every APP packet it does read is a well-formed event.
+//! label. The label's channel is a general data channel (a two-party call's leg has a controller queue
+//! for them), so its messages are routed to `data_channel_*` events too. Whatever the input is, the
+//! driver must decode-or-drop: never panic, never read out of bounds, every APP packet it does read is
+//! a well-formed event, and every general event is well-formed (a binary payload is strict base64).
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -12,6 +14,7 @@ use bytes::Bytes;
 use libfuzzer_sys::fuzz_target;
 use siphon_rtp_dtls::{DataChannelHost, DtlsRole};
 use siphon_rtp_engine::app_events::AppEventQueue;
+use siphon_rtp_engine::data_events::DataEventQueue;
 use siphon_rtp_engine::floor_channel::{
     floor_channel, ChannelDriver, FloorScope, FloorSink, FLOOR_CHANNEL_LABEL,
 };
@@ -39,11 +42,13 @@ fn exchange(browser: &mut DataChannelHost, driver: &mut ChannelDriver) {
 
 fuzz_target!(|data: &[u8]| {
     let events = AppEventQueue::new(64, Arc::new(Metrics::new()));
+    let data_events = DataEventQueue::new(64);
     let (_handle, plan) = floor_channel(FloorSink {
-        scope: FloorScope::Room("fuzz".into()),
-        tag: "seat".into(),
+        scope: FloorScope::Call("fuzz".into()),
+        tag: "leg".into(),
         events: Some(events.clone()),
         label: FLOOR_CHANNEL_LABEL.into(),
+        data_events: Some(data_events.clone()),
     });
     let mut driver = ChannelDriver::new(DtlsRole::Server, plan);
     let mut browser = DataChannelHost::new(DtlsRole::Client);
@@ -75,5 +80,19 @@ fuzz_target!(|data: &[u8]| {
             event,
             siphon_rtp_proto::Event::RtcpApp { .. }
         ));
+    }
+    let receiver = data_events.receiver();
+    while let Some(event) = receiver.try_recv() {
+        match event {
+            siphon_rtp_proto::Event::DataChannelMessage {
+                binary: true,
+                payload,
+                ..
+            } => assert!(siphon_rtp_proto::decode_data_channel_payload(true, &payload).is_ok()),
+            siphon_rtp_proto::Event::DataChannelOpen { .. }
+            | siphon_rtp_proto::Event::DataChannelMessage { .. }
+            | siphon_rtp_proto::Event::DataChannelClosed { .. } => {}
+            other => panic!("unexpected data channel event {other:?}"),
+        }
     }
 });

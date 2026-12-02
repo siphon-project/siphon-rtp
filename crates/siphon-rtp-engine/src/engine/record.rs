@@ -18,8 +18,8 @@ mod seat;
 
 use super::tee::{run_bridge_tap_decoder, BRIDGE_TAP_QUEUE};
 use super::{
-    error_result, ok_empty, unknown_call, ClientId, Engine, PipelineKind, PromoteMode,
-    PromotionReason,
+    error_result, ok_empty, ok_recording, unknown_call, ClientId, Engine, PipelineKind,
+    PromoteMode, PromotionReason,
 };
 
 /// A live WebSocket tee on one call: the shared mixer (for its counters), its transport task, and the
@@ -530,16 +530,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return unknown_call(call_id);
         }
         match self.begin_wav_recording(call_id, from_tag, request).await {
-            Ok(recording_id) => CmdResult::Ok {
-                sdp: None,
-                duration_ms: None,
-                play_id: None,
-                recording_id: Some(recording_id),
-                to_tag: None,
-                stats: None,
-                streams: Vec::new(),
-                video_declined: None,
-            },
+            Ok(recording_id) => ok_recording(recording_id),
             Err(reason) => error_result("start_recording", &reason),
         }
     }

@@ -913,6 +913,43 @@ pub enum Command {
         #[serde(with = "base64::strict")]
         payload: Vec<u8>,
     },
+    /// Send one message on a WebRTC data channel (RFC 8831) of a two-party call's DTLS leg
+    /// (`call_id` + `from_tag`; `scope` applies). Owner-only, like [`Command::SendRtcpApp`].
+    ///
+    /// Name the channel by `label` or by `stream_id`, exactly one of them. `binary` picks the SCTP
+    /// payload protocol identifier (RFC 8831 §8): `false` sends `payload` as a UTF-8 string
+    /// message, `true` reads `payload` as base64 (RFC 4648 §4) and sends the bytes as a binary
+    /// message. The engine replies `ok` once the message is on the wire, or an error whose `reason`
+    /// is one of the tokens `not_open` (no such open channel, or the association is down),
+    /// `too_large` (over the leg's message size limit) or `congested` (the engine's send queue
+    /// toward that leg is full: retry later). The channel that carries the floor
+    /// (`mcptt-floor`, or the profile's `floor_channel_label`) is not reachable here; it keeps
+    /// [`Command::SendRtcpApp`].
+    SendDataChannel {
+        call_id: String,
+        from_tag: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_id: Option<u16>,
+        #[serde(default)]
+        binary: bool,
+        /// UTF-8 text when `binary` is false, base64 when it is true.
+        payload: String,
+    },
+    /// Open a WebRTC data channel (RFC 8832 §5) on a two-party call's DTLS leg and reply with its
+    /// SCTP stream identifier (`stream_id` in the result), chosen by the RFC 8832 §6 parity rule
+    /// for the engine's DTLS role. The channel is reliable and ordered. It is usable once the peer
+    /// acknowledges it, which raises [`Event::DataChannelOpen`]; a send before that is `not_open`.
+    /// Owner-only. The floor channel's label is refused.
+    OpenDataChannel {
+        call_id: String,
+        from_tag: String,
+        label: String,
+        /// The channel's sub-protocol (RFC 8832 §5.1); none when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<String>,
+    },
     /// Replace the SRTCP floor-control keys of one seat (3GPP TS 33.180 §9.4.6, §9.4.8).
     ///
     /// Addresses a seat of a forwarding room with `conference_id` (no `scope`) or one leg of a
@@ -2009,10 +2046,6 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-fn is_zero(value: &u64) -> bool {
-    *value == 0
-}
-
 /// A response to a [`Request`], correlated by [`Response::id`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Response {
@@ -2064,6 +2097,9 @@ pub enum CmdResult {
         /// room was asked to carry video and could not for this seat; the seat is then audio-only.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         video_declined: Option<String>,
+        /// The SCTP stream identifier of the channel a [`Command::OpenDataChannel`] opened.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_id: Option<u16>,
     },
     /// Answer to [`Command::Ping`].
     Pong,
@@ -2084,91 +2120,6 @@ pub enum CmdResult {
     SrtcpIndices { snapshot: String },
     /// Failure with a human-readable reason.
     Error { reason: String },
-}
-
-/// Global, process-wide engine counters returned by [`Command::Statistics`]. A read-only snapshot of
-/// the operational metrics surface (the same monotonic counters the `/metrics` endpoint renders),
-/// plus the live session gauge — never per-call.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EngineStatistics {
-    /// Total `offer` commands accepted since start (monotonic).
-    pub offers_total: u64,
-    /// Total `answer` commands accepted since start (monotonic).
-    pub answers_total: u64,
-    /// Total `delete` commands accepted since start (monotonic).
-    pub deletes_total: u64,
-    /// Total control commands that returned an error result since start (monotonic).
-    pub control_errors_total: u64,
-    /// Live calls currently in the session registry (a gauge, not a running total).
-    pub sessions: u64,
-    /// `rtcp_app` events dropped (oldest first) because a controller's APP queue was full. Zero
-    /// is omitted from the wire. A floor message lost here is a real loss: alert on any increase.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub rtcp_app_dropped_total: u64,
-}
-
-/// This engine's live load, returned by [`Command::Load`] — the cluster-placement view a SIP media
-/// dispatcher polls to pick the least-loaded node capable of a call. Every figure is an integer, so
-/// the payload compares exactly across the wire (no float ambiguity in a dispatcher's ranking).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodeLoad {
-    /// Stable identifier for this engine instance (config `node_id`).
-    pub node_id: String,
-    /// Live calls currently in the session registry (a gauge).
-    pub sessions: u64,
-    /// Configured maximum concurrent sessions; `0` means "unlimited / not advertised".
-    pub max_sessions: u64,
-    /// Normalized load in per-mille (0..=1000), where 1000 means at or over capacity. A dispatcher
-    /// ranks nodes by this single figure; it folds session utilization with host CPU (when known),
-    /// taking whichever is higher — the tighter of the two constraints.
-    pub load_permille: u16,
-    /// The subset of live sessions that are transcoding — the expensive calls, distinct from plain
-    /// relay — so a dispatcher can weight a node's real cost, not just its raw call count.
-    pub transcode_sessions: u64,
-    /// Host CPU utilization in per-mille (0..=1000), best effort; `None` when unavailable (no sampler
-    /// running yet, or a platform without `/proc/stat`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_permille: Option<u16>,
-    /// Live bytes allocated (jemalloc `stats.allocated`); `0` when the allocator surface is
-    /// unavailable. A steady climb at flat session count signals a leak (see the memory-leak gate).
-    pub jemalloc_allocated_bytes: u64,
-    /// Whether this node is draining (rejecting new sessions); skip a draining node for placement
-    /// even at low load.
-    pub draining: bool,
-}
-
-/// This engine's static identity and capabilities, returned by [`Command::NodeInfo`]. A dispatcher
-/// reads it once (it rarely changes) to route a call only to a node that can actually serve it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodeInfo {
-    /// Stable identifier for this engine instance (config `node_id`).
-    pub node_id: String,
-    /// Engine software version (the daemon crate version).
-    pub version: String,
-    /// Media addresses this engine advertises for relayed RTP — the reachable IPs a peer sends to.
-    pub media_addresses: Vec<String>,
-    /// Codecs this build can relay/transcode (RTP payload names, e.g. `PCMU`, `AMR-WB`).
-    pub codecs: Vec<String>,
-    /// Capability flags this build ships (e.g. `relay`, `transcode`, `srtp`, `conference`).
-    pub features: Vec<String>,
-    /// Configured maximum concurrent sessions; `0` means "unlimited / not advertised".
-    pub max_sessions: u64,
-    /// Whether this node is currently draining.
-    pub draining: bool,
-}
-
-/// Session statistics returned by [`Command::Query`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionStats {
-    pub packets_in: u64,
-    pub packets_out: u64,
-    pub bytes_in: u64,
-    pub bytes_out: u64,
-    /// Packets dropped (jitter overflow, late, malformed).
-    pub packets_lost: u64,
-    /// The anchored video stream's counters, when the call carries one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub video: Option<VideoStats>,
 }
 
 /// One leg's end-of-call figures in an [`Event::CallSummary`]: the datapath byte/packet counters,
@@ -2514,6 +2465,43 @@ pub enum Event {
         #[serde(with = "base64::strict")]
         payload: Vec<u8>,
     },
+    /// A WebRTC data channel (RFC 8831) opened on a two-party call's DTLS leg: the peer opened it
+    /// and the engine acknowledged (RFC 8832 §6), or the peer acknowledged one the engine opened
+    /// ([`Command::OpenDataChannel`]). Never raised for the floor channel (`mcptt-floor`, or the
+    /// profile's `floor_channel_label`), which surfaces as [`Event::RtcpApp`].
+    ///
+    /// The channel's events (this, its messages, its close) travel on one ordered queue per
+    /// controller that is never shed: a controller that falls behind has the channel closed with
+    /// [`DataChannelCloseReason::Overflow`] instead.
+    DataChannelOpen {
+        call_id: String,
+        from_tag: String,
+        label: String,
+        stream_id: u16,
+        /// The channel's sub-protocol (RFC 8832 §5.1); empty when none.
+        protocol: String,
+    },
+    /// One message on an open data channel, in arrival order. `payload` is UTF-8 text when `binary`
+    /// is false (an RFC 8831 §8 string message; an invalid sequence reads as U+FFFD) and base64
+    /// (RFC 4648 §4) when it is true.
+    DataChannelMessage {
+        call_id: String,
+        from_tag: String,
+        label: String,
+        stream_id: u16,
+        binary: bool,
+        payload: String,
+    },
+    /// A data channel that was reported open is closed, exactly once per channel, whatever the
+    /// cause. When the whole association fails, one per channel is raised with
+    /// [`DataChannelCloseReason::AssociationLost`].
+    DataChannelClosed {
+        call_id: String,
+        from_tag: String,
+        label: String,
+        stream_id: u16,
+        reason: DataChannelCloseReason,
+    },
     /// The first packet from a forwarding room's new source after [`Command::ForwardSetSource`]
     /// arrived and is being forwarded. Once per source change.
     ForwardSourceStarted {
@@ -2857,9 +2845,14 @@ pub mod frame {
 }
 
 mod base64;
+mod data_channel;
 mod floor_key;
 mod recording;
+mod stats;
 mod video;
+pub use data_channel::{
+    decode_data_channel_payload, encode_data_channel_payload, DataChannelCloseReason,
+};
 use floor_key::deserialize_floor_keys;
 pub use floor_key::{
     FloorKey, FloorKeyError, FLOOR_KEY_LEN, FLOOR_SALT_LEN, FLOOR_SALT_LEN_LONG, MAX_FLOOR_KEYS,
@@ -2869,6 +2862,7 @@ pub use recording::{
     MAX_RECORDING_SOURCES, RECORDING_OPUS_BITRATE_BPS_MAX, RECORDING_OPUS_BITRATE_BPS_MIN,
     RECORDING_OPUS_BITRATE_BPS_PER_CHANNEL_DEFAULT,
 };
+pub use stats::{EngineStatistics, NodeInfo, NodeLoad, SessionStats};
 pub use video::{VideoProfile, VideoProfileError, VideoRelay, VideoStats};
 pub mod scope;
 pub mod vq_rtcpxr;
@@ -4628,6 +4622,183 @@ mod tests {
     }
 
     #[test]
+    fn data_channel_event_wire_shapes() {
+        // RFC 8831 §6.6: a string message is UTF-8 text on the wire, a binary one base64.
+        let open = Event::DataChannelOpen {
+            call_id: "7f9a2b1c@192.0.2.20".into(),
+            from_tag: "a7c31f".into(),
+            label: "chat".into(),
+            stream_id: 2,
+            protocol: "v1.example".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&open).expect("serialize"),
+            r#"{"event":"data_channel_open","call_id":"7f9a2b1c@192.0.2.20","from_tag":"a7c31f","label":"chat","stream_id":2,"protocol":"v1.example"}"#
+        );
+        let text = Event::DataChannelMessage {
+            call_id: "7f9a2b1c@192.0.2.20".into(),
+            from_tag: "a7c31f".into(),
+            label: "chat".into(),
+            stream_id: 2,
+            binary: false,
+            payload: "hello".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&text).expect("serialize"),
+            r#"{"event":"data_channel_message","call_id":"7f9a2b1c@192.0.2.20","from_tag":"a7c31f","label":"chat","stream_id":2,"binary":false,"payload":"hello"}"#
+        );
+        let binary = Event::DataChannelMessage {
+            call_id: "c".into(),
+            from_tag: "f".into(),
+            label: "chat".into(),
+            stream_id: 4,
+            binary: true,
+            payload: encode_data_channel_payload(true, &[0x00, 0x02, 0x05, 0x00]),
+        };
+        assert_eq!(
+            serde_json::to_string(&binary).expect("serialize"),
+            r#"{"event":"data_channel_message","call_id":"c","from_tag":"f","label":"chat","stream_id":4,"binary":true,"payload":"AAIFAA=="}"#
+        );
+        for (reason, token) in [
+            (DataChannelCloseReason::Peer, "peer"),
+            (DataChannelCloseReason::Overflow, "overflow"),
+            (DataChannelCloseReason::Rate, "rate"),
+            (DataChannelCloseReason::TooLarge, "too_large"),
+            (DataChannelCloseReason::AssociationLost, "association_lost"),
+            (DataChannelCloseReason::Local, "local"),
+        ] {
+            let closed = Event::DataChannelClosed {
+                call_id: "c".into(),
+                from_tag: "f".into(),
+                label: "chat".into(),
+                stream_id: 2,
+                reason,
+            };
+            let json = serde_json::to_string(&closed).expect("serialize");
+            assert_eq!(
+                json,
+                format!(
+                    r#"{{"event":"data_channel_closed","call_id":"c","from_tag":"f","label":"chat","stream_id":2,"reason":"{token}"}}"#
+                )
+            );
+            assert_eq!(serde_json::from_str::<Event>(&json).expect("parse"), closed);
+        }
+        for event in [open, text, binary] {
+            let json = serde_json::to_string(&event).expect("serialize");
+            assert_eq!(serde_json::from_str::<Event>(&json).expect("parse"), event);
+        }
+    }
+
+    #[test]
+    fn send_data_channel_wire_shapes() {
+        let by_label = Request {
+            id: 30,
+            command: Command::SendDataChannel {
+                call_id: "7f9a2b1c@192.0.2.20".into(),
+                from_tag: "a7c31f".into(),
+                label: Some("chat".into()),
+                stream_id: None,
+                binary: false,
+                payload: "hello".into(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&by_label).expect("serialize"),
+            r#"{"id":30,"command":"send_data_channel","call_id":"7f9a2b1c@192.0.2.20","from_tag":"a7c31f","label":"chat","binary":false,"payload":"hello"}"#
+        );
+        roundtrip(&by_label);
+        let by_stream = Request {
+            id: 31,
+            command: Command::SendDataChannel {
+                call_id: "c".into(),
+                from_tag: "f".into(),
+                label: None,
+                stream_id: Some(4),
+                binary: true,
+                payload: "AAIFAA==".into(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&by_stream).expect("serialize"),
+            r#"{"id":31,"command":"send_data_channel","call_id":"c","from_tag":"f","stream_id":4,"binary":true,"payload":"AAIFAA=="}"#
+        );
+        roundtrip(&by_stream);
+        // `binary` left off is a string message.
+        let text: Command = serde_json::from_str(
+            r#"{"command":"send_data_channel","call_id":"c","from_tag":"f","label":"chat","payload":"x"}"#,
+        )
+        .expect("parse");
+        assert!(matches!(
+            text,
+            Command::SendDataChannel { binary: false, .. }
+        ));
+    }
+
+    #[test]
+    fn open_data_channel_wire_shapes_and_its_result() {
+        let request = Request {
+            id: 32,
+            command: Command::OpenDataChannel {
+                call_id: "c".into(),
+                from_tag: "f".into(),
+                label: "chat".into(),
+                protocol: Some("v1.example".into()),
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&request).expect("serialize"),
+            r#"{"id":32,"command":"open_data_channel","call_id":"c","from_tag":"f","label":"chat","protocol":"v1.example"}"#
+        );
+        roundtrip(&request);
+        let bare: Command = serde_json::from_str(
+            r#"{"command":"open_data_channel","call_id":"c","from_tag":"f","label":"chat"}"#,
+        )
+        .expect("parse");
+        assert!(matches!(
+            bare,
+            Command::OpenDataChannel { protocol: None, .. }
+        ));
+        let result = CmdResult::Ok {
+            sdp: None,
+            duration_ms: None,
+            play_id: None,
+            recording_id: None,
+            to_tag: None,
+            stats: None,
+            streams: Vec::new(),
+            video_declined: None,
+            stream_id: Some(3),
+        };
+        assert_eq!(
+            serde_json::to_string(&result).expect("serialize"),
+            r#"{"result":"ok","stream_id":3}"#
+        );
+    }
+
+    #[test]
+    fn a_data_channel_payload_is_text_or_base64_by_its_binary_flag() {
+        assert_eq!(
+            encode_data_channel_payload(false, "h\u{e9}llo".as_bytes()),
+            "h\u{e9}llo"
+        );
+        assert_eq!(encode_data_channel_payload(true, &[0xFF, 0x00]), "/wA=");
+        assert_eq!(
+            decode_data_channel_payload(false, "h\u{e9}llo").expect("text"),
+            "h\u{e9}llo".as_bytes()
+        );
+        assert_eq!(
+            decode_data_channel_payload(true, "/wA=").expect("binary"),
+            vec![0xFF, 0x00]
+        );
+        assert!(decode_data_channel_payload(true, "/wA").is_err());
+        // Invalid UTF-8 never becomes text: the lossy form carries the replacement character.
+        assert_eq!(
+            encode_data_channel_payload(false, &[0x68, 0xFF]),
+            "h\u{fffd}"
+        );
+    }
+
+    #[test]
     fn forward_room_events_wire_shapes() {
         let started = Event::ForwardSourceStarted {
             conference_id: "group-1".into(),
@@ -5258,6 +5429,7 @@ mod tests {
                 stats: None,
                 streams: Vec::new(),
                 video_declined: None,
+                stream_id: None,
             },
         };
         roundtrip(&response);
@@ -5275,6 +5447,7 @@ mod tests {
             stats: None,
             streams: Vec::new(),
             video_declined: None,
+            stream_id: None,
         })
         .expect("to_value");
         assert!(
@@ -5296,6 +5469,7 @@ mod tests {
                 stats: None,
                 streams: Vec::new(),
                 video_declined: None,
+                stream_id: None,
             },
         });
         roundtrip(&Response {
@@ -5403,6 +5577,7 @@ mod tests {
                 }),
                 streams: Vec::new(),
                 video_declined: None,
+                stream_id: None,
             },
         });
     }

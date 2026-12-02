@@ -49,6 +49,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     crate::app_events::APP_EVENT_QUEUE_CAPACITY,
                     self.metrics.clone(),
                 ),
+                data: crate::data_events::DataEventQueue::new(
+                    crate::data_events::DATA_EVENT_QUEUE_CAPACITY,
+                ),
             }
         });
         sink.generation = generation;
@@ -68,6 +71,26 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         client: ClientId,
     ) -> Option<crate::app_events::AppEventQueue> {
         self.events.get(&client).map(|sink| sink.app.clone())
+    }
+
+    /// The data channel event queue of `client`, for a DTLS leg's channel driver that raises
+    /// `data_channel_*` events for the life of the leg. `None` when the client has no registered
+    /// channel.
+    pub(super) fn data_event_queue(
+        &self,
+        client: ClientId,
+    ) -> Option<crate::data_events::DataEventQueue> {
+        self.events.get(&client).map(|sink| sink.data.clone())
+    }
+
+    /// The end of `client`'s data channel event queue its control connection drains alongside the
+    /// ordinary event receiver, with the same re-read rule as [`Self::app_event_receiver`].
+    #[must_use]
+    pub fn data_event_receiver(
+        &self,
+        client: ClientId,
+    ) -> Option<crate::data_events::DataEventReceiver> {
+        self.events.get(&client).map(|sink| sink.data.receiver())
     }
 
     /// The end of `client`'s `rtcp_app` queue its control connection drains alongside the ordinary
@@ -620,33 +643,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             | Command::ForwardLeave { .. }
             | Command::ForwardSetSource { .. }
             | Command::ForwardSetReception { .. }) => self.dispatch_forward(client, command).await,
-            Command::SendRtcpApp {
-                call_id,
-                conference_id,
-                from_tag,
-                except_from_tags,
-                stream,
-                ssrc,
-                name,
-                subtype,
-                payload,
-            } => {
-                self.send_rtcp_app(
-                    client,
-                    super::rtcp_app::AppSend {
-                        call_id,
-                        conference_id,
-                        from_tag,
-                        except_from_tags,
-                        stream,
-                        ssrc,
-                        name,
-                        subtype,
-                        payload,
-                    },
-                )
-                .await
-            }
+            command @ (Command::SendRtcpApp { .. }
+            | Command::SendDataChannel { .. }
+            | Command::OpenDataChannel { .. }) => self.dispatch_channel(client, command).await,
             Command::SetFloorKeys {
                 call_id,
                 conference_id,
@@ -1136,6 +1135,8 @@ pub(super) fn command_name(command: &Command) -> &'static str {
         Command::ForwardSetSource { .. } => "forward_set_source",
         Command::ForwardSetReception { .. } => "forward_set_reception",
         Command::SendRtcpApp { .. } => "send_rtcp_app",
+        Command::SendDataChannel { .. } => "send_data_channel",
+        Command::OpenDataChannel { .. } => "open_data_channel",
         Command::SetFloorKeys { .. } => "set_floor_keys",
         // [`Command`] is `#[non_exhaustive]`. A verb this engine has no arm for still has to be
         // *named* in the log line and in the `unsupported command: …` error the dispatch returns,
@@ -1182,6 +1183,8 @@ pub(super) fn command_call_id(command: &Command) -> Option<&str> {
         | Command::DetachWsBridge { call_id, .. }
         | Command::AttachX3 { call_id, .. }
         | Command::DetachX3 { call_id, .. }
+        | Command::SendDataChannel { call_id, .. }
+        | Command::OpenDataChannel { call_id, .. }
         | Command::ConferenceSeat { call_id, .. } => Some(call_id),
         Command::AttachWsSplit(attach) => Some(&attach.call_id),
         Command::DetachWsSplit(detach) => Some(&detach.call_id),

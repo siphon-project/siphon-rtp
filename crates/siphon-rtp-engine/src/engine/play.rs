@@ -366,6 +366,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 stats: None,
                 streams: Vec::new(),
                 video_declined: None,
+                stream_id: None,
             },
             Err(error) => *error,
         }

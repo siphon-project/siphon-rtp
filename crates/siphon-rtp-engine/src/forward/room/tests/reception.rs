@@ -413,6 +413,7 @@ fn a_browser_seat_with_both_streams_off_is_still_sent_floor_on_its_data_channel(
         tag: "seat-2".into(),
         events: None,
         label: "mcptt-floor".into(),
+        data_events: None,
     });
     let driver = ChannelDriver::new(DtlsRole::Server, plan);
     let writer = driver.writer().unwrap();

@@ -102,6 +102,7 @@ mod transcrypt_hold;
 mod transmission_control;
 mod turn_client;
 mod turn_client_stream;
+mod webrtc_data_channels;
 mod webrtc_floor_channel;
 mod ws_split;
 mod ws_takeover_order;
@@ -703,6 +704,7 @@ fn seated_with(streams: &[&str]) -> CmdResult {
         stats: None,
         streams: streams.iter().map(|stream| (*stream).to_string()).collect(),
         video_declined: None,
+        stream_id: None,
     }
 }
 

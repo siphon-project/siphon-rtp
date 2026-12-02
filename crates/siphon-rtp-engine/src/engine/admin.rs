@@ -45,6 +45,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             stats: Some(stats),
             streams: Vec::new(),
             video_declined: None,
+            stream_id: None,
         }
     }
 
@@ -235,6 +236,11 @@ fn build_features() -> Vec<String> {
         // send RTCP APP. The same `rtcp_app` / `send_rtcp_app` carry it. A controller gates offering
         // the data channel to a browser on this entry.
         "webrtc_floor_channel".to_string(),
+        // Any other WebRTC data channel (RFC 8831) on a two-party call's DTLS leg is a general one:
+        // `data_channel_open` / `data_channel_message` / `data_channel_closed` raise it on a queue
+        // of its own that is never shed, and `send_data_channel` / `open_data_channel` drive it. A
+        // controller gates application signalling over a data channel on this entry.
+        "data_channels".to_string(),
         // `forward_offer` with a `transport_protocol` of `UDP/TLS/RTP/SAVPF` offers a browser a seat:
         // a WebRTC offer (DTLS-SRTP, ICE-lite, and the `mcptt-floor` data channel when the profile
         // carries `floor_fmtp`), which `forward_answer` seats on the browser's answer. A controller
