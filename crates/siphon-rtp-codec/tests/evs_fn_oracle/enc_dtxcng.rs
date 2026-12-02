@@ -116,6 +116,45 @@ fn dtx_hangover_control_matches_the_reference_on_the_whole_state() {
     assert!(total[0] > total[1], "every record terminates: {total:?}");
 }
 
+/// `dtx_hangover_control_fx` on real encoder states with the hangover history and the CNG state
+/// drawn around the frame's own (`hangover_synth`): on the conformance inputs the decision depends
+/// on the averaging constants and thresholds in too few calls to pin them.
+#[test]
+fn dtx_hangover_control_matches_the_reference_on_states_with_randomised_history() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    let cases = dtx_cases(&setup);
+    let results = par_map(&cases, |case| {
+        let mut tally = Tally::default();
+        for (index, record) in capture(&setup.binary, &setup.root, "hangover_synth", 2, 80, case)
+            .iter()
+            .enumerate()
+        {
+            let mut st = state_before(case, record);
+            dtx_hangover_control(&mut st, &record.i16s("lsp_new"));
+            check_state(&mut st, record, &context(case, index));
+            tally.add(0, 1);
+            tally.add(1, usize::from(st.hangover_terminate_flag == 1));
+            tally.add(2, usize::from(st.opt_sc_vbr == 1));
+            tally.add(3, usize::from(st.burst_ho_cnt <= 3));
+            tally.add(4, usize::from(st.burst_ho_cnt >= 6));
+        }
+        tally
+    });
+    let total = Tally::sum(results);
+    eprintln!(
+        "dtx_hangover_control (randomised history): {} records, {} terminating, {} SC-VBR, {} with up to 3 hangover frames, {} with 6 or more",
+        total[0], total[1], total[2], total[3], total[4]
+    );
+    assert!(total[0] > 1000, "{total:?}");
+    assert!(
+        total[1] > total[0] / 20 && total[1] < total[0] / 2 && total[2] > 100,
+        "{total:?}"
+    );
+    assert!(total[3] > 100 && total[4] > 100, "{total:?}");
+}
+
 #[test]
 fn swb_cng_enc_matches_the_reference_on_the_whole_state() {
     let Some(setup) = setup() else {

@@ -53,8 +53,72 @@ static int is_sid_or_no_data(const Encoder_State_fx *st)
 /* dtx_hangover_control_fx: every call is one of a burst's hangover frames; the hangover counter and
  * the history it averages decide the branches, so the records are spread over them by the counter. */
 void __real_dtx_hangover_control_fx(Encoder_State_fx *st_fx, const Word16 lsp_new_fx[M]);
+
+/* hangover_synth: dtx_hangover_control_fx on real encoder states with the hangover history and the
+ * CNG state drawn around the current frame's: the conformance inputs end the hangover in a few
+ * percent of the calls and rarely land near the thresholds, so the flag hardly depends on the
+ * averaging constants there. The energies and LSPs of the history stay within a few tens of percent
+ * and a few hundredths of the LSP range of the frame's own, the CNG state likewise, so that the
+ * decision lands on both sides of every threshold. The state is perturbed for the call and put back. */
+static void hangover_synth(Encoder_State_fx *st_fx, const Word16 lsp_new_fx[M])
+{
+    static Encoder_State_fx *backup;
+    Word16 lsp_frame[M];
+    Word32 base = (Word32)random_range(64, 1 << 20) * (Word32)random_range(1, 64);
+    int spread = random_range(0, 900);
+    int count = random_range(2, HO_HIST_SIZE);
+    if (!backup) backup = malloc(sizeof(Encoder_State_fx));
+    memcpy(backup, st_fx, sizeof(Encoder_State_fx));
+    for (int i = 0; i < M; i++) {
+        int value = lsp_new_fx[i] + random_range(-spread, spread);
+        lsp_frame[i] = (Word16)(value > 32767 ? 32767 : (value < -32768 ? -32768 : value));
+    }
+    st_fx->burst_ho_cnt_fx = (Word16)count;
+    st_fx->ho_circ_size_fx = HO_HIST_SIZE;
+    st_fx->ho_circ_ptr_fx = (Word16)random_range(0, HO_HIST_SIZE - 1);
+    st_fx->L_frame_fx = (Word16)(next_random() & 1 ? L_FRAME : L_FRAME16k);
+    st_fx->Opt_SC_VBR_fx = (Word16)(next_random() % 3 == 0);
+    for (int k = 0; k < HO_HIST_SIZE; k++) {
+        double factor = 1.0 + (double)random_range(-350, 350) / 1000.0;
+        st_fx->ho_ener_circ_fx[k] = (Word32)((double)base * factor);
+        for (int i = 0; i < M; i++) {
+            int value = lsp_frame[i] + random_range(-spread, spread);
+            st_fx->ho_lsp_circ_fx[k * M + i] = (Word16)(value > 32767 ? 32767 : (value < -32768 ? -32768 : value));
+        }
+    }
+    {
+        double factor = 1.0 + (double)random_range(-900, 900) / 1000.0 * ((next_random() & 1) ? 0.5 : 1.0);
+        st_fx->lp_ener_fx = (Word32)((double)base * (factor < 0.05 ? 0.05 : factor));
+    }
+    for (int i = 0; i < M; i++) {
+        int value = lsp_frame[i] + random_range(-spread, spread);
+        st_fx->lspCNG_fx[i] = (Word16)(value > 32767 ? 32767 : (value < -32768 ? -32768 : value));
+    }
+    st_fx->hangover_terminate_flag_fx = (Word16)(next_random() & 1);
+    out_begin();
+    rd_record_cldfb(st_fx);
+    put16("lsp_new", lsp_frame, M);
+    rd_dump_EncoderState(" in.", st_fx);
+    out_end();
+    __real_dtx_hangover_control_fx(st_fx, lsp_frame);
+    out_begin();
+    arrow();
+    rd_dump_EncoderState(" st.", st_fx);
+    end_line();
+    out_end();
+    memcpy(st_fx, backup, sizeof(Encoder_State_fx));
+}
+
 void __wrap_dtx_hangover_control_fx(Encoder_State_fx *st_fx, const Word16 lsp_new_fx[M])
 {
+    if (!strcmp(capture_function, "hangover_synth")) {
+        if (capture_calls++ % capture_stride == 0 && capture_records < capture_max) {
+            hangover_synth(st_fx, lsp_new_fx);
+            finished();
+        }
+        __real_dtx_hangover_control_fx(st_fx, lsp_new_fx);
+        return;
+    }
     static long per_counter[16];
     int counter = st_fx->burst_ho_cnt_fx & 15;
     int record = wanted("hangover", per_counter[counter]++ % 4 == 0);
