@@ -275,11 +275,6 @@ pub(crate) fn unported(function: &'static str) -> Result<(), CodecError> {
     Err(CodecError::Unsupported(function))
 }
 
-/// The value-returning variant of [`unported`].
-pub(crate) fn unported_value(function: &'static str) -> Result<i16, CodecError> {
-    Err(CodecError::Unsupported(function))
-}
-
 const NEEDS_MODE2: &str =
     "pre_proc_fx in native MODE2 or with channel-aware mode needs the MODE2 core decision (the TCX SNR estimate of core_acelp_tcx20_switching) and the channel-aware configuration";
 const NEEDS_ADJUST_FIRST_SID: &str =
@@ -381,13 +376,13 @@ mod tests {
     }
 
     #[test]
-    fn mode2_and_channel_aware_mode_name_set_mode_index() {
+    fn native_mode2_and_channel_aware_mode_name_the_mode2_core_decision() {
         let mut st = state();
         st.codec_mode = MODE2;
-        assert!(message(unsupported_configuration(&st)).contains("SetModeIndex"));
+        assert!(message(unsupported_configuration(&st)).contains("core_acelp_tcx20_switching"));
         st.codec_mode = MODE1;
         st.opt_rf_on = 1;
-        assert!(message(unsupported_configuration(&st)).contains("SetModeIndex"));
+        assert!(message(unsupported_configuration(&st)).contains("core_acelp_tcx20_switching"));
     }
 
     #[test]
@@ -408,15 +403,14 @@ mod tests {
     }
 
     #[test]
-    fn the_mdct_selector_rates_name_the_selectors() {
+    fn the_mdct_selector_rates_are_supported() {
+        // 13.2 kbit/s (MDCT_selector, the TCX20 switch) and 32 kbit/s (mdct_classifier_fx) are
+        // ported; the encoder conformance sequences and `enc_evs_lockstep` compare them with the
+        // reference
         let mut st = state();
         for rate in [13200, 32000] {
             st.total_brate = rate;
-            let text = message(unsupported_configuration(&st));
-            assert!(
-                text.contains("MDCT_selector") && text.contains("mdct_classifier_fx"),
-                "{text}"
-            );
+            assert!(unsupported_configuration(&st).is_ok());
         }
     }
 
@@ -465,12 +459,8 @@ mod tests {
     #[test]
     fn unported_branches_return_unsupported_with_the_function_name() {
         assert!(matches!(
-            unported("SetModeIndex"),
-            Err(CodecError::Unsupported("SetModeIndex"))
-        ));
-        assert!(matches!(
-            unported_value("mdct_classifier_fx"),
-            Err(CodecError::Unsupported("mdct_classifier_fx"))
+            unported("set_ppp_mode_fx"),
+            Err(CodecError::Unsupported("set_ppp_mode_fx"))
         ));
     }
 }

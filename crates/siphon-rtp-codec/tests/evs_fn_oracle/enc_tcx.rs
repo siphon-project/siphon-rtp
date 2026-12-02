@@ -6,20 +6,16 @@
 //! `MDCT_selector` and the guided PLC functions of the encoder.
 //!
 //! Each record holds the whole encoder state before (`in.`) and after (`st.`) the call, field for
-//! field (`enc_state_dump.rs`), every buffer the call reads or writes and the hidden STL flags. An
-//! SWB frame goes through the IGF encoder's `ProcessIGF` (not part of this port) in the middle of
-//! `coder_tcx`: the record holds the state going into it and coming out, so the test runs the
-//! front half, compares it with what went in, continues from what came out and compares the
-//! back half with the end state.
+//! field (`enc_state_dump.rs`), every buffer the call reads or writes and the hidden STL flags.
+//! An SWB frame runs the IGF encoder's `ProcessIGF` in the middle of `coder_tcx`, so its end state
+//! proves the IGF wiring too.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use siphon_rtp_codec::evs::cnst::N_MAX;
 use siphon_rtp_codec::evs::com::ari_hm::ContextHmConfig;
-use siphon_rtp_codec::evs::enc::cod_tcx::{
-    coder_tcx, coder_tcx_back, coder_tcx_front, coder_tcx_post,
-};
+use siphon_rtp_codec::evs::enc::cod_tcx::{coder_tcx, coder_tcx_post};
 use siphon_rtp_codec::evs::enc::guided_plc_enc::{
     enc_prm_side_info, enc_side_spec_pow_diffuse_detector, encoder_side_loss_simulation,
     gplc_tcx_enc_setup, update_spec_pow_diffuse_idx,
@@ -31,7 +27,6 @@ use siphon_rtp_codec::evs::enc::tcx_ltp_enc::tcx_ltp_encode;
 
 use crate::common::{oracle_binary, Case};
 use crate::enc_acelp_modes::{capture, check, check_state, context, par_map, state_before, Tally};
-use crate::enc_state_dump;
 use crate::evs_enc_cases::{all_cases, required, vectors_dir, EncCase};
 
 struct Setup {
@@ -148,21 +143,6 @@ fn check_flags(st: &EncoderState, record: &Case, context: &str) {
     );
 }
 
-/// `record` with the state dumped under `from` (an output prefix) renamed to `st.`, so that
-/// [`check_state`] can compare against it.
-fn state_as(record: &Case, from: &str) -> Case {
-    let mut mapped = record.clone();
-    mapped.outputs = record
-        .outputs
-        .iter()
-        .filter_map(|(key, values)| {
-            key.strip_prefix(from)
-                .map(|rest| (format!("st.{rest}"), values.clone()))
-        })
-        .collect();
-    mapped
-}
-
 /// `coder_tcx` on every `stride`-th TCX frame (`coder_tcx`) or on every frame that is not an
 /// ordinary TCX frame after a TCX frame (`coder_tcx_rare`: after ACELP, the short overlaps).
 fn replay_coder_tcx(function: &str, stride: u32, max: u32) -> (Vec<usize>, usize) {
@@ -259,11 +239,6 @@ fn coder_tcx_matches_the_reference_after_acelp_and_with_short_overlaps() {
     if !tally.is_empty() {
         assert!(tally[0] > 5 && tally[1] > 5, "coder_tcx coverage {tally:?}");
     }
-}
-
-fn load_flags_out(st: &mut EncoderState, record: &Case) {
-    st.stl.carry = record.outputs["igf_out_carry"][0] != 0;
-    st.stl.overflow = record.outputs["igf_out_overflow"][0] != 0;
 }
 
 #[test]

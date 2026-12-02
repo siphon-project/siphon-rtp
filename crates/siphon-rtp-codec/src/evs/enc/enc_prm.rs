@@ -613,7 +613,7 @@ fn enc_prm_tcx20(
     } else {
         let at = usize::try_from(*j).map_err(|_| CodecError::Malformed("parameter index"))?;
         let lastnz = parameter(param, sub(*j, 1))?;
-        let res_q_max_bits = i16::from(NPRM_RESQ) * i16::from(st.tcx_cfg.resq);
+        let res_q_max_bits = NPRM_RESQ * i16::from(st.tcx_cfg.resq);
         let x = param
             .get_mut(at..)
             .ok_or(CodecError::Malformed("parameter list too short"))?;
