@@ -21,7 +21,7 @@ mod resample;
 
 use crate::evs::cnst::{
     ACELP_24K40, L_EXC_MEM, L_FRAME, L_FRAME16K, L_FRAME48K, L_INP, L_INP_12K8, L_INP_MEM, L_WSP,
-    M, MODE1, MODE2, NB_BANDS, NB_SUBFR16K, VOIC_BINS,
+    M, MODE1, NB_BANDS, NB_SUBFR16K, VOIC_BINS,
 };
 use crate::evs::com::cldfb::CLDFB_ROW;
 use crate::evs::dec::state::CldfbScaleFactor;
@@ -206,8 +206,7 @@ pub(crate) struct Work {
     sp_floor: i16,
     sp_aud_decision0: i16,
     last_core_orig: i16,
-    /// `stab_fac`, read by `core_acelp_tcx20_switching` (MODE2, not ported).
-    #[allow(dead_code)]
+    /// `stab_fac`, read by `core_acelp_tcx20_switching`.
     stab_fac: i16,
     /// `currFlatness`: the average temporal flatness of the TCX transient detector.
     curr_flatness: i16,
@@ -276,7 +275,7 @@ pub(crate) fn unported(function: &'static str) -> Result<(), CodecError> {
 }
 
 const NEEDS_MODE2: &str =
-    "pre_proc_fx in native MODE2 or with channel-aware mode needs the MODE2 core decision (the TCX SNR estimate of core_acelp_tcx20_switching) and the channel-aware configuration";
+    "pre_proc_fx with channel-aware mode needs the channel-aware configuration (coder_acelp_rf, BITS_ALLOC_*_config_rf)";
 const NEEDS_ADJUST_FIRST_SID: &str =
     "pre_proc_fx with DTX needs AdjustFirstSID (lib_enc/fd_cng_enc.c), which is not ported";
 const NEEDS_SET_PPP_MODE: &str =
@@ -290,7 +289,7 @@ const NEEDS_SET_PPP_MODE: &str =
 /// the FD-CNG instance (`AdjustFirstSID`). The MODE1 switch to TCX20 (`SetModeIndex`,
 /// `MDCT_selector`, `mdct_classifier_fx`, the forced TCX20 core) is ported.
 pub fn unsupported_configuration(st: &EncoderState) -> Result<(), CodecError> {
-    if sub(st.codec_mode, MODE2) == 0 || st.opt_rf_on != 0 {
+    if st.opt_rf_on != 0 {
         return Err(CodecError::Unsupported(NEEDS_MODE2));
     }
     if st.opt_dtx_on != 0 && st.h_fd_cng_enc.is_some() {
@@ -376,13 +375,13 @@ mod tests {
     }
 
     #[test]
-    fn native_mode2_and_channel_aware_mode_name_the_mode2_core_decision() {
+    fn native_mode2_is_supported_and_channel_aware_mode_names_its_configuration() {
         let mut st = state();
-        st.codec_mode = MODE2;
-        assert!(message(unsupported_configuration(&st)).contains("core_acelp_tcx20_switching"));
+        st.codec_mode = crate::evs::cnst::MODE2;
+        assert!(unsupported_configuration(&st).is_ok());
         st.codec_mode = MODE1;
         st.opt_rf_on = 1;
-        assert!(message(unsupported_configuration(&st)).contains("core_acelp_tcx20_switching"));
+        assert!(message(unsupported_configuration(&st)).contains("channel-aware"));
     }
 
     #[test]

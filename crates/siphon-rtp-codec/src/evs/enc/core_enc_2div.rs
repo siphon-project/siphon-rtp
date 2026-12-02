@@ -6,11 +6,6 @@
 //!
 //! `Overflow` / `Carry`: nothing in this file reads either.
 //!
-//! Dependencies on the LPC quantiser bundle: `lpc_quantization` takes the reference's
-//! `nbits_lpc` (two entries for TCX-10 frames) as a single value and `param_lpc` /
-//! `bits_param_lpc` as `MODE2_PARAMETERS` arrays (the reference's `NPRM_LPC_NEW` and 10 entries),
-//! and `qlpc_avq` (the quantiser these rates select) is not ported, so a frame returns
-//! [`CodecError::Unsupported`] from `lpc_quantization` until that bundle lands.
 
 use crate::evs::cnst::{
     FDNS_NPTS, HALF_OVERLAP, L_FRAME, M, MIN_OVERLAP, NPRM_DIV, N_MAX, N_TCX10_MAX,
@@ -22,6 +17,7 @@ use crate::evs::enc::cod_tcx::{coder_tcx_post, quantize_spectrum, shape_spectrum
 use crate::evs::enc::enc_prm::enc_prm;
 use crate::evs::enc::ext_sig_ana::core_signal_analysis_high_bitrate;
 use crate::evs::enc::lsf_enc::MODE2_PARAMETERS;
+use crate::evs::enc::qlpc_avq::NPRM_LPC_NEW;
 use crate::evs::enc::qlpc_stoch::lpc_quantization;
 use crate::evs::enc::state::EncoderState;
 use crate::itu::basic_ops::{add, l_shr, round_word, shl, shr, sub};
@@ -287,7 +283,7 @@ pub fn core_encode_twodiv(
     let mut lsf_q = [0i16; M as usize];
     let mut lsp_q = [0i16; M as usize];
     let mut lspmid_q = [0i16; M as usize];
-    let mut param_lpc = [0i16; MODE2_PARAMETERS];
+    let mut param_lpc = [0i16; NPRM_LPC_NEW];
     let mut nbits_lpc = [0i16; 2];
     let mut param_core = [0i16; 2 * NPRM_DIV as usize];
     let mut tns_size = [0i16; 2]; // number of tns parameters put into prm
@@ -365,7 +361,7 @@ pub fn core_encode_twodiv(
         coder_type,
         0,
         &mut param_lpc,
-        &mut nbits_lpc[0],
+        &mut nbits_lpc,
         &mut bits_param_lpc,
         &mut no_param_lpc,
         add(*q_new, Q_SCALE - 2),

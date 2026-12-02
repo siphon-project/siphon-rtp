@@ -1,24 +1,29 @@
 //! TS 26.442 `lib_enc/evs_enc_fx.c`: the EVS primary mode encoder, one frame (TS 26.445 §5.2).
 //!
-//! MODE1 (ACELP and HQ core) at the rates whose whole chain is ported. A frame that would reach a
-//! function of a later stage (MODE2/TCX, TBE, SWB BWE, DTX/CNG, SC-VBR, channel-aware) returns
+//! MODE1 (ACELP and HQ core) and MODE2 (ACELP, TCX20 and TCX10 cores) at the rates whose whole chain
+//! is ported. A frame that would reach a
+//! function of a later stage (FB TBE, high rate SWB BWE, DTX/CNG, SC-VBR, channel-aware) returns
 //! [`CodecError::Unsupported`] naming the missing reference function; nothing is skipped silently.
 //!
 //! `Overflow` and `Carry`: nothing in this file reads them.
 
 use crate::evs::cnst::{
-    ACELP_CORE, AMR_WB_CORE, BITS_TEC, BITS_TFA, BUF_DEC_RATE, DELAY_FIR_RESAMPL_NS, FB, FB_BWE,
-    FB_BWE_HIGHRATE, FB_TBE, FB_TBE_1K8, FRAME_NO_DATA, FRAME_SIZE_NB, GENERIC, HQ_CORE, IGF_BWE,
-    LP_CNG, L_FRAME16K, L_FRAME32K, L_FRAME48K, L_LOOK_16K, L_SUBFR16K, MAX_FRAME_COUNTER,
-    MIN_ACT_CNG_UPD, MODE1, MODE2, NB_SUBFR16K, NL_BUFF_OFFSET, SID_2K40, SWB, SWB_BWE,
+    ACELP_24K40, ACELP_CORE, AMR_WB_CORE, BITS_TEC, BITS_TFA, BUF_DEC_RATE, DELAY_FIR_RESAMPL_NS,
+    FB, FB_BWE, FB_BWE_HIGHRATE, FB_TBE, FB_TBE_1K8, FD_CNG, FRAME_NO_DATA, FRAME_SIZE_NB, GAMMA1,
+    GAMMA16K, GENERIC, HQ_96K, HQ_CORE, IGF_BWE, INACTIVE, LOW_RATE_HQ_CORE, LP_CNG,
+    LRMDCT_CROSSOVER_POINT, L_FRAME, L_FRAME16K, L_FRAME32K, L_FRAME48K, L_INP_MEM, L_LOOK_16K,
+    L_SUBFR16K, M, MAX_FRAME_COUNTER, MIN_ACT_CNG_UPD, MODE1, MODE2, NB, NB_SUBFR16K,
+    NL_BUFF_OFFSET, NORMAL_HQ_CORE, PREEMPH_FAC, PREEMPH_FAC_16K, SID_2K40, SWB, SWB_BWE,
     SWB_BWE_HIGHRATE, SWB_TBE, SWB_TBE_1K6, UNVOICED, WB, WB_BWE, WB_TBE, WB_TBE_0K35,
 };
 use crate::evs::com::bitstream::push_next_indice;
 use crate::evs::com::cldfb::cldfb_reset_memory;
-use crate::evs::com::core_com_config::get_igf_present;
+use crate::evs::com::core_com_config::{get_core_samplerate_mode2, get_igf_present};
 use crate::evs::com::hp50::hp20;
 use crate::evs::com::swb_tbe_com::get_tbe_bits;
+use crate::evs::com::tec_com::{set_tec_tfa_code, tec_enc_tbe};
 use crate::evs::com::tools::{random, set16};
+use crate::evs::com::weight_a::weight_a_subfr;
 use crate::evs::enc::acelp_core_enc::{acelp_core_enc, AcelpCoreInput, AcelpCoreOutput};
 use crate::evs::enc::core_enc_updt::core_encode_update;
 use crate::evs::enc::core_switching_enc::{core_switching_post_enc, core_switching_pre_enc};
@@ -30,10 +35,12 @@ use crate::evs::enc::state::EncoderState;
 use crate::evs::enc::swb_bwe_enc::{swb_bwe_enc, wb_bwe_enc};
 use crate::evs::enc::swb_pre_proc::{swb_pre_proc, wb_pre_proc};
 use crate::evs::enc::swb_tbe_enc::{swb_tbe_enc, tbe_write_bitstream, wb_tbe_enc};
+use crate::evs::enc::tfa_enc::tfa_enc_tbe;
 use crate::evs::enc::updt_enc::updt_io_switch_enc;
 use crate::evs::macros::ns2sa_fx2;
 use crate::evs::rom::FRAMESIZECONFIG;
-use crate::itu::basic_ops::{add, l_sub, shl, shr, sub};
+use crate::itu::basic_ops::{add, extract_l, l_shr, l_sub, shl, shr, sub};
+use crate::itu::stl2009::{l_mult0, mpy_32_16_ss};
 use crate::CodecError;
 
 /// `FRAME_0` of the frame size enum (lib_com/stat_com.h).
@@ -149,20 +156,15 @@ pub fn evs_enc(
     // pre_proc_fx updates the shift through its pointer argument
     let shift = work.pre.shift;
 
-    if sub(st.mdct_sw, MODE2) == 0
-        || (sub(st.codec_mode, MODE2) == 0 && sub(st.mdct_sw, MODE1) != 0)
-    {
-        return Err(CodecError::Unsupported(
-            "evs_enc_fx MODE2 frames need the MODE2 frame header (writeFrameHeader_loc), getCoreSamplerateMode2 updates and core_encode_twodiv",
-        ));
+    if sub(st.mdct_sw, MODE2) == 0 {
+        mode2_to_hq_switch(st, &mut work.pre)?;
     }
 
     let mut coder_type = coder_type;
-    let q_new = work.pre.q_new;
     if sub(st.codec_mode, MODE1) == 0 {
         encode_mode1_core(st, work, coder_type, shift, delay, source)?;
     } else {
-        // MODE2: a MODE1 frame switched to TCX20
+        // MODE2: a native MODE2 frame, or a MODE1 frame switched to TCX20
         coder_type = encode_mode2_core(st, work, coder_type, shift)?;
     }
 
@@ -171,7 +173,8 @@ pub fn evs_enc(
     // Channel-aware mode - write signaling information into the bit-stream
     signalling_enc_rf(st)?;
 
-    evs_enc_updates(st, work.pre.etot, q_new, coder_type);
+    // `core_encode_twodiv` may have changed the scaling
+    evs_enc_updates(st, work.pre.etot, work.pre.q_new, coder_type);
     Ok(())
 }
 
@@ -297,6 +300,87 @@ fn init_frame_header(st: &mut EncoderState) -> Result<(), CodecError> {
     Ok(())
 }
 
+/// `writeFrameHeader_loc`: write the MODE2 frame header (the bandwidth, the SID type flag and the
+/// reserved bits).
+fn write_frame_header(st: &mut EncoderState) -> Result<(), CodecError> {
+    if l_sub(st.core_brate, i32::from(FRAME_NO_DATA)) != 0 {
+        let config = FRAMESIZECONFIG
+            .get(usize::try_from(st.frame_size_index).unwrap_or(usize::MAX))
+            .ok_or(CodecError::Malformed("frame size index out of range"))?;
+        // SID flag at 2.4kbps
+        if l_sub(st.core_brate, i32::from(SID_2K40)) == 0 {
+            if sub(st.cng_type, FD_CNG) == 0 {
+                // write SID/CNG type flag
+                push_next_indice(st, 1, 1);
+
+                // write bandwidth mode
+                let bwidth = st.bwidth as u16;
+                push_next_indice(st, bwidth, 2);
+
+                // write L_frame
+                if sub(st.l_frame, L_FRAME) == 0 {
+                    push_next_indice(st, 0, 1);
+                } else {
+                    push_next_indice(st, 1, 1);
+                }
+            }
+        } else if st.rf_mode == 0 {
+            // active frames
+            let value = sub(st.bwidth, i16::from(config.bandwidth_min)) as u16;
+            push_next_indice(st, value, i16::from(config.bandwidth_bits));
+        }
+
+        // Write reserved bit
+        if config.reserved_bits != 0 && st.rf_mode == 0 {
+            push_next_indice(st, 0, i16::from(config.reserved_bits));
+        }
+    }
+    Ok(())
+}
+
+/// `evs_enc_fx` for a MODE2 frame that goes to the HQ core (`mdct_sw == MODE2`): the frame header
+/// is written the MODE2 way and the core configuration of the HQ core is set up.
+fn mode2_to_hq_switch(st: &mut EncoderState, pre: &mut PreProcFrame) -> Result<(), CodecError> {
+    let (l_tmp, _lsb) = mpy_32_16_ss(st.total_brate, 5243); // 5243 is 1/50 in Q18. (0+18-15=3)
+    st.bits_frame_nominal = extract_l(l_shr(l_tmp, 3)); // Q0
+
+    init_frame_header(st)?;
+    write_frame_header(st)?;
+
+    if (l_sub(st.total_brate, i32::from(ACELP_24K40)) > 0 && l_sub(st.total_brate, HQ_96K) < 0)
+        || (l_sub(st.total_brate, i32::from(ACELP_24K40)) == 0 && sub(st.bwidth, WB) >= 0)
+    {
+        st.l_frame = L_FRAME16K;
+        st.gamma = GAMMA16K;
+        st.preemph_fac = PREEMPH_FAC_16K;
+
+        weight_a_subfr(NB_SUBFR16K, &pre.a, &mut pre.aw, GAMMA16K, M);
+        if sub(st.last_l_frame, L_FRAME) == 0 && st.ini_frame != 0 {
+            // this is just an approximation, but it is sufficient
+            st.lspold_enc = st.lsp_old1;
+        }
+    } else {
+        st.l_frame = L_FRAME;
+        st.gamma = GAMMA1;
+        st.preemph_fac = PREEMPH_FAC;
+    }
+
+    st.sr_core = l_mult0(50, st.l_frame);
+    st.core_brate = st.total_brate;
+
+    st.igf = 0;
+    pre.hq_core_type = NORMAL_HQ_CORE;
+    if (sub(st.bwidth, SWB) == 0 || sub(st.bwidth, WB) == 0)
+        && l_sub(st.total_brate, i32::from(LRMDCT_CROSSOVER_POINT)) <= 0
+    {
+        // note that FB (bit-rate >= 24400bps) is always coded with NORMAL_HQ_CORE
+        pre.hq_core_type = LOW_RATE_HQ_CORE;
+    } else if sub(st.bwidth, NB) == 0 {
+        pre.hq_core_type = LOW_RATE_HQ_CORE;
+    }
+    Ok(())
+}
+
 /// `configure_core_coder_loc`: configuration of the core coder (the IGF flag and the core bit
 /// rate); returns the coder type.
 fn configure_core_coder(
@@ -342,26 +426,34 @@ fn encode_mode2_core(
 ) -> Result<i16, CodecError> {
     let mut coder_type = configure_core_coder(st, coder_type, work.pre.local_vad)?;
 
-    // The MODE2 frame header is written for native MODE2 frames only (mdct_sw != MODE1, refused by
-    // the caller).
+    // The MODE2 frame header is written for native MODE2 frames only
+    if sub(st.mdct_sw, MODE1) != 0 {
+        write_frame_header(st)?;
+    }
 
     // Call main encoding function
-    let pre = &work.pre;
-    enc_acelp_tcx_main(
-        st,
-        &AcelpTcxMainInput {
-            coder_type,
-            pitch: &pre.pitch,
-            voicing: &pre.voicing,
-            aw: &pre.aw,
-            lsp_new: &pre.lsp_new,
-            lsp_mid: &pre.lsp_mid,
-            vad_hover_flag: pre.vad_hover_flag,
-            vad_flag_dtx: pre.vad_flag,
-            q_new: pre.q_new,
-            shift,
-        },
-    )?;
+    let pre = &mut work.pre;
+    let mut main_input = AcelpTcxMainInput {
+        new_samples: &pre.old_inp_16k[L_INP_MEM as usize..],
+        coder_type,
+        pitch: &pre.pitch,
+        voicing: &pre.voicing,
+        aw: &mut pre.aw,
+        lsp_new: &pre.lsp_new,
+        lsp_mid: &pre.lsp_mid,
+        bwe_exc_extended: &mut work.bwe_exc_extended,
+        voice_factors: &mut work.voice_factors,
+        pitch_buf: &mut work.pitch_buf,
+        vad_hover_flag: pre.vad_hover_flag,
+        vad_flag_dtx: pre.vad_flag,
+        q_new: pre.q_new,
+        shift,
+    };
+    enc_acelp_tcx_main(st, &mut main_input)?;
+    // `core_encode_twodiv` updates the scalings through its pointers
+    let (q_new, shift) = (main_input.q_new, main_input.shift);
+    pre.q_new = q_new;
+    pre.shift = shift;
 
     // Postprocessing for codec switching: TBE interface
     if st.igf != 0 && l_sub(st.core_brate, i32::from(SID_2K40)) > 0 {
@@ -508,13 +600,25 @@ fn encode_extension_layers(
 
             if sub(st.codec_mode, MODE2) == 0 {
                 if sub(st.tec_tfa, 1) == 0 {
-                    return Err(CodecError::Unsupported(
-                        "evs_enc_fx with TEC/TFA needs tecEnc_TBE_fx, tfaEnc_TBE_fx and set_TEC_TFA_code_fx",
-                    ));
+                    tec_enc_tbe(&mut st.tec_enc.corr_flag, &work.pre.voicing, coder_type);
+
+                    if sub(coder_type, INACTIVE) == 0 {
+                        st.tec_flag = 0;
+                        st.tec_enc.corr_flag = 0;
+                    }
+                    st.tfa_flag = tfa_enc_tbe(
+                        &st.tfa_enr,
+                        st.last_core,
+                        &work.pre.voicing,
+                        &work.pitch_buf,
+                        shl(q_shb_spch, 1),
+                    );
+                    set_tec_tfa_code(st.tec_enc.corr_flag, &mut st.tec_flag, &mut st.tfa_flag);
+                } else {
+                    st.tec_flag = 0;
+                    st.tec_enc.corr_flag = 0;
+                    st.tfa_flag = 0;
                 }
-                st.tec_flag = 0;
-                st.tec_enc.corr_flag = 0;
-                st.tfa_flag = 0;
                 tbe_write_bitstream(st);
             }
         }
@@ -605,6 +709,22 @@ fn evs_enc_updates(st: &mut EncoderState, etot: i16, q_new: i16, coder_type: i16
     {
         random(&mut st.cng_seed);
         random(&mut st.cng_ener_seed);
+    }
+
+    // Updates - MODE2
+    if sub(st.mdct_sw, MODE2) == 0 {
+        st.codec_mode = MODE2;
+        st.sr_core = get_core_samplerate_mode2(st.total_brate, st.bwidth, st.rf_mode);
+        let (l_tmp, _lsb) = mpy_32_16_ss(st.sr_core, 5243); // 5243 is 1/50 in Q18. (0+18-15=3)
+        st.l_frame = extract_l(l_shr(l_tmp, 3)); // Q0
+        if l_sub(st.sr_core, 12800) == 0 {
+            st.preemph_fac = PREEMPH_FAC;
+            st.gamma = GAMMA1;
+        } else {
+            st.preemph_fac = PREEMPH_FAC_16K;
+            st.gamma = GAMMA16K;
+        }
+        st.igf = i16::from(get_igf_present(st.total_brate, st.bwidth, st.rf_mode));
     }
 
     // update FER clas

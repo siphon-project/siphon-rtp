@@ -46,7 +46,10 @@ pub(super) fn resample_and_update(
     }
     // lookahead at other sampling rate (16kHz, 25.5kHz, 32kHz)
     w.l_look = ns2sa_fx2(sr_core_tmp, ACELP_LOOK_NS);
-    let inp_16k_at = INP_MEM - w.l_look as usize;
+    // At a 32 kHz core (TCX only) the lookahead is longer than the memory in front of the new
+    // samples: the reference's `inp_16k` then points before `old_inp_16k` and is never read (only
+    // the ACELP and the 16 kHz LP analysis use it), so the index is clamped.
+    let inp_16k_at = INP_MEM.saturating_sub(w.l_look as usize);
 
     // Note: The memory has been rescaled at the beginning of the function
     frame.old_inp_16k[..INP_MEM].copy_from_slice(&st.old_inp_16k);

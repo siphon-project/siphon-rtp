@@ -704,15 +704,13 @@ pub(crate) fn encode_frame_tns_data(
 /// `coder_tcx`: the TCX coder of a frame: [`coder_tcx_front`], `ProcessIGF` (IGF frames) and
 /// [`coder_tcx_back`].
 ///
-/// The reference's `Aqind` (the frame-independent quantized LPC) only feeds the LPC-shaped
-/// arithmetic coder (`tcx_lpc_shaped_ari`, 9.6 kbit/s and channel-aware frames). This entry does
-/// not take it: a frame that needs it returns [`CodecError::Unsupported`] before the state is
-/// touched, and [`coder_tcx_back`] (which takes it) is the entry for those frames until the
-/// caller passes `Aqind` here.
+/// `aqind` is the reference's `Aqind` (the quantized LPC of the LPC-shaped arithmetic coder,
+/// `tcx_lpc_shaped_ari`: 9.6 kbit/s and channel-aware frames).
 pub fn coder_tcx(
     st: &mut EncoderState,
     n: i16,
     a: &[i16],
+    aqind: Option<&[i16]>,
     l_frame_glob: i16,
     l_frame_tcx_glob: i16,
     l_spec: i16,
@@ -723,11 +721,6 @@ pub fn coder_tcx(
     prm: &mut [i16],
     hm_cfg: &mut ContextHmConfig<'_>,
 ) -> Result<(), CodecError> {
-    if st.tcx_lpc_shaped_ari != 0 {
-        return Err(CodecError::Unsupported(
-            "coder_tcx: the Aqind argument of the LPC-shaped arithmetic coder (call site)",
-        ));
-    }
     let mut power_spec = [0i32; N_MAX as usize];
     let mut power_spec_e: i16 = 0;
 
@@ -760,7 +753,7 @@ pub fn coder_tcx(
         st,
         n,
         a,
-        None,
+        aqind,
         l_frame_glob,
         l_frame_tcx_glob,
         l_spec,

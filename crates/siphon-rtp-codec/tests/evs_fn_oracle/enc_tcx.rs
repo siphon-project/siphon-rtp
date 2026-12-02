@@ -351,6 +351,7 @@ fn replay_coder_tcx_at(
                     &mut st,
                     record.i16("n"),
                     &a,
+                    None,
                     l_frame_glob,
                     l_frame_tcx_glob,
                     record.i16("l_spec"),
