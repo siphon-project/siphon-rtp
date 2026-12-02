@@ -10,7 +10,8 @@
  * FUNCTION (optionally with a `_rare` suffix, see below) is one of csahb (core_signal_analysis_high_bitrate), quantize (QuantizeSpectrum), shape
  * (ShapeSpectrum), tns (TNSAnalysis), tns_detect (DetectTnsFilt), tns_encode (EncodeTnsData), arith
  * (tcx_arith_encode_envelope), sfm (SFM_Cal), twodiv (the TCX run of core_encode_twodiv: from the state
- * after lpc_quantization to the state entering enc_prm), enc_prm (the whole of enc_prm for the frames
+ * after lpc_quantization to the state entering enc_prm), twodiv_full (the whole of core_encode_twodiv),
+ * enc_prm (the whole of enc_prm for the frames
  * whose LPC indices are not algebraic), enc_prm_payload (enc_prm of the other frames, from the state
  * after encode_lpc_avq on), or `summary` (one short line per core_encode_twodiv / QuantizeSpectrum
  * call). Every STRIDE-th call is recorded up to MAX_RECORDS records,
@@ -367,9 +368,28 @@ void __wrap_core_encode_twodiv(const Word16 new_samples[], Encoder_State_fx *st,
         out_end();
     }
     twodiv_state = st; twodiv_aw = Aw; twodiv_q_new = Q_new; twodiv_shift = shift; twodiv_coder_type = coder_type;
-    in_twodiv = 1;
-    __real_core_encode_twodiv(new_samples, st, coder_type, pitch, voicing, Aw, Q_new, shift);
-    in_twodiv = 0;
+    {
+        int full = wanted("twodiv_full");
+        if (full) {
+            BEFORE_START
+            rd_record_cldfb(st);
+            put16("new_samples", new_samples, st->L_frame_fx); put1("coder_type", coder_type);
+            put16("pitch", pitch, 3); put16("voicing", voicing, 3); put16("aw", Aw, NB_SUBFR16k * (M + 1));
+            put1("q_new", *Q_new); put1("shift", *shift);
+            put_flags("");
+            rd_dump_EncoderState(" in.", st);
+            BEFORE_END
+            EMIT_BEFORE
+        }
+        in_twodiv = 1;
+        __real_core_encode_twodiv(new_samples, st, coder_type, pitch, voicing, Aw, Q_new, shift);
+        in_twodiv = 0;
+        if (full) {
+            arrow(); put1("q_new", *Q_new); put1("shift", *shift); put16("aw", Aw, NB_SUBFR16k * (M + 1));
+            put_flags(""); rd_record_cldfb(st); rd_dump_EncoderState(" st.", st);
+            end_line(); out_end(); finished();
+        }
+    }
 }
 
 void __real_lpc_quantization(Encoder_State_fx *st, const Word16 core, const Word16 lpcQuantization, const Word16 lsfold_q[], const Word16 lsp[], const Word16 lspmid[], Word16 lsp_q[], Word16 lsf_q[], Word16 lspmid_q[], Word16 lspq_ind[], Word16 clip_var[], Word16 mem_MA[], Word16 mem_AR[], const Word8 narrowBand, const Word16 coder_type, const Word8 acelp_midLpc, Word16 param_lpc[], Word16 nbits_lpc[], Word16 *bits_param_lpc, Word16 *no_param_lpc, Word16 *seed_acelp, Word32 *Bin_Ener, Word32 *Bin_Ener_old, const Word16 Q_ener);
