@@ -1366,6 +1366,76 @@ pub fn basop_util_atan(x: i32) -> i16 {
     result
 }
 
+/// `limitScale16` (`basop_util.h`, a static inline there): clamp a shift computed just before to
+/// a valid 16-bit shift, `[-15, 15]`.
+#[must_use]
+pub fn limit_scale16(s: i16) -> i16 {
+    let mut s = s;
+    if s >= 0 {
+        s = s.min(WORD16_BITS - 1);
+    }
+    if s < 0 {
+        s = s.max(1 - WORD16_BITS);
+    }
+    s
+}
+
+/// `BASOP_Util_Cmp_Mant32Exp`: compare `a_m·2^a_e` with `b_m·2^b_e`, both normalised first;
+/// 0 if equal, 1 if `a > b`, -1 if `a < b`.
+#[must_use]
+pub fn basop_util_cmp_mant32_exp(a_m: i32, a_e: i16, b_m: i32, b_e: i16) -> i16 {
+    let (mut a_m, mut a_e, mut b_m, mut b_e) = (a_m, a_e, b_m, b_e);
+
+    // Check, if both mantissa and exponents are identical, when normalized: return 0
+    let mut shift = norm_l(a_m);
+    if shift != 0 {
+        a_m = l_shl(a_m, shift);
+    }
+    if shift != 0 {
+        a_e = sub(a_e, shift);
+    }
+
+    shift = norm_l(b_m);
+    if shift != 0 {
+        b_m = l_shl(b_m, shift);
+    }
+    if shift != 0 {
+        b_e = sub(b_e, shift);
+    }
+
+    // align exponent, if any mantissa is zero
+    if a_m == 0 {
+        a_e = add(b_e, 0);
+    }
+    if b_m == 0 {
+        b_e = add(a_e, 0);
+    }
+
+    let diff_m = l_sub(a_m, b_m);
+    let diff_e = sub(a_e, b_e);
+
+    if diff_m == 0 && diff_e == 0 {
+        return 0;
+    }
+
+    // Check sign, exponent and mantissa to identify, whether a is greater b or not
+    let mut result = sub(0, 1);
+
+    if a_m >= 0 {
+        // a is positive
+        if b_m < 0 {
+            result = add(1, 0);
+        }
+        if b_m >= 0 && (diff_e > 0 || (diff_e == 0 && diff_m > 0)) {
+            result = add(1, 0);
+        }
+    } else if b_m < 0 && (diff_e < 0 || (diff_e == 0 && diff_m > 0)) {
+        // a is negative
+        result = add(1, 0);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

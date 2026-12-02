@@ -55,6 +55,8 @@ mod enc_lpc;
 mod enc_params_bit_map;
 mod enc_rom;
 mod enc_state_dump;
+mod enc_vad2_basop;
+mod enc_vad2_trace;
 mod enc_vad_helpers;
 mod enc_vad_trace;
 mod enhancer;
