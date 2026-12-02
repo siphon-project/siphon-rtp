@@ -7,7 +7,7 @@
 use siphon_rtp_codec::evs::com::ari_hm::{configure_context_hm, ContextHmConfig};
 use siphon_rtp_codec::evs::com::tcx_utils::init_tcx_config;
 use siphon_rtp_codec::evs::dec::state::TcxConfig;
-use siphon_rtp_codec::evs::enc::cod_tcx::hb_autocorrelation;
+use siphon_rtp_codec::evs::enc::cod_tcx::{hb_autocorrelation, shape_spectrum};
 use siphon_rtp_codec::evs::enc::mdct_classifier::mdct_classifier;
 use siphon_rtp_codec::evs::enc::state::EncoderState;
 use siphon_rtp_codec::evs::enc::tcx_utils_enc::{
@@ -384,4 +384,45 @@ fn the_mdct_classifier_matches_the_reference() {
         classes[1] == 0 && classes[3] == 0 || classes[1] > 50 && classes[3] > 50,
         "{classes:?}"
     );
+}
+
+#[test]
+fn shape_spectrum_matches_the_reference_including_the_igf_peak_reduction() {
+    each("shape_spectrum", |case| {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.gamma = case.i16("gamma");
+        st.enable_tcx_lpc = case.i16("enable_tcx_lpc") as i8;
+        st.last_core = case.i16("last_core");
+        st.tcx_cfg.tcx_offset = case.i16("tcx_offset");
+        st.tcx_cfg.tcx_coded_lines = case.i16("coded_lines");
+        st.tcx_cfg.lfac_next = case.i16("lfac_next");
+        st.total_brate = case.i32("brate");
+        st.rf_mode = case.i16("rf_mode");
+        st.bwidth = case.i16("bwidth");
+        st.tcxltp = case.i16("tcxltp") as i8;
+        st.tcxltp_gain = case.i16("tcxltp_gain");
+        st.tcx_lpc_shaped_ari = case.i16("ari");
+        st.noise_tilt_factor = case.i16("tilt");
+        let l_spec = case.i16("l_spec");
+        let mut spectrum = vec![0i32; 1200];
+        let before = case.i32s("spectrum");
+        spectrum[..before.len()].copy_from_slice(&before);
+        let (mut gainlpc, mut gainlpc_e) = (vec![0i16; 64], vec![0i16; 64]);
+        shape_spectrum(
+            &mut st,
+            &case.i16s("a"),
+            &mut gainlpc,
+            &mut gainlpc_e,
+            case.i16("l_frame"),
+            l_spec,
+            &mut spectrum,
+            case.i16("pf_use_tns") as i8,
+        )
+        .expect("ShapeSpectrum");
+        same(case, "gainlpc", &gainlpc, &case.out_i16s("gainlpc"));
+        same(case, "gainlpc_e", &gainlpc_e, &case.out_i16s("gainlpc_e"));
+        spectrum.truncate(l_spec as usize);
+        same(case, "spectrum", &spectrum, &case.out_i32s("spectrum"));
+        same(case, "tilt", &st.noise_tilt_factor, &case.out_i16("tilt"));
+    });
 }

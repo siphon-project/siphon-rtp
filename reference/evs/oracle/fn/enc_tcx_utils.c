@@ -305,6 +305,59 @@ static void case_mdct_classifier(void)
     free(st);
 }
 
+static void case_shape_spectrum(void)
+{
+    Encoder_State_fx *st = calloc(1, sizeof(Encoder_State_fx));
+    Word32 spectrum[1200];
+    Word16 a[M + 1], gainlpc[FDNS_NPTS], gainlpc_e[FDNS_NPTS];
+    static const int frames[] = {256, 320};
+    static const Word32 rates[] = {13200, 13200, 9600, 9600, 16400, 7200, 24400};
+    int l_frame = frames[next_random() & 1];
+    int selector = random_range(0, 2);
+    int l_spec = selector == 0 ? l_frame : selector == 1 ? 400 : 640;
+    int low_scale = random_range(12, 26);
+    int inject = next_random() % 4 != 0;
+    Word32 low_max = 0;
+    Word16 pf_use_tns = (Word16)(next_random() & 1);
+    memset(spectrum, 0, sizeof(spectrum));
+    memset(gainlpc, 0, sizeof(gainlpc)); memset(gainlpc_e, 0, sizeof(gainlpc_e));
+    Carry = 0;
+    a[0] = 4096;
+    for (int i = 1; i <= M; i++) a[i] = (Word16)random_range(-700, 700);
+    st->gamma = (Word16)((next_random() & 1) ? 32440 : random_range(20000, 32767));
+    st->enableTcxLpc = (Word8)(next_random() & 1);
+    st->last_core_fx = (Word16)(next_random() & 1);
+    /* the encoder's values: the window delay / 2 and the transition length lfacNext = offset - L_frame / 4 */
+    st->tcx_cfg.tcx_offset = (Word16)(l_frame == 256 ? 40 : 50);
+    st->tcx_cfg.tcx_coded_lines = (Word16)l_spec;
+    st->tcx_cfg.lfacNext = (Word16)(st->tcx_cfg.tcx_offset - l_frame / 4);
+    st->total_brate_fx = rates[next_random() % 7];
+    st->rf_mode = (Word16)(random_range(0, 5) == 0);
+    st->bwidth_fx = (Word16)((next_random() & 1) ? SWB : random_range(0, 3));
+    st->tcxonly = 0; st->tcxltp = (Word8)(next_random() & 1); st->tcxltp_gain = (Word16)random_range(0, 20000);
+    st->tcx_lpc_shaped_ari = (Word16)(random_range(0, 3) == 0);
+    st->noiseTiltFactor = (Word16)random_range(0, 32767);
+    for (int i = 0; i < l_spec; i++) {
+        Word32 mag = (Word32)random_range(1, 1 << 12) << (low_scale - 12 + (i >= l_frame ? random_range(-6, -2) : 0));
+        spectrum[i] = (next_random() & 1) ? mag : -mag;
+        if (i < l_frame && (mag < 0 ? -mag : mag) > low_max) low_max = mag < 0 ? -mag : mag;
+    }
+    if (inject && l_spec > l_frame) {
+        int pos = random_range(l_frame, l_spec - 1);
+        long long peak = (long long)low_max * random_range(4, 60);
+        spectrum[pos] = (Word32)(peak > 0x3fffffff ? 0x3fffffff : peak);
+    }
+    put1("l_frame", l_frame); put1("l_spec", l_spec); put16("a", a, M + 1); put1("gamma", st->gamma); put1("enable_tcx_lpc", st->enableTcxLpc);
+    put1("last_core", st->last_core_fx); put1("tcx_offset", st->tcx_cfg.tcx_offset); put1("coded_lines", st->tcx_cfg.tcx_coded_lines);
+    put1("lfac_next", st->tcx_cfg.lfacNext); put1("brate", st->total_brate_fx); put1("rf_mode", st->rf_mode); put1("bwidth", st->bwidth_fx);
+    put1("tcxltp", st->tcxltp); put1("tcxltp_gain", st->tcxltp_gain); put1("ari", st->tcx_lpc_shaped_ari); put1("tilt", st->noiseTiltFactor);
+    put1("pf_use_tns", pf_use_tns); put32("spectrum", spectrum, l_spec);
+    ShapeSpectrum(&st->tcx_cfg, a, gainlpc, gainlpc_e, (Word16)l_frame, (Word16)l_spec, spectrum, (Word8)pf_use_tns, st);
+    arrow(); put16("gainlpc", gainlpc, FDNS_NPTS); put16("gainlpc_e", gainlpc_e, FDNS_NPTS); put32("spectrum", spectrum, l_spec);
+    put1("tilt", st->noiseTiltFactor); put1("carry", Carry); end_line();
+    free(st);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 5 || strcmp(argv[1], "corpus")) { fprintf(stderr, "usage: corpus FUNCTION COUNT SEED\n"); return 2; }
@@ -323,6 +376,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[2], "res_q_spec")) case_res_q_spec();
         else if (!strcmp(argv[2], "ari_res_q_spec")) case_ari_res_q_spec();
         else if (!strcmp(argv[2], "hb_autocorr")) case_hb_autocorr();
+        else if (!strcmp(argv[2], "shape_spectrum")) case_shape_spectrum();
         else if (!strcmp(argv[2], "mdct_classifier")) case_mdct_classifier();
         else { fprintf(stderr, "unknown function %s\n", argv[2]); return 2; }
     }
