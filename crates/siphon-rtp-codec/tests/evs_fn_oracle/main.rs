@@ -71,6 +71,7 @@ mod enc_lsf_mslvq;
 mod enc_params_bit_map;
 mod enc_rom;
 mod enc_state_dump;
+mod enc_tcx;
 mod enc_tcx_arith;
 mod enc_tcx_com;
 mod enc_tcx_utils;

@@ -245,6 +245,66 @@ static void case_ari_res_q_spec(void)
     arrow(); put1("ret", ret); put32("x_q", x_q, l_frame); put16("prm", prm, bits > NPRM_RESQ ? bits : NPRM_RESQ); end_line();
 }
 
+
+static void case_hb_autocorr(void)
+{
+    TCX_config cfg;
+    static Word16 speech[2400];
+    Word32 r[20];
+    int l_frame = (next_random() & 1) ? 256 : 320;
+    Word16 fscale = (Word16)(l_frame == 256 ? 512 : 640);
+    static const Word16 lefts[] = {-2, 0, 2, 3}, rights[] = {0, 2, 3};
+    Word16 left = lefts[next_random() % 4], right = rights[next_random() % 3], m = (Word16)random_range(1, 16);
+    int magnitude = 1 << random_range(4, 15);
+    memset(&cfg, 0, sizeof(cfg));
+    init_TCX_config(&cfg, (Word16)l_frame, fscale, (Word16)l_frame, fscale);
+    cfg.tcx_offset = shr(cfg.tcx_mdct_window_delay, 1);
+    cfg.tcx_offsetFB = shr(cfg.tcx_mdct_window_delayFB, 1);
+    if (magnitude > 32767) magnitude = 32767;
+    random_signal(speech, 2400, magnitude);
+    if (next_random() % 5 == 0) for (int i = 0; i < 2400; i++) speech[i] = (Word16)((next_random() & 1) ? 32767 : -32768);
+    memset(r, 0, sizeof(r));
+    put1("l_frame", l_frame); put1("fscale", fscale); put1("left", left); put1("right", right); put1("m", m);
+    put16("speech", speech, 2400);
+    HBAutocorrelation(&cfg, left, right, speech + 700, (Word16)l_frame, r, m);
+    arrow(); put32("r", r, m + 1); end_line();
+}
+
+static void case_mdct_classifier(void)
+{
+    Encoder_State_fx *st = calloc(1, sizeof(Encoder_State_fx));
+    Word16 y[256];
+    Word32 ener[64];
+    Word16 vad = (Word16)(next_random() & 1), exp = (Word16)random_range(-25, 0);
+    static const Word32 rates[] = {32000, 24400, 13200};
+    static const Word16 cores[] = {1, 3, 0, 1, 3};
+    int style = random_range(0, 2);
+    st->total_brate_fx = rates[next_random() % 3];
+    st->clas_sec_old_fx = (Word16)random_range(0, 3 << 13);
+    st->clas_final_old_fx = cores[next_random() % 5];
+    st->last_gain1 = (Word32)random_range(0, 1 << 24) << random_range(0, 6);
+    st->last_gain2 = (Word32)random_range(0, 1 << 24) << random_range(0, 6);
+    st->last_enerBuffer_exp = (Word16)random_range(-25, 0);
+    st->mdct_sw_enable = (Word16)random_range(1, 2);
+    st->flag_noisy_speech_snr = (Word8)(next_random() & 1);
+    for (int i = 0; i < 256; i++) {
+        if (style == 0) y[i] = (Word16)random_range(-20000, 20000);
+        else if (style == 1) y[i] = (Word16)(i % random_range(4, 12) == 0 ? random_range(-30000, 30000) : random_range(-500, 500));
+        else y[i] = (Word16)(random_range(0, 7) == 0 ? random_range(-30000, 30000) : random_range(-60, 60));
+    }
+    for (int i = 0; i < 64; i++) ener[i] = (Word32)random_range(0, 1 << 20) << random_range(0, 8);
+    if (next_random() & 1) for (int i = 0; i < 64; i++) ener[i] = ener[i] / (1 + (i % 7));
+    put1("brate", st->total_brate_fx); put1("clas_sec_old", st->clas_sec_old_fx); put1("clas_final_old", st->clas_final_old_fx);
+    put1("last_gain1", st->last_gain1); put1("last_gain2", st->last_gain2); put1("last_exp", st->last_enerBuffer_exp);
+    put1("sw", st->mdct_sw_enable); put1("noisy", st->flag_noisy_speech_snr); put1("vad", vad); put1("exp", exp);
+    put16("y", y, 256); put32("ener", ener, 64);
+    Word16 clas = mdct_classifier_fx(y, st, vad, ener, exp);
+    arrow(); put1("clas", clas); put1("clas_sec_old", st->clas_sec_old_fx); put1("clas_final_old", st->clas_final_old_fx);
+    put1("last_gain1", st->last_gain1); put1("last_gain2", st->last_gain2); put1("last_exp", st->last_enerBuffer_exp);
+    end_line();
+    free(st);
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 5 || strcmp(argv[1], "corpus")) { fprintf(stderr, "usage: corpus FUNCTION COUNT SEED\n"); return 2; }
@@ -262,6 +322,8 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[2], "res_q_gain")) case_res_q_gain();
         else if (!strcmp(argv[2], "res_q_spec")) case_res_q_spec();
         else if (!strcmp(argv[2], "ari_res_q_spec")) case_ari_res_q_spec();
+        else if (!strcmp(argv[2], "hb_autocorr")) case_hb_autocorr();
+        else if (!strcmp(argv[2], "mdct_classifier")) case_mdct_classifier();
         else { fprintf(stderr, "unknown function %s\n", argv[2]); return 2; }
     }
     return 0;

@@ -5,10 +5,15 @@
 //! `QuantizeSpectrum` feeds them, so every chain stays consistent.
 
 use siphon_rtp_codec::evs::com::ari_hm::{configure_context_hm, ContextHmConfig};
+use siphon_rtp_codec::evs::com::tcx_utils::init_tcx_config;
+use siphon_rtp_codec::evs::dec::state::TcxConfig;
+use siphon_rtp_codec::evs::enc::cod_tcx::hb_autocorrelation;
+use siphon_rtp_codec::evs::enc::mdct_classifier::mdct_classifier;
+use siphon_rtp_codec::evs::enc::state::EncoderState;
 use siphon_rtp_codec::evs::enc::tcx_utils_enc::{
-    attenuate_nb_spectrum, compute_spectrum_noise_measure, detect_lowpass_fac, quantize_gain,
-    psych_adapt_low_freq_emph, sq_gain, tcx_ari_res_q_spec, tcx_noise_factor, tcx_res_q_gain,
-    tcx_res_q_spec, tcx_scalar_quantization, tcx_scalar_quantization_rateloop,
+    attenuate_nb_spectrum, compute_spectrum_noise_measure, detect_lowpass_fac,
+    psych_adapt_low_freq_emph, quantize_gain, sq_gain, tcx_ari_res_q_spec, tcx_noise_factor,
+    tcx_res_q_gain, tcx_res_q_spec, tcx_scalar_quantization, tcx_scalar_quantization_rateloop,
 };
 
 use crate::common::{corpus_sized, mismatch, Case};
@@ -175,7 +180,10 @@ fn the_quantizer_rate_loop_matches_the_reference() {
         same(case, "xq", &xq, &case.out_i16s("xq"));
         tally[case.i16("opt") as usize] += 1;
     });
-    assert!(tally.iter().all(|&n| n > 100) || tally == [0; 3], "{tally:?}");
+    assert!(
+        tally.iter().all(|&n| n > 100) || tally == [0; 3],
+        "{tally:?}"
+    );
 }
 
 #[test]
@@ -286,4 +294,97 @@ fn the_arithmetic_coder_residual_quantization_matches_the_reference() {
         prm.truncate(case.out_i16s("prm").len());
         same(case, "prm", &prm, &case.out_i16s("prm"));
     });
+}
+
+#[test]
+fn hb_autocorrelation_matches_the_reference_including_the_overflow_rescaling() {
+    let mut rescaled = 0;
+    each("hb_autocorr", |case| {
+        let l_frame = case.i16("l_frame");
+        let mut cfg = TcxConfig::zeroed();
+        init_tcx_config(
+            &mut cfg,
+            l_frame,
+            case.i16("fscale"),
+            l_frame,
+            case.i16("fscale"),
+        );
+        cfg.tcx_offset = cfg.tcx_mdct_window_delay >> 1;
+        cfg.tcx_offset_fb = cfg.tcx_mdct_window_delay_fb >> 1;
+        let m = case.i16("m");
+        let mut r = vec![0i32; 20];
+        hb_autocorrelation(
+            &cfg,
+            case.i16("left"),
+            case.i16("right"),
+            &case.i16s("speech"),
+            700,
+            l_frame,
+            &mut r,
+            m,
+        );
+        r.truncate(m as usize + 1);
+        same(case, "r", &r, &case.out_i32s("r"));
+        rescaled += usize::from(case.i16s("speech").iter().any(|&v| v == 32767));
+    });
+    let _ = rescaled;
+}
+
+#[test]
+fn the_mdct_classifier_matches_the_reference() {
+    let mut classes = [0usize; 4];
+    each("mdct_classifier", |case| {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.total_brate = case.i32("brate");
+        st.clas_sec_old = case.i16("clas_sec_old");
+        st.clas_final_old = case.i16("clas_final_old");
+        st.last_gain1 = case.i32("last_gain1");
+        st.last_gain2 = case.i32("last_gain2");
+        st.last_ener_buffer_exp = case.i16("last_exp");
+        st.mdct_sw_enable = case.i16("sw");
+        st.flag_noisy_speech_snr = case.i16("noisy") as i8;
+        let clas = mdct_classifier(
+            &case.i16s("y"),
+            &mut st,
+            case.i16("vad"),
+            &case.i32s("ener"),
+            case.i16("exp"),
+        );
+        same(case, "clas", &clas, &case.out_i16("clas"));
+        same(
+            case,
+            "clas_sec_old",
+            &st.clas_sec_old,
+            &case.out_i16("clas_sec_old"),
+        );
+        same(
+            case,
+            "clas_final_old",
+            &st.clas_final_old,
+            &case.out_i16("clas_final_old"),
+        );
+        same(
+            case,
+            "last_gain1",
+            &st.last_gain1,
+            &case.out_i32("last_gain1"),
+        );
+        same(
+            case,
+            "last_gain2",
+            &st.last_gain2,
+            &case.out_i32("last_gain2"),
+        );
+        same(
+            case,
+            "last_exp",
+            &st.last_ener_buffer_exp,
+            &case.out_i16("last_exp"),
+        );
+        classes[clas as usize] += 1;
+    });
+    assert!(
+        classes[1] == 0 && classes[3] == 0 || classes[1] > 50 && classes[3] > 50,
+        "{classes:?}"
+    );
 }
