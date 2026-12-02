@@ -65,18 +65,28 @@ void __real_dtx_hangover_control_fx(Encoder_State_fx *st_fx, const Word16 lsp_ne
  * itself, the CNG energy at which the flag flips (the two edges of the energy band that ends the
  * hangover) and records the two states either side of each edge: a change of one step of the
  * energy comparison moves an edge, which a drawn state would only notice by luck. */
-static Word16 hangover_flag_at(Encoder_State_fx *st_fx, const Encoder_State_fx *snapshot, const Word16 *lsp, Word32 lp_ener)
+static Word16 clamp16(int value);
+
+/* One variable of the decision, moved from the drawn state: mode 0 the CNG energy, mode 1 every CNG
+ * LSP by `value`, mode 2 only LSP `element`. */
+static void hangover_apply(Encoder_State_fx *st_fx, const Encoder_State_fx *snapshot, int mode, int element, Word32 value)
 {
     memcpy(st_fx, snapshot, sizeof(Encoder_State_fx));
-    st_fx->lp_ener_fx = lp_ener;
+    if (mode == 0) st_fx->lp_ener_fx = value;
+    else if (mode == 1) for (int i = 0; i < M; i++) st_fx->lspCNG_fx[i] = clamp16(snapshot->lspCNG_fx[i] + (int)value);
+    else st_fx->lspCNG_fx[element] = clamp16(snapshot->lspCNG_fx[element] + (int)value);
+}
+
+static Word16 hangover_flag_at(Encoder_State_fx *st_fx, const Encoder_State_fx *snapshot, const Word16 *lsp, int mode, int element, Word32 value)
+{
+    hangover_apply(st_fx, snapshot, mode, element, value);
     __real_dtx_hangover_control_fx(st_fx, lsp);
     return st_fx->hangover_terminate_flag_fx;
 }
 
-static void hangover_emit(Encoder_State_fx *st_fx, const Encoder_State_fx *snapshot, const Word16 *lsp, Word32 lp_ener)
+static void hangover_emit(Encoder_State_fx *st_fx, const Encoder_State_fx *snapshot, const Word16 *lsp, int mode, int element, Word32 value)
 {
-    memcpy(st_fx, snapshot, sizeof(Encoder_State_fx));
-    st_fx->lp_ener_fx = lp_ener;
+    hangover_apply(st_fx, snapshot, mode, element, value);
     out_begin();
     rd_record_cldfb(st_fx);
     put16("lsp_new", lsp, M);
@@ -89,6 +99,30 @@ static void hangover_emit(Encoder_State_fx *st_fx, const Encoder_State_fx *snaps
     end_line();
     out_end();
     finished();
+}
+
+/* Scan the values `first`, `first + step`, ... (`factor` > 0: first * factor^n instead), bisect every
+ * change of the flag down to adjacent values and record both sides. */
+static void hangover_edges(Encoder_State_fx *st_fx, const Encoder_State_fx *snapshot, const Word16 *lsp, int mode, int element, double first, double step, int count)
+{
+    Word32 grid_previous = 0;
+    Word16 flag_previous = 0;
+    for (int n = 0; n < count; n++) {
+        Word32 value = (Word32)(mode == 0 ? first * pow(step, n) : first + step * n);
+        if (mode == 0 && value < 1) value = 1;
+        Word16 flag = hangover_flag_at(st_fx, snapshot, lsp, mode, element, value);
+        if (n > 0 && flag != flag_previous && value != grid_previous) {
+            Word32 low = grid_previous, high = value;
+            while (high - low > 1 || low - high > 1) {
+                Word32 middle = low + (high - low) / 2;
+                if (hangover_flag_at(st_fx, snapshot, lsp, mode, element, middle) == flag_previous) low = middle; else high = middle;
+            }
+            hangover_emit(st_fx, snapshot, lsp, mode, element, low);
+            hangover_emit(st_fx, snapshot, lsp, mode, element, high);
+        }
+        flag_previous = flag;
+        grid_previous = value;
+    }
 }
 
 static Word16 clamp16(int value) { return (Word16)(value > 32767 ? 32767 : (value < -32768 ? -32768 : value)); }
@@ -129,33 +163,15 @@ static void hangover_synth(Encoder_State_fx *st_fx, const Word16 lsp_new_fx[M])
     memcpy(snapshot, st_fx, sizeof(Encoder_State_fx));
 
     /* the drawn state itself */
-    hangover_emit(st_fx, snapshot, lsp_frame, snapshot->lp_ener_fx);
+    hangover_emit(st_fx, snapshot, lsp_frame, 0, 0, snapshot->lp_ener_fx);
 
-    /* the edges of the energy band: scan a grid of CNG energies around the frame's, bisect every
-     * change of the flag down to adjacent energies and record both sides */
+    /* the edges: the CNG energy against the frame's (a grid of 5% steps from a fifth to five times
+     * the current frame's), all CNG LSPs together, and one CNG LSP alone */
     {
         Word32 center = snapshot->ho_ener_circ_fx[snapshot->ho_circ_ptr_fx];
-        Word32 previous = 0, grid_previous = 0;
-        Word16 flag_previous = 0;
-        int steps = 0;
-        for (double factor = 0.2; factor < 5.0 && steps < 80; factor *= 1.06, steps++) {
-            Word32 energy = (Word32)((double)(center > 0 ? center : 1) * factor);
-            Word16 flag = hangover_flag_at(st_fx, snapshot, lsp_frame, energy);
-            if (steps > 0 && flag != flag_previous) {
-                Word32 low = grid_previous, high = energy;
-                Word16 flag_low = flag_previous;
-                while (high - low > 1) {
-                    Word32 middle = low + (high - low) / 2;
-                    if (hangover_flag_at(st_fx, snapshot, lsp_frame, middle) == flag_low) low = middle; else high = middle;
-                }
-                hangover_emit(st_fx, snapshot, lsp_frame, low);
-                hangover_emit(st_fx, snapshot, lsp_frame, high);
-            }
-            flag_previous = flag;
-            grid_previous = energy;
-            previous = energy;
-        }
-        (void)previous;
+        hangover_edges(st_fx, snapshot, lsp_frame, 0, 0, (double)(center > 0 ? center : 1) * 0.2, 1.06, 56);
+        hangover_edges(st_fx, snapshot, lsp_frame, 1, 0, -2000.0, 100.0, 41);
+        hangover_edges(st_fx, snapshot, lsp_frame, 2, (int)(next_random() % M), 0.0, 100.0, 60);
     }
     memcpy(st_fx, backup, sizeof(Encoder_State_fx));
 }
