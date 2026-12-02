@@ -1,10 +1,23 @@
-//! TS 26.442 `lib_enc/qlpc_stoch.c`: the LSF weighting of the quantiser (TS 26.445 §5.2.2.1.1).
+//! TS 26.442 `lib_enc/qlpc_stoch.c`: the LPC quantiser front end (`lpc_quantization`) and the LSF
+//! weighting of the quantiser (TS 26.445 §5.2.2.1.1).
 
 use crate::evs::basop::mult_32_16;
-use crate::evs::cnst::{L_FFT, M};
+use crate::evs::cnst::{
+    ENDLSF_NBITS, GENERIC, INT_FS_16K, LSF_GAP_MID_FX, L_FFT, M, SID_2K40, STAB_FAC_LIMIT_FX,
+    UNVOICED, VOICED,
+};
 use crate::evs::com::basop_util::{basop_util_add_mant_exp, inv16};
 use crate::evs::com::log2::log2_norm_lc;
+use crate::evs::com::lsf_msvq_ma::midlsf_dec;
+use crate::evs::com::lsf_tools::{
+    e_lpc_lsf_lsp_conversion, lsf2lsp, lsf_stab, lsp2lsf, reorder_lsf,
+};
 use crate::evs::com::math_op::isqrt_lc;
+use crate::evs::enc::fec_enc::fec_lsf_estim_enc;
+use crate::evs::enc::gp_clip::gp_clip_test_lsf;
+use crate::evs::enc::lsf_enc::{lsf_end_enc, LsfQuantizerMemory, Mode2Output, MODE2_PARAMETERS};
+use crate::evs::enc::lsf_msvq_ma_enc::midlsf_enc;
+use crate::evs::enc::state::EncoderState;
 use crate::evs::rom::{
     FREQ_WEIGHT_COM_FX, FREQ_WEIGHT_UV_FX, INVINTTABLE, LSF_UNIFIED_FIT_MODEL_NB,
     LSF_UNIFIED_FIT_MODEL_WB, LSF_UNIFIED_FIT_MODEL_WBHB,
@@ -14,7 +27,191 @@ use crate::itu::basic_ops::{
     norm_l, norm_s, round_word, shl, shr, sub,
 };
 use crate::itu::oper_32b::mpy_32_16;
-use crate::itu::stl2009::l_mult0;
+use crate::itu::stl2009::{l_mac0, l_mult0};
+use crate::CodecError;
+
+/// `lpc_quantization`: quantise the LSPs `lsp` (Q15) of the frame end and, with the mid-frame LPC,
+/// the mid-frame vector `lspmid` into the quantised `lsp_q`, `lsf_q` (x2.56) and `lspmid_q`, with
+/// the indices in `param_lpc` (`bits_param_lpc` bits each, `no_param_lpc` of them, plus the
+/// mid-frame index) and `seed_acelp` the pseudo-random seed derived from them.
+///
+/// `lpc_quantization` selects the quantiser: 1 is the low-rate multi-stage one (`lsf_end_enc`);
+/// 0 is the variable-rate algebraic one (`qlpc_avq`), which the 13.2 kbit/s vectors do not run and
+/// which is not ported, so that value returns [`CodecError::Unsupported`] before anything is
+/// touched.
+///
+/// The reference's `lsfold_q`, `clip_var`, `mem_MA`, `mem_AR`, `seed_acelp`, `Bin_Ener` and
+/// `Bin_Ener_old` arguments are, at all three callers, the state's own `lsf_old`, `clip_var`,
+/// `mem_MA`, `mem_AR`, `seed_acelp`, `Bin_E` and `Bin_E_old`, so they are read from `st`.
+/// `lspq_ind` is the optional unquantised-prediction LSP output (NULL in the TCX10 caller).
+pub fn lpc_quantization(
+    st: &mut EncoderState,
+    _core: i16,
+    lpc_quantization: i16,
+    lsp: &[i16],
+    lspmid: &[i16],
+    lsp_q: &mut [i16],
+    lsf_q: &mut [i16],
+    lspmid_q: &mut [i16],
+    lspq_ind: Option<&mut [i16]>,
+    narrow_band: i8,
+    coder_type: i16,
+    acelp_mid_lpc: i8,
+    param_lpc: &mut [i16; MODE2_PARAMETERS],
+    nbits_lpc: &mut i16,
+    bits_param_lpc: &mut [i16; MODE2_PARAMETERS],
+    no_param_lpc: &mut i16,
+    q_ener: i16,
+) -> Result<(), CodecError> {
+    match lpc_quantization {
+        0 => return Err(CodecError::Unsupported("qlpc_avq (lib_enc/qlpc_avq.c)")),
+        1 => {}
+        _ => return Err(CodecError::Malformed("LPC quantizer not supported")),
+    }
+    let mut lsfmid_q = [0i16; M as usize];
+    let mut lsf = [0i16; M as usize];
+    let mut lsfmid = [0i16; M as usize];
+    let mut fec_lsf = [0i16; M as usize];
+    let mut nb_indices: i16;
+    let sr_core = st.sr_core;
+    let lsfold_q = st.lsf_old;
+
+    // Low-rate LPC quantizer
+    lsp2lsf(lsp, &mut lsf, M, i32::from(extract_l(sr_core)));
+
+    gp_clip_test_lsf(&lsf, &mut st.clip_var, M);
+
+    let mut force_sf: i16 = 0;
+    // Force safety net when possible in case of transitions
+    if st.tc_cnt >= 1
+        || l_sub(st.last_core_brate, SID_2K40.into()) <= 0
+        || st.next_force_safety_net == 1
+    {
+        force_sf = 1;
+        st.next_force_safety_net = 0;
+    }
+
+    if sub(st.next_force_safety_net, 1) == 0 && sub(st.opt_rf_on, 1) == 0 {
+        force_sf = 1;
+        st.next_force_safety_net = 0;
+    }
+
+    // The memories and the state's own bin energies are taken out of `st` for the call and put
+    // back after it, as the reference's pointers into `st` alias them.
+    let (mut mem_ar, mut mem_ma) = (st.mem_ar, st.mem_ma);
+    let (mut streaklimit, mut pstreaklen) = (st.streaklimit, st.pstreaklen);
+    let bin_e = st.bin_e;
+    let (bwidth, core_brate) = (st.bwidth, st.core_brate);
+    let coder_type_for_lsf =
+        if l_sub(sr_core, INT_FS_16K.into()) == 0 && sub(coder_type, UNVOICED) == 0 {
+            GENERIC
+        } else {
+            coder_type
+        };
+    lsf_end_enc(
+        st,
+        &lsf,
+        lsf_q,
+        &mut LsfQuantizerMemory {
+            mem_ar: &mut mem_ar,
+            mem_ma: &mut mem_ma,
+            streaklimit: &mut streaklimit,
+            pstreaklen: &mut pstreaklen,
+        },
+        ENDLSF_NBITS,
+        coder_type_for_lsf,
+        bwidth,
+        &bin_e,
+        q_ener,
+        sr_core,
+        core_brate,
+        force_sf,
+        0,
+        Some(Mode2Output {
+            lpc_param: param_lpc,
+            no_indices: no_param_lpc,
+            bits_param_lpc,
+        }),
+        coder_type_for_lsf,
+    );
+    st.mem_ar = mem_ar;
+    st.mem_ma = mem_ma;
+    st.streaklimit = streaklimit;
+    st.pstreaklen = pstreaklen;
+
+    nb_indices = *no_param_lpc;
+
+    fec_lsf_estim_enc(st, st.l_frame, &mut fec_lsf);
+
+    // FEC - calculate LSF stability
+    let stab = lsf_stab(lsf_q, &fec_lsf, 0, st.l_frame); // Q15
+
+    if sub(stab, add(STAB_FAC_LIMIT_FX, 6553)) < 0 // 0.2 in Q15
+        && (sub(coder_type, VOICED) == 0 || sub(coder_type, GENERIC) == 0)
+        && sub(st.opt_rf_on, 1) == 0
+    {
+        st.next_force_safety_net = 1;
+    }
+
+    lsf2lsp(lsf_q, lsp_q, M, sr_core);
+
+    *nbits_lpc = ENDLSF_NBITS;
+
+    if let Some(lspq_ind) = lspq_ind {
+        e_lpc_lsf_lsp_conversion(lsf_q, lspq_ind, M);
+    }
+
+    st.seed_acelp = 0;
+    // A SID frame leaves `no_param_lpc` unset in the reference (its CNG quantiser writes to the
+    // bitstream list), which then reads past `param_lpc`; the callers never quantise one here.
+    for i in (0..nb_indices).rev() {
+        let parameter = param_lpc.get(i as usize).copied().unwrap_or(0);
+        st.seed_acelp = extract_l(l_mac0(
+            l_mac0(13849, shr(st.seed_acelp, 1), 31821),
+            parameter,
+            31821,
+        ));
+    }
+
+    // Mid-frame LPC quantization
+    if acelp_mid_lpc != 0 {
+        if st.rate_switching_reset == 0 {
+            lsp2lsf(lspmid, &mut lsfmid, M, i32::from(extract_l(sr_core)));
+
+            let mut lsfmid_idx: i16 = 0;
+            midlsf_enc(
+                &lsfold_q,
+                lsf_q,
+                &lsfmid,
+                &mut lsfmid_idx,
+                M,
+                &st.bin_e_old,
+                q_ener,
+                narrow_band,
+                sr_core,
+                coder_type,
+            );
+            param_lpc[nb_indices as usize] = lsfmid_idx;
+            nb_indices += 1;
+            midlsf_dec(
+                &lsfold_q,
+                lsf_q,
+                lsfmid_idx,
+                &mut lsfmid_q,
+                coder_type,
+                None,
+                0,
+                1,
+            );
+
+            reorder_lsf(&mut lsfmid_q, LSF_GAP_MID_FX, M, sr_core);
+            lsf2lsp(&lsfmid_q, lspmid_q, M, sr_core);
+        } else {
+            param_lpc[nb_indices as usize] = 0;
+        }
+    }
+    Ok(())
+}
 
 const MIN_LOG_FX: i32 = 0;
 /// -60.0 in Q8.
