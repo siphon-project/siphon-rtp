@@ -7,8 +7,8 @@
 //! `input_frame`, `signal_in` (always `st->input`) and `old_exc` (always `st->LPDmem.old_exc`) are
 //! read from the state.
 //!
-//! Branches that reach a function no bundle has ported yet (MODE2 / TCX, channel-aware mode,
-//! SC-VBR, the MDCT core selectors, the FD-CNG first-SID adjustment) return
+//! Branches that reach a function no bundle has ported yet (native MODE2, channel-aware mode,
+//! SC-VBR, the FD-CNG first-SID adjustment) return
 //! `CodecError::Unsupported` naming it. [`unsupported_configuration`] refuses those frames before
 //! the state is touched (the checks look at the configuration the reference would act on); the
 //! call sites of the missing functions return the same error if a frame ever gets that far.
@@ -20,13 +20,13 @@ mod pitch;
 mod resample;
 
 use crate::evs::cnst::{
-    ACELP_13K20, ACELP_24K40, ACELP_32K, L_EXC_MEM, L_FRAME, L_FRAME16K, L_FRAME48K, L_INP,
-    L_INP_12K8, L_INP_MEM, L_WSP, M, MODE1, MODE2, NB_BANDS, NB_SUBFR16K, VOIC_BINS,
+    ACELP_24K40, L_EXC_MEM, L_FRAME, L_FRAME16K, L_FRAME48K, L_INP, L_INP_12K8, L_INP_MEM, L_WSP,
+    M, MODE1, MODE2, NB_BANDS, NB_SUBFR16K, VOIC_BINS,
 };
 use crate::evs::com::cldfb::CLDFB_ROW;
 use crate::evs::dec::state::CldfbScaleFactor;
 use crate::evs::enc::state::EncoderState;
-use crate::itu::basic_ops::{l_sub, sub};
+use crate::itu::basic_ops::sub;
 use crate::CodecError;
 
 /// `CLDFB_NO_COL_MAX x CLDFB_NO_CHANNELS_MAX` subband buffer.
@@ -209,6 +209,8 @@ pub(crate) struct Work {
     /// `stab_fac`, read by `core_acelp_tcx20_switching` (MODE2, not ported).
     #[allow(dead_code)]
     stab_fac: i16,
+    /// `currFlatness`: the average temporal flatness of the TCX transient detector.
+    curr_flatness: i16,
 }
 
 impl Work {
@@ -262,6 +264,7 @@ impl Work {
             sp_aud_decision0: 0,
             last_core_orig: 0,
             stab_fac: 0,
+            curr_flatness: 0,
         }
     }
 }
@@ -277,36 +280,29 @@ pub(crate) fn unported_value(function: &'static str) -> Result<i16, CodecError> 
     Err(CodecError::Unsupported(function))
 }
 
-const NEEDS_SET_MODE_INDEX: &str =
-    "pre_proc_fx in MODE2 or with channel-aware mode needs SetModeIndex, core_acelp_tcx20_switching, mdct_classifier_fx and MDCT_selector, which are not ported";
+const NEEDS_MODE2: &str =
+    "pre_proc_fx in native MODE2 or with channel-aware mode needs the MODE2 core decision (the TCX SNR estimate of core_acelp_tcx20_switching) and the channel-aware configuration";
 const NEEDS_ADJUST_FIRST_SID: &str =
     "pre_proc_fx with DTX needs AdjustFirstSID (lib_enc/fd_cng_enc.c), which is not ported";
 const NEEDS_SET_PPP_MODE: &str =
     "pre_proc_fx with SC-VBR needs set_ppp_mode_fx (lib_enc/ppp_enc_fx.c), which is not ported";
-const NEEDS_MDCT_SELECTORS: &str =
-    "pre_proc_fx at 13.2 and 32 kbit/s needs MDCT_selector and mdct_classifier_fx, which are not ported";
 
 /// `Ok` when every branch `pre_proc_fx` can take for the configuration in `st` is ported; the
 /// error names the first missing reference function. Reads the state only.
 ///
-/// What it covers, by the configuration the reference tests: MODE2 and channel-aware mode
-/// (`SetModeIndex`, `core_acelp_tcx20_switching`, the TCX20 switch), SC-VBR (`set_ppp_mode_fx`),
-/// DTX with the FD-CNG instance (`AdjustFirstSID`), and the two bit rates at which the HQ core
-/// decision runs `MDCT_selector` (13.2 kbit/s) or `mdct_classifier_fx` (32 kbit/s).
+/// What it covers, by the configuration the reference tests: native MODE2 and channel-aware mode
+/// (the TCX SNR decision of `core_acelp_tcx20_switching`), SC-VBR (`set_ppp_mode_fx`) and DTX with
+/// the FD-CNG instance (`AdjustFirstSID`). The MODE1 switch to TCX20 (`SetModeIndex`,
+/// `MDCT_selector`, `mdct_classifier_fx`, the forced TCX20 core) is ported.
 pub fn unsupported_configuration(st: &EncoderState) -> Result<(), CodecError> {
     if sub(st.codec_mode, MODE2) == 0 || st.opt_rf_on != 0 {
-        return Err(CodecError::Unsupported(NEEDS_SET_MODE_INDEX));
+        return Err(CodecError::Unsupported(NEEDS_MODE2));
     }
     if st.opt_dtx_on != 0 && st.h_fd_cng_enc.is_some() {
         return Err(CodecError::Unsupported(NEEDS_ADJUST_FIRST_SID));
     }
     if st.opt_sc_vbr != 0 {
         return Err(CodecError::Unsupported(NEEDS_SET_PPP_MODE));
-    }
-    if l_sub(st.total_brate, i32::from(ACELP_13K20)) == 0
-        || l_sub(st.total_brate, i32::from(ACELP_32K)) == 0
-    {
-        return Err(CodecError::Unsupported(NEEDS_MDCT_SELECTORS));
     }
     Ok(())
 }

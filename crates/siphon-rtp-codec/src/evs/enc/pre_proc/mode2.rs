@@ -1,9 +1,9 @@
 //! `pre_proc_fx`, the MODE2 / TCX branches: the switch from MODE1 on a TCX_20_CORE decision and
 //! the ACELP / TCX20 / HQ switching decision. Reached only through functions no bundle has ported
-//! yet (`SetModeIndex`, `core_acelp_tcx20_switching`, `mdct_classifier_fx`, `MDCT_selector`);
-//! [`super::unsupported_configuration`] refuses MODE2 frames before they get here.
+//! (`SetModeIndex`, `core_acelp_tcx20_switching`, `mdct_classifier_fx`, `MDCT_selector`);
+//! [`super::unsupported_configuration`] refuses native MODE2 frames before they get here.
 
-use super::{unported, unported_value, PreProcFrame, Work};
+use super::{PreProcFrame, Work};
 use crate::evs::cnst::{
     ACELP_LOOK_NS, FB, FRAME_NO_DATA, GAMMA1, GAMMA16K, GENERIC, HQ_CORE, INACTIVE, L_SUBFR, MODE1,
     MODE2, PREEMPH_FAC, PREEMPH_FAC_16K, SID_2K40, SWB, TCX_20_CORE,
@@ -11,7 +11,10 @@ use crate::evs::cnst::{
 use crate::evs::com::basop_util::imult1616;
 use crate::evs::com::core_com_config::{get_core_samplerate_mode2, get_igf_present};
 use crate::evs::com::tools::scale_sig;
-use crate::evs::enc::mdct_selector::mdct_selector_reset;
+use crate::evs::enc::core_enc_ol::core_acelp_tcx20_switching;
+use crate::evs::enc::mdct_classifier::mdct_classifier;
+use crate::evs::enc::mdct_selector::{mdct_selector, mdct_selector_reset};
+use crate::evs::enc::setmodeindex::set_mode_index;
 use crate::evs::enc::state::EncoderState;
 use crate::evs::enc::transient_detection::set_tcx_mode_info;
 use crate::evs::macros::ns2sa_fx2;
@@ -29,10 +32,10 @@ pub(super) fn mode2_core_switch(
     if sub(st.last_codec_mode, MODE1) == 0 {
         let last_total_brate = l_add(st.last_total_brate, 0);
         st.last_total_brate = -1;
-        unported("SetModeIndex (lib_enc/setmodeindex.c) is not ported")?;
+        set_mode_index(st, st.total_brate, st.bwidth, frame.shift);
         st.last_total_brate = last_total_brate;
     } else {
-        unported("SetModeIndex (lib_enc/setmodeindex.c) is not ported")?;
+        set_mode_index(st, st.total_brate, st.bwidth, frame.shift);
         st.sr_core = get_core_samplerate_mode2(st.total_brate, st.bwidth, st.rf_mode);
 
         let (l_tmp, _lsb) = mpy_32_16_ss(st.sr_core, 5243); // 5243 is 1/50 in Q18. (0+18-15=3)
@@ -88,12 +91,23 @@ pub(super) fn mode2_scale_weighted_speech(
 }
 
 /// ACELP / TCX20 / HQ switching decision and the TCX mode decision (MODE2).
-pub(super) fn mode2_switching(st: &mut EncoderState) -> Result<(), CodecError> {
+pub(super) fn mode2_switching(
+    st: &mut EncoderState,
+    frame: &mut PreProcFrame,
+    w: &mut Work,
+) -> Result<(), CodecError> {
     if l_sub(st.core_brate, i32::from(FRAME_NO_DATA)) != 0
         && l_sub(st.core_brate, i32::from(SID_2K40)) != 0
         && st.tcxonly == 0
     {
-        unported("core_acelp_tcx20_switching (lib_enc/core_enc_ol.c) is not ported")?;
+        core_acelp_tcx20_switching(
+            st,
+            &mut frame.pitch,
+            &mut w.pitch_fr,
+            &mut w.voicing_fr,
+            &frame.lsp_mid,
+            w.curr_flatness,
+        )?;
     }
 
     if sub(st.mdct_sw_enable, MODE2) == 0 && st.rf_mode == 0 {
@@ -103,12 +117,25 @@ pub(super) fn mode2_switching(st: &mut EncoderState) -> Result<(), CodecError> {
             if (sub(st.bwidth, SWB) == 0 || sub(st.bwidth, FB) == 0)
                 && l_sub(st.total_brate, 24400) == 0
             {
-                st.core = unported_value(
-                    "mdct_classifier_fx (lib_enc/mdct_classifier_fx.c) is not ported",
-                )?;
+                st.core = mdct_classifier(
+                    &w.fft_buff,
+                    st,
+                    frame.vad_flag,
+                    &w.ener_buffer,
+                    sub(w.ener_buffer_exp, 31),
+                );
             }
             if l_sub(st.total_brate, 16400) == 0 && sub(st.bwidth, FB) != 0 {
-                unported("MDCT_selector (lib_enc/mdct_selector.c) is not ported")?;
+                mdct_selector(
+                    st,
+                    w.sp_floor,
+                    frame.etot,
+                    w.cor_map_sum,
+                    &frame.voicing,
+                    &w.ener_buffer,
+                    w.ener_buffer_exp,
+                    frame.vad_flag,
+                );
             }
         } else {
             mdct_selector_reset(st);
@@ -121,7 +148,7 @@ pub(super) fn mode2_switching(st: &mut EncoderState) -> Result<(), CodecError> {
         } else if sub(st.last_codec_mode, MODE1) == 0 && sub(st.last_core, HQ_CORE) == 0 {
             let l_frame_old = st.last_l_frame;
             st.last_l_frame = st.l_frame;
-            unported("SetModeIndex (lib_enc/setmodeindex.c) is not ported")?;
+            set_mode_index(st, st.total_brate, st.bwidth, frame.shift);
             st.last_l_frame = l_frame_old;
         }
     }

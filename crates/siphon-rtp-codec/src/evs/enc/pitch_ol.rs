@@ -21,17 +21,18 @@
 
 use crate::evs::cnst::{
     L_FRAME, L_INTERPOL, L_LOOK_12K8, L_SUBFR, L_WSP, L_WSP_MEM, MAX_16, NB, OPL_DECIM, PIT_MAX,
-    PIT_MIN, PIT_MIN_EXTEND, VOICED_TRANSITION,
+    PIT_MIN, PIT_MIN_12K8, PIT_MIN_EXTEND, PIT_MIN_SHORTER, VOICED_TRANSITION,
 };
 use crate::evs::com::math_op::{dot_product12, i_mult2, isqrt_lc};
 use crate::evs::com::tools::{dotp, maximum};
+use crate::evs::enc::pitch_ol2::pitch_ol2;
 use crate::evs::rom::{
-    H_FIR, LEN1_12K8_FX, LEN_12K8_FX, PIT_MAX_12K8_FX, SEC_LENGTH1_12K8_FX, SEC_LENGTH_12K8_FX,
-    SUBLEN1_12K8_FX, SUBLEN_12K8_FX,
+    H_FIR, LEN1_12K8_FX, LEN_12K8_FX, ONE_DIV_FX, PIT_MAX_12K8_FX, SEC_LENGTH1_12K8_FX,
+    SEC_LENGTH_12K8_FX, SUBLEN1_12K8_FX, SUBLEN_12K8_FX,
 };
 use crate::itu::basic_ops::{
-    abs_s, add, extract_h, extract_l, l_add, l_deposit_h, l_deposit_l, l_mac, l_mult, l_shl, l_shr,
-    mult, negate, norm_l, round_word, shl, shr, sub,
+    abs_s, add, extract_h, extract_l, l_add, l_deposit_h, l_deposit_l, l_mac, l_msu, l_mult, l_shl,
+    l_shr, mult, negate, norm_l, round_word, shl, shr, sub,
 };
 use crate::itu::stl2009::{l_mac0, l_mult0};
 
@@ -1345,6 +1346,117 @@ fn dot_product12_ol_normalise(
     *sum1 = extract_h(l_shr(l_sum2, 1));
 
     l_sum
+}
+
+/// `pitchDoubling_det`: look for a pitch at half, a third and a quarter of the open-loop pitch
+/// (`pitch_ol`, two values) in the weighted speech `wspeech[wspeech_at..]`, keeping the divided
+/// lag and its fractional pitch / voicing (`t_op_fr`, `voicing_fr`, four subframes) when the
+/// voicing sum improves. Narrow-band TCX only.
+pub fn pitch_doubling_det(
+    wspeech: &[i16],
+    wspeech_at: usize,
+    pitch_ol: &mut [i16],
+    t_op_fr: &mut [i16],
+    voicing_fr: &mut [i16],
+) {
+    let mut new_op_fr = [0i16; 2];
+    let mut new_voicing = [0i16; 2];
+
+    // save initial values
+    let mut new_top = [pitch_ol[0], pitch_ol[1]];
+
+    for m in 2..5usize {
+        // T = pitch_ol[0] / m
+        let t = mult(pitch_ol[0], ONE_DIV_FX[m - 1]);
+
+        if sub(t, PIT_MIN_12K8) >= 0 {
+            let (first, second) = new_op_fr.split_at_mut(1);
+            let (voicing_first, voicing_second) = new_voicing.split_at_mut(1);
+            pitch_ol2(
+                PIT_MIN_SHORTER,
+                t,
+                &mut first[0],
+                &mut voicing_first[0],
+                0,
+                wspeech,
+                wspeech_at,
+                2,
+            );
+            pitch_ol2(
+                PIT_MIN_SHORTER,
+                t,
+                &mut second[0],
+                &mut voicing_second[0],
+                L_SUBFR,
+                wspeech,
+                wspeech_at,
+                2,
+            );
+            if l_msu(
+                l_msu(
+                    l_mac(l_mult(new_voicing[0], 8192), new_voicing[1], 8192),
+                    voicing_fr[0],
+                    8192,
+                ),
+                voicing_fr[1],
+                8192,
+            ) > 0
+            {
+                new_top[0] = t;
+                t_op_fr[0] = new_op_fr[0];
+                t_op_fr[1] = new_op_fr[1];
+                voicing_fr[0] = new_voicing[0];
+                voicing_fr[1] = new_voicing[1];
+            }
+        }
+
+        // T = pitch_ol[1] / m
+        let t = mult(pitch_ol[1], ONE_DIV_FX[m - 1]);
+
+        if sub(t, PIT_MIN_12K8) >= 0 {
+            let (first, second) = new_op_fr.split_at_mut(1);
+            let (voicing_first, voicing_second) = new_voicing.split_at_mut(1);
+            pitch_ol2(
+                PIT_MIN_SHORTER,
+                t,
+                &mut first[0],
+                &mut voicing_first[0],
+                2 * L_SUBFR,
+                wspeech,
+                wspeech_at,
+                2,
+            );
+            pitch_ol2(
+                PIT_MIN_SHORTER,
+                t,
+                &mut second[0],
+                &mut voicing_second[0],
+                3 * L_SUBFR,
+                wspeech,
+                wspeech_at,
+                2,
+            );
+            if l_msu(
+                l_msu(
+                    l_mac(l_mult(new_voicing[0], 8192), new_voicing[1], 8192),
+                    voicing_fr[2],
+                    8192,
+                ),
+                voicing_fr[3],
+                8192,
+            ) > 0
+            {
+                new_top[1] = t;
+                t_op_fr[2] = new_op_fr[0];
+                t_op_fr[3] = new_op_fr[1];
+                voicing_fr[2] = new_voicing[0];
+                voicing_fr[3] = new_voicing[1];
+            }
+        }
+    }
+
+    pitch_ol[0] = new_top[0];
+    pitch_ol[1] = new_top[1];
 }
 
 #[cfg(test)]

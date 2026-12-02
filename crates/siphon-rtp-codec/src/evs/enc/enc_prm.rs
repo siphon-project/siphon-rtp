@@ -2,12 +2,9 @@
 //! frame header, the LPC indices and the ACELP or TCX20 payload) and the channel-aware (RF) partial
 //! copy writer (`enc_prm_rf`).
 //!
-//! What `enc_prm` does not write yet, because the functions that do belong to files of other
-//! bundles that are not ported on this branch, returns [`CodecError::Unsupported`] naming the
-//! function before anything is written (see [`unported_callee`]): the TCX10 frame
-//! (`ACcontextMapping_encode2_no_mem_s17_LC`), the arithmetic-coded TCX20 spectrum, IGF and the
-//! harmonic-model index (`EncodeIndex`, `IGFEncWriteBitstream`), TNS (`WriteTnsData`), the guided-PLC
-//! side information (`enc_prm_side_Info`) and the algebraic LPC quantiser (`encode_lpc_avq`).
+//! What `enc_prm` does not write returns [`CodecError::Unsupported`] naming the function before
+//! anything is written (see [`unported_callee`]): the TCX10 frame (MODE2), TNS (`WriteTnsData`)
+//! and the algebraic LPC quantiser (`encode_lpc_avq`).
 
 use crate::evs::cnst::{
     ACELP_CORE, ACELP_FIXED_CDK_NB, ACELP_MODE_MAX, ALDO_WINDOW, FULL_OVERLAP, GENERIC,
@@ -16,8 +13,14 @@ use crate::evs::cnst::{
     TCX_10_CORE, TCX_20_CORE, TRANSITION, UNVOICED_CLAS, UNVOICED_TRANSITION, VOICED, VOICED_CLAS,
     VOICED_TRANSITION,
 };
-use crate::evs::com::bitstream::{push_next_bits, push_next_indice};
+use crate::evs::cnst::{IGF_GRID_LB_NORM, IGF_GRID_LB_TRAN, KTCXHMNUMGAINBITS, NPRM_RESQ};
+use crate::evs::com::ari_hm::ContextHmConfig;
+use crate::evs::com::bitstream::{push_next_bits, push_next_indice, IndiceSink};
+use crate::evs::enc::ac_context_mapping_enc::ac_context_mapping_encode2_no_mem_s17_lc;
+use crate::evs::enc::ari_hm_enc::encode_index;
 use crate::evs::enc::decision_matrix_enc::{sig2ind, signalling_mode1_tcx20_enc};
+use crate::evs::enc::guided_plc_enc::enc_prm_side_info;
+use crate::evs::enc::igf_enc::{igf_enc_write_bitstream, BitOffset};
 use crate::evs::enc::lsf_msvq_ma_enc::{enc_lsf_tcxlpc, lsf_bctcvq_encprm, lsf_msvq_ma_encprm};
 use crate::evs::enc::state::EncoderState;
 use crate::evs::rom::{
@@ -25,7 +28,7 @@ use crate::evs::rom::{
     ACELP_LTP_BITS_SFR, ACELP_LTP_MODE, ACELP_NRG_BITS, ACELP_SIG_TBL, FRAMESIZECONFIG,
     LSF_NUMBITS,
 };
-use crate::itu::basic_ops::{add, l_sub, shr, sub};
+use crate::itu::basic_ops::{add, l_sub, mult, shl, shr, sub};
 use crate::CodecError;
 
 // Derived constants of lib_com/cnst_fx.h that the generator does not emit.
@@ -172,56 +175,24 @@ fn parameter(param: &[i16], at: i16) -> Result<i16, CodecError> {
 }
 
 /// The reference function a frame needs that is not ported, if any: `enc_prm` refuses such a frame
-/// before it writes a bit. A frame is described by what `enc_prm` reads: the core, the state
-/// flags and, for a TCX20 frame, the harmonic-model flag `prm[5]` (the parameter after the gain,
-/// the noise filling level and the three LTP parameters).
-fn unported_callee(
-    coder_type: i16,
-    param: &[i16],
-    st: &EncoderState,
-) -> Result<Option<&'static str>, CodecError> {
+/// before it writes a bit.
+fn unported_callee(st: &EncoderState) -> Option<&'static str> {
     let core = st.core;
-    if st.plc_ext.enable_gplc != 0 {
-        return Ok(Some("enc_prm_side_Info (lib_enc/guided_plc_enc.c)"));
-    }
     if !(st.enable_tcx_lpc != 0 && core != ACELP_CORE) && st.lpc_quantization == 0 {
-        return Ok(Some("encode_lpc_avq (lib_enc/qlpc_avq.c)"));
+        return Some("encode_lpc_avq (lib_enc/qlpc_avq.c)");
     }
     if core == TCX_10_CORE {
-        return Ok(Some(
-            "ACcontextMapping_encode2_no_mem_s17_LC (lib_enc/ACcontextMapping_enc.c)",
-        ));
+        return Some("enc_prm TCX_10_CORE frames (MODE2 TCX10 spectrum writer)");
     }
-    if core == TCX_20_CORE || core == HQ_CORE {
-        if st.tcx_cfg.f_is_tns_allowed != 0 {
-            return Ok(Some("WriteTnsData (lib_enc/tns_base_enc.c)"));
-        }
-        if st.igf != 0 {
-            return Ok(Some("IGFEncWriteBitstream (lib_enc/igf_enc.c)"));
-        }
-        if st.tcx_lpc_shaped_ari == 0 {
-            return Ok(Some(
-                "ACcontextMapping_encode2_no_mem_s17_LC (lib_enc/ACcontextMapping_enc.c)",
-            ));
-        }
-        if st.last_core != ACELP_CORE {
-            // The harmonic-model flag follows the gain, the noise filling level and the LTP
-            // parameters (no TNS here), and `EncodeIndex` writes the periodicity index it announces.
-            let hm_flag = parameter(param, 5)?;
-            let coder_ok =
-                sub(st.tcx_cfg.coder_type, VOICED) == 0 || sub(st.tcx_cfg.coder_type, GENERIC) == 0;
-            if hm_flag != 0 && (coder_ok || st.tcx_cfg.ctx_hm != 0) {
-                return Ok(Some("EncodeIndex (lib_enc/ari_hm_enc.c)"));
-            }
-        }
+    if (core == TCX_20_CORE || core == HQ_CORE) && st.tcx_cfg.f_is_tns_allowed != 0 {
+        return Some("WriteTnsData (lib_enc/tns_base_enc.c)");
     }
-    let _ = coder_type;
-    Ok(None)
+    None
 }
 
-/// `enc_prm_hm`: the harmonic-model flag of a TCX20 frame with the LPC-shaped arithmetic coder (a
-/// frame the periodicity index of which `EncodeIndex` would write is refused by [`enc_prm`]).
-fn enc_prm_hm(prm_hm: &[i16], st: &mut EncoderState) -> Result<(), CodecError> {
+/// `enc_prm_hm`: the harmonic-model flag of a TCX20 frame with the LPC-shaped arithmetic coder,
+/// its periodicity index and (voiced frames) its gain index.
+fn enc_prm_hm(prm_hm: &[i16], st: &mut EncoderState, l_frame: i16) -> Result<(), CodecError> {
     // Disable HM for non-GC,VC modes
     if sub(st.tcx_cfg.coder_type, VOICED) != 0 && sub(st.tcx_cfg.coder_type, GENERIC) != 0 {
         return Ok(());
@@ -232,10 +203,14 @@ fn enc_prm_hm(prm_hm: &[i16], st: &mut EncoderState) -> Result<(), CodecError> {
     push_next_indice(st, flag as u16, 1);
 
     if flag != 0 {
-        // Periodicy index (EncodeIndex) and gain index: not reachable, `unported_callee` refused.
-        return Err(CodecError::Unsupported(
-            "EncodeIndex (lib_enc/ari_hm_enc.c)",
-        ));
+        // Periodicy index
+        let bandwidth = i16::from(sub(l_frame, 256) >= 0);
+        encode_index(bandwidth, parameter(prm_hm, 1)?, st);
+
+        if sub(st.tcx_cfg.coder_type, VOICED) == 0 {
+            // Gain index
+            push_next_indice(st, parameter(prm_hm, 2)? as u16, KTCXHMNUMGAINBITS);
+        }
     }
     Ok(())
 }
@@ -251,15 +226,15 @@ fn enc_prm_hm(prm_hm: &[i16], st: &mut EncoderState) -> Result<(), CodecError> {
 /// asserts.
 pub fn enc_prm(
     coder_type: i16,
-    param: &[i16],
+    param: &mut [i16],
     param_lpc: &[i16],
     st: &mut EncoderState,
     l_frame: i16,
+    hm_cfg: &mut ContextHmConfig<'_>,
     bits_param_lpc: &[i16],
     no_param_lpc: i16,
 ) -> Result<(), CodecError> {
-    let _ = l_frame;
-    if let Some(function) = unported_callee(coder_type, param, st)? {
+    if let Some(function) = unported_callee(st) {
         return Err(CodecError::Unsupported(function));
     }
     let nb_subfr = st.nb_subfr;
@@ -346,6 +321,11 @@ pub fn enc_prm(
         push_next_indice(st, overlap_code, nbits_tcx);
     }
 
+    if st.plc_ext.enable_gplc != 0 {
+        // encode side information.
+        enc_prm_side_info(st);
+    }
+
     if st.glr != 0 {
         if core != ACELP_CORE
             || sub(coder_type, INACTIVE) == 0
@@ -397,7 +377,7 @@ pub fn enc_prm(
 
     // TCX20
     if core == TCX_20_CORE || core == HQ_CORE {
-        enc_prm_tcx20(st, param, &mut j, last_core, nbits_start)?;
+        enc_prm_tcx20(st, param, &mut j, last_core, nbits_start, l_frame, hm_cfg)?;
     }
 
     // END
@@ -530,16 +510,19 @@ fn enc_prm_acelp(
     Ok(())
 }
 
-/// The TCX20 payload of `enc_prm` for the frames [`unported_callee`] lets through: the gain, the
-/// noise filling level, the LTP data, the harmonic-model flag and the LPC-shaped arithmetic
-/// coded spectrum bits.
+/// The TCX20 payload of `enc_prm` (also the HQ core's TCX20 branch): the gain, the noise filling
+/// level, the LTP data, the harmonic-model data, the IGF bitstream and the spectrum, written by the
+/// LPC-shaped arithmetic coder bits or by `ACcontextMapping_encode2_no_mem_s17_LC`.
 fn enc_prm_tcx20(
     st: &mut EncoderState,
-    param: &[i16],
+    param: &mut [i16],
     j: &mut i16,
     last_core: i16,
     nbits_start: i16,
+    l_frame: i16,
+    hm_cfg: &mut ContextHmConfig<'_>,
 ) -> Result<(), CodecError> {
+    let mut flag_ctx_hm = false;
     if st.enable_plc_waveadjust != 0 {
         push_next_indice(st, st.tonal_side_info as u16, 1);
     }
@@ -564,12 +547,25 @@ fn enc_prm_tcx20(
     }
     *j = add(*j, 3);
 
-    // TCX spectral data. The frame length that sizes the harmonic-model index and the TNS data
-    // are only used by the functions `unported_callee` refuses.
+    // TCX spectral data
+    let mut lg = l_frame;
+    let mut lg_fb = st.tcx_cfg.tcx_coded_lines;
 
+    if last_core == ACELP_CORE {
+        // ACE->TCX transition
+        lg = add(lg, st.tcx_cfg.tcx_offset);
+        lg_fb = add(lg_fb, shr(lg_fb, 2));
+        if st.tcx_cfg.lfac_next < 0 {
+            lg = sub(lg, st.tcx_cfg.lfac_next);
+        }
+    }
+
+    // TNS data: `unported_callee` refused the frame with TNS allowed (nTnsParams stays 0)
+
+    let hm_size = shl(mult(st.tcx_cfg.bandwidth, lg), 1);
     if st.tcx_lpc_shaped_ari != 0 && sub(last_core, ACELP_CORE) != 0 {
         let at = usize::try_from(*j).map_err(|_| CodecError::Malformed("parameter index"))?;
-        enc_prm_hm(param.get(at..).unwrap_or(&[]), st)?;
+        enc_prm_hm(param.get(at..).unwrap_or(&[]), st, hm_size)?;
     }
 
     // Context HM flag
@@ -577,25 +573,60 @@ fn enc_prm_tcx20(
         let flag = parameter(param, *j)?;
         push_next_indice(st, flag as u16, 1);
         if flag != 0 {
-            // `unported_callee` refused the frame that writes its periodicity index.
-            return Err(CodecError::Unsupported(
-                "EncodeIndex (lib_enc/ari_hm_enc.c)",
-            ));
+            encode_index(
+                i16::from(sub(hm_size, 256) >= 0),
+                parameter(param, add(*j, 1))?,
+                st,
+            );
+            flag_ctx_hm = true;
         }
     }
     *j = add(*j, NPRM_CTX_HM);
 
+    if st.igf != 0 {
+        st.h_igf_enc.info_total_bits_per_frame_written = 0;
+        let grid = if sub(st.last_core, ACELP_CORE) == 0 {
+            IGF_GRID_LB_TRAN
+        } else {
+            IGF_GRID_LB_NORM
+        };
+        let mut sink = IndiceSink::new(&mut st.ind_list, &mut st.next_ind, &mut st.nb_bits_tot);
+        igf_enc_write_bitstream(
+            &mut st.h_igf_enc,
+            Some(&mut sink),
+            BitOffset::TotalBitsPerFrameWritten,
+            grid,
+            1,
+        );
+    }
     let mut total_nbbits = sub(st.nb_bits_tot, nbits_start);
     if sub(st.rf_mode, 1) == 0 {
         total_nbbits = add(total_nbbits, st.rf_target_bits_write);
     }
     let nbits_tcx = sub(st.bits_frame_core, total_nbbits);
 
-    // `unported_callee` leaves only the LPC-shaped arithmetic coder here
-    *j = add(*j, 1);
-    let at = usize::try_from(*j).map_err(|_| CodecError::Malformed("parameter index"))?;
-    push_next_bits(st, param.get(at..).unwrap_or(&[]), nbits_tcx);
-    *j = add(*j, nbits_tcx);
+    if st.tcx_lpc_shaped_ari != 0 {
+        *j = add(*j, 1);
+        let at = usize::try_from(*j).map_err(|_| CodecError::Malformed("parameter index"))?;
+        push_next_bits(st, param.get(at..).unwrap_or(&[]), nbits_tcx);
+        *j = add(*j, nbits_tcx);
+    } else {
+        let at = usize::try_from(*j).map_err(|_| CodecError::Malformed("parameter index"))?;
+        let lastnz = parameter(param, sub(*j, 1))?;
+        let res_q_max_bits = i16::from(NPRM_RESQ) * i16::from(st.tcx_cfg.resq);
+        let x = param
+            .get_mut(at..)
+            .ok_or(CodecError::Malformed("parameter list too short"))?;
+        ac_context_mapping_encode2_no_mem_s17_lc(
+            st,
+            x,
+            lg_fb,
+            lastnz,
+            nbits_tcx,
+            res_q_max_bits,
+            if flag_ctx_hm { Some(hm_cfg) } else { None },
+        );
+    }
     Ok(())
 }
 

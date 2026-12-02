@@ -2,10 +2,12 @@
 //! (plain and channel-aware signalling, with and without the mid-frame LPC) and TCX20 frames
 //! (MODE1 signalling, MODE2 switching, plain, channel-aware and TCX-only headers; the LPC-shaped
 //! arithmetic coder). A whole-state dump before and after proves that nothing but the written
-//! indices and the few header fields moved. The frames that need a function of another file
-//! (TCX10, the arithmetic-coded spectrum, IGF, TNS, the harmonic-model index) are refused by name,
-//! which the tests at the end pin.
+//! indices and the few header fields moved. The frames that need a function nobody has ported
+//! (TCX10, TNS, the algebraic LPC quantiser) are refused by name, which the tests at the end pin.
+//! The arithmetic-coded spectrum, IGF and harmonic-model frames are proven by the lockstep and the
+//! conformance sequences (`enc_evs_lockstep.rs`).
 
+use siphon_rtp_codec::evs::com::ari_hm::ContextHmConfig;
 use siphon_rtp_codec::evs::com::bitstream::reset_indices_enc;
 use siphon_rtp_codec::evs::enc::enc_prm::enc_prm;
 use siphon_rtp_codec::evs::enc::state::EncoderState;
@@ -110,12 +112,15 @@ fn enc_prm_matches_the_reference() {
         let before = enc_state_dump::dump(&mut st);
 
         let l_frame = if st.sr_core == 16000 { 320 } else { 256 };
+        let mut index_buffer = [0i16; 1201];
+        let mut hm_cfg = ContextHmConfig::new(&mut index_buffer);
         enc_prm(
             case.i16("coder_type"),
-            &case.i16s("param"),
+            &mut case.i16s("param"),
             &case.i16s("param_lpc"),
             &mut st,
             l_frame,
+            &mut hm_cfg,
             &case.i16s("bits_param_lpc"),
             case.i16("no_param_lpc"),
         )
@@ -192,7 +197,10 @@ fn enc_prm_matches_the_reference() {
 }
 
 fn refused(st: &mut EncoderState, param: &[i16]) -> Result<(), CodecError> {
-    enc_prm(3, param, &[0; 12], st, 256, &[1; 12], 3)
+    let mut index_buffer = [0i16; 1201];
+    let mut hm_cfg = ContextHmConfig::new(&mut index_buffer);
+    let mut param = param.to_vec();
+    enc_prm(3, &mut param, &[0; 12], st, 256, &mut hm_cfg, &[1; 12], 3)
 }
 
 fn tcx20_state() -> Box<EncoderState> {
@@ -223,17 +231,7 @@ fn frames_that_need_unported_functions_are_refused_by_name_before_any_write() {
     let mut st = tcx20_state();
     st.core = TCX_10_CORE;
     let result = refused(&mut st, &param);
-    assert_refused_by(result, "ACcontextMapping_encode2_no_mem_s17_LC", &st);
-
-    let mut st = tcx20_state();
-    st.tcx_lpc_shaped_ari = 0;
-    let result = refused(&mut st, &param);
-    assert_refused_by(result, "ACcontextMapping_encode2_no_mem_s17_LC", &st);
-
-    let mut st = tcx20_state();
-    st.igf = 1;
-    let result = refused(&mut st, &param);
-    assert_refused_by(result, "IGFEncWriteBitstream", &st);
+    assert_refused_by(result, "TCX_10_CORE", &st);
 
     let mut st = tcx20_state();
     st.tcx_cfg.f_is_tns_allowed = 1;
@@ -241,31 +239,44 @@ fn frames_that_need_unported_functions_are_refused_by_name_before_any_write() {
     assert_refused_by(result, "WriteTnsData", &st);
 
     let mut st = tcx20_state();
-    st.plc_ext.enable_gplc = 1;
-    let result = refused(&mut st, &param);
-    assert_refused_by(result, "enc_prm_side_Info", &st);
-
-    let mut st = tcx20_state();
     st.lpc_quantization = 0;
     let result = refused(&mut st, &param);
     assert_refused_by(result, "encode_lpc_avq", &st);
+}
 
-    // The harmonic-model flag of a frame after a TCX frame announces a periodicity index.
+#[test]
+fn the_frames_that_once_needed_other_files_are_written() {
+    let param = [0i16; 1400];
+
+    // the arithmetic coded spectrum (ACcontextMapping), the IGF bitstream and the guided PLC side
+    // information are all written now
     let mut st = tcx20_state();
-    st.tcx_cfg.coder_type = 2;
+    st.tcx_lpc_shaped_ari = 0;
+    st.tcx_cfg.resq = 0;
+    assert!(refused(&mut st, &param).is_ok());
+    assert!(st.nb_bits_tot > 0);
+
+    let mut st = tcx20_state();
+    st.igf = 1;
+    assert!(refused(&mut st, &param).is_ok());
+
+    let mut st = tcx20_state();
+    st.plc_ext.enable_gplc = 1;
+    let mut plain = tcx20_state();
+    assert!(refused(&mut st, &param).is_ok());
+    assert!(refused(&mut plain, &param).is_ok());
+    assert!(st.nb_bits_tot > plain.nb_bits_tot);
+
+    // the harmonic-model flag of a frame after a TCX frame announces a periodicity index
     let mut flagged = [0i16; 1400];
     flagged[5] = 1;
-    let result = refused(&mut st, &flagged);
-    assert_refused_by(result, "EncodeIndex", &st);
-
-    // ... but not when the previous frame was ACELP, and not with the flag clear.
     let mut st = tcx20_state();
     st.tcx_cfg.coder_type = 2;
-    st.last_core = ACELP_CORE;
+    let mut unflagged = tcx20_state();
+    unflagged.tcx_cfg.coder_type = 2;
     assert!(refused(&mut st, &flagged).is_ok());
-    let mut st = tcx20_state();
-    st.tcx_cfg.coder_type = 2;
-    assert!(refused(&mut st, &param).is_ok());
+    assert!(refused(&mut unflagged, &param).is_ok());
+    assert!(st.next_ind > unflagged.next_ind);
 }
 
 #[test]

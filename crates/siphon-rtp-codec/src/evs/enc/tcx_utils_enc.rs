@@ -3,12 +3,14 @@
 //! low-frequency emphasis, the scalar quantizer and its rate loop, the gain quantizer, the
 //! noise factor and the residual quantization.
 //!
-//! `ProcessIGF` of the same reference file is part of the IGF encoder's port.
+//! `ProcessIGF` of the same reference file is [`process_igf`].
 //!
 //! `Overflow` and `Carry`: nothing here reads them.
 
+mod igf;
 mod resq;
 
+pub use igf::process_igf;
 pub use resq::*;
 
 use crate::evs::basop::mpy_32_16_1;

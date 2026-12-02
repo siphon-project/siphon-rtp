@@ -3,8 +3,7 @@
 //! decoder (`quantize_spectrum`, in [`quantize`]), and the memory update after the frame.
 //!
 //! `coder_tcx` is split at the reference's `ProcessIGF` call: [`coder_tcx_front`] runs up to it,
-//! [`coder_tcx_back`] from it. `ProcessIGF` belongs to the IGF encoder's port; until it is
-//! wired between the two, [`coder_tcx`] refuses an IGF frame before touching the state.
+//! [`coder_tcx_back`] from it; [`coder_tcx`] runs `ProcessIGF` between the two.
 //!
 //! `Overflow` and `Carry`: `HBAutocorrelation` clears and reads `Overflow` (its running sum is
 //! the one place); the noise filling seed in `QuantizeSpectrum` consumes the `Carry` the encoder
@@ -16,8 +15,8 @@ pub use quantize::quantize_spectrum;
 
 use crate::evs::basop::{mpy_32_16_1, mpy_32_16_r};
 use crate::evs::cnst::{
-    ACELP_13K20, ACELP_9K60, FDNS_NPTS, L_FRAME_MAX, L_FRAME_PLUS, L_MDCT_OVLP_MAX, M, N_MAX, SWB,
-    TRANSITION_OVERLAP,
+    ACELP_13K20, ACELP_9K60, ACELP_CORE, FDNS_NPTS, L_FRAME_MAX, L_FRAME_PLUS, L_MDCT_OVLP_MAX, M,
+    N_MAX, SWB, TRANSITION_OVERLAP,
 };
 use crate::evs::com::ari_hm::ContextHmConfig;
 use crate::evs::com::basop_util::{divide3232, imult3216, isqrt16};
@@ -32,7 +31,7 @@ use crate::evs::com::wtda::wtda;
 use crate::evs::dec::state::TcxConfig;
 use crate::evs::enc::state::EncoderState;
 use crate::evs::enc::tcx_utils_enc::{
-    analyze_power_spectrum, attenuate_nb_spectrum, psych_adapt_low_freq_emph,
+    analyze_power_spectrum, attenuate_nb_spectrum, process_igf, psych_adapt_low_freq_emph,
     tcx_encoder_memory_update,
 };
 use crate::itu::basic_ops::{
@@ -552,9 +551,8 @@ pub fn coder_tcx_back(
     Ok(())
 }
 
-/// `coder_tcx`: the TCX coder of a frame: [`coder_tcx_front`], `ProcessIGF` and
-/// [`coder_tcx_back`]. The IGF encoder's `ProcessIGF` is not wired here: an IGF frame
-/// (`st.igf != 0`) returns `Unsupported("ProcessIGF")`, before the state is touched.
+/// `coder_tcx`: the TCX coder of a frame: [`coder_tcx_front`], `ProcessIGF` (IGF frames) and
+/// [`coder_tcx_back`].
 /// The reference's `Aqind` (the frame-independent quantized LPC) only feeds the new
 /// arithmetic coder, which `quantize_spectrum` refuses, so it is not taken.
 pub fn coder_tcx(
@@ -571,9 +569,6 @@ pub fn coder_tcx(
     prm: &mut [i16],
     hm_cfg: &mut ContextHmConfig<'_>,
 ) -> Result<(), CodecError> {
-    if st.igf != 0 {
-        return Err(CodecError::Unsupported("ProcessIGF"));
-    }
     let mut power_spec = [0i32; N_MAX as usize];
     let mut power_spec_e: i16 = 0;
 
@@ -585,6 +580,21 @@ pub fn coder_tcx(
         &mut power_spec,
         &mut power_spec_e,
     )?;
+    if st.igf != 0 {
+        let is_tns_active = i16::from(st.f_use_tns[0]);
+        let is_transition = i16::from(st.last_core == ACELP_CORE);
+        process_igf(
+            st,
+            spectrum,
+            *spectrum_e,
+            &mut power_spec,
+            power_spec_e,
+            1,
+            is_tns_active,
+            is_transition,
+            0,
+        );
+    }
     coder_tcx_back(
         st,
         n,
@@ -623,34 +633,6 @@ pub fn coder_tcx_post(st: &mut EncoderState, a: &[i16], ai: &[i16], q_new: i16, 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_frame_with_igf_is_refused_before_the_state_is_touched() {
-        let mut st = Box::new(EncoderState::zeroed());
-        st.igf = 1;
-        st.noise_level_memory = 7;
-        let mut index_buffer = vec![0i16; 4];
-        let mut hm_cfg = ContextHmConfig::new(&mut index_buffer);
-        let mut spectrum = vec![0i32; N_MAX as usize];
-        let mut spectrum_e = 0;
-        let mut prm = vec![0i16; 1500];
-        let result = coder_tcx(
-            &mut st,
-            0,
-            &[0i16; 17],
-            256,
-            256,
-            256,
-            300,
-            0,
-            &mut spectrum,
-            &mut spectrum_e,
-            &mut prm,
-            &mut hm_cfg,
-        );
-        assert!(matches!(result, Err(CodecError::Unsupported("ProcessIGF"))));
-        assert_eq!(st.noise_level_memory, 7);
-    }
 
     #[test]
     fn a_frame_with_tns_is_refused() {

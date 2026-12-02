@@ -180,102 +180,22 @@ fn replay_coder_tcx(function: &str, stride: u32, max: u32) -> (Vec<usize>, usize
         let mut hm_cfg = ContextHmConfig::new(&mut index_buffer);
         let igf = record.outputs["igf_calls"][0] != 0;
 
-        if igf {
-            // front half, up to ProcessIGF
-            let mut power_spec = vec![0i32; N_MAX as usize];
-            let mut power_spec_e = 0i16;
-            coder_tcx_front(
-                &mut st,
-                l_frame_tcx_glob,
-                &mut spectrum,
-                &mut spectrum_e,
-                &mut power_spec,
-                &mut power_spec_e,
-            )
-            .expect("the front half");
-            check(
-                record,
-                "igf_spec_e_in",
-                &spectrum_e,
-                &(record.outputs["igf_spec_e_in"][0] as i16),
-            );
-            check(
-                record,
-                "igf_spec_in",
-                &spectrum.iter().map(|&v| i64::from(v)).collect::<Vec<_>>(),
-                &record.outputs["igf_spec_in"],
-            );
-            check(
-                record,
-                "igf_power_e_in",
-                &power_spec_e,
-                &(record.outputs["igf_power_e_in"][0] as i16),
-            );
-            check(
-                record,
-                "igf_power_in",
-                // only written up to the frame length (the rest of the reference's stack array
-                // is stale)
-                &power_spec[..l_frame_tcx_glob as usize]
-                    .iter()
-                    .map(|&v| i64::from(v))
-                    .collect::<Vec<_>>(),
-                &record.outputs["igf_power_in"][..l_frame_tcx_glob as usize].to_vec(),
-            );
-            check_state(
-                &mut st,
-                &state_as(record, "igf_in."),
-                &format!("{context} (before ProcessIGF)"),
-            );
-            assert_eq!(
-                st.stl.carry,
-                record.outputs["igf_in_carry"][0] != 0,
-                "{context}: the STL carry going into ProcessIGF"
-            );
-
-            // what ProcessIGF did
-            enc_state_dump::load(&mut st, &record.outputs, "igf_out.");
-            load_flags_out(&mut st, record);
-            spectrum = record.outputs["igf_spec_out"]
-                .iter()
-                .map(|&v| v as i32)
-                .collect();
-            spectrum_e = record.outputs["igf_spec_e_out"][0] as i16;
-
-            coder_tcx_back(
-                &mut st,
-                record.i16("n"),
-                &a,
-                l_frame_glob,
-                l_frame_tcx_glob,
-                record.i16("l_spec"),
-                record.i16("nb_bits"),
-                record.i16("tcxonly") as i8,
-                &mut spectrum,
-                &mut spectrum_e,
-                &mut prm,
-                &mut hm_cfg,
-            )
-            .expect("the back half");
-            tally.add(1, 1);
-        } else {
-            coder_tcx(
-                &mut st,
-                record.i16("n"),
-                &a,
-                l_frame_glob,
-                l_frame_tcx_glob,
-                record.i16("l_spec"),
-                record.i16("nb_bits"),
-                record.i16("tcxonly") as i8,
-                &mut spectrum,
-                &mut spectrum_e,
-                &mut prm,
-                &mut hm_cfg,
-            )
-            .expect("coder_tcx");
-            tally.add(0, 1);
-        }
+        coder_tcx(
+            &mut st,
+            record.i16("n"),
+            &a,
+            l_frame_glob,
+            l_frame_tcx_glob,
+            record.i16("l_spec"),
+            record.i16("nb_bits"),
+            record.i16("tcxonly") as i8,
+            &mut spectrum,
+            &mut spectrum_e,
+            &mut prm,
+            &mut hm_cfg,
+        )
+        .expect("coder_tcx");
+        tally.add(usize::from(igf), 1);
 
         check(
             record,

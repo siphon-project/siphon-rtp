@@ -239,8 +239,7 @@ const EVS_ACELP_IDENTICAL: &[((i32, i32), usize)] = &[
     ((8000, 16), 3),
 ];
 
-#[test]
-fn every_evs_acelp_encoder_sequence_is_byte_identical() {
+fn check_evs_sequences(sequences: &[&str], pinned: &[((i32, i32), usize)]) {
     let Some(root) = vectors_dir() else {
         assert!(
             !required(),
@@ -253,7 +252,7 @@ fn every_evs_acelp_encoder_sequence_is_byte_identical() {
     let selected: Vec<&EncCase> = all
         .iter()
         .filter(|case| {
-            EVS_ACELP_SEQUENCES.iter().any(|name| {
+            sequences.iter().any(|name| {
                 case.reference
                     .rsplit('/')
                     .next()
@@ -261,7 +260,7 @@ fn every_evs_acelp_encoder_sequence_is_byte_identical() {
             })
         })
         .collect();
-    assert_eq!(selected.len(), EVS_ACELP_SEQUENCES.len());
+    assert_eq!(selected.len(), sequences.len());
 
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::new());
@@ -294,9 +293,37 @@ fn every_evs_acelp_encoder_sequence_is_byte_identical() {
         eprintln!("FAIL {failure}");
     }
     assert!(failures.is_empty(), "{} sequences failed", failures.len());
-    let expected: BTreeMap<(i32, i32), usize> = EVS_ACELP_IDENTICAL.iter().copied().collect();
+    let expected: BTreeMap<(i32, i32), usize> = pinned.iter().copied().collect();
     assert_eq!(
         identical, expected,
         "byte-identical sequences per (bit rate, input kHz) changed"
     );
+}
+
+#[test]
+fn every_evs_acelp_encoder_sequence_is_byte_identical() {
+    check_evs_sequences(EVS_ACELP_SEQUENCES, EVS_ACELP_IDENTICAL);
+}
+
+/// The EVS 13.2 kbit/s sequences (NB, WB and SWB input, no DTX): MODE1 with the ACELP / TCX20
+/// switch and the HQ core, `Readme_EVS_enc.txt` cases 3, 19, 34, 50, 78, 107, 138, 167, 197.
+const EVS_13K2_SEQUENCES: &[&str] = &[
+    "stv8c_13200_8kHz",
+    "stv8n1_13200_8kHz",
+    "stv8n2_13200_8kHz",
+    "stv16c_13200_16kHz",
+    "stv16n1_13200_16kHz",
+    "stv16n2_13200_16kHz",
+    "stv32c_13200_32kHz",
+    "stv32n1_13200_32kHz",
+    "stv32n2_13200_32kHz",
+];
+
+/// Sequences of [`EVS_13K2_SEQUENCES`] byte-identical to their `.COD`, per (bit rate, input kHz).
+const EVS_13K2_IDENTICAL: &[((i32, i32), usize)] =
+    &[((13200, 8), 3), ((13200, 16), 3), ((13200, 32), 3)];
+
+#[test]
+fn every_evs_13k2_encoder_sequence_is_byte_identical() {
+    check_evs_sequences(EVS_13K2_SEQUENCES, EVS_13K2_IDENTICAL);
 }

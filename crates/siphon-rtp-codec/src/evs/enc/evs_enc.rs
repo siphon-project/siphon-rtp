@@ -7,31 +7,41 @@
 //! `Overflow` and `Carry`: nothing in this file reads them.
 
 use crate::evs::cnst::{
-    ACELP_CORE, AMR_WB_CORE, BUF_DEC_RATE, DELAY_FIR_RESAMPL_NS, FRAME_NO_DATA, GENERIC, HQ_CORE,
+    ACELP_CORE, AMR_WB_CORE, BITS_TEC, BITS_TFA, BUF_DEC_RATE, DELAY_FIR_RESAMPL_NS, FB, FB_BWE,
+    FB_BWE_HIGHRATE, FB_TBE, FB_TBE_1K8, FRAME_NO_DATA, FRAME_SIZE_NB, GENERIC, HQ_CORE, IGF_BWE,
     LP_CNG, L_FRAME16K, L_FRAME32K, L_FRAME48K, L_LOOK_16K, L_SUBFR16K, MAX_FRAME_COUNTER,
-    MIN_ACT_CNG_UPD, MODE1, MODE2, NB_SUBFR16K, NL_BUFF_OFFSET, SID_2K40, SWB, WB_BWE,
+    MIN_ACT_CNG_UPD, MODE1, MODE2, NB_SUBFR16K, NL_BUFF_OFFSET, SID_2K40, SWB, SWB_BWE,
+    SWB_BWE_HIGHRATE, SWB_TBE, SWB_TBE_1K6, UNVOICED, WB, WB_BWE, WB_TBE, WB_TBE_0K35,
 };
+use crate::evs::com::bitstream::push_next_indice;
 use crate::evs::com::cldfb::cldfb_reset_memory;
+use crate::evs::com::core_com_config::get_igf_present;
 use crate::evs::com::hp50::hp20;
+use crate::evs::com::swb_tbe_com::get_tbe_bits;
 use crate::evs::com::tools::{random, set16};
 use crate::evs::enc::acelp_core_enc::{acelp_core_enc, AcelpCoreInput, AcelpCoreOutput};
 use crate::evs::enc::core_enc_updt::core_encode_update;
 use crate::evs::enc::core_switching_enc::{core_switching_post_enc, core_switching_pre_enc};
 use crate::evs::enc::decision_matrix_enc::{signalling_enc, signalling_enc_rf};
+use crate::evs::enc::enc_acelp_tcx_main::{enc_acelp_tcx_main, AcelpTcxMainInput};
 use crate::evs::enc::hq_core_enc::hq_core_enc;
 use crate::evs::enc::pre_proc::{pre_proc, PreProcFrame};
 use crate::evs::enc::state::EncoderState;
-use crate::evs::enc::swb_bwe_enc::wb_bwe_enc;
-use crate::evs::enc::swb_pre_proc::wb_pre_proc;
+use crate::evs::enc::swb_bwe_enc::{swb_bwe_enc, wb_bwe_enc};
+use crate::evs::enc::swb_pre_proc::{swb_pre_proc, wb_pre_proc};
+use crate::evs::enc::swb_tbe_enc::{swb_tbe_enc, tbe_write_bitstream, wb_tbe_enc};
 use crate::evs::enc::updt_enc::updt_io_switch_enc;
 use crate::evs::macros::ns2sa_fx2;
-use crate::itu::basic_ops::{add, l_sub, sub};
+use crate::evs::rom::FRAMESIZECONFIG;
+use crate::itu::basic_ops::{add, l_sub, shl, shr, sub};
 use crate::CodecError;
 
-const RF_NELP: i16 = crate::evs::cnst::ACELP_MODE_MAX + 3;
+/// `FRAME_0` of the frame size enum (lib_com/stat_com.h).
+const FRAME_0: i16 = 0;
+/// `FRAME_2_4` of the frame size enum (lib_com/stat_com.h).
+const FRAME_2_4: i16 = 48;
 
-const NEEDS_TBE: &str =
-    "evs_enc_fx with a TBE or SWB/FB extension layer needs wb_tbe_enc_fx, swb_tbe_enc_fx, fb_tbe_enc_fx, swb_bwe_enc_fx and tbe_write_bitstream_fx";
+const RF_NELP: i16 = crate::evs::cnst::ACELP_MODE_MAX + 3;
 
 /// The frame's scratch variables of `evs_enc_fx`, allocated once by the caller and reused.
 pub struct EvsEncWorkspace {
@@ -42,6 +52,10 @@ pub struct EvsEncWorkspace {
     pitch_buf: [i16; NB_SUBFR16K as usize],
     hb_speech: [i16; (L_FRAME16K / 4) as usize],
     hq_audio: [i16; (L_FRAME48K + 128) as usize],
+    input_copy: [i16; L_FRAME48K as usize],
+    new_swb_speech: [i16; L_FRAME48K as usize],
+    shb_speech: [i16; L_FRAME16K as usize],
+    fb_exc: [i16; L_FRAME16K as usize],
 }
 
 impl EvsEncWorkspace {
@@ -56,6 +70,10 @@ impl EvsEncWorkspace {
             pitch_buf: [0; NB_SUBFR16K as usize],
             hb_speech: [0; (L_FRAME16K / 4) as usize],
             hq_audio: [0; (L_FRAME48K + 128) as usize],
+            input_copy: [0; L_FRAME48K as usize],
+            new_swb_speech: [0; L_FRAME48K as usize],
+            shb_speech: [0; L_FRAME16K as usize],
+            fb_exc: [0; L_FRAME16K as usize],
         })
     }
 }
@@ -128,12 +146,46 @@ pub fn evs_enc(
     pre_proc(st, &mut work.pre)?;
     st.sharp_flag = work.pre.sharp_flag;
     let coder_type = work.pre.coder_type;
+    // pre_proc_fx updates the shift through its pointer argument
+    let shift = work.pre.shift;
 
-    if sub(st.mdct_sw, MODE2) == 0 || sub(st.codec_mode, MODE1) != 0 {
+    if sub(st.mdct_sw, MODE2) == 0
+        || (sub(st.codec_mode, MODE2) == 0 && sub(st.mdct_sw, MODE1) != 0)
+    {
         return Err(CodecError::Unsupported(
-            "evs_enc_fx MODE2 frames need enc_acelp_tcx_main, the MODE2 frame header and getIgfPresent",
+            "evs_enc_fx MODE2 frames need the MODE2 frame header (writeFrameHeader_loc), getCoreSamplerateMode2 updates and core_encode_twodiv",
         ));
     }
+
+    let mut coder_type = coder_type;
+    let q_new = work.pre.q_new;
+    if sub(st.codec_mode, MODE1) == 0 {
+        encode_mode1_core(st, work, coder_type, shift, delay, source)?;
+    } else {
+        // MODE2: a MODE1 frame switched to TCX20
+        coder_type = encode_mode2_core(st, work, coder_type, shift)?;
+    }
+
+    encode_extension_layers(st, work, coder_type)?;
+
+    // Channel-aware mode - write signaling information into the bit-stream
+    signalling_enc_rf(st)?;
+
+    evs_enc_updates(st, work.pre.etot, q_new, coder_type);
+    Ok(())
+}
+
+/// MODE1 core encoding: the signalling, the core switching preparation, the ACELP or HQ core and
+/// the core switching post-processing.
+fn encode_mode1_core(
+    st: &mut EncoderState,
+    work: &mut EvsEncWorkspace,
+    coder_type: i16,
+    shift: i16,
+    delay: i16,
+    source: usize,
+) -> Result<(), CodecError> {
+    let input_frame = st.input_frame;
 
     // Write signalling info into the bitstream
     signalling_enc(st, coder_type, work.pre.sharp_flag)?;
@@ -204,7 +256,6 @@ pub fn evs_enc(
     }
 
     // Postprocessing for ACELP/HQ core switching
-    let q_new = work.pre.q_new;
     core_switching_post_enc(
         st,
         &work.pre.old_inp_12k8,
@@ -213,29 +264,285 @@ pub fn evs_enc(
         &work.pre.voicing,
         &work.pre.a,
         shift,
-        q_new,
+        work.pre.q_new,
+    )
+}
+
+/// `initFrameHeader_loc`: initialize the MODE2 frame header (frame size index and bits).
+fn init_frame_header(st: &mut EncoderState) -> Result<(), CodecError> {
+    if l_sub(st.core_brate, i32::from(SID_2K40)) == 0 {
+        // Get size of frame
+        st.bits_frame = FRAME_2_4;
+        // 1 bit for SID on/off + 3 bits for bandwith in case of SID.
+        st.bits_frame_core = add(st.bits_frame_core, FRAME_2_4 - 4);
+        st.frame_size_index = 2;
+    } else if l_sub(st.core_brate, i32::from(FRAME_NO_DATA)) == 0 {
+        st.bits_frame = FRAME_0;
+        st.bits_frame_core = add(st.bits_frame_core, st.bits_frame);
+        st.frame_size_index = 0;
+    } else {
+        for (n, config) in FRAMESIZECONFIG
+            .iter()
+            .enumerate()
+            .take(FRAME_SIZE_NB as usize)
+        {
+            if sub(config.frame_bits, st.bits_frame_nominal) == 0 {
+                st.frame_size_index = n as i16;
+                st.bits_frame = config.frame_bits;
+                st.bits_frame_core = config.frame_net_bits;
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `configure_core_coder_loc`: configuration of the core coder (the IGF flag and the core bit
+/// rate); returns the coder type.
+fn configure_core_coder(
+    st: &mut EncoderState,
+    coder_type: i16,
+    local_vad: i16,
+) -> Result<i16, CodecError> {
+    let mut coder_type = coder_type;
+    init_frame_header(st)?;
+
+    if l_sub(st.core_brate, i32::from(SID_2K40)) != 0
+        && l_sub(st.core_brate, i32::from(FRAME_NO_DATA)) != 0
+    {
+        if st.tcxonly != 0 {
+            coder_type = GENERIC;
+        }
+
+        st.tcx_cfg.coder_type = coder_type;
+
+        if st.tcxonly == 0 && local_vad == 0 && sub(st.tcx_cfg.coder_type, GENERIC) == 0 {
+            st.tcx_cfg.coder_type = UNVOICED;
+        }
+    }
+
+    st.igf = i16::from(get_igf_present(st.total_brate, st.bwidth, st.rf_mode));
+
+    if l_sub(st.core_brate, i32::from(SID_2K40)) != 0
+        && l_sub(st.core_brate, i32::from(FRAME_NO_DATA)) != 0
+    {
+        st.core_brate = st.total_brate;
+    }
+    Ok(coder_type)
+}
+
+/// MODE2 core encoding of a MODE1 frame switched to TCX20 (`mdct_sw == MODE1`): the core coder
+/// configuration, `enc_acelp_tcx_main`, the bandwidth extension layer interface and the padding
+/// bits. Returns the coder type (`-1` for an IGF frame).
+fn encode_mode2_core(
+    st: &mut EncoderState,
+    work: &mut EvsEncWorkspace,
+    coder_type: i16,
+    shift: i16,
+) -> Result<i16, CodecError> {
+    let mut coder_type = configure_core_coder(st, coder_type, work.pre.local_vad)?;
+
+    // The MODE2 frame header is written for native MODE2 frames only (mdct_sw != MODE1, refused by
+    // the caller).
+
+    // Call main encoding function
+    let pre = &work.pre;
+    enc_acelp_tcx_main(
+        st,
+        &AcelpTcxMainInput {
+            coder_type,
+            pitch: &pre.pitch,
+            voicing: &pre.voicing,
+            aw: &pre.aw,
+            lsp_new: &pre.lsp_new,
+            lsp_mid: &pre.lsp_mid,
+            vad_hover_flag: pre.vad_hover_flag,
+            vad_flag_dtx: pre.vad_flag,
+            q_new: pre.q_new,
+            shift,
+        },
     )?;
 
-    // WB BWE encoding
+    // Postprocessing for codec switching: TBE interface
+    if st.igf != 0 && l_sub(st.core_brate, i32::from(SID_2K40)) > 0 {
+        if sub(st.core, ACELP_CORE) == 0 {
+            match st.bwidth {
+                WB => {
+                    st.extl = WB_TBE;
+                    st.extl_brate = i32::from(WB_TBE_0K35);
+                }
+                SWB => {
+                    st.extl = SWB_TBE;
+                    st.extl_brate = i32::from(SWB_TBE_1K6);
+                }
+                FB => {
+                    st.extl = FB_TBE;
+                    st.extl_brate = i32::from(FB_TBE_1K8);
+                }
+                _ => {}
+            }
+        } else {
+            coder_type = -1;
+            st.extl = IGF_BWE;
+            st.extl_brate = 0;
+        }
+
+        st.core_brate = l_sub(st.total_brate, st.extl_brate);
+
+        if sub(st.tec_tfa, 1) == 0 {
+            st.core_brate = l_sub(st.core_brate, i32::from(BITS_TEC));
+            st.core_brate = l_sub(st.core_brate, i32::from(BITS_TFA));
+        }
+    }
+
+    // Complete Bitstream Writing
+    let pad_bits = if st.igf != 0
+        && sub(st.core, ACELP_CORE) == 0
+        && l_sub(st.core_brate, i32::from(SID_2K40)) > 0
+    {
+        let tmp = add(
+            get_tbe_bits(st.total_brate, st.bwidth, st.rf_mode),
+            sub(st.rf_target_bits_write, st.rf_mode),
+        );
+        sub(
+            sub(shl(shr(add(st.bits_frame, 7), 3), 3), st.nb_bits_tot),
+            tmp,
+        )
+    } else {
+        let tmp = sub(st.rf_target_bits_write, st.rf_mode);
+        sub(
+            shl(shr(add(st.bits_frame, 7), 3), 3),
+            add(st.nb_bits_tot, tmp),
+        )
+    };
+
+    for _ in 0..pad_bits.max(0) {
+        push_next_indice(st, 0, 1);
+    }
+    Ok(coder_type)
+}
+
+/// WB / SWB bandwidth extension layers (TBE, BWE) of the frame, as `evs_enc_fx` runs them after
+/// the core.
+fn encode_extension_layers(
+    st: &mut EncoderState,
+    work: &mut EvsEncWorkspace,
+    coder_type: i16,
+) -> Result<(), CodecError> {
+    let q_new = work.pre.q_new;
+    let mut q_shb_spch: i16 = 0;
+    let mut q_fb_exc: i16 = 0;
+
+    // WB TBE encoding, WB BWE encoding
     if st.input_fs >= 16000 && sub(st.bwidth, SWB) < 0 {
         // Common pre-processing for WB TBE and WB BWE
         wb_pre_proc(st, &work.pre.new_inp_resamp16k, &mut work.hb_speech);
     }
-    if sub(st.extl, WB_BWE) == 0 {
+
+    if sub(st.extl, WB_TBE) == 0 {
+        wb_tbe_enc(
+            st,
+            coder_type,
+            &work.hb_speech,
+            &work.bwe_exc_extended,
+            q_new,
+            &work.voice_factors,
+            &work.pitch_buf,
+            &work.pre.voicing,
+        );
+        if sub(st.codec_mode, MODE2) == 0 {
+            tbe_write_bitstream(st);
+        }
+    } else if sub(st.extl, WB_BWE) == 0 {
         wb_bwe_enc(st, &work.pre.new_inp_resamp16k, coder_type);
-    } else if st.extl != -1 {
-        return Err(CodecError::Unsupported(NEEDS_TBE));
     }
-    if st.input_fs >= 32000 {
+
+    // SWB(FB) TBE encoding, SWB BWE encoding
+    if st.opt_sc_vbr == 0 && st.input_fs >= 32000 {
+        // Common pre-processing for SWB(FB) TBE and SWB BWE
+        let input_frame = st.input_frame as usize;
+        work.input_copy[..input_frame]
+            .copy_from_slice(&st.input_buff[st.input..st.input + input_frame]);
+        swb_pre_proc(
+            st,
+            &work.input_copy[..input_frame],
+            &mut work.new_swb_speech,
+            &mut work.shb_speech,
+            &mut q_shb_spch,
+            &work.pre.real_buffer,
+            &work.pre.imag_buffer,
+            &work.pre.cldfb_scale,
+        );
+    } else if st.input_fs >= 32000 {
+        set16(&mut st.old_speech_shb, 0, L_LOOK_16K + L_SUBFR16K);
+        work.shb_speech.fill(0);
+    }
+
+    // SWB TBE encoder
+    if sub(st.extl, SWB_TBE) == 0
+        || sub(st.extl, FB_TBE) == 0
+        || (st.igf != 0 && sub(st.core, ACELP_CORE) == 0 && sub(st.extl, WB_TBE) != 0)
+    {
+        if l_sub(st.core_brate, i32::from(FRAME_NO_DATA)) != 0
+            && l_sub(st.core_brate, i32::from(SID_2K40)) != 0
+        {
+            swb_tbe_enc(
+                st,
+                coder_type,
+                &work.shb_speech,
+                &work.bwe_exc_extended,
+                &work.voice_factors,
+                &mut work.fb_exc,
+                &mut q_fb_exc,
+                q_new,
+                q_shb_spch,
+                &work.pre.voicing,
+                &work.pitch_buf,
+            );
+
+            if sub(st.extl, FB_TBE) == 0 {
+                return Err(CodecError::Unsupported(
+                    "evs_enc_fx with the FB TBE layer needs fb_tbe_enc_fx",
+                ));
+            }
+
+            if sub(st.codec_mode, MODE2) == 0 {
+                if sub(st.tec_tfa, 1) == 0 {
+                    return Err(CodecError::Unsupported(
+                        "evs_enc_fx with TEC/TFA needs tecEnc_TBE_fx, tfaEnc_TBE_fx and set_TEC_TFA_code_fx",
+                    ));
+                }
+                st.tec_flag = 0;
+                st.tec_enc.corr_flag = 0;
+                st.tfa_flag = 0;
+                tbe_write_bitstream(st);
+            }
+        }
+    } else if sub(st.extl, SWB_BWE) == 0 || sub(st.extl, FB_BWE) == 0 {
+        // SWB BWE encoder
+        swb_bwe_enc(
+            st,
+            &mut work.pre.old_inp_12k8,
+            &mut work.pre.old_inp_16k,
+            &work.old_syn_12k8_16k,
+            &work.new_swb_speech,
+            &work.shb_speech,
+            coder_type,
+            q_shb_spch,
+            sub(q_new, 1),
+        );
+    } else if sub(st.extl, SWB_BWE_HIGHRATE) == 0 || sub(st.extl, FB_BWE_HIGHRATE) == 0 {
         return Err(CodecError::Unsupported(
-            "evs_enc_fx with a 32 kHz or wider input needs swb_pre_proc_fx",
+            "evs_enc_fx with the high rate SWB BWE needs swb_bwe_enc_hr_fx",
         ));
     }
 
-    // Channel-aware mode - write signaling information into the bit-stream
-    signalling_enc_rf(st)?;
-
-    evs_enc_updates(st, work.pre.etot, q_new, coder_type);
+    // SWB DTX/CNG encoding
+    if st.opt_dtx_on != 0 && sub(st.input_frame, L_FRAME32K) >= 0 {
+        return Err(CodecError::Unsupported(
+            "evs_enc_fx with DTX at 32 kHz or wider needs swb_CNG_enc_fx",
+        ));
+    }
     Ok(())
 }
 
