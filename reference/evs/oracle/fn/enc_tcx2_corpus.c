@@ -4,9 +4,11 @@
  * range coding, whose statics this file reaches by including it).
  *
  *   fn_enc_tcx2_corpus corpus powfp COUNT SEED          powfp_odd2 over bases and exponents
+ *   fn_enc_tcx2_corpus corpus sfm COUNT SEED            SFM_Cal on spectra from silent to saturating the sum of magnitudes
  *   fn_enc_tcx2_corpus corpus tns_detect COUNT SEED     DetectTnsFilt on spectra with bursts, quiet parts
  *   fn_enc_tcx2_corpus corpus tns_write COUNT SEED      EncodeTnsData then WriteTnsData of random filters
- *   fn_enc_tcx2_corpus corpus arith COUNT SEED          estimate_scale, find_max_scale, rateloop, find_kMax
+ *   fn_enc_tcx2_corpus corpus tns_analysis COUNT SEED   TNSAnalysis of TCX-20, TCX-10 and two TCX-5 windows
+XX         estimate_scale, find_max_scale, rateloop, find_kMax
  *                                                       and tcx_arith_encode on an envelope the encoder builds
  *
  * The TNS configurations come from InitTnsConfiguration over the bandwidths and rates the encoder uses.
@@ -61,10 +63,11 @@ static void random_config(STnsConfig *config)
     /* any of the three filled layouts: [0][0] (TCX10, rates above 32 kbit/s), [1][0], [1][1] */
     int pick = random_range(0, rate > 32000 ? 2 : 1);
     *config = pick == 0 ? configs[1][0] : (pick == 1 ? configs[1][1] : configs[0][0]);
-    /* DetectTnsFilt keeps a subdivision of a filter's lines in a 325-sample buffer */
+    /* a filter covers at least a line (TnsFilter asserts it), and DetectTnsFilt keeps a subdivision of a
+     * filter's lines in a 325-sample buffer */
     for (int i = 0; i < config->nMaxFilters; i++) {
         int lines = config->iFilterBorders[i] - config->iFilterBorders[i + 1];
-        if (lines / config->pTnsParameters[i].nSubdivisions >= 325) { random_config(config); return; }
+        if (lines <= 0 || lines / config->pTnsParameters[i].nSubdivisions >= 325) { random_config(config); return; }
     }
 }
 
@@ -79,6 +82,57 @@ static void random_tns_data(const STnsConfig *config, STnsData *data)
         for (int k = 0; k < TNS_MAX_FILTER_ORDER; k++)
             data->filter[i].coefIndex[k] = k < data->filter[i].order ? (Word16)random_range(-8, 7) : 0;
     }
+}
+
+/* TNSAnalysis on a spectrum with bursts, with a different random configuration in each of the four
+ * slots (so the TCX-5 rearrangement runs on both sides of its length test), and the frame lengths
+ * of the frame sizes. */
+static void case_tns_analysis(void)
+{
+    static TCX_config tcx_cfg;
+    static const Word16 frame_lengths[] = {320, 480, 640, 960};
+    Word32 spectrum[960];
+    STnsData data;
+    Word16 gain = 0;
+    Word8 use_tns = 0;
+    memset(&tcx_cfg, 0, sizeof(tcx_cfg));
+    tcx_cfg.fIsTNSAllowed = 1;
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++) random_config(&tcx_cfg.tnsConfig[i][j]);
+    Word16 mode = (Word16)random_range(1, 3);
+    Word8 after_acelp = (Word8)random_range(0, 1);
+    Word16 l_frame = frame_lengths[random_range(0, 3)];
+    const STnsConfig *selected = &tcx_cfg.tnsConfig[mode == TCX_20][after_acelp];
+    int lines = selected->iFilterBorders[0] > 0 ? selected->iFilterBorders[0] : 320;
+    double position = random_range(1, 200) / 100.0;
+    int scale = random_range(8, 26);
+    for (int k = 0; k < 960; k++) {
+        double v = cos(3.14159265358979 * (k + 0.5) * position * 4 / (double)lines) + random_range(-100, 100) / 300.0;
+        spectrum[k] = (Word32)(v * (double)(1 << scale));
+    }
+    put_tns_config(selected); put32("spectrum", spectrum, 960);
+    put1("l_frame", l_frame); put1("mode", mode); put1("after_acelp", after_acelp);
+    int with_gain = mode == TCX_20 && selected->nMaxFilters == 1; /* the reference asserts a single filter */
+    put1("has_gain", with_gain);
+    memset(&data, 0, sizeof(data));
+    TNSAnalysis(&tcx_cfg, l_frame, 0, mode, after_acelp, spectrum, &data, &use_tns, with_gain ? &gain : NULL);
+    arrow(); put32("spectrum", spectrum, 960); put1("use", use_tns); put_tns_data("data", &data);
+    if (with_gain) put1("gain", gain);
+    end_line();
+}
+
+static void case_sfm(void)
+{
+    Word32 magn[200];
+    int n = random_range(1, 200), style = random_range(0, 3);
+    for (int k = 0; k < n; k++) {
+        if (style == 0) magn[k] = (Word32)random_range(-100000, 100000) << random_range(0, 10);
+        else if (style == 1) magn[k] = random32();
+        else if (style == 2) magn[k] = (random_range(0, 3) == 0) ? (Word32)0x40000000 + random_range(0, 1 << 20) : (Word32)random_range(-9, 9);
+        else magn[k] = (Word32)random_range(-3, 3);
+    }
+    put1("n", n); put32("magn", magn, n);
+    arrow(); put1("result", SFM_Cal(magn, (Word16)n)); end_line();
 }
 
 static void case_powfp(void)
@@ -208,6 +262,8 @@ int main(int argc, char **argv)
     seed_random(argv[4]);
     for (long i = 0, n = atol(argv[3]); i < n; i++) {
         if (!strcmp(argv[2], "powfp")) case_powfp();
+        else if (!strcmp(argv[2], "sfm")) case_sfm();
+        else if (!strcmp(argv[2], "tns_analysis")) case_tns_analysis();
         else if (!strcmp(argv[2], "tns_detect")) case_tns_detect();
         else if (!strcmp(argv[2], "tns_write")) case_tns_write();
         else if (!strcmp(argv[2], "arith")) case_arith();

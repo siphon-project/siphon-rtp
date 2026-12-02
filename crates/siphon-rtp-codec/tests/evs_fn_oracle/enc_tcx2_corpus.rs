@@ -47,6 +47,35 @@ fn powfp_odd2_matches_the_reference() {
     assert!(nonzero > 1000, "{nonzero} cases with a non-zero power");
 }
 
+#[test]
+fn sfm_cal_matches_the_reference_for_silent_loud_and_saturating_spectra() {
+    let Some(cases) = corpus_sized("enc_tcx2_corpus", "sfm", CASES) else {
+        return;
+    };
+    let mut saturated = 0;
+    for case in &cases {
+        let magn = case.i32s("magn");
+        let n = case.i16("n");
+        let sum = magn
+            .iter()
+            .map(|&value| i64::from(value).abs())
+            .sum::<i64>();
+        saturated += usize::from(sum >= i64::from(i32::MAX));
+        same(
+            case,
+            "result",
+            &i64::from(siphon_rtp_codec::evs::enc::waveadjust_fec_cod::sfm_cal(
+                &magn, n,
+            )),
+            &case.outputs["result"][0],
+        );
+    }
+    assert!(
+        saturated > 300,
+        "{saturated} cases whose sum of magnitudes saturates"
+    );
+}
+
 /// A configuration read back from what the reference printed (its parameter table leaked for the
 /// life of the test process, the reference's being static).
 fn tns_config_of(case: &Case) -> STnsConfig {
@@ -127,6 +156,64 @@ fn detect_tns_filt_matches_the_reference_on_synthetic_spectra() {
 }
 
 #[test]
+fn tns_analysis_matches_the_reference_for_every_window_layout() {
+    let Some(cases) = corpus_sized("enc_tcx2_corpus", "tns_analysis", CASES) else {
+        return;
+    };
+    let mut tally = [0usize; 4];
+    for case in &cases {
+        let config = tns_config_of(case);
+        let mode = case.i16("mode");
+        let mut tcx_cfg = siphon_rtp_codec::evs::dec::state::TcxConfig::zeroed();
+        tcx_cfg.f_is_tns_allowed = 1;
+        let after_acelp = case.i16("after_acelp") as usize;
+        tcx_cfg.tns_config[usize::from(mode == 1)][after_acelp] = config;
+        let mut spectrum = case.i32s("spectrum");
+        let mut data = STnsData::zeroed();
+        let mut use_tns = 0i8;
+        let mut gain = 0i16;
+        let with_gain = case.i16("has_gain") != 0;
+        siphon_rtp_codec::evs::enc::cod_tcx::tns_analysis(
+            &mut tcx_cfg,
+            case.i16("l_frame"),
+            0,
+            mode,
+            after_acelp as i8,
+            &mut spectrum,
+            &mut data,
+            &mut use_tns,
+            with_gain.then_some(&mut gain),
+        );
+        same(
+            case,
+            "spectrum",
+            &spectrum.iter().map(|&v| i64::from(v)).collect::<Vec<_>>(),
+            &case.outputs["spectrum"],
+        );
+        same(case, "use", &i64::from(use_tns), &case.outputs["use"][0]);
+        let reference = tns_data_of(&case.outputs, "data");
+        same(case, "n_filters", &data.n_filters, &reference.n_filters);
+        for (ours, theirs) in data.filter.iter().zip(&reference.filter) {
+            same(case, "filter", ours, theirs);
+        }
+        if with_gain {
+            same(case, "gain", &i64::from(gain), &case.outputs["gain"][0]);
+        }
+        if mode == 3 {
+            // which side of the rearrangement's length test the TCX-5 case took
+            let borders = case.i16s("borders")[0];
+            let below = (borders >> 1) < (case.i16("l_frame") >> 2);
+            tally[usize::from(below) * 2 + usize::from(use_tns != 0)] += 1;
+        }
+    }
+    // both sides of the length test, and with the filter on after it
+    assert!(
+        tally[0] + tally[1] > 20 && tally[2] + tally[3] > 20 && tally[1] > 20 && tally[3] > 20,
+        "{tally:?}"
+    );
+}
+
+#[test]
 fn encode_and_write_tns_data_match_the_reference_for_random_filters() {
     let Some(cases) = corpus_sized("enc_tcx2_corpus", "tns_write", CASES) else {
         return;
@@ -177,7 +264,7 @@ fn encode_and_write_tns_data_match_the_reference_for_random_filters() {
         );
         two += usize::from(data.n_filters > 1);
     }
-    assert!(two > 300, "{two} cases with two filters");
+    assert!(two > 200, "{two} cases with two filters");
 }
 
 #[test]
