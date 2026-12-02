@@ -121,8 +121,29 @@ static void case_polynomial_eval(void)
     end_line();
 }
 
+/* An order-2 polynomial P(x) = 1024 * (cos[x] - cos[f]) with a root exactly at the table index f: the
+ * binary search hits it as an interval midpoint (the exact-zero return of root_search_fx). */
+static void case_root_search_exact(void)
+{
+    extern const Word16 cos_table[];
+    Word32 p[2];
+    int f;
+    do { f = random_range(8, 400); } while (cos_table[f] % 16 != 0);
+    p[0] = L_deposit_h(0x400);
+    p[1] = (Word32)(-(cos_table[f] / 16)) << 16;
+    int d = random_range(1, 8);
+    Word16 low = (Word16)(f - d), high = (Word16)(f + d);
+    Word32 v_low = polynomial_eval_fx(low, p, 2);
+    put32("coef", p, 2); put1("low", low); put1("high", high); put1("v_low", v_low); put1("order", 2);
+    Word16 root = root_search_fx(low, high, &v_low, p, 2);
+    arrow();
+    put1("root", root); put1("v_low_out", v_low);
+    end_line();
+}
+
 static void case_root_search(void)
 {
+    if (random_range(0, 7) == 0) { case_root_search_exact(); return; }
     int order = orders[random_range(0, 1)];
     double omega[16];
     Word32 a[16], p[11];

@@ -135,6 +135,7 @@ static void case_enc_prm(void)
     st->Tonal_SideInfo = (Word16)random_range(0, 1);
     st->tcxltp = (Word8)random_range(0, 1);
     st->tcx_lpc_shaped_ari = 1;
+    if (!acelp && random_range(0, 2) == 0) { static const Word32 srs[] = {25600, 32000, 48000}; st->sr_core = srs[random_range(0, 2)]; }
     st->tcx_cfg.ctx_hm = (Word8)random_range(0, 1);
     st->rf_target_bits_write = (Word16)random_range(0, 60);
     st->bits_frame_core = (Word16)random_range(300, 900);

@@ -4,8 +4,9 @@
 //! encoder and checks that the switch really reconfigured the core.
 
 use siphon_rtp_codec::evs::cnst::{MODE1, MODE2};
+use siphon_rtp_codec::evs::enc::core_enc_switch::core_coder_mode_switch;
 use siphon_rtp_codec::evs::enc::init_enc::init_encoder;
-use siphon_rtp_codec::evs::enc::setmodeindex::{mode_switch_needed, set_mode_index};
+use siphon_rtp_codec::evs::enc::setmodeindex::{mode_switch_arguments, set_mode_index};
 use siphon_rtp_codec::evs::enc::state::EncoderState;
 
 use crate::common::{corpus_sized, mismatch};
@@ -27,7 +28,14 @@ fn the_decision_to_switch_matches_the_reference() {
         st.last_codec_mode = case.i16("last_codec_mode");
         st.rf_mode = case.i16("rf_mode");
         st.rf_mode_last = case.i16("rf_mode_last");
-        let needed = mode_switch_needed(&st, case.i32("total_brate"), case.i16("bwidth"));
+        st.bwidth = case.i16("state_bwidth");
+        let arguments = mode_switch_arguments(
+            &st,
+            case.i32("total_brate"),
+            case.i16("bwidth"),
+            case.i16("shift"),
+        );
+        let needed = arguments.is_some();
         if needed {
             switched += 1;
         } else {
@@ -37,30 +45,67 @@ fn the_decision_to_switch_matches_the_reference() {
         {
             panic!("{message}");
         }
-        // The switch is made for the state's own bandwidth and the requested rate (the oracle's
-        // recorded call arguments).
-        if needed {
-            assert_eq!(
+        // The switch is made with the state's own bandwidth, the requested rate and the shift (the
+        // oracle's recorded call arguments).
+        if let Some(arguments) = arguments {
+            let recorded = (
                 case.out_i16("call_bandwidth"),
-                case.i16("state_bwidth"),
-                "{}",
-                case.line
-            );
-            assert_eq!(
                 case.out_i32("call_bitrate"),
-                case.i32("total_brate"),
-                "{}",
-                case.line
-            );
-            assert_eq!(
                 case.out_i16("call_shift"),
-                case.i16("shift"),
-                "{}",
-                case.line
             );
+            assert_eq!(arguments, recorded, "{}", case.line);
+            assert_eq!(recorded.0, case.i16("state_bwidth"), "{}", case.line);
         }
     }
     assert!(switched > 500 && kept > 500, "{switched} {kept}");
+}
+
+/// An initialised encoder of the first EVS case, as the previous frame left it in MODE2.
+fn running_encoder() -> Option<Box<EncoderState>> {
+    let Some(root) = vectors_dir() else {
+        assert!(
+            !required(),
+            "SIPHON_RTP_REQUIRE_VECTORS=1 but the test sequences are missing"
+        );
+        return None;
+    };
+    let cases = all_cases(&root).expect("cases");
+    let case = cases
+        .iter()
+        .find(|case| case.script == "Readme_EVS_enc.txt")?;
+    let mut st = Box::new(EncoderState::zeroed());
+    case.config.apply(&mut st);
+    let _ = init_encoder(&mut st);
+    st.last_codec_mode = MODE2;
+    st.rf_mode_last = st.rf_mode;
+    st.last_total_brate = st.total_brate;
+    st.last_bwidth = st.bwidth;
+    Some(st)
+}
+
+#[test]
+fn the_switch_is_made_for_the_states_bandwidth_and_the_given_rate_and_shift() {
+    let (Some(mut by_set_mode_index), Some(mut direct)) = (running_encoder(), running_encoder())
+    else {
+        return;
+    };
+    for (new_rate, other_bwidth, shift) in [(24400, 3, 5), (32000, 0, -2)] {
+        // MODE1 forces the full re-initialisation, where the shift matters.
+        for st in [&mut by_set_mode_index, &mut direct] {
+            st.last_codec_mode = MODE1;
+            // the weighted speech the switch rescales
+            let last = st.wspeech_enc - 1;
+            st.buf_wspeech_enc[last] = 12345;
+        }
+        set_mode_index(&mut by_set_mode_index, new_rate, other_bwidth, shift);
+        let bandwidth = direct.bwidth;
+        core_coder_mode_switch(&mut direct, bandwidth, new_rate, shift);
+        assert_eq!(
+            enc_state_dump::dump(&mut by_set_mode_index),
+            enc_state_dump::dump(&mut direct),
+            "rate {new_rate} bandwidth argument {other_bwidth} shift {shift}"
+        );
+    }
 }
 
 #[test]
