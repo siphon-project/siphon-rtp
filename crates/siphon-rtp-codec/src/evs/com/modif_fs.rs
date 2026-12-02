@@ -16,7 +16,7 @@ use crate::evs::com::lpc_tools::{autocorr, e_lpc_lev_dur};
 use crate::evs::com::math_op::i_mult2;
 use crate::evs::com::preemph::preemph_copy_in_place;
 use crate::evs::com::syn_filt::syn_kern_16;
-use crate::evs::com::tools::{copy_scale_sig, scale_sig};
+use crate::evs::com::tools::{copy_scale_sig, find_max_norm16, scale_sig};
 use crate::evs::rom::{
     ResamplingCfgFx, AP1_STEEP_FX, AP2_STEEP_FX, CT2_FX, CU15_FX, CU4_FX, RESAMPLING_CFG_TBL_FX,
     WIND_SSS_FX,
@@ -26,7 +26,7 @@ use crate::itu::basic_ops::{
     l_shl, l_sub, mult_r, negate, norm_s, round_word, shl, shr, sub,
 };
 use crate::itu::oper_32b::l_comp;
-use crate::itu::stl2009::{i_mult, lshr, mac_r};
+use crate::itu::stl2009::{i_mult, lshr, mac_r, msu_r};
 
 /// The length of `modify_Fs_fx`'s working buffer: 2·L_FILT_MAX of memory, 1·L_FILT_MAX of future
 /// prediction, and a 48 kHz frame.
@@ -934,6 +934,123 @@ fn interpolate_3_over_2_filter(
     }
     scale_sig(out_fx, i_mult(3, shr(len, 1)), negate(s));
     scale_sig(mem_fx, 15, negate(s));
+}
+
+#[allow(clippy::needless_range_loop)] // the loops mirror the reference's
+/// `decimate_2_over_3_allpass_fx`: 2:3 decimation of `input[0..len]` into `out[0..2·len/3]`
+/// (a 3-tap low-pass by `lp_num` / `lp_den` with the memory `lp_mem[0..3]`, interpolation by two,
+/// three all-pass branches with the memory `mem[0..12]` and the coefficients `filt_coeff[0..9]`,
+/// decimation by three). Input and memories are rescaled to their own headroom for the filtering
+/// and the result scaled back; the delay is 4 samples at 48 kHz.
+pub fn decimate_2_over_3_allpass(
+    input: &[i16],
+    len: i16,
+    out: &mut [i16],
+    mem: &mut [i16],
+    filt_coeff: &[i16],
+    lp_num: &[i16],
+    lp_den: &[i16],
+    lp_mem: &mut [i16],
+) {
+    let mut out1_buff = [0i16; 2 * L_FRAME48K as usize];
+    let mut input_fx = [0i16; 960];
+    let len_u = len.max(0) as usize;
+
+    let sc = sub(find_max_norm16(input, len), 2)
+        .min(sub(find_max_norm16(mem, 12), 2))
+        .min(sub(find_max_norm16(lp_mem, 6), 2));
+    scale_sig(lp_mem, 6, sc);
+    copy_scale_sig(input, &mut input_fx, len, sc);
+    scale_sig(mem, 12, sc);
+
+    // lp_num[0] * (input[0] + lp_mem[0]) - lp_den[2] * lp_mem[2]
+    out1_buff[0] = msu_r(
+        l_mult(lp_num[0], add(input_fx[0], lp_mem[0])),
+        lp_den[2],
+        lp_mem[2],
+    );
+    // lp_num[1] * input[0] - lp_den[2] * lp_mem[1]
+    out1_buff[1] = msu_r(l_mult(lp_num[1], input_fx[0]), lp_den[2], lp_mem[1]);
+    let mut out1 = 2usize;
+    for i in 1..len_u {
+        // lp_num[0] * (input[i] + input[i-1]) - lp_den[2] * out1[-2]
+        out1_buff[out1] = msu_r(
+            l_mult(lp_num[0], add(input_fx[i], input_fx[i - 1])),
+            lp_den[2],
+            out1_buff[out1 - 2],
+        );
+        out1 += 1;
+        // lp_num[1] * input[i] - lp_den[2] * out1[-2]
+        out1_buff[out1] = msu_r(
+            l_mult(lp_num[1], input_fx[i]),
+            lp_den[2],
+            out1_buff[out1 - 2],
+        );
+        out1 += 1;
+    }
+    lp_mem[0] = input_fx[len_u - 1];
+    lp_mem[1] = out1_buff[out1 - 1];
+    lp_mem[2] = out1_buff[out1 - 2];
+
+    // the all-pass polyphase filter with pi/3 cutoff; loop_len = len * 2 / 3
+    let loop_len = (shl(len, 1) / 3).max(0) as usize;
+    let mut mem_fx_11 = mem[11];
+    let mut mem_fx_7 = mem[7];
+    let mut mem_fx_3 = mem[3];
+    let mut at = 0usize; // the reference's `in`, an index into out1_buff
+    for i in 0..loop_len {
+        // Lower branch
+        let tmp = mult_r(filt_coeff[6], sub(out1_buff[at], mem[9]));
+        at += 1;
+        let vl0 = if i == 0 {
+            add(mem[8], tmp)
+        } else {
+            add(out1_buff[at - 4], tmp)
+        };
+        let vl1 = add(mem[9], mult_r(filt_coeff[7], sub(vl0, mem[10])));
+        mem_fx_11 = add(mem[10], mult_r(filt_coeff[8], sub(vl1, mem_fx_11)));
+        mem[9] = vl0;
+        mem[10] = vl1;
+
+        // Middle branch
+        let tmp = mult_r(filt_coeff[3], sub(out1_buff[at], mem[5]));
+        at += 1;
+        let vm0 = if i == 0 {
+            add(mem[4], tmp)
+        } else {
+            add(out1_buff[at - 4], tmp)
+        };
+        let vm1 = add(mem[5], mult_r(filt_coeff[4], sub(vm0, mem[6])));
+        mem_fx_7 = add(mem[6], mult_r(filt_coeff[5], sub(vm1, mem_fx_7)));
+        mem[5] = vm0;
+        mem[6] = vm1;
+        let sum = add(mem_fx_11, mem_fx_7);
+
+        // Upper branch
+        let tmp = mult_r(filt_coeff[0], sub(out1_buff[at], mem[1]));
+        at += 1;
+        let vu0 = if i == 0 {
+            add(mem[0], tmp)
+        } else {
+            add(out1_buff[at - 4], tmp)
+        };
+        let vu1 = add(mem[1], mult_r(filt_coeff[1], sub(vu0, mem[2])));
+        mem_fx_3 = add(mem[2], mult_r(filt_coeff[2], sub(vu1, mem_fx_3)));
+        mem[1] = vu0;
+        mem[2] = vu1;
+        out[i] = add(sum, mem_fx_3);
+    }
+    if at >= 3 {
+        mem[8] = out1_buff[at - 3];
+        mem[4] = out1_buff[at - 2];
+        mem[0] = out1_buff[at - 1];
+    }
+    mem[11] = mem_fx_11;
+    mem[7] = mem_fx_7;
+    mem[3] = mem_fx_3;
+    scale_sig(mem, 12, negate(sc));
+    scale_sig(out, loop_len as i16, negate(sc));
+    scale_sig(lp_mem, 6, negate(sc));
 }
 
 #[cfg(test)]

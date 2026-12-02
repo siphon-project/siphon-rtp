@@ -87,6 +87,7 @@ pub mod swb_bwe_enc;
 pub mod swb_pre_proc;
 pub mod swb_tbe_enc;
 pub mod tcq_core_enc;
+pub mod tfa_enc;
 pub mod transient_detection;
 pub mod transition_enc;
 pub mod update_decision;

@@ -71,6 +71,8 @@ mod enc_lsf_mslvq;
 mod enc_params_bit_map;
 mod enc_rom;
 mod enc_state_dump;
+mod enc_tbe;
+mod enc_tbe_leaves;
 mod enc_vad2_basop;
 mod enc_vad2_trace;
 mod enc_vad_helpers;
