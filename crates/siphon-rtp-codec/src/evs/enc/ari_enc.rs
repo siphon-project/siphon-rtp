@@ -98,19 +98,19 @@ fn renormalise(
 /// reference's `UWord16` table; the ROM stores it as `i16`), the extended probability tables
 /// needing fewer branches. Returns the new bit-stream position.
 #[must_use]
-pub fn ari_encode_14bits_ext(
+pub fn ari_encode_14bits_ext<T: Copy + Into<i32>>(
     ptr: &mut [i16],
     bp: i16,
     s: &mut TastatEnc,
     symbol: i32,
-    cum_freq: &[i16],
+    cum_freq: &[T],
 ) -> i16 {
     let frequency = |index: i32| -> i16 {
         usize::try_from(index)
             .ok()
             .and_then(|index| cum_freq.get(index))
-            .copied()
-            .unwrap_or(0)
+            // a `UWord16` table entry passed as `Word16` wraps, as in the reference
+            .map_or(0, |entry| Into::<i32>::into(*entry) as i16)
     };
     let mut high = l_add(s.high, 0);
     let mut low = l_add(s.low, 0);
