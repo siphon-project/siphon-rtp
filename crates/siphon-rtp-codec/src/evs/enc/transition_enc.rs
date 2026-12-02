@@ -87,7 +87,7 @@ struct Transition<'a> {
 /// in GENERIC mode, with the exceptions that depend on where the second impulse lies.
 ///
 /// `exc` (with `exc_at` the index of the reference's `exc_fx[0]`, the history before it being
-/// read) and `bwe_exc` (`bwe_exc_at` likewise) are the frame's excitation buffers, `pitch_buf` the
+/// read and one sample past the frame) and `bwe_exc` (`bwe_exc_at` likewise) are the frame's excitation buffers, `pitch_buf` the
 /// floating pitch values with `pt_pitch` the index of the reference's `*pt_pitch_fx`. The
 /// reference's `gp_cl_fx` argument is always `st->clip_var_fx` and is used through `st`.
 #[allow(clippy::too_many_arguments)]

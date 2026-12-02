@@ -24,7 +24,8 @@ use crate::itu::basic_ops::{
 };
 
 /// `enc_pit_exc_fx`: encode the pitch contribution of the frame in `nb_subfr` subframes (1, 2 or
-/// 4): `exc` (from `exc_at`, the history before it being read) is the adaptive excitation, `synth`
+/// 4): `exc` (from `exc_at`, the history before it being read, and one sample past the frame) is the
+/// adaptive excitation, `synth`
 /// the synthesis it produces, `pitch_buf` the floating pitch per 64-sample subframe, `t0` /
 /// `t0_frac` the closed-loop pitch of the last subframe (in/out), `gpit` the mean pitch gain
 /// (Q15, in/out) and `saved_bit_pos` the position in the bitstream before the pitch contribution.

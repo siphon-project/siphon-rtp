@@ -35,7 +35,8 @@ use crate::CodecError;
 /// `speech` (`speech_at` the index of the reference's `speech_fx[0]`, the history before it being
 /// read), `aw`, `aq`, `t_op`, `voicing`, `res` are the frame's inputs; `syn`, `exc`
 /// (`exc_at` the index of `exc_fx[0]`, the history before it being read), `pitch_buf`,
-/// `voice_factors` and `bwe_exc` (`bwe_exc_at` likewise) the outputs. The reference's `mem`
+/// `voice_factors` and `bwe_exc` (`bwe_exc_at` likewise) the outputs.
+/// `exc` also holds the one sample after the frame (the reference's `L_EXC` buffer is one longer), which the last subframe's `pred_lt4` writes and the LP filter reads. The reference's `mem`
 /// argument is always the encoder's own `LPDmem`, used through `st`. The reference's `unbits`
 /// argument is only the counter of `transf_cdbk_enc_fx` (see above).
 ///
