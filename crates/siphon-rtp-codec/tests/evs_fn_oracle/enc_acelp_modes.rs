@@ -164,7 +164,7 @@ fn plain<'a>(cases: &'a [EncCase], rates: &[i32]) -> Vec<&'a EncCase> {
 }
 
 /// The twelve vectors of the 7.2 and 8.0 kbit/s NB and WB cases (every input).
-fn phase_a(cases: &[EncCase]) -> Vec<&EncCase> {
+pub(crate) fn phase_a(cases: &[EncCase]) -> Vec<&EncCase> {
     plain(cases, &[7200, 8000])
         .into_iter()
         .filter(|case| case.config.input_fs == 8000 || case.config.input_fs == 16000)
@@ -172,7 +172,7 @@ fn phase_a(cases: &[EncCase]) -> Vec<&EncCase> {
 }
 
 /// Higher ACELP rates (13.2, 16.4 and 24.4 kbit/s), one input per bandwidth.
-fn higher_rates(cases: &[EncCase]) -> Vec<&EncCase> {
+pub(crate) fn higher_rates(cases: &[EncCase]) -> Vec<&EncCase> {
     let mut seen = BTreeSet::new();
     plain(cases, &[13200, 16400, 24400])
         .into_iter()
@@ -192,7 +192,7 @@ pub(crate) fn state_before(case: &EncCase, record: &Case) -> Box<EncoderState> {
 /// Tables the state points at that `init_encoder` selects from the configuration at the start of
 /// the run (the TCX window, the FD-CNG overlap windows, the IGF context tables); none of the
 /// functions here assign them.
-fn is_configuration_table(key: &str) -> bool {
+pub(crate) fn is_configuration_table(key: &str) -> bool {
     [
         "st.tcx_cfg.tcx_mdct_window",
         "st.hFdCngEnc_fx.hFdCngCom.olapWin",

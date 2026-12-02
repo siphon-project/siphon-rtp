@@ -46,6 +46,7 @@ mod decision_matrix_dec;
 mod deemph;
 mod edct;
 mod enc_acelp;
+mod enc_acelp_core;
 mod enc_acelp_modes;
 mod enc_acelp_modes_audio;
 mod enc_acelp_modes_corpus;
