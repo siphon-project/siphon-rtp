@@ -54,6 +54,7 @@ pub fn process_igf(
         is_tcx20,
         is_tns_active,
         i16::from(st.last_core == ACELP_CORE),
+        &mut st.stl,
     );
 
     {

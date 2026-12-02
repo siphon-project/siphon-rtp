@@ -10,6 +10,7 @@
 use siphon_rtp_codec::evs::com::ari_hm::ContextHmConfig;
 use siphon_rtp_codec::evs::com::bitstream::reset_indices_enc;
 use siphon_rtp_codec::evs::enc::enc_prm::enc_prm;
+use siphon_rtp_codec::evs::enc::igf_enc::igf_enc_set_mode;
 use siphon_rtp_codec::evs::enc::state::EncoderState;
 use siphon_rtp_codec::CodecError;
 
@@ -250,22 +251,37 @@ fn the_frames_that_once_needed_other_files_are_written() {
 
     // the arithmetic coded spectrum (ACcontextMapping), the IGF bitstream and the guided PLC side
     // information are all written now
+    // (an all-zero quantized spectrum of 16 lines, the last non-zero line announced as 8)
     let mut st = tcx20_state();
     st.tcx_lpc_shaped_ari = 0;
     st.tcx_cfg.resq = 0;
-    assert!(refused(&mut st, &param).is_ok());
+    st.tcx_cfg.tcx_coded_lines = 16;
+    let mut spectrum = [0i16; 1400];
+    spectrum[7] = 8;
+    assert!(refused(&mut st, &spectrum).is_ok());
     assert!(st.nb_bits_tot > 0);
 
     let mut st = tcx20_state();
     st.igf = 1;
+    st.total_brate = 13200;
+    st.bwidth = 2; // SWB
+    let _ = igf_enc_set_mode(&mut st.h_igf_enc, 13200, 2, 0);
     assert!(refused(&mut st, &param).is_ok());
+    assert!(st.nb_bits_tot > 0);
 
     let mut st = tcx20_state();
     st.plc_ext.enable_gplc = 1;
     let mut plain = tcx20_state();
     assert!(refused(&mut st, &param).is_ok());
     assert!(refused(&mut plain, &param).is_ok());
-    assert!(st.nb_bits_tot > plain.nb_bits_tot);
+    // the side information flag is one more index in the header (the spectrum fills what is left)
+    let widths = |state: &EncoderState| -> Vec<i16> {
+        state.ind_list[..LIST_SLOTS]
+            .iter()
+            .map(|i| i.nb_bits)
+            .collect()
+    };
+    assert_ne!(widths(&st), widths(&plain));
 
     // the harmonic-model flag of a frame after a TCX frame announces a periodicity index
     let mut flagged = [0i16; 1400];

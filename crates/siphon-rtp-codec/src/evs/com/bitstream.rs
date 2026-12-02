@@ -853,7 +853,7 @@ impl<'a> IndiceSink<'a> {
     }
 
     /// `push_next_indice_fx`: store an indice in the next free slot (a slot past the list is
-    /// skipped, as in [`slot`]).
+    /// skipped, as in `slot`).
     pub fn push_next_indice(&mut self, value: u16, nb_bits: i16) {
         // store the values in the list
         if let Some(indice) = usize::try_from(*self.next_ind)

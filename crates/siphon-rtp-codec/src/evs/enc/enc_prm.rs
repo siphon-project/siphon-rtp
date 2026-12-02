@@ -3,7 +3,7 @@
 //! copy writer (`enc_prm_rf`).
 //!
 //! What `enc_prm` does not write returns [`CodecError::Unsupported`] naming the function before
-//! anything is written (see [`unported_callee`]): the TCX10 frame (MODE2), TNS (`WriteTnsData`)
+//! anything is written (see `unported_callee`): the TCX10 frame (MODE2), TNS (`WriteTnsData`)
 //! and the algebraic LPC quantiser (`encode_lpc_avq`).
 
 use crate::evs::cnst::{

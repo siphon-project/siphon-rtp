@@ -107,6 +107,7 @@ static void apply_mono_record(IGF_ENC_INSTANCE *h, Word16 grid, Word16 attack, W
     put1("tns", tns);
     put1("acelp", acelp);
     put1("n", n);
+    put1("carry_in", Carry);
     put32("mdct", mdct, n);
     if (power) put32("power", power, n); else put32("power", NULL, 0);
     rd_dump_IgfEncInstance("in.h.", h);
@@ -134,6 +135,7 @@ void __wrap_IGFEncApplyMono(const IGF_ENC_INSTANCE_HANDLE hInstance, const Word1
     if (record) {
         out_begin();
         arrow();
+        put1("carry_out", Carry);
         put32("mdct", pMDCTSpectrum, n);
         if (pPowerSpectrum) put32("power", pPowerSpectrum, n); else put32("power", NULL, 0);
         rd_dump_IgfEncInstance("st.h.", hInstance);
@@ -174,6 +176,7 @@ void __wrap_IGFEncApplyMono(const IGF_ENC_INSTANCE_HANDLE hInstance, const Word1
         apply_mono_record(twin_instance, t_grid, t_attack, twin_mdct, t_mdct_e, t_power, t_power_e, t_tcx20, t_tns, t_acelp, 1);
         __real_IGFEncApplyMono(twin_instance, t_grid, &twin_state, twin_mdct, t_mdct_e, t_power, t_power_e, t_tcx20, t_tns, t_acelp);
         arrow();
+        put1("carry_out", Carry);
         put32("mdct", twin_mdct, tn);
         if (t_power) put32("power", t_power, tn); else put32("power", NULL, 0);
         rd_dump_IgfEncInstance("st.h.", twin_instance);

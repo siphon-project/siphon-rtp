@@ -37,6 +37,7 @@ use siphon_rtp_codec::evs::enc::igf_scf_enc::{
 };
 use siphon_rtp_codec::evs::enc::state::{IgfEncInstance, IgfscfencInstance, Indice};
 use siphon_rtp_codec::evs::rom::CF_SE00_TAB;
+use siphon_rtp_codec::itu::stl2009::StlFlags;
 
 use crate::common::{corpus_sized, mismatch, oracle_binary, parse_line, Case};
 use crate::enc_state_dump::{check_igf_enc_instance, load_igf_enc_instance};
@@ -445,6 +446,11 @@ fn apply_mono_matches_the_reference_on_real_calls_and_branch_twins() {
         if has_power {
             power[..n].copy_from_slice(&case.i32s("power"));
         }
+        // the reference's global `Carry`, which the loops of the IGF encoder read and write
+        let mut flags = StlFlags {
+            carry: case.i16("carry_in") != 0,
+            ..StlFlags::default()
+        };
         igf_enc_apply_mono(
             &mut instance,
             case.i16("grid"),
@@ -456,8 +462,15 @@ fn apply_mono_matches_the_reference_on_real_calls_and_branch_twins() {
             case.i16("tcx20"),
             case.i16("tns"),
             case.i16("acelp"),
+            &mut flags,
         );
         let context = format!("apply_mono record {index}");
+        check(
+            case,
+            &format!("{context} carry"),
+            &i64::from(flags.carry),
+            &i64::from(case.out_i16("carry_out")),
+        );
         let reference = case.out_i32s("mdct");
         check(
             case,

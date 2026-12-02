@@ -388,7 +388,32 @@ pub fn igf_common_funcs_calc_sfb_energy_power_spec(
     sfb_energy_exp: &mut [i16],
 ) {
     let mut flags = StlFlags::default();
+    igf_common_funcs_calc_sfb_energy_power_spec_flags(
+        start_sfb,
+        stop_sfb,
+        swb_offset,
+        power_spectrum,
+        power_spectrum_exp,
+        sfb_energy,
+        sfb_energy_exp,
+        &mut flags,
+    );
+}
 
+/// [`igf_common_funcs_calc_sfb_energy_power_spec`] with the reference's global `Carry` and
+/// `Overflow` as `flags`: the encoder keeps them in its state (`st.stl`), where the next
+/// function that reads `Carry` finds what the last loop left.
+#[allow(clippy::too_many_arguments)] // the reference's interface
+pub fn igf_common_funcs_calc_sfb_energy_power_spec_flags(
+    start_sfb: i16,
+    stop_sfb: i16,
+    swb_offset: &[i16],
+    power_spectrum: Option<&[i32]>,
+    power_spectrum_exp: &i16,
+    sfb_energy: &mut [i32],
+    sfb_energy_exp: &mut [i16],
+    flags: &mut StlFlags,
+) {
     for sfb in start_sfb..stop_sfb {
         sfb_energy[sfb as usize] = l_deposit_l(0);
     }
@@ -401,11 +426,11 @@ pub fn igf_common_funcs_calc_sfb_energy_power_spec(
         let mut l_c = l_deposit_l(0);
         for line in swb_offset[sfb]..swb_offset[sfb + 1] {
             flags.carry = false; // Carry = 0
-            sfb_energy[sfb] = l_add_c(sfb_energy[sfb], power_spectrum[line as usize], &mut flags);
+            sfb_energy[sfb] = l_add_c(sfb_energy[sfb], power_spectrum[line as usize], flags);
             flags.overflow = false; // Overflow = 0
-            l_c = l_mac_ns(l_c, 0, 0, &mut flags);
+            l_c = l_mac_ns(l_c, 0, 0, flags);
         }
-        sfb_energy[sfb] = norm_ll_q31(l_c, sfb_energy[sfb], &mut sfb_energy_exp[sfb], &mut flags);
+        sfb_energy[sfb] = norm_ll_q31(l_c, sfb_energy[sfb], &mut sfb_energy_exp[sfb], flags);
         sfb_energy_exp[sfb] = add(sfb_energy_exp[sfb], *power_spectrum_exp);
     }
 }

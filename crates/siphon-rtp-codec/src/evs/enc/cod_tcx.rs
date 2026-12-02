@@ -1,6 +1,6 @@
 //! TS 26.442 `lib_enc/cod_tcx.c`: the TCX encoder core: the windowing and transform of the
 //! frame, the spectrum shaping with the LPC envelope, the quantization and the internal TCX
-//! decoder (`quantize_spectrum`, in [`quantize`]), and the memory update after the frame.
+//! decoder (`quantize_spectrum`, in `quantize`), and the memory update after the frame.
 //!
 //! `coder_tcx` is split at the reference's `ProcessIGF` call: [`coder_tcx_front`] runs up to it,
 //! [`coder_tcx_back`] from it; [`coder_tcx`] runs `ProcessIGF` between the two.

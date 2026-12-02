@@ -15,7 +15,10 @@ use std::path::PathBuf;
 
 use siphon_rtp_codec::evs::cnst::N_MAX;
 use siphon_rtp_codec::evs::com::ari_hm::ContextHmConfig;
-use siphon_rtp_codec::evs::enc::cod_tcx::{coder_tcx, coder_tcx_post};
+use siphon_rtp_codec::evs::com::igf_base::{igf_common_funcs_igf_get_cf_tables, IgfCfTables};
+use siphon_rtp_codec::evs::enc::cod_tcx::{
+    coder_tcx, coder_tcx_back, coder_tcx_front, coder_tcx_post,
+};
 use siphon_rtp_codec::evs::enc::guided_plc_enc::{
     enc_prm_side_info, enc_side_spec_pow_diffuse_detector, encoder_side_loss_simulation,
     gplc_tcx_enc_setup, update_spec_pow_diffuse_idx,
@@ -24,9 +27,13 @@ use siphon_rtp_codec::evs::enc::mdct_selector::mdct_selector;
 use siphon_rtp_codec::evs::enc::plc_enc_ext::g_plc_enc_info;
 use siphon_rtp_codec::evs::enc::state::{EncoderState, PlcEncEvs};
 use siphon_rtp_codec::evs::enc::tcx_ltp_enc::tcx_ltp_encode;
+use siphon_rtp_codec::evs::enc::tcx_utils_enc::process_igf;
 
 use crate::common::{oracle_binary, Case};
-use crate::enc_acelp_modes::{capture, check, check_state, context, par_map, state_before, Tally};
+use crate::enc_acelp_modes::{
+    capture, check, check_state, context, is_configuration_table, par_map, state_before, Tally,
+};
+use crate::enc_state_dump;
 use crate::evs_enc_cases::{all_cases, required, vectors_dir, EncCase};
 
 struct Setup {
@@ -143,12 +150,68 @@ fn check_flags(st: &EncoderState, record: &Case, context: &str) {
     );
 }
 
+/// `record` with the state dumped under `from` (an output prefix) renamed to `st.`, so that
+/// [`check_state`] can compare against it.
+fn state_as(record: &Case, from: &str) -> Case {
+    let mut mapped = record.clone();
+    mapped.outputs = record
+        .outputs
+        .iter()
+        .filter_map(|(key, values)| {
+            key.strip_prefix(from)
+                .map(|rest| (format!("st.{rest}"), values.clone()))
+        })
+        .collect();
+    mapped
+}
+
+/// The SCF coder's ROM tables of the IGF encoder, which the state dump cannot carry (`IGFEncSetMode`
+/// selects them from the bit rate, bandwidth and RF mode).
+fn install_igf_tables(st: &mut EncoderState) {
+    let mut tables = IgfCfTables::empty();
+    igf_common_funcs_igf_get_cf_tables(st.total_brate, st.bwidth, st.rf_mode, &mut tables);
+    let coder = &mut st.h_igf_enc.igf_data.h_igfscf_arith_enc;
+    coder.cf_se00 = tables.cf_se00;
+    coder.cf_se01 = tables.cf_se01;
+    coder.cf_off_se01 = tables.cf_off_se01;
+    coder.cf_se02 = tables.cf_se02;
+    coder.cf_off_se02 = tables.cf_off_se02;
+    coder.cf_se10 = tables.cf_se10;
+    coder.cf_off_se10 = tables.cf_off_se10;
+    coder.cf_se11 = tables.cf_se11;
+    coder.cf_off_se11 = tables.cf_off_se11;
+}
+
+/// [`check_state`] with the IGF encoder's state compared too (everything but its ROM tables).
+fn check_whole_state(st: &mut EncoderState, record: &Case, context: &str) {
+    let differences: Vec<String> = enc_state_dump::differences(st, &record.outputs, "st.")
+        .into_iter()
+        .filter(|(key, _)| {
+            let igf_state = key.starts_with("st.hIGFEnc.") && !key.contains(".cf_");
+            !is_configuration_table(key) || igf_state
+        })
+        .map(|(_, description)| description)
+        .collect();
+    assert!(
+        differences.is_empty(),
+        "{context}: {} fields differ:\n  {}",
+        differences.len(),
+        differences
+            .iter()
+            .take(40)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n  ")
+    );
+}
+
 /// `coder_tcx` on every `stride`-th TCX frame (`coder_tcx`) or on every frame that is not an
 /// ordinary TCX frame after a TCX frame (`coder_tcx_rare`: after ACELP, the short overlaps).
 fn replay_coder_tcx(function: &str, stride: u32, max: u32) -> (Vec<usize>, usize) {
     run(function, stride, max, |case, record, index, tally| {
         let context = context(case, index);
         let mut st = state_before(case, record);
+        install_igf_tables(&mut st);
         load_flags(&mut st, record, "");
         let l_frame_glob = record.i16("l_frame_glob");
         let l_frame_tcx_glob = record.i16("l_frame_tcx_glob");
@@ -160,22 +223,124 @@ fn replay_coder_tcx(function: &str, stride: u32, max: u32) -> (Vec<usize>, usize
         let mut hm_cfg = ContextHmConfig::new(&mut index_buffer);
         let igf = record.outputs["igf_calls"][0] != 0;
 
-        coder_tcx(
-            &mut st,
-            record.i16("n"),
-            &a,
-            l_frame_glob,
-            l_frame_tcx_glob,
-            record.i16("l_spec"),
-            record.i16("nb_bits"),
-            record.i16("tcxonly") as i8,
-            &mut spectrum,
-            &mut spectrum_e,
-            &mut prm,
-            &mut hm_cfg,
-        )
-        .expect("coder_tcx");
-        tally.add(usize::from(igf), 1);
+        if igf {
+            // front half, up to ProcessIGF
+            let mut power_spec = vec![0i32; N_MAX as usize];
+            let mut power_spec_e = 0i16;
+            coder_tcx_front(
+                &mut st,
+                l_frame_tcx_glob,
+                &mut spectrum,
+                &mut spectrum_e,
+                &mut power_spec,
+                &mut power_spec_e,
+            )
+            .expect("the front half");
+            check(
+                record,
+                "igf_spec_e_in",
+                &spectrum_e,
+                &(record.outputs["igf_spec_e_in"][0] as i16),
+            );
+            check(
+                record,
+                "igf_spec_in",
+                &spectrum.iter().map(|&v| i64::from(v)).collect::<Vec<_>>(),
+                &record.outputs["igf_spec_in"],
+            );
+            check(
+                record,
+                "igf_power_e_in",
+                &power_spec_e,
+                &(record.outputs["igf_power_e_in"][0] as i16),
+            );
+            check(
+                record,
+                "igf_power_in",
+                // only written up to the frame length (the rest of the reference's stack array
+                // is stale)
+                &power_spec[..l_frame_tcx_glob as usize]
+                    .iter()
+                    .map(|&v| i64::from(v))
+                    .collect::<Vec<_>>(),
+                &record.outputs["igf_power_in"][..l_frame_tcx_glob as usize].to_vec(),
+            );
+            check_whole_state(
+                &mut st,
+                &state_as(record, "igf_in."),
+                &format!("{context} (before ProcessIGF)"),
+            );
+            assert_eq!(
+                st.stl.carry,
+                record.outputs["igf_in_carry"][0] != 0,
+                "{context}: the STL carry going into ProcessIGF"
+            );
+
+            // ProcessIGF, run by the port on the state going into it
+            let fuse_tns = i16::from(st.f_use_tns[0]);
+            let transition = i16::from(st.last_core == 0);
+            process_igf(
+                &mut st,
+                &mut spectrum,
+                spectrum_e,
+                &mut power_spec,
+                power_spec_e,
+                1,
+                fuse_tns,
+                transition,
+                0,
+            );
+            check(
+                record,
+                "igf_spec_out",
+                &spectrum.iter().map(|&v| i64::from(v)).collect::<Vec<_>>(),
+                &record.outputs["igf_spec_out"],
+            );
+            check_whole_state(
+                &mut st,
+                &state_as(record, "igf_out."),
+                &format!("{context} (after ProcessIGF)"),
+            );
+            assert_eq!(
+                st.stl.carry,
+                record.outputs["igf_out_carry"][0] != 0,
+                "{context}: the STL carry coming out of ProcessIGF"
+            );
+
+            coder_tcx_back(
+                &mut st,
+                record.i16("n"),
+                &a,
+                l_frame_glob,
+                l_frame_tcx_glob,
+                record.i16("l_spec"),
+                record.i16("nb_bits"),
+                record.i16("tcxonly") as i8,
+                &mut spectrum,
+                &mut spectrum_e,
+                &mut prm,
+                &mut hm_cfg,
+            )
+            .expect("the back half");
+            tally.add(1, 1);
+        } else {
+            coder_tcx(
+                &mut st,
+                record.i16("n"),
+                &a,
+                l_frame_glob,
+                l_frame_tcx_glob,
+                record.i16("l_spec"),
+                record.i16("nb_bits"),
+                record.i16("tcxonly") as i8,
+                &mut spectrum,
+                &mut spectrum_e,
+                &mut prm,
+                &mut hm_cfg,
+            )
+            .expect("coder_tcx");
+            tally.add(usize::from(igf), 1);
+        }
 
         check(
             record,
@@ -218,7 +383,7 @@ fn replay_coder_tcx(function: &str, stride: u32, max: u32) -> (Vec<usize>, usize
             );
         }
         check_flags(&st, record, &context);
-        check_state(&mut st, record, &context);
+        check_whole_state(&mut st, record, &context);
     })
 }
 

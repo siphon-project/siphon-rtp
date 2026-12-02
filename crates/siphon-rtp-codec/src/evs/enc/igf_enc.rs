@@ -22,7 +22,7 @@ use crate::evs::com::basop_util::{
 };
 use crate::evs::com::bitstream::{indices_to_serial_generic, IndiceSink};
 use crate::evs::com::igf_base::{
-    igf_common_funcs_calc_sfb_energy_power_spec, igf_common_funcs_igf_configuration,
+    igf_common_funcs_calc_sfb_energy_power_spec_flags, igf_common_funcs_igf_configuration,
     igf_common_funcs_mdct_square_spec, igf_common_funcs_write_serial_bit,
 };
 use crate::evs::enc::igf_scf_enc::{
@@ -69,6 +69,7 @@ fn igf_calculate_envelope(
     p_power_spectrum: Option<&[i32]>,
     power_spectrum_e: i16,
     igf_grid_idx: i16,
+    flags: &mut StlFlags,
 ) {
     let mut sfb_energy_r = [0i32; IGF_MAX_SFB as usize];
     let mut sfb_energy_r_exp = [0i16; IGF_MAX_SFB as usize];
@@ -103,7 +104,7 @@ fn igf_calculate_envelope(
                 }
             }
         }
-        igf_common_funcs_calc_sfb_energy_power_spec(
+        igf_common_funcs_calc_sfb_energy_power_spec_flags(
             grid.start_sfb,
             grid.stop_sfb,
             swb_offset,
@@ -111,8 +112,9 @@ fn igf_calculate_envelope(
             &power_spectrum_e,
             &mut sfb_energy_c,
             &mut sfb_energy_c_exp,
+            flags,
         );
-        igf_common_funcs_calc_sfb_energy_power_spec(
+        igf_common_funcs_calc_sfb_energy_power_spec_flags(
             grid.start_sfb,
             grid.stop_sfb,
             swb_offset,
@@ -120,6 +122,7 @@ fn igf_calculate_envelope(
             &power_spectrum_e,
             &mut sfb_energy_tile_c,
             &mut sfb_energy_tile_c_exp,
+            flags,
         );
         // the reference squares LFMDCTSpectrum into itself, line by line
         let lf_input = lf_mdct_spectrum;
@@ -132,7 +135,7 @@ fn igf_calculate_envelope(
             &mut lf_mdct_spectrum_exp,
             0,
         );
-        igf_common_funcs_calc_sfb_energy_power_spec(
+        igf_common_funcs_calc_sfb_energy_power_spec_flags(
             grid.start_sfb,
             grid.stop_sfb,
             swb_offset,
@@ -140,6 +143,7 @@ fn igf_calculate_envelope(
             &lf_mdct_spectrum_exp,
             &mut sfb_energy_tile_r,
             &mut sfb_energy_tile_r_exp,
+            flags,
         );
     } else {
         igf_common_funcs_mdct_square_spec(
@@ -151,7 +155,7 @@ fn igf_calculate_envelope(
             &mut lf_mdct_spectrum_exp,
             0,
         );
-        igf_common_funcs_calc_sfb_energy_power_spec(
+        igf_common_funcs_calc_sfb_energy_power_spec_flags(
             grid.start_sfb,
             grid.stop_sfb,
             swb_offset,
@@ -159,6 +163,7 @@ fn igf_calculate_envelope(
             &lf_mdct_spectrum_exp,
             &mut sfb_energy_r,
             &mut sfb_energy_r_exp,
+            flags,
         );
     }
 
@@ -316,6 +321,7 @@ fn igf_erode_spectrum(
     p_power_spectrum: Option<&mut [i32]>,
     p_power_spectrum_exp: i16,
     igf_grid_idx: i16,
+    flags: &mut StlFlags,
 ) -> i16 {
     let private_data = &mut h_instance.igf_data;
     let grid = &private_data.igf_info.grid[igf_grid_idx as usize];
@@ -327,7 +333,6 @@ fn igf_erode_spectrum(
     let igf_scale_f = &mut private_data.igf_scf_quantized;
     let mut high_pass_ener_exp: i16 = 0;
     let mut high_pass_ener: i32 = 0;
-    let mut flags = StlFlags::default();
 
     let Some(p_power_spectrum) = p_power_spectrum else {
         for i in igf_bgn..grid.info_granule_len {
@@ -344,14 +349,14 @@ fn igf_erode_spectrum(
             high_pass_ener = l_add_c(
                 high_pass_ener,
                 mpy_32_16_1(p_power_spectrum[i as usize], shl(i, 4)), /* Q20, pPowerSpectrum_exp */
-                &mut flags,
+                flags,
             );
             flags.overflow = false;
-            l_c = l_mac_ns(l_c, 0, 0, &mut flags);
+            l_c = l_mac_ns(l_c, 0, 0, flags);
             i += 1;
         }
 
-        high_pass_ener = norm_ll_q31(l_c, high_pass_ener, &mut high_pass_ener_exp, &mut flags); // Q20, highPassEner_exp
+        high_pass_ener = norm_ll_q31(l_c, high_pass_ener, &mut high_pass_ener_exp, flags); // Q20, highPassEner_exp
         high_pass_ener_exp = add(high_pass_ener_exp, p_power_spectrum_exp);
         let bit_rate_index = private_data.igf_info.bit_rate_index;
         if sub(bit_rate_index, IGF_BITRATE_SWB_9600) != 0
@@ -489,8 +494,13 @@ fn igf_get_crest(
 }
 
 /// `IGF_getSFM`: spectral flatness measure of the energies `start..stop`, with its exponent.
-fn igf_get_sfm(energy: &[i32], energy_exp: i16, start: i16, stop: i16) -> (i16, i16) {
-    let mut flags = StlFlags::default();
+fn igf_get_sfm(
+    energy: &[i32],
+    energy_exp: i16,
+    start: i16,
+    stop: i16,
+    flags: &mut StlFlags,
+) -> (i16, i16) {
     let mut l_c: i32 = 0;
     let mut num: i32 = 0;
     let mut denom = l_shr(
@@ -515,14 +525,14 @@ fn igf_get_sfm(energy: &[i32], energy_exp: i16, start: i16, stop: i16) -> (i16, 
         num = l_add(num, l_deposit_l(n)); // Q0
 
         flags.carry = false;
-        denom = l_add_c(line, denom, &mut flags);
+        denom = l_add_c(line, denom, flags);
         flags.overflow = false;
 
-        l_c = l_mac_ns(l_c, 0, 0, &mut flags);
+        l_c = l_mac_ns(l_c, 0, 0, flags);
     }
 
     let mut denom_exp: i16 = 0;
-    denom = norm_ll_q31(l_c, denom, &mut denom_exp, &mut flags); // Q31
+    denom = norm_ll_q31(l_c, denom, &mut denom_exp, flags); // Q31
     denom_exp = add(denom_exp, energy_exp);
 
     // calculate SFM only if signal is present
@@ -580,6 +590,7 @@ fn igf_whitening(
     igf_grid_idx: i16,
     is_transient: i16,
     last_core_acelp: i16,
+    flags: &mut StlFlags,
 ) {
     let private_data = &mut h_instance.igf_data;
     let grid = &private_data.igf_info.grid[igf_grid_idx as usize];
@@ -623,6 +634,7 @@ fn igf_whitening(
                     power_spectrum_exp,
                     grid.tile[p],
                     grid.tile[p + 1],
+                    flags,
                 );
                 let (crest, crest_exp) = igf_get_crest(
                     power_spectrum,
@@ -1006,6 +1018,7 @@ pub fn igf_enc_apply_mono(
     is_tcx20: i16,
     is_tns_active: i16,
     last_core_acelp: i16,
+    flags: &mut StlFlags,
 ) {
     // None informs a function that specific handling is needed
     let power_spectrum_for_envelope = if is_tns_active == 0 && is_tcx20 != 0 {
@@ -1028,6 +1041,7 @@ pub fn igf_enc_apply_mono(
         power_spectrum_for_envelope,
         power_spectrum_e,
         igf_grid_idx,
+        flags,
     );
 
     igf_whitening(
@@ -1037,6 +1051,7 @@ pub fn igf_enc_apply_mono(
         igf_grid_idx,
         i16::from(is_attack_present == 1),
         last_core_acelp,
+        flags,
     );
 
     let power_spectrum_for_erosion = if is_tcx20 != 0 {
@@ -1051,6 +1066,7 @@ pub fn igf_enc_apply_mono(
         power_spectrum_for_erosion,
         power_spectrum_e,
         igf_grid_idx,
+        flags,
     );
 }
 
