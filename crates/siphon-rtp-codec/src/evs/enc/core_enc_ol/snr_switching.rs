@@ -403,3 +403,92 @@ pub(super) fn decide_core(st: &mut EncoderState, input: &SnrInput<'_>) -> Result
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(sr_core: i32, l_frame: i16) -> Box<EncoderState> {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.sr_core = sr_core;
+        st.l_frame = l_frame;
+        st.wspeech_enc = 200;
+        st
+    }
+
+    fn input<'a>(pitch_fr: &'a [i16], voicing_fr: &'a [i16], a_q_tcx: &'a [i16]) -> SnrInput<'a> {
+        SnrInput {
+            vad_flag: 1,
+            sp_aud_decision0: 0,
+            non_sta_x: 0,
+            pitch_fr,
+            voicing_fr,
+            curr_flatness: 0,
+            a_q_tcx,
+            stab_fac: 0,
+            q_new: 0,
+            shift: 0,
+        }
+    }
+
+    /// A periodic weighted speech predicts itself one pitch period back: the ACELP SNR of a
+    /// perfectly periodic frame is far above that of a frame of pseudo-random samples.
+    #[test]
+    fn the_acelp_snr_rises_with_the_periodicity_of_the_weighted_speech() {
+        let pitch_fr = [80 << 6; 4];
+        let a_q_tcx = [0i16; 6 * (M as usize + 1)];
+        let mut periodic = state(12800, 256);
+        let mut noisy = state(12800, 256);
+        let mut seed: u32 = 12345;
+        for n in 0..400usize {
+            periodic.buf_wspeech_enc[100 + n] =
+                [1000, -500, 2500, 300, -1800][n % 5] + (n % 80) as i16 * 30;
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            noisy.buf_wspeech_enc[100 + n] = ((seed >> 16) as i16) / 4;
+        }
+        let snr_input = input(&pitch_fr, &[0; 4], &a_q_tcx);
+        let periodic_snr = estimate_acelp_snr(&mut periodic, &snr_input).expect("snr");
+        let noisy_snr = estimate_acelp_snr(&mut noisy, &snr_input).expect("snr");
+        assert!(periodic_snr > noisy_snr + 512, "{periodic_snr} {noisy_snr}");
+    }
+
+    #[test]
+    fn a_pitch_lag_list_that_is_too_short_is_malformed_not_a_panic() {
+        let a_q_tcx = [0i16; 6 * (M as usize + 1)];
+        let mut st = state(12800, 256);
+        let snr_input = input(&[80 << 6; 2], &[0; 4], &a_q_tcx);
+        assert!(matches!(
+            estimate_acelp_snr(&mut st, &snr_input),
+            Err(CodecError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn a_speech_buffer_that_is_too_short_is_malformed_not_a_panic() {
+        let a_q_tcx = [0i16; 6 * (M as usize + 1)];
+        let mut st = state(12800, 256);
+        st.tcx_cfg.tcx_mdct_window_delay = 128;
+        // `speech_ltp` is 0: the reference would read before the buffer
+        let snr_input = input(&[80 << 6; 4], &[0; 4], &a_q_tcx);
+        assert!(matches!(
+            decide_core(&mut st, &snr_input),
+            Err(CodecError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn a_state_without_a_window_table_is_malformed_not_a_panic() {
+        let a_q_tcx = [0i16; 6 * (M as usize + 1)];
+        let mut st = state(12800, 256);
+        st.tcx_cfg.tcx_mdct_window_delay = 128;
+        // the speech the reference reads is in range, only the window table is missing
+        st.speech_ltp = 200;
+        let snr_input = input(&[80 << 6; 4], &[0; 4], &a_q_tcx);
+        assert!(matches!(
+            decide_core(&mut st, &snr_input),
+            Err(CodecError::Malformed(_))
+        ));
+        // nothing was decided
+        assert_eq!(st.acelp_frames_count, 0);
+    }
+}

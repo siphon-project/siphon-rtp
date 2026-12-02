@@ -7,8 +7,8 @@
 //! `input_frame`, `signal_in` (always `st->input`) and `old_exc` (always `st->LPDmem.old_exc`) are
 //! read from the state.
 //!
-//! Branches that reach a function no bundle has ported yet (native MODE2, channel-aware mode,
-//! SC-VBR, the FD-CNG first-SID adjustment) return
+//! Branches that reach a function nobody has ported yet (channel-aware mode, SC-VBR, the FD-CNG
+//! first-SID adjustment) return
 //! `CodecError::Unsupported` naming it. [`unsupported_configuration`] refuses those frames before
 //! the state is touched (the checks look at the configuration the reference would act on); the
 //! call sites of the missing functions return the same error if a frame ever gets that far.
@@ -284,8 +284,7 @@ const NEEDS_SET_PPP_MODE: &str =
 /// `Ok` when every branch `pre_proc_fx` can take for the configuration in `st` is ported; the
 /// error names the first missing reference function. Reads the state only.
 ///
-/// What it covers, by the configuration the reference tests: native MODE2 and channel-aware mode
-/// (the TCX SNR decision of `core_acelp_tcx20_switching`), SC-VBR (`set_ppp_mode_fx`) and DTX with
+/// What it covers, by the configuration the reference tests: channel-aware mode, SC-VBR (`set_ppp_mode_fx`) and DTX with
 /// the FD-CNG instance (`AdjustFirstSID`). The MODE1 switch to TCX20 (`SetModeIndex`,
 /// `MDCT_selector`, `mdct_classifier_fx`, the forced TCX20 core) is ported.
 pub fn unsupported_configuration(st: &EncoderState) -> Result<(), CodecError> {

@@ -1,7 +1,7 @@
 //! `pre_proc_fx`, the MODE2 / TCX branches: the switch from MODE1 on a TCX_20_CORE decision and
-//! the ACELP / TCX20 / HQ switching decision. Reached only through functions no bundle has ported
-//! (`SetModeIndex`, `core_acelp_tcx20_switching`, `mdct_classifier_fx`, `MDCT_selector`);
-//! [`super::unsupported_configuration`] refuses native MODE2 frames before they get here.
+//! the ACELP / TCX20 / HQ switching decision (`SetModeIndex`, `core_acelp_tcx20_switching`,
+//! `mdct_classifier_fx`, `MDCT_selector`). Native MODE2 frames run through them; only the
+//! channel-aware configuration is refused by [`super::unsupported_configuration`].
 
 use super::{PreProcFrame, Work};
 use crate::evs::cnst::{

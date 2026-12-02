@@ -818,4 +818,49 @@ mod tests {
         assert!(work.pitch_buf.iter().all(|&value| value == 0));
         assert!(work.bwe_exc_extended.iter().all(|&value| value == 0));
     }
+
+    #[test]
+    fn the_mode2_header_of_an_active_frame_is_the_bandwidth_then_the_reserved_bits() {
+        for (index, config) in FRAMESIZECONFIG
+            .iter()
+            .enumerate()
+            .take(FRAME_SIZE_NB as usize)
+        {
+            let mut st = state();
+            st.core_brate = 16400;
+            st.frame_size_index = index as i16;
+            st.bwidth = i16::from(config.bandwidth_min) + 1;
+            write_frame_header(&mut st).expect("header");
+            let width = i16::from(config.bandwidth_bits);
+            let reserved = i16::from(config.reserved_bits);
+            assert_eq!(st.nb_bits_tot, width + reserved, "frame size {index}");
+            if width > 0 {
+                assert_eq!((st.ind_list[0].value, st.ind_list[0].nb_bits), (1, width));
+            }
+        }
+    }
+
+    #[test]
+    fn the_mode2_header_of_an_fd_cng_sid_frame_is_the_type_flag_bandwidth_and_frame_length() {
+        let mut st = state();
+        st.core_brate = i32::from(SID_2K40);
+        st.cng_type = FD_CNG;
+        st.bwidth = 2;
+        st.l_frame = crate::evs::cnst::L_FRAME16K;
+        st.frame_size_index = 2;
+        write_frame_header(&mut st).expect("header");
+        let written: Vec<(u16, i16)> = st.ind_list[..3]
+            .iter()
+            .map(|i| (i.value, i.nb_bits))
+            .collect();
+        assert_eq!(&written[..], &[(1, 1), (2, 2), (1, 1)]);
+    }
+
+    #[test]
+    fn a_no_data_frame_has_no_mode2_header() {
+        let mut st = state();
+        st.core_brate = i32::from(FRAME_NO_DATA);
+        write_frame_header(&mut st).expect("header");
+        assert_eq!(st.nb_bits_tot, 0);
+    }
 }
