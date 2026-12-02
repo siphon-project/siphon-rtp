@@ -98,7 +98,9 @@ static void hangover_synth(Encoder_State_fx *st_fx, const Word16 lsp_new_fx[M])
     static Encoder_State_fx *backup, *snapshot;
     Word16 lsp_frame[M];
     Word32 base = (Word32)random_range(64, 1 << 20) * (Word32)random_range(1, 64);
-    int spread = random_range(0, 2400);
+    /* mostly small spreads (the long hangovers only end when the history is tight), some wide */
+    int spread = (int)(2400.0 * pow((double)next_random() / 2147483648.0, 3.0));
+    int energy_spread = 50 + 100 * (int)(next_random() % 4);
     int count = random_range(2, HO_HIST_SIZE);
     if (!backup) { backup = malloc(sizeof(Encoder_State_fx)); snapshot = malloc(sizeof(Encoder_State_fx)); }
     memcpy(backup, st_fx, sizeof(Encoder_State_fx));
@@ -109,7 +111,7 @@ static void hangover_synth(Encoder_State_fx *st_fx, const Word16 lsp_new_fx[M])
     st_fx->L_frame_fx = (Word16)(next_random() & 1 ? L_FRAME : L_FRAME16k);
     st_fx->Opt_SC_VBR_fx = (Word16)(next_random() % 3 == 0);
     for (int k = 0; k < HO_HIST_SIZE; k++) {
-        double factor = 1.0 + (double)random_range(-350, 350) / 1000.0;
+        double factor = 1.0 + (double)random_range(-energy_spread, energy_spread) / 1000.0;
         st_fx->ho_ener_circ_fx[k] = (Word32)((double)base * factor);
         for (int i = 0; i < M; i++) st_fx->ho_lsp_circ_fx[k * M + i] = clamp16(lsp_frame[i] + random_range(-spread / 2, spread / 2));
     }
