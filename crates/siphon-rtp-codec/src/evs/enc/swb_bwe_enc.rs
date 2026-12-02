@@ -1,9 +1,11 @@
 //! TS 26.442 `lib_enc/swb_bwe_enc_fx.c`: the WB bandwidth extension encoder (`wb_bwe_enc_fx` and
-//! what it calls) and, in `swb`, the SWB / FB BWE encoder (`swb_bwe_enc_fx`). The HQ generic
-//! side of the file is not executed by the encoder at the rates ported so far.
+//! what it calls) and, in `swb`, the SWB / FB BWE encoder (`swb_bwe_enc_fx`). `hq_generic` holds the HQ generic
+//! side of the file (`hq_generic_encoding_fx`), working on the 32-bit spectrum of the HQ core.
 
+mod hq_generic;
 mod swb;
 
+pub use hq_generic::*;
 pub use swb::*;
 
 use crate::evs::basop::mult_32_16;

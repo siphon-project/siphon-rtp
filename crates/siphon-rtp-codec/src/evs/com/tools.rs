@@ -1,6 +1,6 @@
 //! Vector and scalar utilities shared by the whole codec (TS 26.442 `lib_com/tools_fx.c`).
 //!
-//! Only the functions the decoder executes are ported here. They are hub utilities, so their
+//! Only the functions the decoder and the encoder execute are ported here. They are hub utilities, so their
 //! signatures stay as close to the C as Rust allows: a `const Word16 *` is a slice, an in/out or
 //! output scalar is a `&mut`, and the return value is what the C returns. Where the C passes the
 //! same buffer as input and output (`Copy_Scale_sig(x, x, ...)`), the in-place variant is the
@@ -1308,6 +1308,54 @@ pub fn e_util_f_convolve(x: &[i16], h: &[i16], y: &mut [i16], size: i16) {
     }
 }
 
+/// `w_vquant_fx`: the index of the nearest codevector (Euclidean distance over the elements with a
+/// nonzero weight) of the `cbsize` four-element vectors of the codebook `cb` (Q15, shifted down by
+/// `15 - qx` to the Q`qx` of `x`), the first of equal ones. With `rev_vect` the codevectors are read in
+/// reverse element order. When `xq` is given the winner is written to it (Q15, element order of the
+/// codebook, reversed likewise).
+pub fn w_vquant(
+    x: &[i16],
+    qx: i16,
+    weights: &[i16],
+    xq: Option<&mut [i16]>,
+    cb: &[i16],
+    cbsize: i16,
+    rev_vect: i16,
+) -> i16 {
+    let mut idx: i16 = 0;
+    let mut min_dist: i32 = 0x7fff_ffff;
+    let qx = sub(15, qx);
+    let mut j = 0usize;
+
+    for c in 0..cbsize {
+        let mut dist = l_deposit_l(0);
+        for element in 0..4usize {
+            // the reversed codevectors pair x[3] with the first value of the vector
+            let at = if rev_vect != 0 { 3 - element } else { element };
+            let tmp = sub(x[at], shr(cb[j], qx));
+            j += 1;
+            if weights[at] != 0 {
+                dist = l_mac0(dist, tmp, tmp);
+            }
+        }
+
+        if l_sub(dist, min_dist) < 0 {
+            idx = c;
+        }
+        min_dist = min_dist.min(dist);
+    }
+
+    if let Some(xq) = xq {
+        let base = shl(idx, 2) as usize;
+        for element in 0..4usize {
+            let at = if rev_vect != 0 { 3 - element } else { element };
+            xq[at] = cb[base + element]; // in Q15
+        }
+    }
+
+    idx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1481,5 +1529,49 @@ mod tests {
         let x = [16384i16, 16384];
         let identity = [1i32 << 15, 0, 0, 1i32 << 15];
         assert_eq!(dot_product_mat(&x, &identity, 2), 16384);
+    }
+}
+
+#[cfg(test)]
+mod w_vquant_tests {
+    use super::*;
+
+    #[test]
+    fn the_nearest_codevector_wins_and_is_written_to_xq() {
+        let cb = [0i16, 0, 0, 0, 100, 200, 300, 400, 1000, 1000, 1000, 1000];
+        let weights = [1i16; 4];
+        let mut xq = [0i16; 4];
+        let index = w_vquant(&[90, 210, 310, 390], 15, &weights, Some(&mut xq), &cb, 3, 0);
+        assert_eq!(index, 1);
+        assert_eq!(xq, [100, 200, 300, 400]);
+    }
+
+    #[test]
+    fn a_zero_weight_removes_an_element_from_the_distance() {
+        let cb = [0i16, 0, 0, 5000, 100, 100, 100, 100];
+        // element 3 is far from the first vector but weightless: the first (equal) one is kept
+        let index = w_vquant(&[0, 0, 0, 100], 15, &[1, 1, 1, 0], None, &cb, 2, 0);
+        assert_eq!(index, 0);
+        let index = w_vquant(&[0, 0, 0, 100], 15, &[1, 1, 1, 1], None, &cb, 2, 0);
+        assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn the_codebook_is_shifted_to_the_q_of_the_vector() {
+        // Q12 vector against a Q15 codebook: shifted down by 3
+        let cb = [8000i16, 8000, 8000, 8000, 16000, 16000, 16000, 16000];
+        assert_eq!(w_vquant(&[1000; 4], 12, &[1; 4], None, &cb, 2, 0), 0);
+        assert_eq!(w_vquant(&[2000; 4], 12, &[1; 4], None, &cb, 2, 0), 1);
+    }
+
+    #[test]
+    fn reversed_codevectors_are_read_back_to_front() {
+        let cb = [1i16, 2, 3, 4, 4, 3, 2, 1];
+        let x = [4i16, 3, 2, 1];
+        let mut xq = [0i16; 4];
+        assert_eq!(w_vquant(&x, 15, &[1; 4], Some(&mut xq), &cb, 2, 0), 1);
+        assert_eq!(w_vquant(&x, 15, &[1; 4], Some(&mut xq), &cb, 2, 1), 0);
+        // the winner [1, 2, 3, 4] is stored reversed
+        assert_eq!(xq, [4, 3, 2, 1]);
     }
 }

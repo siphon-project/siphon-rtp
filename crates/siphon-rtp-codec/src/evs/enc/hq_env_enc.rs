@@ -3,8 +3,8 @@
 //! each takes, and the packing of the chosen one.
 //!
 //! `LC mode 0` is context based Huffman coding, `1` resized Huffman (transient Huffman for the
-//! transient low rate core), `2` plain Huffman and `3` raw bit packing. Only `diff_envelope_coding_fx`
-//! of the reference file (used by the HQ high rate core) is not here.
+//! transient low rate core), `2` plain Huffman and `3` raw bit packing. `diff_envelope_coding_fx`
+//! is the differential coding the HQ high rate core applies before it.
 //!
 //! `Overflow` / `Carry`: nothing here reads them.
 
@@ -16,10 +16,13 @@ use crate::evs::cnst::{
     NORMAL_HQ_CORE, NORMI_BITS, OFFSET_NORM,
 };
 use crate::evs::com::bitstream::push_indice;
+use crate::evs::com::recovernorm::recovernorm;
 use crate::evs::com::tools::set16;
+use crate::evs::enc::diffcod::diffcod;
+use crate::evs::enc::reordernorm::reordernorm;
 use crate::evs::enc::state::EncoderState;
 use crate::evs::rom::{
-    HUFFNORM_E_FX, HUFFNORM_FX, HUFFNORM_N_FX, HUFFNORM_TRAN, HUFFSIZN, HUFFSIZN_E_FX,
+    DICNLG2, HUFFNORM_E_FX, HUFFNORM_FX, HUFFNORM_N_FX, HUFFNORM_TRAN, HUFFSIZN, HUFFSIZN_E_FX,
     HUFFSIZN_N_FX, HUFFSIZN_TRAN, RESIZE_HUFFNORM_FX, RESIZE_HUFFSIZN,
 };
 use crate::itu::basic_ops::{add, sub};
@@ -287,6 +290,40 @@ fn pack_regular(
     }
 }
 
+/// `diff_envelope_coding_fx`: the differential code `difidx` of the norm indices `ynrm` of the
+/// `num_env_bands` envelope bands from `start_norm`. A transient frame codes them in the reordered
+/// transient order. `ynrm` and `normqlg2` are updated to what the (limited) code decodes to.
+pub fn diff_envelope_coding(
+    is_transient: i16,
+    num_env_bands: i16,
+    start_norm: i16,
+    ynrm: &mut [i16],
+    normqlg2: &mut [i16],
+    difidx: &mut [i16],
+) {
+    let mut idxbuf = [0i16; NB_SFM as usize];
+    let mut normbuf = [0i16; NB_SFM as usize];
+
+    // Differential coding for indices of quantized norms
+    if is_transient != 0 {
+        // Reorder quantization indices and quantized norms
+        reordernorm(ynrm, normqlg2, &mut idxbuf, &mut normbuf, num_env_bands);
+        diffcod(num_env_bands, &mut idxbuf, &mut difidx[1..]);
+        difidx[0] = idxbuf[0];
+        recovernorm(&idxbuf, ynrm, normqlg2, num_env_bands);
+    } else {
+        let start = start_norm.max(0) as usize;
+        diffcod(num_env_bands, &mut ynrm[start..], &mut difidx[1..]);
+        difidx[0] = ynrm[start];
+
+        let tmp = add(start_norm, num_env_bands);
+        for i in start..tmp.max(0) as usize {
+            // `dicnlg2` has 40 entries: the indices are limited to 0..=39 by the norm quantiser
+            normqlg2[i] = DICNLG2[ynrm[i].clamp(0, 39) as usize];
+        }
+    }
+}
+
 /// `encode_envelope_indices_fx`: with `flag_pack == 0` choose the cheapest coding mode for the
 /// envelope differences `difidx` into `lc_mode` and return its bits; with `flag_pack != 0` write
 /// `difidx` coded with `lc_mode` and return 0.
@@ -338,5 +375,47 @@ pub fn encode_envelope_indices(
             pack_regular(st, difidx, num_sfm, *lc_mode, flag_hq2, &mut difidx_org);
         }
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_steep_fall_lowers_the_index_before_it_and_the_norms_follow() {
+        let mut ynrm = [0i16, 39, 0, 0];
+        let mut normqlg2 = [0i16; 4];
+        let mut difidx = [0i16; 4];
+        diff_envelope_coding(0, 4, 0, &mut ynrm, &mut normqlg2, &mut difidx);
+        assert_eq!(ynrm, [0, 15, 0, 0]);
+        assert_eq!(difidx, [0, 30, 0, 15]);
+        assert_eq!(normqlg2, [DICNLG2[0], DICNLG2[15], DICNLG2[0], DICNLG2[0]]);
+    }
+
+    #[test]
+    fn the_envelope_is_coded_from_the_start_norm() {
+        let mut ynrm = [7i16, 7, 9, 9, 9];
+        let mut normqlg2 = [0i16; 5];
+        let mut difidx = [0i16; 3];
+        diff_envelope_coding(0, 3, 2, &mut ynrm, &mut normqlg2, &mut difidx);
+        assert_eq!(difidx, [9, 15, 15]);
+        assert_eq!(normqlg2[..2], [0, 0]);
+        assert_eq!(normqlg2[2..], [DICNLG2[9]; 3]);
+    }
+
+    #[test]
+    fn a_transient_frame_is_coded_in_the_transient_order_and_put_back() {
+        let mut ynrm: [i16; 26] = std::array::from_fn(|i| 5 + (i as i16 % 3));
+        let original = ynrm;
+        let mut normqlg2: [i16; 26] = std::array::from_fn(|i| DICNLG2[ynrm[i] as usize]);
+        let mut difidx = [0i16; 26];
+        diff_envelope_coding(1, 26, 0, &mut ynrm, &mut normqlg2, &mut difidx);
+        // small steps: nothing is limited, so the indices come back as they were
+        assert_eq!(ynrm, original);
+        assert_eq!(
+            difidx[0],
+            original[crate::evs::rom::NORM_ORDER_16[0] as usize]
+        );
     }
 }

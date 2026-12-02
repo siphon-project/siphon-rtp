@@ -1,9 +1,6 @@
 //! TS 26.442 `lib_enc/hq_core_enc_fx.c`: the HQ core encoder (TS 26.445 §5.3.4): the transform of the
 //! frame, the core switching preparation, the signalling bits, and the transform-domain coding.
 //!
-//! The HQ high rate coder (`hq_hr_enc_fx`) is not ported: [`hq_core_enc`] refuses a frame that
-//! selects it with [`CodecError::Unsupported`] before it touches the state.
-//!
 //! `Overflow` / `Carry`: nothing here reads them.
 
 use crate::evs::cnst::{
@@ -18,6 +15,7 @@ use crate::evs::com::trans_direct::direct_transform;
 use crate::evs::com::wtda::wtda;
 use crate::evs::enc::core_switching_enc::core_switching_hq_prepare_enc;
 use crate::evs::enc::detect_transient::detect_transient;
+use crate::evs::enc::hq_hr_enc::hq_hr_enc;
 use crate::evs::enc::hq_lr_enc::hq_lr_enc;
 use crate::evs::enc::state::EncoderState;
 use crate::evs::rom::{HQ_NOMINAL_SCALING, INNER_FRAME_TBL};
@@ -29,10 +27,11 @@ use crate::CodecError;
 /// `hq_core_type`; `voicing_flag` tells whether the frame is voiced, for the extra bits that help
 /// frame error concealment.
 ///
+/// `hq_core_type` is [`LOW_RATE_HQ_CORE`] for the HQ low rate coder (`hq_lr_enc_fx`) and anything
+/// else for the HQ high rate coder (`hq_hr_enc_fx`).
+///
 /// # Errors
-/// [`CodecError::Unsupported`] when `hq_core_type` is not [`LOW_RATE_HQ_CORE`]: the HQ high rate
-/// coder `hq_hr_enc_fx` (and its harmonic and peak coders) is not ported yet. The check is made
-/// before the state is touched.
+/// [`CodecError::Unsupported`] from the HQ low rate coder for the paths it does not support.
 pub fn hq_core_enc(
     st: &mut EncoderState,
     audio: &[i16],
@@ -40,12 +39,6 @@ pub fn hq_core_enc(
     hq_core_type: i16,
     voicing_flag: i16,
 ) -> Result<(), CodecError> {
-    if sub(hq_core_type, LOW_RATE_HQ_CORE) != 0 {
-        return Err(CodecError::Unsupported(
-            "hq_core_enc_fx for the HQ high rate core needs hq_hr_enc_fx, which is not ported yet",
-        ));
-    }
-
     let mut wtda_audio = [0i32; 2 * L_FRAME48K as usize];
     let mut t_audio = [0i32; L_FRAME48K as usize]; // Q12
     let mut q_audio: i16 = 0;
@@ -175,11 +168,17 @@ pub fn hq_core_enc(
         }
     }
 
-    // Transform-domain encoding (HQ low rate encoder)
+    // Transform-domain encoding
     for value in &mut t_audio[..inner_frame as usize] {
         *value = l_shr(*value, sub(q_audio, 12)); // Q12
     }
-    hq_lr_enc(st, &mut t_audio, inner_frame, &mut num_bits, is_transient)?;
+    if sub(hq_core_type, LOW_RATE_HQ_CORE) == 0 {
+        // HQ low rate encoder
+        hq_lr_enc(st, &mut t_audio, inner_frame, &mut num_bits, is_transient)?;
+    } else {
+        // HQ high rate encoder
+        hq_hr_enc(st, &mut t_audio, inner_frame, &mut num_bits, is_transient);
+    }
 
     // write all unused bits to the bitstream
     num_bits = add(num_bits, extra_unused);
