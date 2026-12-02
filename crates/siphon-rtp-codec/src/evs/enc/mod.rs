@@ -6,6 +6,7 @@ pub mod acelp_enc_util;
 pub mod amr_wb_enc;
 pub mod analy_lp;
 pub mod analy_sp;
+pub mod ari_enc;
 pub mod bw_detect;
 pub mod cng_enc;
 pub mod cod2t32;

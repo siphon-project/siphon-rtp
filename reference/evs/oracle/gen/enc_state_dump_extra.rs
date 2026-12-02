@@ -66,3 +66,67 @@ impl StateVisitor<'_> {
         }
     }
 }
+
+/// The IGF encoder instance on its own (the oracles that capture the IGF encoder's calls print it
+/// without the rest of the state): load an instance the oracle printed with prefix `pre`.
+pub fn load_igf_enc_instance(
+    instance: &mut IgfEncInstance,
+    side: &BTreeMap<String, Vec<i64>>,
+    pre: &str,
+) {
+    let mut v = StateVisitor {
+        mode: Mode::Load(side),
+        rom_keys: std::collections::BTreeSet::new(),
+    };
+    visit_igf_enc_instance(&mut v, pre, instance);
+}
+
+/// Compare an IGF encoder instance with the oracle's dump under prefix `pre`; panics listing the
+/// differing fields. The ROM table pointers compare on the first entries the oracle prints.
+pub fn check_igf_enc_instance(
+    instance: &mut IgfEncInstance,
+    side: &BTreeMap<String, Vec<i64>>,
+    pre: &str,
+    context: &str,
+) {
+    let mut v = StateVisitor {
+        mode: Mode::Dump(Vec::new()),
+        rom_keys: std::collections::BTreeSet::new(),
+    };
+    visit_igf_enc_instance(&mut v, pre, instance);
+    let rom_keys = v.rom_keys;
+    let Mode::Dump(rust) = v.mode else {
+        unreachable!()
+    };
+    let mut differences = Vec::new();
+    for (key, values) in &rust {
+        match side.get(key) {
+            None => differences.push(format!("{key}: missing from the oracle dump")),
+            Some(reference)
+                if rom_keys.contains(key)
+                    && reference.starts_with(values)
+                    && values.is_empty() == reference.is_empty() => {}
+            Some(reference) if reference != values => {
+                let first = values
+                    .iter()
+                    .zip(reference)
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(values.len().min(reference.len()));
+                differences.push(format!(
+                    "{key}: first difference at [{first}] (len rust {} ref {}): rust {:?} ref {:?}",
+                    values.len(),
+                    reference.len(),
+                    values.get(first..(first + 8).min(values.len())),
+                    reference.get(first..(first + 8).min(reference.len())),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    assert!(
+        differences.is_empty(),
+        "{context}: {} fields differ:\n  {}",
+        differences.len(),
+        differences.join("\n  ")
+    );
+}

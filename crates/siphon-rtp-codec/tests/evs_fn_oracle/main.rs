@@ -252,6 +252,7 @@ mod wi;
 
 mod enc_hfdtx;
 mod enc_hfdtx_tools;
+mod enc_igf;
 mod enc_pitch;
 mod enc_pitch_capture;
 mod enc_pre_proc;
