@@ -276,7 +276,7 @@ fn check_indices(case: &Case, st: &EncoderState) {
 
 /// The buffers of a frame-mode coder call, as the capture recorded them.
 pub(crate) struct Frame {
-    l_frame: usize,
+    pub(crate) l_frame: usize,
     pub(crate) speech: Vec<i16>,
     pub(crate) aw: Vec<i16>,
     pub(crate) aq: Vec<i16>,
@@ -343,6 +343,19 @@ impl Frame {
 pub(crate) fn state_cases(setup: &Setup) -> Vec<&EncCase> {
     let mut cases = phase_a(&setup.cases);
     cases.extend(higher_rates(&setup.cases));
+    cases
+}
+
+/// [`state_cases`] and every super-wideband and full-band input at 13.2 kbit/s, where the audio
+/// coder sees noisy speech (`GSC_noisy_speech`).
+pub(crate) fn audio_cases(setup: &Setup) -> Vec<&EncCase> {
+    let mut cases = state_cases(setup);
+    let known: BTreeSet<_> = cases.iter().map(|case| case.args.clone()).collect();
+    cases.extend(
+        plain(&setup.cases, &[13200])
+            .into_iter()
+            .filter(|case| case.config.input_fs >= 32000 && !known.contains(&case.args)),
+    );
     cases
 }
 
