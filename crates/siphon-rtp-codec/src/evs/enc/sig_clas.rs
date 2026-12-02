@@ -64,8 +64,9 @@ pub fn signal_clas(
     let mean_voi2 = mac_r(l_tmp, voicing[2], 16384);
 
     // average spectral tilt in dB
-    let (lo, hi) = l_extract_lc(ee[0]);
-    let (lo2, hi2) = l_extract_lc(ee[1]);
+    // L_Extract_lc returns (hi, lo): the reference's `lo = L_Extract_lc(ee, &hi)`
+    let (hi, lo) = l_extract_lc(ee[0]);
+    let (hi2, lo2) = l_extract_lc(ee[1]);
     let mut l_tmp = l_mult(lo, lo2); // Q5*Q5->Q11
 
     let een: i16;
