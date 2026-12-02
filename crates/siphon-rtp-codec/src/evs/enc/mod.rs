@@ -97,6 +97,7 @@ pub mod swb_tbe_enc;
 pub mod tcq_core_enc;
 pub mod tcx_ltp_enc;
 pub mod tcx_utils_enc;
+pub mod tfa_enc;
 pub mod transient_detection;
 pub mod transition_enc;
 pub mod update_decision;
