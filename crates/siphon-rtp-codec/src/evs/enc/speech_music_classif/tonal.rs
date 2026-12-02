@@ -4,14 +4,21 @@
 //!
 //! `Overflow` and `Carry`: nothing in this file reads them.
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::mut_range_bound,
+    clippy::needless_late_init
+)] // the loops and initialisations mirror the reference's
+
 use crate::evs::basop::mult_32_16;
 use crate::evs::cnst::{HANG_LEN_INIT, MODE2, WB};
 use crate::evs::com::log2::log2_norm_lc;
 use crate::evs::com::tools::{copy32, mean, set16, sort_32, std_dev, sum16, sum32};
 use crate::evs::enc::state::EncoderState;
 use crate::itu::basic_ops::{
-    abs_s, add, div_s, extract_h, extract_l, l_add, l_deposit_l, l_mac, l_mult, l_shl,
-    l_shr, l_sub, mult, mult_r, norm_l, round_word, shl, shr, sub,
+    abs_s, add, div_s, extract_h, extract_l, l_add, l_deposit_l, l_mac, l_mult, l_shl, l_shr,
+    l_sub, mult, mult_r, norm_l, round_word, shl, shr, sub,
 };
 use crate::itu::oper_32b::mpy_32_16;
 use crate::itu::stl2009::mac_r;
@@ -96,11 +103,17 @@ pub(super) fn tonal_context_improv(
     if sub(st.hangover_cnt, 10) == 0 && sub(vad_flag, 1) == 0 {
         st.lt_voicing = round_word(l_mac(l_mult(3277, st.lt_voicing), 29491, voi_mean));
         st.lt_corr = round_word(l_mac(l_mult(3277, st.lt_corr), 29491, st.old_corr));
-        st.lt_tonality = l_add(mult_32_16(st.lt_tonality, 3277), mult_32_16(tonality, 29491));
+        st.lt_tonality = l_add(
+            mult_32_16(st.lt_tonality, 3277),
+            mult_32_16(tonality, 29491),
+        );
     } else {
         st.lt_voicing = round_word(l_mac(l_mult(22938, st.lt_voicing), 9830, voi_mean));
         st.lt_corr = round_word(l_mac(l_mult(22938, st.lt_corr), 9830, st.old_corr));
-        st.lt_tonality = l_add(mult_32_16(st.lt_tonality, 16384), mult_32_16(tonality, 16384));
+        st.lt_tonality = l_add(
+            mult_32_16(st.lt_tonality, 16384),
+            mult_32_16(tonality, 16384),
+        );
     }
 
     let mut lt_pitch_diff = abs_s(sub(st.lt_corr_pitch[0], pitch[0]));
@@ -206,10 +219,10 @@ pub(super) fn tonal_context_improv(
         st.lt_speech_hangover = sub(st.lt_speech_hangover, 1);
     }
 
-    if sub(*sp_aud_decision1, 1) == 0 && sub(st.lt_speech_state, 1) == 0 {
-        *sp_aud_decision1 = 0;
-        *sp_aud_decision2 = 0;
-    } else if *sp_aud_decision1 == 0 && sub(st.lt_speech_state, 1) == 0 {
+    // the reference has one branch for decision1 == 1 and one for decision1 == 0, both setting
+    // both decisions to speech
+    if (sub(*sp_aud_decision1, 1) == 0 || *sp_aud_decision1 == 0) && sub(st.lt_speech_state, 1) == 0
+    {
         *sp_aud_decision1 = 0;
         *sp_aud_decision2 = 0;
     }
@@ -447,9 +460,15 @@ pub(super) fn detect_sparseness(
                 *sp_aud_decision1 = 0;
                 *sp_aud_decision2 = 1;
                 st.gsc_hangover = 1;
-            } else if sub(st.gsc_hangover, 1) == 0 && !(*sp_aud_decision1 == 0 && *sp_aud_decision2 == 1) {
+            } else if sub(st.gsc_hangover, 1) == 0
+                && !(*sp_aud_decision1 == 0 && *sp_aud_decision2 == 1)
+            {
                 let start = hang - 1 - st.gsc_cnt as usize;
-                if sub(abs_s(sub(sparse, mean(&st.sparse_buf[start..], st.gsc_cnt))), 7) < 0 {
+                if sub(
+                    abs_s(sub(sparse, mean(&st.sparse_buf[start..], st.gsc_cnt))),
+                    7,
+                ) < 0
+                {
                     *sp_aud_decision1 = 0;
                     *sp_aud_decision2 = 1;
                 }
@@ -496,7 +515,17 @@ mod tests {
         let ps = [1i32 << 14; 80];
         let (mut d1, mut d2) = (1, 1);
         tonal_context_improv(
-            &mut st, &ps, &mut d1, &mut d2, 1, &[100; 3], &[20000; 3], 0, 0, 0, 10,
+            &mut st,
+            &ps,
+            &mut d1,
+            &mut d2,
+            1,
+            &[100; 3],
+            &[20000; 3],
+            0,
+            0,
+            0,
+            10,
         );
         assert_eq!(st.lt_old_mode[2], d1);
     }

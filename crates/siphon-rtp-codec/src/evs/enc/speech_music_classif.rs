@@ -17,6 +17,13 @@
 //!
 //! `Overflow` and `Carry`: nothing in this file reads them.
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::mut_range_bound,
+    clippy::needless_late_init
+)] // the loops and initialisations mirror the reference's
+
 mod gmm;
 mod mixed;
 mod tonal;
@@ -29,9 +36,7 @@ use crate::evs::cnst::{
 use crate::evs::com::stab_est::stab_est;
 use crate::evs::com::tools::{maximum_32, var};
 use crate::evs::enc::state::EncoderState;
-use crate::itu::basic_ops::{
-    div_s, l_add, l_shl, l_shr, l_sub, norm_s, shl, sub,
-};
+use crate::itu::basic_ops::{div_s, l_add, l_shl, l_shr, l_sub, norm_s, shl, sub};
 use crate::itu::stl2009::{l_mac0, l_mult0, mac_r};
 use gmm::sp_mus_classif_gmm;
 use mixed::music_mixed_classif_improv;
@@ -165,7 +170,13 @@ pub fn speech_music_classif(
             && sub(vad_flag, 1) == 0
             && (sub(st.bwidth, WB) == 0 || sub(st.bwidth, SWB) == 0)
         {
-            detect_sparseness(st, local_vad_he_sad, sp_aud_decision1, sp_aud_decision2, voi_fv);
+            detect_sparseness(
+                st,
+                local_vad_he_sad,
+                sp_aud_decision1,
+                sp_aud_decision2,
+                voi_fv,
+            );
         }
 
         if sub(st.lp_noise, 3072) > 0 {
@@ -271,7 +282,7 @@ fn sp_mus_classif_2nd(
         && ((sub(attack, ATT_3LSUB_POS) >= 0 && l_sub(st.total_brate, i32::from(ACELP_24K40)) < 0)
             || (sub(attack, ATT_3LSUB_POS_16K) >= 0
                 && l_sub(st.total_brate, i32::from(ACELP_24K40)) >= 0
-                && l_sub(st.total_brate, i32::from(ACELP_48K)) < 0))
+                && l_sub(st.total_brate, ACELP_48K) < 0))
     {
         *attack_flag = 1;
         if sub(st.codec_mode, MODE1) == 0 {
@@ -283,7 +294,12 @@ fn sp_mus_classif_2nd(
 /// `var_cor_calc_fx`: the variance of the correlation over the last `VAR_COR_LEN` frames
 /// (`var_cor_t`): `high_stable_cor` is set for a stable high correlation (`mold_corr` > 0.8 and a
 /// variance below 2 in Q11); `mold_corr` is the smoothed old correlation.
-fn var_cor_calc(old_corr: i16, mold_corr: &mut i16, var_cor_t: &mut [i16], high_stable_cor: &mut i16) {
+fn var_cor_calc(
+    old_corr: i16,
+    mold_corr: &mut i16,
+    var_cor_t: &mut [i16],
+    high_stable_cor: &mut i16,
+) {
     var_cor_t.copy_within(0..VAR_COR_LEN as usize - 1, 1); // Q11
     var_cor_t[0] = old_corr;
 
@@ -323,7 +339,8 @@ fn attack_det(
     for i in 0..ATT_NSEG {
         let mut l_tmp = l_mult0(inp[i * ATT_SEG_LEN], inp[i * ATT_SEG_LEN]); // 2*Qx
         for j in 1..ATT_SEG_LEN {
-            l_tmp = l_mac0(l_tmp, inp[i * ATT_SEG_LEN + j], inp[i * ATT_SEG_LEN + j]); // 2*Qx
+            l_tmp = l_mac0(l_tmp, inp[i * ATT_SEG_LEN + j], inp[i * ATT_SEG_LEN + j]);
+            // 2*Qx
         }
         finc[i] = l_tmp;
     }

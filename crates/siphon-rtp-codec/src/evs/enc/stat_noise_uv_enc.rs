@@ -3,7 +3,14 @@
 //!
 //! `Overflow` and `Carry`: nothing in this function reads them.
 
-use crate::evs::cnst::{ACELP_9K60, IND_NOISINESS, INACTIVE, NB, UNVOICED};
+#![allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::mut_range_bound,
+    clippy::needless_late_init
+)] // the loops and initialisations mirror the reference's
+
+use crate::evs::cnst::{ACELP_9K60, INACTIVE, IND_NOISINESS, NB, UNVOICED};
 use crate::evs::com::bitstream::push_indice;
 use crate::evs::com::stat_noise_uv_mod::stat_noise_uv_mod;
 use crate::evs::enc::state::EncoderState;

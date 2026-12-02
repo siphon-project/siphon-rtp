@@ -3,11 +3,18 @@
 //!
 //! `Overflow` and `Carry`: nothing in this function reads them.
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::mut_range_bound,
+    clippy::needless_late_init
+)] // the loops and initialisations mirror the reference's
+
 use crate::evs::cnst::{
     HANG_LEN, HIGHEST_FBIN, LOWEST_FBIN, M, M_LSP_SPMUS, NB, N_FEATURES, N_MIXTURES,
 };
-use crate::evs::com::lsf_tools::sub_lsp2lsf;
 use crate::evs::com::log2::log2_norm_lc;
+use crate::evs::com::lsf_tools::sub_lsp2lsf;
 use crate::evs::com::tools::{copy32, dot_product, dot_product_mat};
 use crate::evs::enc::state::EncoderState;
 use crate::evs::rom::{
@@ -16,8 +23,8 @@ use crate::evs::rom::{
     W_SPMUS_FX,
 };
 use crate::itu::basic_ops::{
-    add, div_s, extract_h, extract_l, l_abs, l_add, l_deposit_l, l_mac, l_mult, l_shl,
-    l_shr, l_sub, mult_r, negate, norm_l, round_word, shl, shr, sub,
+    add, div_s, extract_h, extract_l, l_abs, l_add, l_deposit_l, l_mac, l_mult, l_shl, l_shr,
+    l_sub, mult_r, negate, norm_l, round_word, shl, shr, sub,
 };
 use crate::itu::oper_32b::mpy_32_16;
 use crate::itu::stl2009::l_mult0;
@@ -103,10 +110,18 @@ fn gmm_feature_vector(
         st.last_lsp[i] = tmp16;
     }
 
-    push(round_word(l_mac(l_mult(cor_map_sum, 16384), st.last_cor_map_sum, 16384))); // Q8 -> Q7
+    push(round_word(l_mac(
+        l_mult(cor_map_sum, 16384),
+        st.last_cor_map_sum,
+        16384,
+    ))); // Q8 -> Q7
     st.last_cor_map_sum = cor_map_sum;
 
-    push(round_word(l_mac(l_mult(non_sta, 16384), st.last_non_sta, 16384))); // Q8 -> Q7
+    push(round_word(l_mac(
+        l_mult(non_sta, 16384),
+        st.last_non_sta,
+        16384,
+    ))); // Q8 -> Q7
     st.last_non_sta = non_sta;
 
     if sub(st.bwidth, NB) == 0 {
@@ -242,7 +257,15 @@ pub(super) fn sp_mus_classif_gmm(
 
     // Preparation of the feature vector
     let mut fv = gmm_feature_vector(
-        st, pitch, voicing, lsp_new, cor_map_sum, eps_p, ps, non_sta, q_esp,
+        st,
+        pitch,
+        voicing,
+        lsp_new,
+        cor_map_sum,
+        eps_p,
+        ps,
+        non_sta,
+        q_esp,
     );
 
     // Scaling of the feature vector
@@ -339,7 +362,10 @@ pub(super) fn sp_mus_classif_gmm(
     } else if st.sp_mus_state > 0 && sub(st.sp_mus_state, HANG_LEN) < 0 {
         let weights = &W_SPMUS_FX[(st.sp_mus_state - 1) as usize];
         let mut l_tmp = l_mult(weights[0], dlp); // Q15*Q9
-        l_tmp = l_add(l_tmp, dot_product(&weights[1..], &st.past_dlp, HANG_LEN - 1));
+        l_tmp = l_add(
+            l_tmp,
+            dot_product(&weights[1..], &st.past_dlp, HANG_LEN - 1),
+        );
         dec = i16::from(l_sub(l_tmp, 2 * (1 << 25)) > 0);
     } else if st.wdlp_0_95_sp > 0
         && st.past_dec[0] == 0

@@ -5,6 +5,13 @@
 //! non-8 kHz branch, which clears `Overflow` itself first; the flag is set by that `L_add` alone
 //! (the accumulations before it are not looked at), so it is computed from the wide sum.
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::mut_range_bound,
+    clippy::needless_late_init
+)] // the loops and initialisations mirror the reference's
+
 use crate::evs::basop::mult_32_16;
 use crate::evs::cnst::{
     ACELP_24K40, FB_BWE, FB_TBE, HQ_16K40, HQ_CORE, INACTIVE, L_FRAME48K, L_FRAME8K, MODE2, SWB,
@@ -62,12 +69,13 @@ pub fn detect_transient(
         st.old_hpfilt_out = 0;
     }
 
-    // High pass filter
+    // High pass filter. The reference passes `old_hpfilt_in` as the filter's `oldy` and
+    // `old_hpfilt_out` as its `oldx` (the state names are the other way round).
     hp_filter(
         in_,
         &mut out_filt,
-        &mut st.old_hpfilt_out,
         &mut st.old_hpfilt_in,
+        &mut st.old_hpfilt_out,
         l,
     );
 
@@ -215,7 +223,8 @@ pub fn detect_transient(
     }
 
     if l_sub(st.core_brate, i32::from(ACELP_24K40)) == 0 {
-        if sub(st.last_core, HQ_CORE) != 0 || l_sub(st.last_core_brate, i32::from(ACELP_24K40)) != 0 {
+        if sub(st.last_core, HQ_CORE) != 0 || l_sub(st.last_core_brate, i32::from(ACELP_24K40)) != 0
+        {
             st.transient_hang_over = 0;
             is_transient = 0;
         } else if is_transient != 0 {

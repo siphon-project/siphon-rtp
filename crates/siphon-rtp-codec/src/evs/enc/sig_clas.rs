@@ -3,10 +3,17 @@
 //!
 //! `Overflow` and `Carry`: nothing in this function reads them.
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::mut_range_bound,
+    clippy::needless_late_init
+)] // the loops and initialisations mirror the reference's
+
 use crate::evs::basop::l_extract_lc;
 use crate::evs::cnst::{
-    ACELP_24K40, ACELP_8K00, ACELP_9K60, GENERIC, L_FRAME, MODE1, NB, ONSET, TRANSITION, UNVOICED,
-    UNVOICED_CLAS, UNVOICED_TRANSITION, VOICED, VOICED_CLAS, VOICED_TRANSITION, LG10,
+    ACELP_24K40, ACELP_8K00, ACELP_9K60, GENERIC, LG10, L_FRAME, MODE1, NB, ONSET, TRANSITION,
+    UNVOICED, UNVOICED_CLAS, UNVOICED_TRANSITION, VOICED, VOICED_CLAS, VOICED_TRANSITION,
 };
 use crate::evs::com::log2::log2_norm_lc;
 use crate::evs::enc::state::EncoderState;

@@ -3,6 +3,13 @@
 //!
 //! `Overflow` and `Carry`: nothing in this file reads them.
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::mut_range_bound,
+    clippy::needless_late_init
+)] // the loops and initialisations mirror the reference's
+
 use crate::evs::basop::mult_32_16;
 use crate::evs::basop::mult_32_32;
 use crate::evs::cnst::{
@@ -14,8 +21,8 @@ use crate::evs::com::pred_lt4::pred_lt4_to;
 use crate::evs::com::tools::{dot_product, maximum};
 use crate::evs::rom::PITCH_INTER4_1;
 use crate::itu::basic_ops::{
-    abs_s, add, div_s, extract_h, l_abs, l_add, l_deposit_l, l_mac, l_mult, l_negate, l_shl,
-    l_shr, l_sub, mult_r, norm_l, norm_s, round_word, shl, sub,
+    abs_s, add, div_s, extract_h, l_abs, l_add, l_deposit_l, l_mac, l_mult, l_negate, l_shl, l_shr,
+    l_sub, mult_r, norm_l, norm_s, round_word, shl, sub,
 };
 use crate::itu::stl2009::l_mult0;
 
@@ -214,7 +221,10 @@ pub fn stable_high_pitch_detect(
     for i in 1..2 * pitch_freq_point {
         diff = l_add(
             diff,
-            i32::from(sub(espec_db[pitch_freq_point as usize], espec_db[i as usize])),
+            i32::from(sub(
+                espec_db[pitch_freq_point as usize],
+                espec_db[i as usize],
+            )),
         );
         sum_energy = l_add(sum_energy, i32::from(espec_db[i as usize]));
     }
@@ -353,7 +363,16 @@ mod tests {
         let mut pitch_fr = 0;
         let mut voicing_fr = 0;
         // the 64 sample window holds two whole periods, so the shifted windows have equal energy
-        pitch_ol2(PIT_MIN_DOUBLEEXTEND, 32, &mut pitch_fr, &mut voicing_fr, 0, &wsp, 320, 7);
+        pitch_ol2(
+            PIT_MIN_DOUBLEEXTEND,
+            32,
+            &mut pitch_fr,
+            &mut voicing_fr,
+            0,
+            &wsp,
+            320,
+            7,
+        );
         // Q6 (1/4 sample resolution): 32 samples = 32 << 6
         assert_eq!(pitch_fr, 32 << 6);
         assert!(voicing_fr > 30000, "{voicing_fr}");
@@ -364,7 +383,16 @@ mod tests {
         let wsp = vec![0i16; 640];
         let mut pitch_fr = 0;
         let mut voicing_fr = 123;
-        pitch_ol2(PIT_MIN_DOUBLEEXTEND, 80, &mut pitch_fr, &mut voicing_fr, 0, &wsp, 320, 7);
+        pitch_ol2(
+            PIT_MIN_DOUBLEEXTEND,
+            80,
+            &mut pitch_fr,
+            &mut voicing_fr,
+            0,
+            &wsp,
+            320,
+            7,
+        );
         assert_eq!(voicing_fr, 0);
     }
 
@@ -376,8 +404,20 @@ mod tests {
         let (mut flag, mut vsm, mut v0sm, mut lf, mut pre) = (1, 0, 0, 0, 0);
         let (mut diff_sm, mut energy_sm) = (0, 0);
         stable_high_pitch_detect(
-            &mut flag, &mut pitch, &[0; 3], &wsp, 320, 1, &mut vsm, &mut v0sm, &mut lf, &mut pre,
-            &mut diff_sm, &mut energy_sm, 0, &espec,
+            &mut flag,
+            &mut pitch,
+            &[0; 3],
+            &wsp,
+            320,
+            1,
+            &mut vsm,
+            &mut v0sm,
+            &mut lf,
+            &mut pre,
+            &mut diff_sm,
+            &mut energy_sm,
+            0,
+            &espec,
         );
         assert_eq!(flag, 0);
         assert_eq!(pitch, [40; 3]);

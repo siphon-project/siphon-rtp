@@ -1,6 +1,13 @@
 //! TS 26.442 `lib_enc/fd_cng_enc.c`: the frequency-domain comfort noise encoder (creation,
 //! initialisation, configuration, the reset decision and the noise estimation).
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::mut_range_bound,
+    clippy::needless_late_init
+)] // the loops and initialisations mirror the reference's
+
 use crate::evs::basop::mpy_32_16_1;
 use crate::evs::cnst::{
     ACELP_13K20, ACELP_8K00, AMR_WB_CORE, FB, MSBUFLEN, MSNUMSUBFR, NB, NB_BANDS,
@@ -15,8 +22,8 @@ use crate::evs::com::rom_basop_util::basop_get_tables;
 use crate::evs::com::tools::{set16, set32};
 use crate::evs::enc::state::{EncoderState, FdCngEnc};
 use crate::evs::rom::{
-    FDCNGSETUP_NB, PREEMPHCOMPENSATION, FDCNGSETUP_SWB1, FDCNGSETUP_SWB2, FDCNGSETUP_WB1, FDCNGSETUP_WB2,
-    FDCNGSETUP_WB3, SIDPARTS_ENCODER_NOISE_EST,
+    FDCNGSETUP_NB, FDCNGSETUP_SWB1, FDCNGSETUP_SWB2, FDCNGSETUP_WB1, FDCNGSETUP_WB2,
+    FDCNGSETUP_WB3, PREEMPHCOMPENSATION, SIDPARTS_ENCODER_NOISE_EST,
 };
 use crate::itu::basic_ops::{add, extract_l, l_add, l_shr, shr, sub};
 
@@ -227,7 +234,8 @@ pub fn reset_fd_cng_enc(st: &mut EncoderState) {
             for n in 0..(TOTALNOISE_HIST_SIZE - 1) as usize {
                 st.total_noise_increase_hist[n] = st.total_noise_increase_hist[n + 1];
             }
-            st.total_noise_increase_hist[(TOTALNOISE_HIST_SIZE - 1) as usize] = total_noise_increase;
+            st.total_noise_increase_hist[(TOTALNOISE_HIST_SIZE - 1) as usize] =
+                total_noise_increase;
         } else {
             st.total_noise_increase_hist[st.total_noise_increase_len as usize] =
                 total_noise_increase;
@@ -246,7 +254,10 @@ pub fn reset_fd_cng_enc(st: &mut EncoderState) {
         && sub(st.total_noise_increase_len, TOTALNOISE_HIST_SIZE) == 0
         && sub(st.ini_frame, 150) > 0;
 
-    if tmp_test || sub(st.input_bwidth, st.last_input_bwidth) > 0 || sub(st.last_core, AMR_WB_CORE) == 0 {
+    if tmp_test
+        || sub(st.input_bwidth, st.last_input_bwidth) > 0
+        || sub(st.last_core, AMR_WB_CORE) == 0
+    {
         st.fd_cng_reset_flag = 1;
         if let Some(com) = st
             .h_fd_cng_enc
@@ -308,7 +319,10 @@ pub fn perform_noise_estimation_enc(
         }
 
         // exponent for cldfb part of msPeriodog
-        com.exp_cldfb_periodog = add(sub(ener_buffer_exp, 4), crate::evs::cnst::CLDFBSCALINGFACTOR_EXP);
+        com.exp_cldfb_periodog = add(
+            sub(ener_buffer_exp, 4),
+            crate::evs::cnst::CLDFBSCALINGFACTOR_EXP,
+        );
 
         // Adjust CLDFB filterbank to the desired frequency resolution by averaging over spectral
         // partitions for SID transmission
@@ -345,7 +359,12 @@ pub fn perform_noise_estimation_enc(
     st.ms_periodog_exp = st.ms_periodog_exp_fft;
 
     // Compress MS inputs
-    compress_range(&st.ms_periodog, st.ms_periodog_exp, &mut st.ms_log_periodog, com.npart);
+    compress_range(
+        &st.ms_periodog,
+        st.ms_periodog_exp,
+        &mut st.ms_log_periodog,
+        com.npart,
+    );
 
     // Call the minimum statistics routine for noise estimation (`psize_norm` is only read; the
     // routine's writes to the common part do not touch it)

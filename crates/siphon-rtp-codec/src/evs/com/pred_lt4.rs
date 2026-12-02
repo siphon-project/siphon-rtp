@@ -51,7 +51,14 @@ pub fn pred_lt4(
 
 /// One output sample of `pred_lt4`: the window `win` (phase `frac`, `nb_coef` taps per side, step
 /// `up`) applied around `exc[x1]` backwards and `exc[x1 + 1]` forwards.
-fn pred_lt4_sample(exc: &[i16], x1: usize, win: &[i16], frac: usize, nb_coef: usize, up: usize) -> i16 {
+fn pred_lt4_sample(
+    exc: &[i16],
+    x1: usize,
+    win: &[i16],
+    frac: usize,
+    nb_coef: usize,
+    up: usize,
+) -> i16 {
     let x2 = x1 + 1;
     let mut s = 0i32;
     for i in 0..nb_coef {

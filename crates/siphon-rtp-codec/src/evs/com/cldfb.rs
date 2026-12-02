@@ -23,9 +23,9 @@ use crate::evs::cnst::{
 use crate::evs::com::basop_util::{
     basop_util_norm_l_dim2_cplx, basop_util_norm_s_bands2shift, limit_scale32,
 };
-use crate::evs::com::tec_com::calc_hi_env_lo_buff;
 use crate::evs::com::fft::{basop_cfft, Interleaved, BASOP_CFFT_WORK_LENGTH};
 use crate::evs::com::lerp::{lerp_in_place, lerp_within};
+use crate::evs::com::tec_com::calc_hi_env_lo_buff;
 use crate::evs::com::tools::{copy, scale_sig, set16};
 use crate::evs::dec::state::{CldfbFilterBank, CldfbScaleFactor};
 use crate::evs::enc::state::{EncoderState, TemporalEnvelopeCodingEncoderFx};
@@ -1227,12 +1227,12 @@ pub fn get_energy_cldfb(
     for j in 0..number_bands as usize {
         energy_values_sum[j] = l_deposit_l(0);
         energy_values_sum_e[j] = 31;
-        for k in 0..CLDFB_NO_COL_MAX as usize {
-            let mut nrg = l_shr_r(energy_values[k][j], sub(energy_values_sum_e[j], 31));
+        for row in &energy_values {
+            let mut nrg = l_shr_r(row[j], sub(energy_values_sum_e[j], 31));
             if l_sub(i32::MAX, nrg) < energy_values_sum[j] {
                 energy_values_sum_e[j] = add(energy_values_sum_e[j], 1);
                 energy_values_sum[j] = l_shr_r(energy_values_sum[j], 1);
-                nrg = l_shr_r(energy_values[k][j], 1);
+                nrg = l_shr_r(row[j], 1);
             }
             energy_values_sum[j] = l_add(energy_values_sum[j], nrg);
         }
@@ -1260,9 +1260,9 @@ pub fn get_energy_cldfb(
         let mut s = basop_util_norm_s_bands2shift(i_mult(number_cols_l, number_bands_m20));
         s = sub(s, 4);
         let mut nrg = l_deposit_l(0);
-        for k in 0..number_cols_l as usize {
-            for j in 20..number_bands_m as usize {
-                nrg = l_add(nrg, l_shr(energy_values[k][j], s));
+        for row in &energy_values[..number_cols_l as usize] {
+            for &value in &row[20..number_bands_m as usize] {
+                nrg = l_add(nrg, l_shr(value, s));
             }
         }
 
@@ -1279,9 +1279,9 @@ pub fn get_energy_cldfb(
         s = basop_util_norm_s_bands2shift(i_mult(num_lookahead, number_bands_m20));
         s = sub(s, 2);
         nrg = l_deposit_l(0);
-        for k in number_cols_l as usize..number_cols as usize {
-            for j in 20..number_bands_m as usize {
-                nrg = l_add(nrg, l_shr(energy_values[k][j], s));
+        for row in &energy_values[number_cols_l as usize..number_cols as usize] {
+            for &value in &row[20..number_bands_m as usize] {
+                nrg = l_add(nrg, l_shr(value, s));
             }
         }
 

@@ -2,6 +2,13 @@
 //! §5.2.1 to 5.2.4: windowing, autocorrelation, lag windowing, Levinson-Durbin, conversion to ISPs
 //! and their interpolation).
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::mut_range_bound,
+    clippy::needless_late_init
+)] // the loops and initialisations mirror the reference's
+
 use crate::evs::cnst::{INT_FS_FX, L_FRAME, L_LP, L_LP_16K, L_LP_AMR_WB, L_SUBFR, M};
 use crate::evs::com::int_lsp::{int_lsp, int_lsp4};
 use crate::evs::com::lag_wind::adapt_lag_wind;
@@ -57,7 +64,8 @@ pub fn analy_lp(
     let mut half_frame = shr(l_frame, 1);
     for i_subfr in 0..=1usize {
         // the window reaches back into the memory before the frame (a negative offset in the reference)
-        let pt = (speech_at as isize + isize::from(sub(add(half_frame, l_look), wind_length))) as usize;
+        let pt =
+            (speech_at as isize + isize::from(sub(add(half_frame, l_look), wind_length))) as usize;
         half_frame = shl(half_frame, 1);
 
         // Autocorrelations
@@ -250,10 +258,27 @@ mod tests {
         let (mut lsp_new, mut lsp_mid, mut lsp_old) = ([0i16; 16], [0i16; 16], [0i16; 16]);
         let mut q_r = [0i16; 2];
         analy_lp(
-            &speech, 128, 256, 80, &mut ener, &mut a, &mut eps_h, &mut eps_l, &mut lsp_new,
-            &mut lsp_mid, &mut lsp_old, &[100, 100], &[20000, 20000], 12800, 0, &mut q_r,
+            &speech,
+            128,
+            256,
+            80,
+            &mut ener,
+            &mut a,
+            &mut eps_h,
+            &mut eps_l,
+            &mut lsp_new,
+            &mut lsp_mid,
+            &mut lsp_old,
+            &[100, 100],
+            &[20000, 20000],
+            12800,
+            0,
+            &mut q_r,
         );
-        assert!(lsp_new.windows(2).all(|pair| pair[0] > pair[1]), "{lsp_new:?}");
+        assert!(
+            lsp_new.windows(2).all(|pair| pair[0] > pair[1]),
+            "{lsp_new:?}"
+        );
         assert_eq!(lsp_old, lsp_new);
         assert!(ener > 0);
         assert!(a[0] > 0);

@@ -4,22 +4,22 @@
 
 use crate::evs::basop::{mpy_32_16_1, mult_32_32};
 use crate::evs::cnst::{
-    ACELP_CORE, CLDFB_NO_COL_MAX, INACTIVE, DELAY_TEMP_ENV_BUFF_TEC, EXT_DELAY_HI_TEMP_ENV, LD_DATA_SCALE,
-    L_FRAME_MAX, MAX_TEC_SMOOTHING_DEG, N_TEC_TFA_SUBFR, WORD32_BITS,
+    ACELP_CORE, CLDFB_NO_COL_MAX, DELAY_TEMP_ENV_BUFF_TEC, EXT_DELAY_HI_TEMP_ENV, INACTIVE,
+    LD_DATA_SCALE, L_FRAME_MAX, MAX_TEC_SMOOTHING_DEG, N_TEC_TFA_SUBFR, WORD32_BITS,
 };
 use crate::evs::com::basop_util::{
     basop_util_add_mant_exp, basop_util_divide_mant_exp, basop_util_inv_log2, basop_util_log2,
     divide3232, get_norm_reciprocal_word16, get_norm_reciprocal_word16_scale, sqrt16,
 };
-use crate::evs::com::math_op::sqrt_l;
 use crate::evs::com::cldfb::CLDFB_ROW;
+use crate::evs::com::math_op::sqrt_l;
 use crate::evs::com::tools::set16;
 use crate::evs::dec::state::TemporalEnvelopeCodingDecoderFx;
 use crate::evs::enc::state::TemporalEnvelopeCodingEncoderFx;
 use crate::evs::rom::{TECLOWBANDTABLE, TECSC_FX};
 use crate::itu::basic_ops::{
-    abs_s, add, extract_h, l_abs, l_add, l_deposit_l, l_mac, l_mult, l_shl, l_shr, l_sub, mult_r, norm_l,
-    norm_s, shl, shr, sub,
+    abs_s, add, extract_h, l_abs, l_add, l_deposit_l, l_mac, l_mult, l_shl, l_shr, l_sub, mult_r,
+    norm_l, norm_s, shl, shr, sub,
 };
 use crate::itu::stl2009::{i_mult, l_mac0, l_mult0};
 
@@ -696,10 +696,7 @@ fn calc_var(in_: &[i32], len: i32, x: &mut i32) -> i32 {
     for &value in &in_[..len.max(0) as usize] {
         let exp1 = norm_l(value);
         let r_sft = sub(add(exp1, exp1), 24);
-        let tmp_x = l_shr(
-            mult_32_32(l_shl(value, exp1), l_shl(value, exp1)),
-            r_sft,
-        );
+        let tmp_x = l_shr(mult_32_32(l_shl(value, exp1), l_shl(value, exp1)), r_sft);
         xx = l_add(xx, tmp_x);
         *x = l_add(*x, value);
     }
@@ -749,10 +746,7 @@ fn calc_correlation_coefficient2(
     let mut exp1 = norm_l(x);
     let mut exp2 = norm_l(y);
     let mut r_sft = sub(add(exp1, exp2), 24);
-    let xy2 = l_shr(
-        mult_32_32(l_shl(x, exp1), l_shl(y, exp2)),
-        r_sft + 4,
-    );
+    let xy2 = l_shr(mult_32_32(l_shl(x, exp1), l_shl(y, exp2)), r_sft + 4);
     let val1 = l_sub(xy, xy2);
 
     if var_x == 0 || var_y == 0 {
@@ -817,8 +811,14 @@ fn calc_lo_buffer_enc(
 
             // sum up maximum of 2 nrg values, thus leave 1 bits headroom
             let nrg = l_add(
-                l_shr(p_cldfb_pow[slot as usize][(li + band_offset_bottom) as usize], 1),
-                l_shr(p_cldfb_pow[slot as usize][(ui + band_offset_bottom) as usize], 1),
+                l_shr(
+                    p_cldfb_pow[slot as usize][(li + band_offset_bottom) as usize],
+                    1,
+                ),
+                l_shr(
+                    p_cldfb_pow[slot as usize][(ui + band_offset_bottom) as usize],
+                    1,
+                ),
             );
 
             // assemble log2(EPS)
@@ -834,8 +834,7 @@ fn calc_lo_buffer_enc(
         }
 
         // 0.50171665944 = 10 * log10(2.0) / NbTecLowBand / 2.0
-        lo_buffer[lo_buffer_at + slot as usize] =
-            extract_h(l_shl(mpy_32_16_1(tmp, 16440), 1));
+        lo_buffer[lo_buffer_at + slot as usize] = extract_h(l_shl(mpy_32_16_1(tmp, 16440), 1));
     }
 }
 
@@ -873,7 +872,10 @@ fn calc_hi_temp_env(
             nrg_log = l_shr(basop_util_log2(mpy_32_16_1(nrg, norm_fac)), 1);
             nrg_log = l_sub(
                 nrg_log,
-                l_shl(i32::from(add(scale, s2)), (WORD32_BITS - 1) - (LD_DATA_SCALE + 1)),
+                l_shl(
+                    i32::from(add(scale, s2)),
+                    (WORD32_BITS - 1) - (LD_DATA_SCALE + 1),
+                ),
             );
         }
 
@@ -905,7 +907,12 @@ fn calc_lo_temp_env(
 }
 
 /// `calcLoTempEnv_ns_Fx`: the unsmoothed low-band temporal envelope (the energy halved).
-fn calc_lo_temp_env_ns(lo_buffer: &[i16], lo_buffer_at: usize, no_cols: i16, lo_temp_env: &mut [i16]) {
+fn calc_lo_temp_env_ns(
+    lo_buffer: &[i16],
+    lo_buffer_at: usize,
+    no_cols: i16,
+    lo_temp_env: &mut [i16],
+) {
     for slot in 0..no_cols as usize {
         lo_temp_env[slot] = shr(lo_buffer[lo_buffer_at + slot], 1);
     }
@@ -999,7 +1006,11 @@ pub fn calc_lo_env_check_corr_hi_lo(
         lo_temp_env32_ns_fix[i] = l_deposit_l(lo_temp_env_ns_fix[i]);
     }
     let mut lo_sum_ns_fix = 0;
-    let lo_var_ns_fix = calc_var(&lo_temp_env32_ns_fix, i32::from(no_cols), &mut lo_sum_ns_fix);
+    let lo_var_ns_fix = calc_var(
+        &lo_temp_env32_ns_fix,
+        i32::from(no_cols),
+        &mut lo_sum_ns_fix,
+    );
     let diff_hi_lo_sum_fix = l_sub(lo_sum_ns_fix, hi_sum_fix);
 
     let eq4 = l_sub(l_shr(hi_var_fix, 7), 800);
@@ -1086,8 +1097,14 @@ pub fn calc_lo_env_check_corr_hi_lo(
         );
 
         let eq1 = l_sub(l_shl(corr_coef_fix, 8), 28819 /* thCorrCoef Q15 */);
-        let eq2 = l_sub(l_shl(hi_var_fix, 0), mpy_32_16_1(lo_var_fix, 11957 /* thRatio Q15 */));
-        let eq3 = l_sub(l_shr(hi_var_fix, 2), mpy_32_16_1(lo_var_fix, 16620 /* thRatio2 Q13 */));
+        let eq2 = l_sub(
+            l_shl(hi_var_fix, 0),
+            mpy_32_16_1(lo_var_fix, 11957 /* thRatio Q15 */),
+        );
+        let eq3 = l_sub(
+            l_shr(hi_var_fix, 2),
+            mpy_32_16_1(lo_var_fix, 16620 /* thRatio2 Q13 */),
+        );
 
         if eq1 >= 0 && eq2 > 0 /* ratio > thRatio */ && eq3 < 0 {
             *corr_flag = 1;
@@ -1115,7 +1132,9 @@ pub fn tec_enc_tbe(corr_flag: &mut i16, voicing: &[i16], coder_type: i16) {
 
     if sub(*corr_flag, 1) == 0
         && (sub(coder_type, INACTIVE) == 0
-            || (sub(voice_sum, 11469) > 0 && sub(voice_sum, 18022) < 0 && sub(voice_diff, 6554) < 0))
+            || (sub(voice_sum, 11469) > 0
+                && sub(voice_sum, 18022) < 0
+                && sub(voice_diff, 6554) < 0))
     {
         *corr_flag = 0;
     }

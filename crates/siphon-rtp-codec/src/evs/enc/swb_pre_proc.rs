@@ -3,6 +3,13 @@
 //!
 //! `Overflow` and `Carry`: nothing in this function reads them.
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::mut_range_bound,
+    clippy::needless_late_init
+)] // the loops and initialisations mirror the reference's
+
 use crate::evs::basop::mult_32_16;
 use crate::evs::cnst::{
     ACELP_12K65, ACELP_14K25, ACELP_15K85, ACELP_18K25, ACELP_23K85, ACELP_6K60, ACELP_8K00,
@@ -88,8 +95,16 @@ pub fn wb_pre_proc(st: &mut EncoderState, new_inp_resamp16k: &[i16], hb_speech: 
             // rescale the hb_speech and memories back to Q-1 to keep the downstream BWE coding
             // unaffected
             scale_sig(hb_speech, L_FRAME16K / 4, -q_wb_sp);
-            scale_sig(&mut st.decim_state1, 2 * ALLPASSSECTIONS_STEEP + 1, -q_wb_sp);
-            scale_sig(&mut st.decim_state2, 2 * ALLPASSSECTIONS_STEEP + 1, -q_wb_sp);
+            scale_sig(
+                &mut st.decim_state1,
+                2 * ALLPASSSECTIONS_STEEP + 1,
+                -q_wb_sp,
+            );
+            scale_sig(
+                &mut st.decim_state2,
+                2 * ALLPASSSECTIONS_STEEP + 1,
+                -q_wb_sp,
+            );
 
             if sub(st.extl, WB_TBE) != 0 {
                 // Update the previous wideband speech buffer in case of a WB_BWE frame

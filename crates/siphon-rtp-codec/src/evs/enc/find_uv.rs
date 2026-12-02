@@ -3,6 +3,13 @@
 //!
 //! `Overflow` and `Carry`: nothing in this file reads them.
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::mut_range_bound,
+    clippy::needless_late_init
+)] // the loops and initialisations mirror the reference's
+
 use crate::evs::basop::mult_32_16;
 use crate::evs::cnst::{AMR_WB_CORE, E_MIN_FX, GENERIC, NB, NB_SSF, SSF, UNVOICED, VOICED};
 use crate::evs::com::tools::{copy32, emaximum};
@@ -89,12 +96,7 @@ pub fn find_uv(
     let mut pt_speech = speech_at - SSF as usize;
     let mut pt_enr_ssf = 2 * nb_ssf;
     for _ in 0..2 * (nb_ssf + 1) {
-        emaximum(
-            q_in,
-            &speech[pt_speech..],
-            SSF,
-            &mut enr_ssf[pt_enr_ssf],
-        );
+        emaximum(q_in, &speech[pt_speech..], SSF, &mut enr_ssf[pt_enr_ssf]);
         pt_speech += SSF as usize / 2;
         pt_enr_ssf += 1;
     }
@@ -272,7 +274,10 @@ pub fn find_uv(
 
     // Decision about VC
     st.set_ppp_generic = 0;
-    if sub(local_vad, 1) == 0 && sub(coder_type, GENERIC) == 0 && sub(last_core_orig, AMR_WB_CORE) != 0 {
+    if sub(local_vad, 1) == 0
+        && sub(coder_type, GENERIC) == 0
+        && sub(last_core_orig, AMR_WB_CORE) != 0
+    {
         let dpit1 = abs_s(sub(t_op_fr[1], t_op_fr[0]));
         let dpit2 = abs_s(sub(t_op_fr[2], t_op_fr[1]));
         let dpit3 = abs_s(sub(t_op_fr[3], t_op_fr[2]));
@@ -287,7 +292,9 @@ pub fn find_uv(
             && sub(dpit3, 3 << 6) < 0
         {
             coder_type = VOICED;
-        } else if st.opt_sc_vbr != 0 && sub(st.input_bwidth, NB) == 0 && sub(st.vadnoise, 20 << 8) < 0
+        } else if st.opt_sc_vbr != 0
+            && sub(st.input_bwidth, NB) == 0
+            && sub(st.vadnoise, 20 << 8) < 0
             && sub(voicing_fr[0], 8192) > 0
             && sub(voicing_fr[1], 8192) > 0
             && sub(voicing_fr[2], 8192) > 0
@@ -382,7 +389,10 @@ mod tests {
         buffer[3] = 100_000_000;
         buffer[2] = 100_000_000;
         let ratio = find_ener_decrease(0, &buffer);
-        assert!((90 * 1024..92 * 1024).contains(&i32::from(ratio)) || ratio == i16::MAX, "{ratio}");
+        assert!(
+            (90 * 1024..92 * 1024).contains(&i32::from(ratio)) || ratio == i16::MAX,
+            "{ratio}"
+        );
     }
 
     #[test]

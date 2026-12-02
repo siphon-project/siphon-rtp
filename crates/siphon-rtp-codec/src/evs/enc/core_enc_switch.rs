@@ -3,9 +3,16 @@
 //!
 //! `Overflow` and `Carry`: nothing in this file reads them.
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::mut_range_bound,
+    clippy::needless_late_init
+)] // the loops and initialisations mirror the reference's
+
 use crate::evs::basop::{mpy_32_16_1, mult_32_16};
 use crate::evs::cnst::{
-    ACELP_32K, AMR_WB_CORE, FB, FB_TBE, FRAME_SIZE_NB, FSCALE_DENOM, L_SHB_LAHEAD, LPC_SHB_ORDER,
+    ACELP_32K, AMR_WB_CORE, FB, FB_TBE, FRAME_SIZE_NB, FSCALE_DENOM, LPC_SHB_ORDER, L_SHB_LAHEAD,
     M, MODE1, NB, SWB, SWB_TBE, WB, WB_TBE,
 };
 use crate::evs::com::core_com_config::{
@@ -118,7 +125,11 @@ pub fn core_coder_mode_switch(st: &mut EncoderState, bandwidth_in: i16, bitrate:
         }
 
         for i in 0..FRAME_SIZE_NB {
-            if sub(FRAMESIZECONFIG[i as usize].frame_bits, st.bits_frame_nominal) == 0 {
+            if sub(
+                FRAMESIZECONFIG[i as usize].frame_bits,
+                st.bits_frame_nominal,
+            ) == 0
+            {
                 st.frame_size_index = i;
                 st.bits_frame = FRAMESIZECONFIG[i as usize].frame_bits;
                 st.bits_frame_core = FRAMESIZECONFIG[i as usize].frame_net_bits;

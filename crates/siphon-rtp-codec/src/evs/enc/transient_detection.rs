@@ -5,6 +5,13 @@
 //! `TransientDetector::p_subblock_energies`) and the init functions are handed the sibling a
 //! pointer would have led them to.
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::mut_range_bound,
+    clippy::needless_late_init
+)] // the loops and initialisations mirror the reference's
+
 use crate::evs::basop::mpy_32_16_1;
 use crate::evs::cnst::{
     ACELP_CORE, ALDO_WINDOW, AMR_WB_CORE, AVG_FLAT_E, FULL_OVERLAP, HALF_OVERLAP, L_FRAME48K,
@@ -15,7 +22,7 @@ use crate::evs::enc::state::{
     DelayBuffer, EncoderState, SubblockEnergies, TransientDetection, TransientDetector,
 };
 use crate::itu::basic_ops::{
-    add, div_s, l_add, l_deposit_l, l_msu, l_mac, l_mult, l_shl, l_shr, l_sub, round_word, shl,
+    add, div_s, l_add, l_deposit_l, l_mac, l_msu, l_mult, l_shl, l_shr, l_sub, round_word, shl,
     shr, sub,
 };
 use crate::itu::stl2009::{div_l, l_mac0};
@@ -137,7 +144,10 @@ fn get_attack_for_tcx_decision(
     attack_ratio_threshold: i16,
 ) -> (i16, i16) {
     // attackRatioThreshold_1_5 = attackRatioThreshold * 1.5, exponent is ATTACKTHRESHOLD_E + 1
-    let attack_ratio_threshold_1_5 = add(shr(attack_ratio_threshold, 2), shr(attack_ratio_threshold, 1));
+    let attack_ratio_threshold_1_5 = add(
+        shr(attack_ratio_threshold, 2),
+        shr(attack_ratio_threshold, 1),
+    );
 
     let mut b_is_attack_present: i16 = 0; // FALSE
     let mut attack_index: i16 = 0;
@@ -221,7 +231,10 @@ pub fn get_tcx_avg_temporal_flatness_measure(
 
     // exponent = AVG_FLAT_E
     div_l(
-        l_shl(sum_temp_flatness, 16 - 15 + SUBBLOCK_NRG_CHANGE_E - AVG_FLAT_E),
+        l_shl(
+            sum_temp_flatness,
+            16 - 15 + SUBBLOCK_NRG_CHANGE_E - AVG_FLAT_E,
+        ),
         n_tot_blocks,
     )
 }
@@ -247,7 +260,8 @@ pub fn get_tcx_maxenergy_change(
 
     if transient_detector.b_is_attack_present != 0 || is_tcx10 != 0 {
         // frame is TCX-10
-        let nrg = &subblock_energies.subblock_nrg[sub(n_relative_delay, n_prev_subblocks) as usize..];
+        let nrg =
+            &subblock_energies.subblock_nrg[sub(n_relative_delay, n_prev_subblocks) as usize..];
         let mut idx_max: i16 = 0;
         let mut nrg_max = l_add(nrg[0], 0);
 
@@ -283,7 +297,11 @@ pub fn get_tcx_maxenergy_change(
 /// `InlineFilter`: `0.375 * in_value - 0.5 * fir_state1 + 0.125 * fir_state2`
 fn inline_filter(in_value: i16, fir_state1: i16, fir_state2: i16) -> i32 {
     l_msu(
-        l_mac(l_mult(fir_state2, 4096 /* 0.125 Q15 */), in_value, 12288 /* 0.375 Q15 */),
+        l_mac(
+            l_mult(fir_state2, 4096 /* 0.125 Q15 */),
+            in_value,
+            12288, /* 0.375 Q15 */
+        ),
         fir_state1,
         16384, /* 0.5 Q15 */
     )
@@ -384,7 +402,10 @@ fn calculate_subblock_energies(
 
     // nWindows = (nSamplesAvailable + nPartialDelay) / nSubblockSize
     let n_windows = shr(
-        div_s(add(n_samples_available, n_partial_delay), shl(n_subblock_size, 7)),
+        div_s(
+            add(n_samples_available, n_partial_delay),
+            shl(n_subblock_size, 7),
+        ),
         8,
     );
 
@@ -532,7 +553,10 @@ pub fn set_tcx_mode_info(st: &mut EncoderState) {
     if st.tcx10_enabled != 0 && st.tcx20_enabled != 0 {
         // window switching based on transient detector output
         if (transient_detector.b_is_attack_present != 0
-            || l_sub(mpy_32_16_1(st.curr_energy_hf, 840 /* 1/39 Q15 */), st.prev_energy_hf) > 0)
+            || l_sub(
+                mpy_32_16_1(st.curr_energy_hf, 840 /* 1/39 Q15 */),
+                st.prev_energy_hf,
+            ) > 0)
             && sub(st.last_core, ACELP_CORE) != 0
             && sub(st.last_core, AMR_WB_CORE) != 0
         {
@@ -551,7 +575,9 @@ pub fn set_tcx_mode_info(st: &mut EncoderState) {
 
     if st.last_core == ACELP_CORE || st.last_core == AMR_WB_CORE {
         st.tcx_cfg.tcx_last_overlap_mode = TRANSITION_OVERLAP;
-    } else if sub(st.tcx_mode, TCX_10) == 0 && sub(st.tcx_cfg.tcx_curr_overlap_mode, ALDO_WINDOW) == 0 {
+    } else if sub(st.tcx_mode, TCX_10) == 0
+        && sub(st.tcx_cfg.tcx_curr_overlap_mode, ALDO_WINDOW) == 0
+    {
         st.tcx_cfg.tcx_last_overlap_mode = FULL_OVERLAP;
     } else {
         st.tcx_cfg.tcx_last_overlap_mode = st.tcx_cfg.tcx_curr_overlap_mode;

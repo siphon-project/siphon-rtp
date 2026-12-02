@@ -4,14 +4,21 @@
 //!
 //! `Overflow` and `Carry`: nothing in this file reads them.
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::mut_range_bound,
+    clippy::needless_late_init
+)] // the loops and initialisations mirror the reference's
+
 use crate::evs::basop::mult_32_16;
 use crate::evs::cnst::{BUF_LEN, INACTIVE, L_FFT, L_FRAME, N_OLD_BIN_E, UNVOICED};
 use crate::evs::com::log2::log2_norm_lc;
 use crate::evs::com::tools::{set16, var_32};
 use crate::evs::enc::state::EncoderState;
 use crate::itu::basic_ops::{
-    abs_s, add, div_s, extract_h, extract_l, l_add, l_deposit_h, l_deposit_l, l_mac, l_mult,
-    l_shl, l_shr, l_shr_r, l_sub, mult_r, norm_l, round_word, shl, shr, sub,
+    abs_s, add, div_s, extract_h, extract_l, l_add, l_deposit_h, l_deposit_l, l_mac, l_mult, l_shl,
+    l_shr, l_shr_r, l_sub, mult_r, norm_l, round_word, shl, shr, sub,
 };
 use crate::itu::oper_32b::mpy_32_16;
 use crate::itu::stl2009::{l_mult0, mac_r};
@@ -246,7 +253,9 @@ fn mode_decision(
             }
         }
 
-        if (sub(m_pkh, 2200) > 0 || l_sub(v_eps_p_tilt, 171_799) < 0 || sub(m_cor_map_sum, 25600) > 0)
+        if (sub(m_pkh, 2200) > 0
+            || l_sub(v_eps_p_tilt, 171_799) < 0
+            || sub(m_cor_map_sum, 25600) > 0)
             && voiced_cnt < 4
         {
             mode = 1;
@@ -270,7 +279,8 @@ fn mode_decision(
 
         let mut l_tmp = l_deposit_l(0);
         for i in 0..5 {
-            l_tmp = l_add(l_tmp, l_shl(i32::from(buf_flux[BUFFER_LENGTH - 5 + i]), 2)); // Q9
+            l_tmp = l_add(l_tmp, l_shl(i32::from(buf_flux[BUFFER_LENGTH - 5 + i]), 2));
+            // Q9
         }
         l_tmp = mult_32_16(l_tmp, 6554); // Q9
         let tmp = extract_l(l_tmp); // Q9
@@ -310,7 +320,10 @@ fn mode_decision(
                     l_add(214_748, l_shl(l_mult0(19327, len - 10), 1)),
                 ) < 0
                 || sub(m_pkh, sub(2100, extract_l(l_mult0(10, sub(len, 10))))) > 0
-                || sub(m_cor_map_sum, sub(24320, extract_l(l_mult0(77, sub(len, 10))))) > 0)
+                || sub(
+                    m_cor_map_sum,
+                    sub(24320, extract_l(l_mult0(77, sub(len, 10)))),
+                ) > 0)
                 && sub(voiced_cnt, 3) < 0
             {
                 return 1;
@@ -354,7 +367,13 @@ fn mode_decision(
 /// `music_mixed_classif_improv_fx`: each term is `eps_p[term_index]` (Q`q_eps_p`) times the ratio
 /// `eps_p[ratio_index] / eps_p_max` (Q15), or minus the maximum itself when the ratio index holds
 /// the maximum.
-fn eps_p_ratio_term(eps_p: &[i32], eps_p_max: i32, ratio_index: usize, term_index: usize, q_eps_p: i16) -> i32 {
+fn eps_p_ratio_term(
+    eps_p: &[i32],
+    eps_p_max: i32,
+    ratio_index: usize,
+    term_index: usize,
+    q_eps_p: i16,
+) -> i32 {
     let mut expn = norm_l(eps_p[ratio_index]);
     let mut fracn = extract_h(l_shl(eps_p[ratio_index], expn));
     expn = sub(sub(30, expn), q_eps_p);
@@ -435,7 +454,11 @@ pub(super) fn music_mixed_classif_improv(
         && sub(sub(st.buf_etot[1], st.lp_speech), 768) > 0
     {
         // 3 in Q8
-        let tmp = mac_r(l_mac(l_mult(voicing[0], 8192), voicing[1], 8192), old_cor, 16384);
+        let tmp = mac_r(
+            l_mac(l_mult(voicing[0], 8192), voicing[1], 8192),
+            old_cor,
+            16384,
+        );
         if sub(sub(st.buf_etot[1], st.buf_etot[3]), 768) > 0
             && sub(st.buf_etot[3], st.buf_etot[2]) < 0
             && sub(tmp, 24576) < 0
@@ -465,10 +488,12 @@ pub(super) fn music_mixed_classif_improv(
     if sub(voicing[0], 29491) > 0 && sub(voicing[1], 29491) > 0 {
         if sub(log_max_spl, st.mov_log_max_spl) > 0 {
             st.mov_log_max_spl =
-                round_word(l_mac(l_mult(31130, st.mov_log_max_spl), 1638, log_max_spl)); // Q7
+                round_word(l_mac(l_mult(31130, st.mov_log_max_spl), 1638, log_max_spl));
+        // Q7
         } else {
             st.mov_log_max_spl =
-                round_word(l_mac(l_mult(32604, st.mov_log_max_spl), 164, log_max_spl)); // Q7
+                round_word(l_mac(l_mult(32604, st.mov_log_max_spl), 164, log_max_spl));
+            // Q7
         }
     }
 
@@ -594,7 +619,11 @@ pub(super) fn music_mixed_classif_improv(
     st.uv_cnt1 = st.uv_cnt1.min(300);
     st.uv_cnt1 = st.uv_cnt1.max(0);
 
-    st.lt_uv_cnt1 = round_word(l_mac(l_mult(29491, st.lt_uv_cnt1), 3277, shl(st.uv_cnt1, 6))); // Q6
+    st.lt_uv_cnt1 = round_word(l_mac(
+        l_mult(29491, st.lt_uv_cnt1),
+        3277,
+        shl(st.uv_cnt1, 6),
+    )); // Q6
 
     if sub(dec, 1) == 0 && sub(st.dec_mov1, 6554) < 0 && sub(st.lt_uv_cnt1, 12800) < 0 {
         dec = 0;
@@ -650,10 +679,36 @@ mod tests {
         let mut dec_mov = 20000;
         let zeros = [0i16; 60];
         let dlp = [0i16; 10];
-        let mode = mode_decision(0, 0, 4, &mut dec_mov, &zeros, &zeros, &zeros, &zeros, &zeros, &zeros, &zeros, &dlp);
+        let mode = mode_decision(
+            0,
+            0,
+            4,
+            &mut dec_mov,
+            &zeros,
+            &zeros,
+            &zeros,
+            &zeros,
+            &zeros,
+            &zeros,
+            &zeros,
+            &dlp,
+        );
         assert_eq!(mode, 1);
         dec_mov = 100;
-        let mode = mode_decision(0, 0, 4, &mut dec_mov, &zeros, &zeros, &zeros, &zeros, &zeros, &zeros, &zeros, &dlp);
+        let mode = mode_decision(
+            0,
+            0,
+            4,
+            &mut dec_mov,
+            &zeros,
+            &zeros,
+            &zeros,
+            &zeros,
+            &zeros,
+            &zeros,
+            &zeros,
+            &dlp,
+        );
         assert_eq!(mode, 0);
     }
 }

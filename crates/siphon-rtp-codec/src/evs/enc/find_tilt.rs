@@ -3,6 +3,13 @@
 //!
 //! `Overflow` and `Carry`: nothing in this function reads them.
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::mut_range_bound,
+    clippy::needless_late_init
+)] // the loops and initialisations mirror the reference's
+
 use crate::evs::basop::{mpy_32_16_r, mult_32_16};
 use crate::evs::cnst::{
     BIN4_FX, E_MIN_FX, INT_FS_FX, MODE2, NB, NB_BANDS, QSCALE, TH_COR_FX, TH_D_FX, TH_PIT_FX,
@@ -80,10 +87,7 @@ pub fn find_tilt(
     let mut e_tmp: i16 = 0;
     let tmp = basop_util_divide3232_scale(lp_bckr, hp_bckr, &mut e_tmp);
     let l_tmp = l_shr_r(l_deposit_h(tmp), sub(15, e_tmp));
-    *bckr_tilt_lt = l_add(
-        mpy_32_16_r(*bckr_tilt_lt, 29491),
-        mpy_32_16_r(l_tmp, 3277),
-    );
+    *bckr_tilt_lt = l_add(mpy_32_16_r(*bckr_tilt_lt, 29491), mpy_32_16_r(l_tmp, 3277));
 
     let mut lp_bckr = lp_bckr;
     if sub(codec_mode, MODE2) == 0 || opt_vbr_mode == 1 {

@@ -6,8 +6,8 @@ use crate::evs::cnst::{
 };
 use crate::evs::com::swb_tbe_com::{swb_tbe_reset, wb_tbe_extras_reset};
 use crate::evs::com::tools::{set16, set32};
-use crate::itu::basic_ops::sub;
 use crate::evs::enc::state::EncoderState;
+use crate::itu::basic_ops::sub;
 
 /// `InitSWBencBuffer_fx`: reset the SHB encoder's buffers.
 pub fn init_swb_enc_buffer(st: &mut EncoderState) {
@@ -84,48 +84,6 @@ pub fn reset_shb_buffer_enc(st: &mut EncoderState) {
     st.tbe_premph = 0;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fb_tbe_reset_clears_the_band_pass_memories_and_the_energy() {
-        let mut memory = [[7i32; 4]; 4];
-        let mut energy = 5;
-        let mut memory_q = [3i16; 4];
-        let mut energy_q = 9;
-        fb_tbe_reset_enc(&mut memory, &mut energy, &mut memory_q, &mut energy_q);
-        assert_eq!(memory, [[0; 4]; 4]);
-        assert_eq!((energy, memory_q, energy_q), (0, [0; 4], 0));
-    }
-
-    #[test]
-    fn init_clears_the_buffers_and_sets_the_seeds() {
-        let mut st = Box::new(EncoderState::zeroed());
-        st.old_bwe_exc.fill(5);
-        st.prev_q_bwe_exc = 0;
-        init_swb_enc_buffer(&mut st);
-        assert!(st.old_bwe_exc.iter().all(|&v| v == 0));
-        assert_eq!(st.bwe_seed[..2], [23, 59]);
-        assert_eq!((st.prev_q_bwe_exc, st.prev_q_bwe_syn), (31, 31));
-    }
-
-    #[test]
-    fn reset_clears_the_fb_memories_only_for_fb_tbe() {
-        let mut st = Box::new(EncoderState::zeroed());
-        st.fb_state_lpc_syn.fill(5);
-        st.fb_tbe_demph = 5;
-        st.extl = FB_TBE - 1;
-        reset_shb_buffer_enc(&mut st);
-        assert_eq!(st.fb_tbe_demph, 5);
-        st.extl = FB_TBE;
-        reset_shb_buffer_enc(&mut st);
-        assert_eq!(st.fb_tbe_demph, 0);
-        assert!(st.fb_state_lpc_syn.iter().all(|&v| v == 0));
-        assert_eq!(st.gain_prec_swb, 16384);
-    }
-}
-
 /// `TBEreset_enc_fx`: reset the TBE encoder buffers of `bandwidth` (WB, SWB or FB) after a switch
 /// from a frame that did not use TBE; outside an ACELP past frame the bandwidth extension
 /// excitation memory is cleared too.
@@ -169,5 +127,47 @@ pub fn tbe_reset_enc(st: &mut EncoderState, bandwidth: i16) {
                 &mut st.prev_fb_energy_fx_q,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fb_tbe_reset_clears_the_band_pass_memories_and_the_energy() {
+        let mut memory = [[7i32; 4]; 4];
+        let mut energy = 5;
+        let mut memory_q = [3i16; 4];
+        let mut energy_q = 9;
+        fb_tbe_reset_enc(&mut memory, &mut energy, &mut memory_q, &mut energy_q);
+        assert_eq!(memory, [[0; 4]; 4]);
+        assert_eq!((energy, memory_q, energy_q), (0, [0; 4], 0));
+    }
+
+    #[test]
+    fn init_clears_the_buffers_and_sets_the_seeds() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.old_bwe_exc.fill(5);
+        st.prev_q_bwe_exc = 0;
+        init_swb_enc_buffer(&mut st);
+        assert!(st.old_bwe_exc.iter().all(|&v| v == 0));
+        assert_eq!(st.bwe_seed[..2], [23, 59]);
+        assert_eq!((st.prev_q_bwe_exc, st.prev_q_bwe_syn), (31, 31));
+    }
+
+    #[test]
+    fn reset_clears_the_fb_memories_only_for_fb_tbe() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.fb_state_lpc_syn.fill(5);
+        st.fb_tbe_demph = 5;
+        st.extl = FB_TBE - 1;
+        reset_shb_buffer_enc(&mut st);
+        assert_eq!(st.fb_tbe_demph, 5);
+        st.extl = FB_TBE;
+        reset_shb_buffer_enc(&mut st);
+        assert_eq!(st.fb_tbe_demph, 0);
+        assert!(st.fb_state_lpc_syn.iter().all(|&v| v == 0));
+        assert_eq!(st.gain_prec_swb, 16384);
     }
 }

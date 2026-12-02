@@ -3,6 +3,13 @@
 //!
 //! `Overflow` and `Carry`: nothing in this function reads them.
 
+#![allow(
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::mut_range_bound,
+    clippy::needless_late_init
+)] // the loops and initialisations mirror the reference's
+
 use crate::evs::basop::mult_32_16;
 use crate::evs::cnst::VBR_ADR_MAX_TARGET_X10_Q1;
 use crate::evs::enc::state::EncoderState;
@@ -38,7 +45,8 @@ pub fn update_average_rate(st: &mut EncoderState) {
                 // Q13*Qrecip = 13+Qrecip+1-16 = Qrecip-2
                 let l_tmp2 = mult_32_16(st.sum_of_rates, recip);
 
-                st.global_avr_rate = l_add(l_tmp1, l_shl(l_tmp2, 13 - (qrecip - 2))); // Q13
+                st.global_avr_rate = l_add(l_tmp1, l_shl(l_tmp2, 13 - (qrecip - 2)));
+            // Q13
             } else {
                 st.global_avr_rate = st.sum_of_rates; // handle the first frame
             }
@@ -52,7 +60,8 @@ pub fn update_average_rate(st: &mut EncoderState) {
 
         if st.sum_of_rates == 0 {
             // sum_of_rates = RATEWIN * VBR_ADR_MAX_TARGET * 10
-            st.sum_of_rates = l_shl(l_mult0(RATEWIN, VBR_ADR_MAX_TARGET_X10_Q1), 12); // Q13
+            st.sum_of_rates = l_shl(l_mult0(RATEWIN, VBR_ADR_MAX_TARGET_X10_Q1), 12);
+            // Q13
         }
 
         // target = VBR_ADR_MAX_TARGET * 10 * RATEWIN
