@@ -66,6 +66,7 @@ mod enc_hq_core_enc;
 mod enc_hq_lr;
 mod enc_hq_tcq;
 mod enc_hqhr;
+mod enc_hr;
 mod enc_init;
 mod enc_lockstep;
 mod enc_lpc;

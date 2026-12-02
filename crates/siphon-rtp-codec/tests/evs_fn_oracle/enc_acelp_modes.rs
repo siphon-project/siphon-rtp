@@ -238,7 +238,7 @@ pub(crate) fn check<T: PartialEq + std::fmt::Debug>(
 }
 
 /// The list of indices as it stood before the call, from the `in_*` inputs.
-fn indices_before(case: &Case) -> Box<EncoderState> {
+pub(crate) fn indices_before(case: &Case) -> Box<EncoderState> {
     let mut st = Box::new(EncoderState::zeroed());
     reset_indices_enc(&mut st);
     let slots = &case.inputs["in_slot"];
@@ -255,7 +255,7 @@ fn indices_before(case: &Case) -> Box<EncoderState> {
 }
 
 /// The list of indices and its counters after the call against the reference's.
-fn check_indices(case: &Case, st: &EncoderState) {
+pub(crate) fn check_indices(case: &Case, st: &EncoderState) {
     let mut slots = Vec::new();
     let mut values = Vec::new();
     let mut bits = Vec::new();
