@@ -948,6 +948,79 @@ pub fn comp_mant_exp16_unorm(m1: i16, e1: i16, m2: i16, e2: i16) -> i16 {
     tmp
 }
 
+/// `BASOP_util_norm_l_dim2_cplx`: the headroom (`norm_l` of the largest magnitude, at least 1) of
+/// the complex values `re[slot][band]` / `im[slot][band]` for the slots `start_slot..stop_slot` and
+/// bands `start_band..stop_band`.
+#[must_use]
+pub fn basop_util_norm_l_dim2_cplx<R: AsRef<[i32]>, I: AsRef<[i32]>>(
+    re: &[R],
+    im: &[I],
+    start_band: i16,
+    stop_band: i16,
+    start_slot: i16,
+    stop_slot: i16,
+) -> i16 {
+    let mut max_val = l_deposit_l(1);
+    for col in start_slot..stop_slot {
+        for band in start_band..stop_band {
+            max_val = max_val.max(l_abs(re[col as usize].as_ref()[band as usize]));
+            max_val = max_val.max(l_abs(im[col as usize].as_ref()[band as usize]));
+        }
+    }
+    norm_l(max_val)
+}
+
+/// `BASOP_Util_Cmp_Mant32Exp`: compare `a_m * 2^-a_e` with `b_m * 2^-b_e`; 0 when equal, 1 when `a`
+/// is the greater and -1 when it is the smaller.
+#[must_use]
+pub fn basop_util_cmp_mant32_exp(a_m: i32, a_e: i16, b_m: i32, b_e: i16) -> i16 {
+    // Check, if both mantissa and exponents are identical, when normalized: return 0
+    let shift = norm_l(a_m);
+    let (a_m, a_e) = if shift != 0 {
+        (l_shl(a_m, shift), sub(a_e, shift))
+    } else {
+        (a_m, a_e)
+    };
+    let shift = norm_l(b_m);
+    let (b_m, mut b_e) = if shift != 0 {
+        (l_shl(b_m, shift), sub(b_e, shift))
+    } else {
+        (b_m, b_e)
+    };
+
+    // align exponent, if any mantissa is zero
+    let mut a_e = a_e;
+    if a_m == 0 {
+        a_e = add(b_e, 0);
+    }
+    if b_m == 0 {
+        b_e = add(a_e, 0);
+    }
+
+    let diff_m = l_sub(a_m, b_m);
+    let diff_e = sub(a_e, b_e);
+
+    if diff_m == 0 && diff_e == 0 {
+        return 0;
+    }
+
+    // Check sign, exponent and mantissa to identify, whether a is greater b or not
+    let mut result = sub(0, 1);
+    if a_m >= 0 {
+        // a is positive
+        if b_m < 0 {
+            result = add(1, 0);
+        }
+        if b_m >= 0 && (diff_e > 0 || (diff_e == 0 && diff_m > 0)) {
+            result = add(1, 0);
+        }
+    } else if b_m < 0 && (diff_e < 0 || (diff_e == 0 && diff_m > 0)) {
+        // a is negative
+        result = add(1, 0);
+    }
+    result
+}
+
 /// `getCosWord16`: `cos(theta)` for `theta` in Q(15-2) radians, result Q15.
 #[must_use]
 pub fn get_cos_word16(theta: i16) -> i16 {

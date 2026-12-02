@@ -1113,6 +1113,154 @@ pub fn dot_prod_satcontr(x: &[i16], y: &[i16], qx: i16, qy: i16, qo: &mut i16, l
     ener
 }
 
+/// `sort_32_fx`: in-place insertion sort of `r[lo..=up]`, ascending.
+pub fn sort_32(r: &mut [i32], lo: i16, up: i16) {
+    let mut i = sub(up, 1);
+    while i >= lo {
+        let tempr = r[i as usize];
+        let mut j = add(i, 1);
+        while j <= up {
+            if l_sub(tempr, r[j as usize]) <= 0 {
+                break;
+            }
+            r[(j - 1) as usize] = r[j as usize];
+            j += 1;
+        }
+        r[(j - 1) as usize] = tempr;
+        i -= 1;
+    }
+}
+
+/// `minimum_32_fx`: index and value of the (first) minimum of `vec[0..lvec]`.
+#[must_use]
+pub fn minimum_32(vec: &[i32], lvec: i16, min: &mut i32) -> i16 {
+    let mut ind: i16 = 0;
+    let mut tmp = vec[0];
+    for j in 1..lvec.max(1) {
+        let value = vec[j as usize];
+        if l_sub(value, tmp) < 0 {
+            ind = j;
+        }
+        tmp = tmp.min(value);
+    }
+    *min = tmp;
+    ind
+}
+
+/// Shared head of `var_fx` and `var_fx_32`: the mean and `inv_len` of `x[0..len]`, then the sum
+/// of squared deviations. Returns `(sum_of_squares, inv_len, exp)`.
+fn variance_sums(x: &[i16], len: i16) -> (i32, i16, i16) {
+    let mut l_tmp = l_add(i32::from(x[0]), 0);
+    for i in 1..len {
+        l_tmp = l_add(l_tmp, i32::from(x[i as usize]));
+    }
+    let exp = norm_s(len);
+    let inv_len = div_s(shl(1, sub(14, exp)), len); // Q(29-exp)
+    l_tmp = mult_32_16(l_tmp, inv_len); // Q(14-exp+Qx)
+    let mean = round_word(l_shl(l_tmp, add(exp, 2))); // Qx
+    let mut v = 0i32;
+    for i in 0..len {
+        let tmp = sub(x[i as usize], mean);
+        v = l_mac0(v, tmp, tmp); // Q(Qx+Qx)
+    }
+    (v, inv_len, exp)
+}
+
+/// `var_fx_32`: variance of `x[0..len]` in Q(Qx+16).
+#[must_use]
+pub fn var_32(x: &[i16], qx: i16, len: i16) -> i32 {
+    let (v, inv_len, exp) = variance_sums(x, len);
+    let l_tmp = mult_32_16(v, inv_len); // Q(14-exp+Qx+Qx)
+    l_shl(l_tmp, add(exp, sub(2, qx)))
+}
+
+/// `var_fx`: variance of `x[0..len]` in Qx.
+#[must_use]
+pub fn var(x: &[i16], qx: i16, len: i16) -> i16 {
+    let (v, inv_len, exp) = variance_sums(x, len);
+    let l_tmp = mult_32_16(v, inv_len); // Q(14-exp+Qx+Qx)
+    round_word(l_shl(l_tmp, add(exp, sub(2, qx))))
+}
+
+/// `std_fx`: standard deviation of `x[0..len]`.
+#[must_use]
+pub fn std(x: &[i16], len: i16) -> i16 {
+    let mut stdev = 0i32;
+    for i in 0..len {
+        let l_tmp = l_mult(x[i as usize], x[i as usize]); // Q29
+        stdev = l_add(stdev, l_shr(l_tmp, 3)); // Q26
+    }
+    if stdev != 0 {
+        let mut exp1 = norm_l(stdev);
+        let tmp = div_s(16384, extract_h(l_shl(stdev, exp1)));
+        let l_tmp = l_mult(tmp, len);
+        let exp2 = norm_l(l_tmp);
+        exp1 = add(sub(exp1, exp2), 11);
+        stdev = isqrt_lc(l_shl(l_tmp, exp2), &mut exp1); // Q(31-exp1)
+        stdev = l_shl(stdev, sub(exp1, 1)); // Q30
+    }
+    extract_h(stdev)
+}
+
+/// `dot_product_mat_fx`: `x' * A * x` for the `m x m` row-major matrix `a` (Q0) and `x` (Q15).
+#[must_use]
+pub fn dot_product_mat(x: &[i16], a: &[i32], m: i16) -> i32 {
+    let m = m as usize;
+    let mut suma = 0i32;
+    for i in 0..m {
+        let mut tmp_sum = 0i32;
+        for j in 0..m {
+            tmp_sum = madd_32_16(tmp_sum, a[i * m + j], x[j]); // Q0
+        }
+        suma = madd_32_16(suma, tmp_sum, x[i]); // Q0
+    }
+    suma
+}
+
+/// `vquant_fx`: nearest neighbour of `x` (minus `x_mean`, which is subtracted from `x` in place)
+/// in the `cbsize` x `dim` codebook `cb` under the Euclidean distance. Returns the index of the
+/// first minimum; the winning vector (plus `x_mean`) goes to `xq` when given.
+pub fn vquant(
+    x: &mut [i16],
+    x_mean: Option<&[i16]>,
+    xq: Option<&mut [i16]>,
+    cb: &[i16],
+    dim: i16,
+    cbsize: i16,
+) -> i16 {
+    let mut idx: i16 = 0;
+    let mut l_mindist = i32::MAX;
+    if let Some(mean) = x_mean {
+        for d in 0..dim as usize {
+            x[d] = sub(x[d], mean[d]);
+        }
+    }
+    let mut j = 0usize;
+    for c in 0..cbsize {
+        let mut l_dist = 0i32;
+        for &value in &x[..dim as usize] {
+            let tmp = sub(value, cb[j]);
+            j += 1;
+            l_dist = l_mac0(l_dist, tmp, tmp);
+        }
+        if l_sub(l_dist, l_mindist) < 0 {
+            idx = c;
+        }
+        l_mindist = l_mindist.min(l_dist);
+    }
+    let Some(xq) = xq else {
+        return idx;
+    };
+    let base = idx.wrapping_mul(dim) as usize;
+    xq[..dim as usize].copy_from_slice(&cb[base..base + dim as usize]);
+    if let Some(mean) = x_mean {
+        for d in 0..dim as usize {
+            xq[d] = add(xq[d], mean[d]);
+        }
+    }
+    idx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1240,5 +1388,49 @@ mod tests {
         // 1 + 8 · 1000² = 8_000_001 (the reference halves the doubled sum)
         assert_eq!(sum >> (30 - exp), 8_000_001);
         assert!(sum >= 1 << 30);
+    }
+
+    #[test]
+    fn sort_32_orders_the_requested_range_only() {
+        let mut values = [9, 5, 7, 1, 3];
+        sort_32(&mut values, 1, 3);
+        assert_eq!(values, [9, 1, 5, 7, 3]);
+    }
+
+    #[test]
+    fn minimum_32_returns_the_first_minimum() {
+        let mut min = 0;
+        assert_eq!(minimum_32(&[4, -2, 7, -2], 4, &mut min), 1);
+        assert_eq!(min, -2);
+    }
+
+    #[test]
+    fn variance_of_a_constant_vector_is_zero_and_std_of_zero_is_zero() {
+        assert_eq!(var(&[100; 8], 0, 8), 0);
+        assert_eq!(var_32(&[100; 8], 0, 8), 0);
+        assert_eq!(std(&[0; 8], 8), 0);
+    }
+
+    #[test]
+    fn dot_product_mat_scales_the_matrix_by_the_q15_vector_twice() {
+        // x = [0.5, 0], A = [[65536, 0], [0, 0]]: 65536 * 0.5 = 32768, then * 0.5 = 16384
+        assert_eq!(dot_product_mat(&[16384, 0], &[65536, 0, 0, 0], 2), 16384);
+        assert_eq!(dot_product_mat(&[0, 0], &[1, 0, 0, 1], 2), 0);
+    }
+
+    #[test]
+    fn vquant_returns_the_first_of_equal_codevectors_and_adds_the_mean_back() {
+        let codebook = [1, 2, 5, 5, 1, 2];
+        let mut x = [11, 12];
+        let mut xq = [0i16; 2];
+        let mean = [10, 10];
+        assert_eq!(
+            vquant(&mut x, Some(&mean), Some(&mut xq), &codebook, 2, 3),
+            0
+        );
+        assert_eq!((x, xq), ([1, 2], [11, 12]));
+        // no quantised vector asked for
+        let mut y = [5, 5];
+        assert_eq!(vquant(&mut y, None, None, &codebook, 2, 3), 1);
     }
 }

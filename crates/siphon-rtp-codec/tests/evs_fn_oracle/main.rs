@@ -48,6 +48,8 @@ mod edct;
 mod enc_acelp;
 mod enc_amr_wb_lockstep;
 mod enc_bitstream;
+mod enc_bwesig_state;
+mod enc_bwesig_tools;
 mod enc_core_init;
 mod enc_init;
 mod enc_lockstep;
