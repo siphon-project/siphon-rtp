@@ -235,10 +235,8 @@ pub fn enc_prm<'a, H: HmConfigList<'a> + ?Sized>(
     if let Some(function) = unported_callee(st) {
         return Err(CodecError::Unsupported(function));
     }
-    let nb_subfr = st.nb_subfr;
     let core = st.core;
     let last_core = st.last_core;
-    let mut j: i16 = 0;
     let mut nbits_start = st.nb_bits_tot;
 
     // HEADER
@@ -370,6 +368,33 @@ pub fn enc_prm<'a, H: HmConfigList<'a> + ?Sized>(
         // 0 (the algebraic quantiser) was refused by `unported_callee`
         return Err(CodecError::Malformed("LPC quant not supported"));
     }
+
+    enc_prm_payload(
+        st,
+        param,
+        l_frame,
+        nbits_start,
+        nbits_header,
+        nbits_lpc,
+        hm_cfg,
+    )
+}
+
+/// What `enc_prm` writes after the LPC indices: the ACELP subframe parameters, or the gain, noise
+/// level, LTP data, TNS data, harmonic model and spectrum of a TCX-20 frame or of the two windows
+/// of a TCX-10 frame. `l_frame` is the core frame length, `nbits_start` the bit count the frame
+/// started at, `nbits_header` the bits of the header and `nbits_lpc` those of the LPC indices.
+pub fn enc_prm_payload<'a, H: HmConfigList<'a> + ?Sized>(
+    st: &mut EncoderState,
+    param: &mut [i16],
+    l_frame: i16,
+    nbits_start: i16,
+    nbits_header: i16,
+    nbits_lpc: i16,
+    hm_cfg: &mut H,
+) -> Result<(), CodecError> {
+    let (core, last_core, nb_subfr) = (st.core, st.last_core, st.nb_subfr);
+    let mut j: i16 = 0;
 
     // ACELP
     if core == ACELP_CORE {

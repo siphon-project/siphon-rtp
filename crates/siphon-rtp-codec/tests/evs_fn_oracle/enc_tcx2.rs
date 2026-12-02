@@ -27,6 +27,7 @@ use siphon_rtp_codec::evs::enc::core_enc_2div::{
     core_encode_twodiv_one_tcx20, core_encode_twodiv_two_tcx10,
     core_encode_twodiv_update_lsp_memory, TwodivFrame,
 };
+use siphon_rtp_codec::evs::enc::enc_prm::{enc_prm, enc_prm_payload};
 use siphon_rtp_codec::evs::enc::ext_sig_ana::core_signal_analysis_high_bitrate;
 use siphon_rtp_codec::evs::enc::state::EncoderState;
 use siphon_rtp_codec::evs::enc::tns_base_enc::{detect_tns_filt, encode_tns_data};
@@ -765,5 +766,142 @@ fn the_tcx_run_of_core_encode_twodiv_matches_the_reference() {
         assert!(tcx20 > 100 && tns > 10, "plain frames {tally:?}");
         let (_, tcx10, _, _) = tcx_only_totals(&rare);
         assert!(tcx10 > 20, "TCX-10 frames {rare:?}");
+    }
+}
+
+/// The harmonic model configurations of an `enc_prm` record: one index buffer per window with the
+/// reference's counts and contents.
+fn hm_buffers(record: &Case) -> Vec<(Vec<i16>, i16, i16)> {
+    let windows = record.inputs["windows"][0] as usize;
+    (0..windows)
+        .map(|window| {
+            let index = record.i16s(&format!("hm{window}_index"));
+            let mut buffer = vec![0i16; N_MAX as usize + 1];
+            buffer[..index.len()].copy_from_slice(&index);
+            (
+                buffer,
+                record.i16(&format!("hm{window}_peaks")),
+                record.i16(&format!("hm{window}_holes")),
+            )
+        })
+        .collect()
+}
+
+fn hm_configs(buffers: &mut [(Vec<i16>, i16, i16)]) -> Vec<ContextHmConfig<'_>> {
+    buffers
+        .iter_mut()
+        .map(|(buffer, peaks, holes)| {
+            let mut config = ContextHmConfig::new(buffer);
+            config.num_peak_indices = *peaks;
+            config.num_hole_indices = *holes;
+            config.peak_indices_at = 0;
+            config.hole_indices_at = *peaks as usize;
+            config
+        })
+        .collect()
+}
+
+/// `enc_prm` whole, for the frames whose LPC indices are not the algebraic quantiser's (the MODE2
+/// rates up to 24.4 kbit/s, with TNS and the LPC-shaped arithmetic coder's bits).
+fn replay_enc_prm(case: &EncCase, record: &Case, index: usize, tally: &mut Tally) {
+    let context = context(case, index);
+    let mut st = state_before(case, record);
+    install_igf_tables(&mut st);
+    load_flags(&mut st, record, "");
+    let mut param = record.i16s("param");
+    let mut buffers = hm_buffers(record);
+    let mut hm_cfg = hm_configs(&mut buffers);
+
+    enc_prm(
+        record.i16("coder_type"),
+        &mut param,
+        &record.i16s("param_lpc"),
+        &mut st,
+        record.i16("l_frame"),
+        &mut hm_cfg[..],
+        &record.i16s("bits_param_lpc"),
+        record.i16("no_param_lpc"),
+    )
+    .expect("enc_prm");
+
+    same(record, "param", &wide16(&param), usize::MAX);
+    check_flags(&st, record, &context);
+    check_whole_state(&mut st, record, &context);
+    tally.add(0, 1);
+    tally.add(1, usize::from(st.core == 1));
+    tally.add(
+        2,
+        usize::from(st.tcx_cfg.f_is_tns_allowed != 0 && st.f_use_tns[0] != 0),
+    );
+    tally.add(3, usize::from(st.core == 0));
+}
+
+#[test]
+fn enc_prm_matches_the_reference_on_the_mode2_vectors_with_tns_and_the_shaped_coder() {
+    let rates = [9600, 16400, 24400];
+    let (tally, _) = run(&rates, true, "enc_prm", 11, 40, replay_enc_prm);
+    if !tally.is_empty() {
+        let (frames, tcx20, tns, acelp) = tcx_only_totals(&tally);
+        assert!(frames > 300 && tcx20 > 100 && acelp > 20, "{tally:?}");
+        assert!(tns > 0, "frames with TNS data {tally:?}");
+    }
+}
+
+/// `enc_prm` of the frames with algebraic LPC indices (the TCX-only rates), from the state after
+/// the LPC indices on: the TCX-20 payload with TNS and the two TCX-10 windows.
+fn replay_enc_prm_payload(case: &EncCase, record: &Case, index: usize, tally: &mut Tally) {
+    let context = context(case, index);
+    let mut st = state_before(case, record);
+    install_igf_tables(&mut st);
+    load_flags(&mut st, record, "");
+    let mut param = record.i16s("param");
+    let mut buffers = hm_buffers(record);
+    let mut hm_cfg = hm_configs(&mut buffers);
+
+    enc_prm_payload(
+        &mut st,
+        &mut param,
+        record.i16("l_frame"),
+        record.i16("nbits_start"),
+        record.i16("nbits_header"),
+        record.i16("nbits_lpc"),
+        &mut hm_cfg[..],
+    )
+    .expect("enc_prm_payload");
+
+    same(record, "param", &wide16(&param), usize::MAX);
+    check_flags(&st, record, &context);
+    check_whole_state(&mut st, record, &context);
+    tally.add(usize::from(st.core == 2), 1);
+    tally.add(
+        2,
+        usize::from(st.tcx_cfg.f_is_tns_allowed != 0 && st.f_use_tns.iter().any(|&on| on != 0)),
+    );
+    tally.add(3, usize::from(st.last_core == 0));
+}
+
+#[test]
+fn the_enc_prm_payload_matches_the_reference_on_the_tcx_only_vectors() {
+    let (tally, _) = run(
+        &TCX_ONLY_RATES,
+        true,
+        "enc_prm_payload",
+        17,
+        20,
+        replay_enc_prm_payload,
+    );
+    let (rare, _) = run(
+        &TCX_ONLY_RATES,
+        false,
+        "enc_prm_payload_rare",
+        1,
+        30,
+        replay_enc_prm_payload,
+    );
+    if !tally.is_empty() {
+        let (tcx20, _, tns, _) = tcx_only_totals(&tally);
+        assert!(tcx20 > 100 && tns > 10, "plain frames {tally:?}");
+        let (_, tcx10, tns, _) = tcx_only_totals(&rare);
+        assert!(tcx10 > 20 && tns > 5, "TCX-10 frames {rare:?}");
     }
 }

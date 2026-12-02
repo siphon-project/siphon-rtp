@@ -1,4 +1,4 @@
-/* build-flags: -Wl,--wrap=core_encode_twodiv -Wl,--wrap=core_signal_analysis_high_bitrate -Wl,--wrap=QuantizeSpectrum -Wl,--wrap=ShapeSpectrum -Wl,--wrap=TNSAnalysis -Wl,--wrap=tcx_arith_encode_envelope -Wl,--wrap=SFM_Cal -Wl,--wrap=lpc_quantization -Wl,--wrap=enc_prm -Wl,--wrap=DetectTnsFilt -Wl,--wrap=EncodeTnsData */
+/* build-flags: -Wl,--wrap=core_encode_twodiv -Wl,--wrap=core_signal_analysis_high_bitrate -Wl,--wrap=QuantizeSpectrum -Wl,--wrap=ShapeSpectrum -Wl,--wrap=TNSAnalysis -Wl,--wrap=tcx_arith_encode_envelope -Wl,--wrap=SFM_Cal -Wl,--wrap=lpc_quantization -Wl,--wrap=enc_prm -Wl,--wrap=encode_lpc_avq -Wl,--wrap=DetectTnsFilt -Wl,--wrap=EncodeTnsData */
 /* Captures the calls the reference encoder makes to the TCX-only core (core_enc_2div.c, ext_sig_ana.c),
  * to the TNS analysis, to QuantizeSpectrum / ShapeSpectrum (cod_tcx.c), to the LPC-shaped arithmetic
  * coder (arith_coder_enc.c) and to SFM_Cal, from a real run of the unchanged reference encoder
@@ -10,8 +10,10 @@
  * FUNCTION (optionally with a `_rare` suffix, see below) is one of csahb (core_signal_analysis_high_bitrate), quantize (QuantizeSpectrum), shape
  * (ShapeSpectrum), tns (TNSAnalysis), tns_detect (DetectTnsFilt), tns_encode (EncodeTnsData), arith
  * (tcx_arith_encode_envelope), sfm (SFM_Cal), twodiv (the TCX run of core_encode_twodiv: from the state
- * after lpc_quantization to the state entering enc_prm), or `summary` (one short line per
- * core_encode_twodiv / QuantizeSpectrum call). Every STRIDE-th call is recorded up to MAX_RECORDS records,
+ * after lpc_quantization to the state entering enc_prm), enc_prm (the whole of enc_prm for the frames
+ * whose LPC indices are not algebraic), enc_prm_payload (enc_prm of the other frames, from the state
+ * after encode_lpc_avq on), or `summary` (one short line per core_encode_twodiv / QuantizeSpectrum
+ * call). Every STRIDE-th call is recorded up to MAX_RECORDS records,
  * one line each, `inputs -> outputs` in the format of harness.h: the whole encoder state before (` in.`)
  * and after (` st.`) the call where the function takes the state, every input and output buffer, and the
  * hidden STL `Carry` flag. */
@@ -397,6 +399,37 @@ void __wrap_lpc_quantization(Encoder_State_fx *st, const Word16 core, const Word
     }
 }
 
+/* enc_prm: the state around it */
+static int prm_whole = 0, prm_payload = 0;
+static Word16 *prm_param, prm_bits_entry, prm_bits_header, prm_l_frame, prm_nbits_lpc;
+static CONTEXT_HM_CONFIG *prm_hm_cfg;
+static char *prm_inputs = NULL;
+static size_t prm_inputs_length = 0;
+
+/* The model of a frame that does not use one is unconfigured: its counts are stack garbage, which
+ * nothing reads (the flag that selects it is off), so they are recorded as zero. */
+static void put_hm_windows(Encoder_State_fx *st, CONTEXT_HM_CONFIG *hm_cfg)
+{
+    int windows = st->core_fx == TCX_10_CORE ? 2 : 1;
+    put1("windows", windows);
+    for (int k = 0; k < windows; k++) {
+        char name[32];
+        int valid = st->core_fx != ACELP_CORE && hm_cfg != NULL && hm_cfg[k].numPeakIndices >= 0 && hm_cfg[k].numHoleIndices >= 0 &&
+                    hm_cfg[k].numPeakIndices + hm_cfg[k].numHoleIndices <= N_MAX;
+        int used = valid ? hm_cfg[k].numPeakIndices + hm_cfg[k].numHoleIndices + 1 : 1;
+        Word16 zero = 0;
+        if (!valid) {
+            sprintf(name, "hm%d_peaks", k); put1(name, 0);
+            sprintf(name, "hm%d_holes", k); put1(name, 0);
+            sprintf(name, "hm%d_index", k); put16(name, &zero, 1);
+            continue;
+        }
+        sprintf(name, "hm%d_peaks", k); put1(name, hm_cfg[k].numPeakIndices);
+        sprintf(name, "hm%d_holes", k); put1(name, hm_cfg[k].numHoleIndices);
+        sprintf(name, "hm%d_index", k); put16(name, hm_cfg[k].indexBuffer, used);
+    }
+}
+
 void __real_enc_prm(const Word16 coder_type, Word16 param[], Word16 param_lpc[], Encoder_State_fx *st, Word16 L_Frame, CONTEXT_HM_CONFIG hm_cfg[], Word16 *bits_param_lpc, Word16 no_param_lpc);
 void __wrap_enc_prm(const Word16 coder_type, Word16 param[], Word16 param_lpc[], Encoder_State_fx *st, Word16 L_Frame, CONTEXT_HM_CONFIG hm_cfg[], Word16 *bits_param_lpc, Word16 no_param_lpc)
 {
@@ -420,7 +453,61 @@ void __wrap_enc_prm(const Word16 coder_type, Word16 param[], Word16 param_lpc[],
         twodiv_recording = 0;
         finished();
     }
+    prm_whole = st->lpcQuantization == 1 && wanted("enc_prm");
+    prm_payload = st->lpcQuantization == 0 && wanted("enc_prm_payload");
+    if (prm_whole) {
+        BEFORE_START
+        rd_record_cldfb(st);
+        put1("coder_type", coder_type); put16("param", param, 2 * NPRM_DIV); put16("param_lpc", param_lpc, 12);
+        put16("bits_param_lpc", bits_param_lpc, 12); put1("no_param_lpc", no_param_lpc); put1("l_frame", L_Frame);
+        put_hm_windows(st, hm_cfg);
+        put_flags("");
+        rd_dump_EncoderState(" in.", st);
+        BEFORE_END
+        EMIT_BEFORE
+    }
+    prm_param = param; prm_hm_cfg = hm_cfg; prm_bits_entry = st->nb_bits_tot_fx; prm_l_frame = L_Frame;
     __real_enc_prm(coder_type, param, param_lpc, st, L_Frame, hm_cfg, bits_param_lpc, no_param_lpc);
+    if (prm_whole) {
+        arrow(); put16("param", param, 2 * NPRM_DIV);
+        put_flags(""); rd_record_cldfb(st); rd_dump_EncoderState(" st.", st);
+        end_line(); out_end(); finished();
+    }
+    if (prm_payload && prm_inputs != NULL) {
+        out_begin();
+        fputs(prm_inputs, stdout);
+        free(prm_inputs); prm_inputs = NULL;
+        arrow(); put16("param", param, 2 * NPRM_DIV);
+        put_flags(""); rd_record_cldfb(st); rd_dump_EncoderState(" st.", st);
+        end_line(); out_end(); finished();
+    }
+    prm_whole = prm_payload = 0;
+}
+
+Word16 __real_encode_lpc_avq(Encoder_State_fx *st, Word16 numlpc, Word16 *param_lpc, Word16 mode);
+Word16 __wrap_encode_lpc_avq(Encoder_State_fx *st, Word16 numlpc, Word16 *param_lpc, Word16 mode)
+{
+    Word16 result;
+    prm_bits_header = st->nb_bits_tot_fx;
+    result = __real_encode_lpc_avq(st, numlpc, param_lpc, mode);
+    if (prm_payload) {
+        FILE *saved = stdout;
+        FILE *memory;
+        free(prm_inputs); prm_inputs = NULL; prm_inputs_length = 0;
+        memory = open_memstream(&prm_inputs, &prm_inputs_length);
+        fflush(stdout);
+        stdout = memory;
+        rd_record_cldfb(st);
+        put16("param", prm_param, 2 * NPRM_DIV); put1("l_frame", prm_l_frame);
+        put1("nbits_start", prm_bits_entry); put1("nbits_header", prm_bits_header - prm_bits_entry); put1("nbits_lpc", result);
+        put_hm_windows(st, prm_hm_cfg);
+        put_flags("");
+        rd_dump_EncoderState(" in.", st);
+        fflush(stdout);
+        fclose(memory);
+        stdout = saved;
+    }
+    return result;
 }
 
 int main(int argc, char **argv)

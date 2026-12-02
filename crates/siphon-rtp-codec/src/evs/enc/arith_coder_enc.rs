@@ -54,7 +54,7 @@ struct Heap {
 
 /// `tcx_arith_estimate_scale`: the approximate scale of the scalar quantiser (Q15-`scale_e`) from
 /// the normalised standard deviation of the envelope-weighted lines.
-fn tcx_arith_estimate_scale(
+pub fn tcx_arith_estimate_scale(
     abs_spectrum: &[i32],
     abs_spectrum_e: i16,
     l_frame: i16,
@@ -156,7 +156,7 @@ fn min_heapify_i(heap: &mut Heap, i: i16) {
 /// `tcx_arith_find_max_scale`: the largest scale (Q15-`scale_e`) at which the strongest lines
 /// still have a probability above the smallest the coder allows, and that avoids saturating the
 /// gain quantiser.
-fn tcx_arith_find_max_scale(
+pub fn tcx_arith_find_max_scale(
     abs_spectrum: &[i32],
     abs_spectrum_e: i16,
     l_frame: i16,
@@ -263,7 +263,7 @@ fn tcx_arith_find_max_scale(
 
 /// `tcx_arith_find_kMax`: the index of the highest-frequency line that quantises to non-zero
 /// (-1 if all are zero), the dead zone depending on `deadzone_flags` of the line.
-fn tcx_arith_find_k_max(
+pub fn tcx_arith_find_k_max(
     abs_spectrum: &[i32],
     abs_spectrum_e: i16,
     l_frame: i16,
@@ -298,7 +298,7 @@ fn tcx_arith_find_k_max(
 /// `tcx_arith_rateloop`: the scale (Q15-`scale_e`) of the scalar quantiser that comes closest to
 /// `target_bits` within a complexity budget: the estimate, corrected by `target_bits_fac`, then
 /// a search that widens until it brackets the target and bisects.
-fn tcx_arith_rateloop(
+pub fn tcx_arith_rateloop(
     abs_spectrum: &[i32],
     abs_spectrum_e: i16,
     l_frame: i16,
@@ -474,7 +474,7 @@ fn tcx_arith_rateloop(
 /// `signs` under the probabilities `exps`, then zeros up to `l_frame`, into the bit buffer `prm`
 /// within `target_bits`. A line the budget cannot hold is lowered by one or dropped (the
 /// remaining magnitudes zeroed). Returns the bits consumed.
-fn tcx_arith_encode(
+pub fn tcx_arith_encode(
     q_abs_spectrum: &mut [i16],
     signs: &[i16],
     k_max: i16,
