@@ -4,8 +4,10 @@
 //! path reaches, `InitTnsConfigs`, and the two synthesis-windowing functions the FD-CNG decoder's
 //! transition from an active TCX frame (`generate_comfort_noise_dec`) reaches.
 
+mod gain;
 mod spectrum;
 
+pub use gain::tcx_get_gain;
 pub use spectrum::*;
 
 use crate::evs::cnst::{
