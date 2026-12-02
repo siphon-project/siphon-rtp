@@ -96,7 +96,18 @@ fn state_of(case: &Case) -> Box<EncoderState> {
 
 #[test]
 fn enc_prm_matches_the_reference() {
-    let Some(cases) = corpus_sized("enc_lpc_mode2_prm", "enc_prm", CASES) else {
+    compare_enc_prm("enc_prm");
+}
+
+/// The frames with the algebraic LPC quantiser (`encode_lpc_avq`), whose LPC indices come from
+/// `qlpc_avq`.
+#[test]
+fn enc_prm_with_the_algebraic_lpc_quantiser_matches_the_reference() {
+    compare_enc_prm("enc_prm_avq");
+}
+
+fn compare_enc_prm(function: &str) {
+    let Some(cases) = corpus_sized("enc_lpc_mode2_prm", function, CASES) else {
         return;
     };
     let (mut acelp, mut tcx, mut rf, mut mode1, mut tcxonly, mut with_ltp) = (0, 0, 0, 0, 0, 0);
@@ -191,6 +202,14 @@ fn enc_prm_matches_the_reference() {
             );
         }
     }
+    if function == "enc_prm_avq" {
+        // every frame is a TCX20 frame with the algebraic LPC quantiser
+        assert!(
+            acelp == 0 && tcx == CASES && rf > 100 && mode1 > 100 && with_ltp > 500,
+            "{acelp} {tcx} {rf} {mode1} {tcxonly} {with_ltp}"
+        );
+        return;
+    }
     assert!(
         acelp > 1000 && tcx > 1500 && rf > 300 && mode1 > 400 && tcxonly > 400 && with_ltp > 300,
         "{acelp} {tcx} {rf} {mode1} {tcxonly} {with_ltp}"
@@ -238,11 +257,6 @@ fn frames_that_need_unported_functions_are_refused_by_name_before_any_write() {
     st.tcx_cfg.f_is_tns_allowed = 1;
     let result = refused(&mut st, &param);
     assert_refused_by(result, "WriteTnsData", &st);
-
-    let mut st = tcx20_state();
-    st.lpc_quantization = 0;
-    let result = refused(&mut st, &param);
-    assert_refused_by(result, "encode_lpc_avq", &st);
 }
 
 #[test]
