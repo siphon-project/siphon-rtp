@@ -91,11 +91,12 @@ fn selected(setup: &Setup, fs_ok: impl Fn(i32) -> bool) -> Vec<&EncCase> {
         .collect()
 }
 
-fn replay_wb(setup: &Setup) -> Vec<usize> {
-    let cases = selected(setup, |fs| fs >= 16000);
-    let results = par_map(&cases, |case| {
+/// Replay the calls of `wb_tbe_enc_fx` `mode` (`wb`, or `wb_tight` for the frames with LSPs close
+/// together) records on `cases`.
+fn replay_wb(setup: &Setup, cases: &[&EncCase], mode: &str, stride: u32, max: u32) -> Vec<usize> {
+    let results = par_map(cases, |case| {
         let mut tally = Tally::default();
-        for (index, record) in capture(&setup.binary, &setup.root, "wb", 11, 12, case)
+        for (index, record) in capture(&setup.binary, &setup.root, mode, stride, max, case)
             .iter()
             .enumerate()
         {
@@ -130,7 +131,8 @@ fn wb_tbe_enc_matches_the_reference_on_the_whole_state() {
     let Some(setup) = setup() else {
         return;
     };
-    let total = replay_wb(&setup);
+    let cases = selected(&setup, |fs| fs >= 16000);
+    let total = replay_wb(&setup, &cases, "wb", 11, 12);
     eprintln!(
         "wb_tbe_enc: {} records, {} at 0.35 kbit/s, {} at 1.05 kbit/s, {} channel-aware, {} IGF, {} VOICED, {} 16 kHz core",
         total[0], total[1], total[2], total[3], total[4], total[5], total[6]
@@ -138,15 +140,35 @@ fn wb_tbe_enc_matches_the_reference_on_the_whole_state() {
     assert!(total[0] > 30, "{total:?}");
 }
 
+/// Frames the sampled records of `wb_tbe_enc_fx` rarely hit: the unquantised LSPs closer than 328
+/// apart, where the frame gain is reduced.
 #[test]
-fn swb_tbe_enc_matches_the_reference_on_the_whole_state() {
+fn wb_tbe_enc_matches_the_reference_on_frames_with_close_lsps() {
     let Some(setup) = setup() else {
         return;
     };
-    let cases = selected(&setup, |fs| fs >= 32000);
-    let results = par_map(&cases, |case| {
+    let cases: Vec<&EncCase> = selected(&setup, |fs| fs == 16000)
+        .into_iter()
+        .filter(|case| {
+            case.config.rate_schedule.is_none()
+                && case.config.bandwidth_schedule.is_none()
+                && !case.config.opt_dtx_on
+        })
+        .collect();
+    let total = replay_wb(&setup, &cases, "wb_tight", 1, 8);
+    eprintln!(
+        "wb_tbe_enc close LSPs: {} records",
+        total.first().copied().unwrap_or(0)
+    );
+    assert!(total.first().copied().unwrap_or(0) > 10, "{total:?}");
+}
+
+/// Replay the calls of `swb_tbe_enc_fx` `mode` (`swb`, or `swb_atten` for the frames with an
+/// attenuated frame gain) records on `cases`.
+fn replay_swb(setup: &Setup, cases: &[&EncCase], mode: &str, stride: u32, max: u32) -> Vec<usize> {
+    let results = par_map(cases, |case| {
         let mut tally = Tally::default();
-        for (index, record) in capture(&setup.binary, &setup.root, "swb", 11, 12, case)
+        for (index, record) in capture(&setup.binary, &setup.root, mode, stride, max, case)
             .iter()
             .enumerate()
         {
@@ -196,13 +218,38 @@ fn swb_tbe_enc_matches_the_reference_on_the_whole_state() {
         }
         tally
     });
-    let total = Tally::sum(results);
+    Tally::sum(results)
+}
+
+#[test]
+fn swb_tbe_enc_matches_the_reference_on_the_whole_state() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    let cases = selected(&setup, |fs| fs >= 32000);
+    let total = replay_swb(&setup, &cases, "swb", 11, 12);
     eprintln!(
         "swb_tbe_enc: {} records, {} at 9.6, {} at 13.2, {} at 16.4, {} at 24.4/32 kbit/s, {} FB TBE, {} channel-aware, {} 16 kHz core, {} attenuated, {} MODE2",
         total[0], total[1], total[2], total[3], total[4], total[5], total[6], total[7], total[8], total[9]
     );
     assert!(total[0] > 60, "{total:?}");
     assert!(total[2] > 10, "{total:?}");
+}
+
+/// The frames with an attenuated frame gain (a tight LSP pair in the tonal high band): the filtered
+/// target, the gain smoothing and the attenuation.
+#[test]
+fn swb_tbe_enc_matches_the_reference_on_frames_with_an_attenuated_gain() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    let cases = selected(&setup, |fs| fs >= 32000);
+    let total = replay_swb(&setup, &cases, "swb_atten", 1, 8);
+    eprintln!(
+        "swb_tbe_enc attenuated: {} records",
+        total.first().copied().unwrap_or(0)
+    );
+    assert!(total.first().copied().unwrap_or(0) > 1, "{total:?}");
 }
 
 /// A CLDFB buffer as the oracle printed it, row by row.
@@ -214,15 +261,12 @@ fn slots_of(values: &[i32]) -> CldfbSlots {
     slots
 }
 
-#[test]
-fn swb_pre_proc_matches_the_reference_on_the_whole_state() {
-    let Some(setup) = setup() else {
-        return;
-    };
-    let cases = selected(&setup, |fs| fs >= 32000);
-    let results = par_map(&cases, |case| {
+/// Replay the calls of `swb_pre_proc_fx` `mode` (`pre`, or `pre_resume` for the frames that restart
+/// after one without extension layer) records on `cases`.
+fn replay_pre(setup: &Setup, cases: &[&EncCase], mode: &str, stride: u32, max: u32) -> Vec<usize> {
+    let results = par_map(cases, |case| {
         let mut tally = Tally::default();
-        for (index, record) in capture(&setup.binary, &setup.root, "pre", 13, 12, case)
+        for (index, record) in capture(&setup.binary, &setup.root, mode, stride, max, case)
             .iter()
             .enumerate()
         {
@@ -274,12 +318,42 @@ fn swb_pre_proc_matches_the_reference_on_the_whole_state() {
         }
         tally
     });
-    let total = Tally::sum(results);
+    Tally::sum(results)
+}
+
+#[test]
+fn swb_pre_proc_matches_the_reference_on_the_whole_state() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    let cases = selected(&setup, |fs| fs >= 32000);
+    let total = replay_pre(&setup, &cases, "pre", 13, 12);
     eprintln!(
         "swb_pre_proc: {} records, {} at 48 kHz, {} through the CLDFB, {} 16 kHz core, {} FB, {} silent",
         total[0], total[1], total[2], total[3], total[4], total[5]
     );
     assert!(total[0] > 60, "{total:?}");
+}
+
+/// The frames after one without extension layer (`last_extl == -1`) with a non-silent target, where
+/// the start of the target is cross-faded.
+#[test]
+fn swb_pre_proc_matches_the_reference_on_frames_that_restart_the_extension() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    let cases: Vec<&EncCase> = selected(&setup, |fs| fs >= 32000)
+        .into_iter()
+        .filter(|case| {
+            case.config.rate_schedule.is_some() || case.config.bandwidth_schedule.is_some()
+        })
+        .collect();
+    let total = replay_pre(&setup, &cases, "pre_resume", 1, 6);
+    eprintln!(
+        "swb_pre_proc restarts: {} records",
+        total.first().copied().unwrap_or(0)
+    );
+    assert!(total.first().copied().unwrap_or(0) > 5, "{total:?}");
 }
 
 #[test]

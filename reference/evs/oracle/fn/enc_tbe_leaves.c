@@ -190,12 +190,20 @@ static void case_quant_bwe_lsf(void)
 
 static void random_signal_mix(Word16 *x, int n)
 {
-    int kind = random_range(0, 4);
+    int kind = random_range(0, 5);
     if (kind == 0) random_signal(x, n, 32767);
     else if (kind == 1) for (int i = 0; i < n; i++) x[i] = random16();
     else if (kind == 2) random_signal(x, n, 4000);
     else if (kind == 3) random_signal(x, n, 300);
-    else for (int i = 0; i < n; i++) x[i] = (Word16)(next_random() & 1 ? 32767 : -32768);
+    else if (kind == 4) for (int i = 0; i < n; i++) x[i] = (Word16)(next_random() & 1 ? 32767 : -32768);
+    else {
+        /* blocks of 20 samples at different levels, so that only some of the gains saturate */
+        static const int levels[] = {32767, 32767, 8000, 300, 0};
+        for (int i = 0; i < n; i += 20) {
+            int level = levels[random_range(0, 4)];
+            for (int j = i; j < i + 20 && j < n; j++) x[j] = level == 0 ? 0 : (Word16)random_range(-level, level);
+        }
+    }
 }
 
 static void case_estimate_gain_shape(void)
