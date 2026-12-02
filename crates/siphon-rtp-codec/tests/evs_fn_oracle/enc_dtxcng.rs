@@ -261,6 +261,56 @@ fn generate_comfort_noise_enc_matches_the_reference_on_the_whole_state() {
     assert!(total[1] > 20 && total[3] > 0 && total[4] > 0, "{total:?}");
 }
 
+/// The overlap-add with an active TCX frame on window states the conformance inputs do not reach:
+/// the first comfort noise frame after a TCX frame of MODE2 with `last_aldo` and the left overlap
+/// mode of the last frame drawn from every value a TCX frame can leave (`comfort_noise_synth`).
+#[test]
+fn generate_comfort_noise_enc_matches_the_reference_after_tcx_frames_of_every_window_state() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    let cases = fd_cng_cases(&setup);
+    let results = par_map(&cases, |case| {
+        let mut tally = Tally::default();
+        for (index, record) in capture(
+            &setup.binary,
+            &setup.root,
+            "comfort_noise_synth",
+            1,
+            4,
+            case,
+        )
+        .iter()
+        .enumerate()
+        {
+            let mut st = state_before(case, record);
+            generate_comfort_noise_enc(&mut st, record.i16("q_new"), record.i16("gen_exc"));
+            check_state(&mut st, record, &context(case, index));
+            let after_active = record.i16("after_active") == 1;
+            tally.add(0, 1);
+            tally.add(1, usize::from(after_active));
+            tally.add(2, usize::from(after_active && st.codec_mode == 2));
+            tally.add(
+                3,
+                usize::from(after_active && st.codec_mode == 2 && st.last_core > 0),
+            );
+            tally.add(
+                4,
+                usize::from(after_active && st.codec_mode == 2 && st.last_core == 0),
+            );
+            tally.add(5, usize::from(st.l_frame == 320));
+        }
+        tally
+    });
+    let total = Tally::sum(results);
+    eprintln!(
+        "generate_comfort_noise_enc (window states): {} records, {} after an active frame, {} in MODE2 ({} after TCX, {} after ACELP), {} at 16 kHz",
+        total[0], total[1], total[2], total[3], total[4], total[5]
+    );
+    assert!(total[0] > 10, "{total:?}");
+    assert!(total[3] > 10, "{total:?}");
+}
+
 #[test]
 fn core_encode_update_cng_matches_the_reference_on_the_whole_state() {
     let Some(setup) = setup() else {

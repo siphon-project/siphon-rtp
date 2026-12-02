@@ -161,7 +161,22 @@ void __real_generate_comfort_noise_enc(Encoder_State_fx *stcod, Word16 Q_new, Wo
 void __wrap_generate_comfort_noise_enc(Encoder_State_fx *stcod, Word16 Q_new, Word16 gen_exc)
 {
     int after_active = stcod->last_core_brate_fx > SID_2k40;
-    int record = wanted("comfort_noise", after_active);
+    /* comfort_noise_synth: the first comfort noise frame after an active TCX frame of MODE2 with
+     * the window state of the last frame drawn from what a TCX frame can leave (the conformance
+     * inputs leave the TCX overlap without the ALDO window out of reach), recorded like a real
+     * call: the state is perturbed before it is dumped and the real function runs on it. */
+    if (!strcmp(capture_function, "comfort_noise_synth")) {
+        static const Word16 modes[] = {FULL_OVERLAP, MIN_OVERLAP, HALF_OVERLAP, ALDO_WINDOW};
+        if (after_active && stcod->codec_mode == MODE2 && stcod->last_core_fx > ACELP_CORE) {
+            stcod->tcx_cfg.last_aldo = (Word16)(next_random() & 1);
+            stcod->tcx_cfg.tcx_last_overlap_mode = modes[next_random() % 4];
+        } else {
+            after_active = 0;
+            __real_generate_comfort_noise_enc(stcod, Q_new, gen_exc);
+            return;
+        }
+    }
+    int record = (!strcmp(capture_function, "comfort_noise_synth") && capture_records < capture_max) || wanted("comfort_noise", after_active);
     if (record) {
         out_begin();
         rd_record_cldfb(stcod);
