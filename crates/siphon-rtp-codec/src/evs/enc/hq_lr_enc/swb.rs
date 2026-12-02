@@ -404,3 +404,69 @@ pub(super) fn swb_bandwidth_extension(
     }
     copy32(frame.l_y2_ni, l_y2, lowlength);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_outside_the_low_rate_swb_mode_codes_the_transient_bit() {
+        let mut st = Box::new(EncoderState::zeroed());
+        crate::evs::com::bitstream::reset_indices_enc(&mut st);
+        let mut num_bits = 100i16;
+        let spectrum = [0i32; 640];
+        let (class, flag_spt) =
+            classify_and_code_class(&mut st, &spectrum, &mut num_bits, 1, false);
+        assert_eq!((class, flag_spt, num_bits), (HQ_NORMAL, false, 99));
+        let slot = &st.ind_list[IND_HQ2_SWB_CLAS as usize];
+        assert_eq!((slot.value, slot.nb_bits), (1, 1));
+    }
+
+    #[test]
+    fn a_transient_low_rate_swb_frame_codes_two_bits_and_skips_the_peak_tracking() {
+        let mut st = Box::new(EncoderState::zeroed());
+        crate::evs::com::bitstream::reset_indices_enc(&mut st);
+        let mut num_bits = 100i16;
+        let spectrum = [0i32; 640];
+        let (class, flag_spt) = classify_and_code_class(&mut st, &spectrum, &mut num_bits, 1, true);
+        assert_eq!((class, flag_spt, num_bits), (HQ_TRANSIENT, false, 98));
+        let slot = &st.ind_list[IND_HQ2_SWB_CLAS as usize];
+        assert_eq!((slot.value, slot.nb_bits), (HQ_TRANSIENT as u16, 2));
+    }
+
+    #[test]
+    fn the_peak_tracking_narrows_a_band_that_holds_the_previous_peak() {
+        let mut st = Box::new(EncoderState::zeroed());
+        crate::evs::com::bitstream::reset_indices_enc(&mut st);
+        st.prev_swb_peak_pos = [5, 0, 0, 0];
+        let mut spectrum = [0i32; 64];
+        spectrum[12] = 5000;
+        let mut p2a_flags = [0i16, 0, 0, 0, 1, 1, 0, 0];
+        let new_start = [10i16, 0, 0, 0];
+        let new_end = [14i16, 0, 0, 0];
+        let new_width = [5i16, 0, 0, 0];
+        let mut band_start = [0i16, 0, 0, 0, 8, 20, 30, 40];
+        let mut band_end = [0i16, 0, 0, 0, 19, 29, 39, 49];
+        let mut band_width = [0i16, 0, 0, 0, 12, 10, 10, 10];
+        p2a_flags[4] = 1;
+        let mut bit_budget = 50i16;
+        spt_shorten_domain_set(
+            &mut st,
+            &spectrum,
+            &p2a_flags,
+            &new_start,
+            &new_end,
+            &new_width,
+            8,
+            &mut band_start,
+            &mut band_end,
+            &mut band_width,
+            &mut bit_budget,
+        );
+        // band 4 is flagged and its peak (bin 12) lies inside the narrowed band; band 5 is flagged
+        // but had no previous peak; bands 6 and 7 are not flagged
+        assert_eq!((band_start[4], band_end[4], band_width[4]), (10, 14, 5));
+        assert_eq!((band_start[5], band_end[5], band_width[5]), (20, 29, 10));
+        assert_eq!(bit_budget, 48);
+    }
+}

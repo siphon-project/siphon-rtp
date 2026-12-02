@@ -1069,3 +1069,107 @@ pub fn swb_bwe_enc(
         push_indice(st, IND_FB_SLOPE, idx_gain as u16, NUM_BITS_FB_FRAMEGAIN);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_input_is_the_old_samples_followed_by_the_head_of_the_new() {
+        let mut old_sig = [0i16; 140];
+        let mut new_sig = [0i16; 256];
+        for (i, value) in old_sig.iter_mut().enumerate() {
+            *value = i as i16 + 1;
+        }
+        for (i, value) in new_sig.iter_mut().enumerate() {
+            *value = 1000 + i as i16;
+        }
+        let mut cur_sig = [0i16; 256];
+        let (mut q_old, mut q_new) = (3i16, 3i16);
+        delay_input_signal(
+            &mut old_sig,
+            &mut cur_sig,
+            &mut new_sig,
+            140,
+            256,
+            &mut q_old,
+            &mut q_new,
+        );
+        // both signals are scaled by the same power of two (the new one peaks higher)
+        assert_eq!(q_old, q_new);
+        let shift = q_new - 3;
+        assert!(shift > 0);
+        assert_eq!(cur_sig[0], 1 << shift);
+        assert_eq!(cur_sig[140], 1000 << shift);
+        // the last 140 new samples are kept for the next frame
+        assert_eq!(old_sig[0], new_sig[256 - 140]);
+        assert_eq!(old_sig[139], new_sig[255]);
+    }
+
+    #[test]
+    fn silence_is_scaled_by_the_full_headroom_without_overflow() {
+        let mut old_sig = [0i16; 140];
+        let mut new_sig = [0i16; 256];
+        let mut cur_sig = [0i16; 256];
+        let (mut q_old, mut q_new) = (0i16, 0i16);
+        delay_input_signal(
+            &mut old_sig,
+            &mut cur_sig,
+            &mut new_sig,
+            140,
+            256,
+            &mut q_old,
+            &mut q_new,
+        );
+        assert_eq!((q_old, q_new), (15, 15));
+        assert!(cur_sig.iter().all(|&value| value == 0));
+    }
+
+    #[test]
+    fn flat_band_energies_give_the_fixed_weights() {
+        let energies = [1234i16; 14];
+        let mut w_env = [0i16; 14];
+        freq_weights(&energies, &W_NOR_FX, &mut w_env, 14);
+        // max == min: tmp = 1.0 (Q15), w1 = 1.0 in Q13 (8192 rounded) times the fixed weight
+        for (weight, fixed) in w_env.iter().zip(W_NOR_FX.iter()) {
+            assert_eq!(*weight, mult_r(8192, *fixed));
+        }
+    }
+
+    #[test]
+    fn candidate_search_sorts_the_survivors_by_distortion() {
+        let codebook: [i16; 8] = [0, 0, 10000, 10000, 1000, 1000, -500, 500];
+        let mut index = [0i16; 3];
+        let mut dist = [0i32; 3];
+        vq_with_cand_w(
+            &[1200, 1200],
+            &codebook,
+            2,
+            4,
+            &mut index,
+            3,
+            &mut dist,
+            &[],
+            false,
+        );
+        assert_eq!(index, [2, 0, 3]);
+        assert!(dist[0] < dist[1] && dist[1] < dist[2]);
+    }
+
+    #[test]
+    fn simple_search_replaces_its_input_by_the_winner_and_a_tie_keeps_the_first() {
+        let codebook: [i16; 6] = [0, 0, 100, 100, 100, 100];
+        let mut xy = [90i16, 95];
+        assert_eq!(vq_simple_w(&mut xy, &codebook, &[], 2, 3, false), 1);
+        assert_eq!(xy, [100, 100]);
+    }
+
+    #[test]
+    fn weighted_search_prefers_the_heavily_weighted_dimension() {
+        let codebook: [i16; 4] = [100, 0, 0, 100];
+        // the same distance to both vectors, but only the first coordinate is weighted
+        let mut xy = [50i16, 50];
+        assert_eq!(vq_simple_w(&mut xy, &codebook, &[16384, 1], 2, 2, true), 0);
+        assert_eq!(xy, [100, 0]);
+    }
+}

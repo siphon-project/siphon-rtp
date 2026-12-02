@@ -255,6 +255,8 @@ mod enc_hfdtx_tools;
 mod enc_pitch;
 mod enc_pitch_capture;
 mod enc_pre_proc;
+mod enc_swb_bwe;
+mod enc_swb_bwe_vq;
 mod m2arith_acctx;
 mod m2arith_ari_dec;
 mod m2arith_arith_dec;

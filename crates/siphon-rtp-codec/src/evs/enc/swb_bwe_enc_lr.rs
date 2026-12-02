@@ -1114,3 +1114,66 @@ pub fn swb_bwe_enc_lr(
         *value = l_deposit_l(0);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mac_reports_the_saturation_of_the_reference_operator() {
+        assert_eq!(l_mac_overflowing(0, 3, 4), (24, false));
+        assert_eq!(l_mac_overflowing(i32::MAX - 5, 3, 4), (i32::MAX, true));
+        assert_eq!(l_mac_overflowing(i32::MIN + 5, -3, 4), (i32::MIN, true));
+    }
+
+    #[test]
+    fn a_silent_low_band_keeps_the_previous_lag() {
+        // every candidate window has zero energy, so no correlation is ever found
+        let in_buf = [1000i32; 8];
+        let pred = [0i16; 16];
+        let items = [GainItemFx {
+            nmr_value: 0,
+            gain_index: 2,
+        }];
+        let mut previous = 1i16;
+        let best = get_subband_corr_index2_har(&in_buf, 8, &pred, 16, 2, &items, 1, &mut previous);
+        assert_eq!(best, 1);
+        assert_eq!(previous, 1);
+
+        // without a previous lag the search starts over at 0
+        let mut previous = -1i16;
+        let best = get_subband_corr_index2_har(&in_buf, 8, &pred, 16, 2, &items, 1, &mut previous);
+        assert_eq!(best, 0);
+        assert_eq!(previous, 0);
+    }
+
+    #[test]
+    fn the_harmonic_lag_search_finds_the_shifted_copy() {
+        // the target is the low band shifted by one sample, with a single dominant component
+        let mut pred = [0i16; 16];
+        pred[3] = 8000;
+        pred[4] = 1000;
+        let mut in_buf = [0i32; 8];
+        in_buf[2] = 8000 << 12;
+        in_buf[3] = 1000 << 12;
+        let items = [GainItemFx {
+            nmr_value: 0,
+            gain_index: 2,
+        }];
+        let mut previous = 0i16;
+        let best = get_subband_corr_index2_har(&in_buf, 8, &pred, 16, 2, &items, 1, &mut previous);
+        assert_eq!(best, 1);
+        assert_eq!(previous, 1);
+    }
+
+    #[test]
+    fn a_pulse_step_search_without_a_pulse_in_range_returns_zero() {
+        // the smoothed spectrum is zero everywhere, so the search runs out of positions
+        let in_buf = [0i32; 8];
+        let zero = [0i16; 64];
+        let items = [GainItemFx::default(); 1];
+        let best =
+            get_subband_corr_index2_pulsestep(&in_buf, &zero, &zero, 8, 4, &items, 1, 16, &zero);
+        assert_eq!(best, 0);
+    }
+}
