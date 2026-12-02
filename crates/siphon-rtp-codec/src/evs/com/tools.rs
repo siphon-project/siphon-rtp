@@ -1113,6 +1113,110 @@ pub fn dot_prod_satcontr(x: &[i16], y: &[i16], qx: i16, qy: i16, qo: &mut i16, l
     ener
 }
 
+/// `sort_32_fx`: ascending insertion sort of `r[lo..=up]` in place.
+pub fn sort_32(r: &mut [i32], lo: i16, up: i16) {
+    let mut i = sub(up, 1);
+    while i >= lo {
+        let tempr = r[i as usize];
+        let mut j = add(i, 1);
+        while j <= up {
+            if l_sub(tempr, r[j as usize]) <= 0 {
+                break;
+            }
+            r[(j - 1) as usize] = r[j as usize];
+            j += 1;
+        }
+        r[(j - 1) as usize] = tempr;
+        i -= 1;
+    }
+}
+
+/// `var_fx_32`: the variance (Q`qx + 16`) of the `len` values `x` (Q`qx`).
+#[must_use]
+pub fn var_32(x: &[i16], qx: i16, len: i16) -> i32 {
+    let mut l_tmp = l_add(i32::from(x[0]), 0);
+    for &value in &x[1..len.max(1) as usize] {
+        l_tmp = l_add(l_tmp, i32::from(value)); // Qx
+    }
+
+    let exp = norm_s(len);
+    let inv_len = div_s(shl(1, sub(14, exp)), len); // Q(29-exp)
+    l_tmp = mult_32_16(l_tmp, inv_len); // Q(14-exp+Qx)
+    let m = round_word(l_shl(l_tmp, add(exp, 2))); // Qx
+
+    let mut v = l_deposit_l(0);
+    for &value in &x[..len.max(0) as usize] {
+        let tmp = sub(value, m); // Qx
+        v = l_mac0(v, tmp, tmp); // (Qx+Qx)
+    }
+
+    l_tmp = mult_32_16(v, inv_len); // Q(14-exp+Qx+Qx)
+    l_shl(l_tmp, add(exp, sub(2, qx))) // Qx+16
+}
+
+/// `var_fx`: the variance (Q`qx`) of the `len` values `x` (Q`qx`).
+#[must_use]
+pub fn var(x: &[i16], qx: i16, len: i16) -> i16 {
+    let mut l_tmp = i32::from(x[0]);
+    for &value in &x[1..len.max(1) as usize] {
+        l_tmp = l_add(l_tmp, i32::from(value)); // Qx
+    }
+
+    let exp = norm_s(len);
+    let inv_len = div_s(shl(1, sub(14, exp)), len); // Q(29-exp)
+    l_tmp = mult_32_16(l_tmp, inv_len); // Q(14-exp+Qx)
+    let m = round_word(l_shl(l_tmp, add(exp, 2))); // Qx
+
+    let mut v = l_deposit_l(0);
+    for &value in &x[..len.max(0) as usize] {
+        let tmp = sub(value, m); // Qx
+        v = l_mac0(v, tmp, tmp); // (Qx+Qx)
+    }
+
+    l_tmp = mult_32_16(v, inv_len); // Q(14-exp+Qx+Qx)
+    round_word(l_shl(l_tmp, add(exp, sub(2, qx)))) // Qx
+}
+
+/// `std_fx`: the standard deviation of the `len` values `x`.
+#[must_use]
+pub fn std_dev(x: &[i16], len: i16) -> i16 {
+    let mut stdev = 0;
+    for &value in &x[..len.max(0) as usize] {
+        let l_tmp = l_mult(value, value); // 29
+        stdev = l_add(stdev, l_shr(l_tmp, 3)); // 26
+    }
+
+    if stdev != 0 {
+        let mut exp1 = norm_l(stdev);
+        // 15 + 14 - (26 + exp1 - 16)
+        let tmp = div_s(16384, extract_h(l_shl(stdev, exp1)));
+        let l_tmp = l_mult(tmp, len); // 15 + 14 - (26 + exp1 - 16) + 1
+        let exp2 = norm_l(l_tmp);
+        exp1 = add(sub(exp1, exp2), 11);
+        stdev = isqrt_lc(l_shl(l_tmp, exp2), &mut exp1); // 31-exp1
+        stdev = l_shl(stdev, sub(exp1, 1)); // 30
+    }
+
+    extract_h(stdev)
+}
+
+/// `dot_product_mat_fx`: the quadratic form `x' A x` of the `m` Q15 values `x` and the `m * m`
+/// matrix `a` (Q0, row by row).
+#[must_use]
+pub fn dot_product_mat(x: &[i16], a: &[i32], m: i16) -> i32 {
+    let mut suma = l_deposit_l(0);
+    let mut pt_a = 0usize;
+    for i in 0..m as usize {
+        let mut tmp_sum = l_deposit_l(0);
+        for &value in &x[..m as usize] {
+            tmp_sum = madd_32_16(tmp_sum, a[pt_a], value); // Q0
+            pt_a += 1;
+        }
+        suma = madd_32_16(suma, tmp_sum, x[i]); // Q0
+    }
+    suma
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1240,5 +1344,42 @@ mod tests {
         // 1 + 8 · 1000² = 8_000_001 (the reference halves the doubled sum)
         assert_eq!(sum >> (30 - exp), 8_000_001);
         assert!(sum >= 1 << 30);
+    }
+
+    #[test]
+    fn sort_32_orders_the_requested_range_only() {
+        let mut values = [9, 8, 7, 6, 5, 4, 3];
+        sort_32(&mut values, 1, 5);
+        assert_eq!(values, [9, 4, 5, 6, 7, 8, 3]);
+    }
+
+    #[test]
+    fn the_variance_and_standard_deviation_of_a_constant_vector_are_zero() {
+        let x = [1000i16; 10];
+        assert_eq!(var(&x, 11, 10), 0);
+        assert_eq!(var_32(&x, 11, 10), 0);
+        assert_eq!(std_dev(&[0i16; 8], 8), 0);
+    }
+
+    #[test]
+    fn the_variance_of_a_two_valued_vector_is_the_squared_half_distance() {
+        // values 0 and 2048 (Q11 = 1.0): mean 0.5, variance 0.25 -> 512 in Q11
+        let x = [0i16, 2048, 0, 2048, 0, 2048, 0, 2048, 0, 2048];
+        let variance = var(&x, 11, 10);
+        assert!((510..=514).contains(&variance), "{variance}");
+        // the 32 bit variance has 16 more fractional bits
+        let wide = var_32(&x, 11, 10);
+        assert!(
+            ((512 << 16) - (1 << 18)..=(512 << 16) + (1 << 18)).contains(&wide),
+            "{wide}"
+        );
+    }
+
+    #[test]
+    fn the_quadratic_form_of_the_identity_is_the_energy() {
+        // x Q15 = 0.5, 0.5 and A = 1.0 * 2^15 on the diagonal: x'Ax = 2^15 * (0.25 + 0.25) in Q15 = 16384
+        let x = [16384i16, 16384];
+        let identity = [1i32 << 15, 0, 0, 1i32 << 15];
+        assert_eq!(dot_product_mat(&x, &identity, 2), 16384);
     }
 }

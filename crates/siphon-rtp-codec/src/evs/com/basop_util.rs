@@ -997,6 +997,29 @@ pub fn isqrt32(mantissa: i32, exponent: &mut i16) -> i32 {
     mantissa
 }
 
+/// `BASOP_util_norm_l_dim2_cplx`: the headroom (`norm_l`) of the largest magnitude among the
+/// complex values `re[col][band]` / `im[col][band]` over the bands `start_band..stop_band` of the
+/// slots `start_slot..stop_slot`; the maximum starts at 1, so an all-zero range gives 30.
+pub fn basop_util_norm_l_dim2_cplx<const N: usize>(
+    re: &[[i32; N]],
+    im: &[[i32; N]],
+    start_band: i16,
+    stop_band: i16,
+    start_slot: i16,
+    stop_slot: i16,
+) -> i16 {
+    let mut max_val = l_deposit_l(1);
+
+    for col in start_slot..stop_slot {
+        for band in start_band..stop_band {
+            max_val = max_val.max(l_abs(re[col as usize][band as usize]));
+            max_val = max_val.max(l_abs(im[col as usize][band as usize]));
+        }
+    }
+
+    norm_l(max_val)
+}
+
 /// `BASOP_util_norm_s_bands2shift`: the shift `15 - norm_s(-x)` that normalises a band count `x`
 /// for `getNormReciprocalWord16`.
 #[must_use]

@@ -1,11 +1,13 @@
 //! TS 26.442 `lib_enc/swb_tbe_enc_fx.c`: the SWB TBE encoder (buffer initialisation).
 
 use crate::evs::cnst::{
-    ALLPASSSECTIONS_STEEP, FB_TBE, LPC_SHB_ORDER, LPC_SHB_ORDER_WB, L_LOOK_16K, L_SHB_LAHEAD,
-    L_SUBFR16K, NL_BUFF_OFFSET, PIT16K_MAX,
+    ACELP_CORE, ALLPASSSECTIONS_STEEP, FB, FB_TBE, LPC_SHB_ORDER, LPC_SHB_ORDER_WB, L_LOOK_16K,
+    L_SHB_LAHEAD, L_SUBFR16K, NL_BUFF_OFFSET, PIT16K_MAX, SWB, WB,
 };
+use crate::evs::com::swb_tbe_com::{swb_tbe_reset, wb_tbe_extras_reset};
 use crate::evs::com::tools::{set16, set32};
 use crate::evs::enc::state::EncoderState;
+use crate::itu::basic_ops::sub;
 
 /// `InitSWBencBuffer_fx`: reset the SHB encoder's buffers.
 pub fn init_swb_enc_buffer(st: &mut EncoderState) {
@@ -82,6 +84,52 @@ pub fn reset_shb_buffer_enc(st: &mut EncoderState) {
     st.tbe_premph = 0;
 }
 
+/// `TBEreset_enc_fx`: reset the TBE encoder buffers of `bandwidth` (WB, SWB or FB) after a switch
+/// from a frame that did not use TBE; outside an ACELP past frame the bandwidth extension
+/// excitation memory is cleared too.
+pub fn tbe_reset_enc(st: &mut EncoderState, bandwidth: i16) {
+    if sub(st.last_core, ACELP_CORE) != 0 {
+        set16(&mut st.old_bwe_exc, 0, PIT16K_MAX * 2);
+        st.bwe_non_lin_prev_scale = 0;
+        st.prev_q_bwe_exc = 31;
+    }
+
+    if sub(bandwidth, WB) == 0 {
+        wb_tbe_extras_reset(
+            &mut st.mem_gen_sh_bexc_filt_down_wb2,
+            &mut st.mem_gen_sh_bexc_filt_down_wb3,
+        );
+        set16(&mut st.mem_gen_sh_bexc_filt_down_shb, 0, 7);
+        set16(&mut st.state_lpc_syn, 0, 10);
+        set16(&mut st.state_syn_shbexc, 0, L_SHB_LAHEAD / 4);
+        set16(&mut st.syn_overlap, 0, L_SHB_LAHEAD);
+        set32(&mut st.mem_csfilt, 0, 2);
+    } else if sub(bandwidth, SWB) == 0 || sub(bandwidth, FB) == 0 {
+        set16(&mut st.state_ana_filt_shb, 0, 2 * ALLPASSSECTIONS_STEEP + 1);
+        swb_tbe_reset(
+            &mut st.mem_csfilt,
+            &mut st.mem_gen_sh_bexc_filt_down_shb,
+            &mut st.state_lpc_syn,
+            &mut st.syn_overlap,
+            &mut st.state_syn_shbexc,
+            &mut st.tbe_demph,
+            &mut st.tbe_premph,
+            &mut st.mem_stp_swb,
+            &mut st.gain_prec_swb,
+        );
+        if sub(bandwidth, FB) == 0 {
+            set16(&mut st.fb_state_lpc_syn, 0, LPC_SHB_ORDER);
+            st.fb_tbe_demph = 0;
+            fb_tbe_reset_enc(
+                &mut st.elliptic_bpf_2_48k_mem,
+                &mut st.prev_fb_energy,
+                &mut st.elliptic_bpf_2_48k_mem_fx_q,
+                &mut st.prev_fb_energy_fx_q,
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +169,31 @@ mod tests {
         assert_eq!(st.fb_tbe_demph, 0);
         assert!(st.fb_state_lpc_syn.iter().all(|&v| v == 0));
         assert_eq!(st.gain_prec_swb, 16384);
+    }
+
+    #[test]
+    fn a_wb_reset_clears_the_wb_memories_and_keeps_the_swb_ones() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.last_core = ACELP_CORE;
+        st.mem_gen_sh_bexc_filt_down_wb2 = [3; 7];
+        st.mem_gen_sh_bexc_filt_down_shb = [3; 7];
+        st.state_lpc_syn = [3; 10];
+        st.syn_overlap = [3; 20];
+        st.mem_csfilt = [3; 2];
+        st.mem_stp_swb = [3; 10];
+        st.old_bwe_exc = [3; 578];
+        tbe_reset_enc(&mut st, WB);
+        assert_eq!(st.mem_gen_sh_bexc_filt_down_wb2, [0; 7]);
+        assert_eq!(st.mem_gen_sh_bexc_filt_down_shb, [0; 7]);
+        assert_eq!(
+            (st.state_lpc_syn, st.syn_overlap, st.mem_csfilt),
+            ([0; 10], [0; 20], [0; 2])
+        );
+        assert_eq!(st.mem_stp_swb, [3; 10]);
+        // the excitation memory is only cleared after a core other than ACELP
+        assert_eq!(st.old_bwe_exc, [3; 578]);
+        st.last_core = 1;
+        tbe_reset_enc(&mut st, WB);
+        assert_eq!((st.old_bwe_exc, st.prev_q_bwe_exc), ([0; 578], 31));
     }
 }
