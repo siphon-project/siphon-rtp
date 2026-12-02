@@ -43,11 +43,24 @@ const LAST_FLIGHT_RETENTION: Duration = Duration::from_secs(60);
 /// starve the very retransmission we owe the peer.
 const RESPONSE_MIN_INTERVAL: Duration = Duration::from_millis(200);
 
+/// Published by the bridge each time a leg's key lands (and when a leg is deregistered), so a command
+/// that needs a keyed leg awaits it instead of polling. The value only counts events; a waiter checks
+/// the bridge's state after each change.
+pub(crate) type KeySignal = Arc<tokio::sync::watch::Sender<u64>>;
+
+/// Announce one key-landed (or leg-gone) event on `signal`.
+pub(crate) fn announce(signal: &KeySignal) {
+    signal.send_modify(|events| *events = events.wrapping_add(1));
+}
+
 /// What to do with the keyed leg once the handshake completes. The two registration paths differ only
 /// here, so they share one driver.
 pub(crate) enum SessionOutcome {
     /// A relaying bridge: publish the leg for both directions of the flow to use.
-    Relay { secure: SharedSecureLeg },
+    Relay {
+        secure: SharedSecureLeg,
+        signal: KeySignal,
+    },
     /// A slow-path owner (2-party media actor, conference seat, WS takeover leg) that holds the leg
     /// itself and decrypts on its own ingress.
     Pipeline {
@@ -55,6 +68,7 @@ pub(crate) enum SessionOutcome {
         keyed: Arc<std::sync::atomic::AtomicBool>,
         retained: Arc<DashMap<EndpointId, Arc<Mutex<SecureLeg>>>>,
         secure_endpoint: EndpointId,
+        signal: KeySignal,
     },
 }
 
@@ -64,9 +78,11 @@ impl SessionOutcome {
     /// a consumer that never got the key.
     fn apply(&self, leg: SecureLeg) -> bool {
         match self {
-            Self::Relay { secure } => match secure.lock() {
+            Self::Relay { secure, signal } => match secure.lock() {
                 Ok(mut guard) => {
                     *guard = Some(leg);
+                    drop(guard);
+                    announce(signal);
                     true
                 }
                 Err(_) => false,
@@ -76,11 +92,13 @@ impl SessionOutcome {
                 keyed,
                 retained,
                 secure_endpoint,
+                signal,
             } => {
                 // Key the actor before publishing `keyed`, so its mailbox holds the key ahead of any
                 // media the bridge then releases.
                 if target.key(leg, retained, *secure_endpoint) {
                     keyed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    announce(signal);
                     true
                 } else {
                     false

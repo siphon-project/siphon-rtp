@@ -7,6 +7,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use crate::cluster::ClusterState;
+
+/// How long a conference seat or a hold waits for a DTLS leg's handshake before refusing it.
+pub(crate) const DTLS_KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 use crate::conference::ConferenceRegistry;
 use crate::dtls_bridge::DtlsBridge;
 use crate::ice::driver::{AgentSupervisor, ConsentSupervisor};
@@ -140,6 +143,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             )),
             recordings: DashMap::new(),
             next_recording_id: std::sync::atomic::AtomicU64::new(1),
+            dtls_key_wait_millis: std::sync::atomic::AtomicU64::new(
+                DTLS_KEY_WAIT.as_millis() as u64
+            ),
             next_tee_attach: std::sync::atomic::AtomicU64::new(1),
             ws_bridges: DashMap::new(),
             // Lawful interception is unconfigured unless the daemon supplies `x3_*`, and `attach_x3`
@@ -357,6 +363,28 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// [`Self::bridge`], so this is only for registration.
     pub fn dtls_bridge(&self) -> Arc<DtlsBridge<D>> {
         self.bridge.dtls()
+    }
+
+    /// Wait for a DTLS leg's handshake to key it, for a command that needs the key (a seat, a hold).
+    /// RFC 5764 §4.2: the SRTP keys come out of the DTLS handshake, so a request that arrives while
+    /// it is still running (a browser connects some time after the SDP exchange) waits up to
+    /// [`DTLS_KEY_WAIT`] for it rather than being refused. Awaits the bridge's key signal; holds no
+    /// lock; blocks only this command.
+    pub(super) async fn await_dtls_key(&self, endpoint: EndpointId) -> crate::dtls_bridge::KeyWait {
+        let bound = std::time::Duration::from_millis(
+            self.dtls_key_wait_millis
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
+        self.dtls_bridge().wait_for_key(endpoint, bound).await
+    }
+
+    /// Shorten the DTLS key wait, for a test that lets it run out.
+    #[cfg(test)]
+    pub(crate) fn set_dtls_key_wait(&self, bound: std::time::Duration) {
+        self.dtls_key_wait_millis.store(
+            u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// The shared media registry — handed to the redirect dispatcher so it can route media-owned

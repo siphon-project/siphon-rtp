@@ -1253,6 +1253,9 @@ pub struct Engine<D: Datapath> {
     recordings: DashMap<String, AudioRecording>,
     /// Monotonic source for `recording_id`, so two recordings on one call never collide.
     next_recording_id: std::sync::atomic::AtomicU64,
+    /// How long, in milliseconds, a seat or hold waits for a DTLS leg's handshake
+    /// (`DTLS_KEY_WAIT`); a field only so a test can shorten it.
+    dtls_key_wait_millis: std::sync::atomic::AtomicU64,
     /// Numbers each tee attach, so a replacement tee's taps never share a label with the tee it
     /// replaces (see `WsTee::tap_tag`).
     next_tee_attach: std::sync::atomic::AtomicU64,

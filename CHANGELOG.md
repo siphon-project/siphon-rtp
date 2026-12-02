@@ -17,6 +17,12 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Changed
 
+- **`conference_seat` and `attach_ws_split` wait for a DTLS leg's handshake instead of refusing.** A
+  browser connects some time after the SDP exchange, so a controller that seated (or split) a
+  DTLS-SRTP call right after answering was refused with "handshake has not completed". The command now
+  waits up to 5 s for the key (RFC 5764: the SRTP keys come out of the handshake), on a signal the
+  DTLS bridge publishes when a key lands, and refuses with the same reason only if it has not arrived.
+  Only that command waits; a call deleted meanwhile answers `unknown call`.
 - **`siphon-rtp-loadgen --soak` judges `allocated` at drained checkpoints.** Which calls are up swings
   `allocated` by about a megabyte at a hundred calls, so the slope through readings taken under load
   has a standard error of about 1.8 KB/min over four hours against a 1 KiB/min bar, and the 1.0.0 run
