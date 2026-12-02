@@ -1,7 +1,7 @@
 //! TS 26.442 `lib_enc/swb_tbe_enc_fx.c`: the WB and SWB / FB TBE encoders (`wb_tbe_enc_fx`,
 //! `swb_tbe_enc_fx` with the gain and LSF quantisers, the memory rescaling and
-//! `tbe_write_bitstream_fx`) and the buffer initialisation and reset. `fb_tbe_enc_fx` (the FB
-//! layer's own parameters, not reached by the 13.2 kbit/s encoder vectors) is not ported yet.
+//! `tbe_write_bitstream_fx`), the FB layer's own gain (`fb_tbe_enc_fx`) and the buffer
+//! initialisation and reset.
 
 use crate::evs::cnst::{
     ACELP_CORE, ALLPASSSECTIONS_STEEP, FB, FB_TBE, LPC_SHB_ORDER, LPC_SHB_ORDER_WB, L_LOOK_16K,
@@ -12,6 +12,7 @@ use crate::evs::com::tools::{set16, set32};
 use crate::evs::enc::state::EncoderState;
 use crate::itu::basic_ops::sub;
 
+pub mod fb;
 pub mod gain;
 pub mod memory;
 pub mod quant_gain;
@@ -20,6 +21,7 @@ pub mod swb;
 pub mod wb;
 pub mod write;
 
+pub use fb::fb_tbe_enc;
 pub use gain::{estimate_shb_frame_gain, estimate_shb_gain_shape, pow_off_pk};
 pub use memory::{
     find_max_mem_enc, find_max_mem_wb_enc, rescale_gen_shb_mem_enc, rescale_gen_wb_mem_enc,

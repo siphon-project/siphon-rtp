@@ -60,6 +60,7 @@ mod enc_classif_trace;
 mod enc_core_init;
 mod enc_e3_switching;
 mod enc_evs_lockstep;
+mod enc_fb;
 mod enc_hq_coding;
 mod enc_hq_core;
 mod enc_hq_core_enc;
