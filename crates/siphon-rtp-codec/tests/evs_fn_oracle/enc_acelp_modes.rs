@@ -1033,7 +1033,13 @@ fn gsc_gain_q_matches_the_reference() {
     let cases = quantiser_cases(&setup);
     let results = par_map(&cases, |case| {
         let mut tally = Tally::default();
-        for record in capture(&setup.binary, &setup.root, "gsc_gain", 1, 150, case) {
+        // the real calls, and the same calls at other rates, bandwidths and coder types with
+        // perturbed band gains
+        let records: Vec<Case> = ["gsc_gain", "gsc_gain_variants"]
+            .iter()
+            .flat_map(|function| capture(&setup.binary, &setup.root, function, 1, 150, case))
+            .collect();
+        for record in records {
             assert_eq!(
                 record.i16("same_buffer"),
                 1,
@@ -1074,7 +1080,13 @@ fn fec_encode_matches_the_reference() {
     let cases = quantiser_cases(&setup);
     let results = par_map(&cases, |case| {
         let mut tally = Tally::default();
-        for record in capture(&setup.binary, &setup.root, "fec", 1, 150, case) {
+        // the real calls, and the same calls at the rates and coder types the side information is
+        // sent for, with other energies, pitches and pulse positions
+        let records: Vec<Case> = ["fec", "fec_variants"]
+            .iter()
+            .flat_map(|function| capture(&setup.binary, &setup.root, function, 1, 150, case))
+            .collect();
+        for record in records {
             let mut st = indices_before(&record);
             let mut last_pulse_pos = record.i16("last_pulse_pos");
             fec_encode(

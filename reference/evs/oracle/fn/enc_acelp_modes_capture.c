@@ -460,6 +460,42 @@ Word16 __wrap_gsc_gainQ_fx(Encoder_State_fx *st_fx, const Word16 y_gain4[], Word
 {
     int record = wanted("gsc_gain");
     Word16 ret;
+    if (!strcmp(capture_function, "gsc_gain_variants")) {
+        /* the same call at other rates, bandwidths and coder types and with perturbed band gains (the
+         * conformance inputs never let the clamps around the mean gain act), on the state as it was */
+        static const Word32 rates[] = {7200, 8000, 9600, 13200};
+        static const Word16 coders[] = {INACTIVE, AUDIO}, bwidths[] = {NB, WB};
+        for (int variant = 0; variant < 6; variant++) {
+            Indice_fx saved_list[MAX_NUM_INDICES];
+            Word16 saved_next = st_fx->next_ind_fx, saved_last = st_fx->last_ind_fx, saved_total = st_fx->nb_bits_tot_fx;
+            Word16 gains[MBANDS_GN], gains_q[MBANDS_GN], mean_ret;
+            Word32 rate = rates[next_random() % 4];
+            Word16 coder = coders[next_random() & 1], bw = bwidths[next_random() & 1];
+            int kind = (int)(next_random() % 4), band = (int)(next_random() % MBANDS_GN);
+            if (!wanted("gsc_gain_variants")) continue;
+            memcpy(gains, y_gain4, sizeof(gains));
+            if (kind == 1) for (int i = 0; i < MBANDS_GN; i++) gains[i] = (Word16)(gains[i] * 3);
+            if (kind == 2) gains[band] = add(gains[band], 7000);
+            if (kind == 3) gains[band] = sub(gains[band], 7000);
+            memcpy(saved_list, st_fx->ind_list_fx, sizeof(saved_list));
+            BEFORE_START
+            put16("y_gain4", gains, MBANDS_GN); put1("brate", rate); put1("coder_type", coder); put1("bwidth", bw);
+            put1("same_buffer", 1);
+            put_indices("in_", st_fx);
+            BEFORE_END
+            EMIT_BEFORE
+            memcpy(gains_q, gains, sizeof(gains_q));
+            mean_ret = __real_gsc_gainQ_fx(st_fx, gains_q, gains_q, rate, coder, bw);
+            arrow();
+            put16("y_gain_q", gains_q, MBANDS_GN); put1("ret", mean_ret);
+            put_indices("", st_fx);
+            end_line();
+            out_end();
+            memcpy(st_fx->ind_list_fx, saved_list, sizeof(saved_list));
+            st_fx->next_ind_fx = saved_next; st_fx->last_ind_fx = saved_last; st_fx->nb_bits_tot_fx = saved_total;
+            finished();
+        }
+    }
     if (record) {
         BEFORE_START
         put16("y_gain4", y_gain4, MBANDS_GN); put1("brate", core_brate); put1("coder_type", coder_type); put1("bwidth", bwidth);
@@ -484,6 +520,44 @@ void __real_FEC_encode_fx(Encoder_State_fx *st_fx, const Word16 *synth, const Wo
 void __wrap_FEC_encode_fx(Encoder_State_fx *st_fx, const Word16 *synth, const Word16 coder_type, Word16 clas, const Word16 *fpit, const Word16 *res, Word16 *last_pulse_pos, const Word16 L_frame, const Word32 total_brate, const Word32 core_brate, const Word16 Q_new, const Word16 shift)
 {
     int record = wanted("fec");
+    if (!strcmp(capture_function, "fec_variants")) {
+        /* the same call at the rates, coder types and classes the FEC side information is sent for,
+         * with the synthesis scaled (the energy index clamps) and other pitches and pulse
+         * positions, on the state as it was */
+        static const Word32 rates[] = {13200, 16400, 24400, 32000};
+        static const Word16 coders[] = {VOICED, GENERIC, TRANSITION};
+        static const Word16 pulses[] = {0, -77, 130, 300, -300, 5};
+        static const Word16 scales[] = {1, 64, 0};
+        for (int variant = 0; variant < 8; variant++) {
+            Indice_fx saved_list[MAX_NUM_INDICES];
+            Word16 saved_next = st_fx->next_ind_fx, saved_last = st_fx->last_ind_fx, saved_total = st_fx->nb_bits_tot_fx;
+            Word16 scaled[L_FRAME16k], pitches[5], pos, class_ = (Word16)(next_random() % 7), scale = scales[next_random() % 3];
+            Word32 rate = rates[next_random() % 4];
+            Word16 coder = coders[next_random() % 3];
+            if (!wanted("fec_variants")) continue;
+            for (int i = 0; i < L_frame; i++)
+                scaled[i] = scale == 0 ? (Word16)(synth[i] / 64) : (Word16)(L_shl(synth[i], 0) * scale > 32767 ? 32767 : (L_shl(synth[i], 0) * scale < -32768 ? -32768 : synth[i] * scale));
+            for (int i = 0; i < 5; i++) pitches[i] = (Word16)(random_range(PIT_MIN, 289) << 6);
+            pos = pulses[next_random() % 6];
+            memcpy(saved_list, st_fx->ind_list_fx, sizeof(saved_list));
+            BEFORE_START
+            put16("synth", scaled, L_frame); put1("coder_type", coder); put1("clas", class_); put16("fpit", pitches, L_frame / L_SUBFR);
+            put16("res", res, L_frame); put1("last_pulse_pos", pos); put1("l_frame", L_frame);
+            put1("total_brate", rate); put1("core_brate", rate); put1("q_new", Q_new); put1("shift", shift);
+            put_indices("in_", st_fx);
+            BEFORE_END
+            EMIT_BEFORE
+            __real_FEC_encode_fx(st_fx, scaled, coder, class_, pitches, res, &pos, L_frame, rate, rate, Q_new, shift);
+            arrow();
+            put1("last_pulse_pos", pos);
+            put_indices("", st_fx);
+            end_line();
+            out_end();
+            memcpy(st_fx->ind_list_fx, saved_list, sizeof(saved_list));
+            st_fx->next_ind_fx = saved_next; st_fx->last_ind_fx = saved_last; st_fx->nb_bits_tot_fx = saved_total;
+            finished();
+        }
+    }
     if (record) {
         BEFORE_START
         put16("synth", synth, L_frame); put1("coder_type", coder_type); put1("clas", clas); put16("fpit", fpit, L_frame / L_SUBFR);
