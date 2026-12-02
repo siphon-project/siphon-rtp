@@ -12,8 +12,8 @@ use crate::data_events::{DataEventReceiver, DATA_EVENT_QUEUE_CAPACITY};
 use siphon_rtp_dtls::{DataChannelEvent, DtlsCertificate, DtlsRole};
 use siphon_rtp_proto::{DataChannelCloseReason, RtcpAppStream};
 
-const CALL: &str = "chat-call";
-const LEG: &str = "caller";
+pub(super) const CALL: &str = "chat-call";
+pub(super) const LEG: &str = "caller";
 
 /// A single-leg `answer_local` of a browser offer, with the browser started against the answer.
 async fn local_leg(
@@ -48,26 +48,31 @@ async fn local_leg(
     (browser, answer)
 }
 
-async fn next_data(events: &DataEventReceiver) -> Event {
+pub(super) async fn next_data(events: &DataEventReceiver) -> Event {
     tokio::time::timeout(SHORT, events.recv())
         .await
         .expect("a data channel event in time")
 }
 
-async fn connected(browser: &Browser) {
+pub(super) async fn connected(browser: &Browser) {
     browser
         .expect(|event| matches!(event, DataChannelEvent::Connected))
         .await;
 }
 
-async fn opened(browser: &Browser, label: &'static str) {
+pub(super) async fn opened(browser: &Browser, label: &'static str) {
     browser.order(Order::Open(label));
     browser
         .expect(|event| matches!(event, DataChannelEvent::ChannelOpened { .. }))
         .await;
 }
 
-fn send(label: Option<&str>, stream_id: Option<u16>, binary: bool, payload: &str) -> Command {
+pub(super) fn send(
+    label: Option<&str>,
+    stream_id: Option<u16>,
+    binary: bool,
+    payload: &str,
+) -> Command {
     Command::SendDataChannel {
         call_id: CALL.into(),
         from_tag: LEG.into(),
@@ -78,7 +83,7 @@ fn send(label: Option<&str>, stream_id: Option<u16>, binary: bool, payload: &str
     }
 }
 
-fn error_reason(result: &CmdResult) -> &str {
+pub(super) fn error_reason(result: &CmdResult) -> &str {
     match result {
         CmdResult::Error { reason } => reason,
         other => panic!("expected an error, got {other:?}"),

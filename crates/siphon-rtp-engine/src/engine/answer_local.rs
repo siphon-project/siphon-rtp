@@ -38,13 +38,13 @@ struct LocalLeg<'a> {
 }
 
 /// Where [`Engine::register_single_leg_dtls`] puts the handshake.
-struct SingleLegDtls<'a> {
-    near_rtp: siphon_rtp_datapath::Endpoint,
-    peer: std::net::SocketAddr,
-    accepted_source: SourceFilter,
-    gate_on_ice: bool,
-    peer_fingerprint: &'a sdp::Fingerprint,
-    peer_setup: Option<sdp::Setup>,
+pub(super) struct SingleLegDtls<'a> {
+    pub(super) near_rtp: siphon_rtp_datapath::Endpoint,
+    pub(super) peer: std::net::SocketAddr,
+    pub(super) accepted_source: SourceFilter,
+    pub(super) gate_on_ice: bool,
+    pub(super) peer_fingerprint: &'a sdp::Fingerprint,
+    pub(super) peer_setup: Option<sdp::Setup>,
 }
 
 pub(super) use super::local_call::{LocalCallSpec, LocalPeer};
@@ -102,7 +102,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// announcement / controller-anchored leg (a hold, a resume, an RFC 4028 session refresh), which
     /// a controller answers with another `answer_local` on the same call-id. That is replacement on
     /// fresh ports, the same as a repeated `offer` (see `replace_offered_call`).
-    fn local_call_gate(&self, client: ClientId, call_id: &str) -> Result<bool, Box<CmdResult>> {
+    pub(super) fn local_call_gate(
+        &self,
+        client: ClientId,
+        call_id: &str,
+    ) -> Result<bool, Box<CmdResult>> {
         let Some(existing) = self.calls.get(call_id) else {
             return Ok(false);
         };
@@ -201,7 +205,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// The removal is conditional on the call still being this client's single-leg call, so a
     /// relay that took the id while the replacement's ports were being bound is refused rather
     /// than destroyed. `None` means the call-id is free to register.
-    async fn replace_local_call(
+    pub(super) async fn replace_local_call(
         &self,
         client: ClientId,
         call_id: &str,
@@ -447,7 +451,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Without `--ice-full` the leg is the ice-lite responder's instead. Returns `false` when the
     /// full agent has no credentials to run on, which the callers check before anything is
     /// allocated.
-    fn arm_single_leg_ice(
+    pub(super) fn arm_single_leg_ice(
         &self,
         call_id: &str,
         near_rtp: siphon_rtp_datapath::Endpoint,
@@ -507,40 +511,45 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         dtls: SingleLegDtls<'_>,
         target: crate::dtls_bridge::PipelineTarget,
     ) -> bool {
-        let Some(certificate) = self.dtls_certificate.clone() else {
+        let Some(plan) = self.single_leg_dtls_plan(dtls) else {
             return false;
         };
+        self.dtls_bridge().register_for_pipeline(plan, target);
+        true
+    }
+
+    /// The DTLS plan of a single-leg call's one endpoint, `None` when the engine has no DTLS
+    /// certificate. Shared by the registration of a new association and the renegotiation that keeps
+    /// one (RFC 8842 §5.5).
+    pub(super) fn single_leg_dtls_plan(&self, dtls: SingleLegDtls<'_>) -> Option<DtlsCallPlan> {
+        let certificate = self.dtls_certificate.clone()?;
         // The role matching the `a=setup` the answer advertised (RFC 4145 §4.1, RFC 5763 §5).
         let (_, role): (sdp::Setup, DtlsRole) =
             super::negotiate::answerer_dtls_setup(dtls.peer_setup, None);
-        self.dtls_bridge().register_for_pipeline(
-            DtlsCallPlan {
-                // One muxed endpoint; the "plain" side is unused in pipeline mode (the target owns
-                // egress), so it mirrors the secure one.
-                plain_endpoint: dtls.near_rtp.id,
-                plain_source: dtls.accepted_source,
-                plain_dst: dtls.peer,
-                secure_endpoint: dtls.near_rtp.id,
-                secure_source: dtls.accepted_source,
-                secure_dst: dtls.peer,
-                secure_local: dtls.near_rtp.local_addr,
-                certificate,
-                role,
-                peer_fingerprint: DtlsFingerprint::new(
-                    dtls.peer_fingerprint.hash_function.clone(),
-                    dtls.peer_fingerprint.bytes.clone(),
-                ),
-                // RFC 8445 §12: key the pair ICE chose, but only when an agent is actually running —
-                // otherwise no selection is coming and the handshake would hang.
-                gate_on_ice: dtls.gate_on_ice,
-                // An ice-lite leg keys the source its check validated (RFC 8445 §12.1.1); a full
-                // agent re-points the bridge itself, through `set_ice_selected`.
-                ice_validated: self.lite_validated_source(dtls.near_rtp.id, dtls.gate_on_ice),
-                plain_rtcp: None,
-            },
-            target,
-        );
-        true
+        Some(DtlsCallPlan {
+            // One muxed endpoint; the "plain" side is unused in pipeline mode (the target owns
+            // egress), so it mirrors the secure one.
+            plain_endpoint: dtls.near_rtp.id,
+            plain_source: dtls.accepted_source,
+            plain_dst: dtls.peer,
+            secure_endpoint: dtls.near_rtp.id,
+            secure_source: dtls.accepted_source,
+            secure_dst: dtls.peer,
+            secure_local: dtls.near_rtp.local_addr,
+            certificate,
+            role,
+            peer_fingerprint: DtlsFingerprint::new(
+                dtls.peer_fingerprint.hash_function.clone(),
+                dtls.peer_fingerprint.bytes.clone(),
+            ),
+            // RFC 8445 §12: key the pair ICE chose, but only when an agent is actually running —
+            // otherwise no selection is coming and the handshake would hang.
+            gate_on_ice: dtls.gate_on_ice,
+            // An ice-lite leg keys the source its check validated (RFC 8445 §12.1.1); a full
+            // agent re-points the bridge itself, through `set_ice_selected`.
+            ice_validated: self.lite_validated_source(dtls.near_rtp.id, dtls.gate_on_ice),
+            plain_rtcp: None,
+        })
     }
 
     async fn key_local_pipeline(
@@ -666,6 +675,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         sdp: &str,
         profile: &ProfileFlags,
     ) -> CmdResult {
+        // An offer whose only section is a WebRTC data channel (RFC 8841) has no audio to answer: the
+        // engine terminates the session itself, with no media pipeline behind it.
+        if sdp::is_data_only(sdp) {
+            return self
+                .answer_local_data_only(client, call_id, from_tag, sdp, profile)
+                .await;
+        }
         // A call-id already registered: refuse what this verb must not replace, before anything
         // else, so a refused command has no side effect at all.
         let replacing = match self.local_call_gate(client, call_id) {

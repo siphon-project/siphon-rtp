@@ -52,6 +52,9 @@ mod ng_offer;
 
 pub(crate) use media_started::MEDIA_STARTED_POLL_MS;
 mod data_channel;
+mod data_only;
+mod data_only_offer;
+mod data_only_reoffer;
 mod multi_source;
 mod near_dtls;
 mod offer;
@@ -1093,6 +1096,11 @@ enum PipelineKind {
     /// the controller's view of it — `delete`, the summary, the events, the timeout — survives the
     /// move. Also the kind of a seated leg the controller has taken back out with `conference_leave`.
     Seated,
+    /// A call whose one leg is a WebRTC data channel and nothing else (`answer_local` or
+    /// `offer_local` of an SDP whose only section is `m=application`, RFC 8841). The leg owns a
+    /// transport endpoint, its ICE and the DTLS association SCTP rides on (RFC 8261), and no media
+    /// actor: there is no audio pipeline behind it until a later re-offer adds one.
+    DataOnly,
 }
 
 /// The session engine, generic over a [`Datapath`] backend.

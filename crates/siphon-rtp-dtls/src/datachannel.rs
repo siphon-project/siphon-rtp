@@ -49,8 +49,9 @@ use rtc_datachannel::message::message_channel_open::{
 };
 use rtc_datachannel::message::Message;
 use rtc_sctp::{
-    Association, AssociationHandle, ClientConfig, DatagramEvent, Endpoint, EndpointConfig, Event,
-    Payload, PayloadProtocolIdentifier, ServerConfig, StreamEvent, TransportConfig,
+    max_payload_size_for_mtu, Association, AssociationHandle, ClientConfig, DatagramEvent,
+    Endpoint, EndpointConfig, Event, Payload, PayloadProtocolIdentifier, ServerConfig, StreamEvent,
+    TransportConfig,
 };
 use rtc_shared::marshal::{Marshal, Unmarshal};
 use rtc_shared::TransportProtocol;
@@ -71,6 +72,14 @@ const SCTP_PORT: u16 = 5000;
 /// (RFC 5737), never routed. The DTLS association is the only transport, so there is no real address.
 const LOCAL: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), SCTP_PORT);
 const REMOTE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), SCTP_PORT);
+
+/// The largest SCTP packet the host emits, in octets, so that the DTLS record carrying it stays within
+/// about 1200 octets (a conservative path MTU, as browsers use): RFC 8261 §5 puts each SCTP packet in
+/// one DTLS record, and a record is the SCTP packet plus 13 (header) + 8 (explicit nonce) + 16 (tag)
+/// octets of DTLS 1.2 AES-GCM overhead, 37 in all. 1160 + 37 = 1197. RFC 8261 §5 also forbids relying
+/// on IP fragmentation, and `a=max-message-size` is a separate thing: a larger message is fragmented
+/// into DATA chunks (RFC 9260 §6.9), each packet within this bound.
+pub const SCTP_PACKET_MTU: u32 = 1160;
 
 /// The smallest receive window advertised (RFC 9260 §3.3.2: `a_rwnd` of at least 1500), with room for a
 /// few full packets.
@@ -259,9 +268,35 @@ enum ChannelState {
     Answering { rsn: Option<u32> },
 }
 
+/// What the peer signalled of its end of the SCTP association (RFC 8841 §5.1, §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerSctp {
+    /// The peer's `a=sctp-port`. `0` is the peer closing (or never establishing) the association
+    /// (RFC 8841 §9.3, §10.3): nothing is started and nothing is read. Any other value must be 5000:
+    /// the SCTP stack (`rtc-sctp` 0.21.1) fixes both ports of an association it initiates at 5000,
+    /// so a peer on another port cannot be sent an INIT, and the engine refuses such an offer.
+    pub port: u16,
+    /// The largest message the peer accepts (`a=max-message-size`, RFC 8841 §6): `None` is `0` on the
+    /// wire, a peer that handles messages of any size. An absent attribute is 64 KiB (§6.1), which
+    /// is [`PeerSctp::default`]. A larger message is never sent (§6.1: MUST NOT).
+    pub max_message_size: Option<usize>,
+}
+
+impl Default for PeerSctp {
+    /// A peer on the port every WebRTC endpoint uses (RFC 8831 §6.2) that said nothing of its message
+    /// size.
+    fn default() -> Self {
+        Self {
+            port: SCTP_PORT,
+            max_message_size: Some(MAX_MESSAGE_SIZE),
+        }
+    }
+}
+
 /// One SCTP association and its data channels.
 pub struct DataChannelHost {
     role: DtlsRole,
+    peer: PeerSctp,
     limits: DataChannelLimits,
     endpoint: Endpoint,
     handle: Option<AssociationHandle>,
@@ -285,14 +320,23 @@ impl DataChannelHost {
     /// As [`Self::new`] with explicit `limits`.
     #[must_use]
     pub fn with_limits(role: DtlsRole, limits: DataChannelLimits) -> Self {
+        Self::with_peer(role, limits, PeerSctp::default())
+    }
+
+    /// As [`Self::with_limits`], toward a peer whose SCTP port and message size were signalled.
+    #[must_use]
+    pub fn with_peer(role: DtlsRole, limits: DataChannelLimits, peer: PeerSctp) -> Self {
         let transport = Self::transport(&limits);
+        let mut endpoint_config = EndpointConfig::default();
+        endpoint_config.max_payload_size(max_payload_size_for_mtu(SCTP_PACKET_MTU));
         Self {
             role,
+            peer,
             limits,
             endpoint: Endpoint::new(
                 LOCAL,
                 TransportProtocol::UDP,
-                Arc::new(EndpointConfig::default()),
+                Arc::new(endpoint_config),
                 Some(Arc::new(ServerConfig::new(transport))),
             ),
             handle: None,
@@ -318,6 +362,12 @@ impl DataChannelHost {
             .with_max_receive_buffer_size(window)
     }
 
+    /// The peer's current message-size bound (`a=max-message-size`), changed by a subsequent offer
+    /// that keeps the SCTP association (RFC 8841 §9.3).
+    pub fn set_peer_max_message_size(&mut self, max_message_size: Option<usize>) {
+        self.peer.max_message_size = max_message_size;
+    }
+
     /// The limits this host enforces.
     #[must_use]
     pub fn limits(&self) -> DataChannelLimits {
@@ -330,7 +380,8 @@ impl DataChannelHost {
     /// # Errors
     /// [`DataChannelError::Sctp`] when the SCTP stack cannot start the association.
     pub fn start(&mut self, now: Instant) -> Result<(), DataChannelError> {
-        if self.association.is_some() || self.lost {
+        // RFC 8841 §9.3: a peer port of zero is no association.
+        if self.association.is_some() || self.lost || self.peer.port == 0 {
             return Ok(());
         }
         let (handle, association) = self
@@ -350,7 +401,7 @@ impl DataChannelHost {
     /// [`Self::poll_transmit`] afterwards.
     pub fn handle_packet(&mut self, now: Instant, packet: &[u8]) -> Vec<DataChannelEvent> {
         let mut events = Vec::new();
-        if self.lost {
+        if self.lost || self.peer.port == 0 {
             return events;
         }
         self.note_inbound(packet);
@@ -624,10 +675,17 @@ impl DataChannelHost {
         if !self.is_open(stream_id) {
             return Err(DataChannelError::UnknownChannel(stream_id));
         }
-        if data.len() > self.limits.max_message_size {
+        // RFC 8841 §6.1: never a message past what the peer said it accepts, nor past our own bound.
+        let limit = self
+            .peer
+            .max_message_size
+            .map_or(self.limits.max_message_size, |peer| {
+                peer.min(self.limits.max_message_size)
+            });
+        if data.len() > limit {
             return Err(DataChannelError::TooLarge {
                 length: data.len(),
-                limit: self.limits.max_message_size,
+                limit,
             });
         }
         // RFC 8831 §6.6: SCTP cannot carry an empty user message, so an empty one travels as one
@@ -1113,6 +1171,158 @@ mod tests {
         settle(now, &mut client, &mut server);
         assert!(client.is_connected() && server.is_connected());
         (client, server)
+    }
+
+    /// RFC 8261 §5: every SCTP packet rides one DTLS record, and a record past the path MTU is
+    /// fragmented by IP or dropped. A large message must therefore be fragmented into DATA chunks
+    /// (RFC 9260 §6.9) whose packets, wrapped in DTLS records, stay within about 1200 octets.
+    #[test]
+    fn a_large_message_is_fragmented_into_dtls_records_within_the_path_mtu() {
+        use crate::{DtlsCertificate, DtlsSession};
+        const RECORD_BOUND: usize = 1200;
+        let now = Instant::now();
+        let client_certificate = DtlsCertificate::generate().expect("client certificate");
+        let server_certificate = DtlsCertificate::generate().expect("server certificate");
+        let mut dtls_client = DtlsSession::new(
+            &client_certificate,
+            DtlsRole::Client,
+            server_certificate.fingerprint(),
+            Duration::from_millis(200),
+        )
+        .expect("client session");
+        let mut dtls_server = DtlsSession::new(
+            &server_certificate,
+            DtlsRole::Server,
+            client_certificate.fingerprint(),
+            Duration::from_millis(200),
+        )
+        .expect("server session");
+        dtls_client.start(now).expect("first flight");
+        let mut established = false;
+        for _ in 0..32 {
+            while let Some(record) = dtls_client.poll_transmit() {
+                dtls_server.handle_datagram(now, &record).expect("server");
+            }
+            while let Some(record) = dtls_server.poll_transmit() {
+                dtls_client.handle_datagram(now, &record).expect("client");
+            }
+            if dtls_client.is_keyed() && dtls_server.is_keyed() {
+                established = true;
+                break;
+            }
+        }
+        assert!(established, "the DTLS handshake completed");
+
+        let mut client = DataChannelHost::new(DtlsRole::Client);
+        let mut server = DataChannelHost::new(DtlsRole::Server);
+        client.start(now).expect("client starts");
+        let mut largest_record = 0usize;
+        let mut received = Vec::new();
+        let message = Bytes::from(
+            (0..40_000u32)
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<_>>(),
+        );
+        let mut sent = false;
+        for _ in 0..400 {
+            // Client to server: SCTP packets become DTLS records, which the server unwraps.
+            while let Some(packet) = client.poll_transmit(now) {
+                dtls_client
+                    .write_application_data(now, &packet)
+                    .expect("client writes");
+            }
+            while let Some(record) = dtls_client.poll_transmit() {
+                largest_record = largest_record.max(record.len());
+                for event in dtls_server.handle_datagram(now, &record).expect("server") {
+                    if let crate::DtlsEvent::ApplicationData(data) = event {
+                        for event in server.handle_packet(now, &data) {
+                            if let DataChannelEvent::Message { data, .. } = event {
+                                received.push(data);
+                            }
+                        }
+                    }
+                }
+            }
+            // Server to client likewise, which also acknowledges the data.
+            while let Some(packet) = server.poll_transmit(now) {
+                dtls_server
+                    .write_application_data(now, &packet)
+                    .expect("server writes");
+            }
+            while let Some(record) = dtls_server.poll_transmit() {
+                largest_record = largest_record.max(record.len());
+                for event in dtls_client.handle_datagram(now, &record).expect("client") {
+                    if let crate::DtlsEvent::ApplicationData(data) = event {
+                        client.handle_packet(now, &data);
+                    }
+                }
+            }
+            if !sent && client.is_connected() && server.is_connected() {
+                client.open_channel(now, "bulk").expect("opens");
+                sent = true;
+            } else if sent && client.is_open(0) && received.is_empty() {
+                client.send(now, 0, true, &message).expect("sends");
+            }
+            if !received.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(received, vec![message], "the message arrived whole");
+        assert!(
+            largest_record > 1000,
+            "the message really was fragmented into full-size records, not sent small ({largest_record})"
+        );
+        assert!(
+            largest_record <= RECORD_BOUND,
+            "a DTLS record carrying SCTP is {largest_record} octets, past the {RECORD_BOUND} bound"
+        );
+    }
+
+    #[test]
+    fn a_peer_port_of_zero_starts_nothing_and_reads_nothing() {
+        let now = Instant::now();
+        let mut closed = DataChannelHost::with_peer(
+            DtlsRole::Client,
+            DataChannelLimits::default(),
+            PeerSctp {
+                port: 0,
+                ..PeerSctp::default()
+            },
+        );
+        closed.start(now).expect("a no-op");
+        assert!(closed.poll_transmit(now).is_none(), "no INIT toward port 0");
+        assert!(closed.handle_packet(now, &[0u8; 32]).is_empty());
+    }
+
+    /// RFC 8841 §6.1: an SCTP endpoint MUST NOT send a message larger than the peer's maximum.
+    #[test]
+    fn a_message_over_the_peers_max_message_size_is_refused_and_zero_means_no_peer_bound() {
+        let now = Instant::now();
+        let peer = |max_message_size| PeerSctp {
+            max_message_size,
+            ..PeerSctp::default()
+        };
+        let mut client = DataChannelHost::with_peer(
+            DtlsRole::Client,
+            DataChannelLimits::default(),
+            peer(Some(1024)),
+        );
+        let mut server = DataChannelHost::new(DtlsRole::Server);
+        client.start(now).expect("starts");
+        settle(now, &mut client, &mut server);
+        client.open_channel(now, "chat").expect("opens");
+        settle(now, &mut client, &mut server);
+        assert!(matches!(
+            client.send(now, 0, true, &Bytes::from(vec![0u8; 1025])),
+            Err(DataChannelError::TooLarge { limit: 1024, .. })
+        ));
+        assert!(client
+            .send(now, 0, true, &Bytes::from(vec![0u8; 1024]))
+            .is_ok());
+        client.set_peer_max_message_size(None);
+        assert!(client
+            .send(now, 0, true, &Bytes::from(vec![0u8; 5000]))
+            .is_ok());
     }
 
     #[test]

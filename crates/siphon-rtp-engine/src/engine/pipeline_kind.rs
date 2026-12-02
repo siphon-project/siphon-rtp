@@ -43,6 +43,10 @@ impl PipelineKind {
                 "the call's leg is seated in a conference room, whose mixer state the snapshot \
                  record does not carry",
             ),
+            Self::DataOnly => Some(
+                "a data-only call's SCTP association and DTLS keys live in the handshake, not in \
+                 the SDP, so an established association cannot move to a standby",
+            ),
         }
     }
 

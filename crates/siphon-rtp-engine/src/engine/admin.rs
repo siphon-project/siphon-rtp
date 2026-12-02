@@ -241,6 +241,11 @@ fn build_features() -> Vec<String> {
         // of its own that is never shed, and `send_data_channel` / `open_data_channel` drive it. A
         // controller gates application signalling over a data channel on this entry.
         "data_channels".to_string(),
+        // `answer_local` of an offer whose only section is a WebRTC data channel (RFC 8841) and an
+        // `offer_local` whose profile asks for `UDP/DTLS/SCTP` serve a call with data channels and no
+        // media; the call's `reoffer` keeps the association across an ICE restart. A controller gates
+        // an app that signals over data channels before it adds audio on this entry.
+        "data_only_calls".to_string(),
         // `forward_offer` with a `transport_protocol` of `UDP/TLS/RTP/SAVPF` offers a browser a seat:
         // a WebRTC offer (DTLS-SRTP, ICE-lite, and the `mcptt-floor` data channel when the profile
         // carries `floor_fmtp`), which `forward_answer` seats on the browser's answer. A controller

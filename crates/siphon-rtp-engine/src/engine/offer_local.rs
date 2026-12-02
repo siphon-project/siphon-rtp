@@ -56,33 +56,36 @@ pub(super) enum OfferedKeying {
 /// The ICE identity the engine offered.
 #[derive(Debug, Clone)]
 pub(super) struct OfferedIce {
-    credentials: IceCredentials,
-    candidates: Vec<siphon_rtp_ice::Candidate>,
+    pub(super) credentials: IceCredentials,
+    pub(super) candidates: Vec<siphon_rtp_ice::Candidate>,
 }
 
 /// What an `offer_local` call keeps until the caller's answer completes it.
 #[derive(Debug, Clone)]
 pub(super) struct PendingLocalOffer {
     /// The offer the controller put in its 2xx, returned unchanged by the completing `answer`.
-    offer_sdp: String,
+    pub(super) offer_sdp: String,
     /// The profile the offer was made under: the codec policy, security, `ws_uri` and the rest.
-    profile: ProfileFlags,
+    pub(super) profile: ProfileFlags,
     /// The audio formats the offer listed, in its order.
-    offered: Vec<CodecSpec>,
+    pub(super) offered: Vec<CodecSpec>,
     /// The telephone-event formats the offer listed.
-    events: Vec<TelephoneEvent>,
-    keying: OfferedKeying,
-    ice: Option<OfferedIce>,
+    pub(super) events: Vec<TelephoneEvent>,
+    pub(super) keying: OfferedKeying,
+    pub(super) ice: Option<OfferedIce>,
     /// How the offer treated RTCP multiplexing (RFC 5761 §5.1.1, RFC 8858).
-    mux: MuxPosture,
+    pub(super) mux: MuxPosture,
+    /// Set when the offer is a data-only one (RFC 8841, [`super::data_only_offer`]): the `a=tls-id`
+    /// the engine offered. Such an offer lists no audio, so the answer completes it there.
+    pub(super) data_only_tls_id: Option<String>,
     /// Which offer this is: the call-id can be deleted and offered again between the validation of
     /// an answer and its consumption, and only the offer the answer was validated against may
     /// consume it.
-    generation: u64,
+    pub(super) generation: u64,
 }
 
 /// The refusal of an answer whose offer is gone.
-const SUPERSEDED: &str =
+pub(super) const SUPERSEDED: &str =
     "offer-local-superseded: the offer this answer was checked against is gone \
     (the call was deleted or offered again meanwhile); the answer completes nothing";
 
@@ -98,7 +101,7 @@ pub(super) struct Completion<'a> {
 
 impl Completion<'_> {
     /// Whether `call` is still the call this completion consumed the offer of.
-    fn is_current(&self, call: &Call) -> bool {
+    pub(super) fn is_current(&self, call: &Call) -> bool {
         call.admits(self.client, self.call_id)
             && call.from_tag == self.from_tag
             && matches!(
@@ -110,7 +113,7 @@ impl Completion<'_> {
 
 /// How an offer treats RTCP multiplexing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MuxPosture {
+pub(super) enum MuxPosture {
     /// Separate RTCP on its own port (RFC 3605 `a=rtcp`).
     Separate,
     /// `a=rtcp-mux` with the separate port still advertised (RFC 5761 §5.1.1): an answer that
@@ -122,7 +125,8 @@ enum MuxPosture {
 }
 
 /// The next offer's [`PendingLocalOffer::generation`].
-static OFFER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub(super) static OFFER_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
 
 /// What the engine receives on an answered `offer_local` call, as it offered it: the caller sends
 /// to the payload types of the **offer**, and the engine sends to the payload types of the
@@ -278,7 +282,7 @@ fn offerable_local_codecs(profile: &ProfileFlags) -> Vec<CodecSpec> {
 /// RFC 5763 §5 / RFC 4145 §4.1: whether `answered` is an `a=setup` an answer to an offer of `offered`
 /// may carry. An `actpass` offer takes `active` or `passive`; an offer that pinned a role takes the
 /// complementary one.
-fn setup_answers(offered: sdp::Setup, answered: sdp::Setup) -> bool {
+pub(super) fn setup_answers(offered: sdp::Setup, answered: sdp::Setup) -> bool {
     use sdp::Setup::{Active, Actpass, Holdconn, Passive};
     match (offered, answered) {
         (Actpass, Active | Passive) | (Active, Passive) | (Passive, Active) => true,
@@ -318,7 +322,7 @@ fn match_offered_format(answered: CodecSpec, offered: &[CodecSpec]) -> Option<(C
 }
 
 /// A refusal of an answer: a stable token a controller can branch on, then the reason.
-fn answer_refusal(token: &str, reason: &str) -> String {
+pub(super) fn answer_refusal(token: &str, reason: &str) -> String {
     format!("answer: {token}: {reason}")
 }
 
@@ -488,6 +492,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         from_tag: String,
         profile: &ProfileFlags,
     ) -> CmdResult {
+        // A profile that asks for `UDP/DTLS/SCTP` offers a data channel and no audio (RFC 8841).
+        if super::data_only_offer::asks_for_data_only(profile) {
+            return self
+                .offer_local_data_only(client, call_id, from_tag, profile)
+                .await;
+        }
         // A call-id already registered is never replaced: the call it names may be live media, and a
         // delayed-offer re-INVITE on it is not served (delete the call, then offer again).
         match self.calls.get(call_id) {
@@ -662,6 +672,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             keying,
             ice,
             mux: shape.mux,
+            data_only_tls_id: None,
             generation: OFFER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })));
         // Registered only if no other command took the call-id while the leg was being bound.
@@ -813,6 +824,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }
             }
         };
+        if pending.data_only_tls_id.is_some() {
+            return Some(
+                self.complete_data_only_offer(
+                    (client, call_id, from_tag),
+                    to_tag,
+                    (answer, answer_profile),
+                    pending,
+                )
+                .await,
+            );
+        }
         let info = match sdp::parse(answer) {
             Ok(info) => info,
             Err(error) => {
@@ -1288,6 +1310,7 @@ mod tests {
             } else {
                 MuxPosture::Separate
             },
+            data_only_tls_id: None,
             generation: 0,
         }
     }

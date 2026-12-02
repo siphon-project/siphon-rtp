@@ -183,6 +183,36 @@ that needs the decoded audio (a codec change, recording, noise suppression, echo
 cancellation or beep detection). An offer without `a=fingerprint` is refused
 with `secure-offerer-unkeyable`, and its ports are freed.
 
+## A data-only leg (a data channel and no audio)
+
+An app that signals over WebRTC data channels and adds audio only for a call offers a session whose
+one section is `m=application <port> UDP/DTLS/SCTP webrtc-datachannel` (RFC 8841). Hand it to
+`answer_local`: the engine answers with its own ICE, fingerprint and the `a=setup` that completes the
+offerer's, `a=sctp-port:5000`, `a=max-message-size` and a bundle of the one mid. The call has no media
+actor; the channels the app opens are `data_channel_*` events, and `send_data_channel` and
+`open_data_channel` write to them (see [Data channels](../control/json.md#data-channels)).
+
+```json
+{"id": 1, "command": "answer_local", "call_id": "app-1", "from_tag": "a7c31f", "sdp": "v=0\r\n...m=application 54321 UDP/DTLS/SCTP webrtc-datachannel\r\n...", "profile": {}}
+```
+
+```text
+# the log shows how the handshake ended:
+# INFO DTLS-SRTP handshake complete; leg keyed          (the peer negotiated use_srtp)
+# INFO dtls-association-unkeyed: the peer negotiated no use_srtp; ...
+```
+
+A browser negotiates `use_srtp` on a data-only connection (headless Chrome 158 does, with
+`SRTP_AES128_CM_HMAC_SHA1_80`), so its association is keyed and audio can join it later. An endpoint
+that offers none gets an unkeyed association, which carries data channels exactly the same and cannot
+have audio added.
+
+The app's ICE restart (`restartIce()`, new `a=ice-ufrag` / `a=ice-pwd`) is a `reoffer` on the call: the
+answer carries fresh credentials and the same fingerprint, and the association and its channels carry
+on. A new certificate is a new association and closes every channel (`association_lost`). To have the
+engine make the offer instead, `offer_local` with `transport_protocol: "UDP/DTLS/SCTP"`, then `answer`.
+The exact lines and refusals are in [Data-only calls](../control/json.md#data-only-calls).
+
 ## ICE: what ICE-lite means here
 
 If the peer's SDP carries ICE (`a=ice-ufrag`), the engine mints fresh short-term

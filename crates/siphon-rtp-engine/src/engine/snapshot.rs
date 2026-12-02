@@ -186,10 +186,10 @@ pub(super) fn pipeline_snapshot(pipeline: PipelineKind) -> crate::ha::PipelineSn
         PipelineKind::SrtpOffererMedia => PipelineSnapshot::SrtpOffererMedia,
         PipelineKind::Media => PipelineSnapshot::Media,
         PipelineKind::SrtpMedia => PipelineSnapshot::SrtpMedia,
-        // Never reached for a seated leg: it is a call with no far leg, so `to_snapshot` returns
+        // Never reached for a seated or data-only leg: it is a call with no far leg, so `to_snapshot` returns
         // `None` before mapping the kind, and `checkpoint` refuses it by name. Filed with the
         // takeover, the other kind that has no far party, so it cannot pass for a two-party relay.
-        PipelineKind::Ws | PipelineKind::Seated => PipelineSnapshot::Ws,
+        PipelineKind::Ws | PipelineKind::Seated | PipelineKind::DataOnly => PipelineSnapshot::Ws,
         // A terminated DTLS offerer is a DTLS call too, and restore refuses the DTLS kind: an
         // established DTLS association cannot move to a standby.
         PipelineKind::Dtls

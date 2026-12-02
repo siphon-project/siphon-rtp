@@ -302,6 +302,51 @@ fn sdp_rewrite(criterion: &mut Criterion) {
         });
     });
 
+    // A data-only session (RFC 8841): parsing the app's offer and writing the engine's answer, once
+    // each per call (and per ICE restart).
+    let data_only_offer = concat!(
+        "v=0\r\no=- 8392038471029384756 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+        "a=group:BUNDLE 0\r\nm=application 54321 UDP/DTLS/SCTP webrtc-datachannel\r\n",
+        "c=IN IP4 192.0.2.10\r\n",
+        "a=candidate:1 1 udp 2113937151 192.0.2.10 54321 typ host generation 0\r\n",
+        "a=ice-ufrag:Vq7f\r\na=ice-pwd:b3p9mKxw2TnYcQ8dLhJrZs4e\r\n",
+        "a=ice-options:trickle renomination\r\n",
+        "a=fingerprint:sha-256 0A:1B:2C:3D:4E:5F:60:71:82:93:A4:B5:C6:D7:E8:F9:",
+        "0A:1B:2C:3D:4E:5F:60:71:82:93:A4:B5:C6:D7:E8:F9\r\n",
+        "a=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n",
+    );
+    group.bench_function("parses_a_data_only_offer", |bencher| {
+        bencher.iter(|| sdp::parse_data_only(black_box(data_only_offer)));
+    });
+    let engine_fingerprint = sdp::Fingerprint {
+        hash_function: "sha-256".to_string(),
+        bytes: (0..32).collect(),
+    };
+    let candidates = host_candidates();
+    group.bench_function("writes_a_data_only_answer", |bencher| {
+        bencher.iter(|| {
+            sdp::data_only_description(&sdp::DataOnlyDescription {
+                session_id: 4242,
+                session_version: 1,
+                advertised: "198.51.100.5".parse().unwrap(),
+                port: 30000,
+                mid: Some("0"),
+                bundle: true,
+                sctp_port: 5000,
+                ice: Some(IceAdvertisement {
+                    lite: true,
+                    ufrag: "Ek3d",
+                    pwd: "Zq9wL2mXc7VtBn4HsRy8Jf5a",
+                    candidates: black_box(&candidates),
+                }),
+                fingerprint: black_box(&engine_fingerprint),
+                setup: sdp::Setup::Active,
+                tls_id: None,
+                max_message_size: 65_536,
+            })
+        });
+    });
+
     group.finish();
 }
 

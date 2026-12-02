@@ -29,7 +29,10 @@ use siphon_rtp_dtls::{DtlsCertificate, DtlsRole, Fingerprint};
 use siphon_rtp_srtp::leg::{PacketKind, SecureLeg};
 use tokio::task::JoinHandle;
 
-use crate::dtls_session::{announce, spawn_session, DriverPlan, KeySignal, SessionOutcome};
+pub use crate::dtls_session::AssociationKeying;
+use crate::dtls_session::{
+    announce, spawn_session, DriverPlan, KeySignal, KeyingState, SessionOutcome,
+};
 use crate::egress_track::EgressTrack;
 use crate::floor_channel::FloorChannelPlan;
 use crate::ingress::RefusalLog;
@@ -353,6 +356,8 @@ pub struct DtlsBridge<D: Datapath> {
     /// renegotiation, which rebuilds that actor, can re-key it with the same leg. Shared with the
     /// handshake task that fills it.
     pipeline_keys: Arc<DashMap<EndpointId, Arc<Mutex<SecureLeg>>>>,
+    /// Per data-only secure endpoint, how its handshake ended ([`Self::association_keying`]).
+    keying: DashMap<EndpointId, Arc<KeyingState>>,
     /// Per secure endpoint, the WebRTC data channel (MCPTT floor) its association carries, when the
     /// leg negotiated one. Set before the leg is registered, handed to every driver spawned for the
     /// endpoint, and forgotten with the endpoint ([`Self::deregister`]).
@@ -403,6 +408,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             destinations: DashMap::new(),
             associations: DashMap::new(),
             pipeline_keys: Arc::new(DashMap::new()),
+            keying: DashMap::new(),
             floor_channels: DashMap::new(),
             scratch: ScratchPool::default(),
             key_signal: Arc::new(tokio::sync::watch::Sender::new(0)),
@@ -416,6 +422,20 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         self.floor_channels.insert(secure_endpoint, plan);
     }
 
+    /// Record what the peer signalled of its SCTP end (RFC 8841 §5.1, §6) for the driver the next
+    /// registration on `secure_endpoint` spawns. Returns the previous value, `None` when the
+    /// endpoint has no channel plan. A running driver is told through its handle
+    /// ([`crate::floor_channel::FloorChannelHandle::set_peer`]).
+    pub fn set_channel_peer(
+        &self,
+        secure_endpoint: EndpointId,
+        peer: siphon_rtp_dtls::PeerSctp,
+    ) -> Option<siphon_rtp_dtls::PeerSctp> {
+        self.floor_channels
+            .get_mut(&secure_endpoint)
+            .map(|mut plan| plan.replace_peer(peer))
+    }
+
     /// Abort and forget the session currently owning `secure_endpoint` — the displaced half of a
     /// re-registration, and part of teardown. Dropping the [`JoinHandle`] alone only *detaches* the
     /// driver: it would keep pumping the old association against the same endpoint, unreachable and
@@ -427,6 +447,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         self.follow(secure_endpoint, None, None);
         self.associations.remove(&secure_endpoint);
         self.pipeline_keys.remove(&secure_endpoint);
+        self.keying.remove(&secure_endpoint);
     }
 
     /// Follow `validated` into `secure_endpoint`'s DTLS destination, replacing whatever followed it
@@ -635,6 +656,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 .floor_channels
                 .get(&plan.secure_endpoint)
                 .map(|channel| channel.clone()),
+            keying: None,
         });
 
         // A new association can come with a different plain RTCP layout: drop the flow on a port the
@@ -764,10 +786,33 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 role: plan.role,
             },
         );
-        let initial = (!plan.gate_on_ice).then_some(plan.secure_dst);
+        // A leg gated on ICE learns its destination from the selection, which a full agent reports
+        // once (RFC 8445 §12) and a lite responder's watcher replays: a replacement association on
+        // the same endpoint must start from the pair the displaced one was using (RFC 8445 §9.3: a
+        // new DTLS association does not restart ICE), or it would wait for a selection that never
+        // comes again.
+        let carried = plan
+            .gate_on_ice
+            .then(|| {
+                self.destinations
+                    .get(&plan.secure_endpoint)
+                    .and_then(|destination| *destination.borrow())
+            })
+            .flatten();
+        let initial = if plan.gate_on_ice {
+            carried
+        } else {
+            Some(plan.secure_dst)
+        };
         let destination: SecureDestination = Arc::new(tokio::sync::watch::Sender::new(initial));
         let (dtls_in, inbound) = flume::bounded(INBOUND_CAPACITY);
         let keyed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // A data-only leg may end its handshake with no keys and says which way it ended.
+        let keying = matches!(target, PipelineTarget::DataOnly).then(|| {
+            let state = Arc::new(KeyingState::default());
+            self.keying.insert(plan.secure_endpoint, state.clone());
+            state
+        });
 
         let session = spawn_session(DriverPlan {
             datapath: self.datapath.clone(),
@@ -788,6 +833,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 .floor_channels
                 .get(&plan.secure_endpoint)
                 .map(|channel| channel.clone()),
+            keying,
         });
 
         self.flows.insert(
@@ -971,6 +1017,14 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     #[must_use]
     pub fn session_count(&self) -> usize {
         self.sessions.len()
+    }
+
+    /// How the handshake of the data-only leg on `endpoint` ended, `None` for an endpoint that is not
+    /// one. A leg that ended [`AssociationKeying::Unkeyed`] cannot have audio added to it
+    /// (RFC 5764 §4.2); drains with the legs, like [`Self::session_count`].
+    #[must_use]
+    pub fn association_keying(&self, endpoint: EndpointId) -> Option<AssociationKeying> {
+        self.keying.get(&endpoint).map(|state| state.get())
     }
 
     /// Legs holding a data channel plan; drains to zero with the legs, like [`Self::session_count`].

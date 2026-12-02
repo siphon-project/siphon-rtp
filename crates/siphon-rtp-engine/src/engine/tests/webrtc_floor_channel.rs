@@ -38,7 +38,7 @@ pub(super) fn engine_with_dispatcher() -> Engine<UdpLoopbackDatapath> {
     engine
 }
 
-fn fingerprint_line(certificate: &DtlsCertificate) -> String {
+pub(super) fn fingerprint_line(certificate: &DtlsCertificate) -> String {
     let fingerprint = certificate.fingerprint();
     let hex = fingerprint
         .bytes
@@ -109,6 +109,12 @@ pub(super) enum Order {
     Numbered(usize),
     /// Close the current channel (RFC 8831 §6.7).
     Close,
+    /// Send a datagram of the peer's own through its socket (an ICE check, say), so that the socket
+    /// has one reader and one writer.
+    Raw(Vec<u8>, SocketAddr),
+    /// Drop the SCTP association and wait for the engine's INIT, as a peer does after the SDP closed
+    /// the association and opened another (RFC 8841 §9.3). The DTLS association is untouched.
+    ResetSctp,
 }
 
 /// The in-process browser: DTLS + SCTP + DCEP over `socket`, driven by [`Order`]s, reporting what the
@@ -119,6 +125,16 @@ pub(super) struct Browser {
     task: tokio::task::JoinHandle<()>,
 }
 
+/// What a [`Browser`] does besides a plain DTLS-SRTP handshake.
+#[derive(Default)]
+pub(super) struct BrowserOptions {
+    /// Offer no `use_srtp` (RFC 5764 §4.1.1 makes it optional): the association is keyless.
+    pub(super) keyless: bool,
+    /// Where datagrams that are not DTLS (STUN, RFC 7983 §7) are handed, with the address they came
+    /// from, so a test can run an ICE agent over the browser's one socket.
+    pub(super) stun: Option<flume::Sender<(SocketAddr, Vec<u8>)>>,
+}
+
 impl Browser {
     pub(super) fn start(
         socket: Arc<UdpSocket>,
@@ -127,6 +143,20 @@ impl Browser {
         engine_fingerprint: &sdp::Fingerprint,
         role: DtlsRole,
     ) -> Self {
+        Self::start_with(
+            socket,
+            engine,
+            (certificate, engine_fingerprint, role),
+            BrowserOptions::default(),
+        )
+    }
+
+    pub(super) fn start_with(
+        socket: Arc<UdpSocket>,
+        engine: SocketAddr,
+        (certificate, engine_fingerprint, role): (DtlsCertificate, &sdp::Fingerprint, DtlsRole),
+        options: BrowserOptions,
+    ) -> Self {
         let expected = siphon_rtp_dtls::Fingerprint::new(
             engine_fingerprint.hash_function.clone(),
             engine_fingerprint.bytes.clone(),
@@ -134,9 +164,13 @@ impl Browser {
         let (orders, order_queue) = flume::unbounded();
         let (event_sink, events) = flume::unbounded();
         let task = tokio::spawn(async move {
-            let mut session =
-                DtlsSession::new(&certificate, role, expected, Duration::from_millis(200))
-                    .expect("browser session");
+            let interval = Duration::from_millis(200);
+            let mut session = if options.keyless {
+                DtlsSession::without_srtp(&certificate, role, expected, interval)
+            } else {
+                DtlsSession::new(&certificate, role, expected, interval)
+            }
+            .expect("browser session");
             let mut host = DataChannelHost::new(role);
             let mut stream = 0u16;
             session.start(Instant::now()).expect("first flight");
@@ -163,9 +197,12 @@ impl Browser {
                 });
                 tokio::select! {
                     received = socket.recv_from(&mut buffer) => {
-                        let Ok((length, _)) = received else { return };
+                        let Ok((length, from)) = received else { return };
                         // RFC 7983 §7: a DTLS record.
                         if !(20..=63).contains(&buffer[0]) {
+                            if let Some(stun) = &options.stun {
+                                let _ = stun.send((from, buffer[..length].to_vec()));
+                            }
                             continue;
                         }
                         let Ok(events) = session.handle_datagram(Instant::now(), &buffer[..length]) else {
@@ -209,6 +246,12 @@ impl Browser {
                             }
                             Order::Close => {
                                 host.close_channel(now, stream).expect("close channel");
+                            }
+                            Order::ResetSctp => {
+                                host = DataChannelHost::new(role);
+                            }
+                            Order::Raw(datagram, to) => {
+                                socket.send_to(&datagram, to).await.expect("raw send");
                             }
                         }
                     }

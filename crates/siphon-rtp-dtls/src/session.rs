@@ -126,6 +126,26 @@ impl DtlsSession {
         )
     }
 
+    /// A peer that offers **no** `use_srtp` (RFC 5764 §4.1.1 makes the extension optional) and so
+    /// negotiates a keyless association, as an endpoint that carries only data channels may. The
+    /// engine itself always offers `use_srtp`; this is the other side of that, so a data-only leg
+    /// can be proven against a peer that does not.
+    pub fn without_srtp(
+        certificate: &DtlsCertificate,
+        role: DtlsRole,
+        expected_peer_fingerprint: Fingerprint,
+        retransmit_interval: Duration,
+    ) -> Result<Self, DtlsError> {
+        Self::with_profiles(
+            certificate,
+            role,
+            expected_peer_fingerprint,
+            retransmit_interval,
+            &[],
+            KeyingPolicy::Optional,
+        )
+    }
+
     /// The constructor behind both, taking the `use_srtp` profiles to offer; empty offers none.
     fn with_profiles(
         certificate: &DtlsCertificate,
