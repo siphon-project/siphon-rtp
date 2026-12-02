@@ -1139,6 +1139,8 @@ pub fn qlsf_arsn_tcvq_dec_16k(y: &mut [i16], indice: &[i16], n_bits: i16) -> i16
 
 mod lpc_conv;
 pub use lpc_conv::{a2rc, compute_poly_product, lsp2lpc, lsp_convolve, poscos, space_lsfs};
+mod lsp_search;
+pub use lsp_search::{calc_weight, lpc2lsp, lsp_weights, polynomial_eval, root_search};
 mod isp_conv;
 mod syn_mem;
 pub use isp_conv::{
