@@ -8,24 +8,43 @@
     clippy::needless_late_init
 )] // the loops and initialisations mirror the reference's
 
-use crate::evs::basop::mpy_32_16_1;
+use crate::evs::basop::{mpy_32_16_1, mpy_32_32_r};
 use crate::evs::cnst::{
-    ACELP_13K20, ACELP_8K00, AMR_WB_CORE, FB, MSBUFLEN, MSNUMSUBFR, NB, NB_BANDS,
-    PREEMPH_COMPENSATION_EXP, SWB, TOTALNOISE_HIST_SIZE, WB,
+    ACELP_13K20, ACELP_8K00, ACELP_CORE, ALDO_WINDOW, AMR_WB_CORE, FB, FRAME_NO_DATA, FULL_OVERLAP,
+    IND_ACELP_16KHZ, IND_ENERGY, IND_LSF, IND_SID_TYPE, LD_DATA_SCALE, L_EXC_MEM, L_FRAME16K, M,
+    MBEST_MAX, MODE1, MODE2, MSBUFLEN, MSNUMSUBFR, M_MAX, NB, NB_BANDS, NB_LAST_BAND_SCALE,
+    NSTAGES_MAX, N_GAIN_MAX, N_GAIN_MIN, N_ZERO_MDCT_NS, PREEMPH_COMPENSATION_EXP, SID_2K40, SWB,
+    SWB_13K2_LAST_BAND_SCALE, TCX_IMDCT_HEADROOM, TOTALNOISE_HIST_SIZE, WB, WORD32_BITS,
 };
-use crate::evs::com::basop_util::{get_scale_factor32, idiv1616_u};
+use crate::evs::com::basop_util::{
+    basop_util_inv_log2, basop_util_log2, basop_util_norm_s_bands2shift,
+    get_norm_reciprocal_word16, get_scale_factor32, idiv1616_u, limit_scale32,
+};
+use crate::evs::com::bitstream::{push_indice, push_next_indice};
 use crate::evs::com::fd_cng_com::{
-    bandcombinepow, compress_range, create_fd_cng_com, delete_fd_cng_com, expand_range,
-    init_fd_cng_com, init_partitions, minimum_statistics,
+    apply_scale, bandcombinepow, compress_range, create_fd_cng_com, delete_fd_cng_com,
+    expand_range, fd_cng_acelp_overlap, fd_cng_fft_noise, fd_cng_lp_ener_update, init_fd_cng_com,
+    init_partitions, lpc_from_spectrum, minimum_statistics, msvq_decoder, scalebands,
+    synthesis_stft, StftOverlap, StftSpectrum,
 };
+use crate::evs::com::lsf_tools::e_lpc_f_lsp_a_conversion;
 use crate::evs::com::rom_basop_util::basop_get_tables;
-use crate::evs::com::tools::{set16, set32};
-use crate::evs::enc::state::{EncoderState, FdCngEnc};
-use crate::evs::rom::{
-    FDCNGSETUP_NB, FDCNGSETUP_SWB1, FDCNGSETUP_SWB2, FDCNGSETUP_WB1, FDCNGSETUP_WB2,
-    FDCNGSETUP_WB3, PREEMPHCOMPENSATION, SIDPARTS_ENCODER_NOISE_EST,
+use crate::evs::com::tcx_utils::{
+    tcx_windowing_synthesis_current_frame, tcx_windowing_synthesis_past_frame,
 };
-use crate::itu::basic_ops::{add, extract_l, l_add, l_shr, shr, sub};
+use crate::evs::com::tools::{set16, set32};
+use crate::evs::dec::state::FdCngCom;
+use crate::evs::enc::state::{EncoderState, FdCngEnc};
+use crate::evs::macros::ns2sa;
+use crate::evs::rom::{
+    BITS_37BITS, CDK_37BITS, FDCNGSETUP_NB, FDCNGSETUP_SWB1, FDCNGSETUP_SWB2, FDCNGSETUP_WB1,
+    FDCNGSETUP_WB2, FDCNGSETUP_WB3, LEVELS_37BITS, MAXC_37BITS, MAXN_37BITS, PREEMPHCOMPENSATION,
+    SIDPARTS_ENCODER_NOISE_EST, STAGES_37BITS,
+};
+use crate::itu::basic_ops::{
+    abs_s, add, extract_h, extract_l, l_add, l_deposit_h, l_deposit_l, l_mac, l_mult, l_shl, l_shr,
+    l_sub, shl, shr, shr_r, sub,
+};
 
 /// `NPART`: the number of partitions of the noise estimator.
 const NPART: i16 = 24;
@@ -402,6 +421,609 @@ pub fn perform_noise_estimation_enc(
     );
 }
 
+/// `AdjustFirstSID`: at the beginning of each CNG phase (the first hangover frame, `cnt_sid` 1 after
+/// an active frame) seed the noise estimator `msNoiseEst` from the periodogram of the hangover
+/// frame, smoothed with the estimate of the last CNG phase (`msNoiseEst_old`) by a weight that
+/// falls with the number of active frames before it; in every frame count the active frames in a
+/// row or, in a SID or no-data frame, store the noise estimate for the next phase.
+///
+/// The reference passes the arrays and counters of `hFdCngEnc_fx` and its common part
+/// (`npart`, `msPeriodog`, `msPeriodog_exp`, `energy_ho`, `energy_ho_exp`, `msNoiseEst`,
+/// `msNoiseEst_exp`, `msNoiseEst_old`, `msNoiseEst_old_exp`, `active_frame_counter`) next to the
+/// state; here they all come from `st`. A state without the FD-CNG instance (the call is guarded by
+/// the instance being present) is left alone.
+pub fn adjust_first_sid(st: &mut EncoderState) {
+    let first_hangover_frame =
+        sub(st.cnt_sid, 1) == 0 && l_sub(st.last_core_brate, i32::from(SID_2K40)) > 0;
+    let active_frame = l_sub(st.core_brate, i32::from(SID_2K40)) != 0
+        && l_sub(st.core_brate, i32::from(FRAME_NO_DATA)) != 0;
+    let Some(enc) = st.h_fd_cng_enc.as_deref_mut() else {
+        return;
+    };
+    let Some(com) = enc.h_fd_cng_com.as_deref_mut() else {
+        return;
+    };
+    let npart = (com.npart.max(0) as usize).min(enc.ms_periodog.len());
+
+    if first_hangover_frame {
+        // Detect the hangover period and the first SID frame at the beginning of each CNG phase
+
+        // First hangover frame
+        enc.energy_ho[..npart].copy_from_slice(&enc.ms_periodog[..npart]);
+        enc.energy_ho_exp = enc.ms_periodog_exp;
+
+        // Set first SID to current input level but add some smoothing
+        let (lambda, lambda_m1);
+        if sub(com.active_frame_counter, 254) >= 0 {
+            lambda = 0;
+            lambda_m1 = 0x7FFF;
+        } else {
+            // -0.94229902485 = 1024.0*log10(0.96)/log10(2.0)/64.0
+            // active_frame_counter scaled by (1/1024.0) for compensation
+            let mut tmp32 = l_shl(
+                l_deposit_l(add(com.active_frame_counter, 1)),
+                WORD32_BITS - 1 - 10,
+            );
+            tmp32 = basop_util_inv_log2(mpy_32_16_1(tmp32, -30877)); // -0.94229902485 Q15
+            lambda = extract_h(tmp32);
+            lambda_m1 = extract_h(l_sub(0x7FFF_FFFF, tmp32));
+        }
+
+        let inv_fac = get_norm_reciprocal_word16(1);
+
+        // one bit headroom for addition
+        let mut sc = add(enc.ms_noise_est_old_exp.max(enc.energy_ho_exp), 1);
+        let mut s1 = limit_scale32(sub(sc, enc.ms_noise_est_old_exp));
+        let mut s2 = limit_scale32(sub(sc, enc.energy_ho_exp));
+        enc.energy_ho_exp = sc;
+
+        for i in 0..npart {
+            enc.ms_noise_est_old[i] = mpy_32_16_1(enc.ms_noise_est_old[i], lambda);
+            let tmp32 = mpy_32_16_1(mpy_32_16_1(enc.energy_ho[i], inv_fac), lambda_m1);
+            enc.energy_ho[i] = l_add(l_shr(enc.ms_noise_est_old[i], s1), l_shr(tmp32, s2));
+        }
+
+        sc = enc.ms_noise_est_exp.max(enc.energy_ho_exp);
+        s1 = limit_scale32(sub(sc, enc.ms_noise_est_exp));
+        s2 = limit_scale32(sub(sc, enc.energy_ho_exp));
+        enc.ms_noise_est_exp = sc;
+
+        let mut positive = false;
+        for i in 0..npart {
+            let ms_noise_est_local = l_shr(enc.ms_noise_est[i], s1);
+            let energy_ho_local = l_shr(enc.energy_ho[i], s2);
+            if l_sub(ms_noise_est_local, energy_ho_local) > 0 {
+                enc.ms_noise_est[i] = energy_ho_local;
+            } else {
+                enc.ms_noise_est[i] = ms_noise_est_local;
+            }
+            if enc.ms_noise_est[i] > 0 {
+                positive = true;
+            }
+        }
+        // Set exponent to zero if msNoiseEst is zero
+        if !positive {
+            enc.ms_noise_est_exp = 0;
+        }
+
+        com.active_frame_counter = 0;
+    }
+    if active_frame {
+        // Count the number of active frames in a row
+        com.active_frame_counter = add(com.active_frame_counter, 1);
+    } else {
+        // Store the noise estimate obtained in the CNG phases
+        enc.ms_noise_est_old[..npart].copy_from_slice(&enc.ms_noise_est[..npart]);
+        enc.ms_noise_est_old_exp = enc.ms_noise_est_exp;
+    }
+}
+
+/// `msvq_encoder`: multi-stage vector quantisation of `u[..n]` (Q9.7) with a tree search of
+/// `max_c` candidates per stage over `stages` stages of `levels[s]` vectors of `cb[s]` (vectors
+/// `max_n` apart); the winning path's indices go to `idx[..stages]`.
+// indices mirror the reference's pointer walks
+#[allow(clippy::needless_range_loop, clippy::too_many_lines)]
+fn msvq_encoder(
+    cb: &[&[i16]],
+    u: &[i16],
+    levels: &[i16],
+    max_c: i16,
+    stages: i16,
+    n: i16,
+    max_n: i16,
+    idx: &mut [i16],
+) {
+    const MAX_C: usize = MBEST_MAX as usize;
+    const MAX_STAGES: usize = NSTAGES_MAX as usize;
+    const MAX_N: usize = M_MAX as usize;
+    let (max_c, stages, n, max_n) = (
+        (max_c.max(0) as usize).min(MAX_C),
+        (stages.max(0) as usize).min(MAX_STAGES),
+        (n.max(0) as usize).min(MAX_N),
+        max_n.max(0) as usize,
+    );
+
+    // Allocate memory for previous (parent) and current nodes. Parent node is indexed [0], current
+    // node is indexed [1]; the reference swaps pointers, here `current` names the slot of [1].
+    let mut indices = [[0i16; MAX_C * MAX_STAGES]; 2];
+    let mut resid = [[0i16; MAX_C * MAX_N]; 2];
+    let mut dist = [[0i32; MAX_C]; 2];
+    let mut parents = [0usize; MAX_C];
+    let mut current = 1usize;
+
+    // ISF weights are normalized, so it is always better to multiply it first
+    // Set up inital distance vector
+    let mut ss2 = l_mult(u[0], u[0]);
+    for j in 1..n {
+        ss2 = l_mac(ss2, u[j], u[j]);
+    }
+    for j in 0..max_c {
+        dist[current][j] = ss2;
+    }
+
+    // Set up inital error (residual) vectors
+    for c in 0..max_c {
+        resid[current][c * n..(c + 1) * n].copy_from_slice(&u[..n]);
+    }
+
+    // Loop over all stages
+    let mut m = 1usize;
+    for s in 0..stages {
+        let cb_stage = cb[s];
+
+        // Set up pointers to parent and current nodes
+        current ^= 1;
+        let parent = current ^ 1;
+
+        // p_max points to maximum distortion node (worst of best)
+        let mut p_max = 0usize;
+
+        // Set distortions to a large value
+        for j in 0..max_c {
+            dist[current][j] = i32::MAX;
+        }
+
+        for j in 0..levels[s].max(0) as usize {
+            // Compute weighted codebook element and its energy
+            let vector = &cb_stage[j * max_n..j * max_n + n];
+            let mut en = l_mult(vector[0], vector[0]);
+            for i in 1..n {
+                en = l_mac(en, vector[i], vector[i]);
+            }
+
+            // Iterate over all parent nodes
+            for c in 0..m {
+                let residual = &resid[parent][c * n..(c + 1) * n];
+                let mut t1 = l_mult(residual[0], vector[0]);
+                for i in 1..n {
+                    t1 = l_mac(t1, residual[i], vector[i]);
+                }
+
+                let tmp = l_add(dist[parent][c], l_sub(en, l_shl(t1, 1)));
+
+                t1 = l_sub(tmp, dist[current][p_max]);
+                if t1 <= 0 {
+                    // Replace worst
+                    dist[current][p_max] = tmp;
+                    indices[current][p_max * stages + s] = j as i16;
+                    parents[p_max] = c;
+
+                    p_max = 0;
+                    for i in 1..max_c {
+                        if l_sub(dist[current][i], dist[current][p_max]) > 0 {
+                            p_max = i;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute error vectors for each node
+        for c in 0..max_c {
+            // Subtract codebook entry from residual vector of parent node
+            let p1 = parents[c] * n;
+            let p2 = usize::try_from(indices[current][c * stages + s]).unwrap_or(0) * max_n;
+            for j in 0..n {
+                resid[current][c * n + j] = sub(resid[parent][p1 + j], cb_stage[p2 + j]);
+            }
+
+            // Get indices that were used for parent node
+            for k in 0..s {
+                indices[current][c * stages + k] = indices[parent][parents[c] * stages + k];
+            }
+        }
+        m = max_c;
+    }
+
+    // Find the optimum candidate (search for minimum)
+    let mut c2 = 0usize;
+    for i in 1..max_c {
+        if l_sub(dist[current][i], dist[current][c2]) < 0 {
+            c2 = i;
+        }
+    }
+
+    idx[..stages].copy_from_slice(&indices[current][c2 * stages..(c2 + 1) * stages]);
+}
+
+/// `FdCng_encodeSID`: quantise the noise estimate of a SID frame: the log levels of the
+/// `npartDec` partitions (a gain-normalised vector by a 6-stage MSVQ, 37 bits) and the global gain
+/// (7 bits), write them to the bitstream, and set up the CNG noise levels and filter
+/// (`cngNoiseLevel`, `A_cng`) from the quantised values, as the decoder will.
+/// The reference's `stenc` is `st.h_fd_cng_enc` and `corest` the state itself. A state without the
+/// FD-CNG instance (the reference would dereference NULL) is left alone.
+pub fn fd_cng_encode_sid(st: &mut EncoderState, preemph_fac: i16) {
+    let Some(mut stenc) = st.h_fd_cng_enc.take() else {
+        return;
+    };
+    if let Some(mut com) = stenc.h_fd_cng_com.take() {
+        fd_cng_encode_sid_on(&stenc, &mut com, st, preemph_fac);
+        stenc.h_fd_cng_com = Some(com);
+    }
+    st.h_fd_cng_enc = Some(stenc);
+}
+
+/// [`fd_cng_encode_sid`] on the instance and its common part moved out of `corest`.
+// indices mirror the reference's pointer walks
+#[allow(clippy::needless_range_loop)]
+fn fd_cng_encode_sid_on(
+    stenc: &FdCngEnc,
+    st: &mut FdCngCom,
+    corest: &mut EncoderState,
+    preemph_fac: i16,
+) {
+    let mut v = [0i32; 32];
+    let mut indices = [0i16; 32];
+    let mut v16 = [0i16; 32];
+
+    // Init
+    let e_exp = stenc.ms_noise_est_exp;
+    let e_exp_ld64 = l_shl(i32::from(e_exp), WORD32_BITS - 1 - LD_DATA_SCALE);
+    let energy = &stenc.ms_noise_est;
+
+    let n = stenc.npart_dec;
+    let n_us = (n.max(0) as usize).min(v.len());
+
+    let norm_fac_n = get_norm_reciprocal_word16(n);
+    let norm_shift_n = basop_util_norm_s_bands2shift(n);
+
+    let norm_fac_gain = get_norm_reciprocal_word16(N_GAIN_MAX - N_GAIN_MIN);
+    let norm_shift_gain = basop_util_norm_s_bands2shift(N_GAIN_MAX - N_GAIN_MIN);
+
+    // Convert to LOG
+
+    // e: Q14.23 format, v: Q9.23 format
+    let mut e = l_deposit_l(0);
+    let tmp = mpy_32_32_r(l_shl(1, sub(31, e_exp)), 214_748); // 1e-4f, Q31-E_Exp
+    for i in 0..n_us {
+        // assert( E[i] != 0 );
+        // constant: 0.75257498916 = 10.0 * log10(2.0)/log10(10.0) * 0.25
+        v[i] = mpy_32_16_1(
+            l_add(basop_util_log2(l_add(energy[i], tmp.max(1))), e_exp_ld64),
+            24660, // 0.75257498916 Q15
+        );
+        e = l_add(e, l_shr(v[i], norm_shift_n));
+    }
+    e = l_shl(mpy_32_16_1(e, shl(norm_fac_n, sub(norm_shift_n, 1))), 1);
+
+    // Normalize MSVQ input
+
+    // gain: Q9.23 format
+    let mut gain = l_deposit_l(0);
+    for i in N_GAIN_MIN as usize..N_GAIN_MAX as usize {
+        gain = l_add(gain, l_shr(v[i], norm_shift_gain));
+    }
+    gain = l_shl(
+        mpy_32_16_1(gain, shl(norm_fac_gain, sub(norm_shift_gain, 1))),
+        1,
+    );
+
+    for i in 0..n_us {
+        v16[i] = extract_h(l_sub(v[i], gain));
+    }
+
+    // MSVQ encoder
+    msvq_encoder(
+        &CDK_37BITS,
+        &v16,
+        &LEVELS_37BITS,
+        MAXC_37BITS,
+        STAGES_37BITS,
+        n,
+        MAXN_37BITS,
+        &mut indices,
+    );
+
+    // MSVQ decoder
+    msvq_decoder(
+        &CDK_37BITS,
+        STAGES_37BITS,
+        n,
+        MAXN_37BITS,
+        &indices,
+        &mut v16,
+    );
+
+    for i in 0..n_us {
+        v[i] = l_deposit_h(v16[i]);
+    }
+
+    // Compute gain, Q9.23 format
+    gain = 0;
+    for i in 0..n_us {
+        gain = l_add(gain, l_shr(v[i], norm_shift_n));
+    }
+    gain = l_sub(
+        e,
+        l_shl(mpy_32_16_1(gain, shl(norm_fac_n, sub(norm_shift_n, 1))), 1),
+    );
+
+    // Apply bitrate-dependant scale
+    apply_scale(&mut gain, st.cng_bandwidth, st.cng_bitrate);
+
+    // Quantize gain, Q14.23 format
+    gain = l_add(gain, l_shr(gain, 1));
+    gain = l_add(gain, 507_510_784); // 60.5 Q23
+    let mut index = extract_l(l_shr(gain, WORD32_BITS - 1 - 8));
+    if index < 0 {
+        index = 0;
+    }
+    if sub(index, 127) > 0 {
+        index = 127;
+    }
+
+    // gain Q14.23 format
+    gain = l_shl(l_deposit_l(index), WORD32_BITS - 1 - 8);
+    gain = l_sub(gain, 503_316_480); // 60.0 Q23
+    gain = mpy_32_16_1(gain, 21845); // 2.0f/3.0f Q15
+
+    // Apply gain and undo log
+
+    // sidNoiseEst: format Q6.26, 0.66438561897 = log10(10)/log10(2.0) / 10.0 * 2.0
+
+    // calculate worst case for scaling
+    let mut max_val = i32::MIN; // -1.0 Q31
+    for i in 0..n_us {
+        max_val = max_val.max(v[i]);
+    }
+
+    max_val = l_add(max_val, gain);
+    max_val = l_shl(mpy_32_16_1(max_val, 21771), 1); // 0.66438561897 Q15
+
+    let mut sid_noise_est_exp: i16 = 0;
+    while max_val >= 0 {
+        max_val = l_sub(max_val, 33_554_432); // 0.015625 Q31
+        sid_noise_est_exp = add(sid_noise_est_exp, 1);
+    }
+    st.sid_noise_est_exp = sid_noise_est_exp;
+    let e_exp_ld64 = l_shl(
+        i32::from(sid_noise_est_exp),
+        WORD32_BITS - 1 - LD_DATA_SCALE,
+    );
+
+    for i in 0..n_us {
+        let mut tmp = l_add(v[i], gain);
+        tmp = l_shl(mpy_32_16_1(tmp, 21771), 1); // 0.66438561897 Q15
+        tmp = l_sub(tmp, e_exp_ld64);
+        // assert(tmp < 0);
+        st.sid_noise_est[i] = basop_util_inv_log2(tmp);
+    }
+
+    // NB last band energy compensation
+    if n_us > 0 && sub(st.cng_bandwidth, NB) == 0 {
+        st.sid_noise_est[n_us - 1] = mpy_32_16_1(st.sid_noise_est[n_us - 1], NB_LAST_BAND_SCALE);
+    }
+
+    if n_us > 0
+        && sub(st.cng_bandwidth, SWB) == 0
+        && l_sub(st.cng_bitrate, i32::from(ACELP_13K20)) <= 0
+    {
+        st.sid_noise_est[n_us - 1] =
+            mpy_32_16_1(st.sid_noise_est[n_us - 1], SWB_13K2_LAST_BAND_SCALE);
+    }
+
+    // Write bitstream
+    if sub(corest.codec_mode, MODE2) == 0 {
+        for i in 0..STAGES_37BITS as usize {
+            push_next_indice(corest, indices[i] as u16, BITS_37BITS[i]);
+        }
+        push_next_indice(corest, index as u16, 7);
+    } else {
+        push_indice(corest, IND_SID_TYPE, 1, 1);
+        push_indice(corest, IND_ACELP_16KHZ, corest.bwidth as u16, 2);
+        if sub(corest.l_frame, L_FRAME16K) == 0 {
+            push_indice(corest, IND_ACELP_16KHZ, 1, 1);
+        } else {
+            push_indice(corest, IND_ACELP_16KHZ, 0, 1);
+        }
+        for i in 0..STAGES_37BITS as usize {
+            push_indice(corest, IND_LSF, indices[i] as u16, BITS_37BITS[i]);
+        }
+        push_indice(corest, IND_ENERGY, index as u16, 7);
+    }
+
+    // Interpolate the bin/band-wise levels from the partition levels
+    // sidNoiseEst: Q6.26 format => cngNoiseLevel: Q6.26 format
+    scalebands(
+        &st.sid_noise_est,
+        &stenc.part_dec,
+        stenc.npart_dec,
+        &stenc.midband_dec,
+        stenc.n_ff_tpart_dec,
+        sub(stenc.stop_band_dec, stenc.start_band_dec),
+        &mut st.cng_noise_level,
+        1,
+    );
+    st.cng_noise_level_exp = st.sid_noise_est_exp;
+
+    lpc_from_spectrum(
+        &st.cng_noise_level,
+        st.cng_noise_level_exp,
+        stenc.start_band_dec,
+        stenc.stop_ff_tbin_dec,
+        st.fftlen,
+        &mut st.a_cng,
+        M,
+        preemph_fac,
+    );
+}
+
+/// `generate_comfort_noise_enc`: one frame of comfort noise: Gaussian noise shaped by
+/// `cngNoiseLevel` in the FFT bins, STFT synthesis into `timeDomainBuffer` (with the CNG
+/// excitation for LP-CNG when `gen_exc` is set), the update of the LP-CNG excitation energy
+/// `lp_ener`, and in MODE2 the overlap-add with the last active frame (TCX or ACELP). The FD-CNG
+/// state is `stcod.h_fd_cng_enc`; `q_new` is the scaling of the excitation.
+pub fn generate_comfort_noise_enc(stcod: &mut EncoderState, q_new: i16, gen_exc: i16) {
+    let Some(mut stenc) = stcod.h_fd_cng_enc.take() else {
+        return;
+    };
+    if let Some(mut com) = stenc.h_fd_cng_com.take() {
+        generate_comfort_noise_enc_on(&stenc, &mut com, stcod, q_new, gen_exc);
+        stenc.h_fd_cng_com = Some(com);
+    }
+    stcod.h_fd_cng_enc = Some(stenc);
+}
+
+/// [`generate_comfort_noise_enc`] on the instance and its common part moved out of `stcod`.
+fn generate_comfort_noise_enc_on(
+    stenc: &FdCngEnc,
+    st: &mut FdCngCom,
+    stcod: &mut EncoderState,
+    mut q_new: i16,
+    gen_exc: i16,
+) {
+    let fl = (st.fftlen.max(0) as usize).min(st.fft_buffer.len());
+
+    let noise = fd_cng_fft_noise(st, stenc.start_band_dec, stenc.stop_ff_tbin_dec);
+
+    // If previous frame is active, reset the overlap-add buffer
+    let mut tcx_transition: i16 = 0;
+    if l_sub(stcod.last_core_brate, i32::from(SID_2K40)) > 0 {
+        st.olap_buffer_synth[..fl].fill(0);
+        if (sub(stcod.last_core, ACELP_CORE) > 0 && sub(stcod.codec_mode, MODE2) == 0)
+            || sub(stcod.codec_mode, MODE1) == 0
+        {
+            tcx_transition = 1;
+        }
+    }
+
+    // Perform STFT synthesis (into timeDomainBuffer, through a copy: the synthesis reads the
+    // state the buffer lives in)
+    let mut time_domain_output = st.time_domain_buffer;
+    let olap_win_syn = st.olap_win_syn;
+    synthesis_stft(
+        StftSpectrum::Common,
+        noise.fft_buffer_exp,
+        &mut time_domain_output,
+        StftOverlap::Common,
+        olap_win_syn,
+        tcx_transition,
+        st,
+        gen_exc,
+        &mut q_new,
+    );
+    st.time_domain_buffer = time_domain_output;
+
+    // update CNG excitation energy for LP_CNG
+    fd_cng_lp_ener_update(
+        &st.exc_cng,
+        stcod.l_frame,
+        q_new,
+        stcod.bwidth,
+        stcod.cng_mode,
+        &mut stcod.lp_ener,
+        &mut stcod.stl,
+    );
+
+    // Overlap-add when previous frame is active
+    if l_sub(stcod.last_core_brate, i32::from(SID_2K40)) > 0 && sub(stcod.codec_mode, MODE2) == 0 {
+        if sub(stcod.last_core, ACELP_CORE) > 0 {
+            generate_comfort_noise_enc_tcx_ola(st, stcod);
+        } else {
+            generate_comfort_noise_enc_acelp_ola(st, stcod, q_new);
+        }
+    }
+}
+
+/// MODE2 transition from an active TCX frame: the TCX overlap windows over `timeDomainBuffer` and
+/// the past frame's overlap added.
+fn generate_comfort_noise_enc_tcx_ola(st: &mut FdCngCom, stcod: &mut EncoderState) {
+    let n = st.frame_size;
+    let n2 = shr(st.frame_size, 1);
+    let cfg = &stcod.tcx_cfg;
+    let mut left_overlap_mode = cfg.tcx_last_overlap_mode;
+    if sub(left_overlap_mode, ALDO_WINDOW) == 0 {
+        left_overlap_mode = FULL_OVERLAP;
+    }
+
+    tcx_windowing_synthesis_current_frame(
+        &mut st.time_domain_buffer,
+        cfg.tcx_mdct_window, // Keep sine windows for limiting Time modulation
+        cfg.tcx_mdct_window_half,
+        cfg.tcx_mdct_window_minimum,
+        cfg.tcx_mdct_window_length,
+        cfg.tcx_mdct_window_half_length,
+        cfg.tcx_mdct_window_min_length,
+        0,
+        left_overlap_mode,
+        None,
+        &[],
+        n / 2,
+        // equivalent to: tcx_offset<0?-tcx_offset:0
+        shr(sub(abs_s(cfg.tcx_offset), cfg.tcx_offset), 1),
+        1,
+        0,
+        0,
+    );
+
+    if cfg.last_aldo != 0 {
+        let zero = ns2sa(stcod.sr_core, N_ZERO_MDCT_NS).max(0) as usize;
+        for i in 0..n.max(0) as usize {
+            st.time_domain_buffer[i] = add(
+                st.time_domain_buffer[i],
+                shr_r(stcod.old_out[i + zero], stcod.q_old_out),
+            );
+        }
+    } else {
+        tcx_windowing_synthesis_past_frame(
+            &mut stcod.lp_dmem.txnq,
+            &cfg.tcx_aldo_window_1_trunc,
+            cfg.tcx_mdct_window_half,
+            cfg.tcx_mdct_window_minimum,
+            cfg.tcx_mdct_window_length,
+            cfg.tcx_mdct_window_half_length,
+            cfg.tcx_mdct_window_min_length,
+            cfg.tcx_last_overlap_mode,
+        );
+
+        for i in 0..n2.max(0) as usize {
+            st.time_domain_buffer[i] = add(
+                st.time_domain_buffer[i],
+                shl(stcod.lp_dmem.txnq[i], TCX_IMDCT_HEADROOM),
+            );
+        }
+    }
+}
+
+/// MODE2 transition from an active ACELP frame ([`fd_cng_acelp_overlap`] on the encoder's last LP
+/// filter, excitation and synthesis memories). The scaling of the LPCs is Q12, of the
+/// deemphasized signals Q0, of the excitation `q_new` and of the preemphasized signals `q_new - 1`.
+fn generate_comfort_noise_enc_acelp_ola(st: &mut FdCngCom, stcod: &EncoderState, q_new: i16) {
+    let mut old_aq = [0i16; M as usize + 1];
+    e_lpc_f_lsp_a_conversion(&stcod.lsp_old, &mut old_aq, M);
+    let old_exc_at = sub(L_EXC_MEM, shr(st.frame_size, 1)).max(0) as usize;
+    fd_cng_acelp_overlap(
+        st,
+        &old_aq,
+        &stcod.lp_dmem.old_exc[old_exc_at..],
+        &stcod.lp_dmem.mem_syn2,
+        stcod.lp_dmem.syn[M as usize],
+        stcod.preemph_fac,
+        q_new,
+        sub(q_new, 1),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,5 +1116,140 @@ mod tests {
         let mut hs = FdCngEnc::zeroed();
         perform_noise_estimation_enc(&[0; 40], 0, &[0; 60], 0, &mut hs);
         assert_eq!(hs.ms_periodog, [0; 24]);
+    }
+
+    /// A state with an FD-CNG instance whose estimator holds `noise` and `energy`.
+    fn adjusting(partitions: i16) -> Box<EncoderState> {
+        let mut st = Box::new(EncoderState::zeroed());
+        let mut enc = Box::new(FdCngEnc::zeroed());
+        let mut com = Box::new(FdCngCom::zeroed());
+        com.npart = partitions;
+        enc.h_fd_cng_com = Some(com);
+        st.h_fd_cng_enc = Some(enc);
+        st
+    }
+
+    fn instance(st: &EncoderState) -> &FdCngEnc {
+        st.h_fd_cng_enc.as_deref().expect("instance")
+    }
+
+    fn common(st: &EncoderState) -> &FdCngCom {
+        instance(st).h_fd_cng_com.as_deref().expect("common part")
+    }
+
+    #[test]
+    fn active_frames_are_counted_in_a_row() {
+        let mut st = adjusting(3);
+        st.core_brate = 24400;
+        adjust_first_sid(&mut st);
+        adjust_first_sid(&mut st);
+        assert_eq!(common(&st).active_frame_counter, 2);
+    }
+
+    #[test]
+    fn a_cng_frame_stores_the_noise_estimate_of_the_phase() {
+        let mut st = adjusting(3);
+        st.core_brate = i32::from(SID_2K40);
+        let enc = st.h_fd_cng_enc.as_deref_mut().expect("instance");
+        enc.ms_noise_est[..3].copy_from_slice(&[5, 6, 7]);
+        enc.ms_noise_est_exp = 4;
+        adjust_first_sid(&mut st);
+        assert_eq!(&instance(&st).ms_noise_est_old[..3], &[5, 6, 7]);
+        assert_eq!(instance(&st).ms_noise_est_old_exp, 4);
+        assert_eq!(common(&st).active_frame_counter, 0);
+    }
+
+    #[test]
+    fn the_first_hangover_frame_of_a_phase_seeds_the_estimate_from_the_periodogram() {
+        let mut st = adjusting(2);
+        st.cnt_sid = 1;
+        st.last_core_brate = 24400;
+        st.core_brate = 24400;
+        let enc = st.h_fd_cng_enc.as_deref_mut().expect("instance");
+        enc.ms_periodog[..2].copy_from_slice(&[1 << 20, 1 << 22]);
+        enc.ms_periodog_exp = 10;
+        enc.ms_noise_est[..2].copy_from_slice(&[1 << 30, 1 << 30]);
+        enc.ms_noise_est_exp = 10;
+        enc.ms_noise_est_old_exp = 10;
+        // 300 active frames before the phase: the old estimate has no weight
+        st.h_fd_cng_enc
+            .as_deref_mut()
+            .and_then(|enc| enc.h_fd_cng_com.as_deref_mut())
+            .expect("common part")
+            .active_frame_counter = 300;
+        adjust_first_sid(&mut st);
+        let enc = instance(&st);
+        // the periodogram (times the unit reciprocal) is the energy of the hangover frame, at the
+        // exponent one above the larger of the two
+        assert_eq!(enc.energy_ho_exp, 11);
+        // (halved by the exponent step, within the rounding of the Q15 weights)
+        for (value, expected) in [(enc.energy_ho[0], 1 << 19), (enc.energy_ho[1], 1 << 21)] {
+            assert!(
+                (value - expected).abs() < expected / 100,
+                "{value} vs {expected}"
+            );
+        }
+        // the estimate follows the periodogram down but never rises above it
+        assert_eq!(enc.ms_noise_est[0], enc.energy_ho[0]);
+        assert_eq!(enc.ms_noise_est[1], enc.energy_ho[1]);
+        // the frame is active (the rate is not a SID rate), so the counter restarts at one
+        assert_eq!(common(&st).active_frame_counter, 1);
+    }
+
+    #[test]
+    fn the_estimate_exponent_is_cleared_when_every_level_is_zero() {
+        let mut st = adjusting(2);
+        st.cnt_sid = 1;
+        st.last_core_brate = 24400;
+        st.core_brate = 24400;
+        let enc = st.h_fd_cng_enc.as_deref_mut().expect("instance");
+        enc.ms_noise_est_exp = 9;
+        adjust_first_sid(&mut st);
+        assert_eq!(instance(&st).ms_noise_est_exp, 0);
+    }
+
+    #[test]
+    fn a_state_without_the_instance_is_left_alone() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.cnt_sid = 1;
+        adjust_first_sid(&mut st);
+        fd_cng_encode_sid(&mut st, 22282);
+        generate_comfort_noise_enc(&mut st, 0, 1);
+        assert!(st.h_fd_cng_enc.is_none());
+        assert_eq!(st.nb_bits_tot, 0);
+    }
+
+    #[test]
+    fn the_msvq_finds_the_stage_vectors_that_sum_to_the_input() {
+        // two stages of four 2-dimensional vectors, 4 apart in the codebook
+        let stage1: [i16; 8] = [0, 0, 100, 0, 0, 100, 100, 100];
+        let stage2: [i16; 8] = [0, 0, 10, 0, 0, 10, -10, -10];
+        let codebook: [&[i16]; 2] = [&stage1, &stage2];
+        let mut indices = [0i16; 2];
+        // 100,100 plus -10,-10
+        msvq_encoder(&codebook, &[90, 90], &[4, 4], 2, 2, 2, 2, &mut indices);
+        assert_eq!(indices, [3, 3]);
+        // 0,100 plus 10,0 (the second stage corrects the first's residual)
+        msvq_encoder(&codebook, &[10, 100], &[4, 4], 2, 2, 2, 2, &mut indices);
+        assert_eq!(indices, [2, 1]);
+    }
+
+    #[test]
+    fn a_tree_search_of_one_candidate_takes_the_best_first_stage_greedily() {
+        // the first stage's nearest vector (30,0) leaves a residual no second stage vector fixes
+        // better than the path through (50,0), which the two-candidate search keeps
+        let stage1: [i16; 4] = [30, 0, 50, 0];
+        let stage2: [i16; 4] = [0, 0, -20, 0];
+        let codebook: [&[i16]; 2] = [&stage1, &stage2];
+        let mut greedy = [0i16; 2];
+        let mut wide = [0i16; 2];
+        msvq_encoder(&codebook, &[30, 0], &[2, 2], 1, 2, 2, 2, &mut greedy);
+        msvq_encoder(&codebook, &[30, 0], &[2, 2], 2, 2, 2, 2, &mut wide);
+        // 30,0 is exact with the first vector and the zero correction
+        assert_eq!(greedy, [0, 0]);
+        assert_eq!(wide, [0, 0]);
+        // 30,0 is also 50,0 + -20,0: a tie, the first path found wins
+        msvq_encoder(&codebook, &[30, 0], &[2, 2], 2, 2, 2, 2, &mut wide);
+        assert_eq!(wide, [0, 0]);
     }
 }

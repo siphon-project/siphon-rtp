@@ -1,0 +1,258 @@
+/* build-flags: -Wl,--wrap=dtx_hangover_control_fx -Wl,--wrap=swb_CNG_enc_fx -Wl,--wrap=AdjustFirstSID -Wl,--wrap=FdCng_encodeSID -Wl,--wrap=generate_comfort_noise_enc -Wl,--wrap=core_encode_update_cng -Wl,--wrap=cng_params_postupd_fx */
+/* Captures the calls of the DTX hangover control, the SHB comfort noise encoder and the FD-CNG
+ * encoder functions of a real encoder run (lib_enc/encoder.c, compiled in unchanged as
+ * `reference_encoder_main`), so the Rust port is proven on the inputs and states the encoder
+ * actually produces.
+ *
+ *   fn_enc_dtxcng_capture run FUNCTION STRIDE MAX_RECORDS <EVS_cod arguments>
+ *
+ * FUNCTION is one of hangover, swb_cng, adjust_first_sid, encode_sid, comfort_noise, update_cng,
+ * postupd. Every STRIDE-th call is recorded, and the calls that matter (a SID frame, the first frame
+ * of a CNG phase, the first CNG frame after an active one) as well, up to MAX_RECORDS records, one
+ * line each, `inputs -> outputs` in the format of harness.h; the whole encoder state before (` in.`)
+ * and after (` st.`) the call in the format of enc_state_dump.h. The decision to record is taken on
+ * the state before the call, so the state is dumped live (the FD-CNG instance is a separate
+ * allocation that a copy of the state would not carry). The encoder's own console output is
+ * discarded. */
+#include <math.h>
+#include <stddef.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+#include "enc_state_dump.h"
+
+#define main reference_encoder_main
+#include "../../c-code/lib_enc/encoder.c"
+#undef main
+
+static const char *capture_function;
+static long capture_stride = 1, capture_max = 0, capture_calls = 0, capture_records = 0;
+static int capture_stdout = -1, capture_null = -1;
+
+static void out_begin(void) { fflush(stdout); dup2(capture_stdout, 1); }
+static void out_end(void) { fflush(stdout); dup2(capture_null, 1); }
+
+static int wanted(const char *function, int force)
+{
+    if (strcmp(capture_function, function)) return 0;
+    int record = capture_calls % capture_stride == 0 || force;
+    capture_calls++;
+    return record && capture_records < capture_max;
+}
+
+static void finished(void)
+{
+    if (++capture_records >= capture_max) { fflush(stdout); exit(0); }
+}
+
+static int is_sid_or_no_data(const Encoder_State_fx *st)
+{
+    return st->core_brate_fx == SID_2k40 || st->core_brate_fx == FRAME_NO_DATA;
+}
+
+/* dtx_hangover_control_fx: every call is one of a burst's hangover frames; the hangover counter and
+ * the history it averages decide the branches, so the records are spread over them by the counter. */
+void __real_dtx_hangover_control_fx(Encoder_State_fx *st_fx, const Word16 lsp_new_fx[M]);
+void __wrap_dtx_hangover_control_fx(Encoder_State_fx *st_fx, const Word16 lsp_new_fx[M])
+{
+    static long per_counter[16];
+    int counter = st_fx->burst_ho_cnt_fx & 15;
+    int record = wanted("hangover", per_counter[counter]++ % 4 == 0);
+    if (record) {
+        out_begin();
+        rd_record_cldfb(st_fx);
+        put16("lsp_new", lsp_new_fx, M);
+        rd_dump_EncoderState(" in.", st_fx);
+        out_end();
+    }
+    __real_dtx_hangover_control_fx(st_fx, lsp_new_fx);
+    if (record) {
+        out_begin();
+        arrow();
+        rd_dump_EncoderState(" st.", st_fx);
+        end_line();
+        out_end();
+        finished();
+    }
+}
+
+/* swb_CNG_enc_fx: every SID frame, every third no-data frame and, at STRIDE, the active frames. */
+void __real_swb_CNG_enc_fx(Encoder_State_fx *st_fx, const Word16 *shb_speech_fx, const Word16 *syn_12k8_16k_fx);
+void __wrap_swb_CNG_enc_fx(Encoder_State_fx *st_fx, const Word16 *shb_speech_fx, const Word16 *syn_12k8_16k_fx)
+{
+    static long no_data_calls = 0;
+    int force = st_fx->core_brate_fx == SID_2k40 || (st_fx->core_brate_fx == FRAME_NO_DATA && no_data_calls++ % 3 == 0);
+    int record = wanted("swb_cng", force);
+    if (record) {
+        out_begin();
+        rd_record_cldfb(st_fx);
+        put16("shb_speech", shb_speech_fx, L_FRAME16k);
+        put16("syn_12k8_16k", syn_12k8_16k_fx, st_fx->L_frame_fx);
+        rd_dump_EncoderState(" in.", st_fx);
+        out_end();
+    }
+    __real_swb_CNG_enc_fx(st_fx, shb_speech_fx, syn_12k8_16k_fx);
+    if (record) {
+        out_begin();
+        arrow();
+        rd_dump_EncoderState(" st.", st_fx);
+        end_line();
+        out_end();
+        finished();
+    }
+}
+
+/* AdjustFirstSID: the first frame of a CNG phase (the branch that smooths the estimate), the frames
+ * that store the noise estimate, and at STRIDE the active frames. */
+Word16 __real_AdjustFirstSID(Word16 npart, Word32 *msPeriodog, Word16 msPeriodog_exp, Word32 *energy_ho, Word16 *energy_ho_exp, Word32 *msNoiseEst, Word16 *msNoiseEst_exp, Word32 *msNoiseEst_old, Word16 *msNoiseEst_old_exp, Word16 *active_frame_counter, Encoder_State_fx *stcod);
+Word16 __wrap_AdjustFirstSID(Word16 npart, Word32 *msPeriodog, Word16 msPeriodog_exp, Word32 *energy_ho, Word16 *energy_ho_exp, Word32 *msNoiseEst, Word16 *msNoiseEst_exp, Word32 *msNoiseEst_old, Word16 *msNoiseEst_old_exp, Word16 *active_frame_counter, Encoder_State_fx *stcod)
+{
+    static long stored_calls = 0;
+    int first = stcod->cnt_SID_fx == 1 && stcod->last_core_brate_fx > SID_2k40;
+    int record = wanted("adjust_first_sid", first || (is_sid_or_no_data(stcod) && stored_calls++ % 5 == 0));
+    if (record) {
+        out_begin();
+        rd_record_cldfb(stcod);
+        put1("arguments_are_state", npart == stcod->hFdCngEnc_fx->hFdCngCom->npart && msPeriodog == stcod->hFdCngEnc_fx->msPeriodog && msNoiseEst == stcod->hFdCngEnc_fx->msNoiseEst && active_frame_counter == &stcod->hFdCngEnc_fx->hFdCngCom->active_frame_counter);
+        put1("first_hangover_frame", first);
+        rd_dump_EncoderState(" in.", stcod);
+        out_end();
+    }
+    Word16 result = __real_AdjustFirstSID(npart, msPeriodog, msPeriodog_exp, energy_ho, energy_ho_exp, msNoiseEst, msNoiseEst_exp, msNoiseEst_old, msNoiseEst_old_exp, active_frame_counter, stcod);
+    if (record) {
+        out_begin();
+        arrow();
+        put1("result", result);
+        rd_dump_EncoderState(" st.", stcod);
+        end_line();
+        out_end();
+        finished();
+    }
+    return result;
+}
+
+/* FdCng_encodeSID: every SID frame at STRIDE. */
+void __real_FdCng_encodeSID(HANDLE_FD_CNG_ENC stenc, Encoder_State_fx *corest, Word16 preemph_fac);
+void __wrap_FdCng_encodeSID(HANDLE_FD_CNG_ENC stenc, Encoder_State_fx *corest, Word16 preemph_fac)
+{
+    int record = wanted("encode_sid", 0);
+    if (record) {
+        out_begin();
+        rd_record_cldfb(corest);
+        put1("stenc_is_state", stenc == corest->hFdCngEnc_fx);
+        put1("preemph_fac", preemph_fac);
+        rd_dump_EncoderState(" in.", corest);
+        out_end();
+    }
+    __real_FdCng_encodeSID(stenc, corest, preemph_fac);
+    if (record) {
+        out_begin();
+        arrow();
+        rd_dump_EncoderState(" st.", corest);
+        end_line();
+        out_end();
+        finished();
+    }
+}
+
+/* generate_comfort_noise_enc: every CNG frame at STRIDE, and the first one after an active frame
+ * (the buffer reset and the overlap-add with the last active frame). */
+void __real_generate_comfort_noise_enc(Encoder_State_fx *stcod, Word16 Q_new, Word16 gen_exc);
+void __wrap_generate_comfort_noise_enc(Encoder_State_fx *stcod, Word16 Q_new, Word16 gen_exc)
+{
+    int after_active = stcod->last_core_brate_fx > SID_2k40;
+    int record = wanted("comfort_noise", after_active);
+    if (record) {
+        out_begin();
+        rd_record_cldfb(stcod);
+        put1("q_new", Q_new);
+        put1("gen_exc", gen_exc);
+        put1("after_active", after_active);
+        rd_dump_EncoderState(" in.", stcod);
+        out_end();
+    }
+    __real_generate_comfort_noise_enc(stcod, Q_new, gen_exc);
+    if (record) {
+        out_begin();
+        arrow();
+        rd_dump_EncoderState(" st.", stcod);
+        end_line();
+        out_end();
+        finished();
+    }
+}
+
+/* core_encode_update_cng: every CNG frame of the FD-CNG at STRIDE, SID frames (the energy index) and
+ * the first frame after an active one. */
+void __real_core_encode_update_cng(Encoder_State_fx *st, Word16 *timeDomainBuffer, Word16 *A, Word16 *Aw, Word16 Q_new, Word16 shift);
+void __wrap_core_encode_update_cng(Encoder_State_fx *st, Word16 *timeDomainBuffer, Word16 *A, Word16 *Aw, Word16 Q_new, Word16 shift)
+{
+    static long sid_calls = 0;
+    int force = st->last_core_brate_fx > SID_2k40 || (st->core_brate_fx == SID_2k40 && sid_calls++ % 2 == 0);
+    int record = wanted("update_cng", force);
+    if (record) {
+        out_begin();
+        rd_record_cldfb(st);
+        put1("time_domain_is_state", timeDomainBuffer == st->hFdCngEnc_fx->hFdCngCom->timeDomainBuffer);
+        put1("a_is_state", A == st->hFdCngEnc_fx->hFdCngCom->A_cng);
+        put16("aw", Aw, (st->L_frame_fx >> 6) * (M + 1));
+        put1("q_new", Q_new);
+        put1("shift", shift);
+        rd_dump_EncoderState(" in.", st);
+        out_end();
+    }
+    __real_core_encode_update_cng(st, timeDomainBuffer, A, Aw, Q_new, shift);
+    if (record) {
+        out_begin();
+        arrow();
+        rd_dump_EncoderState(" st.", st);
+        end_line();
+        out_end();
+        finished();
+    }
+}
+
+/* cng_params_postupd_fx: every call that has postponed excitations to process, and at STRIDE the
+ * others. Its arguments are fields of the state; the harness checks that they are. */
+void __real_cng_params_postupd_fx(const Word16 ho_circ_ptr, Word16 *cng_buf_cnt, const Word16 *const cng_exc2_buf, const Word16 *const cng_Qexc_buf, const Word32 *const cng_brate_buf, Word32 ho_env_circ[]);
+void __wrap_cng_params_postupd_fx(const Word16 ho_circ_ptr, Word16 *cng_buf_cnt, const Word16 *const cng_exc2_buf, const Word16 *const cng_Qexc_buf, const Word32 *const cng_brate_buf, Word32 ho_env_circ[])
+{
+    /* the state is the one whose field the counter pointer is: recover it from that address */
+    Encoder_State_fx *st = (Encoder_State_fx *)((char *)cng_buf_cnt - offsetof(Encoder_State_fx, cng_buf_cnt));
+    int record = wanted("postupd", *cng_buf_cnt > 1);
+    if (record) {
+        out_begin();
+        rd_record_cldfb(st);
+        put1("arguments_are_state", ho_circ_ptr == st->ho_circ_ptr_fx && cng_exc2_buf == st->cng_exc2_buf && cng_Qexc_buf == st->cng_Qexc_buf && cng_brate_buf == st->cng_brate_buf && ho_env_circ == st->ho_env_circ_fx);
+        rd_dump_EncoderState(" in.", st);
+        out_end();
+    }
+    __real_cng_params_postupd_fx(ho_circ_ptr, cng_buf_cnt, cng_exc2_buf, cng_Qexc_buf, cng_brate_buf, ho_env_circ);
+    if (record) {
+        out_begin();
+        arrow();
+        rd_dump_EncoderState(" st.", st);
+        end_line();
+        out_end();
+        finished();
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 9 || strcmp(argv[1], "run")) {
+        fprintf(stderr, "usage: run FUNCTION STRIDE MAX_RECORDS EVS_cod-arguments\n");
+        return 2;
+    }
+    capture_function = argv[2];
+    seed_random("26442");
+    capture_stride = atol(argv[3]);
+    capture_max = atol(argv[4]);
+    argv[4] = argv[0];
+    fflush(stdout);
+    capture_stdout = dup(1);
+    capture_null = open("/dev/null", O_WRONLY);
+    dup2(capture_null, 1);
+    reference_encoder_main(argc - 4, argv + 4);
+    return 0;
+}

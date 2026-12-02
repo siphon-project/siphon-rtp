@@ -4,16 +4,18 @@
 use crate::evs::basop::{mpy_32_16_1, mult_32_16};
 use crate::evs::cnst::{
     ACELP_13K20, ACELP_16K40, ACELP_24K40, ACELP_7K20, ACELP_9K60, ACELP_CORE, AMR_WB_CORE,
-    DTX_HIST_SIZE, FD_CNG, FIXED_SID_RATE, FRAME_NO_DATA, FRAME_SIZE_NB, LP_CNG, L_FRAME, MODE1,
-    MODE2, NB, SID_1K75, SID_2K40, VOICED_CLAS, WB,
+    BUF_L_NRG_FX, DTX_HIST_SIZE, FD_CNG, FIXED_SID_RATE, FRAME_NO_DATA, FRAME_SIZE_NB,
+    HO_HIST_SIZE, INT_FS_16K, INT_FS_FX, LP_CNG, L_FRAME, M, MODE1, MODE2, NB,
+    ONE_OVER_BUF_H_NRG_FX, SID_1K75, SID_2K40, VOICED_CLAS, WB,
 };
 use crate::evs::com::log2::log2_norm_lc;
+use crate::evs::com::lsf_tools::lsp2lsf;
 use crate::evs::enc::enc_gen_voic_rf::reset_rf_indices;
 use crate::evs::enc::state::EncoderState;
-use crate::evs::rom::FRAMESIZECONFIG;
+use crate::evs::rom::{FRAMESIZECONFIG, W_DTX_HO_FX};
 use crate::itu::basic_ops::{
-    add, extract_h, extract_l, l_add, l_deposit_l, l_mac, l_shl, l_shr, l_sub, norm_l, round_word,
-    shl, sub,
+    abs_s, add, div_s, extract_h, extract_l, l_add, l_deposit_l, l_mac, l_shl, l_shr, l_sub,
+    mult_r, norm_l, norm_s, round_word, shl, shr, sub,
 };
 use crate::itu::oper_32b::l_comp;
 use crate::itu::stl2009::{l_mac0, l_mult0, mpy_32_16_ss};
@@ -423,6 +425,233 @@ fn update_sid_cnt(st: &mut EncoderState) {
     }
 }
 
+/// `Round(L_shl(L_Comp(30 - norm - 6, Log2_norm_lc(L_shl(x, norm))), 8))`: `log2` of an energy in
+/// Q6 as a Q8 value, the sequence `dtx_hangover_control_fx` repeats for each energy it compares.
+fn log2_energy_q8(energy: i32) -> i16 {
+    let mut exp = norm_l(energy);
+    let fra = log2_norm_lc(l_shl(energy, exp));
+    exp = sub(sub(30, exp), 6);
+    round_word(l_shl(l_comp(exp, fra), 8))
+}
+
+/// The weighted energy estimate of `dtx_hangover_control_fx` (Q6) and the number `m` of hangover
+/// frames that went into it, with the LSPs of those frames in `tmp`.
+fn hangover_energy_estimate(
+    tmp_enr: &[i32; HO_HIST_SIZE as usize],
+    tmp_lsp: &[i16; HO_HIST_SIZE as usize * M as usize],
+    tmp: &mut [i16; HO_HIST_SIZE as usize * M as usize],
+    ptr: usize,
+    burst_ho_cnt: i16,
+) -> (i32, usize) {
+    let mut enr_est = mpy_32_16_1(tmp_enr[ptr], W_DTX_HO_FX[0]); // Q6
+    let mut weights = W_DTX_HO_FX[0]; // Q15
+    let width = M as usize;
+    tmp[..width].copy_from_slice(&tmp_lsp[ptr * width..(ptr + 1) * width]);
+    let mut m = 1usize;
+
+    for i in 1..sub(burst_ho_cnt, 2) as usize {
+        if l_sub(
+            mpy_32_16_1(tmp_enr[ptr - i], ONE_OVER_BUF_H_NRG_FX),
+            tmp_enr[ptr],
+        ) < 0
+            && l_sub(tmp_enr[ptr - i], mpy_32_16_1(tmp_enr[ptr], BUF_L_NRG_FX)) > 0
+        {
+            enr_est = l_add(enr_est, mpy_32_16_1(tmp_enr[ptr - i], W_DTX_HO_FX[i])); // Q6
+            weights = add(weights, W_DTX_HO_FX[i]); // Q15
+            let source = (ptr - i) * width;
+            tmp[m * width..(m + 1) * width].copy_from_slice(&tmp_lsp[source..source + width]);
+            m += 1;
+        }
+    }
+
+    let mut exp = norm_l(enr_est);
+    let mut fra = round_word(l_shl(enr_est, exp));
+    let exp2 = norm_s(weights);
+    let fra2 = shl(weights, exp2);
+    exp = sub(sub(exp, 16), exp2);
+    if sub(fra, fra2) > 0 {
+        fra = shr(fra, 1);
+        exp = sub(exp, 1);
+    }
+    enr_est = l_shr(l_deposit_l(div_s(fra, fra2)), exp); // Q6
+    if l_sub(enr_est, 64) < 0 {
+        enr_est = 64; // Q6
+    }
+    (enr_est, m)
+}
+
+/// `dtx_hangover_control_fx`: estimate the CNG energy and LSPs as they would be if the DTX hangover
+/// ended at the current frame and set `hangover_terminate_flag` when they are close enough to the
+/// current CNG state. Called from `core_encode_openloop` and `acelp_core_enc` with the current
+/// frame's LSPs once the hangover counter is above 1 (the reference reads `tmp_enr[burst_ho_cnt-2]`,
+/// so a smaller counter is outside the domain and is ignored here).
+pub fn dtx_hangover_control(st: &mut EncoderState, lsp_new: &[i16]) {
+    if sub(st.burst_ho_cnt, 1) <= 0 {
+        return;
+    }
+    let width = M as usize;
+    let mut tmp_lsp = [0i16; HO_HIST_SIZE as usize * M as usize];
+    let mut tmp_enr = [0i32; HO_HIST_SIZE as usize];
+    let mut tmp = [0i16; HO_HIST_SIZE as usize * M as usize];
+
+    // get current frame exc energy in log2
+    let mut enr_new = log2_energy_q8(st.ho_ener_circ[st.ho_circ_ptr as usize]); // Q8
+    if enr_new < 0 {
+        enr_new = 0;
+    }
+
+    // get energies and lsps of hangover frames
+    let mut ptr = sub(st.ho_circ_ptr, sub(st.burst_ho_cnt, 1));
+    if ptr < 0 {
+        ptr = add(st.ho_circ_size, ptr);
+    }
+    for i in 0..(st.burst_ho_cnt - 1) as usize {
+        let source = ptr as usize * width;
+        tmp_lsp[i * width..(i + 1) * width]
+            .copy_from_slice(&st.ho_lsp_circ[source..source + width]);
+        tmp_enr[i] = st.ho_ener_circ[ptr as usize]; // Q6
+        ptr = add(ptr, 1);
+        if sub(ptr, st.ho_circ_size) == 0 {
+            ptr = 0;
+        }
+    }
+
+    // get estimated CNG energy and lsps assuming terminate hangover at current frame
+    let ptr = sub(st.burst_ho_cnt, 2) as usize;
+    let (mut enr_est, m) =
+        hangover_energy_estimate(&tmp_enr, &tmp_lsp, &mut tmp, ptr, st.burst_ho_cnt);
+    let mut enr_est_log = log2_energy_q8(enr_est); // Q8
+    let denr_n2e = abs_s(sub(enr_new, enr_est_log)); // Q8
+
+    let current = st.ho_ener_circ[st.ho_circ_ptr as usize];
+    if m < 3 {
+        enr_est = l_add(mpy_32_16_1(enr_est, 26214), mpy_32_16_1(current, 6554));
+    // Q6
+    } else {
+        enr_est = l_add(mpy_32_16_1(enr_est, 31130), mpy_32_16_1(current, 1638));
+        // Q6
+    }
+    enr_est_log = log2_energy_q8(enr_est);
+    if enr_est_log < 0 {
+        enr_est_log = 0;
+    }
+
+    let (max_idx, _) = hangover_lsf_spread(st.l_frame, &tmp, m);
+    let mut lsp_est = [0i16; M as usize];
+    if m == 1 {
+        lsp_est.copy_from_slice(&tmp[..width]);
+    } else if m < 4 {
+        for i in 0..width {
+            for j in 0..m {
+                lsp_est[i] = add(lsp_est[i], tmp[j * width + i]); // Q15
+            }
+            lsp_est[i] = sub(lsp_est[i], tmp[max_idx[0] * width + i]);
+            let s_tmp = div_s(1, sub(m as i16, 1)); // Q15
+            lsp_est[i] = mult_r(lsp_est[i], s_tmp);
+        }
+    } else {
+        for i in 0..width {
+            for j in 0..m {
+                lsp_est[i] = add(lsp_est[i], tmp[j * width + i]); // Q15
+            }
+            lsp_est[i] = sub(
+                lsp_est[i],
+                add(tmp[max_idx[0] * width + i], tmp[max_idx[1] * width + i]),
+            );
+            let s_tmp = div_s(1, sub(m as i16, 2)); // Q15
+            lsp_est[i] = mult_r(lsp_est[i], s_tmp);
+        }
+    }
+
+    let mut dlsp_n2e = 0i16; // Q15
+    for i in 0..width {
+        dlsp_n2e = add(dlsp_n2e, abs_s(sub(lsp_new[i], lsp_est[i])));
+        lsp_est[i] = add(mult_r(26214, lsp_est[i]), mult_r(6554, lsp_new[i])); // Q15
+    }
+
+    // get deviation of CNG parameters between newly estimated and current state memory
+    let mut dlsp = 0i16;
+    let mut s_max = 0i16;
+    for i in 0..width {
+        let s_tmp = abs_s(sub(st.lsp_cng[i], lsp_est[i])); // Q15
+        dlsp = add(dlsp, s_tmp);
+        if sub(s_tmp, s_max) > 0 {
+            s_max = s_tmp; // Q15
+        }
+    }
+    let denr = abs_s(sub(log2_energy_q8(st.lp_ener), enr_est_log)); // Q8
+
+    // make decision if DTX hangover can be terminated
+    st.hangover_terminate_flag = 0;
+    if (sub(dlsp, 13107) < 0
+        && sub(denr, 359) < 0
+        && sub(s_max, 3277) < 0
+        && sub(dlsp_n2e, 13107) < 0
+        && sub(denr_n2e, 308) < 0
+        && st.opt_sc_vbr == 1)
+        || (sub(dlsp, 13107) < 0
+            && sub(denr, 205) < 0
+            && sub(s_max, 3277) < 0
+            && sub(dlsp_n2e, 13107) < 0
+            && sub(denr_n2e, 205) < 0
+            && st.opt_sc_vbr == 0)
+    {
+        st.hangover_terminate_flag = 1;
+    }
+}
+
+/// The LSF spread measure of `dtx_hangover_control_fx`: for each of the `m` candidate LSP vectors
+/// the squared distance of its LSFs from an even spacing (Q`X6.5536`), and the indices of the two
+/// largest. The second element is the pair of those maxima.
+fn hangover_lsf_spread(l_frame: i16, tmp: &[i16], m: usize) -> ([usize; 2], [i32; 2]) {
+    let width = M as usize;
+    let mut max = [0i32; 2];
+    let mut max_idx = [0usize; 2];
+    for i in 0..m {
+        let mut lsf_tmp = [0i16; M as usize];
+        let (ftmp, top);
+        if sub(l_frame, L_FRAME) == 0 {
+            lsp2lsf(
+                &tmp[i * width..(i + 1) * width],
+                &mut lsf_tmp,
+                M,
+                i32::from(INT_FS_FX),
+            );
+            ftmp = 964i16; // Qx2.56
+            top = 16384i16;
+        } else {
+            lsp2lsf(
+                &tmp[i * width..(i + 1) * width],
+                &mut lsf_tmp,
+                M,
+                i32::from(INT_FS_16K),
+            );
+            ftmp = 1205i16; // Qx2.56
+            top = 20480i16;
+        }
+        let s_tmp = sub(top, add(lsf_tmp[width - 1], ftmp)); // Qx2.56
+        let mut c = l_mult0(s_tmp, s_tmp); // QX6.5536
+        let s_tmp = sub(lsf_tmp[0], ftmp);
+        c = l_mac0(c, s_tmp, s_tmp);
+        for j in 0..width - 1 {
+            let s_tmp = sub(sub(lsf_tmp[j + 1], lsf_tmp[j]), ftmp);
+            c = l_mac0(c, s_tmp, s_tmp);
+        }
+        c = mpy_32_16_1(c, 1928);
+
+        if l_sub(c, max[0]) > 0 {
+            max[1] = max[0];
+            max_idx[1] = max_idx[0];
+            max[0] = c;
+            max_idx[0] = i;
+        } else if l_sub(c, max[1]) > 0 {
+            max[1] = c;
+            max_idx[1] = i;
+        }
+    }
+    (max_idx, max)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -572,5 +801,79 @@ mod tests {
         assert_eq!(st.core_brate, i32::from(SID_2K40));
         // 9.6 kbit/s carries at most super-wideband
         assert!(st.bwidth <= 2, "{}", st.bwidth);
+    }
+
+    /// LSPs falling with the index, small enough that the sum of the hangover frames' stays in
+    /// 16 bits (the averaging adds them with `add`).
+    fn spectrum_lsp() -> [i16; 16] {
+        core::array::from_fn(|i| 4000 - 250 * i as i16)
+    }
+
+    /// A state with `burst` hangover frames of the same energy and LSPs in the history, the CNG
+    /// state at that energy and those LSPs.
+    fn hangover_state(burst: i16, energy: i32, lsp: &[i16; 16]) -> Box<EncoderState> {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.l_frame = L_FRAME;
+        st.ho_circ_size = HO_HIST_SIZE;
+        st.ho_circ_ptr = burst - 1;
+        st.burst_ho_cnt = burst;
+        for slot in 0..HO_HIST_SIZE as usize {
+            st.ho_ener_circ[slot] = energy;
+            st.ho_lsp_circ[slot * 16..(slot + 1) * 16].copy_from_slice(lsp);
+        }
+        st.lsp_cng = *lsp;
+        st.lp_ener = energy;
+        st
+    }
+
+    #[test]
+    fn a_steady_hangover_at_the_cng_state_ends() {
+        let lsp = spectrum_lsp();
+        for burst in 2..=HO_HIST_SIZE {
+            let mut st = hangover_state(burst, 6400, &lsp);
+            st.hangover_terminate_flag = 0;
+            dtx_hangover_control(&mut st, &lsp);
+            assert_eq!(st.hangover_terminate_flag, 1, "burst {burst}");
+        }
+    }
+
+    #[test]
+    fn a_hangover_far_from_the_cng_state_continues() {
+        let lsp = spectrum_lsp();
+        // the CNG LSPs about a tenth of the range off each
+        let mut st = hangover_state(5, 6400, &lsp);
+        st.lsp_cng = core::array::from_fn(|i| lsp[i] + 3000);
+        st.hangover_terminate_flag = 1;
+        dtx_hangover_control(&mut st, &lsp);
+        assert_eq!(st.hangover_terminate_flag, 0);
+
+        // the CNG energy four times (12 dB) the hangover's
+        let mut st = hangover_state(5, 6400, &lsp);
+        st.lp_ener = 6400 * 16;
+        st.hangover_terminate_flag = 1;
+        dtx_hangover_control(&mut st, &lsp);
+        assert_eq!(st.hangover_terminate_flag, 0);
+    }
+
+    #[test]
+    fn the_sc_vbr_thresholds_are_looser_on_the_energy() {
+        let lsp = spectrum_lsp();
+        // an energy offset (256, Q8) between the 205 of the plain and the 359 of the SC-VBR limit
+        let mut st = hangover_state(5, 6400, &lsp);
+        st.lp_ener = 6400 * 2; // one octave: 256 in Q8, between 205 and 359
+        dtx_hangover_control(&mut st, &lsp);
+        assert_eq!(st.hangover_terminate_flag, 0);
+        st.opt_sc_vbr = 1;
+        dtx_hangover_control(&mut st, &lsp);
+        assert_eq!(st.hangover_terminate_flag, 1);
+    }
+
+    #[test]
+    fn a_hangover_counter_below_two_leaves_the_flag_alone() {
+        let lsp = spectrum_lsp();
+        let mut st = hangover_state(1, 6400, &lsp);
+        st.hangover_terminate_flag = 1;
+        dtx_hangover_control(&mut st, &lsp);
+        assert_eq!(st.hangover_terminate_flag, 1);
     }
 }

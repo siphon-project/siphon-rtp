@@ -1,6 +1,6 @@
 //! TS 26.442 `lib_enc/cng_enc_fx.c`: the LP-based comfort-noise encoder `CNG_enc_fx` (SID and
-//! no-data frames of the ACELP core and of AMR-WB IO; TS 26.445 §5.6). The SHB part of the file
-//! (`swb_CNG_enc_fx`) belongs to the super-wideband encoder and is not ported here.
+//! no-data frames of the ACELP core and of AMR-WB IO; TS 26.445 §5.6) and the SHB part of the
+//! file (`swb_CNG_enc_fx`, `shb_DTX_fx`, `shb_CNG_encod_fx`).
 //!
 //! `CNG_enc_fx` is one 1100-line function in the reference. It is split here at its own seams, in
 //! its own order, with the locals that live across seams in `CngFrame`.
@@ -10,10 +10,11 @@
 
 use crate::evs::basop::{l_extract_lc, mpy_32_16_1, mult_32_16};
 use crate::evs::cnst::{
-    ACELP_13K20, ACELP_16K40, ACELP_7K20, ACELP_8K00, ACELP_9K60, CNG_ISF_FACT_FX, DTX_HIST_SIZE,
-    FRAME_NO_DATA, HO_HIST_SIZE, HQ_CORE, INACTIVE, IND_ACELP_16KHZ, IND_CNG_ENV1, IND_CNG_HO,
-    IND_DITHERING, IND_ENERGY, IND_SID_BW, IND_SID_TYPE, INT_FS_16K, INT_FS_FX, LOG2_L_FFT, L_FFT,
-    L_FRAME, L_FRAME16K, M, MIN_ACT_CNG_UPD, NB, NUM_ENV_CNG, SID_1K75, SID_2K40, WB,
+    ACELP_13K20, ACELP_16K40, ACELP_7K20, ACELP_8K00, ACELP_9K60, ACELP_LOOK_12K8, CNG_ISF_FACT_FX,
+    DTX_HIST_SIZE, FRAME_NO_DATA, HO_HIST_SIZE, HQ_CORE, INACTIVE, IND_ACELP_16KHZ, IND_CNG_ENV1,
+    IND_CNG_HO, IND_DITHERING, IND_ENERGY, IND_SHB_CNG_GAIN, IND_SID_BW, IND_SID_TYPE, IND_UNUSED,
+    INT_FS_16K, INT_FS_FX, LG10, LOG2_L_FFT, LP_CNG, L_FFT, L_FRAME, L_FRAME16K, L_SUBFR, M,
+    MIN_ACT_CNG_UPD, NB, NUM_ENV_CNG, SID_1K75, SID_2K40, SWB, WB,
 };
 use crate::evs::com::bitstream::push_indice;
 use crate::evs::com::fft_rel_sas::fft_rel;
@@ -34,7 +35,7 @@ use crate::itu::basic_ops::{
     abs_s, add, div_s, extract_h, extract_l, l_add, l_deposit_l, l_mac, l_mult, l_shl, l_shr,
     l_sub, mult, mult_r, norm_l, norm_s, round_word, shl, shr, sub,
 };
-use crate::itu::oper_32b::l_comp;
+use crate::itu::oper_32b::{l_comp, mpy_32_16};
 use crate::itu::stl2009::{l_mac0, l_mult0, mac_r};
 use crate::CodecError;
 
@@ -1021,6 +1022,144 @@ fn cng_enc_quantise_envelope(
     }
 }
 
+/// `swb_CNG_enc_fx`: the super-wideband part of the comfort noise encoder. In a SID or no-data
+/// frame of the LP-based CNG it decides whether to send a SHB SID update (`shb_DTX_fx`) and encodes
+/// it (`shb_CNG_encod_fx`); records whether the frame was active for the next one.
+/// `shb_speech` is the SHB target signal at 16 kHz (`L_FRAME16k` samples read) and
+/// `syn_12k8_16k` the ACELP core synthesis (`L_frame` samples read).
+pub fn swb_cng_enc(st: &mut EncoderState, shb_speech: &[i16], syn_12k8_16k: &[i16]) {
+    if l_sub(st.core_brate, i32::from(SID_2K40)) == 0 || st.core_brate == i32::from(FRAME_NO_DATA) {
+        if sub(st.cng_type, LP_CNG) == 0 {
+            // decide if SHB SID encoding or not
+            let shb_sid_updt = shb_dtx(st, shb_speech, syn_12k8_16k);
+
+            // SHB CNG encoding
+            shb_cng_encod(st, shb_sid_updt);
+        }
+        st.last_vad = 0;
+    } else {
+        st.last_vad = 1;
+    }
+}
+
+/// `shb_CNG_encod_fx`: SID parameters of the SHB signal, `update` being the SID update flag.
+fn shb_cng_encod(st: &mut EncoderState, update: i16) {
+    if sub(update, 1) == 0 {
+        // SHB energy quantization
+        let mut idx_ener = shr(add(mult(st.mov_shb_cng_ener, 9797), 1510), 8); // Q0
+
+        if sub(st.bwidth, SWB) < 0 {
+            idx_ener = 0;
+        }
+        if sub(idx_ener, 15) > 0 {
+            idx_ener = 15;
+        } else {
+            idx_ener = idx_ener.max(0);
+        }
+
+        push_indice(st, IND_SHB_CNG_GAIN, idx_ener as u16, 4);
+        push_indice(st, IND_SID_BW, 1, 1);
+        st.nb_bits_tot = sub(st.nb_bits_tot, st.ind_list[at(IND_CNG_ENV1)].nb_bits);
+        st.ind_list[at(IND_CNG_ENV1)].nb_bits = -1;
+        push_indice(st, IND_UNUSED, 0, 2);
+        st.ho_sid_bw = l_shl(st.ho_sid_bw & 0x3fff_ffff, 1);
+        st.ho_sid_bw |= 0x1;
+    } else if l_sub(st.core_brate, i32::from(SID_2K40)) == 0 {
+        st.ho_sid_bw = l_shl(st.ho_sid_bw & 0x3fff_ffff, 1);
+        push_indice(st, IND_SID_BW, 0, 1);
+    }
+}
+
+/// `Round(L_shl(Mpy_32_16(30 - 1 - norm, Log2_norm_lc(L_shl(x, norm)), LG10), 10))`: the energy in
+/// `10 log10` as a Q8 value, as `shb_DTX_fx` forms it for both energies.
+fn shb_energy_log10_q8(energy: i32) -> i16 {
+    let mut exp = norm_l(energy);
+    let fra = log2_norm_lc(l_shl(energy, exp));
+    exp = sub(30 - 1, exp);
+    round_word(l_shl(mpy_32_16(exp, fra, LG10), 10))
+}
+
+/// `shb_DTX_fx`: decide whether the SHB SID parameters are sent in this frame (returns the update
+/// flag) and track the moving WB and SHB energies behind the decision.
+fn shb_dtx(st: &mut EncoderState, shb_speech: &[i16], syn_12k8_16k: &[i16]) -> i16 {
+    const HISTORY: usize = (ACELP_LOOK_12K8 as usize + L_SUBFR as usize) * 5 / 4;
+    const FRAME: usize = L_FRAME16K as usize;
+    let mut shb_old_speech =
+        [0i16; (ACELP_LOOK_12K8 as usize + L_SUBFR as usize + L_FRAME as usize) * 5 / 4];
+    let mut allow_cn_step = 0i16;
+
+    shb_old_speech[..HISTORY].copy_from_slice(&st.old_speech_shb[..HISTORY]);
+    shb_old_speech[HISTORY..HISTORY + FRAME].copy_from_slice(&shb_speech[..FRAME]);
+    st.old_speech_shb[..HISTORY].copy_from_slice(&shb_old_speech[FRAME..FRAME + HISTORY]);
+
+    let mut shb_ener = 0i32;
+    for &sample in &shb_old_speech[..FRAME] {
+        shb_ener = l_mac(shb_ener, sample, sample);
+    }
+    shb_ener = l_add(mpy_32_16_1(shb_ener, 102), 1); // 102 in Q15, shb_ener in Q1
+
+    let mut wb_ener = 0i32;
+    for &sample in &syn_12k8_16k[..at(st.l_frame)] {
+        wb_ener = l_mac(wb_ener, sample, sample);
+    }
+    wb_ener = l_add(mpy_32_16_1(wb_ener, 128), 1); // 128 in Q15, wb_ener in Q1
+
+    let log_wb_ener = shb_energy_log10_q8(wb_ener); // Q8
+    let log_shb_ener = sub(shb_energy_log10_q8(shb_ener), 1664); // Q8
+
+    if st.first_cng == 0 {
+        st.mov_wb_cng_ener = log_wb_ener;
+        st.mov_shb_cng_ener = log_shb_ener;
+        st.last_wb_cng_ener = log_wb_ener;
+        st.last_shb_cng_ener = log_shb_ener;
+    }
+
+    if sub(abs_s(sub(log_wb_ener, st.mov_wb_cng_ener)), 3072) > 0 {
+        allow_cn_step = 1;
+    }
+
+    if sub(allow_cn_step, 1) == 0 {
+        st.mov_wb_cng_ener = log_wb_ener;
+        st.mov_shb_cng_ener = log_shb_ener;
+    } else {
+        let tmp = mult(sub(log_wb_ener, st.mov_wb_cng_ener), 29491); // Q8
+        st.mov_wb_cng_ener = add(st.mov_wb_cng_ener, tmp); // Q8
+
+        let tmp = mult(sub(log_shb_ener, st.mov_shb_cng_ener), 8192); // Q8
+        st.mov_shb_cng_ener = add(st.mov_shb_cng_ener, tmp); // Q8
+    }
+    st.shb_no_data_cnt = add(st.shb_no_data_cnt, 1);
+
+    let mut update = 0i16;
+    if l_sub(st.core_brate, i32::from(SID_2K40)) == 0 {
+        if st.first_cng == 0 || sub(st.last_vad, 1) == 0 || sub(st.shb_no_data_cnt, 100) >= 0 {
+            update = 1;
+        } else if st.shb_cng_ini_cnt > 0 {
+            update = 1;
+            st.shb_cng_ini_cnt = sub(st.shb_cng_ini_cnt, 1);
+        } else if sub(
+            abs_s(sub(
+                sub(st.mov_wb_cng_ener, st.mov_shb_cng_ener),
+                sub(st.last_wb_cng_ener, st.last_shb_cng_ener),
+            )),
+            768,
+        ) > 0
+            || (sub(st.bwidth, SWB) >= 0 && sub(st.last_sid_bwidth, SWB) < 0)
+            || (sub(st.bwidth, SWB) < 0 && sub(st.last_sid_bwidth, SWB) >= 0)
+        {
+            update = 1;
+        }
+        st.last_sid_bwidth = st.bwidth;
+    }
+
+    if sub(update, 1) == 0 {
+        st.last_wb_cng_ener = st.mov_wb_cng_ener;
+        st.last_shb_cng_ener = st.mov_shb_cng_ener;
+        st.shb_no_data_cnt = 0;
+    }
+    update
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1138,5 +1277,86 @@ mod tests {
         assert_eq!(cng_mode_index(4), 4);
         assert_eq!(cng_mode_index(9), 4);
         assert_eq!(cng_mode_index(-1), 0);
+    }
+
+    /// A super-wideband encoder in a SID frame of the LP-based CNG.
+    fn swb_sid_state() -> Box<EncoderState> {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.l_frame = L_FRAME;
+        st.bwidth = SWB;
+        st.cng_type = LP_CNG;
+        st.core_brate = i32::from(SID_2K40);
+        // an empty indice list, as `reset_indices_enc` leaves it
+        for indice in st.ind_list.iter_mut() {
+            indice.nb_bits = -1;
+        }
+        st
+    }
+
+    #[test]
+    fn an_active_frame_only_records_that_it_was_active() {
+        let mut st = swb_sid_state();
+        st.core_brate = 24400;
+        st.last_vad = 0;
+        swb_cng_enc(&mut st, &[100; 320], &[100; 320]);
+        assert_eq!(st.last_vad, 1);
+        assert_eq!(st.nb_bits_tot, 0);
+        assert_eq!(st.shb_no_data_cnt, 0);
+    }
+
+    #[test]
+    fn the_first_sid_frame_sends_the_shb_gain_and_flags_the_bandwidth() {
+        let mut st = swb_sid_state();
+        swb_cng_enc(&mut st, &[100; 320], &[1000; 320]);
+        // first CNG frame: the energies start at the frame's, and the update is sent
+        assert_eq!(st.last_vad, 0);
+        assert_eq!(st.ho_sid_bw & 1, 1);
+        assert_eq!(st.last_sid_bwidth, SWB);
+        assert_eq!(st.shb_no_data_cnt, 0);
+        assert_eq!(st.ind_list[IND_SHB_CNG_GAIN as usize].nb_bits, 4);
+        assert_eq!(st.ind_list[IND_SID_BW as usize].nb_bits, 1);
+        assert_eq!(st.ind_list[IND_SID_BW as usize].value, 1);
+        assert_eq!(st.ind_list[IND_UNUSED as usize].nb_bits, 2);
+        // the primary-mode envelope index is taken back out of the frame
+        assert_eq!(st.ind_list[IND_CNG_ENV1 as usize].nb_bits, -1);
+    }
+
+    #[test]
+    fn a_no_data_frame_counts_towards_the_next_update_without_sending() {
+        let mut st = swb_sid_state();
+        st.core_brate = i32::from(FRAME_NO_DATA);
+        st.first_cng = 1;
+        st.mov_wb_cng_ener = 2000;
+        st.mov_shb_cng_ener = 1000;
+        st.last_wb_cng_ener = 2000;
+        st.last_shb_cng_ener = 1000;
+        st.shb_no_data_cnt = 3;
+        st.ho_sid_bw = 6;
+        swb_cng_enc(&mut st, &[100; 320], &[100; 320]);
+        assert_eq!(st.last_vad, 0);
+        assert_eq!(st.shb_no_data_cnt, 4);
+        assert_eq!(st.ho_sid_bw, 6);
+        assert_eq!(st.nb_bits_tot, 0);
+    }
+
+    #[test]
+    fn a_sid_frame_without_an_update_flags_a_narrow_shb_in_the_history() {
+        let mut st = swb_sid_state();
+        st.first_cng = 1;
+        st.last_vad = 0;
+        st.last_sid_bwidth = SWB;
+        st.shb_cng_ini_cnt = 0;
+        st.shb_no_data_cnt = 3;
+        // the moving energies sit where the frame's are, so nothing moved enough to send
+        let silence = [0i16; 320];
+        swb_cng_enc(&mut st, &silence, &silence);
+        let (wb, shb) = (st.mov_wb_cng_ener, st.mov_shb_cng_ener);
+        st.last_wb_cng_ener = wb;
+        st.last_shb_cng_ener = shb;
+        st.ho_sid_bw = 0b11;
+        st.nb_bits_tot = 0;
+        swb_cng_enc(&mut st, &silence, &silence);
+        assert_eq!(st.ho_sid_bw, 0b110);
+        assert_eq!(st.ind_list[IND_SID_BW as usize].value, 0);
     }
 }

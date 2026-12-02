@@ -1,8 +1,8 @@
 //! Comfort-noise parameter history (TS 26.442 `lib_com/cng_exc_fx.c`; TS 26.445 §6.7.2).
 //!
 //! Ported: `CNG_exc_fx`, the LP-CNG excitation of an inactive frame, and `cng_params_upd_fx`, which
-//! every active ACELP frame runs to feed the DTX hangover averaging (`cng_params_postupd_fx` is
-//! encoder-only).
+//! every active ACELP frame runs to feed the DTX hangover averaging, and `cng_params_postupd_fx`
+//! (encoder-only), the postponed envelope computation.
 
 use crate::evs::basop::{l_extract_lc, madd_32_16, mult_32_16};
 use crate::evs::cnst::{
@@ -159,6 +159,42 @@ fn cng_params_upd_envelope(
     for (slot, value) in ho_env_circ[ptr * n..(ptr + 1) * n].iter_mut().zip(env) {
         *slot = mult_32_16(value, tmp);
     }
+}
+
+/// `cng_params_postupd_fx`: the postponed FFT processing of the encoder. The excitations stored by
+/// `cng_params_upd` (`cng_buf_cnt` of them, ending at slot `ho_circ_ptr` of the ring) get their
+/// attenuated spectrum envelope computed into `ho_env_circ`, then the counter is cleared.
+pub fn cng_params_postupd(
+    ho_circ_ptr: i16,
+    cng_buf_cnt: &mut i16,
+    cng_exc2_buf: &[i16],
+    cng_qexc_buf: &[i16],
+    cng_brate_buf: &[i32],
+    ho_env_circ: &mut [i32],
+) {
+    let mut ptr = add(sub(ho_circ_ptr, *cng_buf_cnt), 1);
+    if ptr < 0 {
+        ptr = add(ptr, HO_HIST_SIZE);
+    }
+
+    for _ in 0..(*cng_buf_cnt).max(0) {
+        let slot = ptr as usize;
+        let exc2 = &cng_exc2_buf[slot * L_FFT as usize..];
+        let q_exc = cng_qexc_buf[slot];
+        let last_active_brate = cng_brate_buf[slot];
+
+        // the spectrum of the residual signal and its attenuated envelope, as in the decoder
+        // branch of cng_params_upd_fx (which copies L_frame >= L_FFT samples, of which the
+        // transform reads the first L_FFT)
+        cng_params_upd_envelope(exc2, L_FFT, q_exc, slot, ho_env_circ, last_active_brate);
+
+        ptr = add(ptr, 1);
+        if sub(ptr, HO_HIST_SIZE) == 0 {
+            ptr = 0;
+        }
+    }
+
+    *cng_buf_cnt = 0;
 }
 
 /// `A2`: the weight of the new SID energy in the normal CNG energy update (Q15).
