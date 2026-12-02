@@ -537,7 +537,7 @@ void __wrap_FEC_encode_fx(Encoder_State_fx *st_fx, const Word16 *synth, const Wo
             if (!wanted("fec_variants")) continue;
             for (int i = 0; i < L_frame; i++)
                 scaled[i] = scale == 0 ? (Word16)(synth[i] / 64) : (Word16)(L_shl(synth[i], 0) * scale > 32767 ? 32767 : (L_shl(synth[i], 0) * scale < -32768 ? -32768 : synth[i] * scale));
-            for (int i = 0; i < 5; i++) pitches[i] = (Word16)(random_range(PIT_MIN, 289) << 6);
+            for (int i = 0; i < 5; i++) pitches[i] = (Word16)(random_range(L_frame == L_FRAME ? PIT_MIN : PIT16k_MIN, L_frame == L_FRAME ? PIT_MAX : PIT16k_MAX) << 6);
             pos = pulses[next_random() % 6];
             memcpy(saved_list, st_fx->ind_list_fx, sizeof(saved_list));
             BEFORE_START

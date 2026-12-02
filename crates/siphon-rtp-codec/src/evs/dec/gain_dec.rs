@@ -7,7 +7,9 @@ use crate::evs::cnst::{
     G_CODE_MIN_TC_Q15, G_PITCH_MAX_MINUS_MIN_TC192_Q13, G_PITCH_MIN_TC192_Q14, INACTIVE, L_FRAME,
     L_FRAME16K, L_SUBFR, MEAN_ENER, TRANSITION,
 };
-use crate::evs::com::bitstream::{bit_alloc_idx, bit_alloc_idx_16khz, get_next_indice};
+use crate::evs::com::bitstream::{
+    bit_alloc_idx, bit_alloc_idx_16khz, get_next_indice, tc_subfr2idx, tc_subfr2idx_16khz,
+};
 use crate::evs::com::log2::log2_norm_lc;
 use crate::evs::com::math_op::{dot_product12, isqrt_lc, pow2};
 use crate::evs::com::tools::{dot_product, usdequant};
@@ -36,16 +38,6 @@ fn at(table: &[i16], index: i32) -> i16 {
         .and_then(|index| table.get(index))
         .copied()
         .unwrap_or(0)
-}
-
-/// `TC_SUBFR2IDX_16KHZ_fx(x)`: -1 => 0, 0 => 0, 64 => 1, 128 => 2, 192 => 3, 256 => 4.
-fn tc_subfr2idx_16khz(x: i16) -> i16 {
-    mac_r(1024, x, 512)
-}
-
-/// `TC_SUBFR2IDX_fx(x)`.
-fn tc_subfr2idx(x: i16) -> i16 {
-    add(3.min(0.max(sub(x, 1))), tc_subfr2idx_16khz(x))
 }
 
 /// The gain-bit count of a subframe: `gain_bits_tbl` at 12.8 kHz, `gain_bits_16kHz_tbl` at 16.

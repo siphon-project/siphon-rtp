@@ -348,6 +348,7 @@ pub(crate) fn state_cases(setup: &Setup) -> Vec<&EncCase> {
 
 /// [`state_cases`] and every super-wideband and full-band input at 13.2 kbit/s, where the audio
 /// coder sees noisy speech (`GSC_noisy_speech`).
+#[allow(dead_code)] // used by `enc_acelp_modes_audio.rs`, which needs `enc::gs_enc` (and so the hq bundle)
 pub(crate) fn audio_cases(setup: &Setup) -> Vec<&EncCase> {
     let mut cases = state_cases(setup);
     let known: BTreeSet<_> = cases.iter().map(|case| case.args.clone()).collect();
