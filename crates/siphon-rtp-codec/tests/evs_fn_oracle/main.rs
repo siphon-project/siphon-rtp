@@ -66,6 +66,7 @@ mod enc_lockstep;
 mod enc_lpc;
 mod enc_lpc_mode2_lpcq;
 mod enc_lpc_mode2_lsp;
+mod enc_lpc_mode2_prm;
 mod enc_lpc_mode2_setmode;
 mod enc_lsf_bctcvq;
 mod enc_lsf_enc;

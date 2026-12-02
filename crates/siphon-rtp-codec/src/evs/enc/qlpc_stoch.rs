@@ -72,7 +72,6 @@ pub fn lpc_quantization(
     let mut lsf = [0i16; M as usize];
     let mut lsfmid = [0i16; M as usize];
     let mut fec_lsf = [0i16; M as usize];
-    let mut nb_indices: i16;
     let sr_core = st.sr_core;
     let lsfold_q = st.lsf_old;
 
@@ -139,7 +138,7 @@ pub fn lpc_quantization(
     st.streaklimit = streaklimit;
     st.pstreaklen = pstreaklen;
 
-    nb_indices = *no_param_lpc;
+    let nb_indices = *no_param_lpc;
 
     fec_lsf_estim_enc(st, st.l_frame, &mut fec_lsf);
 
@@ -191,8 +190,10 @@ pub fn lpc_quantization(
                 sr_core,
                 coder_type,
             );
-            param_lpc[nb_indices as usize] = lsfmid_idx;
-            nb_indices += 1;
+            // the reference then increments `nb_indices`, which nothing reads after this
+            if let Some(slot) = param_lpc.get_mut(nb_indices as usize) {
+                *slot = lsfmid_idx;
+            }
             midlsf_dec(
                 &lsfold_q,
                 lsf_q,
@@ -207,7 +208,9 @@ pub fn lpc_quantization(
             reorder_lsf(&mut lsfmid_q, LSF_GAP_MID_FX, M, sr_core);
             lsf2lsp(&lsfmid_q, lspmid_q, M, sr_core);
         } else {
-            param_lpc[nb_indices as usize] = 0;
+            if let Some(slot) = param_lpc.get_mut(nb_indices as usize) {
+                *slot = 0;
+            }
         }
     }
     Ok(())
