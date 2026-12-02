@@ -840,6 +840,12 @@ fn replay_enc_prm(case: &EncCase, record: &Case, index: usize, tally: &mut Tally
 fn enc_prm_matches_the_reference_on_the_mode2_vectors_with_tns_and_the_shaped_coder() {
     let rates = [9600, 16400, 24400];
     let (tally, _) = run(&rates, true, "enc_prm", 11, 40, replay_enc_prm);
+    // the TCX frames after an ACELP frame (the transition IGF grid and the transition windows)
+    let (rare, _) = run(&rates, true, "enc_prm_rare", 1, 40, replay_enc_prm);
+    if !rare.is_empty() {
+        let (frames, tcx20, _, _) = tcx_only_totals(&rare);
+        assert!(frames > 100 && tcx20 > 100, "frames after ACELP {rare:?}");
+    }
     if !tally.is_empty() {
         let (frames, tcx20, tns, acelp) = tcx_only_totals(&tally);
         assert!(frames > 300 && tcx20 > 100 && acelp > 20, "{tally:?}");

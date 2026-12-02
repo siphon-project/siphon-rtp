@@ -315,16 +315,17 @@ pub fn core_encode_twodiv(
         }
     }
 
-    // TCX20/TCX10 switching decision
-    st.core = TCX_10_CORE;
-    if sub(st.tcx_mode, TCX_20) == 0 {
-        st.core = TCX_20_CORE;
-    }
     // the reference asserts tcxMode == TCX_20 || tcxMode == TCX_10
     if st.tcx_mode != TCX_20 && st.tcx_mode != TCX_10 {
         return Err(CodecError::Malformed(
             "TCX mode is neither TCX-20 nor TCX-10",
         ));
+    }
+
+    // TCX20/TCX10 switching decision
+    st.core = TCX_10_CORE;
+    if sub(st.tcx_mode, TCX_20) == 0 {
+        st.core = TCX_20_CORE;
     }
 
     // Core Signal Analysis: MDCT, TNS, LPC analysis
@@ -443,4 +444,51 @@ pub fn core_encode_twodiv(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tcx_mode_that_is_neither_tcx20_nor_tcx10_is_refused_before_the_state_is_touched() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.tcx_mode = 0;
+        st.core = 7;
+        let (mut q_new, mut shift) = (0, 0);
+        let result = core_encode_twodiv(
+            &[0; 320],
+            &mut st,
+            0,
+            &[0; 3],
+            &[0; 3],
+            &mut [0; 96],
+            &mut q_new,
+            &mut shift,
+        );
+        assert!(matches!(result, Err(CodecError::Malformed(_))));
+        assert_eq!(st.core, 7);
+    }
+
+    #[test]
+    fn the_lsp_memory_takes_the_quantised_vectors() {
+        let mut st = Box::new(EncoderState::zeroed());
+        let lsf_q: Vec<i16> = (0..M).collect();
+        let lsp_q: Vec<i16> = (100..100 + M).collect();
+        let frame = TwodivFrame {
+            lsf_q: &lsf_q,
+            lsp_q: &lsp_q,
+            lspmid_q: &[0; 16],
+            nbits_lpc: &[0; 2],
+            tns_size: &[0; 2],
+            tns_bits: &[0; 2],
+            ltp_bits: 0,
+            aw: &[],
+            q_new: 0,
+            shift: 0,
+        };
+        core_encode_twodiv_update_lsp_memory(&mut st, &frame);
+        assert_eq!(st.lsf_old[..], lsf_q[..]);
+        assert_eq!(st.lsp_old[..], lsp_q[..]);
+    }
 }

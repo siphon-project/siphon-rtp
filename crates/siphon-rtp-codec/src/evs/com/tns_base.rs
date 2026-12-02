@@ -1,7 +1,8 @@
 //! Temporal noise shaping configuration (TS 26.442 `lib_com/tns_base.c`; TS 26.445 §5.3.3.2.2).
 //! Ported: the configuration, the TNS data containers, the lattice analysis / synthesis filters,
-//! the inter-line (ITF) filter used for IGF, and the entropy decoders of the filter order and
-//! coefficients.
+//! the inter-line (ITF) filter used for IGF, the entropy decoders of the filter order and
+//! coefficients, and the encoder's side of the same tables (the code of a value, its number of bits
+//! and the accessors `GetParameters` walks the parameter maps with).
 
 use crate::evs::basop::{l_extract_lc, mpy_32_16_1};
 use crate::evs::cnst::{

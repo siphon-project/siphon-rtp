@@ -993,4 +993,24 @@ mod tests {
         tonal_side_info(&mut st, &flat, 640);
         assert_eq!(st.tonal_side_info, 1);
     }
+
+    #[test]
+    fn the_flatness_of_the_frame_is_tested_against_the_threshold_of_its_size() {
+        let flat = vec![1000i32; 640];
+        let mut st = Box::new(EncoderState::zeroed());
+        // 640 lines: below 0x051EB852 is tonal, from it on is not
+        st.tcx_cfg.sfm2 = 0x051E_B851;
+        tonal_side_info(&mut st, &flat, 640);
+        assert_eq!(st.tonal_side_info, 1);
+        st.tcx_cfg.sfm2 = 0x051E_B852;
+        tonal_side_info(&mut st, &flat, 640);
+        assert_eq!(st.tonal_side_info, 0);
+        // up to 512 lines the threshold is 0x0CCCCCCD
+        st.tcx_cfg.sfm2 = 0x0CCC_CCCC;
+        tonal_side_info(&mut st, &flat[..512], 512);
+        assert_eq!(st.tonal_side_info, 1);
+        st.tcx_cfg.sfm2 = 0x0CCC_CCCD;
+        tonal_side_info(&mut st, &flat[..512], 512);
+        assert_eq!(st.tonal_side_info, 0);
+    }
 }

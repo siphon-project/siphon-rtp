@@ -453,6 +453,7 @@ void __wrap_enc_prm(const Word16 coder_type, Word16 param[], Word16 param_lpc[],
         twodiv_recording = 0;
         finished();
     }
+    if (!in_twodiv) rare_frame = (st->core_fx != ACELP_CORE && st->last_core_fx == ACELP_CORE) || st->core_fx == HQ_CORE;
     prm_whole = st->lpcQuantization == 1 && wanted("enc_prm");
     prm_payload = st->lpcQuantization == 0 && wanted("enc_prm_payload");
     if (prm_whole) {

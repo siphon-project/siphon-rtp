@@ -594,3 +594,63 @@ pub fn core_signal_analysis_high_bitrate(
     // Copy memory
     st.lspold_enc.copy_from_slice(&lsp_new[..M as usize]);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evs::cnst::RECTANGULAR_OVERLAP;
+
+    fn layout_of(tcx_mode: i16, last: i16, curr: i16) -> Layout {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.tcx_mode = tcx_mode;
+        st.tcx_cfg.tcx_last_overlap_mode = last;
+        st.tcx_cfg.tcx_curr_overlap_mode = curr;
+        transform_layout(&st, &[10, 20, 30], &[40, 30, 20])
+    }
+
+    #[test]
+    fn a_tcx20_frame_is_one_window_with_the_worst_case_pitch_and_voicing() {
+        let layout = layout_of(TCX_20, FULL_OVERLAP, HALF_OVERLAP);
+        assert_eq!(layout.n_subframes, 1);
+        assert_eq!(layout.transform_type[0], TCX_20);
+        assert_eq!(layout.overlap_mode[..2], [FULL_OVERLAP, HALF_OVERLAP]);
+        assert_eq!(layout.alw_pitch_lag_12k8[0], 30);
+        assert_eq!(layout.alw_voicing[0], 20);
+    }
+
+    #[test]
+    fn a_tcx10_frame_cuts_into_tcx5_and_tcx10_windows_by_the_overlaps() {
+        // full overlap at the end: two TCX-5 windows, then a TCX-10 window
+        let layout = layout_of(TCX_10, HALF_OVERLAP, FULL_OVERLAP);
+        assert_eq!(layout.n_subframes, 2);
+        assert_eq!(layout.transform_type, [TCX_5, TCX_10]);
+        assert_eq!(
+            layout.overlap_mode,
+            [HALF_OVERLAP, HALF_OVERLAP, FULL_OVERLAP]
+        );
+
+        // full overlap at the start: a TCX-10 window, then two TCX-5 windows
+        let layout = layout_of(TCX_10, FULL_OVERLAP, HALF_OVERLAP);
+        assert_eq!(layout.transform_type, [TCX_10, TCX_5]);
+        assert_eq!(
+            layout.overlap_mode,
+            [FULL_OVERLAP, HALF_OVERLAP, HALF_OVERLAP]
+        );
+        let layout = layout_of(TCX_10, FULL_OVERLAP, MIN_OVERLAP);
+        assert_eq!(layout.overlap_mode[1], MIN_OVERLAP);
+
+        // no full overlap: two TCX-5 windows, the half overlap between them only if both
+        let layout = layout_of(TCX_10, HALF_OVERLAP, HALF_OVERLAP);
+        assert_eq!(layout.transform_type, [TCX_5, TCX_5]);
+        assert_eq!(layout.overlap_mode[1], HALF_OVERLAP);
+        let layout = layout_of(TCX_10, HALF_OVERLAP, MIN_OVERLAP);
+        assert_eq!(layout.overlap_mode[1], MIN_OVERLAP);
+    }
+
+    #[test]
+    fn the_aldo_window_is_analysed_as_the_full_overlap() {
+        assert_eq!(lpc_overlap_mode(ALDO_WINDOW), FULL_OVERLAP);
+        assert_eq!(lpc_overlap_mode(MIN_OVERLAP), MIN_OVERLAP);
+        assert_eq!(lpc_overlap_mode(RECTANGULAR_OVERLAP), RECTANGULAR_OVERLAP);
+    }
+}

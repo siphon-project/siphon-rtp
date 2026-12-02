@@ -1,12 +1,14 @@
 //! The `ParamsBitMap` tables of the TNS side information (TS 26.442 `lib_com/rom_com_fx.c`, the
-//! `tns*BitMap` family; the types are `lib_com/stat_com.h`).
+//! `tns*BitMap` family; the types are `lib_com/stat_com.h`) and the encoder's walkers of them
+//! (`lib_com/parameter_bitmaping.c`: `GetParameters`, `WriteToBitstream`).
 //!
 //! The generated ROM cannot carry these tables: each entry holds function pointers, which the ROM
 //! export does not translate (`rom/unsupported.txt`). A function pointer here is an enum naming the
 //! concrete function the reference table stores, so the mapping stays checkable against the C
 //! table (`tests/evs_fn_oracle/enc_params_bit_map.rs`). The writer (`WriteToBitstream`,
-//! `GetParameters`) dispatches on these enums where it is ported; the decoder's
-//! `evs::com::tns_base` reads the same three trees through its own selector.
+//! `GetParameters`) dispatches on these enums, with `ParamSource` standing for the `void *`
+//! structure pointer the accessors hand down the tree; the decoder's `evs::com::tns_base` reads the
+//! same three trees through its own selector.
 
 use crate::evs::cnst::NPARAMS_MAX;
 use crate::evs::com::bitstream::push_next_indice;

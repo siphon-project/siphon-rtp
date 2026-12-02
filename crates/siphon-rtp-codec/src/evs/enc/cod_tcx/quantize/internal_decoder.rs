@@ -538,6 +538,20 @@ fn inverse_two_tcx10(
     }
 }
 
+/// `buffer[at + i] += window[i]` (saturating) for the samples that fall inside the buffer: a
+/// window that starts before it (`at < 0`; the first window of a frame after ACELP with a left
+/// fold) reads and writes in front of the buffer in the reference, where nothing is read back.
+fn add_from(buffer: &mut [i16], at: i32, window: &[i16]) {
+    for (i, &value) in window.iter().enumerate() {
+        let position = at + i as i32;
+        if position >= 0 {
+            if let Some(slot) = buffer.get_mut(position as usize) {
+                *slot = add(*slot, value);
+            }
+        }
+    }
+}
+
 /// The two TCX-10 transforms of [`inverse_two_tcx10`] for a minimum or half overlap on the left:
 /// each window is transformed with the overlap's length on both sides, windowed on the left
 /// against the ACELP (the first) or the previous window (the second, with the minimum overlap)
@@ -593,13 +607,7 @@ fn inverse_two_tcx10_short_overlap(
         }
 
         // add part of current sub-window overlapping with previous window
-        for (i, &value) in win.iter().take(lo).enumerate() {
-            let position = at + i as i32;
-            if position >= 0 {
-                let slot = &mut xn_buf16[position as usize];
-                *slot = add(*slot, value);
-            }
-        }
+        add_from(xn_buf16, at, &win[..lo]);
 
         // copy new sub-window region not overlapping with previous window
         let to = (i32::from(tmp1) + i32::from(shr(l_ola, 1))).max(0) as usize;
@@ -776,4 +784,28 @@ fn internal_decoder_update_memories(
     let from = (shr(overlap, 1) - d.tcx_offset) as usize;
     let n = d.l_frame_glob as usize;
     st.buf_synth[d.synth_at..d.synth_at + n].copy_from_slice(&xn_buf16[from..from + n]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_overlay_buffer_holds_the_overlaps_and_a_frame() {
+        assert_eq!(
+            XN_BUF_LEN,
+            (L_MDCT_OVLP_MAX + L_FRAME_PLUS + L_MDCT_OVLP_MAX) as usize
+        );
+    }
+
+    #[test]
+    fn a_window_that_starts_before_the_buffer_adds_only_its_inside_samples() {
+        let mut buffer = [1i16; 8];
+        add_from(&mut buffer, -2, &[10, 20, 30, 40]);
+        assert_eq!(buffer[..3], [31, 41, 1]);
+        add_from(&mut buffer, 6, &[1, 1, 1, 1]);
+        assert_eq!(buffer[5..], [1, 2, 2]);
+        add_from(&mut buffer, 0, &[i16::MAX]);
+        assert_eq!(buffer[0], i16::MAX);
+    }
 }
