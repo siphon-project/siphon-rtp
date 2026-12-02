@@ -1,6 +1,13 @@
 //! TS 26.442 `lib_enc/pit_enc_fx.c`: closed-loop pitch search and pitch lag quantisation
 //! (TS 26.445 §5.2.3.1.4).
 
+mod mode2;
+
+pub use mode2::{
+    limit_t0_voiced2, mode2_abs_pit_enc, mode2_delta_pit_enc, mode2_pit_encode, Mode2Pitch,
+    Mode2PitchRange,
+};
+
 use crate::evs::cnst::{
     ACELP_13K20, ACELP_6K60, ACELP_7K20, ACELP_8K85, AUDIO, GENERIC, IND_PITCH, L_FRAME,
     L_FRAME16K, L_INTERPOL1, L_SUBFR, PIT16K_FR1_EXTEND_9B, PIT16K_FR2_EXTEND_10B,

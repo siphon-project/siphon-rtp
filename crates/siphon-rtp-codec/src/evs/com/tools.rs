@@ -1295,6 +1295,19 @@ pub fn dot_product_mat(x: &[i16], a: &[i32], m: i16) -> i32 {
     suma
 }
 
+/// `E_UTIL_f_convolve`: the first `size` samples of the convolution of `x` with the impulse
+/// response `h` (`y[n] = sum_{i=0..=n} x[i] * h[n - i]`, rounded to 16 bits).
+pub fn e_util_f_convolve(x: &[i16], h: &[i16], y: &mut [i16], size: i16) {
+    y[0] = mult_r(x[0], h[0]);
+    for n in 1..size.max(0) as usize {
+        let mut l_sum = l_mult(x[0], h[n]);
+        for i in 1..n {
+            l_sum = l_mac(l_sum, x[i], h[n - i]);
+        }
+        y[n] = mac_r(l_sum, x[n], h[0]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

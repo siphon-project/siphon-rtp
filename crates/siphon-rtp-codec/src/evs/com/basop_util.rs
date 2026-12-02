@@ -1482,6 +1482,28 @@ pub fn divide3216(x: i32, y: i16) -> i16 {
     z
 }
 
+/// `BASOP_Util_lin2dB`: `20 * log10(x * 2^x_e)` (`10 * log10` for an energy, `f_energy != 0`) of
+/// the non-negative Q31 mantissa `x`, as 7Q8.
+#[must_use]
+pub fn basop_util_lin2db(x: i32, x_e: i16, f_energy: i16) -> i16 {
+    // log2
+    let mut x = l_shr(basop_util_log2(x), 25 - 16); // Q16
+
+    // add exponent
+    x = l_msu(x, x_e, -32768);
+
+    // convert log2 to 20*log10
+    x = mpy_32_16_1(x, 24660); // 6.0206f Q12 -> Q13
+
+    // if energy divide by 2 (->10*log10)
+    if f_energy != 0 {
+        x = l_shr(x, 1);
+    }
+
+    // return dB as 7Q8
+    round_word(l_shl(x, 8 - 13 + 16)) // Q8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

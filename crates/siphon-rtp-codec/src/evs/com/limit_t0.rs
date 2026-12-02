@@ -88,7 +88,7 @@ pub fn limit_t0(
 
 /// `inv_T0_res[res]` (`InvIntTable`): `1/res` in Q15. `res` is a pitch resolution (at most 6); one
 /// past the table (a corrupted frame) reads as 0.
-fn inv_t0_res(res: i16) -> i16 {
+pub(crate) fn inv_t0_res(res: i16) -> i16 {
     usize::try_from(res)
         .ok()
         .and_then(|index| INVINTTABLE.get(index))
