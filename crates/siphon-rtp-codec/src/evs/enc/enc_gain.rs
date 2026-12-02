@@ -19,8 +19,8 @@ use crate::itu::basic_ops::{
 /// The largest `L_subfr` the reference's buffers hold (`L_SUBFR`).
 const SUBFR: usize = crate::evs::cnst::L_SUBFR as usize;
 
-/// `E_GAIN_norm_corr`: the normalised correlation `corr_norm[t - t_min]` (`Q15 + (Q_new + shift -
-/// 1) + scale`) of the target `xn` with the past excitation `exc[-t..]` filtered by the impulse
+/// `E_GAIN_norm_corr`: the normalised correlation `corr_norm[t - t_min]` (scaled `Q15 + (Q_new +
+/// shift - 1) + scale`) of the target `xn` with the past excitation `exc[-t..]` filtered by the impulse
 /// response `h`, for every lag `t_min..=t_max`. `exc_at` is the index the reference's `exc`
 /// pointer points at (the excitation of the lags before it is read).
 pub fn e_gain_norm_corr(
@@ -142,17 +142,15 @@ fn e_gain_interpolate(x: &[i16], x_at: usize, mut frac: i16, phases: i16, table:
         frac = add(frac, phases);
         x1 -= 1;
     }
-    let mut x2 = x1 + 1;
+    let x1_start = x1;
     let mut c1 = usize::try_from(frac).unwrap_or(0);
     let mut c2 = usize::try_from(phases - frac).unwrap_or(0);
     let step = usize::try_from(phases).unwrap_or(0);
 
     let mut s = 0i32;
-    for _ in 0..4 {
-        s = l_mac(s, x[x1 as usize], table[c1]);
-        x1 -= 1;
-        s = l_mac(s, x[x2 as usize], table[c2]);
-        x2 += 1;
+    for offset in 0..4 {
+        s = l_mac(s, x[(x1_start - offset) as usize], table[c1]);
+        s = l_mac(s, x[(x1_start + 1 + offset) as usize], table[c2]);
         c1 += step;
         c2 += step;
     }

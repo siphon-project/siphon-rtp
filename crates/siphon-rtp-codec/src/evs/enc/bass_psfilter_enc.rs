@@ -376,7 +376,7 @@ mod tests {
     fn mode_two_quantises_the_gain_to_two_bits() {
         let (param, mem) = run(2, 12000, 90);
         assert!((0..=3).contains(&param), "{param}");
-        assert_ne!(mem.lp_error, 0, "the error filter memory is updated");
+        assert_ne!(mem.lp_error_ener, 0, "the error energy memory is updated");
     }
 
     #[test]

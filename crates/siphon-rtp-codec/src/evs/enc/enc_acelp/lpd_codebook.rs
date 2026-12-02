@@ -142,8 +142,8 @@ pub fn e_acelp_xy1_corr(
     xy = mult_r(xy, 0x4000); // Be sure xy < yy
     let mut gain = div_s(xy, yy);
 
-    let mut i = add(exp_xy, 1 - 1); // -1 -> gain in Q14
-    i = sub(i, exp_yy);
+    // (exp_xy + 1 - 1: the -1 puts the gain in Q14)
+    let i = sub(exp_xy, exp_yy);
     gain = shl(gain, i); // saturation can occur here
 
     // if (gain > 1.2) gain = 1.2  in Q14

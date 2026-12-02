@@ -18,9 +18,7 @@ use siphon_rtp_codec::evs::enc::q_gain2p::encode_acelp_gains;
 use siphon_rtp_codec::itu::stl2009::StlFlags;
 
 use crate::common::{corpus_sized, mismatch, Case};
-use crate::enc_acelp_mode2::{
-    check_buffer, check_prm, corr_from, corr_to, EXC_HIST, SENTINEL,
-};
+use crate::enc_acelp_mode2::{check_buffer, check_prm, corr_from, corr_to, EXC_HIST, SENTINEL};
 
 const MODULE: &str = "enc_acelp_mode2";
 const CASES: usize = 20_000;
@@ -221,11 +219,10 @@ fn innovative_codebook_matches_the_reference_on_every_pulse_configuration() {
         let context = case.line.chars().take(60).collect::<String>();
         check(case, "y2", &y2, &case.out_i16s("y2"));
         check(case, "code", &code, &case.out_i16s("code"));
-        let words = (siphon_rtp_codec::evs::rom::PULSECONFTABLE
-            [usize::try_from(mode).expect("mode")]
-        .bits
-            + 15)
-            / 16;
+        let words =
+            (siphon_rtp_codec::evs::rom::PULSECONFTABLE[usize::try_from(mode).expect("mode")].bits
+                + 15)
+                / 16;
         check_prm(
             &context,
             case,
@@ -381,13 +378,7 @@ fn pit_encode_matches_the_reference_for_every_coding_model() {
             check(case, name, &value, &case.out_i16(name));
         }
         let context = case.line.chars().take(60).collect::<String>();
-        check_prm(
-            &context,
-            case,
-            &prm,
-            prm_at,
-            usize::from(coder_type != 0),
-        );
+        check_prm(&context, case, &prm, prm_at, usize::from(coder_type != 0));
         models[usize::try_from(coder_type).expect("coder type")] += 1;
     }
     eprintln!("pit_encode corpus: {models:?}");

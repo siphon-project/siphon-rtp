@@ -145,7 +145,13 @@ pub(crate) fn check_buffer<T: PartialEq + std::fmt::Debug + Copy>(
 /// the ones the function really writes (the others keep what the array held, which is stale
 /// stack in the reference's capture and the sentinel here: `coder_acelp` is compared on the whole
 /// array).
-pub(crate) fn check_prm(context: &str, record: &Case, prm: &[i16], count: usize, expected_written: usize) {
+pub(crate) fn check_prm(
+    context: &str,
+    record: &Case,
+    prm: &[i16],
+    count: usize,
+    expected_written: usize,
+) {
     assert_eq!(
         count,
         usize::try_from(record.out_i16("prm_count")).expect("count"),
