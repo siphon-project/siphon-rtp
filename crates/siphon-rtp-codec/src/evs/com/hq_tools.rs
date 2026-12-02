@@ -333,3 +333,117 @@ pub fn calc_nor_delta_hf(
     }
     add_bits_denv
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evs::com::bitstream::reset_indices_enc;
+    use crate::evs::rom::{BAND_LEN_HQ, BAND_START_HQ};
+
+    fn fresh() -> Box<EncoderState> {
+        let mut st = Box::new(EncoderState::zeroed());
+        reset_indices_enc(&mut st);
+        st
+    }
+
+    fn requantised(t_audio: &[i32]) -> [i16; 44] {
+        let mut ynrm_t = [0i16; 44];
+        let mut normqlg2_t = [0i16; 44];
+        calc_norm(
+            t_audio,
+            12,
+            &mut ynrm_t,
+            &mut normqlg2_t,
+            0,
+            44,
+            &BAND_LEN_HQ,
+            &BAND_START_HQ,
+        );
+        ynrm_t
+    }
+
+    #[test]
+    fn nothing_is_sent_when_the_core_stops_below_the_generic_region() {
+        let mut st = fresh();
+        let t_audio = [3000i32; 960];
+        let mut ynrm = requantised(&t_audio);
+        let mut rsubband = [100i16; 44];
+        let bits = calc_nor_delta_hf(
+            &mut st,
+            &t_audio,
+            &mut ynrm,
+            &mut rsubband,
+            40,
+            44,
+            &BAND_LEN_HQ,
+            &BAND_START_HQ,
+            39,
+        );
+        assert_eq!(bits, 0);
+        assert!(st.ind_list.iter().all(|index| index.nb_bits == -1));
+        assert_eq!(rsubband, [100i16; 44]);
+    }
+
+    #[test]
+    fn matching_norms_cost_two_bits_each_plus_the_width_field() {
+        let mut st = fresh();
+        let t_audio = [3000i32; 960];
+        let mut ynrm = requantised(&t_audio);
+        let expected = ynrm;
+        let mut rsubband = [0i16; 44];
+        rsubband[40..44].fill(100);
+        let bits = calc_nor_delta_hf(
+            &mut st,
+            &t_audio,
+            &mut ynrm,
+            &mut rsubband,
+            40,
+            44,
+            &BAND_LEN_HQ,
+            &BAND_START_HQ,
+            43,
+        );
+        // zero deltas: 2 bits per band (-2..1 around min_delta = -2), the width field in front
+        assert_eq!(bits, 2 + 4 * 2);
+        assert_eq!(ynrm, expected);
+        let used: Vec<_> = st
+            .ind_list
+            .iter()
+            .filter(|index| index.nb_bits != -1)
+            .collect();
+        assert_eq!(used.len(), 5);
+        assert_eq!((used[0].value, used[0].nb_bits), (0, 2));
+        assert!(used[1..]
+            .iter()
+            .all(|index| (index.value, index.nb_bits) == (2, 2)));
+    }
+
+    #[test]
+    fn a_large_difference_is_coded_with_five_bits_and_clamped() {
+        let mut st = fresh();
+        let t_audio = [3000i32; 960];
+        let mut ynrm = requantised(&t_audio);
+        let target = ynrm[41];
+        assert!(
+            target >= 15,
+            "a step of 15 or more needs the wide field: {target}"
+        );
+        ynrm[41] = 0;
+        let mut rsubband = [0i16; 44];
+        rsubband[41] = 100;
+        let bits = calc_nor_delta_hf(
+            &mut st,
+            &t_audio,
+            &mut ynrm,
+            &mut rsubband,
+            40,
+            44,
+            &BAND_LEN_HQ,
+            &BAND_START_HQ,
+            43,
+        );
+        assert_eq!(bits, 2 + 5);
+        // limited to +15 (five bits), or to the difference itself when that is smaller
+        assert_eq!(ynrm[41], target.min(15));
+    }
+}

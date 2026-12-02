@@ -67,9 +67,10 @@ mod tests {
 
     #[test]
     fn a_strong_peak_saturates() {
+        // ynrm 36: a shift of 17 bits up
         let mut coefs = [i32::MAX];
         let mut out = [0i16; 1];
-        normalizecoefs(&mut coefs, &[0], 1, &[0], &[1], &mut out);
+        normalizecoefs(&mut coefs, &[36], 1, &[0], &[1], &mut out);
         assert_eq!(out[0], i16::MAX);
     }
 

@@ -377,3 +377,45 @@ pub fn encode_envelope_indices(
         0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_steep_fall_lowers_the_index_before_it_and_the_norms_follow() {
+        let mut ynrm = [0i16, 39, 0, 0];
+        let mut normqlg2 = [0i16; 4];
+        let mut difidx = [0i16; 4];
+        diff_envelope_coding(0, 4, 0, &mut ynrm, &mut normqlg2, &mut difidx);
+        assert_eq!(ynrm, [0, 15, 0, 0]);
+        assert_eq!(difidx, [0, 30, 0, 15]);
+        assert_eq!(normqlg2, [DICNLG2[0], DICNLG2[15], DICNLG2[0], DICNLG2[0]]);
+    }
+
+    #[test]
+    fn the_envelope_is_coded_from_the_start_norm() {
+        let mut ynrm = [7i16, 7, 9, 9, 9];
+        let mut normqlg2 = [0i16; 5];
+        let mut difidx = [0i16; 3];
+        diff_envelope_coding(0, 3, 2, &mut ynrm, &mut normqlg2, &mut difidx);
+        assert_eq!(difidx, [9, 15, 15]);
+        assert_eq!(normqlg2[..2], [0, 0]);
+        assert_eq!(normqlg2[2..], [DICNLG2[9]; 3]);
+    }
+
+    #[test]
+    fn a_transient_frame_is_coded_in_the_transient_order_and_put_back() {
+        let mut ynrm: [i16; 26] = std::array::from_fn(|i| 5 + (i as i16 % 3));
+        let original = ynrm;
+        let mut normqlg2: [i16; 26] = std::array::from_fn(|i| DICNLG2[ynrm[i] as usize]);
+        let mut difidx = [0i16; 26];
+        diff_envelope_coding(1, 26, 0, &mut ynrm, &mut normqlg2, &mut difidx);
+        // small steps: nothing is limited, so the indices come back as they were
+        assert_eq!(ynrm, original);
+        assert_eq!(
+            difidx[0],
+            original[crate::evs::rom::NORM_ORDER_16[0] as usize]
+        );
+    }
+}

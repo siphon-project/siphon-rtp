@@ -321,3 +321,77 @@ pub fn hq_hr_enc(
     // updates
     st.prev_hqswb_clas = hqswb_clas;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evs::cnst::{HQ_NORMAL, IND_HQ_SWB_CLAS, SWB};
+    use crate::evs::com::bitstream::reset_indices_enc;
+
+    fn swb_state() -> Box<EncoderState> {
+        let mut st = Box::new(EncoderState::zeroed());
+        reset_indices_enc(&mut st);
+        st.core_brate = 32000;
+        st.total_brate = 32000;
+        st.bwidth = SWB;
+        st.last_bwidth = SWB;
+        st.last_core = HQ_CORE;
+        st
+    }
+
+    /// A flat spectrum with a pseudo random sign: no peaks, so not harmonic.
+    fn noise(length: usize) -> Vec<i32> {
+        let mut seed = 12345u32;
+        (0..length)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 20) as i32 - 2048
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_flat_swb_frame_is_sent_as_the_generic_class_and_uses_the_bits() {
+        let mut st = swb_state();
+        let mut t_audio = noise(640);
+        let mut num_bits: i16 = 640 - 8;
+        hq_hr_enc(&mut st, &mut t_audio, 640, &mut num_bits, 0);
+
+        // the class is sent as normal (0, two bits) and becomes the generic one afterwards
+        let first = st.ind_list.iter().find(|index| index.nb_bits != -1);
+        let first = first.map(|index| (index.value, index.nb_bits));
+        assert_eq!(first, Some((HQ_NORMAL as u16, 2)));
+        assert_eq!(st.prev_hqswb_clas, HQ_GEN_SWB);
+        // the pulses took the bits that were left, apart from what the range coder reserves
+        assert!(num_bits < 640 - 8 - 60, "{num_bits}");
+        assert!(st
+            .ind_list
+            .iter()
+            .any(|index| index.nb_bits != -1 && index.value as i16 >= 0));
+        let _ = IND_HQ_SWB_CLAS;
+    }
+
+    #[test]
+    fn the_harmonic_hangover_memory_is_reset_by_a_frame_that_is_not_harmonic() {
+        let mut st = swb_state();
+        st.prev_frm_hfe2 = 77;
+        st.prev_stab_hfe2 = 5;
+        let mut t_audio = noise(640);
+        let mut num_bits: i16 = 640 - 8;
+        hq_hr_enc(&mut st, &mut t_audio, 640, &mut num_bits, 0);
+        assert_eq!((st.prev_frm_hfe2, st.prev_stab_hfe2), (0, 0));
+    }
+
+    #[test]
+    fn a_transient_frame_is_interleaved_and_sent_as_the_transient_class() {
+        let mut st = swb_state();
+        let mut t_audio = noise(640);
+        let original = t_audio.clone();
+        let mut num_bits: i16 = 640 - 8;
+        hq_hr_enc(&mut st, &mut t_audio, 640, &mut num_bits, 1);
+        let first = st.ind_list.iter().find(|index| index.nb_bits != -1);
+        assert_eq!(first.map(|index| index.value), Some(1));
+        assert_eq!(st.prev_hqswb_clas, 1);
+        assert_ne!(t_audio[..160], original[..160]);
+    }
+}

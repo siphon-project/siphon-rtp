@@ -636,11 +636,12 @@ mod tests {
     #[test]
     fn a_flat_spectrum_has_no_flatness_gap_and_a_peaky_one_has() {
         let flat = [4096i32; 16];
-        let mut peaky = [0i32; 16];
+        let mut peaky = [4096i32; 16];
         peaky[3] = 16 * 4096;
         let (org, gen) = calculate_tonality_32(&flat, &peaky, 16);
-        assert!(org.abs() < 64, "flat: {org}");
-        assert!(gen > 20000, "peaky: {gen}");
+        assert_eq!(org, 0, "flat");
+        // 10 log10 of the mean over the geometric mean, about 2.1 dB, in Q14
+        assert!((30000..40000).contains(&gen), "peaky: {gen}");
     }
 
     #[test]

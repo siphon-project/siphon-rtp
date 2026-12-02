@@ -1399,3 +1399,50 @@ pub fn hq_generic_decoding(
         tenv,
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_32_bit_envelope_of_a_constant_spectrum_is_the_window_sum_shrinking_at_the_top_edge() {
+        let signal = [4096i32; 640];
+        let mut envelope = [0i32; 640];
+        let (norm, flength) = (8i16, 560i16);
+        calc_norm_envelop_32(&signal, &mut envelope, norm, flength, 0);
+
+        let first = SWB_BWE_SUBBAND_FX[0] as usize;
+        let lookback = (norm / 2) as usize;
+        let main = (flength - norm) as usize - (SWB_BWE_TRANS_SUBBAND_FX[0] as usize - lookback);
+        assert!(envelope[first..first + main]
+            .iter()
+            .all(|&value| value == 8 * 4096));
+        // the last `lookback` entries have fewer terms in the window
+        let tail = &envelope[first + main..first + main + lookback];
+        assert_eq!(tail, [8 * 4096, 7 * 4096, 6 * 4096, 5 * 4096]);
+    }
+
+    #[test]
+    fn the_32_bit_envelope_takes_magnitudes() {
+        let mut signal = [0i32; 640];
+        signal[300] = -5000;
+        signal[301] = 7000;
+        let mut envelope = [0i32; 640];
+        calc_norm_envelop_32(&signal, &mut envelope, 4, 560, 0);
+        // `envelope[240 + k]` is the sum over the window of 4 starting at `238 + k`
+        assert_eq!(envelope[300], 12000); // starts at 298: bins 300 and 301
+        assert_eq!(envelope[302], 12000); // starts at 300
+        assert_eq!(envelope[303], 7000); // starts at 301
+        assert_eq!(envelope[304], 0);
+    }
+
+    #[test]
+    fn the_32_bit_envelope_equals_the_16_bit_one_on_a_small_signal() {
+        let signal16: [i16; 640] = std::array::from_fn(|i| ((i * 37) % 200) as i16 - 100);
+        let signal32: [i32; 640] = std::array::from_fn(|i| i32::from(signal16[i]));
+        let (mut envelope16, mut envelope32) = ([0i32; 640], [0i32; 640]);
+        calc_norm_envelop(&signal16, &mut envelope16, 16, 560, 0);
+        calc_norm_envelop_32(&signal32, &mut envelope32, 16, 560, 0);
+        assert_eq!(envelope16, envelope32);
+    }
+}

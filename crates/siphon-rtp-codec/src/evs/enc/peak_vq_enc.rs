@@ -730,3 +730,91 @@ pub fn hvq_code_pos(st: &mut EncoderState, inp: &[i16], length: i16, num_peaks: 
 
     bits
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evs::com::bitstream::reset_indices_enc;
+
+    fn fresh() -> Box<EncoderState> {
+        let mut st = Box::new(EncoderState::zeroed());
+        reset_indices_enc(&mut st);
+        st
+    }
+
+    #[test]
+    fn a_single_pulse_is_coded_by_its_group_and_its_pattern() {
+        // 10 bins: two groups of 5; the pulse is in the first, at its start: pattern 0b10000 = 16,
+        // the first entry of the pattern table
+        let mut inp = [0i16; 10];
+        inp[0] = 1;
+        let mut result = [0i16; 16];
+        let bits = sparse_code_pos(&inp, 10, &mut result);
+        assert_eq!(bits, 2 + 3);
+        assert_eq!(result[..5], [1, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn the_pattern_index_is_written_most_significant_bit_first() {
+        // pattern 0b10010 = 18 is entry 5 = 0b101
+        let mut inp = [0i16; 5];
+        inp[0] = 1;
+        inp[3] = 1;
+        let mut result = [0i16; 16];
+        let bits = sparse_code_pos(&inp, 5, &mut result);
+        assert_eq!(bits, 1 + 3);
+        assert_eq!(result[..4], [1, 1, 0, 1]);
+    }
+
+    #[test]
+    fn the_peaks_are_coded_by_the_shorter_of_the_distance_code_and_the_sparse_code() {
+        let mut st = fresh();
+        let mut inp = [0i16; 224];
+        inp[10] = 1;
+        inp[20] = -1;
+        inp[40] = 1;
+        let bits = hvq_code_pos(&mut st, &inp, 224, 3);
+        let delta = [
+            10 + HVQ_CP_HUFF_OFFSET,
+            10 - HVQ_CP_HUFF_OFFSET,
+            20 - HVQ_CP_HUFF_OFFSET,
+        ];
+        let delta_bits: i16 = delta
+            .iter()
+            .map(|&step| HVQ_CP_HUFF_LEN[step as usize])
+            .sum();
+        let mut sparse = [0i16; 256];
+        let abs: Vec<i16> = inp.iter().map(|value| value.abs()).collect();
+        let sparse_bits = sparse_code_pos(&abs, 224, &mut sparse);
+        // mode flag + the cheaper code + one sign bit per peak
+        assert_eq!(bits, 1 + delta_bits.min(sparse_bits) + 3);
+        let used: Vec<_> = st
+            .ind_list
+            .iter()
+            .filter(|index| index.nb_bits != -1)
+            .collect();
+        let first = used[0].value;
+        assert_eq!(first, if delta_bits > sparse_bits { 1 } else { 0 });
+        // the signs close the code: 1 for positive, 0 for negative
+        let signs: Vec<_> = used[used.len() - 3..]
+            .iter()
+            .map(|index| index.value)
+            .collect();
+        assert_eq!(signs, [1, 0, 1]);
+    }
+
+    #[test]
+    fn a_gap_too_wide_for_the_distance_code_falls_back_to_the_sparse_code() {
+        let mut st = fresh();
+        let mut inp = [0i16; 320];
+        inp[5] = 1;
+        inp[200] = 1; // a distance of 192 is beyond the table (HVQ_CP_HUFF_MAX)
+        hvq_code_pos(&mut st, &inp, 320, 2);
+        let first = st
+            .ind_list
+            .iter()
+            .find(|index| index.nb_bits != -1)
+            .map(|index| index.value);
+        assert_eq!(first, Some(HVQ_CP_SPARSE as u16));
+    }
+}

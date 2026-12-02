@@ -157,7 +157,7 @@ static void case_diffcod(void)
 static void case_diff_env(void)
 {
     Word16 ynrm[NB_SFM], normqlg2[NB_SFM], difidx[NB_SFM];
-    static const int env_counts[] = {44, 32, 16};
+    static const int env_counts[] = {44, 39, 26};
     int transient = random_range(0, 1);
     int num_env = transient ? env_counts[random_range(0, 2)] : random_range(2, 44);
     int start = transient ? 0 : random_range(0, 44 - num_env);
@@ -175,7 +175,7 @@ static void case_diff_env(void)
 static void case_reorder(void)
 {
     Word16 ynrm[NB_SFM], normqlg2[NB_SFM], idxbuf[NB_SFM], normbuf[NB_SFM];
-    static const int counts[] = {44, 32, 16, 20, 10};
+    static const int counts[] = {44, 39, 26, 20, 10};
     int nb_sfm = counts[random_range(0, 4)];
     random_walk_norms(ynrm, NB_SFM);
     for (int i = 0; i < NB_SFM; i++) normqlg2[i] = dicnlg2[ynrm[i]];
