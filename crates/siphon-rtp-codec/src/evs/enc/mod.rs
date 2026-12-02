@@ -1,5 +1,7 @@
 //! The EVS encoder (TS 26.442 `lib_enc`), one Rust file per reference source file.
 
+pub mod acelp_core_enc;
+pub mod acelp_core_switch_enc;
 pub mod acelp_enc_util;
 pub mod amr_wb_enc;
 pub mod analy_lp;
