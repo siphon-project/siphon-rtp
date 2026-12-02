@@ -433,7 +433,7 @@ fn apply_mono_matches_the_reference_on_real_calls_and_branch_twins() {
     let Some(records) = records("apply_mono", 5, 6, 0) else {
         return;
     };
-    let (mut twins, mut with_power, mut grids) = (0, 0, BTreeSet::new());
+    let (mut twins, mut with_power, mut shifted, mut grids) = (0, 0, 0, BTreeSet::new());
     let mut rates = BTreeSet::new();
     for (index, case) in records.iter().enumerate() {
         let mut instance = instance_before(case);
@@ -475,12 +475,15 @@ fn apply_mono_matches_the_reference_on_real_calls_and_branch_twins() {
             );
         }
         check_igf_enc_instance(&mut instance, &case.outputs, "st.h.", &context);
+        // erosion above the IGF start with the doubled start line (every rate but 9.6 and 13.2 kbit/s SWB)
+        let index = case.inputs["in.h.igfData.igfInfo.bitRateIndex"][0];
+        shifted += usize::from(has_power && case.i16("tcx20") != 0 && ![2, 3, 4].contains(&index));
         twins += case.i16("twin") as usize;
         with_power += usize::from(has_power);
         grids.insert((case.i16("grid"), case.i16("tcx20"), case.i16("tns")));
         rates.insert(case.i32("rate"));
     }
-    eprintln!("apply_mono: {} records, {twins} twins, {with_power} with power, {} grid/tcx20/tns, {} rates", records.len(), grids.len(), rates.len());
+    eprintln!("apply_mono: {} records, {twins} twins, {with_power} with power, {shifted} eroded with the doubled start line, {} grid/tcx20/tns, {} rates", records.len(), grids.len(), rates.len());
     assert!(
         records.len() > 200 && twins > 80 && with_power > 40 && grids.len() > 5 && rates.len() > 2,
         "{} records, {twins} twins, {with_power} with a power spectrum, {} grid/tcx20/tns, {} rates",

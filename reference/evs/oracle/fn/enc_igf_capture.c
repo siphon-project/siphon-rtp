@@ -154,9 +154,25 @@ void __wrap_IGFEncApplyMono(const IGF_ENC_INSTANCE_HANDLE hInstance, const Word1
         int tn = twin_instance->igfData.igfInfo.grid[t_grid].infoGranuleLen;
         if (tn > n) tn = n;
         twin_state.transientDetection.transientDetector.bIsAttackPresent = t_attack;
+        /* the block-floating-point scale is a free parameter: shift both exponents together, so the quantised
+         * gains reach both clamps (0 and 91); thin out lines so they fall on either side of the erosion threshold */
+        Word16 t_mdct_e = MDCTSpectrum_e, t_power_e = PowerSpectrum_e;
+        if (next_random() % 3 == 0) {
+            Word16 delta = (Word16)random_range(-6, 24);
+            t_mdct_e = (Word16)(t_mdct_e + delta);
+            t_power_e = (Word16)(t_power_e + delta);
+        }
+        if (t_power && next_random() % 2 == 0) {
+            int shift = (int)random_range(1, 24), zero_every = (int)random_range(2, 9);
+            for (int i = 0; i < tn; i++) twin_power[i] = (next_random() % (unsigned)zero_every == 0) ? 0 : (twin_power[i] >> (next_random() % (unsigned)(shift + 1)));
+        }
+        if (next_random() % 4 == 0) {
+            int zero_every = (int)random_range(2, 6);
+            for (int i = 0; i < tn; i++) if (next_random() % (unsigned)zero_every == 0) twin_mdct[i] = 0;
+        }
         /* a power spectrum NULL for the grid a TCX20 call uses is a different path: the reference allows it */
-        apply_mono_record(twin_instance, t_grid, t_attack, twin_mdct, MDCTSpectrum_e, t_power, PowerSpectrum_e, t_tcx20, t_tns, t_acelp, 1);
-        __real_IGFEncApplyMono(twin_instance, t_grid, &twin_state, twin_mdct, MDCTSpectrum_e, t_power, PowerSpectrum_e, t_tcx20, t_tns, t_acelp);
+        apply_mono_record(twin_instance, t_grid, t_attack, twin_mdct, t_mdct_e, t_power, t_power_e, t_tcx20, t_tns, t_acelp, 1);
+        __real_IGFEncApplyMono(twin_instance, t_grid, &twin_state, twin_mdct, t_mdct_e, t_power, t_power_e, t_tcx20, t_tns, t_acelp);
         arrow();
         put32("mdct", twin_mdct, tn);
         if (t_power) put32("power", t_power, tn); else put32("power", NULL, 0);
@@ -208,6 +224,11 @@ Word16 __wrap_IGFEncWriteBitstream(const IGF_ENC_INSTANCE_HANDLE hInstance, Enco
         Word16 other = (Word16)(next_random() % 3);
         if (twin_instance->igfData.igfInfo.grid[other].stopSfb > 0) t_grid = other;
         if (next_random() & 1) twin_instance->flatteningTrigger = (Word16)(next_random() & 1);
+        /* an all-zero envelope (the counting path saves, resets and restores the coder context) and a
+         * coder context of its own: t counts the blocks since the last independent one, prev is the last vector */
+        if (next_random() % 4 == 0) memset(twin_instance->igfData.igfScfQuantized, 0, sizeof(twin_instance->igfData.igfScfQuantized));
+        twin_instance->igfData.hIGFSCFArithEnc.t = (Word16)random_range(0, 3);
+        for (int i = 0; i < 64; i++) twin_instance->igfData.hIGFSCFArithEnc.prev[i] = (Word16)random_range(0, 91);
         for (int p = 0; p < 5; p++) if (next_random() % 3 == 0) twin_instance->igfData.igfCurrWhiteningLevel[p] = (Word16)random_range(0, 2);
         put_configuration();
         put1("twin", 1);
