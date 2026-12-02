@@ -68,7 +68,7 @@ fn predictors(mode: i16) -> &'static [i16] {
 }
 
 /// `LSF_BIT_ALLOC_IDX_fx(brate, ctype)`: `6 · BRATE2IDX_fx(brate) + ctype`.
-fn lsf_bit_alloc_idx(brate: i32, ctype: i16) -> i32 {
+pub(crate) fn lsf_bit_alloc_idx(brate: i32, ctype: i16) -> i32 {
     l_mac0(l_mult0(6, brate2idx(brate)), ctype, 1)
 }
 

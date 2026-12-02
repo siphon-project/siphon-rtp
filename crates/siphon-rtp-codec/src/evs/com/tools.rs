@@ -648,6 +648,23 @@ pub fn maximum_32(vec: &[i32], lvec: i16, max: &mut i32) -> i16 {
     ind
 }
 
+/// `minimum_32_fx` (`lib_com/tools_fx.c`): the index of the first minimum of `vec[0..lvec]` and
+/// the minimum.
+#[must_use]
+pub fn minimum_32(vec: &[i32], lvec: i16, min: &mut i32) -> i16 {
+    let mut ind: i16 = 0;
+    let mut tmp = vec[0];
+    for j in 1..lvec.max(1) {
+        let value = vec[j as usize];
+        if l_sub(value, tmp) < 0 {
+            ind = j;
+        }
+        tmp = tmp.min(value);
+    }
+    *min = tmp;
+    ind
+}
+
 /// `sum32_fx` (`lib_com/tools_fx.c`): `Σ vec[0..lvec]`, saturating.
 #[must_use]
 pub fn sum32(vec: &[i32], lvec: i16) -> i32 {
@@ -1220,6 +1237,15 @@ pub fn dot_product_mat(x: &[i16], a: &[i32], m: i16) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimum_32_finds_the_first_minimum() {
+        let mut min = 0;
+        assert_eq!(minimum_32(&[5, 3, 9, 3, 7], 5, &mut min), 1);
+        assert_eq!(min, 3);
+        assert_eq!(minimum_32(&[i32::MIN, 0], 1, &mut min), 0);
+        assert_eq!(min, i32::MIN);
+    }
 
     #[test]
     fn mean32_divides_by_nine_or_ten() {

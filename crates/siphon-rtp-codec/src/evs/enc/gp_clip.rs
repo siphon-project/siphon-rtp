@@ -156,6 +156,23 @@ pub fn gp_clip_test_isf(core_brate: i32, isf: &[i16], mem: &mut [i16], opt_amr_w
     mem[0] = dist;
 }
 
+/// `gp_clip_test_lsf_fx`: check the minimum distance of the LSFs (frequency domain, 14Q1 x 1.28)
+/// for the pitch gain clipping flag, and low-pass filter it into `mem[0]`. `m` is the number of
+/// LSFs the minimum runs over; the primary-mode encoder passes 0, which leaves only the first
+/// distance (`lsf[1] - lsf[0]`), exactly as the reference does.
+pub fn gp_clip_test_lsf(lsf: &[i16], mem: &mut [i16], m: i16) {
+    let mut dist_min = sub(lsf[1], lsf[0]);
+
+    for i in 2..m.saturating_sub(1).max(0) as usize {
+        let dist = sub(lsf[i], lsf[i - 1]);
+        dist_min = dist.min(dist_min);
+    }
+    // dist = 0.8f * mem[0] + 0.2f * dist_min
+    let dist = mac_r(l_mult(26214, mem[0]), 6554, dist_min).min(DIST_ISF_MAX);
+
+    mem[0] = dist;
+}
+
 /// `gp_clip_test_gain_pit_fx`: low-pass filtering of the quantised pitch gain `gain_pit` (Q14) into
 /// `mem[1]` for the pitch gain clipping flag.
 pub fn gp_clip_test_gain_pit(core_brate: i32, gain_pit: i16, mem: &mut [i16]) {
@@ -174,6 +191,23 @@ pub fn gp_clip_test_gain_pit(core_brate: i32, gain_pit: i16, mem: &mut [i16]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_lsf_test_with_no_loop_filters_the_first_distance_into_the_memory() {
+        let lsf = [100, 400, 450, 900, 1000, 1500, 1600, 2000];
+        let mut mem = [200, 0, 0, 0, 0, 0];
+        gp_clip_test_lsf(&lsf, &mut mem, 0);
+        // 0.8 * 200 + 0.2 * 300
+        assert_eq!(mem[0], 220);
+        // the filtered distance is limited to DIST_ISF_MAX
+        let mut mem = [i16::MAX, 0, 0, 0, 0, 0];
+        gp_clip_test_lsf(&lsf, &mut mem, 0);
+        assert_eq!(mem[0], DIST_ISF_MAX);
+        // with m = 5 the loop finds the 50 apart pair
+        let mut mem = [0; 6];
+        gp_clip_test_lsf(&lsf, &mut mem, 5);
+        assert_eq!(mem[0], 10);
+    }
 
     #[test]
     fn initialises_the_six_memory_words() {
