@@ -298,7 +298,6 @@ fn the_arithmetic_coder_residual_quantization_matches_the_reference() {
 
 #[test]
 fn hb_autocorrelation_matches_the_reference_including_the_overflow_rescaling() {
-    let mut rescaled = 0;
     each("hb_autocorr", |case| {
         let l_frame = case.i16("l_frame");
         let mut cfg = TcxConfig::zeroed();
@@ -325,9 +324,7 @@ fn hb_autocorrelation_matches_the_reference_including_the_overflow_rescaling() {
         );
         r.truncate(m as usize + 1);
         same(case, "r", &r, &case.out_i32s("r"));
-        rescaled += usize::from(case.i16s("speech").iter().any(|&v| v == 32767));
     });
-    let _ = rescaled;
 }
 
 #[test]

@@ -573,7 +573,7 @@ pub fn ac_context_mapping_encode2_estimate_no_mem_s17_lc(
         *lastnz_out = lastnz;
     }
 
-    if let Some(hm_cfg) = hm_cfg.as_deref_mut() {
+    if let Some(hm_cfg) = hm_cfg {
         // Restore hole indices beyond lastnz
         let mut k = num_hole_indices;
         while k < hm_cfg.num_hole_indices {

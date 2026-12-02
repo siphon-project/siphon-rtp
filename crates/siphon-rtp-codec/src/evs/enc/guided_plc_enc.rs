@@ -345,3 +345,48 @@ pub fn update_spec_pow_diffuse_idx(st: &mut EncoderState) {
     }
     st.mean_gc[0] = st.mean_gc[1];
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_keeps_the_pitch_and_the_change_of_q_format() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.tcxltp_pitch_int = 77;
+        st.plc_ext.q_new = 3;
+        st.plc_ext.old_exc_qold = [5; 8];
+        gplc_tcx_enc_setup(&mut st, 7);
+        assert_eq!(
+            (st.plc_ext.t0_4th, st.plc_ext.q_exp, st.plc_ext.q_new),
+            (77, 4, 7)
+        );
+        assert_eq!(st.plc_ext.old_exc_qold, [0; 8]);
+    }
+
+    #[test]
+    fn the_side_information_is_one_flag_bit_or_the_flag_and_the_pitch_change() {
+        let mut st = Box::new(EncoderState::zeroed());
+        crate::evs::com::bitstream::reset_indices_enc(&mut st);
+        st.plc_ext.n_bits = 1;
+        enc_prm_side_info(&mut st);
+        assert_eq!((st.ind_list[0].value, st.ind_list[0].nb_bits), (0, 1));
+        st.plc_ext.n_bits = 5;
+        st.plc_ext.t0 = 100;
+        st.plc_ext.t0_4th = 97;
+        enc_prm_side_info(&mut st);
+        assert_eq!((st.ind_list[1].value, st.ind_list[1].nb_bits), (1, 1));
+        assert_eq!((st.ind_list[2].value, st.ind_list[2].nb_bits), (3 + 8, 4));
+    }
+
+    #[test]
+    fn a_pitch_change_out_of_range_is_coded_as_the_lowest_step() {
+        let mut st = Box::new(EncoderState::zeroed());
+        crate::evs::com::bitstream::reset_indices_enc(&mut st);
+        st.plc_ext.n_bits = 5;
+        st.plc_ext.t0 = 140;
+        st.plc_ext.t0_4th = 100;
+        enc_prm_side_info(&mut st);
+        assert_eq!(st.ind_list[1].value, 0);
+    }
+}

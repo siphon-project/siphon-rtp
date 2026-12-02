@@ -104,14 +104,14 @@ pub fn hb_autocorrelation(
                 l_tmp = l_shr(l_tmp, shift);
 
                 // Test Addition
-                overflow |= saturates_add(l_sum, l_tmp.wrapping_neg().min(i32::MAX));
+                overflow |= saturates_add(l_sum, l_tmp.wrapping_neg());
                 if overflow {
                     overflow = false;
                     shift = add(shift, 1);
                     l_tmp = l_shr(l_tmp, 1);
                     l_sum = l_add(l_shr(l_sub(l_sum, 1), 1), 1);
                 }
-                overflow |= saturates_add(l_sum, l_tmp.wrapping_neg().min(i32::MAX));
+                overflow |= saturates_add(l_sum, l_tmp.wrapping_neg());
                 l_sum = l_sub(l_sum, l_tmp);
             }
             break;
@@ -671,15 +671,5 @@ mod tests {
             result,
             Err(CodecError::Unsupported("DetectTnsFilt"))
         ));
-    }
-
-    #[test]
-    fn the_autocorrelation_of_silence_is_the_normalised_unit_energy() {
-        let st = Box::new(EncoderState::zeroed());
-        let mut r = [0i32; 17];
-        let speech = vec![0i16; 2000];
-        // an all-zero frame has the +1 of the reference's energy start, normalised
-        hb_autocorrelation(&st.tcx_cfg, 0, 0, &speech, 700, 0, &mut r, 16);
-        assert_eq!(r[1], 0);
     }
 }

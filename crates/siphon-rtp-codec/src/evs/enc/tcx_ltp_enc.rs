@@ -550,9 +550,8 @@ pub fn tcx_ltp_encode(
     }
 
     if side_info_only != 0 || gain == 0 {
-        for n in lsub..lf {
-            speech_ltp[speech_ltp_at + n] = speech[speech_at + n];
-        }
+        speech_ltp[speech_ltp_at + lsub..speech_ltp_at + lf]
+            .copy_from_slice(&speech[speech_at + lsub..speech_at + lf]);
     } else {
         for n in lsub..lf {
             speech_ltp[speech_ltp_at + n] = sub(speech[speech_at + n], mult(gain, pred_speech[n]));
@@ -564,4 +563,51 @@ pub fn tcx_ltp_encode(
     st.tcxltp_pitch_fr_past = st.tcxltp_pitch_fr;
     st.tcxltp_gain_past = st.tcxltp_gain;
     st.tcxltp_norm_corr_past = norm_corr;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_dot_product_of_two_vectors_accumulates_without_the_fractional_shift() {
+        assert_eq!(dot(&[1, 2, 3], &[4, 5, 6], 3), 32);
+        assert_eq!(dot(&[1, 2, 3], &[4, 5, 6], 0), 0);
+    }
+
+    #[test]
+    fn the_pitch_search_returns_an_integer_lag_above_the_fractional_range() {
+        // a periodic signal of period 120 (above `pitfr1`: integer lags only)
+        let mut wsp = vec![0i16; 1400];
+        for (i, value) in wsp.iter_mut().enumerate() {
+            *value = ((i % 120) as i16 - 60) * 100;
+        }
+        let (mut pitch_int, mut pitch_fr, mut index, mut norm_corr) = (0, -1, 0, 0);
+        tcx_ltp_pitch_search(
+            120,
+            &mut pitch_int,
+            &mut pitch_fr,
+            &mut index,
+            &mut norm_corr,
+            256,
+            &wsp,
+            700,
+            34,
+            92,
+            160,
+            231,
+            4,
+        );
+        assert_eq!((pitch_int, pitch_fr), (120, 0));
+        assert!(norm_corr > 0x6000, "{norm_corr}");
+    }
+
+    #[test]
+    fn the_gain_of_a_prediction_equal_to_the_signal_quantizes_to_the_top_step() {
+        let speech: Vec<i16> = (0..256).map(|i| ((i * 37) % 2000 - 1000) as i16).collect();
+        let (mut gain, mut gain_index) = (0, 0);
+        tcx_ltp_find_gain(&speech, &speech, 256, &mut gain, &mut gain_index);
+        assert!((0..=7).contains(&gain_index));
+        assert_eq!(gain, (gain_index + 1) * 0x1400);
+    }
 }

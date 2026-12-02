@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use siphon_rtp_codec::evs::cnst::{NPRM_DIV, N_MAX};
+use siphon_rtp_codec::evs::cnst::N_MAX;
 use siphon_rtp_codec::evs::com::ari_hm::ContextHmConfig;
 use siphon_rtp_codec::evs::enc::cod_tcx::{
     coder_tcx, coder_tcx_back, coder_tcx_front, coder_tcx_post,
@@ -527,12 +527,22 @@ fn the_guided_plc_encoder_functions_match_the_reference_on_the_phase_b_vectors()
             &record.out_i16("calc_onlylsf"),
         );
     });
-    eprintln!(
-        "records: setup {setup_calls}, loss {loss_calls}, idx {idx_calls}, side {side_calls}, diffuse {diffuse_calls}, info {info_calls}"
+    println!(
+        "records: setup {setup_calls}, loss {loss_calls}, loss at 24.4 {acelp_loss_calls}, idx {idx_calls}, side {side_calls}, diffuse {diffuse_calls}, info {info_calls}"
     );
-    // The TCX frames of phase "b" call these; the rest depend on the mode (24.4 kbit/s only).
-    assert!(
-        setup_calls == 0 || (setup_calls > 20 && loss_calls > 20),
-        "{setup_calls} {loss_calls}"
-    );
+    // The TCX frames of phase "b" call the first two; the ACELP frames of 24.4 kbit/s the rest.
+    if setup_calls != 0 {
+        assert!(
+            setup_calls > 20 && loss_calls > 20,
+            "{setup_calls} {loss_calls}"
+        );
+        assert!(
+            acelp_loss_calls > 5
+                && idx_calls > 5
+                && side_calls > 5
+                && diffuse_calls > 5
+                && info_calls > 5,
+            "the 24.4 kbit/s functions were not reached"
+        );
+    }
 }

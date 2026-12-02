@@ -409,9 +409,7 @@ pub fn adapt_low_freq_emph(
         }
     }
 
-    let mut i = add(i_max, 1) as usize;
-
-    for _ in 0..2 {
+    for i in (add(i_max, 1) as usize..).take(2) {
         let mut tmp32 = mpy_32_16_1(l_abs(x[i]), inv_gain); // multiply
         tmp32 = l_shl(tmp32, sub(add(x_e, inv_gain_e), 15)); // convert to 15Q16
         if l_sub(tmp32, 0x3A000) >= 0 {
@@ -427,7 +425,6 @@ pub fn adapt_low_freq_emph(
         } else {
             xq[i] = quantize(x[i], inv_gain, sub(add(x_e, inv_gain_e), 15), 0x6000);
         }
-        i += 1;
     }
 }
 
@@ -900,13 +897,7 @@ pub fn quantize_gain(n: i16, p_gain: &mut i16, p_gain_e: &mut i16, p_quantized_g
     quantized_gain = mult(quantized_gain, 0x436E); // 10Q5;  0x436E -> 28/log2(10) (4Q11)
     quantized_gain = shr(add(quantized_gain, 0x10), 5); // round
 
-    if quantized_gain < 0 {
-        quantized_gain = 0;
-    }
-
-    if quantized_gain > 127 {
-        quantized_gain = 127;
-    }
+    quantized_gain = quantized_gain.clamp(0, 127);
 
     *p_quantized_gain = quantized_gain;
 
@@ -916,4 +907,44 @@ pub fn quantize_gain(n: i16, p_gain: &mut i16, p_gain_e: &mut i16, p_quantized_g
 
     *p_gain = mult(gain, ener_inv);
     *p_gain_e = add(gain_e, ener_inv_e);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_band_attenuation_fades_the_last_twentieth_of_the_spectrum() {
+        let mut spectrum = [1 << 20; 200];
+        attenuate_nb_spectrum(200, &mut spectrum);
+        // length = 200 / 20 = 10 lines from the top: 0.66, 0.66^2, ...
+        assert_eq!(spectrum[189], 1 << 20);
+        assert!(spectrum[190] < 1 << 20);
+        assert!(spectrum[199] < spectrum[190]);
+    }
+
+    #[test]
+    fn a_silent_spectrum_has_no_noise_flags_below_the_low_pass_line() {
+        let mut flags = [1i8; 64];
+        compute_spectrum_noise_measure(None, 64, 8, 1, &mut flags, 48);
+        assert!(flags[..48].iter().all(|&flag| flag == 0));
+        assert!(flags[48..].iter().all(|&flag| flag == 1));
+    }
+
+    #[test]
+    fn the_quantized_gain_is_clamped_to_seven_bits() {
+        let (mut gain, mut gain_e, mut quantized) = (0x7fff, 20, 0);
+        quantize_gain(256, &mut gain, &mut gain_e, &mut quantized);
+        assert_eq!(quantized, 127);
+        let (mut gain, mut gain_e, mut quantized) = (0x4000, -20, 99);
+        quantize_gain(256, &mut gain, &mut gain_e, &mut quantized);
+        assert_eq!(quantized, 0);
+    }
+
+    #[test]
+    fn quantize_rounds_the_magnitude_and_keeps_the_sign() {
+        // |x| * invGain << shift + offset, truncated: 4 * 0.5 = 2.0 in 15Q16 -> 2
+        assert_eq!(quantize(4 << 16, 0x4000, 0, 0x8000 - 1), 2);
+        assert_eq!(quantize(-(4 << 16), 0x4000, 0, 0x8000 - 1), -2);
+    }
 }

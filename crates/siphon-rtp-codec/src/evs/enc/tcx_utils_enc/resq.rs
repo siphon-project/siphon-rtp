@@ -124,8 +124,7 @@ pub fn tcx_noise_factor(
     i = add(i, 1);
     let mut segment_offset = i;
 
-    let att: i16;
-    if sub(n_trans_width, 3) <= 0 {
+    let att: i16 = if sub(n_trans_width, 3) <= 0 {
         let mut accu1 = l_deposit_l(0);
         let mut accu2 = l_deposit_l(0);
         let mut x_max = l_deposit_l(0);
@@ -161,10 +160,10 @@ pub fn tcx_noise_factor(
             basop_util_divide3232_scale(l_shl(accu1.min(accu2), 1), l_add(accu1, accu2), &mut s);
         a = sqrt16(a, &mut s);
         // att is always <= 1.0
-        att = shl(a, s);
+        shl(a, s)
     } else {
-        att = 0x7FFF;
-    }
+        0x7FFF
+    };
 
     let mut accu1 = l_deposit_l(0);
 
@@ -438,13 +437,13 @@ pub fn tcx_ari_res_q_spec(
 
     s = sub(gain_e, x_orig_e);
     let s2 = sub(x_q_e, 1);
-    for j in 0..num_zeros as usize {
+    for &zero in &zeros[..num_zeros as usize] {
         if sub(bits, target_bits) >= 0 {
             // 1 or 0 bits left
             break;
         }
 
-        let i = zeros[j] as usize;
+        let i = zero as usize;
 
         let thres = l_mult(fac_p, x_fac[i]); // Q31
 

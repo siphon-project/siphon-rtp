@@ -827,8 +827,8 @@ fn internal_tcx_decoder(
         let s = sub(get_scale_factor32(spectrum, l_spec), 4);
         let mut tmp32 = l_deposit_l(1);
 
-        for i in 0..l_spec as usize {
-            let tmp1 = round_word(l_shl(spectrum[i], s));
+        for &value in &spectrum[..l_spec as usize] {
+            let tmp1 = round_word(l_shl(value, s));
             tmp32 = l_mac0(tmp32, tmp1, tmp1);
         }
 
@@ -1111,4 +1111,59 @@ fn windowing_synthesis_current(
         0,
         0,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(configure: impl FnOnce(&mut EncoderState), tcxonly: i8) -> CodecError {
+        let mut st = Box::new(EncoderState::zeroed());
+        configure(&mut st);
+        st.noise_level_memory = 9;
+        let mut spectrum = vec![0i32; N_MAX as usize];
+        let mut spectrum_e = 0;
+        let mut prm = vec![0i16; 1500];
+        let mut index_buffer = vec![0i16; 4];
+        let mut hm_cfg = ContextHmConfig::new(&mut index_buffer);
+        let error = quantize_spectrum(
+            &mut st,
+            &[0i16; 17],
+            &[0i16; 64],
+            &[0i16; 64],
+            256,
+            256,
+            256,
+            200,
+            tcxonly,
+            &mut spectrum,
+            &mut spectrum_e,
+            &mut prm,
+            0,
+            &mut hm_cfg,
+        )
+        .expect_err("a path the port does not cover");
+        assert_eq!(st.noise_level_memory, 9, "the state is untouched");
+        error
+    }
+
+    #[test]
+    fn the_paths_outside_the_mode1_port_name_the_missing_reference_function() {
+        assert!(matches!(
+            refused(|st| st.tcx_lpc_shaped_ari = 1, 0),
+            CodecError::Unsupported("tcx_arith_encode_envelope")
+        ));
+        assert!(matches!(
+            refused(|st| st.enable_plc_waveadjust = 1, 0),
+            CodecError::Unsupported("SFM_Cal")
+        ));
+        assert!(matches!(
+            refused(|st| st.tcx_cfg.f_is_tns_allowed = 1, 0),
+            CodecError::Unsupported("DetectTnsFilt")
+        ));
+        assert!(matches!(
+            refused(|_| {}, 1),
+            CodecError::Unsupported("QuantizeSpectrum (TCX-only MODE2 branches)")
+        ));
+    }
 }
