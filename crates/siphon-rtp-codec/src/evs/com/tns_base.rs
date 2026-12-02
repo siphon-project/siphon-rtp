@@ -668,6 +668,156 @@ pub fn set_tns_enabled_single_filter(tns_data: &mut STnsData, value: i16) {
     tns_data.n_filters = value;
 }
 
+/// `GetBitsFromTable`: the number of bits of the code of `value` in `codes` (sorted by value,
+/// `n_size` entries). The reference asserts `0 <= value < n_size`; a value outside the table
+/// (which the encoder never produces) has no code and counts zero bits here.
+fn get_bits_from_table(value: i16, codes: &[Coding], n_size: i16) -> i16 {
+    usize::try_from(value)
+        .ok()
+        .filter(|&value| value < n_size.max(0) as usize)
+        .and_then(|value| codes.get(value))
+        .map_or(0, |entry| i16::from(entry.n_bits))
+}
+
+/// `EncodeUsingTable`: the code of `value` in `codes` (sorted by value, `n_size` entries); like
+/// [`get_bits_from_table`], 0 for a value outside the table.
+fn encode_using_table(value: i16, codes: &[Coding], n_size: i16) -> i16 {
+    usize::try_from(value)
+        .ok()
+        .filter(|&value| value < n_size.max(0) as usize)
+        .and_then(|value| codes.get(value))
+        .map_or(0, |entry| entry.code)
+}
+
+/// `GetTnsFilterCoeff`: the coefficient `index` of a filter as the code table's value (the stored
+/// index plus `INDEX_SHIFT`).
+#[must_use]
+pub fn get_tns_filter_coeff(coef_index: &[i16], index: i16) -> i16 {
+    coef_index
+        .get(index as usize)
+        .map_or(0, |&coefficient| coefficient.wrapping_add(INDEX_SHIFT))
+}
+
+/// `GetSWBTCX20TnsFilterCoeffBits`: the bits of the coefficient `value` of a 20 ms SWB/FB filter.
+#[must_use]
+pub fn get_swbtcx20_tns_filter_coeff_bits(value: i16, index: i16) -> i16 {
+    CODESTNSCOEFFSWBTCX20
+        .get(index as usize)
+        .map_or(0, |codes| get_bits_from_table(value, codes, NTNSCOEFFCODES))
+}
+
+/// `EncodeSWBTCX20TnsFilterCoeff`: the code of the coefficient `value` of a 20 ms SWB/FB filter.
+#[must_use]
+pub fn encode_swbtcx20_tns_filter_coeff(value: i16, index: i16) -> i16 {
+    CODESTNSCOEFFSWBTCX20
+        .get(index as usize)
+        .map_or(0, |codes| encode_using_table(value, codes, NTNSCOEFFCODES))
+}
+
+/// `GetSWBTCX10TnsFilterCoeffBits`: the bits of the coefficient `value` of a 10 ms SWB/FB filter.
+#[must_use]
+pub fn get_swbtcx10_tns_filter_coeff_bits(value: i16, index: i16) -> i16 {
+    CODESTNSCOEFFSWBTCX10
+        .get(index as usize)
+        .map_or(0, |codes| get_bits_from_table(value, codes, NTNSCOEFFCODES))
+}
+
+/// `EncodeSWBTCX10TnsFilterCoeff`: the code of the coefficient `value` of a 10 ms SWB/FB filter.
+#[must_use]
+pub fn encode_swbtcx10_tns_filter_coeff(value: i16, index: i16) -> i16 {
+    CODESTNSCOEFFSWBTCX10
+        .get(index as usize)
+        .map_or(0, |codes| encode_using_table(value, codes, NTNSCOEFFCODES))
+}
+
+/// `GetWBTCX20TnsFilterCoeffBits`: the bits of the coefficient `value` of a 20 ms WB filter.
+#[must_use]
+pub fn get_wbtcx20_tns_filter_coeff_bits(value: i16, index: i16) -> i16 {
+    CODESTNSCOEFFWBTCX20
+        .get(index as usize)
+        .map_or(0, |codes| get_bits_from_table(value, codes, NTNSCOEFFCODES))
+}
+
+/// `EncodeWBTCX20TnsFilterCoeff`: the code of the coefficient `value` of a 20 ms WB filter.
+#[must_use]
+pub fn encode_wbtcx20_tns_filter_coeff(value: i16, index: i16) -> i16 {
+    CODESTNSCOEFFWBTCX20
+        .get(index as usize)
+        .map_or(0, |codes| encode_using_table(value, codes, NTNSCOEFFCODES))
+}
+
+/// `GetTnsFilterOrder`: the order of filter `index` and the coefficient indices of that filter
+/// (the reference's returned sub-structure pointer).
+#[must_use]
+pub fn get_tns_filter_order(filters: &[STnsFilter], index: i16) -> Option<(i16, &[i16])> {
+    filters
+        .get(index as usize)
+        .map(|filter| (filter.order, &filter.coef_index[..]))
+}
+
+/// `GetTnsFilterOrderBitsSWBTCX20`: the bits of the order `value` of a 20 ms SWB/FB filter.
+#[must_use]
+pub fn get_tns_filter_order_bits_swbtcx20(value: i16, _index: i16) -> i16 {
+    get_bits_from_table(value.wrapping_sub(1), &CODESTNSORDERTCX20, NTNSORDERCODES)
+}
+
+/// `EncodeTnsFilterOrderSWBTCX20`: the code of the order `value` of a 20 ms SWB/FB filter.
+#[must_use]
+pub fn encode_tns_filter_order_swbtcx20(value: i16, _index: i16) -> i16 {
+    encode_using_table(value.wrapping_sub(1), &CODESTNSORDERTCX20, NTNSORDERCODES)
+}
+
+/// `GetTnsFilterOrderBitsSWBTCX10`: the bits of the order `value` of a 10 ms SWB/FB filter.
+#[must_use]
+pub fn get_tns_filter_order_bits_swbtcx10(value: i16, _index: i16) -> i16 {
+    get_bits_from_table(value.wrapping_sub(1), &CODESTNSORDERTCX10, NTNSORDERCODES)
+}
+
+/// `EncodeTnsFilterOrderSWBTCX10`: the code of the order `value` of a 10 ms SWB/FB filter.
+#[must_use]
+pub fn encode_tns_filter_order_swbtcx10(value: i16, _index: i16) -> i16 {
+    encode_using_table(value.wrapping_sub(1), &CODESTNSORDERTCX10, NTNSORDERCODES)
+}
+
+/// `GetTnsFilterOrderBits`: the bits of the order `value` of a 20 ms WB filter.
+#[must_use]
+pub fn get_tns_filter_order_bits(value: i16, _index: i16) -> i16 {
+    get_bits_from_table(value.wrapping_sub(1), &CODESTNSORDER, NTNSORDERCODES)
+}
+
+/// `EncodeTnsFilterOrder`: the code of the order `value` of a 20 ms WB filter.
+#[must_use]
+pub fn encode_tns_filter_order(value: i16, _index: i16) -> i16 {
+    encode_using_table(value.wrapping_sub(1), &CODESTNSORDER, NTNSORDERCODES)
+}
+
+/// `GetNumOfTnsFilters`: the filter count of `tns_data[index]` and its filters.
+#[must_use]
+pub fn get_num_of_tns_filters(tns_data: &[STnsData], index: i16) -> Option<(i16, &[STnsFilter])> {
+    tns_data
+        .get(index as usize)
+        .map(|data| (data.n_filters, &data.filter[..]))
+}
+
+/// `GetTnsEnabled`: 1 when `tns_data[index]` has a filter, else 0.
+#[must_use]
+pub fn get_tns_enabled(tns_data: &[STnsData], index: i16) -> i16 {
+    tns_data
+        .get(index as usize)
+        .map_or(0, |data| i16::from(data.n_filters > 0))
+}
+
+/// `GetTnsEnabledSingleFilter`: like [`get_tns_enabled`], and the filters of `tns_data[index]`.
+#[must_use]
+pub fn get_tns_enabled_single_filter(
+    tns_data: &[STnsData],
+    index: i16,
+) -> Option<(i16, &[STnsFilter])> {
+    tns_data
+        .get(index as usize)
+        .map(|data| (i16::from(data.n_filters > 0), &data.filter[..]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -417,8 +417,7 @@ fn shape_spectrum_matches_the_reference_including_the_igf_peak_reduction() {
             l_spec,
             &mut spectrum,
             case.i16("pf_use_tns") as i8,
-        )
-        .expect("ShapeSpectrum");
+        );
         same(case, "gainlpc", &gainlpc, &case.out_i16s("gainlpc"));
         same(case, "gainlpc_e", &gainlpc_e, &case.out_i16s("gainlpc_e"));
         spectrum.truncate(l_spec as usize);

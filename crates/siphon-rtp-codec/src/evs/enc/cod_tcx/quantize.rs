@@ -1,48 +1,43 @@
 //! `QuantizeSpectrum` of TS 26.442 `lib_enc/cod_tcx.c`: the quantization of the shaped TCX
-//! spectrum with the old context-based arithmetic coder, the gain and noise level, and the
-//! encoder's internal TCX decoder that rebuilds the synthesis and the overlap memories.
+//! spectrum with the old context-based arithmetic coder or the LPC-shaped one (9.6 kbit/s and
+//! channel-aware frames), the gain and noise level, the PLC tonal side information, and the
+//! encoder's internal TCX decoder (`internal_decoder`) that rebuilds the synthesis and the
+//! overlap memories, for the TCX-20 frames and the two TCX-10 windows of the TCX-only rates.
 //!
-//! The reference's TCX-only (MODE2: `tcxonly`) short-block paths, the new LPC-shaped arithmetic
-//! coder (`tcx_lpc_shaped_ari`), the PLC wave adjustment (`enablePlcWaveadjust`) and TNS are not
-//! part of the MODE1 port: [`quantize_spectrum`] returns `CodecError::Unsupported` naming the
-//! reference function each needs, before it touches the state.
+//! `Overflow` and `Carry`: the noise filling seed accumulated with `L_macNs` consumes the `Carry`
+//! the encoder left behind, which the state keeps in `st.stl`.
 
-use crate::evs::basop::mpy_32_16_1;
 use crate::evs::cnst::{
-    ACELP_13K20, ACELP_CORE, ALDO_WINDOW, FULL_OVERLAP, HQ_96K, INACTIVE, KCTXHMOLRSTHR,
-    KLTPHMFRACTIONALRESOLUTION, LTPSIZE, L_FRAME_PLUS, M, MIN_NOISE_FILLING_HOLE, MIN_OVERLAP,
-    NBITS_NOISE_FILL_LEVEL, NOISE_FILL_RANGES, NPRM_CTX_HM, N_MAX, N_ZERO_MDCT_NS, SPEC_EXP_DEC,
-    TCX_IMDCT_HEADROOM, TCX_IMDCT_SCALE, TRANSITION_OVERLAP,
+    ACELP_13K20, ACELP_CORE, HQ_96K, KCTXHMOLRSTHR, KLTPHMFRACTIONALRESOLUTION, LTPSIZE,
+    L_FRAME_PLUS, M, MIN_NOISE_FILLING_HOLE, NBITS_NOISE_FILL_LEVEL, NOISE_FILL_RANGES,
+    NPRM_CTX_HM, N_MAX, N_ZERO_MDCT_NS, SPEC_EXP_DEC,
 };
 use crate::evs::com::ari_hm::{configure_context_hm, count_index_bits, ContextHmConfig};
-use crate::evs::com::basop_util::{
-    basop_util_divide1616_scale, basop_util_divide3232_scale, get_scale_factor32, idiv1616_u,
-    imult1616, isqrt16, sqrt16,
-};
-use crate::evs::com::codec_tcx_common::{tcx_formant_enhancement, tcx_get_noise_filling_tilt};
-use crate::evs::com::edct::edct;
+use crate::evs::com::basop_util::{basop_util_divide1616_scale, idiv1616_u, imult1616, isqrt16};
 use crate::evs::com::lsf_tools::e_lpc_f_lsp_a_conversion;
-use crate::evs::com::tcx_mdct::tcx_mdct_inverse;
 use crate::evs::com::tcx_utils::{
-    adapt_low_freq_deemph, mdct_shaping, tcx_get_gain, tcx_noise_filling,
-    tcx_windowing_synthesis_current_frame, tcx_windowing_synthesis_past_frame, AcelpTransition,
+    adapt_low_freq_deemph, psych_adapt_low_freq_deemph, tcx_get_gain,
 };
-use crate::evs::com::tools::{copy, set16};
-use crate::evs::com::window_ola::window_ola;
 use crate::evs::enc::ac_context_mapping_enc::ac_context_mapping_encode2_estimate_no_mem_s17_lc;
 use crate::evs::enc::ari_hm_enc::search_periodicity_index;
+use crate::evs::enc::arith_coder_enc::tcx_arith_encode_envelope;
 use crate::evs::enc::state::EncoderState;
 use crate::evs::enc::tcx_utils_enc::{
-    quantize_gain, sq_gain, tcx_noise_factor, tcx_res_q_gain, tcx_res_q_spec,
-    tcx_scalar_quantization, tcx_scalar_quantization_rateloop,
+    adapt_low_freq_emph, quantize_gain, sq_gain, tcx_ari_res_q_spec, tcx_noise_factor,
+    tcx_res_q_gain, tcx_res_q_spec, tcx_scalar_quantization, tcx_scalar_quantization_rateloop,
 };
+use crate::evs::enc::waveadjust_fec_cod::sfm_cal;
 use crate::evs::macros::ns2sa_fx2;
 use crate::itu::basic_ops::{
-    abs_s, add, extract_l, l_deposit_l, l_mult, l_shl, mult, mult_r, negate, round_word, shl, shr,
-    sub,
+    abs_s, add, extract_h, extract_l, l_deposit_l, l_mult, l_shl, l_shr, l_sub, mult, mult_r,
+    round_word, shl, shr, sub,
 };
-use crate::itu::stl2009::{div_l, l_mac0, l_mac_ns, l_mult0};
+use crate::itu::stl2009::{div_l, l_mac_ns, l_mult0};
 use crate::CodecError;
+
+mod internal_decoder;
+
+use internal_decoder::{internal_tcx_decoder, InternalDecoder};
 
 /// Where the parameters sit in `prm` (the reference's `prm_ltp`, `prm_tns`, `prm_hm`,
 /// `prm_lastnz` and `sqQ` pointers, as offsets).
@@ -454,17 +449,145 @@ fn quantize_old_arithmetic(
     }
 }
 
+/// The result of the quantization with the LPC-shaped arithmetic coder.
+struct NewAriResult {
+    /// `sqBits`
+    sq_bits: i16,
+    /// `sqTargetBits`, less the bits of the harmonic model's signalling
+    sq_target_bits: i16,
+    /// `nf_seed`: the noise filling seed
+    nf_seed: i16,
+}
+
+/// The quantization of `QuantizeSpectrum`'s new arithmetic coder branch (`tcx_lpc_shaped_ari`):
+/// the low-frequency emphasis, then `tcx_arith_encode_envelope` (the harmonic model, the scale
+/// search and the range coding) into `prm` after the target-bits slot, which receives the bits
+/// left for the residual. The signs go to the harmonic model's index buffer.
+fn quantize_new_arithmetic(
+    st: &mut EncoderState,
+    aqind: &[i16],
+    gainlpc: &[i16],
+    gainlpc_e: &[i16],
+    spectrum: &mut [i32],
+    spectrum_e: &mut i16,
+    prm: &mut [i16],
+    layout: &PrmLayout,
+    hm_cfg: &mut ContextHmConfig<'_>,
+    l_frame: i16,
+    l_spec: i16,
+    sq_target_bits: i16,
+) -> NewAriResult {
+    adapt_low_freq_emph(
+        spectrum,
+        *spectrum_e,
+        None,
+        0,
+        0,
+        st.tcx_lpc_shaped_ari,
+        Some(gainlpc),
+        Some(gainlpc_e),
+        l_frame,
+    );
+
+    let mut ltp_pitch_lag: i16 = -1;
+    if sub(st.tcxltp_pitch_int, st.l_frame) < 0 {
+        let tmp32 = l_shl(
+            l_mult0(st.l_frame, st.pit_res_max),
+            1 + KLTPHMFRACTIONALRESOLUTION + 1,
+        );
+        let tmp1 = add(
+            imult1616(st.tcxltp_pitch_int, st.pit_res_max),
+            st.tcxltp_pitch_fr,
+        );
+        ltp_pitch_lag = div_l(tmp32, tmp1);
+    }
+
+    let use_hm = i8::from(sub(st.last_core, ACELP_CORE) != 0);
+
+    // prm_target = sqQ, sqQ = prm_target + 1
+    let (head, tail) = prm.split_at_mut(layout.sq_q);
+    let prm_hm = &mut head[layout.hm..];
+    let (prm_target, sq_q) = tail.split_at_mut(1);
+
+    let mut sq_bits: i16 = 0;
+    let mut signaling_bits: i16 = 0;
+    let mut nf_seed: i16 = 0;
+    tcx_arith_encode_envelope(
+        spectrum,
+        spectrum_e,
+        hm_cfg.index_buffer,
+        l_frame,
+        l_spec,
+        st,
+        aqind,
+        sq_target_bits,
+        sq_q,
+        use_hm,
+        prm_hm,
+        ltp_pitch_lag,
+        &mut sq_bits,
+        &mut signaling_bits,
+        &mut nf_seed,
+        shr(st.bwidth, 1), // equivalent to: (st->bwidth_fx > WB)?1:0
+    );
+    let sq_target_bits = sub(sq_target_bits, signaling_bits);
+    prm_target[0] = sq_target_bits;
+
+    NewAriResult {
+        sq_bits,
+        sq_target_bits,
+        nf_seed,
+    }
+}
+
+/// The tonal side information of the PLC wave adjustment (`enablePlcWaveadjust`): the spectral
+/// flatness of the unquantised spectrum, and of the frame as `ShapeSpectrum` measured it
+/// (`tcx_cfg.sfm2`), against the thresholds of the frame size.
+fn tonal_side_info(st: &mut EncoderState, spectrum: &[i32], l_frame_glob: i16) {
+    let sfm = sfm_cal(spectrum, 200.min(l_frame_glob));
+    // the reference has one branch for up to 256 lines and another, with the same constants, for
+    // 320 and 512
+    let (k, k2): (i32, i32) = if sub(l_frame_glob, 256) <= 0
+        || sub(l_frame_glob, 320) == 0
+        || sub(l_frame_glob, 512) == 0
+    {
+        (0x3333_3333, 0x0CCC_CCCD)
+    } else {
+        // FrameSize_Core == 640
+        (0x2CCC_CCCD, 0x051E_B852)
+    };
+
+    st.tonal_side_info = if l_sub(sfm, k) < 0 { 1 } else { 0 };
+    if l_sub(st.tcx_cfg.sfm2, k2) < 0 {
+        st.tonal_side_info = 1;
+    }
+}
+
+/// `HOLE_SIZE_FROM_LTP(gain)`: the noise filling transition width from the LTP gain (Q15).
+fn hole_size_from_ltp(gain: i16) -> i16 {
+    // 0x6666 -> 2.0*(4.0/0.625) (4Q11)
+    add(4, extract_h(l_shr(l_mult0(gain, 0x6666), 10)))
+}
+
 /// `QuantizeSpectrum`: quantize the shaped spectrum `spectrum` (exponent `spectrum_e`) of a TCX
 /// frame of `l_frame_glob` lines (`l_frame_tcx_glob` at the output rate, `l_spec` coded lines)
 /// within `nb_bits` bits: the gain, the lines, the noise level and the harmonic model into `prm`,
-/// then the internal TCX decoder's synthesis into `st.synth` and the overlap memories.
-/// `a` is the quantized LPC filter, `gainlpc` / `gainlpc_e` the MDCT gains of `ShapeSpectrum`
-/// and `frame_cnt` the frame counter in the super-frame.
+/// then the internal TCX decoder's synthesis into `st.buf_synth` at `synth_at` and the overlap
+/// memories.
+///
+/// `a` is the quantized LPC filter, `aqind` the frame-independent quantized LPC the LPC-shaped
+/// arithmetic coder renders its envelope from (`NULL` as `None`, which that coder refuses with
+/// [`CodecError::Malformed`] before the state is touched), `gainlpc` / `gainlpc_e` the MDCT
+/// gains of `ShapeSpectrum`, `tns_index` the entry of `st.tns_data` of this (sub)frame with
+/// `f_use_tns` and `tns_size` (the TNS values already in `prm` in front of the harmonic model
+/// parameters), and `frame_cnt` the frame counter in the super-frame.
 pub fn quantize_spectrum(
     st: &mut EncoderState,
     a: &[i16],
+    aqind: Option<&[i16]>,
     gainlpc: &[i16],
     gainlpc_e: &[i16],
+    synth_at: usize,
     l_frame_glob: i16,
     l_frame_tcx_glob: i16,
     l_spec: i16,
@@ -472,35 +595,30 @@ pub fn quantize_spectrum(
     tcxonly: i8,
     spectrum: &mut [i32],
     spectrum_e: &mut i16,
+    tns_index: usize,
+    f_use_tns: i8,
+    tns_size: i16,
     prm: &mut [i16],
     frame_cnt: i16,
     hm_cfg: &mut ContextHmConfig<'_>,
 ) -> Result<(), CodecError> {
-    if st.tcx_lpc_shaped_ari != 0 {
-        return Err(CodecError::Unsupported("tcx_arith_encode_envelope"));
-    }
-    if st.enable_plc_waveadjust != 0 {
-        return Err(CodecError::Unsupported("SFM_Cal"));
-    }
-    if st.tcx_cfg.f_is_tns_allowed != 0 {
-        return Err(CodecError::Unsupported("DetectTnsFilt"));
-    }
-    if tcxonly != 0 {
-        return Err(CodecError::Unsupported(
-            "QuantizeSpectrum (TCX-only MODE2 branches)",
+    if st.tcx_lpc_shaped_ari != 0 && aqind.is_none() {
+        return Err(CodecError::Malformed(
+            "the LPC-shaped arithmetic coder needs the frame-independent quantized LPC",
         ));
     }
 
     let mut l_frame = l_frame_glob;
     let mut l_frame_tcx = l_frame_tcx_glob;
     let mut l_spec = l_spec;
-    let mut overlap = st.tcx_cfg.tcx_mdct_window_length;
+    let overlap = st.tcx_cfg.tcx_mdct_window_length;
     let nz = ns2sa_fx2(st.sr_core, N_ZERO_MDCT_NS);
     // Modified the overlap to the delay in case of short blocks
     let mut tcx_offset = st.tcx_cfg.tcx_offset;
     let layout = {
         let ltp = (1 + NOISE_FILL_RANGES) as usize;
-        let hm = ltp + LTPSIZE as usize; // prm_tns = prm_ltp + LTPSIZE, tnsSize = 0
+        let tns = ltp + LTPSIZE as usize; // prm_tns = prm_ltp + LTPSIZE
+        let hm = tns + tns_size.max(0) as usize; // prm_hm = prm_tns + tnsSize
         PrmLayout {
             hm,
             lastnz: hm + 2,
@@ -531,6 +649,11 @@ pub fn quantize_spectrum(
     // target bitrate for SQ
     let sq_target_bits_in = sub(nb_bits, 7 + NBITS_NOISE_FILL_LEVEL);
 
+    // Unquantized spectrum here
+    if st.enable_plc_waveadjust != 0 {
+        tonal_side_info(st, spectrum, l_frame_glob);
+    }
+
     // Save pre-shaped spectrum
     let mut x_orig = [0i32; N_MAX as usize];
     x_orig[..l_spec as usize].copy_from_slice(&spectrum[..l_spec as usize]);
@@ -550,42 +673,68 @@ pub fn quantize_spectrum(
         *value = l_deposit_l(0);
     }
 
-    // Quantization (the reference's old arithmetic coder)
-    let quantized = quantize_old_arithmetic(
-        st,
-        spectrum,
-        spectrum_e,
-        prm,
-        &layout,
-        hm_cfg,
-        tcxonly,
-        l_spec,
-        sq_target_bits_in,
-        &mut ctx_hm_bits,
-    );
-    let (sq_gain_m, sq_gain_e, sq_bits, sq_target_bits, nf_seed) = (
-        quantized.sq_gain,
-        quantized.sq_gain_e,
-        quantized.sq_bits,
-        quantized.sq_target_bits,
-        quantized.nf_seed,
-    );
+    // Quantization
+    let mut sq_at = layout.sq_q;
+    let (sq_gain_m, sq_gain_e, sq_bits, sq_target_bits, nf_seed);
+    if st.tcx_lpc_shaped_ari == 0 {
+        // old arithmetic coder
+        let quantized = quantize_old_arithmetic(
+            st,
+            spectrum,
+            spectrum_e,
+            prm,
+            &layout,
+            hm_cfg,
+            tcxonly,
+            l_spec,
+            sq_target_bits_in,
+            &mut ctx_hm_bits,
+        );
+        sq_gain_m = quantized.sq_gain;
+        sq_gain_e = quantized.sq_gain_e;
+        sq_bits = quantized.sq_bits;
+        sq_target_bits = quantized.sq_target_bits;
+        nf_seed = quantized.nf_seed;
+    } else {
+        // low rates: new arithmetic coder
+        let quantized = quantize_new_arithmetic(
+            st,
+            aqind.unwrap_or(&[]),
+            gainlpc,
+            gainlpc_e,
+            spectrum,
+            spectrum_e,
+            prm,
+            &layout,
+            hm_cfg,
+            l_frame,
+            l_spec,
+            sq_target_bits_in,
+        );
+        sq_at = layout.sq_q + 1;
+        sq_gain_m = 0x4000;
+        sq_gain_e = 1;
+        sq_bits = quantized.sq_bits;
+        sq_target_bits = quantized.sq_target_bits;
+        nf_seed = quantized.nf_seed;
+    }
 
     // Compute optimal TCX gain.
     // initialize LF deemphasis factors in xn_buf
     let mut lf_deemph = [0i16; L_FRAME_PLUS as usize];
     lf_deemph[..l_spec as usize].fill(0x4000);
 
-    // (tcxonly == 0)
-    adapt_low_freq_deemph(
-        spectrum,
-        *spectrum_e,
-        st.tcx_lpc_shaped_ari,
-        gainlpc,
-        gainlpc_e,
-        l_frame,
-        Some(&mut lf_deemph),
-    );
+    if tcxonly == 0 {
+        adapt_low_freq_deemph(
+            spectrum,
+            *spectrum_e,
+            st.tcx_lpc_shaped_ari,
+            gainlpc,
+            gainlpc_e,
+            l_frame,
+            Some(&mut lf_deemph),
+        );
+    }
 
     let (mut gain_tcx_opt, mut gain_tcx_opt_e) = (0i16, 0i16);
     let (mut ener, mut ener_e) = (0i32, 0i16);
@@ -617,33 +766,64 @@ pub fn quantize_spectrum(
     // Residual Quantization
     if st.tcx_cfg.resq != 0 {
         let res_q_target_bits = sub(sq_target_bits, sq_bits);
-        let res_at = layout.sq_q + l_spec as usize;
+        if st.tcx_lpc_shaped_ari != 0 {
+            // new arithmetic coder
+            let prm_resq = (sq_at as i32 + i32::from(sq_target_bits) - i32::from(res_q_target_bits))
+                .max(0) as usize;
+            let res_q_bits = tcx_ari_res_q_spec(
+                &x_orig,
+                x_orig_e,
+                hm_cfg.index_buffer,
+                spectrum,
+                *spectrum_e,
+                l_spec,
+                gain_tcx,
+                gain_tcx_e,
+                &mut prm[prm_resq..],
+                res_q_target_bits,
+                0,
+                st.tcx_cfg.sq_rounding,
+                &lf_deemph,
+            );
 
-        // old arithmetic coder
-        let mut res_q_bits = tcx_res_q_gain(
-            gain_tcx_opt,
-            gain_tcx_opt_e,
-            &mut gain_tcx,
-            &mut gain_tcx_e,
-            &mut prm[res_at..],
-            res_q_target_bits,
-        );
+            // Transmit zeros when there bits remain after RESQ
+            let from = prm_resq + res_q_bits.max(0) as usize;
+            let n = sub(res_q_target_bits, res_q_bits).max(0) as usize;
+            prm[from..from + n].fill(0);
+        } else {
+            // old arithmetic coder
+            let res_at = sq_at + l_spec as usize;
+            let mut res_q_bits = tcx_res_q_gain(
+                gain_tcx_opt,
+                gain_tcx_opt_e,
+                &mut gain_tcx,
+                &mut gain_tcx_e,
+                &mut prm[res_at..],
+                res_q_target_bits,
+            );
 
-        res_q_bits = tcx_res_q_spec(
-            &x_orig,
-            x_orig_e,
-            spectrum,
-            *spectrum_e,
-            l_spec,
-            gain_tcx,
-            gain_tcx_e,
-            &mut prm[res_at..],
-            res_q_target_bits,
-            res_q_bits,
-            st.tcx_cfg.sq_rounding,
-            Some(&lf_deemph),
-        );
-        let _ = res_q_bits;
+            let factors: Option<&[i16]> = if tcxonly == 0 { Some(&lf_deemph) } else { None };
+            res_q_bits = tcx_res_q_spec(
+                &x_orig,
+                x_orig_e,
+                spectrum,
+                *spectrum_e,
+                l_spec,
+                gain_tcx,
+                gain_tcx_e,
+                &mut prm[res_at..],
+                res_q_target_bits,
+                res_q_bits,
+                st.tcx_cfg.sq_rounding,
+                factors,
+            );
+            let _ = res_q_bits;
+        }
+    }
+
+    // ALFE tcx only bitrates
+    if st.tcxonly != 0 && st.tcxltp != 0 && st.tcxltp_gain > 0 && f_use_tns == 0 {
+        psych_adapt_low_freq_deemph(spectrum, gainlpc, gainlpc_e, None);
     }
 
     // TCX SNR for Analysis purposes
@@ -652,7 +832,7 @@ pub fn quantize_spectrum(
 
     // Estimate and quantize noise factor
     let mut fac_ns: i16;
-    let noise_trans_width: i16 = MIN_NOISE_FILLING_HOLE;
+    let mut noise_trans_width: i16 = MIN_NOISE_FILLING_HOLE;
     if st.total_brate >= HQ_96K {
         fac_ns = 0;
         prm[1] = 0;
@@ -661,6 +841,18 @@ pub fn quantize_spectrum(
         let mut i = shr(l_frame, 3);
         if high_rate {
             i = idiv1616_u(l_frame, 6);
+        }
+
+        if tcxonly != 0 {
+            let mut tmp1: i16 = 0;
+            if st.tcx_cfg.ctx_hm != 0 && st.last_core != ACELP_CORE && prm[layout.hm] != 0 {
+                tmp1 = 10240; // 0.3125f Q15
+            }
+            noise_trans_width = hole_size_from_ltp(st.tcxltp_gain.max(tmp1));
+            if sub(l_frame, shr(st.l_frame, 1)) == 0 {
+                // minimum transition for noise filling in TCX-10
+                noise_trans_width = 3;
+            }
         }
 
         fac_ns = 0;
@@ -713,7 +905,7 @@ pub fn quantize_spectrum(
         l_frame_glob,
         l_frame_tcx,
         l_spec,
-        overlap: &mut overlap,
+        overlap,
         tcx_offset,
         nz,
         noise_filling_size,
@@ -726,6 +918,10 @@ pub fn quantize_spectrum(
         gain_tcx_e,
         high_rate,
         frame_cnt,
+        tcxonly,
+        synth_at,
+        tns_index,
+        f_use_tns,
     };
     internal_tcx_decoder(st, decoder, spectrum, spectrum_e, prm);
 
@@ -734,392 +930,14 @@ pub fn quantize_spectrum(
     Ok(())
 }
 
-/// The inputs of the internal TCX decoder of `QuantizeSpectrum` (the reference's locals).
-struct InternalDecoder<'a> {
-    a: &'a [i16],
-    gainlpc: &'a [i16],
-    gainlpc_e: &'a [i16],
-    aq_old: &'a [i16],
-    l_frame: i16,
-    l_frame_glob: i16,
-    l_frame_tcx: i16,
-    l_spec: i16,
-    overlap: &'a mut i16,
-    tcx_offset: i16,
-    nz: i16,
-    noise_filling_size: i16,
-    noise_trans_width: i16,
-    fac_ns: i16,
-    nf_seed: i16,
-    ener: i32,
-    ener_e: i16,
-    gain_tcx: i16,
-    gain_tcx_e: i16,
-    high_rate: bool,
-    frame_cnt: i16,
-}
-
-/// The internal TCX decoder of `QuantizeSpectrum` for the MODE1 frame types: noise filling and
-/// formant enhancement, the shaping and gain, the inverse transform with the windowing and
-/// overlap-add of the past frame, the `old_out` ALDO memory and the `Txnq` memory; the
-/// synthesis is left in `st.synth`.
-fn internal_tcx_decoder(
-    st: &mut EncoderState,
-    d: InternalDecoder<'_>,
-    spectrum: &mut [i32],
-    spectrum_e: &mut i16,
-    prm: &mut [i16],
-) {
-    let mut xn_buf16 = [0i16; (420 + L_FRAME_PLUS as usize + 420)];
-    let mut gain_tcx = d.gain_tcx;
-    let mut gain_tcx_e = d.gain_tcx_e;
-    let l_frame = d.l_frame;
-    let l_spec = d.l_spec;
-    let l_frame_tcx = d.l_frame_tcx;
-    let overlap = *d.overlap;
-    let lf = l_frame as usize;
-    let ov = overlap as usize;
-
-    // Noise Filling.
-
-    // Replication of ACELP formant enhancement for low rates
-    if !d.high_rate {
-        tcx_formant_enhancement(
-            &mut xn_buf16,
-            d.gainlpc,
-            d.gainlpc_e,
-            spectrum,
-            spectrum_e,
-            l_frame,
-            l_spec,
-        );
-    }
-
-    if d.fac_ns > 0 {
-        let tmp1: i16 = i16::from(d.high_rate);
-
-        let i = tcx_get_noise_filling_tilt(
-            d.a,
-            M,
-            l_frame,
-            tmp1,
-            &mut st.noise_tilt_factor,
-            &mut st.stl,
-        );
-
-        tcx_noise_filling(
-            spectrum,
-            *spectrum_e,
-            d.nf_seed,
-            i,
-            d.noise_filling_size,
-            d.noise_trans_width,
-            l_frame,
-            st.noise_tilt_factor,
-            d.fac_ns,
-            None,
-        );
-    }
-
-    if !d.high_rate {
-        // partially recompute global gain (energy part), taking noise filling and formant
-        // enhancement into account
-        let s = sub(get_scale_factor32(spectrum, l_spec), 4);
-        let mut tmp32 = l_deposit_l(1);
-
-        for &value in &spectrum[..l_spec as usize] {
-            let tmp1 = round_word(l_shl(value, s));
-            tmp32 = l_mac0(tmp32, tmp1, tmp1);
-        }
-
-        let mut tmp2 = 0;
-        let mut tmp1 = basop_util_divide3232_scale(d.ener, tmp32, &mut tmp2);
-        tmp2 = add(tmp2, sub(d.ener_e, add(shl(sub(*spectrum_e, s), 1), 1)));
-        tmp1 = sqrt16(tmp1, &mut tmp2);
-
-        gain_tcx = mult(gain_tcx, tmp1);
-        gain_tcx_e = add(gain_tcx_e, tmp2);
-
-        quantize_gain(l_spec, &mut gain_tcx, &mut gain_tcx_e, &mut prm[0]);
-    }
-    // end of noise filling
-
-    // Noise shaping in frequency domain (1/Wz)
-    // LPC gains already available
-    mdct_shaping(spectrum, l_frame, d.gainlpc, d.gainlpc_e);
-
-    // Apply gain
-    if sub(st.tcx_cfg.coder_type, INACTIVE) == 0 {
-        gain_tcx = mult_r(gain_tcx, st.tcx_cfg.na_scale);
-    }
-
-    for value in &mut spectrum[..l_spec as usize] {
-        *value = mpy_32_16_1(*value, gain_tcx);
-    }
-    *spectrum_e = add(*spectrum_e, gain_tcx_e);
-
-    // normalize spectrum to minimize IMDCT noise
-    let s = get_scale_factor32(spectrum, l_frame);
-    for value in &mut spectrum[..lf] {
-        *value = l_shl(*value, s);
-    }
-    *spectrum_e = sub(*spectrum_e, s);
-
-    // Compute inverse MDCT of spectrum[].
-    // frame is TCX-20 or not TCX-only
-    let mut aldo: i16 = 0;
-    let tcx_offset = d.tcx_offset;
-    let mut tmp4: i16 = 0;
-    if tcx_offset < 0 {
-        tmp4 = negate(tcx_offset);
-    }
-    let last_acelp = i16::from(st.last_core == ACELP_CORE);
-    if st.tcx_cfg.tcx_last_overlap_mode != TRANSITION_OVERLAP {
-        let mut tmp_buf = [0i32; L_FRAME_PLUS as usize];
-
-        // DCT
-        let mut q = sub(31, *spectrum_e);
-        edct(spectrum, &mut tmp_buf, l_frame, &mut q);
-
-        // scale by sqrt(L / NORM_MDCT_FACTOR)
-        let tmp1 = mult_r(
-            shl(l_frame, 4),
-            26214, /* 128.f / NORM_MDCT_FACTOR Q15 */
-        ); // 4Q11
-        let mut tmp2: i16 = 4;
-        let tmp1 = sqrt16(tmp1, &mut tmp2);
-
-        for value in &mut tmp_buf[..lf] {
-            *value = mpy_32_16_1(*value, tmp1);
-        }
-        q = sub(q, tmp2);
-
-        window_ola(
-            &tmp_buf,
-            &mut xn_buf16,
-            &mut q,
-            &mut st.old_out,
-            &mut st.q_old_out,
-            l_frame,
-            st.tcx_cfg.tcx_last_overlap_mode,
-            st.tcx_cfg.tcx_curr_overlap_mode,
-            0,
-            0,
-            None,
-        );
-
-        // scale output
-        for value in &mut xn_buf16[..lf] {
-            *value = shr(*value, q);
-        }
-
-        aldo = 1;
-    } else {
-        tcx_mdct_inverse(
-            spectrum,
-            sub(*spectrum_e, TCX_IMDCT_SCALE + TCX_IMDCT_HEADROOM),
-            &mut xn_buf16,
-            overlap,
-            sub(l_frame, overlap),
-            overlap,
-        );
-
-        // Windowing, overlap and add
-        // Window current frame
-        windowing_synthesis_current(
-            st,
-            &mut xn_buf16,
-            d.aq_old,
-            overlap,
-            last_acelp,
-            tmp4,
-            d.l_frame_glob,
-        );
-    }
-
-    // Window and overlap-add past frame if past frame is TCX
-    if st.last_core > ACELP_CORE && sub(st.tcx_cfg.tcx_last_overlap_mode, TRANSITION_OVERLAP) == 0 {
-        // (the reference's TCX-only short block condition is not part of this port)
-        if st.tcx_cfg.last_aldo != 0 {
-            let tmp2 = add(st.q_old_out, TCX_IMDCT_HEADROOM);
-
-            let min_len = st.tcx_cfg.tcx_mdct_window_min_length;
-            let mut tmp1 = sub(overlap, min_len);
-            let mut i: i16 = 0;
-            while i < tmp1 {
-                xn_buf16[i as usize] = shl(
-                    add(
-                        xn_buf16[i as usize],
-                        shr(st.old_out[(i + d.nz) as usize], tmp2),
-                    ),
-                    TCX_IMDCT_HEADROOM,
-                );
-                i += 1;
-            }
-
-            // fade truncated ALDO window
-            tmp1 = sub(overlap, shr(min_len, 1));
-            while i < tmp1 {
-                let w = st.tcx_cfg.tcx_mdct_window_minimum[(i - overlap + min_len) as usize]
-                    .v
-                    .re;
-                let tmp3 = mult_r(shr(st.old_out[(i + d.nz) as usize], tmp2), w);
-                xn_buf16[i as usize] = shl(add(xn_buf16[i as usize], tmp3), TCX_IMDCT_HEADROOM);
-                i += 1;
-            }
-            while i < overlap {
-                let w = st.tcx_cfg.tcx_mdct_window_minimum[(overlap - 1 - i) as usize]
-                    .v
-                    .im;
-                let tmp3 = mult_r(shr(st.old_out[(i + d.nz) as usize], tmp2), w);
-                xn_buf16[i as usize] = shl(add(xn_buf16[i as usize], tmp3), TCX_IMDCT_HEADROOM);
-                i += 1;
-            }
-
-            while i < l_frame {
-                xn_buf16[i as usize] = shl(xn_buf16[i as usize], TCX_IMDCT_HEADROOM);
-                i += 1;
-            }
-        } else {
-            // backup of the last TCX overlap mode
-            let mut stop = st.tcx_cfg.tcx_last_overlap_mode;
-            if d.frame_cnt > 0
-                && stop == 0
-                && st.tcx_cfg.tcx_curr_overlap_mode == 0
-                && st.last_core != ACELP_CORE
-            {
-                stop = 2; // use minimum overlap between the two TCX-10 windows
-            }
-
-            let mut tmp1 = stop;
-            if stop == 0 || sub(st.tcx_cfg.tcx_last_overlap_mode, MIN_OVERLAP) == 0 {
-                tmp1 = st.tcx_cfg.tcx_last_overlap_mode;
-            }
-
-            tcx_windowing_synthesis_past_frame(
-                &mut st.lp_dmem.txnq,
-                &st.tcx_cfg.tcx_aldo_window_1_trunc,
-                st.tcx_cfg.tcx_mdct_window_half,
-                st.tcx_cfg.tcx_mdct_window_minimum,
-                overlap,
-                st.tcx_cfg.tcx_mdct_window_half_length,
-                st.tcx_cfg.tcx_mdct_window_min_length,
-                tmp1,
-            );
-
-            for i in 0..ov {
-                xn_buf16[i] = shl(add(xn_buf16[i], st.lp_dmem.txnq[i]), TCX_IMDCT_HEADROOM);
-            }
-
-            for value in &mut xn_buf16[ov..lf.max(ov)] {
-                *value = shl(*value, TCX_IMDCT_HEADROOM);
-            }
-        }
-    } else if aldo == 0 {
-        for value in &mut xn_buf16[..lf] {
-            *value = shl(*value, TCX_IMDCT_HEADROOM);
-        }
-    }
-
-    let half_tcx = l_frame_tcx == shr(st.l_frame_tcx, 1);
-    if aldo == 0 && ((half_tcx && d.frame_cnt > 0) || !half_tcx) {
-        // Compute windowed synthesis in case of switching to ALDO windows in next frame
-        let nzu = d.nz as usize;
-        for i in 0..nzu {
-            st.old_out[i] = shr(xn_buf16[lf - nzu + i], TCX_IMDCT_HEADROOM);
-        }
-        copy(&xn_buf16[lf..], &mut st.old_out[nzu..], overlap);
-        set16(&mut st.old_out[nzu + ov..], 0, d.nz);
-
-        tcx_windowing_synthesis_past_frame(
-            &mut st.old_out[nzu..],
-            &st.tcx_cfg.tcx_aldo_window_1_trunc,
-            st.tcx_cfg.tcx_mdct_window_half,
-            st.tcx_cfg.tcx_mdct_window_minimum,
-            overlap,
-            st.tcx_cfg.tcx_mdct_window_half_length,
-            st.tcx_cfg.tcx_mdct_window_min_length,
-            st.tcx_cfg.tcx_curr_overlap_mode,
-        );
-
-        // If current overlap mode = FULL_OVERLAP -> ALDO_WINDOW
-        if sub(st.tcx_cfg.tcx_curr_overlap_mode, FULL_OVERLAP) == 0 {
-            for i in 0..nzu {
-                st.old_out[nzu + ov + i] = shr(
-                    mult_r(
-                        xn_buf16[lf - 1 - i],
-                        st.tcx_cfg.tcx_aldo_window_1[nzu - 1 - i],
-                    ),
-                    TCX_IMDCT_HEADROOM,
-                );
-            }
-            st.tcx_cfg.tcx_curr_overlap_mode = ALDO_WINDOW;
-        }
-
-        st.q_old_out = -TCX_IMDCT_HEADROOM;
-    }
-    st.tcx_cfg.last_aldo = aldo;
-
-    // Update Txnq
-    if st.tcx_cfg.last_aldo == 0 {
-        copy(&xn_buf16[lf..], &mut st.lp_dmem.txnq, overlap);
-    }
-
-    // Output
-    let synth_at = st.synth;
-    let from = (shr(overlap, 1) - tcx_offset) as usize;
-    let n = d.l_frame_glob as usize;
-    st.buf_synth[synth_at..synth_at + n].copy_from_slice(&xn_buf16[from..from + n]);
-}
-
-/// `tcx_windowing_synthesis_current_frame` as `QuantizeSpectrum` calls it for a TCX-20 frame
-/// after the transition window: the left part windowed with the ACELP's overlap (`Txnq`) and
-/// its zero-input response (`acelp_zir`, `Txnq + L_frame/2`).
-fn windowing_synthesis_current(
-    st: &mut EncoderState,
-    signal: &mut [i16],
-    aq_old: &[i16],
-    overlap: i16,
-    left_rect: i16,
-    tmp4: i16,
-    l_frame_glob: i16,
-) {
-    let half = (shr(st.l_frame, 1)) as usize;
-    let tcx_cfg = &st.tcx_cfg;
-    let (txnq_old, txnq_zir) = st.lp_dmem.txnq.split_at_mut(half);
-    let transition = st.lp_dmem.acelp_zir.map(|_| AcelpTransition {
-        acelp_zir: txnq_zir,
-        old_syn: txnq_old,
-        syn_overl: &[],
-        a_zir: aq_old,
-    });
-    tcx_windowing_synthesis_current_frame(
-        signal,
-        &tcx_cfg.tcx_aldo_window_2,
-        tcx_cfg.tcx_mdct_window_half,
-        tcx_cfg.tcx_mdct_window_minimum,
-        overlap,
-        tcx_cfg.tcx_mdct_window_half_length,
-        tcx_cfg.tcx_mdct_window_min_length,
-        left_rect,
-        tcx_cfg.tcx_last_overlap_mode, // left mode
-        transition,
-        tcx_cfg.tcx_mdct_window_trans,
-        shr(l_frame_glob, 1),
-        tmp4,
-        st.last_core,
-        0,
-        0,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn refused(configure: impl FnOnce(&mut EncoderState), tcxonly: i8) -> CodecError {
+    #[test]
+    fn the_lpc_shaped_coder_without_aqind_is_refused_before_the_state_is_touched() {
         let mut st = Box::new(EncoderState::zeroed());
-        configure(&mut st);
+        st.tcx_lpc_shaped_ari = 1;
         st.noise_level_memory = 9;
         let mut spectrum = vec![0i32; N_MAX as usize];
         let mut spectrum_e = 0;
@@ -1129,41 +947,50 @@ mod tests {
         let error = quantize_spectrum(
             &mut st,
             &[0i16; 17],
+            None,
             &[0i16; 64],
             &[0i16; 64],
+            0,
             256,
             256,
             256,
             200,
-            tcxonly,
+            0,
             &mut spectrum,
             &mut spectrum_e,
+            0,
+            0,
+            0,
             &mut prm,
             0,
             &mut hm_cfg,
         )
-        .expect_err("a path the port does not cover");
-        assert_eq!(st.noise_level_memory, 9, "the state is untouched");
-        error
+        .expect_err("the coder needs Aqind");
+        assert!(matches!(error, CodecError::Malformed(_)));
+        assert_eq!(st.noise_level_memory, 9);
     }
 
     #[test]
-    fn the_paths_outside_the_mode1_port_name_the_missing_reference_function() {
-        assert!(matches!(
-            refused(|st| st.tcx_lpc_shaped_ari = 1, 0),
-            CodecError::Unsupported("tcx_arith_encode_envelope")
-        ));
-        assert!(matches!(
-            refused(|st| st.enable_plc_waveadjust = 1, 0),
-            CodecError::Unsupported("SFM_Cal")
-        ));
-        assert!(matches!(
-            refused(|st| st.tcx_cfg.f_is_tns_allowed = 1, 0),
-            CodecError::Unsupported("DetectTnsFilt")
-        ));
-        assert!(matches!(
-            refused(|_| {}, 1),
-            CodecError::Unsupported("QuantizeSpectrum (TCX-only MODE2 branches)")
-        ));
+    fn the_noise_filling_hole_grows_with_the_ltp_gain() {
+        assert_eq!(hole_size_from_ltp(0), 4);
+        assert_eq!(hole_size_from_ltp(0x7FFF), 16);
+    }
+
+    #[test]
+    fn the_tonal_side_info_follows_the_flatness_thresholds() {
+        let mut st = Box::new(EncoderState::zeroed());
+        // a single peak is far below the flatness threshold: tonal
+        let mut spectrum = vec![1i32; 640];
+        spectrum[3] = 1 << 24;
+        st.tcx_cfg.sfm2 = i32::MAX;
+        tonal_side_info(&mut st, &spectrum, 640);
+        assert_eq!(st.tonal_side_info, 1);
+        // a flat spectrum is not (and neither is SFM2 below its threshold)
+        let flat = vec![1000i32; 640];
+        tonal_side_info(&mut st, &flat, 640);
+        assert_eq!(st.tonal_side_info, 0);
+        st.tcx_cfg.sfm2 = 0;
+        tonal_side_info(&mut st, &flat, 640);
+        assert_eq!(st.tonal_side_info, 1);
     }
 }

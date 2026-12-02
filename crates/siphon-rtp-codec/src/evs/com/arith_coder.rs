@@ -1,5 +1,6 @@
 //! Envelope shaping of the TCX arithmetic coder (TS 26.442 `lib_com/arith_coder.c`; TS 26.445
-//! §6.2.2.2.4). The encoder-only `powfp_odd2` of that file is not part of the decoder.
+//! §6.2.2.2.4), and `powfp_odd2`, the odd power the encoder's coder and its rate loop use for the
+//! symbol probabilities.
 //!
 //! The reference passes the scaled envelope as a `Word16` view of the same memory as the 32-bit
 //! envelope (`envelope = (Word16*)env`); [`env_half`] and [`set_env_half`] are that view, on the
@@ -10,7 +11,8 @@
 pub mod envelope;
 use crate::evs::basop::mpy_32_16_1;
 use crate::itu::basic_ops::{
-    add, extract_l, l_deposit_h, l_deposit_l, l_shl, l_shr, mult, negate, round_word, shr,
+    add, extract_l, l_deposit_h, l_deposit_l, l_shl, l_shr, mult, mult_r, negate, norm_s,
+    round_word, shl, shr, sub,
 };
 use crate::itu::stl2009::l_mac0;
 
@@ -77,6 +79,58 @@ pub fn expfp(x: i16, x_e: i16) -> i32 {
     l_shl(y, 15)
 }
 
+/// `powfp_odd2`: the powers `(base / 65536)^(2 * exp - 1)` and `(base / 65536)^(2 * exp + 1)`
+/// (Q15) of a Q15 `base` for a small non-negative `exp`, returned as `(pout1, pout2)`.
+///
+/// The multiplication starts from the largest power of two, so that the rounding errors fall at
+/// the places the decoder's `ari_decode_14bits_pow` (and the encoder's arithmetic coder) puts
+/// them. The reference asserts `exp >= 0` and `15 - norm_s(exp) < 12`; an `exp` outside that
+/// (which no frame reaches: the quantised magnitudes are below 2^11) is computed on a larger
+/// table instead of reading out of bounds.
+#[must_use]
+pub fn powfp_odd2(base: i16, exp: i16) -> (i16, i16) {
+    // powers of two exponents
+    let mut pows = [0i16; 16];
+    let mut out = base;
+    let mut out2: i16 = 0x7FFF;
+
+    if exp != 0 {
+        let exp2 = sub(exp, 1);
+        let maxk = sub(15, norm_s(exp)).clamp(0, 15);
+
+        pows[0] = base;
+        let mut k: i16 = 0;
+        while k < maxk {
+            pows[k as usize + 1] = mult_r(pows[k as usize], pows[k as usize]);
+            k = add(k, 1);
+        }
+        k = sub(k, 1);
+        let mut h = shl(1, k); // highest bit of exp2
+        out2 = base;
+        // we already know that "exp" has the highest bit set to one since we calculated the
+        // effective length of "exp" earlier on, thus we omit the branch for out2
+        out = mult_r(out, pows[(k + 1) as usize]);
+        if exp2 & h != 0 {
+            out2 = mult_r(out2, pows[(k + 1) as usize]);
+        }
+
+        h = shr(h, 1);
+        k = sub(k, 1);
+        while k >= 0 {
+            if exp & h != 0 {
+                out = mult_r(out, pows[(k + 1) as usize]);
+            }
+            if exp2 & h != 0 {
+                out2 = mult_r(out2, pows[(k + 1) as usize]);
+            }
+            h = shr(h, 1);
+            k = sub(k, 1);
+        }
+    }
+
+    (out2, out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +151,19 @@ mod tests {
     fn expfp_of_a_small_argument_is_just_under_one() {
         // x = 4 / 65536: exp(-x) = 1 - x to the first order, y = 65536 - 4 (Q16), shifted to Q31.
         assert_eq!(expfp(1, -14), 65532 << 15);
+    }
+
+    #[test]
+    fn powfp_odd2_of_zero_is_one_and_the_base() {
+        assert_eq!(powfp_odd2(12345, 0), (0x7FFF, 12345));
+    }
+
+    #[test]
+    fn powfp_odd2_one_is_base_and_base_cubed() {
+        // exp = 1: base^1 and base^3 (Q15, rounded per multiplication)
+        let (lower, upper) = powfp_odd2(16384, 1);
+        assert_eq!(lower, 16384);
+        assert_eq!(upper, 4096);
     }
 
     #[test]

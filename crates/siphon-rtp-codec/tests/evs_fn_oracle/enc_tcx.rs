@@ -229,13 +229,14 @@ fn replay_coder_tcx(function: &str, stride: u32, max: u32) -> (Vec<usize>, usize
             let mut power_spec_e = 0i16;
             coder_tcx_front(
                 &mut st,
+                l_frame_glob,
                 l_frame_tcx_glob,
+                record.i16("l_spec"),
                 &mut spectrum,
                 &mut spectrum_e,
                 &mut power_spec,
                 &mut power_spec_e,
-            )
-            .expect("the front half");
+            );
             check(
                 record,
                 "igf_spec_e_in",
@@ -311,6 +312,7 @@ fn replay_coder_tcx(function: &str, stride: u32, max: u32) -> (Vec<usize>, usize
                 &mut st,
                 record.i16("n"),
                 &a,
+                None,
                 l_frame_glob,
                 l_frame_tcx_glob,
                 record.i16("l_spec"),
