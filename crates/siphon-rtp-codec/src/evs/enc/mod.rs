@@ -64,6 +64,7 @@ pub mod pit_enc;
 pub mod pitch_ol;
 pub mod pitch_ol2;
 pub mod plc_enc_ext;
+pub mod pre_proc;
 pub mod pvq_core_enc;
 pub mod pvq_encode;
 pub mod qlpc_stoch;
