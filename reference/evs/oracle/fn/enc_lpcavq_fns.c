@@ -231,7 +231,7 @@ static void case_msvq_enc(void)
     int nb = random_range(0, 1), cdk = random_range(0, 1);
     Word16 max_c = (Word16)(random_range(0, 4) == 0 ? 6 : kMaxC);
     int spread = random_range(0, 2) == 0 ? 3000 : 600;
-    int flavour = random_range(0, 7);
+    int flavour = random_range(0, 8);
     for (int i = 0; i < M; i++) {
         u[i] = (Word16)random_range(-spread, spread);
         w[i] = (Word16)random_range(20, random_range(0, 3) == 0 ? 20000 : 4000);
@@ -239,6 +239,7 @@ static void case_msvq_enc(void)
          * distances (full-scale target and weights): the search must keep its order there too. */
         if (flavour == 0) u[i] = 0;
         else if (flavour == 1) u[i] = (Word16)random_range(-1, 1);
+        else if (flavour == 3) { u[i] = (Word16)(random_range(0, 1) ? random_range(6000, 9000) : -random_range(6000, 9000)); w[i] = (Word16)random_range(9000, 16000); }
         else if (flavour == 2) { u[i] = (Word16)(random_range(0, 1) ? 32767 : -32768); w[i] = (Word16)random_range(20000, 32767); }
     }
     put16("u", u, M); put16("w", w, M); put1("kind", kind); put1("nb", nb); put1("cdk", cdk); put1("max_c", max_c);
