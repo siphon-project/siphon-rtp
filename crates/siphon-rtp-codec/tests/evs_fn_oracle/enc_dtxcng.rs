@@ -116,6 +116,20 @@ fn dtx_hangover_control_matches_the_reference_on_the_whole_state() {
     assert!(total[0] > total[1], "every record terminates: {total:?}");
 }
 
+/// The number of hangover frames `dtx_hangover_control_fx` averages (`m`), computed from the state
+/// with plain arithmetic: the previous frame and the older ones with an energy between 0.7 and 1.03
+/// times its own.
+fn averaged_hangover_frames(st: &EncoderState) -> usize {
+    let burst = usize::try_from(st.burst_ho_cnt).unwrap_or(0);
+    let size = usize::try_from(st.ho_circ_size).unwrap_or(1).max(1);
+    let start = (i64::from(st.ho_circ_ptr) - (burst as i64 - 1)).rem_euclid(size as i64) as usize;
+    let energy = |i: usize| f64::from(st.ho_ener_circ[(start + i) % size]);
+    let last = energy(burst - 2);
+    1 + (1..burst.saturating_sub(2))
+        .filter(|&i| energy(burst - 2 - i) / 1.03 < last && energy(burst - 2 - i) > 0.7 * last)
+        .count()
+}
+
 /// `dtx_hangover_control_fx` on real encoder states with the hangover history and the CNG state
 /// drawn around the frame's own (`hangover_synth`): on the conformance inputs the decision depends
 /// on the averaging constants and thresholds in too few calls to pin them.
@@ -127,32 +141,41 @@ fn dtx_hangover_control_matches_the_reference_on_states_with_randomised_history(
     let cases = dtx_cases(&setup);
     let results = par_map(&cases, |case| {
         let mut tally = Tally::default();
-        for (index, record) in capture(&setup.binary, &setup.root, "hangover_synth", 4, 90, case)
+        for (index, record) in capture(&setup.binary, &setup.root, "hangover_synth", 3, 120, case)
             .iter()
             .enumerate()
         {
             let mut st = state_before(case, record);
+            let averaged = averaged_hangover_frames(&st);
             dtx_hangover_control(&mut st, &record.i16s("lsp_new"));
             check_state(&mut st, record, &context(case, index));
             tally.add(0, 1);
             tally.add(1, usize::from(st.hangover_terminate_flag == 1));
             tally.add(2, usize::from(st.opt_sc_vbr == 1));
-            tally.add(3, usize::from(st.burst_ho_cnt <= 3));
-            tally.add(4, usize::from(st.burst_ho_cnt >= 6));
+            tally.add(3, usize::from(averaged <= 2));
+            tally.add(4, usize::from(averaged >= 4));
+            tally.add(5, usize::from(averaged == 3));
+            tally.add(
+                6,
+                usize::from(averaged >= 3 && st.hangover_terminate_flag == 1),
+            );
         }
         tally
     });
     let total = Tally::sum(results);
     eprintln!(
-        "dtx_hangover_control (randomised history): {} records, {} terminating, {} SC-VBR, {} with up to 3 hangover frames, {} with 6 or more",
-        total[0], total[1], total[2], total[3], total[4]
+        "dtx_hangover_control (randomised history): {} records, {} terminating, {} SC-VBR, averaging up to 2 frames: {}, 3: {}, 4 or more: {}, terminating with 3 or more: {}",
+        total[0], total[1], total[2], total[3], total[5], total[4], total[6]
     );
     assert!(total[0] > 1000, "{total:?}");
     assert!(
-        total[1] > total[0] / 20 && total[1] < total[0] / 2 && total[2] > 100,
+        total[1] > total[0] / 20 && total[1] < total[0] * 7 / 10 && total[2] > 100,
         "{total:?}"
     );
-    assert!(total[3] > 100 && total[4] > 100, "{total:?}");
+    assert!(
+        total[3] > 100 && total[4] > 100 && total[5] > 100 && total[6] > 100,
+        "{total:?}"
+    );
 }
 
 #[test]

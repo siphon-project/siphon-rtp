@@ -101,10 +101,15 @@ static void hangover_synth(Encoder_State_fx *st_fx, const Word16 lsp_new_fx[M])
     /* mostly small spreads (the long hangovers only end when the history is tight), some wide */
     int spread = (int)(2400.0 * pow((double)next_random() / 2147483648.0, 3.0));
     int energy_spread = 50 + 100 * (int)(next_random() % 4);
-    int count = random_range(2, HO_HIST_SIZE);
+    /* most states with a long hangover: that is where the history is averaged */
+    int count = next_random() % 10 < 7 ? random_range(5, HO_HIST_SIZE) : random_range(2, 4);
     if (!backup) { backup = malloc(sizeof(Encoder_State_fx)); snapshot = malloc(sizeof(Encoder_State_fx)); }
     memcpy(backup, st_fx, sizeof(Encoder_State_fx));
-    for (int i = 0; i < M; i++) lsp_frame[i] = clamp16(lsp_new_fx[i] + random_range(-spread, spread));
+    /* the averaging adds the history's LSPs with a saturating add: with the frame's own (Q15 cosines
+     * up to 1) the sum of three or more overflows and the estimate is far from the CNG state, so half
+     * of the long hangovers use LSPs scaled down to where the sum of eight fits */
+    int lsp_shift = (count >= 3 && (next_random() & 1)) ? 3 : 0;
+    for (int i = 0; i < M; i++) lsp_frame[i] = clamp16((lsp_new_fx[i] >> lsp_shift) + random_range(-spread, spread));
     st_fx->burst_ho_cnt_fx = (Word16)count;
     st_fx->ho_circ_size_fx = HO_HIST_SIZE;
     st_fx->ho_circ_ptr_fx = (Word16)random_range(0, HO_HIST_SIZE - 1);
