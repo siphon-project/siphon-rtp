@@ -22,9 +22,10 @@ use std::process::{Child, Command, Stdio};
 use siphon_rtp_codec::evs::cnst::IND_CORE_SWITCHING_AUDIO_DELAY;
 use siphon_rtp_codec::evs::enc::acelp_core_enc::{acelp_core_enc, AcelpCoreInput, AcelpCoreOutput};
 use siphon_rtp_codec::evs::enc::acelp_core_switch_enc::acelp_core_switch_enc;
+use siphon_rtp_codec::evs::enc::acelp_core_switch_enc::bwe_switch::dotprod_satcont;
 use siphon_rtp_codec::CodecError;
 
-use crate::common::{oracle_binary, parse_line, Case};
+use crate::common::{corpus_sized, mismatch, oracle_binary, parse_line, Case};
 use crate::enc_acelp_modes::{
     check_state, context, higher_rates, is_configuration_table, par_map, phase_a, state_before,
     Tally,
@@ -197,7 +198,6 @@ fn replay_core(setup: &Setup, case: &EncCase, stride: u32, max: u32, allow_refus
             inp: &inp,
             inp_at: INPUT_HISTORY,
             vad_flag: record.i16("vad_flag"),
-            ener: record.i32("ener"),
             pitch: &pitch,
             voicing: &voicing,
             eps_p_h: &eps_p_h,
@@ -463,4 +463,47 @@ fn acelp_core_switch_enc_matches_the_reference_on_every_switching_frame() {
     );
     assert!(total[CALLS] > 20, "{total:?}");
     assert!(total[BWE_SWITCH] > 0, "bwe_switch_enc: {total:?}");
+}
+
+/// `dotprod_satcont`, static in the reference, on signals up to full scale: the conformance
+/// sequences' speech is too quiet to saturate its accumulation, so the 2-bit rescaling loop (the
+/// reference's `WHILE(Overflow != 0)`) is driven here.
+#[test]
+fn dotprod_satcont_matches_the_reference_including_the_overflow_rescaling() {
+    let Some(cases) = corpus_sized("enc_acelp_core_switch", "dotprod_satcont", 20_000) else {
+        return;
+    };
+    let mut rescaled = 0;
+    for case in &cases {
+        let mut qo = 0i16;
+        let energy = dotprod_satcont(
+            &case.i16s("x"),
+            &case.i16s("y"),
+            case.i16("qx"),
+            case.i16("qy"),
+            &mut qo,
+            case.i16("len"),
+            case.i16("delta"),
+        );
+        if let Some(message) = mismatch(case, "ener", &energy, &case.out_i16("ener")) {
+            panic!("{message}");
+        }
+        if let Some(message) = mismatch(case, "qo", &qo, &case.out_i16("qo")) {
+            panic!("{message}");
+        }
+        // does the plain accumulation saturate (so the reference rescales)?
+        let (x, y) = (case.i16s("x"), case.i16s("y"));
+        let mut sum = 0i64;
+        let mut saturates = false;
+        for index in (0..x.len()).step_by(case.i16("delta") as usize) {
+            sum += i64::from(x[index]) * i64::from(y[index]);
+            saturates |= i32::try_from(sum).is_err();
+        }
+        rescaled += usize::from(saturates);
+    }
+    assert!(
+        rescaled > 1000,
+        "{rescaled} of {} cases rescale",
+        cases.len()
+    );
 }

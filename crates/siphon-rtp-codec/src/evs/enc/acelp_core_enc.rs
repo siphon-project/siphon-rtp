@@ -51,7 +51,10 @@ const BWE_EXC_AT: usize = PIT16K_MAX as usize * 2;
 /// Index of the current frame in the excitation buffer, `L_EXC_MEM`.
 const EXC_AT: usize = L_EXC_MEM as usize;
 
-/// The signals `acelp_core_enc_fx` reads: the output of the pre-processing.
+/// The signals `acelp_core_enc_fx` reads: the output of the pre-processing. The reference's
+/// `ener_fx` (the residual energy of the Levinson-Durbin recursion) is only read by the comfort
+/// noise encoder, whose frames are refused (see [`acelp_core_enc`]), so it is not part of the
+/// interface yet.
 pub struct AcelpCoreInput<'a> {
     /// `inp_fx`: the input signal of the frame at the core's sampling rate, `inp[inp_at..]`, with
     /// `M` samples of history before it.
@@ -60,8 +63,6 @@ pub struct AcelpCoreInput<'a> {
     pub inp_at: usize,
     /// `vad_flag_fx`.
     pub vad_flag: i16,
-    /// `ener_fx`: residual energy from the Levinson-Durbin recursion.
-    pub ener: i32,
     /// `pitch`: the three open-loop pitch values.
     pub pitch: &'a [i16],
     /// `voicing_fx`: the three open-loop pitch gains.
@@ -768,7 +769,6 @@ mod tests {
             inp: &zeros,
             inp_at: 16,
             vad_flag: 1,
-            ener: 0,
             pitch: &zeros,
             voicing: &zeros,
             eps_p_h: &zeros,

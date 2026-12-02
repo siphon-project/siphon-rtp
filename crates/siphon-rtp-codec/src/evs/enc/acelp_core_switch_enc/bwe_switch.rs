@@ -34,7 +34,7 @@ use crate::itu::stl2009::{l_mac0, l_mult0};
 ///
 /// A slice shorter than `len` (the reference reads past the end of its stack buffer, a case its
 /// callers never produce) reads as zeros.
-fn dotprod_satcont(
+pub fn dotprod_satcont(
     x: &[i16],
     y: &[i16],
     qx: i16,

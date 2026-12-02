@@ -4,7 +4,7 @@
 //! HQ synthesis from a warmed-up filter, and the bandwidth extension of the switching frame
 //! ([`bwe_switch`]) is coded alongside.
 
-mod bwe_switch;
+pub mod bwe_switch;
 
 use crate::evs::cnst::{
     ACELP_14K80, ACELP_22K60, ACELP_24K40, ACELP_8K00, GAMMA1, GAMMA16K, GENERIC,
