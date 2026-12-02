@@ -617,9 +617,8 @@ pub fn sparse_code_pos(inp: &[i16], length: i16, result: &mut [i16]) -> i16 {
         }
     }
 
-    for i in 0..layer_length as usize {
-        result[i] = layer2[i];
-    }
+    let layer_length_at = layer_length.max(0) as usize;
+    result[..layer_length_at].copy_from_slice(&layer2[..layer_length_at]);
     bits = add(bits, layer_length);
 
     for j in 0..layer_length {

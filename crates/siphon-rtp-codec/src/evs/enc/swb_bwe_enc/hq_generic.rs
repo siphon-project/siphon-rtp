@@ -137,7 +137,7 @@ fn spectral_flatness_32(l_am: i32, log_gm_sum: i32, inv_len: i16) -> i32 {
     l_tmp2 = l_shr(l_tmp2, exp); // 14
     let l_tmp = l_sub(l_tmp1, l_tmp2); // 14
 
-    l_tmp.min(98189).max(0)
+    l_tmp.clamp(0, 98189)
 }
 
 /// `log2` of a nonzero magnitude `value` (Q12) as the Q16 term `calculate_tonality_fx_32` sums.

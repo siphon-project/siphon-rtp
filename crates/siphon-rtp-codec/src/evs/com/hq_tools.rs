@@ -291,17 +291,16 @@ pub fn calc_nor_delta_hf(
         }
     }
     if sub(core_sfm, num_env_bands) >= 0 {
-        let bits_for_delta: i16;
-        if sub(max_delta, 16) < 0 {
+        let bits_for_delta: i16 = if sub(max_delta, 16) < 0 {
             let mut bits = 2;
             while max_delta >= 2 {
                 bits = add(bits, 1);
                 max_delta >>= 1;
             }
-            bits_for_delta = bits;
+            bits
         } else {
-            bits_for_delta = 5;
-        }
+            5
+        };
         let max_delta = sub(shl(1, sub(bits_for_delta, 1)), 1);
         let min_delta = negate(add(max_delta, 1));
 

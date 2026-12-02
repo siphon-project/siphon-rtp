@@ -1,6 +1,6 @@
 //! Vector and scalar utilities shared by the whole codec (TS 26.442 `lib_com/tools_fx.c`).
 //!
-//! Only the functions the decoder executes are ported here. They are hub utilities, so their
+//! Only the functions the decoder and the encoder execute are ported here. They are hub utilities, so their
 //! signatures stay as close to the C as Rust allows: a `const Word16 *` is a slice, an in/out or
 //! output scalar is a `&mut`, and the return value is what the C returns. Where the C passes the
 //! same buffer as input and output (`Copy_Scale_sig(x, x, ...)`), the in-place variant is the
