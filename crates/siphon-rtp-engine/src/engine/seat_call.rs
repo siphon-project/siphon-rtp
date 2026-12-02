@@ -146,7 +146,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 )
             }
         };
-        if plan.dtls && !self.dtls_bridge().has_key(plan.leg.rtp.id) {
+        // RFC 5764 §4.2: no SRTP key before the DTLS handshake completes. A seat that arrives while
+        // it runs waits for it (bounded) instead of being refused; the call is re-read afterwards,
+        // since it can be deleted while this command waits.
+        if plan.dtls
+            && self.await_dtls_key(plan.leg.rtp.id).await != crate::dtls_bridge::KeyWait::Keyed
+        {
+            if !self.calls.contains_key(call_id) {
+                return unknown_call(call_id);
+            }
             return error_result(
                 "conference_seat",
                 &"the leg's DTLS-SRTP handshake has not completed",

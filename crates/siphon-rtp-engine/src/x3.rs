@@ -867,6 +867,10 @@ where
             return ConnectionEnd::Reconnect;
         }
         sequence = sequence.wrapping_add(1);
+        // TS 103 221-2 §5.2.7: a keepalive is for a connection with nothing else to say. A PDU just
+        // written restarts the idle period, so a busy connection never interleaves a nil-CID keepalive
+        // with its content.
+        keepalive.reset();
         task.delivery
             .counters
             .delivered

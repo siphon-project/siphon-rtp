@@ -685,3 +685,61 @@ async fn a_mediation_function_that_never_answers_is_given_up_on_and_retried() {
     transport.abort();
     let _ = transport.await;
 }
+
+/// TS 103 221-2 §5.2.7: a keepalive is for an *idle* connection. A connection that is carrying
+/// intercepted media sends none (so a Mediation Function never meets a nil-CID PDU in a stream of
+/// content), and one that goes quiet sends one within the period.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_delivery_connection_sends_no_keepalive_and_an_idle_one_does() {
+    let pki = pki();
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mdf");
+    let address = listener.local_addr().expect("mdf addr");
+    let acceptor = acceptor(&pki);
+    let (factory, delivery) = x3_channel(pki.config.buffer_packets);
+    let tap = factory.tap(
+        "127.0.0.1:20000".parse().expect("local"),
+        PayloadDirection::FromTarget,
+    );
+    let mut task = delivery_task(&pki, address, delivery);
+    task.keepalive = Duration::from_millis(300);
+    let transport = tokio::spawn(run_x3_delivery(task, |_, _| {}));
+
+    let (stream, _) = timeout(SHORT, listener.accept())
+        .await
+        .expect("no timeout")
+        .expect("accept");
+    let tls = timeout(SHORT, acceptor.accept(stream))
+        .await
+        .expect("no timeout")
+        .expect("tls handshake");
+    let mut stream = PduStream::new(tls);
+
+    // Media every 50 ms for two keepalive periods: nothing but content on the wire.
+    let source: SocketAddr = "203.0.113.9:16384".parse().expect("source");
+    let sender = tokio::spawn(async move {
+        for sequence in 1..=14u16 {
+            tap.deliver(source, &rtp(sequence));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let mut media = 0;
+    while media < 14 {
+        let pdu = stream.next().await;
+        assert_eq!(
+            pdu.header.pdu_type,
+            PduType::X3.to_u16(),
+            "no keepalive while media flows"
+        );
+        media += 1;
+    }
+    sender.await.expect("sender");
+
+    // Then silence: a keepalive follows within the period.
+    let idle = stream
+        .next_within(Duration::from_secs(2))
+        .await
+        .expect("a keepalive on the idle connection");
+    assert_eq!(idle.header.pdu_type, PduType::Keepalive.to_u16());
+    transport.abort();
+    let _ = transport.await;
+}

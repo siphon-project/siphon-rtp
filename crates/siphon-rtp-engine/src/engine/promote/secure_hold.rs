@@ -457,6 +457,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             (far, near)
         };
         let dtls = self.dtls_bridge();
+        // RFC 5764 §4.2: the actor is built from the leg's SRTP key, which exists only once the DTLS
+        // handshake completes. A hold that arrives while it runs waits for it (bounded) rather than
+        // refusing; the call can be deleted meanwhile, and nothing has been changed yet.
+        if self.await_dtls_key(secure.rtp.id).await != crate::dtls_bridge::KeyWait::Keyed
+            && !self.calls.contains_key(call_id)
+        {
+            return Err("call no longer exists".to_string());
+        }
         let view = dtls
             .hold_view(secure.rtp.id, plain.rtp.id)
             .map_err(str::to_string)?;

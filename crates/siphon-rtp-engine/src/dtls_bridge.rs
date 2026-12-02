@@ -29,7 +29,7 @@ use siphon_rtp_dtls::{DtlsCertificate, DtlsRole, Fingerprint};
 use siphon_rtp_srtp::leg::{PacketKind, SecureLeg};
 use tokio::task::JoinHandle;
 
-use crate::dtls_session::{spawn_session, DriverPlan, SessionOutcome};
+use crate::dtls_session::{announce, spawn_session, DriverPlan, KeySignal, SessionOutcome};
 use crate::egress_track::EgressTrack;
 use crate::floor_channel::FloorChannelPlan;
 use crate::ingress::RefusalLog;
@@ -360,6 +360,19 @@ pub struct DtlsBridge<D: Datapath> {
     /// Buffers the crypto transforms write into, reused from one datagram to the next, so the steady
     /// state allocates nothing per packet.
     scratch: ScratchPool,
+    /// One event per key that landed or leg that went away, for [`Self::wait_for_key`].
+    key_signal: KeySignal,
+}
+
+/// How a wait for a leg's DTLS key ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyWait {
+    /// The handshake has keyed the leg.
+    Keyed,
+    /// The leg is not on this bridge (any more): the call was torn down or never was DTLS.
+    Gone,
+    /// The bound elapsed with the leg still unkeyed.
+    TimedOut,
 }
 
 /// Dropping the bridge aborts every session it still owns, as per-call teardown does through
@@ -392,6 +405,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             pipeline_keys: Arc::new(DashMap::new()),
             floor_channels: DashMap::new(),
             scratch: ScratchPool::default(),
+            key_signal: Arc::new(tokio::sync::watch::Sender::new(0)),
         }
     }
 
@@ -615,6 +629,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             peer_fingerprint: plan.peer_fingerprint,
             outcome: SessionOutcome::Relay {
                 secure: secure.clone(),
+                signal: self.key_signal.clone(),
             },
             floor_channel: self
                 .floor_channels
@@ -767,6 +782,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 keyed: keyed.clone(),
                 retained: self.pipeline_keys.clone(),
                 secure_endpoint: plan.secure_endpoint,
+                signal: self.key_signal.clone(),
             },
             floor_channel: self
                 .floor_channels
@@ -947,6 +963,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             self.floor_channels.remove(&endpoint);
             self.retire(endpoint);
         }
+        announce(&self.key_signal);
     }
 
     /// DTLS driver tasks currently owned (one per live association): the leak soak reads it, and it
@@ -1098,6 +1115,31 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                     .unwrap_or(false),
                 Direction::Encrypt => false,
             })
+    }
+
+    /// Wait up to `bound` for `endpoint`'s handshake to key it (RFC 5764 §4.2: the SRTP keys exist
+    /// only once the DTLS handshake completes). Awaits the bridge's key signal, which fires when a
+    /// key lands or a leg is deregistered; holds no lock across the await. [`KeyWait::Gone`] when the
+    /// leg is not on this bridge.
+    pub async fn wait_for_key(&self, endpoint: EndpointId, bound: std::time::Duration) -> KeyWait {
+        let mut events = self.key_signal.subscribe();
+        let wait = async {
+            loop {
+                // Checked after subscribing, so a key landing in between is not missed.
+                if self.has_key(endpoint) {
+                    return KeyWait::Keyed;
+                }
+                if !self.owns(endpoint) {
+                    return KeyWait::Gone;
+                }
+                if events.changed().await.is_err() {
+                    return KeyWait::Gone;
+                }
+            }
+        };
+        tokio::time::timeout(bound, wait)
+            .await
+            .unwrap_or(KeyWait::TimedOut)
     }
 
     /// Hand a **keyed** DTLS leg's media to a conference seat (`conference_seat`), keeping its
