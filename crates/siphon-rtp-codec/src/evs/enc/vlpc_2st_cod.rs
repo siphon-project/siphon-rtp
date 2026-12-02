@@ -111,6 +111,7 @@ pub fn vlpc_2st_cod(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::evs::com::vlpc_2st_com::lsf_weight_2st;
 
     const LSF: [i16; 16] = [
         1304, 1921, 2467, 3314, 4188, 4659, 5506, 6632, 7344, 8293, 9592, 10380, 11413, 12619,
@@ -126,6 +127,41 @@ mod tests {
             assert_eq!(lsfq, LSF);
             assert_eq!(indx, [0, 0, 0x5555, 0x5555]);
         }
+    }
+
+    /// The residual energy that decides between the free and the quantised coding is compared
+    /// with 8.0 (`16777216` in Q21): a residual of exactly 8.0 is quantised.
+    #[test]
+    fn a_residual_of_exactly_eight_is_quantised_not_skipped() {
+        // An LSF vector whose weights w[1] and w[2] are multiples of 16, so that a residual
+        // element of exactly 2048 (Q10, 2.0) exists for both: 2 * (2048^2 + 2048^2) = 2^24. An
+        // element i >= 1 is the Q15 ratio of its (LSF difference / 4) to its weight.
+        let mut lsf = LSF;
+        lsf[1] = 1701;
+        lsf[2] = 2406;
+        let mut w = [0i16; 16];
+        lsf_weight_2st(&lsf, &mut w, 1);
+        let difference = |weight: i16| (1..weight).find(|&d| divide1616(d, weight) == 2048);
+        let (d1, d2) = (difference(w[1]), difference(w[2]));
+        let (d1, d2) = (
+            d1.expect("a difference for element 1"),
+            d2.expect("one for 2"),
+        );
+
+        let mut lsfq = lsf;
+        lsfq[1] = lsf[1] + 4 * d1;
+        lsfq[2] = lsf[2] + 4 * d2;
+        let mut indx = [0x5555; 80];
+        let bits = vlpc_2st_cod(&lsf, &mut lsfq, &mut indx, 0, 12800);
+        assert!(indx[0] != 0 || indx[1] != 0, "{bits} {:?}", &indx[..4]);
+        assert_ne!(bits, 10);
+
+        // one count less is below 8.0 and is skipped
+        let mut lsfq = lsf;
+        lsfq[1] = lsf[1] + 4 * (d1 - 1);
+        lsfq[2] = lsf[2] + 4 * d2;
+        let mut indx = [0x5555; 4];
+        assert_eq!(vlpc_2st_cod(&lsf, &mut lsfq, &mut indx, 0, 12800), 10);
     }
 
     #[test]

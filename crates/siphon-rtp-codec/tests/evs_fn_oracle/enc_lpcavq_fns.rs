@@ -118,7 +118,7 @@ fn vlpc_1st_cod_matches_the_reference() {
 
 #[test]
 fn vlpc_2st_cod_matches_the_reference() {
-    let Some(cases) = corpus_sized(MODULE, "vlpc_2st_cod", CASES) else {
+    let Some(cases) = corpus_sized(MODULE, "vlpc_2st_cod", 40000) else {
         return;
     };
     let (mut below_threshold, mut quantised) = (0usize, 0usize);

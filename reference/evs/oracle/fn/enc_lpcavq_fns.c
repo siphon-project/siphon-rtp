@@ -231,9 +231,15 @@ static void case_msvq_enc(void)
     int nb = random_range(0, 1), cdk = random_range(0, 1);
     Word16 max_c = (Word16)(random_range(0, 4) == 0 ? 6 : kMaxC);
     int spread = random_range(0, 2) == 0 ? 3000 : 600;
+    int flavour = random_range(0, 7);
     for (int i = 0; i < M; i++) {
         u[i] = (Word16)random_range(-spread, spread);
         w[i] = (Word16)random_range(20, random_range(0, 3) == 0 ? 20000 : 4000);
+        /* Ties between candidates (a zero or a one-step target: every row scores alike) and saturating
+         * distances (full-scale target and weights): the search must keep its order there too. */
+        if (flavour == 0) u[i] = 0;
+        else if (flavour == 1) u[i] = (Word16)random_range(-1, 1);
+        else if (flavour == 2) { u[i] = (Word16)(random_range(0, 1) ? 32767 : -32768); w[i] = (Word16)random_range(20000, 32767); }
     }
     put16("u", u, M); put16("w", w, M); put1("kind", kind); put1("nb", nb); put1("cdk", cdk); put1("max_c", max_c);
     if (kind == 0)
@@ -251,7 +257,11 @@ static void case_q_lsf_tcxlpc(void)
     Word16 narrowband = (Word16)random_range(0, 1), cdk = (Word16)random_range(0, 1);
     Word16 coder_type = (Word16)random_range(0, 5), q_ener = (Word16)random_range(6, 16);
     int with_ind = random_range(0, 1);
-    if (random_range(0, 1)) {
+    if (random_range(0, 5) == 0) {
+        /* a tight cluster of LSFs: the quantised vector can come out closer than the reorder gap */
+        int base = random_range(100, 6000);
+        for (int i = 0; i < M; i++) lsf[i] = (Word16)(base + (40 + random_range(0, 60)) * i);
+    } else if (random_range(0, 1)) {
         random_lsf(lsf, 16300, random_range(0, 2) * 40 + 40);
     } else {
         int noise = random_range(0, 1) ? 250 : 1200;
