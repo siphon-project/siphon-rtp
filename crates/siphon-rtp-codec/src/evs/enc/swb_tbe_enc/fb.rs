@@ -134,3 +134,25 @@ pub fn fb_tbe_enc(st: &mut EncoderState, new_input: &[i16], fb_exc: &[i16], q_fb
         push_indice(st, IND_FB_SLOPE, idx_gain as u16, 4);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_delay_matches_the_history_buffer() {
+        let st = EncoderState::zeroed();
+        assert_eq!(st.old_input_fhb.len(), SAMPLE_DELAY_HP);
+    }
+
+    #[test]
+    fn a_silent_first_frame_pushes_a_four_bit_slope_index() {
+        let mut st = Box::new(EncoderState::zeroed());
+        crate::evs::com::bitstream::reset_indices_enc(&mut st);
+        let silence = [0i16; FRAME];
+        let excitation = [100i16; L_FRAME16K as usize];
+        fb_tbe_enc(&mut st, &silence, &excitation, 20);
+        let pushed = st.ind_list.iter().filter(|slot| slot.nb_bits == 4).count();
+        assert_eq!(pushed, 1);
+    }
+}
