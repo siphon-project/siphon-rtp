@@ -9,6 +9,7 @@
  *   corpus w_vquant COUNT SEED       w_vquant_fx
  *   corpus diffcod COUNT SEED        diffcod_fx
  *   corpus diff_env COUNT SEED       diff_envelope_coding_fx (and reordernorm_fx)
+ *   corpus reorder COUNT SEED        reordernorm_fx
  *   corpus normalize COUNT SEED      normalizecoefs_fx
  *   corpus noise_adjust COUNT SEED   noise_adjust_fx
  *   corpus classifier COUNT SEED     hq_classifier_enc_fx
@@ -32,6 +33,7 @@
  * for the harmonic styles, peaks at a regular spacing, so that the classifier reaches every class.
  */
 #include "enc_hq_common.h"
+#include <unistd.h>
 #include "../../c-code/lib_enc/swb_bwe_enc_fx.c"
 #include "../../c-code/lib_enc/hvq_enc_fx.c"
 #include "../../c-code/lib_enc/peak_vq_enc_fx.c"
@@ -47,8 +49,8 @@ static const int rates_hr[] = {16400, 24400, 32000, 48000, 64000, 96000, 128000}
 /* A spectrum of n bins (Q12): a noise floor and, for the harmonic styles, peaks at a regular spacing. */
 static void gen_spectrum(Word32 *x, int n, int style)
 {
-    static const int levels[] = {30, 300, 3000, 30000, 300000};
-    int level = levels[random_range(0, 4)];
+    static const int levels[] = {30, 300, 3000, 30000, 300000, 3000000};
+    int level = levels[random_range(0, 5)];
     int spacing = random_range(5, 24), offset = random_range(0, spacing - 1);
     int peak_mul = random_range(6, 60);
     int tilt = random_range(0, 3) == 0;
@@ -167,6 +169,21 @@ static void case_diff_env(void)
     diff_envelope_coding_fx((Word16)transient, (Word16)num_env, (Word16)start, ynrm, normqlg2, difidx);
     arrow();
     put16("out_ynrm", ynrm, NB_SFM); put16("out_normqlg2", normqlg2, NB_SFM); put16("difidx", difidx, num_env);
+    end_line();
+}
+
+static void case_reorder(void)
+{
+    Word16 ynrm[NB_SFM], normqlg2[NB_SFM], idxbuf[NB_SFM], normbuf[NB_SFM];
+    static const int counts[] = {44, 32, 16, 20, 10};
+    int nb_sfm = counts[random_range(0, 4)];
+    random_walk_norms(ynrm, NB_SFM);
+    for (int i = 0; i < NB_SFM; i++) normqlg2[i] = dicnlg2[ynrm[i]];
+    memset(idxbuf, 0, sizeof(idxbuf)); memset(normbuf, 0, sizeof(normbuf));
+    put1("nb_sfm", nb_sfm); put16("ynrm", ynrm, NB_SFM); put16("normqlg2", normqlg2, NB_SFM);
+    reordernorm_fx(ynrm, normqlg2, idxbuf, normbuf, (Word16)nb_sfm);
+    arrow();
+    put16("idxbuf", idxbuf, nb_sfm); put16("normbuf", normbuf, nb_sfm);
     end_line();
 }
 
@@ -292,6 +309,7 @@ static void case_classifier(void)
     int length = pick_length(), transient = random_range(0, 5) == 0;
     int rate = pick_rate(length);
     random_hq_state(st, length, rate);
+    memset(coefs, 0, sizeof(coefs));
     gen_spectrum(coefs, length, random_range(0, 2) ? 1 : 0);
     memset(pe_gains, 0, sizeof(pe_gains)); memset(nf_gains, 0, sizeof(nf_gains)); memset(peaks, 0, sizeof(peaks));
     put1("length", length); put1("transient", transient); put_class_state_in(st); put32("coefs", coefs, 640);
@@ -338,7 +356,7 @@ static int make_hvq_input(Word32 *coefs, int rate, Word16 *peaks, Word16 *npeaks
         Word16 prev_peaks[HVQ_MAX_PEAKS] = {0}, prev_npeaks = 0, hangover = 0, clas = HQ_HARMONIC;
         gen_spectrum(coefs, 960, 1);
         memset(pe_gains, 0, HVQ_NF_GROUPS * sizeof(Word32)); memset(nf_gains, 0, HVQ_NF_GROUPS * sizeof(Word32));
-        memset(peaks, 0, HVQ_MAX_PEAKS * sizeof(Word16));
+        memset(peaks, 0, (HVQ_MAX_PEAKS) * sizeof(Word16));
         *npeaks = 0;
         hvq_classifier_fx(coefs, &prev_npeaks, prev_peaks, &clas, npeaks, peaks, rate, HQ_CORE, nf_gains, &hangover, pe_gains);
         if (clas == HQ_HVQ) return 1;
@@ -348,7 +366,9 @@ static int make_hvq_input(Word32 *coefs, int rate, Word16 *peaks, Word16 *npeaks
 
 static void case_quant_lc(void)
 {
+    static const int edges[] = {0, 1637, 1638, 1639, 4914, 4915, 4916, 8191, 8192, 8193, 32767, -1, -32768};
     Word16 x = (Word16)(random_range(0, 3) ? random_range(0, 12000) : random16()), qx = -1;
+    if (random_range(0, 2) == 0) x = (Word16)edges[random_range(0, 12)];
     put1("x", x);
     Word16 index = quant_lc(x, &qx);
     arrow();
@@ -459,6 +479,10 @@ static void case_hvq_enc(void)
     random_ynrm_r(ynrm, R);
     int num_bits = rate == 24400 ? random_range(150, 420) : random_range(200, 560);
     memset(coefs_out, 0, sizeof(coefs_out));
+    /* half the frames: noise floor gains scaled to cover the range of the limit on the low band noise level */
+    if (random_range(0, 1)) for (int i = 0; i < HVQ_NF_GROUPS; i++) nf_gains[i] = (Word32)((long long)pe_gains[i] * random_range(2, 40) / 100);
+    /* a quarter: gains whose low band noise level lies at the limit of 0.5 (a ratio of about 0.248) */
+    if (random_range(0, 3) == 0) for (int i = 0; i < HVQ_NF_GROUPS; i++) nf_gains[i] = (Word32)((long long)pe_gains[i] * random_range(2440, 2560) / 10000);
     put1("rate", rate); put1("bwidth", st->bwidth_fx); put1("num_bits", num_bits); put1("npeaks", npeaks);
     put16("peaks", peaks, HVQ_MAX_PEAKS); put32("nf_gains", nf_gains, HVQ_NF_GROUPS); put32("pe_gains", pe_gains, HVQ_NF_GROUPS);
     put16("ynrm", ynrm, NB_SFM); put16("r", R, NB_SFM); put32("coefs", coefs, 960);
@@ -593,8 +617,10 @@ static void case_hr(void)
     int length = pick_length(), transient = random_range(0, 7) == 0;
     int rate = pick_rate(length);
     int num_bits = rate / 50 - random_range(0, 24);
+    if (random_range(0, 3) == 0) num_bits = (rate / 50) * random_range(70, 95) / 100; /* a frame short of bits */
     Word16 nb = (Word16)num_bits;
     random_hq_state(st, length, rate);
+    memset(t_audio, 0, sizeof(t_audio));
     gen_spectrum(t_audio, length, random_range(0, 2) ? 1 : 0);
     put1("length", length); put1("transient", transient); put1("num_bits", num_bits); put_class_state_in(st);
     put32("t_audio", t_audio, length);
@@ -623,6 +649,12 @@ static void case_core(void)
         for (int i = 0; i < 2 * L_FRAME48k && i < 1965; i++) st->input_buff[i] = (Word16)(9000 * ((i / (period / 2 + 1)) % 2 ? 1 : -1) + random_range(-500, 500));
         for (int i = 0; i < input_frame; i++) audio[i] = (Word16)(9000 * ((i / (period / 2 + 1)) % 2 ? 1 : -1) + random_range(-500, 500));
     }
+    /* an attack: quiet, then loud, so that the transient detector fires */
+    if (random_range(0, 2) == 0) {
+        int attack = random_range(input_frame / 2, input_frame - 8);
+        for (int i = 0; i < 2 * L_FRAME48k && i < 1965; i++) st->input_buff[i] = (Word16)random_range(-30, 30);
+        for (int i = 0; i < input_frame; i++) audio[i] = (Word16)(i < attack ? random_range(-30, 30) : random_range(-20000, 20000));
+    }
     st->tcx_cfg.tcx_curr_overlap_mode = (Word16)(2 + random_range(0, 2));
     st->nb_bits_tot_fx = (Word16)random_range(0, 6);
     for (int i = 0; i < L_FRAME32k; i++) st->old_out_fx[i] = (Word16)random_range(-50, 50);
@@ -641,7 +673,7 @@ int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*run)(void); } cases[] = {
         {"delta_hf", case_delta_hf}, {"norm_envelop", case_norm_envelop}, {"w_vquant", case_w_vquant}, {"diffcod", case_diffcod},
-        {"diff_env", case_diff_env}, {"normalize", case_normalize}, {"noise_adjust", case_noise_adjust},
+        {"diff_env", case_diff_env}, {"reorder", case_reorder}, {"normalize", case_normalize}, {"noise_adjust", case_noise_adjust},
         {"classifier", case_classifier}, {"hvq_classifier", case_hvq_classifier}, {"quant_lc", case_quant_lc},
         {"sparse_pos", case_sparse_pos}, {"code_pos", case_code_pos}, {"quant_peaks", case_quant_peaks},
         {"peak_vq", case_peak_vq}, {"hvq_enc", case_hvq_enc}, {"norm_spec", case_norm_spec}, {"tonality", case_tonality},
@@ -650,6 +682,8 @@ int main(int argc, char **argv)
     };
     if (argc != 5 || strcmp(argv[1], "corpus")) { fprintf(stderr, "usage: corpus FUNCTION COUNT SEED\n"); return 2; }
     seed_random(argv[4]);
+    /* the reference spins on a frame with no bits to allocate: fail instead of hanging */
+    alarm(120);
     for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
         if (strcmp(argv[2], cases[k].name)) continue;
         for (long i = 0, n = atol(argv[3]); i < n; i++) cases[k].run();

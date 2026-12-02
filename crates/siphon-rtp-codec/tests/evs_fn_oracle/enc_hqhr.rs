@@ -22,6 +22,7 @@ use siphon_rtp_codec::evs::enc::normalizecoefs::normalizecoefs;
 use siphon_rtp_codec::evs::enc::peak_vq_enc::{
     hvq_code_pos, peak_vq_enc, quant_peaks, sparse_code_pos,
 };
+use siphon_rtp_codec::evs::enc::reordernorm::reordernorm;
 use siphon_rtp_codec::evs::enc::state::EncoderState;
 use siphon_rtp_codec::evs::enc::swb_bwe_enc::{
     calculate_tonality_32, decision_hq_generic_class_32, energy_control_32, get_normalize_spec_32,
@@ -29,7 +30,7 @@ use siphon_rtp_codec::evs::enc::swb_bwe_enc::{
 };
 use siphon_rtp_codec::evs::rom::{HVQ_CLASS_C_FX, HVQ_PEAK_CB_FX};
 
-use crate::common::{corpus_sized, mismatch, Case};
+use crate::common::{corpus_sized, mismatch, stream_cases, Case, SEED};
 
 const CASES: usize = 2000;
 const HQ_CORE_CASES: usize = 1200;
@@ -165,6 +166,26 @@ fn diff_envelope_coding_matches_the_reference() {
         check(case, "difidx", wide(&difidx[..num_env as usize]));
     }
     assert!(transient_cases > 100, "transient frames: {transient_cases}");
+}
+
+#[test]
+fn reordernorm_matches_the_reference() {
+    let Some(cases) = corpus_sized("enc_hqhr", "reorder", CASES) else {
+        return;
+    };
+    for case in &cases {
+        let nb_sfm = case.i16("nb_sfm");
+        let (mut idxbuf, mut normbuf) = (vec![0i16; 44], vec![0i16; 44]);
+        reordernorm(
+            &case.i16s("ynrm"),
+            &case.i16s("normqlg2"),
+            &mut idxbuf,
+            &mut normbuf,
+            nb_sfm,
+        );
+        check(case, "idxbuf", wide(&idxbuf[..nb_sfm as usize]));
+        check(case, "normbuf", wide(&normbuf[..nb_sfm as usize]));
+    }
 }
 
 #[test]
@@ -348,11 +369,9 @@ fn the_class_selector_matches_the_reference() {
 
 #[test]
 fn the_harmonic_vq_classifier_matches_the_reference() {
-    let Some(cases) = corpus_sized("enc_hqhr", "hvq_classifier", CASES) else {
-        return;
-    };
+    // a long corpus: a threshold that is off by a rounding term decides few peaks
     let mut hvq = 0;
-    for case in &cases {
+    let Some(_) = stream_cases("enc_hqhr", "hvq_classifier", 30 * CASES, SEED, |case| {
         let mut prev_npeaks = case.i16("prev_npeaks");
         let mut prev_peaks = case.i16s("prev_peaks");
         let mut class = case.i16("class");
@@ -382,8 +401,10 @@ fn the_harmonic_vq_classifier_matches_the_reference() {
         check(case, "peaks", wide(&peaks));
         check(case, "pe_gains", wide(&pe_gains));
         check(case, "nf_gains", wide(&nf_gains));
-    }
-    assert!(hvq > 100, "frames classified harmonic VQ: {hvq}");
+    }) else {
+        return;
+    };
+    assert!(hvq > 1000, "frames classified harmonic VQ: {hvq}");
 }
 
 #[test]
@@ -414,7 +435,8 @@ fn the_sparse_position_code_matches_the_reference() {
 
 #[test]
 fn the_peak_position_code_matches_the_reference() {
-    let Some(cases) = corpus_sized("enc_hqhr", "code_pos", CASES) else {
+    // the Huffman and the sparse code tie in few frames: a larger corpus reaches them
+    let Some(cases) = corpus_sized("enc_hqhr", "code_pos", 20 * CASES) else {
         return;
     };
     let (mut sparse, mut delta) = (0, 0);
@@ -504,10 +526,8 @@ fn the_peak_coder_matches_the_reference() {
 
 #[test]
 fn the_harmonic_vq_encoder_matches_the_reference() {
-    let Some(cases) = corpus_sized("enc_hqhr", "hvq_enc", CASES) else {
-        return;
-    };
-    for case in &cases {
+    // a long corpus: the limit on the low band noise level moves the gains by less than a step
+    let Some(_) = stream_cases("enc_hqhr", "hvq_enc", 4 * CASES, SEED, |case| {
         let mut st = fresh();
         st.bwidth = case.i16("bwidth");
         let mut peaks = case.i16s("peaks");
@@ -537,7 +557,9 @@ fn the_harmonic_vq_encoder_matches_the_reference() {
         check(case, "coefs_out", wide(&coefs_out));
         check_indices(case, &st);
         check_rc(case, &st);
-    }
+    }) else {
+        return;
+    };
 }
 
 #[test]
