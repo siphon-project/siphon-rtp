@@ -11,8 +11,7 @@ use crate::evs::com::hq2_bit_alloc::hq2_bit_alloc;
 use crate::evs::com::tools::{copy, copy32, set16};
 use crate::evs::enc::state::EncoderState;
 use crate::itu::basic_ops::{
-    add, div_s, extract_h, extract_l, l_abs, l_add, l_deposit_l, l_mult, l_shl, l_shr, l_sub, mult,
-    norm_s, shl, sub,
+    add, extract_h, extract_l, l_abs, l_add, l_deposit_l, l_shl, l_shr, l_sub, mult, shl, sub,
 };
 
 /// Narrowband allocation: two bands' flags are signalled, the last bands' energies are
@@ -184,6 +183,5 @@ pub(super) fn alloc_nb(
         let value = st.last_bitalloc_max_band[i];
         push_indice(st, IND_HQ2_LAST_BA_MAX_BAND, value as u16, 1);
     }
-    let _ = (l_mult, norm_s, div_s);
     out
 }

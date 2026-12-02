@@ -4,6 +4,8 @@
 //!
 //! `Overflow`: nothing here reads it.
 
+#![allow(clippy::needless_range_loop, clippy::explicit_counter_loop)]
+
 use super::{get_scale, quantize};
 use crate::evs::basop::{div_32, l_extract_lc, mult_32_16};
 use crate::evs::cnst::{MAX_16, MAX_32, STATES, TCQ_AMP, TCQ_MAX_BAND_SIZE};

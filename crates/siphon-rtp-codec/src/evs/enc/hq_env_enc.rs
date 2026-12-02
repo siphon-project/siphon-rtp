@@ -8,6 +8,8 @@
 //!
 //! `Overflow` / `Carry`: nothing here reads them.
 
+#![allow(clippy::needless_range_loop, clippy::explicit_counter_loop)]
+
 use crate::evs::cnst::{
     BITS_DE_FCOMP, BITS_DE_HMODE, HTH_NORM, HUFF_THR, IND_HQ2_DENG_HMODE, IND_HQ2_DIFF_ENERGY,
     IND_LC_MODE, IND_YNRM, LOW_RATE_HQ_CORE, LOW_RATE_HQ_CORE_TRAN, LTH_NORM, NB_SFM, NORM0_BITS,

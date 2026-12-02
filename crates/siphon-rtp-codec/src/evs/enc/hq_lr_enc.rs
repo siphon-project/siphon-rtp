@@ -9,17 +9,17 @@
 //!
 //! `Overflow` / `Carry`: nothing here reads them.
 
+#![allow(clippy::needless_range_loop, clippy::explicit_counter_loop)]
+
 mod alloc_nb;
 mod alloc_wb;
 mod energy;
 mod gain;
 
 use crate::evs::basop::l_extract_lc;
-use crate::evs::basop::mult_32_16;
 use crate::evs::cnst::{
     ACELP_13K20, BANDS_MAX, HQ_13K20, HQ_16K40, HQ_NORMAL, IND_HQ2_SWB_CLAS, L_FRAME16K,
-    L_FRAME32K, L_FRAME48K, L_FRAME8K, NUM_TIME_SWITCHING_BLOCKS, SPT_SHORTEN_SBNUM, SWB,
-    SWB_BWE_LR_QBE,
+    L_FRAME48K, L_FRAME8K, NUM_TIME_SWITCHING_BLOCKS, SPT_SHORTEN_SBNUM, SWB, SWB_BWE_LR_QBE,
 };
 use crate::evs::com::bitstream::push_indice;
 use crate::evs::com::hq2_bit_alloc::hq2_bit_alloc;
@@ -31,8 +31,8 @@ use crate::evs::com::tools::{copy32, set16, set32};
 use crate::evs::enc::state::EncoderState;
 use crate::evs::enc::tcq_core_enc::tcq_core_lr_enc;
 use crate::itu::basic_ops::{
-    add, div_s, extract_h, l_deposit_h, l_deposit_l, l_mult, l_shl, l_shr, norm_l, norm_s,
-    round_word, shl, shr, sub,
+    add, div_s, extract_h, l_deposit_h, l_mult, l_shl, l_shr, norm_l, norm_s, round_word, shl, shr,
+    sub,
 };
 use crate::CodecError;
 pub use energy::{band_energy_quant, large_symbol_enc, small_symbol_enc, small_symbol_enc_tran};
@@ -52,7 +52,7 @@ fn recip_q14(tmp: i16) -> (i16, i16) {
 }
 
 /// What the band-energy adjustment and bit allocation of the narrowband and wideband frames read.
-pub(self) struct AllocInput<'a> {
+struct AllocInput<'a> {
     bands: i16,
     p2a_bands: i16,
     band_start: &'a [i16],
@@ -66,7 +66,7 @@ pub(self) struct AllocInput<'a> {
 
 /// What they give back.
 #[derive(Default)]
-pub(self) struct Alloc {
+struct Alloc {
     adjust_flag: i16,
     ener_l: i32,
     ener_h: i32,
@@ -420,6 +420,5 @@ pub fn hq_lr_enc(
     *num_bits = 0;
 
     st.hvq_hangover = 0;
-    let _ = (L_FRAME32K, l_deposit_l, mult_32_16);
     Ok(())
 }

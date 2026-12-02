@@ -6,10 +6,9 @@
 //!
 //! `Overflow` / `Carry`: nothing here reads them.
 
-use crate::evs::basop::mult_32_16;
 use crate::evs::cnst::{
-    ACELP_48K_BITS, ACELP_CORE, ALDO_WINDOW, AMR_WB_CORE, HQ_CORE, IND_HQ_VOICING_FLAG,
-    IND_UNUSED, L_FRAME32K, L_FRAME48K, LOW_RATE_HQ_CORE, MINIMUM_RATE_TO_ENCODE_VOICING_FLAG,
+    ACELP_48K_BITS, ACELP_CORE, ALDO_WINDOW, AMR_WB_CORE, HQ_CORE, IND_HQ_VOICING_FLAG, IND_UNUSED,
+    LOW_RATE_HQ_CORE, L_FRAME32K, L_FRAME48K, MINIMUM_RATE_TO_ENCODE_VOICING_FLAG,
     NORM_MDCT_FACTOR, NUM_TIME_SWITCHING_BLOCKS,
 };
 use crate::evs::com::bitstream::push_indice;
@@ -77,7 +76,11 @@ pub fn hq_core_enc(
     // Windowing and time-domain aliasing
     // DCT transform
     let old = st.old_input_signal;
-    copy(&st.input_buff[old..old + frame], &mut two_frames_buffer, input_frame);
+    copy(
+        &st.input_buff[old..old + frame],
+        &mut two_frames_buffer,
+        input_frame,
+    );
     copy(audio, &mut two_frames_buffer[frame..], input_frame);
 
     let mut q_old_wtda: i16 = 0;
@@ -118,7 +121,13 @@ pub fn hq_core_enc(
     // subtract signalling bits
     num_bits = sub(num_bits, st.nb_bits_tot);
 
-    direct_transform(&wtda_audio, &mut t_audio, is_transient, input_frame, &mut q_audio);
+    direct_transform(
+        &wtda_audio,
+        &mut t_audio,
+        is_transient,
+        input_frame,
+        &mut q_audio,
+    );
 
     // scale coefficients to their nominal level (8kHz)
     if sub(input_frame, NORM_MDCT_FACTOR) != 0 {
@@ -126,7 +135,8 @@ pub fn hq_core_enc(
             q_audio = add(q_audio, 1); // Divide by 2
         } else {
             let tmp = mult_r(input_frame, 410 / 2); // 1/8000 in Q15
-            let ener_match = HQ_NOMINAL_SCALING[(tmp.max(0) as usize).min(HQ_NOMINAL_SCALING.len() - 1)];
+            let ener_match =
+                HQ_NOMINAL_SCALING[(tmp.max(0) as usize).min(HQ_NOMINAL_SCALING.len() - 1)];
             for value in &mut t_audio[..frame] {
                 // t_audio_q[i] *= ener_match;
                 *value = mpy_32_16_ss(*value, ener_match).0; // Q12
@@ -155,9 +165,7 @@ pub fn hq_core_enc(
     }
 
     // Classify whether to put extra bits for FER mitigation
-    if sub(st.last_core, HQ_CORE) == 0
-        && st.core_brate > MINIMUM_RATE_TO_ENCODE_VOICING_FLAG
-    {
+    if sub(st.last_core, HQ_CORE) == 0 && st.core_brate > MINIMUM_RATE_TO_ENCODE_VOICING_FLAG {
         if voicing_flag > 0 {
             push_indice(st, IND_HQ_VOICING_FLAG, 1, 1);
             num_bits = sub(num_bits, 1);
@@ -184,6 +192,5 @@ pub fn hq_core_enc(
     if num_bits != 0 {
         push_indice(st, IND_UNUSED, 0, num_bits);
     }
-    let _ = mult_32_16;
     Ok(())
 }

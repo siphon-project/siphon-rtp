@@ -11,6 +11,8 @@
 //!
 //! `Overflow`: nothing here reads it. `tcq_core_LR_enc_fx` (the caller) does not read it either.
 
+#![allow(clippy::needless_range_loop, clippy::explicit_counter_loop)]
+
 use super::{
     ar_div, ar_make_model, uniform_position_entry, ArCodec, Bitstream, POSITION_MODEL_LEN,
 };
@@ -665,4 +667,73 @@ pub fn tcq_lsb(
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use super::*;
+
+    fn started() -> ArCodec {
+        let mut ar = ArCodec::new();
+        ar.bs_inst.cur_pos = 7;
+        ar_encoder_start(&mut ar, 200);
+        ar
+    }
+
+    #[test]
+    fn saving_bits_fills_a_byte_from_the_top() {
+        let mut bs = Bitstream::new();
+        bs.cur_pos = 7;
+        for bit in [1, 0, 1, 1, 0, 0, 0, 1, 1] {
+            bitstream_save_bit(&mut bs, bit);
+        }
+        assert_eq!(bs.buf[0], 0b1011_0001);
+        assert_eq!(bs.buf[1], 0b1000_0000);
+        assert_eq!((bs.num_byte, bs.cur_pos, bs.numbits), (1, 6, 9));
+    }
+
+    #[test]
+    fn a_uniform_bit_sequence_is_flushed_in_full() {
+        let mut ar = started();
+        for bit in [1u32, 0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 0] {
+            ar_encode_uniform(&mut ar, bit, 1);
+        }
+        ar_encoder_done(&mut ar);
+        assert!(ar.num_bits >= 12);
+        assert_eq!(ar.bits_to_follow, 0);
+    }
+
+    #[test]
+    fn a_band_with_one_pulse_codes_its_position_only() {
+        let mut ar = started();
+        let mut est = 0;
+        let bits = encode_position_ari(&mut ar, &[0, 0, 3, 0], 4, &mut est);
+        assert_eq!(est, bits);
+        // a single nonzero position over four: two bits of position
+        assert!(bits > 0);
+    }
+
+    #[test]
+    fn restoring_a_band_without_large_magnitudes_changes_nothing() {
+        let mut magn = [1i16, 0, -2, 0];
+        let mut bcount = 0i16;
+        restore_tcq(&mut magn, 4, &mut bcount, &[9; 20]);
+        assert_eq!((magn, bcount), ([1, 0, -2, 0], 0));
+    }
+
+    #[test]
+    fn restoring_a_band_with_a_large_magnitude_takes_the_buffer() {
+        let mut magn = [7i16, 0, -2, 0];
+        let mut bcount = 0i16;
+        restore_tcq(&mut magn, 4, &mut bcount, &[11, 12, 13]);
+        assert_eq!((magn, bcount), ([11, 0, 12, 0], 2));
+    }
+
+    #[test]
+    fn the_lsb_trellis_keeps_the_scaled_magnitudes_within_one() {
+        // Two buffered magnitudes: x5 plus the +-1 correction.
+        let mut mbuffer = [2i16; 24];
+        let abuffer = [0i32; 24];
+        let sbuffer = [4096i32; 24];
+        let mut dpath = [0i16; 280];
+        tcq_lsb(2, &abuffer, &mut mbuffer, &sbuffer, &mut dpath);
+        assert!(mbuffer[..2].iter().all(|&m| (m - 10).abs() == 1));
+    }
+}

@@ -12,8 +12,8 @@ use crate::evs::com::hq2_bit_alloc::hq2_bit_alloc;
 use crate::evs::com::tools::copy32;
 use crate::evs::enc::state::EncoderState;
 use crate::itu::basic_ops::{
-    add, div_s, extract_h, extract_l, l_abs, l_add, l_deposit_l, l_mult, l_shl, l_shr, l_sub,
-    norm_l, norm_s, shl, sub,
+    add, extract_h, extract_l, l_abs, l_add, l_deposit_l, l_mult, l_shl, l_shr, l_sub, norm_l,
+    norm_s, shl, sub,
 };
 
 /// Wideband allocation, see the module documentation. `ep_fx` is the band energy (Q-6) and
@@ -104,14 +104,21 @@ pub(super) fn alloc_wb(
 
         if add(sub(i, bands), p2a_bands) > 0 {
             let mut tmp = sub(bands, p2a_bands);
-            if sub(st.last_bitalloc_max_band[(i - add(tmp, 1)) as usize], 1) == 0 {
+            // The reference indexes the two-entry memory with `i - (bands - p2a_bands + 1)`, which
+            // stays inside it for the configurations that reach this branch (`p2a_bands` <= 3).
+            let last = st
+                .last_bitalloc_max_band
+                .get((i - add(tmp, 1)).max(0) as usize)
+                .copied()
+                .unwrap_or(0);
+            if sub(last, 1) == 0 {
                 tmp = sub(tmp, lowband);
                 let l_tmp = mult_32_16(ep_tmp[iu], tmp); // Q(15+0-15 = 0)
                 let tmp = extract_h(l_shl(l_tmp, 16)); // Q0
                 let (tmp, exp) = recip_q14(tmp);
                 let l_tmp = mult_32_16(ep_avrg, tmp); // Q(15+exp-15 = exp)
                 let l_tmp = l_shl(l_tmp, sub(14, exp)); // Q14
-                let tmp = extract_l(((l_tmp).max(16384)).min(20480)); // Q14
+                let tmp = extract_l(l_tmp.clamp(16384, 20480)); // Q14
                 let l_tmp = l_mult(alpha, tmp); // Q(14+14+1=29)
                 alpha = extract_l(l_shr(l_tmp, 15)); // Q14
             } else {
@@ -122,7 +129,7 @@ pub(super) fn alloc_wb(
                 let l_tmp = mult_32_16(ep_tmp[iu], tmp1); // Q(15+exp-15 = exp)
                 let l_tmp = mult_32_16(l_tmp, tmp); // Q(exp+0-15 = exp-15)
                 let l_tmp = l_shl(l_tmp, sub(29, exp)); // Q14
-                let tmp = extract_l(((l_tmp).max(13926)).min(16384)); // Q14
+                let tmp = extract_l(l_tmp.clamp(13926, 16384)); // Q14
                 let l_tmp = l_mult(alpha, tmp); // Q(14+14+1=29)
                 alpha = extract_l(l_shr(l_tmp, 15)); // Q14
             }
@@ -191,6 +198,5 @@ pub(super) fn alloc_wb(
     }
     out.ener_l = ener_l;
     out.ener_h = ener_h;
-    let _ = (div_s,);
     out
 }

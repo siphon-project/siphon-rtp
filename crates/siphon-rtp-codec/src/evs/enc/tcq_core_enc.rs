@@ -4,6 +4,8 @@
 //!
 //! `Overflow` / `Carry`: nothing here reads them.
 
+#![allow(clippy::needless_range_loop, clippy::explicit_counter_loop)]
+
 use crate::evs::basop::{l_extract_lc, mult_32_16};
 use crate::evs::cnst::{
     IND_HQ2_SUBBAND_TCQ, L_FRAME16K, L_FRAME32K, L_FRAME8K, MAX_PULSES, NB_SFM, TCQ_AMP,
@@ -200,17 +202,17 @@ fn code_frame_nb_wb(
         }
     }
 
-    let bit_surplus: [i32; 2];
-    if (l_sub(w.surplus, 524_288) > 0 && sub(input_frame, L_FRAME8K) == 0)
+    let bit_surplus: [i32; 2] = if (l_sub(w.surplus, 524_288) > 0
+        && sub(input_frame, L_FRAME8K) == 0)
         || (l_sub(w.surplus, 786_432) > 0 && sub(input_frame, L_FRAME16K) == 0)
     {
-        bit_surplus = [
+        [
             mult_32_16(w.surplus, 24576), // Q16
             mult_32_16(w.surplus, 8192),  // Q16
-        ];
+        ]
     } else {
-        bit_surplus = [w.surplus, l_deposit_l(0)];
-    }
+        [w.surplus, l_deposit_l(0)]
+    };
 
     for k in 0..count {
         for j in 0..2 {
