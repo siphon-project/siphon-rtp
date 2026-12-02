@@ -227,6 +227,8 @@ fn replay_transf(
             tally.add(3, usize::from(record.i32("brate") == 64000));
             tally.add(4, usize::from(unbits > 0));
             tally.add(5, usize::from(record.i16("i_subfr") == 256));
+            tally.add(6, usize::from(code_pre_q.iter().any(|&sample| sample != 0)));
+            tally.add(7, usize::from(record.i16("last_nq_pre_q") > 7));
         }
         tally
     });
@@ -242,8 +244,20 @@ fn transf_cdbk_enc_matches_the_reference() {
     cases.extend(higher_acelp(&setup));
     let total = replay_transf(&setup, &cases, "transf", 3, 400);
     eprintln!(
-        "transf_cdbk_enc: {total:?} (records, inactive, 32k, 64k, unused bits, last subframe)"
+        "transf_cdbk_enc: {total:?} (records, inactive, 32k, 64k, unused bits, last subframe, prequantiser not silent, last nq above 7)"
     );
+    assert!(total.first().copied().unwrap_or(0) > 0, "{total:?}");
+}
+
+#[test]
+fn transf_cdbk_enc_matches_the_reference_after_a_strong_onset() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    let mut cases = phase_d(&setup);
+    cases.extend(higher_acelp(&setup));
+    let total = replay_transf(&setup, &cases, "transf_nq", 3, 400);
+    eprintln!("transf_cdbk_enc (strong onset): {total:?} (records, inactive, 32k, 64k, unused bits, last subframe, prequantiser not silent, last nq above 7)");
     assert!(total.first().copied().unwrap_or(0) > 0, "{total:?}");
 }
 
@@ -546,12 +560,26 @@ fn swb_bwe_enc_hr_matches_the_reference_on_the_whole_state() {
 }
 
 #[test]
+fn swb_bwe_enc_hr_matches_the_reference_with_more_unused_core_bits() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    // 40 to 160 bits more than the core leaves unused: the budget above NBITS_THRESH_BWE_HR (the
+    // whole spectrum is coded) and the second stage coding of the stationary frames
+    let mut cases = phase_d(&setup);
+    cases.extend(fb_64k(&setup));
+    let total = replay_swb_hr(&setup, &cases, "swb_hr_boost", 1, 40);
+    eprintln!("swb_bwe_enc_hr (boosted): {total:?} (records, transient, FB, unused core bits, 32 kHz, 48 kHz)");
+    assert!(total.first().copied().unwrap_or(0) > 0, "{total:?}");
+}
+
+#[test]
 fn swb_bwe_enc_hr_matches_the_reference_on_the_transient_frames() {
     let Some(setup) = setup() else {
         return;
     };
     let cases = phase_d(&setup);
-    let total = replay_swb_hr(&setup, &cases, "swb_hr_transient", 1, 12);
+    let total = replay_swb_hr(&setup, &cases, "swb_hr_transient", 1, 60);
     eprintln!("swb_bwe_enc_hr (transient): {total:?} (records, transient, FB, unused core bits, 32 kHz, 48 kHz)");
     assert!(total.first().copied().unwrap_or(0) > 0, "{total:?}");
 }
@@ -567,6 +595,6 @@ fn swb_bwe_enc_hr_matches_the_reference_on_the_fb_frames() {
         "swb_bwe_enc_hr (FB): {total:?} (records, transient, FB, unused core bits, 32 kHz, 48 kHz)"
     );
     assert!(total.first().copied().unwrap_or(0) > 0, "{total:?}");
-    let transient = replay_swb_hr(&setup, &cases, "swb_hr_transient", 1, 12);
+    let transient = replay_swb_hr(&setup, &cases, "swb_hr_transient", 1, 60);
     eprintln!("swb_bwe_enc_hr (FB transient): {transient:?}");
 }

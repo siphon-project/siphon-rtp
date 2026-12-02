@@ -1268,6 +1268,71 @@ mod tests {
         st
     }
 
+    /// The inputs of the known answers of `gain_enc_SQ_fx` below: a silent target and the same
+    /// correlations as the first one.
+    fn sq_inputs() -> ([i16; 64], [i16; 64]) {
+        let mut y2 = [0i16; 64];
+        let mut code = [0i16; 64];
+        for index in 0..64usize {
+            y2[index] = ((index * 29) % 100) as i16 - 50 + if index < 8 { 300 } else { 0 };
+            code[index] = if index % 9 == 0 {
+                512
+            } else if index % 13 == 0 {
+                -512
+            } else {
+                0
+            };
+        }
+        (y2, code)
+    }
+
+    fn sq_pushed(st: &EncoderState) -> Vec<(u16, i16)> {
+        st.ind_list
+            .iter()
+            .filter(|indice| indice.nb_bits != -1)
+            .map(|indice| (indice.value, indice.nb_bits))
+            .collect()
+    }
+
+    #[test]
+    fn the_scalar_quantiser_clips_the_pitch_gain_as_the_flag_says() {
+        // Known answers of the reference (`gain_enc_SQ_fx`, 64 kbit/s, 6 + 6 bits), without the
+        // pitch gain clipping and with each of the two clipping flags (15565 and 10650 in Q14).
+        let (y2, code) = sq_inputs();
+        for (clip, expected_gain_pit, expected_index) in
+            [(0, 16536, 52), (1, 15582, 49), (2, 10494, 33)]
+        {
+            let mut st = state();
+            let (mut gain_pit, mut gain_code, mut gain_inov, mut norm_gain_code) =
+                (0i16, 0i32, 0i16, 0i32);
+            gain_enc_sq(
+                &mut st,
+                64000,
+                0,
+                0,
+                -1,
+                &[0; 64],
+                &[0; 64],
+                &y2,
+                &code,
+                -525,
+                &mut gain_pit,
+                &mut gain_code,
+                &mut gain_inov,
+                &mut norm_gain_code,
+                &[16384, 0, 16384, 0],
+                clip,
+                9,
+            );
+            assert_eq!(
+                (gain_pit, gain_code, gain_inov, norm_gain_code),
+                (expected_gain_pit, 2390, 9459, 1034),
+                "clip {clip}"
+            );
+            assert_eq!(sq_pushed(&st), [(expected_index, 6), (0, 6)], "clip {clip}");
+        }
+    }
+
     #[test]
     fn the_scalar_quantiser_matches_the_reference_on_a_silent_target_with_a_clipped_gain() {
         // Known answer of the reference (`gain_enc_SQ_fx`, 64 kbit/s, clip flag 2): the pitch gain

@@ -9,9 +9,11 @@
  *   fn_enc_hr_capture run FUNCTION STRIDE MAX_RECORDS <EVS_cod arguments>
  *
  * FUNCTION is `transf` (every call), `transf_inactive` (the INACTIVE frames, which take find_cn_fx),
- * `transf_time` (the calls that code the AVQ in the time domain), `gain_sq`, `swb_hr`,
+ * `transf_time` (the calls that code the AVQ in the time domain), `transf_nq` (the active calls with the last
+ * subquantiser number of the previous subframe set to 15), `gain_sq`, `swb_hr`,
  * `swb_hr_transient` / `swb_hr_fb` (the calls that took the transient branch / the FB extension),
- * `avq_cod`, `avq_encmux`, `avq_encmux_overflow` (the calls that cleared a subvector for lack of
+ * `swb_hr_boost` (every call with more unused core bits than the encoder has),
+ * `transf_dct` (the DCT domain AVQ), `avq_cod`, `avq_encmux`, `avq_encmux_overflow` (the calls that cleared a subvector for lack of
  * bits) or `updt_hr`. Every STRIDE-th call is recorded up to MAX_RECORDS records, one line each,
  * `inputs -> outputs` in the format of harness.h: for swb_hr the whole encoder state before (` in.`)
  * and after (` st.`), for the others the inputs and outputs, the list of indices before (` in_`) and
@@ -93,7 +95,13 @@ void __wrap_transf_cdbk_enc_fx(Encoder_State_fx *st_fx, const Word32 core_brate,
 {
     int time_domain = coder_type != INACTIVE && core_brate <= ACELP_32k && core_brate > ACELP_24k40 && !harm_flag_acelp;
     int family = starts("transf") && (!strcmp(capture_function, "transf") || (!strcmp(capture_function, "transf_inactive") && coder_type == INACTIVE) || (!strcmp(capture_function, "transf_time") && time_domain) || (!strcmp(capture_function, "transf_dct") && !time_domain && coder_type != INACTIVE));
-    int record = wanted(family);
+    int record = wanted(family || (!strcmp(capture_function, "transf_nq") && coder_type != INACTIVE));
+    if (record && !strcmp(capture_function, "transf_nq")) {
+        /* the last subquantiser number of the previous subframe far above the first one of this
+         * subframe lowers the preemphasis memory (an extreme onset at the subframe boundary, which the
+         * conformance inputs seldom produce); the encoder carries on from the state the call leaves */
+        st_fx->last_nq_preQ_fx = 15;
+    }
     if (record) {
         BEFORE_START
         put1("brate", core_brate); put1("extl", extl); put1("coder_type", coder_type); put1("harm_flag", harm_flag_acelp);
@@ -265,10 +273,15 @@ void __wrap_updt_tar_HR_fx(const Word16 *x, Word16 *x2, const Word16 *y, const W
 /* ---- swb_bwe_enc_hr_fx ---- */
 
 void __real_swb_bwe_enc_hr_fx(Encoder_State_fx *st_fx, Word16 *new_input_fx, Word16 new_input_fx_exp, const Word16 input_frame, const Word16 coder_type, const Word16 unbits);
-void __wrap_swb_bwe_enc_hr_fx(Encoder_State_fx *st_fx, Word16 *new_input_fx, Word16 new_input_fx_exp, const Word16 input_frame, const Word16 coder_type, const Word16 unbits)
+void __wrap_swb_bwe_enc_hr_fx(Encoder_State_fx *st_fx, Word16 *new_input_fx, Word16 new_input_fx_exp, const Word16 input_frame, const Word16 coder_type, const Word16 core_unbits)
 {
+    /* `swb_hr_boost` hands the extension 40, 80, 120 or 160 more unused core bits than the encoder has,
+     * so that the budget above NBITS_THRESH_BWE_HR and the second stage coding of the non-transient
+     * frames are reached (the conformance inputs leave a few bits unused only); the encoder carries on
+     * from the state the call leaves, so later calls see a consistent reference run */
+    const Word16 unbits = (Word16)(core_unbits + (!strcmp(capture_function, "swb_hr_boost") ? 40 * (1 + capture_calls % 4) : 0));
     int conditional = (!strcmp(capture_function, "swb_hr_transient") || !strcmp(capture_function, "swb_hr_fb")) && capture_records < capture_max;
-    int record = wanted(!strcmp(capture_function, "swb_hr")) || conditional;
+    int record = wanted(!strcmp(capture_function, "swb_hr") || !strcmp(capture_function, "swb_hr_boost")) || conditional;
     char *before_text = NULL;
     size_t before_length = 0;
     if (record) {

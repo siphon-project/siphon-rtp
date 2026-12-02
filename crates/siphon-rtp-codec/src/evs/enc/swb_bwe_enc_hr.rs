@@ -890,15 +890,36 @@ mod tests {
 
     #[test]
     fn the_memories_of_another_technology_are_dropped() {
-        let mut st = Box::new(EncoderState::zeroed());
-        reset_indices_enc(&mut st);
-        st.extl = SWB_BWE_HIGHRATE;
-        st.last_core = HQ_CORE;
-        st.l_old_wtda_swb.fill(77);
-        st.q_old_wtda = 5;
-        swb_bwe_enc_hr(&mut st, 100, 0, 640, 1, 0);
-        // silent input: the memory is the new (silent) frame's, not the 77s of the old technology
-        assert!(st.l_old_wtda_swb[..640].iter().all(|&sample| sample == 0));
-        assert_eq!(st.q_old_wtda, 0);
+        // The same frame after an HQ core frame (stale MDCT memory) and after an ACELP frame with a
+        // clean memory codes the same: the HQ core's memory is not the extension's.
+        let frame = |last_core: i16, stale: i16| {
+            let mut st = Box::new(EncoderState::zeroed());
+            reset_indices_enc(&mut st);
+            st.extl = SWB_BWE_HIGHRATE;
+            st.last_extl = SWB_BWE_HIGHRATE;
+            st.last_core = last_core;
+            st.energy_lt = 1 << 20;
+            st.l_old_wtda_swb.fill(stale);
+            st.q_old_wtda = if stale == 0 { 0 } else { 5 };
+            for index in 0..640usize {
+                st.input_buff[100 + index] = ((index * 91) % 1500) as i16 - 700;
+            }
+            swb_bwe_enc_hr(&mut st, 100, 3, 640, 1, 20);
+            st
+        };
+        let after_hq = frame(HQ_CORE, 4000);
+        let clean = frame(0, 0);
+        let pushed = |st: &EncoderState| -> Vec<(u16, i16)> {
+            st.ind_list
+                .iter()
+                .filter(|indice| indice.nb_bits != -1)
+                .map(|indice| (indice.value, indice.nb_bits))
+                .collect()
+        };
+        assert_eq!(pushed(&after_hq), pushed(&clean));
+        assert_eq!(after_hq.q_old_wtda, clean.q_old_wtda);
+        // without the reset the stale memory leaks into the frame
+        let stale = frame(0, 4000);
+        assert_ne!(pushed(&stale), pushed(&clean));
     }
 }
