@@ -9,6 +9,9 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Fixed
 
+- **A busy X3 delivery connection no longer sends keepalives.** The keepalive timer ran on a fixed
+  period whether or not PDUs were flowing, so a long interception had a nil-CID keepalive in the middle
+  of its content. A PDU written now restarts the idle period (TS 103 221-2 §5.2.7).
 - **Removing an `--ice-full` endpoint no longer leaves its forward-only mark behind.** The userspace
   datapath records which endpoints a full ICE agent owns (so its own responder stays quiet there), and
   `remove_endpoint` cleared every other per-endpoint ICE map but not that one. Endpoint ids are never
