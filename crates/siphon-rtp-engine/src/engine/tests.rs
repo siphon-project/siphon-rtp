@@ -21651,29 +21651,50 @@ async fn a_reoffer_that_adds_ice_to_a_kept_dtls_association_follows_the_validate
         .expect("the check is answered")
         .expect("recv check response");
 
-    // B's audio now reaches A's new transport, still keyed by the association A kept.
-    let reply = g711_rtp(0, 500, 0x0B0B_0B0B, 0x11);
+    // B's audio now reaches A's new transport, still keyed by the association A kept. The bridge
+    // follows the validated source from a task watching the datapath, so a packet sent in the instant
+    // after the check's response can still go to the address A left (that is a packet in flight, not a
+    // lost route). B therefore sends a fresh RTP packet each time, as a real sender does: the bridge
+    // continues B's stream and refuses a repeated sequence number, so resending the one packet would
+    // let that single early send decide the whole test.
     let mut recovered = None;
-    for _ in 0..10 {
+    // What the moved transport saw, printed with the failure so a bad run says where the audio went.
+    let mut seen: Vec<String> = Vec::new();
+    for sequence in 500..510 {
+        let reply = g711_rtp(0, sequence, 0x0B0B_0B0B, 0x11);
         phone_b.send_to(&reply, engine_far).await.expect("b send");
         if let Ok(Ok((len, _))) =
             timeout(Duration::from_millis(150), moved.recv_from(&mut buffer)).await
         {
             // RFC 7983 §7: SRTP is 128..=191; skip a late STUN response.
             if !(128..=191).contains(&buffer[0]) {
+                seen.push(format!("non-srtp first byte {} len {len}", buffer[0]));
                 continue;
             }
             let mut plain = Vec::new();
-            if caller_leg.unprotect(&buffer[..len], &mut plain).is_ok() {
-                recovered = Some(plain);
-                break;
+            match caller_leg.unprotect(&buffer[..len], &mut plain) {
+                Ok(_) => {
+                    recovered = Some((plain, reply));
+                    break;
+                }
+                Err(error) => seen.push(format!("srtp len {len} not accepted: {error:?}")),
             }
+        } else {
+            seen.push("nothing within 150 ms".to_string());
         }
     }
-    assert_eq!(
-        recovered.expect("B's audio follows A to the transport its new ICE check validated"),
-        reply
-    );
+    let near_endpoint = engine.calls.get(call_id).map(|call| call.near.rtp.id);
+    let validated = near_endpoint
+        .and_then(|endpoint| engine.datapath().ice_validated_source(endpoint))
+        .zip(near_endpoint.and_then(|endpoint| engine.dtls_bridge().secure_destination(endpoint)));
+    let (plain, sent) = recovered.unwrap_or_else(|| {
+        panic!(
+            "B's audio follows A to the transport its new ICE check validated \
+             (datapath validated source and bridge destination {validated:?}, moved \
+             {moved_addr}): {seen:?}"
+        )
+    });
+    assert_eq!(plain, sent);
 }
 
 // ---- Full ICE on a conference seat (RFC 8445 + the room actor) ------------------------------

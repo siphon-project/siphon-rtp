@@ -768,17 +768,33 @@ async fn query_reports_the_video_stream_beside_the_audio_counters() {
     for _ in 0..3 {
         received(&call.desk_rtp).await.expect("relayed");
     }
-    let result = call
-        .engine
-        .handle(
-            CLIENT,
-            Command::Query {
-                call_id: "video-stats".into(),
-                from_tag: "camera".into(),
-                to_tag: None,
-            },
-        )
-        .await;
+    // The relay counts a packet once its send returned, so the desk phone can hold all three before
+    // `packets_out` says so; query until the count lands (the ingress counters are already final).
+    let mut result = None;
+    for _ in 0..100 {
+        let queried = call
+            .engine
+            .handle(
+                CLIENT,
+                Command::Query {
+                    call_id: "video-stats".into(),
+                    from_tag: "camera".into(),
+                    to_tag: None,
+                },
+            )
+            .await;
+        let settled = matches!(
+            &queried,
+            CmdResult::Ok { stats: Some(stats), .. }
+                if stats.video.as_ref().is_some_and(|video| video.packets_out == 3)
+        );
+        result = Some(queried);
+        if settled {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let result = result.expect("queried at least once");
     let CmdResult::Ok {
         stats: Some(stats), ..
     } = result

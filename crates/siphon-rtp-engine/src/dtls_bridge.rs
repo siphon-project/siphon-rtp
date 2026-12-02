@@ -908,6 +908,18 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         }
     }
 
+    /// Where the bridge sends toward `secure_endpoint`'s DTLS peer right now, for a test that reports
+    /// it when media does not follow a validated source.
+    #[cfg(test)]
+    pub(crate) fn secure_destination(
+        &self,
+        secure_endpoint: EndpointId,
+    ) -> Option<Option<SocketAddr>> {
+        self.destinations
+            .get(&secure_endpoint)
+            .map(|destination| *destination.borrow())
+    }
+
     /// Tell a gated DTLS leg which address ICE selected: releases its handshake and re-points every
     /// path toward the peer at the chosen pair (RFC 8445 §8.1.1 / §12).
     ///

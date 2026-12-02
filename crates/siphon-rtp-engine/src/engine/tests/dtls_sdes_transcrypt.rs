@@ -280,6 +280,22 @@ impl Rig {
             )
             .await,
         );
+        // The browser (DTLS server) keys as soon as it has sent its last flight; the engine (client)
+        // keys when that flight arrives. A seat or hold needs the engine's key (the room or the
+        // actor is built from it), and is refused until then, so wait for the engine's own signal.
+        let near = self
+            .engine
+            .calls
+            .get(self.call_id)
+            .map(|call| call.near.rtp.id)
+            .expect("near");
+        for _ in 0..500 {
+            if self.engine.dtls_bridge().has_key(near) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the engine never keyed its side of the browser's handshake");
     }
 
     fn leg(&mut self) -> &mut SecureLeg {
