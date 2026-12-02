@@ -1,16 +1,19 @@
 //! Band gains of the generic audio signal coder (GSC) (TS 26.442 `lib_com/gs_gains_fx.c`;
-//! TS 26.445 §5.2.3.5.6, §6.1.1.3.3). The encoder's `gsc_gainQ_fx` is not ported.
+//! TS 26.445 §5.2.3.5.6, §6.1.1.3.3), the decoder's `gsc_gaindec_fx` and the encoder's
+//! `gsc_gainQ_fx`.
 
 use crate::evs::basop::l_extract_lc;
 use crate::evs::cnst::{
-    ACELP_11K60, ACELP_13K20, ACELP_7K20, ACELP_8K00, ACELP_9K60, AUDIO, INACTIVE, MBANDS_GN, NB,
+    ACELP_11K60, ACELP_13K20, ACELP_7K20, ACELP_8K00, ACELP_9K60, AUDIO, INACTIVE, IND_MEAN_GAIN2,
+    IND_Y_GAIN_TMP, MBANDS_GN, NB,
 };
-use crate::evs::com::bitstream::get_next_indice;
+use crate::evs::com::bitstream::{get_next_indice, push_indice};
 use crate::evs::com::fft_rel_sas::{fft_rel, ifft_rel};
 use crate::evs::com::log2::log2_norm_lc;
 use crate::evs::com::math_op::{i_mult2, pow2};
-use crate::evs::com::tools::{calc_energy_autoscaled, copy, mean, set16};
+use crate::evs::com::tools::{calc_energy_autoscaled, copy, mean, set16, vquant};
 use crate::evs::dec::state::DecoderState;
+use crate::evs::enc::state::EncoderState;
 use crate::evs::rom::{
     GAIN_DIC1_NB_FX, GAIN_DIC2_NBHR_FX, GAIN_DIC2_NB_FX, GAIN_DIC3_NBHR_FX, GAIN_DIC3_NB_FX,
     GAIN_MEANNB_FX, GAIN_MEAN_DICNB_FX, MEAN_DIC_NB_FX, MEAN_GAIN_DIC_FX, MEAN_M_FX,
@@ -18,7 +21,8 @@ use crate::evs::rom::{
     YG_DICMR_1_FX, YG_DICMR_2_FX, YG_DICMR_3_FX, YG_DICMR_4_FX, YG_MEAN16_FX,
 };
 use crate::itu::basic_ops::{
-    add, extract_l, l_mult, l_shl, l_shr, l_sub, mult_r, norm_l, round_word, shl, sub,
+    add, extract_l, l_deposit_l, l_mac, l_mult, l_shl, l_shr, l_sub, mult_r, norm_l, round_word,
+    shl, sub,
 };
 use crate::itu::oper_32b::mpy_32_16;
 
@@ -149,6 +153,231 @@ pub fn gsc_gain_adj(
             y_gain_q[iu] = add(y_gain_q[iu], sub(mean_g, i_mult2(i, mult_r(gain_off, 102))));
         }
     }
+}
+
+/// `gsc_gainQ_fx`: quantise the 16 band gains `y_gain4` (Q12) of the GSC: the mean gain on 6 bits,
+/// then the gains relative to it by the codebooks of the bandwidth and the rate (the indices go
+/// to the list of indices of `st`). `y_gain_q` receives the quantised gains (Q12, the mean added
+/// back, see [`gsc_gain_adj`]); returns the quantised mean gain (Q12). The reference is called
+/// with the same buffer as `y_gain4` and `y_gainQ`; the caller passes a copy as `y_gain4`.
+#[allow(clippy::too_many_lines)]
+pub fn gsc_gain_q(
+    st: &mut EncoderState,
+    y_gain4: &[i16],
+    y_gain_q: &mut [i16],
+    core_brate: i32,
+    coder_type: i16,
+    bwidth: i16,
+) -> i16 {
+    let mut y_gain_tmp = [0i16; MBANDS_GN as usize];
+    let mut y_gain_tmp2 = [0i16; MBANDS_GN as usize];
+    let mut y_gain_tmp3 = [0i16; MBANDS_GN as usize];
+    let mut mean_4g = [0i16; 1];
+    let mbands_gn = MBANDS_GN as usize;
+
+    if (sub(coder_type, AUDIO) == 0 || sub(coder_type, INACTIVE) == 0) && sub(bwidth, NB) == 0 {
+        let mut l_tmp = l_deposit_l(0);
+        for &gain in &y_gain4[..10] {
+            l_tmp = l_mac(l_tmp, gain, 3277);
+        }
+        let tmp16 = sub(round_word(l_tmp), 4915);
+        for i in 0..mbands_gn {
+            y_gain_tmp2[i] = y_gain4[i];
+            y_gain_tmp2[i] = y_gain_tmp2[i].max(tmp16);
+        }
+        l_tmp = l_deposit_l(0);
+        for &gain in &y_gain_tmp2[..10] {
+            l_tmp = l_mac(l_tmp, gain, 3277);
+        }
+        mean_4g[0] = round_word(l_tmp);
+
+        let mut idx_g = vquant(
+            &mut mean_4g,
+            Some(&GAIN_MEANNB_FX),
+            &GAIN_MEAN_DICNB_FX,
+            1,
+            64,
+        );
+        push_indice(st, IND_MEAN_GAIN2, idx_g as u16, 6);
+
+        for i in 0..mbands_gn {
+            y_gain_tmp[i] = sub(y_gain_tmp2[i], mean_4g[0]);
+        }
+        y_gain_tmp[9] = y_gain_tmp[9].max(-1229);
+        set16(&mut y_gain_tmp[10..], 0, MBANDS_GN - 10);
+
+        idx_g = vquant(
+            &mut y_gain_tmp,
+            Some(&MEAN_DIC_NB_FX),
+            &GAIN_DIC1_NB_FX,
+            3,
+            64,
+        );
+        push_indice(st, IND_Y_GAIN_TMP, idx_g as u16, 6);
+        if l_sub(core_brate, i32::from(ACELP_9K60)) < 0 {
+            idx_g = vquant(
+                &mut y_gain_tmp[3..],
+                Some(&MEAN_DIC_NB_FX[3..]),
+                &GAIN_DIC2_NB_FX,
+                3,
+                32,
+            );
+            push_indice(st, IND_Y_GAIN_TMP, idx_g as u16, 5);
+            idx_g = vquant(
+                &mut y_gain_tmp[6..],
+                Some(&MEAN_DIC_NB_FX[6..]),
+                &GAIN_DIC3_NB_FX,
+                4,
+                16,
+            );
+            push_indice(st, IND_Y_GAIN_TMP, idx_g as u16, 4);
+        } else {
+            idx_g = vquant(
+                &mut y_gain_tmp[3..],
+                Some(&MEAN_DIC_NB_FX[3..]),
+                &GAIN_DIC2_NBHR_FX,
+                3,
+                64,
+            );
+            push_indice(st, IND_Y_GAIN_TMP, idx_g as u16, 6);
+            idx_g = vquant(
+                &mut y_gain_tmp[6..],
+                Some(&MEAN_DIC_NB_FX[6..]),
+                &GAIN_DIC3_NBHR_FX,
+                4,
+                128,
+            );
+            push_indice(st, IND_Y_GAIN_TMP, idx_g as u16, 7);
+        }
+
+        if l_sub(core_brate, i32::from(ACELP_9K60)) <= 0 && sub(coder_type, INACTIVE) == 0 {
+            // Some energy is needed in high band for stat_noise_uv_enc to be functional in
+            // inactive speech
+            for band in 10..16 {
+                let mut l_tmp = l_mult(y_gain_tmp[band - 4], 8192);
+                l_tmp = l_mac(l_tmp, y_gain_tmp[band - 3], 8192);
+                l_tmp = l_mac(l_tmp, y_gain_tmp[band - 2], 8192);
+                y_gain_tmp[band] = round_word(l_tmp);
+            }
+        } else {
+            set16(&mut y_gain_tmp[10..], 0, MBANDS_GN - 10);
+        }
+    } else {
+        let mut l_tmp = 0;
+        for &gain in &y_gain4[..16] {
+            l_tmp = l_mac(l_tmp, gain, 2048);
+        }
+        let tmp16 = round_word(l_tmp);
+        let tmp1 = sub(tmp16, 4915);
+        let tmp2 = add(tmp16, 4915);
+        l_tmp = 0;
+        for i in 0..16 {
+            y_gain_tmp2[i] = y_gain4[i];
+            y_gain_tmp2[i] = y_gain_tmp2[i].max(tmp1);
+            y_gain_tmp2[i] = y_gain_tmp2[i].min(tmp2);
+            l_tmp = l_mac(l_tmp, y_gain_tmp2[i], 2048);
+        }
+        for i in 16..mbands_gn {
+            y_gain_tmp2[i] = y_gain4[i];
+            y_gain_tmp2[i] = y_gain_tmp2[i].max(tmp1);
+            y_gain_tmp2[i] = y_gain_tmp2[i].min(tmp2);
+        }
+        mean_4g[0] = round_word(l_tmp);
+
+        let mut idx_g = vquant(&mut mean_4g, Some(&MEAN_M_FX), &MEAN_GAIN_DIC_FX, 1, 64);
+        push_indice(st, IND_MEAN_GAIN2, idx_g as u16, 6);
+
+        for i in 0..mbands_gn {
+            y_gain_tmp[i] = sub(y_gain_tmp2[i], mean_4g[0]);
+        }
+
+        if l_sub(core_brate, i32::from(ACELP_9K60)) < 0 {
+            copy(&y_gain_tmp, &mut y_gain_tmp2, 8);
+            y_gain_tmp2[8] = y_gain_tmp[8];
+            y_gain_tmp2[9] = y_gain_tmp[10];
+            y_gain_tmp2[10] = y_gain_tmp[12];
+            y_gain_tmp2[11] = y_gain_tmp[14];
+            idx_g = vquant(
+                &mut y_gain_tmp2,
+                Some(&YGAIN_MEAN_LR_FX),
+                &YGAIN_DIC1_LR_FX,
+                3,
+                32,
+            );
+            push_indice(st, IND_Y_GAIN_TMP, idx_g as u16, 5);
+            idx_g = vquant(
+                &mut y_gain_tmp2[3..],
+                Some(&YGAIN_MEAN_LR_FX[3..]),
+                &YGAIN_DIC2_LR_FX,
+                4,
+                32,
+            );
+            push_indice(st, IND_Y_GAIN_TMP, idx_g as u16, 5);
+            idx_g = vquant(
+                &mut y_gain_tmp2[7..],
+                Some(&YGAIN_MEAN_LR_FX[7..]),
+                &YGAIN_DIC3_LR_FX,
+                5,
+                32,
+            );
+            push_indice(st, IND_Y_GAIN_TMP, idx_g as u16, 5);
+
+            set16(&mut y_gain_tmp2[12..], 0, MBANDS_GN - 12);
+            copy(&y_gain_tmp2, &mut y_gain_tmp, 8);
+            copy(&y_gain_tmp2[8..], &mut y_gain_tmp3, 4);
+            set16(&mut y_gain_tmp[8..], 0, 8);
+            fft_rel(&mut y_gain_tmp2[8..], 4, 2);
+            copy(&y_gain_tmp2[8..], &mut y_gain_tmp[8..], 3);
+            y_gain_tmp[15] = y_gain_tmp2[11];
+            ifft_rel(&mut y_gain_tmp[8..], 8, 3);
+            for value in &mut y_gain_tmp[8..16] {
+                *value = shl(mult_r(*value, 23101), 1);
+            }
+            y_gain_tmp[8] = y_gain_tmp3[0];
+            y_gain_tmp[10] = y_gain_tmp3[1];
+            y_gain_tmp[12] = y_gain_tmp3[2];
+            y_gain_tmp[14] = y_gain_tmp3[3];
+        } else {
+            idx_g = vquant(&mut y_gain_tmp, Some(&YG_MEAN16_FX), &YG_DICMR_1_FX, 4, 64);
+            push_indice(st, IND_Y_GAIN_TMP, idx_g as u16, 6);
+            idx_g = vquant(
+                &mut y_gain_tmp[4..],
+                Some(&YG_MEAN16_FX[4..]),
+                &YG_DICMR_2_FX,
+                4,
+                32,
+            );
+            push_indice(st, IND_Y_GAIN_TMP, idx_g as u16, 5);
+            idx_g = vquant(
+                &mut y_gain_tmp[8..],
+                Some(&YG_MEAN16_FX[8..]),
+                &YG_DICMR_3_FX,
+                4,
+                32,
+            );
+            push_indice(st, IND_Y_GAIN_TMP, idx_g as u16, 5);
+            idx_g = vquant(
+                &mut y_gain_tmp[12..],
+                Some(&YG_MEAN16_FX[12..]),
+                &YG_DICMR_4_FX,
+                4,
+                16,
+            );
+            push_indice(st, IND_Y_GAIN_TMP, idx_g as u16, 4);
+        }
+    }
+
+    // Gain adjustment to fit ACELP generic inactive coding gain at low rate; the reference reads
+    // `y_gain_tmp` and writes `y_gainQ`, `y_gain_tmp2` being a dummy buffer
+    y_gain_q[..mbands_gn].copy_from_slice(&y_gain_tmp);
+    gsc_gain_adj(
+        coder_type,
+        core_brate,
+        mean_4g[0],
+        &mut y_gain_tmp2,
+        y_gain_q,
+    );
+    mean_4g[0] // Q12
 }
 
 /// `gsc_gaindec_fx`: read and dequantise the 16 GSC band gains into `y_gain_q` (Q12) and return

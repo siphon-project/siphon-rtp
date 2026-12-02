@@ -22,7 +22,7 @@ use crate::evs::g192::G192Frame;
 use crate::evs::rom::{ACELP_SIG_TBL, BIT_RATES_16K_DIV50, BIT_RATES_DIV50, FRAMESIZECONFIG};
 use crate::evs::rtp::sort::SORT_TABLES;
 use crate::itu::basic_ops::{add, extract_l, l_add, l_shr, shl, shr, sub};
-use crate::itu::stl2009::{l_mac0, l_msu0, lshl, mpy_32_16_ss};
+use crate::itu::stl2009::{l_mac0, l_msu0, lshl, mac_r, mpy_32_16_ss};
 use crate::CodecError;
 
 /// `FRAMEMODE_NORMAL` (`lib_dec/stat_dec_fx.h` enum): frame available.
@@ -448,6 +448,18 @@ pub fn brate2idx16k(mut brate: i32) -> i16 {
     l_temp = rate_distance(brate, table, l_idx).clamp(-1, 1);
     l_idx = l_add(l_temp, l_idx);
     l_idx as i16
+}
+
+/// `TC_SUBFR2IDX_16KHZ_fx(x)`: -1 => 0, 0 => 0, 64 => 1, 128 => 2, 192 => 3, 256 => 4.
+#[must_use]
+pub fn tc_subfr2idx_16khz(x: i16) -> i16 {
+    mac_r(1024, x, 512)
+}
+
+/// `TC_SUBFR2IDX_fx(x)`: the 12.8 kHz core's TC subframe index (`cnst_fx.h`).
+#[must_use]
+pub fn tc_subfr2idx(x: i16) -> i16 {
+    add(3.min(0.max(sub(x, 1))), tc_subfr2idx_16khz(x))
 }
 
 /// `BIT_ALLOC_IDX_fx`: the row of the 12.8 kHz ACELP bit-allocation tables for a bit rate, coder
