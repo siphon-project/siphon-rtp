@@ -107,6 +107,27 @@ fn setup() -> Option<Setup> {
 /// The first input of every rate or bandwidth switching command line without DTX, AMR-WB IO,
 /// channel-aware or SC-VBR options (the sequences with the ACELP -> HQ and 12.8 kHz <-> 16 kHz
 /// switches).
+/// The MODE1 DTX vectors whose ACELP core codes the comfort noise or updates the CNG parameters:
+/// the LP-CNG at 7.2 and 13.2 kbit/s, the FD-CNG at 8 kbit/s, and the 16 kHz core of 32 and 64
+/// kbit/s (every input bandwidth).
+fn dtx_cases(cases: &[EncCase]) -> Vec<&EncCase> {
+    cases
+        .iter()
+        .filter(|case| {
+            let config = &case.config;
+            config.opt_dtx_on
+                && !config.opt_amr_wb
+                && !config.opt_rf_on
+                && !config.opt_sc_vbr
+                && config.rate_schedule.is_none()
+                && config.bandwidth_schedule.is_none()
+                && case.input.ends_with("c.INP")
+                && matches!(config.total_brate, 7200 | 8000 | 13200 | 32000 | 64000)
+                && matches!(config.input_fs, 8000 | 16000 | 32000 | 48000)
+        })
+        .collect()
+}
+
 fn switching_cases(cases: &[EncCase]) -> Vec<&EncCase> {
     let mut seen = std::collections::BTreeSet::new();
     cases
@@ -150,9 +171,7 @@ fn check_buffer<T: PartialEq + std::fmt::Debug + Copy>(
     }
 }
 
-/// Counters over the records of a run: what the records covered. (The reference's 16 kHz ACELP
-/// frames only occur above 24.4 kbit/s in the conformance sequences, where generic and transition
-/// frames are refused, so `L_FRAME_16K` stays 0 for the calls that are replayed.)
+/// Counters over the records of a run: what the records covered.
 const CALLS: usize = 0;
 const UNVOICED: usize = 1;
 const VOICED: usize = 2;
@@ -169,11 +188,12 @@ const ABOVE_8K: usize = 12;
 const BWE_SWITCH: usize = 13;
 const SWITCH_16K: usize = 14;
 const REFUSED_NELP: usize = 15;
-const REFUSED_HIGH_RATE: usize = 16;
-const REFUSED_PPP: usize = 17;
+const REFUSED_PPP: usize = 16;
+const SID_FRAMES: usize = 17;
+const NO_DATA_FRAMES: usize = 18;
 
 /// Replay the calls of `core` for `case`; with `allow_refusal` a call the port refuses as
-/// unsupported (NELP frames, generic and transition frames above 24.4 kbit/s) must leave the state
+/// unsupported (NELP and PPP frames) must leave the state
 /// as it was.
 fn replay_core(setup: &Setup, case: &EncCase, stride: u32, max: u32, allow_refusal: bool) -> Tally {
     let mut tally = Tally::default();
@@ -222,6 +242,7 @@ fn replay_core(setup: &Setup, case: &EncCase, stride: u32, max: u32, allow_refus
             st.ini_frame,
         );
         let core_brate = st.core_brate;
+        let mut unbits = record.i16("unbits");
         let result = acelp_core_enc(
             &mut st,
             &input,
@@ -234,6 +255,7 @@ fn replay_core(setup: &Setup, case: &EncCase, stride: u32, max: u32, allow_refus
                 voice_factors: &mut voice_factors,
                 old_syn_12k8_16k: &mut old_syn_12k8_16k,
                 pitch_buf: &mut pitch_buf,
+                unbits: &mut unbits,
             },
         );
         match result {
@@ -256,9 +278,8 @@ fn replay_core(setup: &Setup, case: &EncCase, stride: u32, max: u32, allow_refus
                 tally.add(CALLS, 1);
                 tally.add(REFUSED_NELP, usize::from(what.contains("NELP")));
                 tally.add(REFUSED_PPP, usize::from(what.contains("PPP")));
-                tally.add(REFUSED_HIGH_RATE, usize::from(what.contains("above 24.4")));
                 assert!(
-                    what.contains("NELP") || what.contains("PPP") || what.contains("above 24.4"),
+                    what.contains("NELP") || what.contains("PPP"),
                     "{context}: unexpected refusal: {what}"
                 );
                 continue;
@@ -299,12 +320,7 @@ fn replay_core(setup: &Setup, case: &EncCase, stride: u32, max: u32, allow_refus
             &record.out_i16s("pitch_buf"),
         );
         // the reference's `unbits` is only written by the coders above 24.4 kbit/s
-        check(
-            &context,
-            "unbits",
-            &record.i16("unbits"),
-            &record.out_i16("unbits"),
-        );
+        check(&context, "unbits", &unbits, &record.out_i16("unbits"));
         check_state(&mut st, &record, &context);
 
         tally.add(CALLS, 1);
@@ -324,6 +340,8 @@ fn replay_core(setup: &Setup, case: &EncCase, stride: u32, max: u32, allow_refus
             BANDWIDTH_RESET,
             usize::from(last_bwidth == 0 && bwidth != 0 && ini_frame != 0),
         );
+        tally.add(SID_FRAMES, usize::from(core_brate == 2400));
+        tally.add(NO_DATA_FRAMES, usize::from(core_brate == 0));
         tally.add(BELOW_8K, usize::from(core_brate <= 8000));
         tally.add(ABOVE_8K, usize::from(core_brate > 8000));
     }
@@ -335,7 +353,6 @@ fn replay_core(setup: &Setup, case: &EncCase, stride: u32, max: u32, allow_refus
         tally.0.get(RATE_SWITCH).copied().unwrap_or(0),
         tally.0.get(REFUSED_NELP).copied().unwrap_or(0)
             + tally.0.get(REFUSED_PPP).copied().unwrap_or(0)
-            + tally.0.get(REFUSED_HIGH_RATE).copied().unwrap_or(0)
     );
     tally
 }
@@ -414,6 +431,7 @@ fn acelp_core_enc_matches_the_reference_at_the_higher_acelp_rates() {
         return;
     };
     let cases = higher_rates(&setup.cases);
+    assert!(cases.iter().any(|case| case.config.total_brate > 24400));
     let total = Tally::sum(par_map(&cases, |case| {
         replay_core(&setup, case, 5, 200, false)
     }));
@@ -423,6 +441,27 @@ fn acelp_core_enc_matches_the_reference_at_the_higher_acelp_rates() {
     );
     assert!(total[CALLS] > 100, "{total:?}");
     assert!(total[ABOVE_8K] == total[CALLS], "{total:?}");
+}
+
+#[test]
+fn acelp_core_enc_matches_the_reference_on_the_comfort_noise_frames_and_the_dtx_updates() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    let cases = dtx_cases(&setup.cases);
+    assert!(cases.len() >= 10, "{} DTX vectors", cases.len());
+    let total = Tally::sum(par_map(&cases, |case| {
+        replay_core(&setup, case, 1, 400, false)
+    }));
+    eprintln!(
+        "acelp_core_enc (DTX): {} calls, {} SID frames, {} no-data frames, {} active",
+        total[CALLS],
+        total[SID_FRAMES],
+        total[NO_DATA_FRAMES],
+        total[ABOVE_8K] + total[BELOW_8K] - total[SID_FRAMES] - total[NO_DATA_FRAMES]
+    );
+    assert!(total[SID_FRAMES] > 5, "SID frames: {total:?}");
+    assert!(total[NO_DATA_FRAMES] > 20, "no-data frames: {total:?}");
 }
 
 #[test]
@@ -437,13 +476,8 @@ fn acelp_core_enc_matches_the_reference_across_rate_and_bandwidth_switching() {
     }));
     eprintln!(
         "acelp_core_enc (switching): {} calls, {} rate switches, {} after HQ, {} refused as NELP, \
-         {} as PPP, {} above 24.4 kbit/s",
-        total[CALLS],
-        total[RATE_SWITCH],
-        total[FROM_HQ],
-        total[REFUSED_NELP],
-        total[REFUSED_PPP],
-        total[REFUSED_HIGH_RATE]
+         {} as PPP",
+        total[CALLS], total[RATE_SWITCH], total[FROM_HQ], total[REFUSED_NELP], total[REFUSED_PPP]
     );
     assert!(total[CALLS] > 200, "{total:?}");
     assert!(total[RATE_SWITCH] > 0, "12.8 kHz <-> 16 kHz: {total:?}");

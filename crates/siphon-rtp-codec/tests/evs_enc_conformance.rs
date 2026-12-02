@@ -240,6 +240,15 @@ const EVS_ACELP_IDENTICAL: &[((i32, i32), usize)] = &[
 ];
 
 fn check_evs_sequences(sequences: &[&str], pinned: &[((i32, i32), usize)]) {
+    check_evs_sequences_by(sequences, pinned, bucket);
+}
+
+/// [`check_evs_sequences`] with the sequences counted by `key` instead of (bit rate, input kHz).
+fn check_evs_sequences_by<K: Ord + Copy + std::fmt::Debug + Send>(
+    sequences: &[&str],
+    pinned: &[(K, usize)],
+    key: fn(&EncCase) -> K,
+) {
     let Some(root) = vectors_dir() else {
         assert!(
             !required(),
@@ -275,12 +284,12 @@ fn check_evs_sequences(sequences: &[&str], pinned: &[((i32, i32), usize)]) {
                 results
                     .lock()
                     .unwrap()
-                    .push((bucket(case), case.reference.clone(), failure));
+                    .push((key(case), case.reference.clone(), failure));
             });
         }
     });
 
-    let mut identical: BTreeMap<(i32, i32), usize> = BTreeMap::new();
+    let mut identical: BTreeMap<K, usize> = BTreeMap::new();
     let mut failures = Vec::new();
     for (bucket, name, failure) in results.into_inner().unwrap() {
         match failure {
@@ -293,7 +302,7 @@ fn check_evs_sequences(sequences: &[&str], pinned: &[((i32, i32), usize)]) {
         eprintln!("FAIL {failure}");
     }
     assert!(failures.is_empty(), "{} sequences failed", failures.len());
-    let expected: BTreeMap<(i32, i32), usize> = pinned.iter().copied().collect();
+    let expected: BTreeMap<K, usize> = pinned.iter().copied().collect();
     assert_eq!(
         identical, expected,
         "byte-identical sequences per (bit rate, input kHz) changed"
@@ -400,4 +409,206 @@ const EVS_MODE2_IDENTICAL: &[((i32, i32), usize)] = &[
 #[test]
 fn every_evs_mode2_encoder_sequence_is_byte_identical() {
     check_evs_sequences(EVS_MODE2_SEQUENCES, EVS_MODE2_IDENTICAL);
+}
+
+/// The EVS sequences of phases "d", "e" and "f" of the encoder plan: HQ/MDCT at 32 and 64 kbit/s
+/// (12), `-max_band FB` (21) and `-dtx` with LP-CNG and FD-CNG, NB to FB (99).
+const EVS_HQ_FB_DTX_SEQUENCES: &[&str] = &[
+    "stv16c_32000_16kHz",
+    "stv16c_64000_16kHz",
+    "stv16n1_32000_16kHz",
+    "stv16n1_64000_16kHz",
+    "stv16n2_32000_16kHz",
+    "stv16n2_64000_16kHz",
+    "stv32c_32000_32kHz",
+    "stv32c_64000_32kHz",
+    "stv32n1_32000_32kHz",
+    "stv32n1_64000_32kHz",
+    "stv32n2_32000_32kHz",
+    "stv32n2_64000_32kHz",
+    "stv48c_48000_48kHz",
+    "stv48c_16400_48kHz",
+    "stv48c_32000_48kHz",
+    "stv48c_24400_48kHz",
+    "stv48c_64000_48kHz",
+    "stv48c_96000_48kHz",
+    "stv48c_128000_48kHz",
+    "stv48n1_16400_48kHz",
+    "stv48n1_24400_48kHz",
+    "stv48n1_32000_48kHz",
+    "stv48n1_48000_48kHz",
+    "stv48n1_64000_48kHz",
+    "stv48n1_96000_48kHz",
+    "stv48n1_128000_48kHz",
+    "stv48n2_16400_48kHz",
+    "stv48n2_24400_48kHz",
+    "stv48n2_32000_48kHz",
+    "stv48n2_48000_48kHz",
+    "stv48n2_64000_48kHz",
+    "stv48n2_96000_48kHz",
+    "stv48n2_128000_48kHz",
+    "stv8c_dtx_7200_8kHz",
+    "stv8c_dtx_8000_8kHz",
+    "stv8c_dtx_9600_8kHz",
+    "stv8c_dtx_13200_8kHz",
+    "stv8c_dtx_16400_8kHz",
+    "stv8c_dtx_24400_8kHz",
+    "stv8n1_dtx_7200_8kHz",
+    "stv8n1_dtx_8000_8kHz",
+    "stv8n1_dtx_9600_8kHz",
+    "stv8n1_dtx_13200_8kHz",
+    "stv8n1_dtx_16400_8kHz",
+    "stv8n1_dtx_24400_8kHz",
+    "stv8n2_dtx_7200_8kHz",
+    "stv8n2_dtx_8000_8kHz",
+    "stv8n2_dtx_9600_8kHz",
+    "stv8n2_dtx_13200_8kHz",
+    "stv8n2_dtx_16400_8kHz",
+    "stv8n2_dtx_24400_8kHz",
+    "stv16c_dtx_7200_16kHz",
+    "stv16c_dtx_8000_16kHz",
+    "stv16c_dtx_9600_16kHz",
+    "stv16c_dtx_13200_16kHz",
+    "stv16c_dtx_16400_16kHz",
+    "stv16c_dtx_24400_16kHz",
+    "stv16c_dtx_32000_16kHz",
+    "stv16c_dtx_48000_16kHz",
+    "stv16c_dtx_64000_16kHz",
+    "stv16c_dtx_96000_16kHz",
+    "stv16c_dtx_128000_16kHz",
+    "stv16n1_dtx_7200_16kHz",
+    "stv16n1_dtx_8000_16kHz",
+    "stv16n1_dtx_9600_16kHz",
+    "stv16n1_dtx_13200_16kHz",
+    "stv16n1_dtx_16400_16kHz",
+    "stv16n1_dtx_24400_16kHz",
+    "stv16n1_dtx_32000_16kHz",
+    "stv16n1_dtx_48000_16kHz",
+    "stv16n1_dtx_64000_16kHz",
+    "stv16n1_dtx_96000_16kHz",
+    "stv16n1_dtx_128000_16kHz",
+    "stv16n2_dtx_7200_16kHz",
+    "stv16n2_dtx_8000_16kHz",
+    "stv16n2_dtx_9600_16kHz",
+    "stv16n2_dtx_13200_16kHz",
+    "stv16n2_dtx_16400_16kHz",
+    "stv16n2_dtx_24400_16kHz",
+    "stv16n2_dtx_32000_16kHz",
+    "stv16n2_dtx_48000_16kHz",
+    "stv16n2_dtx_64000_16kHz",
+    "stv16n2_dtx_96000_16kHz",
+    "stv16n2_dtx_128000_16kHz",
+    "stv32c_dtx_9600_32kHz",
+    "stv32c_dtx_13200_32kHz",
+    "stv32c_dtx_16400_32kHz",
+    "stv32c_dtx_24400_32kHz",
+    "stv32c_dtx_32000_32kHz",
+    "stv32c_dtx_48000_32kHz",
+    "stv32c_dtx_64000_32kHz",
+    "stv32c_dtx_96000_32kHz",
+    "stv32c_dtx_128000_32kHz",
+    "stv32n1_dtx_9600_32kHz",
+    "stv32n1_dtx_13200_32kHz",
+    "stv32n1_dtx_16400_32kHz",
+    "stv32n1_dtx_24400_32kHz",
+    "stv32n1_dtx_32000_32kHz",
+    "stv32n1_dtx_48000_32kHz",
+    "stv32n1_dtx_64000_32kHz",
+    "stv32n1_dtx_96000_32kHz",
+    "stv32n1_dtx_128000_32kHz",
+    "stv32n2_dtx_9600_32kHz",
+    "stv32n2_dtx_13200_32kHz",
+    "stv32n2_dtx_16400_32kHz",
+    "stv32n2_dtx_24400_32kHz",
+    "stv32n2_dtx_32000_32kHz",
+    "stv32n2_dtx_48000_32kHz",
+    "stv32n2_dtx_64000_32kHz",
+    "stv32n2_dtx_96000_32kHz",
+    "stv32n2_dtx_128000_32kHz",
+    "stv48c_dtx_16400_48kHz",
+    "stv48c_dtx_24400_48kHz",
+    "stv48c_dtx_32000_48kHz",
+    "stv48c_dtx_48000_48kHz",
+    "stv48c_dtx_64000_48kHz",
+    "stv48c_dtx_96000_48kHz",
+    "stv48c_dtx_128000_48kHz",
+    "stv48n1_dtx_16400_48kHz",
+    "stv48n1_dtx_24400_48kHz",
+    "stv48n1_dtx_32000_48kHz",
+    "stv48n1_dtx_48000_48kHz",
+    "stv48n1_dtx_64000_48kHz",
+    "stv48n1_dtx_96000_48kHz",
+    "stv48n1_dtx_128000_48kHz",
+    "stv48n2_dtx_16400_48kHz",
+    "stv48n2_dtx_24400_48kHz",
+    "stv48n2_dtx_32000_48kHz",
+    "stv48n2_dtx_48000_48kHz",
+    "stv48n2_dtx_64000_48kHz",
+    "stv48n2_dtx_96000_48kHz",
+    "stv48n2_dtx_128000_48kHz",
+];
+
+/// Whether the sequence runs with DTX on.
+fn bucket_with_dtx(case: &EncCase) -> (i32, i32, bool) {
+    let (rate, kilohertz) = bucket(case);
+    (rate, kilohertz, case.config.opt_dtx_on)
+}
+
+/// Sequences of [`EVS_HQ_FB_DTX_SEQUENCES`] byte-identical to their `.COD`, per (bit rate, input
+/// kHz, DTX on). A 48 kHz input is the full band.
+const EVS_HQ_FB_DTX_IDENTICAL: &[((i32, i32, bool), usize)] = &[
+    ((32000, 16, false), 3),
+    ((64000, 16, false), 3),
+    ((32000, 32, false), 3),
+    ((64000, 32, false), 3),
+    ((16400, 48, false), 3),
+    ((24400, 48, false), 3),
+    ((32000, 48, false), 3),
+    ((48000, 48, false), 3),
+    ((64000, 48, false), 3),
+    ((96000, 48, false), 3),
+    ((128000, 48, false), 3),
+    ((7200, 8, true), 3),
+    ((8000, 8, true), 3),
+    ((9600, 8, true), 3),
+    ((13200, 8, true), 3),
+    ((16400, 8, true), 3),
+    ((24400, 8, true), 3),
+    ((7200, 16, true), 3),
+    ((8000, 16, true), 3),
+    ((9600, 16, true), 3),
+    ((13200, 16, true), 3),
+    ((16400, 16, true), 3),
+    ((24400, 16, true), 3),
+    ((32000, 16, true), 3),
+    ((48000, 16, true), 3),
+    ((64000, 16, true), 3),
+    ((96000, 16, true), 3),
+    ((128000, 16, true), 3),
+    ((9600, 32, true), 3),
+    ((13200, 32, true), 3),
+    ((16400, 32, true), 3),
+    ((24400, 32, true), 3),
+    ((32000, 32, true), 3),
+    ((48000, 32, true), 3),
+    ((64000, 32, true), 3),
+    ((96000, 32, true), 3),
+    ((128000, 32, true), 3),
+    ((16400, 48, true), 3),
+    ((24400, 48, true), 3),
+    ((32000, 48, true), 3),
+    ((48000, 48, true), 3),
+    ((64000, 48, true), 3),
+    ((96000, 48, true), 3),
+    ((128000, 48, true), 3),
+];
+
+#[test]
+fn every_evs_hq_fb_and_dtx_encoder_sequence_is_byte_identical() {
+    assert_eq!(EVS_HQ_FB_DTX_SEQUENCES.len(), 132);
+    check_evs_sequences_by(
+        EVS_HQ_FB_DTX_SEQUENCES,
+        EVS_HQ_FB_DTX_IDENTICAL,
+        bucket_with_dtx,
+    );
 }

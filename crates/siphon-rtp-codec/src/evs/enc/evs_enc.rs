@@ -2,7 +2,7 @@
 //!
 //! MODE1 (ACELP and HQ core) and MODE2 (ACELP, TCX20 and TCX10 cores) at the rates whose whole chain
 //! is ported. A frame that would reach a
-//! function of a later stage (FB TBE, high rate SWB BWE, DTX/CNG, SC-VBR, channel-aware) returns
+//! function of a later stage (SC-VBR, channel-aware) returns
 //! [`CodecError::Unsupported`] naming the missing reference function; nothing is skipped silently.
 //!
 //! `Overflow` and `Carry`: nothing in this file reads them.
@@ -25,6 +25,7 @@ use crate::evs::com::tec_com::{set_tec_tfa_code, tec_enc_tbe};
 use crate::evs::com::tools::{random, set16};
 use crate::evs::com::weight_a::weight_a_subfr;
 use crate::evs::enc::acelp_core_enc::{acelp_core_enc, AcelpCoreInput, AcelpCoreOutput};
+use crate::evs::enc::cng_enc::swb_cng_enc;
 use crate::evs::enc::core_enc_updt::core_encode_update;
 use crate::evs::enc::core_switching_enc::{core_switching_post_enc, core_switching_pre_enc};
 use crate::evs::enc::decision_matrix_enc::{signalling_enc, signalling_enc_rf};
@@ -33,8 +34,9 @@ use crate::evs::enc::hq_core_enc::hq_core_enc;
 use crate::evs::enc::pre_proc::{pre_proc, PreProcFrame};
 use crate::evs::enc::state::EncoderState;
 use crate::evs::enc::swb_bwe_enc::{swb_bwe_enc, wb_bwe_enc};
+use crate::evs::enc::swb_bwe_enc_hr::swb_bwe_enc_hr;
 use crate::evs::enc::swb_pre_proc::{swb_pre_proc, wb_pre_proc};
-use crate::evs::enc::swb_tbe_enc::{swb_tbe_enc, tbe_write_bitstream, wb_tbe_enc};
+use crate::evs::enc::swb_tbe_enc::{fb_tbe_enc, swb_tbe_enc, tbe_write_bitstream, wb_tbe_enc};
 use crate::evs::enc::tfa_enc::tfa_enc_tbe;
 use crate::evs::enc::updt_enc::updt_io_switch_enc;
 use crate::evs::macros::ns2sa_fx2;
@@ -63,6 +65,8 @@ pub struct EvsEncWorkspace {
     new_swb_speech: [i16; L_FRAME48K as usize],
     shb_speech: [i16; L_FRAME16K as usize],
     fb_exc: [i16; L_FRAME16K as usize],
+    /// `unbits`: the unused bits the ACELP coders above 24.4 kbit/s leave, for the high rate BWE.
+    unbits: i16,
 }
 
 impl EvsEncWorkspace {
@@ -81,6 +85,7 @@ impl EvsEncWorkspace {
             new_swb_speech: [0; L_FRAME48K as usize],
             shb_speech: [0; L_FRAME16K as usize],
             fb_exc: [0; L_FRAME16K as usize],
+            unbits: 0,
         })
     }
 }
@@ -101,6 +106,7 @@ pub fn evs_enc(
     let input_frame = st.input_frame;
 
     // Initialization
+    work.unbits = 0;
     st.core = -1;
     st.extl = -1;
     st.core_brate = -1;
@@ -227,6 +233,7 @@ fn encode_mode1_core(
             voice_factors: &mut work.voice_factors,
             old_syn_12k8_16k: &mut work.old_syn_12k8_16k,
             pitch_buf: &mut work.pitch_buf,
+            unbits: &mut work.unbits,
         };
         let (mut a, mut aw) = (pre.a, pre.aw);
         let (mut lsp_new, mut lsp_mid) = (pre.lsp_new, pre.lsp_mid);
@@ -593,9 +600,9 @@ fn encode_extension_layers(
             );
 
             if sub(st.extl, FB_TBE) == 0 {
-                return Err(CodecError::Unsupported(
-                    "evs_enc_fx with the FB TBE layer needs fb_tbe_enc_fx",
-                ));
+                // FB TBE encoder
+                let input_frame = L_FRAME48K as usize;
+                fb_tbe_enc(st, &work.input_copy[..input_frame], &work.fb_exc, q_fb_exc);
             }
 
             if sub(st.codec_mode, MODE2) == 0 {
@@ -636,16 +643,23 @@ fn encode_extension_layers(
             sub(q_new, 1),
         );
     } else if sub(st.extl, SWB_BWE_HIGHRATE) == 0 || sub(st.extl, FB_BWE_HIGHRATE) == 0 {
-        return Err(CodecError::Unsupported(
-            "evs_enc_fx with the high rate SWB BWE needs swb_bwe_enc_hr_fx",
-        ));
+        // SWB HR BWE encoder
+        let delay = ns2sa_fx2(st.input_fs, DELAY_FIR_RESAMPL_NS);
+        let new_input_at = st.input - delay as usize;
+        let (q_syn2, input_frame) = (st.q_syn2, st.input_frame);
+        swb_bwe_enc_hr(
+            st,
+            new_input_at,
+            q_syn2,
+            input_frame,
+            coder_type,
+            work.unbits,
+        );
     }
 
     // SWB DTX/CNG encoding
     if st.opt_dtx_on != 0 && sub(st.input_frame, L_FRAME32K) >= 0 {
-        return Err(CodecError::Unsupported(
-            "evs_enc_fx with DTX at 32 kHz or wider needs swb_CNG_enc_fx",
-        ));
+        swb_cng_enc(st, &work.shb_speech, &work.old_syn_12k8_16k);
     }
     Ok(())
 }

@@ -3,9 +3,8 @@
 //!
 //! The guided ACELP PLC info is set, then the core coder runs (`core_encode_openloop`, or
 //! `core_encode_twodiv` at the TCX-only rates) and the SHB excitation of an ACELP frame with IGF is
-//! made. The comfort noise frames (`FdCng_encodeSID`, `generate_comfort_noise_enc`,
-//! `core_encode_update_cng`) are not ported: such a frame returns [`CodecError::Unsupported`]
-//! naming the function before the state is touched.
+//! made. The comfort noise frames run `FdCng_encodeSID` (SID frames), `generate_comfort_noise_enc`
+//! and `core_encode_update_cng` instead.
 //!
 //! `Overflow` and `Carry`: nothing here reads them.
 
@@ -16,6 +15,8 @@ use crate::evs::cnst::{
 use crate::evs::com::swb_tbe_com::non_linearity;
 use crate::evs::enc::core_enc_2div::core_encode_twodiv;
 use crate::evs::enc::core_enc_ol::{core_encode_openloop, OpenLoopBuffers, OpenLoopInput};
+use crate::evs::enc::core_enc_updt::core_encode_update_cng;
+use crate::evs::enc::fd_cng_enc::{fd_cng_encode_sid, generate_comfort_noise_enc};
 use crate::evs::enc::plc_enc_ext::g_plc_enc_info;
 use crate::evs::enc::state::EncoderState;
 use crate::itu::basic_ops::l_sub;
@@ -53,20 +54,11 @@ const OLD_BWE_EXC_LENGTH: usize =
 /// `enc_acelp_tcx_main`: encode the frame with the LPD core.
 ///
 /// # Errors
-/// [`CodecError::Unsupported`] for the comfort noise frames (see the module); whatever the core
-/// coders return.
+/// Whatever the core coders return.
 pub fn enc_acelp_tcx_main(
     st: &mut EncoderState,
     input: &mut AcelpTcxMainInput<'_>,
 ) -> Result<(), CodecError> {
-    if l_sub(st.core_brate, i32::from(FRAME_NO_DATA)) == 0
-        || l_sub(st.core_brate, i32::from(SID_2K40)) == 0
-    {
-        return Err(CodecError::Unsupported(
-            "enc_acelp_tcx_main comfort noise frames need FdCng_encodeSID, generate_comfort_noise_enc and core_encode_update_cng",
-        ));
-    }
-
     // excitation buffer, `ptr_bwe_exc` points `PIT16k_MAX * 2` into it
     let mut old_bwe_exc = [0i16; OLD_BWE_EXC_LENGTH];
     let bwe_exc_at = PIT16K_MAX as usize * 2;
@@ -77,6 +69,12 @@ pub fn enc_acelp_tcx_main(
     // PLC: [Guided ACELP PLC]
     let (total_brate, bwidth, clas) = (st.total_brate, st.bwidth, st.clas);
     g_plc_enc_info(&mut st.plc_ext, total_brate, bwidth, clas, input.coder_type);
+
+    if l_sub(st.core_brate, i32::from(FRAME_NO_DATA)) == 0
+        || l_sub(st.core_brate, i32::from(SID_2K40)) == 0
+    {
+        return enc_acelp_tcx_main_comfort_noise(st, input);
+    }
 
     // Run Core Coder
     if st.tcxonly == 0 {
@@ -145,6 +143,44 @@ pub fn enc_acelp_tcx_main(
     Ok(())
 }
 
+/// The comfort noise frames of `enc_acelp_tcx_main`: the SID coder, the comfort noise generation
+/// and the update of the core encoder.
+fn enc_acelp_tcx_main_comfort_noise(
+    st: &mut EncoderState,
+    input: &mut AcelpTcxMainInput<'_>,
+) -> Result<(), CodecError> {
+    // Run SID Coder
+    if st.core_brate == i32::from(SID_2K40) {
+        let preemph_fac = st.preemph_fac;
+        fd_cng_encode_sid(st, preemph_fac);
+    }
+
+    // Generate Comfort Noise
+    generate_comfort_noise_enc(st, input.q_new, 1);
+
+    // Update Core Encoder
+    let (time_domain_buffer, a_cng) = match st
+        .h_fd_cng_enc
+        .as_ref()
+        .and_then(|enc| enc.h_fd_cng_com.as_ref())
+    {
+        Some(com) => (com.time_domain_buffer, com.a_cng),
+        None => return Err(CodecError::Malformed("no FD-CNG instance")),
+    };
+    core_encode_update_cng(
+        st,
+        &time_domain_buffer,
+        &a_cng,
+        input.aw,
+        input.q_new,
+        input.shift,
+    );
+
+    // coreSwitching update of MODE1 parameters in the last frame
+    st.last_coder_type = input.coder_type;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,14 +222,16 @@ mod tests {
     }
 
     #[test]
-    fn comfort_noise_frames_are_refused_before_the_state_is_touched() {
+    fn a_comfort_noise_frame_without_the_fd_cng_instance_is_malformed() {
+        // the reference dereferences `hFdCngEnc`: without it the frame is an error, and the coder
+        // type of the last frame is not updated
         let mut st = Box::new(EncoderState::zeroed());
-        st.core_brate = i32::from(SID_2K40);
+        st.core_brate = i32::from(FRAME_NO_DATA);
         st.last_coder_type = 3;
         let mut frame = buffers();
         assert!(matches!(
             enc_acelp_tcx_main(&mut st, &mut input(1, &mut frame)),
-            Err(CodecError::Unsupported(text)) if text.contains("FdCng_encodeSID")
+            Err(CodecError::Malformed(_))
         ));
         assert_eq!(st.last_coder_type, 3);
     }

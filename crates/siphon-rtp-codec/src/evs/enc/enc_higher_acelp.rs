@@ -37,6 +37,77 @@ use crate::itu::stl2009::{l_mac0, msu_r};
 /// `Q_MINUS`: the headroom of the DCT output.
 const Q_MINUS: i16 = 4;
 
+/// `transf_cdbk_enc_fx` as every caller in the reference makes the call: the memories of the
+/// pre-quantiser are the state's own `mem_deemp_preQ_fx` / `mem_preemp_preQ_fx`, which Rust cannot
+/// borrow next to `st` itself, so they are moved into locals for the call and stored back after
+/// it (the function touches nothing else of the two).
+#[allow(clippy::too_many_arguments)]
+pub fn transf_cdbk_enc_with_state_memories(
+    st: &mut EncoderState,
+    core_brate: i32,
+    extl: i16,
+    coder_type: i16,
+    harm_flag_acelp: i16,
+    i_subfr: i16,
+    tc_subfr: i16,
+    cn: &mut [i16],
+    exc: &[i16],
+    exc_at: usize,
+    p_aq: &[i16],
+    ap: &[i16],
+    h1: &[i16],
+    xn: &mut [i16],
+    xn2: &mut [i16],
+    y1: &[i16],
+    y2: &[i16],
+    es_pred: i16,
+    gain_pit: &mut i16,
+    gain_code: i32,
+    g_corr: &mut [i16],
+    clip_gain: i16,
+    gain_pre_q: &mut i16,
+    code_pre_q: &mut [i16],
+    unbits: &mut i16,
+    q_new: i16,
+    shift: i16,
+) {
+    let mut mem_deemp = st.mem_deemp_pre_q;
+    let mut mem_preemp = st.mem_preemp_pre_q;
+    transf_cdbk_enc(
+        st,
+        core_brate,
+        extl,
+        coder_type,
+        harm_flag_acelp,
+        i_subfr,
+        tc_subfr,
+        cn,
+        exc,
+        exc_at,
+        p_aq,
+        ap,
+        h1,
+        xn,
+        xn2,
+        y1,
+        y2,
+        es_pred,
+        gain_pit,
+        gain_code,
+        g_corr,
+        clip_gain,
+        &mut mem_deemp,
+        &mut mem_preemp,
+        gain_pre_q,
+        code_pre_q,
+        unbits,
+        q_new,
+        shift,
+    );
+    st.mem_deemp_pre_q = mem_deemp;
+    st.mem_preemp_pre_q = mem_preemp;
+}
+
 /// `transf_cdbk_enc_fx`: the transform-domain contribution of a subframe.
 ///
 /// The target (`cn`, or for INACTIVE frames the target found in the residual domain) is de-emphasised,

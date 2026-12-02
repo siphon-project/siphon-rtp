@@ -2,7 +2,7 @@
 //! spectral analysis, voice activity detection, bandwidth detection, noise estimation, FD-CNG and
 //! DTX, temporal envelope and transient analysis.
 
-use super::{unported, PreProcFrame, Work, FRAME, INP_MEM};
+use super::{PreProcFrame, Work, FRAME, INP_MEM};
 use crate::evs::cnst::{
     ACELP_13K20, ACELP_9K60, GENERIC, L_FRAME, L_LOOK_12K8, L_Q_MEM, MODE2, NB, NOISE_LEVEL_SP0,
     NSUBBLOCKS, PREEMPH_FAC, QSCALE, VOICED_CLAS, WORD32_BITS,
@@ -16,7 +16,7 @@ use crate::evs::enc::bw_detect::bw_detect;
 use crate::evs::enc::cor_shif::correlation_shift;
 use crate::evs::enc::dtx::dtx;
 use crate::evs::enc::fd_cng_enc::{
-    configure_fd_cng_enc, perform_noise_estimation_enc, reset_fd_cng_enc,
+    adjust_first_sid, configure_fd_cng_enc, perform_noise_estimation_enc, reset_fd_cng_enc,
 };
 use crate::evs::enc::nois_est::{noise_est_down, noise_est_pre};
 use crate::evs::enc::scale_enc::{preemph_scaled, scale_mem_pre_proc};
@@ -333,7 +333,7 @@ fn noise_and_cng(
         configure_fd_cng_enc(fd_cng(st)?, bwidth, l_tmp);
     }
     if st.h_fd_cng_enc.is_some() && st.opt_dtx_on != 0 {
-        unported("AdjustFirstSID (lib_enc/fd_cng_enc.c) is not ported")?;
+        adjust_first_sid(st);
     }
 
     // Reconfigure MODE2

@@ -2,16 +2,14 @@
 //! (TS 26.445 §5.2.3.1): the ACELP subframe loop with the adaptive codebook, the algebraic
 //! codebook and the gain quantiser.
 //!
-//! The reference also codes the transform-domain contribution (`transf_cdbk_enc_fx`) and quantises
-//! the gains by `gain_enc_SQ_fx` at core bit rates above 24.4 kbit/s. Neither is ported (the rates
-//! this encoder supports stay below), so a frame at such a rate is refused with
-//! `CodecError::Unsupported` before anything is touched (so the harmonicity flag of the 24.4 to
-//! 32 kbit/s rates and the `exc2` of the pre-quantiser are not part of this port either).
+//! Above 24.4 kbit/s the transform-domain contribution (`transf_cdbk_enc_fx`) is coded, with the
+//! harmonicity flag of the 24.4 to 32 kbit/s rates, and above 32 kbit/s the gains are quantised
+//! by `gain_enc_SQ_fx`.
 
 use crate::evs::cnst::{
-    ACELP_24K40, ACELP_8K00, INACTIVE, IND_LP_FILT_SELECT, IND_UNUSED, L_FRAME, L_INTERPOL2,
-    L_SUBFR, M, MODE1, NB_SUBFR, NORMAL_OPERATION, PIT16K_MAX, PIT16K_MIN, PIT_MAX, PIT_MIN,
-    PIT_UP_SAMP,
+    ACELP_24K40, ACELP_32K, ACELP_8K00, GENERIC, INACTIVE, IND_HARM_FLAG_ACELP, IND_LP_FILT_SELECT,
+    IND_UNUSED, L_FRAME, L_INTERPOL2, L_SUBFR, M, MODE1, NB_SUBFR, NORMAL_OPERATION, PIT16K_MAX,
+    PIT16K_MIN, PIT_MAX, PIT_MIN, PIT_UP_SAMP, Q_AVQ_OUT_DEC,
 };
 use crate::evs::com::bitstream::push_indice;
 use crate::evs::com::est_tilt::est_tilt2;
@@ -19,15 +17,16 @@ use crate::evs::com::pred_lt4::pred_lt4;
 use crate::evs::com::swb_tbe_com::{prep_tbe_exc, tbe_celp_exc};
 use crate::evs::com::syn_filt::syn_filt_s;
 use crate::evs::com::tools::{copy, copy_scale_sig, scale_sig};
+use crate::evs::enc::enc_higher_acelp::transf_cdbk_enc_with_state_memories;
 use crate::evs::enc::find_tar::find_targets;
-use crate::evs::enc::gain_enc::{gain_enc_lbr, gain_enc_mless};
+use crate::evs::enc::gain_enc::{gain_enc_lbr, gain_enc_mless, gain_enc_sq};
 use crate::evs::enc::gp_clip::{gp_clip, gp_clip_test_gain_pit};
 use crate::evs::enc::inov_enc::inov_encode;
 use crate::evs::enc::lp_exc_e::lp_filt_exc_enc;
 use crate::evs::enc::pit_enc::pit_encode;
 use crate::evs::enc::state::EncoderState;
 use crate::evs::rom::PITCH_INTER4_2;
-use crate::itu::basic_ops::{add, l_mac, l_msu, l_mult, l_negate, l_shl, round_word, sub};
+use crate::itu::basic_ops::{add, l_add, l_mac, l_msu, l_mult, l_negate, l_shl, round_word, sub};
 use crate::CodecError;
 
 /// `encod_gen_voic_fx`: encode a generic, voiced or inactive (AVQ) frame of `l_frame` samples.
@@ -37,11 +36,12 @@ use crate::CodecError;
 /// (`exc_at` the index of `exc_fx[0]`, the history before it being read), `pitch_buf`,
 /// `voice_factors` and `bwe_exc` (`bwe_exc_at` likewise) the outputs.
 /// `exc` also holds the one sample after the frame (the reference's `L_EXC` buffer is one longer), which the last subframe's `pred_lt4` writes and the LP filter reads. The reference's `mem`
-/// argument is always the encoder's own `LPDmem`, used through `st`. The reference's `unbits`
-/// argument is only the counter of `transf_cdbk_enc_fx` (see above).
+/// argument is always the encoder's own `LPDmem`, used through `st`. `exc2` is the enhanced
+/// excitation (written above 24.4 kbit/s), `unbits` the unused bits `transf_cdbk_enc_fx` carries
+/// from one subframe to the next.
 ///
 /// # Errors
-/// [`CodecError::Unsupported`] for a core bit rate above 24.4 kbit/s (see the module).
+/// None at present; the `Result` is kept for the callers' signature.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn encod_gen_voic(
     st: &mut EncoderState,
@@ -59,19 +59,15 @@ pub fn encod_gen_voic(
     syn: &mut [i16],
     exc: &mut [i16],
     exc_at: usize,
+    exc2: &mut [i16],
     pitch_buf: &mut [i16],
     voice_factors: &mut [i16],
     bwe_exc: &mut [i16],
     bwe_exc_at: usize,
+    unbits: &mut i16,
     shift: i16,
     q_new: i16,
 ) -> Result<(), CodecError> {
-    if st.core_brate > i32::from(ACELP_24K40) {
-        return Err(CodecError::Unsupported(
-            "encod_gen_voic_fx above 24.4 kbit/s needs transf_cdbk_enc_fx and gain_enc_SQ_fx, which are not ported",
-        ));
-    }
-
     let mut xn = [0i16; L_SUBFR as usize];
     let mut xn2 = [0i16; L_SUBFR as usize];
     let mut cn = [0i16; L_SUBFR as usize];
@@ -93,6 +89,8 @@ pub fn encod_gen_voic(
     let mut norm_gain_code: i32 = 0;
     let mut pitch_limit_flag: i16 = 0;
     let mut lp_flag: i16 = 0;
+    let mut gain_pre_q: i16 = 0;
+    let mut code_pre_q = [0i16; L_SUBFR as usize];
 
     let (mut t0_max, mut t0_min) = if sub(l_frame, L_FRAME) == 0 {
         (PIT_MAX, PIT_MIN)
@@ -106,6 +104,18 @@ pub fn encod_gen_voic(
     let mut p_aw = 0usize;
     let mut p_aq = 0usize;
     let mut pt_pitch = 0usize;
+
+    // set and write harmonicity flag
+    let mut harm_flag_acelp: i16 = 0;
+    if st.core_brate > i32::from(ACELP_24K40)
+        && st.core_brate <= i32::from(ACELP_32K)
+        && sub(coder_type, GENERIC) == 0
+    {
+        if sub(st.last_harm_flag_acelp, 2) > 0 {
+            harm_flag_acelp = 1;
+        }
+        push_indice(st, IND_HARM_FLAG_ACELP, harm_flag_acelp as u16, 1);
+    }
 
     // ACELP subframe loop
     let mut i_subfr: i16 = 0;
@@ -216,6 +226,40 @@ pub fn encod_gen_voic(
         st.lowrate_pitch_gain =
             round_word(l_mac(l_mult(29491, st.lowrate_pitch_gain), 6554, gain_pit));
 
+        // Transform domain contribution encoding - active frames
+        if core_brate > i32::from(ACELP_24K40) && sub(coder_type, INACTIVE) != 0 {
+            let extl = st.extl;
+            transf_cdbk_enc_with_state_memories(
+                st,
+                core_brate,
+                extl,
+                coder_type,
+                harm_flag_acelp,
+                i_subfr,
+                -1,
+                &mut cn,
+                exc,
+                exc_at,
+                &aq[p_aq..],
+                &aw[p_aw..],
+                &h1,
+                &mut xn,
+                &mut xn2,
+                &y1,
+                &y2,
+                es_pred,
+                &mut gain_pit,
+                gain_code,
+                &mut g_corr,
+                clip_gain,
+                &mut gain_pre_q,
+                &mut code_pre_q,
+                unbits,
+                q_new,
+                shift,
+            );
+        }
+
         // Innovation encoding
         let last_l_frame = st.last_l_frame;
         let bwidth = st.bwidth;
@@ -266,8 +310,27 @@ pub fn encod_gen_voic(
                 &mut gp_mem,
                 clip_gain,
             );
+        } else if core_brate > i32::from(ACELP_32K) {
+            gain_enc_sq(
+                st,
+                core_brate,
+                coder_type,
+                i_subfr,
+                -1,
+                &xn,
+                &y1,
+                &y2,
+                &code,
+                es_pred,
+                &mut gain_pit,
+                &mut gain_code,
+                &mut gain_inov,
+                &mut norm_gain_code,
+                &g_corr,
+                clip_gain,
+                shift_wsp,
+            );
         } else {
-            // core_brate <= ACELP_24k40 here (see the module)
             gain_enc_mless(
                 st,
                 core_brate,
@@ -301,6 +364,40 @@ pub fn encod_gen_voic(
         st.lp_dmem.tilt_code =
             est_tilt2(&exc[at..], gain_pit, &code, l_gcode, &mut voice_fac, shift);
 
+        // Transform domain contribution encoding - inactive frames
+        if core_brate > i32::from(ACELP_24K40) && sub(coder_type, INACTIVE) == 0 {
+            let extl = st.extl;
+            transf_cdbk_enc_with_state_memories(
+                st,
+                core_brate,
+                extl,
+                coder_type,
+                0,
+                i_subfr,
+                -1,
+                &mut cn,
+                exc,
+                exc_at,
+                &aq[p_aq..],
+                &aw[p_aw..],
+                &h1,
+                &mut xn,
+                &mut xn2,
+                &y1,
+                &y2,
+                es_pred,
+                &mut gain_pit,
+                gain_code,
+                &mut g_corr,
+                clip_gain,
+                &mut gain_pre_q,
+                &mut code_pre_q,
+                unbits,
+                q_new,
+                shift,
+            );
+        }
+
         // Update memory of the weighting filter:
         // mem_w0 = xn[L_SUBFR-1] - (gain_pit*y1[L_SUBFR-1]) - (gain_code*y2[L_SUBFR-1])
         let last = L_SUBFR as usize - 1;
@@ -312,14 +409,34 @@ pub fn encod_gen_voic(
         l_tmp = l_shl(l_tmp, sub(1, shift));
         st.lp_dmem.mem_w0 = round_word(l_tmp); // Q_new-1
 
-        // Construct adaptive part of the excitation; the non-enhanced excitation is saved for
-        // FEC_exc. code in Q9, gain_pit in Q14
-        for i in 0..L_SUBFR as usize {
-            let mut l_tmp = l_mult(gcode16, code[i]);
-            l_tmp = l_shl(l_tmp, 5);
-            l_tmp = l_mac(l_tmp, exc[at + i], gain_pit);
-            l_tmp = l_shl(l_tmp, 1); // saturation can occur here
-            exc[at + i] = round_word(l_tmp);
+        if core_brate > i32::from(ACELP_24K40) {
+            let tmp1 = add(16 - (2 + Q_AVQ_OUT_DEC + 1), q_new);
+            for i in 0..L_SUBFR as usize {
+                // Contribution from AVQ layer
+                let mut l_tmp1 = l_mult(gain_pre_q, code_pre_q[i]); // Q2 + Q6 -> Q9
+                l_tmp1 = l_shl(l_tmp1, tmp1); // Q16 + Q_exc
+
+                // Compute exc2
+                let l_tmp = l_shl(l_mult(gain_pit, exc[at + i]), 1);
+                exc2[subframe + i] = round_word(l_add(l_tmp, l_tmp1));
+
+                // code in Q9, gain_pit in Q14
+                let mut l_tmp = l_mult(gcode16, code[i]);
+                l_tmp = l_shl(l_tmp, 5);
+                l_tmp = l_mac(l_tmp, exc[at + i], gain_pit);
+                l_tmp = l_shl(l_tmp, 1); // saturation can occur here
+                exc[at + i] = round_word(l_add(l_tmp, l_tmp1));
+            }
+        } else {
+            // Construct adaptive part of the excitation; the non-enhanced excitation is saved for
+            // FEC_exc. code in Q9, gain_pit in Q14
+            for i in 0..L_SUBFR as usize {
+                let mut l_tmp = l_mult(gcode16, code[i]);
+                l_tmp = l_shl(l_tmp, 5);
+                l_tmp = l_mac(l_tmp, exc[at + i], gain_pit);
+                l_tmp = l_shl(l_tmp, 1); // saturation can occur here
+                exc[at + i] = round_word(l_tmp);
+            }
         }
 
         // Prepare TBE excitation
@@ -332,8 +449,8 @@ pub fn encod_gen_voic(
             voice_fac,
             &mut voice_factors[subframe / L_SUBFR as usize],
             &mut bwe_exc[bwe_exc_at..],
-            0,
-            &[0i16; L_SUBFR as usize],
+            gain_pre_q,
+            &code_pre_q,
             q_new,
             t0,
             t0_frac,

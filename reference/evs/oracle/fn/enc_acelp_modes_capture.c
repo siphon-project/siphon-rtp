@@ -127,6 +127,7 @@ void __wrap_encod_gen_voic_fx(Encoder_State_fx *st_fx, LPD_state *mem, const Wor
         put1("sharp", sharpFlag_fx);
         put1("coder_type", coder_type_fx);
         put1("es_pred", Es_pred_fx);
+        put1("unbits", *unbits_fx);
         rd_dump_EncoderState(" in.", st_fx);
         BEFORE_END
         EMIT_BEFORE
@@ -135,6 +136,8 @@ void __wrap_encod_gen_voic_fx(Encoder_State_fx *st_fx, LPD_state *mem, const Wor
     if (record) {
         arrow();
         put_frame_outputs(st_fx, syn_fx, exc_fx, bwe_exc_fx, pitch_buf_fx, voice_factors_fx);
+        put16("exc2", exc2_fx, st_fx->L_frame_fx);
+        put1("unbits", *unbits_fx);
         rd_record_cldfb(st_fx);
         rd_dump_EncoderState(" st.", st_fx);
         end_line();
@@ -183,6 +186,7 @@ Word16 __wrap_encod_tran_fx(Encoder_State_fx *st_fx, LPD_state *mem, const Word1
         put1("coder_type", coder_type);
         put1("es_pred", Es_pred_fx);
         put1("attack", gsc_attack_flag);
+        put1("unbits", *unbits);
         rd_dump_EncoderState(" in.", st_fx);
         BEFORE_END
         EMIT_BEFORE
@@ -192,6 +196,7 @@ Word16 __wrap_encod_tran_fx(Encoder_State_fx *st_fx, LPD_state *mem, const Word1
         arrow();
         put_frame_outputs(st_fx, syn_fx, exc_fx, bwe_exc_fx, pitch_buf_fx, voice_factors);
         put16("exc2", exc2_fx, st_fx->L_frame_fx);
+        put1("unbits", *unbits);
         put1("ret", ret);
         rd_record_cldfb(st_fx);
         rd_dump_EncoderState(" st.", st_fx);
