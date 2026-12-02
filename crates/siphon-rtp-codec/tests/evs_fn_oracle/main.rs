@@ -80,6 +80,7 @@ mod enc_state_dump;
 mod enc_tbe;
 mod enc_tbe_leaves;
 mod enc_tcx;
+mod enc_tcx2;
 mod enc_tcx_arith;
 mod enc_tcx_com;
 mod enc_tcx_utils;

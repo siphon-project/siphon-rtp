@@ -31,6 +31,8 @@ use crate::CodecError;
 /// What the TCX run of a frame needs from the analysis and the LPC quantisation: the
 /// reference's locals of `core_encode_twodiv` that both TCX branches read.
 pub struct TwodivFrame<'a> {
+    /// `lsf_q`: the quantised LSFs of the frame end
+    pub lsf_q: &'a [i16],
     /// `lsp_q`: the quantised LSPs of the frame end
     pub lsp_q: &'a [i16],
     /// `lspmid_q`: the quantised LSPs of the middle of the frame
@@ -49,6 +51,13 @@ pub struct TwodivFrame<'a> {
     pub q_new: i16,
     /// `*shift`
     pub shift: i16,
+}
+
+/// `Update lsp/lsf memory` of `core_encode_twodiv`, after the TCX run and before the parameters
+/// are written.
+pub fn core_encode_twodiv_update_lsp_memory(st: &mut EncoderState, frame: &TwodivFrame<'_>) {
+    st.lsf_old.copy_from_slice(&frame.lsf_q[..M as usize]);
+    st.lsp_old.copy_from_slice(&frame.lsp_q[..M as usize]);
 }
 
 /// `Run Two TCX10` of `core_encode_twodiv`: shape both windows' spectra, give each half of the
@@ -368,6 +377,7 @@ pub fn core_encode_twodiv(
     }
 
     let frame = TwodivFrame {
+        lsf_q: &lsf_q,
         lsp_q: &lsp_q,
         lspmid_q: &lspmid_q,
         nbits_lpc: &nbits_lpc,
@@ -392,9 +402,7 @@ pub fn core_encode_twodiv(
             &mut hm_cfg,
         )?;
 
-        // Update lsp/lsf memory
-        st.lsf_old = lsf_q;
-        st.lsp_old = lsp_q;
+        core_encode_twodiv_update_lsp_memory(st, &frame);
 
         // Generate Bitstream
         enc_prm(
@@ -420,9 +428,7 @@ pub fn core_encode_twodiv(
             &mut hm_cfg,
         )?;
 
-        // Update lsp/lsf memory
-        st.lsf_old = lsf_q;
-        st.lsp_old = lsp_q;
+        core_encode_twodiv_update_lsp_memory(st, &frame);
 
         // Generate Bitstream
         enc_prm(

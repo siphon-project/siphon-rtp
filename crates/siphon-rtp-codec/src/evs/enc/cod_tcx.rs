@@ -785,7 +785,13 @@ pub fn coder_tcx_post(st: &mut EncoderState, a: &[i16], ai: &[i16], q_new: i16, 
 
     // Memory update
     // Update LPDmem (Txnq,syn,syn_pe,old_exc,wsyn,Ai,Aq)
-    let wsig_last = st.buf_wspeech_enc[st.wspeech_enc + l_frame - 1];
+    // (only the rates below TCX-only read the target weighted signal, whose buffer is not even
+    // as long as the frame at the TCX-only rates of the widest bandwidths)
+    let wsig_last = if st.tcxonly == 0 {
+        st.buf_wspeech_enc[st.wspeech_enc + l_frame - 1]
+    } else {
+        0
+    };
     let (l_frame_fx, preemph) = (st.l_frame, st.tcx_cfg.preemph_fac);
     tcx_encoder_memory_update(
         wsig_last, &xn_buf, l_frame_fx, ai, a, preemph, st, q_new, shift,
