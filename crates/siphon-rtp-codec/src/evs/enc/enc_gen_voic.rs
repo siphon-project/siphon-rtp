@@ -9,8 +9,9 @@
 //! 32 kbit/s rates and the `exc2` of the pre-quantiser are not part of this port either).
 
 use crate::evs::cnst::{
-    ACELP_24K40, ACELP_8K00, IND_LP_FILT_SELECT, IND_UNUSED, INACTIVE, L_FRAME, L_INTERPOL2, L_SUBFR, M, MODE1, NB_SUBFR, NORMAL_OPERATION, PIT16K_MAX,
-    PIT16K_MIN, PIT_MAX, PIT_MIN, PIT_UP_SAMP,
+    ACELP_24K40, ACELP_8K00, INACTIVE, IND_LP_FILT_SELECT, IND_UNUSED, L_FRAME, L_INTERPOL2,
+    L_SUBFR, M, MODE1, NB_SUBFR, NORMAL_OPERATION, PIT16K_MAX, PIT16K_MIN, PIT_MAX, PIT_MIN,
+    PIT_UP_SAMP,
 };
 use crate::evs::com::bitstream::push_indice;
 use crate::evs::com::est_tilt::est_tilt2;
@@ -155,7 +156,9 @@ pub fn encod_gen_voic(
             &xn,
         );
 
-        tbe_celp_exc(l_frame, i_subfr, t0, t0_frac, &mut error, bwe_exc, bwe_exc_at);
+        tbe_celp_exc(
+            l_frame, i_subfr, t0, t0_frac, &mut error, bwe_exc, bwe_exc_at,
+        );
 
         // Find adaptive exitation
         pred_lt4(
@@ -209,11 +212,8 @@ pub fn encod_gen_voic(
         }
 
         // lowrate_pitchGain = 0.9 * lowrate_pitchGain + 0.1 * gain_pit (Q14*Q16(0.1) + Q15 -> Q15)
-        st.lowrate_pitch_gain = round_word(l_mac(
-            l_mult(29491, st.lowrate_pitch_gain),
-            6554,
-            gain_pit,
-        ));
+        st.lowrate_pitch_gain =
+            round_word(l_mac(l_mult(29491, st.lowrate_pitch_gain), 6554, gain_pit));
 
         // Innovation encoding
         let last_l_frame = st.last_l_frame;
@@ -297,7 +297,8 @@ pub fn encod_gen_voic(
 
         let l_gcode = l_shl(gain_code, q_new); // scaled gain_code with Qnew -> Q16
         let gcode16 = round_word(l_gcode);
-        st.lp_dmem.tilt_code = est_tilt2(&exc[at..], gain_pit, &code, l_gcode, &mut voice_fac, shift);
+        st.lp_dmem.tilt_code =
+            est_tilt2(&exc[at..], gain_pit, &code, l_gcode, &mut voice_fac, shift);
 
         // Update memory of the weighting filter:
         // mem_w0 = xn[L_SUBFR-1] - (gain_pit*y1[L_SUBFR-1]) - (gain_code*y2[L_SUBFR-1])

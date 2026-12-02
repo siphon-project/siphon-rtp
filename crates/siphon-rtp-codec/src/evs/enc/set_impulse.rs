@@ -7,8 +7,8 @@ use crate::evs::com::math_op::i_mult2;
 use crate::evs::com::tools::{dot_product, set16};
 use crate::evs::rom::GLOTTAL_CDBK_FX;
 use crate::itu::basic_ops::{
-    abs_s, add, div_s, extract_h, extract_l, l_deposit_h, l_deposit_l, l_mac, l_mult, l_shl,
-    l_shr, mult_r, norm_l, norm_s, round_word, shl, shr, sub,
+    abs_s, add, div_s, extract_h, extract_l, l_deposit_h, l_deposit_l, l_mac, l_mult, l_shl, l_shr,
+    mult_r, norm_l, norm_s, round_word, shl, shr, sub,
 };
 use crate::itu::stl2009::{l_mac0, mac_r};
 
@@ -107,8 +107,8 @@ pub fn set_impulse(
 
         if sub(end1, start2) >= 0 {
             let mut l_rr = l_mult(gh[0], gh[0]);
-            for j in 1..=L_IMPULSE2 as usize {
-                l_rr = l_mac(l_rr, gh[j], gh[j]);
+            for &value in &gh[1..=L_IMPULSE2 as usize] {
+                l_rr = l_mac(l_rr, value, value);
             }
             rr[subframe - 1] = l_rr;
             let mut i = L_SUBFR - 2;

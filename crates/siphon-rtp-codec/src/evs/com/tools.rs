@@ -8,8 +8,8 @@
 //! overlapping buffers (it picks the copy direction from the pointer order, i.e. a `memmove`).
 
 use crate::evs::basop::{l_extract_lc, madd_32_16, msub_32_16, mult_32_16};
-use crate::evs::cnst::{L_FILT_MAX, L_FRAME16K, L_FRAME32K, L_SUBFR};
-use crate::evs::com::math_op::isqrt_lc;
+use crate::evs::cnst::{L_FILT_MAX, L_FRAME16K, L_FRAME32K, L_SUBFR, MAX_32};
+use crate::evs::com::math_op::{i_mult2, isqrt_lc};
 use crate::evs::rom::{A_HP400_FX, B_HP400_FX};
 use crate::itu::basic_ops::{
     abs_s, add, div_s, extract_h, extract_l, l_abs, l_add, l_deposit_h, l_deposit_l, l_mac, l_msu,
@@ -1032,6 +1032,45 @@ pub fn usquant(x: i16, xq: &mut i16, qlow: i16, delta: i16, cbsize: i16) -> i16 
     l_tmp = l_deposit_l(qlow);
     l_tmp = l_mac(l_tmp, idx, delta);
     *xq = round_word(l_shl(l_tmp, 16));
+    idx
+}
+
+/// `vquant_fx`: nearest-neighbour search of `x` (`dim` values; the mean `x_mean` is subtracted
+/// first when given) in the codebook `cb` of `cbsize` vectors. Returns the index of the winning
+/// vector and, as every call of the reference passes the same buffer as `x` and `xq`, writes the
+/// quantised vector (plus the mean) back over `x`.
+pub fn vquant(x: &mut [i16], x_mean: Option<&[i16]>, cb: &[i16], dim: i16, cbsize: i16) -> i16 {
+    let dim = dim.max(0) as usize;
+    let mut idx: i16 = 0;
+    let mut l_mindist = MAX_32;
+
+    if let Some(mean) = x_mean {
+        for (value, &mean) in x[..dim].iter_mut().zip(mean) {
+            *value = sub(*value, mean);
+        }
+    }
+
+    let mut j = 0usize;
+    for c in 0..cbsize {
+        let mut l_dist = 0;
+        for &value in &x[..dim] {
+            let tmp = sub(value, cb[j]); // Qx
+            j += 1;
+            l_dist = l_mac0(l_dist, tmp, tmp);
+        }
+        if l_sub(l_dist, l_mindist) < 0 {
+            idx = c;
+        }
+        l_mindist = l_mindist.min(l_dist);
+    }
+
+    let j = i_mult2(idx, dim as i16) as usize;
+    x[..dim].copy_from_slice(&cb[j..j + dim]);
+    if let Some(mean) = x_mean {
+        for (value, &mean) in x[..dim].iter_mut().zip(mean) {
+            *value = add(*value, mean);
+        }
+    }
     idx
 }
 

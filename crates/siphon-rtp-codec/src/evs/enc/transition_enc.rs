@@ -2,6 +2,7 @@
 //! (TS 26.445 §5.2.3.1.3): the subframe in which the first glottal impulse lies, the glottal
 //! codebook contribution of that subframe and the pitch search of the other subframes.
 
+use crate::evs::basop::mult_32_16;
 use crate::evs::cnst::{
     IND_LP_FILT_SELECT, IND_PITCH, IND_TC_IMP_GAIN, IND_TC_IMP_POS, IND_TC_IMP_SHAPE,
     IND_TC_IMP_SIGN, L_EXC_MEM, L_FRAME, L_FRAME16K, L_INTERPOL2, L_SUBFR, MODE1, NORMAL_OPERATION,
@@ -19,9 +20,7 @@ use crate::evs::com::swb_tbe_com::{interp_code_4over2, interp_code_5over2, tbe_c
 use crate::evs::com::tools::{conv, emaximum, root_a, root_a_over_b, set16};
 use crate::evs::enc::gp_clip::gp_clip;
 use crate::evs::enc::lp_exc_e::{corr_xy1, lp_filt_exc_enc};
-use crate::evs::enc::pit_enc::{
-    abs_pit_enc, delta_pit_enc, pit16k_q_enc, pit_q_enc, pitch_fr4,
-};
+use crate::evs::enc::pit_enc::{abs_pit_enc, delta_pit_enc, pit16k_q_enc, pit_q_enc, pitch_fr4};
 use crate::evs::enc::set_impulse::set_impulse;
 use crate::evs::enc::state::EncoderState;
 use crate::evs::enc::updt_tar::updt_tar;
@@ -29,11 +28,9 @@ use crate::evs::rom::{
     ACB_BITS_16KHZ_TBL, ACB_BITS_TBL, INTER4_2_FX, PITCH_INTER4_2, TBL_GAIN_TRANS_TC_FX,
 };
 use crate::itu::basic_ops::{
-    abs_s, add, extract_h, l_abs, l_mult, l_shl, l_sub, mult_r, round_word, shl, shr,
-    sub,
+    abs_s, add, extract_h, l_abs, l_mult, l_shl, l_sub, mult_r, round_word, shl, shr, sub,
 };
 use crate::itu::stl2009::l_mac0;
-use crate::evs::basop::mult_32_16;
 
 /// `x * HIBND_ACB_L_FAC` with the reference's `HIBND_ACB_L_FAC` = `5/2` written out as the C does
 /// (`x*5/2`, in `int`).
@@ -177,14 +174,8 @@ pub fn transition_enc(
                 mult_top = 2;
             }
         }
-        (*io.t0_min, *io.t0_max) = limit_t0(
-            l_frame,
-            8,
-            0,
-            limit_flag,
-            mult_top.wrapping_mul(t_op[1]),
-            0,
-        );
+        (*io.t0_min, *io.t0_max) =
+            limit_t0(l_frame, 8, 0, limit_flag, mult_top.wrapping_mul(t_op[1]), 0);
     }
 
     if sub(*io.tc_subfr, i_subfr) > 0 {
@@ -246,8 +237,8 @@ impl Transition<'_> {
                 let len = add(shr(t_op[0], 1), 2);
                 let position_tmp = emaximum(q_new, res, len, &mut temp2);
                 let mut l_sum = crate::itu::basic_ops::l_mac(1, res[0], res[0]);
-                for i in 1..len as usize {
-                    l_sum = l_mac0(l_sum, res[i], res[i]);
+                for &value in &res[1..len as usize] {
+                    l_sum = l_mac0(l_sum, value, value);
                 }
                 let mut aver = l_sum; // Q = 2*Q_new
                 aver = root_a_over_b(
@@ -371,7 +362,14 @@ impl Transition<'_> {
     }
 
     /// The closed-loop pitch search of the subframe, from the subframe's excitation.
-    fn search_pitch(&mut self, pit_flag: i16, limit_flag: i16, t0_fr2: i16, t0_fr1: i16, l_frame: i16) {
+    fn search_pitch(
+        &mut self,
+        pit_flag: i16,
+        limit_flag: i16,
+        t0_fr2: i16,
+        t0_fr1: i16,
+        l_frame: i16,
+    ) {
         let at = self.exc_subframe();
         *self.t0 = pitch_fr4(
             self.exc,
@@ -451,7 +449,12 @@ impl Transition<'_> {
         // get number of bits for pitch encoding
         let n_bits = at(
             &ACB_BITS_TBL,
-            bit_alloc_idx(core_brate, TRANSITION, i_subfr, tc_subfr2idx(*self.tc_subfr)),
+            bit_alloc_idx(
+                core_brate,
+                TRANSITION,
+                i_subfr,
+                tc_subfr2idx(*self.tc_subfr),
+            ),
         );
 
         // Find adaptive part of excitation, encode pitch period
@@ -880,19 +883,8 @@ fn tc_enc(
             );
         } else if sub(n_bits, 6) == 0 {
             *t0 = pitch_fr4(
-                exc,
-                subframe,
-                xn,
-                h1,
-                *t0_min,
-                *t0_max,
-                t0_frac,
-                0,
-                0,
-                PIT16K_MIN,
-                L_SUBFR,
-                L_FRAME16K,
-                L_SUBFR,
+                exc, subframe, xn, h1, *t0_min, *t0_max, t0_frac, 0, 0, PIT16K_MIN, L_SUBFR,
+                L_FRAME16K, L_SUBFR,
             );
             if *t0 > L_SUBFR {
                 *t0 = L_SUBFR;
@@ -987,7 +979,7 @@ fn tc_enc(
 /// `gain_trans_enc_fx`: quantise the transition gain `gain_trans32` (Q7) of the glottal impulses
 /// with the scalar quantiser `TBL_GAIN_TRANS_TC_FX` and gain the glottal codebook contribution
 /// `exc` (Q13 on entry, Q`q_new` times the gain on exit) with it.
-fn gain_trans_enc(
+pub fn gain_trans_enc(
     gain_trans32: i32,
     exc: &mut [i16],
     quant_index: &mut i16,

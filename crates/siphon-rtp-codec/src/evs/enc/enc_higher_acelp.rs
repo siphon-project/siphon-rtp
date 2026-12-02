@@ -9,8 +9,8 @@ use crate::evs::basop::{l_extract_lc, mult_32_16};
 use crate::evs::com::log2::log2_norm_lc;
 use crate::evs::com::math_op::pow2;
 use crate::itu::basic_ops::{
-    div_s, extract_l, l_add, l_deposit_h, l_mult, l_shl, l_shr, norm_l, norm_s, round_word,
-    shl, shr, sub,
+    div_s, extract_l, l_add, l_deposit_h, l_mult, l_shl, l_shr, norm_l, norm_s, round_word, shl,
+    shr, sub,
 };
 use crate::itu::oper_32b::mpy_32_16;
 use crate::itu::stl2009::{l_mac0, msu_r};
@@ -48,7 +48,10 @@ pub fn gain_quant(
         let frac = div_s(shl(1, sub(14, exp)), tmp1); // Q(15-exp)
         l_tmp = l_mult(tmp2, frac); // Q(30-exp)
         l_tmp = mult_32_16(l_tmp, sub(levels, 1)); // Q(15-exp)
-        extract_l(l_shr(l_add(l_tmp, i32::from(shr(1 << 14, exp))), sub(15, exp)))
+        extract_l(l_shr(
+            l_add(l_tmp, i32::from(shr(1 << 14, exp))),
+            sub(15, exp),
+        ))
     } else {
         l_tmp = l_mult(tmp2, sub(levels, 1)); // Q15
         extract_l(l_shr(l_add(l_tmp, 1 << 14), 15))

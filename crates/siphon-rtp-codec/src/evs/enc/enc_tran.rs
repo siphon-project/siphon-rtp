@@ -254,7 +254,8 @@ pub fn encod_tran(
 
         let l_gcode = l_shl(gain_code, q_new); // scaled gain_code with Qnew -> Q16
         let gcode16 = round_word(l_gcode);
-        st.lp_dmem.tilt_code = est_tilt2(&exc[at..], gain_pit, &code, l_gcode, &mut voice_fac, shift);
+        st.lp_dmem.tilt_code =
+            est_tilt2(&exc[at..], gain_pit, &code, l_gcode, &mut voice_fac, shift);
 
         // Update memory of the weighting filter
         let last = L_SUBFR as usize - 1;

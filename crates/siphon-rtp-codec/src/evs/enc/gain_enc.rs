@@ -4,9 +4,9 @@
 use crate::evs::basop::{l_extract_lc, mult_32_16};
 use crate::evs::cnst::{
     ACELP_12K65, G_PITCH_MAX_MINUS_MIN_TC192_Q13, G_PITCH_MAX_TC192_Q14, G_PITCH_MIN_TC192_Q14,
-    IND_GAIN, IND_GAIN_CODE, IND_GAIN_PIT, L_FRAME, L_FRAME16K, L_SUBFR, LG10, LG10_G_CODE_MAX_TC192_Q13,
-    LG10_G_CODE_MAX_TC_Q13, LG10_G_CODE_MIN_TC192_Q14, LG10_G_CODE_MIN_TC_Q14, MAX_16, MAX_32,
-    MEAN_ENER, NB_QUA_GAIN7B, N_GAIN_CODE_TC, TRANSITION,
+    IND_GAIN, IND_GAIN_CODE, IND_GAIN_PIT, LG10, LG10_G_CODE_MAX_TC192_Q13, LG10_G_CODE_MAX_TC_Q13,
+    LG10_G_CODE_MIN_TC192_Q14, LG10_G_CODE_MIN_TC_Q14, L_FRAME, L_FRAME16K, L_SUBFR, MAX_16,
+    MAX_32, MEAN_ENER, NB_QUA_GAIN7B, N_GAIN_CODE_TC, TRANSITION,
 };
 use crate::evs::com::bitstream::{
     bit_alloc_idx, bit_alloc_idx_16khz, push_indice, tc_subfr2idx, tc_subfr2idx_16khz,
@@ -21,13 +21,12 @@ use crate::evs::rom::{
     ES_PRED_QUA_4B_NO_LTP_FX, ES_PRED_QUA_5B_FX, GAIN_BITS_16KHZ_TBL, GAIN_BITS_TBL,
     GAIN_QUA_MLESS_5B_FX, GAIN_QUA_MLESS_6B_FX, GAIN_QUA_MLESS_7B_FX, GP_GAMMA_1SFR_6B_FX,
     GP_GAMMA_1SFR_7B_FX, GP_GAMMA_1SFR_8B_FX, GP_GAMMA_2SFR_6B_FX, GP_GAMMA_2SFR_7B_FX,
-    GP_GAMMA_3SFR_6B_FX, GP_GAMMA_4SFR_6B_FX, POW2, POW2_FX, PRED_GAIN_FX, T_QUA_GAIN6B_FX,
-    T_QUA_GAIN7B_FX, TBL_GAIN_CODE_TC_FX, TBL_GAIN_CODE_TC_QUANT_MEAN,
+    GP_GAMMA_3SFR_6B_FX, GP_GAMMA_4SFR_6B_FX, POW2, POW2_FX, PRED_GAIN_FX, TBL_GAIN_CODE_TC_FX,
+    TBL_GAIN_CODE_TC_QUANT_MEAN, T_QUA_GAIN6B_FX, T_QUA_GAIN7B_FX,
 };
 use crate::itu::basic_ops::{
-    abs_s, add, div_s, extract_h, extract_l, l_add, l_deposit_h, l_deposit_l, l_mac, l_msu,
-    l_mult, l_negate, l_shl, l_shr, l_sub, mult_r, negate, norm_l, norm_s, round_word, shl, shr,
-    sub,
+    abs_s, add, div_s, extract_h, extract_l, l_add, l_deposit_h, l_deposit_l, l_mac, l_msu, l_mult,
+    l_negate, l_shl, l_shr, l_sub, mult_r, negate, norm_l, norm_s, round_word, shl, shr, sub,
 };
 use crate::itu::oper_32b::{l_extract, mpy_32_16};
 use crate::itu::stl2009::l_mac0;
@@ -305,7 +304,12 @@ fn gain_bits(core_brate: i32, l_frame: i16, coder_type: i16, i_subfr: i16, tc_su
         // L_frame == L_FRAME16k
         at(
             &GAIN_BITS_16KHZ_TBL,
-            bit_alloc_idx_16khz(core_brate, coder_type, i_subfr, tc_subfr2idx_16khz(tc_subfr)),
+            bit_alloc_idx_16khz(
+                core_brate,
+                coder_type,
+                i_subfr,
+                tc_subfr2idx_16khz(tc_subfr),
+            ),
         )
     }
 }
@@ -327,7 +331,11 @@ pub fn es_pred_enc(
     let mut l_mean_ener_code = l_deposit_l(0);
     let q_res = sub(shl(q_new, 1), 3);
 
-    let weight: i16 = if sub(l_frame, L_FRAME) == 0 { 8192 } else { 6554 };
+    let weight: i16 = if sub(l_frame, L_FRAME) == 0 {
+        8192
+    } else {
+        6554
+    };
 
     // calculate the average residual signal energy in four subframes
     let mut i_subfr = 0usize;
@@ -387,12 +395,12 @@ pub fn es_pred_enc(
     *es_pred = qua_table[0];
     let mut tmp16 = abs_s(sub(mean_ener_code16, qua_table[0]));
     *indice = 0;
-    for i in 1..size.min(qua_table.len()) {
-        let tmp16_2 = abs_s(sub(mean_ener_code16, qua_table[i]));
+    for (i, &entry) in qua_table.iter().enumerate().take(size).skip(1) {
+        let tmp16_2 = abs_s(sub(mean_ener_code16, entry));
         if sub(tmp16_2, tmp16) < 0 {
             tmp16 = tmp16_2;
             *indice = i as i16;
-            *es_pred = qua_table[i];
+            *es_pred = entry;
         }
     }
 }
@@ -662,7 +670,7 @@ pub fn gain_enc_mless(
         let exp_div = sub(exp_num, exp_den);
         *gain_code = l_shl(l_div, sub(add(exp, exp_div), 14));
 
-        *gain_pit = (*gain_pit).min(G_PITCH_MAX_TC192_Q14).max(G_PITCH_MIN_TC192_Q14);
+        *gain_pit = (*gain_pit).clamp(G_PITCH_MIN_TC192_Q14, G_PITCH_MAX_TC192_Q14);
 
         let n_bits2 = shr(add(n_bits, 1), 1);
         n_bits = shr(n_bits, 1);
@@ -726,14 +734,7 @@ pub fn gain_enc_mless(
 
         // search for the best quantizer
         let index = find_opt_gain_q(
-            &mut coeff,
-            &exp_coeff,
-            gain_pit,
-            gain_code,
-            gcode0,
-            exp_gcode0,
-            qua_table,
-            size,
+            &mut coeff, &exp_coeff, gain_pit, gain_code, gcode0, exp_gcode0, qua_table, size,
         );
         push_indice(st, IND_GAIN, index as u16, n_bits);
     }
@@ -866,8 +867,8 @@ pub fn gain_enc_tc(
         push_indice(st, IND_GAIN_CODE, index as u16, n_bits);
     } else {
         let mut index = N_GAIN_CODE_TC - 1;
-        for i in 0..(N_GAIN_CODE_TC - 1) as usize {
-            let l_tmp = l_mult(TBL_GAIN_CODE_TC_QUANT_MEAN[i], gcode0); // Q13*Q0 -> Q14
+        for (i, &mean) in TBL_GAIN_CODE_TC_QUANT_MEAN.iter().enumerate() {
+            let l_tmp = l_mult(mean, gcode0); // Q13*Q0 -> Q14
             let l_tmp = l_shl(l_tmp, add(exp_gcode0, 2)); // Q14 -> Q16
             if l_sub(*gain_code, l_tmp) < 0 {
                 index = i as i16;

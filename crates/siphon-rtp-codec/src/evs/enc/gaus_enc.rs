@@ -13,8 +13,8 @@ use crate::evs::enc::gp_clip::init_gp_clip;
 use crate::evs::enc::state::EncoderState;
 use crate::evs::rom::{FCB_BITS_TBL, GAIN_BITS_TBL, GAUS_DICO_FX, INV_DELTA_TAB};
 use crate::itu::basic_ops::{
-    abs_s, add, div_s, extract_h, extract_l, l_abs, l_add, l_deposit_h, l_deposit_l, l_mac, l_msu, l_mult,
-    l_negate, l_shl, l_shr, l_sub, mult, negate, norm_l, norm_s, round_word, shl, shr, sub,
+    abs_s, add, div_s, extract_h, extract_l, l_abs, l_add, l_deposit_h, l_deposit_l, l_mac, l_msu,
+    l_mult, l_negate, l_shl, l_shr, l_sub, mult, negate, norm_l, norm_s, round_word, shl, shr, sub,
 };
 use crate::itu::oper_32b::sad_32;
 
@@ -68,7 +68,19 @@ pub fn gaus_encode(
         &FCB_BITS_TBL,
         bit_alloc_idx(core_brate, UNVOICED, i_subfr, tc_subfr2idx(-1)),
     );
-    gauss2v(st, h1, xn, &dn, code, y2, gain_code, L_SUBFR, shift, q_new, shr(nb_bits, 1));
+    gauss2v(
+        st,
+        h1,
+        xn,
+        &dn,
+        code,
+        y2,
+        gain_code,
+        L_SUBFR,
+        shift,
+        q_new,
+        shr(nb_bits, 1),
+    );
 
     // Encode gaussian gain
     let mut exp_code = 0i16;
@@ -371,7 +383,7 @@ pub fn gauss2v(
 }
 
 /// `cod_2pos_fx`: put the selected codevector positions and signs into the quantisation index.
-fn cod_2pos(ind1: i16, ind2: i16, sign1: i16, sign2: i16, n: i16) -> i16 {
+pub fn cod_2pos(ind1: i16, ind2: i16, sign1: i16, sign2: i16, n: i16) -> i16 {
     let mut s1 = if sign1 > 0 { 0 } else { 1 };
     let s2 = if sign2 > 0 { 0 } else { 1 };
     let (i1, i2);
