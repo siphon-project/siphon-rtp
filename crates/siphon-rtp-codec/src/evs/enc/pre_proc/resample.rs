@@ -105,7 +105,7 @@ pub(super) fn resample_and_update(
 
     // ACELP/TCX20/HQ Switching Decision
     if sub(st.codec_mode, MODE2) == 0 {
-        mode2_switching(st)?;
+        mode2_switching(st, frame, w)?;
     }
 
     update_memories(st, frame, w, sr_core_tmp, l_frame_tmp, inp_16k_at);

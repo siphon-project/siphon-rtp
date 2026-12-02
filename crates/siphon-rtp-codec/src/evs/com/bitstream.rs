@@ -826,18 +826,54 @@ pub fn push_indice(st: &mut EncoderState, id: i16, value: u16, nb_bits: i16) {
     st.nb_bits_tot = add(st.nb_bits_tot, nb_bits);
 }
 
+/// The three fields of the encoder state `push_next_indice_fx` touches, borrowed separately so a
+/// caller can hold another field of the state (the IGF encoder handle) at the same time.
+#[derive(Debug)]
+pub struct IndiceSink<'a> {
+    /// `ind_list_fx`
+    pub ind_list: &'a mut [Indice],
+    /// `next_ind_fx`
+    pub next_ind: &'a mut i16,
+    /// `nb_bits_tot_fx`
+    pub nb_bits_tot: &'a mut i16,
+}
+
+impl<'a> IndiceSink<'a> {
+    /// A sink over the list of indices and its two counters.
+    pub fn new(
+        ind_list: &'a mut [Indice],
+        next_ind: &'a mut i16,
+        nb_bits_tot: &'a mut i16,
+    ) -> Self {
+        Self {
+            ind_list,
+            next_ind,
+            nb_bits_tot,
+        }
+    }
+
+    /// `push_next_indice_fx`: store an indice in the next free slot (a slot past the list is
+    /// skipped, as in `slot`).
+    pub fn push_next_indice(&mut self, value: u16, nb_bits: i16) {
+        // store the values in the list
+        if let Some(indice) = usize::try_from(*self.next_ind)
+            .ok()
+            .and_then(|index| self.ind_list.get_mut(index))
+        {
+            indice.value = value;
+            indice.nb_bits = nb_bits;
+        }
+        *self.next_ind = add(*self.next_ind, 1);
+
+        // update the total number of bits already written
+        *self.nb_bits_tot = add(*self.nb_bits_tot, nb_bits);
+    }
+}
+
 /// `push_next_indice_fx`: store an indice in the next free slot.
 pub fn push_next_indice(st: &mut EncoderState, value: u16, nb_bits: i16) {
-    // store the values in the list
-    let next = st.next_ind;
-    if let Some(indice) = slot(st, next) {
-        indice.value = value;
-        indice.nb_bits = nb_bits;
-    }
-    st.next_ind = add(st.next_ind, 1);
-
-    // update the total number of bits already written
-    st.nb_bits_tot = add(st.nb_bits_tot, nb_bits);
+    IndiceSink::new(&mut st.ind_list, &mut st.next_ind, &mut st.nb_bits_tot)
+        .push_next_indice(value, nb_bits);
 }
 
 /// `push_next_bits_fx`: pack a sequence of single bits (`bits[..nb_bits]`, each 0 or 1) into

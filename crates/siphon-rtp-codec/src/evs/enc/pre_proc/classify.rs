@@ -3,7 +3,7 @@
 //! selection and the flags set from them.
 
 use super::mode2::mode2_core_switch;
-use super::{is_mode1, unported, unported_value, PreProcFrame, Work, BRATE_24K40, INP_MEM};
+use super::{is_mode1, unported, PreProcFrame, Work, BRATE_24K40, INP_MEM};
 use crate::evs::cnst::{
     ACELP_13K20, ACELP_16K40, ACELP_32K, ACELP_48K, ACELP_9K60, ACELP_LOOK_NS, AUDIO,
     AUDIO_COUNTER_MAX, AUDIO_COUNTER_STEP, CNA_MAX_BRATE, FB, FD_CNG,
@@ -15,7 +15,8 @@ use crate::evs::cnst::{
 use crate::evs::com::basop_util::imult1616;
 use crate::evs::enc::decision_matrix_enc::decision_matrix_enc;
 use crate::evs::enc::long_enr::long_enr;
-use crate::evs::enc::mdct_selector::mdct_selector_reset;
+use crate::evs::enc::mdct_classifier::mdct_classifier;
+use crate::evs::enc::mdct_selector::{mdct_selector, mdct_selector_reset};
 use crate::evs::enc::sig_clas::signal_clas;
 use crate::evs::enc::speech_music_classif::speech_music_classif;
 use crate::evs::enc::state::EncoderState;
@@ -262,11 +263,25 @@ fn technology_selection(
             && l_sub(st.total_brate, 32000) == 0
         {
             // Select MDCT Core
-            st.core =
-                unported_value("mdct_classifier_fx (lib_enc/mdct_classifier_fx.c) is not ported")?;
+            st.core = mdct_classifier(
+                &w.fft_buff,
+                st,
+                frame.vad_flag,
+                &w.ener_buffer,
+                sub(w.ener_buffer_exp, 31),
+            );
         }
         if l_sub(st.total_brate, 13200) == 0 && sub(st.bwidth, FB) != 0 {
-            unported("MDCT_selector (lib_enc/mdct_selector.c) is not ported")?;
+            mdct_selector(
+                st,
+                w.sp_floor,
+                frame.etot,
+                w.cor_map_sum,
+                &frame.voicing,
+                &w.ener_buffer,
+                w.ener_buffer_exp,
+                frame.vad_flag,
+            );
         }
     } else {
         mdct_selector_reset(st);

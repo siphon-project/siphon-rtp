@@ -3,9 +3,8 @@
 //!
 //! Ported: the bit-rate to configuration index map, the grid set-up, `IGFCommonFuncsIGFConfiguration`,
 //! the cumulative-frequency table selection of the SCF arithmetic coder, and the two spectrum
-//! helpers (square spectrum, energy per scale-factor band). `IGFCommonFuncsWriteSerialBit` is the
-//! encoder's bit writer (it calls `push_next_indice_fx` on an encoder state) and no decoder path
-//! reaches it, so it is not part of this port.
+//! helpers (square spectrum, energy per scale-factor band), and `IGFCommonFuncsWriteSerialBit`,
+//! the encoder's bit writer (only the encoder reaches it).
 
 use crate::evs::cnst::{
     IGF_BITRATE_FB_128000, IGF_BITRATE_FB_16400, IGF_BITRATE_FB_24400, IGF_BITRATE_FB_32000,
@@ -16,6 +15,7 @@ use crate::evs::cnst::{
     IGF_MODE_SWB, IGF_MODE_WB, WORD16_BITS,
 };
 use crate::evs::com::basop_util::{get_scale_factor32, imult1616, norm_ll_q31};
+use crate::evs::com::bitstream::IndiceSink;
 use crate::evs::dec::state::{IgfGrid, IgfInfo};
 use crate::evs::rom::{
     CF_OFF_SE01_TAB, CF_OFF_SE02_TAB, CF_OFF_SE10_TAB, CF_OFF_SE11_TAB, CF_SE00_TAB, CF_SE01_TAB,
@@ -388,7 +388,32 @@ pub fn igf_common_funcs_calc_sfb_energy_power_spec(
     sfb_energy_exp: &mut [i16],
 ) {
     let mut flags = StlFlags::default();
+    igf_common_funcs_calc_sfb_energy_power_spec_flags(
+        start_sfb,
+        stop_sfb,
+        swb_offset,
+        power_spectrum,
+        power_spectrum_exp,
+        sfb_energy,
+        sfb_energy_exp,
+        &mut flags,
+    );
+}
 
+/// [`igf_common_funcs_calc_sfb_energy_power_spec`] with the reference's global `Carry` and
+/// `Overflow` as `flags`: the encoder keeps them in its state (`st.stl`), where the next
+/// function that reads `Carry` finds what the last loop left.
+#[allow(clippy::too_many_arguments)] // the reference's interface
+pub fn igf_common_funcs_calc_sfb_energy_power_spec_flags(
+    start_sfb: i16,
+    stop_sfb: i16,
+    swb_offset: &[i16],
+    power_spectrum: Option<&[i32]>,
+    power_spectrum_exp: &i16,
+    sfb_energy: &mut [i32],
+    sfb_energy_exp: &mut [i16],
+    flags: &mut StlFlags,
+) {
     for sfb in start_sfb..stop_sfb {
         sfb_energy[sfb as usize] = l_deposit_l(0);
     }
@@ -401,11 +426,11 @@ pub fn igf_common_funcs_calc_sfb_energy_power_spec(
         let mut l_c = l_deposit_l(0);
         for line in swb_offset[sfb]..swb_offset[sfb + 1] {
             flags.carry = false; // Carry = 0
-            sfb_energy[sfb] = l_add_c(sfb_energy[sfb], power_spectrum[line as usize], &mut flags);
+            sfb_energy[sfb] = l_add_c(sfb_energy[sfb], power_spectrum[line as usize], flags);
             flags.overflow = false; // Overflow = 0
-            l_c = l_mac_ns(l_c, 0, 0, &mut flags);
+            l_c = l_mac_ns(l_c, 0, 0, flags);
         }
-        sfb_energy[sfb] = norm_ll_q31(l_c, sfb_energy[sfb], &mut sfb_energy_exp[sfb], &mut flags);
+        sfb_energy[sfb] = norm_ll_q31(l_c, sfb_energy[sfb], &mut sfb_energy_exp[sfb], flags);
         sfb_energy_exp[sfb] = add(sfb_energy_exp[sfb], *power_spectrum_exp);
     }
 }
@@ -436,6 +461,19 @@ pub fn igf_common_funcs_mdct_square_spec(
         mdct_square_spec[j as usize] = l_mult0(tmp, tmp);
         j = j.wrapping_add(1);
     }
+}
+
+/// `IGFCommonFuncsWriteSerialBit`: write one bit to the list of indices (when there is one: the
+/// reference's `st == NULL` only counts) and advance the bit offset.
+pub fn igf_common_funcs_write_serial_bit(
+    sink: Option<&mut IndiceSink<'_>>,
+    p_bit_offset: &mut i16,
+    bit: i16,
+) {
+    if let Some(sink) = sink {
+        sink.push_next_indice(bit as u16, 1);
+    }
+    *p_bit_offset = add(*p_bit_offset, 1);
 }
 
 /// `IGFCommonFuncsIGFConfiguration`: set the IGF info (the three grids for TCX20, the CELP to TCX

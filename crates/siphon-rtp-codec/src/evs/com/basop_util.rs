@@ -1453,6 +1453,35 @@ pub fn limit_scale16(s: i16) -> i16 {
     s
 }
 
+/// `normalize16`: shift `mantissa` up to full scale and lower `exponent` by the shift.
+#[must_use]
+pub fn normalize16(mantissa: i16, exponent: &mut i16) -> i16 {
+    let tmp = norm_s(mantissa);
+    let mantissa = shl(mantissa, tmp);
+    *exponent = sub(*exponent, tmp);
+    mantissa
+}
+
+/// `divide3216`: signed `x / y` in Q15 for `|x|` below `|y|` scaled by 2^16 (`div_l` of the
+/// magnitudes, negated when the sign of `x` and `y` differ); `0x7fff` for a zero divisor.
+#[must_use]
+pub fn divide3216(x: i32, y: i16) -> i16 {
+    let mut z = 0;
+    if y == 0 {
+        return 0x7fff;
+    }
+    if x != 0 {
+        let num = l_abs(x);
+        let den = abs_s(y);
+        let sign = (extract_h(x) ^ y) & -32768;
+        z = div_l(num, den);
+        if sign != 0 {
+            z = negate(z);
+        }
+    }
+    z
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

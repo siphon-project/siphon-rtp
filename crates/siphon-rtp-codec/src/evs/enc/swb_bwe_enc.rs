@@ -1,5 +1,10 @@
 //! TS 26.442 `lib_enc/swb_bwe_enc_fx.c`: the WB bandwidth extension encoder (`wb_bwe_enc_fx` and
-//! what it calls). The SWB / HQ generic side of the file is first executed by later vectors.
+//! what it calls) and, in `swb`, the SWB / FB BWE encoder (`swb_bwe_enc_fx`). The HQ generic
+//! side of the file is not executed by the encoder at the rates ported so far.
+
+mod swb;
+
+pub use swb::*;
 
 use crate::evs::basop::mult_32_16;
 use crate::evs::cnst::{

@@ -5,7 +5,7 @@
 use super::{unported, PreProcFrame, Work, FRAME, INP_MEM};
 use crate::evs::cnst::{
     ACELP_13K20, ACELP_9K60, GENERIC, L_FRAME, L_LOOK_12K8, L_Q_MEM, MODE2, NB, NOISE_LEVEL_SP0,
-    PREEMPH_FAC, QSCALE, VOICED_CLAS, WORD32_BITS,
+    NSUBBLOCKS, PREEMPH_FAC, QSCALE, VOICED_CLAS, WORD32_BITS,
 };
 use crate::evs::com::cldfb::analysis_cldfb_encoder;
 use crate::evs::com::modif_fs::modify_fs;
@@ -20,8 +20,11 @@ use crate::evs::enc::fd_cng_enc::{
 };
 use crate::evs::enc::nois_est::{noise_est_down, noise_est_pre};
 use crate::evs::enc::scale_enc::{preemph_scaled, scale_mem_pre_proc};
+use crate::evs::enc::setmodeindex::set_mode_index;
 use crate::evs::enc::state::{EncoderState, FdCngEnc};
-use crate::evs::enc::transient_detection::run_transient_detection;
+use crate::evs::enc::transient_detection::{
+    get_tcx_avg_temporal_flatness_measure, run_transient_detection,
+};
 use crate::evs::enc::vad::{dtx_hangover_addition, wb_vad};
 use crate::evs::enc::vad_proc::vad_proc;
 use crate::itu::basic_ops::{add, l_shl, l_shr, l_sub, sub};
@@ -184,8 +187,8 @@ pub(super) fn front_end(
     // Time-domain transient detector
     if st.tcx10_enabled != 0 || st.tcx20_enabled != 0 {
         run_transient_detection(&w.signal_in, input_frame, &mut st.transient_detection);
-        // GetTCXAvgTemporalFlatnessMeasure(NSUBBLOCKS, 0) only feeds core_acelp_tcx20_switching
-        // (MODE2, refused above), so its result is not needed here.
+        w.curr_flatness =
+            get_tcx_avg_temporal_flatness_measure(&st.transient_detection, NSUBBLOCKS, 0);
     }
     Ok(())
 }
@@ -335,7 +338,7 @@ fn noise_and_cng(
 
     // Reconfigure MODE2
     if sub(st.codec_mode, MODE2) == 0 {
-        unported("SetModeIndex (lib_enc/setmodeindex.c) is not ported")?;
+        set_mode_index(st, st.total_brate, st.bwidth, frame.shift);
     }
 
     let no_col = st

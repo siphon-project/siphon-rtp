@@ -10,11 +10,12 @@ use crate::evs::com::basop_util::{idiv1616_u, imult1616};
 use crate::evs::com::lpc_tools::e_lpc_lev_dur;
 use crate::evs::com::syn_filt::e_util_synthesis;
 use crate::evs::rom::types::TcxLtpFilter;
-use crate::evs::rom::TCXLTPFILTERS;
+use crate::evs::rom::{INTER4_2TCX2, INTER6_2TCX2, TCXLTPFILTERS};
 use crate::itu::basic_ops::{
-    add, div_s, l_mac, l_shl, l_shr, l_sub, mult_r, norm_l, norm_s, round_word, shl, shr, sub,
+    add, div_s, l_mac, l_mult, l_shl, l_shr, l_sub, mult_r, negate, norm_l, norm_s, round_word,
+    shl, shr, sub,
 };
-use crate::itu::stl2009::{l_mac0, l_mult0, lshl};
+use crate::itu::stl2009::{l_mac0, l_mult0, lshl, mac_r};
 
 /// `L_FRAME_MAX`.
 const L_FRAME_MAX: usize = 960;
@@ -614,6 +615,42 @@ pub fn tcx_ltp_decode_params(
     }
 
     0
+}
+
+/// `predict_signal`: `l_subfr` samples of the excitation `exc_i` (read from index `exc_at`, the
+/// reference's pointer, back to `exc_at - t0 - 2`) delayed by the fractional lag `t0 + frac /
+/// frac_max`, interpolated with the 4-tap `inter4_2tcx2` / `inter6_2tcx2` windows.
+pub fn predict_signal(
+    exc_i: &[i16],
+    exc_at: usize,
+    exc_o: &mut [i16],
+    t0: i16,
+    frac: i16,
+    frac_max: i16,
+    l_subfr: i16,
+) {
+    let mut x0 = exc_at as isize - isize::from(t0) - 1;
+    let mut frac = negate(frac);
+
+    if frac < 0 {
+        frac = add(frac, frac_max);
+        x0 -= 1;
+    }
+
+    let win: &[i16; 4] = if sub(frac_max, 6) == 0 {
+        &INTER6_2TCX2[frac as usize]
+    } else {
+        &INTER4_2TCX2[frac as usize]
+    };
+
+    for out in exc_o.iter_mut().take(l_subfr.max(0) as usize) {
+        let at = x0 as usize;
+        let mut s = l_mult(win[0], exc_i[at]);
+        s = l_mac(s, win[1], exc_i[at + 1]);
+        s = l_mac(s, win[2], exc_i[at + 2]);
+        *out = mac_r(s, win[3], exc_i[at + 3]);
+        x0 += 1;
+    }
 }
 
 #[cfg(test)]
