@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use dashmap::DashMap;
 use siphon_rtp_datapath::{Datapath, EndpointId};
-use siphon_rtp_dtls::{DtlsCertificate, DtlsEvent, DtlsRole, DtlsSession, Fingerprint};
+use siphon_rtp_dtls::{
+    DtlsCertificate, DtlsEvent, DtlsRole, DtlsSession, Fingerprint, KeyingPolicy,
+};
 use siphon_rtp_srtp::leg::SecureLeg;
 use tokio::task::JoinHandle;
 
@@ -51,6 +53,45 @@ pub(crate) type KeySignal = Arc<tokio::sync::watch::Sender<u64>>;
 /// Announce one key-landed (or leg-gone) event on `signal`.
 pub(crate) fn announce(signal: &KeySignal) {
     signal.send_modify(|events| *events = events.wrapping_add(1));
+}
+
+/// How a data-only leg's handshake ended, which a later "add audio" must know (RFC 5764 §4.2: SRTP
+/// keys come from the handshake's exporter, so audio can join this association only if the handshake
+/// negotiated `use_srtp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssociationKeying {
+    /// The handshake has not completed.
+    Pending,
+    /// It completed and negotiated `use_srtp`: the keys are held.
+    Keyed,
+    /// It completed without `use_srtp` (RFC 5764 §4.1.1 makes it optional): the association carries
+    /// data channels and nothing else, and audio cannot join it.
+    Unkeyed,
+}
+
+/// The shared record of how one leg's handshake ended.
+#[derive(Debug, Default)]
+pub(crate) struct KeyingState(std::sync::atomic::AtomicU8);
+
+impl KeyingState {
+    fn set(&self, keying: AssociationKeying) {
+        self.0.store(
+            match keying {
+                AssociationKeying::Pending => 0,
+                AssociationKeying::Keyed => 1,
+                AssociationKeying::Unkeyed => 2,
+            },
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+
+    pub(crate) fn get(&self) -> AssociationKeying {
+        match self.0.load(std::sync::atomic::Ordering::Acquire) {
+            1 => AssociationKeying::Keyed,
+            2 => AssociationKeying::Unkeyed,
+            _ => AssociationKeying::Pending,
+        }
+    }
 }
 
 /// What to do with the keyed leg once the handshake completes. The two registration paths differ only
@@ -136,6 +177,10 @@ pub(crate) struct DriverPlan<D: Datapath> {
     /// carries the MCPTT floor ([`crate::floor_channel`]). The association then lives for the leg,
     /// not for the last-flight retention window.
     pub(crate) floor_channel: Option<FloorChannelPlan>,
+    /// Set on a **data-only** leg, which may complete its handshake with no SRTP keys
+    /// ([`KeyingPolicy::Optional`]) and records here which way it ended. `None` is a media leg,
+    /// which refuses a handshake that negotiated no `use_srtp`.
+    pub(crate) keying: Option<Arc<KeyingState>>,
 }
 
 /// Spawn the driver for one leg. The handle is stored by the bridge and aborted on retire/teardown,
@@ -158,6 +203,7 @@ async fn run<D: Datapath + Clone + Send + Sync + 'static>(plan: DriverPlan<D>) {
         peer_fingerprint,
         outcome,
         floor_channel,
+        keying,
     } = plan;
 
     // RFC 8445 §12: key the path ICE chose, not the signalled one. Records that arrive before that
@@ -167,14 +213,24 @@ async fn run<D: Datapath + Clone + Send + Sync + 'static>(plan: DriverPlan<D>) {
         return;
     }
 
-    let mut session =
-        match DtlsSession::new(&certificate, role, peer_fingerprint, RETRANSMIT_INTERVAL) {
-            Ok(session) => session,
-            Err(error) => {
-                tracing::warn!(%error, "DTLS session could not be built; media stays dropped");
-                return;
-            }
-        };
+    let policy = if keying.is_some() {
+        KeyingPolicy::Optional
+    } else {
+        KeyingPolicy::Required
+    };
+    let mut session = match DtlsSession::with_keying_policy(
+        &certificate,
+        role,
+        peer_fingerprint,
+        RETRANSMIT_INTERVAL,
+        policy,
+    ) {
+        Ok(session) => session,
+        Err(error) => {
+            tracing::warn!(%error, "DTLS session could not be built; media stays dropped");
+            return;
+        }
+    };
     if let Err(error) = session.start(Instant::now()) {
         tracing::warn!(%error, "DTLS handshake could not be started; media stays dropped");
         return;
@@ -212,7 +268,13 @@ async fn run<D: Datapath + Clone + Send + Sync + 'static>(plan: DriverPlan<D>) {
                 let Ok(record) = record else {
                     return; // the flow was dropped: the leg is gone
                 };
-                if !handle_record(&mut session, &record, &outcome, &mut keyed_at, channel.as_mut()) {
+                if !handle_record(
+                    &mut session,
+                    &record,
+                    (&outcome, keying.as_deref()),
+                    &mut keyed_at,
+                    channel.as_mut(),
+                ) {
                     return;
                 }
             }
@@ -285,7 +347,7 @@ async fn recv_or_pending(
 fn handle_record(
     session: &mut DtlsSession,
     record: &[u8],
-    outcome: &SessionOutcome,
+    (outcome, keying): (&SessionOutcome, Option<&KeyingState>),
     keyed_at: &mut Option<Instant>,
     mut channel: Option<&mut ChannelDriver>,
 ) -> bool {
@@ -309,6 +371,9 @@ fn handle_record(
                     return false;
                 };
                 if outcome.apply(leg) {
+                    if let Some(keying) = keying {
+                        keying.set(AssociationKeying::Keyed);
+                    }
                     *keyed_at = Some(Instant::now());
                     if let Some(channel) = channel.as_deref_mut() {
                         channel.on_keyed(Instant::now());
@@ -336,8 +401,24 @@ fn handle_record(
             // without keys, and a session built with `new` refuses this outcome before it gets
             // here; the arm keeps that refusal if a session were ever built to allow it.
             DtlsEvent::EstablishedUnkeyed => {
-                tracing::warn!("DTLS handshake negotiated no SRTP profile; media stays dropped");
-                return false;
+                // A data-only leg lives on without keys: SCTP needs only the association
+                // (RFC 8261 §5), and audio is refused if it is ever added (RFC 5764 §4.2).
+                let Some(keying) = keying else {
+                    tracing::warn!(
+                        "DTLS handshake negotiated no SRTP profile; media stays dropped"
+                    );
+                    return false;
+                };
+                keying.set(AssociationKeying::Unkeyed);
+                *keyed_at = Some(Instant::now());
+                if let Some(channel) = channel.as_deref_mut() {
+                    channel.on_keyed(Instant::now());
+                }
+                tracing::info!(
+                    target: "siphon_rtp::media",
+                    "dtls-association-unkeyed: the peer negotiated no use_srtp; the association \
+                     carries data channels only and audio cannot be added to it"
+                );
             }
             // `DtlsEvent` is deliberately `#[non_exhaustive]`, so a future variant must not silently
             // change this leg's behaviour. A DTLS-SRTP leg expects `Keyed` and nothing else.

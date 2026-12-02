@@ -41,6 +41,32 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Added
 
+- **Data-only calls: a WebRTC data channel and no audio (RFC 8841).** `answer_local` takes an offer
+  whose only section is `m=application <port> UDP/DTLS/SCTP webrtc-datachannel` and answers it with
+  the engine's own ICE (the lite responder, or the full agent under `--ice-full`), fingerprint, the
+  `a=setup` that completes the offerer's (RFC 8842 §5.3), `a=sctp-port:5000`, `a=max-message-size`
+  and `a=end-of-candidates`, in a bundle of the one mid. The call has no media pipeline: a transport
+  endpoint, its ICE and the DTLS association SCTP rides on, whose channels are the general ones
+  (`data_channel_*`, `send_data_channel`, `open_data_channel`). The handshake may negotiate no
+  `use_srtp` (RFC 5764 §4.1.1): such an association is logged `dtls-association-unkeyed`, and audio
+  can only ever join one that is keyed, since the SRTP keys come from the first handshake's exporter
+  (§4.2). `offer_local` with `transport_protocol: "UDP/DTLS/SCTP"` offers the same section
+  (`actpass`, an `a=tls-id`, `use_srtp` offered) and the peer's `answer` completes it. A `reoffer`
+  with the same credentials and fingerprint changes nothing; new `a=ice-ufrag` / `a=ice-pwd` is an ICE
+  restart answered with fresh local credentials that keeps the association and its channels (RFC 8445
+  §9, RFC 8842 §5.5), under the lite responder and under `--ice-full`; a changed fingerprint or
+  `a=tls-id` is a new association and every channel closes `association_lost`; a later nomination of
+  another pair moves where the association sends. A data-only SDP given to `offer`, `answer`,
+  `conference_join`, `forward_join` or another verb that relays or mixes audio is refused with
+  `data-only-offer-not-relayable`, and a re-offer that adds an `m=audio` with
+  `data-only-audio-add-pending` (adding audio is the next change). The SCTP packet size is bounded so
+  that every DTLS record carrying SCTP stays within about 1200 octets (RFC 8261 §5; it was 1228).
+  `node_info` lists `data_only_calls`. The peer's `a=max-message-size` bounds what the engine sends
+  (RFC 8841 §6.1), a re-offer with `a=sctp-port:0` closes the SCTP association and keeps the DTLS one,
+  an offer without `a=sctp-port` or on a port other than 5000 is refused by name, the answer bundles
+  only what the offer bundled, and a replacement association on an `--ice-full` leg starts from the
+  pair already selected.
+
 - **General WebRTC data channels on a two-party call's DTLS leg.** Any channel whose label is not the
   floor's (`mcptt-floor`, or the profile's `floor_channel_label`, which keeps `rtcp_app` exactly) is
   raised as `data_channel_open {call_id, from_tag, label, stream_id, protocol}`,

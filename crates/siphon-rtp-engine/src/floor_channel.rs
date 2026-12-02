@@ -37,7 +37,8 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use siphon_rtp_dtls::{
-    ChannelCloseReason, DataChannelError, DataChannelEvent, DataChannelHost, DtlsRole, DtlsSession,
+    ChannelCloseReason, DataChannelError, DataChannelEvent, DataChannelHost, DataChannelLimits,
+    DtlsRole, DtlsSession, PeerSctp,
 };
 use siphon_rtp_proto::{
     encode_data_channel_payload, DataChannelCloseReason, Event, ProfileFlags, RtcpAppStream,
@@ -134,6 +135,9 @@ enum OutboundRequest {
     /// Close a general channel the controller's connection could not finish delivering to
     /// (RFC 8831 §6.7), reporting it closed with `overflow`.
     Close { stream_id: u16 },
+    /// The peer's SCTP port or message size changed in a subsequent offer on a kept DTLS association
+    /// (RFC 8841 §9.3).
+    Peer(PeerSctp),
     /// Open a general data channel (RFC 8832 §5).
     Open {
         label: String,
@@ -321,6 +325,23 @@ impl FloorChannelHandle {
         Ok(PendingSend(verdict))
     }
 
+    /// Tell the leg's driver what a subsequent offer signalled of the peer's SCTP end while the DTLS
+    /// association is kept (RFC 8841 §9.3): a new port closes the SCTP association (every channel is
+    /// reported `association_lost`) and starts another, a port of zero closes it for good, and a new
+    /// message size applies to what is sent from now on. Never dropped: a full mailbox is waited on.
+    pub fn set_peer(&self, peer: PeerSctp) {
+        let request = Outbound(OutboundRequest::Peer(peer));
+        match self.writer.try_send(request) {
+            Ok(()) | Err(flume::TrySendError::Disconnected(_)) => {}
+            Err(flume::TrySendError::Full(request)) => {
+                let writer = self.writer.clone();
+                tokio::spawn(async move {
+                    let _ = writer.send_async(request).await;
+                });
+            }
+        }
+    }
+
     /// Ask the leg's driver to close the general channel on `stream_id` with `overflow`: events for
     /// it were taken off the controller's queue and not written (the connection ended or a write
     /// failed), so resuming it would leave a silent gap. Never drops the request: a full mailbox
@@ -389,6 +410,9 @@ impl FloorChannelHandle {
 /// seat's endpoint, so a re-registration keeps the channel.
 #[derive(Clone)]
 pub struct FloorChannelPlan {
+    /// What the peer signalled of its SCTP end (RFC 8841): the default for a floor or audio leg, the
+    /// peer's own values for a data-only one ([`crate::dtls_bridge::DtlsBridge::set_channel_peer`]).
+    peer: PeerSctp,
     sink: FloorSink,
     shared: Arc<Shared>,
     writer: flume::Receiver<Outbound>,
@@ -408,6 +432,7 @@ pub fn floor_channel(sink: FloorSink) -> (FloorChannelHandle, FloorChannelPlan) 
             writer: sender,
         },
         FloorChannelPlan {
+            peer: PeerSctp::default(),
             sink,
             shared,
             writer: receiver,
@@ -449,6 +474,9 @@ pub struct ChannelDriver {
     /// Channels we opened that the peer has not acknowledged yet.
     opening: HashSet<u16>,
     writer: Option<flume::Receiver<Outbound>>,
+    role: DtlsRole,
+    /// The DTLS association is up, so an SCTP association may be started.
+    established: bool,
     /// Sends written to the association whose verdict waits for the DTLS records to be sent.
     awaiting_wire: Vec<SendReply>,
 }
@@ -456,7 +484,9 @@ pub struct ChannelDriver {
 impl ChannelDriver {
     pub fn new(role: DtlsRole, plan: FloorChannelPlan) -> Self {
         Self {
-            host: DataChannelHost::new(role),
+            host: DataChannelHost::with_peer(role, DataChannelLimits::default(), plan.peer),
+            role,
+            established: false,
             writer: Some(plan.writer.clone()),
             awaiting_wire: Vec::new(),
             plan,
@@ -479,6 +509,7 @@ impl ChannelDriver {
     /// The DTLS handshake keyed the leg: send the SCTP INIT (RFC 8841 §6; the host breaks a tie with
     /// the peer's INIT by DTLS role).
     pub fn on_keyed(&mut self, now: Instant) {
+        self.established = true;
         if let Err(error) = self.host.start(now) {
             tracing::warn!(
                 target: "siphon_rtp::media", tag = %self.plan.sink.tag, %error,
@@ -491,6 +522,28 @@ impl ChannelDriver {
     pub fn on_packet(&mut self, now: Instant, packet: &[u8]) {
         let events = self.host.handle_packet(now, packet);
         self.apply(now, &events);
+    }
+
+    /// A subsequent offer changed the peer's SCTP end on the kept DTLS association (RFC 8841 §9.3).
+    fn set_peer(&mut self, now: Instant, peer: PeerSctp) {
+        if peer.port == self.plan.peer.port {
+            self.host.set_peer_max_message_size(peer.max_message_size);
+            self.plan.peer = peer;
+            return;
+        }
+        // The SCTP association is closed and another established; the DTLS one is untouched.
+        self.plan.shared.open.store(false, Ordering::Release);
+        let streams: Vec<u16> = self.general.keys().copied().collect();
+        for stream in streams {
+            self.report_closed(stream, DataChannelCloseReason::AssociationLost);
+        }
+        self.opening.clear();
+        self.floor_stream = None;
+        self.plan.peer = peer;
+        self.host = DataChannelHost::with_peer(self.role, DataChannelLimits::default(), peer);
+        if self.established {
+            self.on_keyed(now);
+        }
     }
 
     /// The SCTP timer fired.
@@ -518,6 +571,7 @@ impl ChannelDriver {
                 reply,
             } => self.send_general(now, &target, binary, &payload, reply),
             OutboundRequest::Close { stream_id } => self.close_undelivered(now, stream_id),
+            OutboundRequest::Peer(peer) => self.set_peer(now, peer),
             OutboundRequest::Open {
                 label,
                 protocol,
@@ -931,6 +985,13 @@ impl ChannelDriver {
         );
         counters.app_events.fetch_add(raised, Ordering::Relaxed);
         counters.malformed.fetch_add(malformed, Ordering::Relaxed);
+    }
+}
+
+impl FloorChannelPlan {
+    /// Replace the peer's SCTP end, returning what it was.
+    pub(crate) fn replace_peer(&mut self, peer: PeerSctp) -> PeerSctp {
+        std::mem::replace(&mut self.peer, peer)
     }
 }
 

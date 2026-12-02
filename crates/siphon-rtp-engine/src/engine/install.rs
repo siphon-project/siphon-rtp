@@ -197,6 +197,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         owner_events: Option<flume::Sender<Event>>,
     ) -> Result<Vec<(EndpointId, FlowAction)>, Box<CmdResult>> {
         match pipeline {
+            // An answer never resolves to a data-only leg: only `answer_local` and `offer_local` make
+            // one, and neither goes through here.
+            PipelineKind::DataOnly => {
+                return Err(boxed_error_result(
+                    "answer",
+                    &"the call is a data-only call (internal)",
+                ));
+            }
             // An answer never resolves to a seat: only `conference_seat` moves a leg into a room.
             PipelineKind::Seated => {
                 return Err(boxed_error_result(

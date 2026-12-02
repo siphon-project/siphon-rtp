@@ -487,6 +487,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(refusal) = self
             .seated_call_refusal(client, &command)
             .or_else(|| self.pending_offer_refusal(client, &command))
+            .or_else(|| self.data_only_call_refusal(client, &command))
+            .or_else(|| self.data_only_relay_refusal(client, &command))
         {
             return refusal;
         }
