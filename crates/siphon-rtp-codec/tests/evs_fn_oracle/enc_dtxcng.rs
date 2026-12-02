@@ -127,7 +127,7 @@ fn dtx_hangover_control_matches_the_reference_on_states_with_randomised_history(
     let cases = dtx_cases(&setup);
     let results = par_map(&cases, |case| {
         let mut tally = Tally::default();
-        for (index, record) in capture(&setup.binary, &setup.root, "hangover_synth", 2, 80, case)
+        for (index, record) in capture(&setup.binary, &setup.root, "hangover_synth", 4, 90, case)
             .iter()
             .enumerate()
         {
