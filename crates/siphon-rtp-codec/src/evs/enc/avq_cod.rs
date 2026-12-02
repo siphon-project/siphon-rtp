@@ -367,6 +367,28 @@ mod tests {
     }
 
     #[test]
+    fn a_loud_input_with_a_large_budget_is_quantised_again_at_the_higher_scaling() {
+        // Known answer of the reference (`AVQ_cod_fx`, 6 subvectors, 1000 bits, input scaling 3): the
+        // bit estimate of the first pass is above 600 and within 80 percent of the budget, so the
+        // energies are estimated again with a scaling one higher.
+        let xri: [i16; 48] = [
+            -10000, -2081, 5838, -6243, 1676, 9595, -2486, 5433, -6648, 1271, 9190, -2891, 5028,
+            -7053, 866, 8785, -3296, 4623, -7458, 461, 8380, -3701, 4218, -7863, 56, 7975, -4106,
+            3813, -8268, -349, 7570, -4511, 3408, -8673, -754, 7165, -4916, 3003, -9078, -1159,
+            6760, -5321, 2598, -9483, -1564, 6355, -5726, 2193,
+        ];
+        let expected: [i16; 54] = [
+            -625, -129, 365, -391, 105, 599, -155, 339, -415, 79, 575, -181, 315, -441, 55, 549,
+            -206, 288, -466, 28, 524, -232, 264, -492, 4, 498, -256, 238, -516, -22, 472, -282,
+            213, -541, -47, 447, -307, 187, -567, -73, 423, -333, 163, -593, -97, 397, -357, 137,
+            12288, 12240, 12104, 12064, 12112, 12096,
+        ];
+        let mut xriq = [0x5555i16; 54];
+        avq_cod(&xri, &mut xriq, 1000, 6, 3);
+        assert_eq!(xriq, expected);
+    }
+
+    #[test]
     fn a_silent_input_has_an_equal_bit_allocation_per_subvector() {
         let mut xriq = [0x5555i16; 72];
         avq_cod(&[0; 64], &mut xriq, 100, 8, 0);
