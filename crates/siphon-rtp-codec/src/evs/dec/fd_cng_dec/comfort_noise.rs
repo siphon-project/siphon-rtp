@@ -3,30 +3,27 @@
 //! with its seed update and MDCT variant.
 
 use super::{take_fd_cng, CldfbBuffers};
-use crate::evs::basop::{mpy_32_16_1, mpy_32_32, mult_32_16};
+use crate::evs::basop::{mpy_32_16_1, mpy_32_32};
 use crate::evs::cnst::{
     ACELP_CORE, ACTIVE_FRAME, ALDO_WINDOW, AMR_WB_CORE, CLDFBINVSCALINGFACTOR_EXP, CLDFB_SCALING,
-    CNG_NORM_RECIPROCAL_RANGE_SHIFT, CNG_RAND_GAUSS_SHIFT, FULL_OVERLAP, LD_DATA_SCALE,
-    L_EXC_MEM_DEC, L_FRAME16K, M, MODE1, MODE2, NB, NOISE_HEADROOM, N_ZERO_MDCT_NS,
-    TCX_IMDCT_HEADROOM, WB, WORD32_BITS,
+    CNG_RAND_GAUSS_SHIFT, FULL_OVERLAP, L_EXC_MEM_DEC, L_FRAME16K, M, MODE1, MODE2, N_ZERO_MDCT_NS,
+    TCX_IMDCT_HEADROOM,
 };
-use crate::evs::com::basop_util::{
-    basop_util_log2, basop_util_norm_s_bands2shift, basop_util_pow2, dot_product_sq16_hq,
-    get_norm_reciprocal_word16, isqrt32, sqrt32,
-};
+use crate::evs::com::basop_util::sqrt32;
 use crate::evs::com::cldfb::CLDFB_ROW;
-use crate::evs::com::deemph::e_util_deemph2;
+use crate::evs::com::fd_cng_com::{
+    fd_cng_acelp_overlap, fd_cng_fft_noise, fd_cng_lp_ener_update, FftNoise,
+};
 use crate::evs::com::fd_cng_com::{rand_gauss, synthesis_stft, StftOverlap, StftSpectrum};
-use crate::evs::com::syn_filt::e_util_synthesis_in_place;
 use crate::evs::com::tcx_utils::{
     tcx_windowing_synthesis_current_frame, tcx_windowing_synthesis_past_frame,
 };
 use crate::evs::dec::state::{DecoderState, FdCngCom};
 use crate::evs::macros::ns2sa;
-use crate::evs::rom::{ENR_ATT_FX, SCALETABLE_CN_ONLY, SCALETABLE_CN_ONLY_AMRWBIO};
+use crate::evs::rom::{SCALETABLE_CN_ONLY, SCALETABLE_CN_ONLY_AMRWBIO};
 use crate::itu::basic_ops::{
-    abs_s, add, extract_h, l_abs, l_add, l_deposit_l, l_mult, l_negate, l_shl, l_shr, l_sub, mult,
-    mult_r, negate, norm_s, shl, shr, shr_r, sub,
+    abs_s, add, l_abs, l_add, l_negate, l_shl, l_shr, l_sub, mult, mult_r, negate, norm_s, shl,
+    shr, shr_r, sub,
 };
 
 /// Gaussian noise of level `sqrt(level >> sn)` into a CLDFB band `j` over `num_slots` slots, real
@@ -81,59 +78,17 @@ fn generate_comfort_noise_dec_on(
     stdec: &mut DecoderState,
     gen_exc: i16,
 ) {
-    let mut cng_noise_level_exp = st.cng_noise_level_exp;
-    let mut level: usize = 0;
-
     // scaleCLDFB: CLDFBinvScalingFactor_EXP + 1
     let scale_cldfb = mult(st.inv_scaling_factor, CLDFB_SCALING);
 
-    // Generate Gaussian random noise in real and imaginary parts of the FFT bins; amplitudes are
-    // adjusted to the estimated noise level cngNoiseLevel in each bin; format Q3.29
-    let mut sn: i16 = 0;
-    if cng_noise_level_exp & 1 != 0 {
-        sn = add(sn, 1);
-        cng_noise_level_exp = add(cng_noise_level_exp, sn);
-    }
-
     let rand_gauss_exp = CNG_RAND_GAUSS_SHIFT;
-    let mut cnt = sub(st.stop_ff_tbin, st.start_band);
-    let mut ptr_r: usize;
-    if st.start_band == 0 {
-        // DC component in FFT
-        let mut s: i16 = 0;
-        let sqrt_noise_level = sqrt32(l_shr(st.cng_noise_level[level], sn), &mut s);
-        st.fft_buffer[0] = l_shl(mpy_32_32(rand_gauss(&mut st.seed), sqrt_noise_level), s);
-        // Nyquist frequency is discarded
-        st.fft_buffer[1] = l_deposit_l(0);
-        level += 1;
-        ptr_r = 2;
-        cnt = sub(cnt, 1);
-    } else {
-        let start_band2 = shl(st.start_band, 1).max(0) as usize;
-        st.fft_buffer[..start_band2].fill(0);
-        ptr_r = start_band2;
-    }
-
-    sn = add(sn, 1);
-    for _ in 0..cnt.max(0) {
-        let mut s: i16 = 0;
-        let sqrt_noise_level = sqrt32(l_shr(st.cng_noise_level[level], sn), &mut s);
-        // Real part in FFT bins
-        st.fft_buffer[ptr_r] = l_shl(mpy_32_32(rand_gauss(&mut st.seed), sqrt_noise_level), s);
-        // Imaginary part in FFT bins
-        st.fft_buffer[ptr_r + 1] = l_shl(mpy_32_32(rand_gauss(&mut st.seed), sqrt_noise_level), s);
-        ptr_r += 2;
-        level += 1;
-    }
-
-    // Remaining FFT bins are set to zero
-    let stop_ff_tbin2 = shl(st.stop_ff_tbin, 1).max(0) as usize;
+    let FftNoise {
+        mut sn,
+        mut level,
+        cng_noise_level_exp,
+        fft_buffer_exp,
+    } = fd_cng_fft_noise(st, st.start_band, st.stop_ff_tbin);
     let fl = (st.fftlen.max(0) as usize).min(st.fft_buffer.len());
-    if stop_ff_tbin2 < fl {
-        st.fft_buffer[stop_ff_tbin2..fl].fill(0);
-    }
-
-    let fft_buffer_exp = add(shr(cng_noise_level_exp, 1), rand_gauss_exp);
 
     // If previous frame is active, reset the overlap-add buffer
     let mut tcx_transition: i16 = 0;
@@ -208,45 +163,18 @@ fn generate_comfort_noise_dec_on(
     }
 }
 
-/// The LP-CNG excitation energy update of `generate_comfort_noise_dec`:
-/// `lp_ener = 0.8·lp_ener + 0.2·2^(log2(energy of exc_cng) - attenuation)`.
+/// The LP-CNG excitation energy update of `generate_comfort_noise_dec`
+/// ([`fd_cng_lp_ener_update`]).
 fn generate_comfort_noise_dec_lp_ener(st: &FdCngCom, stdec: &mut DecoderState) {
-    // calculate the residual signal energy: enr = dotp(exc_cng, exc_cng, frameSize) / frameSize
-    let mut exp: i16 = 0;
-    let mut lener = dot_product_sq16_hq(1, &st.exc_cng, stdec.l_frame, &mut exp, &mut stdec.stl);
-    exp = add(sub(shl(sub(15, stdec.q_exc), 1), 8), exp); // 8 = log2(256)
-
-    // convert log2 of residual signal energy: (float)log10( enr + 0.1f ) / (float)log10( 2.0f )
-    lener = basop_util_log2(lener);
-    lener = l_add(
-        lener,
-        l_shl(l_deposit_l(exp), WORD32_BITS - 1 - LD_DATA_SCALE),
-    ); // Q25
-    if stdec.l_frame == L_FRAME16K {
-        lener = l_sub(lener, 10_802_114); // log2(320) = 8.3219280949f, 0.3219280949f Q25
-    }
-    // decrease the energy in case of WB input
-    if sub(stdec.bwidth, NB) != 0 {
-        let att = if sub(stdec.bwidth, WB) == 0 {
-            if stdec.cng_mode >= 0 {
-                // Bitrate adapted attenuation
-                let index = (stdec.cng_mode as usize).min(ENR_ATT_FX.len() - 1);
-                l_shl(l_deposit_l(ENR_ATT_FX[index]), 17)
-            } else {
-                // Use least attenuation for higher bitrates
-                l_shl(l_deposit_l(ENR_ATT_FX[4]), 17)
-            }
-        } else {
-            384 << 17 // 1.5 Q8<<17=Q25
-        };
-        lener = l_sub(lener, att);
-    }
-    // lp_ener = 0.8f * lp_ener + 0.2f * pow( 2.0f, enr )
-    lener = basop_util_pow2(lener, 6, &mut exp);
-    lener = mult_32_16(lener, 6554); // 0.2f Q15
-    exp = sub(25, exp);
-    lener = l_shr(lener, exp); // Q6
-    stdec.lp_ener = l_add(mult_32_16(stdec.lp_ener, 26214), lener); // 0.8f Q15, Q6
+    fd_cng_lp_ener_update(
+        &st.exc_cng,
+        stdec.l_frame,
+        stdec.q_exc,
+        stdec.bwidth,
+        stdec.cng_mode,
+        &mut stdec.lp_ener,
+        &mut stdec.stl,
+    );
 }
 
 /// MODE2 transition from an active TCX frame: the TCX overlap windows over `timeDomainBuffer`
@@ -308,100 +236,20 @@ fn generate_comfort_noise_dec_tcx_ola(st: &mut FdCngCom, stdec: &mut DecoderStat
     }
 }
 
-/// MODE2 transition from an active ACELP frame: random noise at the energy of the last half
-/// frame's excitation, through the last LP synthesis filter and de-emphasis, faded in over the
-/// overlap of `timeDomainBuffer`.
+/// MODE2 transition from an active ACELP frame ([`fd_cng_acelp_overlap`] on the decoder's last
+/// LP filter, excitation and synthesis memories).
 fn generate_comfort_noise_dec_acelp_ola(st: &mut FdCngCom, stdec: &DecoderState) {
-    // the scaling of the LPCs (old_Aq) is Q12; of the deemphasized signals (old_syn) Q0; of the
-    // excitation in the decoder Q_exc; of the preemphasized signals Q_syn
-    let mut noise = [0i16; 640];
-    let mut old_syn_pe_tmp = [0i16; 16];
-    let mut seed_loc = st.seed;
-    let n = st.frame_size;
-    let n2 = shr(st.frame_size, 1);
-    let nu = (n.max(0) as usize).min(noise.len());
-
-    let lpcorder = M;
-    let old_aq = &stdec.old_aq_12_8;
-    let old_exc_at = sub(L_EXC_MEM_DEC, n2).max(0) as usize;
-    let old_exc = &stdec.old_exc[old_exc_at..];
-    let old_syn_pe = &stdec.mem_syn2;
-    let old_syn = stdec.syn[lpcorder as usize];
-    let preemph_fac = stdec.preemph_fac;
-    let q_exc = stdec.q_exc;
-    let q_syn = stdec.q_syn;
-
-    // shift to be in the range of values supported by getNormReciprocalWord16()
-    let n8 = shr(n2, CNG_NORM_RECIPROCAL_RANGE_SHIFT);
-
-    let norm_fac_e = get_norm_reciprocal_word16(n8);
-    let norm_shift_e = basop_util_norm_s_bands2shift(n8);
-    let norm_shift_em1 = sub(norm_shift_e, 1);
-    let mut norm_shift_p2 = add(norm_shift_e, CNG_NORM_RECIPROCAL_RANGE_SHIFT);
-
-    let n2u = n2.max(0) as usize;
-    let mut old_exc_ener = l_shr(l_mult(old_exc[0], old_exc[0]), norm_shift_p2);
-    for &x in &old_exc[1..n2u] {
-        old_exc_ener = l_add(old_exc_ener, l_shr(l_mult(x, x), norm_shift_p2));
-    }
-    old_exc_ener = l_shl(
-        mpy_32_16_1(old_exc_ener, shl(norm_fac_e, norm_shift_em1)),
-        1,
+    let old_exc_at = sub(L_EXC_MEM_DEC, shr(st.frame_size, 1)).max(0) as usize;
+    fd_cng_acelp_overlap(
+        st,
+        &stdec.old_aq_12_8,
+        &stdec.old_exc[old_exc_at..],
+        &stdec.mem_syn2,
+        stdec.syn[M as usize],
+        stdec.preemph_fac,
+        stdec.q_exc,
+        stdec.q_syn,
     );
-
-    let mut old_exc_ener_exp: i16 = 0;
-    old_exc_ener = sqrt32(old_exc_ener, &mut old_exc_ener_exp);
-    old_exc_ener_exp = add(old_exc_ener_exp, sub(15, q_exc));
-
-    // shift to be in the range of values supported by getNormReciprocalWord16()
-    let n4 = shr(n, CNG_NORM_RECIPROCAL_RANGE_SHIFT);
-
-    let norm_fac_g = get_norm_reciprocal_word16(n4);
-    let norm_shift_g = basop_util_norm_s_bands2shift(n4);
-    let norm_shift_gm1 = sub(norm_shift_g, 1);
-    norm_shift_p2 = add(norm_shift_g, CNG_NORM_RECIPROCAL_RANGE_SHIFT);
-
-    let mut gain = l_deposit_l(0);
-    for value in &mut noise[..nu] {
-        let noise32 = rand_gauss(&mut seed_loc);
-        *value = extract_h(noise32);
-        gain = l_add(gain, l_shr(l_mult(*value, *value), norm_shift_p2));
-    }
-    gain = l_shl(mpy_32_16_1(gain, shl(norm_fac_g, norm_shift_gm1)), 1);
-
-    let mut gain_exp = 2 * CNG_RAND_GAUSS_SHIFT;
-    gain = isqrt32(gain, &mut gain_exp);
-
-    gain = mpy_32_32(old_exc_ener, gain);
-    let gain16 = extract_h(gain);
-
-    gain_exp = add(old_exc_ener_exp, gain_exp);
-    let noise_exp = add(CNG_RAND_GAUSS_SHIFT, gain_exp);
-
-    let s = sub(15 - NOISE_HEADROOM, noise_exp);
-    for value in &mut noise[..nu] {
-        *value = shr(mult(*value, gain16), s);
-    }
-
-    let s = sub(15 - NOISE_HEADROOM, sub(15, q_syn));
-    for i in 0..lpcorder as usize {
-        old_syn_pe_tmp[i] = shr(old_syn_pe[i], s);
-    }
-
-    e_util_synthesis_in_place(0, old_aq, &mut noise, n, &mut old_syn_pe_tmp, 0, lpcorder);
-
-    let mut tmp = old_syn;
-
-    e_util_deemph2(NOISE_HEADROOM, &mut noise, preemph_fac, n, &mut tmp);
-
-    let n4u = n4.max(0) as usize;
-    let win = st.olap_win_syn;
-    for i in 0..n4u {
-        let tmp = mult(noise[i], win[i].v.re);
-        st.time_domain_buffer[i] = add(st.time_domain_buffer[i], tmp);
-        let tmp = mult(noise[i + n4u], win[n4u - 1 - i].v.im);
-        st.time_domain_buffer[i + n4u] = add(st.time_domain_buffer[i + n4u], tmp);
-    }
 }
 
 /// `generate_comfort_noise_dec_hf`: comfort noise in the CLDFB bands above the core

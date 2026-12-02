@@ -271,6 +271,7 @@ mod tbe_synth;
 mod weight;
 mod wi;
 
+mod enc_dtxcng;
 mod enc_hfdtx;
 mod enc_hfdtx_tools;
 mod enc_igf;
