@@ -79,6 +79,7 @@ mod enc_rom;
 mod enc_state_dump;
 mod enc_tbe;
 mod enc_tbe_leaves;
+mod enc_tbehr_tfa;
 mod enc_tcx;
 mod enc_tcx_arith;
 mod enc_tcx_com;
