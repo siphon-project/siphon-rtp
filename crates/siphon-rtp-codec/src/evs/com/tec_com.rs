@@ -1238,4 +1238,90 @@ mod tests {
         assert_eq!(exp, 3);
         assert!(synth.iter().all(|&sample| sample == 0));
     }
+
+    #[test]
+    fn tec_is_cleared_for_an_inactive_frame_and_for_strong_voicing() {
+        let mut corr_flag = 1;
+        tec_enc_tbe(&mut corr_flag, &[16000, 16000], 0); // INACTIVE
+        assert_eq!(corr_flag, 0);
+
+        let mut corr_flag = 2;
+        tec_enc_tbe(&mut corr_flag, &[30000, 30000], 3);
+        assert_eq!(corr_flag, 0);
+
+        // a flag of 2 survives middle voicing
+        let mut corr_flag = 2;
+        tec_enc_tbe(&mut corr_flag, &[1000, 1000], 3);
+        assert_eq!(corr_flag, 2);
+    }
+
+    #[test]
+    fn the_tec_and_tfa_flags_follow_the_correlation_flag() {
+        let (mut tec_flag, mut tfa_flag) = (9, 0);
+        set_tec_tfa_code(2, &mut tec_flag, &mut tfa_flag);
+        assert_eq!((tec_flag, tfa_flag), (1, 1));
+        let (mut tec_flag, mut tfa_flag) = (9, 0);
+        set_tec_tfa_code(1, &mut tec_flag, &mut tfa_flag);
+        assert_eq!((tec_flag, tfa_flag), (1, 0));
+        // TFA already on: TEC is off
+        let (mut tec_flag, mut tfa_flag) = (9, 1);
+        set_tec_tfa_code(2, &mut tec_flag, &mut tfa_flag);
+        assert_eq!((tec_flag, tfa_flag), (0, 1));
+    }
+
+    #[test]
+    fn the_variance_of_a_constant_of_16_values_is_zero_and_other_lengths_give_zero() {
+        let constant = [1000i32; 16];
+        let mut sum = 0;
+        // a constant has no variance up to the rounding of the fixed point squares
+        assert!(calc_var(&constant, 16, &mut sum).abs() < 64);
+        assert_eq!(sum, 16_000);
+        assert_eq!(calc_var(&constant, 8, &mut sum), 0);
+        assert_eq!(calc_var(&constant, 0, &mut sum), 0);
+        // a varying vector has a positive variance
+        let mut varying = [0i32; 16];
+        for (i, v) in varying.iter_mut().enumerate() {
+            *v = (i as i32) * 1000;
+        }
+        assert!(calc_var(&varying, 16, &mut sum) > 0);
+    }
+
+    #[test]
+    fn silence_gives_no_tec_and_shifts_the_buffers_by_one_frame() {
+        let mut lo_buffer = [0i16; 31];
+        let mut hi = [0i16; 27];
+        for (i, v) in lo_buffer.iter_mut().enumerate() {
+            *v = i as i16;
+        }
+        for (i, v) in hi.iter_mut().enumerate() {
+            *v = 100 + i as i16;
+        }
+        let (mut lo_temp_env, mut lo_temp_env_ns) = ([0i16; 16], [0i16; 16]);
+        let mut corr_flag = 5;
+        calc_lo_env_check_corr_hi_lo(
+            16,
+            &[20, 40],
+            &mut lo_buffer,
+            &mut lo_temp_env,
+            &mut lo_temp_env_ns,
+            &mut hi,
+            &mut corr_flag,
+        );
+        assert_eq!(corr_flag, 0);
+        // the history moves up: the first entries now hold what was `no_cols` entries further
+        assert_eq!(lo_buffer[0], 16);
+        assert_eq!(hi[0], 100 + 16);
+    }
+
+    #[test]
+    fn the_high_band_envelope_of_silence_is_the_floor_value() {
+        let power = [[0i32; CLDFB_ROW]; 16];
+        let mut hi = [0i16; 27];
+        let mut lo = [0i16; 31];
+        calc_hi_env_lo_buff(16, &[20, 40], 1, &power, &mut lo, &mut hi, 30);
+        // both buffers are written from their delay offsets on, with the same value per slot
+        assert!(hi[11..27].iter().all(|&v| v == hi[11]));
+        assert!(lo[15..31].iter().all(|&v| v == lo[15]));
+        assert!(hi[11] < 0 && lo[15] < 0);
+    }
 }

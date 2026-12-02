@@ -1341,4 +1341,56 @@ mod tests {
         assert_eq!(bank.filter_states_e, [0; 25]);
         assert_eq!(bank.filter_states_eg, 0);
     }
+
+    #[test]
+    fn the_post_spectrum_scaling_scales_the_largest_value_to_the_top_and_adds_the_headroom() {
+        let mut bank = CldfbFilterBank::zeroed();
+        bank.no_channels = 4;
+        bank.no_col = 2;
+        let mut real = [[0i32; CLDFB_ROW]; 16];
+        let mut imag = [[0i32; CLDFB_ROW]; 16];
+        real[1][2] = 1 << 20;
+        imag[0][3] = -(1 << 19);
+        let (mut real16, mut imag16) = ([[0i16; CLDFB_ROW]; 16], [[0i16; CLDFB_ROW]; 16]);
+        let mut scale = 5;
+        let head_room = analysis_post_spectrum_scaling(
+            &bank,
+            &real,
+            &imag,
+            &mut real16,
+            &mut imag16,
+            &mut scale,
+        );
+        assert_eq!(head_room, 10);
+        assert_eq!(scale, 15);
+        assert_eq!(real16[1][2], 16384);
+        assert_eq!(imag16[0][3], -8192);
+    }
+
+    #[test]
+    fn fewer_than_40_bands_keep_the_default_high_frequency_energy() {
+        let mut tec = TemporalEnvelopeCodingEncoderFx::zeroed();
+        let values = [[0i16; CLDFB_ROW]; 16];
+        let mut sums = [0i32; CLDFB_ROW];
+        let (mut look, mut look_e, mut hf, mut hf_e, mut sum_e) = (7, 3, 0, 0, 0);
+        get_energy_cldfb(
+            &mut look,
+            &mut look_e,
+            1,
+            &values,
+            &values,
+            0,
+            20,
+            16,
+            &mut hf,
+            &mut hf_e,
+            &mut sums,
+            &mut sum_e,
+            &mut tec,
+        );
+        assert_eq!((hf, hf_e), (0x4000_0000, 17));
+        // nothing above 8 kHz is processed: the look-ahead state is kept
+        assert_eq!((look, look_e), (7, 3));
+        assert!(sums[..20].iter().all(|&v| v == 0));
+    }
 }

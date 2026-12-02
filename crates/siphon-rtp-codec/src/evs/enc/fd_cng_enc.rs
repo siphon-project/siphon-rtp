@@ -445,4 +445,54 @@ mod tests {
         delete_fd_cng_enc(&mut h);
         assert!(h.is_none());
     }
+
+    #[test]
+    fn a_bandwidth_increase_restarts_the_minimum_statistics() {
+        let mut st = Box::new(EncoderState::zeroed());
+        let mut h = None;
+        create_fd_cng_enc(&mut h);
+        let mut hs = h.expect("created");
+        hs.h_fd_cng_com.as_deref_mut().expect("com").init_old = 5;
+        st.h_fd_cng_enc = Some(hs);
+        st.input_bwidth = WB;
+        st.last_input_bwidth = NB;
+        reset_fd_cng_enc(&mut st);
+        assert_eq!(st.fd_cng_reset_flag, 1);
+        let com = st
+            .h_fd_cng_enc
+            .as_deref()
+            .and_then(|hs| hs.h_fd_cng_com.as_deref());
+        assert_eq!(
+            com.map(|c| (c.ms_fr_cnt_init_counter, c.init_old)),
+            Some((0, 32767))
+        );
+        // the flag counts up to 10 and then falls back to 0
+        st.last_input_bwidth = WB;
+        for expected in 2..=10 {
+            reset_fd_cng_enc(&mut st);
+            assert_eq!(st.fd_cng_reset_flag, expected);
+        }
+        reset_fd_cng_enc(&mut st);
+        assert_eq!(st.fd_cng_reset_flag, 0);
+    }
+
+    #[test]
+    fn a_fast_total_noise_increase_over_the_whole_history_resets() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.ini_frame = 200;
+        for step in 1..=5 {
+            st.total_noise = 400 * step; // 1.5 in Q8 more every frame
+            reset_fd_cng_enc(&mut st);
+        }
+        // four increases of 400 (> 5.0 in Q8 together) fill the history
+        assert_eq!(st.total_noise_increase_len, 4);
+        assert_eq!(st.fd_cng_reset_flag, 1);
+    }
+
+    #[test]
+    fn the_noise_estimation_without_a_common_part_changes_nothing() {
+        let mut hs = FdCngEnc::zeroed();
+        perform_noise_estimation_enc(&[0; 40], 0, &[0; 60], 0, &mut hs);
+        assert_eq!(hs.ms_periodog, [0; 24]);
+    }
 }

@@ -1345,4 +1345,41 @@ mod tests {
         assert_eq!(sum >> (30 - exp), 8_000_001);
         assert!(sum >= 1 << 30);
     }
+
+    #[test]
+    fn sort_32_orders_the_requested_range_only() {
+        let mut values = [9, 8, 7, 6, 5, 4, 3];
+        sort_32(&mut values, 1, 5);
+        assert_eq!(values, [9, 4, 5, 6, 7, 8, 3]);
+    }
+
+    #[test]
+    fn the_variance_and_standard_deviation_of_a_constant_vector_are_zero() {
+        let x = [1000i16; 10];
+        assert_eq!(var(&x, 11, 10), 0);
+        assert_eq!(var_32(&x, 11, 10), 0);
+        assert_eq!(std_dev(&[0i16; 8], 8), 0);
+    }
+
+    #[test]
+    fn the_variance_of_a_two_valued_vector_is_the_squared_half_distance() {
+        // values 0 and 2048 (Q11 = 1.0): mean 0.5, variance 0.25 -> 512 in Q11
+        let x = [0i16, 2048, 0, 2048, 0, 2048, 0, 2048, 0, 2048];
+        let variance = var(&x, 11, 10);
+        assert!((510..=514).contains(&variance), "{variance}");
+        // the 32 bit variance has 16 more fractional bits
+        let wide = var_32(&x, 11, 10);
+        assert!(
+            ((512 << 16) - (1 << 18)..=(512 << 16) + (1 << 18)).contains(&wide),
+            "{wide}"
+        );
+    }
+
+    #[test]
+    fn the_quadratic_form_of_the_identity_is_the_energy() {
+        // x Q15 = 0.5, 0.5 and A = 1.0 * 2^15 on the diagonal: x'Ax = 2^15 * (0.25 + 0.25) in Q15 = 16384
+        let x = [16384i16, 16384];
+        let identity = [1i32 << 15, 0, 0, 1i32 << 15];
+        assert_eq!(dot_product_mat(&x, &identity, 2), 16384);
+    }
 }

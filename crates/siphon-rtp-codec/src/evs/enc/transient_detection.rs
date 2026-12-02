@@ -651,4 +651,75 @@ mod tests {
             .iter()
             .all(|&v| v == 0x7fff));
     }
+
+    fn detection() -> TransientDetection {
+        let mut detection = TransientDetection::zeroed();
+        init_transient_detection(320, 64, &mut detection);
+        detection
+    }
+
+    #[test]
+    fn a_silent_frame_has_no_attack_and_a_steady_energy_change() {
+        let mut detection = detection();
+        for _ in 0..3 {
+            run_transient_detection(&[0i16; 320], 320, &mut detection);
+        }
+        assert_eq!(detection.transient_detector.b_is_attack_present, 0);
+        let flatness = get_tcx_avg_temporal_flatness_measure(&detection, 8, 0);
+        run_transient_detection(&[0i16; 320], 320, &mut detection);
+        assert_eq!(
+            get_tcx_avg_temporal_flatness_measure(&detection, 8, 0),
+            flatness
+        );
+    }
+
+    #[test]
+    fn a_click_after_silence_is_an_attack_and_raises_the_energy_change() {
+        let mut detection = detection();
+        for _ in 0..3 {
+            run_transient_detection(&[0i16; 320], 320, &mut detection);
+        }
+        let quiet = get_tcx_avg_temporal_flatness_measure(&detection, 8, 0);
+        let mut frame = [0i16; 320];
+        frame[200] = 20000;
+        frame[201] = -20000;
+        let mut attack_seen = false;
+        let mut loudest = 0;
+        // the detector is delayed by the MDCT delay: the click shows within the next frames
+        for input in [frame, [0i16; 320], [0i16; 320]] {
+            run_transient_detection(&input, 320, &mut detection);
+            attack_seen |= detection.transient_detector.b_is_attack_present == 1;
+            loudest = loudest.max(get_tcx_maxenergy_change(&detection, 0, 8, 0));
+        }
+        assert!(attack_seen);
+        assert!(loudest > quiet);
+    }
+
+    #[test]
+    fn the_high_pass_filter_passes_nothing_of_a_constant_after_the_start() {
+        let input = [500i16; 16];
+        let (mut state1, mut state2) = (500, 500);
+        let mut output = [0i16; 16];
+        high_pass_filter(&input, 16, &mut state1, &mut state2, &mut output);
+        // 0.375 - 0.5 + 0.125 = 0 of a constant
+        assert!(output.iter().all(|&v| v == 0));
+        assert_eq!((state1, state2), (500, 500));
+    }
+
+    #[test]
+    fn a_plain_mode2_frame_with_only_tcx20_enabled_selects_tcx20() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.codec_mode = MODE2;
+        st.tcx20_enabled = 1;
+        st.last_core = crate::evs::cnst::TCX_20_CORE;
+        st.transient_detection.transient_detector.attack_index = 3;
+        set_tcx_mode_info(&mut st);
+        assert_eq!(st.tcx_mode, TCX_20);
+        assert_eq!(st.tcx_cfg.tcx_curr_overlap_mode, ALDO_WINDOW);
+        // not MODE2: untouched
+        st.codec_mode = 1;
+        st.tcx_mode = -5;
+        set_tcx_mode_info(&mut st);
+        assert_eq!(st.tcx_mode, -5);
+    }
 }

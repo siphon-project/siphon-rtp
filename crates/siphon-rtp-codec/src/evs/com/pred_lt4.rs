@@ -176,4 +176,15 @@ mod tests {
         pred_lt4(&mut exc, 20, 50, 0, 64, &PITCH_INTER4_2, 16, 4);
         assert!(exc.iter().all(|&s| s == 7));
     }
+
+    #[test]
+    fn the_separate_output_form_matches_the_in_place_form_for_a_long_lag() {
+        // a lag of at least the subframe plus the filter reach never reads its own output
+        let mut buffer: Vec<i16> = (0..400).map(|n| ((n * 37) % 200) as i16 - 100).collect();
+        let window = &crate::evs::rom::PITCH_INTER4_1;
+        let mut separate = [0i16; 64];
+        pred_lt4_to(&buffer, 300, &mut separate, 90, 1, 64, window, 4, 4);
+        pred_lt4(&mut buffer, 300, 90, 1, 64, window, 4, 4);
+        assert_eq!(&buffer[300..364], &separate[..]);
+    }
 }

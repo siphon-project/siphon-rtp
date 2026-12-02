@@ -170,4 +170,30 @@ mod tests {
         assert!(st.fb_state_lpc_syn.iter().all(|&v| v == 0));
         assert_eq!(st.gain_prec_swb, 16384);
     }
+
+    #[test]
+    fn a_wb_reset_clears_the_wb_memories_and_keeps_the_swb_ones() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.last_core = ACELP_CORE;
+        st.mem_gen_sh_bexc_filt_down_wb2 = [3; 7];
+        st.mem_gen_sh_bexc_filt_down_shb = [3; 7];
+        st.state_lpc_syn = [3; 10];
+        st.syn_overlap = [3; 20];
+        st.mem_csfilt = [3; 2];
+        st.mem_stp_swb = [3; 10];
+        st.old_bwe_exc = [3; 578];
+        tbe_reset_enc(&mut st, WB);
+        assert_eq!(st.mem_gen_sh_bexc_filt_down_wb2, [0; 7]);
+        assert_eq!(st.mem_gen_sh_bexc_filt_down_shb, [0; 7]);
+        assert_eq!(
+            (st.state_lpc_syn, st.syn_overlap, st.mem_csfilt),
+            ([0; 10], [0; 20], [0; 2])
+        );
+        assert_eq!(st.mem_stp_swb, [3; 10]);
+        // the excitation memory is only cleared after a core other than ACELP
+        assert_eq!(st.old_bwe_exc, [3; 578]);
+        st.last_core = 1;
+        tbe_reset_enc(&mut st, WB);
+        assert_eq!((st.old_bwe_exc, st.prev_q_bwe_exc), ([0; 578], 31));
+    }
 }
