@@ -425,8 +425,8 @@ fn cng_enc_matches_the_reference_on_the_whole_state() {
             let (mut lsp_new, mut lsf_new) = (record.i16s("lsp_new"), record.i16s("lsf_new"));
             let (mut allow_cn_step, mut sid_bw) = (0, record.i16("sid_bw"));
             let mut q_env = record.i32s("q_env");
-            // a primary-mode SID frame needs the primary-mode LSF quantiser, which is not ported:
-            // the frame is refused and only that is checked
+            // a primary-mode SID frame runs the primary-mode LSF quantiser (`lsf_enc_fx`) and is
+            // compared like any other frame
             let primary_sid = st.opt_amr_wb == 0 && record.out_i16("quantiser_called") != 0;
             let result = cng_enc(
                 &mut st,
@@ -443,12 +443,6 @@ fn cng_enc_matches_the_reference_on_the_whole_state() {
                 &mut q_env,
                 &mut sid_bw,
             );
-            if primary_sid {
-                assert!(result.is_err(), "{}", context(case, index));
-                tally.add(0, 1);
-                tally.add(2, 1);
-                continue;
-            }
             result.expect("the frame is supported");
             check_state(&mut st, record, &context(case, index));
             let used = (l_frame as usize >> 6) * 17;
@@ -465,7 +459,8 @@ fn cng_enc_matches_the_reference_on_the_whole_state() {
             check(record, "sid_bw", &sid_bw, &record.out_i16("sid_bw"));
             let sid = record.out_i16("quantiser_called") != 0;
             tally.add(0, 1);
-            tally.add(1, usize::from(sid));
+            tally.add(1, usize::from(sid && !primary_sid));
+            tally.add(2, usize::from(primary_sid));
             tally.add(3, usize::from(!sid));
             tally.add(4, usize::from(l_frame == 320));
             tally.add(5, usize::from(allow_cn_step != 0));
