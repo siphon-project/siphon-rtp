@@ -33,11 +33,11 @@ use crate::enc_acelp_modes::{capture, check, check_state, context, par_map, stat
 use crate::evs_enc_cases::{all_cases, required, vectors_dir, EncCase};
 
 /// `L_EXC_MEM`: the history in front of the excitation the reference's pointer points into.
-const EXC_HIST: usize = 320;
+pub(crate) const EXC_HIST: usize = 320;
 /// `PIT16k_MAX * 2`: the history in front of the TBE excitation.
 const BWE_HIST: usize = 578;
 /// The parameter value the capture fills the array with before the call.
-const SENTINEL: i16 = -31337;
+pub(crate) const SENTINEL: i16 = -31337;
 
 pub(crate) struct Setup {
     pub(crate) binary: std::path::PathBuf,
@@ -91,7 +91,7 @@ pub(crate) fn mode2_cases(cases: &[EncCase], one_input: bool) -> Vec<&EncCase> {
         .collect()
 }
 
-fn corr_from(values: &[i16]) -> AcelpCbkCorr {
+pub(crate) fn corr_from(values: &[i16]) -> AcelpCbkCorr {
     AcelpCbkCorr {
         xx: values[0],
         y1y1: values[1],
@@ -108,7 +108,7 @@ fn corr_from(values: &[i16]) -> AcelpCbkCorr {
     }
 }
 
-fn corr_to(corr: &AcelpCbkCorr) -> Vec<i16> {
+pub(crate) fn corr_to(corr: &AcelpCbkCorr) -> Vec<i16> {
     vec![
         corr.xx,
         corr.y1y1,
@@ -125,7 +125,7 @@ fn corr_to(corr: &AcelpCbkCorr) -> Vec<i16> {
     ]
 }
 
-fn check_buffer<T: PartialEq + std::fmt::Debug + Copy>(
+pub(crate) fn check_buffer<T: PartialEq + std::fmt::Debug + Copy>(
     context: &str,
     name: &str,
     rust: &[T],
@@ -145,7 +145,7 @@ fn check_buffer<T: PartialEq + std::fmt::Debug + Copy>(
 /// the ones the function really writes (the others keep what the array held, which is stale
 /// stack in the reference's capture and the sentinel here: `coder_acelp` is compared on the whole
 /// array).
-fn check_prm(context: &str, record: &Case, prm: &[i16], count: usize, expected_written: usize) {
+pub(crate) fn check_prm(context: &str, record: &Case, prm: &[i16], count: usize, expected_written: usize) {
     assert_eq!(
         count,
         usize::try_from(record.out_i16("prm_count")).expect("count"),
