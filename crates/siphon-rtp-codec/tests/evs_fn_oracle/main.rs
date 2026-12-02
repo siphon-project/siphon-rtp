@@ -46,6 +46,8 @@ mod decision_matrix_dec;
 mod deemph;
 mod edct;
 mod enc_acelp;
+mod enc_acelp_modes;
+mod enc_acelp_modes_corpus;
 mod enc_amr_wb_lockstep;
 mod enc_bitstream;
 mod enc_core_init;
