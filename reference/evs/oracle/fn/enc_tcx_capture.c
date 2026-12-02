@@ -117,7 +117,7 @@ void __wrap_coder_tcx(Word16 n, TCX_config *tcx_cfg, Word16 A[], Word16 Aqind[],
         BEFORE_START
         if (tcx_cfg != &st->tcx_cfg || LPDmem != &st->LPDmem || synth != st->synth) { fprintf(stderr, "coder_tcx arguments are not the encoder's own\n"); exit(3); }
         rd_record_cldfb(st);
-        put1("n", n); put16("a", A, M + 1);
+        put1("n", n); put16("a", A, M + 1); put16("aqind", Aqind, M + 1);
         put1("l_frame_glob", L_frame_glob); put1("l_frame_tcx_glob", L_frameTCX_glob); put1("l_spec", L_spec);
         put1("nb_bits", nb_bits); put1("tcxonly", tcxonly);
         put16("prm", prm, 2 * NPRM_DIV);

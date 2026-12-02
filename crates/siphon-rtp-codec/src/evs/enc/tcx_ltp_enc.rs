@@ -301,10 +301,16 @@ fn tcx_ltp_find_gain(
 /// (with `wsp_at` into `st.buf_wspeech_enc` and `speech_ltp_at` into `st.buf_speech_ltp`, the
 /// reference's `speech`, `wsp` and `speech_ltp` pointers, which are read back by up to the
 /// pitch maximum): decide whether LTP is on, find its pitch, gain and bits, and filter the
-/// frame into `speech_ltp`. The pitch, gain and past values, `tcxltp_param` and `tcxltp_bits`
-/// are those of `st`, as at the reference's call (`ext_sig_ana.c`'s MODE2 call is not part of
-/// this port). `a` is the LPC filter of the frame (`None`: estimated).
-pub fn tcx_ltp_encode(
+/// frame into `speech_ltp`. The pitch, gain and past values are those of `st`, as at both the
+/// reference's calls. `ltp_param` (`LTPSIZE` values) and `ltp_bits` are the reference's
+/// `ltp_param` and `ltp_bits` pointers: the state's own `tcxltp_param` / `tcxltp_bits` at the
+/// call of `core_encode_openloop` (see [`tcx_ltp_encode`]), a slot of the parameter list and a
+/// local at the call of `core_signal_analysis_high_bitrate`. `wsp_in_speech` says that the
+/// reference's `wsp` pointer points into `st.buf_speech_enc` (the MODE2 call of
+/// `core_signal_analysis_high_bitrate` passes the speech) rather than into the weighted speech
+/// `st.buf_wspeech_enc` (`core_encode_openloop`). `a` is the LPC filter of the frame (`None`:
+/// estimated).
+pub fn tcx_ltp_encode_into(
     st: &mut EncoderState,
     tcxltp_on: i8,
     tcx_only: i8,
@@ -324,6 +330,9 @@ pub fn tcx_ltp_encode(
     side_info_only: i8,
     a: Option<&[i16]>,
     lpcorder: i16,
+    wsp_in_speech: bool,
+    ltp_param: &mut [i16],
+    ltp_bits: &mut i16,
 ) {
     let st = &mut *st;
     let speech = &st.buf_speech_enc;
@@ -343,7 +352,7 @@ pub fn tcx_ltp_encode(
     }
 
     // By default, LTP is off
-    st.tcxltp_param[0] = 0;
+    ltp_param[0] = 0;
 
     if tcxltp_on != 0 || side_info_only != 0 {
         let mut is_tcx10: i8 = 0;
@@ -356,10 +365,14 @@ pub fn tcx_ltp_encode(
             top,
             &mut st.tcxltp_pitch_int,
             &mut st.tcxltp_pitch_fr,
-            &mut st.tcxltp_param[1],
+            &mut ltp_param[1],
             &mut norm_corr,
             l_frame,
-            &st.buf_wspeech_enc,
+            if wsp_in_speech {
+                &st.buf_speech_enc[..]
+            } else {
+                &st.buf_wspeech_enc[..]
+            },
             wsp_at,
             pitmin,
             pitfr1,
@@ -415,11 +428,11 @@ pub fn tcx_ltp_encode(
                     || (sub(temp_flatness, 896 /* 7.0f Q7 */) < 0
                         && sub(max_energy_change, 2816 /* 22.0f Q7 */) < 0)))
         {
-            st.tcxltp_param[0] = 1;
+            ltp_param[0] = 1;
         }
     }
 
-    if st.tcxltp_param[0] != 0 {
+    if ltp_param[0] != 0 {
         // Find predicted signal
         predict_signal(
             speech,
@@ -437,31 +450,31 @@ pub fn tcx_ltp_encode(
             &pred_speech,
             l_frame,
             &mut st.tcxltp_gain,
-            &mut st.tcxltp_param[2],
+            &mut ltp_param[2],
         );
 
         // Total number of bits for LTP
-        if add(st.tcxltp_param[2], 1) != 0 {
+        if add(ltp_param[2], 1) != 0 {
             // gain > 0
-            st.tcxltp_bits = 12;
+            *ltp_bits = 12;
         } else {
             // gain <= 0 -> turn off LTP
-            st.tcxltp_param[0] = 0;
+            ltp_param[0] = 0;
         }
     }
 
-    if st.tcxltp_param[0] == 0 {
+    if ltp_param[0] == 0 {
         // No LTP -> set everything to zero
         st.tcxltp_pitch_int = l_frame;
         st.tcxltp_pitch_fr = 0;
-        st.tcxltp_param[1] = 0;
+        ltp_param[1] = 0;
         pred_speech[..lf].fill(0);
         st.tcxltp_gain = 0;
-        st.tcxltp_param[2] = 0;
+        ltp_param[2] = 0;
 
-        st.tcxltp_bits = 0;
+        *ltp_bits = 0;
         if tcxltp_on != 0 || side_info_only != 0 {
-            st.tcxltp_bits = 1;
+            *ltp_bits = 1;
         }
     }
 
@@ -563,6 +576,59 @@ pub fn tcx_ltp_encode(
     st.tcxltp_pitch_fr_past = st.tcxltp_pitch_fr;
     st.tcxltp_gain_past = st.tcxltp_gain;
     st.tcxltp_norm_corr_past = norm_corr;
+}
+
+/// `tcx_ltp_encode` as `core_encode_openloop` calls it: `ltp_param` and `ltp_bits` are the
+/// state's own `tcxltp_param` and `tcxltp_bits` (see [`tcx_ltp_encode_into`]).
+pub fn tcx_ltp_encode(
+    st: &mut EncoderState,
+    tcxltp_on: i8,
+    tcx_only: i8,
+    tcx_mode: i16,
+    l_frame: i16,
+    l_subfr: i16,
+    speech_at: usize,
+    speech_ltp_at: usize,
+    wsp_at: usize,
+    top: i16,
+    last_core: i16,
+    pitmin: i16,
+    pitfr1: i16,
+    pitfr2: i16,
+    pitmax: i16,
+    pitres: i16,
+    side_info_only: i8,
+    a: Option<&[i16]>,
+    lpcorder: i16,
+) {
+    let mut ltp_param = st.tcxltp_param;
+    let mut ltp_bits = st.tcxltp_bits;
+    tcx_ltp_encode_into(
+        st,
+        tcxltp_on,
+        tcx_only,
+        tcx_mode,
+        l_frame,
+        l_subfr,
+        speech_at,
+        speech_ltp_at,
+        wsp_at,
+        top,
+        last_core,
+        pitmin,
+        pitfr1,
+        pitfr2,
+        pitmax,
+        pitres,
+        side_info_only,
+        a,
+        lpcorder,
+        false,
+        &mut ltp_param,
+        &mut ltp_bits,
+    );
+    st.tcxltp_param = ltp_param;
+    st.tcxltp_bits = ltp_bits;
 }
 
 #[cfg(test)]

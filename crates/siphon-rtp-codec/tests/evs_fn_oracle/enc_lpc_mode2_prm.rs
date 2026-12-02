@@ -2,8 +2,9 @@
 //! (plain and channel-aware signalling, with and without the mid-frame LPC) and TCX20 frames
 //! (MODE1 signalling, MODE2 switching, plain, channel-aware and TCX-only headers; the LPC-shaped
 //! arithmetic coder). A whole-state dump before and after proves that nothing but the written
-//! indices and the few header fields moved. The frames that need a function nobody has ported
-//! (TCX10, TNS, the algebraic LPC quantiser) are refused by name, which the tests at the end pin.
+//! indices and the few header fields moved. The frames that need the algebraic LPC quantiser's
+//! indices are proven in `enc_lpcavq_fns.rs`. The TCX10
+//! frame and the TNS data are proven on the reference's own frames in `enc_tcx2.rs`.
 //! The arithmetic-coded spectrum, IGF and harmonic-model frames are proven by the lockstep and the
 //! conformance sequences (`enc_evs_lockstep.rs`).
 
@@ -21,7 +22,6 @@ const CASES: usize = 4000;
 const LIST_SLOTS: usize = 160;
 const ACELP_CORE: i16 = 0;
 const TCX_20_CORE: i16 = 1;
-const TCX_10_CORE: i16 = 2;
 
 const CHANGED: [&str; 8] = [
     "st.ind_list_fx",
@@ -232,31 +232,6 @@ fn tcx20_state() -> Box<EncoderState> {
     st.bits_frame_core = 300;
     st.nb_subfr = 4;
     st
-}
-
-fn assert_refused_by(result: Result<(), CodecError>, function: &str, st: &EncoderState) {
-    match result {
-        Err(CodecError::Unsupported(name)) => assert!(name.contains(function), "{name}"),
-        other => panic!("expected {function} to be refused, got {other:?}"),
-    }
-    // before anything was written
-    assert_eq!(st.next_ind, 0);
-    assert_eq!(st.nb_bits_tot, 0);
-}
-
-#[test]
-fn frames_that_need_unported_functions_are_refused_by_name_before_any_write() {
-    let param = [0i16; 1400];
-
-    let mut st = tcx20_state();
-    st.core = TCX_10_CORE;
-    let result = refused(&mut st, &param);
-    assert_refused_by(result, "TCX_10_CORE", &st);
-
-    let mut st = tcx20_state();
-    st.tcx_cfg.f_is_tns_allowed = 1;
-    let result = refused(&mut st, &param);
-    assert_refused_by(result, "WriteTnsData", &st);
 }
 
 #[test]

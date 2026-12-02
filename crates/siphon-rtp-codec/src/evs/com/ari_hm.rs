@@ -53,6 +53,30 @@ impl<'a> ContextHmConfig<'a> {
     }
 }
 
+/// The reference's `CONTEXT_HM_CONFIG *` parameter, which points at one configuration (a
+/// TCX-20 frame) or at the first of an array of them (the two windows of a TCX-10 frame; the
+/// callee indexes it by the window).
+pub trait HmConfigList<'a> {
+    /// `&hm_cfg[index]`: the configuration of window `index`, if the pointer reaches that far.
+    fn config(&mut self, index: usize) -> Option<&mut ContextHmConfig<'a>>;
+}
+
+impl<'a> HmConfigList<'a> for ContextHmConfig<'a> {
+    fn config(&mut self, index: usize) -> Option<&mut ContextHmConfig<'a>> {
+        if index == 0 {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+impl<'a> HmConfigList<'a> for [ContextHmConfig<'a>] {
+    fn config(&mut self, index: usize) -> Option<&mut ContextHmConfig<'a>> {
+        self.get_mut(index)
+    }
+}
+
 /// `GET_ADJ2(T, L, F)`: `(L << F) - T`.
 const fn get_adj2(t: i16, l: i16, f: i16) -> i16 {
     (l << f) - t

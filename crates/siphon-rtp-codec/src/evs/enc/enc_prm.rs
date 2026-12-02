@@ -2,27 +2,31 @@
 //! frame header, the LPC indices and the ACELP or TCX20 payload) and the channel-aware (RF) partial
 //! copy writer (`enc_prm_rf`).
 //!
-//! What `enc_prm` does not write returns [`CodecError::Unsupported`] naming the function before
-//! anything is written (see `unported_callee`): the TCX10 frame (MODE2) and TNS (`WriteTnsData`).
+//! `enc_prm` writes every frame type MODE1 and MODE2 produce, including the TCX10 frame, TNS and
+//! the algebraic LPC quantiser's indices.
 
 use crate::evs::cnst::{
     ACELP_CORE, ACELP_FIXED_CDK_NB, ACELP_MODE_MAX, ALDO_WINDOW, FULL_OVERLAP, GENERIC,
     G_LPC_RECOVERY_BITS, HALF_OVERLAP, HQ_CORE, INACTIVE, MIN_OVERLAP, MODE1, MODE2,
-    NBITS_NOISE_FILL_LEVEL, NOT_SUPPORTED, NPRM_CTX_HM, RF_TCXFD, RF_TCXTD1, RF_TCXTD2,
+    NBITS_NOISE_FILL_LEVEL, NOT_SUPPORTED, NPRM_CTX_HM, NPRM_DIV, RF_TCXFD, RF_TCXTD1, RF_TCXTD2,
     TCX_10_CORE, TCX_20_CORE, TRANSITION, UNVOICED_CLAS, UNVOICED_TRANSITION, VOICED, VOICED_CLAS,
     VOICED_TRANSITION,
 };
 use crate::evs::cnst::{IGF_GRID_LB_NORM, IGF_GRID_LB_TRAN, KTCXHMNUMGAINBITS, NPRM_RESQ};
-use crate::evs::com::ari_hm::ContextHmConfig;
+use crate::evs::com::ari_hm::{ContextHmConfig, HmConfigList};
 use crate::evs::com::bitstream::{push_next_bits, push_next_indice, IndiceSink};
+use crate::evs::com::tcx_utils::set_tns_config;
 use crate::evs::enc::ac_context_mapping_enc::ac_context_mapping_encode2_no_mem_s17_lc;
 use crate::evs::enc::ari_hm_enc::encode_index;
 use crate::evs::enc::decision_matrix_enc::{sig2ind, signalling_mode1_tcx20_enc};
 use crate::evs::enc::guided_plc_enc::enc_prm_side_info;
-use crate::evs::enc::igf_enc::{igf_enc_write_bitstream, BitOffset};
+use crate::evs::enc::igf_enc::{
+    igf_enc_write_bitstream, igf_enc_write_concatenated_bitstream, BitOffset,
+};
 use crate::evs::enc::lsf_msvq_ma_enc::{enc_lsf_tcxlpc, lsf_bctcvq_encprm, lsf_msvq_ma_encprm};
 use crate::evs::enc::qlpc_avq::encode_lpc_avq;
 use crate::evs::enc::state::EncoderState;
+use crate::evs::enc::tns_base_enc::write_tns_data;
 use crate::evs::rom::{
     ACELP_BPF_BITS, ACELP_CDK_BITS, ACELP_GAINS_BITS, ACELP_GAINS_MODE, ACELP_LTF_MODE,
     ACELP_LTP_BITS_SFR, ACELP_LTP_MODE, ACELP_NRG_BITS, ACELP_SIG_TBL, FRAMESIZECONFIG,
@@ -174,19 +178,6 @@ fn parameter(param: &[i16], at: i16) -> Result<i16, CodecError> {
         .ok_or(CodecError::Malformed("parameter list too short"))
 }
 
-/// The reference function a frame needs that is not ported, if any: `enc_prm` refuses such a frame
-/// before it writes a bit.
-fn unported_callee(st: &EncoderState) -> Option<&'static str> {
-    let core = st.core;
-    if core == TCX_10_CORE {
-        return Some("enc_prm TCX_10_CORE frames (MODE2 TCX10 spectrum writer)");
-    }
-    if (core == TCX_20_CORE || core == HQ_CORE) && st.tcx_cfg.f_is_tns_allowed != 0 {
-        return Some("WriteTnsData (lib_enc/tns_base_enc.c)");
-    }
-    None
-}
-
 /// `enc_prm_hm`: the harmonic-model flag of a TCX20 frame with the LPC-shaped arithmetic coder,
 /// its periodicity index and (voiced frames) its gain index.
 fn enc_prm_hm(prm_hm: &[i16], st: &mut EncoderState, l_frame: i16) -> Result<(), CodecError> {
@@ -221,23 +212,18 @@ fn enc_prm_hm(prm_hm: &[i16], st: &mut EncoderState, l_frame: i16) -> Result<(),
 /// Fails with [`CodecError::Unsupported`] naming the function when the frame needs one that is not
 /// ported (see the module documentation), and with [`CodecError::Malformed`] where the reference
 /// asserts.
-pub fn enc_prm(
+pub fn enc_prm<'a, H: HmConfigList<'a> + ?Sized>(
     coder_type: i16,
     param: &mut [i16],
     param_lpc: &[i16],
     st: &mut EncoderState,
     l_frame: i16,
-    hm_cfg: &mut ContextHmConfig<'_>,
+    hm_cfg: &mut H,
     bits_param_lpc: &[i16],
     no_param_lpc: i16,
 ) -> Result<(), CodecError> {
-    if let Some(function) = unported_callee(st) {
-        return Err(CodecError::Unsupported(function));
-    }
-    let nb_subfr = st.nb_subfr;
     let core = st.core;
     let last_core = st.last_core;
-    let mut j: i16 = 0;
     let mut nbits_start = st.nb_bits_tot;
 
     // HEADER
@@ -339,20 +325,23 @@ pub fn enc_prm(
 
     st.glr_reset = 0;
 
-    // LPC PARAMETERS (the bit counts they return are only used by the TCX10 frame)
+    let nbits_header = sub(st.nb_bits_tot, nbits_start);
+
+    // LPC PARAMETERS
+    let nbits_lpc: i16;
     if st.enable_tcx_lpc != 0 && core != ACELP_CORE {
         // Encode the indices
         let mut indices = param_lpc;
-        enc_lsf_tcxlpc(&mut indices, st);
+        nbits_lpc = enc_lsf_tcxlpc(&mut indices, st);
     } else if sub(st.lpc_quantization, 1) == 0 {
         if l_sub(st.sr_core, 16000) == 0
             && sub(coder_type, VOICED) == 0
             && sub(core, ACELP_CORE) == 0
         {
-            lsf_bctcvq_encprm(st, param_lpc, bits_param_lpc, no_param_lpc);
+            nbits_lpc = lsf_bctcvq_encprm(st, param_lpc, bits_param_lpc, no_param_lpc);
         } else {
             let mid_lpc = i16::from(st.acelp_cfg.mid_lpc);
-            lsf_msvq_ma_encprm(
+            nbits_lpc = lsf_msvq_ma_encprm(
                 st,
                 param_lpc,
                 core,
@@ -365,10 +354,37 @@ pub fn enc_prm(
     } else if st.lpc_quantization == 0 {
         // LPC quantizer
         let numlpc: i16 = if sub(core, TCX_20_CORE) == 0 { 1 } else { 2 };
-        encode_lpc_avq(st, numlpc, param_lpc, core);
+        nbits_lpc = encode_lpc_avq(st, numlpc, param_lpc, core);
     } else {
         return Err(CodecError::Malformed("LPC quant not supported"));
     }
+
+    enc_prm_payload(
+        st,
+        param,
+        l_frame,
+        nbits_start,
+        nbits_header,
+        nbits_lpc,
+        hm_cfg,
+    )
+}
+
+/// What `enc_prm` writes after the LPC indices: the ACELP subframe parameters, or the gain, noise
+/// level, LTP data, TNS data, harmonic model and spectrum of a TCX-20 frame or of the two windows
+/// of a TCX-10 frame. `l_frame` is the core frame length, `nbits_start` the bit count the frame
+/// started at, `nbits_header` the bits of the header and `nbits_lpc` those of the LPC indices.
+pub fn enc_prm_payload<'a, H: HmConfigList<'a> + ?Sized>(
+    st: &mut EncoderState,
+    param: &mut [i16],
+    l_frame: i16,
+    nbits_start: i16,
+    nbits_header: i16,
+    nbits_lpc: i16,
+    hm_cfg: &mut H,
+) -> Result<(), CodecError> {
+    let (core, last_core, nb_subfr) = (st.core, st.last_core, st.nb_subfr);
+    let mut j: i16 = 0;
 
     // ACELP
     if core == ACELP_CORE {
@@ -377,7 +393,28 @@ pub fn enc_prm(
 
     // TCX20
     if core == TCX_20_CORE || core == HQ_CORE {
-        enc_prm_tcx20(st, param, &mut j, last_core, nbits_start, l_frame, hm_cfg)?;
+        enc_prm_tcx20(
+            st,
+            param,
+            &mut j,
+            last_core,
+            nbits_start,
+            l_frame,
+            hm_cfg.config(0),
+        )?;
+    }
+
+    // TCX10
+    if core == TCX_10_CORE {
+        enc_prm_tcx10(
+            st,
+            param,
+            last_core,
+            nbits_start,
+            nbits_header,
+            nbits_lpc,
+            hm_cfg,
+        )?;
     }
 
     // END
@@ -520,7 +557,7 @@ fn enc_prm_tcx20(
     last_core: i16,
     nbits_start: i16,
     l_frame: i16,
-    hm_cfg: &mut ContextHmConfig<'_>,
+    hm_cfg: Option<&mut ContextHmConfig<'_>>,
 ) -> Result<(), CodecError> {
     let mut flag_ctx_hm = false;
     if st.enable_plc_waveadjust != 0 {
@@ -560,7 +597,11 @@ fn enc_prm_tcx20(
         }
     }
 
-    // TNS data: `unported_callee` refused the frame with TNS allowed (nTnsParams stays 0)
+    // TNS data
+    if st.tcx_cfg.f_is_tns_allowed != 0 {
+        let n_tns_params = write_frame_tns_data(st, param, *j)?;
+        *j = add(*j, n_tns_params);
+    }
 
     let hm_size = shl(mult(st.tcx_cfg.bandwidth, lg), 1);
     if st.tcx_lpc_shaped_ari != 0 && sub(last_core, ACELP_CORE) != 0 {
@@ -624,7 +665,164 @@ fn enc_prm_tcx20(
             lastnz,
             nbits_tcx,
             res_q_max_bits,
-            if flag_ctx_hm { Some(hm_cfg) } else { None },
+            if flag_ctx_hm { hm_cfg } else { None },
+        );
+    }
+    Ok(())
+}
+
+/// `WriteTnsData(st->tcx_cfg.pCurrentTnsConfig, prm + j, &nTnsParams, st, &nTnsBits)`: write the
+/// TNS values of `param[j..]` and return their count. The reference dereferences the current
+/// configuration, which the TNS analysis always selected; without one nothing is written.
+fn write_frame_tns_data(st: &mut EncoderState, param: &[i16], j: i16) -> Result<i16, CodecError> {
+    let Some((i, k)) = st.tcx_cfg.p_current_tns_config else {
+        return Ok(0);
+    };
+    let at = usize::try_from(j).map_err(|_| CodecError::Malformed("parameter index"))?;
+    // the configuration is small and read only: copy it so the state can be written
+    let tns_config = st.tcx_cfg.tns_config[i][k].clone();
+    let (mut n_tns_params, mut n_tns_bits) = (0i16, 0i16);
+    write_tns_data(
+        &tns_config,
+        param.get(at..).unwrap_or(&[]),
+        &mut n_tns_params,
+        st,
+        &mut n_tns_bits,
+    );
+    Ok(n_tns_params)
+}
+
+/// The TCX10 payload of `enc_prm`: the IGF bitstream the two windows share, then for each of the
+/// two windows (`param` holds `NPRM_DIV` values each) its gain, noise filling level, LTP data (the
+/// first window), TNS data, harmonic-model flag and the spectrum, whose bit budget is the half of
+/// what the header, the LPC and the IGF bits left (`nbits_header`, `nbits_lpc`).
+fn enc_prm_tcx10<'a, H: HmConfigList<'a> + ?Sized>(
+    st: &mut EncoderState,
+    param: &mut [i16],
+    last_core: i16,
+    nbits_start: i16,
+    nbits_header: i16,
+    nbits_lpc: i16,
+    hm_cfg: &mut H,
+) -> Result<(), CodecError> {
+    let mut nbits_igf: i16 = 0;
+    if st.igf != 0 {
+        let mut sink = IndiceSink::new(&mut st.ind_list, &mut st.next_ind, &mut st.nb_bits_tot);
+        nbits_igf = igf_enc_write_concatenated_bitstream(&st.h_igf_enc, &mut sink);
+    }
+
+    for k in 0..2i16 {
+        let mut flag_ctx_hm = false;
+        let prm_at = usize::try_from(k * NPRM_DIV).unwrap_or(0);
+        let prm = param
+            .get_mut(prm_at..)
+            .ok_or(CodecError::Malformed("parameter list too short"))?;
+        let mut j: i16 = 0;
+        let total_nbbits = sub(st.nb_bits_tot, nbits_start);
+        let nbits_tcx_before = total_nbbits;
+
+        if st.enable_plc_waveadjust != 0 && k != 0 {
+            push_next_indice(st, st.tonal_side_info as u16, 1);
+        }
+
+        // TCX Gain = 7 bits
+        push_next_indice(st, parameter(prm, j)? as u16, 7);
+        j = add(j, 1);
+
+        // TCX Noise Filling = NBITS_NOISE_FILL_LEVEL bits
+        push_next_indice(st, parameter(prm, j)? as u16, NBITS_NOISE_FILL_LEVEL);
+        j = add(j, 1);
+
+        // LTP data
+        if k == 0 && (st.tcxltp != 0 || l_sub(st.sr_core, 25600) > 0) {
+            // PLC pitch info for HB
+            if parameter(prm, j)? != 0 {
+                push_next_indice(st, 1, 1);
+                push_next_indice(st, parameter(prm, add(j, 1))? as u16, 9);
+                push_next_indice(st, parameter(prm, add(j, 2))? as u16, 2);
+            } else {
+                push_next_indice(st, 0, 1);
+            }
+        }
+        j = add(j, 3);
+
+        // TCX spectral data
+        let lg_fb = shr(st.tcx_cfg.tcx_coded_lines, 1);
+
+        // (the reference also adds the ACELP->TCX transition lines to `lg`, which this frame
+        // type never reads)
+        let lg_fb = if k == 0 && last_core == ACELP_CORE {
+            // ACE->TCX transition
+            add(lg_fb, shr(lg_fb, 1))
+        } else {
+            lg_fb
+        };
+
+        // TNS data
+        if st.tcx_cfg.f_is_tns_allowed != 0 {
+            set_tns_config(
+                &mut st.tcx_cfg,
+                0,
+                i8::from(last_core == ACELP_CORE && k == 0),
+            );
+            let n_tns_params = write_frame_tns_data(st, prm, j)?;
+            j = add(j, n_tns_params);
+        }
+
+        let hm_size = shl(mult(st.tcx_cfg.bandwidth, lg_fb), 1);
+
+        // Context HM flag
+        if st.tcx_cfg.ctx_hm != 0 && !(last_core == ACELP_CORE && k == 0) {
+            let flag = parameter(prm, j)?;
+            push_next_indice(st, flag as u16, 1);
+            if flag != 0 {
+                encode_index(
+                    i16::from(sub(hm_size, 256) >= 0),
+                    parameter(prm, add(j, 1))?,
+                    st,
+                );
+                flag_ctx_hm = true;
+            }
+        }
+        j = add(j, NPRM_CTX_HM);
+
+        let total_nbbits = sub(st.nb_bits_tot, nbits_start);
+        let nbits_tcx = sub(
+            shr(
+                sub(
+                    add(
+                        sub(
+                            sub(sub(st.bits_frame_core, nbits_header), nbits_lpc),
+                            nbits_igf,
+                        ),
+                        1,
+                    ),
+                    k,
+                ),
+                1,
+            ),
+            sub(total_nbbits, nbits_tcx_before),
+        );
+
+        let at = usize::try_from(j).map_err(|_| CodecError::Malformed("parameter index"))?;
+        let lastnz = parameter(prm, sub(j, 1))?;
+        let res_q_max_bits = NPRM_RESQ * i16::from(st.tcx_cfg.resq);
+        let x = prm
+            .get_mut(at..)
+            .ok_or(CodecError::Malformed("parameter list too short"))?;
+        let phm_cfg = if flag_ctx_hm {
+            hm_cfg.config(usize::try_from(k).unwrap_or(0))
+        } else {
+            None
+        };
+        ac_context_mapping_encode2_no_mem_s17_lc(
+            st,
+            x,
+            lg_fb,
+            lastnz,
+            nbits_tcx,
+            res_q_max_bits,
+            phm_cfg,
         );
     }
     Ok(())
