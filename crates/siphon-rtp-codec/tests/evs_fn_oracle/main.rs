@@ -73,6 +73,7 @@ mod enc_rom;
 mod enc_state_dump;
 mod enc_tcx_arith;
 mod enc_tcx_com;
+mod enc_tcx_utils;
 mod enc_vad2_basop;
 mod enc_vad2_trace;
 mod enc_vad_helpers;
