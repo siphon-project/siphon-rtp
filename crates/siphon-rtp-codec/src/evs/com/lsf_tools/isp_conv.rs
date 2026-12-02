@@ -235,6 +235,21 @@ pub fn tcxlpc_get_cdk(acelp_ext_mode: i16) -> i16 {
     cdk
 }
 
+/// `depack_4_values`: the four codebook values packed in three words (the first value in the top
+/// 12 bits of the first word, the second in the second, the third in the third, the fourth in the
+/// low nibbles of all three).
+#[must_use]
+pub fn depack_4_values(word0: i16, word1: i16, word2: i16) -> [i16; 4] {
+    let val0 = shr(word0, 4);
+    let val1 = shr(word1, 4);
+    let val2 = shr(word2, 4);
+    let val3 = add(
+        add(shr(lshl(word2, 12), 4), lshr(lshl(word1, 12), 8)),
+        word0 & 0xF,
+    );
+    [val0, val1, val2, val3]
+}
+
 /// `msvq_dec`: the multi-stage LSF vector `uq[0..N]` (Q(x2.56)) as the sum over `stages` of the
 /// codebook vectors `cb[i]` selected by `idx[i]`. A stage covers `dims[i]` elements from `offs[i]`
 /// of the vector (the whole vector, from 0, without `dims` / `offs`); its codebook rows are packed
@@ -277,13 +292,7 @@ pub fn msvq_dec(
             // depack_4_values(cb[i]+offset+i_mult(3,(shr(j,2))), val0, val1, val2, val3)
             let base = i32::from(offset) + i32::from(i_mult(3, shr(j, 2)));
             let word = |k: i32| at(cb[i], base + k);
-            let val0 = shr(word(0), 4);
-            let val1 = shr(word(1), 4);
-            let val2 = shr(word(2), 4);
-            let val3 = add(
-                add(shr(lshl(word(2), 12), 4), lshr(lshl(word(1), 12), 8)),
-                word(0) & 0xF,
-            );
+            let [val0, val1, val2, val3] = depack_4_values(word(0), word(1), word(2));
 
             let at_start = start as usize + j as usize;
             uq[at_start] = add(uq[at_start], val0); // 14Q1*1.28
@@ -327,5 +336,23 @@ mod tests {
         let mut mem = [0i16; 1];
         lsf_update_memory(0, &qlsf, &[0], &mut mem, 1);
         assert_eq!(mem[0], 0);
+    }
+}
+
+#[cfg(test)]
+mod depack_tests {
+    use super::*;
+
+    #[test]
+    fn four_values_are_unpacked_from_three_words() {
+        // 12-bit values: the first three in the top of the words, the fourth in their low nibbles
+        let (a, b, c, d): (i16, i16, i16, i16) = (1234, -77, 2047, -5);
+        let low = d & 0xFFF;
+        let words = [
+            (a << 4) | (low & 0xF),
+            (b << 4) | ((low >> 4) & 0xF),
+            (c << 4) | ((low >> 8) & 0xF),
+        ];
+        assert_eq!(depack_4_values(words[0], words[1], words[2]), [a, b, c, d]);
     }
 }

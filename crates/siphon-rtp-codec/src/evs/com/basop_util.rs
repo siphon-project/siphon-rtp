@@ -325,6 +325,18 @@ pub fn divide1616(x: i16, y: i16) -> i16 {
     z
 }
 
+/// `findIndexOfMinWord32`: the index of the first minimum of `x[0..len]`.
+#[must_use]
+pub fn find_index_of_min_word32(x: &[i32], len: i16) -> i16 {
+    let mut indx: i16 = 0;
+    for i in 1..len.max(0) {
+        if l_sub(x[i as usize], x[indx as usize]) < 0 {
+            indx = i;
+        }
+    }
+    indx
+}
+
 /// `divide3232`: signed `L_num / L_denom` in Q15 for `|L_num| < |L_denom|`, the denominator
 /// rounded to 16 bits after both are normalised by the smaller headroom.
 #[must_use]
@@ -1531,5 +1543,17 @@ mod tests {
         assert_eq!(idiv1616(7, 2), 3);
         assert_eq!(idiv1616(-7, 2), -3);
         assert_eq!(imult1616(-12, 11), -132);
+    }
+}
+
+#[cfg(test)]
+mod find_index_of_min_tests {
+    use super::*;
+
+    #[test]
+    fn the_first_of_equal_minima_wins() {
+        assert_eq!(find_index_of_min_word32(&[5, 3, 9, 3, 7], 5), 1);
+        assert_eq!(find_index_of_min_word32(&[5, 3, 9, 3, 7], 1), 0);
+        assert_eq!(find_index_of_min_word32(&[i32::MAX, i32::MIN, 0], 3), 1);
     }
 }

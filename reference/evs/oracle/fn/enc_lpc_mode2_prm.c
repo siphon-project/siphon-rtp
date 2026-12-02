@@ -7,7 +7,10 @@
  * within their tables, the coded spectrum as single bits. After the call a byte comparison of the
  * state proves that nothing but the printed fields changed.
  *
- *   corpus enc_prm COUNT SEED
+ * `enc_prm_avq` runs the same frames with the algebraic LPC quantiser (lpcQuantization == 0): TCX20
+ * frames whose LPC indices come from qlpc_avq.
+ *
+ *   corpus enc_prm COUNT SEED | enc_prm_avq COUNT SEED
  */
 #include "harness.h"
 #include "prot_fx.h"
@@ -17,6 +20,8 @@
 
 #define LIST_SLOTS 160
 #define PRM_LEN 1400
+
+extern const Word16 dico_lsf_abs_8b[];
 
 static Indice_fx list_storage[MAX_NUM_INDICES];
 
@@ -66,6 +71,26 @@ static Word32 pick_key(Word32 rate, int only_ctype)
     return n ? keys[random_range(0, n - 1)] : -1;
 }
 
+/* The LPC indices of a TCX20 frame as the algebraic quantiser writes them (a codebook-near LSF vector). */
+static void fill_avq_indices(Word16 *index, Word32 sr_core)
+{
+    Word16 lsf[M], lsfmid[M], lsf_q[M], lsfmid_q[M], nb_indices = 0, nbbits[2];
+    static const int noise_classes[] = {0, 3, 30, 300, 1500};
+    int noise = noise_classes[random_range(0, 4)], entry = random_range(0, 255);
+    for (int i = 0; i < M; i++) {
+        int value = dico_lsf_abs_8b[entry * M + i] + (noise ? random_range(-noise, noise) : 0);
+        int low = i ? lsf[i - 1] + 20 : 20;
+        lsf[i] = (Word16)(value < low ? low : value);
+        lsfmid[i] = lsf[i];
+    }
+    for (int i = M - 1; i >= 0; i--) {
+        int high = 16300 - 20 * (M - 1 - i);
+        if (lsf[i] > high) lsf[i] = (Word16)high;
+    }
+    memset(index, 0, NPRM_LPC_NEW * sizeof(Word16));
+    qlpc_avq(lsf, lsfmid, lsf_q, lsfmid_q, index, &nb_indices, nbbits, TCX_20_CORE, sr_core);
+}
+
 static void put_inputs(const Encoder_State_fx *st, Word16 coder_type, const Word16 *param, const Word16 *param_lpc,
                        const Word16 *bits_param_lpc, Word16 no_param_lpc)
 {
@@ -86,14 +111,14 @@ static void put_inputs(const Encoder_State_fx *st, Word16 coder_type, const Word
     put1("tcxltp", st->tcxltp); put1("shaped_ari", st->tcx_lpc_shaped_ari);
     put1("rf_target_bits_write", st->rf_target_bits_write); put1("bits_frame_core", st->bits_frame_core);
     put1("frame_size_index", st->frame_size_index);
-    put16("param", param, PRM_LEN); put16("param_lpc", param_lpc, 12); put16("bits_param_lpc", bits_param_lpc, 12);
+    put16("param", param, PRM_LEN); put16("param_lpc", param_lpc, NPRM_LPC_NEW); put16("bits_param_lpc", bits_param_lpc, 12);
     put1("no_param_lpc", no_param_lpc);
 }
 
-static void case_enc_prm(void)
+static void case_enc_prm(int avq)
 {
     static Encoder_State_fx state, before;
-    static Word16 param[PRM_LEN], param_lpc[12], bits_param_lpc[12];
+    static Word16 param[PRM_LEN], param_lpc[NPRM_LPC_NEW], bits_param_lpc[12];
     Encoder_State_fx *st = &state;
     memset(st, 0, sizeof(*st));
     memset(list_storage, 0, sizeof(list_storage));
@@ -155,7 +180,7 @@ static void case_enc_prm(void)
         st->total_brate_fx = rate; st->core_brate_fx = rate;
         if (rate <= 16400) {
             Word32 key = pick_key(rate, LR_MDCT);
-            if (key < 0) { case_enc_prm(); return; }
+            if (key < 0) { case_enc_prm(avq); return; }
             st->bwidth_fx = (Word16)((key >> 3) & 7);
         }
     } else if (kind == 3) {
@@ -165,7 +190,7 @@ static void case_enc_prm(void)
         st->core_fx = TCX_20_CORE;
         if (random_range(0, 2) == 0) { /* channel-aware: the key must exist in the section of the rate */
             Word32 key = pick_rf_key(13200, 1);
-            if (key < 0) { case_enc_prm(); return; }
+            if (key < 0) { case_enc_prm(avq); return; }
             st->rf_mode = 1;
             st->tcx_cfg.coder_type = (Word16)(key & 7);
             st->bwidth_fx = (Word16)((key >> 3) & 7);
@@ -175,7 +200,7 @@ static void case_enc_prm(void)
         st->tcxonly = 1;
     } else if (acelp && random_range(0, 3) == 0) {
         Word32 key = pick_rf_key(13200, 0);
-        if (key < 0) { case_enc_prm(); return; }
+        if (key < 0) { case_enc_prm(avq); return; }
         st->rf_mode = 1;
         coder_type = (Word16)(key & 7);
         st->bwidth_fx = (Word16)((key >> 3) & 7);
@@ -195,11 +220,18 @@ static void case_enc_prm(void)
     } else {
         for (int i = 0; i < 40; i++) param[i] = random16();
     }
+    memset(param_lpc, 0, sizeof(param_lpc));
     for (int i = 0; i < 12; i++) {
         bits_param_lpc[i] = (Word16)random_range(1, 16);
         param_lpc[i] = (Word16)(next_random() & ((1 << bits_param_lpc[i]) - 1));
     }
     if (st->enableTcxLpc) param_lpc[0] = (Word16)random_range(0, 1);
+    if (avq) {
+        /* the algebraic quantiser: TCX20 frames without the TCX-only LPC */
+        if (acelp || st->core_fx != TCX_20_CORE || st->enableTcxLpc) { case_enc_prm(avq); return; }
+        st->lpcQuantization = 0;
+        fill_avq_indices(param_lpc, st->sr_core);
+    }
     Word16 no_param_lpc = (Word16)random_range(2, 8);
     Word16 L_frame = st->sr_core == 16000 ? 320 : 256;
 
@@ -232,7 +264,8 @@ int main(int argc, char **argv)
     int count = atoi(argv[3]);
     seed_random(argv[4]);
     for (int i = 0; i < count; i++) {
-        if (!strcmp(function, "enc_prm")) case_enc_prm();
+        if (!strcmp(function, "enc_prm")) case_enc_prm(0);
+        else if (!strcmp(function, "enc_prm_avq")) case_enc_prm(1);
         else { fprintf(stderr, "unknown function %s\n", function); return 2; }
     }
     return 0;

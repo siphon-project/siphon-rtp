@@ -3,8 +3,7 @@
 //! copy writer (`enc_prm_rf`).
 //!
 //! What `enc_prm` does not write returns [`CodecError::Unsupported`] naming the function before
-//! anything is written (see `unported_callee`): the TCX10 frame (MODE2), TNS (`WriteTnsData`)
-//! and the algebraic LPC quantiser (`encode_lpc_avq`).
+//! anything is written (see `unported_callee`): the TCX10 frame (MODE2) and TNS (`WriteTnsData`).
 
 use crate::evs::cnst::{
     ACELP_CORE, ACELP_FIXED_CDK_NB, ACELP_MODE_MAX, ALDO_WINDOW, FULL_OVERLAP, GENERIC,
@@ -22,6 +21,7 @@ use crate::evs::enc::decision_matrix_enc::{sig2ind, signalling_mode1_tcx20_enc};
 use crate::evs::enc::guided_plc_enc::enc_prm_side_info;
 use crate::evs::enc::igf_enc::{igf_enc_write_bitstream, BitOffset};
 use crate::evs::enc::lsf_msvq_ma_enc::{enc_lsf_tcxlpc, lsf_bctcvq_encprm, lsf_msvq_ma_encprm};
+use crate::evs::enc::qlpc_avq::encode_lpc_avq;
 use crate::evs::enc::state::EncoderState;
 use crate::evs::rom::{
     ACELP_BPF_BITS, ACELP_CDK_BITS, ACELP_GAINS_BITS, ACELP_GAINS_MODE, ACELP_LTF_MODE,
@@ -178,9 +178,6 @@ fn parameter(param: &[i16], at: i16) -> Result<i16, CodecError> {
 /// before it writes a bit.
 fn unported_callee(st: &EncoderState) -> Option<&'static str> {
     let core = st.core;
-    if !(st.enable_tcx_lpc != 0 && core != ACELP_CORE) && st.lpc_quantization == 0 {
-        return Some("encode_lpc_avq (lib_enc/qlpc_avq.c)");
-    }
     if core == TCX_10_CORE {
         return Some("enc_prm TCX_10_CORE frames (MODE2 TCX10 spectrum writer)");
     }
@@ -365,8 +362,11 @@ pub fn enc_prm(
                 no_param_lpc,
             );
         }
+    } else if st.lpc_quantization == 0 {
+        // LPC quantizer
+        let numlpc: i16 = if sub(core, TCX_20_CORE) == 0 { 1 } else { 2 };
+        encode_lpc_avq(st, numlpc, param_lpc, core);
     } else {
-        // 0 (the algebraic quantiser) was refused by `unported_callee`
         return Err(CodecError::Malformed("LPC quant not supported"));
     }
 

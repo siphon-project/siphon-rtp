@@ -197,38 +197,6 @@ fn lpc_quantization_matches_the_reference() {
 }
 
 #[test]
-fn the_variable_rate_quantiser_is_refused_before_anything_is_touched() {
-    let mut st = fresh();
-    st.mem_ar[0] = 77;
-    let (mut lsp_q, mut lsf_q, mut lspmid_q) = ([0i16; 16], [0i16; 16], [0i16; 16]);
-    let (mut param_lpc, mut bits) = ([0i16; MODE2_PARAMETERS], [0i16; MODE2_PARAMETERS]);
-    let (mut nbits_lpc, mut no_param_lpc) = (0i16, 0i16);
-    let result = lpc_quantization(
-        &mut st,
-        2,
-        0,
-        &[0; 16],
-        &[0; 16],
-        &mut lsp_q,
-        &mut lsf_q,
-        &mut lspmid_q,
-        None,
-        0,
-        3,
-        0,
-        &mut param_lpc,
-        &mut nbits_lpc,
-        &mut bits,
-        &mut no_param_lpc,
-        8,
-    );
-    assert!(
-        matches!(result, Err(siphon_rtp_codec::CodecError::Unsupported(name)) if name.contains("qlpc_avq"))
-    );
-    assert_eq!(st.mem_ar[0], 77);
-}
-
-#[test]
 fn midlsf_enc_matches_the_reference() {
     let Some(cases) = corpus_sized("enc_lpc_mode2_lpcq", "midlsf_enc", CASES) else {
         return;
