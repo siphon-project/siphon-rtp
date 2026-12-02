@@ -71,7 +71,12 @@ fn encod_audio_matches_the_reference_on_the_whole_state() {
             );
             check(record, "syn", &frame.syn, &record.out_i16s("syn"));
             check(record, "exc", &frame.exc, &record.out_i16s("exc"));
-            check(record, "tmp_noise", &tmp_noise, &record.out_i16("tmp_noise"));
+            check(
+                record,
+                "tmp_noise",
+                &tmp_noise,
+                &record.out_i16("tmp_noise"),
+            );
             check_state(&mut st, record, &context(case, index));
             tally.add(0, 1);
             tally.add(1, usize::from(st.core_brate <= 8000));

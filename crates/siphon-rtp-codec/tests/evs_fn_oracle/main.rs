@@ -47,14 +47,17 @@ mod deemph;
 mod edct;
 mod enc_acelp;
 mod enc_acelp_modes;
+mod enc_acelp_modes_audio;
 mod enc_acelp_modes_corpus;
 mod enc_amr_wb_lockstep;
 mod enc_bitstream;
+mod enc_bwesig_state;
+mod enc_bwesig_tools;
 mod enc_classif_trace;
 mod enc_core_init;
 mod enc_hq_coding;
 mod enc_hq_core;
-// mod enc_hq_core_enc;  // registered together with `enc::hq_core_enc` (needs `detect_transient`)
+mod enc_hq_core_enc;
 mod enc_hq_lr;
 mod enc_hq_tcq;
 mod enc_init;

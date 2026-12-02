@@ -1091,7 +1091,6 @@ pub fn vquant(x: &mut [i16], x_mean: Option<&[i16]>, cb: &[i16], dim: i16, cbsiz
     idx
 }
 
-
 /// `squant_fx`: the index of the entry of codebook `cb[0..cbsize]` nearest to `x` (the first on a
 /// tie); the entry is written to `xq`.
 pub fn squant(x: i16, xq: &mut i16, cb: &[i16], cbsize: i16) -> i16 {

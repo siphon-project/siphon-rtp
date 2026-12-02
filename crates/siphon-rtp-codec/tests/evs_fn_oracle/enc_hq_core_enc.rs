@@ -36,7 +36,8 @@ fn the_low_rate_hq_core_matches_the_reference() {
         st.input_buff[..history.len()].copy_from_slice(&history);
         st.tcx_cfg.tcx_curr_overlap_mode = case.i16("curr_overlap");
         st.nb_bits_tot = case.i16("nb_bits_tot");
-        st.last_bitalloc_max_band.copy_from_slice(&case.i16s("last_bitalloc"));
+        st.last_bitalloc_max_band
+            .copy_from_slice(&case.i16s("last_bitalloc"));
         st.last_ni_gain.copy_from_slice(&case.i32s("last_ni_gain"));
         st.last_env.copy_from_slice(&case.i16s("last_env"));
         let audio = case.i16s("audio");
@@ -66,8 +67,16 @@ fn the_low_rate_hq_core_matches_the_reference() {
                 used.iter().map(|i| i64::from(i.nb_bits)).collect(),
                 out(case, "ind_bits"),
             ),
-            ("last_bitalloc", wide(&st.last_bitalloc_max_band), out(case, "out_last_bitalloc")),
-            ("last_ni_gain", wide(&st.last_ni_gain), out(case, "out_last_ni_gain")),
+            (
+                "last_bitalloc",
+                wide(&st.last_bitalloc_max_band),
+                out(case, "out_last_bitalloc"),
+            ),
+            (
+                "last_ni_gain",
+                wide(&st.last_ni_gain),
+                out(case, "out_last_ni_gain"),
+            ),
             ("last_env", wide(&st.last_env), out(case, "out_last_env")),
         ] {
             if let Some(message) = mismatch(case, name, &got, &want) {
