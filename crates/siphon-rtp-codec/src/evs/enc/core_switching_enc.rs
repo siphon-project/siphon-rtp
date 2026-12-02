@@ -1,8 +1,12 @@
 //! TS 26.442 `lib_enc/core_switching_enc_fx.c`: preparation of the encoder state for ACELP / HQ
-//! core switching (`core_switching_pre_enc_fx`).
+//! core switching (`core_switching_pre_enc_fx`, `core_switching_hq_prepare_enc_fx`).
 //!
 //! `Overflow` and `Carry`: nothing in this function reads them.
 
+use crate::evs::cnst::{
+    ACELP_11K60, ACELP_14K80, ACELP_22K60, ACELP_24K40, ACELP_8K00, AUDIODELAYBITS, L_FRAME8K,
+    NOOFGAINBITS1, N_ZERO_8, SWITCH_OVERLAP_8K, TRANSITION,
+};
 use crate::evs::cnst::{
     ACELP_CORE, ACELP_LOOK_NS, AMR_WB_CORE, BANDS_MAX, DELAY_CLDFB_NS, DELAY_FD_BWE_ENC_12K8_NS,
     DELAY_FD_BWE_ENC_16K_NS, DELAY_FD_BWE_ENC_NS, DELAY_FIR_RESAMPL_NS, FB_BWE, GENERIC, HQ_CORE,
@@ -10,14 +14,22 @@ use crate::evs::cnst::{
     L_SUBFR, L_SUBFR16K, M, MODE2, NB_SUBFR, NORMAL, PIT16K_MAX, PPP_NELP_2K80, SPT_SHORTEN_SBNUM,
     SWB_BWE, TCX_10_CORE, TCX_20_CORE, WB_BWE,
 };
+use crate::evs::com::bitstream::{bit_alloc_idx, bit_alloc_idx_16khz};
 use crate::evs::com::lsf_tools::lsf2lsp;
 use crate::evs::com::lsp_conv_poly::lsp_convert_poly;
+use crate::evs::com::math_op::i_mult2;
 use crate::evs::com::tools::{copy, set16, set32};
 use crate::evs::enc::gp_clip::init_gp_clip;
 use crate::evs::enc::state::EncoderState;
-use crate::evs::macros::ns2sa;
+use crate::evs::macros::{ns2sa, ns2sa_fx2};
+use crate::evs::rom::{
+    ACB_BITS_16KHZ_TBL, ACB_BITS_TBL, FCB_BITS_16KHZ_TBL, FCB_BITS_TBL, GAIN_BITS_16KHZ_TBL,
+    GAIN_BITS_TBL, INNER_FRAME_TBL, SIN_SWITCH_16, SIN_SWITCH_32, SIN_SWITCH_48, SIN_SWITCH_8,
+};
 use crate::evs::rom::{GEWB_AVE_FX, TRWB2_AVE_FX, TRWB_AVE_FX};
 use crate::itu::basic_ops::{add, sub};
+use crate::itu::basic_ops::{l_deposit_h, l_negate, l_shr, shr};
+use crate::itu::stl2009::l_mult0;
 
 /// `core_switching_pre_enc_fx`: preprocessing (preparing) for ACELP/HQ core switching. The
 /// reference's `mem` is always `&st->LPDmem`, so the function works on the state's own.
@@ -219,6 +231,239 @@ pub fn core_switching_pre_enc(
     }
 }
 
+/// `table[index]`, 0 past the table (the bit allocation index of a rate the tables cover).
+fn table_at(table: &[i16], index: i32) -> i16 {
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| table.get(index))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// `core_switching_hq_prepare_enc_fx`: the preparation of the first HQ frame after an ACELP frame:
+/// takes the bits of the ACELP switching frame (and of the bandwidth extension) off `num_bits`, puts
+/// the transition window (the last samples of the ACELP frame) into the second half of
+/// `wtda_audio` and resets the overlap memory. `audio` holds the frame at `audio_at`, with the
+/// samples before it (the reference reads up to `N_ZERO_8 * delta` samples before the frame end).
+pub fn core_switching_hq_prepare_enc(
+    st: &mut EncoderState,
+    num_bits: &mut i16,
+    input_frame: i16,
+    wtda_audio: &mut [i32],
+    audio: &[i16],
+    audio_at: usize,
+) {
+    let (delta, pt_cos): (i16, &[i16]) = match input_frame {
+        L_FRAME8K => (1, &SIN_SWITCH_8),
+        L_FRAME16K => (2, &SIN_SWITCH_16),
+        L_FRAME32K => (4, &SIN_SWITCH_32),
+        _ => (6, &SIN_SWITCH_48),
+    };
+
+    // set switching frame bit-rate
+    let cbrate: i32;
+    if sub(st.last_l_frame, L_FRAME) == 0 {
+        cbrate = if st.core_brate > i32::from(ACELP_24K40) {
+            i32::from(ACELP_24K40)
+        } else {
+            st.core_brate
+        };
+
+        // subtract ACELP switching frame bits
+        if st.core_brate >= i32::from(ACELP_11K60) {
+            *num_bits = sub(*num_bits, 1); // LP_FLAG bit
+        }
+        // pitch bits
+        *num_bits = sub(
+            *num_bits,
+            table_at(&ACB_BITS_TBL, bit_alloc_idx(cbrate, GENERIC, 0, 0)),
+        );
+        // gain bits
+        *num_bits = sub(
+            *num_bits,
+            table_at(&GAIN_BITS_TBL, bit_alloc_idx(cbrate, TRANSITION, 0, 0)),
+        );
+        // FCB bits
+        *num_bits = sub(
+            *num_bits,
+            table_at(&FCB_BITS_TBL, bit_alloc_idx(cbrate, GENERIC, 0, 0)),
+        );
+    } else {
+        // L_frame == L_FRAME16k
+        cbrate = if st.core_brate <= i32::from(ACELP_8K00) {
+            i32::from(ACELP_8K00)
+        } else if st.core_brate <= i32::from(ACELP_14K80) {
+            i32::from(ACELP_14K80)
+        } else {
+            st.core_brate.min(i32::from(ACELP_22K60))
+        };
+
+        // subtract ACELP switching frame bits
+        if st.core_brate >= i32::from(ACELP_11K60) {
+            *num_bits = sub(*num_bits, 1); // LP_FLAG bit
+        }
+        let index = bit_alloc_idx_16khz(cbrate, GENERIC, 0, 0);
+        *num_bits = sub(*num_bits, table_at(&ACB_BITS_16KHZ_TBL, index)); // pitch bits
+        *num_bits = sub(*num_bits, table_at(&GAIN_BITS_16KHZ_TBL, index)); // gain bits
+        *num_bits = sub(*num_bits, table_at(&FCB_BITS_16KHZ_TBL, index)); // FCB bits
+    }
+
+    // subtract BWE bits
+    let inner_frame = INNER_FRAME_TBL[(st.bwidth & 3) as usize];
+    if !((sub(inner_frame, L_FRAME16K) == 0 && sub(st.last_l_frame, L_FRAME16K) == 0)
+        || sub(inner_frame, L_FRAME8K) == 0)
+    {
+        *num_bits = sub(*num_bits, NOOFGAINBITS1 + AUDIODELAYBITS);
+    }
+
+    // Transition window at the encoder
+    let n = i_mult2(N_ZERO_8, delta);
+    let l_overlapp = i_mult2(SWITCH_OVERLAP_8K, delta);
+
+    let half = shr(input_frame, 1);
+    let tmp16 = sub(half, l_overlapp);
+    // `wtda_audio[half + i] = -audio[n - i - 1]`; the index into `audio` starts at `n - 1` and
+    // runs down past the start of the frame into the previous one.
+    let sample = |i: i16| {
+        let index = audio_at as isize + isize::from(n) - 1 - isize::from(i);
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| audio.get(index))
+            .copied()
+            .unwrap_or(0)
+    };
+
+    for i in 0..tmp16.max(0) {
+        // Q +16 -1
+        wtda_audio[(half + i) as usize] = l_negate(l_shr(l_deposit_h(sample(i)), 1));
+    }
+
+    // win=cos(): the window runs from `pt_cos[l_overlapp - 1]` down to `pt_cos[0]`
+    for i in tmp16.max(0)..half {
+        let k = (l_overlapp - 1 - (i - tmp16.max(0))) as usize;
+        wtda_audio[(half + i) as usize] = l_negate(l_mult0(sample(i), pt_cos[k]));
+    }
+
+    // reset state of old_out if switching
+    set16(&mut st.old_out, 0, L_FRAME32K);
+}
+
+/// `core_switching_post_enc_fx`: postprocessing for ACELP/HQ core switching. After an HQ frame
+/// that follows an ACELP (or AMR-WB IO) frame the switching frame's ACELP part is coded; after an
+/// ACELP frame the TBE memories are reset where the extension layer changes. `qshift` is the
+/// reference's `Qshift` (the weighted speech shift), `q_new` the Q of the frame; the reference's
+/// `Qsp` / `Qmus` output (the Q of the output synthesis) is not read by the encoder and is left
+/// to the caller.
+pub fn core_switching_post_enc(
+    st: &mut EncoderState,
+    old_inp_12k8: &[i16],
+    old_inp_16k: &[i16],
+    pitch: &[i16],
+    voicing: &[i16],
+    a: &[i16],
+    qshift: i16,
+    q_new: i16,
+) -> Result<(), crate::CodecError> {
+    use crate::evs::cnst::{
+        ALLPASSSECTIONS_STEEP, FB_TBE, LPC_SHB_ORDER, L_SHB_LAHEAD, MODE1, SWB_TBE, WB_TBE,
+    };
+    use crate::evs::com::swb_tbe_com::{swb_tbe_reset, wb_tbe_extras_reset};
+    use crate::evs::enc::acelp_core_switch_enc::acelp_core_switch_enc;
+    use crate::evs::enc::swb_tbe_enc::fb_tbe_reset_enc;
+    use crate::itu::basic_ops::l_sub;
+
+    let t_op = [pitch[0], pitch[1], pitch[2]];
+
+    if sub(st.core, HQ_CORE) == 0 {
+        st.use_acelp_preq = 0;
+
+        // core switching ==> CELP subframe encoding
+        if sub(st.last_core, ACELP_CORE) == 0 || sub(st.last_core, AMR_WB_CORE) == 0 {
+            let at12k8 = (L_INP_MEM - ns2sa_fx2(i32::from(INT_FS_FX), ACELP_LOOK_NS)) as usize;
+            let at16k = (L_INP_MEM - ns2sa_fx2(i32::from(INT_FS_16K), ACELP_LOOK_NS)) as usize;
+            acelp_core_switch_enc(
+                st,
+                old_inp_12k8,
+                at12k8,
+                old_inp_16k,
+                at16k,
+                &t_op,
+                voicing,
+                a,
+                qshift,
+                q_new,
+            );
+        }
+
+        st.bwe_non_lin_prev_scale = 0;
+        st.mem_deemph_old_syn = 0;
+        return Ok(());
+    }
+
+    // reset SWB TBE buffers
+    if sub(st.extl, WB_TBE) == 0 && sub(st.last_extl, WB_TBE) != 0 {
+        wb_tbe_extras_reset(
+            &mut st.mem_gen_sh_bexc_filt_down_wb2,
+            &mut st.mem_gen_sh_bexc_filt_down_wb3,
+        );
+        if sub(st.last_extl, WB_BWE) != 0 {
+            set16(&mut st.decim_state1, 0, 2 * ALLPASSSECTIONS_STEEP + 1);
+            set16(&mut st.decim_state2, 0, 2 * ALLPASSSECTIONS_STEEP + 1);
+        }
+        set16(&mut st.state_syn_shbexc, 0, L_SHB_LAHEAD / 4);
+        set16(&mut st.syn_overlap, 0, L_SHB_LAHEAD);
+        set32(&mut st.mem_csfilt, 0, 2);
+    }
+
+    let swb_or_fb = sub(st.extl, SWB_TBE) == 0 || sub(st.extl, FB_TBE) == 0;
+    if swb_or_fb
+        && (sub(st.last_core, HQ_CORE) == 0
+            || sub(st.l_frame, st.last_l_frame) != 0
+            || (sub(st.last_extl, SWB_TBE) != 0 && sub(st.last_extl, FB_TBE) != 0))
+    {
+        set16(&mut st.state_ana_filt_shb, 0, 2 * ALLPASSSECTIONS_STEEP + 1);
+        set16(&mut st.old_speech_shb, 0, L_LOOK_16K + L_SUBFR16K);
+        swb_tbe_reset(
+            &mut st.mem_csfilt,
+            &mut st.mem_gen_sh_bexc_filt_down_shb,
+            &mut st.state_lpc_syn,
+            &mut st.syn_overlap,
+            &mut st.state_syn_shbexc,
+            &mut st.tbe_demph,
+            &mut st.tbe_premph,
+            &mut st.mem_stp_swb,
+            &mut st.gain_prec_swb,
+        );
+        set16(&mut st.dec_2_over_3_mem, 0, 12);
+        set16(&mut st.dec_2_over_3_mem_lp, 0, 6);
+    } else if swb_or_fb
+        && (l_sub(st.last_total_brate, st.total_brate) != 0
+            || sub(st.last_bwidth, st.bwidth) != 0
+            || sub(st.last_codec_mode, MODE1) != 0
+            || sub(st.rf_mode, st.rf_mode_last) != 0)
+    {
+        set16(&mut st.state_lpc_syn, 0, LPC_SHB_ORDER);
+        set16(&mut st.state_syn_shbexc, 0, L_SHB_LAHEAD);
+        set16(&mut st.mem_stp_swb, 0, LPC_SHB_ORDER);
+        set16(&mut st.mem_zero_swb, 0, LPC_SHB_ORDER);
+        st.gain_prec_swb = 16384; // Q14 = 1
+    }
+
+    if sub(st.extl, FB_TBE) == 0
+        && (sub(st.last_extl, FB_TBE) != 0 || sub(st.l_frame, st.last_l_frame) != 0)
+    {
+        set16(&mut st.fb_state_lpc_syn, 0, LPC_SHB_ORDER);
+        st.fb_tbe_demph = 0;
+        fb_tbe_reset_enc(
+            &mut st.elliptic_bpf_2_48k_mem,
+            &mut st.prev_fb_energy,
+            &mut st.elliptic_bpf_2_48k_mem_fx_q,
+            &mut st.prev_fb_energy_fx_q,
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,5 +536,83 @@ mod tests {
         assert_eq!(st.mem_deemph, 17);
         assert_eq!(st.lsf_old, before);
         assert_eq!(st.last_core, AMR_WB_CORE);
+    }
+
+    #[test]
+    fn an_acelp_frame_after_a_core_without_tbe_resets_nothing() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.core = ACELP_CORE;
+        st.extl = WB_BWE;
+        st.state_syn_shbexc = [5; 20];
+        st.gain_prec_swb = 7;
+        let silence = [0i16; 1];
+        assert!(
+            core_switching_post_enc(&mut st, &silence, &silence, &[0; 3], &[0; 3], &[], 0, 0)
+                .is_ok()
+        );
+        assert_eq!(st.state_syn_shbexc, [5; 20]);
+        assert_eq!(st.gain_prec_swb, 7);
+    }
+
+    #[test]
+    fn the_first_swb_tbe_frame_resets_the_tbe_memories() {
+        use crate::evs::cnst::SWB_TBE;
+        let mut st = Box::new(EncoderState::zeroed());
+        st.core = ACELP_CORE;
+        st.last_core = HQ_CORE;
+        st.extl = SWB_TBE;
+        st.last_extl = SWB_TBE;
+        st.state_syn_shbexc = [5; 20];
+        st.gain_prec_swb = 7;
+        let silence = [0i16; 1];
+        assert!(
+            core_switching_post_enc(&mut st, &silence, &silence, &[0; 3], &[0; 3], &[], 0, 0)
+                .is_ok()
+        );
+        assert_eq!(st.state_syn_shbexc, [0; 20]);
+        assert_eq!(st.gain_prec_swb, 16384);
+    }
+
+    #[test]
+    fn an_hq_frame_clears_the_non_linearity_scale() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.core = HQ_CORE;
+        st.last_core = HQ_CORE;
+        st.bwe_non_lin_prev_scale = 99;
+        st.mem_deemph_old_syn = 4;
+        let silence = [0i16; 1];
+        assert!(
+            core_switching_post_enc(&mut st, &silence, &silence, &[0; 3], &[0; 3], &[], 0, 0)
+                .is_ok()
+        );
+        assert_eq!((st.bwe_non_lin_prev_scale, st.mem_deemph_old_syn), (0, 0));
+    }
+
+    #[test]
+    fn a_rate_change_inside_swb_tbe_resets_the_synthesis_memories_only() {
+        use crate::evs::cnst::SWB_TBE;
+        let mut st = Box::new(EncoderState::zeroed());
+        st.core = ACELP_CORE;
+        st.last_core = ACELP_CORE;
+        st.extl = SWB_TBE;
+        st.last_extl = SWB_TBE;
+        st.last_total_brate = 13200;
+        st.total_brate = 16400;
+        st.state_lpc_syn = [3; 10];
+        st.state_syn_shbexc = [5; 20];
+        st.mem_zero_swb = [2; 10];
+        st.gain_prec_swb = 7;
+        st.dec_2_over_3_mem = [9; 12];
+        let silence = [0i16; 1];
+        assert!(
+            core_switching_post_enc(&mut st, &silence, &silence, &[0; 3], &[0; 3], &[], 0, 0)
+                .is_ok()
+        );
+        assert_eq!(st.state_lpc_syn, [0; 10]);
+        assert_eq!(st.state_syn_shbexc, [0; 20]);
+        assert_eq!(st.mem_zero_swb, [0; 10]);
+        assert_eq!(st.gain_prec_swb, 16384);
+        // the full reset of the first TBE frame was not taken
+        assert_eq!(st.dec_2_over_3_mem, [9; 12]);
     }
 }

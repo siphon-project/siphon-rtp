@@ -1,7 +1,5 @@
 //! Multiple-scale lattice VQ (MSLVQ) of the LSF residual: table initialisation and index decoding
 //! (TS 26.442 `lib_com/mslvq_com_fx.c`; TS 26.445 §5.2.2.1.4).
-//!
-//! The encoder's `multiply32_32_64_fx` is not ported here.
 
 use crate::evs::basop::mult_32_16;
 use crate::evs::cnst::{
@@ -17,7 +15,7 @@ use crate::itu::basic_ops::{
     add, extract_l, l_add, l_mult, l_shl, l_shr, l_sub, negate, norm_l, norm_s, round_word, shl,
     shr, sub,
 };
-use crate::itu::stl2009::{div_l, l_mult0};
+use crate::itu::stl2009::{div_l, l_mac0, l_mult0};
 
 /// Columns of an offset-scale row (`MAX_NO_SCALES + 1`).
 const NO_MODES: usize = MAX_NO_SCALES as usize + 1;
@@ -646,4 +644,44 @@ pub fn put_value(cv: &mut [i16], p: &[i16], val: i16, dim: i16, no_new_val: i16)
         }
     }
     cv[..limit].copy_from_slice(&cv_out[..limit]);
+}
+
+/// `multiply32_32_64_fx`: the 64-bit product of the non-negative 30-bit values `x` and `y`, as two
+/// words: `res[0]` the low 30 bits, `res[1]` the rest. (The encoder's `index_lvq_fx` uses it.)
+pub fn multiply32_32_64(x: i32, y: i32, res: &mut [i32; 2]) {
+    let x_tmp = [
+        extract_l(x & 0x7fff), // lowest 15 bits
+        extract_l(l_shr(x, 15) & 0x7fff),
+    ];
+    let y_tmp = [extract_l(y & 0x7fff), extract_l(l_shr(y, 15) & 0x7fff)];
+    let mut tmp = l_mult0(x_tmp[0], y_tmp[0]);
+    let mut high = l_shr(tmp, 15);
+    res[0] = tmp & 0x7fff;
+    // x and y are not using all 32 bits, so this is valid
+    tmp = l_mac0(l_mac0(high, x_tmp[1], y_tmp[0]), x_tmp[0], y_tmp[1]);
+    high = l_shr(tmp, 15);
+    res[0] = l_add(res[0], l_shl(tmp & 0x7fff, 15));
+    res[1] = l_mac0(high, x_tmp[1], y_tmp[1]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::multiply32_32_64;
+
+    #[test]
+    fn multiply32_32_64_splits_the_exact_product_at_bit_30() {
+        for (x, y) in [
+            (0, 5),
+            (1, 1),
+            (0x3fff_ffff, 0x3fff_ffff),
+            (123_456_789, 987_654_321 & 0x3fff_ffff),
+            (0x7fff, 0x8000),
+        ] {
+            let mut res = [0; 2];
+            multiply32_32_64(x, y, &mut res);
+            let wide = i64::from(x) * i64::from(y);
+            assert_eq!(i64::from(res[0]), wide & 0x3fff_ffff, "{x} * {y}");
+            assert_eq!(i64::from(res[1]), wide >> 30, "{x} * {y}");
+        }
+    }
 }

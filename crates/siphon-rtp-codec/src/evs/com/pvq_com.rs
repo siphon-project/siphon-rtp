@@ -1,16 +1,24 @@
 //! PVQ helpers shared by the encoder and decoder (TS 26.442 `lib_com/pvq_com_fx.c`; TS 26.445
-//! §5.3.4.2.7). Only the functions the decoder runs are ported.
+//! §5.3.4.2.7).
 
+use crate::evs::basop::l_extract_lc;
+use crate::evs::cnst::IND_PVQ_FINE_GAIN;
 use crate::evs::cnst::QUANTAQ3OFFSET;
+use crate::evs::com::bitstream::push_indice;
+use crate::evs::com::log2::log2_norm_lc;
+use crate::evs::com::math_op::pow2;
 use crate::evs::com::range_com::range_coder_finalization_f_bits;
-use crate::evs::com::tools::{copy, ratio};
+use crate::evs::com::tools::{copy, ratio, squant};
+use crate::evs::enc::state::EncoderState;
 use crate::evs::rom::{
     DSDIRACSTAB, HBITSN, INTLIMCDIVINVDQ31, LIM_NEG_INV_TBL_FX, OBTAINENERGYQUANTIZERDENSITY_F,
 };
+use crate::evs::rom::{FINEGAIN_FX, GAIN_CB_SIZE};
 use crate::itu::basic_ops::{
-    abs_s, add, div_s, extract_h, extract_l, l_abs, l_add, l_deposit_l, l_mac, l_mult, l_negate,
-    l_shl, l_shr, l_sub, mult_r, negate, norm_l, norm_s, shl, shr, sub,
+    abs_s, add, div_s, extract_h, extract_l, l_abs, l_add, l_deposit_h, l_deposit_l, l_mac, l_mult,
+    l_negate, l_shl, l_shr, l_sub, mult_r, negate, norm_l, norm_s, round_word, shl, shr, sub,
 };
+use crate::itu::oper_32b::l_comp;
 use crate::itu::stl2009::{l_lshl, l_mac0, l_mult0, lshr, mac_r, mpy_32_16_ss, mpy_32_32_uu};
 
 /// `sv[index]` widened; 0 past the table. Every index the decoder forms is inside its row of
@@ -371,6 +379,72 @@ pub fn density_angle2_rms_proj_dec(d: i16, indexphi: i16) -> DensityAngle2RmsPro
             opp_q15,
             near_q15,
             opp_ratio_q3: ratio_r_q3(opp_q15, near_q15),
+        }
+    }
+}
+
+/// `densityAngle2RmsProjEnc_fx`: the angle index of the quantised angle `phi_q14uq` for an energy
+/// quantiser of density `d` (-1 for an odd density), with the RMS projections
+/// [`density_angle2_rms_proj_dec`] gives for it. Returns `(indexphi, projections)`.
+#[must_use]
+pub fn density_angle2_rms_proj_enc(d: i16, phi_q14uq: i16) -> (i16, DensityAngle2RmsProj) {
+    let mut indexphi = mult_r(shl(d, 1), phi_q14uq);
+    if (d & 1) > 0 {
+        indexphi = -1; // one op
+    }
+    (indexphi, density_angle2_rms_proj_dec(d, indexphi))
+}
+
+/// `fine_gain_quant_fx`: quantise the correction `gopt / fg_pred` of every band that has gain
+/// bits (in dB, with the codebook of that many bits), write the index, and apply the quantised
+/// correction to `fg_pred` (Q12).
+pub fn fine_gain_quant(
+    st: &mut EncoderState,
+    ord: &[i16],
+    num_sfm: i16,
+    gain_bits: &[i16],
+    fg_pred: &mut [i16],
+    gopt: &[i16],
+) {
+    for band in 0..num_sfm.max(0) as usize {
+        let gbits = gain_bits[ord[band] as usize];
+        if fg_pred[band] != 0 && gbits > 0 {
+            let mut exp1 = norm_s(gopt[band]);
+            exp1 = sub(exp1, 1);
+            let mut tmp1 = shl(gopt[band], exp1);
+            let mut exp2 = norm_s(fg_pred[band]);
+            let tmp2 = shl(fg_pred[band], exp2);
+            exp1 = add(15, sub(exp1, exp2));
+            let err = div_s(tmp1, tmp2);
+            tmp1 = norm_s(err);
+            exp2 = log2_norm_lc(l_deposit_h(shl(err, tmp1)));
+            tmp1 = sub(14, tmp1);
+            tmp1 = sub(tmp1, exp1);
+            let mut l_tmp = l_comp(tmp1, exp2);
+            // 24660 = 20*log10(2) in Q12; 16+12-15=13
+            l_tmp = mpy_32_16_ss(l_tmp, 24660).0;
+            let gain_db = round_word(l_shl(l_tmp, 17));
+
+            // `gbits` is 1..=5, the number of gain bits of a band.
+            let table = (gbits - 1).clamp(0, 4) as usize;
+            let mut gain_dbq: i16 = 0;
+            let idx = squant(
+                gain_db,
+                &mut gain_dbq,
+                FINEGAIN_FX[table],
+                GAIN_CB_SIZE[table],
+            );
+            push_indice(st, IND_PVQ_FINE_GAIN, idx as u16, gbits);
+
+            l_tmp = l_mult0(gain_dbq, 21771); // 21771=0.05*log2(10), 14+17=31
+            l_tmp = l_shr(l_tmp, 15);
+            let (hi, lo) = l_extract_lc(l_tmp);
+            let lo = abs_s(lo);
+            let lo = extract_l(pow2(14, lo));
+            let exp1 = sub(14, hi);
+
+            l_tmp = l_mult0(fg_pred[band], lo); // 12+exp1
+            fg_pred[band] = round_word(l_shl(l_tmp, sub(16, exp1))); // 12+exp1+16-exp1-16=12
         }
     }
 }

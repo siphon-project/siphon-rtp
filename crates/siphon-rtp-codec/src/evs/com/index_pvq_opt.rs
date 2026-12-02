@@ -1,16 +1,18 @@
-//! MPVQ (modular pyramid vector quantiser) indexing: codebook sizes, offset tables and index
-//! decoding (TS 26.442 `lib_com/index_pvq_opt_fx.c`; TS 26.445 §5.3.4.2.7.3, §6.2.3.2). The
-//! encoder half (`vec2mind_*`, `mpvq_encode_vec_fx`) is not ported here.
+//! MPVQ (modular pyramid vector quantiser) indexing: codebook sizes, offset tables, index
+//! decoding and the encoder's `vec2mind_*` / `mpvq_encode_vec_fx` (TS 26.442
+//! `lib_com/index_pvq_opt_fx.c`; TS 26.445 §5.3.4.2.7.3, §6.2.3.2).
 //!
 //! The offsets follow the reference's `A(n,k)` / `U(n,k)` recursions: `A(n,k)` is the number of
 //! vectors of dimension `n` with at most `k-1` pulses in the first position's complement, `U` is
 //! `(A - 1) / 2`, and `N_MPVQ(n,k) = 1 + U(n,k+1) + U(n,k)`. Dimensions up to five use direct
 //! closed forms; larger ones a row recursion kept in the caller's `h_mem`.
 
+use crate::evs::cnst::KMAX_NON_DIRECT_FX;
 use crate::evs::rom::EXACTDIVODD_FX;
-use crate::itu::basic_ops::{add, norm_s, shl, shr, sub};
+use crate::itu::basic_ops::{abs_s, add, norm_s, shl, shr, sub};
 use crate::itu::stl2009::{
-    lshr, mpy_32_32_uu, ul_add_ns_d, ul_lshl, ul_lshr, ul_mpy_32_32, ul_sub_ns, ul_sub_ns_d,
+    lshl, lshr, mpy_32_32_uu, ul_add_ns_d, ul_deposit_h, ul_deposit_l, ul_lshl, ul_lshr,
+    ul_mpy_32_32, ul_sub_ns, ul_sub_ns_d,
 };
 
 /// Complexity setting: direct functional calculation limit & low-dimension recursion limit
@@ -587,5 +589,255 @@ pub fn mpvq_decode_vec(entry: &PvqEntry, h_mem: &mut [u32], vec_out: &mut [i16])
             // dimension 0: the reference calls a NULL function pointer
             _ => {}
         }
+    }
+}
+
+/// `SIGNBIT_FX`: the "no sign found yet" flag of the encoder's sign pushing.
+const SIGNBIT_FX: u32 = 0x8000_0000;
+/// `SIGNBIT_SHRT_FX`
+const SIGNBIT_SHRT_FX: u16 = 0x8000;
+
+/// `vec2mind_one_fx`: dimension one has a single codeword; only the sign is kept.
+fn vec2mind_one(vec_in: &[i16], next_sign_ind: &mut u32, ind: &mut u32) {
+    *ind = ul_deposit_l(0);
+
+    *next_sign_ind = ul_deposit_l(0);
+    if vec_in[0] < 0 {
+        *next_sign_ind = ul_deposit_l(1);
+    }
+}
+
+/// `vec2mind_two_fx`: index of a two-position pulse train; `k_val_out` receives its pulse count.
+pub fn vec2mind_two(vec_in: &[i16], k_val_out: &mut i16, next_sign_ind: &mut u32, ind: &mut u32) {
+    let abs0 = abs_s(vec_in[0]);
+    let abs1 = abs_s(vec_in[1]);
+    let abs01 = add(abs0, abs1);
+    *k_val_out = abs01; // can be zero
+    *ind = ul_deposit_l(0); // [KMAX 0 ] , and dual zeros
+
+    // "unset" sign flag set; dual zeroes can happen in a recursive encoding call
+    *next_sign_ind = ul_deposit_h(SIGNBIT_SHRT_FX);
+
+    if abs01 != 0 {
+        let mut sptr: usize = 0; // used as ptr to vec0 or vec1 value
+        *next_sign_ind = ul_deposit_l(0);
+
+        if abs0 != 0 && abs1 != 0 {
+            // likely most frequent/common case
+            // [ KMAX-1 1],[ KMAX-1 -1] ...  [ 1  +(KMAX-1) ],[ 1 -(KMAX-1)]
+            // sign always shifted to first pos
+            let mut lead_sign_ind_add = ul_deposit_l(1);
+            if vec_in[1] < 0 {
+                lead_sign_ind_add = ul_deposit_l(2);
+            }
+            *ind = ul_add_ns_d(
+                ul_deposit_l(lshl(sub(abs1, 1), 1) as u16),
+                lead_sign_ind_add,
+            );
+        } else if abs0 == 0 {
+            // [ 0 KMAX]
+            *ind = ul_deposit_l(sub(lshl(abs1, 1), 1) as u16);
+            sptr = 1;
+        }
+
+        if vec_in[sptr] < 0 {
+            *next_sign_ind = ul_deposit_l(1);
+        }
+    }
+}
+
+/// `enc_push_sign`: add the leading sign bit to `index` where it belongs (when a sign is pending and
+/// `val` is nonzero), then remember `val`'s sign as the next one.
+pub fn enc_push_sign(val: i16, next_sign_ind: &mut u32, index: &mut u32) {
+    // Check if the leading sign 'bit' is to be added; it goes in the LSB, as that is cheaper to
+    // decode.
+    if (*next_sign_ind & SIGNBIT_FX) == 0 && val != 0 {
+        *index = ul_add_ns_d(ul_lshl(*index, 1), *next_sign_ind);
+    }
+
+    // push sign to next non_zero position
+    if val < 0 {
+        *next_sign_ind = ul_deposit_l(1);
+    }
+    if val > 0 {
+        *next_sign_ind = ul_deposit_l(0);
+    }
+}
+
+/// `vec2mind_three_fx` / `_four_fx` / `_five_fx` (`vec2mind_gen345_fx`): the dimension below, then
+/// this dimension's sign and offset.
+fn vec2mind_gen345(
+    dim: i16,
+    vec_in: &[i16],
+    k_val_out: &mut i16,
+    next_sign_ind: &mut u32,
+    index: &mut u32,
+) {
+    let tmp_val = vec_in[0];
+    vec2mind_direct(dim - 1, &vec_in[1..], k_val_out, next_sign_ind, index);
+
+    enc_push_sign(tmp_val, next_sign_ind, index);
+
+    let k_val = ul_deposit_l(*k_val_out as u16);
+    let offset = match dim {
+        3 => a_three(k_val),
+        4 => a_four(k_val),
+        _ => a_five(k_val),
+    };
+    *index = ul_add_ns_d(*index, offset);
+
+    *k_val_out = add(*k_val_out, abs_s(tmp_val));
+}
+
+/// The reference's `vec2mind_f[dim]` table for `dim` 1 to 5.
+fn vec2mind_direct(
+    dim: i16,
+    vec_in: &[i16],
+    k_val_out: &mut i16,
+    next_sign_ind: &mut u32,
+    index: &mut u32,
+) {
+    match dim {
+        1 => vec2mind_one(vec_in, next_sign_ind, index),
+        2 => vec2mind_two(vec_in, k_val_out, next_sign_ind, index),
+        _ => vec2mind_gen345(dim, vec_in, k_val_out, next_sign_ind, index),
+    }
+}
+
+/// `vec2mind_fx`: MPVQ index of a pulse train of dimension above five. Returns
+/// `N_MPVQ(dim_in, k_val_in)` and leaves the offsets in `h_mem` (`k_val_in + 2` entries or more).
+pub fn vec2mind(
+    dim_in: i16,
+    k_val_in: i16,
+    vec_in: &[i16],
+    next_sign_ind: &mut u32,
+    index: &mut u32,
+    h_mem: &mut [u32],
+) -> u32 {
+    let mem_size_m1 = add(k_val_in, 1);
+    // highest bit set signals no sign found yet, should always be 0 or 1 out
+    *next_sign_ind = ul_deposit_h(SIGNBIT_SHRT_FX);
+
+    let mut pos = sub(dim_in, 2); // address 2nd last sample
+    let mut k_val_acc: i16 = 0;
+    vec2mind_two(
+        &vec_in[pos as usize..],
+        &mut k_val_acc,
+        next_sign_ind,
+        index,
+    );
+    init_offsets(3, h_mem, k_val_in); // start recursions at 3rd sample
+
+    let mut tmp_h = h_mem[k_val_acc as usize];
+    pos -= 1;
+    while pos >= 0 {
+        let tmp_val = vec_in[pos as usize];
+        enc_push_sign(tmp_val, next_sign_ind, index);
+
+        // now add indexing offset up to this reverse (r_l) accumulated amplitude point
+        *index = ul_add_ns_d(*index, tmp_h); // k_val_acc==0 ==>0
+
+        // now increase acc k value for next N
+        k_val_acc = add(k_val_acc, abs_s(tmp_val));
+
+        if pos != 0 {
+            // update A(n,k=1:k_val_in) and U(n,k_val_in+1)
+            a_u_fwd(h_mem, k_val_in, mem_size_m1);
+        }
+        tmp_h = ul_add_ns_d(h_mem[k_val_acc as usize], 0);
+        pos -= 1;
+    }
+
+    // size is needed for the subsequent arithmetic encoding/transmission of the index:
+    // N_MPVQ(n,K) = 1 + (A(n, K)>>1) + U(n, 1 + K), as A(n,K) is odd.
+    ul_add_ns_d(
+        1,
+        ul_add_ns_d(ul_lshr(tmp_h, 1), h_mem[mem_size_m1 as usize]),
+    )
+}
+
+/// `mpvq_encode_vec_fx`: the leading sign, MPVQ index and codebook size of the signed pulse train
+/// `vec_in[0..dim_in]` of `k_val_local` pulses.
+///
+/// A pulse count above `KMAX_NON_DIRECT_FX` in a dimension above five, or a train that does not
+/// hold `dim_in` values (the reference would read and write out of bounds), gives an all-zero
+/// entry of that dimension.
+#[must_use]
+pub fn mpvq_encode_vec(vec_in: &[i16], dim_in: i16, k_val_local: i16) -> PvqEntry {
+    // h_mem[1 + KMAX_NON_DIRECT_FX + 1]: always the maximum, only k + 2 entries are used
+    let mut h_mem = [0u32; KMAX_NON_DIRECT_FX as usize + 2];
+    let mut result = PvqEntry {
+        lead_sign_ind: 0,
+        index: 0,
+        size: 0,
+        dim: dim_in,
+        k_val: k_val_local,
+    };
+    let dim = usize::try_from(dim_in).unwrap_or(0);
+    // The generic dimensions keep their offsets in `h_mem`, which holds `KMAX_NON_DIRECT_FX + 2`.
+    if dim == 0
+        || vec_in.len() < dim
+        || k_val_local < 0
+        || (dim_in > N_OPT_FX && k_val_local > KMAX_NON_DIRECT_FX)
+    {
+        return result;
+    }
+    let mut lead_sign_ind: u32 = 0;
+    let mut k_val_local = k_val_local;
+    if dim_in > N_OPT_FX {
+        // use the generic dimension function
+        result.size = vec2mind(
+            dim_in,
+            k_val_local,
+            vec_in,
+            &mut lead_sign_ind,
+            &mut result.index,
+            &mut h_mem,
+        );
+    } else {
+        // h_mem not used
+        vec2mind_direct(
+            dim_in,
+            vec_in,
+            &mut k_val_local,
+            &mut lead_sign_ind,
+            &mut result.index,
+        );
+        result.size = direct_msize(dim_in, k_val_local);
+    }
+    result.lead_sign_ind = u_extract_l(lead_sign_ind);
+
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_single_pulse_pair_indexes_by_its_magnitudes() {
+        // [3, -1]: sign of the first position leads, index = 2 * (|v1| - 1) + 1 for a negative v1... see TS 26.445
+        let (mut k, mut sign, mut index) = (0i16, 0u32, 0u32);
+        vec2mind_two(&[3, -1], &mut k, &mut sign, &mut index);
+        assert_eq!((k, sign, index), (4, 0, 2));
+        vec2mind_two(&[0, 0], &mut k, &mut sign, &mut index);
+        assert_eq!((k, sign, index), (0, 0x8000_0000, 0));
+    }
+
+    #[test]
+    fn push_sign_shifts_the_index_only_when_a_sign_is_pending() {
+        let (mut sign, mut index) = (1u32, 5u32);
+        enc_push_sign(-2, &mut sign, &mut index);
+        assert_eq!((sign, index), (1, 11));
+        let (mut sign, mut index) = (0x8000_0000u32, 5u32);
+        enc_push_sign(2, &mut sign, &mut index);
+        assert_eq!((sign, index), (0, 5));
+    }
+
+    #[test]
+    fn an_empty_or_oversized_request_gives_an_empty_entry() {
+        assert_eq!(mpvq_encode_vec(&[1, 0], 0, 1).size, 0);
+        assert_eq!(mpvq_encode_vec(&[1, 0, 0, 0, 0, 0], 6, 200).size, 0);
+        assert_eq!(mpvq_encode_vec(&[1], 2, 1).size, 0);
     }
 }

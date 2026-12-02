@@ -11,7 +11,9 @@ use crate::evs::cnst::{
     PIT16K_FR2_EXTEND_10B, PIT16K_FR2_TC0_2SUBFR, PIT16K_MAX, PIT16K_MIN, PIT16K_MIN_EXTEND,
     PIT_MAX, PIT_MIN, PIT_UP_SAMP, TC_0_0, TC_0_128, TC_0_192, TC_0_64, TRANSITION,
 };
-use crate::evs::com::bitstream::{bit_alloc_idx, bit_alloc_idx_16khz, get_next_indice};
+use crate::evs::com::bitstream::{
+    bit_alloc_idx, bit_alloc_idx_16khz, get_next_indice, tc_subfr2idx_16khz,
+};
 use crate::evs::com::limit_t0::limit_t0;
 use crate::evs::com::math_op::i_mult2;
 use crate::evs::com::pred_lt4::{pred_lt4, pred_lt4_tc};
@@ -24,22 +26,13 @@ use crate::evs::rom::{
     TBL_GAIN_TRANS_TC_FX,
 };
 use crate::itu::basic_ops::{add, l_mult, l_shl, negate, round_word, shl, shr, sub};
-use crate::itu::stl2009::mac_r;
 
 const SUBFR: usize = L_SUBFR as usize;
-
-/// `TC_SUBFR2IDX_16KHZ_fx(x)` written out: -1 => 0, 0 => 0, 64 => 1, 128 => 2, 192 => 3, 256 => 4.
-fn tc_subfr2idx_16khz_macro(x: i16) -> i16 {
-    mac_r(1024, x, 512)
-}
 
 /// `ACB_bits_tbl[BIT_ALLOC_IDX_fx(core_brate, TRANSITION, i_subfr, TC_SUBFR2IDX_fx(tc_subfr))]`.
 fn acb_bits_12k8(core_brate: i32, i_subfr: i16, tc_subfr: i16) -> i16 {
     // TC_SUBFR2IDX_fx(x) = add(s_min(3, s_max(0, sub(x, 1))), TC_SUBFR2IDX_16KHZ_fx(x))
-    let tc = add(
-        sub(tc_subfr, 1).clamp(0, 3),
-        tc_subfr2idx_16khz_macro(tc_subfr),
-    );
+    let tc = add(sub(tc_subfr, 1).clamp(0, 3), tc_subfr2idx_16khz(tc_subfr));
     let row = bit_alloc_idx(core_brate, TRANSITION, i_subfr, tc);
     usize::try_from(row)
         .ok()
@@ -55,7 +48,7 @@ fn acb_bits_16k(core_brate: i32, coder_type: i16, i_subfr: i16, tc_subfr: i16) -
         core_brate,
         coder_type,
         i_subfr,
-        tc_subfr2idx_16khz_macro(tc_subfr),
+        tc_subfr2idx_16khz(tc_subfr),
     );
     usize::try_from(row)
         .ok()

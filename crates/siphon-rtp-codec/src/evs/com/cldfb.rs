@@ -20,20 +20,25 @@ use crate::evs::cnst::{
     CLDFB_ANALYSIS, CLDFB_FLAG_2_5MS_SETUP, CLDFB_FLAG_KEEP_STATES, CLDFB_NO_CHANNELS_MAX,
     CLDFB_NO_COL_MAX, CLDFB_SYNTHESIS,
 };
-use crate::evs::com::basop_util::limit_scale32;
+use crate::evs::com::basop_util::{
+    basop_util_norm_l_dim2_cplx, basop_util_norm_s_bands2shift, limit_scale32,
+};
 use crate::evs::com::fft::{basop_cfft, Interleaved, BASOP_CFFT_WORK_LENGTH};
 use crate::evs::com::lerp::{lerp_in_place, lerp_within};
+use crate::evs::com::tec_com::calc_hi_env_lo_buff;
 use crate::evs::com::tools::{copy, scale_sig, set16};
 use crate::evs::dec::state::{CldfbFilterBank, CldfbScaleFactor};
+use crate::evs::enc::state::{EncoderState, TemporalEnvelopeCodingEncoderFx};
 use crate::evs::rom::{
     CLDFB_ANASCALE, CLDFB_PROTOFILTER_2_5MS, CLDFB_SCALE_2_5MS, CLDFB_SYNGAIN, CLDFB_SYNSCALE,
     IROTVECTR_10, IROTVECTR_16, IROTVECTR_20, IROTVECTR_32, IROTVECTR_40, IROTVECTR_60,
     RROTVECTR_10, RROTVECTR_16, RROTVECTR_20, RROTVECTR_32, RROTVECTR_40, RROTVECTR_60,
 };
 use crate::itu::basic_ops::{
-    add, l_add, l_mac, l_mult, l_negate, l_shl, l_shr, l_sub, round_word, shl, shr, sub,
+    add, l_add, l_deposit_l, l_mac, l_mult, l_negate, l_shl, l_shr, l_shr_r, l_sub, negate,
+    round_word, shl, shr, sub,
 };
-use crate::itu::stl2009::{div_l, i_mult, l_msu0};
+use crate::itu::stl2009::{div_l, i_mult, l_mac0, l_msu0, l_mult0};
 
 /// The width of one subband row, `CLDFB_NO_CHANNELS_MAX`.
 pub const CLDFB_ROW: usize = CLDFB_NO_CHANNELS_MAX as usize;
@@ -1073,6 +1078,230 @@ pub fn cldfb_reset_memory(hs: &mut CldfbFilterBank) {
     hs.filter_states_eg = 0;
 }
 
+/// `AnalysisPostSpectrumScaling_Fx`: the 16-bit representation of the CLDFB subband matrix, scaled
+/// up by the headroom of the 32-bit one; `cldfb_scale` gets the headroom added. Returns the
+/// headroom.
+pub fn analysis_post_spectrum_scaling(
+    cldfb_bank: &CldfbFilterBank,
+    r_subband32: &[[i32; CLDFB_ROW]],
+    i_subband32: &[[i32; CLDFB_ROW]],
+    r_subband16: &mut [[i16; CLDFB_ROW]],
+    i_subband16: &mut [[i16; CLDFB_ROW]],
+    cldfb_scale: &mut i16,
+) -> i16 {
+    let head_room = basop_util_norm_l_dim2_cplx(
+        r_subband32,
+        i_subband32,
+        0,
+        cldfb_bank.no_channels,
+        0,
+        cldfb_bank.no_col,
+    );
+
+    for i in 0..cldfb_bank.no_col as usize {
+        for j in 0..cldfb_bank.no_channels as usize {
+            r_subband16[i][j] = round_word(l_shl(r_subband32[i][j], head_room));
+            i_subband16[i][j] = round_word(l_shl(i_subband32[i][j], head_room));
+        }
+    }
+
+    *cldfb_scale = add(*cldfb_scale, head_room);
+
+    head_room
+}
+
+/// `analysisCldfbEncoder_fx`: the encoder's CLDFB analysis of `time_in` (`CLDFB_NO_COL_MAX` slots)
+/// into the 32-bit subband matrices `real_buffer` / `imag_buffer` and their 16-bit scaled versions,
+/// then the energy stage (`GetEnergyCldfb`): the sum of the slot energies per band
+/// `ener_buff_sum` (exponent `ener_buff_sum_exp`), the high-frequency energy and the TEC buffers.
+/// A state without a CLDFB analysis bank (the reference would dereference NULL) is left untouched.
+pub fn analysis_cldfb_encoder(
+    st: &mut EncoderState,
+    time_in: &[i16],
+    real_buffer: &mut [[i32; CLDFB_ROW]],
+    imag_buffer: &mut [[i32; CLDFB_ROW]],
+    real_buffer16: &mut [[i16; CLDFB_ROW]],
+    imag_buffer16: &mut [[i16; CLDFB_ROW]],
+    ener_buff_sum: &mut [i32],
+    ener_buff_sum_exp: &mut i16,
+    scale: &mut CldfbScaleFactor,
+) {
+    let num_slots: i16 = 1;
+    let Some(bank) = st.cldfb_ana_fx.as_deref_mut() else {
+        return;
+    };
+
+    // perform analysis
+    cldfb_analysis_filtering(
+        bank,
+        real_buffer,
+        imag_buffer,
+        scale,
+        time_in,
+        0,
+        CLDFB_NO_COL_MAX,
+    );
+
+    let mut ener_scale = CldfbScaleFactor {
+        lb_scale: negate(scale.lb_scale),
+        lb_scale16: negate(scale.lb_scale),
+        ov_lb_scale: 0,
+        hb_scale: 0,
+        ov_hb_scale: 0,
+    };
+
+    // get 16bit respresentation
+    analysis_post_spectrum_scaling(
+        bank,
+        real_buffer,
+        imag_buffer,
+        real_buffer16,
+        imag_buffer16,
+        &mut ener_scale.lb_scale16,
+    );
+
+    // get the energy
+    let (number_bands, number_cols) = (bank.no_channels, bank.no_col);
+    get_energy_cldfb(
+        &mut st.energy_core_lookahead_fx,
+        &mut st.sf_energy_core_lookahead_fx,
+        num_slots,
+        real_buffer16,
+        imag_buffer16,
+        ener_scale.lb_scale16,
+        number_bands,
+        number_cols,
+        &mut st.curr_energy_hf,
+        &mut st.curr_energy_hf_e,
+        ener_buff_sum,
+        ener_buff_sum_exp,
+        &mut st.tec_enc,
+    );
+}
+
+/// `GetEnergyCldfb`: the energies of the CLDFB subsamples (`real_values` / `imag_values`, scale
+/// factor `sf_values`), summed per band into `energy_values_sum` (exponent
+/// `energy_values_sum_exp`); for 40 bands or more also the TEC envelopes of `h_tec_enc`; the energy
+/// above 8 kHz (`energy_hf`, a recursion over the core look-ahead region `energy_lookahead`).
+pub fn get_energy_cldfb(
+    energy_lookahead: &mut i32,
+    sf_energy_lookahead: &mut i16,
+    num_lookahead: i16,
+    real_values: &[[i16; CLDFB_ROW]],
+    imag_values: &[[i16; CLDFB_ROW]],
+    sf_values: i16,
+    number_bands: i16,
+    number_cols: i16,
+    energy_hf: &mut i32,
+    energy_hf_exp: &mut i16,
+    energy_values_sum: &mut [i32],
+    energy_values_sum_exp: &mut i16,
+    h_tec_enc: &mut TemporalEnvelopeCodingEncoderFx,
+) {
+    let mut energy_values = [[0i32; CLDFB_ROW]; CLDFB_NO_COL_MAX as usize];
+    let mut energy_values_sum_e = [0i16; CLDFB_ROW];
+    let freq_table: [i16; 2] = [20, 40];
+
+    for k in 0..number_cols as usize {
+        for j in 0..number_bands as usize {
+            let mut nrg = l_mult0(real_values[k][j], real_values[k][j]);
+            nrg = l_mac0(nrg, imag_values[k][j], imag_values[k][j]);
+            energy_values[k][j] = nrg;
+        }
+    }
+
+    if sub(number_bands, freq_table[1]) >= 0 {
+        // the reference asserts numberCols == CLDFB_NO_COL_MAX
+        let scale_x2 = shl(sf_values, 1);
+        calc_hi_env_lo_buff(
+            number_cols,
+            &freq_table,
+            1,
+            &energy_values,
+            &mut h_tec_enc.lo_buffer,
+            &mut h_tec_enc.hi_temp_env,
+            scale_x2,
+        );
+    }
+
+    for j in 0..number_bands as usize {
+        energy_values_sum[j] = l_deposit_l(0);
+        energy_values_sum_e[j] = 31;
+        for row in &energy_values {
+            let mut nrg = l_shr_r(row[j], sub(energy_values_sum_e[j], 31));
+            if l_sub(i32::MAX, nrg) < energy_values_sum[j] {
+                energy_values_sum_e[j] = add(energy_values_sum_e[j], 1);
+                energy_values_sum[j] = l_shr_r(energy_values_sum[j], 1);
+                nrg = l_shr_r(row[j], 1);
+            }
+            energy_values_sum[j] = l_add(energy_values_sum[j], nrg);
+        }
+
+        if j == 0 || sub(energy_values_sum_e[j], *energy_values_sum_exp) > 0 {
+            *energy_values_sum_exp = energy_values_sum_e[j];
+        }
+    }
+
+    for j in 0..number_bands as usize {
+        energy_values_sum[j] = l_shr_r(
+            energy_values_sum[j],
+            sub(*energy_values_sum_exp, energy_values_sum_e[j]),
+        );
+    }
+
+    *energy_values_sum_exp = sub(*energy_values_sum_exp, shl(sf_values, 1));
+
+    if sub(number_bands, 20) > 0 {
+        let number_bands_m = number_bands.min(40);
+        let number_bands_m20 = sub(number_bands_m, 20);
+        let number_cols_l = sub(number_cols, num_lookahead);
+
+        // sum up CLDFB energy above 8 kHz
+        let mut s = basop_util_norm_s_bands2shift(i_mult(number_cols_l, number_bands_m20));
+        s = sub(s, 4);
+        let mut nrg = l_deposit_l(0);
+        for row in &energy_values[..number_cols_l as usize] {
+            for &value in &row[20..number_bands_m as usize] {
+                nrg = l_add(nrg, l_shr(value, s));
+            }
+        }
+
+        s = sub(sub(shl(sf_values, 1), 1), s);
+        let mut sm = sub(s.min(*sf_energy_lookahead), 1);
+
+        *energy_hf = l_add(
+            l_shr(nrg, limit_scale32(sub(s, sm))),
+            l_shr(*energy_lookahead, sub(*sf_energy_lookahead, sm)),
+        );
+        *energy_hf_exp = negate(sm);
+
+        // process look-ahead region
+        s = basop_util_norm_s_bands2shift(i_mult(num_lookahead, number_bands_m20));
+        s = sub(s, 2);
+        nrg = l_deposit_l(0);
+        for row in &energy_values[number_cols_l as usize..number_cols as usize] {
+            for &value in &row[20..number_bands_m as usize] {
+                nrg = l_add(nrg, l_shr(value, s));
+            }
+        }
+
+        s = sub(shl(sf_values, 1), s);
+        sm = sub(s.min(44), 1);
+
+        // nrg + 6.1e-5 => value 0x40000000, scale 44
+        *energy_lookahead = l_add(
+            l_shr(nrg, sub(s, sm)),
+            l_shr(0x4000_0000, (-31i16).max(31i16.min(sub(44, sm)))),
+        );
+        *sf_energy_lookahead = sm;
+
+        return;
+    }
+
+    *energy_hf = 0x4000_0000;
+    *energy_hf_exp = 17;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1111,5 +1340,57 @@ mod tests {
         assert!(bank.filter_states.iter().all(|&v| v == 0));
         assert_eq!(bank.filter_states_e, [0; 25]);
         assert_eq!(bank.filter_states_eg, 0);
+    }
+
+    #[test]
+    fn the_post_spectrum_scaling_scales_the_largest_value_to_the_top_and_adds_the_headroom() {
+        let mut bank = CldfbFilterBank::zeroed();
+        bank.no_channels = 4;
+        bank.no_col = 2;
+        let mut real = [[0i32; CLDFB_ROW]; 16];
+        let mut imag = [[0i32; CLDFB_ROW]; 16];
+        real[1][2] = 1 << 20;
+        imag[0][3] = -(1 << 19);
+        let (mut real16, mut imag16) = ([[0i16; CLDFB_ROW]; 16], [[0i16; CLDFB_ROW]; 16]);
+        let mut scale = 5;
+        let head_room = analysis_post_spectrum_scaling(
+            &bank,
+            &real,
+            &imag,
+            &mut real16,
+            &mut imag16,
+            &mut scale,
+        );
+        assert_eq!(head_room, 10);
+        assert_eq!(scale, 15);
+        assert_eq!(real16[1][2], 16384);
+        assert_eq!(imag16[0][3], -8192);
+    }
+
+    #[test]
+    fn fewer_than_40_bands_keep_the_default_high_frequency_energy() {
+        let mut tec = TemporalEnvelopeCodingEncoderFx::zeroed();
+        let values = [[0i16; CLDFB_ROW]; 16];
+        let mut sums = [0i32; CLDFB_ROW];
+        let (mut look, mut look_e, mut hf, mut hf_e, mut sum_e) = (7, 3, 0, 0, 0);
+        get_energy_cldfb(
+            &mut look,
+            &mut look_e,
+            1,
+            &values,
+            &values,
+            0,
+            20,
+            16,
+            &mut hf,
+            &mut hf_e,
+            &mut sums,
+            &mut sum_e,
+            &mut tec,
+        );
+        assert_eq!((hf, hf_e), (0x4000_0000, 17));
+        // nothing above 8 kHz is processed: the look-ahead state is kept
+        assert_eq!((look, look_e), (7, 3));
+        assert!(sums[..20].iter().all(|&v| v == 0));
     }
 }

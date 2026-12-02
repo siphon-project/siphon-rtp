@@ -13,6 +13,12 @@
 //! `Overflow`: nothing in this file reads it. `tcq_core_dec_fx` (the caller) clears it on entry and
 //! does not read it afterwards either, so whatever these operators set is unobserved.
 
+mod enc;
+mod enc_isc;
+
+pub use enc::*;
+pub use enc_isc::*;
+
 use crate::evs::basop::{mult_32_16, mult_32_32};
 use crate::evs::cnst::{
     AR_BITS, AR_TOP, MAX_16, MAX_AR_FREQ, MAX_PULSES, MAX_SIZEBUF_PBITSTREAM, TCQ_AMP,

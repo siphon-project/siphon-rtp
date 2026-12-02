@@ -5,15 +5,15 @@
 //! `CNG_enc_fx` is one 1100-line function in the reference. It is split here at its own seams, in
 //! its own order, with the locals that live across seams in `CngFrame`.
 //!
-//! `CNG_enc_fx` also calls the LSF quantisers. AMR-WB IO mode reaches `isf_enc_amr_wb_fx`; the
-//! primary-mode quantiser is not ported yet, so a primary-mode SID frame is refused (see [`cng_enc`]).
+//! `CNG_enc_fx` also calls the LSF quantisers: `isf_enc_amr_wb_fx` in AMR-WB IO mode, `lsf_enc_fx`
+//! in the primary modes.
 
 use crate::evs::basop::{l_extract_lc, mpy_32_16_1, mult_32_16};
 use crate::evs::cnst::{
     ACELP_13K20, ACELP_16K40, ACELP_7K20, ACELP_8K00, ACELP_9K60, CNG_ISF_FACT_FX, DTX_HIST_SIZE,
-    FRAME_NO_DATA, HO_HIST_SIZE, HQ_CORE, IND_ACELP_16KHZ, IND_CNG_ENV1, IND_CNG_HO, IND_DITHERING,
-    IND_ENERGY, IND_SID_BW, IND_SID_TYPE, INT_FS_16K, INT_FS_FX, LOG2_L_FFT, L_FFT, L_FRAME,
-    L_FRAME16K, M, MIN_ACT_CNG_UPD, NB, NUM_ENV_CNG, SID_1K75, SID_2K40, WB,
+    FRAME_NO_DATA, HO_HIST_SIZE, HQ_CORE, INACTIVE, IND_ACELP_16KHZ, IND_CNG_ENV1, IND_CNG_HO,
+    IND_DITHERING, IND_ENERGY, IND_SID_BW, IND_SID_TYPE, INT_FS_16K, INT_FS_FX, LOG2_L_FFT, L_FFT,
+    L_FRAME, L_FRAME16K, M, MIN_ACT_CNG_UPD, NB, NUM_ENV_CNG, SID_1K75, SID_2K40, WB,
 };
 use crate::evs::com::bitstream::push_indice;
 use crate::evs::com::fft_rel_sas::fft_rel;
@@ -25,6 +25,7 @@ use crate::evs::com::modif_fs::modify_fs_in_place;
 use crate::evs::com::residu::residu3;
 use crate::evs::com::tools::copy;
 use crate::evs::enc::isf_enc_amr_wb::isf_enc_amr_wb;
+use crate::evs::enc::lsf_enc::lsf_enc;
 use crate::evs::enc::state::EncoderState;
 use crate::evs::rom::{
     CNG_DETAILS_CODEBOOK_FX, ENR_ATT_FX, HO_ATT_FX, W_DTX_HO_FX, W_HIST_FX, W_HIST_S_FX,
@@ -78,8 +79,7 @@ fn at(index: i16) -> usize {
 /// energy of the Levinson-Durbin recursion) is overwritten before it is read.
 ///
 /// # Errors
-/// [`CodecError::Unsupported`] for a SID frame outside AMR-WB IO mode: it needs the primary-mode LSF
-/// quantiser (`lsf_enc_fx`). The check is made before the state is touched.
+/// None at present; the `Result` is kept for the callers' `?`.
 pub fn cng_enc(
     st: &mut EncoderState,
     l_frame: i16,
@@ -95,15 +95,6 @@ pub fn cng_enc(
     q_env: &mut [i32],
     sid_bw: &mut i16,
 ) -> Result<(), CodecError> {
-    if st.opt_amr_wb == 0
-        && (l_sub(st.core_brate, i32::from(SID_2K40)) == 0
-            || l_sub(st.core_brate, i32::from(SID_1K75)) == 0)
-    {
-        // The primary-mode LSF quantiser is not ported yet.
-        return Err(CodecError::Unsupported(
-            "CNG_enc_fx in a primary-mode SID frame needs lsf_enc_fx, which is not ported yet",
-        ));
-    }
     let mut frame = CngFrame {
         sp_enr: 0,
         st_lp_sp_enr: st.lp_sp_enr,
@@ -160,11 +151,27 @@ pub fn cng_enc(
         || l_sub(st.core_brate, i32::from(SID_1K75)) == 0
     {
         // LSF quantization
-        // isf_enc_amr_wb_fx(st, lsf_new, lsp_new, NULL, NULL): with a null `Aq` and `stab_fac` the
-        // quantiser only quantises the vector (the primary-mode case was refused above)
-        let mut unused_aq = [0i16; 4 * (M as usize + 1)];
-        let mut unused_stab_fac = st.stab_fac;
-        isf_enc_amr_wb(st, lsf_new, lsp_new, &mut unused_aq, &mut unused_stab_fac);
+        if st.opt_amr_wb != 0 {
+            // isf_enc_amr_wb_fx(st, lsf_new, lsp_new, NULL, NULL): with a null `Aq` and `stab_fac`
+            // the quantiser only quantises the vector
+            let mut unused_aq = [0i16; 4 * (M as usize + 1)];
+            let mut unused_stab_fac = st.stab_fac;
+            isf_enc_amr_wb(st, lsf_new, lsp_new, &mut unused_aq, &mut unused_stab_fac);
+        } else {
+            // lsf_enc_fx(st, L_frame, INACTIVE, lsf_new, lsp_new, 0, 0, 0, 100, Q_new): a SID
+            // frame returns before the mid-frame LSPs and the interpolated A(z) are touched
+            lsf_enc(
+                st,
+                l_frame,
+                INACTIVE,
+                lsf_new,
+                lsp_new,
+                &mut [],
+                &mut [],
+                100,
+                q_new,
+            );
+        }
         // Reset CNG history if CNG frame length is changed
         if sub(st.bwidth, WB) == 0 && st.first_cng != 0 && sub(st.l_frame, st.last_cng_l_frame) != 0
         {
@@ -1102,41 +1109,15 @@ mod tests {
     }
 
     #[test]
-    fn a_primary_mode_sid_frame_is_refused_before_the_state_is_touched() {
+    fn a_primary_mode_sid_frame_quantises_the_lsf_with_the_primary_mode_quantiser() {
         let mut st = pausing(SID_2K40, false, L_FRAME);
         st.last_cng_l_frame = 0;
         let speech = [100i16; 16 + 256];
-        let before = (
-            st.cng_cnt,
-            st.cng_hist_ptr,
-            st.cng_hist_size,
-            st.nb_bits_tot,
-            st.last_ind,
-            st.lp_sp_enr,
-            st.lsp_cng,
-            st.cng_lsp_hist,
-            st.last_cng_l_frame,
-            st.num_ho,
-            st.enew,
-        );
         let result = run(&mut st, L_FRAME, &speech);
-        assert!(
-            matches!(result, Err(CodecError::Unsupported(text)) if text.contains("lsf_enc_fx"))
-        );
-        let after = (
-            st.cng_cnt,
-            st.cng_hist_ptr,
-            st.cng_hist_size,
-            st.nb_bits_tot,
-            st.last_ind,
-            st.lp_sp_enr,
-            st.lsp_cng,
-            st.cng_lsp_hist,
-            st.last_cng_l_frame,
-            st.num_ho,
-            st.enew,
-        );
-        assert!(before == after, "the refused frame changed the state");
+        assert!(result.is_ok(), "{result:?}");
+        // the LSF indices of the primary-mode quantiser and the energy index were written
+        assert!(st.nb_bits_tot > 0);
+        assert!(st.enew > 0);
     }
 
     #[test]
