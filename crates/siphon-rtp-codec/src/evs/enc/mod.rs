@@ -34,6 +34,7 @@ pub mod enc_tran;
 pub mod enc_uv;
 pub mod energy;
 pub mod eval_pit_contr;
+pub mod evs_enc;
 pub mod fd_cng_enc;
 pub mod fec_enc;
 pub mod find_tar;

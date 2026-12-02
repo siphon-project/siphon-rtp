@@ -21,7 +21,7 @@ use crate::evs::com::math_op::i_mult2;
 use crate::evs::com::tools::{copy, set16, set32};
 use crate::evs::enc::gp_clip::init_gp_clip;
 use crate::evs::enc::state::EncoderState;
-use crate::evs::macros::ns2sa;
+use crate::evs::macros::{ns2sa, ns2sa_fx2};
 use crate::evs::rom::{
     ACB_BITS_16KHZ_TBL, ACB_BITS_TBL, FCB_BITS_16KHZ_TBL, FCB_BITS_TBL, GAIN_BITS_16KHZ_TBL,
     GAIN_BITS_TBL, INNER_FRAME_TBL, SIN_SWITCH_16, SIN_SWITCH_32, SIN_SWITCH_48, SIN_SWITCH_8,
@@ -348,6 +348,122 @@ pub fn core_switching_hq_prepare_enc(
     set16(&mut st.old_out, 0, L_FRAME32K);
 }
 
+/// `core_switching_post_enc_fx`: postprocessing for ACELP/HQ core switching. After an HQ frame
+/// that follows an ACELP (or AMR-WB IO) frame the switching frame's ACELP part is coded; after an
+/// ACELP frame the TBE memories are reset where the extension layer changes. `qshift` is the
+/// reference's `Qshift` (the weighted speech shift), `q_new` the Q of the frame; the reference's
+/// `Qsp` / `Qmus` output (the Q of the output synthesis) is not read by the encoder and is left
+/// to the caller.
+pub fn core_switching_post_enc(
+    st: &mut EncoderState,
+    old_inp_12k8: &[i16],
+    old_inp_16k: &[i16],
+    pitch: &[i16],
+    voicing: &[i16],
+    a: &[i16],
+    qshift: i16,
+    q_new: i16,
+) -> Result<(), crate::CodecError> {
+    use crate::evs::cnst::{
+        ALLPASSSECTIONS_STEEP, FB_TBE, LPC_SHB_ORDER, L_SHB_LAHEAD, MODE1, SWB_TBE, WB_TBE,
+    };
+    use crate::evs::com::swb_tbe_com::{swb_tbe_reset, wb_tbe_extras_reset};
+    use crate::evs::enc::acelp_core_switch_enc::acelp_core_switch_enc;
+    use crate::evs::enc::swb_tbe_enc::fb_tbe_reset_enc;
+    use crate::itu::basic_ops::l_sub;
+
+    let t_op = [pitch[0], pitch[1], pitch[2]];
+
+    if sub(st.core, HQ_CORE) == 0 {
+        st.use_acelp_preq = 0;
+
+        // core switching ==> CELP subframe encoding
+        if sub(st.last_core, ACELP_CORE) == 0 || sub(st.last_core, AMR_WB_CORE) == 0 {
+            let at12k8 = (L_INP_MEM - ns2sa_fx2(i32::from(INT_FS_FX), ACELP_LOOK_NS)) as usize;
+            let at16k = (L_INP_MEM - ns2sa_fx2(i32::from(INT_FS_16K), ACELP_LOOK_NS)) as usize;
+            acelp_core_switch_enc(
+                st,
+                old_inp_12k8,
+                at12k8,
+                old_inp_16k,
+                at16k,
+                &t_op,
+                voicing,
+                a,
+                qshift,
+                q_new,
+            );
+        }
+
+        st.bwe_non_lin_prev_scale = 0;
+        st.mem_deemph_old_syn = 0;
+        return Ok(());
+    }
+
+    // reset SWB TBE buffers
+    if sub(st.extl, WB_TBE) == 0 && sub(st.last_extl, WB_TBE) != 0 {
+        wb_tbe_extras_reset(
+            &mut st.mem_gen_sh_bexc_filt_down_wb2,
+            &mut st.mem_gen_sh_bexc_filt_down_wb3,
+        );
+        if sub(st.last_extl, WB_BWE) != 0 {
+            set16(&mut st.decim_state1, 0, 2 * ALLPASSSECTIONS_STEEP + 1);
+            set16(&mut st.decim_state2, 0, 2 * ALLPASSSECTIONS_STEEP + 1);
+        }
+        set16(&mut st.state_syn_shbexc, 0, L_SHB_LAHEAD / 4);
+        set16(&mut st.syn_overlap, 0, L_SHB_LAHEAD);
+        set32(&mut st.mem_csfilt, 0, 2);
+    }
+
+    let swb_or_fb = sub(st.extl, SWB_TBE) == 0 || sub(st.extl, FB_TBE) == 0;
+    if swb_or_fb
+        && (sub(st.last_core, HQ_CORE) == 0
+            || sub(st.l_frame, st.last_l_frame) != 0
+            || (sub(st.last_extl, SWB_TBE) != 0 && sub(st.last_extl, FB_TBE) != 0))
+    {
+        set16(&mut st.state_ana_filt_shb, 0, 2 * ALLPASSSECTIONS_STEEP + 1);
+        set16(&mut st.old_speech_shb, 0, L_LOOK_16K + L_SUBFR16K);
+        swb_tbe_reset(
+            &mut st.mem_csfilt,
+            &mut st.mem_gen_sh_bexc_filt_down_shb,
+            &mut st.state_lpc_syn,
+            &mut st.syn_overlap,
+            &mut st.state_syn_shbexc,
+            &mut st.tbe_demph,
+            &mut st.tbe_premph,
+            &mut st.mem_stp_swb,
+            &mut st.gain_prec_swb,
+        );
+        set16(&mut st.dec_2_over_3_mem, 0, 12);
+        set16(&mut st.dec_2_over_3_mem_lp, 0, 6);
+    } else if swb_or_fb
+        && (l_sub(st.last_total_brate, st.total_brate) != 0
+            || sub(st.last_bwidth, st.bwidth) != 0
+            || sub(st.last_codec_mode, MODE1) != 0
+            || sub(st.rf_mode, st.rf_mode_last) != 0)
+    {
+        set16(&mut st.state_lpc_syn, 0, LPC_SHB_ORDER);
+        set16(&mut st.state_syn_shbexc, 0, L_SHB_LAHEAD);
+        set16(&mut st.mem_stp_swb, 0, LPC_SHB_ORDER);
+        set16(&mut st.mem_zero_swb, 0, LPC_SHB_ORDER);
+        st.gain_prec_swb = 16384; // Q14 = 1
+    }
+
+    if sub(st.extl, FB_TBE) == 0
+        && (sub(st.last_extl, FB_TBE) != 0 || sub(st.l_frame, st.last_l_frame) != 0)
+    {
+        set16(&mut st.fb_state_lpc_syn, 0, LPC_SHB_ORDER);
+        st.fb_tbe_demph = 0;
+        fb_tbe_reset_enc(
+            &mut st.elliptic_bpf_2_48k_mem,
+            &mut st.prev_fb_energy,
+            &mut st.elliptic_bpf_2_48k_mem_fx_q,
+            &mut st.prev_fb_energy_fx_q,
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,5 +536,83 @@ mod tests {
         assert_eq!(st.mem_deemph, 17);
         assert_eq!(st.lsf_old, before);
         assert_eq!(st.last_core, AMR_WB_CORE);
+    }
+
+    #[test]
+    fn an_acelp_frame_after_a_core_without_tbe_resets_nothing() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.core = ACELP_CORE;
+        st.extl = WB_BWE;
+        st.state_syn_shbexc = [5; 20];
+        st.gain_prec_swb = 7;
+        let silence = [0i16; 1];
+        assert!(
+            core_switching_post_enc(&mut st, &silence, &silence, &[0; 3], &[0; 3], &[], 0, 0)
+                .is_ok()
+        );
+        assert_eq!(st.state_syn_shbexc, [5; 20]);
+        assert_eq!(st.gain_prec_swb, 7);
+    }
+
+    #[test]
+    fn the_first_swb_tbe_frame_resets_the_tbe_memories() {
+        use crate::evs::cnst::SWB_TBE;
+        let mut st = Box::new(EncoderState::zeroed());
+        st.core = ACELP_CORE;
+        st.last_core = HQ_CORE;
+        st.extl = SWB_TBE;
+        st.last_extl = SWB_TBE;
+        st.state_syn_shbexc = [5; 20];
+        st.gain_prec_swb = 7;
+        let silence = [0i16; 1];
+        assert!(
+            core_switching_post_enc(&mut st, &silence, &silence, &[0; 3], &[0; 3], &[], 0, 0)
+                .is_ok()
+        );
+        assert_eq!(st.state_syn_shbexc, [0; 20]);
+        assert_eq!(st.gain_prec_swb, 16384);
+    }
+
+    #[test]
+    fn an_hq_frame_clears_the_non_linearity_scale() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.core = HQ_CORE;
+        st.last_core = HQ_CORE;
+        st.bwe_non_lin_prev_scale = 99;
+        st.mem_deemph_old_syn = 4;
+        let silence = [0i16; 1];
+        assert!(
+            core_switching_post_enc(&mut st, &silence, &silence, &[0; 3], &[0; 3], &[], 0, 0)
+                .is_ok()
+        );
+        assert_eq!((st.bwe_non_lin_prev_scale, st.mem_deemph_old_syn), (0, 0));
+    }
+
+    #[test]
+    fn a_rate_change_inside_swb_tbe_resets_the_synthesis_memories_only() {
+        use crate::evs::cnst::SWB_TBE;
+        let mut st = Box::new(EncoderState::zeroed());
+        st.core = ACELP_CORE;
+        st.last_core = ACELP_CORE;
+        st.extl = SWB_TBE;
+        st.last_extl = SWB_TBE;
+        st.last_total_brate = 13200;
+        st.total_brate = 16400;
+        st.state_lpc_syn = [3; 10];
+        st.state_syn_shbexc = [5; 20];
+        st.mem_zero_swb = [2; 10];
+        st.gain_prec_swb = 7;
+        st.dec_2_over_3_mem = [9; 12];
+        let silence = [0i16; 1];
+        assert!(
+            core_switching_post_enc(&mut st, &silence, &silence, &[0; 3], &[0; 3], &[], 0, 0)
+                .is_ok()
+        );
+        assert_eq!(st.state_lpc_syn, [0; 10]);
+        assert_eq!(st.state_syn_shbexc, [0; 20]);
+        assert_eq!(st.mem_zero_swb, [0; 10]);
+        assert_eq!(st.gain_prec_swb, 16384);
+        // the full reset of the first TBE frame was not taken
+        assert_eq!(st.dec_2_over_3_mem, [9; 12]);
     }
 }

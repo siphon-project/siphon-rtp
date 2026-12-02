@@ -31,6 +31,7 @@ use evs_enc_cases::{
 };
 use siphon_rtp_codec::evs::com::bitstream::{indices_to_serial, write_indices};
 use siphon_rtp_codec::evs::enc::amr_wb_enc::amr_wb_enc;
+use siphon_rtp_codec::evs::enc::evs_enc::{evs_enc, EvsEncWorkspace};
 use siphon_rtp_codec::evs::enc::init_enc::init_encoder;
 use siphon_rtp_codec::evs::enc::state::EncoderState;
 
@@ -91,12 +92,15 @@ fn encode(case: &EncCase, root: &Path) -> Result<Vec<u8>, String> {
 
     let mut out = Vec::new();
     let mut serial = [0u8; 2048];
+    let mut workspace = EvsEncWorkspace::new();
     for (index, frame) in frames.iter().enumerate() {
         driver.prepare(&case.config, &mut st);
         if st.opt_amr_wb == 0 {
-            return Err(format!("frame {index}: not an AMR-WB IO frame"));
+            evs_enc(&mut st, &mut workspace, frame, frame.len() as i16)
+                .map_err(|error| format!("frame {index}: {error}"))?;
+        } else {
+            amr_wb_enc(&mut st, frame, frame.len() as i16).map_err(|error| error.to_string())?;
         }
-        amr_wb_enc(&mut st, frame, frame.len() as i16).map_err(|error| error.to_string())?;
         let mut size = 0i16;
         if case.config.bitstream_format == BitstreamFormat::Mime {
             indices_to_serial(&st, &mut serial, &mut size);
@@ -208,4 +212,91 @@ fn every_amr_wb_io_encoder_sequence_is_byte_identical() {
             "byte-identical sequences per (bit rate, input kHz) changed"
         );
     }
+}
+
+/// The EVS 7.2 and 8.0 kbit/s ACELP sequences (NB and WB input, no DTX): the first phase of the
+/// EVS primary encoder, `Readme_EVS_enc.txt` cases 2, 4, 16, 17, 31, 32, 45, 48, 75, 76, 104, 105.
+const EVS_ACELP_SEQUENCES: &[&str] = &[
+    "stv8c_7200_8kHz",
+    "stv8c_8000_8kHz",
+    "stv8n1_7200_8kHz",
+    "stv8n1_8000_8kHz",
+    "stv8n2_7200_8kHz",
+    "stv8n2_8000_8kHz",
+    "stv16c_7200_16kHz",
+    "stv16c_8000_16kHz",
+    "stv16n1_7200_16kHz",
+    "stv16n1_8000_16kHz",
+    "stv16n2_7200_16kHz",
+    "stv16n2_8000_16kHz",
+];
+
+/// Sequences of [`EVS_ACELP_SEQUENCES`] byte-identical to their `.COD`, per (bit rate, input kHz).
+const EVS_ACELP_IDENTICAL: &[((i32, i32), usize)] = &[
+    ((7200, 8), 3),
+    ((7200, 16), 3),
+    ((8000, 8), 3),
+    ((8000, 16), 3),
+];
+
+#[test]
+fn every_evs_acelp_encoder_sequence_is_byte_identical() {
+    let Some(root) = vectors_dir() else {
+        assert!(
+            !required(),
+            "SIPHON_RTP_REQUIRE_VECTORS=1 but reference/evs/testvec is absent"
+        );
+        eprintln!("skipping: EVS conformance sequences not installed (sh reference/evs/fetch.sh)");
+        return;
+    };
+    let all = cases(&root, SCRIPTS[0]).expect("the EVS encoder cases parse");
+    let selected: Vec<&EncCase> = all
+        .iter()
+        .filter(|case| {
+            EVS_ACELP_SEQUENCES.iter().any(|name| {
+                case.reference
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|file| file == format!("{name}.COD"))
+            })
+        })
+        .collect();
+    assert_eq!(selected.len(), EVS_ACELP_SEQUENCES.len());
+
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(case) = selected.get(index) else {
+                    break;
+                };
+                let failure = outcome(case, &root);
+                results
+                    .lock()
+                    .unwrap()
+                    .push((bucket(case), case.reference.clone(), failure));
+            });
+        }
+    });
+
+    let mut identical: BTreeMap<(i32, i32), usize> = BTreeMap::new();
+    let mut failures = Vec::new();
+    for (bucket, name, failure) in results.into_inner().unwrap() {
+        match failure {
+            None => *identical.entry(bucket).or_default() += 1,
+            Some(reason) => failures.push(format!("{name}: {reason}")),
+        }
+    }
+    failures.sort();
+    for failure in &failures {
+        eprintln!("FAIL {failure}");
+    }
+    assert!(failures.is_empty(), "{} sequences failed", failures.len());
+    let expected: BTreeMap<(i32, i32), usize> = EVS_ACELP_IDENTICAL.iter().copied().collect();
+    assert_eq!(
+        identical, expected,
+        "byte-identical sequences per (bit rate, input kHz) changed"
+    );
 }
