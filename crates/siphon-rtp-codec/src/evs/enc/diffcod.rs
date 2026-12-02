@@ -1,10 +1,35 @@
 //! TS 26.442 `lib_enc/diffcod_fx.c`: differential coding of the quantised band-energy indices of
-//! the HQ low rate cores (TS 26.445 §5.3.4.2.2.5). (`diffcod_fx`, the HQ high rate core's, is not
-//! executed by the low rate cores and is not ported.)
+//! the HQ cores (TS 26.445 §5.3.4.2.2.5): `diffcod_lrmdct_fx` of the HQ low rate cores and
+//! `diffcod_fx` of the HQ high rate core (and of the HVQ peak gains).
 //!
 //! `Overflow` / `Carry`: nothing here reads them.
 
 use crate::itu::basic_ops::{add, sub};
+
+/// `diffcod_fx`: the differential code of the `n` indices `y[0..n]` into `difidx[0..n - 1]`
+/// (offset by 15, so every entry is non-negative). `y` is adjusted to what the limited code (-15 to
+/// 16) decodes to.
+pub fn diffcod(n: i16, y: &mut [i16], difidx: &mut [i16]) {
+    let mut i = sub(n, 1);
+    while i > 0 {
+        let r = sub(i, 1);
+        let k = sub(y[i as usize], y[r as usize]);
+        if sub(k, -15) < 0 {
+            y[r as usize] = add(y[i as usize], 15);
+        }
+        i -= 1;
+    }
+
+    for i in 1..n.max(0) as usize {
+        let r = i - 1;
+        let mut k = sub(y[i], y[r]);
+        if sub(k, 16) > 0 {
+            k = 16;
+            y[i] = add(y[r], 16);
+        }
+        difidx[r] = add(k, 15);
+    }
+}
 
 /// `diffcod_lrmdct_fx`: the differential code `difidx[0..n]` of the indices `y[0..n]` (the first
 /// relative to the reference `be_ref`), limited to `thr_l..=thr_h` (the limits of a transient frame
@@ -50,6 +75,25 @@ pub fn diffcod_lrmdct(n: i16, be_ref: i16, y: &mut [i16], difidx: &mut [i16], is
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_high_rate_code_is_offset_and_capped_above() {
+        let mut y = [0i16, 40];
+        let mut difidx = [0i16; 1];
+        diffcod(2, &mut y, &mut difidx);
+        assert_eq!(y, [0, 16]);
+        assert_eq!(difidx, [31]);
+    }
+
+    #[test]
+    fn the_high_rate_code_lowers_the_previous_index_after_a_deep_fall() {
+        // 40 -> 0 falls below -15: y[1] is lowered to 15, so the rise 0 -> 15 and the fall 15 -> 0 code
+        let mut y = [0i16, 40, 0];
+        let mut difidx = [0i16; 2];
+        diffcod(3, &mut y, &mut difidx);
+        assert_eq!(y, [0, 15, 0]);
+        assert_eq!(difidx, [30, 0]);
+    }
 
     #[test]
     fn a_first_difference_beyond_the_limit_is_clamped_and_y_follows() {

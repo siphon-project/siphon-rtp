@@ -486,6 +486,47 @@ pub fn calc_norm_envelop(
     }
 }
 
+/// `calc_norm_envelop_fx_32`: [`calc_norm_envelop`] on a 32-bit spectrum (Q12), the envelope in Q16.
+pub fn calc_norm_envelop_32(
+    swb_signal: &[i32],
+    envelope: &mut [i32],
+    l_swb_norm: i16,
+    swb_flength: i16,
+    st_offset: i16,
+) {
+    // The window lengths (`calc_normal_length_fx_32`) are at most a few dozen, so every index below
+    // stays inside the frame.
+    let lookback = l_swb_norm / 2;
+    let mut env_index = add(SWB_BWE_SUBBAND_FX[0], st_offset) as usize;
+    let n_lag_now = l_swb_norm.max(0) as usize;
+    let tmp = sub(add(swb_flength, st_offset), l_swb_norm);
+    let start = sub(add(SWB_BWE_TRANS_SUBBAND_FX[0], st_offset), lookback);
+    for n_freq in start.max(0)..tmp.max(start) {
+        // Apply MA filter
+        let n_freq = n_freq as usize;
+        let mut l_tmp: i32 = 0;
+        for &value in &swb_signal[n_freq..n_freq + n_lag_now] {
+            l_tmp = l_add(l_tmp, l_abs(value));
+        }
+        envelope[env_index] = l_tmp;
+        env_index += 1;
+    }
+
+    let tmp = sub(add(swb_flength, st_offset), lookback);
+    let start = sub(add(swb_flength, st_offset), l_swb_norm);
+    for (i, n_freq) in (start.max(0)..tmp.max(start)).enumerate() {
+        let n_freq = n_freq as usize;
+        let n_lag_now = (l_swb_norm as usize).saturating_sub(i);
+        // Apply MA filter
+        let mut l_tmp: i32 = 0;
+        for &value in &swb_signal[n_freq..n_freq + n_lag_now] {
+            l_tmp = l_add(l_tmp, l_abs(value));
+        }
+        envelope[env_index] = l_tmp;
+        env_index += 1;
+    }
+}
+
 /// `WB_BWE_decoding_fx`: build the 6.4–8 kHz MDCT spectrum `wb_signal_32[240..320]` (Q`q_syn_hb`)
 /// from the core spectrum `core_dec_freq` and the envelope `wb_fenv` (Q3), updating the BWE
 /// memory.

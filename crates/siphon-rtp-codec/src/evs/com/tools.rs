@@ -1295,6 +1295,54 @@ pub fn dot_product_mat(x: &[i16], a: &[i32], m: i16) -> i32 {
     suma
 }
 
+/// `w_vquant_fx`: the index of the nearest codevector (Euclidean distance over the elements with a
+/// nonzero weight) of the `cbsize` four-element vectors of the codebook `cb` (Q15, shifted down by
+/// `15 - qx` to the Q`qx` of `x`), the first of equal ones. With `rev_vect` the codevectors are read in
+/// reverse element order. When `xq` is given the winner is written to it (Q15, element order of the
+/// codebook, reversed likewise).
+pub fn w_vquant(
+    x: &[i16],
+    qx: i16,
+    weights: &[i16],
+    xq: Option<&mut [i16]>,
+    cb: &[i16],
+    cbsize: i16,
+    rev_vect: i16,
+) -> i16 {
+    let mut idx: i16 = 0;
+    let mut min_dist: i32 = 0x7fff_ffff;
+    let qx = sub(15, qx);
+    let mut j = 0usize;
+
+    for c in 0..cbsize {
+        let mut dist = l_deposit_l(0);
+        for element in 0..4usize {
+            // the reversed codevectors pair x[3] with the first value of the vector
+            let at = if rev_vect != 0 { 3 - element } else { element };
+            let tmp = sub(x[at], shr(cb[j], qx));
+            j += 1;
+            if weights[at] != 0 {
+                dist = l_mac0(dist, tmp, tmp);
+            }
+        }
+
+        if l_sub(dist, min_dist) < 0 {
+            idx = c;
+        }
+        min_dist = min_dist.min(dist);
+    }
+
+    if let Some(xq) = xq {
+        let base = shl(idx, 2) as usize;
+        for element in 0..4usize {
+            let at = if rev_vect != 0 { 3 - element } else { element };
+            xq[at] = cb[base + element]; // in Q15
+        }
+    }
+
+    idx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
