@@ -248,6 +248,31 @@ control: "127.0.0.1:8080"
 # §5.1 specifies 30 s. Default: 30.
 # consent_timeout_secs: 30
 
+# --- WebRTC data channels (RFC 8831, RFC 8841) --------------------------------------------------
+#
+# The limits every data channel leg's SCTP association runs under, and how long a peer may stay
+# silent before its association is lost. Each also has a CLI flag (--data-channel-*) and an
+# environment variable (SIPHON_RTP_DATA_CHANNEL_*, used only when neither the flag nor this file sets
+# it). A zero or out-of-range value refuses the start.
+#
+# The largest message accepted, bytes, 1024 to 16777216. It is also the a=max-message-size every
+# data channel SDP the engine writes advertises (RFC 8841 section 6.1). A message over it closes its
+# channel with `too_large`. (CLI: --data-channel-max-message-size.)
+# data_channel_max_message_size: 65536
+#
+# Sustained inbound messages per second on one channel, at least 1; past it and the burst the channel
+# closes with `rate`. (CLI: --data-channel-max-messages-per-second.)
+# data_channel_max_messages_per_second: 10000
+#
+# Messages one channel may receive back to back before the rate applies, at least 1.
+# (CLI: --data-channel-burst.)
+# data_channel_burst: 2000
+#
+# Seconds a data channel peer may send no ICE consent check (RFC 7675 section 5.1: a browser sends
+# one about every 5 s) before every channel closes with `association_lost` and the call ends, 10 to
+# 3600. (CLI: --data-channel-liveness-timeout-secs.)
+# data_channel_liveness_timeout_secs: 30
+
 # --- Advertised address & named interfaces (rtpengine-style) ------------------------------------
 #
 # The engine separates the IP it BINDS media sockets to (relay_bind_ip / an interface `address`) from

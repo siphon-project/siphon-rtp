@@ -2360,6 +2360,19 @@ A flow that has received no *accepted* packet for `T` ticks is torn down and rep
   inject media, which is the larger problem the earlier layers exist to prevent. Note the direction:
   the setup ceiling is the longer one, so the only thing a gate-passing source can do here is shorten
   a budget, never extend one.
+- **A data channel association's consent (RFC 7675 §5.1).** An ICE-lite leg sends no consent checks
+  (RFC 7675 §4), but its peer does, about every 5 s, and that is the only liveness signal a data-only
+  association has (the SCTP stack sends no heartbeats). The datapath therefore stamps, on its logical
+  clock, each Binding request that passed MESSAGE-INTEGRITY **and** came from the endpoint's
+  ICE-validated source (`Datapath::ice_consent_tick`, written in `handle_stun` beside the nomination).
+  A valid check from any other source is answered, as RFC 8445 §7.3 requires, but is not stamped: it
+  proves nothing about the pair the engine sends on, so a stranger who holds the credentials from the
+  SDP can neither keep a dead association alive nor, below the nominated PRIORITY (RFC 8445 §8.1.1),
+  move the path. The stamp feeds only the liveness sweep (`Engine::drive_association_liveness`),
+  never the source gate or the latch: it adopts nothing and widens nothing. A leg judged this way is
+  ended once the stamp is `--data-channel-liveness-timeout-secs` old (default 30). The `--ice-full`
+  agent applies the same rule to its selected pair; a DTLS `close_notify`, alert or unreadable record
+  ends the leg at once (`docs/control/json.md`, Liveness).
 - **Conference seats follow the same rule** (`ConferenceRegistry::reap_idle`): a participant that
   joined `recvonly` or `inactive` — a listen-only webinar attendee — owes the room no media, so it is
   measured against the held ceiling instead of the media timeout. Seats have no *setup* ceiling: a

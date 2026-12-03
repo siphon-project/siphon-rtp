@@ -11,7 +11,7 @@ use siphon_rtp_codec::factory::{CodecSpec, OPUS_MAX_PTIME_MS};
 
 use siphon_rtp_ice::{Candidate, END_OF_CANDIDATES_ATTRIBUTE};
 
-use super::data_channel::{DATA_CHANNEL_SCTP_PORT, MAX_MESSAGE_SIZE};
+use super::data_channel::DATA_CHANNEL_SCTP_PORT;
 use super::{egress_fmtp_line, rtpmap_line, Fingerprint, Setup, TelephoneEvent, CRLF};
 
 /// The RFC 4733 §3 events a room acts on: the sixteen DTMF events, which it reports as `dtmf`.
@@ -108,6 +108,9 @@ pub struct WebrtcOffer<'a> {
     pub fingerprint: &'a Fingerprint,
     /// Offer `m=application ... UDP/DTLS/SCTP webrtc-datachannel` (RFC 8841) bundled with the audio.
     pub data_channel: bool,
+    /// The `a=max-message-size` of the data channel section (RFC 8841 §6.1): the limit the seat's
+    /// SCTP stack enforces. Read only when `data_channel` is set.
+    pub max_message_size: usize,
     /// Offer an `m=video` section bundled with the audio (RFC 8843).
     pub video: Option<WebrtcVideoOffer<'a>>,
 }
@@ -205,8 +208,9 @@ pub fn webrtc_seat_offer(
             sdp,
             "m=application {port} UDP/DTLS/SCTP webrtc-datachannel{CRLF}c=IN {addrtype} {advertised}{CRLF}\
              a=mid:{WEBRTC_DATA_CHANNEL_MID}{CRLF}{transport}\
-             a=sctp-port:{DATA_CHANNEL_SCTP_PORT}{CRLF}a=max-message-size:{MAX_MESSAGE_SIZE}{CRLF}",
+             a=sctp-port:{DATA_CHANNEL_SCTP_PORT}{CRLF}a=max-message-size:{max_message_size}{CRLF}",
             port = rtp.port(),
+            max_message_size = webrtc.max_message_size,
         );
     }
     if let Some(video) = &webrtc.video {
@@ -360,9 +364,43 @@ mod tests {
                 lite,
                 fingerprint: &fingerprint,
                 data_channel,
+                max_message_size: 65_536,
                 video,
             },
         )
+    }
+
+    /// RFC 8841 §6.1: the offered bound is the configured limit, not a constant.
+    #[test]
+    fn the_webrtc_offer_advertises_the_configured_max_message_size() {
+        let address: SocketAddr = "127.0.0.1:30000".parse().expect("address");
+        let mut gatherer =
+            siphon_rtp_ice::Gatherer::new(siphon_rtp_ice::GatherConfig::host_only(address), 0);
+        let _ = gatherer.poll(0);
+        let candidates = gatherer.candidates().to_vec();
+        let fingerprint = Fingerprint {
+            hash_function: "sha-256".to_string(),
+            bytes: (0u8..32).collect(),
+        };
+        let sdp = webrtc_seat_offer(
+            address,
+            "203.0.113.7".parse().expect("ip"),
+            42,
+            &[CodecSpec::new(0, "PCMU", 8000, 1, 20)],
+            &[],
+            &WebrtcOffer {
+                ufrag: "ENGUF",
+                pwd: "engpassword01234567",
+                candidates: &candidates,
+                lite: true,
+                fingerprint: &fingerprint,
+                data_channel: true,
+                max_message_size: 8192,
+                video: None,
+            },
+        );
+        assert!(sdp.contains("a=max-message-size:8192\r\n"), "{sdp}");
+        assert!(!sdp.contains("a=max-message-size:65536"), "{sdp}");
     }
 
     #[test]

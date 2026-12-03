@@ -780,6 +780,21 @@ pub trait Datapath: Send + Sync {
         None
     }
 
+    /// The tick (on [`now_ticks`](Self::now_ticks)) of the last Binding request that passed
+    /// MESSAGE-INTEGRITY and came from `endpoint`'s ICE-validated source: the peer's RFC 7675 §5.1
+    /// consent check, which a browser sends about every 5 s while it still wants the media.
+    ///
+    /// `Some(0)` is an ICE endpoint that has had none yet (nothing validated, or no check since), and
+    /// `None` an endpoint that is unknown or carries no ICE credentials. A check from any other
+    /// source does not count, so a stranger cannot keep a dead path looking alive. Feeds the engine's
+    /// liveness check for an ICE-lite leg, which sends no consent checks of its own (RFC 7675 §4).
+    ///
+    /// Default `None` — a backend that does not track it has no liveness signal, and the engine says
+    /// so rather than treating the silence as a dead peer.
+    fn ice_consent_tick(&self, _endpoint: EndpointId) -> Option<u64> {
+        None
+    }
+
     /// Adopt `source` as `endpoint`'s media path, on the authority of the engine's ICE agent.
     ///
     /// This is the write side of [`ice_validated_source`](Self::ice_validated_source) and the only

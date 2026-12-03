@@ -183,6 +183,18 @@ pub(crate) struct DriverPlan<D: Datapath> {
     pub(crate) keying: Option<Arc<KeyingState>>,
 }
 
+/// How a leg's DTLS association ended under the driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// The peer sent `close_notify` (RFC 5246 §7.2.1); the reply is queued and is sent before the
+    /// driver stops.
+    PeerClosed,
+    /// The session could not read on: a fatal alert from the peer, or a record that makes DTLS give
+    /// up (RFC 6347 §4.1.2.7 allows silently discarding a damaged record, not reading past a fatal
+    /// one).
+    Failed,
+}
+
 /// Spawn the driver for one leg. The handle is stored by the bridge and aborted on retire/teardown,
 /// so the task dies with the leg; it also returns on its own when the inbound channel closes or the
 /// retention window expires.
@@ -268,14 +280,31 @@ async fn run<D: Datapath + Clone + Send + Sync + 'static>(plan: DriverPlan<D>) {
                 let Ok(record) = record else {
                     return; // the flow was dropped: the leg is gone
                 };
-                if !handle_record(
+                match handle_record(
                     &mut session,
                     &record,
                     (&outcome, keying.as_deref()),
                     &mut keyed_at,
                     channel.as_mut(),
                 ) {
-                    return;
+                    Ok(()) => {}
+                    Err(ended) => {
+                        // RFC 5246 §7.2.1: answer the peer's close_notify before stopping, then
+                        // The engine finds the ended driver itself; the channels are reported lost
+                        // as `channel` drops.
+                        if ended == Ended::PeerClosed {
+                            let _ = transmit(
+                                &datapath,
+                                secure_endpoint,
+                                &destination,
+                                &mut session,
+                                &mut last_response,
+                                false,
+                            )
+                            .await;
+                        }
+                        return;
+                    }
                 }
             }
             () = sleep_until(sctp_at) => {
@@ -342,20 +371,20 @@ async fn recv_or_pending(
     }
 }
 
-/// Feed one inbound record and apply whatever it produced. Returns `false` when the session has died
-/// and the driver should stop.
+/// Feed one inbound record and apply whatever it produced. `Err` says how the session died, and the
+/// driver should stop.
 fn handle_record(
     session: &mut DtlsSession,
     record: &[u8],
     (outcome, keying): (&SessionOutcome, Option<&KeyingState>),
     keyed_at: &mut Option<Instant>,
     mut channel: Option<&mut ChannelDriver>,
-) -> bool {
+) -> Result<(), Ended> {
     let events = match session.handle_datagram(Instant::now(), record) {
         Ok(events) => events,
         Err(error) => {
             tracing::warn!(%error, "DTLS record rejected; media stays dropped");
-            return false;
+            return Err(Ended::Failed);
         }
     };
     for event in events {
@@ -368,7 +397,7 @@ fn handle_record(
                     tracing::warn!(
                         "DTLS reported Keyed without keying material; media stays dropped"
                     );
-                    return false;
+                    return Err(Ended::Failed);
                 };
                 if outcome.apply(leg) {
                     if let Some(keying) = keying {
@@ -407,7 +436,7 @@ fn handle_record(
                     tracing::warn!(
                         "DTLS handshake negotiated no SRTP profile; media stays dropped"
                     );
-                    return false;
+                    return Err(Ended::Failed);
                 };
                 keying.set(AssociationKeying::Unkeyed);
                 *keyed_at = Some(Instant::now());
@@ -420,6 +449,18 @@ fn handle_record(
                      carries data channels only and audio cannot be added to it"
                 );
             }
+            // RFC 5246 §7.2.1: the peer closed the association. On a leg with a data channel that
+            // ends everything on it; a media leg's SRTP keys do not depend on the association, so it
+            // is left to run as it always did (its driver ends when its flow does).
+            DtlsEvent::PeerClosed => {
+                tracing::info!(
+                    target: "siphon_rtp::media",
+                    "the peer closed its DTLS association (close_notify)"
+                );
+                if channel.is_some() {
+                    return Err(Ended::PeerClosed);
+                }
+            }
             // `DtlsEvent` is deliberately `#[non_exhaustive]`, so a future variant must not silently
             // change this leg's behaviour. A DTLS-SRTP leg expects `Keyed` and nothing else.
             other => {
@@ -427,7 +468,7 @@ fn handle_record(
             }
         }
     }
-    true
+    Ok(())
 }
 
 /// Drain everything the session wants sent to the peer's current address.
@@ -478,5 +519,112 @@ async fn sleep_until(deadline: Option<Instant>) {
     match deadline {
         Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::floor_channel::{floor_channel, ChannelConfig, FloorScope, FloorSink};
+    use siphon_rtp_dtls::DtlsCertificate;
+
+    fn relay() -> SessionOutcome {
+        SessionOutcome::Relay {
+            secure: Arc::new(Mutex::new(None)),
+            signal: Arc::new(tokio::sync::watch::Sender::new(0)),
+        }
+    }
+
+    /// A handshaken client/server pair, the server being the session under test.
+    fn established() -> (DtlsSession, DtlsSession) {
+        let now = Instant::now();
+        let client_certificate = DtlsCertificate::generate().expect("client certificate");
+        let server_certificate = DtlsCertificate::generate().expect("server certificate");
+        let mut client = DtlsSession::new(
+            &client_certificate,
+            DtlsRole::Client,
+            server_certificate.fingerprint(),
+            RETRANSMIT_INTERVAL,
+        )
+        .expect("client");
+        let mut server = DtlsSession::new(
+            &server_certificate,
+            DtlsRole::Server,
+            client_certificate.fingerprint(),
+            RETRANSMIT_INTERVAL,
+        )
+        .expect("server");
+        client.start(now).expect("first flight");
+        for _ in 0..32 {
+            while let Some(record) = client.poll_transmit() {
+                server.handle_datagram(now, &record).expect("server reads");
+            }
+            while let Some(record) = server.poll_transmit() {
+                client.handle_datagram(now, &record).expect("client reads");
+            }
+            if client.is_keyed() && server.is_keyed() {
+                return (client, server);
+            }
+        }
+        panic!("the handshake did not complete");
+    }
+
+    fn channel_driver() -> ChannelDriver {
+        let (_handle, plan) = floor_channel(
+            FloorSink {
+                scope: FloorScope::Call("call".into()),
+                tag: "leg".into(),
+                events: None,
+                label: "mcptt-floor".into(),
+                data_events: None,
+            },
+            ChannelConfig::default(),
+        );
+        ChannelDriver::new(DtlsRole::Server, plan)
+    }
+
+    /// RFC 6347 §4.1: a session that can read no further ends the driver as failed, whatever arrives.
+    #[test]
+    fn a_session_that_cannot_read_on_ends_the_driver_as_failed() {
+        let (_client, mut server) = established();
+        server.close(Instant::now()).expect("close");
+        let mut keyed_at = None;
+        let outcome = relay();
+        let ended = handle_record(
+            &mut server,
+            &[0x17, 0xfe, 0xfd, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0],
+            (&outcome, None),
+            &mut keyed_at,
+            None,
+        );
+        assert_eq!(ended, Err(Ended::Failed));
+    }
+
+    /// RFC 5246 §7.2.1: the peer's `close_notify` ends a leg that carries a data channel, with the
+    /// reply queued for the driver to send, and does not end a media leg, whose keys do not depend on
+    /// the association.
+    #[test]
+    fn a_close_notify_ends_a_channel_leg_and_leaves_a_media_leg_running() {
+        for (with_channel, expected) in [(true, Err(Ended::PeerClosed)), (false, Ok(()))] {
+            let now = Instant::now();
+            let (mut client, mut server) = established();
+            client.close(now).expect("the peer closes");
+            let record = client.poll_transmit().expect("the close_notify");
+            let mut driver = with_channel.then(channel_driver);
+            let mut keyed_at = None;
+            let outcome = relay();
+            let ended = handle_record(
+                &mut server,
+                &record,
+                (&outcome, None),
+                &mut keyed_at,
+                driver.as_mut(),
+            );
+            assert_eq!(ended, expected, "channel leg: {with_channel}");
+            assert!(
+                server.poll_transmit().is_some(),
+                "the reply close_notify is queued for the driver to send"
+            );
+        }
     }
 }

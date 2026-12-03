@@ -118,6 +118,8 @@ pub(super) enum Order {
     /// Protect an RTP packet with the keys this peer's own handshake exported (RFC 5764 §4.2) and
     /// send it to the engine.
     Media(Vec<u8>),
+    /// Close the DTLS association: send a `close_notify` alert (RFC 5246 §7.2.1) and nothing after.
+    CloseDtls,
 }
 
 /// The in-process browser: DTLS + SCTP + DCEP over `socket`, driven by [`Order`]s, reporting what the
@@ -272,6 +274,9 @@ impl Browser {
                             }
                             Order::ResetSctp => {
                                 host = DataChannelHost::new(role);
+                            }
+                            Order::CloseDtls => {
+                                let _ = session.close(now);
                             }
                             Order::Raw(datagram, to) => {
                                 socket.send_to(&datagram, to).await.expect("raw send");

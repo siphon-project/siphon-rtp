@@ -119,6 +119,10 @@ the XDP datapath ships as the separate `siphon-rtp-xdp-daemon` binary, which add
 | `--ice-consent` | off | RFC 7675 consent freshness: probe the validated pair and tear the call down on consent loss. |
 | `--consent-interval-secs <N>` | — | Consent-check interval; only meaningful together with `--ice-consent`. |
 | `--consent-timeout-secs <N>` | `30` | Consent timeout before teardown (RFC 7675 §5.1); only with `--ice-consent`. |
+| `--data-channel-max-message-size <BYTES>` | `65536` | Largest WebRTC data channel message accepted, and the `a=max-message-size` every data channel SDP advertises (RFC 8841 §6.1); 1024 to 16777216. Config key `data_channel_max_message_size`, env `SIPHON_RTP_DATA_CHANNEL_MAX_MESSAGE_SIZE` (the flag or key wins). A message over it closes its channel with `too_large`. |
+| `--data-channel-max-messages-per-second <N>` | `10000` | Sustained inbound messages per second on one data channel, at least 1; past it and the burst the channel closes with `rate`. Config key `data_channel_max_messages_per_second`, env `SIPHON_RTP_DATA_CHANNEL_MAX_MESSAGES_PER_SECOND`. |
+| `--data-channel-burst <N>` | `2000` | Messages one data channel may receive back to back before the rate applies, at least 1. Config key `data_channel_burst`, env `SIPHON_RTP_DATA_CHANNEL_BURST`. |
+| `--data-channel-liveness-timeout-secs <N>` | `30` | Seconds a data channel peer may send no ICE consent check (RFC 7675 §5.1) before its association is lost: every channel closes with `association_lost` and the call ends; 10 to 3600. Config key `data_channel_liveness_timeout_secs`, env `SIPHON_RTP_DATA_CHANNEL_LIVENESS_TIMEOUT_SECS`. A zero or out-of-range value of any of the four is a fatal startup error. |
 
 ## Environment variables
 
@@ -135,6 +139,7 @@ world-readable file:
 | `SIPHON_RTP_TURN_CLUSTER_PEERS` | Comma-separated cluster media peers for the TURN server (equivalent to `--turn-cluster-peers` / `turn_cluster_peers`, which win if given). |
 | `SIPHON_RTP_TURN_SECRET_FILE` | The TURN secret read from a file instead (equivalent to `--turn-secret-file`, which wins if both are given). Setting it **and** `SIPHON_RTP_TURN_SECRET` is a fatal startup error, for the same reason as the control secret. |
 | `SIPHON_RTP_HEP_COLLECTOR` (+ optional `SIPHON_RTP_HEP_AGENT_ID`) | Export relayed RTCP as HEP3 to a Homer / VoIPmonitor collector, as `host:port`. The host is a DNS name or an IP literal (IPv6 in brackets). Unset or empty leaves export off. A value that is not a usable `host:port`, or an agent id that is not a number, **fails the start**. A well-formed collector that does not resolve or connect yet does not: the engine starts, logs it once at `error`, and retries every 10 s until export begins. The name is resolved once, when the export connects. |
+| `SIPHON_RTP_DATA_CHANNEL_MAX_MESSAGE_SIZE`, `SIPHON_RTP_DATA_CHANNEL_MAX_MESSAGES_PER_SECOND`, `SIPHON_RTP_DATA_CHANNEL_BURST`, `SIPHON_RTP_DATA_CHANNEL_LIVENESS_TIMEOUT_SECS` | The four data channel settings as whole numbers (equivalent to `--data-channel-max-message-size`, `--data-channel-max-messages-per-second`, `--data-channel-burst`, `--data-channel-liveness-timeout-secs` and their config keys, which win if given). A value that is not a number, zero, or out of range is a fatal startup error. |
 | `RUST_LOG` | `tracing` env-filter directive (e.g. `info,siphon_rtp_engine=debug`). Wins over the config file's `log_filter`. |
 
 ## The config file

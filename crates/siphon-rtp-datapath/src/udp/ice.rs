@@ -7,9 +7,11 @@
 //! generation still is, so neither a restart nor a restart that comes back to the same credentials
 //! (A, then B, then A again) can let a check of an earlier session through.
 
-use std::net::SocketAddr;
+use std::net::{SocketAddr, UdpSocket};
+use std::sync::atomic::Ordering;
 
-use super::Inner;
+use super::{Inner, StatsAtomic};
+use crate::udp_relay::{emit_now, relay_egress, RelayEgress};
 use crate::{EndpointId, IceConfig, SourceLatch};
 
 impl Inner {
@@ -137,6 +139,15 @@ impl Inner {
                     .is_some_and(|previous| previous.local_ufrag != config.local_ufrag);
                 self.ice.insert(endpoint, config);
                 if restarted {
+                    // RFC 7675 §5.1 consent is a property of the ICE session: the new one starts
+                    // its own window now, rather than inheriting a stamp that may be nearly
+                    // expired. An endpoint with no validated peer (`0`) has no window to rebase.
+                    if let Some(entry) = self.endpoints.get(&endpoint) {
+                        if entry.stats.last_consent.load(Ordering::Relaxed) != 0 {
+                            let now = self.clock.load(Ordering::Relaxed);
+                            entry.stats.last_consent.store(now, Ordering::Relaxed);
+                        }
+                    }
                     if let dashmap::mapref::entry::Entry::Occupied(nominated) = entry {
                         nominated.remove();
                     }
@@ -153,6 +164,73 @@ impl Inner {
             // After the credentials, so a check that read the generation first is never newer than
             // the credentials it read second (see `session_generation`).
             *self.ice_generation.entry(endpoint).or_insert(0) += 1;
+        }
+    }
+}
+
+/// Answer a STUN connectivity check on an ICE-enabled endpoint: validate the request against our
+/// local credentials, adopt the validated source as the media path, and reply with a Binding
+/// success response (RFC 8445 §7.3 / RFC 5389). Invalid checks are dropped silently.
+pub(super) fn handle_stun(
+    socket: &UdpSocket,
+    endpoint: EndpointId,
+    source: SocketAddr,
+    datagram: &[u8],
+    (ice, generation): (&IceConfig, u64),
+    inner: &Inner,
+    stats: &StatsAtomic,
+) {
+    // The USERNAME must address us (our ufrag first) and MESSAGE-INTEGRITY must verify with our
+    // local password — a challenge an off-path attacker cannot forge without the SDP it never saw.
+    // Shared with the XDP backend so the two datapaths cannot drift on what authenticates a check.
+    let (response, nomination) = match crate::respond_to_stun_check(datagram, ice, source) {
+        crate::StunCheckOutcome::Respond {
+            response,
+            nomination,
+        } => (response, nomination),
+        crate::StunCheckOutcome::Drop => {
+            stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    };
+    // Valid check: answered (RFC 8445 §7.3), but a lite agent selects a pair only on a USE-CANDIDATE
+    // check (§7.3.1.5 / §6.1.3.2), and among several nominations the highest PRIORITY wins (§8.1.1) —
+    // so a browser checking from every interface moves the path only for the pair it nominates, and a
+    // lower-priority later nomination never moves an established one.
+    if let Some(priority) = nomination {
+        inner.commit_nomination(endpoint, source, priority, generation);
+    }
+    // The check also counts as activity so the media-timeout sweep treats the path as alive.
+    let now = inner.clock.load(Ordering::Relaxed);
+    stats.last_seen.store(now, Ordering::Relaxed);
+    // RFC 7675 §5.1: a valid check from the source ICE validated is the peer's consent to keep
+    // sending. A valid check from any other source (another interface of the peer, a stranger who
+    // somehow holds the credentials) is answered but proves nothing about the validated path, so it
+    // is not counted. The latch is read after the nomination above, so the check that validates a
+    // source also stamps it.
+    // And only of the session the check was validated under: a restart that landed since the
+    // credentials were read makes this check one of the previous session's (RFC 8445 §9.1.1.1).
+    if inner.session_is(endpoint, generation)
+        && inner
+            .latched
+            .get(&endpoint)
+            .is_some_and(|latch| latch.source == source)
+    {
+        stats.last_consent.store(now, Ordering::Relaxed);
+    }
+    // The answer to a check that arrived through the allocation goes back through it.
+    let egress = match inner.turn_relay.get(&endpoint) {
+        Some(relay) => relay_egress(&relay, source, &response),
+        None => RelayEgress::Direct,
+    };
+    // Shed on a full send buffer, like media: the peer retransmits an unanswered check.
+    match emit_now(socket, egress, source, &response) {
+        Ok(sent) => {
+            stats.packets_out.fetch_add(1, Ordering::Relaxed);
+            stats.bytes_out.fetch_add(sent as u64, Ordering::Relaxed);
+        }
+        Err(error) => {
+            tracing::debug!(?endpoint, %error, "failed to send STUN response");
         }
     }
 }

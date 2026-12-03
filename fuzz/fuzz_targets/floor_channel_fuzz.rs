@@ -16,7 +16,7 @@ use siphon_rtp_dtls::{DataChannelHost, DtlsRole};
 use siphon_rtp_engine::app_events::AppEventQueue;
 use siphon_rtp_engine::data_events::DataEventQueue;
 use siphon_rtp_engine::floor_channel::{
-    floor_channel, ChannelDriver, FloorScope, FloorSink, FLOOR_CHANNEL_LABEL,
+    floor_channel, ChannelConfig, ChannelDriver, FloorScope, FloorSink, FLOOR_CHANNEL_LABEL,
 };
 use siphon_rtp_engine::metrics::Metrics;
 
@@ -43,13 +43,16 @@ fn exchange(browser: &mut DataChannelHost, driver: &mut ChannelDriver) {
 fuzz_target!(|data: &[u8]| {
     let events = AppEventQueue::new(64, Arc::new(Metrics::new()));
     let data_events = DataEventQueue::new(64);
-    let (_handle, plan) = floor_channel(FloorSink {
-        scope: FloorScope::Call("fuzz".into()),
-        tag: "leg".into(),
-        events: Some(events.clone()),
-        label: FLOOR_CHANNEL_LABEL.into(),
-        data_events: Some(data_events.clone()),
-    });
+    let (_handle, plan) = floor_channel(
+        FloorSink {
+            scope: FloorScope::Call("fuzz".into()),
+            tag: "leg".into(),
+            events: Some(events.clone()),
+            label: FLOOR_CHANNEL_LABEL.into(),
+            data_events: Some(data_events.clone()),
+        },
+        ChannelConfig::default(),
+    );
     let mut driver = ChannelDriver::new(DtlsRole::Server, plan);
     let mut browser = DataChannelHost::new(DtlsRole::Client);
     let now = Instant::now();

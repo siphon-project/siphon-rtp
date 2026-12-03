@@ -137,6 +137,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             pending_fetches: Arc::new(DashMap::new()),
             // Off unless the operator opts in — see `with_consent`.
             consent: None,
+            data_channel_settings: crate::data_channel_settings::DataChannelSettings::default(),
             ice_agents: None,
             early_ice: Arc::new(AgentSupervisor::new()),
             // Host-only gathering unless the operator names a STUN server.
@@ -174,6 +175,33 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     pub fn with_x3(mut self, config: X3Config) -> Self {
         self.x3_config = Some(Arc::new(config));
         self
+    }
+
+    /// Run every data channel leg under these limits (RFC 8841 §6.1 `a=max-message-size`, message
+    /// rate, burst) and end the association of an ICE-lite peer that sends no consent check for
+    /// `liveness_timeout_secs` (RFC 7675 §5.1). Without it the defaults apply. Builder-style
+    /// consuming setter, called from the daemon after the settings are validated.
+    #[must_use]
+    pub fn with_data_channel_settings(
+        mut self,
+        settings: crate::data_channel_settings::DataChannelSettings,
+    ) -> Self {
+        tracing::info!(
+            target: "siphon_rtp::media",
+            max_message_size = settings.limits.max_message_size,
+            max_messages_per_second = settings.limits.max_messages_per_second,
+            burst = settings.limits.burst,
+            liveness_timeout_secs = settings.liveness_timeout_secs,
+            "data channel limits and ICE-lite liveness timeout"
+        );
+        self.data_channel_settings = settings;
+        self
+    }
+
+    /// The data channel settings legs run under.
+    #[must_use]
+    pub fn data_channel_settings(&self) -> crate::data_channel_settings::DataChannelSettings {
+        self.data_channel_settings
     }
 
     /// Ask these STUN servers for a server-reflexive candidate when gathering (RFC 8445 §5.1.1.2).

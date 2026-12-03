@@ -57,6 +57,10 @@ pub enum DtlsEvent {
     /// keying material. Only a session built with [`KeyingPolicy::Optional`] reports this; the
     /// association carries application data (SCTP, RFC 8261) and nothing else.
     EstablishedUnkeyed,
+    /// The peer ended the association with a `close_notify` alert (RFC 5246 §7.2.1, RFC 6347 §4.1).
+    /// The matching `close_notify` is queued for [`DtlsSession::poll_transmit`] and the session is
+    /// closed: it carries nothing further, so whatever rode the association (SCTP, RFC 8261) is over.
+    PeerClosed,
 }
 
 /// What a session does when its handshake negotiates no SRTP profile.
@@ -215,6 +219,12 @@ impl DtlsSession {
                 EndpointEvent::ApplicationData(data) => {
                     events.push(DtlsEvent::ApplicationData(data.freeze()));
                 }
+                // RFC 5246 §7.2.1: the peer closed. Its reply is already queued; nothing more is
+                // read or written on this association.
+                EndpointEvent::PeerClosed => {
+                    self.failed = true;
+                    events.push(DtlsEvent::PeerClosed);
+                }
                 _ => {}
             }
         }
@@ -259,6 +269,21 @@ impl DtlsSession {
         self.endpoint
             .write(now, ASSOCIATION_REMOTE, data)
             .map_err(|error| self.fail(&error.to_string()))
+    }
+
+    /// Close the association from our side: queue a `close_notify` alert for the peer (RFC 5246
+    /// §7.2.1, RFC 6347 §4.1) and refuse everything after it. Drain [`Self::poll_transmit`]
+    /// afterwards. Idempotent: closing a closed session queues nothing.
+    ///
+    /// # Errors
+    /// None today; the result keeps the call shaped like its siblings.
+    pub fn close(&mut self, now: Instant) -> Result<(), DtlsError> {
+        if self.failed {
+            return Ok(());
+        }
+        self.failed = true;
+        let _ = self.endpoint.stop(now, ASSOCIATION_REMOTE);
+        Ok(())
     }
 
     /// The derived SRTP keying material, once the handshake has completed and the peer verified.
@@ -788,5 +813,47 @@ mod tests {
         packet.extend_from_slice(&ssrc.to_be_bytes());
         packet.extend_from_slice(&[0xFF; 16]);
         packet
+    }
+
+    /// RFC 5246 §7.2.1: a peer's `close_notify` ends the association, and the session says so rather
+    /// than swallowing it, so the owner can end everything that rode the association.
+    #[test]
+    fn a_peers_close_notify_is_reported_and_the_session_is_then_closed() {
+        let now = Instant::now();
+        let (mut client, mut server) = pair();
+        complete(now, &mut client, &mut server);
+        client.close(now).expect("the client closes");
+        let events = transfer(now, &mut client, &mut server);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, DtlsEvent::PeerClosed)),
+            "the server must report the peer's close_notify, got {events:?}"
+        );
+        assert!(
+            matches!(
+                server.write_application_data(now, b"late"),
+                Err(DtlsError::Closed)
+            ),
+            "a closed association carries nothing more"
+        );
+        assert!(matches!(
+            server.handle_datagram(now, &[0x17, 0xfe, 0xfd]),
+            Err(DtlsError::Closed)
+        ));
+    }
+
+    /// Closing is idempotent and a closed session refuses to be driven (RFC 5246 §7.2.1).
+    #[test]
+    fn closing_twice_is_harmless_and_a_closed_session_refuses_application_data() {
+        let now = Instant::now();
+        let (mut client, mut server) = pair();
+        complete(now, &mut client, &mut server);
+        client.close(now).expect("first close");
+        client.close(now).expect("second close is a no-op");
+        assert!(matches!(
+            client.write_application_data(now, b"after close"),
+            Err(DtlsError::Closed)
+        ));
     }
 }

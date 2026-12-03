@@ -815,6 +815,21 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
     }
 
+    /// The phone call riding the association of data-only call `call_id`, as the controller that owns
+    /// it knows it: its call-id, owner and `from_tag`. Read before the data-only call ends, because
+    /// ending it ends the phone call too and the controller has to be told of it.
+    pub(super) fn phone_call_riding(&self, call_id: &str) -> Option<(String, ClientId, String)> {
+        let phone = self
+            .associations
+            .by_data_only
+            .get(call_id)
+            .filter(|record| !record.transient)?
+            .phone
+            .clone();
+        let call = self.calls.get(&phone)?;
+        Some((phone.clone(), call.owner, call.from_tag.clone()))
+    }
+
     /// The data-only call `call_id` ends: the phone call riding its association loses its transport
     /// and ends with it, reported as `association_lost`, and the audio section it had is forgotten.
     pub(super) async fn end_phone_of_data_only(&self, call_id: &str) {

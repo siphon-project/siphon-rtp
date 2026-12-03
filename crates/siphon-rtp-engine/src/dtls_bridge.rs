@@ -415,6 +415,21 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         }
     }
 
+    /// The endpoints whose DTLS association has ended under their driver (the peer's `close_notify`,
+    /// an alert or record the session could not read past, a handshake that gave up): every leg with
+    /// a data channel whose driver task has finished and has not been retired. Read from the
+    /// drivers themselves, so a loss is state and never an event that can be missed or arrive for an
+    /// association that has since been replaced: a replacement is a new driver, which has not
+    /// finished. A loss stays reported until its leg is retired, which ending the call does.
+    pub fn take_lost_associations(&self) -> Vec<EndpointId> {
+        self.sessions
+            .iter()
+            .filter(|entry| entry.value().is_finished())
+            .map(|entry| *entry.key())
+            .filter(|endpoint| self.floor_channels.contains_key(endpoint))
+            .collect()
+    }
+
     /// Give the leg whose DTLS association will run on `secure_endpoint` a WebRTC data channel for the
     /// MCPTT floor (RFC 8831 over RFC 8261). Call before registering the leg; the driver then runs an
     /// SCTP association on the same DTLS association and does not retire it after the handshake.
@@ -2878,5 +2893,65 @@ mod tests {
             .unprotect(&buffer[..len], &mut clear)
             .expect("B decrypts under the same association");
         assert_eq!(u16::from_be_bytes([clear[2], clear[3]]), 900);
+    }
+
+    /// Never drop a teardown signal: a driver that has ended is found by looking at the drivers, so
+    /// any number of losses inside one sweep interval is reported, far past what a queue could hold.
+    #[tokio::test]
+    async fn every_ended_driver_with_a_channel_is_found_however_many_there_are() {
+        use crate::floor_channel::{floor_channel, ChannelConfig, FloorScope, FloorSink};
+        let bridge = DtlsBridge::new(UdpLoopbackDatapath::new());
+        let total = 1100u64;
+        for id in 0..total {
+            let (_handle, plan) = floor_channel(
+                FloorSink {
+                    scope: FloorScope::Call(format!("call-{id}")),
+                    tag: "leg".into(),
+                    events: None,
+                    label: "mcptt-floor".into(),
+                    data_events: None,
+                },
+                ChannelConfig::default(),
+            );
+            bridge.floor_channels.insert(EndpointId(id), plan);
+            let ended = tokio::spawn(async {});
+            while !ended.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            bridge.sessions.insert(EndpointId(id), ended);
+        }
+        // One live driver and one finished media leg (no channel) are not losses.
+        bridge.sessions.insert(
+            EndpointId(total),
+            tokio::spawn(std::future::pending::<()>()),
+        );
+        let (_handle, live_plan) = floor_channel(
+            FloorSink {
+                scope: FloorScope::Call("live".into()),
+                tag: "leg".into(),
+                events: None,
+                label: "mcptt-floor".into(),
+                data_events: None,
+            },
+            ChannelConfig::default(),
+        );
+        bridge.floor_channels.insert(EndpointId(total), live_plan);
+        let media = tokio::spawn(async {});
+        while !media.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        bridge.sessions.insert(EndpointId(total + 1), media);
+
+        let mut lost = bridge.take_lost_associations();
+        lost.sort_by_key(|endpoint| endpoint.0);
+        assert_eq!(lost, (0..total).map(EndpointId).collect::<Vec<_>>());
+        // Until the engine ends them: a loss is state, not an event that can be missed.
+        assert_eq!(bridge.take_lost_associations().len(), total as usize);
+        bridge.deregister((0..total).map(EndpointId));
+        assert!(bridge.take_lost_associations().is_empty());
+        bridge
+            .sessions
+            .iter()
+            .for_each(|entry| entry.value().abort());
     }
 }

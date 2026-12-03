@@ -26,10 +26,11 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use siphon_rtp_dtls::{DataChannelEvent, DataChannelHost, DtlsRole};
+use siphon_rtp_engine::data_channel_metrics::DataChannelMetrics;
 use siphon_rtp_engine::data_events::{DataEventQueue, DataEventReceiver};
 use siphon_rtp_engine::floor_channel::{
-    floor_channel, ChannelDriver, ChannelTarget, FloorChannelHandle, FloorScope, FloorSink,
-    FLOOR_CHANNEL_LABEL,
+    floor_channel, ChannelConfig, ChannelDriver, ChannelTarget, FloorChannelHandle, FloorScope,
+    FloorSink, FLOOR_CHANNEL_LABEL,
 };
 
 /// A pass-through allocator that counts every allocation.
@@ -94,15 +95,23 @@ struct Rig {
     driver_allocations: usize,
 }
 
-fn rig() -> Rig {
+/// A rig whose leg counts its messages, as every production leg does, or one that does not, to show
+/// what the counters cost.
+fn rig(counted: bool) -> Rig {
     let queue = DataEventQueue::new(4096);
-    let (handle, plan) = floor_channel(FloorSink {
-        scope: FloorScope::Call("bench-call".into()),
-        tag: "leg".into(),
-        events: None,
-        label: FLOOR_CHANNEL_LABEL.into(),
-        data_events: Some(queue.clone()),
-    });
+    let (handle, plan) = floor_channel(
+        FloorSink {
+            scope: FloorScope::Call("bench-call".into()),
+            tag: "leg".into(),
+            events: None,
+            label: FLOOR_CHANNEL_LABEL.into(),
+            data_events: Some(queue.clone()),
+        },
+        ChannelConfig {
+            metrics: counted.then(|| std::sync::Arc::new(DataChannelMetrics::default())),
+            ..ChannelConfig::default()
+        },
+    );
     let mut driver = ChannelDriver::new(DtlsRole::Server, plan);
     let mut peer = DataChannelHost::new(DtlsRole::Client);
     peer.start(Instant::now()).unwrap();
@@ -198,9 +207,23 @@ fn allocations_per_message(rig: &mut Rig, step: impl Fn(&mut Rig)) -> f64 {
 fn bench(criterion: &mut Criterion) {
     let message = Bytes::from_static(&MESSAGE);
 
-    let mut text = rig();
-    let mut binary = rig();
-    let mut outbound = rig();
+    let mut text = rig(true);
+    let mut binary = rig(true);
+    let mut outbound = rig(true);
+    // Counting a message is two relaxed adds and no allocation: a leg without the counters allocates
+    // exactly as many times per message as one with them.
+    let mut uncounted_text = rig(false);
+    let mut uncounted_send = rig(false);
+    assert_eq!(
+        allocations_per_message(&mut rig(true), |rig| route(rig, false, &message)),
+        allocations_per_message(&mut uncounted_text, |rig| route(rig, false, &message)),
+        "the message counters allocate nothing on ingress"
+    );
+    assert_eq!(
+        allocations_per_message(&mut rig(true), |rig| send(rig, &message)),
+        allocations_per_message(&mut uncounted_send, |rig| send(rig, &message)),
+        "the message counters allocate nothing on send"
+    );
     eprintln!(
         "driver allocations per message (64 B payload, the engine's SCTP side included, the peer's \
          excluded): text ingress {:.1}, binary ingress {:.1}, send {:.1}",
@@ -218,6 +241,10 @@ fn bench(criterion: &mut Criterion) {
     });
     group.bench_function("send_text_to_packet", |bencher| {
         bencher.iter(|| send(&mut outbound, &message));
+    });
+    // The same ingress with the counters off: the difference is what counting costs.
+    group.bench_function("route_text_to_event_uncounted", |bencher| {
+        bencher.iter(|| route(&mut uncounted_text, false, &message));
     });
     group.finish();
 }

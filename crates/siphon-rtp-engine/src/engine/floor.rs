@@ -19,7 +19,7 @@ use siphon_rtp_srtp::srtcp_gcm::FloorMasterKey;
 
 use crate::call_floor::CallFloorLeg;
 use crate::floor_channel::{
-    floor_channel, FloorChannelHandle, FloorChannelPlan, FloorScope, FloorSink,
+    floor_channel, ChannelConfig, FloorChannelHandle, FloorChannelPlan, FloorScope, FloorSink,
 };
 use crate::sdp::{self, EngineMedia};
 
@@ -72,6 +72,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .or_else(|| self.conference.floors().fmtp(call_id, tag))
     }
 
+    /// The limits and counters a leg's data channels run under: the operator's settings and the
+    /// engine's metrics. The one place a production leg's [`ChannelConfig`] comes from.
+    pub(super) fn channel_config(&self) -> ChannelConfig {
+        ChannelConfig {
+            limits: self.data_channel_settings.limits,
+            metrics: Some(self.metrics.data_channel().clone()),
+        }
+    }
+
     /// Create the floor data channel of leg `tag` of `call_id` (a DTLS leg that offered a WebRTC data
     /// channel, RFC 8841): the handle is kept for `send_rtcp_app`, the plan goes to the DTLS driver of
     /// the leg's endpoint ([`crate::dtls_bridge::DtlsBridge::attach_floor_channel`]) before it is
@@ -83,13 +92,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         owner: ClientId,
         profile: &ProfileFlags,
     ) -> FloorChannelPlan {
-        let (handle, plan) = floor_channel(FloorSink {
-            scope: FloorScope::Call(call_id.to_string()),
-            tag: tag.to_string(),
-            events: self.app_event_queue(owner),
-            label: crate::floor_channel::channel_label(profile),
-            data_events: self.data_event_queue(owner),
-        });
+        let (handle, plan) = floor_channel(
+            FloorSink {
+                scope: FloorScope::Call(call_id.to_string()),
+                tag: tag.to_string(),
+                events: self.app_event_queue(owner),
+                label: crate::floor_channel::channel_label(profile),
+                data_events: self.data_event_queue(owner),
+            },
+            self.channel_config(),
+        );
         self.call_floor_channels.insert(
             (call_id.to_string(), tag.to_string()),
             CallFloorChannel {
@@ -253,7 +265,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         // RFC 8841: a DTLS caller's data channel is answered on the audio's own transport (BUNDLE).
         let anchored = if data_channel {
-            sdp::anchor_data_channel(&anchored)
+            sdp::anchor_data_channel(
+                &anchored,
+                self.data_channel_settings.limits.max_message_size,
+            )
         } else {
             anchored
         };

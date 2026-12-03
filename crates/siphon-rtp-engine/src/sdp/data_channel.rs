@@ -36,10 +36,6 @@ pub use data_only::{
 /// association rides a DTLS association that already identifies the peer.
 pub const DATA_CHANNEL_SCTP_PORT: u16 = 5000;
 
-/// The largest SCTP user message the engine accepts and advertises (`a=max-message-size`,
-/// RFC 8841 §5). Must equal `siphon_rtp_dtls::MAX_MESSAGE_SIZE`, which the SCTP stack enforces.
-pub(super) const MAX_MESSAGE_SIZE: usize = siphon_rtp_dtls::MAX_MESSAGE_SIZE;
-
 /// The transport and format tokens of the data channel section (RFC 8841 §5).
 const TRANSPORT: &str = "UDP/DTLS/SCTP";
 const FORMAT: &str = "webrtc-datachannel";
@@ -184,14 +180,15 @@ pub(super) fn is_shared_transport_line(line: &str) -> bool {
 ///   audio's own connection line, never the offerer's address;
 /// * the audio section's ICE credentials, candidates, fingerprint and `a=setup` (the DTLS role is
 ///   the association's, RFC 8841 §6), so the two sections agree as RFC 8843 requires;
-/// * `a=mid` echoed, `a=sctp-port:5000` and `a=max-message-size:65536` (RFC 8841 §5), with the
+/// * `a=mid` echoed, `a=sctp-port:5000` and `a=max-message-size` set to `max_message_size`, the limit
+///   the leg's SCTP stack enforces (RFC 8841 §5, §6.1), with the
 ///   offerer's own values for those, `a=sctpmap` and everything else dropped.
 ///
 /// An answer with no live data channel section, or no audio section to share a transport with, is
 /// returned unchanged.
 #[must_use]
-pub fn anchor_data_channel(answer: &str) -> String {
-    anchor(answer, None, false)
+pub fn anchor_data_channel(answer: &str, max_message_size: usize) -> String {
+    anchor(answer, None, false, max_message_size)
 }
 
 /// Decline every data channel section of an offer the engine relays to a party that cannot carry one
@@ -236,7 +233,12 @@ pub fn decline_data_channels(offer: &str) -> String {
 /// [`anchor_data_channel`] does, with the mids the party offered, and the bundle group and the audio
 /// section's `a=mid` that the other party's answer cannot carry are added (RFC 8843 §7).
 #[must_use]
-pub fn answer_terminated_data_channel(answer: &str, audio_mid: &str, mid: &str) -> String {
+pub fn answer_terminated_data_channel(
+    answer: &str,
+    audio_mid: &str,
+    mid: &str,
+    max_message_size: usize,
+) -> String {
     // The other party may have left the declined section out of its answer altogether: add it (at the
     // end, where a browser puts its data channel) so there is one to answer.
     let with_section;
@@ -251,7 +253,7 @@ pub fn answer_terminated_data_channel(answer: &str, audio_mid: &str, mid: &str) 
     } else {
         return answer.to_string();
     };
-    let anchored = anchor(answer, Some(mid), true);
+    let anchored = anchor(answer, Some(mid), true, max_message_size);
     let lines = split_lines(&anchored);
     let Some((audio_start, audio_end)) = locate_audio(&lines) else {
         return anchored;
@@ -287,7 +289,12 @@ pub fn answer_terminated_data_channel(answer: &str, audio_mid: &str, mid: &str) 
     out.join(CRLF)
 }
 
-fn anchor(answer: &str, mid_override: Option<&str>, any_port: bool) -> String {
+fn anchor(
+    answer: &str,
+    mid_override: Option<&str>,
+    any_port: bool,
+    max_message_size: usize,
+) -> String {
     let lines = split_lines(answer);
     let (Some((start, end)), Some((audio_start, audio_end))) =
         (locate_data_channel(&lines, any_port), locate_audio(&lines))
@@ -333,7 +340,7 @@ fn anchor(answer: &str, mid_override: Option<&str>, any_port: bool) -> String {
     out.push(format!("a=mid:{mid}"));
     out.extend(shared.iter().map(|line| (*line).to_string()));
     out.push(format!("a=sctp-port:{DATA_CHANNEL_SCTP_PORT}"));
-    out.push(format!("a=max-message-size:{MAX_MESSAGE_SIZE}"));
+    out.push(format!("a=max-message-size:{max_message_size}"));
     out.extend(std::iter::repeat_n(String::new(), trailing));
     out.extend(lines[end..].iter().map(|line| (*line).to_string()));
     out.join(CRLF)
@@ -460,7 +467,7 @@ mod tests {
 
     #[test]
     fn the_answer_section_shares_the_audio_transport_and_states_sctp_parameters() {
-        let answer = anchor_data_channel(ANSWER_BEFORE);
+        let answer = anchor_data_channel(ANSWER_BEFORE, 65_536);
         let expected = concat!(
             "v=0\r\n",
             "o=- 4611731400430051336 2 IN IP4 127.0.0.1\r\n",
@@ -498,19 +505,19 @@ mod tests {
             .next()
             .expect("audio part")
             .to_string();
-        assert_eq!(anchor_data_channel(&audio_only), audio_only);
+        assert_eq!(anchor_data_channel(&audio_only, 65_536), audio_only);
     }
 
     #[test]
     fn anchoring_is_idempotent() {
-        let once = anchor_data_channel(ANSWER_BEFORE);
-        assert_eq!(anchor_data_channel(&once), once);
+        let once = anchor_data_channel(ANSWER_BEFORE, 65_536);
+        assert_eq!(anchor_data_channel(&once, 65_536), once);
     }
 
     #[test]
     fn a_section_followed_by_another_keeps_its_place() {
         let answer = format!("{ANSWER_BEFORE}m=video 9 UDP/TLS/RTP/SAVPF 96\r\n");
-        let anchored = anchor_data_channel(&answer);
+        let anchored = anchor_data_channel(&answer, 65_536);
         assert!(
             anchored.ends_with("a=max-message-size:65536\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n")
         );
@@ -534,7 +541,7 @@ mod tests {
 
     #[test]
     fn a_declined_section_is_revived_with_the_bundle_the_party_offered() {
-        let answer = answer_terminated_data_channel(TERMINATED_ANSWER_BEFORE, "0", "1");
+        let answer = answer_terminated_data_channel(TERMINATED_ANSWER_BEFORE, "0", "1", 65_536);
         let expected = concat!(
             "v=0\r\n",
             "o=- 1 1 IN IP4 198.51.100.9\r\n",
@@ -566,17 +573,20 @@ mod tests {
             .split("m=application")
             .next()
             .expect("audio part");
-        let answer = answer_terminated_data_channel(audio_only, "0", "1");
+        let answer = answer_terminated_data_channel(audio_only, "0", "1", 65_536);
         assert_eq!(
             answer,
-            answer_terminated_data_channel(TERMINATED_ANSWER_BEFORE, "0", "1")
+            answer_terminated_data_channel(TERMINATED_ANSWER_BEFORE, "0", "1", 65_536)
         );
     }
 
     #[test]
     fn an_answer_with_no_audio_is_left_alone() {
         let nothing = "v=0\r\ns=-\r\nt=0 0\r\n";
-        assert_eq!(answer_terminated_data_channel(nothing, "0", "1"), nothing);
+        assert_eq!(
+            answer_terminated_data_channel(nothing, "0", "1", 65_536),
+            nothing
+        );
     }
 
     #[test]
@@ -590,8 +600,20 @@ mod tests {
         assert_eq!(decline_data_channels(audio_only), audio_only);
     }
 
+    /// RFC 8841 §6.1: the advertised bound is the limit the SCTP stack enforces, so it is whatever
+    /// the operator configured, not a constant.
     #[test]
-    fn the_max_message_size_matches_the_sctp_stack_limit() {
-        assert_eq!(MAX_MESSAGE_SIZE, 65_536);
+    fn the_anchored_section_advertises_the_configured_max_message_size() {
+        let answer = anchor_data_channel(ANSWER_BEFORE, 4096);
+        assert!(answer.contains("a=max-message-size:4096\r\n"), "{answer}");
+        assert!(!answer.contains("a=max-message-size:65536"), "{answer}");
+        assert!(!answer.contains("a=max-message-size:262144"), "{answer}");
+    }
+
+    #[test]
+    fn the_terminated_section_advertises_the_configured_max_message_size() {
+        let answer = answer_terminated_data_channel(TERMINATED_ANSWER_BEFORE, "0", "1", 131_072);
+        assert!(answer.contains("a=max-message-size:131072\r\n"), "{answer}");
+        assert!(!answer.contains("a=max-message-size:65536"), "{answer}");
     }
 }

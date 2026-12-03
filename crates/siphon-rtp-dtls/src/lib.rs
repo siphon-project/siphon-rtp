@@ -33,7 +33,8 @@ mod session;
 
 pub use datachannel::{
     ChannelCloseReason, DataChannelCounters, DataChannelError, DataChannelEvent, DataChannelHost,
-    DataChannelLimits, PeerSctp, MAX_MESSAGE_SIZE,
+    DataChannelLimits, DataChannelLimitsError, PeerSctp, MAX_CONFIGURABLE_MESSAGE_SIZE,
+    MAX_MESSAGE_SIZE, MIN_CONFIGURABLE_MESSAGE_SIZE, PEER_DEFAULT_MAX_MESSAGE_SIZE,
 };
 pub use handshake::{DtlsRole, SrtpKeying};
 pub use identity::{DtlsCertificate, Fingerprint};
