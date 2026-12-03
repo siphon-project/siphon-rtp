@@ -7,9 +7,9 @@
 //!
 //! The AMR-WB IO gate covers the 477 sequences that stay inside AMR-WB IO mode: every rate, with
 //! and without DTX, and the rate switching between the AMR-WB IO rates (`sw_amrwb.bin`). The 53
-//! that switch to and from EVS primary modes (`sw_amrwb_evs.bin`) need the EVS primary encoder and
-//! are counted, not run. The number byte-identical per (bit rate, input kHz) is pinned in
-//! [`AMR_WB_IO_IDENTICAL`], like the decoder's gate.
+//! that switch to and from EVS primary modes (`sw_amrwb_evs.bin`) are pinned in
+//! [`AMR_WB_EVS_SWITCHING_IDENTICAL`]. The number byte-identical per (bit rate, input kHz) is pinned
+//! in [`AMR_WB_IO_IDENTICAL`], like the decoder's gate.
 //!
 //! The sequences are copyrighted and gitignored, so this skips when they are absent and
 //! `SIPHON_RTP_REQUIRE_VECTORS=1` turns that skip into a failure.
@@ -39,6 +39,8 @@ use siphon_rtp_codec::evs::enc::state::EncoderState;
 const AMR_WB_IO_CASES: usize = 530;
 /// Cases that switch between AMR-WB IO and EVS primary modes (`sw_amrwb_evs.bin`).
 const EVS_SWITCHING_CASES: usize = 53;
+/// EVS cases that switch the bit rate or the bandwidth while running.
+const EVS_RATE_BANDWIDTH_CASES: usize = 60;
 
 /// Sequences byte-identical to their `.COD`, per (bit rate in bit/s or `0` for a switching
 /// schedule, input kHz). Exact counts, so a case that gains, loses or moves between buckets is
@@ -63,6 +65,14 @@ fn is_amr_wb_io_only(case: &EncCase) -> bool {
             .rate_schedule
             .as_deref()
             .is_some_and(|schedule| schedule.ends_with("sw_amrwb_evs.bin"))
+}
+
+/// Whether the sequence switches between AMR-WB IO and the EVS primary modes (`sw_amrwb_evs.bin`).
+fn is_amr_wb_evs_switching(case: &EncCase) -> bool {
+    case.config
+        .rate_schedule
+        .as_deref()
+        .is_some_and(|schedule| schedule.ends_with("sw_amrwb_evs.bin"))
 }
 
 /// The bucket of `case` in [`AMR_WB_IO_IDENTICAL`].
@@ -611,4 +621,187 @@ fn every_evs_hq_fb_and_dtx_encoder_sequence_is_byte_identical() {
         EVS_HQ_FB_DTX_IDENTICAL,
         bucket_with_dtx,
     );
+}
+
+/// The EVS 5.9 kbit/s SC-VBR sequences (`-dtx 5900`, NB and WB input), phase "j" of the encoder
+/// plan: NELP and quarter-rate PPP frames, with the PPP frames that cannot be coded bumped up to
+/// CELP.
+const EVS_SC_VBR_SEQUENCES: &[&str] = &[
+    "stv8c_dtx_5900_8kHz",
+    "stv8n1_dtx_5900_8kHz",
+    "stv8n2_dtx_5900_8kHz",
+    "stv16c_dtx_5900_16kHz",
+    "stv16n1_dtx_5900_16kHz",
+    "stv16n2_dtx_5900_16kHz",
+];
+
+/// Sequences of [`EVS_SC_VBR_SEQUENCES`] byte-identical to their `.COD`, per (bit rate, input kHz,
+/// DTX on). The encoder runs 5.9 kbit/s SC-VBR as 7.2 kbit/s with the SC-VBR option on (what
+/// `read_next_brate_fx` rewrites it to).
+const EVS_SC_VBR_IDENTICAL: &[((i32, i32, bool), usize)] =
+    &[((7200, 8, true), 3), ((7200, 16, true), 3)];
+
+#[test]
+fn every_evs_sc_vbr_encoder_sequence_is_byte_identical() {
+    check_evs_sequences_by(EVS_SC_VBR_SEQUENCES, EVS_SC_VBR_IDENTICAL, bucket_with_dtx);
+}
+
+/// The EVS channel-aware (`-rf`) sequences of phase "g" of the encoder plan: 13.2 kbit/s, WB and SWB
+/// input, with and without DTX, the fixed `HI 3` configuration and the `rf_config.cfg` schedule.
+const EVS_RF_SEQUENCES: &[&str] = &[
+    "stv16c_rfHI3_13200_16kHz",
+    "stv16c_rfrf_config.cfg_13200_16kHz",
+    "stv16c_dtx_rfHI3_13200_16kHz",
+    "stv16c_dtx_rfrf_config.cfg_13200_16kHz",
+    "stv16n1_rfHI3_13200_16kHz",
+    "stv16n1_rfrf_config.cfg_13200_16kHz",
+    "stv16n1_dtx_rfHI3_13200_16kHz",
+    "stv16n1_dtx_rfrf_config.cfg_13200_16kHz",
+    "stv16n2_rfHI3_13200_16kHz",
+    "stv16n2_rfrf_config.cfg_13200_16kHz",
+    "stv16n2_dtx_rfHI3_13200_16kHz",
+    "stv16n2_dtx_rfrf_config.cfg_13200_16kHz",
+    "stv32c_rfHI3_13200_32kHz",
+    "stv32c_rfrf_config.cfg_13200_32kHz",
+    "stv32c_dtx_rfHI3_13200_32kHz",
+    "stv32c_dtx_rfrf_config.cfg_13200_32kHz",
+    "stv32n1_rfHI3_13200_32kHz",
+    "stv32n1_rfrf_config.cfg_13200_32kHz",
+    "stv32n1_dtx_rfHI3_13200_32kHz",
+    "stv32n1_dtx_rfrf_config.cfg_13200_32kHz",
+    "stv32n2_rfHI3_13200_32kHz",
+    "stv32n2_rfrf_config.cfg_13200_32kHz",
+    "stv32n2_dtx_rfHI3_13200_32kHz",
+    "stv32n2_dtx_rfrf_config.cfg_13200_32kHz",
+];
+
+/// Sequences of [`EVS_RF_SEQUENCES`] byte-identical to their `.COD`, per (bit rate, input kHz, DTX
+/// on): the `HI 3` and the `rf_config.cfg` variant of each of the three sequences.
+const EVS_RF_IDENTICAL: &[((i32, i32, bool), usize)] = &[
+    ((13200, 16, false), 6),
+    ((13200, 32, false), 6),
+    ((13200, 16, true), 6),
+    ((13200, 32, true), 6),
+];
+
+#[test]
+fn every_evs_channel_aware_encoder_sequence_is_byte_identical() {
+    assert_eq!(EVS_RF_SEQUENCES.len(), 24);
+    check_evs_sequences_by(EVS_RF_SEQUENCES, EVS_RF_IDENTICAL, bucket_with_dtx);
+}
+
+/// Run `selected` on six workers; `(case name, None if byte-identical)` per case, sorted.
+fn run_cases(selected: &[&EncCase], root: &Path) -> Vec<(String, Option<String>)> {
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(case) = selected.get(index) else {
+                    break;
+                };
+                let failure = outcome(case, root);
+                results
+                    .lock()
+                    .unwrap()
+                    .push((case.reference.clone(), failure));
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort();
+    results
+}
+
+/// The EVS sequences that switch the bit rate or the bandwidth while running (`sw_*.bin`,
+/// `-max_band <schedule>`), phase "h" of the encoder plan.
+fn is_evs_switching(case: &EncCase) -> bool {
+    case.config.rate_schedule.is_some() || case.config.bandwidth_schedule.is_some()
+}
+
+/// Sequences of the phase "h" set byte-identical to their `.COD`, per (bit rate or `0` for a
+/// switching schedule, input kHz, DTX on).
+const EVS_SWITCHING_IDENTICAL: &[((i32, i32, bool), usize)] = &[
+    ((0, 8, false), 3),
+    ((0, 8, true), 3),
+    ((0, 16, false), 3),
+    ((0, 16, true), 3),
+    ((0, 32, false), 12),
+    ((0, 32, true), 12),
+    ((0, 48, false), 12),
+    ((0, 48, true), 12),
+];
+
+#[test]
+fn every_evs_rate_and_bandwidth_switching_encoder_sequence_is_byte_identical() {
+    let Some(root) = vectors_dir() else {
+        assert!(
+            !required(),
+            "SIPHON_RTP_REQUIRE_VECTORS=1 but reference/evs/testvec is absent"
+        );
+        eprintln!("skipping: EVS conformance sequences not installed (sh reference/evs/fetch.sh)");
+        return;
+    };
+    let all = cases(&root, SCRIPTS[0]).expect("the EVS encoder cases parse");
+    let selected: Vec<&EncCase> = all.iter().filter(|case| is_evs_switching(case)).collect();
+    assert_eq!(selected.len(), EVS_RATE_BANDWIDTH_CASES);
+    check_run(&selected, &root, EVS_SWITCHING_IDENTICAL, bucket_with_dtx);
+}
+
+/// The AMR-WB IO sequences that switch to and from EVS primary modes (`sw_amrwb_evs.bin`), phase
+/// "W4b": the 53 that [`every_amr_wb_io_encoder_sequence_is_byte_identical`] leaves out.
+const AMR_WB_EVS_SWITCHING_IDENTICAL: &[((i32, i32), usize)] = &[((0, 16), 53)];
+
+#[test]
+fn every_amr_wb_io_evs_switching_encoder_sequence_is_byte_identical() {
+    let Some(root) = vectors_dir() else {
+        assert!(
+            !required(),
+            "SIPHON_RTP_REQUIRE_VECTORS=1 but reference/evs/testvec is absent"
+        );
+        eprintln!("skipping: EVS conformance sequences not installed (sh reference/evs/fetch.sh)");
+        return;
+    };
+    let all = cases(&root, SCRIPTS[1]).expect("the AMR-WB IO encoder cases parse");
+    let selected: Vec<&EncCase> = all
+        .iter()
+        .filter(|case| is_amr_wb_evs_switching(case))
+        .collect();
+    assert_eq!(selected.len(), EVS_SWITCHING_CASES);
+    check_run(&selected, &root, AMR_WB_EVS_SWITCHING_IDENTICAL, bucket);
+}
+
+/// Run `selected`, require every one byte-identical and the exact count per `key` bucket.
+fn check_run<K: Ord + Copy + std::fmt::Debug>(
+    selected: &[&EncCase],
+    root: &Path,
+    pinned: &[(K, usize)],
+    key: fn(&EncCase) -> K,
+) {
+    let mut identical: BTreeMap<K, usize> = BTreeMap::new();
+    let mut failures = Vec::new();
+    for ((name, failure), case) in run_cases(selected, root).into_iter().zip(sorted(selected)) {
+        debug_assert_eq!(name, case.reference);
+        match failure {
+            None => *identical.entry(key(case)).or_default() += 1,
+            Some(reason) => failures.push(format!("{name}: {reason}")),
+        }
+    }
+    for failure in &failures {
+        eprintln!("FAIL {failure}");
+    }
+    assert!(failures.is_empty(), "{} sequences failed", failures.len());
+    let expected: BTreeMap<K, usize> = pinned.iter().copied().collect();
+    assert_eq!(
+        identical, expected,
+        "byte-identical sequences per bucket changed"
+    );
+}
+
+/// `selected` ordered by reference name, the order [`run_cases`] returns.
+fn sorted<'a>(selected: &[&'a EncCase]) -> Vec<&'a EncCase> {
+    let mut sorted = selected.to_vec();
+    sorted.sort_by(|a, b| a.reference.cmp(&b.reference));
+    sorted
 }

@@ -1147,4 +1147,6 @@ pub use isp_conv::{
     depack_4_values, e_lpc_a_isp_conversion, e_lpc_isp_isf_conversion, isf2lsf, isp2lsp, lsf2isf,
     lsf_update_memory, lsp2isp, msvq_dec, tcxlpc_get_cdk,
 };
-pub use syn_mem::{lsf_syn_mem_backup, LsfSynMemBackup};
+pub use syn_mem::{
+    lsf_syn_mem_backup, lsf_syn_mem_restore, LsfSynMemBackup, LsfSynMemBackupValues,
+};

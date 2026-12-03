@@ -1,10 +1,10 @@
 //! Waveform interpolation over discrete-time Fourier series prototypes (TS 26.442
 //! `lib_com/wi_fx.c`; TS 26.445 §6.1.1.3.4 / §7.11.1.2).
 //!
-//! Only what the MODE1 decoder reaches is ported: the FEC fast-recovery interpolation of
-//! `decod_gen_voic_fx` (`DTFS_to_fs_fx`, `GetSinCosTab_fx`, `WIsyn_fx` and everything under it,
-//! both of `WIsyn_fx`'s alignment branches included). The PPP / NELP coders' quantisers that live
-//! in the same file are not ported.
+//! The decoder's side is the FEC fast-recovery interpolation of `decod_gen_voic_fx`
+//! (`DTFS_to_fs_fx`, `GetSinCosTab_fx`, `WIsyn_fx` and everything under it, both of `WIsyn_fx`'s
+//! alignment branches included) and the QPPP prototype dequantiser of `wi/ppp.rs`; the encoder's
+//! analysis and quantiser of the SC-VBR PPP frames are `wi/analysis.rs` and `wi/quant.rs`.
 //!
 //! The reference allocates its `DTFS_STRUCTURE_FX`s with `calloc`; here they are plain values on
 //! the stack ([`DtfsStructure`]), copied wherever the C passes one by value. The `S_fx` / `C_fx`
@@ -23,13 +23,24 @@ use crate::itu::basic_ops::{
 };
 use crate::itu::stl2009::{l_mac0, l_msu0, l_mult0, shl_r};
 
+mod analysis;
 mod fft;
 mod ppp;
+mod quant;
 
+pub use analysis::{
+    dtfs_alignment_extract_td, dtfs_alignment_fine_new, dtfs_freq_corr, dtfs_get_engy_band,
+    dtfs_get_engy_band_wb, dtfs_get_engy_p2a, dtfs_peaktoaverage, dtfs_sub,
+    ppp_extract_pitch_period,
+};
 pub use fft::r_fft_4;
 pub use ppp::{
     copy_phase, dtfs_car2pol, dtfs_dequant_cw, dtfs_erb_inv, dtfs_set_engy_harm, dtfs_to_erb,
     erb_add, erb_slot, q2phase_shift, rshift_harm_band,
+};
+pub use quant::{
+    dtfs_pole_filter, dtfs_quant_cw, erb_diff, get_sp_engy_from_res_amp, lpc_pow_spect,
+    quant_target,
 };
 
 /// `LL`: the length of the oversampled prototype `DTFS_transform_fx` interpolates in.

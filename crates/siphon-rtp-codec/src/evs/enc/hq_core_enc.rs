@@ -31,7 +31,7 @@ use crate::CodecError;
 /// else for the HQ high rate coder (`hq_hr_enc_fx`).
 ///
 /// # Errors
-/// [`CodecError::Unsupported`] from the HQ low rate coder for the paths it does not support.
+/// The errors of the HQ low rate coder.
 pub fn hq_core_enc(
     st: &mut EncoderState,
     audio: &[i16],

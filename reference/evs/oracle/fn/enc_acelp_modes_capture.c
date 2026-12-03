@@ -132,6 +132,8 @@ void __wrap_encod_gen_voic_fx(Encoder_State_fx *st_fx, LPD_state *mem, const Wor
         BEFORE_END
         EMIT_BEFORE
     }
+    /* the reference leaves part of exc2 unwritten; start from zeros so the record is deterministic */
+    memset(exc2_fx, 0, sizeof(Word16) * L_frame_fx);
     __real_encod_gen_voic_fx(st_fx, mem, L_frame_fx, sharpFlag_fx, speech_fx, Aw_fx, Aq_fx, coder_type_fx, Es_pred_fx, T_op_fx, voicing_fx, res_fx, syn_fx, exc_fx, exc2_fx, pitch_buf_fx, voice_factors_fx, bwe_exc_fx, unbits_fx, shift, Q_new);
     if (record) {
         arrow();
@@ -191,6 +193,7 @@ Word16 __wrap_encod_tran_fx(Encoder_State_fx *st_fx, LPD_state *mem, const Word1
         BEFORE_END
         EMIT_BEFORE
     }
+    memset(exc2_fx, 0, sizeof(Word16) * L_frame_fx);
     ret = __real_encod_tran_fx(st_fx, mem, L_frame_fx, speech_fx, Aw_fx, Aq_fx, coder_type, Es_pred_fx, T_op_fx, voicing_fx, res_fx, syn_fx, exc_fx, exc2_fx, pitch_buf_fx, voice_factors, bwe_exc_fx, gsc_attack_flag, unbits, sharpFlag, shift, Q_new);
     if (record) {
         arrow();

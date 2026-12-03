@@ -7,11 +7,6 @@
 //! `input_frame`, `signal_in` (always `st->input`) and `old_exc` (always `st->LPDmem.old_exc`) are
 //! read from the state.
 //!
-//! Branches that reach a function nobody has ported yet (channel-aware mode, SC-VBR, the FD-CNG
-//! first-SID adjustment) return
-//! `CodecError::Unsupported` naming it. [`unsupported_configuration`] refuses those frames before
-//! the state is touched (the checks look at the configuration the reference would act on); the
-//! call sites of the missing functions return the same error if a frame ever gets that far.
 
 mod classify;
 mod front;
@@ -268,42 +263,13 @@ impl Work {
     }
 }
 
-/// The reference function `function` is not ported yet (a later bundle does): reaching its call
-/// is an error, never a skipped step.
-pub(crate) fn unported(function: &'static str) -> Result<(), CodecError> {
-    Err(CodecError::Unsupported(function))
-}
-
-const NEEDS_MODE2: &str =
-    "pre_proc_fx with channel-aware mode needs the channel-aware configuration (coder_acelp_rf, BITS_ALLOC_*_config_rf)";
-const NEEDS_SET_PPP_MODE: &str =
-    "pre_proc_fx with SC-VBR needs set_ppp_mode_fx (lib_enc/ppp_enc_fx.c), which is not ported";
-
-/// `Ok` when every branch `pre_proc_fx` can take for the configuration in `st` is ported; the
-/// error names the first missing reference function. Reads the state only.
-///
-/// What it covers, by the configuration the reference tests: channel-aware mode and SC-VBR (`set_ppp_mode_fx`). The MODE1 switch to TCX20 (`SetModeIndex`,
-/// `MDCT_selector`, `mdct_classifier_fx`, the forced TCX20 core) is ported.
-pub fn unsupported_configuration(st: &EncoderState) -> Result<(), CodecError> {
-    if st.opt_rf_on != 0 {
-        return Err(CodecError::Unsupported(NEEDS_MODE2));
-    }
-    if st.opt_sc_vbr != 0 {
-        return Err(CodecError::Unsupported(NEEDS_SET_PPP_MODE));
-    }
-    Ok(())
-}
-
 /// `pre_proc_fx`: pre-process the frame in `st.input_buff[st.input..]` (`st.input_frame` samples).
 /// The results are in `frame` and the state; `frame.shift` holds `st.old_wsp_shift` on entry, as
 /// `evs_enc_fx` sets it.
 ///
 /// # Errors
-/// [`CodecError::Unsupported`] naming the reference function of a branch that is not ported (see
-/// the module), before the state is touched when the configuration says so; `Malformed` for a
-/// state without the CLDFB filter bank or FD-CNG instance the reference dereferences.
+/// `Malformed` for a state without the CLDFB filter bank or FD-CNG instance the reference dereferences.
 pub fn pre_proc(st: &mut EncoderState, frame: &mut PreProcFrame) -> Result<(), CodecError> {
-    unsupported_configuration(st)?;
     // the filter bank and the FD-CNG instance the reference dereferences
     if st.cldfb_ana_fx.is_none() || st.h_fd_cng_enc.is_none() {
         return Err(CodecError::Malformed(
@@ -342,83 +308,12 @@ const BRATE_24K40: i32 = ACELP_24K40 as i32;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::evs::cnst::ACELP_8K00;
-    use crate::evs::enc::state::FdCngEnc;
 
     fn state() -> Box<EncoderState> {
         let mut st = Box::new(EncoderState::zeroed());
         st.codec_mode = MODE1;
         st.total_brate = i32::from(crate::evs::cnst::ACELP_7K20);
         st
-    }
-
-    fn message(result: Result<(), CodecError>) -> String {
-        match result {
-            Err(CodecError::Unsupported(function)) => function.to_owned(),
-            other => format!("{other:?}"),
-        }
-    }
-
-    #[test]
-    fn a_mode1_acelp_configuration_is_supported() {
-        let mut st = state();
-        assert!(unsupported_configuration(&st).is_ok());
-        st.total_brate = i32::from(ACELP_8K00);
-        assert!(unsupported_configuration(&st).is_ok());
-    }
-
-    #[test]
-    fn native_mode2_is_supported_and_channel_aware_mode_names_its_configuration() {
-        let mut st = state();
-        st.codec_mode = crate::evs::cnst::MODE2;
-        assert!(unsupported_configuration(&st).is_ok());
-        st.codec_mode = MODE1;
-        st.opt_rf_on = 1;
-        assert!(message(unsupported_configuration(&st)).contains("channel-aware"));
-    }
-
-    #[test]
-    fn dtx_with_the_fd_cng_instance_is_a_supported_configuration() {
-        let mut st = state();
-        st.opt_dtx_on = 1;
-        assert!(unsupported_configuration(&st).is_ok());
-        st.h_fd_cng_enc = Some(Box::new(FdCngEnc::zeroed()));
-        assert!(unsupported_configuration(&st).is_ok());
-    }
-
-    #[test]
-    fn sc_vbr_names_set_ppp_mode() {
-        let mut st = state();
-        st.opt_sc_vbr = 1;
-        assert!(message(unsupported_configuration(&st)).contains("set_ppp_mode_fx"));
-    }
-
-    #[test]
-    fn the_mdct_selector_rates_are_supported() {
-        // 13.2 kbit/s (MDCT_selector, the TCX20 switch) and 32 kbit/s (mdct_classifier_fx) are
-        // ported; the encoder conformance sequences and `enc_evs_lockstep` compare them with the
-        // reference
-        let mut st = state();
-        for rate in [13200, 32000] {
-            st.total_brate = rate;
-            assert!(unsupported_configuration(&st).is_ok());
-        }
-    }
-
-    #[test]
-    fn an_unsupported_frame_leaves_the_state_untouched() {
-        let mut st = state();
-        st.opt_sc_vbr = 1;
-        st.noise_lev = 1234;
-        st.old_inp_12k8[3] = 77;
-        let mut frame = Box::new(PreProcFrame::zeroed());
-        let result = pre_proc(&mut st, &mut frame);
-        assert!(
-            matches!(result, Err(CodecError::Unsupported(_))),
-            "{result:?}"
-        );
-        assert_eq!((st.noise_lev, st.old_inp_12k8[3]), (1234, 77));
-        assert_eq!(frame.q_new, 0);
     }
 
     #[test]
@@ -445,13 +340,5 @@ mod tests {
         frame.inp_at = 7;
         assert_eq!(frame.inp()[0], 16);
         assert_eq!(frame.inp().len(), L_INP as usize - 7);
-    }
-
-    #[test]
-    fn unported_branches_return_unsupported_with_the_function_name() {
-        assert!(matches!(
-            unported("set_ppp_mode_fx"),
-            Err(CodecError::Unsupported("set_ppp_mode_fx"))
-        ));
     }
 }

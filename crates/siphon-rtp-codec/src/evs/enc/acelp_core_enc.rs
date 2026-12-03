@@ -4,8 +4,9 @@
 //! generic / voiced), the frame error concealment side information, the SHB excitation
 //! non-linearity and the updates of the memories.
 //!
-//! Branches that need functions of later parts of the encoder (SC-VBR NELP and PPP frames) are
-//! refused with [`CodecError::Unsupported`] before anything is touched (see [`acelp_core_enc`]).
+//! The SC-VBR NELP and PPP frames are coded by `encod_nelp_fx` and `encod_ppp_fx`; a PPP frame that
+//! cannot be coded by the prototype coder (`bump_up`) restores the LSF quantiser and synthesis
+//! filter memories, quantises the LSFs again and is coded as a generic or voiced frame.
 
 use crate::evs::basop::mult_32_16;
 use crate::evs::cnst::ENC;
@@ -22,7 +23,7 @@ use crate::evs::com::deemph::e_util_deemph2;
 use crate::evs::com::fd_cng_com::fd_cng_exc;
 use crate::evs::com::int_lsp::int_lsp4;
 use crate::evs::com::log2::log2_norm_lc;
-use crate::evs::com::lsf_tools::lsp2lsf;
+use crate::evs::com::lsf_tools::{lsf_syn_mem_restore, lsp2lsf, LsfSynMemBackupValues};
 use crate::evs::com::lsp_conv_poly::lsp_convert_poly;
 use crate::evs::com::residu::calc_residu;
 use crate::evs::com::swb_bwe_com::save_old_syn;
@@ -35,6 +36,8 @@ use crate::evs::enc::cng_enc::cng_enc;
 use crate::evs::enc::dtx::dtx_hangover_control;
 use crate::evs::enc::enc_gen_voic::encod_gen_voic;
 use crate::evs::enc::enc_gen_voic_rf::reset_rf_indices;
+use crate::evs::enc::enc_nelp::encod_nelp;
+use crate::evs::enc::enc_ppp::encod_ppp;
 use crate::evs::enc::enc_tran::encod_tran;
 use crate::evs::enc::enc_uv::encod_unvoiced;
 use crate::evs::enc::fd_cng_enc::{fd_cng_encode_sid, generate_comfort_noise_enc};
@@ -151,6 +154,8 @@ struct CoreFrame {
     tc_subfr: i16,
     /// `T_op_fx`: the open-loop pitch values in the domain of the core.
     t_op: [i16; 3],
+    /// `coder_type_fx`: the coding type, which a PPP frame that is bumped up changes.
+    coder_type: i16,
 }
 
 /// The coder `acelp_core_enc_fx` will use for the frame, from the state on entry.
@@ -198,15 +203,10 @@ fn t_op_to_16khz(t_op: &mut [i16; 3]) {
 /// `st`.
 ///
 /// # Errors
-/// [`CodecError::Unsupported`], before anything is touched, for the branches that need functions
-/// of other parts of the encoder: the comfort noise frames (SID and no-data frames: the
-/// `cng_params_postupd_fx`, `FdCng_encodeSID` and `generate_comfort_noise_enc` branch) and the
-/// DTX hangover control of the active frames (`dtx_hangover_control_fx`) with DTX on; the NELP
-/// (`encod_nelp_fx`) and PPP (`encod_ppp_fx`) frames of SC-VBR; generic, voiced and transition
-/// frames above 24.4 kbit/s (`transf_cdbk_enc_fx`, `gain_enc_SQ_fx`).
+/// What the coders of the excitation return (`Malformed` for a state they cannot read).
 ///
-/// With SC-VBR, `lsf_syn_mem_backup_fx` and its `lsf_syn_mem_restore_fx` only serve the PPP
-/// bump-up (which is refused above), so the backup, which changes nothing, is not taken.
+/// `lsf_syn_mem_backup_fx` only serves the restore of the PPP bump-up, so the backup is only taken
+/// for the frames PPP codes.
 #[allow(clippy::too_many_arguments)]
 pub fn acelp_core_enc(
     st: &mut EncoderState,
@@ -220,20 +220,6 @@ pub fn acelp_core_enc(
     let coder = select_frame_coder(st, input.coder_type);
     let comfort_noise_frame =
         st.core_brate == i32::from(SID_2K40) || st.core_brate == i32::from(FRAME_NO_DATA);
-    match coder {
-        _ if comfort_noise_frame => {}
-        FrameCoder::Nelp => {
-            return Err(CodecError::Unsupported(
-                "acelp_core_enc_fx NELP frames need encod_nelp_fx",
-            ))
-        }
-        FrameCoder::Ppp => {
-            return Err(CodecError::Unsupported(
-                "acelp_core_enc_fx PPP frames need encod_ppp_fx",
-            ))
-        }
-        _ => {}
-    }
 
     let mut frame = CoreFrame {
         old_exc: [0; L_EXC as usize],
@@ -246,6 +232,7 @@ pub fn acelp_core_enc(
         es_pred: 0,
         tc_subfr: 0,
         t_op: [0; 3],
+        coder_type: input.coder_type,
     };
 
     // Initialization
@@ -301,7 +288,7 @@ pub fn acelp_core_enc(
     }
 
     // Write ACELP unused bits
-    acelp_core_enc_unused_bits(st, input.coder_type, frame.tc_subfr);
+    acelp_core_enc_unused_bits(st, frame.coder_type, frame.tc_subfr);
 
     // Apply non linearity in case of SWB TBE
     acelp_core_enc_non_linearity(st, input, &frame, output);
@@ -311,7 +298,7 @@ pub fn acelp_core_enc(
     updt_enc(
         st,
         l_frame,
-        input.coder_type,
+        frame.coder_type,
         &frame.old_exc,
         output.pitch_buf,
         frame.es_pred,
@@ -686,7 +673,7 @@ fn acelp_core_enc_active_frame(
     output: &mut AcelpCoreOutput<'_>,
 ) -> Result<(), CodecError> {
     let l_frame = st.l_frame;
-    let coder_type = input.coder_type;
+    let coder_type = frame.coder_type;
     let (q_new, shift) = (input.q_new, input.shift);
     let mut tmp_noise: i16 = 0;
 
@@ -709,6 +696,11 @@ fn acelp_core_enc_active_frame(
         st.last_nq_pre_q = 0;
     }
     st.use_acelp_preq = 0;
+
+    // SC-VBR - back-up memories for LSF quantizer and synthesis filter (only the PPP bump-up reads
+    // them)
+    let backup = (coder == FrameCoder::Ppp)
+        .then(|| LsfSynMemBackupValues::take(st, lsp_new, &frame.lsf_new, lsp_mid));
 
     // LSF Quantization, A[z] calculation
     let nb_acelp_frames = st.nb_acelp_frames;
@@ -765,7 +757,19 @@ fn acelp_core_enc_active_frame(
     }
 
     // Encode excitation according to coding type
-    acelp_core_enc_excitation(st, input, frame, coder, aw, output, &mut tmp_noise)?;
+    acelp_core_enc_excitation(
+        st,
+        input,
+        frame,
+        coder,
+        aw,
+        (lsp_new, lsp_mid),
+        backup.as_ref(),
+        output,
+        &mut tmp_noise,
+    )?;
+    // (a PPP frame that was bumped up changed the coding type)
+    let coder_type = frame.coder_type;
 
     // update st->mem_syn1 for ACELP core switching
     let mem_syn = st.lp_dmem.mem_syn;
@@ -803,22 +807,23 @@ fn acelp_core_enc_active_frame(
         .copy_from_slice(&syn1[tail..tail + M as usize + 1]);
 
     // Modify the excitation signal when the noise is stationary
-    // (the NELP frames, which skip it, were refused above)
-    let l_eps_p = [
-        l_comp(input.eps_p_h[2], input.eps_p_l[2]),
-        l_comp(input.eps_p_h[M as usize], input.eps_p_l[M as usize]),
-    ];
-    copy(&frame.old_exc[EXC_AT..], &mut frame.exc2, l_frame);
-    stat_noise_uv_enc(
-        st,
-        coder_type,
-        &l_eps_p,
-        lsp_new,
-        lsp_mid,
-        &mut frame.aq,
-        &mut frame.exc2,
-        q_new,
-    );
+    if sub(st.nelp_mode, 1) != 0 {
+        let l_eps_p = [
+            l_comp(input.eps_p_h[2], input.eps_p_l[2]),
+            l_comp(input.eps_p_h[M as usize], input.eps_p_l[M as usize]),
+        ];
+        copy(&frame.old_exc[EXC_AT..], &mut frame.exc2, l_frame);
+        stat_noise_uv_enc(
+            st,
+            coder_type,
+            &l_eps_p,
+            lsp_new,
+            lsp_mid,
+            &mut frame.aq,
+            &mut frame.exc2,
+            q_new,
+        );
+    }
 
     // Encode supplementary information for Frame Error Concealment
     let mut last_pulse_pos = st.last_pulse_pos;
@@ -848,18 +853,46 @@ fn acelp_core_enc_active_frame(
 }
 
 /// The dispatch of `acelp_core_enc_fx` on the type of the frame: the coder of the excitation.
+/// `backup` is the backup of the LSF quantiser and synthesis filter memories a PPP frame takes
+/// before the LSFs are quantised, and `(lsp_new, lsp_mid)` the vectors to quantise and the
+/// mid-frame one.
+#[allow(clippy::too_many_arguments)]
 fn acelp_core_enc_excitation(
     st: &mut EncoderState,
     input: &AcelpCoreInput<'_>,
     frame: &mut CoreFrame,
     coder: FrameCoder,
     aw: &[i16],
+    (lsp_new, lsp_mid): (&mut [i16], &mut [i16]),
+    backup: Option<&LsfSynMemBackupValues>,
     output: &mut AcelpCoreOutput<'_>,
     tmp_noise: &mut i16,
 ) -> Result<(), CodecError> {
     let l_frame = st.l_frame;
-    let (q_new, shift, coder_type) = (input.q_new, input.shift, input.coder_type);
+    let (q_new, shift, coder_type) = (input.q_new, input.shift, frame.coder_type);
     match coder {
+        FrameCoder::Nelp => {
+            // SC-VBR - NELP frames
+            encod_nelp(
+                st,
+                input.inp,
+                input.inp_at,
+                aw,
+                &frame.aq,
+                &mut frame.res,
+                &mut frame.syn,
+                tmp_noise,
+                &mut frame.old_exc,
+                EXC_AT,
+                &mut frame.exc2,
+                output.pitch_buf,
+                output.voice_factors,
+                &mut frame.old_bwe_exc,
+                BWE_EXC_AT,
+                q_new,
+                shift,
+            );
+        }
         FrameCoder::Unvoiced => {
             // UNVOICED frames (Gauss. excitation)
             encod_unvoiced(
@@ -910,6 +943,71 @@ fn acelp_core_enc_excitation(
                 q_new,
             )?;
         }
+        FrameCoder::Ppp => {
+            encod_ppp(
+                st,
+                input.inp,
+                input.inp_at,
+                aw,
+                &frame.aq,
+                &mut frame.coder_type,
+                input.sharp_flag,
+                &frame.t_op,
+                input.voicing,
+                &frame.res,
+                &mut frame.syn,
+                &mut frame.old_exc,
+                EXC_AT,
+                &mut frame.exc2,
+                output.pitch_buf,
+                output.voice_factors,
+                &mut frame.old_bwe_exc,
+                BWE_EXC_AT,
+                q_new,
+                shift,
+            )?;
+
+            if st.bump_up != 0 {
+                // PPP failed, bump up
+                if let Some(backup) = backup {
+                    // restore memories of LSF quantizer and synthesis filter
+                    lsf_syn_mem_restore(st, backup, lsp_new, &mut frame.lsf_new, lsp_mid);
+                }
+
+                // redo LSF quantization
+                let nb_acelp_frames = st.nb_acelp_frames;
+                lsf_enc(
+                    st,
+                    l_frame,
+                    frame.coder_type,
+                    &mut frame.lsf_new,
+                    lsp_new,
+                    lsp_mid,
+                    &mut frame.aq,
+                    nb_acelp_frames,
+                    q_new,
+                );
+
+                // recalculation of LP residual (filtering through A[z] filter)
+                calc_residu(
+                    input.inp,
+                    input.inp_at,
+                    &mut frame.res,
+                    &frame.aq,
+                    l_frame,
+                    st.opt_dtx_on,
+                    &mut st.burst_ho_cnt,
+                    st.bwidth,
+                    st.cng_mode,
+                    0,
+                    0,
+                );
+                st.burst_ho_cnt = 0;
+
+                // VOICED frames in SC-VBR when bumped up
+                acelp_core_enc_generic_voiced(st, input, frame, aw, output)?;
+            }
+        }
         FrameCoder::Audio => {
             // AUDIO and INACTIVE frames (coded by GSC technology)
             let lsf_new = frame.lsf_new;
@@ -938,39 +1036,46 @@ fn acelp_core_enc_excitation(
         }
         FrameCoder::GenericVoiced => {
             // GENERIC, VOICED and INACTIVE frames (coded by AVQ technology)
-            encod_gen_voic(
-                st,
-                l_frame,
-                input.sharp_flag,
-                input.inp,
-                input.inp_at,
-                aw,
-                &frame.aq,
-                coder_type,
-                frame.es_pred,
-                &frame.t_op,
-                input.voicing,
-                &frame.res,
-                &mut frame.syn,
-                &mut frame.old_exc,
-                EXC_AT,
-                &mut frame.exc2,
-                output.pitch_buf,
-                output.voice_factors,
-                &mut frame.old_bwe_exc,
-                BWE_EXC_AT,
-                output.unbits,
-                shift,
-                q_new,
-            )?;
-        }
-        FrameCoder::Nelp | FrameCoder::Ppp => {
-            return Err(CodecError::Unsupported(
-                "acelp_core_enc_fx NELP and PPP frames need encod_nelp_fx and encod_ppp_fx",
-            ))
+            acelp_core_enc_generic_voiced(st, input, frame, aw, output)?;
         }
     }
     Ok(())
+}
+
+/// `encod_gen_voic_fx` of the dispatch of `acelp_core_enc_fx`, with the coding type the frame has
+/// at that point (a PPP frame that was bumped up has a new one).
+fn acelp_core_enc_generic_voiced(
+    st: &mut EncoderState,
+    input: &AcelpCoreInput<'_>,
+    frame: &mut CoreFrame,
+    aw: &[i16],
+    output: &mut AcelpCoreOutput<'_>,
+) -> Result<(), CodecError> {
+    encod_gen_voic(
+        st,
+        st.l_frame,
+        input.sharp_flag,
+        input.inp,
+        input.inp_at,
+        aw,
+        &frame.aq,
+        frame.coder_type,
+        frame.es_pred,
+        &frame.t_op,
+        input.voicing,
+        &frame.res,
+        &mut frame.syn,
+        &mut frame.old_exc,
+        EXC_AT,
+        &mut frame.exc2,
+        output.pitch_buf,
+        output.voice_factors,
+        &mut frame.old_bwe_exc,
+        BWE_EXC_AT,
+        output.unbits,
+        input.shift,
+        input.q_new,
+    )
 }
 
 /// The "write ACELP unused bits" part of `acelp_core_enc_fx`: the reserved bits of the frame's
@@ -1026,7 +1131,7 @@ fn acelp_core_enc_non_linearity(
             L_FRAME32K,
             &mut st.bwe_non_lin_prev_scale,
             input.q_new,
-            input.coder_type,
+            frame.coder_type,
             output.voice_factors,
             st.l_frame,
         );
@@ -1092,14 +1197,6 @@ mod tests {
         (result, st)
     }
 
-    fn assert_refused_untouched(result: Result<(), CodecError>, st: &EncoderState, needle: &str) {
-        match result {
-            Err(CodecError::Unsupported(what)) => assert!(what.contains(needle), "{what}"),
-            other => panic!("expected a refusal naming {needle}, got {other:?}"),
-        }
-        assert_eq!((st.nb_acelp_frames, st.bpf_off), (5, 7));
-    }
-
     #[test]
     fn an_lp_cng_sid_frame_ends_the_speech_burst_and_resets_the_active_speech_coder() {
         for rate in [i32::from(SID_2K40), i32::from(FRAME_NO_DATA)] {
@@ -1139,6 +1236,7 @@ mod tests {
             es_pred: 0,
             tc_subfr: 0,
             t_op: [0; 3],
+            coder_type: GENERIC,
         };
         let lsp_new = [1234i16; M as usize];
         st.lsp_old16k = [77; 16];
@@ -1151,26 +1249,6 @@ mod tests {
         st.l_frame = L_FRAME16K;
         acelp_core_enc_update_cng_parameters(&mut st, &frame, &lsp_new, 0);
         assert_eq!(st.ho_16k_lsp[5], 1);
-    }
-
-    #[test]
-    fn nelp_and_ppp_frames_are_refused_before_the_state_is_touched() {
-        let (result, st) = run(
-            |st| {
-                st.core_brate = 2800;
-                st.nelp_mode = 1;
-            },
-            UNVOICED,
-        );
-        assert_refused_untouched(result, &st, "encod_nelp_fx");
-        let (result, st) = run(
-            |st| {
-                st.core_brate = 2800;
-                st.ppp_mode = 1;
-            },
-            VOICED,
-        );
-        assert_refused_untouched(result, &st, "encod_ppp_fx");
     }
 
     #[test]

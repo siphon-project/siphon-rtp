@@ -9,7 +9,7 @@
 
 mod search;
 
-pub use search::{e_util_f_convolve, w_vquant};
+pub use search::{e_util_f_convolve, erb_diff_search, w_vquant};
 
 use crate::evs::basop::{l_extract_lc, madd_32_16, msub_32_16, mult_32_16};
 use crate::evs::cnst::{L_FILT_MAX, L_FRAME16K, L_FRAME32K, L_SUBFR, MAX_32};
@@ -1302,6 +1302,28 @@ pub fn dot_product_mat(x: &[i16], a: &[i32], m: i16) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_erb_codebook_search_returns_minus_one_for_an_empty_codebook() {
+        assert_eq!(
+            erb_diff_search(&[0; 4], &[0; 4], &[0; 4], &[1; 4], &[], 0, 2, 0),
+            -1
+        );
+    }
+
+    #[test]
+    fn the_erb_codebook_search_weights_an_entry_below_the_difference_by_0_9() {
+        // two entries at the same distance from the differential, one above and one below it: the
+        // one below is cheaper by 0.9
+        let codebook = [100_i16, -100];
+        let search = |difference: i16| {
+            erb_diff_search(&[5000], &[5000], &[difference], &[128], &codebook, 2, 1, 0)
+        };
+        assert_eq!(search(0), 1);
+        // an entry that would make the previous amplitude negative is measured against the current
+        let negative = erb_diff_search(&[-5000], &[300], &[0], &[128], &[100, -100], 2, 1, 0);
+        assert!((0..2).contains(&negative));
+    }
 
     #[test]
     fn minimum_32_finds_the_first_minimum() {

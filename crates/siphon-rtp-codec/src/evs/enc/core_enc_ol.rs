@@ -6,13 +6,19 @@
 //! (algebraic, stochastic and the TCX-only LPC), the ACELP core (`coder_acelp`, `bass_pf_enc`),
 //! the TCX20 encoder (`coder_tcx`, `coder_tcx_post`, the guided PLC side), the LSF memory update,
 //! `enc_prm`, the DTX updates (the CNG parameters and the hangover control) and the SNR based
-//! ACELP / TCX20 decision of `core_acelp_tcx20_switching`. A path that needs a function nobody has
-//! ported returns [`CodecError::Unsupported`] naming it before the state is touched: the
-//! channel-aware partial copy (`coder_acelp_rf`, `BITS_ALLOC_*_config_rf`, `closest_centroid_rf`).
+//! ACELP / TCX20 decision of `core_acelp_tcx20_switching`. The channel-aware partial copy of the
+//! frame (`coder_acelp_rf`, `BITS_ALLOC_*_config_rf`, `closest_centroid_rf`) is in
+//! `channel_aware`.
 //!
 //! `Overflow` and `Carry`: nothing here reads them.
 
+mod channel_aware;
 mod snr_switching;
+
+pub use channel_aware::{
+    bits_alloc_acelp_config_rf, bits_alloc_tcx_config_rf, closest_centroid_rf,
+};
+use channel_aware::{encode_partial_copy, RfBackup};
 
 use crate::evs::cnst::{
     ACELP_CORE, ALDO_WINDOW, AUDIO, ENC, HALF_OVERLAP, HO_HIST_SIZE, INT_FS_FX, LTPSIZE, L_EXC_MEM,
@@ -55,9 +61,6 @@ use crate::evs::enc::tcx_ltp_enc::tcx_ltp_encode;
 use crate::evs::rom::{ASSYM_WINDOW_W16FX, FRAMESIZECONFIG, INTERPOL_FRAC_FX};
 use crate::itu::basic_ops::{add, mult_r, shl, sub};
 use crate::CodecError;
-
-const NEEDS_RF: &str =
-    "core_encode_openloop in channel-aware mode needs coder_acelp_rf, BITS_ALLOC_ACELP_config_rf, BITS_ALLOC_TCX_config_rf and closest_centroid_rf";
 
 /// The frame inputs of `core_acelp_tcx20_switching` that are not the state.
 pub struct SwitchingInput {
@@ -235,17 +238,21 @@ struct OpenLoopFrame {
 /// or `coder_tcx`, memory updates, the bits of the frame).
 ///
 /// # Errors
-/// [`CodecError::Unsupported`], before anything is touched, for the channel-aware partial copy
-/// (see the module).
+/// The errors of the LPC quantisers and the parameter writer.
 pub fn core_encode_openloop(
     st: &mut EncoderState,
     input: &OpenLoopInput<'_>,
     buffers: &mut OpenLoopBuffers<'_>,
 ) -> Result<(), CodecError> {
-    if st.rf_mode != 0 {
-        return Err(CodecError::Unsupported(NEEDS_RF));
-    }
     let coder_type = input.coder_type;
+
+    // back up the old LSPs, LSFs, excitation and synthesis before the primary encoding: the
+    // partial copy starts from them
+    let mut rf_backup = if sub(st.rf_mode, 1) == 0 {
+        Some(RfBackup::capture(st))
+    } else {
+        None
+    };
 
     let mut frame = OpenLoopFrame {
         lsf_q: [0; M as usize],
@@ -375,6 +382,11 @@ pub fn core_encode_openloop(
         &frame.bits_param_lpc,
         frame.no_param_lpc,
     )?;
+
+    // Channel-aware mode - encode partial copy
+    if let Some(backup) = rf_backup.as_mut() {
+        encode_partial_copy(st, input, &mut frame, backup, buffers.pitch_buf)?;
+    }
     Ok(())
 }
 
@@ -800,39 +812,6 @@ fn open_loop_tcx20(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn channel_aware_frames_are_refused_before_the_state_is_touched() {
-        let input = OpenLoopInput {
-            coder_type: 0,
-            pitch: &[0; 3],
-            voicing: &[0; 3],
-            aw: &[0; 85],
-            lsp_new: &[0; 16],
-            lsp_mid: &[0; 16],
-            vad_hover_flag: 0,
-            vad_flag_dtx: 0,
-            q_new: 0,
-            shift: 0,
-        };
-        let mut st = Box::new(EncoderState::zeroed());
-        st.core = TCX_20_CORE;
-        st.rf_mem_w0 = 5;
-        st.lp_dmem.mem_w0 = 9;
-        st.rf_mode = 1;
-        let (mut pitch_buf, mut voice_factors, mut bwe_exc) = ([0i16; 4], [0i16; 4], [0i16; 8]);
-        let mut buffers = OpenLoopBuffers {
-            pitch_buf: &mut pitch_buf,
-            voice_factors: &mut voice_factors,
-            bwe_exc: &mut bwe_exc,
-            bwe_exc_at: 0,
-        };
-        assert!(matches!(
-            core_encode_openloop(&mut st, &input, &mut buffers),
-            Err(CodecError::Unsupported(text)) if text.contains("coder_acelp_rf")
-        ));
-        assert_eq!(st.rf_mem_w0, 5);
-    }
 
     fn lp_cng_input<'a>(vad_hover_flag: i16, vad_flag_dtx: i16) -> OpenLoopInput<'a> {
         OpenLoopInput {

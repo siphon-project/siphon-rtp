@@ -265,9 +265,7 @@ pub fn core_encode_twodiv_one_tcx20(
 /// subframes); `q_new` and `shift` are the scalings the analysis found.
 ///
 /// # Errors
-/// [`CodecError::Unsupported`] naming the reference function of the LPC quantiser or of the
-/// parameter writer for the algebraic quantiser (see the module), [`CodecError::Malformed`]
-/// where the reference asserts.
+/// [`CodecError::Malformed`] where the reference asserts.
 pub fn core_encode_twodiv(
     new_samples: &[i16],
     st: &mut EncoderState,
