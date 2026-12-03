@@ -230,11 +230,13 @@ fn signal(khz: usize, speech: usize, silence: usize) -> Vec<i16> {
     pcm
 }
 
-/// Encode and packetize one 20 ms frame through the factory's [`Encoder`], the path the engine
-/// runs: per mode, after 50 frames of warm-up so the codec is in its steady state.
+/// Encode and packetize one 20 ms frame through [`EvsRtpEncoder`], the path the engine will
+/// run: per mode, after 50 frames of warm-up so the codec is in its steady state.
 #[cfg(feature = "evs")]
 fn bench_evs_encode(criterion: &mut Criterion) {
-    use siphon_rtp_codec::factory::{encoder_for, CodecSpec, EvsParams};
+    use siphon_rtp_codec::evs::codec::EvsRtpEncoder;
+    use siphon_rtp_codec::factory::EvsParams;
+    use siphon_rtp_codec::Encoder;
 
     // (name, fmtp, input kHz, speech frames, silence frames)
     let cases: &[(&str, &str, usize, usize, usize)] = &[
@@ -270,9 +272,8 @@ fn bench_evs_encode(criterion: &mut Criterion) {
         ),
     ];
     for &(name, fmtp, khz, speech, silence) in cases {
-        let spec = CodecSpec::new(96, "EVS", 16_000, 1, 20)
-            .with_evs_params(Some(EvsParams::parse(fmtp).expect("fmtp")));
-        let mut encoder = encoder_for(&spec).expect("EVS encoder");
+        let mut encoder = EvsRtpEncoder::negotiated(&EvsParams::parse(fmtp).expect("fmtp"), 20)
+            .expect("EVS encoder");
         let samples = encoder.frame_samples();
         // silence-only runs warm up on speech so the DTX has a hangover to leave
         let warm = signal(khz, 50, 0);

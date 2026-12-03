@@ -1,5 +1,5 @@
 //! Zero-per-frame-allocation gate for the EVS send path: encode and packetize, through the
-//! factory's [`Encoder`] the engine runs.
+//! [`EvsRtpEncoder`], the [`Encoder`] the engine will run.
 //!
 //! `cargo test -p siphon-rtp-codec --features evs --test evs_rtp_encode_zero_alloc` (release is
 //! faster).
@@ -17,11 +17,13 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use siphon_rtp_codec::evs::codec::EvsRtpEncoder;
 use siphon_rtp_codec::evs::frame::{AmrWbIoMode, PrimaryRate};
 use siphon_rtp_codec::evs::rtp::cmr::RequestedRate;
 use siphon_rtp_codec::evs::rtp::Cmr;
 use siphon_rtp_codec::evs_fmtp::EvsBandwidth;
-use siphon_rtp_codec::factory::{encoder_for, CodecSpec, EvsParams};
+use siphon_rtp_codec::factory::EvsParams;
+use siphon_rtp_codec::Encoder;
 
 struct CountingAllocator;
 
@@ -163,9 +165,11 @@ fn encoding_and_packetizing_evs_makes_no_heap_allocation() {
     ];
     for (fmtp, khz, per_packet, requests) in streams {
         let pcm = signal(khz);
-        let spec = CodecSpec::new(96, "EVS", 16_000, 1, (20 * per_packet) as u8)
-            .with_evs_params(Some(EvsParams::parse(fmtp).expect("fmtp")));
-        let mut encoder = encoder_for(&spec).expect("EVS encoder");
+        let mut encoder = EvsRtpEncoder::negotiated(
+            &EvsParams::parse(fmtp).expect("fmtp"),
+            (20 * per_packet) as u8,
+        )
+        .expect("EVS encoder");
         let samples = encoder.frame_samples();
         assert_eq!(samples, khz * 20 * per_packet, "{fmtp}");
         let mut out = vec![0u8; 4096];

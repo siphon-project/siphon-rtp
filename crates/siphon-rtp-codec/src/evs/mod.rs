@@ -26,8 +26,8 @@
 //! frame so received into the decoder with the RTP side's DTX handling, and [`codec::EvsRtpDecoder`]
 //! is the engine's [`crate::Decoder`] over them, built by [`crate::factory::decoder_for`] from the
 //! peer's `a=fmtp` ([`crate::evs_fmtp`]). [`rtp::pack`] writes both formats and
-//! [`codec::EvsRtpEncoder`] is the engine's [`crate::Encoder`] (built by
-//! [`crate::factory::encoder_for`]): the bit-exact encoder run as the peer's parameters and codec
+//! [`codec::EvsRtpEncoder`] is the engine's [`crate::Encoder`] (built directly,
+//! [`crate::factory::encoder_for`] does not offer EVS yet): the bit-exact encoder run as the peer's parameters and codec
 //! mode requests say. `tests/evs_rtp_conformance.rs` holds the receive path to the same sequences,
 //! wrapped into both formats, and `tests/evs_rtp_encode_oracle.rs` the send path to the reference
 //! encoder and depacketizer.

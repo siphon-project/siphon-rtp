@@ -11,7 +11,7 @@
 //! | parameter | what it does here |
 //! |---|---|
 //! | `br-recv` / `br` | the range the send bit rate is clamped to, also for a CMR |
-//! | `bw-recv` / `bw` | the widest bandwidth coded, and the input sampling rate (8, 16, 32, 48 kHz) |
+//! | `bw-recv` / `bw` | the widest bandwidth coded, and the input sampling rate (8, 16, 32, 48 kHz); the narrowest is a floor the coded bandwidth never drops below, even for narrowband input |
 //! | `dtx-recv` / `dtx` | the reference encoder's DTX (SID updates, NO_DATA between them) |
 //! | `ch-aw-recv` | channel-aware mode at 13.2 kbit/s from the start (2, 3, 5, 7), or only on a CMR (0), or never (-1) |
 //! | `hf-only` | every payload header-full and unpadded (A.2.3.2) |
@@ -198,8 +198,9 @@ impl EvsRtpEncoder {
     /// The per-frame steps of `encoder.c` before it calls the encoder: the mode's rate and
     /// bandwidth, the channel-aware rules and the 24.4 kbit/s limit of narrowband and 8 kHz.
     fn prepare(&mut self) {
+        let floor = self.config.bandwidth_floor;
         let st = &mut *self.state;
-        apply_mode(st, self.mode, self.input_bandwidth);
+        apply_mode(st, self.mode, self.input_bandwidth, floor);
         let acelp_13k20 = i32::from(ACELP_13K20);
         if let Some(setting) = self.mode.channel_aware {
             st.rf_fec_indicator = i16::from(setting.high_criticality);
@@ -321,7 +322,7 @@ fn build_state(
     let (rf_wanted, rf_offset) = rf_of(mode);
     st.opt_rf_on = i16::from(rf_wanted);
     st.rf_fec_offset = rf_offset;
-    apply_mode(st, mode, input_bandwidth);
+    apply_mode(st, mode, input_bandwidth, config.bandwidth_floor);
     st.last_opt_sc_vbr = st.opt_sc_vbr;
     // `io_ini_enc_fx`: channel-aware is off for an 8 kHz input or a rate other than 13.2 kbit/s
     if st.opt_rf_on != 0 && (st.input_fs == 8000 || st.total_brate != i32::from(ACELP_13K20)) {
@@ -337,8 +338,14 @@ fn build_state(
 }
 
 /// The part of `encoder.c`'s per-frame setup that follows from the mode: `total_brate`,
-/// `Opt_AMR_WB`, `Opt_SC_VBR`, `codec_mode` and `max_bwidth`.
-fn apply_mode(st: &mut EncoderState, mode: SendMode, input_bandwidth: EvsBandwidth) {
+/// `Opt_AMR_WB`, `Opt_SC_VBR`, `codec_mode` and `max_bwidth`, plus `min_bwidth`, the stream's
+/// bandwidth floor (not in the reference encoder, see `bw_detect`).
+fn apply_mode(
+    st: &mut EncoderState,
+    mode: SendMode,
+    input_bandwidth: EvsBandwidth,
+    floor: EvsBandwidth,
+) {
     let mut sc_vbr = false;
     match mode.coding {
         SendCoding::Primary(rate) => {
@@ -368,6 +375,7 @@ fn apply_mode(st: &mut EncoderState, mode: SendMode, input_bandwidth: EvsBandwid
         bandwidth = WB;
     }
     st.max_bwidth = bandwidth;
+    st.min_bwidth = bandwidth_index(floor);
 }
 
 impl Encoder for EvsRtpEncoder {

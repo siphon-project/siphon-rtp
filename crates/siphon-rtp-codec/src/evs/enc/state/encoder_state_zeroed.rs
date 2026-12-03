@@ -42,6 +42,7 @@ impl EncoderState {
             last_input_bwidth: 0,
             bwidth: 0,
             max_bwidth: 0,
+            min_bwidth: 0,
             last_bwidth: 0,
             last_bwidth_cng: 0,
             l_frame: 0,

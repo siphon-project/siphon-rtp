@@ -30,11 +30,13 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use evs_cases::oracle;
+use siphon_rtp_codec::evs::codec::EvsRtpEncoder;
 use siphon_rtp_codec::evs::frame::{AmrWbIoMode, PrimaryRate};
 use siphon_rtp_codec::evs::rtp::cmr::RequestedRate;
 use siphon_rtp_codec::evs::rtp::Cmr;
 use siphon_rtp_codec::evs_fmtp::EvsBandwidth;
-use siphon_rtp_codec::factory::{encoder_for, CodecSpec, EvsParams};
+use siphon_rtp_codec::factory::EvsParams;
+use siphon_rtp_codec::Encoder;
 
 /// Speech-like bursts, digital silence (SID_FIRST / SID update / NO_DATA under DTX), low noise, a
 /// second burst and a tone, at `khz` kHz: 3.25 s, 162 whole frames.
@@ -173,9 +175,8 @@ fn encode(
     requests: &[(usize, Cmr)],
 ) -> Vec<Vec<u8>> {
     let params = EvsParams::parse(fmtp).expect("fmtp");
-    let spec = CodecSpec::new(96, "EVS", 16_000, 1, (20 * frames_per_packet) as u8)
-        .with_evs_params(Some(params));
-    let mut encoder = encoder_for(&spec).unwrap_or_else(|error| panic!("{fmtp}: {error}"));
+    let mut encoder = EvsRtpEncoder::negotiated(&params, (20 * frames_per_packet) as u8)
+        .unwrap_or_else(|error| panic!("{fmtp}: {error}"));
     let samples = encoder.frame_samples();
     assert_eq!(samples, pcm.len() / (pcm.len() / samples));
     let mut packets = Vec::new();

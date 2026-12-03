@@ -29,11 +29,13 @@ use super::cmr::{Cmr, RequestedRate};
 use crate::evs::frame::AmrWbIoMode;
 use crate::evs_fmtp::{BitrateRange, EvsBandwidth, EvsParams, BITRATES};
 
-/// The rate a sender starts at when the range allows it: 13.2 kbit/s.
+/// The rate a sender starts at when the range allows it: 13.2 kbit/s. This is this encoder's own
+/// default, not a value of the specification (A.3.1 names no starting rate).
 pub const START_RATE: u32 = 13_200;
 
 /// The AMR-WB IO mode a sender starts at when the mode set allows it: mode 2, 12.65 kbit/s, the
-/// AMR-WB rate every AMR-WB terminal supports.
+/// AMR-WB rate every AMR-WB terminal supports. This is this encoder's own default, not a value of
+/// the specification (A.3.1 names no starting mode).
 pub const START_IO_MODE: u8 = 2;
 
 /// The highest bit rate narrowband, or an 8 kHz input, can carry (the reference encoder limits
@@ -42,6 +44,10 @@ const NARROWBAND_CEILING: u32 = 24_400;
 
 /// The 13.2 kbit/s of the channel-aware mode (TS 26.445 A.2.2.1.1: a CMR of T = 5, 6 names it).
 const CHANNEL_AWARE_RATE: u32 = 13_200;
+
+/// The lowest rates that code super-wideband and fullband (see [`lowest_rate_for`]).
+const LOWEST_RATE_SWB: u32 = 9_600;
+const LOWEST_RATE_FB: u32 = 16_400;
 
 /// Bit mask of all nine AMR-WB IO modes.
 const ALL_IO_MODES: u16 = 0x1FF;
@@ -91,6 +97,9 @@ pub enum CmrPolicy {
 pub struct SendConfig {
     /// The widest bandwidth the peer accepts; also what the input sampling rate is chosen for.
     pub bandwidth_ceiling: EvsBandwidth,
+    /// The narrowest bandwidth the peer accepts: the coded bandwidth never drops below it, even
+    /// when the input is narrower (`bw=wb`, `bw=wb-swb`: never narrowband).
+    pub bandwidth_floor: EvsBandwidth,
     /// The lowest and highest primary bit rate, in bit/s.
     pub rates: (u32, u32),
     /// DTX on.
@@ -115,21 +124,18 @@ impl SendConfig {
     /// # Errors
     /// The reason, for a configuration this encoder cannot honour:
     ///
-    /// - a bandwidth range that excludes narrowband: the reference encoder codes the bandwidth the
-    ///   signal has, up to a ceiling, and has no floor, so a stream that must not be narrowband
-    ///   cannot be promised;
+    /// - a bandwidth floor above wideband together with `evs-mode-switch=1`: the AMR-WB IO mode is
+    ///   wideband, so the stream could not honour the floor;
+    /// - a bit rate range that carries nothing at the bandwidth floor (the lowest rate that codes the floor is 9.6 kbit/s for super-wideband, 16.4 kbit/s for fullband);
     /// - narrowband only (or an 8 kHz ceiling) with a range of rates that is all above 24.4 kbit/s;
     /// - `ch-aw-recv` 2, 3, 5 or 7 where 13.2 kbit/s, wideband or the EVS primary mode is not
     ///   available.
     pub fn from_params(params: &EvsParams) -> Result<Self, &'static str> {
         let bandwidth = params.bandwidth_recv.or(params.bandwidth);
-        if bandwidth.is_some_and(|range| range.low > EvsBandwidth::Narrowband) {
-            return Err(
-                "an EVS bandwidth range that excludes narrowband cannot be honoured: the encoder \
-                 codes the bandwidth of the signal and has no lowest bandwidth",
-            );
-        }
         let bandwidth_ceiling = bandwidth.map_or(EvsBandwidth::Fullband, |range| range.high);
+        // `bw` / `bw-recv` is a range (A.3.1): its low end is a floor, enforced in the encoder
+        // (`bw_detect`), not only a ceiling as in the reference encoder.
+        let bandwidth_floor = bandwidth.map_or(EvsBandwidth::Narrowband, |range| range.low);
         let range = params
             .bitrate_recv
             .or(params.bitrate)
@@ -142,7 +148,8 @@ impl SendConfig {
         } else {
             u32::MAX
         };
-        let low = range.low;
+        // a rate that cannot carry the floor is not one the stream can use
+        let low = range.low.max(lowest_rate_for(bandwidth_floor));
         let high = range.high.min(limit);
         if low > high {
             return Err(
@@ -150,6 +157,12 @@ impl SendConfig {
             );
         }
         let mode_switch = params.evs_mode_switch == Some(true);
+        if mode_switch && bandwidth_floor > EvsBandwidth::Wideband {
+            return Err(
+                "an EVS bandwidth floor above wideband cannot be kept with evs-mode-switch=1: \
+                 the AMR-WB IO mode is wideband",
+            );
+        }
         let channel_aware_recv = params.channel_aware_recv.unwrap_or(0);
         let channel_aware_ok = low <= CHANNEL_AWARE_RATE
             && CHANNEL_AWARE_RATE <= high
@@ -193,6 +206,7 @@ impl SendConfig {
         };
         Ok(Self {
             bandwidth_ceiling,
+            bandwidth_floor,
             rates: (low, high),
             // A.3.1: `dtx-recv` is for the direction toward the SDP's sender, which is ours
             dtx: params.dtx_recv.or(params.dtx).unwrap_or(true),
@@ -208,6 +222,11 @@ impl SendConfig {
     /// The rate an EVS primary request names, clamped to the peer's range.
     fn clamp_rate(&self, rate: u32) -> u32 {
         rate.clamp(self.rates.0, self.rates.1)
+    }
+
+    /// A requested bandwidth, within what the peer accepts.
+    fn clamp_bandwidth(&self, bandwidth: EvsBandwidth) -> EvsBandwidth {
+        bandwidth.clamp(self.bandwidth_floor, self.bandwidth_ceiling)
     }
 
     /// The mode a received CMR moves the sender to, clamped to what the peer accepts, or `None`
@@ -228,7 +247,7 @@ impl SendConfig {
                 };
                 Some(SendMode {
                     coding: SendCoding::Primary(self.clamp_rate(wanted)),
-                    bandwidth: bandwidth.min(self.bandwidth_ceiling),
+                    bandwidth: self.clamp_bandwidth(bandwidth),
                     channel_aware: None,
                 })
             }
@@ -258,7 +277,7 @@ impl SendConfig {
                     && self.bandwidth_ceiling >= EvsBandwidth::Wideband;
                 allowed.then_some(SendMode {
                     coding: SendCoding::Primary(CHANNEL_AWARE_RATE),
-                    bandwidth: bandwidth.min(self.bandwidth_ceiling),
+                    bandwidth: self.clamp_bandwidth(bandwidth),
                     channel_aware: Some(ChannelAware {
                         offset,
                         high_criticality,
@@ -269,6 +288,17 @@ impl SendConfig {
             Cmr::NoRequest => Some(self.initial),
             Cmr::AmrWbIoCompact(_) | Cmr::Unassigned(_) => None,
         }
+    }
+}
+
+/// The lowest primary rate that carries `floor` as coded bandwidth: the encoder limits a frame's
+/// bandwidth by its rate (`bw_detect`, `FRAMESIZECONFIG`), and a rate below this would code
+/// narrower than the floor.
+fn lowest_rate_for(floor: EvsBandwidth) -> u32 {
+    match floor {
+        EvsBandwidth::Narrowband | EvsBandwidth::Wideband => BITRATES[0],
+        EvsBandwidth::SuperWideband => LOWEST_RATE_SWB,
+        EvsBandwidth::Fullband => LOWEST_RATE_FB,
     }
 }
 
@@ -454,9 +484,55 @@ mod tests {
     }
 
     #[test]
+    fn the_low_end_of_the_bandwidth_range_is_the_floor_and_the_receive_direction_wins() {
+        let floor = |fmtp: &str| config(fmtp).bandwidth_floor;
+        assert_eq!(floor(""), EvsBandwidth::Narrowband);
+        assert_eq!(floor("bw=nb-wb"), EvsBandwidth::Narrowband);
+        assert_eq!(floor("bw=wb"), EvsBandwidth::Wideband);
+        assert_eq!(floor("bw=wb-swb"), EvsBandwidth::Wideband);
+        assert_eq!(floor("bw=swb-fb;br=13.2-128"), EvsBandwidth::SuperWideband);
+        // bw-recv bounds what we send, bw-send what the peer sends
+        assert_eq!(floor("bw=nb-fb;bw-recv=wb-fb"), EvsBandwidth::Wideband);
+        assert_eq!(floor("bw=wb;bw-recv=nb-fb"), EvsBandwidth::Narrowband);
+        assert_eq!(floor("bw-send=wb-fb"), EvsBandwidth::Narrowband);
+        assert_eq!(
+            config("bw=wb").initial.bandwidth,
+            EvsBandwidth::Wideband,
+            "the stream starts at the ceiling, which is never below the floor"
+        );
+    }
+
+    #[test]
+    fn a_rate_that_cannot_carry_the_floor_is_not_in_the_range_and_a_request_cannot_go_below_it() {
+        // 5.9, 7.2 and 8 kbit/s code wideband at most
+        assert_eq!(config("bw=swb;br=5.9-32").rates.0, 9_600);
+        assert_eq!(config("bw=fb;br=5.9-128").rates.0, 16_400);
+        assert_eq!(config("bw=wb;br=5.9-128").rates.0, 5_900);
+        let wideband_floor = config("bw=wb-fb");
+        // a CMR for narrowband is raised to the floor, one for fullband kept
+        let request = |bandwidth| {
+            wideband_floor
+                .mode_for_request(primary(bandwidth, PrimaryRate::Rate24400))
+                .unwrap()
+                .bandwidth
+        };
+        assert_eq!(request(EvsBandwidth::Narrowband), EvsBandwidth::Wideband);
+        assert_eq!(request(EvsBandwidth::Fullband), EvsBandwidth::Fullband);
+        // and a rate request is clamped up to the lowest rate that carries the floor
+        let super_wideband = config("bw=swb-fb;br=5.9-128");
+        assert_eq!(
+            super_wideband
+                .mode_for_request(primary(EvsBandwidth::SuperWideband, PrimaryRate::Rate7200))
+                .unwrap()
+                .coding,
+            SendCoding::Primary(9_600)
+        );
+    }
+
+    #[test]
     fn what_the_encoder_cannot_honour_is_refused_with_a_reason() {
-        assert!(refused("bw=wb").contains("narrowband"));
-        assert!(refused("bw-recv=wb-fb").contains("narrowband"));
+        assert!(refused("bw=swb-fb;evs-mode-switch=1").contains("floor above wideband"));
+        assert!(refused("bw=fb;br=5.9-13.2").contains("bit rate range"));
         assert!(refused("bw=nb;br=32").contains("24.4"));
         assert!(refused("ch-aw-recv=3;br=7.2-9.6").contains("ch-aw-recv"));
         assert!(refused("ch-aw-recv=3;bw=nb").contains("ch-aw-recv"));

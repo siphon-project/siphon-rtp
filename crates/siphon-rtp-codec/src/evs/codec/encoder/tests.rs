@@ -2,15 +2,16 @@ use super::*;
 use crate::evs::frame::{AmrWbIoMode, PrimaryRate};
 use crate::evs::rtp::cmr::RequestedRate;
 use crate::evs::rtp::payload::Packet;
-use crate::factory::{decoder_for, encoder_for, CodecSpec};
+use crate::factory::{decoder_for, CodecSpec};
 
 fn spec(fmtp: &str, ptime_ms: u8) -> CodecSpec {
     CodecSpec::new(96, "EVS", 16_000, 1, ptime_ms)
         .with_evs_params(Some(EvsParams::parse(fmtp).unwrap()))
 }
 
+/// The encoder is built directly: `encoder_for` still refuses EVS until the engine offers it.
 fn encoder(fmtp: &str, ptime_ms: u8) -> Box<dyn Encoder> {
-    encoder_for(&spec(fmtp, ptime_ms)).unwrap()
+    Box::new(EvsRtpEncoder::negotiated(&EvsParams::parse(fmtp).unwrap(), ptime_ms).unwrap())
 }
 
 /// A voiced-looking frame: a pulse train through a resonance.
@@ -78,11 +79,15 @@ fn the_input_rate_and_the_frame_follow_the_bandwidth_and_ptime() {
 }
 
 #[test]
-fn a_configuration_the_encoder_cannot_honour_is_refused_by_the_factory() {
-    for fmtp in ["bw=wb", "bw=nb;br=32", "ch-aw-recv=3;br=7.2"] {
+fn a_configuration_the_encoder_cannot_honour_is_refused() {
+    for fmtp in [
+        "bw=nb;br=32",
+        "ch-aw-recv=3;br=7.2",
+        "bw=swb-fb;evs-mode-switch=1",
+    ] {
         assert!(
             matches!(
-                encoder_for(&spec(fmtp, 20)),
+                EvsRtpEncoder::negotiated(&EvsParams::parse(fmtp).unwrap(), 20),
                 Err(CodecError::Unsupported(_))
             ),
             "{fmtp}"
@@ -333,8 +338,7 @@ fn what_the_encoder_writes_the_decoder_decodes_as_a_smoke_check() {
         "evs-mode-switch=1;bw=nb-wb;dtx=0",
         "br=9.6;bw=nb;dtx=0",
     ] {
-        let spec = spec(fmtp, 20);
-        let mut encoder = encoder_for(&spec).unwrap();
+        let mut encoder = encoder(fmtp, 20);
         let mut decoder = decoder_for(&spec_for_decoder(fmtp)).unwrap();
         let samples = encoder.frame_samples();
         let mut payload = [0u8; 4096];
@@ -383,4 +387,107 @@ fn a_header_full_cmr_the_decoder_read_is_the_request_for_the_other_direction() {
     assert_eq!(decoder.last_mode_request(), None);
     decoder.decode(&payload[1..], &mut pcm).unwrap();
     assert_eq!(decoder.last_mode_request(), None);
+}
+
+/// Narrowband content at `samples` per frame: a few sinusoids below 3 kHz under a slow envelope,
+/// so the detector sees nothing above 4 kHz whatever the sampling rate. `rate_hz` is the rate of
+/// the PCM handed to the encoder.
+fn narrowband_speech(samples: usize, rate_hz: usize, frame: usize) -> Vec<i16> {
+    (0..samples)
+        .map(|index| {
+            let time = (frame * samples + index) as f64 / rate_hz as f64;
+            let envelope = 0.6 + 0.4 * (2.0 * std::f64::consts::PI * 3.0 * time).sin();
+            let tones: f64 = [220.0, 640.0, 1_450.0, 2_600.0]
+                .iter()
+                .map(|hertz| (2.0 * std::f64::consts::PI * hertz * time).sin())
+                .sum();
+            (tones * envelope * 3_000.0) as i16
+        })
+        .collect()
+}
+
+/// The coded bandwidth (`bwidth` of the encoder state) after each of `frames` frames of
+/// narrowband input, with `silence` frames of digital silence after them.
+fn coded_bandwidths(fmtp: &str, frames: usize, silence: usize) -> Vec<i16> {
+    let mut encoder = EvsRtpEncoder::negotiated(&EvsParams::parse(fmtp).unwrap(), 20).unwrap();
+    let samples = encoder.frame_samples();
+    let rate_hz = samples * 50;
+    let mut out = vec![0u8; 4096];
+    let mut bandwidths = Vec::new();
+    for frame in 0..frames + silence {
+        let pcm = if frame < frames {
+            narrowband_speech(samples, rate_hz, frame)
+        } else {
+            vec![0i16; samples]
+        };
+        encoder.encode(&pcm, &mut out).unwrap();
+        bandwidths.push(encoder.state.bwidth);
+    }
+    bandwidths
+}
+
+/// The reference encoder codes the bandwidth the signal has and has no lowest bandwidth, so there
+/// is no reference output of a floored stream to compare against: this checks the floor itself,
+/// on the encoder state the codec reads the bandwidth from.
+///
+/// The detector needs about 480 frames of narrowband input before it drops from its start
+/// bandwidth, so the streams run 700.
+#[test]
+fn narrowband_input_is_coded_at_or_above_the_bandwidth_floor() {
+    use crate::evs::cnst::{FB, SWB};
+    // with no floor the detector's answer stands: narrowband in the end
+    let free = coded_bandwidths("br=13.2;bw=nb-wb;dtx=0", 700, 0);
+    assert!(
+        free[600..].iter().all(|bandwidth| *bandwidth == NB),
+        "the test signal must be narrowband, and the floor what moves it: {free:?}"
+    );
+    for (fmtp, floor) in [
+        ("br=13.2;bw=wb;dtx=0", WB),
+        ("br=24.4;bw=wb-swb;dtx=0", WB),
+        ("br=13.2;bw=swb;dtx=0", SWB),
+        ("br=24.4;bw=fb;dtx=0", FB),
+        // DTX on, and silence after the speech: the SID frames keep the floor too
+        ("br=13.2;bw=wb-swb", WB),
+        ("br=13.2;bw=swb", SWB),
+    ] {
+        let coded = coded_bandwidths(fmtp, 700, 60);
+        assert!(
+            coded.iter().all(|bandwidth| *bandwidth >= floor),
+            "{fmtp}: {coded:?}"
+        );
+    }
+}
+
+/// The lowest rates [`SendConfig`] keeps for a floor are the lowest the encoder codes that wide.
+#[test]
+fn the_lowest_rate_for_a_floor_is_the_lowest_that_codes_it() {
+    use crate::evs::cnst::{FB, SWB};
+    use crate::evs_fmtp::BITRATES;
+    for (bandwidth, floor, lowest) in [("swb", SWB, 9_600), ("fb", FB, 16_400)] {
+        for rate in BITRATES {
+            // the encoder as the rate alone sets it up, no clamp of the rate range
+            let kbps = format!("{}.{}", rate / 1000, (rate % 1000) / 100);
+            let fmtp = format!("br={kbps};bw=nb-{bandwidth};dtx=0");
+            // `bw=nb-..` has no floor, so ask the encoder for the floor directly
+            let mut encoder =
+                EvsRtpEncoder::negotiated(&EvsParams::parse(&fmtp).unwrap(), 20).unwrap();
+            encoder.config.bandwidth_floor = match floor {
+                SWB => EvsBandwidth::SuperWideband,
+                _ => EvsBandwidth::Fullband,
+            };
+            let samples = encoder.frame_samples();
+            let mut out = vec![0u8; 4096];
+            let mut last = NB;
+            for frame in 0..40 {
+                let pcm = narrowband_speech(samples, samples * 50, frame);
+                encoder.encode(&pcm, &mut out).unwrap();
+                last = encoder.state.bwidth;
+            }
+            assert_eq!(
+                last >= floor,
+                rate >= lowest,
+                "{bandwidth} at {rate} bit/s: {last}"
+            );
+        }
+    }
 }

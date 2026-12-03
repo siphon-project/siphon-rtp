@@ -8,7 +8,7 @@
 use crate::amr::{AmrNb, AmrWb, PayloadFormat, RtpConfig};
 use crate::cn::Cn;
 #[cfg(feature = "evs")]
-use crate::evs::codec::{EvsRtpDecoder, EvsRtpEncoder};
+use crate::evs::codec::EvsRtpDecoder;
 pub use crate::evs_fmtp::EvsParams;
 use crate::g711::{Variant, G711};
 use crate::g722::G722;
@@ -582,8 +582,10 @@ pub fn decoder_for(spec: &CodecSpec) -> Result<Box<dyn Decoder>, CodecError> {
         )?)),
         // EVS **decode** is bit-exact for every TS 26.444 decoder sequence (primary modes 1 and 2
         // and the AMR-WB interoperable mode, clean, frame-erased, DTX, channel-aware and switching)
-        // and reads both RTP payload formats of TS 26.445 Annex A. The encoder is the other arm of
-        // `encoder_for`. Behind the `evs` feature like AMR, for the same reason.
+        // and reads both RTP payload formats of TS 26.445 Annex A. There is no EVS encoder, so
+        // `encoder_for` refuses it and the engine never offers EVS as a transcode target: what is
+        // built here serves the consumers that only need the audio (a decoded recording, a WS tee,
+        // a SIPREC fork, an interception). Behind the `evs` feature like AMR, for the same reason.
         #[cfg(feature = "evs")]
         EVS_ENCODING_NAME => {
             if let Some(reason) = spec.evs_unsupported() {
@@ -647,20 +649,6 @@ pub fn encoder_for(spec: &CodecSpec) -> Result<Box<dyn Encoder>, CodecError> {
             spec.ptime_ms,
             spec.opus_params(),
         )?)),
-        // EVS encode is bit-exact for every TS 26.444 encoder sequence (818: primary modes 1 and 2,
-        // SC-VBR, channel-aware, DTX, rate and bandwidth switching, and the AMR-WB interoperable
-        // mode), in either payload format of TS 26.445 Annex A. The stream is sent as the peer's
-        // `a=fmtp` allows: see `EvsRtpEncoder::negotiated` and `SendConfig::from_params`.
-        #[cfg(feature = "evs")]
-        EVS_ENCODING_NAME => {
-            if let Some(reason) = spec.evs_unsupported() {
-                return Err(CodecError::Unsupported(reason));
-            }
-            Ok(Box::new(EvsRtpEncoder::negotiated(
-                &spec.evs.unwrap_or_default(),
-                spec.ptime_ms,
-            )?))
-        }
         _ => Err(CodecError::Unsupported(unsupported_name(
             &spec.encoding_name,
         ))),
@@ -758,7 +746,8 @@ pub const KNOWN_CODECS: [KnownCodec; 12] = [
     KnownCodec::new("L16", "L16", 16000),
     KnownCodec::new("AMR-WB", "AMR-WB", 16000),
     KnownCodec::new("AMR", "AMR", 8000),
-    // Decodes and encodes with the `evs` feature, so `is_available` is true for it then.
+    // Decodes with the `evs` feature and has no encoder, so `is_available` is false for it and it is
+    // not advertised as something the engine can transcode.
     KnownCodec::new("EVS", EVS_ENCODING_NAME, EVS_CLOCK_RATE_HZ),
     KnownCodec {
         channels: OPUS_RTPMAP_CHANNELS,
@@ -824,11 +813,17 @@ fn unsupported_name(encoding_name: &str) -> &'static str {
              patent-licensed — see docs/codec-licensing.md); G.723.1 passthrough/relay is always \
              available"
         }
-        // With the `evs` feature both halves are built, so a supported spec never reaches here.
+        // With the `evs` feature the decoder is built, so what reaches here is `encoder_for`.
         #[cfg(not(feature = "evs"))]
         "EVS" => {
             "EVS transcoding requires the `evs` build feature (patent-licensed — see \
              docs/codec-licensing.md); EVS passthrough/relay is always available"
+        }
+        #[cfg(feature = "evs")]
+        "EVS" => {
+            "there is no EVS encoder: the `evs` build feature decodes EVS only (to record, stream or \
+             fork it), so EVS cannot be sent as a transcode target; EVS passthrough/relay is always \
+             available"
         }
         "ILBC" | "SPEEX" => {
             "this codec is royalty-free but has no implementation in the engine; passthrough/relay is \
