@@ -106,6 +106,8 @@ static void case_dtfs_freq_corr(void)
     ppp_prototype(x2, lag2, S, C);
     Word16 lband = 100, hband = 3700;
     if (next_random() % 3 == 0) { lband = (Word16)random_range(0, 2000); hband = (Word16)random_range(lband, 4000); }
+    /* the correlation is bounded by the harmonics below 4 kHz of the second prototype, whatever the band */
+    if (next_random() % 4 == 0) { lband = (Word16)random_range(0, 3000); hband = (Word16)random_range(lband, 6400); }
     put_dtfs("x1", x1); put_dtfs("x2", x2); put1("lband", lband); put1("hband", hband);
     Word32 r = DTFS_freq_corr_fx(*x1, *x2, lband, hband, &qout);
     arrow(); put1("r", r); put1("qout", qout); end_line();

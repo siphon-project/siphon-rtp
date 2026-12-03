@@ -377,7 +377,7 @@ fn run_ppp_voiced_encoder_matches_the_reference_on_the_whole_state(mutate: bool)
             &setup.root,
             &mode("voiced", mutate),
             1,
-            150,
+            400,
             case,
         )
         .iter()
@@ -432,7 +432,7 @@ fn run_encod_ppp_matches_the_reference_on_the_whole_state(mutate: bool) {
             &setup.root,
             &mode("encod_ppp", mutate),
             1,
-            150,
+            400,
             case,
         )
         .iter()

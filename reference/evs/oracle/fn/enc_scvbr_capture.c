@@ -97,6 +97,18 @@ static void put_dtfs(const char *prefix, const DTFS_STRUCTURE_FX *x)
     snprintf(name, sizeof name, "%s_s", prefix); put16(name, s, 7);
 }
 
+/* The ten gain segments of a NELP frame at levels far apart (up to 54 dB between neighbours), so that the
+ * variation of the gains saturates the smoothing of the gain memory */
+static void mutate_segment_levels(Word16 *signal)
+{
+    int limit = mrand() % 3 == 0 ? 1 : (mrand() & 1 ? 2 : 9);
+    for (int segment = 0; segment < 10; segment++) {
+        int shift_down = mrand() % 3 == 0 ? mrange(0, limit) : 0;
+        int end = segment == 9 ? L_FRAME : (segment + 1) * 25;
+        for (int i = segment * 25; i < end; i++) signal[i] = (Word16)(signal[i] >> shift_down);
+    }
+}
+
 /* The state the voiced PPP encoder's decisions read: the quantisation modes and thresholds of the
  * average rate control, the SNR, the pattern counter, the previous coding type, the band and the lag
  * of the previous frame (within and a little outside the range PPP accepts) and the signal level. */
@@ -105,19 +117,29 @@ static void mutate_ppp_state(Encoder_State_fx *st, Word16 delay, Word16 *residua
     static const Word16 thresholds[] = {6000, 12000, 17152, 18048, 24000};
     static const Word16 types[] = {VOICED, GENERIC, UNVOICED, TRANSITION};
     int lag = delay + mrange(-15, 15);
-    st->mode_QQF_fx = (Word16)(mrand() & 1);
+    /* half of the calls keep what the early bump-ups (a second quarter frame without the QQF mode, the
+     * lag range, a previous unvoiced frame, the pattern counter) test, so that the closed-loop decisions
+     * after them are reached too */
+    int gentle = mrand() & 1;
+    st->mode_QQF_fx = (Word16)(gentle ? 1 : (mrand() & 1));
     if (mrand() % 3 == 0) st->rate_control_fx = 1;
     else if (mrand() & 1) st->rate_control_fx = 0;
     st->SNR_THLD_fx = thresholds[mrand() % 5];
     st->vadsnr_fx = (Word16)mrange(0, 16000);
-    st->Q_to_F_fx = (Word16)(mrand() % 4 == 0);
+    st->Q_to_F_fx = (Word16)(!gentle && mrand() % 4 == 0);
     st->pattern_m_fx = (Word16)mrange(0, 700);
     st->patterncount_fx = (Word16)mrange(0, 1200);
-    if (mrand() & 1) st->last_coder_type_raw_fx = types[mrand() % 4];
-    if (mrand() % 3 == 0) st->bwidth_fx = (Word16)(mrand() & 1 ? NB : WB);
+    if (!gentle && (mrand() & 1)) st->last_coder_type_raw_fx = types[mrand() % 4];
+    if (!gentle && mrand() % 3 == 0) st->bwidth_fx = (Word16)(mrand() & 1 ? NB : WB);
     if (lag < 19) lag = 19;
-    st->old_pitch_buf_fx[2 * NB_SUBFR - 1] = (Word16)(lag << 6);
+    if (!gentle) st->old_pitch_buf_fx[2 * NB_SUBFR - 1] = (Word16)(lag << 6);
     st->set_ppp_generic_fx = (Word16)(mrand() & 1);
+    /* the energy of the previous prototype the closed-loop decisions compare the new one with */
+    if (mrand() % 2 == 0) {
+        int shift = mrange(-4, 5);
+        st->prev_cw_en_fx = shift < 0 ? L_shl(st->prev_cw_en_fx, -shift) : L_shr(st->prev_cw_en_fx, shift);
+    }
+    if (mrand() % 2 == 0) st->rate_control_fx = 1;
     if (mrand() % 4 == 0) {
         int shift = mrange(1, 5);
         for (int i = 0; i < L_FRAME; i++) residual[i] = (Word16)(residual[i] >> shift);
@@ -181,6 +203,7 @@ void __wrap_encod_nelp_fx(Encoder_State_fx *st_fx, LPD_state *mem, const Word16 
         if (mrand() % 3 == 0) st_fx->prev_Q_new = (Word16)(st_fx->prev_Q_new + mrange(-2, 2));
         if (mrand() % 4 == 0) st_fx->Local_VAD = (Word16)(mrand() & 1);
         if (mrand() % 3 == 0) { int shift_down = mrange(1, 4); for (int i = 0; i < L_FRAME; i++) res_fx[i] = (Word16)(res_fx[i] >> shift_down); }
+        if (mrand() % 3 == 0) mutate_segment_levels(res_fx);
         for (int i = 0; i < NELP_LP_ORDER * 2 && mrand() % 2; i++) st_fx->nelp_lp_fit_mem[i] = (Word16)mrange(-3000, 3000);
     }
     if (record) {
@@ -229,6 +252,7 @@ void __wrap_nelp_encoder_fx(Encoder_State_fx *st_fx, Word16 *in_fx, Word16 *exc_
         if (mrand() % 3 == 0) reduce_gains = (Word16)(mrand() & 1);
         if (mrand() % 3 == 0) { int shift_down = mrange(1, 6); for (int i = 0; i < L_FRAME; i++) in_fx[i] = (Word16)(in_fx[i] >> shift_down); }
         if (mrand() % 5 == 0) for (int i = 0; i < L_FRAME; i++) in_fx[i] = 0;
+        if (mrand() % 3 == 0) mutate_segment_levels(in_fx);
         if (mrand() % 3 == 0) *qIn1 = (Word16)(*qIn1 + mrange(-2, 3));
         if (mrand() % 4 == 0) st_fx->last_bwidth_fx = (Word16)mrange(NB, SWB);
     }
