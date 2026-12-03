@@ -4,7 +4,7 @@
 //! [`ppp_quarter_encoder`] and the waveform interpolation synthesis of the quantised excitation.
 //!
 //! The reference allocates its six prototypes (`DTFS_STRUCTURE_FX`) with `calloc` and frees them
-//! on every exit; here they are values on the stack ([`Prototypes`]).
+//! on every exit; here they are values on the stack (`Prototypes`).
 
 use crate::evs::basop::mult_32_16;
 use crate::evs::cnst::{

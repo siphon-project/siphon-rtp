@@ -241,7 +241,9 @@ mod tests {
         let mut st = Box::new(EncoderState::zeroed());
         st.core_brate = 13200;
         st.core = TCX_20_CORE;
-        st.rf_mode = 1;
+        // `core_encode_twodiv` asserts `tcxMode` is TCX-20 or TCX-10, before it changes any state
+        st.tcxonly = 1;
+        st.tcx_mode = 0;
         st.old_bwe_exc_extended[0] = 7;
         let mut frame = buffers();
         assert!(enc_acelp_tcx_main(&mut st, &mut input(2, &mut frame)).is_err());
