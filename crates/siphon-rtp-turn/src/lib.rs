@@ -366,7 +366,14 @@ pub struct TurnConfig {
     pub nonce_lifetime: u64,
     /// Maximum concurrent allocations per credential username — the per-credential quota (→ 486).
     pub max_allocations_per_user: usize,
-    /// Optional per-allocation relayed-byte cap; `None` is unlimited.
+    /// Maximum concurrent allocations on the whole server — the node total (→ 486, RFC 8656 §7.2);
+    /// `None` is bounded only by the datapath's relay pool.
+    pub max_allocations: Option<usize>,
+    /// Maximum concurrent allocations per client source IP address, whatever the port or the
+    /// credential (→ 486, RFC 8656 §7.2); `None` is unlimited.
+    pub max_allocations_per_client: Option<usize>,
+    /// Optional per-allocation relayed-byte cap; once an allocation would relay past it, it is
+    /// ended. `None` is unlimited.
     pub max_bytes_per_allocation: Option<u64>,
     /// Which peers a relay may reach. [`TurnConfig::new`] keeps [`PeerMode::Denylist`] so the
     /// library's own behaviour is unchanged; the daemon defaults to [`PeerMode::OwnMedia`].
@@ -407,6 +414,8 @@ impl TurnConfig {
             channel_lifetime: 600,
             nonce_lifetime: 3600,
             max_allocations_per_user: 16,
+            max_allocations: None,
+            max_allocations_per_client: None,
             max_bytes_per_allocation: None,
             peer_mode: PeerMode::Denylist,
             denied_peers: PeerIpPolicy::default(),
@@ -416,6 +425,56 @@ impl TurnConfig {
             cluster_peers: Vec::new(),
             include_fingerprint: true,
         }
+    }
+
+    /// Refuse a configuration that cannot work: a zero lifetime or quota, or a default lifetime the
+    /// server would never grant. RFC 8656 §3.2 makes the default lifetime 600 s and §7 has the
+    /// server honour a Refresh only up to its own maximum, so a default above the maximum would
+    /// advertise a lifetime the server then silently shortens.
+    ///
+    /// # Errors
+    ///
+    /// [`TurnError::InvalidConfig`] naming the offending field.
+    pub fn validate(&self) -> Result<(), TurnError> {
+        let lifetimes = [
+            ("default_lifetime", u64::from(self.default_lifetime)),
+            ("max_lifetime", u64::from(self.max_lifetime)),
+            ("permission_lifetime", u64::from(self.permission_lifetime)),
+            ("channel_lifetime", u64::from(self.channel_lifetime)),
+            ("nonce_lifetime", self.nonce_lifetime),
+        ];
+        for (field, value) in lifetimes {
+            if value == 0 {
+                return Err(TurnError::InvalidConfig(format!("{field} must not be 0")));
+            }
+        }
+        if self.default_lifetime > self.max_lifetime {
+            return Err(TurnError::InvalidConfig(format!(
+                "default_lifetime ({}) is above max_lifetime ({})",
+                self.default_lifetime, self.max_lifetime
+            )));
+        }
+        let quotas = [
+            (
+                "max_allocations_per_user",
+                Some(self.max_allocations_per_user as u64),
+            ),
+            (
+                "max_allocations",
+                self.max_allocations.map(|value| value as u64),
+            ),
+            (
+                "max_allocations_per_client",
+                self.max_allocations_per_client.map(|value| value as u64),
+            ),
+            ("max_bytes_per_allocation", self.max_bytes_per_allocation),
+        ];
+        for (field, value) in quotas {
+            if value == Some(0) {
+                return Err(TurnError::InvalidConfig(format!("{field} must not be 0")));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -428,6 +487,9 @@ pub enum TurnError {
     /// Loading TLS material for the `turns:` listener failed.
     #[error("TURN TLS configuration error: {0}")]
     Tls(String),
+    /// A configuration [`TurnConfig::validate`] refuses.
+    #[error("invalid TURN configuration: {0}")]
+    InvalidConfig(String),
     /// [`PeerMode::OwnMedia`] without the host's own media endpoints to judge peers by.
     #[error(
         "TURN peer mode own-media needs the host's own media endpoints \
@@ -502,6 +564,9 @@ impl Turn {
         if config.peer_mode == PeerMode::OwnMedia && config.own_media_endpoints.is_none() {
             return Err(TurnError::OwnMediaWithoutEndpoints);
         }
+        // Every public spawn path ends here, so a library user cannot start a server whose quota
+        // refuses everything or whose lifetime floor exceeds its ceiling.
+        config.validate()?;
         let mut nonce_secret = [0u8; 32];
         getrandom::fill(&mut nonce_secret).map_err(|e| TurnError::Entropy(e.to_string()))?;
         let nonce = NonceFactory::new(nonce_secret, config.nonce_lifetime);
@@ -608,8 +673,53 @@ impl Turn {
 
 #[cfg(test)]
 mod tests {
-    use super::PeerIpPolicy;
+    use super::{PeerIpPolicy, TurnConfig, TurnError};
     use std::net::IpAddr;
+
+    #[test]
+    fn the_default_config_validates() {
+        assert!(TurnConfig::new("realm", "secret").validate().is_ok());
+    }
+
+    #[test]
+    fn a_zero_lifetime_or_quota_is_refused_by_name() {
+        type Mutation = fn(&mut TurnConfig);
+        let mutations: [(&str, Mutation); 9] = [
+            ("default_lifetime", |c| c.default_lifetime = 0),
+            ("max_lifetime", |c| c.max_lifetime = 0),
+            ("permission_lifetime", |c| c.permission_lifetime = 0),
+            ("channel_lifetime", |c| c.channel_lifetime = 0),
+            ("nonce_lifetime", |c| c.nonce_lifetime = 0),
+            ("max_allocations_per_user", |c| {
+                c.max_allocations_per_user = 0
+            }),
+            ("max_allocations_per_client", |c| {
+                c.max_allocations_per_client = Some(0);
+            }),
+            ("max_allocations ", |c| c.max_allocations = Some(0)),
+            ("max_bytes_per_allocation", |c| {
+                c.max_bytes_per_allocation = Some(0);
+            }),
+        ];
+        for (field, mutate) in mutations {
+            let mut config = TurnConfig::new("realm", "secret");
+            mutate(&mut config);
+            let Err(TurnError::InvalidConfig(reason)) = config.validate() else {
+                panic!("{field} = 0 must be refused");
+            };
+            assert!(reason.contains(field.trim_end()), "{field}: {reason}");
+        }
+    }
+
+    #[test]
+    fn a_default_lifetime_above_the_maximum_is_refused() {
+        let mut config = TurnConfig::new("realm", "secret");
+        config.max_lifetime = 300;
+        let Err(TurnError::InvalidConfig(reason)) = config.validate() else {
+            panic!("default 600 above max 300 must be refused");
+        };
+        assert!(reason.contains("default_lifetime") && reason.contains("max_lifetime"));
+    }
 
     fn ip(text: &str) -> IpAddr {
         text.parse().expect("ip")

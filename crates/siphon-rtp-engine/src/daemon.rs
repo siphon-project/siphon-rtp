@@ -37,6 +37,9 @@ use crate::srtp_bridge::run_redirect_dispatcher_with_text;
 use crate::turn_server::{spawn_turn, turn_startup_settings};
 use crate::{cluster, metrics, server, shutdown, ClientId, Engine};
 
+mod x3_resolve;
+pub(crate) use x3_resolve::resolve_x3;
+
 /// The engine's shared CLI surface, common to every datapath binary. Kept a **flattenable**
 /// `clap::Args` (not a top-level `Parser`) so both the default UDP `siphon-rtp` binary and the
 /// `siphon-rtp-xdp-daemon` binary embed it verbatim via `#[command(flatten)]` and only the XDP
@@ -118,6 +121,9 @@ pub struct EngineArgs {
     /// comma-separated (RFC 8656 §21). Only with `--turn-peers own-media`; see docs/deployment.md.
     #[arg(long, value_delimiter = ',', value_name = "ENTRY")]
     pub turn_cluster_peers: Vec<String>,
+    /// Quotas and the lifetime cap of the built-in TURN server (`--turn-max-*`).
+    #[command(flatten)]
+    pub turn_limits: crate::turn_limits::TurnLimitArgs,
     /// PEM certificate chain presented to the lawful-interception Mediation Function (ETSI
     /// TS 103 221-2 X3). Interception needs this, `--x3-client-key` and `--x3-ca`; without all
     /// three, `attach_x3` is refused rather than silently delivering nowhere.
@@ -542,6 +548,9 @@ pub struct RunConfig {
     pub turn_permit_private_peers: bool,
     /// Cluster media peers for TURN (`--turn-cluster-peers`), as written.
     pub turn_cluster_peers: Vec<String>,
+    /// The TURN quotas and lifetime cap from flags and config keys; the environment fills the rest
+    /// at startup.
+    pub turn_limits: crate::turn_limits::TurnLimits,
     /// Lawful-interception content delivery (ETSI TS 103 221-2 X3). `None` ⇒ this node is not
     /// provisioned for interception and `attach_x3` is refused.
     pub x3: Option<crate::x3::X3Config>,
@@ -576,6 +585,7 @@ impl RunConfig {
         let x3 = resolve_x3(&args, &file);
         let data_channel =
             crate::data_channel_settings::DataChannelOptions::merge(&args.data_channel, &file);
+        let turn_limits = crate::turn_limits::TurnLimits::merged(args.turn_limits, &file);
 
         Self {
             control: resolve_defaulted(
@@ -738,6 +748,7 @@ impl RunConfig {
                 false,
             ),
             turn_cluster_peers: resolve_list(args.turn_cluster_peers, file.turn_cluster_peers),
+            turn_limits,
             // Interception is provisioned only when all three PEM paths are present. Anything less
             // is treated as "not configured" rather than half-configured: a partially-provisioned
             // node would accept a warrant it cannot deliver on.
@@ -828,42 +839,6 @@ impl RunConfig {
             .collect();
         InterfaceTable::from_entries(entries, self.default_interface.as_deref())
     }
-}
-
-/// Resolve the lawful-interception (ETSI TS 103 221-2 X3) delivery configuration from the CLI args
-/// and the config file, CLI winning.
-///
-/// Returns `None` unless **all three** PEM paths are present. A node with, say, a client certificate
-/// but no CA is treated as unprovisioned rather than half-provisioned, because the alternative is
-/// accepting a warrant onto a delivery connection that can never complete a handshake — an
-/// interception that looks wired and delivers nothing.
-///
-/// The two identity strings default to empty (the attributes are still emitted, carrying no value)
-/// and the buffer depth and keepalive to [`crate::x3::X3Config::default`].
-fn resolve_x3(args: &EngineArgs, file: &FileConfig) -> Option<crate::x3::X3Config> {
-    let defaults = crate::x3::X3Config::default();
-    let client_cert = resolve_optional(args.x3_client_cert.clone(), file.x3_client_cert.clone())?;
-    let client_key = resolve_optional(args.x3_client_key.clone(), file.x3_client_key.clone())?;
-    let ca = resolve_optional(args.x3_ca.clone(), file.x3_ca.clone())?;
-    Some(crate::x3::X3Config {
-        client_cert,
-        client_key,
-        ca,
-        network_function_id: resolve_optional(
-            args.x3_network_function_id.clone(),
-            file.x3_network_function_id.clone(),
-        )
-        .unwrap_or_default(),
-        interception_point_id: resolve_optional(
-            args.x3_interception_point_id.clone(),
-            file.x3_interception_point_id.clone(),
-        )
-        .unwrap_or_default(),
-        buffer_packets: resolve_optional(args.x3_buffer_packets, file.x3_buffer_packets)
-            .unwrap_or(defaults.buffer_packets),
-        keepalive: resolve_optional(args.x3_keepalive_secs, file.x3_keepalive_secs)
-            .map_or(defaults.keepalive, Duration::from_secs),
-    })
 }
 
 /// Validate the optional media-port range: both `--port-min` and `--port-max` must be set together
@@ -1846,6 +1821,60 @@ mod tests {
     }
 
     #[test]
+    fn the_turn_limits_resolve_flag_over_config_key_and_reach_the_turn_config() {
+        let file = FileConfig {
+            turn_max_allocations: Some(50),
+            turn_max_allocations_per_client: Some(4),
+            turn_max_lifetime: Some(1800),
+            ..FileConfig::default()
+        };
+        let settings = resolve_from(
+            &[
+                "siphon-rtp",
+                "--turn-max-allocations",
+                "9",
+                "--turn-max-bytes-per-allocation",
+                "65536",
+                "--turn-max-allocations-per-credential",
+                "2",
+            ],
+            file,
+        );
+        let config = crate::turn_server::turn_config(
+            "realm".into(),
+            b"secret".to_vec(),
+            &settings,
+            std::sync::Arc::new(crate::media_endpoints::MediaEndpointRegistry::new()),
+        )
+        .expect("config");
+        assert_eq!(config.max_allocations, Some(9), "flag over key");
+        assert_eq!(config.max_allocations_per_client, Some(4), "key alone");
+        assert_eq!(config.max_lifetime, 1800, "key alone");
+        assert_eq!(config.max_bytes_per_allocation, Some(65_536));
+        assert_eq!(config.max_allocations_per_user, 2);
+    }
+
+    #[test]
+    fn a_nonsensical_turn_limit_refuses_the_start_when_turn_is_on() {
+        for (argument, value) in [
+            ("--turn-max-allocations", "0"),
+            ("--turn-max-allocations-per-client", "0"),
+            ("--turn-max-lifetime", "599"),
+            ("--turn-max-bytes-per-allocation", "0"),
+        ] {
+            let settings = RunConfig {
+                turn_realm: Some("realm".into()),
+                ..resolve_from(&["siphon-rtp", argument, value], FileConfig::default())
+            };
+            let error = crate::turn_server::turn_limits_for(&settings).expect_err(argument);
+            assert!(matches!(
+                error,
+                crate::turn_server::TurnServerSettingsError::Limits(_)
+            ));
+        }
+    }
+
+    #[test]
     fn the_built_in_turn_server_denies_private_peers_by_default_and_permits_them_with_the_flag() {
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let private = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 7));
@@ -2500,6 +2529,7 @@ mod tests {
             turn_proxy_protocol_from: Vec::new(),
             turn_permit_private_peers: false,
             turn_cluster_peers: Vec::new(),
+            turn_limits: crate::turn_limits::TurnLimits::default(),
             x3: None,
             media_fetch: MediaFetchLimits::default(),
             ws_connect_timeout: crate::engine::DEFAULT_WS_CONNECT_TIMEOUT,

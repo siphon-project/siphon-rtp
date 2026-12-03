@@ -34,6 +34,7 @@ struct Server {
     addr: SocketAddr,
     datapath: UdpLoopbackDatapath,
     turn: Turn,
+    clock: Arc<FixedUnixClock>,
 }
 
 impl Server {
@@ -63,12 +64,8 @@ async fn start(mutate: impl FnOnce(&mut TurnConfig)) -> Server {
     config.denied_peers = PeerIpPolicy::permissive();
     mutate(&mut config);
     let datapath = UdpLoopbackDatapath::new();
-    let turn = Turn::spawn(
-        Arc::new(datapath.clone()),
-        config,
-        Arc::new(FixedUnixClock::new(1_000)),
-    )
-    .expect("spawn turn");
+    let clock = Arc::new(FixedUnixClock::new(1_000));
+    let turn = Turn::spawn(Arc::new(datapath.clone()), config, clock.clone()).expect("spawn turn");
     let socket = UdpSocket::bind(("127.0.0.1", 0)).await.expect("listener");
     let addr = socket.local_addr().expect("addr");
     let serving = turn.clone();
@@ -79,6 +76,7 @@ async fn start(mutate: impl FnOnce(&mut TurnConfig)) -> Server {
         addr,
         datapath,
         turn,
+        clock,
     }
 }
 
@@ -131,7 +129,12 @@ struct Session {
 impl Session {
     /// A client past its 401 challenge, holding a nonce but no allocation yet.
     async fn challenged(server: SocketAddr, user: &'static str) -> Self {
-        let (client, _) = udp().await;
+        Self::challenged_from("127.0.0.1", server, user).await
+    }
+
+    /// Like [`challenged`](Self::challenged), from the client address `ip`.
+    async fn challenged_from(ip: &str, server: SocketAddr, user: &'static str) -> Self {
+        let client = UdpSocket::bind((ip, 0)).await.expect("bind client");
         let challenge = exchange(
             &client,
             server,
@@ -355,6 +358,137 @@ async fn the_per_credential_quota_counts_a_refusal_and_frees_with_the_allocation
     assert_eq!(server.snapshot().allocations(TransportProtocol::Udp), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_node_total_quota_refuses_the_next_allocation_with_486_and_frees_with_it() {
+    // RFC 8656 §7.2: 486 when the server cannot allocate for want of quota. Two different
+    // credentials and clients, so neither per-credential nor per-client quota is what refuses.
+    let server = start(|config| config.max_allocations = Some(1)).await;
+    let (mut first, _) = Session::allocated(server.addr, USER).await;
+    let mut second = Session::challenged_from("127.0.0.2", server.addr, OTHER_USER).await;
+    let response = second.allocate().await;
+    assert_eq!(
+        turn::error_code(&response),
+        Some(turn::ERROR_ALLOCATION_QUOTA_REACHED)
+    );
+    let snapshot = server.snapshot();
+    assert_eq!(snapshot.refused(RefusalReason::Quota), 1);
+    assert_eq!(snapshot.allocations(TransportProtocol::Udp), 1);
+
+    first.refresh(0).await;
+    assert_eq!(
+        turn::class_of(second.allocate().await.message_type),
+        turn::CLASS_SUCCESS
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_per_client_quota_counts_the_source_ip_not_the_port_or_the_credential() {
+    let server = start(|config| config.max_allocations_per_client = Some(1)).await;
+    let (mut first, _) = Session::allocated(server.addr, USER).await;
+
+    // Same source IP, another port and another credential: refused (RFC 8656 §7.2).
+    let mut same_ip = Session::challenged(server.addr, OTHER_USER).await;
+    assert_eq!(
+        turn::error_code(&same_ip.allocate().await),
+        Some(turn::ERROR_ALLOCATION_QUOTA_REACHED)
+    );
+    assert_eq!(server.snapshot().refused(RefusalReason::Quota), 1);
+
+    // Another source IP is a different client.
+    let mut other_ip = Session::challenged_from("127.0.0.2", server.addr, OTHER_USER).await;
+    assert_eq!(
+        turn::class_of(other_ip.allocate().await.message_type),
+        turn::CLASS_SUCCESS
+    );
+
+    // The slot of the first client frees with its allocation.
+    first.refresh(0).await;
+    assert_eq!(
+        turn::class_of(same_ip.allocate().await.message_type),
+        turn::CLASS_SUCCESS
+    );
+    assert_eq!(server.snapshot().allocations(TransportProtocol::Udp), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exceeding_the_byte_cap_ends_the_allocation_and_counts_it() {
+    let server = start(|config| config.max_bytes_per_allocation = Some(100)).await;
+    let (mut session, _relay) = Session::allocated(server.addr, USER).await;
+    let (peer, peer_addr) = udp().await;
+    assert_eq!(
+        turn::class_of(session.permit(peer_addr).await.message_type),
+        turn::CLASS_SUCCESS
+    );
+
+    session.send(peer_addr, &[1; 60]).await;
+    assert_eq!(received(&peer).await.len(), 60);
+    assert_eq!(server.snapshot().allocations(TransportProtocol::Udp), 1);
+
+    // 60 + 60 passes the 100-byte cap: that datagram is not relayed and the allocation ends.
+    session.send(peer_addr, &[2; 60]).await;
+    let snapshot = server
+        .until(|snapshot| snapshot.allocations(TransportProtocol::Udp) == 0)
+        .await;
+    assert!(silent(&peer).await);
+    assert_eq!(snapshot.refused(RefusalReason::ByteCap), 1);
+    assert_eq!(snapshot.relayed_bytes(RelayDirection::ClientToPeer), 60);
+    // The allocation is gone: a Refresh finds no allocation on the 5-tuple (RFC 8656 §7.3).
+    assert_eq!(
+        turn::error_code(&session.refresh(300).await),
+        Some(turn::ERROR_ALLOCATION_MISMATCH)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_byte_cap_also_ends_an_allocation_on_traffic_from_a_permitted_peer() {
+    let server = start(|config| config.max_bytes_per_allocation = Some(100)).await;
+    let (mut session, relay) = Session::allocated(server.addr, USER).await;
+    let (peer, peer_addr) = udp().await;
+    session.permit(peer_addr).await;
+    // A permission names an IP only (RFC 8656 §9), so the stranger must be on another one.
+    let stranger = UdpSocket::bind(("127.0.0.2", 0)).await.expect("bind");
+
+    // A peer with no permission cannot spend or end the allocation (RFC 8656 §8).
+    stranger.send_to(&[9; 500], relay).await.expect("send");
+    assert!(silent(&session.client).await);
+    assert_eq!(server.snapshot().allocations(TransportProtocol::Udp), 1);
+    assert_eq!(server.snapshot().refused(RefusalReason::ByteCap), 0);
+
+    peer.send_to(&[1; 80], relay).await.expect("send");
+    received(&session.client).await;
+    peer.send_to(&[2; 80], relay).await.expect("send");
+    server
+        .until(|snapshot| snapshot.allocations(TransportProtocol::Udp) == 0)
+        .await;
+    assert_eq!(server.snapshot().refused(RefusalReason::ByteCap), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refresh_past_the_credential_expiry_is_refused_with_401() {
+    // The REST username is `<unix-expiry>:<tag>` (RFC 8656 §9.2 long-term credentials, coturn
+    // REST profile): once the clock passes it a Refresh cannot extend the allocation, so no
+    // allocation outlives its credential by more than the lifetime it already holds.
+    let server = start(|_| {}).await;
+    let (mut session, _relay) = Session::allocated(server.addr, USER).await;
+    assert_eq!(
+        turn::class_of(session.refresh(300).await.message_type),
+        turn::CLASS_SUCCESS
+    );
+
+    server.clock.set(2_000_000_001);
+    let response = session.refresh(300).await;
+    assert_eq!(turn::error_code(&response), Some(turn::ERROR_UNAUTHORIZED));
+    assert_eq!(server.snapshot().refused(RefusalReason::Unauthorized), 2);
+    assert_eq!(server.snapshot().allocations(TransportProtocol::Udp), 1);
+
+    // It still lapses at its own expiry.
+    server.datapath.advance_clock(301);
+    server.turn.reap();
+    server
+        .until(|snapshot| snapshot.allocations(TransportProtocol::Udp) == 0)
+        .await;
+}
+
 /// A host whose live media endpoints a test edits while the server runs.
 #[derive(Default)]
 struct FakeHost {
@@ -533,14 +667,14 @@ async fn a_packet_for_a_client_whose_connection_is_closed_is_not_counted_as_rela
     let snapshot = turn.metrics().snapshot();
     assert_eq!(snapshot.allocations(TransportProtocol::Tcp), 1);
 
-    // The client goes away. Its allocation stays (RFC 8656 leaves it to its lifetime), but the
-    // server can no longer reach the client, so a peer's packet is delivered to no one and must not
-    // be counted as relayed.
+    // The client goes away. Its allocation is freed with the connection (RFC 8656 §5: the TCP
+    // 5-tuple cannot recur), so a peer's packet is delivered to no one and must not be counted as
+    // relayed.
     drop(stream);
     tokio::time::sleep(Duration::from_millis(300)).await;
     peer.send_to(&[9; 40], relay).await.expect("send");
     tokio::time::sleep(Duration::from_millis(300)).await;
     let snapshot = turn.metrics().snapshot();
     assert_eq!(snapshot.relayed_bytes(RelayDirection::PeerToClient), 0);
-    assert_eq!(snapshot.allocations(TransportProtocol::Tcp), 1);
+    assert_eq!(snapshot.allocations(TransportProtocol::Tcp), 0);
 }

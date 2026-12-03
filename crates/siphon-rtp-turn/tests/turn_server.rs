@@ -20,6 +20,7 @@ use std::time::Duration;
 use std::sync::Mutex;
 
 use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
+use siphon_rtp_datapath::Datapath;
 use siphon_rtp_stun::{self as stun, turn};
 use siphon_rtp_turn::{ChannelRoute, FixedUnixClock, PeerIpPolicy, Turn, TurnConfig, TurnFastPath};
 use tokio::net::UdpSocket;
@@ -712,4 +713,30 @@ async fn requested_transport_missing_is_400_and_unsupported_is_442() {
         turn::error_code(&response),
         Some(turn::ERROR_UNSUPPORTED_TRANSPORT)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_spawn_path_refuses_an_invalid_config() {
+    use siphon_rtp_turn::TurnError;
+    let invalid: [fn(&mut TurnConfig); 3] = [
+        |config| config.max_allocations = Some(0),
+        |config| config.max_lifetime = 0,
+        |config| config.default_lifetime = config.max_lifetime + 1,
+    ];
+    for mutate in invalid {
+        let mut config = TurnConfig::new(REALM, SECRET);
+        mutate(&mut config);
+        let clock = Arc::new(FixedUnixClock::new(1_000));
+        let datapath = Arc::new(UdpLoopbackDatapath::new());
+        let spawned = Turn::spawn(datapath.clone(), config.clone(), clock.clone());
+        assert!(matches!(spawned, Err(TurnError::InvalidConfig(_))));
+        let spawned = Turn::spawn_with_relay_source(
+            datapath.clone(),
+            config,
+            clock,
+            Box::new(siphon_rtp_turn::NoFastPath),
+            datapath.rx(),
+        );
+        assert!(matches!(spawned, Err(TurnError::InvalidConfig(_))));
+    }
 }

@@ -319,6 +319,13 @@ async fn handle_stream_connection<S>(
         }
     }
     writer_task.abort();
+    // RFC 8656 §5: the 5-tuple identifies the allocation and a TCP 5-tuple cannot recur, so tell
+    // the actor to free it rather than hold its quota slots until the lifetime runs out. Awaited
+    // (not try_send): a dropped notice would leak the slot. A closed mailbox means the actor is
+    // gone and has already freed everything.
+    let _ = client_tx
+        .send_async(Message::ConnectionClosed { five_tuple })
+        .await;
 }
 
 #[cfg(test)]

@@ -158,6 +158,9 @@ pub enum TurnServerSettingsError {
          default) or drop the list; refusing to ignore it silently"
     )]
     ClusterPeersWithDenylist,
+    /// A quota or lifetime option that cannot work.
+    #[error(transparent)]
+    Limits(#[from] crate::turn_limits::TurnLimitsError),
 }
 
 /// The realm and secret the built-in TURN server authenticates REST credentials against.
@@ -243,8 +246,9 @@ pub(crate) fn turn_credentials_for(
 }
 
 /// Everything about the TURN settings that can refuse the start: the realm and secret, and, when
-/// TURN is on, the peer mode (an unknown spelling, or the private-peer flag beside own-media). The
-/// peer mode means nothing without TURN, so it is not checked then.
+/// TURN is on, the peer mode (an unknown spelling, or the private-peer flag beside own-media) and
+/// the quotas and lifetime cap (a zero, a lifetime under the RFC default). Those mean nothing
+/// without TURN, so they are not checked then.
 pub(crate) fn turn_startup_settings(
     settings: &RunConfig,
 ) -> Result<Option<TurnCredentials>, TurnServerSettingsError> {
@@ -252,6 +256,7 @@ pub(crate) fn turn_startup_settings(
     if credentials.is_some() {
         let peers = turn_peers_for(settings)?;
         turn_cluster_peers_for(settings, peers)?;
+        turn_limits_for(settings)?;
     }
     Ok(credentials)
 }
@@ -386,6 +391,15 @@ pub(crate) fn turn_cluster_peers_for(
     )
 }
 
+/// The TURN quotas and lifetime cap of `settings`: flag, then config key, then environment.
+pub(crate) fn turn_limits_for(
+    settings: &RunConfig,
+) -> Result<crate::turn_limits::TurnLimits, TurnServerSettingsError> {
+    Ok(settings
+        .turn_limits
+        .resolve(&crate::turn_limits::process_environment)?)
+}
+
 /// The built-in TURN server's configuration for `settings`: the realm and secret, the advertised
 /// relay address, and the peer denylist.
 ///
@@ -401,7 +415,9 @@ pub(crate) fn turn_config(
     own_media: Arc<dyn OwnMediaEndpoints>,
 ) -> Result<TurnConfig, TurnServerSettingsError> {
     let peers = turn_peers_for(settings)?;
+    let limits = turn_limits_for(settings)?;
     let mut config = TurnConfig::new(realm, secret);
+    limits.apply(&mut config)?;
     config.own_media_endpoints = Some(own_media);
     config.relay_address = settings.turn_relay_ip;
     config.proxy_protocol_from = resolve_proxy_networks(

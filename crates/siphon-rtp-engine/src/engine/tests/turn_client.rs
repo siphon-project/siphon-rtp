@@ -25,6 +25,7 @@ async fn real_turn_server_granting(max_lifetime: u32) -> RealTurn {
     let datapath = UdpLoopbackDatapath::new();
     let mut config = TurnConfig::new(REALM, SECRET);
     config.max_lifetime = max_lifetime;
+    config.default_lifetime = config.default_lifetime.min(max_lifetime);
     // The peers in these tests live on loopback, which the secure default denies.
     config.denied_peers = PeerIpPolicy::permissive();
     let unix_now = std::time::SystemTime::now()

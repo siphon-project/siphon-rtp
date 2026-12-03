@@ -147,6 +147,17 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   now reports it closed too. `node_info`
   lists `data_channels`. A forwarding room's seat is unchanged.
 
+- **The built-in TURN server's quotas and lifetime cap are configurable.**
+  `--turn-max-allocations-per-credential` (default 16), `--turn-max-allocations` (node total) and
+  `--turn-max-allocations-per-client` (per source IP, canonical form) each refuse the next allocation
+  with 486 (RFC 8656 §7.2), counted `reason="quota"`; `--turn-max-lifetime` (default 3600, at least
+  the 600 s RFC default) and `--turn-max-bytes-per-allocation` complete the set. Each is a flag, a
+  `turn_max_*` config key and a `SIPHON_RTP_TURN_MAX_*` variable; zero or a lifetime under 600 refuses
+  the start. An allocation that would relay past the byte cap is now ended (it was only the one
+  datagram dropped before, leaving a dead allocation on its quota slot), counted
+  `reason="byte_cap"`. A Refresh signed with an expired REST credential was already refused with 401;
+  a test now pins that no allocation outlives its credential by more than one lifetime.
+
 - **Data channel host groundwork (`siphon-rtp-dtls`, no control or SDP change yet).** The DTLS
   handshake now tells a keyed association (`use_srtp` negotiated, RFC 5764 §4.1.2) from a keyless one
   (the peer sent no `use_srtp`, RFC 5764 §4.1.1): `DtlsSession::with_keying_policy(.., KeyingPolicy::Optional)`

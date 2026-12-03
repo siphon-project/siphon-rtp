@@ -56,16 +56,20 @@ pub enum RefusalReason {
     /// A connection from a trusted proxy that did not open with a valid PROXY protocol header
     /// (missing, malformed, truncated or late), closed before any TURN byte was read.
     ProxyProtocol,
+    /// An allocation ended because it would have relayed past the per-allocation byte cap
+    /// (`max_bytes_per_allocation`); the datagram that crossed it is dropped as well.
+    ByteCap,
 }
 
 impl RefusalReason {
     /// Every reason, in the order [`TurnMetricsSnapshot`] reports them.
-    pub const ALL: [RefusalReason; 5] = [
+    pub const ALL: [RefusalReason; 6] = [
         RefusalReason::Unauthorized,
         RefusalReason::StaleNonce,
         RefusalReason::Quota,
         RefusalReason::PeerDenied,
         RefusalReason::ProxyProtocol,
+        RefusalReason::ByteCap,
     ];
 
     /// The metric label value.
@@ -77,6 +81,7 @@ impl RefusalReason {
             RefusalReason::Quota => "quota",
             RefusalReason::PeerDenied => "peer_denied",
             RefusalReason::ProxyProtocol => "proxy_protocol",
+            RefusalReason::ByteCap => "byte_cap",
         }
     }
 
@@ -87,6 +92,7 @@ impl RefusalReason {
             RefusalReason::Quota => 2,
             RefusalReason::PeerDenied => 3,
             RefusalReason::ProxyProtocol => 4,
+            RefusalReason::ByteCap => 5,
         }
     }
 }
@@ -124,7 +130,7 @@ impl TransportProtocol {
 pub struct TurnMetrics {
     allocations: [AtomicU64; 3],
     relayed_bytes: [AtomicU64; 2],
-    refused: [AtomicU64; 5],
+    refused: [AtomicU64; 6],
     cluster_relayed_packets: [AtomicU64; 2],
 }
 
@@ -185,6 +191,7 @@ impl TurnMetrics {
                 read(&self.refused[2]),
                 read(&self.refused[3]),
                 read(&self.refused[4]),
+                read(&self.refused[5]),
             ],
             cluster_relayed_packets: [
                 read(&self.cluster_relayed_packets[0]),
@@ -199,7 +206,7 @@ impl TurnMetrics {
 pub struct TurnMetricsSnapshot {
     allocations: [u64; 3],
     relayed_bytes: [u64; 2],
-    refused: [u64; 5],
+    refused: [u64; 6],
     cluster_relayed_packets: [u64; 2],
 }
 
@@ -300,7 +307,8 @@ mod tests {
                 "stale_nonce",
                 "quota",
                 "peer_denied",
-                "proxy_protocol"
+                "proxy_protocol",
+                "byte_cap"
             ]
         );
         // Every index is distinct and in range, so no two labels share a counter.

@@ -622,3 +622,93 @@ async fn an_authenticated_allocate_replayed_on_another_connection_is_challenged_
     );
     assert_eq!(server.turn.allocation_count().await, 2);
 }
+
+// --- limits behind a proxy -------------------------------------------------------------------------
+
+/// Wait until the server holds `expected` allocations, or give up and report what it holds.
+async fn wait_for_allocations(server: &Server, expected: usize) -> usize {
+    for _ in 0..100 {
+        if server.turn.allocation_count().await == expected {
+            return expected;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    server.turn.allocation_count().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_one_connection_deletes_only_its_own_allocation_even_with_the_same_carried_address()
+{
+    // RFC 8656 §5: an allocation belongs to its 5-tuple. Two connections behind one proxy may carry
+    // the very same client address; the close of one must not take the other's allocation with it.
+    let server = tcp_server(&["127.0.0.0/8"]).await;
+    let mut closing = connect_with(&server, &V2_CLIENT_ONE).await;
+    let mut surviving = connect_with(&server, &V2_CLIENT_ONE).await;
+    for (stream, transaction) in [(&mut closing, 1), (&mut surviving, 2)] {
+        let response = allocate(stream, transaction).await;
+        assert_eq!(turn::class_of(response.message_type), turn::CLASS_SUCCESS);
+        assert_eq!(response.xor_mapped_address(), Some(client_one()));
+    }
+    assert_eq!(server.turn.allocation_count().await, 2);
+
+    drop(closing);
+    assert_eq!(
+        wait_for_allocations(&server, 1).await,
+        1,
+        "the closed connection's allocation is deleted"
+    );
+    // Give a wrongly keyed delete time to take the other one too, then check it is still served.
+    tokio::time::sleep(NEGATIVE).await;
+    assert_eq!(server.turn.allocation_count().await, 1);
+    let alive = request(&mut surviving, &binding_request()).await;
+    assert_eq!(alive.message_type, stun::BINDING_SUCCESS);
+
+    drop(surviving);
+    assert_eq!(wait_for_allocations(&server, 0).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_per_client_limit_counts_the_carried_address_and_not_the_proxy() {
+    // RFC 8656 §7.2: 486 Allocation Quota Reached. Behind one proxy every connection has the proxy's
+    // address; the limit must count the client address the allocation actually uses.
+    let mut limited = config(&["127.0.0.0/8"]);
+    limited.max_allocations_per_client = Some(1);
+    let server = tcp_server_with(limited).await;
+
+    let mut first = connect_with(&server, &V2_CLIENT_ONE).await;
+    let mut other = connect_with(&server, &V2_CLIENT_TWO).await;
+    for (stream, transaction) in [(&mut first, 1), (&mut other, 1)] {
+        let response = allocate(stream, transaction).await;
+        assert_eq!(
+            turn::class_of(response.message_type),
+            turn::CLASS_SUCCESS,
+            "a second browser behind the same proxy is not the same client"
+        );
+    }
+
+    // The same carried address again: over its limit.
+    let mut again = connect_with(&server, &V2_CLIENT_ONE).await;
+    let refused = allocate(&mut again, 2).await;
+    assert_eq!(
+        turn::error_code(&refused),
+        Some(turn::ERROR_ALLOCATION_QUOTA_REACHED)
+    );
+    assert_eq!(
+        server
+            .turn
+            .metrics()
+            .snapshot()
+            .refused(RefusalReason::Quota),
+        1
+    );
+    assert_eq!(server.turn.allocation_count().await, 2);
+
+    // Closing the first one's connection frees its slot for the same address.
+    drop(first);
+    assert_eq!(wait_for_allocations(&server, 1).await, 1);
+    let mut retry = connect_with(&server, &V2_CLIENT_ONE).await;
+    assert_eq!(
+        turn::class_of(allocate(&mut retry, 3).await.message_type),
+        turn::CLASS_SUCCESS
+    );
+}

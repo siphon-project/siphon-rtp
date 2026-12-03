@@ -8,7 +8,7 @@
 //! injected logical clock so the reaper is deterministic.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -42,6 +42,12 @@ pub(crate) enum Message {
         /// The relayed payload.
         data: Bytes,
     },
+    /// A stream (TCP/TLS) client connection ended. Its 5-tuple cannot recur, so the allocation it
+    /// held can never be used or refreshed again and is deleted now (RFC 8656 §5).
+    ConnectionClosed {
+        /// The closed connection's 5-tuple.
+        five_tuple: FiveTuple,
+    },
     /// Sweep expired allocations/permissions/channels against the logical clock.
     Tick,
     /// Reply with the current live-allocation count (observability + the leak-soak drain check).
@@ -58,6 +64,13 @@ pub(crate) enum Message {
 /// cannot address a mapped IPv6 destination.
 fn canonical(peer: SocketAddr) -> SocketAddr {
     SocketAddr::new(peer.ip().to_canonical(), peer.port())
+}
+
+/// The client's source IP address in canonical form, the key of the per-client quota: an
+/// IPv4-mapped IPv6 address counts as the IPv4 address it wraps, so one host has one count however
+/// the socket reports it. The port is not part of it: a client opens as many source ports as it likes.
+fn client_ip(five_tuple: &FiveTuple) -> IpAddr {
+    five_tuple.client.ip().to_canonical()
 }
 
 /// One channel binding (RFC 5766 §11): the peer it targets and when it expires.
@@ -98,6 +111,8 @@ pub struct AllocationManager<D> {
     allocations: IndexMap<FiveTuple, Allocation>,
     relay_index: HashMap<EndpointId, FiveTuple>,
     quota: HashMap<String, usize>,
+    /// Live allocations per client source IP (canonical form), for the per-client quota.
+    client_quota: HashMap<IpAddr, usize>,
     indication_counter: u64,
     fast_path: Box<dyn TurnFastPath>,
     metrics: Arc<TurnMetrics>,
@@ -124,6 +139,7 @@ impl<D: Datapath> AllocationManager<D> {
             allocations: IndexMap::new(),
             relay_index: HashMap::new(),
             quota: HashMap::new(),
+            client_quota: HashMap::new(),
             indication_counter: 0,
             fast_path,
             metrics: Arc::new(TurnMetrics::default()),
@@ -150,6 +166,11 @@ impl<D: Datapath> AllocationManager<D> {
                     peer,
                     data,
                 } => self.handle_relay_inbound(endpoint, peer, &data).await,
+                // The one removal path, as a Refresh with LIFETIME 0 takes: quota counters, relay
+                // endpoint, permissions, channels and the gauge all release together.
+                Message::ConnectionClosed { five_tuple } => {
+                    self.delete_allocation(&five_tuple).await;
+                }
                 Message::Tick => self.reap().await,
                 Message::Count(reply) => {
                     let _ = reply.send(self.allocations.len());
@@ -331,8 +352,9 @@ impl<D: Datapath> AllocationManager<D> {
             .await;
             return;
         }
-        // Per-credential allocation quota → 486 (docs/security-and-nat.md §11, R4).
-        if self.quota.get(&username).copied().unwrap_or(0) >= self.config.max_allocations_per_user {
+        // Allocation quotas → 486 Allocation Quota Reached (RFC 8656 §7.2; docs/security-and-nat.md
+        // §11, R4): per credential, per client source IP and on the node as a whole.
+        if self.over_allocation_quota(&username, &five_tuple) {
             self.metrics.refused(RefusalReason::Quota);
             tracing::info!(
                 client = %five_tuple.client,
@@ -418,6 +440,7 @@ impl<D: Datapath> AllocationManager<D> {
         self.relay_index.insert(relay.id, five_tuple);
         self.allocations.insert(five_tuple, allocation);
         *self.quota.entry(username).or_insert(0) += 1;
+        *self.client_quota.entry(client_ip(&five_tuple)).or_insert(0) += 1;
         self.metrics.allocation_opened(five_tuple.transport);
         tracing::info!(
             client = %five_tuple.client,
@@ -764,6 +787,7 @@ impl<D: Datapath> AllocationManager<D> {
         data: &[u8],
     ) {
         if !self.within_budget(five_tuple, data.len()) {
+            self.end_over_byte_cap(five_tuple).await;
             return;
         }
         if let Err(error) = self.datapath.send(relay_id, peer, data).await {
@@ -793,7 +817,7 @@ impl<D: Datapath> AllocationManager<D> {
             Channel(u16),
             Indication,
         }
-        let routed = {
+        let routed = 'route: {
             let Some(allocation) = self.allocations.get(&five_tuple) else {
                 return;
             };
@@ -808,8 +832,10 @@ impl<D: Datapath> AllocationManager<D> {
             let Some(route) = self.relay_peer_allowed(peer) else {
                 return;
             };
+            // Only a permitted peer's packet can spend the byte cap, so a stranger flooding the
+            // relay address cannot end the allocation.
             if !self.within_budget(&five_tuple, data.len()) {
-                return;
+                break 'route None;
             }
             let frame = match allocation.peer_to_channel.get(&peer) {
                 Some(&channel)
@@ -822,14 +848,17 @@ impl<D: Datapath> AllocationManager<D> {
                 }
                 _ => Frame::Indication,
             };
-            (
+            Some((
                 allocation.transport.clone(),
                 frame,
                 allocation.transport.is_stream(),
                 route,
-            )
+            ))
         };
-        let (transport, frame, pad, route) = routed;
+        let Some((transport, frame, pad, route)) = routed else {
+            self.end_over_byte_cap(&five_tuple).await;
+            return;
+        };
         let message = match frame {
             // ChannelData is padded to 4 bytes only on a stream (TCP/TLS) transport (RFC 5766 §11.5).
             Frame::Channel(channel) => turn::encode_channel_data(channel, data, pad),
@@ -1007,6 +1036,43 @@ impl<D: Datapath> AllocationManager<D> {
         }
     }
 
+    /// Whether one more allocation for `username`, from the client in `five_tuple`, would pass a
+    /// quota: the per-credential one, the per-client-IP one or the node total (RFC 8656 §7.2).
+    fn over_allocation_quota(&self, username: &str, five_tuple: &FiveTuple) -> bool {
+        let credential = self.quota.get(username).copied().unwrap_or(0);
+        if credential >= self.config.max_allocations_per_user {
+            return true;
+        }
+        if let Some(cap) = self.config.max_allocations_per_client {
+            if self
+                .client_quota
+                .get(&client_ip(five_tuple))
+                .copied()
+                .unwrap_or(0)
+                >= cap
+            {
+                return true;
+            }
+        }
+        self.config
+            .max_allocations
+            .is_some_and(|cap| self.allocations.len() >= cap)
+    }
+
+    /// End an allocation that would relay past the per-allocation byte cap: the datagram is dropped,
+    /// the allocation is freed through the one removal path, and the event is counted and logged.
+    /// RFC 8656 has no server-initiated termination message, so the client learns of it as a 437
+    /// Allocation Mismatch on its next request (§7.3).
+    async fn end_over_byte_cap(&mut self, five_tuple: &FiveTuple) {
+        self.metrics.refused(RefusalReason::ByteCap);
+        tracing::warn!(
+            client = %five_tuple.client,
+            cap = ?self.config.max_bytes_per_allocation,
+            "TURN allocation ended: it would relay past the per-allocation byte cap"
+        );
+        self.delete_allocation(five_tuple).await;
+    }
+
     /// Whether relaying `additional` bytes stays within the per-allocation bandwidth cap (R6).
     fn within_budget(&self, five_tuple: &FiveTuple, additional: usize) -> bool {
         match self.config.max_bytes_per_allocation {
@@ -1040,6 +1106,13 @@ impl<D: Datapath> AllocationManager<D> {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     self.quota.remove(&allocation.username);
+                }
+            }
+            let client = client_ip(five_tuple);
+            if let Some(count) = self.client_quota.get_mut(&client) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.client_quota.remove(&client);
                 }
             }
             tracing::debug!(client = %five_tuple.client, "TURN allocation freed");
@@ -1084,5 +1157,36 @@ impl<D: Datapath> AllocationManager<D> {
         for five_tuple in expired_allocations {
             self.delete_allocation(&five_tuple).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::client_ip;
+    use crate::{FiveTuple, TransportProtocol};
+
+    fn five_tuple(client: &str) -> FiveTuple {
+        FiveTuple {
+            client: client.parse().expect("client"),
+            server: "192.0.2.1:3478".parse().expect("server"),
+            transport: TransportProtocol::Udp,
+            connection: 0,
+        }
+    }
+
+    #[test]
+    fn the_client_quota_key_is_the_canonical_ip_without_the_port() {
+        assert_eq!(
+            client_ip(&five_tuple("198.51.100.7:40000")),
+            client_ip(&five_tuple("198.51.100.7:40001"))
+        );
+        assert_eq!(
+            client_ip(&five_tuple("[::ffff:198.51.100.7]:40000")),
+            client_ip(&five_tuple("198.51.100.7:40000"))
+        );
+        assert_ne!(
+            client_ip(&five_tuple("198.51.100.7:40000")),
+            client_ip(&five_tuple("198.51.100.8:40000"))
+        );
     }
 }

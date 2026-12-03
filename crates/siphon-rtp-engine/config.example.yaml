@@ -396,6 +396,34 @@ control: "127.0.0.1:8080"
 # reachable one, e.g. a NAT'd host (CLI: --turn-relay-ip). Defaults to the datapath-assigned address.
 # turn_relay_ip: "203.0.113.7"
 
+# Quotas and the lifetime cap of the TURN server. Each is a flag, a key and an environment variable;
+# the flag wins over the key, which wins over the variable, which wins over the default. A value of
+# 0 is a fatal startup error (leave the option out for no limit). A request over a quota is answered
+# 486 Allocation Quota Reached (RFC 8656 §7.2) and counted as
+# siphon_rtp_turn_refused_total{reason="quota"}.
+
+# Most allocations one credential (username) may hold (CLI: --turn-max-allocations-per-credential;
+# env SIPHON_RTP_TURN_MAX_ALLOCATIONS_PER_CREDENTIAL). Default 16.
+# turn_max_allocations_per_credential: 16
+
+# Most allocations on the whole node (CLI: --turn-max-allocations; env SIPHON_RTP_TURN_MAX_ALLOCATIONS).
+# Default: no cap beyond the relay port pool.
+# turn_max_allocations: 1000
+
+# Most allocations one client source IP address may hold, whatever its ports or credentials; clients
+# behind one NAT share it (CLI: --turn-max-allocations-per-client; env
+# SIPHON_RTP_TURN_MAX_ALLOCATIONS_PER_CLIENT). Default: no cap.
+# turn_max_allocations_per_client: 8
+
+# Longest lifetime in seconds an Allocate or Refresh is granted (CLI: --turn-max-lifetime; env
+# SIPHON_RTP_TURN_MAX_LIFETIME). At least 600, the RFC 8656 default lifetime. Default 3600.
+# turn_max_lifetime: 3600
+
+# Most payload bytes one allocation may relay, both directions together; the allocation that would
+# pass it is ended and counted as siphon_rtp_turn_refused_total{reason="byte_cap"} (CLI:
+# --turn-max-bytes-per-allocation; env SIPHON_RTP_TURN_MAX_BYTES_PER_ALLOCATION). Default: no cap.
+# turn_max_bytes_per_allocation: 1073741824
+
 # --- Lawful interception, ETSI TS 103 221-2 X3 content delivery ---------------------------------
 #
 # Provisions this node to deliver intercepted media straight from the media plane to a Mediation
