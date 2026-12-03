@@ -7,9 +7,8 @@
 //! `input_frame`, `signal_in` (always `st->input`) and `old_exc` (always `st->LPDmem.old_exc`) are
 //! read from the state.
 //!
-//! Branches that reach a function nobody has ported yet (channel-aware mode, SC-VBR, the FD-CNG
-//! first-SID adjustment) return
-//! `CodecError::Unsupported` naming it. [`unsupported_configuration`] refuses those frames before
+//! Branches that reach a function nobody has ported yet (SC-VBR, the FD-CNG first-SID adjustment)
+//! return `CodecError::Unsupported` naming it. [`unsupported_configuration`] refuses those frames before
 //! the state is touched (the checks look at the configuration the reference would act on); the
 //! call sites of the missing functions return the same error if a frame ever gets that far.
 
@@ -274,20 +273,16 @@ pub(crate) fn unported(function: &'static str) -> Result<(), CodecError> {
     Err(CodecError::Unsupported(function))
 }
 
-const NEEDS_MODE2: &str =
-    "pre_proc_fx with channel-aware mode needs the channel-aware configuration (coder_acelp_rf, BITS_ALLOC_*_config_rf)";
 const NEEDS_SET_PPP_MODE: &str =
     "pre_proc_fx with SC-VBR needs set_ppp_mode_fx (lib_enc/ppp_enc_fx.c), which is not ported";
 
 /// `Ok` when every branch `pre_proc_fx` can take for the configuration in `st` is ported; the
 /// error names the first missing reference function. Reads the state only.
 ///
-/// What it covers, by the configuration the reference tests: channel-aware mode and SC-VBR (`set_ppp_mode_fx`). The MODE1 switch to TCX20 (`SetModeIndex`,
+/// What it covers, by the configuration the reference tests: SC-VBR (`set_ppp_mode_fx`). The channel-aware
+/// mode is ported (its partial copy is encoded in `core_encode_openloop`). The MODE1 switch to TCX20 (`SetModeIndex`,
 /// `MDCT_selector`, `mdct_classifier_fx`, the forced TCX20 core) is ported.
 pub fn unsupported_configuration(st: &EncoderState) -> Result<(), CodecError> {
-    if st.opt_rf_on != 0 {
-        return Err(CodecError::Unsupported(NEEDS_MODE2));
-    }
     if st.opt_sc_vbr != 0 {
         return Err(CodecError::Unsupported(NEEDS_SET_PPP_MODE));
     }
@@ -368,13 +363,16 @@ mod tests {
     }
 
     #[test]
-    fn native_mode2_is_supported_and_channel_aware_mode_names_its_configuration() {
+    fn native_mode2_and_channel_aware_mode_are_supported() {
         let mut st = state();
         st.codec_mode = crate::evs::cnst::MODE2;
         assert!(unsupported_configuration(&st).is_ok());
         st.codec_mode = MODE1;
         st.opt_rf_on = 1;
-        assert!(message(unsupported_configuration(&st)).contains("channel-aware"));
+        st.rf_mode = 1;
+        // the partial copy is encoded (`core_encode_openloop`) and compared with the reference by
+        // the channel-aware sequences of `evs_enc_conformance` and `enc_evs_lockstep`
+        assert!(unsupported_configuration(&st).is_ok());
     }
 
     #[test]

@@ -224,6 +224,35 @@ const PHASE_F: [&str; 99] = [
     "stv48n2_dtx_128000_48kHz.COD",
 ];
 
+/// The phase "g" sequences (`-rf`: channel-aware mode at 13.2 kbit/s, WB and SWB, with and without
+/// DTX, the fixed `HI 3` configuration and the `rf_config.cfg` schedule).
+const PHASE_G: [&str; 24] = [
+    "stv16c_rfHI3_13200_16kHz.COD",
+    "stv16c_rfrf_config.cfg_13200_16kHz.COD",
+    "stv16c_dtx_rfHI3_13200_16kHz.COD",
+    "stv16c_dtx_rfrf_config.cfg_13200_16kHz.COD",
+    "stv16n1_rfHI3_13200_16kHz.COD",
+    "stv16n1_rfrf_config.cfg_13200_16kHz.COD",
+    "stv16n1_dtx_rfHI3_13200_16kHz.COD",
+    "stv16n1_dtx_rfrf_config.cfg_13200_16kHz.COD",
+    "stv16n2_rfHI3_13200_16kHz.COD",
+    "stv16n2_rfrf_config.cfg_13200_16kHz.COD",
+    "stv16n2_dtx_rfHI3_13200_16kHz.COD",
+    "stv16n2_dtx_rfrf_config.cfg_13200_16kHz.COD",
+    "stv32c_rfHI3_13200_32kHz.COD",
+    "stv32c_rfrf_config.cfg_13200_32kHz.COD",
+    "stv32c_dtx_rfHI3_13200_32kHz.COD",
+    "stv32c_dtx_rfrf_config.cfg_13200_32kHz.COD",
+    "stv32n1_rfHI3_13200_32kHz.COD",
+    "stv32n1_rfrf_config.cfg_13200_32kHz.COD",
+    "stv32n1_dtx_rfHI3_13200_32kHz.COD",
+    "stv32n1_dtx_rfrf_config.cfg_13200_32kHz.COD",
+    "stv32n2_rfHI3_13200_32kHz.COD",
+    "stv32n2_rfrf_config.cfg_13200_32kHz.COD",
+    "stv32n2_dtx_rfHI3_13200_32kHz.COD",
+    "stv32n2_dtx_rfrf_config.cfg_13200_32kHz.COD",
+];
+
 /// Run `case` for `frame_count` frames in lockstep; the first divergence, if any.
 fn lockstep_case(root: &std::path::Path, case: &EncCase, frame_count: usize) -> Option<String> {
     let run = lockstep::run(case, root, &END.to_string(), frame_count)?;
@@ -326,4 +355,9 @@ fn the_evs_encoder_state_follows_the_reference_frame_by_frame_with_full_band() {
 #[test]
 fn the_evs_encoder_state_follows_the_reference_frame_by_frame_with_dtx() {
     run_phase(&PHASE_F);
+}
+
+#[test]
+fn the_evs_encoder_state_follows_the_reference_frame_by_frame_with_channel_aware_mode() {
+    run_phase(&PHASE_G);
 }
