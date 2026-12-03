@@ -249,7 +249,7 @@ impl Session {
 
     /// The app calls the desk: the session re-offer, the far offer it becomes, the desk's answer.
     /// Returns the session answer and where the engine takes the desk's media.
-    async fn call_out(&self, call_id: &str, desk: SocketAddr) -> (String, SocketAddr) {
+    pub(super) async fn call_out(&self, call_id: &str, desk: SocketAddr) -> (String, SocketAddr) {
         let far_offer = ok_sdp_text(&self.phone_offer(call_id, "sendrecv").await);
         let engine_far = sdp::parse(&far_offer).expect("far offer").remote_rtp;
         let answered = self.desk_answer(call_id, desk).await;

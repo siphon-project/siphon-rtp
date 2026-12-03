@@ -405,16 +405,21 @@ fn a_seat_with_both_streams_off_is_still_sent_its_floor_and_audio_app_packets() 
 
 #[test]
 fn a_browser_seat_with_both_streams_off_is_still_sent_floor_on_its_data_channel() {
-    use crate::floor_channel::{floor_channel, ChannelDriver, FloorScope, FloorSink};
+    use crate::floor_channel::{
+        floor_channel, ChannelConfig, ChannelDriver, FloorScope, FloorSink,
+    };
     use siphon_rtp_dtls::DtlsRole;
     let mut room = room_of(2);
-    let (handle, plan) = floor_channel(FloorSink {
-        scope: FloorScope::Room("group-1".into()),
-        tag: "seat-2".into(),
-        events: None,
-        label: "mcptt-floor".into(),
-        data_events: None,
-    });
+    let (handle, plan) = floor_channel(
+        FloorSink {
+            scope: FloorScope::Room("group-1".into()),
+            tag: "seat-2".into(),
+            events: None,
+            label: "mcptt-floor".into(),
+            data_events: None,
+        },
+        ChannelConfig::default(),
+    );
     let driver = ChannelDriver::new(DtlsRole::Server, plan);
     let writer = driver.writer().unwrap();
     handle.open_for_test();

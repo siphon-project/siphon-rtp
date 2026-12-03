@@ -41,6 +41,25 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Added
 
+- **Per-leg data channel limits are configuration, and are advertised.** `data_channel_max_message_size`
+  (default 65536, 1024 to 16 MiB), `data_channel_max_messages_per_second` (10000) and
+  `data_channel_burst` (2000) are config keys, `--data-channel-*` flags and `SIPHON_RTP_DATA_CHANNEL_*`
+  variables (flag or key, then variable, then default); zero or out of range refuses the start. The
+  message size is the `a=max-message-size` of every data channel SDP the engine writes (RFC 8841 §6.1),
+  where it was the constant 65536. `siphon_rtp_data_channel_closed_total{reason}`,
+  `siphon_rtp_data_channel_messages_total{direction}` and `siphon_rtp_data_channel_bytes_total{direction}`
+  count what the channels do.
+- **A data channel association whose peer is gone ends, with `association_lost` on every channel.** The
+  SCTP stack sends no heartbeats, so the engine uses the transport's signals: the peer's DTLS
+  `close_notify`, a fatal alert or an unreadable record (RFC 5246 §7.2.1, RFC 6347 §4.1), and, on an
+  ICE-lite leg, no consent check from the validated source for `data_channel_liveness_timeout_secs`
+  (default 30, RFC 7675 §5.1; the `--ice-full` agent applies it to its selected pair). Each channel is
+  reported `data_channel_closed` once, a phone call on the association ends (`association_lost`,
+  `media_timeout`), and the data-only call ends with a `media_timeout` and frees its port and DTLS
+  association. `Datapath::ice_consent_tick` is new (default `None`); the XDP backend does not count
+  consent yet. `DtlsSession` reports the peer's `close_notify` (`DtlsEvent::PeerClosed`) and can send
+  its own (`DtlsSession::close`).
+
 - **A phone call on a data-only association: `association` on `offer` and `answer`.** The WebRTC side
   of a phone call rides the transport of the app's data-only call (RFC 8841): its audio is a bundled
   `m=audio` added to that session by re-offer (RFC 8843), keyed from the association's first

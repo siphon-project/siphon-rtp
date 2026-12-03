@@ -166,6 +166,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 lite: self.advertises_lite(),
                 fingerprint: &fingerprint,
                 data_channel,
+                max_message_size: self.data_channel_settings.limits.max_message_size,
                 video,
             },
         );
@@ -213,13 +214,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     ) -> Result<(), String> {
         let forward = self.conference.forward();
         if answered.data_channel {
-            let (handle, plan) = floor_channel(FloorSink {
-                scope: FloorScope::Room(room_id.to_string()),
-                tag: from_tag.to_string(),
-                events: self.app_event_queue(client),
-                label: floor_label,
-                data_events: None,
-            });
+            let (handle, plan) = floor_channel(
+                FloorSink {
+                    scope: FloorScope::Room(room_id.to_string()),
+                    tag: from_tag.to_string(),
+                    events: self.app_event_queue(client),
+                    label: floor_label,
+                    data_events: None,
+                },
+                self.channel_config(),
+            );
             self.dtls_bridge().attach_floor_channel(endpoint.id, plan);
             if !forward.attach_floor_channel(room_id, from_tag, handle) {
                 tracing::warn!(room_id, tag = %from_tag, "floor data channel for a seat that already left");

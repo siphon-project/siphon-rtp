@@ -504,6 +504,18 @@ mod tests {
 
 // ---- RFC 8445 full agent -----------------------------------------------------------------------
 
+/// Whether `datagram` is a STUN Binding success response (RFC 8489 §5: the message type is the first
+/// two octets). The agent's own answer to an accepted check is one, which is how the supervisor
+/// tells an accepted consent check from one the agent refused.
+#[must_use]
+pub fn is_binding_success(datagram: &[u8]) -> bool {
+    // RFC 8489 §5: a 20-octet header whose message type is the first two octets and whose magic
+    // cookie follows the length. Read in place: the agent built this datagram itself.
+    datagram.len() >= 20
+        && u16::from_be_bytes([datagram[0], datagram[1]]) == siphon_rtp_stun::BINDING_SUCCESS
+        && datagram[4..8] == [0x21, 0x12, 0xA4, 0x42]
+}
+
 /// What [`AgentSupervisor::poll`] asks the engine to do for one endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentOutcome {
@@ -611,6 +623,10 @@ struct AgentEntry {
     /// The TURN server this endpoint relays through, when it gathered a relayed candidate. Traffic
     /// from this address is the allocation's, not a peer's.
     turn_server: Option<SocketAddr>,
+    /// When the peer last proved it still wanted the selected pair: the selection itself, then each
+    /// valid Binding request it sends on that pair (its RFC 7675 §5.1 consent check, which the agent
+    /// answers). `None` until a pair is selected.
+    last_consent_ms: Option<u64>,
 }
 
 /// The per-engine registry of full ICE agents, one per ICE-enabled endpoint.
@@ -709,6 +725,7 @@ impl AgentSupervisor {
                 announced: false,
                 session,
                 turn_server,
+                last_consent_ms: None,
             },
         );
         let Some((_, early)) = self.early.remove(&endpoint) else {
@@ -910,9 +927,50 @@ impl AgentSupervisor {
                 .agent
                 .on_datagram(local, event.source, &event.datagram, now_ms);
             let endpoint = event.endpoint;
+            // RFC 7675 §5.1: a valid check from the selected remote, answered, is the peer's consent.
+            // A check from any other source, or one the agent did not accept, is not.
+            let consent = entry
+                .agent
+                .selected_pair()
+                .is_some_and(|(_, remote)| remote == event.source)
+                && actions.iter().any(|action| {
+                    matches!(
+                        action,
+                        AgentAction::Send { to, datagram, .. } if *to == event.source
+                            && is_binding_success(datagram)
+                    )
+                });
             Self::translate(&mut entry, endpoint, actions, &mut outcomes);
+            if consent {
+                entry.last_consent_ms = Some(now_ms);
+            }
+            Self::note_selection(&mut entry, now_ms);
         }
         outcomes
+    }
+
+    /// Start the consent clock the first time `entry` is seen with a pair selected.
+    fn note_selection(entry: &mut AgentEntry, now_ms: u64) {
+        if entry.announced && entry.last_consent_ms.is_none() {
+            entry.last_consent_ms = Some(now_ms);
+        }
+    }
+
+    /// The endpoints whose selected pair has had no consent from the peer for `timeout_ms` as of
+    /// `now_ms` (RFC 7675 §5.1: 30 s). Idle for an agent with no pair selected: a checklist that
+    /// never succeeds is reported as [`AgentOutcome::Failed`] instead. Says nothing about whether a
+    /// peer is *expected* to send consent (a SIP endpoint that never does is silent from the start),
+    /// so the caller keeps to the calls it judges this way.
+    pub fn consent_expired(&self, now_ms: u64, timeout_ms: u64) -> Vec<EndpointId> {
+        self.agents
+            .iter()
+            .filter(|entry| {
+                entry
+                    .last_consent_ms
+                    .is_some_and(|last| now_ms.saturating_sub(last) >= timeout_ms)
+            })
+            .map(|entry| *entry.key())
+            .collect()
     }
 
     /// An event on an endpoint with no agent: answer it when the endpoint is armed for early checks
@@ -1020,6 +1078,7 @@ impl AgentSupervisor {
             let entry = entry.value_mut();
             let actions = entry.agent.poll(now_ms);
             Self::translate(entry, endpoint, actions, &mut outcomes);
+            Self::note_selection(entry, now_ms);
         }
         outcomes
     }

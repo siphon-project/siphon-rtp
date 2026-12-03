@@ -244,6 +244,23 @@ one that declines the audio ends the call with `association-audio-rejected`. To 
 server, `offer` again with the desk's SDP `a=inactive`, give the app's answer to `answer`, then
 `delete` the phone call.
 
+### Limits, and when the peer goes away
+
+Every data channel leg runs under the limits in [Limits and
+counters](../control/json.md#limits-and-counters): the largest message (`data_channel_max_message_size`,
+default 64 KiB, advertised as `a=max-message-size` in every SDP the engine writes for the leg, RFC 8841
+section 6.1), the message rate and the burst. A message over the size closes its channel with
+`too_large`, a flood with `rate`; `siphon_rtp_data_channel_closed_total{reason}` counts them.
+
+The association has no heartbeat of its own, so the engine watches the transport. When the app's DTLS
+association closes or fails, or its browser stops sending ICE consent checks (a browser sends one about
+every 5 s, RFC 7675 section 5.1) for `data_channel_liveness_timeout_secs` (30 s), every channel is
+reported `data_channel_closed` with `association_lost`, a phone call on the association ends, and the
+data-only call ends with a `media_timeout`. A tab that was merely backgrounded keeps sending checks and
+is not affected; a closed laptop or a dead network is noticed within the timeout. After a
+`media_timeout` the app re-offers with `answer_local`. The detection bounds, per transport, are in
+[Liveness](../control/json.md#liveness-association_lost).
+
 ## ICE: what ICE-lite means here
 
 If the peer's SDP carries ICE (`a=ice-ufrag`), the engine mints fresh short-term

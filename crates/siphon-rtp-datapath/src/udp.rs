@@ -42,6 +42,7 @@ const FIRST_TICK: u64 = 1;
 
 mod epoll;
 mod ice;
+use ice::handle_stun;
 mod reactor;
 mod route;
 
@@ -55,6 +56,9 @@ struct StatsAtomic {
     packets_dropped: AtomicU64,
     /// Logical-clock tick of the last accepted packet (`0` = none), for the media-timeout sweep.
     last_seen: AtomicU64,
+    /// Logical-clock tick of the last Binding request that passed MESSAGE-INTEGRITY **and** came from
+    /// the endpoint's ICE-validated source (`0` = none), the peer's RFC 7675 §5.1 consent check.
+    last_consent: AtomicU64,
     /// Cumulative RFC 3550 §A.1-style forward-gap loss estimate on this endpoint's **ingress** — the
     /// number of missed inbound RTP media sequence numbers, so a plain relay leg reports network loss
     /// to the CDR. Summable; only ever bumped from the single receive task.
@@ -78,6 +82,7 @@ impl Default for StatsAtomic {
             bytes_out: AtomicU64::new(0),
             packets_dropped: AtomicU64::new(0),
             last_seen: AtomicU64::new(0),
+            last_consent: AtomicU64::new(0),
             packets_lost: AtomicU64::new(0),
             // No RTP sequence observed yet — the loss estimate establishes its baseline on the first
             // accepted media packet, not on a spurious 0 -> first-seq gap.
@@ -992,59 +997,6 @@ fn is_rtcp(payload: &[u8]) -> bool {
         && matches!(payload.get(1), Some(&byte1) if (64..=95).contains(&(byte1 & 0x7F)))
 }
 
-/// Answer a STUN connectivity check on an ICE-enabled endpoint: validate the request against our
-/// local credentials, adopt the validated source as the media path, and reply with a Binding
-/// success response (RFC 8445 §7.3 / RFC 5389). Invalid checks are dropped silently.
-fn handle_stun(
-    socket: &UdpSocket,
-    endpoint: EndpointId,
-    source: SocketAddr,
-    datagram: &[u8],
-    (ice, generation): (&IceConfig, u64),
-    inner: &Inner,
-    stats: &StatsAtomic,
-) {
-    // The USERNAME must address us (our ufrag first) and MESSAGE-INTEGRITY must verify with our
-    // local password — a challenge an off-path attacker cannot forge without the SDP it never saw.
-    // Shared with the XDP backend so the two datapaths cannot drift on what authenticates a check.
-    let (response, nomination) = match crate::respond_to_stun_check(datagram, ice, source) {
-        crate::StunCheckOutcome::Respond {
-            response,
-            nomination,
-        } => (response, nomination),
-        crate::StunCheckOutcome::Drop => {
-            stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-    };
-    // Valid check: answered (RFC 8445 §7.3), but a lite agent selects a pair only on a USE-CANDIDATE
-    // check (§7.3.1.5 / §6.1.3.2), and among several nominations the highest PRIORITY wins (§8.1.1) —
-    // so a browser checking from every interface moves the path only for the pair it nominates, and a
-    // lower-priority later nomination never moves an established one.
-    if let Some(priority) = nomination {
-        inner.commit_nomination(endpoint, source, priority, generation);
-    }
-    // The check also counts as activity so the media-timeout sweep treats the path as alive.
-    stats
-        .last_seen
-        .store(inner.clock.load(Ordering::Relaxed), Ordering::Relaxed);
-    // The answer to a check that arrived through the allocation goes back through it.
-    let egress = match inner.turn_relay.get(&endpoint) {
-        Some(relay) => relay_egress(&relay, source, &response),
-        None => RelayEgress::Direct,
-    };
-    // Shed on a full send buffer, like media: the peer retransmits an unanswered check.
-    match emit_now(socket, egress, source, &response) {
-        Ok(sent) => {
-            stats.packets_out.fetch_add(1, Ordering::Relaxed);
-            stats.bytes_out.fetch_add(sent as u64, Ordering::Relaxed);
-        }
-        Err(error) => {
-            tracing::debug!(?endpoint, %error, "failed to send STUN response");
-        }
-    }
-}
-
 impl Inner {
     /// Everything a datagram that arrived on `endpoint` goes through after the socket read: the
     /// RFC 8656 de-encapsulation of anything the TURN server relayed, the full-agent STUN seam,
@@ -1290,6 +1242,14 @@ impl Datapath for UdpLoopbackDatapath {
             .endpoints
             .get(&endpoint)
             .map(|entry| entry.stats.last_seen.load(Ordering::Relaxed))
+    }
+
+    fn ice_consent_tick(&self, endpoint: EndpointId) -> Option<u64> {
+        let entry = self.inner.endpoints.get(&endpoint)?;
+        self.inner
+            .ice
+            .contains_key(&endpoint)
+            .then(|| entry.stats.last_consent.load(Ordering::Relaxed))
     }
 
     fn note_dropped(&self, endpoint: EndpointId) {
@@ -3855,6 +3815,205 @@ mod tests {
             datapath.ice_validated_source(leg.id),
             Some(peer_addr),
             "the validated check's source is the selected path"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_the_validated_peers_checks_refresh_ice_consent() {
+        // RFC 7675 §5.1: the peer's periodic Binding requests are its consent. Only a check that
+        // passed MESSAGE-INTEGRITY **and** comes from the source ICE validated counts; a stranger's
+        // check, even one carrying the right credentials, must not keep a dead path looking alive.
+        let datapath = UdpLoopbackDatapath::new();
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        assert_eq!(
+            datapath.ice_consent_tick(EndpointId(9_999)),
+            None,
+            "unknown endpoint"
+        );
+        assert_eq!(
+            datapath.ice_consent_tick(leg.id),
+            None,
+            "an endpoint without ICE credentials has no consent to track"
+        );
+        datapath.set_ice(
+            leg.id,
+            Some(IceConfig {
+                local_ufrag: "ENG".into(),
+                local_pwd: "engpass".into(),
+            }),
+        );
+        assert_eq!(
+            datapath.ice_consent_tick(leg.id),
+            Some(0),
+            "nothing validated yet"
+        );
+
+        let (peer, peer_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (stranger, _) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+
+        // A valid check before any source is validated is answered, and is not consent.
+        peer.send_to(&plain_check(&[1u8; 12], NOMINATED_PRIORITY), leg.local_addr)
+            .await
+            .expect("send plain check");
+        let _ = recv(&peer).await;
+        assert_eq!(datapath.ice_validated_source(leg.id), None);
+        assert_eq!(
+            datapath.ice_consent_tick(leg.id),
+            Some(0),
+            "a check before validation is not consent from a validated peer"
+        );
+
+        // The nominating check validates the peer, and counts as consent at its tick.
+        datapath.advance_clock(3);
+        peer.send_to(
+            &nominating_check(&[2u8; 12], NOMINATED_PRIORITY),
+            leg.local_addr,
+        )
+        .await
+        .expect("send nominating check");
+        let _ = recv(&peer).await;
+        assert_eq!(datapath.ice_validated_source(leg.id), Some(peer_addr));
+        assert_eq!(datapath.ice_consent_tick(leg.id), Some(FIRST_TICK + 3));
+
+        // A stranger with the credentials is answered (it is a valid check) but is not the peer.
+        datapath.advance_clock(10);
+        stranger
+            .send_to(&plain_check(&[3u8; 12], NOMINATED_PRIORITY), leg.local_addr)
+            .await
+            .expect("send stranger check");
+        let _ = recv(&stranger).await;
+        assert_eq!(
+            datapath.ice_consent_tick(leg.id),
+            Some(FIRST_TICK + 3),
+            "a stranger's check must not refresh the peer's consent"
+        );
+
+        // A forged check from the peer's own address fails MESSAGE-INTEGRITY and is no consent.
+        let forged = stun::binding_request(&[4u8; 12], "ENG:remote", b"WRONG");
+        peer.send_to(&forged, leg.local_addr)
+            .await
+            .expect("send forged");
+        let mut scratch = [0u8; MAX_DATAGRAM];
+        assert!(
+            timeout(NEGATIVE, peer.recv_from(&mut scratch))
+                .await
+                .is_err(),
+            "the forged check is dropped"
+        );
+        assert_eq!(datapath.ice_consent_tick(leg.id), Some(FIRST_TICK + 3));
+
+        // The peer's next consent check refreshes it at the current tick.
+        peer.send_to(&plain_check(&[5u8; 12], NOMINATED_PRIORITY), leg.local_addr)
+            .await
+            .expect("send consent check");
+        let _ = recv(&peer).await;
+        assert_eq!(datapath.ice_consent_tick(leg.id), Some(FIRST_TICK + 13));
+    }
+
+    /// RFC 8445 §9.1.1.1 / RFC 7675 §5.1: consent belongs to an ICE session. A restart with new
+    /// credentials gives the peer a fresh window, so a stamp 29 s old does not carry into the new
+    /// session and get the call reaped before the new session has validated anything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ice_restart_rebases_consent_to_the_restart() {
+        let datapath = UdpLoopbackDatapath::new();
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        datapath.set_ice(
+            leg.id,
+            Some(IceConfig {
+                local_ufrag: "ENG".into(),
+                local_pwd: "engpass".into(),
+            }),
+        );
+        let (peer, _) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        peer.send_to(
+            &nominating_check(&[1u8; 12], NOMINATED_PRIORITY),
+            leg.local_addr,
+        )
+        .await
+        .expect("send");
+        let _ = recv(&peer).await;
+        assert_eq!(datapath.ice_consent_tick(leg.id), Some(FIRST_TICK));
+        datapath.advance_clock(29);
+        datapath.set_ice(
+            leg.id,
+            Some(IceConfig {
+                local_ufrag: "ENG2".into(),
+                local_pwd: "engpass2".into(),
+            }),
+        );
+        assert_eq!(
+            datapath.ice_consent_tick(leg.id),
+            Some(FIRST_TICK + 29),
+            "the new session starts its own window at the restart"
+        );
+        // An endpoint that never validated a source has no window to rebase.
+        let idle = datapath.alloc_endpoint().await.expect("alloc");
+        datapath.set_ice(
+            idle.id,
+            Some(IceConfig {
+                local_ufrag: "IDLE".into(),
+                local_pwd: "idlepass".into(),
+            }),
+        );
+        datapath.set_ice(
+            idle.id,
+            Some(IceConfig {
+                local_ufrag: "IDLE2".into(),
+                local_pwd: "idlepass2".into(),
+            }),
+        );
+        assert_eq!(datapath.ice_consent_tick(idle.id), Some(0));
+    }
+
+    /// A check that was validated against the credentials of the session before a restart, and
+    /// handled after it, is not consent in the new session (the same generation test a nomination
+    /// makes, RFC 8445 §9.1.1.1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_in_flight_under_the_old_session_is_not_consent_after_a_restart() {
+        let datapath = UdpLoopbackDatapath::new();
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        let old = IceConfig {
+            local_ufrag: "ENG".into(),
+            local_pwd: "engpass".into(),
+        };
+        datapath.set_ice(leg.id, Some(old.clone()));
+        let (peer, peer_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        peer.send_to(
+            &nominating_check(&[1u8; 12], NOMINATED_PRIORITY),
+            leg.local_addr,
+        )
+        .await
+        .expect("send");
+        let _ = recv(&peer).await;
+        // The receive task read the generation and the credentials, then the restart landed.
+        let old_generation = datapath.inner.session_generation(leg.id);
+        datapath.advance_clock(10);
+        datapath.set_ice(
+            leg.id,
+            Some(IceConfig {
+                local_ufrag: "ENG2".into(),
+                local_pwd: "engpass2".into(),
+            }),
+        );
+        let rebased = datapath.ice_consent_tick(leg.id);
+        assert_eq!(rebased, Some(FIRST_TICK + 10));
+        datapath.advance_clock(10);
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("socket");
+        let entry = datapath.inner.endpoints.get(&leg.id).expect("endpoint");
+        super::ice::handle_stun(
+            &socket,
+            leg.id,
+            peer_addr,
+            &plain_check(&[2u8; 12], NOMINATED_PRIORITY),
+            (&old, old_generation),
+            &datapath.inner,
+            &entry.stats,
+        );
+        drop(entry);
+        assert_eq!(
+            datapath.ice_consent_tick(leg.id),
+            rebased,
+            "a check of the previous session must not stamp the new one"
         );
     }
 

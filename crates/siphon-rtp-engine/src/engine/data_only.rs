@@ -37,10 +37,6 @@ use super::{error_result, ok_sdp, ClientId, Engine, LegBind, PipelineKind};
 /// The stable token a data-only SDP is refused with by every verb that relays or mixes audio.
 pub(super) const NOT_RELAYABLE: &str = "data-only-offer-not-relayable";
 
-/// The `max-message-size` the engine advertises (RFC 8841 §6): the limit its SCTP stack enforces on
-/// every leg ([`siphon_rtp_dtls::DataChannelLimits`]).
-pub(super) const MAX_MESSAGE_SIZE: usize = siphon_rtp_dtls::MAX_MESSAGE_SIZE;
-
 /// The refusal of a profile asking a data-only call for something it has no media for.
 pub(super) fn profile_refusal(verb: &str, profile: &ProfileFlags) -> Option<CmdResult> {
     let unsupported = if profile.ws_uri.is_some() {
@@ -88,7 +84,7 @@ pub(super) fn peer_sctp(offer: &sdp::DataOnlyOffer) -> Result<siphon_rtp_dtls::P
     Ok(siphon_rtp_dtls::PeerSctp {
         port,
         max_message_size: match offer.max_message_size {
-            None => Some(siphon_rtp_dtls::MAX_MESSAGE_SIZE),
+            None => Some(siphon_rtp_dtls::PEER_DEFAULT_MAX_MESSAGE_SIZE),
             Some(0) => None,
             Some(size) => Some(size as usize),
         },
@@ -389,7 +385,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             fingerprint: &fingerprint,
             setup: spec.setup,
             tls_id: spec.tls_id,
-            max_message_size: MAX_MESSAGE_SIZE,
+            // RFC 8841 §6.1: what the leg's SCTP stack enforces, the configured limit.
+            max_message_size: self.data_channel_settings.limits.max_message_size,
         }))
     }
 

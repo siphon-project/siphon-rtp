@@ -291,13 +291,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .then(|| sdp::parse_data_channel(offer))
             .flatten();
         if data_channel.is_some() {
-            let (handle, plan) = floor_channel(FloorSink {
-                scope: FloorScope::Room(room_id.to_string()),
-                tag: from_tag.clone(),
-                events: self.app_event_queue(client),
-                label: crate::floor_channel::channel_label(profile),
-                data_events: None,
-            });
+            let (handle, plan) = floor_channel(
+                FloorSink {
+                    scope: FloorScope::Room(room_id.to_string()),
+                    tag: from_tag.clone(),
+                    events: self.app_event_queue(client),
+                    label: crate::floor_channel::channel_label(profile),
+                    data_events: None,
+                },
+                self.channel_config(),
+            );
             self.dtls_bridge().attach_floor_channel(endpoint.id, plan);
             if !forward.attach_floor_channel(room_id, &from_tag, handle) {
                 tracing::warn!(room_id, tag = %from_tag, "floor data channel for a seat that already left");
@@ -344,7 +347,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 };
                 // RFC 8841: the data channel section is answered on the audio's transport (BUNDLE).
                 let anchored = if data_channel.is_some() {
-                    sdp::anchor_data_channel(&anchored)
+                    sdp::anchor_data_channel(
+                        &anchored,
+                        self.data_channel_settings.limits.max_message_size,
+                    )
                 } else {
                     anchored
                 };

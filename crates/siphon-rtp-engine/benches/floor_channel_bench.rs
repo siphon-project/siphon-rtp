@@ -20,8 +20,8 @@ use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use siphon_rtp_dtls::{DataChannelEvent, DataChannelHost, DtlsRole};
 use siphon_rtp_engine::app_events::AppEventQueue;
 use siphon_rtp_engine::floor_channel::{
-    floor_channel, submit_floor_message, ChannelDriver, FloorChannelHandle, FloorScope, FloorSink,
-    FLOOR_CHANNEL_LABEL,
+    floor_channel, submit_floor_message, ChannelConfig, ChannelDriver, FloorChannelHandle,
+    FloorScope, FloorSink, FLOOR_CHANNEL_LABEL,
 };
 use siphon_rtp_engine::metrics::Metrics;
 
@@ -71,13 +71,16 @@ struct Rig {
 
 fn rig() -> Rig {
     let events = AppEventQueue::new(4096, Arc::new(Metrics::new()));
-    let (handle, plan) = floor_channel(FloorSink {
-        scope: FloorScope::Room("bench".into()),
-        tag: "seat".into(),
-        events: Some(events.clone()),
-        label: FLOOR_CHANNEL_LABEL.into(),
-        data_events: None,
-    });
+    let (handle, plan) = floor_channel(
+        FloorSink {
+            scope: FloorScope::Room("bench".into()),
+            tag: "seat".into(),
+            events: Some(events.clone()),
+            label: FLOOR_CHANNEL_LABEL.into(),
+            data_events: None,
+        },
+        ChannelConfig::default(),
+    );
     let mut driver = ChannelDriver::new(DtlsRole::Server, plan);
     let mut browser = DataChannelHost::new(DtlsRole::Client);
     browser.start(Instant::now()).unwrap();
