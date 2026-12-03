@@ -236,6 +236,14 @@ which a controller can relay to the app verbatim: it has to restart ICE and DTLS
 refusals (`association-not-found`, `association-busy`, ...) and the mid-session rules are in
 [A phone call on a data-only association](../control/json.md#a-phone-call-on-a-data-only-association).
 
+To ring the app instead, hand the desk's offer to `offer` with `"side": "far"`: the result is the
+session re-offer for the app (its data channel unchanged plus a bundled audio line, which recycles the
+line an earlier call freed), the app's answer goes to `answer` with the same `association`, and the
+result is the answer for the desk. An app that answers with new ICE credentials keeps its association;
+one that declines the audio ends the call with `association-audio-rejected`. To hang up from the
+server, `offer` again with the desk's SDP `a=inactive`, give the app's answer to `answer`, then
+`delete` the phone call.
+
 ## ICE: what ICE-lite means here
 
 If the peer's SDP carries ICE (`a=ice-ufrag`), the engine mints fresh short-term

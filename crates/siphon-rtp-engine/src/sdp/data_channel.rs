@@ -22,9 +22,10 @@ use super::{rewrite_media_line, CRLF};
 mod association;
 mod data_only;
 pub use association::{
-    answered_audio_section, application_section, declined_audio_section, inactive_audio_section,
-    retransport_audio, session_answer, split_session_offer, SectionKind, SessionAnswer,
-    SessionLayout, SessionOffer, SessionSection, SplitError,
+    answered_audio_section, application_section, application_with_setup, declined_audio_section,
+    fresh_audio_mid, inactive_audio_section, retransport_audio, session_answer,
+    split_session_offer, with_direction, SectionKind, SessionAnswer, SessionLayout, SessionOffer,
+    SessionSection, SplitError,
 };
 pub use data_only::{
     data_only_description, is_data_only, parse_data_only, DataOnlyDescription, DataOnlyOffer,

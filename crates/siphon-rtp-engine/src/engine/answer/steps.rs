@@ -126,6 +126,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             near_dtls.is_some(),
         );
         refuse_unmuxed_dtls_answer(resolved, info)?;
+        // A call on a data-only association runs its media in an actor, never in a crypto bridge
+        // (below): the kind an answer resolves to is compared with the live one as that actor's.
+        let riding = self.associations.by_phone.contains_key(call_id);
+        let resolved = if riding {
+            on_association(resolved)
+        } else {
+            resolved
+        };
         // Ahead of everything this answer would change: the reversed exchange refused already, before
         // it wrote A's answer (`refuse_reversed_switch`).
         if !reversed {
@@ -183,12 +191,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // A call whose near leg rides a data-only association runs its media in an actor: the
         // association's media is handed to one owner, which holds the key (`super::association`),
         // and a crypto bridge would register an association of its own on the shared endpoint.
-        let pipeline = if self.associations.by_phone.contains_key(call_id) {
-            match pipeline {
-                PipelineKind::DtlsOfferer => PipelineKind::DtlsOffererMedia,
-                PipelineKind::DtlsOffererTranscrypt => PipelineKind::DtlsOffererTranscryptMedia,
-                other => other,
-            }
+        let pipeline = if riding {
+            on_association(pipeline)
         } else {
             pipeline
         };
@@ -202,6 +206,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             (reversed, profile, self.engine_fingerprint()),
         )?;
         Ok((pipeline, settled))
+    }
+}
+
+/// The pipeline kind a call on a data-only association runs for `kind`: the association's media is
+/// handed to one owner, which holds the key (`super::association`), and a crypto bridge would
+/// register an association of its own on the shared endpoint, so every DTLS kind that could be a
+/// bridge is its media-actor twin.
+fn on_association(kind: PipelineKind) -> PipelineKind {
+    match kind {
+        PipelineKind::DtlsOfferer => PipelineKind::DtlsOffererMedia,
+        PipelineKind::DtlsOffererTranscrypt => PipelineKind::DtlsOffererTranscryptMedia,
+        PipelineKind::Dtls => PipelineKind::DtlsMedia,
+        PipelineKind::DtlsTranscrypt => PipelineKind::DtlsTranscryptMedia,
+        other => other,
     }
 }
 

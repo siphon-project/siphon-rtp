@@ -2077,12 +2077,22 @@ accepts:
   admits only the pair a connectivity check validated (§4 layer 4), and the actor's own gate narrows
   to the selected pair (RFC 8445 §12.1.1, §8.1.1) as the association follows a restart and a later
   nomination (`follow_association_ice`). Without ICE the gate is the exact signalled address, drawn by
-  `AnswerWiring::near_gate` and **never** by the answer's profile: `symmetric` and `subnet-source` on
+  `AnswerWiring::near_gate` (the app offered) or `AnswerWiring::far_gate` (the app is rung, `side:
+  far`) and **never** by the answer's profile: `symmetric` and `subnet-source` on
   the phone call are about the far party (they widen its leg, which owns its endpoint), and applying
   them to the borrowed leg would let a stranger holding SRTP latch the app's call before the app sent
   a packet. A regression test pins it: a valid-SRTP datagram from another host is relayed to nobody.
 - **No re-latch, no void.** The actor latches the first accepted source and never moves to another
   (§4.7); until a pair is validated the leg sends nothing.
+- **Ringing the app (`side: far`) does not move the shared transport before the answer says so.** The
+  session offer restates the data-only call's own ICE credentials and candidates (no restart, no new
+  gathering, no early-ICE arming on the borrowed endpoint) and its `m=application` section as it is;
+  the app's answer is checked against the association (certificate, `a=tls-id`, complementary role,
+  RFC 8842 §5.5) before the phone call installs anything, so an answer on another identity is refused
+  and registers no second association on the endpoint. Only when the answer is accepted and carries ICE
+  credentials other than the ones the app offered with (RFC 8445 §9: its edge restarted ICE) are they
+  adopted as the association's peer credentials; the engine's own never change, and a stranger's
+  checks, which cannot be signed with the engine's password, still validate nothing.
 - **One association at a time, one offer at a time.** The registry reserves the association atomically
   (`association-busy`) and an offer is outstanding until its answer (`association-offer-pending`, RFC
   3264 §4), so two controllers' commands cannot both take the transport.

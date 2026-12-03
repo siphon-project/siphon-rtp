@@ -48,6 +48,21 @@ pub struct SessionLayout {
     pub sections: Vec<SessionSection>,
 }
 
+impl SessionLayout {
+    /// Whether `other` has the same sections in the same order with the same mids (RFC 3264 §6: an
+    /// answer has the offer's `m=` lines in the offer's order; RFC 5888 §4: it echoes their mids).
+    /// Bundle membership may differ, because an answer can decline a section.
+    #[must_use]
+    pub fn same_sections_as(&self, other: &Self) -> bool {
+        self.sections.len() == other.sections.len()
+            && self
+                .sections
+                .iter()
+                .zip(&other.sections)
+                .all(|(ours, theirs)| ours.kind == theirs.kind && ours.mid == theirs.mid)
+    }
+}
+
 /// Why a session offer cannot be cut.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SplitError {
@@ -278,6 +293,33 @@ pub fn answered_audio_section(answer: &str, mid: Option<&str>) -> Option<(Vec<St
     Some((section, lite))
 }
 
+/// `application`, the `m=application` section of a data-only description, restated for an offer on
+/// the association it already runs: its `a=setup` becomes `setup` (`actpass`, which RFC 8842 §5.5
+/// requires of every subsequent offer, the fingerprint and `a=tls-id` keeping the association).
+#[must_use]
+pub fn application_with_setup(application: &[String], setup: &str) -> Vec<String> {
+    application
+        .iter()
+        .map(|line| {
+            if line.starts_with("a=setup:") {
+                format!("a=setup:{setup}")
+            } else {
+                line.clone()
+            }
+        })
+        .collect()
+}
+
+/// The `a=mid` a new audio section of the session takes: the smallest decimal number the session's
+/// data channel does not already use (RFC 5888 §4: a mid is unique within the session).
+#[must_use]
+pub fn fresh_audio_mid(application_mid: Option<&str>) -> String {
+    (0u32..)
+        .map(|number| number.to_string())
+        .find(|candidate| Some(candidate.as_str()) != application_mid)
+        .unwrap_or_default()
+}
+
 /// What the one answer to an app's session offer is written from.
 #[derive(Debug, Clone, Copy)]
 pub struct SessionAnswer<'a> {
@@ -333,6 +375,27 @@ pub fn session_answer(answer: &SessionAnswer<'_>) -> String {
         }
     }
     sdp
+}
+
+/// `section` with its direction attribute set to `direction`: the audio section's own direction
+/// lines are dropped and the one that holds is written (`sendrecv`, the default, as no line;
+/// RFC 3264 §5.1). The effective direction of a description is the media-level attribute, else the
+/// session-level one (`MediaInfo::direction`), which a section cut from a session does not carry.
+#[must_use]
+pub fn with_direction(section: &[String], direction: crate::sdp::MediaDirection) -> Vec<String> {
+    let mut out: Vec<String> = section
+        .iter()
+        .filter(|line| {
+            line.strip_prefix("a=")
+                .and_then(crate::sdp::MediaDirection::parse)
+                .is_none()
+        })
+        .cloned()
+        .collect();
+    if direction != crate::sdp::MediaDirection::SendRecv {
+        out.push(format!("a={}", direction.token()));
+    }
+    out
 }
 
 /// The audio section that answers an `inactive` audio offer on a transport whose phone call has
@@ -651,6 +714,143 @@ mod tests {
         let cut = split_session_offer(audio_first).expect("splits");
         assert_eq!(cut.layout.sections[0].kind, SectionKind::Audio);
         assert_eq!(cut.layout.sections[1].kind, SectionKind::Application);
+    }
+
+    #[test]
+    fn a_restated_application_section_takes_the_setup_of_the_role_the_association_keeps() {
+        let application = vec![
+            "m=application 40000 UDP/DTLS/SCTP webrtc-datachannel".to_string(),
+            "c=IN IP4 192.0.2.10".to_string(),
+            "a=setup:actpass".to_string(),
+            "a=mid:0".to_string(),
+        ];
+        // RFC 8842 §5.5: a subsequent offer on a kept association names the role, never actpass.
+        assert_eq!(
+            application_with_setup(&application, "passive"),
+            vec![
+                "m=application 40000 UDP/DTLS/SCTP webrtc-datachannel",
+                "c=IN IP4 192.0.2.10",
+                "a=setup:passive",
+                "a=mid:0",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fresh_audio_mid_is_the_smallest_number_the_session_does_not_use() {
+        assert_eq!(fresh_audio_mid(Some("0")), "1");
+        assert_eq!(fresh_audio_mid(Some("1")), "0");
+        assert_eq!(fresh_audio_mid(Some("data")), "0");
+        assert_eq!(fresh_audio_mid(None), "0");
+    }
+
+    #[test]
+    fn an_offered_session_lists_the_sections_in_their_order_and_bundles_every_live_mid() {
+        let layout = SessionLayout {
+            sections: vec![
+                SessionSection {
+                    kind: SectionKind::Application,
+                    mid: Some("0".into()),
+                    grouped: true,
+                },
+                SessionSection {
+                    kind: SectionKind::Audio,
+                    mid: Some("1".into()),
+                    grouped: true,
+                },
+            ],
+        };
+        let application = vec![
+            "m=application 40000 UDP/DTLS/SCTP webrtc-datachannel".to_string(),
+            "c=IN IP4 192.0.2.10".to_string(),
+            "a=mid:0".to_string(),
+            "a=setup:active".to_string(),
+        ];
+        let audio_offer = concat!(
+            "v=0\r\no=- 1 1 IN IP4 192.0.2.10\r\ns=-\r\nt=0 0\r\na=ice-lite\r\n",
+            "m=audio 40000 UDP/TLS/RTP/SAVPF 0 8\r\n",
+            "c=IN IP4 192.0.2.10\r\n",
+            "a=setup:active\r\n",
+            "a=rtcp-mux\r\n",
+            "a=rtpmap:0 PCMU/8000\r\n",
+        );
+        let (audio, lite) = answered_audio_section(audio_offer, Some("1")).expect("audio");
+        assert!(lite);
+        let offer = session_answer(&SessionAnswer {
+            session_id: 7,
+            session_version: 5,
+            advertised: "192.0.2.10".parse().expect("address"),
+            layout: &layout,
+            application: &application,
+            audio: &audio,
+            lite,
+        });
+        assert_eq!(
+            offer,
+            concat!(
+                "v=0\r\n",
+                "o=- 7 5 IN IP4 192.0.2.10\r\n",
+                "s=-\r\n",
+                "t=0 0\r\n",
+                "a=ice-lite\r\n",
+                "a=group:BUNDLE 0 1\r\n",
+                "m=application 40000 UDP/DTLS/SCTP webrtc-datachannel\r\n",
+                "c=IN IP4 192.0.2.10\r\n",
+                "a=mid:0\r\n",
+                "a=setup:active\r\n",
+                "m=audio 40000 UDP/TLS/RTP/SAVPF 0 8\r\n",
+                "c=IN IP4 192.0.2.10\r\n",
+                "a=mid:1\r\n",
+                "a=setup:active\r\n",
+                "a=rtcp-mux\r\n",
+                "a=rtpmap:0 PCMU/8000\r\n",
+            )
+        );
+    }
+
+    #[test]
+    fn an_answer_that_reorders_or_renames_the_offered_sections_does_not_match_the_layout() {
+        let cut = split_session_offer(OFFER).expect("splits");
+        assert!(cut.layout.same_sections_as(&cut.layout));
+        let audio_first = concat!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+            "a=group:BUNDLE 0 1\r\n",
+            "m=audio 9 UDP/TLS/RTP/SAVPF 0\r\nc=IN IP4 198.51.100.7\r\na=mid:1\r\n",
+            "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 198.51.100.7\r\n",
+            "a=mid:0\r\na=sctp-port:5000\r\n",
+        );
+        let other = split_session_offer(audio_first).expect("splits");
+        assert!(!cut.layout.same_sections_as(&other.layout));
+        let renamed = OFFER
+            .replace("a=mid:1", "a=mid:7")
+            .replace("BUNDLE 0 1", "BUNDLE 0 7");
+        let renamed = split_session_offer(&renamed).expect("splits");
+        assert!(!cut.layout.same_sections_as(&renamed.layout));
+    }
+
+    #[test]
+    fn a_sections_direction_is_set_to_the_one_that_holds() {
+        use crate::sdp::MediaDirection;
+        let section = vec![
+            "m=audio 9 RTP/AVP 0".to_string(),
+            "a=recvonly".to_string(),
+            "a=rtpmap:0 PCMU/8000".to_string(),
+        ];
+        let with = |direction| with_direction(&section, direction);
+        let rest = vec![
+            "m=audio 9 RTP/AVP 0".to_string(),
+            "a=rtpmap:0 PCMU/8000".to_string(),
+        ];
+        assert_eq!(with(MediaDirection::SendRecv), rest);
+        for (direction, token) in [
+            (MediaDirection::SendOnly, "a=sendonly"),
+            (MediaDirection::RecvOnly, "a=recvonly"),
+            (MediaDirection::Inactive, "a=inactive"),
+        ] {
+            let mut expected = rest.clone();
+            expected.push(token.to_string());
+            assert_eq!(with(direction), expected);
+        }
     }
 
     #[test]

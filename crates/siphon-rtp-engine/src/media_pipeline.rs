@@ -53,6 +53,7 @@ use crate::plain_tap::PlainTaps;
 use crate::reply_latch::{ReplyLatch, SymmetricLatch};
 use crate::x3::X3Taps;
 
+mod direction_gate;
 mod ingress_clock;
 mod relay_tap;
 mod secure_hold;
@@ -2699,7 +2700,12 @@ impl Direction {
         // Unkeyed secure peer: emit nothing rather than send it cleartext. This is the one choke point
         // every egress datagram passes through — transcode, injected prompt, comfort noise, relayed
         // telephone-event and echo reflect alike — so the guard cannot be bypassed by a new caller.
-        if self.secure_pending || self.awaiting_ice || !self.peer_receives {
+        if self.secure_pending || self.awaiting_ice {
+            return;
+        }
+        // The direction withholds media, never RTCP: "RTCP is still sent and received for sendonly,
+        // recvonly, and inactive streams" (RFC 3264 §5.1; RFC 3550 §6 reports flow both ways).
+        if !self.peer_receives && !siphon_rtp_srtp::leg::is_rtcp(plaintext) {
             return;
         }
         let data = if let Some(leg) = self.secure_egress.as_ref() {
@@ -3637,20 +3643,6 @@ impl MediaCall {
         self.a_to_b.ingress_payload_refused + self.b_to_a.ingress_payload_refused
     }
 
-    /// Whether the party faced by both egress directions will receive media at all; when not, every
-    /// egress datagram is withheld at the send while the decode carries on. Set on a single-leg call, where both directions face the one
-    /// caller; a two-party call never changes it.
-    pub fn set_peer_receives(&mut self, receives: bool) {
-        self.a_to_b.peer_receives = receives;
-        self.b_to_a.peer_receives = receives;
-    }
-
-    /// Toggle full egress blocking on both directions (`Command::BlockMedia`).
-    pub fn set_blocked(&mut self, blocked: bool) {
-        self.a_to_b.blocked = blocked;
-        self.b_to_a.blocked = blocked;
-    }
-
     /// Block (`blocked = true`) or resume (`false`) relaying one leg's RFC 4733 telephone-events
     /// (`Command::BlockDtmf`). `source_a` selects the blocked source leg: `true` ⇒ leg A. It is set on
     /// the leg's **ingress** direction (leg A's telephone-events arrive on `a_to_b`), so A's DTMF is
@@ -4519,8 +4511,10 @@ impl MediaRegistry {
             call.begin_split(epoch.clone());
         }
         #[cfg(test)]
-        self.started_withholding
-            .insert(call_id.clone(), !call.a_to_b.peer_receives);
+        self.started_withholding.insert(
+            call_id.clone(),
+            !call.a_to_b.peer_receives && !call.b_to_a.peer_receives,
+        );
         let endpoints = call.endpoints();
         let rtcp_endpoints = call.rtcp_endpoints();
         let relay_only = call.is_relay_only();
