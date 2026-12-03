@@ -84,6 +84,7 @@ async fn offer(engine: &Engine<UdpLoopbackDatapath>, a: &Party, with_floor: bool
                 from_tag: "tag-a".into(),
                 sdp: sdp_with_floor(a.audio_addr, with_floor.then_some(a.floor_addr)),
                 profile: profile(),
+                association: None,
             },
         )
         .await;
@@ -100,6 +101,7 @@ async fn answer(engine: &Engine<UdpLoopbackDatapath>, b: &Party, with_floor: boo
                 to_tag: "tag-b".into(),
                 sdp: sdp_with_floor(b.audio_addr, with_floor.then_some(b.floor_addr)),
                 profile: profile(),
+                association: None,
             },
         )
         .await;
@@ -551,6 +553,7 @@ async fn a_floor_fmtp_with_a_line_break_refuses_offer_answer_and_answer_local() 
             from_tag: "t".into(),
             sdp: sdp_with_floor(a.audio_addr, Some(a.floor_addr)),
             profile: bad.clone(),
+            association: None,
         },
         Command::Answer {
             call_id: "c1".into(),
@@ -558,6 +561,7 @@ async fn a_floor_fmtp_with_a_line_break_refuses_offer_answer_and_answer_local() 
             to_tag: "u".into(),
             sdp: sdp_with_floor(a.audio_addr, Some(a.floor_addr)),
             profile: bad.clone(),
+            association: None,
         },
         Command::AnswerLocal {
             call_id: "c2".into(),

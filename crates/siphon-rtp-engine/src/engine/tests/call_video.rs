@@ -71,6 +71,7 @@ async fn answered_door_call(call_id: &str, profile: ProfileFlags) -> VideoCall {
                     false,
                 ),
                 profile: profile.clone(),
+                association: None,
             },
         )
         .await;
@@ -84,6 +85,7 @@ async fn answered_door_call(call_id: &str, profile: ProfileFlags) -> VideoCall {
                 to_tag: "desk".into(),
                 sdp: call_sdp(desk_audio_addr, desk_rtp_addr, "recvonly", "RTP/AVP", false),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -267,6 +269,7 @@ async fn dtls_video_is_declined_with_the_reason_and_decline_mode_says_no() {
                     true,
                 ),
                 profile: anchor(),
+                association: None,
             },
         )
         .await;
@@ -290,6 +293,7 @@ async fn dtls_video_is_declined_with_the_reason_and_decline_mode_says_no() {
                     video_relay: VideoRelay::Decline,
                     ..ProfileFlags::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -313,6 +317,7 @@ async fn the_latch_refresh_aims_the_video_flow_at_the_source_the_kernel_learned(
             from_tag: "a".into(),
             sdp: call_sdp(audio_a, video_a, "sendrecv", "RTP/AVP", true),
             profile: anchor(),
+            association: None,
         },
         Command::Answer {
             call_id: "video-nat".into(),
@@ -320,6 +325,7 @@ async fn the_latch_refresh_aims_the_video_flow_at_the_source_the_kernel_learned(
             to_tag: "b".into(),
             sdp: call_sdp(audio_b, video_b, "sendrecv", "RTP/AVP", true),
             profile: anchor(),
+            association: None,
         },
     ] {
         let result = engine.handle(CLIENT, command).await;
@@ -369,6 +375,7 @@ async fn the_latch_refresh_also_aims_the_text_flow_at_the_source_the_kernel_lear
             from_tag: "a".into(),
             sdp: audio_plaintext_text_sdp(audio_a, text_a),
             profile: ProfileFlags::default(),
+            association: None,
         },
         Command::Answer {
             call_id: "text-nat".into(),
@@ -376,6 +383,7 @@ async fn the_latch_refresh_also_aims_the_text_flow_at_the_source_the_kernel_lear
             to_tag: "b".into(),
             sdp: audio_plaintext_text_sdp(audio_b, text_b),
             profile: ProfileFlags::default(),
+            association: None,
         },
     ] {
         let result = engine.handle(CLIENT, command).await;
@@ -430,6 +438,7 @@ async fn a_reoffer_from_a_moved_caller_re_gates_video_and_keeps_the_far_party_an
                 from_tag: "a".into(),
                 sdp: call_sdp_at(audio_a, video_a_addr, "sendrecv"),
                 profile: anchor(),
+                association: None,
             },
         )
         .await;
@@ -444,6 +453,7 @@ async fn a_reoffer_from_a_moved_caller_re_gates_video_and_keeps_the_far_party_an
                 to_tag: "b".into(),
                 sdp: call_sdp_at(audio_b, video_b_addr, "sendrecv"),
                 profile: anchor(),
+                association: None,
             },
         )
         .await;
@@ -478,6 +488,7 @@ async fn a_reoffer_from_a_moved_caller_re_gates_video_and_keeps_the_far_party_an
                 to_tag: "b".into(),
                 sdp: call_sdp_at(audio_b, video_b_addr, "sendrecv"),
                 profile: anchor(),
+                association: None,
             },
         )
         .await;
@@ -512,6 +523,7 @@ async fn a_reoffer_from_a_moved_caller_re_gates_its_text_stream_too() {
             from_tag: "a".into(),
             sdp: audio_plaintext_text_sdp(audio_a, text_a_addr),
             profile: ProfileFlags::default(),
+            association: None,
         },
         Command::Answer {
             call_id: "text-move".into(),
@@ -519,6 +531,7 @@ async fn a_reoffer_from_a_moved_caller_re_gates_its_text_stream_too() {
             to_tag: "b".into(),
             sdp: audio_plaintext_text_sdp(audio_b, text_b_addr),
             profile: ProfileFlags::default(),
+            association: None,
         },
     ] {
         let result = engine.handle(CLIENT, command).await;
@@ -552,6 +565,7 @@ async fn a_reoffer_from_a_moved_caller_re_gates_its_text_stream_too() {
                 to_tag: "b".into(),
                 sdp: audio_plaintext_text_sdp(audio_b, text_b_addr),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -596,6 +610,7 @@ async fn a_reoffer_that_drops_video_frees_the_video_endpoints() {
                 from_tag: "a".into(),
                 sdp: call_sdp_at(audio_a, video_a, "sendrecv"),
                 profile: anchor(),
+                association: None,
             },
         )
         .await;
@@ -608,6 +623,7 @@ async fn a_reoffer_that_drops_video_frees_the_video_endpoints() {
                 to_tag: "b".into(),
                 sdp: call_sdp_at(audio_b, video_b, "sendrecv"),
                 profile: anchor(),
+                association: None,
             },
         )
         .await;
@@ -846,6 +862,7 @@ async fn a_checkpoint_restores_the_video_stream_on_its_ports_with_its_gate_and_d
                     false,
                 ),
                 profile: anchor(),
+                association: None,
             },
         )
         .await;
@@ -859,6 +876,7 @@ async fn a_checkpoint_restores_the_video_stream_on_its_ports_with_its_gate_and_d
                 to_tag: "desk".into(),
                 sdp: call_sdp(desk_audio_addr, desk_rtp_addr, "recvonly", "RTP/AVP", false),
                 profile: anchor(),
+                association: None,
             },
         )
         .await;

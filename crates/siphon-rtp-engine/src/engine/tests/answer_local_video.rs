@@ -129,6 +129,7 @@ pub(super) async fn answer_far(
                 to_tag: to_tag.into(),
                 sdp,
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await

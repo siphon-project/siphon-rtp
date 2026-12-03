@@ -123,6 +123,7 @@ impl Control {
                     from_tag: FROM_TAG.into(),
                     sdp: sdp_for(remote),
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await;
@@ -139,6 +140,7 @@ impl Control {
                     to_tag: TO_TAG.into(),
                     sdp: sdp_for(remote),
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await;
@@ -449,6 +451,7 @@ async fn an_unscoped_call_stays_private_to_its_controller() {
                     from_tag: FROM_TAG.into(),
                     sdp: sdp_for(callee_addr),
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await,
@@ -461,6 +464,7 @@ async fn an_unscoped_call_stays_private_to_its_controller() {
                     to_tag: TO_TAG.into(),
                     sdp: sdp_for(callee_addr),
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await,
@@ -787,6 +791,7 @@ async fn a_malformed_scope_is_refused_before_any_work() {
         from_tag: FROM_TAG.into(),
         sdp: sdp_for(addr),
         profile: Default::default(),
+        association: None,
     };
 
     let long = "a".repeat(65);
@@ -947,6 +952,7 @@ async fn a_shared_call_reports_to_the_instance_that_offered_it() {
                     flags: vec!["codec-transcode-PCMA".into()],
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -960,6 +966,7 @@ async fn a_shared_call_reports_to_the_instance_that_offered_it() {
                 to_tag: TO_TAG.into(),
                 sdp: audio(callee_addr, 8, "PCMA"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;

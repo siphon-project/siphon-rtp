@@ -28,6 +28,7 @@ async fn answered_relay(
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -41,6 +42,7 @@ async fn answered_relay(
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;

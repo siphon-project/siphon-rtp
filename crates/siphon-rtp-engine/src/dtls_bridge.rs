@@ -1145,6 +1145,35 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         }
     }
 
+    /// Name the owner of the media that arrives on `endpoint`'s association, without keying it: the
+    /// owner a phone call's actor becomes while it rides a data-only association (and
+    /// [`PipelineTarget::DataOnly`] again once it ends). The association, its SCTP channels and the
+    /// key it retained are untouched, so the peer sees nothing (RFC 8842 §5.5). The new owner is
+    /// keyed by the renegotiation that follows ([`Self::renegotiate`] hands it the retained key),
+    /// and media that arrives before then is dropped by its own pending gate.
+    ///
+    /// `false` when `endpoint` is not a pipeline flow of this bridge.
+    pub fn set_media_owner(&self, endpoint: EndpointId, target: PipelineTarget) -> bool {
+        let Some(mut flow) = self.flows.get_mut(&endpoint) else {
+            return false;
+        };
+        let Direction::Pipeline {
+            target: current, ..
+        } = &mut flow.direction
+        else {
+            return false;
+        };
+        *current = target;
+        true
+    }
+
+    /// Whether the key `endpoint`'s association produced is held, ready for a media owner to be
+    /// keyed with ([`Self::renegotiate`]).
+    #[must_use]
+    pub fn holds_key(&self, endpoint: EndpointId) -> bool {
+        self.pipeline_keys.contains_key(&endpoint)
+    }
+
     /// The signalled-source gate installed on `endpoint`'s flow.
     #[must_use]
     pub fn accepted_source(&self, endpoint: EndpointId) -> Option<SourceFilter> {

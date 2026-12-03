@@ -605,6 +605,7 @@ async fn a_two_party_offer_and_answer_never_echo_key_mgmt_and_carry_the_controll
                     from_tag: "ft".into(),
                     sdp: offer(addr_a, "RTP/AVP", true, false),
                     profile: profile.clone(),
+                    association: None,
                 },
             )
             .await;
@@ -623,6 +624,7 @@ async fn a_two_party_offer_and_answer_never_echo_key_mgmt_and_carry_the_controll
                     to_tag: "tt".into(),
                     sdp: offer(addr_b, "RTP/AVP", true, false),
                     profile,
+                    association: None,
                 },
             )
             .await;
@@ -902,6 +904,7 @@ async fn media_srtcp_keys_are_refused_outside_a_preserve_room_allocating_nothing
                     from_tag: "ft".into(),
                     sdp: offer(addr, "RTP/AVP", false, false),
                     profile: keyed.clone(),
+                    association: None,
                 },
             )
             .await,

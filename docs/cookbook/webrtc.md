@@ -213,6 +213,29 @@ on. A new certificate is a new association and closes every channel (`associatio
 engine make the offer instead, `offer_local` with `transport_protocol: "UDP/DTLS/SCTP"`, then `answer`.
 The exact lines and refusals are in [Data-only calls](../control/json.md#data-only-calls).
 
+### Adding a phone call to the app's session
+
+Once the app's data-only session is up, a phone call rides its transport: no second connection and no
+second handshake, and the channels carry on. The app adds audio by re-offering the session
+(`m=application` first, then a bundled `m=audio`). Hand that re-offer to `offer` with an `association`
+naming the data-only call, and the far party's answer to `answer` with the same one:
+
+```json
+{"id": 2, "command": "offer", "call_id": "phone-1", "from_tag": "app-leg",
+ "sdp": "v=0\r\n...m=application ...\r\n...m=audio ...\r\n",
+ "profile": {"transport_protocol": "RTP/AVP", "ice": "remove"},
+ "association": {"call_id": "app-1", "from_tag": "a7c31f", "side": "near"}}
+```
+
+The result is the offer for the far party; its answer goes to `answer` (`association` again) and the
+result is the session answer for the app. The audio is the codec the far party answered, transcoded
+when the two sides differ; the far leg may be plain RTP, SDES or a DTLS-terminated one. `delete` the
+phone call to end the audio: the session and its channels stay, and the next call reuses the m-line.
+An association whose first handshake negotiated no `use_srtp` is refused `dtls-association-unkeyed`,
+which a controller can relay to the app verbatim: it has to restart ICE and DTLS. The lines, the other
+refusals (`association-not-found`, `association-busy`, ...) and the mid-session rules are in
+[A phone call on a data-only association](../control/json.md#a-phone-call-on-a-data-only-association).
+
 ## ICE: what ICE-lite means here
 
 If the peer's SDP carries ICE (`a=ice-ufrag`), the engine mints fresh short-term

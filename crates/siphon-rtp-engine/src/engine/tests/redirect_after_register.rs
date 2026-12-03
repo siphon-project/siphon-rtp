@@ -89,6 +89,7 @@ async fn plain_call(engine: &Engine<LatchLearningDatapath>, call_id: &str) {
             from_tag: "a".into(),
             sdp: plain_sdp(a_addr),
             profile: ProfileFlags::default(),
+            association: None,
         },
         Command::Answer {
             call_id: call_id.into(),
@@ -96,6 +97,7 @@ async fn plain_call(engine: &Engine<LatchLearningDatapath>, call_id: &str) {
             to_tag: "b".into(),
             sdp: plain_sdp(b_addr),
             profile: ProfileFlags::default(),
+            association: None,
         },
     ] {
         let result = engine.handle(CLIENT, command).await;
@@ -134,6 +136,7 @@ async fn a_secure_video_bridge_owns_its_endpoints_before_they_are_redirected() {
                 from_tag: "a".into(),
                 sdp: sdp_with_video(a_audio, a_video, Some(&key)),
                 profile: profile.clone(),
+                association: None,
             },
         )
         .await;
@@ -147,6 +150,7 @@ async fn a_secure_video_bridge_owns_its_endpoints_before_they_are_redirected() {
                 to_tag: "b".into(),
                 sdp: sdp_with_video(b_audio, b_video, None),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -206,6 +210,7 @@ async fn text_call(engine: &Engine<LatchLearningDatapath>, call_id: &str, secure
             from_tag: "a".into(),
             sdp: text_sdp(a_audio, a_text, a_key),
             profile: ProfileFlags::default(),
+            association: None,
         },
         Command::Answer {
             call_id: call_id.into(),
@@ -213,6 +218,7 @@ async fn text_call(engine: &Engine<LatchLearningDatapath>, call_id: &str, secure
             to_tag: "b".into(),
             sdp: text_sdp(b_audio, b_text, b_key),
             profile: ProfileFlags::default(),
+            association: None,
         },
     ] {
         let result = engine.handle(CLIENT, command).await;
@@ -264,6 +270,7 @@ async fn a_udptl_fax_relay_owns_its_endpoints_before_they_are_redirected() {
             from_tag: "a".into(),
             sdp: image_sdp(a_audio, a_image),
             profile: ProfileFlags::default(),
+            association: None,
         },
         Command::Answer {
             call_id: "fax".into(),
@@ -271,6 +278,7 @@ async fn a_udptl_fax_relay_owns_its_endpoints_before_they_are_redirected() {
             to_tag: "b".into(),
             sdp: image_sdp(b_audio, b_image),
             profile: ProfileFlags::default(),
+            association: None,
         },
     ] {
         let result = engine.handle(CLIENT, command).await;
@@ -303,6 +311,7 @@ async fn dtls_video_call(
                     "sendrecv",
                 ),
                 profile: call_video_dtls::dtls_caller_profile(),
+                association: None,
             },
         )
         .await;
@@ -316,6 +325,7 @@ async fn dtls_video_call(
                 to_tag: "b".into(),
                 sdp: call_video_dtls::plain_answer(b_audio, b_video, "sendrecv"),
                 profile: call_video_dtls::dtls_caller_profile(),
+                association: None,
             },
         )
         .await;
@@ -363,6 +373,7 @@ async fn negotiate<D: Datapath + Clone + Send + 'static>(
                 from_tag: "a".into(),
                 sdp: offer_sdp,
                 profile: offer_profile.clone(),
+                association: None,
             },
         )
         .await;
@@ -376,6 +387,7 @@ async fn negotiate<D: Datapath + Clone + Send + 'static>(
                 to_tag: "b".into(),
                 sdp: answer_sdp(&to_b),
                 profile: offer_profile,
+                association: None,
             },
         )
         .await;
@@ -695,6 +707,7 @@ async fn an_injected_far_video_leg_owns_its_endpoint_before_it_is_redirected() {
             to_tag: "b".into(),
             sdp: callee_answer,
             profile: ProfileFlags::default(),
+            association: None,
         },
     ] {
         let result = engine.handle(CLIENT, command).await;

@@ -134,6 +134,7 @@ async fn secure_call(call_id: &str, near_secure: bool, far_secure: bool, mux: bo
                     mux,
                 ),
                 profile: profile.clone(),
+                association: None,
             },
         )
         .await;
@@ -162,6 +163,7 @@ async fn secure_call(call_id: &str, near_secure: bool, far_secure: bool, mux: bo
                     mux,
                 ),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -427,6 +429,7 @@ async fn a_reoffer_keeps_the_secure_stream_and_carries_the_srtp_rollover() {
                     call.mux,
                 ),
                 profile: anchor(),
+                association: None,
             },
         )
         .await;
@@ -486,6 +489,7 @@ async fn a_reoffer_with_unchanged_keys_never_sends_an_index_it_already_sent() {
             call.mux,
         ),
         profile: anchor(),
+        association: None,
     };
     assert!(matches!(
         call.engine.handle(CLIENT, answer).await,
@@ -576,6 +580,7 @@ async fn a_checkpoint_restores_an_sdes_video_call_with_its_keys_and_rollover() {
                 from_tag: "a".into(),
                 sdp: call_sdp((a_audio_addr, None), (a_video_addr, None), true),
                 profile: profile.clone(),
+                association: None,
             },
         )
         .await;
@@ -604,6 +609,7 @@ async fn a_checkpoint_restores_an_sdes_video_call_with_its_keys_and_rollover() {
                     true,
                 ),
                 profile,
+                association: None,
             },
         )
         .await;

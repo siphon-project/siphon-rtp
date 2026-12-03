@@ -277,6 +277,7 @@ async fn an_offer_local_call_keeps_one_session_across_its_re_offers() {
                 to_tag: "tag-b".into(),
                 sdp: caller_answer_without_mux(addr),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -341,6 +342,7 @@ async fn a_relayed_offer_keeps_the_offerers_origin() {
                     from_tag: "tag-a".into(),
                     sdp: caller_offer(addr),
                     profile: ProfileFlags::default(),
+                    association: None,
                 },
             )
             .await,

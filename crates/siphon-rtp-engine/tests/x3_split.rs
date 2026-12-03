@@ -255,6 +255,7 @@ async fn run(target: X3TargetLeg, attach_x3_before_split: bool) {
                 from_tag: "tag-a".into(),
                 sdp: sdp(phone_a.local_addr().expect("a")),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -268,6 +269,7 @@ async fn run(target: X3TargetLeg, attach_x3_before_split: bool) {
                 to_tag: "tag-b".into(),
                 sdp: sdp(phone_b.local_addr().expect("b")),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;

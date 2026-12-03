@@ -515,6 +515,7 @@ pub(super) async fn srtp_rig_with(flags: &[&str]) -> Rig {
                     flags: flags.clone(),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -613,6 +614,7 @@ pub(super) async fn srtp_transcrypt_rig() -> Rig {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -1257,6 +1259,7 @@ async fn a_non_muxed_sdes_call_keeps_its_rtcp_flowing_through_a_hold() {
                     crypto = key_a.to_attribute_value(),
                 ),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -1573,6 +1576,7 @@ pub(super) async fn srtp_ice_rig() -> Rig {
                     ice: Some("force".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;

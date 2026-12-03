@@ -233,6 +233,7 @@ async fn offer_ivr(control: &mut Control, call_id: &str) -> UdpSocket {
             from_tag: "tag-a".into(),
             sdp: sdp_for(addr_a),
             profile: Default::default(),
+            association: None,
         })
         .await;
     assert!(matches!(offer, CmdResult::Ok { .. }), "IVR offer accepted");
@@ -455,6 +456,7 @@ async fn offer_answer_relay_delete_over_tcp_control() {
             from_tag: "tag-a".into(),
             sdp: sdp_for(addr_a),
             profile: Default::default(),
+            association: None,
         })
         .await;
     let far_addr = engine_addr(&offer);
@@ -467,6 +469,7 @@ async fn offer_answer_relay_delete_over_tcp_control() {
             to_tag: "tag-b".into(),
             sdp: sdp_for(addr_b),
             profile: Default::default(),
+            association: None,
         })
         .await;
     let near_addr = engine_addr(&answer);
@@ -603,6 +606,7 @@ async fn offer_answer_relays_audio_and_t38_udptl_end_to_end() {
             from_tag: "tag-a".into(),
             sdp: audio_image_sdp(addr_a_audio, addr_a_image),
             profile: Default::default(),
+            association: None,
         })
         .await;
     let far_audio = engine_addr(&offer);
@@ -622,6 +626,7 @@ async fn offer_answer_relays_audio_and_t38_udptl_end_to_end() {
             to_tag: "tag-b".into(),
             sdp: audio_image_sdp(addr_b_audio, addr_b_image),
             profile: Default::default(),
+            association: None,
         })
         .await;
     let near_audio = engine_addr(&answer);
@@ -739,6 +744,7 @@ async fn offer_answer_relays_audio_and_rfc4103_text_end_to_end() {
             from_tag: "tag-a".into(),
             sdp: audio_text_sdp(addr_a_audio, addr_a_text),
             profile: Default::default(),
+            association: None,
         })
         .await;
     let far_audio = engine_addr(&offer);
@@ -757,6 +763,7 @@ async fn offer_answer_relays_audio_and_rfc4103_text_end_to_end() {
             to_tag: "tag-b".into(),
             sdp: audio_text_sdp(addr_b_audio, addr_b_text),
             profile: Default::default(),
+            association: None,
         })
         .await;
     let near_audio = engine_addr(&answer);
@@ -860,6 +867,7 @@ async fn text_events_promotes_only_text_emits_events_and_carries_cdr_counters() 
                 text_events: true,
                 ..Default::default()
             },
+            association: None,
         })
         .await;
     let far_audio = engine_addr(&offer);
@@ -872,6 +880,7 @@ async fn text_events_promotes_only_text_emits_events_and_carries_cdr_counters() 
             to_tag: "tag-b".into(),
             sdp: audio_text_sdp(addr_b_audio, addr_b_text),
             profile: Default::default(),
+            association: None,
         })
         .await;
     let near_audio = engine_addr(&answer);
@@ -1020,6 +1029,7 @@ async fn finish_call_exports_rfc4103_text_qos_to_the_hep_collector() {
                 text_events: true,
                 ..Default::default()
             },
+            association: None,
         })
         .await;
     let _far_text = text_engine_addr(&offer);
@@ -1030,6 +1040,7 @@ async fn finish_call_exports_rfc4103_text_qos_to_the_hep_collector() {
             to_tag: "tag-b".into(),
             sdp: audio_text_sdp(addr_b_audio, addr_b_text),
             profile: Default::default(),
+            association: None,
         })
         .await;
     let near_text = text_engine_addr(&answer);
@@ -1131,6 +1142,7 @@ async fn audio_only_call_exports_no_text_qos_hep_report() {
             from_tag: "tag-a".into(),
             sdp: sdp_for(addr_a),
             profile: Default::default(),
+            association: None,
         })
         .await;
     control
@@ -1140,6 +1152,7 @@ async fn audio_only_call_exports_no_text_qos_hep_report() {
             to_tag: "tag-b".into(),
             sdp: sdp_for(addr_b),
             profile: Default::default(),
+            association: None,
         })
         .await;
 
@@ -1241,6 +1254,7 @@ async fn secure_sdes_text_bridge_rekeys_end_to_end_with_audio_unaffected() {
                 text_events: true,
                 ..Default::default()
             },
+            association: None,
         })
         .await;
     let far_audio = engine_addr(&offer);
@@ -1265,6 +1279,7 @@ async fn secure_sdes_text_bridge_rekeys_end_to_end_with_audio_unaffected() {
             to_tag: "tag-b".into(),
             sdp: secure_text_sdp(addr_b_audio, addr_b_text, &b_text_key),
             profile: Default::default(),
+            association: None,
         })
         .await;
     let near_audio = engine_addr(&answer);
@@ -1439,6 +1454,7 @@ async fn without_observability_text_stays_in_kernel_and_still_relays() {
             from_tag: "tag-a".into(),
             sdp: audio_text_sdp(addr_a_audio, addr_a_text),
             profile: Default::default(),
+            association: None,
         })
         .await;
     let _far_audio = engine_addr(&offer);
@@ -1450,6 +1466,7 @@ async fn without_observability_text_stays_in_kernel_and_still_relays() {
             to_tag: "tag-b".into(),
             sdp: audio_text_sdp(addr_b_audio, addr_b_text),
             profile: Default::default(),
+            association: None,
         })
         .await;
     let _near_audio = engine_addr(&answer);
@@ -1758,6 +1775,7 @@ async fn transcoded_answer_advertises_the_offerers_own_codec() {
                 flags: vec!["codec-transcode-PCMA".into()],
                 ..Default::default()
             },
+            association: None,
         })
         .await;
     let offer_sdp = sdp_text(&offer);
@@ -1778,6 +1796,7 @@ async fn transcoded_answer_advertises_the_offerers_own_codec() {
             to_tag: "tag-b".into(),
             sdp: pcma_answer(addr_b),
             profile: Default::default(),
+            association: None,
         })
         .await;
     let answer_sdp = sdp_text(&answer);
@@ -1828,6 +1847,7 @@ async fn plain_relay_answer_keeps_the_negotiated_codec_untouched() {
             from_tag: "tag-a".into(),
             sdp: pcmu_offer(addr_a),
             profile: Default::default(),
+            association: None,
         })
         .await;
     let answer = control
@@ -1837,6 +1857,7 @@ async fn plain_relay_answer_keeps_the_negotiated_codec_untouched() {
             to_tag: "tag-b".into(),
             sdp: pcmu_offer(addr_b),
             profile: Default::default(),
+            association: None,
         })
         .await;
     let answer_sdp = sdp_text(&answer);
@@ -1912,6 +1933,7 @@ async fn media_timeout_event_is_pushed_over_the_control_connection() {
             from_tag: "ft".into(),
             sdp: sdp_for(addr),
             profile: Default::default(),
+            association: None,
         })
         .await;
     assert!(matches!(offer, CmdResult::Ok { .. }));
@@ -2029,6 +2051,7 @@ async fn a_teed_call_reports_the_negotiated_wire_sample_rate_on_the_control_plan
             from_tag: "tag-a".into(),
             sdp: pcmu_offer(addr_a),
             profile: Default::default(),
+            association: None,
         })
         .await;
     assert!(matches!(offer, CmdResult::Ok { .. }), "{offer:?}");
@@ -2047,6 +2070,7 @@ async fn a_teed_call_reports_the_negotiated_wire_sample_rate_on_the_control_plan
                 ws_tee_sample_rate: Some(16_000),
                 ..Default::default()
             },
+            association: None,
         })
         .await;
     let near_addr = engine_addr(&answer);
@@ -2151,6 +2175,7 @@ async fn offer_answer_relay(
             from_tag: "tag-a".into(),
             sdp: pcmu_offer(addr_a),
             profile: Default::default(),
+            association: None,
         })
         .await;
     assert!(matches!(offer, CmdResult::Ok { .. }), "offer accepted");
@@ -2161,6 +2186,7 @@ async fn offer_answer_relay(
             to_tag: "tag-b".into(),
             sdp: pcmu_answer(addr_b),
             profile: Default::default(),
+            association: None,
         })
         .await;
     let near_addr = engine_addr(&answer);
@@ -2349,6 +2375,7 @@ async fn a_reconnecting_controller_keeps_the_calls_it_owned() {
                 from_tag: "ft".into(),
                 sdp: sdp_for(addr),
                 profile: Default::default(),
+                association: None,
             })
             .await,
         CmdResult::Ok { .. }
@@ -2420,6 +2447,7 @@ async fn a_call_summary_for_a_call_that_predates_a_reconnect_arrives_on_the_new_
             from_tag: "ft".into(),
             sdp: sdp_for(addr),
             profile: Default::default(),
+            association: None,
         })
         .await;
     drop(first);
@@ -2470,6 +2498,7 @@ async fn a_call_stays_invisible_to_another_identity_and_to_a_connection_with_non
             from_tag: "ft".into(),
             sdp: sdp_for(addr),
             profile: Default::default(),
+            association: None,
         })
         .await;
     drop(owner);
@@ -2574,6 +2603,7 @@ async fn an_unauthenticated_connection_cannot_claim_a_controller_identity() {
             from_tag: "ft".into(),
             sdp: sdp_for(addr),
             profile: Default::default(),
+            association: None,
         })
         .await;
     drop(owner);
@@ -2708,6 +2738,7 @@ async fn a_controller_identity_cannot_be_claimed_over_live_calls_or_swapped_mid_
         from_tag: "ft".into(),
         sdp: sdp_for(addr),
         profile: Default::default(),
+        association: None,
     })
     .await;
     assert!(matches!(
@@ -2853,6 +2884,7 @@ async fn offer_answer_with_video_relay_anchor_relays_h264_end_to_end() {
             from_tag: "tag-a".into(),
             sdp: audio_camera_sdp(addr_a_audio, addr_a_video, "sendonly"),
             profile: anchored.clone(),
+            association: None,
         })
         .await;
     assert_ne!(
@@ -2867,6 +2899,7 @@ async fn offer_answer_with_video_relay_anchor_relays_h264_end_to_end() {
             to_tag: "tag-b".into(),
             sdp: audio_camera_sdp(addr_b_audio, addr_b_video, "recvonly"),
             profile: anchored,
+            association: None,
         })
         .await;
     let near_video = video_engine_addr(&answer);
@@ -2886,6 +2919,7 @@ async fn offer_answer_with_video_relay_anchor_relays_h264_end_to_end() {
             from_tag: "tag-a".into(),
             sdp: audio_camera_sdp(addr_a_audio, addr_a_video, "sendonly"),
             profile: Default::default(),
+            association: None,
         })
         .await;
     assert_eq!(video_engine_addr(&plain), addr_a_video);

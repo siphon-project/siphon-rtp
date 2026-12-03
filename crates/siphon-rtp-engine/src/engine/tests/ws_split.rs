@@ -1018,6 +1018,7 @@ async fn a_dtls_rehandshake_while_split_is_refused_and_the_call_stays_isolated()
                 to_tag: "b".into(),
                 sdp: dtls_answer_sdp(far_addr, 0, "PCMU", &other, sdp::Setup::Active),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1791,6 +1792,7 @@ async fn no_forward_rule_is_installed_on_a_split_call() {
         to_tag: "b".into(),
         sdp,
         profile: Default::default(),
+        association: None,
     };
     engine
         .handle(
@@ -1800,6 +1802,7 @@ async fn no_forward_rule_is_installed_on_a_split_call() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -2440,6 +2443,7 @@ async fn dtls_media_rehandshake_cycle() {
                 to_tag: "b".into(),
                 sdp: answer,
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;

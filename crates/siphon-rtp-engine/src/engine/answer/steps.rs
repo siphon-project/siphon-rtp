@@ -180,6 +180,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }));
         }
         let pipeline = held.pipeline();
+        // A call whose near leg rides a data-only association runs its media in an actor: the
+        // association's media is handed to one owner, which holds the key (`super::association`),
+        // and a crypto bridge would register an association of its own on the shared endpoint.
+        let pipeline = if self.associations.by_phone.contains_key(call_id) {
+            match pipeline {
+                PipelineKind::DtlsOfferer => PipelineKind::DtlsOffererMedia,
+                PipelineKind::DtlsOffererTranscrypt => PipelineKind::DtlsOffererTranscryptMedia,
+                other => other,
+            }
+        } else {
+            pipeline
+        };
         // A split on a call that was plain when it began cannot go back to a crypto bridge because
         // the re-offer made a leg secure: the bridge would relay one party to the other.
         let pipeline = self.keep_split_on_actor(call_id, pipeline);

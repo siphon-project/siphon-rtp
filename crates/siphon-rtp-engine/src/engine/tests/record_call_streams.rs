@@ -61,6 +61,7 @@ async fn recorded_call(
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -80,6 +81,7 @@ async fn recorded_call(
                     record_path: Some(directory.to_string_lossy().into_owned()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;

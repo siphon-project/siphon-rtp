@@ -1,6 +1,7 @@
 //! The `offer` verb: allocate a call's legs and present the far leg to the answerer.
 
 use super::LegBind;
+use siphon_rtp_codec::factory::CodecSpec;
 use siphon_rtp_datapath::{AddressFamily, Datapath, IceConfig};
 use siphon_rtp_proto::{CmdResult, ProfileFlags};
 use siphon_rtp_srtp::sdes::{CryptoAttribute, CryptoSuite};
@@ -10,6 +11,7 @@ use crate::ice;
 use crate::sdp::{self, ImageRewrite, SecurityAdvertisement, TextRewrite};
 use std::net::IpAddr;
 
+use super::association::NearBorrow;
 use super::negotiate::{
     bridge_source_filter, dtls_directive, far_security, held_on_withheld_codec, ice_directive,
     offered_dtls_setup, parse_codec_flags, peer_ice_credentials, present_leg, resolve_rtcp_mux,
@@ -209,6 +211,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         profile: &ProfileFlags,
         info: &sdp::MediaInfo,
         offer: &str,
+        terminate_dtls: bool,
     ) -> Result<OfferSecurity, Box<CmdResult>> {
         // Secure far leg: when the control profile asks for a secure far leg, either DTLS-SRTP
         // (`UDP/TLS/RTP/SAVP[F]`, RFC 5764) — advertise the engine's fingerprint + `a=setup` role,
@@ -291,7 +294,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
             let plain_far =
                 dtls_off || (!far_transport.is_empty() && !far_transport.contains("SAVP"));
-            if plain_far || far_sdes {
+            // A DTLS offerer whose association is another call's is always terminated here: passing
+            // its keying to the far party would hand it a handshake that association already ran.
+            if plain_far || far_sdes || terminate_dtls {
                 // RFC 5763 §5: "The endpoint MUST use the certificate fingerprint attribute". Without
                 // one there is nothing to authenticate the handshake against.
                 let Some(peer_fingerprint) = info.fingerprint.clone() else {
@@ -636,6 +641,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         near: (usize, AddressFamily, LegBind),
         far: (usize, AddressFamily, LegBind),
+        borrow: Option<&NearBorrow>,
     ) -> Result<
         (
             Vec<siphon_rtp_datapath::Endpoint>,
@@ -643,14 +649,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         ),
         Box<CmdResult>,
     > {
-        let near_endpoints = self
-            .alloc_endpoints(near.0, near.1, near.2)
-            .await
-            .map_err(|reason| Box::new(CmdResult::Error { reason }))?;
+        // A near leg that borrows its transport binds nothing: the data-only call's endpoint is it.
+        let near_endpoints = match borrow {
+            Some(borrow) => vec![borrow.endpoint],
+            None => self
+                .alloc_endpoints(near.0, near.1, near.2)
+                .await
+                .map_err(|reason| Box::new(CmdResult::Error { reason }))?,
+        };
         match self.alloc_endpoints(far.0, far.1, far.2).await {
             Ok(far_endpoints) => Ok((near_endpoints, far_endpoints)),
             Err(reason) => {
-                self.free(&near_endpoints).await;
+                if borrow.is_none() {
+                    self.free(&near_endpoints).await;
+                }
                 Err(Box::new(CmdResult::Error { reason }))
             }
         }
@@ -663,6 +675,23 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         from_tag: String,
         sdp: &str,
         profile: &ProfileFlags,
+    ) -> CmdResult {
+        self.offer_borrowing(client, call_id, from_tag, sdp, profile, None)
+            .await
+    }
+
+    /// [`Self::offer`] for a call whose near leg may ride the transport of a data-only call
+    /// (`borrow`, see [`super::association`]): the offerer's DTLS association is the one that call
+    /// already runs, so the leg binds no endpoint of its own, keeps that call's ICE credentials and
+    /// candidates, and is always terminated by the engine, never passed through to the far party.
+    pub(super) async fn offer_borrowing(
+        &self,
+        client: ClientId,
+        call_id: String,
+        from_tag: String,
+        sdp: &str,
+        profile: &ProfileFlags,
+        borrow: Option<&NearBorrow>,
     ) -> CmdResult {
         // Soft per-client call quota (the datapath media-port pool is the hard cap). Reject before
         // allocating anything. (A3 / DoS — docs/security-and-nat.md §5.)
@@ -689,6 +718,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
 
         let (far_ice_removed, ice_mismatch, ice_creds) = offer_ice(profile, &info, &call_id);
+        // The offerer's ICE session is the data-only call's, not a new one (RFC 8843 §7.3).
+        let ice_creds = borrow
+            .filter(|_| ice_creds.is_some())
+            .map_or(ice_creds, |borrow| borrow.ice.clone());
 
         // One RTP endpoint per leg, plus a companion RTCP endpoint unless the stream is muxed. The
         // *near* leg binds the family of the offer's signalled `c=` line (RFC 4566 §5.7). The *far*
@@ -712,10 +745,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             near_remote_crypto,
             far_dtls_presentation,
             near_dtls,
-        } = match self.offer_security(profile, &info, sdp) {
+        } = match self.offer_security(profile, &info, sdp, borrow.is_some()) {
             Ok(security) => security,
             Err(result) => return *result,
         };
+        // The association a borrowed leg rides is the data-only call's, whose role and `a=tls-id`
+        // are settled already (RFC 8842 §5.5: a subsequent exchange keeps them).
+        let near_dtls = near_dtls.map(|own| borrow.map_or(own, |borrow| borrow.near_dtls.clone()));
         // A DTLS-SRTP callee runs one association on its RTP port (RFC 5764 §3) and a browser requires
         // `a=rtcp-mux` (RFC 5761, RFC 8829), so B is offered multiplexed RTCP whatever A's layout: A's
         // own RTCP port stays on A's side, which the bridge relays (RFC 5761 §5.1.1). An answer without
@@ -741,6 +777,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .alloc_offer_legs(
                 (near_per_leg, near_family, near_leg),
                 (far_per_leg, far_family, far_leg_bind),
+                borrow,
             )
             .await
         {
@@ -749,15 +786,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         let near_rtp = near_endpoints[0];
         let far_rtp = far_endpoints[0];
-        let near_rtcp = (!near_mux).then(|| near_endpoints[1]);
+        let near_rtcp = near_endpoints.get(1).copied().filter(|_| !near_mux);
         let far_rtcp = (!far_mux || far_rtcp_fallback).then(|| far_endpoints[1]);
         // Each leg's advertised IP: the interface override, else the address the datapath actually
         // bound (the pre-interface behaviour). The advertised IP is presentation-only — it never feeds
         // the source gate or latch, so it is not an RTPbleed vector (docs/security-and-nat.md §12.1).
-        let near_advertised = near_advertised_override.unwrap_or_else(|| near_rtp.local_addr.ip());
+        let near_advertised = borrow
+            .map(|borrow| borrow.advertised)
+            .or(near_advertised_override)
+            .unwrap_or_else(|| near_rtp.local_addr.ip());
         let far_advertised = far_advertised_override.unwrap_or_else(|| far_rtp.local_addr.ip());
-        // Combined list for teardown on any later error path in this offer.
-        let mut endpoints = [near_endpoints.as_slice(), far_endpoints.as_slice()].concat();
+        // Combined list for teardown on any later error path: what this offer bound, not the
+        // data-only call's endpoint.
+        let owned_near = near_endpoints.iter().filter(|_| borrow.is_none());
+        let mut endpoints: Vec<_> = owned_near.chain(&far_endpoints).copied().collect();
 
         let (
             OfferText {
@@ -806,6 +848,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             floor_remote: None,
             floor_format: offer_floor.format,
             video: None,
+            borrowed: false,
         };
         let text_rewrite = match far_leg.text_anchor(far_text_local_crypto) {
             Some(anchor) => anchor,
@@ -942,8 +985,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 near_remote_candidates: info.candidates.clone(),
                 near_peer_is_lite: info.ice_lite,
                 far_local_candidates: far_ice_candidates.clone(),
-                // Gathered at answer, when the near leg is first presented to A.
-                near_local_candidates: Vec::new(),
+                // Gathered at answer, when the near leg is first presented to A; a borrowed leg
+                // presents the data-only call's, which were gathered when it was answered.
+                near_local_candidates: borrow
+                    .map(|borrow| borrow.local_candidates.clone())
+                    .unwrap_or_default(),
                 far_ice_removed,
                 from_tag,
                 to_tag: None,
@@ -957,6 +1003,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     floor: offer_floor.near,
                     floor_remote: offer_floor.near_remote,
                     floor_format: offer_floor.format,
+                    borrowed: borrow.is_some(),
                     ..Leg::audio_only(near_rtp, near_rtcp, near_advertised)
                 },
                 // An offer always allocates a B-facing leg: a B side may still answer, and the offer
@@ -1035,43 +1082,70 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Stand the WS bridge up now that the call is recorded (so a dispatch can find its route). On
         // any failure (no codec, redirect install, or dial), tear the half-built call back down.
         if let Some(ws_uri) = ws_uri {
-            // The creation of the call this takeover began on: the dial is a long await, after which
-            // the call-id may name a replacement that must not be torn down for this one's failure.
-            let instance = self.call_instance(&call_id);
-            // Aim the downlink at leg A's `received-from` public IP when the offer supplied one, and
-            // gate its ingress on the same address — one value for both, see the helper.
-            let a_media = ws_takeover_media_address(info.remote_rtp, profile.received_from);
-            if let Err(reason) = self
-                .setup_ws_bridge(WsBridgeSetup {
-                    call_id: &call_id,
-                    ws_uri: &ws_uri,
-                    endpoint_a: near_rtp.id,
-                    a_rtp: a_media,
-                    codec: near_codec.as_ref(),
-                    accepted_source: bridge_source_filter(profile, a_media),
-                    // A two-leg takeover is refused on a secure or ICE offerer (see the guard at the
-                    // top of `offer`), so this arm is always a plaintext, non-ICE leg.
-                    ice_pending: false,
-                    secure: None,
-                    processing: WsBridgeProcessing::from_profile(profile),
-                    // Negotiation-time: a fresh egress watch, and no relay displaced (there is none
-                    // yet) — so there is nothing for a detach to put back either.
-                    egress: None,
-                    takeover: None,
-                    socket: None,
-                })
+            if let Some(refusal) = self
+                .offer_ws_takeover(
+                    &call_id,
+                    &ws_uri,
+                    &info,
+                    profile,
+                    (near_rtp.id, near_codec.as_ref()),
+                )
                 .await
             {
-                // `None`: the call is already gone, and whatever holds the id now is not this one's.
-                if instance.is_some() {
-                    self.teardown_call_instance(&call_id, instance).await;
-                }
-                return error_result("ws bridge", &reason);
+                return refusal;
             }
         }
 
         self.offer_video_reply(&call_id, sdp, profile, rewritten)
             .await
+    }
+}
+
+impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Stand the WebSocket takeover of an offer's leg A up, once the call is recorded; the refusal
+    /// (after the half-built call is torn down) when it cannot be.
+    async fn offer_ws_takeover(
+        &self,
+        call_id: &str,
+        ws_uri: &str,
+        info: &sdp::MediaInfo,
+        profile: &ProfileFlags,
+        (endpoint_a, codec): (siphon_rtp_datapath::EndpointId, Option<&CodecSpec>),
+    ) -> Option<CmdResult> {
+        // The creation of the call this takeover began on: the dial is a long await, after which
+        // the call-id may name a replacement that must not be torn down for this one's failure.
+        let instance = self.call_instance(call_id);
+        // Aim the downlink at leg A's `received-from` public IP when the offer supplied one, and
+        // gate its ingress on the same address — one value for both, see the helper.
+        let a_media = ws_takeover_media_address(info.remote_rtp, profile.received_from);
+        let setup = self
+            .setup_ws_bridge(WsBridgeSetup {
+                call_id,
+                ws_uri,
+                endpoint_a,
+                a_rtp: a_media,
+                codec,
+                accepted_source: bridge_source_filter(profile, a_media),
+                // A two-leg takeover is refused on a secure or ICE offerer (see the guard at the
+                // top of `offer`), so this arm is always a plaintext, non-ICE leg.
+                ice_pending: false,
+                secure: None,
+                processing: WsBridgeProcessing::from_profile(profile),
+                // Negotiation-time: a fresh egress watch, and no relay displaced (there is none
+                // yet) — so there is nothing for a detach to put back either.
+                egress: None,
+                takeover: None,
+                socket: None,
+            })
+            .await;
+        let Err(reason) = setup else {
+            return None;
+        };
+        // `None`: the call is already gone, and whatever holds the id now is not this one's.
+        if instance.is_some() {
+            self.teardown_call_instance(call_id, instance).await;
+        }
+        Some(error_result("ws bridge", &reason))
     }
 }
 

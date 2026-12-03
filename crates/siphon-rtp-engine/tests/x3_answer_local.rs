@@ -483,6 +483,7 @@ async fn grow_keeps_the_directions(target_leg: X3TargetLeg) {
             to_tag: "tag-b".into(),
             sdp: plain_sdp(callee.address, "sendrecv"),
             profile: ProfileFlags::default(),
+            association: None,
         })
         .await;
     assert!(matches!(answered, CmdResult::Ok { .. }), "{answered:?}");
@@ -586,6 +587,7 @@ async fn a_far_leg_deleted_after_the_attach_puts_the_single_leg_taps_back() {
         to_tag: "tag-b".into(),
         sdp: plain_sdp(callee.address, "sendrecv"),
         profile: ProfileFlags::default(),
+        association: None,
     })
     .await;
     let deleted = rig
@@ -748,6 +750,7 @@ async fn a_two_party_call_still_delivers_each_packet_once() {
             from_tag: FROM_TAG.into(),
             sdp: plain_sdp(caller.address, "sendrecv"),
             profile: ProfileFlags::default(),
+            association: None,
         })
         .await;
     let toward_callee_leg = Rig::engine_address(&offer);
@@ -758,6 +761,7 @@ async fn a_two_party_call_still_delivers_each_packet_once() {
             to_tag: "tag-b".into(),
             sdp: plain_sdp(callee.address, "sendrecv"),
             profile: ProfileFlags::default(),
+            association: None,
         })
         .await;
     let toward_caller_leg = Rig::engine_address(&answer);
@@ -994,6 +998,7 @@ async fn offer_far_keeps_both_deliveries_each_with_its_own_target_leg() {
             to_tag: "tag-b".into(),
             sdp: plain_sdp(callee.address, "sendrecv"),
             profile: ProfileFlags::default(),
+            association: None,
         })
         .await;
     assert!(matches!(answered, CmdResult::Ok { .. }), "{answered:?}");

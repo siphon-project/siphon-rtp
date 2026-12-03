@@ -276,6 +276,7 @@ async fn call_offer(
                     from_tag: "tag-a".into(),
                     sdp: offer(a.audio_addr, a.control_addr),
                     profile,
+                    association: None,
                 },
             )
             .await,
@@ -297,6 +298,7 @@ async fn call_answer(
                     to_tag: "tag-b".into(),
                     sdp: offer(b.audio_addr, b.control_addr),
                     profile,
+                    association: None,
                 },
             )
             .await,
@@ -656,6 +658,7 @@ async fn a_bad_floor_channel_label_refuses_the_command_before_anything_is_alloca
                     from_tag: "tag-a".into(),
                     sdp: offer(seat.audio_addr, seat.control_addr),
                     profile: profile.clone(),
+                    association: None,
                 },
             )
             .await;

@@ -63,6 +63,7 @@ async fn b_reoffers_and_a_answers_with(rig: &Rig, key: &CryptoAttribute) -> Cryp
                 to_tag: "a".into(),
                 sdp: caller_sdp(rig.addr_a, None, &rig.shape, key),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -216,6 +217,7 @@ async fn a_dtls_callee_that_answers_without_rtcp_mux_is_refused_by_name() {
                 to_tag: "b".into(),
                 sdp: callee_sdp(addr_a, &unmuxed, &certificate.fingerprint(), "active"),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;

@@ -34,6 +34,7 @@ async fn relay_on_a_recording_datapath(
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -49,6 +50,7 @@ async fn relay_on_a_recording_datapath(
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 0, "PCMU"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;

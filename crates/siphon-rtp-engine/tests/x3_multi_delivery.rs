@@ -224,6 +224,7 @@ impl Rig {
                 from_tag: FROM_TAG.into(),
                 sdp: plain_sdp(rig.phone_a.address, "sendrecv"),
                 profile: Self::profile(secure_b.is_some()),
+                association: None,
             })
             .await;
         rig.toward_b = Self::engine_address(&offered);
@@ -237,6 +238,7 @@ impl Rig {
                     None => plain_sdp(rig.phone_b.address, "sendrecv"),
                 },
                 profile: ProfileFlags::default(),
+                association: None,
             })
             .await;
         rig.toward_a = Self::engine_address(&answered);
@@ -725,6 +727,7 @@ async fn every_delivery_survives_a_re_offer_with_the_same_cids_and_unbroken_sequ
         to_tag: "tag-b".into(),
         sdp: plain_sdp(rig.phone_b.address, "recvonly"),
         profile: ProfileFlags::default(),
+        association: None,
     })
     .await;
 
@@ -782,6 +785,7 @@ async fn every_delivery_survives_a_re_offer_on_an_srtp_bridge() {
         to_tag: "tag-b".into(),
         sdp: savp_sdp(rig.phone_b.address, &key, "recvonly"),
         profile: ProfileFlags::default(),
+        association: None,
     })
     .await;
 

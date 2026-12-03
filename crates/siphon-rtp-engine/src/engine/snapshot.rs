@@ -663,6 +663,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .as_ref()
                 .map(|floor| floor.format)
                 .unwrap_or_default(),
+            borrowed: false,
         };
         let far = Leg {
             rtp: far_rtp,
@@ -691,6 +692,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .as_ref()
                 .map(|floor| floor.format)
                 .unwrap_or_default(),
+            borrowed: false,
         };
 
         // Install the datapath flows and resolve the crypto per pipeline.

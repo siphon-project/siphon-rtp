@@ -100,7 +100,7 @@ impl AnswerWiring<'_> {
             secure_endpoint: self.near.rtp.id,
             secure_source: ice_bridge_source(
                 ice_validated.as_ref(),
-                bridge_source_filter(self.profile, self.near_gate_rtp.unwrap_or(a_rtp)),
+                self.near_gate(self.near_gate_rtp.unwrap_or(a_rtp)),
             ),
             secure_dst: self.near_media_dst.unwrap_or(a_rtp),
             secure_local: self.near.rtp.local_addr,
@@ -133,6 +133,28 @@ fn ice_bridge_source(
         SourceFilter::Any
     } else {
         signalled
+    }
+}
+
+impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Take back the DTLS registrations an install made. A near leg that borrows its transport never
+    /// owned the association on its endpoint, so it is never deregistered: the data-only call's flow,
+    /// retained key and channels stay, and the media goes back to it.
+    fn rollback_dtls(
+        &self,
+        wiring: &AnswerWiring<'_>,
+        endpoints: impl IntoIterator<Item = siphon_rtp_datapath::EndpointId>,
+    ) {
+        let borrowed = wiring.near.borrowed.then_some(wiring.near.rtp.id);
+        self.dtls_bridge().deregister(
+            endpoints
+                .into_iter()
+                .filter(|endpoint| Some(*endpoint) != borrowed),
+        );
+        if let Some(endpoint) = borrowed {
+            self.dtls_bridge()
+                .set_media_owner(endpoint, crate::dtls_bridge::PipelineTarget::DataOnly);
+        }
     }
 }
 
@@ -203,7 +225,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             redirected.iter().copied(),
             "install DTLS bridge redirect",
             || {
-                self.dtls_bridge().deregister(redirected.iter().copied());
+                self.rollback_dtls(wiring, redirected.iter().copied());
             },
         )
     }
@@ -259,7 +281,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.redirect_registered(
             redirected.iter().copied(),
             "install DTLS offerer bridge redirect",
-            || self.dtls_bridge().deregister(redirected.iter().copied()),
+            || self.rollback_dtls(wiring, redirected.iter().copied()),
         )
     }
 
@@ -358,7 +380,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             "install DTLS media redirect",
             || {
                 self.media.deregister(wiring.call_id);
-                self.dtls_bridge().deregister(redirected.iter().copied());
+                self.rollback_dtls(wiring, redirected.iter().copied());
             },
         )
     }
@@ -445,7 +467,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             "install DTLS offerer transcode redirect",
             || {
                 self.media.deregister(wiring.call_id);
-                self.dtls_bridge().deregister(redirected);
+                self.rollback_dtls(wiring, redirected);
             },
         )
     }
@@ -631,7 +653,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Before the redirect: a datagram relayed without the SDES party's transform would reach it in
         // the clear (or the DTLS peer as its ciphertext).
         if !self.dtls_bridge().set_plain_leg(secure_endpoint, leg) {
-            self.dtls_bridge().deregister(redirected.iter().copied());
+            self.rollback_dtls(wiring, redirected.iter().copied());
             return Err(boxed_error_result(
                 CONTEXT,
                 &"the association did not take the SDES leg (internal)",
@@ -640,7 +662,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.redirect_registered(
             redirected.iter().copied(),
             "install DTLS transcrypt redirect",
-            || self.dtls_bridge().deregister(redirected.iter().copied()),
+            || self.rollback_dtls(wiring, redirected.iter().copied()),
         )
     }
 
@@ -752,7 +774,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             "install DTLS transcrypt transcode redirect",
             || {
                 self.media.deregister(wiring.call_id);
-                self.dtls_bridge().deregister(redirected.iter().copied());
+                self.rollback_dtls(wiring, redirected.iter().copied());
             },
         )
     }

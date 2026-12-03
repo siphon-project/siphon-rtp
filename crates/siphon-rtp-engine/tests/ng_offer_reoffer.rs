@@ -115,6 +115,7 @@ impl Rig {
             from_tag: from_tag.into(),
             sdp,
             profile: ProfileFlags::default(),
+            association: None,
         }
     }
 
@@ -135,6 +136,7 @@ impl Rig {
                     to_tag: to_tag.into(),
                     sdp,
                     profile: ProfileFlags::default(),
+                    association: None,
                 },
             )
             .await

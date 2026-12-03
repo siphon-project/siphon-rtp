@@ -173,6 +173,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         command: &Command,
     ) -> Option<CmdResult> {
         let (sdp, call_id) = match command {
+            // An offer on an association names its own refusal for a session that is not a data
+            // channel and audio (`association-sdp-invalid`).
+            Command::Offer {
+                association: Some(_),
+                ..
+            } => return None,
             Command::Offer { sdp, .. }
             | Command::ConferenceJoin { sdp, .. }
             | Command::ConferenceAnswer { sdp, .. }

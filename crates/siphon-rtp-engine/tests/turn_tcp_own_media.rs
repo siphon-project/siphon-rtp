@@ -353,6 +353,7 @@ async fn call(rig: &Rig, call_id: &str, near_media: SocketAddr, far_media: Socke
                 from_tag: "a".into(),
                 sdp: ice_offer(near_media),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -367,6 +368,7 @@ async fn call(rig: &Rig, call_id: &str, near_media: SocketAddr, far_media: Socke
                 to_tag: "b".into(),
                 sdp: plain_answer(far_media),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;

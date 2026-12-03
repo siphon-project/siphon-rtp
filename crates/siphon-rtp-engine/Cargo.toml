@@ -157,6 +157,12 @@ harness = false
 name = "dtls_bridge_bench"
 harness = false
 
+# The per-packet cost of the app's SRTP crossing to the media actor of a phone call on a data-only
+# association, against an ordinary DTLS media leg: the two must match.
+[[bench]]
+name = "association_bench"
+harness = false
+
 # The per-packet cost of the TURN own-media-endpoint check: one sharded-map read against a busy node.
 [[bench]]
 name = "media_endpoints_bench"

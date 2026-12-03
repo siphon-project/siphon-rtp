@@ -5,6 +5,7 @@
 use siphon_rtp_codec::factory::CodecSpec;
 use siphon_rtp_datapath::{
     Datapath, EndpointId, FlowAction, ForwardRule, IceAgentMode, IceConfig, LatchPolicy,
+    SourceFilter,
 };
 use siphon_rtp_dtls::DtlsRole;
 use siphon_rtp_proto::{CmdResult, Event, ProfileFlags};
@@ -23,7 +24,8 @@ use crate::text_pipeline::{TextCall, TextDirectionConfig};
 use super::answer::{ingress_rule, with_ptime_override};
 use super::negotiate::{
     apply_received_from, bridge_source_filter, build_transcode_pair, filter_component,
-    ice_tie_breaker, peer_ice_credentials, secure_rtcp_relays, RtcpKeying, TranscodePair,
+    ice_tie_breaker, peer_ice_credentials, secure_rtcp_relays, RtcpKeying, SourcePosture,
+    TranscodePair,
 };
 use super::{boxed_error_result, Engine, Leg, PipelineKind};
 
@@ -91,6 +93,19 @@ struct TranscodeInputs {
 }
 
 impl AnswerWiring<'_> {
+    /// The source gate around the near leg's address. A near leg that rides a data-only call's
+    /// association is gated as that call gated it, on the exact address: the answer's profile
+    /// (`symmetric`, `subnet-source`) is about the party that answered, and must not widen the gate
+    /// of a transport it does not own, or a stranger could latch the app's call
+    /// (docs/security-and-nat.md §4 layer 2).
+    pub(super) fn near_gate(&self, addr: SocketAddr) -> SourceFilter {
+        if self.near.borrowed {
+            SourcePosture::Exact.gate(addr)
+        } else {
+            bridge_source_filter(self.profile, addr)
+        }
+    }
+
     /// A's signalled address and both codecs, or the refusal under `context`.
     fn transcode_inputs(&self, context: &str) -> Result<TranscodeInputs, Box<CmdResult>> {
         let Some(a_rtp) = self.near.remote_rtp else {
@@ -128,10 +143,7 @@ impl AnswerWiring<'_> {
     fn transcode_pair<'b>(&'b self, inputs: &'b TranscodeInputs) -> TranscodePair<'b> {
         TranscodePair {
             near_endpoint: self.near.rtp.id,
-            near_source: bridge_source_filter(
-                self.profile,
-                self.near_gate_rtp.unwrap_or(inputs.a_rtp),
-            ),
+            near_source: self.near_gate(self.near_gate_rtp.unwrap_or(inputs.a_rtp)),
             near_dst: self.near_media_dst.unwrap_or(inputs.a_rtp),
             far_endpoint: self.far.rtp.id,
             far_source: bridge_source_filter(self.profile, self.far_gate_rtp),

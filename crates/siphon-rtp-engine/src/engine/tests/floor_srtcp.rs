@@ -488,6 +488,7 @@ async fn keyed_call(
                 from_tag: "tag-a".into(),
                 sdp: sdp_with_floor(a.audio_addr, a.floor_addr, "PCMU/8000"),
                 profile: keyed_profile(a_keys),
+                association: None,
             },
         )
         .await;
@@ -500,6 +501,7 @@ async fn keyed_call(
                 to_tag: "tag-b".into(),
                 sdp: sdp_with_floor(b.audio_addr, b.floor_addr, "PCMU/8000"),
                 profile: keyed_profile(b_keys),
+                association: None,
             },
         )
         .await;
@@ -678,6 +680,7 @@ async fn invalid_keys_are_refused_before_a_call_is_set_up() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_with_floor(audio, floor, "PCMU/8000"),
                 profile: keyed_profile(vec![key(5, 0x31, 12), key(5, 0x32, 12)]),
+                association: None,
             },
         )
         .await;

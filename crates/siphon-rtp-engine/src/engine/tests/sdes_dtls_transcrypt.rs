@@ -909,6 +909,7 @@ async fn renegotiate(
                 to_tag: "b".into(),
                 sdp: answer,
                 profile: answer_profile,
+                association: None,
             },
         )
         .await;
@@ -1072,6 +1073,7 @@ async fn the_switch_is_refused_before_anything_changes_when_the_desk_phone_answe
                     noise_suppression: true,
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -1170,6 +1172,7 @@ async fn an_sdes_caller_toward_a_dtls_callee_is_offered_by_the_negotiated_postur
                 from_tag: "a".into(),
                 sdp: caller_sdp(addr_a, None, &shape, &key),
                 profile: far_profile(&shape),
+                association: None,
             },
         )
         .await;
@@ -1316,6 +1319,7 @@ async fn an_sdes_callers_video_toward_a_dtls_callee_is_declined_while_its_audio_
                     transport_protocol: Some("UDP/TLS/RTP/SAVPF".to_string()),
                     ..anchor()
                 },
+                association: None,
             },
         )
         .await;

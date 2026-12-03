@@ -63,6 +63,7 @@ async fn metrics_and_health_endpoint_over_tcp() {
                 from_tag: "a-tag".to_string(),
                 sdp: sdp_for(host, 4000),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;

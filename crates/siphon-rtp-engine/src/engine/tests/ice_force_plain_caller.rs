@@ -54,6 +54,7 @@ async fn a_plain_caller_toward_a_forced_ice_callee_keeps_the_signalled_source_ga
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: force(),
+                association: None,
             },
         )
         .await;
@@ -68,6 +69,7 @@ async fn a_plain_caller_toward_a_forced_ice_callee_keeps_the_signalled_source_ga
                 to_tag: "b".into(),
                 sdp: with_ice(&sdp_for(addr_b, false), addr_b),
                 profile: force(),
+                association: None,
             },
         )
         .await;
@@ -134,6 +136,7 @@ async fn a_plain_caller_toward_a_forced_ice_dtls_callee_is_not_gated_on_checks()
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: profile.clone(),
+                association: None,
             },
         )
         .await;
@@ -150,6 +153,7 @@ async fn a_plain_caller_toward_a_forced_ice_dtls_callee_is_not_gated_on_checks()
                     addr_b,
                 ),
                 profile,
+                association: None,
             },
         )
         .await;

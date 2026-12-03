@@ -33,6 +33,7 @@ async fn offer_ice(
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: force(),
+                association: None,
             },
         )
         .await;
@@ -49,6 +50,7 @@ async fn answer(engine: &Engine<UdpLoopbackDatapath>, call_id: &str, sdp: String
                 to_tag: "b".into(),
                 sdp,
                 profile: force(),
+                association: None,
             },
         )
         .await;
@@ -671,6 +673,7 @@ async fn an_early_nomination_under_rotated_credentials_is_not_adopted() {
                     from_tag: "a".into(),
                     sdp: ice_offer_from(addr_a),
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await;

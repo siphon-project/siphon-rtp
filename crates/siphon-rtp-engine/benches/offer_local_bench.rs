@@ -120,6 +120,7 @@ fn setup_cycle(criterion: &mut Criterion) {
                                 to_tag: "tag-b".into(),
                                 sdp: answer_sdp(caller, key.as_ref()),
                                 profile: ProfileFlags::default(),
+                                association: None,
                             },
                         )
                         .await;

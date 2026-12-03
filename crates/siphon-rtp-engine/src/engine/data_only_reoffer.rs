@@ -53,6 +53,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let data_only_call = self.owned_call(client, call_id, |call| {
             call.pipeline == PipelineKind::DataOnly
         });
+        // A data-only re-offer is an offer on the session like any other: it holds the session, so no
+        // phone call's offer reads the transport it is about to restart (RFC 3264 §4), and one that
+        // would take a riding phone call's audio away without saying so is refused.
+        let reserved = data_only_call == Some(true) && sdp::is_data_only(sdp);
+        if reserved {
+            if let Err(refusal) = self.reserve_data_only_session(call_id) {
+                return Some(*refusal);
+            }
+            #[cfg(test)]
+            self.reservation_pause().await;
+            let result = self
+                .reoffer_data_only(client, call_id, from_tag, sdp, profile)
+                .await;
+            self.release_session(call_id, false);
+            return Some(result);
+        }
         match (data_only_call, sdp::is_data_only(sdp)) {
             (Some(true), _) => Some(
                 self.reoffer_data_only(client, call_id, from_tag, sdp, profile)
@@ -92,7 +108,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// Re-offer on a data-only call: the answer is the engine's description of the session as it now
     /// stands.
-    async fn reoffer_data_only(
+    pub(super) async fn reoffer_data_only(
         &self,
         client: ClientId,
         call_id: &str,
@@ -103,13 +119,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let Some(state) = self.data_only_call_state(client, call_id, from_tag) else {
             return unknown_call(call_id);
         };
-        // A re-offer that adds audio is the next piece of this design (the association's keys can
-        // only come from the first handshake's exporter, RFC 5764 §4.2).
+        // A session re-offer carries the audio of a phone call too, which the association serves
+        // (`super::association`); a data-only one, while a phone call rides the association, would
+        // take the audio away without saying so.
         if !sdp::is_data_only(sdp) && sdp.lines().any(|line| line.starts_with("m=audio")) {
-            return error_result(
-                "re-offer",
-                &"data-only-audio-add-pending: adding audio to a data-only call is not served yet",
-            );
+            return Box::pin(self.reoffer_session(client, call_id, from_tag, sdp, profile)).await;
         }
         if let Some(refusal) = profile_refusal("re-offer", profile) {
             return refusal;
@@ -269,6 +283,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
         }
         if !kept {
+            // A phone call riding the association it replaces has lost its transport and its key
+            // (RFC 8842 §3.1): it ends first, reported `association_lost`.
+            self.end_phone_of_data_only(call_id).await;
             self.dtls_bridge()
                 .register_for_pipeline(plan, PipelineTarget::DataOnly);
         }

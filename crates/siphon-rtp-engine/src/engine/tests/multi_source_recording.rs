@@ -788,6 +788,7 @@ async fn a_source_that_renegotiates_keeps_its_channel_in_the_same_file() {
                 from_tag: SESSION_TAG.into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -798,6 +799,7 @@ async fn a_source_that_renegotiates_keeps_its_channel_in_the_same_file() {
         to_tag: "tag-b".into(),
         sdp: sdp_single_codec(addr_b, 0, "PCMU"),
         profile: Default::default(),
+        association: None,
     };
     let answer = engine.handle(CLIENT, answer_command()).await;
     let near = sdp::parse(&ok_sdp_text(&answer))

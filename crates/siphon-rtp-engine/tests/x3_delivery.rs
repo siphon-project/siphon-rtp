@@ -450,6 +450,7 @@ async fn attach_x3_on_a_terminated_dtls_offerer_delivers_both_parties_in_the_cle
                         transport_protocol: Some("RTP/AVP".into()),
                         ..Default::default()
                     },
+                    association: None,
                 },
             )
             .await,
@@ -469,6 +470,7 @@ async fn attach_x3_on_a_terminated_dtls_offerer_delivers_both_parties_in_the_cle
                         port = callee.port(),
                     ),
                     profile: ProfileFlags::default(),
+                    association: None,
                 },
             )
             .await,
