@@ -531,32 +531,14 @@ async fn run_checkpoints(
     samples: Arc<Mutex<Vec<Sample>>>,
     observer: Option<Observer>,
     pause: watch::Sender<bool>,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
 ) -> Result<(), LoadgenError> {
-    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let set_paused = |paused: bool| {
         shared.paused.store(paused, Ordering::SeqCst);
         pause.send_replace(paused);
     };
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => {}
-            _ = stop.changed() => return Ok(()),
-        }
-        if *stop.borrow() {
-            return Ok(());
-        }
-        set_paused(true);
-        let outcome = tokio::select! {
-            outcome = take_checkpoint(&shared, &engine, started, timeouts) => outcome,
-            _ = stop.changed() => {
-                set_paused(false);
-                return Ok(());
-            }
-        };
-        set_paused(false);
-        match outcome? {
+    checkpoint_schedule(interval, stop, set_paused, || async {
+        match take_checkpoint(&shared, &engine, started, timeouts).await? {
             Checkpoint::Taken(sample) => {
                 if let Some(observer) = &observer {
                     observer(&sample);
@@ -564,13 +546,54 @@ async fn run_checkpoints(
                 if let Ok(mut all) = samples.lock() {
                     all.push(*sample);
                 }
+                Ok(true)
             }
             Checkpoint::Failed(reason) => {
                 if let Ok(mut failures) = shared.checkpoint_failures.lock() {
                     failures.push(reason);
                 }
+                Ok(false)
+            }
+        }
+    })
+    .await
+}
+
+/// The checkpoint cadence, apart from what a checkpoint does. Each wait is a full `interval` counted
+/// from the moment calls resumed (or from the start), never from a fixed grid: a checkpoint that
+/// runs long under load must not eat the churn window, or two drained readings would have no calls
+/// between them and the flatness verdict would measure only idle. `take` returns whether to keep
+/// checkpointing.
+async fn checkpoint_schedule<Pause, Take, Pending>(
+    interval: Duration,
+    mut stop: watch::Receiver<bool>,
+    set_paused: Pause,
+    mut take: Take,
+) -> Result<(), LoadgenError>
+where
+    Pause: Fn(bool),
+    Take: FnMut() -> Pending,
+    Pending: std::future::Future<Output = Result<bool, LoadgenError>>,
+{
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(interval) => {}
+            _ = stop.changed() => return Ok(()),
+        }
+        if *stop.borrow() {
+            return Ok(());
+        }
+        set_paused(true);
+        let outcome = tokio::select! {
+            outcome = take() => outcome,
+            _ = stop.changed() => {
+                set_paused(false);
                 return Ok(());
             }
+        };
+        set_paused(false);
+        if !outcome? {
+            return Ok(());
         }
     }
 }
@@ -1056,6 +1079,51 @@ mod tests {
             }
             _ => panic!("a checkpoint with live calls must fail"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn calls_churn_for_a_full_interval_between_a_resume_and_the_next_pause() {
+        let interval = Duration::from_secs(10);
+        let (stop_sender, stop) = watch::channel(false);
+        let events: Arc<Mutex<Vec<(bool, tokio::time::Instant)>>> = Arc::default();
+        let recorder = Arc::clone(&events);
+        let set_paused = move |paused: bool| {
+            if let Ok(mut all) = recorder.lock() {
+                all.push((paused, tokio::time::Instant::now()));
+            }
+        };
+        let mut taken = 0_u32;
+        let schedule = checkpoint_schedule(interval, stop, set_paused, || {
+            taken += 1;
+            let more = taken < 5;
+            async move {
+                // A checkpoint slower than the interval, as under load.
+                tokio::time::sleep(Duration::from_secs(25)).await;
+                Ok(more)
+            }
+        });
+        schedule
+            .await
+            .expect("the schedule ends once take says stop");
+        drop(stop_sender);
+        let events = events.lock().expect("events").clone();
+        let mut resumed_at = None;
+        let mut gaps = 0;
+        for (paused, at) in events {
+            if paused {
+                if let Some(resumed) = resumed_at {
+                    assert!(
+                        at - resumed >= interval,
+                        "only {:?} of churn between a resume and the next pause",
+                        at - resumed
+                    );
+                    gaps += 1;
+                }
+            } else {
+                resumed_at = Some(at);
+            }
+        }
+        assert_eq!(gaps, 4, "every checkpoint after the first was checked");
     }
 
     #[test]
