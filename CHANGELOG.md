@@ -7,6 +7,10 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-12-03
+
+General WebRTC data channels: a data-only call, phone calls riding its association in both directions, limits in config and association_lost when the peer goes away. The TURN server's quotas and lifetimes are configurable. The control protocol only gains fields and events, so 1.0 controllers keep working.
+
 ### Fixed
 
 - **A busy X3 delivery connection no longer sends keepalives.** The keepalive timer ran on a fixed
