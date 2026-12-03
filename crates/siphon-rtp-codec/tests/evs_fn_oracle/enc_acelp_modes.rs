@@ -174,7 +174,7 @@ pub(crate) fn phase_a(cases: &[EncCase]) -> Vec<&EncCase> {
 /// Higher ACELP rates (13.2, 16.4 and 24.4 kbit/s), one input per bandwidth.
 pub(crate) fn higher_rates(cases: &[EncCase]) -> Vec<&EncCase> {
     let mut seen = BTreeSet::new();
-    plain(cases, &[13200, 16400, 24400])
+    plain(cases, &[13200, 16400, 24400, 32000, 64000])
         .into_iter()
         .filter(|case| seen.insert((case.config.total_brate, case.config.input_fs)))
         .collect()
@@ -238,7 +238,7 @@ pub(crate) fn check<T: PartialEq + std::fmt::Debug>(
 }
 
 /// The list of indices as it stood before the call, from the `in_*` inputs.
-fn indices_before(case: &Case) -> Box<EncoderState> {
+pub(crate) fn indices_before(case: &Case) -> Box<EncoderState> {
     let mut st = Box::new(EncoderState::zeroed());
     reset_indices_enc(&mut st);
     let slots = &case.inputs["in_slot"];
@@ -255,7 +255,7 @@ fn indices_before(case: &Case) -> Box<EncoderState> {
 }
 
 /// The list of indices and its counters after the call against the reference's.
-fn check_indices(case: &Case, st: &EncoderState) {
+pub(crate) fn check_indices(case: &Case, st: &EncoderState) {
     let mut slots = Vec::new();
     let mut values = Vec::new();
     let mut bits = Vec::new();
@@ -374,6 +374,8 @@ fn encod_gen_voic_matches_the_reference_on_the_whole_state() {
         {
             let mut st = state_before(case, record);
             let mut frame = Frame::from(record);
+            let mut exc2 = vec![0i16; frame.l_frame];
+            let mut unbits = record.i16("unbits");
             encod_gen_voic(
                 &mut st,
                 record.i16("l_frame"),
@@ -390,15 +392,19 @@ fn encod_gen_voic_matches_the_reference_on_the_whole_state() {
                 &mut frame.syn,
                 &mut frame.exc,
                 EXC_HIST,
+                &mut exc2,
                 &mut frame.pitch_buf,
                 &mut frame.voice_factors,
                 &mut frame.bwe_exc,
                 BWE_HIST,
+                &mut unbits,
                 frame.shift,
                 frame.q_new,
             )
-            .expect("a core rate of at most 24.4 kbit/s");
+            .expect("encod_gen_voic");
             frame.check_outputs(record);
+            check(record, "exc2", &exc2, &record.out_i16s("exc2"));
+            check(record, "unbits", &unbits, &record.out_i16("unbits"));
             check_state(&mut st, record, &context(case, index));
             tally.add(0, 1);
             tally.add(1, usize::from(st.core_brate <= 8000));
@@ -488,6 +494,7 @@ fn encod_tran_matches_the_reference_on_the_whole_state() {
             let mut st = state_before(case, record);
             let mut frame = Frame::from(record);
             let mut exc2 = vec![0i16; frame.l_frame];
+            let mut unbits = record.i16("unbits");
             let tc_subfr = encod_tran(
                 &mut st,
                 record.i16("l_frame"),
@@ -510,10 +517,12 @@ fn encod_tran_matches_the_reference_on_the_whole_state() {
                 BWE_HIST,
                 record.i16("attack"),
                 record.i16("sharp"),
+                &mut unbits,
                 frame.shift,
                 frame.q_new,
             )
-            .expect("a core rate of at most 24.4 kbit/s");
+            .expect("encod_tran");
+            check(record, "unbits", &unbits, &record.out_i16("unbits"));
             frame.check_outputs(record);
             check(record, "exc2", &exc2, &record.out_i16s("exc2"));
             check(record, "ret", &tc_subfr, &record.out_i16("ret"));

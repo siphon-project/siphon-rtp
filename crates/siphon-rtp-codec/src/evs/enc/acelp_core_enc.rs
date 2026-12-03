@@ -4,42 +4,56 @@
 //! generic / voiced), the frame error concealment side information, the SHB excitation
 //! non-linearity and the updates of the memories.
 //!
-//! Branches that need functions of later parts of the encoder are refused with
-//! [`CodecError::Unsupported`] before anything is touched (see [`acelp_core_enc`]).
+//! Branches that need functions of later parts of the encoder (SC-VBR NELP and PPP frames) are
+//! refused with [`CodecError::Unsupported`] before anything is touched (see [`acelp_core_enc`]).
 
+use crate::evs::basop::mult_32_16;
 use crate::evs::cnst::ENC;
 use crate::evs::cnst::{
     ACELP_24K40, ACELP_32K, ACELP_8K00, AUDIO, FB_TBE, FRAME_NO_DATA, HQ_CORE, INACTIVE,
-    IND_ES_PRED, IND_UNUSED, INT_FS_16K_FX, INT_FS_FX, L_EXC, L_EXC_MEM, L_FRAME, L_FRAME16K,
-    L_FRAME32K, L_SUBFR16K, L_SYN_MEM, M, MAX_32, MODE2, NB, NB_SUBFR16K, NL_BUFF_OFFSET,
-    PIT16K_MAX, PPP_NELP_2K80, SID_2K40, SWB_TBE, TRANSITION, UNVOICED, WB_TBE,
+    IND_ES_PRED, IND_UNUSED, INT_FS_16K_FX, INT_FS_FX, LP_CNG, L_EXC, L_EXC_MEM, L_FRAME,
+    L_FRAME16K, L_FRAME32K, L_SUBFR16K, L_SYN_MEM, M, MAX_32, MODE2, NB, NB_SUBFR16K,
+    NL_BUFF_OFFSET, NUM_ENV_CNG, PIT16K_MAX, PPP_NELP_2K80, SID_2K40, STEP_SID_FX, SWB_TBE,
+    TRANSITION, UNVOICED, WB, WB_TBE,
 };
 use crate::evs::com::bitstream::{bit_alloc_idx, push_indice, tc_subfr2idx};
+use crate::evs::com::cng_exc::{cng_exc, cng_params_postupd, cng_params_upd};
 use crate::evs::com::deemph::e_util_deemph2;
+use crate::evs::com::fd_cng_com::fd_cng_exc;
 use crate::evs::com::int_lsp::int_lsp4;
+use crate::evs::com::log2::log2_norm_lc;
 use crate::evs::com::lsf_tools::lsp2lsf;
 use crate::evs::com::lsp_conv_poly::lsp_convert_poly;
 use crate::evs::com::residu::calc_residu;
 use crate::evs::com::swb_bwe_com::save_old_syn;
 use crate::evs::com::swb_tbe_com::non_linearity;
+use crate::evs::com::syn_12k8::syn_12k8;
 use crate::evs::com::syn_filt::synth_mem_updt2;
 use crate::evs::com::tools::{copy, set16};
 use crate::evs::com::weight_a::weight_a_subfr;
+use crate::evs::enc::cng_enc::cng_enc;
+use crate::evs::enc::dtx::dtx_hangover_control;
 use crate::evs::enc::enc_gen_voic::encod_gen_voic;
 use crate::evs::enc::enc_gen_voic_rf::reset_rf_indices;
 use crate::evs::enc::enc_tran::encod_tran;
 use crate::evs::enc::enc_uv::encod_unvoiced;
+use crate::evs::enc::fd_cng_enc::{fd_cng_encode_sid, generate_comfort_noise_enc};
 use crate::evs::enc::fec_enc::fec_encode;
 use crate::evs::enc::gain_enc::es_pred_enc;
 use crate::evs::enc::gs_enc::encod_audio;
 use crate::evs::enc::lsf_enc::lsf_enc;
+use crate::evs::enc::rst_enc::cng_reset_enc;
 use crate::evs::enc::stat_noise_uv_enc::stat_noise_uv_enc;
 use crate::evs::enc::state::EncoderState;
 use crate::evs::enc::updt_enc::updt_enc;
 use crate::evs::enc::vbr_average_rate::update_average_rate;
-use crate::evs::rom::{ES_PRED_BITS_TBL, GEWB_AVE_FX, RESERVED_BITS_TBL};
-use crate::itu::basic_ops::{add, l_mac, l_shl, round_word, shr, sub};
+use crate::evs::rom::{ENR_ATT_FX, ES_PRED_BITS_TBL, GEWB_AVE_FX, RESERVED_BITS_TBL};
+use crate::itu::basic_ops::{
+    abs_s, add, extract_l, l_add, l_deposit_l, l_mac, l_shl, l_shr, norm_l, norm_s, round_word,
+    shl, shr, sub,
+};
 use crate::itu::oper_32b::l_comp;
+use crate::itu::stl2009::{l_mac0, l_mult0};
 use crate::CodecError;
 
 /// Length of the reference's local `old_bwe_exc` buffer, `(PIT16k_MAX + (L_FRAME16k + 1) +
@@ -88,9 +102,7 @@ pub struct AcelpCoreInput<'a> {
 /// The buffers `acelp_core_enc_fx` writes for the later stages of the frame (the SHB encoders and
 /// the super-wideband BWE).
 ///
-/// The reference also passes `unbits_fx`, the number of unused bits left by the coders above
-/// 24.4 kbit/s; the coders that write it are not ported and refused (see [`acelp_core_enc`]), so
-/// it would be left as it came in and is not part of this interface yet.
+/// `unbits_fx` is the number of unused bits left by the coders above 24.4 kbit/s.
 pub struct AcelpCoreOutput<'a> {
     /// `bwe_exc_extended_fx`: bandwidth extended excitation (`L_FRAME32k` values, unwritten with
     /// SC-VBR).
@@ -102,6 +114,8 @@ pub struct AcelpCoreOutput<'a> {
     pub old_syn_12k8_16k: &'a mut [i16],
     /// `pitch_buf_fx`: the floating pitch of each subframe.
     pub pitch_buf: &'a mut [i16],
+    /// `unbits_fx`: the number of unused bits (the coders above 24.4 kbit/s add to it).
+    pub unbits: &'a mut i16,
 }
 
 /// The frame coder the reference's dispatch picks.
@@ -204,17 +218,10 @@ pub fn acelp_core_enc(
     output: &mut AcelpCoreOutput<'_>,
 ) -> Result<(), CodecError> {
     let coder = select_frame_coder(st, input.coder_type);
-    if st.core_brate == i32::from(SID_2K40) || st.core_brate == i32::from(FRAME_NO_DATA) {
-        return Err(CodecError::Unsupported(
-            "acelp_core_enc_fx comfort noise frames need cng_params_postupd_fx, FdCng_encodeSID and generate_comfort_noise_enc",
-        ));
-    }
-    if st.opt_dtx_on != 0 {
-        return Err(CodecError::Unsupported(
-            "acelp_core_enc_fx with DTX on needs dtx_hangover_control_fx",
-        ));
-    }
+    let comfort_noise_frame =
+        st.core_brate == i32::from(SID_2K40) || st.core_brate == i32::from(FRAME_NO_DATA);
     match coder {
+        _ if comfort_noise_frame => {}
         FrameCoder::Nelp => {
             return Err(CodecError::Unsupported(
                 "acelp_core_enc_fx NELP frames need encod_nelp_fx",
@@ -223,13 +230,6 @@ pub fn acelp_core_enc(
         FrameCoder::Ppp => {
             return Err(CodecError::Unsupported(
                 "acelp_core_enc_fx PPP frames need encod_ppp_fx",
-            ))
-        }
-        FrameCoder::Transition | FrameCoder::GenericVoiced
-            if st.core_brate > i32::from(ACELP_24K40) =>
-        {
-            return Err(CodecError::Unsupported(
-                "acelp_core_enc_fx above 24.4 kbit/s needs transf_cdbk_enc_fx and gain_enc_SQ_fx",
             ))
         }
         _ => {}
@@ -292,8 +292,13 @@ pub fn acelp_core_enc(
         st.rate_switching_reset = 1;
     }
 
-    // Encoding of all other frames (the comfort noise frames were refused above)
-    acelp_core_enc_active_frame(st, input, &mut frame, coder, aw, lsp_new, lsp_mid, output)?;
+    if comfort_noise_frame {
+        // Encoding of CNG frames
+        acelp_core_enc_cng_frame(st, input, &mut frame, lsp_new, output)?;
+    } else {
+        // Encoding of all other frames
+        acelp_core_enc_active_frame(st, input, &mut frame, coder, aw, lsp_new, lsp_mid, output)?;
+    }
 
     // Write ACELP unused bits
     acelp_core_enc_unused_bits(st, input.coder_type, frame.tc_subfr);
@@ -316,11 +321,291 @@ pub fn acelp_core_enc(
         &frame.old_bwe_exc,
     );
 
+    if st.opt_dtx_on != 0 && st.core_brate > i32::from(SID_2K40) {
+        acelp_core_enc_update_cng_parameters(st, &frame, lsp_new, input.q_new);
+    }
+
     // SC-VBR update of average data rate
     if sub(input.vad_flag, 1) == 0 {
         update_average_rate(st);
     }
 
+    Ok(())
+}
+
+/// The "update CNG parameters in active frames" tail of `acelp_core_enc_fx`: the hangover ring of
+/// the LSPs and excitation energies, the 16 kHz LSP flag of the frame and the DTX hangover
+/// control.
+fn acelp_core_enc_update_cng_parameters(
+    st: &mut EncoderState,
+    frame: &CoreFrame,
+    lsp_new: &[i16],
+    q_new: i16,
+) {
+    cng_params_upd(
+        lsp_new,
+        &frame.old_exc[EXC_AT..],
+        st.l_frame,
+        &mut st.ho_circ_ptr,
+        &mut st.ho_ener_circ,
+        &mut st.ho_circ_size,
+        &mut st.ho_lsp_circ,
+        q_new,
+        ENC,
+        &mut [],
+        &mut st.cng_buf_cnt,
+        &mut st.cng_exc2_buf,
+        &mut st.cng_qexc_buf,
+        &mut st.cng_brate_buf,
+        st.last_active_brate,
+    );
+
+    if sub(st.l_frame, L_FRAME) == 0 {
+        // store LSPs@16k, potentially to be used in CNG@16k
+        let at = st.ho_circ_ptr as usize * M as usize;
+        let lsp_old16k = st.lsp_old16k;
+        st.ho_lsp_circ2[at..at + M as usize].copy_from_slice(&lsp_old16k);
+    }
+
+    // Set 16k LSP flag for CNG buffer
+    st.ho_16k_lsp[st.ho_circ_ptr as usize] = i16::from(sub(st.l_frame, L_FRAME) != 0);
+
+    // efficient DTX hangover control
+    if sub(st.burst_ho_cnt, 1) > 0 {
+        dtx_hangover_control(st, lsp_new);
+    }
+}
+
+/// The quantisation index of the energy of an FD-CNG SID frame (`old_enr_index_fx`): the energy
+/// of the generated excitation `exc` (Q`q_new`), lowered for WB and wider input.
+fn acelp_core_enc_sid_energy_index(st: &EncoderState, exc: &[i16], q_new: i16) -> i16 {
+    let l_frame = st.l_frame;
+    let mut maxv: i16 = 0;
+    for &value in &exc[..l_frame as usize] {
+        maxv = maxv.max(abs_s(value));
+    }
+    let scale = norm_s(maxv);
+    let mut l_ener = l_deposit_l(1);
+    if sub(l_frame, L_FRAME) == 0 {
+        for pair in exc[..256].as_chunks::<2>().0 {
+            let tmp16 = shl(pair[0], scale);
+            let mut l_tmp = l_mult0(tmp16, tmp16);
+            let tmp16 = shl(pair[1], scale);
+            l_tmp = l_mac0(l_tmp, tmp16, tmp16); // 2*(Q_new+scale)
+            l_ener = l_add(l_ener, l_shr(l_tmp, 7)); // 2*(Q_new+scale)+1, divide by L_frame done here
+        }
+    } else {
+        // L_FRAME16k
+        for pair in exc[..320].as_chunks::<2>().0 {
+            let tmp16 = shl(pair[0], scale);
+            let mut l_tmp = l_mult0(tmp16, tmp16);
+            let tmp16 = shl(pair[1], scale);
+            l_tmp = l_mac0(l_tmp, tmp16, tmp16); // 2*(Q_new+scale)
+                                                 // 2*(Q_new+scale)+15+1-16+1, divide by L_frame done here (256/320 in Q15)
+            l_ener = l_add(l_ener, l_shr(mult_32_16(l_tmp, 26214), 7));
+        }
+    }
+
+    let hi = norm_l(l_ener);
+    let lo = log2_norm_lc(l_shl(l_ener, hi));
+    let hi = sub(30, add(hi, shl(add(q_new, scale), 1))); // log2 exp in Q2*(Q_new+scale)
+    let l_tmp = l_comp(hi, lo); // Q16
+    let mut enr = round_word(l_shl(l_tmp, 8)); // Q8 (16+8-16)
+
+    // decrease the energy in case of WB input
+    if sub(st.bwidth, NB) != 0 {
+        let att = if sub(st.bwidth, WB) == 0 {
+            if st.cng_mode >= 0 {
+                // Bitrate adapted attenuation
+                table_value(&ENR_ATT_FX, i32::from(st.cng_mode))
+            } else {
+                // Use least attenuation for higher bitrates
+                ENR_ATT_FX[4]
+            }
+        } else {
+            384 // Q8
+        };
+        enr = sub(enr, att);
+    }
+
+    // calculate the energy quantization index
+    let enr_index = add(enr, 512); // Q8(2.0): enr + 2.0
+    let enr_index = extract_l(l_shr(l_mult0(enr_index, STEP_SID_FX), 12 + 8)); // Q0 (8+12-(8+12))
+
+    // limit the energy quantization index
+    enr_index.clamp(0, 127)
+}
+
+/// The "encoding of CNG frames" part of `acelp_core_enc_fx` (SID and no-data frames): the CNG
+/// parameters and excitation of the LP-CNG or the FD-CNG, the synthesis, the reset of the active
+/// speech coder and the memories for the core switching.
+fn acelp_core_enc_cng_frame(
+    st: &mut EncoderState,
+    input: &AcelpCoreInput<'_>,
+    frame: &mut CoreFrame,
+    lsp_new: &mut [i16],
+    output: &mut AcelpCoreOutput<'_>,
+) -> Result<(), CodecError> {
+    let l_frame = st.l_frame;
+    let q_new = input.q_new;
+    let mut exc3 = [0i16; L_FRAME16K as usize];
+    let mut syn1 = [0i16; L_FRAME16K as usize];
+
+    if sub(st.cng_type, LP_CNG) == 0 {
+        let mut q_env = [0i32; NUM_ENV_CNG as usize];
+        let mut sid_bw: i16 = -1;
+        let mut allow_cn_step: i16 = 0;
+
+        // Run CNG post parameter update
+        cng_params_postupd(
+            st.ho_circ_ptr,
+            &mut st.cng_buf_cnt,
+            &st.cng_exc2_buf,
+            &st.cng_qexc_buf,
+            &st.cng_brate_buf,
+            &mut st.ho_env_circ,
+        );
+        // encode CNG parameters
+        let burst_ho_cnt = st.burst_ho_cnt;
+        let mut lsf_new = frame.lsf_new;
+        cng_enc(
+            st,
+            l_frame,
+            &mut frame.aq,
+            input.inp,
+            input.inp_at,
+            0,
+            lsp_new,
+            &mut lsf_new,
+            &mut allow_cn_step,
+            burst_ho_cnt,
+            sub(q_new, 1),
+            &mut q_env,
+            &mut sid_bw,
+        )?;
+        frame.lsf_new = lsf_new;
+
+        // comfort noise generation
+        cng_exc(
+            st.core_brate,
+            l_frame,
+            &mut st.enew,
+            &mut st.cng_seed,
+            &mut frame.old_exc,
+            EXC_AT,
+            &mut frame.exc2,
+            &mut st.lp_ener,
+            st.last_core_brate,
+            st.first_cng,
+            &mut st.cng_ener_seed,
+            &mut frame.old_bwe_exc[BWE_EXC_AT..],
+            allow_cn_step,
+            &mut st.last_allow_cn_step,
+            sub(st.prev_q_new, 1),
+            sub(q_new, 1),
+            st.num_ho,
+            &q_env,
+            &mut st.lp_env,
+            &mut st.old_env,
+            &mut st.exc_mem,
+            &mut st.exc_mem1,
+            sid_bw,
+            &mut st.cng_ener_seed1,
+            &mut exc3,
+            st.opt_amr_wb,
+        );
+    } else {
+        if st.core_brate == i32::from(SID_2K40) {
+            let preemph_fac = st.preemph_fac;
+            fd_cng_encode_sid(st, preemph_fac);
+            st.last_cng_l_frame = st.l_frame;
+        }
+
+        generate_comfort_noise_enc(st, q_new, 1);
+
+        let mut lsf_new = frame.lsf_new;
+        if let Some(hs) = st
+            .h_fd_cng_enc
+            .as_ref()
+            .and_then(|enc| enc.h_fd_cng_com.as_ref())
+        {
+            fd_cng_exc(
+                hs,
+                &mut st.cng_mode,
+                l_frame,
+                &st.lsp_old,
+                st.first_cng,
+                &mut st.lsp_cng,
+                &mut frame.aq,
+                lsp_new,
+                &mut lsf_new,
+                &mut frame.old_exc[EXC_AT..],
+                &mut frame.exc2,
+                &mut frame.old_bwe_exc[BWE_EXC_AT..],
+            );
+        }
+        frame.lsf_new = lsf_new;
+
+        copy(&frame.exc2, &mut exc3, l_frame);
+
+        if st.core_brate == i32::from(SID_2K40) {
+            st.old_enr_index = acelp_core_enc_sid_energy_index(st, &frame.old_exc[EXC_AT..], q_new);
+        }
+    }
+
+    st.burst_ho_cnt = 0;
+
+    // synthesis at 12.8kHz sampling rate
+    let q_syn = st.q_syn;
+    syn_12k8(
+        l_frame,
+        &frame.aq,
+        &exc3,
+        &mut syn1,
+        &mut st.lp_dmem.mem_syn3,
+        1,
+        q_new,
+        q_syn,
+    );
+
+    // reset the encoder
+    cng_reset_enc(st, output.pitch_buf, output.voice_factors, 0);
+
+    // update st->mem_syn1 for ACELP core switching
+    st.mem_syn1 = st.lp_dmem.mem_syn3;
+
+    // update ACELP core synthesis filter memory
+    st.lp_dmem.mem_syn = st.lp_dmem.mem_syn3;
+
+    // update old synthesis buffer - needed for ACELP internal sampling rate switching
+    let tail = usize::try_from(l_frame - L_SYN_MEM).unwrap_or(0);
+    st.lp_dmem
+        .mem_syn_r
+        .copy_from_slice(&syn1[tail..tail + L_SYN_MEM as usize]);
+
+    // save and delay synthesis to be used by SWB BWE
+    save_old_syn(
+        l_frame,
+        &syn1,
+        output.old_syn_12k8_16k,
+        &mut st.old_syn_12k8_16k,
+        st.preemph_fac,
+        &mut st.mem_deemph_old_syn,
+    );
+
+    // Update MODE2 core switching memory
+    let mut tmp16 = st.lp_dmem.syn[M as usize];
+    e_util_deemph2(
+        sub(q_new, 1),
+        &mut syn1,
+        st.preemph_fac,
+        l_frame,
+        &mut tmp16,
+    );
+    let tail = usize::try_from(l_frame - M - 1).unwrap_or(0);
+    st.lp_dmem
+        .syn
+        .copy_from_slice(&syn1[tail..tail + M as usize + 1]);
     Ok(())
 }
 
@@ -459,7 +744,7 @@ fn acelp_core_enc_active_frame(
         && sub(coder_type, AUDIO) != 0
         && sub(coder_type, INACTIVE) != 0
         && !(st.core_brate <= i32::from(ACELP_8K00) && sub(coder_type, TRANSITION) != 0))
-        || (sub(coder_type, INACTIVE) == 0 && st.core_brate >= i32::from(ACELP_32K))
+        || (sub(coder_type, INACTIVE) == 0 && st.total_brate >= i32::from(ACELP_32K))
     {
         let nb_bits = table_value(
             &ES_PRED_BITS_TBL,
@@ -620,6 +905,7 @@ fn acelp_core_enc_excitation(
                 BWE_EXC_AT,
                 input.gsc_attack_flag,
                 input.sharp_flag,
+                output.unbits,
                 shift,
                 q_new,
             )?;
@@ -668,10 +954,12 @@ fn acelp_core_enc_excitation(
                 &mut frame.syn,
                 &mut frame.old_exc,
                 EXC_AT,
+                &mut frame.exc2,
                 output.pitch_buf,
                 output.voice_factors,
                 &mut frame.old_bwe_exc,
                 BWE_EXC_AT,
+                output.unbits,
                 shift,
                 q_new,
             )?;
@@ -764,7 +1052,7 @@ mod tests {
         st.bpf_off = 7;
         st.last_core = HQ_CORE;
         prepare(&mut st);
-        let zeros = [0i16; 17];
+        let zeros = [0i16; 400];
         let input = AcelpCoreInput {
             inp: &zeros,
             inp_at: 16,
@@ -785,6 +1073,7 @@ mod tests {
         let mut bwe_exc_extended = [0i32; 652];
         let (mut voice_factors, mut pitch_buf) = ([0i16; 5], [0i16; 5]);
         let mut old_syn = [0i16; 320];
+        let mut unbits = 0i16;
         let result = acelp_core_enc(
             &mut st,
             &input,
@@ -797,6 +1086,7 @@ mod tests {
                 voice_factors: &mut voice_factors,
                 old_syn_12k8_16k: &mut old_syn,
                 pitch_buf: &mut pitch_buf,
+                unbits: &mut unbits,
             },
         );
         (result, st)
@@ -811,23 +1101,56 @@ mod tests {
     }
 
     #[test]
-    fn comfort_noise_frames_are_refused_before_the_state_is_touched() {
+    fn an_lp_cng_sid_frame_ends_the_speech_burst_and_resets_the_active_speech_coder() {
         for rate in [i32::from(SID_2K40), i32::from(FRAME_NO_DATA)] {
-            let (result, st) = run(|st| st.core_brate = rate, GENERIC);
-            assert_refused_untouched(result, &st, "cng_params_postupd_fx");
+            let (result, st) = run(
+                |st| {
+                    st.core_brate = rate;
+                    st.l_frame = L_FRAME;
+                    st.cng_type = LP_CNG;
+                    st.burst_ho_cnt = 5;
+                    st.lp_dmem.mem_w0 = 99;
+                },
+                GENERIC,
+            );
+            result.expect("a comfort noise frame");
+            assert_eq!(st.burst_ho_cnt, 0, "rate {rate}");
+            // the active speech coder is reset (cng_reset_enc)
+            assert_eq!(st.lp_dmem.mem_w0, 0, "rate {rate}");
+            // the frame after a comfort noise segment restarts with the safety-net LSF quantiser
+            assert_eq!(st.nb_acelp_frames, 1, "rate {rate}");
         }
     }
 
     #[test]
-    fn dtx_is_refused_before_the_state_is_touched() {
-        let (result, st) = run(
-            |st| {
-                st.core_brate = 8000;
-                st.opt_dtx_on = 1;
-            },
-            GENERIC,
-        );
-        assert_refused_untouched(result, &st, "dtx_hangover_control_fx");
+    fn the_cng_parameters_of_an_active_frame_advance_the_hangover_ring() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.l_frame = L_FRAME;
+        st.ho_circ_ptr = 3;
+        st.burst_ho_cnt = 0;
+        let frame = CoreFrame {
+            old_exc: [0; L_EXC as usize],
+            lsf_new: [0; M as usize],
+            aq: [0; NB_SUBFR16K as usize * (M as usize + 1)],
+            syn: [0; L_FRAME16K as usize],
+            res: [0; L_FRAME16K as usize],
+            exc2: [0; L_FRAME16K as usize],
+            old_bwe_exc: [0; OLD_BWE_EXC_LENGTH],
+            es_pred: 0,
+            tc_subfr: 0,
+            t_op: [0; 3],
+        };
+        let lsp_new = [1234i16; M as usize];
+        st.lsp_old16k = [77; 16];
+        acelp_core_enc_update_cng_parameters(&mut st, &frame, &lsp_new, 0);
+        assert_eq!(st.ho_circ_ptr, 4);
+        assert_eq!(&st.ho_lsp_circ[4 * 16..5 * 16], &lsp_new);
+        // 12.8 kHz frame: the 16 kHz LSPs are stored, and the flag says the LSPs are not 16 kHz
+        assert_eq!(&st.ho_lsp_circ2[4 * 16..5 * 16], &[77i16; 16]);
+        assert_eq!(st.ho_16k_lsp[4], 0);
+        st.l_frame = L_FRAME16K;
+        acelp_core_enc_update_cng_parameters(&mut st, &frame, &lsp_new, 0);
+        assert_eq!(st.ho_16k_lsp[5], 1);
     }
 
     #[test]
@@ -848,15 +1171,6 @@ mod tests {
             VOICED,
         );
         assert_refused_untouched(result, &st, "encod_ppp_fx");
-    }
-
-    #[test]
-    fn avq_frames_above_24k4_are_refused_before_the_state_is_touched() {
-        for coder_type in [GENERIC, VOICED, TRANSITION, INACTIVE] {
-            let (result, st) = run(|st| st.core_brate = 32000, coder_type);
-            // INACTIVE at 32 kbit/s is coded by the AVQ coder, like GENERIC
-            assert_refused_untouched(result, &st, "transf_cdbk_enc_fx");
-        }
     }
 
     #[test]

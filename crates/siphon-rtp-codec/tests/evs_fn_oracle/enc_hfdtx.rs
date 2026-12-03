@@ -25,7 +25,7 @@ use crate::enc_state_dump;
 use crate::evs_enc_cases::{all_cases, required, vectors_dir, EncCase};
 
 /// Run the capture oracle for `case`, keeping every `stride`-th call up to `max` records.
-fn capture(
+pub(crate) fn capture(
     binary: &Path,
     root: &Path,
     function: &str,
@@ -54,7 +54,7 @@ fn capture(
 }
 
 /// One case per distinct configuration (command line without the input and output), filtered.
-fn distinct(cases: &[EncCase], keep: impl Fn(&EncCase) -> bool) -> Vec<&EncCase> {
+pub(crate) fn distinct(cases: &[EncCase], keep: impl Fn(&EncCase) -> bool) -> Vec<&EncCase> {
     let mut seen = BTreeSet::new();
     cases
         .iter()
@@ -64,7 +64,7 @@ fn distinct(cases: &[EncCase], keep: impl Fn(&EncCase) -> bool) -> Vec<&EncCase>
 }
 
 /// Run `work` for every case on up to six threads and hand back the results in case order.
-fn par_map<T: Send>(cases: &[&EncCase], work: impl Fn(&EncCase) -> T + Sync) -> Vec<T> {
+pub(crate) fn par_map<T: Send>(cases: &[&EncCase], work: impl Fn(&EncCase) -> T + Sync) -> Vec<T> {
     let threads = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(6);
@@ -89,17 +89,17 @@ fn par_map<T: Send>(cases: &[&EncCase], work: impl Fn(&EncCase) -> T + Sync) -> 
 
 /// Counters a test sums over its records to show what the records covered.
 #[derive(Default)]
-struct Tally(Vec<usize>);
+pub(crate) struct Tally(Vec<usize>);
 
 impl Tally {
-    fn add(&mut self, slot: usize, amount: usize) {
+    pub(crate) fn add(&mut self, slot: usize, amount: usize) {
         if self.0.len() <= slot {
             self.0.resize(slot + 1, 0);
         }
         self.0[slot] += amount;
     }
 
-    fn sum(results: Vec<Tally>) -> Vec<usize> {
+    pub(crate) fn sum(results: Vec<Tally>) -> Vec<usize> {
         let mut total = Tally::default();
         for tally in results {
             for (slot, &amount) in tally.0.iter().enumerate() {
@@ -110,14 +110,19 @@ impl Tally {
     }
 }
 
-struct Setup {
-    binary: PathBuf,
-    root: PathBuf,
-    cases: Vec<EncCase>,
+pub(crate) struct Setup {
+    pub(crate) binary: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) cases: Vec<EncCase>,
 }
 
 fn setup() -> Option<Setup> {
-    let binary = oracle_binary("enc_hfdtx_capture")?;
+    setup_for("enc_hfdtx_capture")
+}
+
+/// The capture oracle `name` and the 818 encoder cases.
+pub(crate) fn setup_for(name: &str) -> Option<Setup> {
+    let binary = oracle_binary(name)?;
     let Some(root) = vectors_dir() else {
         assert!(
             !required(),
@@ -134,7 +139,7 @@ fn setup() -> Option<Setup> {
 }
 
 /// A state as the reference had it when the function was called.
-fn state_before(case: &EncCase, record: &Case) -> Box<EncoderState> {
+pub(crate) fn state_before(case: &EncCase, record: &Case) -> Box<EncoderState> {
     let mut st = Box::new(EncoderState::zeroed());
     case.config.apply(&mut st);
     let _ = init_encoder(&mut st);
@@ -157,7 +162,7 @@ fn is_configuration_table(key: &str) -> bool {
 }
 
 /// [`enc_state_dump::check`] without the tables of [`is_configuration_table`].
-fn check_state(st: &mut EncoderState, record: &Case, context: &str) {
+pub(crate) fn check_state(st: &mut EncoderState, record: &Case, context: &str) {
     let differences: Vec<String> = enc_state_dump::differences(st, &record.outputs, "st.")
         .into_iter()
         .filter(|(key, _)| !is_configuration_table(key))
@@ -176,11 +181,16 @@ fn check_state(st: &mut EncoderState, record: &Case, context: &str) {
     );
 }
 
-fn context(case: &EncCase, index: usize) -> String {
+pub(crate) fn context(case: &EncCase, index: usize) -> String {
     format!("{:?} record {index}", &case.args[..case.args.len() - 2])
 }
 
-fn check<T: PartialEq + std::fmt::Debug>(record: &Case, name: &str, rust: &T, reference: &T) {
+pub(crate) fn check<T: PartialEq + std::fmt::Debug>(
+    record: &Case,
+    name: &str,
+    rust: &T,
+    reference: &T,
+) {
     if let Some(message) = mismatch(record, name, rust, reference) {
         panic!("{message}");
     }

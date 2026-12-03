@@ -3,10 +3,11 @@
 
 use crate::evs::basop::{l_extract_lc, mult_32_16};
 use crate::evs::cnst::{
-    ACELP_12K65, G_PITCH_MAX_MINUS_MIN_TC192_Q13, G_PITCH_MAX_TC192_Q14, G_PITCH_MIN_TC192_Q14,
-    IND_GAIN, IND_GAIN_CODE, IND_GAIN_PIT, LG10, LG10_G_CODE_MAX_TC192_Q13, LG10_G_CODE_MAX_TC_Q13,
-    LG10_G_CODE_MIN_TC192_Q14, LG10_G_CODE_MIN_TC_Q14, L_FRAME, L_FRAME16K, L_SUBFR, MAX_16,
-    MAX_32, MEAN_ENER, NB_QUA_GAIN7B, N_GAIN_CODE_TC, TRANSITION,
+    ACELP_12K65, G_PITCH_MAX_MINUS_MIN_TC192_Q13, G_PITCH_MAX_Q13, G_PITCH_MAX_Q14,
+    G_PITCH_MAX_TC192_Q14, G_PITCH_MIN_Q14, G_PITCH_MIN_TC192_Q14, IND_GAIN, IND_GAIN_CODE,
+    IND_GAIN_PIT, LG10, LG10_G_CODE_MAX_Q13, LG10_G_CODE_MAX_TC192_Q13, LG10_G_CODE_MAX_TC_Q13,
+    LG10_G_CODE_MIN_Q14, LG10_G_CODE_MIN_TC192_Q14, LG10_G_CODE_MIN_TC_Q14, L_FRAME, L_FRAME16K,
+    L_SUBFR, MAX_16, MAX_32, MEAN_ENER, NB_QUA_GAIN7B, N_GAIN_CODE_TC, TRANSITION,
 };
 use crate::evs::com::bitstream::{
     bit_alloc_idx, bit_alloc_idx_16khz, push_indice, tc_subfr2idx, tc_subfr2idx_16khz,
@@ -742,6 +743,190 @@ pub fn gain_enc_mless(
     *norm_gain_code = normalised_gain_code(*gain_code, *gain_inov);
 }
 
+/// `gain_enc_SQ_fx`: scalar quantisation of the pitch and codebook gains without prediction (the
+/// higher ACELP rates, 16 kHz tables). An initial predicted gain `gcode0` is determined from the
+/// predicted innovation energy `es_pred`; the correction factor `g_code / gcode0` is then
+/// quantised on a logarithmic scale and `gain_pit` on a uniform one, `n_bits` split between the two.
+/// `g_corr` holds `<y1,y1>`, its exponent, `<xn,y1>` and its exponent (the reference declares it
+/// in/out but never writes it).
+#[allow(clippy::too_many_arguments)]
+pub fn gain_enc_sq(
+    st: &mut EncoderState,
+    core_brate: i32,
+    coder_type: i16,
+    i_subfr: i16,
+    tc_subfr: i16,
+    xn: &[i16],
+    yy1: &[i16],
+    y2: &[i16],
+    code: &[i16],
+    es_pred: i16,
+    gain_pit: &mut i16,
+    gain_code: &mut i32,
+    gain_inov: &mut i16,
+    norm_gain_code: &mut i32,
+    g_corr: &[i16],
+    clip_gain: i16,
+    q_xn: i16,
+) {
+    let mut coeff = [0i16; 5];
+    let mut exp_coeff = [0i16; 5];
+    let mut exp = 0i16;
+
+    // the rest of the correlation coefficients: c2 = <y2,y2>, c3 = -2<xn,y2>, c4 = 2<y1,y2>
+    coeff[0] = g_corr[0];
+    exp_coeff[0] = g_corr[1];
+    coeff[1] = g_corr[2]; // coeff[1] = xn yy1
+    exp_coeff[1] = g_corr[3];
+
+    // <y2[],y2[]>
+    coeff[2] = extract_h(dot_product12(y2, y2, L_SUBFR, &mut exp));
+    exp_coeff[2] = add(sub(exp, 18), shl(q_xn, 1)); // -18 (y2 Q9)
+                                                    // <xn[],y2[]>
+    coeff[3] = extract_h(dot_product12(xn, y2, L_SUBFR, &mut exp));
+    exp_coeff[3] = add(sub(exp, 9), q_xn); // -9 (y2 Q9), (xn y2)
+                                           // <y1[],y2[]>
+    coeff[4] = extract_h(dot_product12(yy1, y2, L_SUBFR, &mut exp));
+    exp_coeff[4] = add(sub(exp, 9), q_xn); // -9 (y2 Q9), (y1 y2)
+
+    // the unscaled innovation energy: Ecode = (dotp(code, code) + 0.01) / L_SUBFR;
+    let mut exp_code = 0i16;
+    let mut l_tmp = dot_product12(code, code, L_SUBFR, &mut exp_code);
+    let mut exp_inov = sub(exp_code, 18 + 6);
+    exp_code = sub(exp_code, 30);
+
+    // the predicted gain code: Ei = 10 * log10((dot_product(code, code) + 0.01) / L_SUBFR)
+    let mut tmp = norm_l(l_tmp);
+    let frac = log2_norm_lc(l_shl(l_tmp, tmp));
+    tmp = add(30 - 18 - 6 - 1, sub(exp_code, tmp)); // exp: -18 (code in Q9), -6 (/L_SUBFR)
+    let l_tmp1 = mpy_32_16(tmp, frac, 12330); // Q13
+    let ei = round_word(l_shl(l_tmp1, 11)); // Q8
+    let gcode0_db = sub(es_pred, ei); // Q8
+
+    // gain_inov = 1.0f / sqrt((dot_product(code, code) + 0.01) / L_SUBFR)
+    l_tmp = isqrt_lc(l_tmp, &mut exp_inov);
+    *gain_inov = extract_h(l_shl(l_tmp, sub(exp_inov, 3))); // gain_inov in Q12
+
+    // gcode0 = pow(10.0, gcode0/20) = pow(2, 0.166096*gcode0)
+    let (gcode0, exp_gcode0) = gcode0_from_db(gcode0_db);
+
+    // the optimal gains:
+    //   den = c0*c2 - c4*c4
+    //   gain_pit  = (c1*c2 - c3*c4) / den
+    //   gain_code = (c3*c0 - c1*c4) / den
+    let mut l_tmp1 = l_mult(coeff[0], coeff[2]); // Q31
+    let mut exp1 = add(exp_coeff[0], exp_coeff[2]);
+    let mut l_tmp2 = l_mult(coeff[4], coeff[4]); // Q31
+    let mut exp2 = add(exp_coeff[4], exp_coeff[4]);
+    let exp_den;
+    if sub(exp1, exp2) > 0 {
+        l_tmp2 = l_shr(l_tmp2, sub(exp1, exp2)); // Q31
+        exp_den = exp1;
+    } else {
+        l_tmp1 = l_shr(l_tmp1, sub(exp2, exp1)); // Q31
+        exp_den = exp2;
+    }
+    let mut l_frac_den = l_sub(l_tmp1, l_tmp2); // Q31
+    let mut frac_den = extract_h(l_frac_den);
+    frac_den = frac_den.max(1);
+    l_frac_den = l_frac_den.max(1);
+    let exp = norm_l(l_frac_den);
+    let tmp = div_s(shl(1, sub(14, exp)), frac_den); // Q(14-exp)
+
+    l_tmp1 = l_mult(coeff[3], coeff[4]); // Q31
+    exp1 = add(exp_coeff[3], exp_coeff[4]);
+    l_tmp2 = l_mult(coeff[1], coeff[2]); // Q31
+    exp2 = add(exp_coeff[1], exp_coeff[2]);
+    let mut exp_num;
+    if sub(exp1, exp2) > 0 {
+        l_tmp2 = l_shr(l_tmp2, sub(exp1, exp2)); // Q31
+        exp_num = exp1;
+    } else {
+        l_tmp1 = l_shr(l_tmp1, sub(exp2, exp1)); // Q31
+        exp_num = exp2;
+    }
+    let mut l_frac_num = l_sub(l_tmp2, l_tmp1); // Q31
+    let mut l_div = mult_32_16(l_frac_num, tmp); // Q(30-exp)
+    let mut exp_div = sub(exp_num, exp_den);
+    *gain_pit = round_word(l_shl(l_div, add(exp, exp_div))); // Q14
+
+    l_tmp1 = l_mult(coeff[1], coeff[4]); // Q31
+    exp1 = add(exp_coeff[1], exp_coeff[4]);
+    l_tmp2 = l_mult(coeff[0], coeff[3]); // Q31
+    exp2 = add(exp_coeff[0], exp_coeff[3]);
+    if sub(exp1, exp2) > 0 {
+        l_tmp2 = l_shr(l_tmp2, sub(exp1, exp2)); // Q31
+        exp_num = exp1;
+    } else {
+        l_tmp1 = l_shr(l_tmp1, sub(exp2, exp1)); // Q31
+        exp_num = exp2;
+    }
+    l_frac_num = l_sub(l_tmp2, l_tmp1); // Q31
+    l_div = mult_32_16(l_frac_num, tmp); // Q(30-exp)
+    exp_div = sub(exp_num, exp_den);
+    *gain_code = l_shl(l_div, (-31i16).max(sub(add(exp, exp_div), 14))); // Q16
+
+    *gain_pit = G_PITCH_MIN_Q14.max((*gain_pit).min(G_PITCH_MAX_Q14));
+
+    // limit the pitch gain searching range (if indicated by clip_gain)
+    if sub(clip_gain, 1) == 0 && sub(*gain_pit, 15565) > 0 {
+        *gain_pit = 15565;
+    } else if sub(clip_gain, 2) == 0 && sub(*gain_pit, 10650) > 0 {
+        *gain_pit = 10650;
+    }
+
+    // search for the best quantized values
+    let mut n_bits_pitch = at(
+        &GAIN_BITS_16KHZ_TBL,
+        bit_alloc_idx_16khz(
+            core_brate,
+            coder_type,
+            i_subfr,
+            tc_subfr2idx_16khz(tc_subfr),
+        ),
+    );
+
+    // set number of bits for two SQs
+    let n_bits_code = shr(add(n_bits_pitch, 1), 1);
+    n_bits_pitch = shr(n_bits_pitch, 1);
+
+    // gain_pit Q: set quantization step (G_PITCH_MAX - G_PITCH_MIN) / ((1 << nBits_pitch) - 1)
+    let step = mult_r(G_PITCH_MAX_Q13, div_s(1, sub(shl(1, n_bits_pitch), 1))); // Q13
+    let unquantised = *gain_pit;
+    let index = usquant(
+        unquantised,
+        gain_pit,
+        G_PITCH_MIN_Q14,
+        step,
+        shl(1, n_bits_pitch),
+    );
+    push_indice(st, IND_GAIN_PIT, index as u16, n_bits_pitch);
+
+    // gain_code Q: *gain_code /= gcode0;
+    if gcode0 != 0 {
+        let tmp = div_s(16384, gcode0); // Q15
+        let l_tmp = mult_32_16(*gain_code, tmp); // Q16
+        *gain_code = l_shr(l_tmp, add(14, exp_gcode0)); // Q16
+    }
+    let mut gain_code16 = 0i16;
+    let mut expg = 0i16;
+    let index = gain_quant(
+        *gain_code,
+        &mut gain_code16,
+        LG10_G_CODE_MIN_Q14,
+        LG10_G_CODE_MAX_Q13,
+        n_bits_code,
+        &mut expg,
+    );
+    push_indice(st, IND_GAIN_CODE, index as u16, n_bits_code);
+
+    let l_tmp = l_mult(gain_code16, gcode0); // Q0*Q0 -> Q1
+    *gain_code = l_shl(l_tmp, add(add(expg, exp_gcode0), 15)); // Q16
+
+    // *norm_gain_code = *gain_code / *gain_inov;
+    *norm_gain_code = normalised_gain_code(*gain_code, *gain_inov);
+}
+
 /// `gain_enc_gaus_fx`: quantisation of the gain of the Gaussian codebook: `gain` (Q16, in/out: the
 /// quantised gain) on `bits` bits by a uniform quantiser of its level in dB between `low_bound`
 /// (Q8) and `low_bound + step_size`-steps (`step_size` Q14, `inv_step_size` Q15). Returns the index.
@@ -1081,6 +1266,120 @@ mod tests {
         let mut st = Box::new(EncoderState::zeroed());
         crate::evs::com::bitstream::reset_indices_enc(&mut st);
         st
+    }
+
+    /// The inputs of the known answers of `gain_enc_SQ_fx` below: a silent target and the same
+    /// correlations as the first one.
+    fn sq_inputs() -> ([i16; 64], [i16; 64]) {
+        let mut y2 = [0i16; 64];
+        let mut code = [0i16; 64];
+        for index in 0..64usize {
+            y2[index] = ((index * 29) % 100) as i16 - 50 + if index < 8 { 300 } else { 0 };
+            code[index] = if index % 9 == 0 {
+                512
+            } else if index % 13 == 0 {
+                -512
+            } else {
+                0
+            };
+        }
+        (y2, code)
+    }
+
+    fn sq_pushed(st: &EncoderState) -> Vec<(u16, i16)> {
+        st.ind_list
+            .iter()
+            .filter(|indice| indice.nb_bits != -1)
+            .map(|indice| (indice.value, indice.nb_bits))
+            .collect()
+    }
+
+    #[test]
+    fn the_scalar_quantiser_clips_the_pitch_gain_as_the_flag_says() {
+        // Known answers of the reference (`gain_enc_SQ_fx`, 64 kbit/s, 6 + 6 bits), without the
+        // pitch gain clipping and with each of the two clipping flags (15565 and 10650 in Q14).
+        let (y2, code) = sq_inputs();
+        for (clip, expected_gain_pit, expected_index) in
+            [(0, 16536, 52), (1, 15582, 49), (2, 10494, 33)]
+        {
+            let mut st = state();
+            let (mut gain_pit, mut gain_code, mut gain_inov, mut norm_gain_code) =
+                (0i16, 0i32, 0i16, 0i32);
+            gain_enc_sq(
+                &mut st,
+                64000,
+                0,
+                0,
+                -1,
+                &[0; 64],
+                &[0; 64],
+                &y2,
+                &code,
+                -525,
+                &mut gain_pit,
+                &mut gain_code,
+                &mut gain_inov,
+                &mut norm_gain_code,
+                &[16384, 0, 16384, 0],
+                clip,
+                9,
+            );
+            assert_eq!(
+                (gain_pit, gain_code, gain_inov, norm_gain_code),
+                (expected_gain_pit, 2390, 9459, 1034),
+                "clip {clip}"
+            );
+            assert_eq!(sq_pushed(&st), [(expected_index, 6), (0, 6)], "clip {clip}");
+        }
+    }
+
+    #[test]
+    fn the_scalar_quantiser_matches_the_reference_on_a_silent_target_with_a_clipped_gain() {
+        // Known answer of the reference (`gain_enc_SQ_fx`, 64 kbit/s, clip flag 2): the pitch gain
+        // clips to 10650 and is quantised on 6 bits, the codebook gain on 6 bits.
+        let mut st = state();
+        let y2 = [
+            256, 444, 322, 240, 181, 131, 89, 62, 47, 33, 25, 19, 14, 7, 2, 4, 9, 8, 6, 6, 5, 3, 2,
+            2, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 218, 378,
+            274, 204, 153, 111, 76, 53, 40, 28, 21, 16, 12, 5, 1,
+        ];
+        let mut code = [0i16; 64];
+        code[0] = 512;
+        code[1] = 512;
+        code[49] = 435;
+        code[50] = 435;
+        let (mut gain_pit, mut gain_code, mut gain_inov, mut norm_gain_code) =
+            (0i16, 0i32, 0i16, 0i32);
+        gain_enc_sq(
+            &mut st,
+            64000,
+            0,
+            0,
+            -1,
+            &[0; 64],
+            &[0; 64],
+            &y2,
+            &code,
+            -525,
+            &mut gain_pit,
+            &mut gain_code,
+            &mut gain_inov,
+            &mut norm_gain_code,
+            &[16384, 0, 16384, 0],
+            2,
+            9,
+        );
+        assert_eq!(
+            (gain_pit, gain_code, gain_inov, norm_gain_code),
+            (10494, 4463, 17658, 1035)
+        );
+        let pushed: Vec<(u16, i16)> = st
+            .ind_list
+            .iter()
+            .filter(|indice| indice.nb_bits != -1)
+            .map(|indice| (indice.value, indice.nb_bits))
+            .collect();
+        assert_eq!(pushed, [(33, 6), (0, 6)]);
     }
 
     /// A subframe with a unit-energy-ish code, a target close to the filtered adaptive excitation.

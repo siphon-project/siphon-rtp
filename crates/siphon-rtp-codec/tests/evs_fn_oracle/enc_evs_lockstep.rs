@@ -5,8 +5,7 @@
 //! that differs.
 //!
 //! `SIPHON_RTP_LOCKSTEP_FILTER=<text>` selects the sequences whose reference name contains it
-//! (default: the nine EVS 13.2 kbit/s sequences of the phase "b" gate, or the 45 MODE2
-//! sequences of phase "c" in the MODE2 test) and
+//! (default: the sequences of the phase the test names) and
 //! `SIPHON_RTP_LOCKSTEP_FRAMES=<n>` sets the number of frames (default: the whole sequence).
 
 use siphon_rtp_codec::evs::com::bitstream::write_indices;
@@ -79,6 +78,150 @@ const PHASE_C: [&str; 45] = [
     "stv32n2_48000_32kHz.COD",
     "stv32n2_96000_32kHz.COD",
     "stv32n2_128000_32kHz.COD",
+];
+
+/// The phase "d" sequences (EVS HQ/MDCT at 32 and 64 kbit/s, no DTX).
+const PHASE_D: [&str; 12] = [
+    "stv16c_32000_16kHz.COD",
+    "stv16c_64000_16kHz.COD",
+    "stv16n1_32000_16kHz.COD",
+    "stv16n1_64000_16kHz.COD",
+    "stv16n2_32000_16kHz.COD",
+    "stv16n2_64000_16kHz.COD",
+    "stv32c_32000_32kHz.COD",
+    "stv32c_64000_32kHz.COD",
+    "stv32n1_32000_32kHz.COD",
+    "stv32n1_64000_32kHz.COD",
+    "stv32n2_32000_32kHz.COD",
+    "stv32n2_64000_32kHz.COD",
+];
+
+/// The phase "e" sequences (`-max_band FB` at 9.6 to 128 kbit/s).
+const PHASE_E: [&str; 21] = [
+    "stv48c_48000_48kHz.COD",
+    "stv48c_16400_48kHz.COD",
+    "stv48c_32000_48kHz.COD",
+    "stv48c_24400_48kHz.COD",
+    "stv48c_64000_48kHz.COD",
+    "stv48c_96000_48kHz.COD",
+    "stv48c_128000_48kHz.COD",
+    "stv48n1_16400_48kHz.COD",
+    "stv48n1_24400_48kHz.COD",
+    "stv48n1_32000_48kHz.COD",
+    "stv48n1_48000_48kHz.COD",
+    "stv48n1_64000_48kHz.COD",
+    "stv48n1_96000_48kHz.COD",
+    "stv48n1_128000_48kHz.COD",
+    "stv48n2_16400_48kHz.COD",
+    "stv48n2_24400_48kHz.COD",
+    "stv48n2_32000_48kHz.COD",
+    "stv48n2_48000_48kHz.COD",
+    "stv48n2_64000_48kHz.COD",
+    "stv48n2_96000_48kHz.COD",
+    "stv48n2_128000_48kHz.COD",
+];
+
+/// The phase "f" sequences (`-dtx`: LP-CNG and FD-CNG, NB to FB).
+const PHASE_F: [&str; 99] = [
+    "stv8c_dtx_7200_8kHz.COD",
+    "stv8c_dtx_8000_8kHz.COD",
+    "stv8c_dtx_9600_8kHz.COD",
+    "stv8c_dtx_13200_8kHz.COD",
+    "stv8c_dtx_16400_8kHz.COD",
+    "stv8c_dtx_24400_8kHz.COD",
+    "stv8n1_dtx_7200_8kHz.COD",
+    "stv8n1_dtx_8000_8kHz.COD",
+    "stv8n1_dtx_9600_8kHz.COD",
+    "stv8n1_dtx_13200_8kHz.COD",
+    "stv8n1_dtx_16400_8kHz.COD",
+    "stv8n1_dtx_24400_8kHz.COD",
+    "stv8n2_dtx_7200_8kHz.COD",
+    "stv8n2_dtx_8000_8kHz.COD",
+    "stv8n2_dtx_9600_8kHz.COD",
+    "stv8n2_dtx_13200_8kHz.COD",
+    "stv8n2_dtx_16400_8kHz.COD",
+    "stv8n2_dtx_24400_8kHz.COD",
+    "stv16c_dtx_7200_16kHz.COD",
+    "stv16c_dtx_8000_16kHz.COD",
+    "stv16c_dtx_9600_16kHz.COD",
+    "stv16c_dtx_13200_16kHz.COD",
+    "stv16c_dtx_16400_16kHz.COD",
+    "stv16c_dtx_24400_16kHz.COD",
+    "stv16c_dtx_32000_16kHz.COD",
+    "stv16c_dtx_48000_16kHz.COD",
+    "stv16c_dtx_64000_16kHz.COD",
+    "stv16c_dtx_96000_16kHz.COD",
+    "stv16c_dtx_128000_16kHz.COD",
+    "stv16n1_dtx_7200_16kHz.COD",
+    "stv16n1_dtx_8000_16kHz.COD",
+    "stv16n1_dtx_9600_16kHz.COD",
+    "stv16n1_dtx_13200_16kHz.COD",
+    "stv16n1_dtx_16400_16kHz.COD",
+    "stv16n1_dtx_24400_16kHz.COD",
+    "stv16n1_dtx_32000_16kHz.COD",
+    "stv16n1_dtx_48000_16kHz.COD",
+    "stv16n1_dtx_64000_16kHz.COD",
+    "stv16n1_dtx_96000_16kHz.COD",
+    "stv16n1_dtx_128000_16kHz.COD",
+    "stv16n2_dtx_7200_16kHz.COD",
+    "stv16n2_dtx_8000_16kHz.COD",
+    "stv16n2_dtx_9600_16kHz.COD",
+    "stv16n2_dtx_13200_16kHz.COD",
+    "stv16n2_dtx_16400_16kHz.COD",
+    "stv16n2_dtx_24400_16kHz.COD",
+    "stv16n2_dtx_32000_16kHz.COD",
+    "stv16n2_dtx_48000_16kHz.COD",
+    "stv16n2_dtx_64000_16kHz.COD",
+    "stv16n2_dtx_96000_16kHz.COD",
+    "stv16n2_dtx_128000_16kHz.COD",
+    "stv32c_dtx_9600_32kHz.COD",
+    "stv32c_dtx_13200_32kHz.COD",
+    "stv32c_dtx_16400_32kHz.COD",
+    "stv32c_dtx_24400_32kHz.COD",
+    "stv32c_dtx_32000_32kHz.COD",
+    "stv32c_dtx_48000_32kHz.COD",
+    "stv32c_dtx_64000_32kHz.COD",
+    "stv32c_dtx_96000_32kHz.COD",
+    "stv32c_dtx_128000_32kHz.COD",
+    "stv32n1_dtx_9600_32kHz.COD",
+    "stv32n1_dtx_13200_32kHz.COD",
+    "stv32n1_dtx_16400_32kHz.COD",
+    "stv32n1_dtx_24400_32kHz.COD",
+    "stv32n1_dtx_32000_32kHz.COD",
+    "stv32n1_dtx_48000_32kHz.COD",
+    "stv32n1_dtx_64000_32kHz.COD",
+    "stv32n1_dtx_96000_32kHz.COD",
+    "stv32n1_dtx_128000_32kHz.COD",
+    "stv32n2_dtx_9600_32kHz.COD",
+    "stv32n2_dtx_13200_32kHz.COD",
+    "stv32n2_dtx_16400_32kHz.COD",
+    "stv32n2_dtx_24400_32kHz.COD",
+    "stv32n2_dtx_32000_32kHz.COD",
+    "stv32n2_dtx_48000_32kHz.COD",
+    "stv32n2_dtx_64000_32kHz.COD",
+    "stv32n2_dtx_96000_32kHz.COD",
+    "stv32n2_dtx_128000_32kHz.COD",
+    "stv48c_dtx_16400_48kHz.COD",
+    "stv48c_dtx_24400_48kHz.COD",
+    "stv48c_dtx_32000_48kHz.COD",
+    "stv48c_dtx_48000_48kHz.COD",
+    "stv48c_dtx_64000_48kHz.COD",
+    "stv48c_dtx_96000_48kHz.COD",
+    "stv48c_dtx_128000_48kHz.COD",
+    "stv48n1_dtx_16400_48kHz.COD",
+    "stv48n1_dtx_24400_48kHz.COD",
+    "stv48n1_dtx_32000_48kHz.COD",
+    "stv48n1_dtx_48000_48kHz.COD",
+    "stv48n1_dtx_64000_48kHz.COD",
+    "stv48n1_dtx_96000_48kHz.COD",
+    "stv48n1_dtx_128000_48kHz.COD",
+    "stv48n2_dtx_16400_48kHz.COD",
+    "stv48n2_dtx_24400_48kHz.COD",
+    "stv48n2_dtx_32000_48kHz.COD",
+    "stv48n2_dtx_48000_48kHz.COD",
+    "stv48n2_dtx_64000_48kHz.COD",
+    "stv48n2_dtx_96000_48kHz.COD",
+    "stv48n2_dtx_128000_48kHz.COD",
 ];
 
 /// Run `case` for `frame_count` frames in lockstep; the first divergence, if any.
@@ -168,4 +311,19 @@ fn the_evs_encoder_state_follows_the_reference_frame_by_frame_at_13_2_kbit_s() {
 #[test]
 fn the_evs_encoder_state_follows_the_reference_frame_by_frame_in_mode2() {
     run_phase(&PHASE_C);
+}
+
+#[test]
+fn the_evs_encoder_state_follows_the_reference_frame_by_frame_with_hq_mdct_32_and_64_kbit_s() {
+    run_phase(&PHASE_D);
+}
+
+#[test]
+fn the_evs_encoder_state_follows_the_reference_frame_by_frame_with_full_band() {
+    run_phase(&PHASE_E);
+}
+
+#[test]
+fn the_evs_encoder_state_follows_the_reference_frame_by_frame_with_dtx() {
+    run_phase(&PHASE_F);
 }

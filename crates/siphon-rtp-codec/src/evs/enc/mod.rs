@@ -113,6 +113,7 @@ pub mod stat_noise_uv_enc;
 pub mod state;
 pub mod subband_fft;
 pub mod swb_bwe_enc;
+pub mod swb_bwe_enc_hr;
 pub mod swb_bwe_enc_lr;
 pub mod swb_pre_proc;
 pub mod swb_tbe_enc;

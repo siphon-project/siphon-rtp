@@ -276,23 +276,17 @@ pub(crate) fn unported(function: &'static str) -> Result<(), CodecError> {
 
 const NEEDS_MODE2: &str =
     "pre_proc_fx with channel-aware mode needs the channel-aware configuration (coder_acelp_rf, BITS_ALLOC_*_config_rf)";
-const NEEDS_ADJUST_FIRST_SID: &str =
-    "pre_proc_fx with DTX needs AdjustFirstSID (lib_enc/fd_cng_enc.c), which is not ported";
 const NEEDS_SET_PPP_MODE: &str =
     "pre_proc_fx with SC-VBR needs set_ppp_mode_fx (lib_enc/ppp_enc_fx.c), which is not ported";
 
 /// `Ok` when every branch `pre_proc_fx` can take for the configuration in `st` is ported; the
 /// error names the first missing reference function. Reads the state only.
 ///
-/// What it covers, by the configuration the reference tests: channel-aware mode, SC-VBR (`set_ppp_mode_fx`) and DTX with
-/// the FD-CNG instance (`AdjustFirstSID`). The MODE1 switch to TCX20 (`SetModeIndex`,
+/// What it covers, by the configuration the reference tests: channel-aware mode and SC-VBR (`set_ppp_mode_fx`). The MODE1 switch to TCX20 (`SetModeIndex`,
 /// `MDCT_selector`, `mdct_classifier_fx`, the forced TCX20 core) is ported.
 pub fn unsupported_configuration(st: &EncoderState) -> Result<(), CodecError> {
     if st.opt_rf_on != 0 {
         return Err(CodecError::Unsupported(NEEDS_MODE2));
-    }
-    if st.opt_dtx_on != 0 && st.h_fd_cng_enc.is_some() {
-        return Err(CodecError::Unsupported(NEEDS_ADJUST_FIRST_SID));
     }
     if st.opt_sc_vbr != 0 {
         return Err(CodecError::Unsupported(NEEDS_SET_PPP_MODE));
@@ -384,13 +378,12 @@ mod tests {
     }
 
     #[test]
-    fn dtx_with_the_fd_cng_instance_names_adjust_first_sid() {
+    fn dtx_with_the_fd_cng_instance_is_a_supported_configuration() {
         let mut st = state();
         st.opt_dtx_on = 1;
-        // without the instance the reference does not reach AdjustFirstSID
         assert!(unsupported_configuration(&st).is_ok());
         st.h_fd_cng_enc = Some(Box::new(FdCngEnc::zeroed()));
-        assert!(message(unsupported_configuration(&st)).contains("AdjustFirstSID"));
+        assert!(unsupported_configuration(&st).is_ok());
     }
 
     #[test]

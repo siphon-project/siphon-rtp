@@ -5,33 +5,39 @@
 //! Everything the MODE2 rates and the MODE1 TCX20 frames execute is ported: the LPC quantisation
 //! (algebraic, stochastic and the TCX-only LPC), the ACELP core (`coder_acelp`, `bass_pf_enc`),
 //! the TCX20 encoder (`coder_tcx`, `coder_tcx_post`, the guided PLC side), the LSF memory update,
-//! `enc_prm`, and the SNR based ACELP / TCX20 decision of `core_acelp_tcx20_switching`. A path that
-//! needs a function nobody has ported returns [`CodecError::Unsupported`] naming it before the
-//! state is touched: the channel-aware partial copy (`coder_acelp_rf`, `BITS_ALLOC_*_config_rf`,
-//! `closest_centroid_rf`) and the DTX updates (`dtx_hangover_control_fx`).
+//! `enc_prm`, the DTX updates (the CNG parameters and the hangover control) and the SNR based
+//! ACELP / TCX20 decision of `core_acelp_tcx20_switching`. A path that needs a function nobody has
+//! ported returns [`CodecError::Unsupported`] naming it before the state is touched: the
+//! channel-aware partial copy (`coder_acelp_rf`, `BITS_ALLOC_*_config_rf`, `closest_centroid_rf`).
 //!
 //! `Overflow` and `Carry`: nothing here reads them.
 
 mod snr_switching;
 
 use crate::evs::cnst::{
-    ACELP_CORE, ALDO_WINDOW, AUDIO, HALF_OVERLAP, LTPSIZE, L_FILT16K, L_FRAME16K, L_SUBFR, M,
-    MIDLSF_NBITS, MIN_OVERLAP, MODE1, NB_SUBFR16K, NOISE_FILL_RANGES, NPRM_DIV, N_MAX,
-    PIT_MIN_SHORTER, Q_SCALE, TCXLPC_IND_NUMBITS, TCXLPC_NUMBITS, TCX_20, TCX_20_CORE, VOICED,
+    ACELP_CORE, ALDO_WINDOW, AUDIO, ENC, HALF_OVERLAP, HO_HIST_SIZE, INT_FS_FX, LTPSIZE, L_EXC_MEM,
+    L_FILT16K, L_FRAME, L_FRAME16K, L_LP, L_SUBFR, M, MIDLSF_NBITS, MIN_OVERLAP, MODE1, NB,
+    NB_SUBFR16K, NOISE_FILL_RANGES, NPRM_DIV, N_MAX, PIT_MIN_SHORTER, Q_SCALE, TCXLPC_IND_NUMBITS,
+    TCXLPC_NUMBITS, TCX_20, TCX_20_CORE, VOICED,
 };
 use crate::evs::com::ari_hm::ContextHmConfig;
+use crate::evs::com::cng_exc::cng_params_upd;
 use crate::evs::com::int_lsp::{int_lsp, int_lsp4};
-use crate::evs::com::lpc_tools::{e_lpc_int_lpc_tcx, e_lpc_lsp_unweight};
+use crate::evs::com::lag_wind::{lag_wind, LAGW_WEAK};
+use crate::evs::com::lpc_tools::{autocorr, e_lpc_int_lpc_tcx, e_lpc_lev_dur, e_lpc_lsp_unweight};
 use crate::evs::com::lsf_tools::{
     e_lpc_a_lsp_conversion, e_lpc_f_lsp_a_conversion, e_lpc_lsf_lsp_conversion,
     e_lpc_lsp_lsf_conversion, lsf_stab, lsf_update_memory, tcxlpc_get_cdk,
 };
+use crate::evs::com::preemph::e_util_f_preemph2;
+use crate::evs::com::residu::residu3;
 use crate::evs::com::swb_tbe_com::get_tbe_bits;
 use crate::evs::com::weight_a::weight_a;
 use crate::evs::enc::bass_psfilter_enc::bass_pf_enc;
 use crate::evs::enc::cod_ace::coder_acelp;
 use crate::evs::enc::cod_tcx::{coder_tcx, coder_tcx_post};
 use crate::evs::enc::decision_matrix_enc::signalling_mode1_tcx20_enc;
+use crate::evs::enc::dtx::dtx_hangover_control;
 use crate::evs::enc::enc_prm::enc_prm;
 use crate::evs::enc::gp_clip::gp_clip_test_lsf;
 use crate::evs::enc::guided_plc_enc::{
@@ -46,13 +52,12 @@ use crate::evs::enc::qlpc_stoch::lpc_quantization;
 use crate::evs::enc::state::EncoderState;
 use crate::evs::enc::swb_tbe_enc::tbe_reset_enc;
 use crate::evs::enc::tcx_ltp_enc::tcx_ltp_encode;
-use crate::evs::rom::{FRAMESIZECONFIG, INTERPOL_FRAC_FX};
+use crate::evs::rom::{ASSYM_WINDOW_W16FX, FRAMESIZECONFIG, INTERPOL_FRAC_FX};
 use crate::itu::basic_ops::{add, mult_r, shl, sub};
 use crate::CodecError;
 
 const NEEDS_RF: &str =
     "core_encode_openloop in channel-aware mode needs coder_acelp_rf, BITS_ALLOC_ACELP_config_rf, BITS_ALLOC_TCX_config_rf and closest_centroid_rf";
-const NEEDS_DTX: &str = "core_encode_openloop with DTX needs dtx_hangover_control_fx";
 
 /// The frame inputs of `core_acelp_tcx20_switching` that are not the state.
 pub struct SwitchingInput {
@@ -230,8 +235,8 @@ struct OpenLoopFrame {
 /// or `coder_tcx`, memory updates, the bits of the frame).
 ///
 /// # Errors
-/// [`CodecError::Unsupported`], before anything is touched, for the channel-aware partial copy and
-/// the DTX updates (see the module).
+/// [`CodecError::Unsupported`], before anything is touched, for the channel-aware partial copy
+/// (see the module).
 pub fn core_encode_openloop(
     st: &mut EncoderState,
     input: &OpenLoopInput<'_>,
@@ -239,9 +244,6 @@ pub fn core_encode_openloop(
 ) -> Result<(), CodecError> {
     if st.rf_mode != 0 {
         return Err(CodecError::Unsupported(NEEDS_RF));
-    }
-    if st.opt_dtx_on != 0 {
-        return Err(CodecError::Unsupported(NEEDS_DTX));
     }
     let coder_type = input.coder_type;
 
@@ -336,6 +338,9 @@ pub fn core_encode_openloop(
         st.lsp_old = frame.lsp_q;
     }
 
+    // Update LP_CNG parameters
+    open_loop_update_lp_cng(st, input);
+
     // Adaptive Bass Post-filter
     if sub(st.core, ACELP_CORE) > 0 || st.rate_switching_reset != 0 {
         // TCX mode: copy values
@@ -370,8 +375,108 @@ pub fn core_encode_openloop(
         &frame.bits_param_lpc,
         frame.no_param_lpc,
     )?;
-    let _ = (input.vad_hover_flag, input.vad_flag_dtx);
     Ok(())
+}
+
+/// The "Update LP_CNG parameters" part of `core_encode_openloop`: the burst length of the DTX
+/// hangover, the CNG parameter update of the frame (from a re-analysed excitation for the NB TCX
+/// frames, whose LPC is the TCX one) and the hangover control.
+fn open_loop_update_lp_cng(st: &mut EncoderState, input: &OpenLoopInput<'_>) {
+    if st.opt_dtx_on != 0 && input.vad_hover_flag != 0 {
+        st.burst_ho_cnt = add(st.burst_ho_cnt, 1);
+        if sub(st.burst_ho_cnt, HO_HIST_SIZE) > 0 {
+            st.burst_ho_cnt = HO_HIST_SIZE;
+        }
+    } else if st.opt_dtx_on != 0 && input.vad_flag_dtx != 0 {
+        st.burst_ho_cnt = 0;
+    }
+
+    if st.opt_dtx_on == 0 {
+        return;
+    }
+    let q_new = input.q_new;
+    // update CNG parameters in active frames
+    if sub(st.bwidth, NB) == 0 && st.enable_tcx_lpc != 0 && st.core != ACELP_CORE {
+        let mut buf = [0i16; L_LP as usize];
+        let mut res = [0i16; L_FRAME as usize];
+        let mut a = [0i16; M as usize + 1];
+        let (mut r_l, mut r_h) = ([0i16; M as usize + 1], [0i16; M as usize + 1]);
+        let mut lsptmp = [0i16; M as usize];
+        let mut q_r: i16 = 0;
+        // `st->synth + L_FRAME - L_LP`: the last L_LP samples up to the end of the frame (the synthesis
+        // buffer keeps history before `synth`)
+        let synth_at = (st.synth + L_FRAME as usize).saturating_sub(L_LP as usize);
+        buf.copy_from_slice(&st.buf_synth[synth_at..synth_at + L_LP as usize]);
+        let mut tmp = st.buf_synth[synth_at - 1];
+        e_util_f_preemph2(sub(q_new, 1), &mut buf, st.preemph_fac, L_LP, &mut tmp);
+        autocorr(
+            &buf,
+            M,
+            &mut r_h,
+            &mut r_l,
+            &mut q_r,
+            L_LP,
+            &ASSYM_WINDOW_W16FX,
+            0,
+            0,
+        );
+        lag_wind(&mut r_h, &mut r_l, M, i32::from(INT_FS_FX), LAGW_WEAK);
+        e_lpc_lev_dur(&r_h, &r_l, &mut a, None, M, None);
+        e_lpc_a_lsp_conversion(&a, &mut lsptmp, input.lsp_new, M);
+        residu3(&a, &buf, (L_LP - L_FRAME) as usize, &mut res, L_FRAME, 1);
+        cng_params_upd(
+            &lsptmp,
+            &res,
+            st.l_frame,
+            &mut st.ho_circ_ptr,
+            &mut st.ho_ener_circ,
+            &mut st.ho_circ_size,
+            &mut st.ho_lsp_circ,
+            q_new,
+            ENC,
+            &mut [],
+            &mut st.cng_buf_cnt,
+            &mut st.cng_exc2_buf,
+            &mut st.cng_qexc_buf,
+            &mut st.cng_brate_buf,
+            st.last_active_brate,
+        );
+    } else {
+        let l_frame = st.l_frame;
+        let exc_at = (L_EXC_MEM - l_frame) as usize;
+        cng_params_upd(
+            input.lsp_new,
+            &st.lp_dmem.old_exc[exc_at..],
+            l_frame,
+            &mut st.ho_circ_ptr,
+            &mut st.ho_ener_circ,
+            &mut st.ho_circ_size,
+            &mut st.ho_lsp_circ,
+            q_new,
+            ENC,
+            &mut [],
+            &mut st.cng_buf_cnt,
+            &mut st.cng_exc2_buf,
+            &mut st.cng_qexc_buf,
+            &mut st.cng_brate_buf,
+            st.last_active_brate,
+        );
+    }
+
+    if sub(st.l_frame, L_FRAME) == 0 {
+        // store LSPs@16k, potentially to be used in CNG@16k
+        let at = st.ho_circ_ptr as usize * M as usize;
+        let lsp_old16k = st.lsp_old16k;
+        st.ho_lsp_circ2[at..at + M as usize].copy_from_slice(&lsp_old16k);
+    }
+
+    // Set 16k LSP flag for CNG buffer
+    st.ho_16k_lsp[st.ho_circ_ptr as usize] = i16::from(sub(st.l_frame, L_FRAME) != 0);
+
+    // efficient DTX hangover control
+    if sub(st.burst_ho_cnt, 1) > 0 {
+        dtx_hangover_control(st, input.lsp_new);
+    }
 }
 
 /// The LPC quantisation of `core_encode_openloop` (ACELP, or TCX without the TCX-only LPC).
@@ -697,7 +802,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn channel_aware_and_dtx_frames_are_refused_before_the_state_is_touched() {
+    fn channel_aware_frames_are_refused_before_the_state_is_touched() {
         let input = OpenLoopInput {
             coder_type: 0,
             pitch: &[0; 3],
@@ -710,28 +815,77 @@ mod tests {
             q_new: 0,
             shift: 0,
         };
-        for (needle, set) in [("coder_acelp_rf", 0), ("dtx_hangover_control_fx", 1)] {
-            let mut st = Box::new(EncoderState::zeroed());
-            st.core = TCX_20_CORE;
-            st.rf_mem_w0 = 5;
-            st.lp_dmem.mem_w0 = 9;
-            match set {
-                0 => st.rf_mode = 1,
-                _ => st.opt_dtx_on = 1,
-            }
-            let (mut pitch_buf, mut voice_factors, mut bwe_exc) = ([0i16; 4], [0i16; 4], [0i16; 8]);
-            let mut buffers = OpenLoopBuffers {
-                pitch_buf: &mut pitch_buf,
-                voice_factors: &mut voice_factors,
-                bwe_exc: &mut bwe_exc,
-                bwe_exc_at: 0,
-            };
-            assert!(matches!(
-                core_encode_openloop(&mut st, &input, &mut buffers),
-                Err(CodecError::Unsupported(text)) if text.contains(needle)
-            ));
-            assert_eq!(st.rf_mem_w0, 5);
+        let mut st = Box::new(EncoderState::zeroed());
+        st.core = TCX_20_CORE;
+        st.rf_mem_w0 = 5;
+        st.lp_dmem.mem_w0 = 9;
+        st.rf_mode = 1;
+        let (mut pitch_buf, mut voice_factors, mut bwe_exc) = ([0i16; 4], [0i16; 4], [0i16; 8]);
+        let mut buffers = OpenLoopBuffers {
+            pitch_buf: &mut pitch_buf,
+            voice_factors: &mut voice_factors,
+            bwe_exc: &mut bwe_exc,
+            bwe_exc_at: 0,
+        };
+        assert!(matches!(
+            core_encode_openloop(&mut st, &input, &mut buffers),
+            Err(CodecError::Unsupported(text)) if text.contains("coder_acelp_rf")
+        ));
+        assert_eq!(st.rf_mem_w0, 5);
+    }
+
+    fn lp_cng_input<'a>(vad_hover_flag: i16, vad_flag_dtx: i16) -> OpenLoopInput<'a> {
+        OpenLoopInput {
+            coder_type: 0,
+            pitch: &[0; 3],
+            voicing: &[0; 3],
+            aw: &[0; 85],
+            lsp_new: &[1000; 16],
+            lsp_mid: &[0; 16],
+            vad_hover_flag,
+            vad_flag_dtx,
+            q_new: 0,
+            shift: 0,
         }
+    }
+
+    #[test]
+    fn the_burst_hangover_counts_up_to_its_limit_while_the_vad_hangover_holds() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.opt_dtx_on = 1;
+        st.l_frame = L_FRAME;
+        st.core = ACELP_CORE;
+        let input = lp_cng_input(1, 0);
+        open_loop_update_lp_cng(&mut st, &input);
+        assert_eq!(st.burst_ho_cnt, 1);
+        // the CNG parameters of the frame were stored in the next slot of the hangover ring
+        assert_eq!(st.ho_circ_ptr, 1);
+        assert_eq!(&st.ho_lsp_circ[16..32], &[1000i16; 16]);
+        assert_eq!(st.ho_16k_lsp[1], 0);
+    }
+
+    #[test]
+    fn active_speech_without_a_hangover_restarts_the_burst_count() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.opt_dtx_on = 1;
+        st.l_frame = L_FRAME;
+        st.core = ACELP_CORE;
+        st.burst_ho_cnt = 1;
+        open_loop_update_lp_cng(&mut st, &lp_cng_input(0, 1));
+        assert_eq!(st.burst_ho_cnt, 0);
+        // neither flag set: the count is left alone
+        st.burst_ho_cnt = 1;
+        open_loop_update_lp_cng(&mut st, &lp_cng_input(0, 0));
+        assert_eq!(st.burst_ho_cnt, 1);
+    }
+
+    #[test]
+    fn without_dtx_nothing_of_the_cng_state_changes() {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.l_frame = L_FRAME;
+        st.burst_ho_cnt = 3;
+        open_loop_update_lp_cng(&mut st, &lp_cng_input(1, 1));
+        assert_eq!((st.burst_ho_cnt, st.ho_circ_ptr), (3, 0));
     }
 
     fn input(curr_flatness: i16) -> SwitchingInput {
