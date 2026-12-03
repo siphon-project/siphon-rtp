@@ -232,7 +232,6 @@ const PHASE_J: [&str; 6] = [
     "stv16c_dtx_5900_16kHz.COD",
     "stv16n1_dtx_5900_16kHz.COD",
     "stv16n2_dtx_5900_16kHz.COD",
-
 ];
 
 /// The phase "g" sequences (`-rf`: channel-aware mode at 13.2 kbit/s, WB and SWB, with and without

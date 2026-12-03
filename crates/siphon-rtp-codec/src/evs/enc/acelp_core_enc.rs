@@ -203,8 +203,7 @@ fn t_op_to_16khz(t_op: &mut [i16; 3]) {
 /// `st`.
 ///
 /// # Errors
-/// What the coders of the excitation return ([`CodecError::Unsupported`] for the branches that
-/// need functions of other parts of the encoder, `Malformed` for a state they cannot read).
+/// What the coders of the excitation return (`Malformed` for a state they cannot read).
 ///
 /// `lsf_syn_mem_backup_fx` only serves the restore of the PPP bump-up, so the backup is only taken
 /// for the frames PPP codes.

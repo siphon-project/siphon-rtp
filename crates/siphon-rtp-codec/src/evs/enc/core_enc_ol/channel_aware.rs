@@ -412,7 +412,7 @@ pub(super) fn encode_partial_copy(
                 &mut backup.syn_buf,
                 q_new,
                 shift,
-            )?;
+            );
         }
     } else {
         encode_tcx_partial_copy(st, input, frame);

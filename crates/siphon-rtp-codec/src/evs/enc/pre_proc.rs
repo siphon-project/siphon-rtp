@@ -308,8 +308,6 @@ const BRATE_24K40: i32 = ACELP_24K40 as i32;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::evs::cnst::ACELP_8K00;
-    use crate::evs::enc::state::FdCngEnc;
 
     fn state() -> Box<EncoderState> {
         let mut st = Box::new(EncoderState::zeroed());

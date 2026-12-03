@@ -12,8 +12,8 @@
 
 use crate::evs::basop::mpy_32_16_1;
 use crate::evs::cnst::{
-    ACELP_CORE, ACELP_MODE_MAX, L_DIV_MAX, L_EXC_MEM, L_SUBFR, M, MAX_RF_FEC_OFFSET, NB_SUBFR16K,
-    NORMAL_OPERATION, RF_NO_DATA, UNVOICED_CLAS,
+    ACELP_CORE, ACELP_MODE_MAX, L_DIV_MAX, L_EXC_MEM, L_FRAME, L_SUBFR, M, MAX_RF_FEC_OFFSET,
+    NB_SUBFR16K, NORMAL_OPERATION, RF_NO_DATA, UNVOICED_CLAS,
 };
 use crate::evs::com::bits_alloc::bits_alloc_config_acelp;
 use crate::evs::com::enhancer::e_util_enhancer;
@@ -27,11 +27,11 @@ use crate::evs::enc::enc_acelp::{
 use crate::evs::enc::find_tar::find_targets;
 use crate::evs::enc::gain_enc::es_pred_enc;
 use crate::evs::enc::gp_clip::{gp_clip_test_gain_pit, mode2_gp_clip};
+use crate::evs::enc::nelp_enc::nelp_encoder;
 use crate::evs::enc::pit_enc::{mode2_pit_encode, Mode2Pitch, Mode2PitchRange};
 use crate::evs::enc::q_gain2p::encode_acelp_gains;
 use crate::evs::enc::state::EncoderState;
 use crate::itu::basic_ops::{add, l_add, l_mac, l_shl, round_word, shr, sub};
-use crate::CodecError;
 
 // Derived constants of lib_com/cnst_fx.h that the generator does not emit.
 pub(crate) const RF_NOPRED: i16 = ACELP_MODE_MAX + 1;
@@ -41,9 +41,6 @@ pub(crate) const RF_NELP: i16 = ACELP_MODE_MAX + 3;
 const SUBFR: usize = L_SUBFR as usize;
 const ORDER: usize = M as usize;
 const EXC_MEMORY: usize = L_EXC_MEM as usize;
-
-const NEEDS_NELP: &str =
-    "coder_acelp_rf with an RF_NELP partial copy needs nelp_encoder_fx (lib_enc/nelp_enc_fx.c)";
 
 /// The inputs of one `coder_acelp_rf` frame that the subframe loop only reads, with the scalings
 /// derived from `Q_new` and `shift`.
@@ -60,6 +57,7 @@ struct RfFrameInput<'a> {
     q_xn: i16,
     q_new_p5: i16,
     l_frame: i16,
+    rf_frame_type: i16,
     es_pred_rf: i16,
 }
 
@@ -80,6 +78,7 @@ struct RfLoop {
     gain_inov: i16,
     code: [i16; SUBFR],
     exc2: [i16; SUBFR],
+    exc_nelp: [i16; L_FRAME as usize],
 }
 
 /// `coder_acelp_rf`: encode the excitation of the ACELP partial copy of a frame (`st.rf_*`
@@ -92,9 +91,6 @@ struct RfLoop {
 /// and `t_op` the open-loop pitch gains and lags. `exc_buf` is the reference's `exc_buf_rf`
 /// (`exc_rf` starts at `L_EXC_MEM`) and `syn_buf` its `syn_buf_rf` (`syn_rf` starts at `M`).
 ///
-/// # Errors
-/// [`CodecError::Unsupported`], before anything is touched, for an `RF_NELP` partial copy (it
-/// needs `nelp_encoder_fx`).
 #[allow(clippy::too_many_arguments)]
 pub fn coder_acelp_rf(
     st: &mut EncoderState,
@@ -110,11 +106,7 @@ pub fn coder_acelp_rf(
     syn_buf: &mut [i16],
     q_new: i16,
     shift: i16,
-) -> Result<(), CodecError> {
-    if sub(rf_frame_type, RF_NELP) == 0 {
-        return Err(CodecError::Unsupported(NEEDS_NELP));
-    }
-
+) {
     // Configure ACELP partial copy
     let _ = bits_alloc_config_acelp(
         target_bits,
@@ -186,6 +178,7 @@ pub fn coder_acelp_rf(
         q_xn,
         q_new_p5,
         l_frame,
+        rf_frame_type,
         es_pred_rf,
     };
     let mut state = RfLoop {
@@ -202,6 +195,7 @@ pub fn coder_acelp_rf(
         gain_inov: 0,
         code: [0; SUBFR],
         exc2: [0; SUBFR],
+        exc_nelp: [0; L_FRAME as usize],
     };
     let mut syn2 = [0i16; L_DIV_MAX as usize];
 
@@ -211,7 +205,6 @@ pub fn coder_acelp_rf(
         coder_acelp_rf_subframe(st, &input, &mut state, exc_buf, syn_buf, &mut syn2, i_subfr);
         i_subfr = add(i_subfr, L_SUBFR);
     }
-    Ok(())
 }
 
 /// The excitation part of one subframe of `coder_acelp_rf` (the non-`RF_NELP` frame types): the
@@ -238,6 +231,7 @@ fn rf_subframe_excitation(
         q_xn,
         q_new_p5,
         l_frame,
+        rf_frame_type: _,
         es_pred_rf,
     } = *input;
     let subframe = usize::try_from(i_subfr).unwrap_or(0);
@@ -541,10 +535,34 @@ fn coder_acelp_rf_subframe(
     syn2: &mut [i16],
     i_subfr: i16,
 ) {
-    rf_subframe_excitation(st, input, state, exc_buf, syn_buf, i_subfr);
-
     let subframe = usize::try_from(i_subfr).unwrap_or(0);
     let p_aq = &input.aq[state.j_subfr * (ORDER + 1)..];
+    let nelp = sub(input.rf_frame_type, RF_NELP) == 0;
+
+    if nelp {
+        // full frame nelp partial copy encoding
+        if i_subfr == 0 {
+            let mut q_new = input.q_new;
+            let residual: [i16; L_FRAME as usize] = exc_buf
+                [EXC_MEMORY..EXC_MEMORY + L_FRAME as usize]
+                .try_into()
+                .unwrap_or([0; L_FRAME as usize]);
+            nelp_encoder(st, &residual, &mut state.exc_nelp, &mut q_new, 0);
+        }
+        state
+            .exc2
+            .copy_from_slice(&state.exc_nelp[subframe..subframe + SUBFR]);
+        // the reference copies to the start of the excitation, not to the subframe
+        exc_buf[EXC_MEMORY..EXC_MEMORY + SUBFR]
+            .copy_from_slice(&state.exc_nelp[subframe..subframe + SUBFR]);
+    } else {
+        rf_subframe_excitation(st, input, state, exc_buf, syn_buf, i_subfr);
+    }
+
+    // no synthesis for the last subframe of an RF_NELP frame
+    if nelp && sub(i_subfr, sub(input.l_frame, L_SUBFR)) >= 0 {
+        return;
+    }
 
     // compute the synthesis speech
     e_util_synthesis(

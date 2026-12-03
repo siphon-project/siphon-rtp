@@ -176,8 +176,7 @@ impl AmrWbFrame {
 /// are left in the state's list for the bitstream writer.
 ///
 /// # Errors
-/// [`CodecError::Unsupported`] when a SID frame would need the primary-mode LSF quantiser (the state
-/// is not in AMR-WB IO mode).
+/// `Malformed` for a state the reference would dereference a missing handle of.
 pub fn amr_wb_enc(
     st: &mut EncoderState,
     input_sp: &[i16],

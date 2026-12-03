@@ -209,9 +209,7 @@ fn enc_prm_hm(prm_hm: &[i16], st: &mut EncoderState, l_frame: i16) -> Result<(),
 /// subframe parameters or the TCX20 gain, noise level, LTP data and spectrum. `l_frame` is the
 /// core frame length.
 ///
-/// Fails with [`CodecError::Unsupported`] naming the function when the frame needs one that is not
-/// ported (see the module documentation), and with [`CodecError::Malformed`] where the reference
-/// asserts.
+/// Fails with [`CodecError::Malformed`] where the reference asserts.
 pub fn enc_prm<'a, H: HmConfigList<'a> + ?Sized>(
     coder_type: i16,
     param: &mut [i16],

@@ -1,9 +1,7 @@
 //! TS 26.442 `lib_enc/evs_enc_fx.c`: the EVS primary mode encoder, one frame (TS 26.445 §5.2).
 //!
-//! MODE1 (ACELP and HQ core) and MODE2 (ACELP, TCX20 and TCX10 cores) at the rates whose whole chain
-//! is ported, with SC-VBR. A frame that would reach a function of a later stage (channel-aware)
-//! returns [`CodecError::Unsupported`] naming the missing reference function; nothing is skipped
-//! silently.
+//! MODE1 (ACELP and HQ core) and MODE2 (ACELP, TCX20 and TCX10 cores) at every rate, with DTX,
+//! SC-VBR, channel-aware mode and the rate, bandwidth and AMR-WB IO switching.
 //!
 //! `Overflow` and `Carry`: nothing in this file reads them.
 
@@ -95,8 +93,7 @@ impl EvsEncWorkspace {
 /// the bitstream writer.
 ///
 /// # Errors
-/// [`CodecError::Unsupported`] naming the reference function of a stage that is not ported (see
-/// the module); `Malformed` for a state the reference would dereference a missing handle of.
+/// `Malformed` for a state the reference would dereference a missing handle of.
 pub fn evs_enc(
     st: &mut EncoderState,
     work: &mut EvsEncWorkspace,

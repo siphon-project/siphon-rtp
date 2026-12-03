@@ -238,9 +238,7 @@ struct OpenLoopFrame {
 /// or `coder_tcx`, memory updates, the bits of the frame).
 ///
 /// # Errors
-/// [`CodecError::Unsupported`], before the partial copy is touched, for a channel-aware partial
-/// copy that needs a function nobody has ported (see `coder_acelp_rf`); the errors of the LPC
-/// quantisers and the parameter writer.
+/// The errors of the LPC quantisers and the parameter writer.
 pub fn core_encode_openloop(
     st: &mut EncoderState,
     input: &OpenLoopInput<'_>,
