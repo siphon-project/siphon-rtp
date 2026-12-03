@@ -515,7 +515,7 @@ a=sctp-port:5000
 ```
 
 `forward_join` answers the second section on the audio's own port with `a=sctp-port:5000` and
-`a=max-message-size:65536`. In the page, **open a channel labelled `mcptt-floor`** once the connection is
+`a=max-message-size` (65536 unless configured, see [Limits and counters](../control/json.md#limits-and-counters)). In the page, **open a channel labelled `mcptt-floor`** once the connection is
 up (the engine opens none):
 
 ```js

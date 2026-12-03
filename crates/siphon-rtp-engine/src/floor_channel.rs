@@ -45,6 +45,7 @@ use siphon_rtp_proto::{
 };
 
 use crate::app_events::{surface_app_to_queue, AppEventQueue, AppScope};
+use crate::data_channel_metrics::{DataChannelMetrics, MessageDirection};
 use crate::data_events::DataEventQueue;
 
 /// The default label of the data channel that carries the floor (this crate's convention, see the
@@ -406,10 +407,23 @@ impl FloorChannelHandle {
     }
 }
 
+/// What a leg's data channels run under, chosen by whoever builds the channel: the operator's limits
+/// ([`crate::data_channel_settings::DataChannelSettings`]) and the engine's counters. A required
+/// argument of [`floor_channel`], so a leg cannot be built without deciding its limits.
+#[derive(Clone, Default)]
+pub struct ChannelConfig {
+    /// What a peer may do to the leg's association (size, rate, burst).
+    pub limits: DataChannelLimits,
+    /// Where the leg counts channel closes and messages; `None` counts nothing (tests, benches).
+    pub metrics: Option<Arc<DataChannelMetrics>>,
+}
+
 /// The driver's end of a seat's floor channel. Cloned into each driver the bridge spawns for the
 /// seat's endpoint, so a re-registration keeps the channel.
 #[derive(Clone)]
 pub struct FloorChannelPlan {
+    /// The limits the leg's SCTP association runs under and the counters it bumps.
+    config: ChannelConfig,
     /// What the peer signalled of its SCTP end (RFC 8841): the default for a floor or audio leg, the
     /// peer's own values for a data-only one ([`crate::dtls_bridge::DtlsBridge::set_channel_peer`]).
     peer: PeerSctp,
@@ -420,7 +434,10 @@ pub struct FloorChannelPlan {
 
 /// A new floor channel: the handle the engine sends through, and the plan the DTLS driver runs.
 #[must_use]
-pub fn floor_channel(sink: FloorSink) -> (FloorChannelHandle, FloorChannelPlan) {
+pub fn floor_channel(
+    sink: FloorSink,
+    config: ChannelConfig,
+) -> (FloorChannelHandle, FloorChannelPlan) {
     let shared = Arc::new(Shared {
         open: AtomicBool::new(false),
         counters: Counters::default(),
@@ -432,6 +449,7 @@ pub fn floor_channel(sink: FloorSink) -> (FloorChannelHandle, FloorChannelPlan) 
             writer: sender,
         },
         FloorChannelPlan {
+            config,
             peer: PeerSctp::default(),
             sink,
             shared,
@@ -484,7 +502,7 @@ pub struct ChannelDriver {
 impl ChannelDriver {
     pub fn new(role: DtlsRole, plan: FloorChannelPlan) -> Self {
         Self {
-            host: DataChannelHost::with_peer(role, DataChannelLimits::default(), plan.peer),
+            host: DataChannelHost::with_peer(role, plan.config.limits, plan.peer),
             role,
             established: false,
             writer: Some(plan.writer.clone()),
@@ -493,6 +511,19 @@ impl ChannelDriver {
             floor_stream: None,
             general: HashMap::new(),
             opening: HashSet::new(),
+        }
+    }
+
+    /// The limits the leg's SCTP host runs under, read from the host itself.
+    #[cfg(test)]
+    fn host_limits(&self) -> DataChannelLimits {
+        self.host.limits()
+    }
+
+    /// Count one message through the association in `direction`, when the leg is counted.
+    fn count_message(&self, direction: MessageDirection, bytes: usize) {
+        if let Some(metrics) = &self.plan.config.metrics {
+            metrics.record_message(direction, bytes);
         }
     }
 
@@ -540,7 +571,7 @@ impl ChannelDriver {
         self.opening.clear();
         self.floor_stream = None;
         self.plan.peer = peer;
-        self.host = DataChannelHost::with_peer(self.role, DataChannelLimits::default(), peer);
+        self.host = DataChannelHost::with_peer(self.role, self.plan.config.limits, peer);
         if self.established {
             self.on_keyed(now);
         }
@@ -624,7 +655,10 @@ impl ChannelDriver {
             return;
         };
         match self.host.send(now, stream, true, message) {
-            Ok(()) => self.awaiting_wire.push(reply),
+            Ok(()) => {
+                self.count_message(MessageDirection::Out, message.len());
+                self.awaiting_wire.push(reply);
+            }
             Err(error) => {
                 counters.send_failures.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
@@ -666,7 +700,10 @@ impl ChannelDriver {
         };
         // RFC 8831 §6.6 one SCTP user message; the host refuses one over its limit (RFC 8841 §5).
         match self.host.send(now, stream, binary, payload) {
-            Ok(()) => self.awaiting_wire.push(reply),
+            Ok(()) => {
+                self.count_message(MessageDirection::Out, payload.len());
+                self.awaiting_wire.push(reply);
+            }
             Err(error) => {
                 counters.send_failures.fetch_add(1, Ordering::Relaxed);
                 let refusal = match error {
@@ -890,6 +927,7 @@ impl ChannelDriver {
     }
 
     fn on_message(&mut self, now: Instant, stream_id: u16, binary: bool, data: &Bytes) {
+        self.count_message(MessageDirection::In, data.len());
         if self.floor_stream == Some(stream_id) {
             self.on_floor_message(binary, data);
             return;
@@ -945,6 +983,9 @@ impl ChannelDriver {
         let Some(label) = self.general.remove(&stream_id) else {
             return;
         };
+        if let Some(metrics) = &self.plan.config.metrics {
+            metrics.record_close(reason);
+        }
         let (Some(queue), Some((call, tag))) =
             (self.plan.sink.data_events.as_ref(), self.call_and_tag())
         else {
@@ -1069,25 +1110,31 @@ mod tests {
 
     fn driver() -> (ChannelDriver, FloorChannelHandle, AppEventQueue) {
         let queue = AppEventQueue::new(16, Arc::new(Metrics::new()));
-        let (handle, plan) = floor_channel(FloorSink {
-            scope: FloorScope::Room("room".into()),
-            tag: "seat".into(),
-            events: Some(queue.clone()),
-            label: FLOOR_CHANNEL_LABEL.into(),
-            data_events: None,
-        });
+        let (handle, plan) = floor_channel(
+            FloorSink {
+                scope: FloorScope::Room("room".into()),
+                tag: "seat".into(),
+                events: Some(queue.clone()),
+                label: FLOOR_CHANNEL_LABEL.into(),
+                data_events: None,
+            },
+            ChannelConfig::default(),
+        );
         (ChannelDriver::new(DtlsRole::Server, plan), handle, queue)
     }
 
     fn driver_with_label(label: &str) -> (ChannelDriver, FloorChannelHandle, AppEventQueue) {
         let queue = AppEventQueue::new(16, Arc::new(Metrics::new()));
-        let (handle, plan) = floor_channel(FloorSink {
-            scope: FloorScope::Room("room".into()),
-            tag: "seat".into(),
-            events: Some(queue.clone()),
-            label: label.into(),
-            data_events: None,
-        });
+        let (handle, plan) = floor_channel(
+            FloorSink {
+                scope: FloorScope::Room("room".into()),
+                tag: "seat".into(),
+                events: Some(queue.clone()),
+                label: label.into(),
+                data_events: None,
+            },
+            ChannelConfig::default(),
+        );
         (ChannelDriver::new(DtlsRole::Server, plan), handle, queue)
     }
 
@@ -1146,13 +1193,16 @@ mod tests {
     #[test]
     fn a_call_scope_names_the_call_not_a_room() {
         let queue = AppEventQueue::new(4, Arc::new(Metrics::new()));
-        let (_handle, plan) = floor_channel(FloorSink {
-            scope: FloorScope::Call("call-1".into()),
-            tag: "leg".into(),
-            events: Some(queue.clone()),
-            label: FLOOR_CHANNEL_LABEL.into(),
-            data_events: None,
-        });
+        let (_handle, plan) = floor_channel(
+            FloorSink {
+                scope: FloorScope::Call("call-1".into()),
+                tag: "leg".into(),
+                events: Some(queue.clone()),
+                label: FLOOR_CHANNEL_LABEL.into(),
+                data_events: None,
+            },
+            ChannelConfig::default(),
+        );
         let mut driver = ChannelDriver::new(DtlsRole::Server, plan);
         open(&mut driver, 0, FLOOR_CHANNEL_LABEL);
         driver.apply(Instant::now(), &[message(true, &FLOOR_REQUEST)]);
@@ -1405,13 +1455,16 @@ mod tests {
         crate::data_events::DataEventQueue,
     ) {
         let data = DataEventQueue::new(capacity);
-        let (handle, plan) = floor_channel(FloorSink {
-            scope: FloorScope::Call("call-1".into()),
-            tag: "leg".into(),
-            events: None,
-            label: FLOOR_CHANNEL_LABEL.into(),
-            data_events: Some(data.clone()),
-        });
+        let (handle, plan) = floor_channel(
+            FloorSink {
+                scope: FloorScope::Call("call-1".into()),
+                tag: "leg".into(),
+                events: None,
+                label: FLOOR_CHANNEL_LABEL.into(),
+                data_events: Some(data.clone()),
+            },
+            ChannelConfig::default(),
+        );
         (ChannelDriver::new(DtlsRole::Server, plan), handle, data)
     }
 
@@ -1492,6 +1545,102 @@ mod tests {
         );
         assert_eq!(handle.stats().data_messages, 2);
         assert!(!handle.is_open(), "a general channel is not the floor");
+    }
+
+    fn counted_driver(
+        limits: DataChannelLimits,
+    ) -> (
+        ChannelDriver,
+        DataEventQueue,
+        Arc<crate::data_channel_metrics::DataChannelMetrics>,
+    ) {
+        let data = DataEventQueue::new(16);
+        let metrics = Arc::new(DataChannelMetrics::default());
+        let (_handle, plan) = floor_channel(
+            FloorSink {
+                scope: FloorScope::Call("call-1".into()),
+                tag: "leg".into(),
+                events: None,
+                label: FLOOR_CHANNEL_LABEL.into(),
+                data_events: Some(data.clone()),
+            },
+            ChannelConfig {
+                limits,
+                metrics: Some(metrics.clone()),
+            },
+        );
+        (ChannelDriver::new(DtlsRole::Server, plan), data, metrics)
+    }
+
+    /// The limits a leg is built with are the limits its SCTP host runs under, again after the host
+    /// is rebuilt for a new SCTP port (RFC 8841 §9.3), and not the defaults.
+    #[test]
+    fn the_planned_limits_are_what_the_host_runs_under_before_and_after_a_rebuild() {
+        let limits = DataChannelLimits {
+            max_message_size: 4096,
+            max_messages_per_second: 33,
+            burst: 5,
+        };
+        assert_ne!(limits, DataChannelLimits::default());
+        let (mut driver, _data, _metrics) = counted_driver(limits);
+        assert_eq!(driver.host_limits(), limits);
+        driver.set_peer(
+            Instant::now(),
+            PeerSctp {
+                port: 0,
+                max_message_size: Some(1024),
+            },
+        );
+        assert_eq!(
+            driver.host_limits(),
+            limits,
+            "a rebuilt host keeps the limits"
+        );
+    }
+
+    /// Every channel reported closed is counted once under its reason, the association loss on drop
+    /// included; the floor channel is not a controller-visible channel and is not counted as one.
+    #[test]
+    fn each_reported_close_is_counted_once_under_its_reason() {
+        use siphon_rtp_proto::DataChannelCloseReason as Reason;
+        let (mut driver, _data, metrics) = counted_driver(DataChannelLimits::default());
+        open_with_protocol(&mut driver, 2, "chat", "");
+        open_with_protocol(&mut driver, 4, "files", "");
+        open_with_protocol(&mut driver, 6, "logs", "");
+        driver.apply(Instant::now(), &[closed_event(2, ChannelCloseReason::Peer)]);
+        driver.apply(
+            Instant::now(),
+            &[closed_event(4, ChannelCloseReason::TooLarge)],
+        );
+        // A close of a channel that was never reported (or that is already closed) counts nothing.
+        driver.apply(Instant::now(), &[closed_event(2, ChannelCloseReason::Peer)]);
+        driver.apply(Instant::now(), &[closed_event(8, ChannelCloseReason::Peer)]);
+        assert_eq!(metrics.closes(Reason::Peer), 1);
+        assert_eq!(metrics.closes(Reason::TooLarge), 1);
+        assert_eq!(metrics.closes(Reason::AssociationLost), 0);
+        drop(driver);
+        assert_eq!(
+            metrics.closes(Reason::AssociationLost),
+            1,
+            "the one channel still open is lost with the association"
+        );
+        assert_eq!(metrics.closes(Reason::Peer), 1);
+    }
+
+    /// Every message that arrives is counted with its length, on a general channel and on the floor
+    /// channel alike.
+    #[test]
+    fn inbound_messages_and_bytes_are_counted_on_every_channel() {
+        use crate::data_channel_metrics::MessageDirection;
+        let (mut driver, _data, metrics) = counted_driver(DataChannelLimits::default());
+        open_with_protocol(&mut driver, 2, "chat", "");
+        open_with_protocol(&mut driver, 4, FLOOR_CHANNEL_LABEL, "");
+        driver.apply(Instant::now(), &[data_message(2, false, b"hello")]);
+        driver.apply(Instant::now(), &[data_message(2, true, &[0, 1, 2])]);
+        driver.apply(Instant::now(), &[data_message(4, true, &FLOOR_REQUEST)]);
+        assert_eq!(metrics.messages(MessageDirection::In), 3);
+        assert_eq!(metrics.bytes(MessageDirection::In), 5 + 3 + 16);
+        assert_eq!(metrics.messages(MessageDirection::Out), 0);
     }
 
     #[test]

@@ -30,6 +30,7 @@ use tracing_subscriber::EnvFilter;
 use crate::config::{
     resolve_defaulted, resolve_list, resolve_optional, FileConfig, InterfaceConfig,
 };
+use crate::control_secret::resolve_control_secret;
 use crate::interface::{InterfaceEntry, InterfaceTable};
 use crate::media_fetch::{self, MediaFetchLimits};
 use crate::srtp_bridge::run_redirect_dispatcher_with_text;
@@ -425,6 +426,10 @@ pub struct EngineArgs {
     /// per-client quota and the datapath port pool do that).
     #[arg(long, default_value_t = DEFAULT_MAX_SESSIONS)]
     pub max_sessions: u64,
+
+    /// WebRTC data channel limits and liveness (`--data-channel-*`).
+    #[command(flatten)]
+    pub data_channel: crate::data_channel_settings::DataChannelArgs,
 }
 
 /// The daemon's runtime configuration after merging the CLI with the optional `--config` file.
@@ -551,6 +556,10 @@ pub struct RunConfig {
     pub node_id: Option<String>,
     /// Advertised maximum concurrent sessions for cluster load reporting (`0` = unlimited).
     pub max_sessions: u64,
+    /// The data channel limits and liveness timeout as the CLI and file left them; the environment
+    /// and the defaults are applied, and the values validated, at start
+    /// ([`DataChannelOptions::resolve`](crate::data_channel_settings::DataChannelOptions::resolve)).
+    pub data_channel: crate::data_channel_settings::DataChannelOptions,
 }
 
 impl RunConfig {
@@ -565,6 +574,8 @@ impl RunConfig {
         // Resolved before the struct literal because it reads several fields of both inputs, which
         // the field-by-field moves below would otherwise have partially consumed.
         let x3 = resolve_x3(&args, &file);
+        let data_channel =
+            crate::data_channel_settings::DataChannelOptions::merge(&args.data_channel, &file);
 
         Self {
             control: resolve_defaulted(
@@ -783,6 +794,7 @@ impl RunConfig {
                 file.max_sessions,
                 DEFAULT_MAX_SESSIONS,
             ),
+            data_channel,
         }
     }
 
@@ -1000,74 +1012,6 @@ const DEFAULT_CONSENT_TIMEOUT_SECS: u64 = 30;
 /// The media-timeout sweep advances the backend's logical clock via [`Datapath::advance_clock`] — a
 /// no-op on real-time backends (the XDP fast path derives `now_ticks` from a monotonic kernel clock),
 /// which keeps this runner generic without a shim trait that would hit the orphan rule.
-/// Environment variable naming a file that holds the control-plane shared secret.
-///
-/// The `*_FILE` convention container images use (the Postgres image's, most visibly), and the reason
-/// it exists: a compose stack that generates its secrets at first start into a volume reads its
-/// environment files on the host *before* any container runs, so a generated secret cannot reach an
-/// environment variable without a wrapper shell — which then puts it on a command line or in a
-/// shell's process environment.
-const CONTROL_SECRET_FILE_ENV: &str = "SIPHON_RTP_CONTROL_SECRET_FILE";
-
-/// Environment variable carrying the control-plane shared secret directly.
-const CONTROL_SECRET_ENV: &str = "SIPHON_RTP_CONTROL_SECRET";
-
-/// Resolve the optional control-plane shared secret from a file (`--control-secret-file`, the
-/// `SIPHON_RTP_CONTROL_SECRET_FILE` environment variable, or the config file) or from
-/// `SIPHON_RTP_CONTROL_SECRET`. Neither form ever appears in argv.
-///
-/// **Both at once is a fatal startup error**, not a silent preference. The two would be different
-/// secrets in every case worth worrying about — a stale variable left in a unit file beside a freshly
-/// provisioned volume — and quietly picking one means the operator's controller authenticates against
-/// a secret they did not think was in use, which is indistinguishable from the other secret leaking.
-///
-/// One trailing newline is trimmed (every tool that writes a secret to a file adds one), along with
-/// any other surrounding whitespace. An empty or whitespace-only file is refused rather than read as
-/// "no secret", since that would silently turn authentication *off* on a node provisioned to require
-/// it — the failure mode this option exists to prevent.
-fn resolve_control_secret(
-    file: Option<&std::path::Path>,
-) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    let from_env = std::env::var(CONTROL_SECRET_ENV).ok();
-    let owned;
-    let path = match file {
-        Some(path) => Some(path),
-        None => match std::env::var(CONTROL_SECRET_FILE_ENV) {
-            Ok(value) if !value.is_empty() => {
-                owned = PathBuf::from(value);
-                Some(owned.as_path())
-            }
-            _ => None,
-        },
-    };
-    let Some(path) = path else {
-        return Ok(from_env);
-    };
-    if from_env.is_some() {
-        return Err(format!(
-            "both {CONTROL_SECRET_ENV} and a control-secret file ({}) are set; \
-             pick one — refusing to guess which secret the control plane should require",
-            path.display()
-        )
-        .into());
-    }
-    let contents = std::fs::read_to_string(path).map_err(|error| {
-        format!(
-            "cannot read control-secret file {}: {error}",
-            path.display()
-        )
-    })?;
-    let secret = contents.trim();
-    if secret.is_empty() {
-        return Err(format!(
-            "control-secret file {} is empty; remove the option to run without authentication",
-            path.display()
-        )
-        .into());
-    }
-    Ok(Some(secret.to_string()))
-}
-
 pub async fn run_with_datapath<D>(
     datapath: D,
     config: RunConfig,
@@ -1120,6 +1064,8 @@ where
     // No randomness for the SRTCP ledger: refuse to start rather than run a ledger that cannot tell
     // its own checkpoint from a forged one (RFC 7714 section 8).
     let mut engine = Engine::try_new(datapath.clone())?
+        // A zero or nonsensical data channel limit refuses the start.
+        .with_data_channel_settings(config.data_channel.resolve()?)
         .with_cluster(cluster.clone())
         .with_interfaces(interfaces)
         .with_prompt_cache_bytes(usize::try_from(config.prompt_cache_bytes).unwrap_or(usize::MAX))
@@ -1312,6 +1258,7 @@ where
             // whose peer stopped answering. A no-op unless `--ice-consent` is set. Runs *before* the
             // idle reap so a call the peer just refreshed is not also evaluated as idle this tick.
             sweeper.drive_consent().await;
+            sweeper.drive_association_liveness().await;
             for call_id in sweeper
                 .reap_idle(timeout_ticks, held_timeout_ticks, setup_timeout_ticks)
                 .await
@@ -1500,11 +1447,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        resolve_control_secret, resolve_port_range, resolve_x3, EngineArgs, RunConfig,
-        CONTROL_SECRET_ENV, CONTROL_SECRET_FILE_ENV,
-    };
+    use super::{resolve_port_range, resolve_x3, EngineArgs, RunConfig};
     use crate::config::{FileConfig, InterfaceConfig};
+    use crate::control_secret::{
+        resolve_control_secret, CONTROL_SECRET_ENV, CONTROL_SECRET_FILE_ENV,
+    };
     use crate::media_fetch::MediaFetchLimits;
     use siphon_rtp_datapath::{AddressFamily, Dscp};
     use std::net::{IpAddr, Ipv4Addr};
@@ -2162,6 +2109,129 @@ mod tests {
         );
     }
 
+    /// Each data channel limit and the liveness timeout is settable from the YAML file and from the
+    /// CLI, with the flag winning, and what resolves is what the engine is built with.
+    #[test]
+    fn every_data_channel_limit_comes_from_the_yaml_file_and_the_flag_overrides_it() {
+        let file = FileConfig::parse_yaml(concat!(
+            "data_channel_max_message_size: 4096\n",
+            "data_channel_max_messages_per_second: 50\n",
+            "data_channel_burst: 7\n",
+            "data_channel_liveness_timeout_secs: 12\n",
+        ))
+        .expect("yaml");
+        let from_file = resolve_from(&["siphon-rtp"], file.clone())
+            .data_channel
+            .resolve()
+            .expect("valid");
+        assert_eq!(from_file.limits.max_message_size, 4096);
+        assert_eq!(from_file.limits.max_messages_per_second, 50);
+        assert_eq!(from_file.limits.burst, 7);
+        assert_eq!(from_file.liveness_timeout_secs, 12);
+
+        let from_flags = resolve_from(
+            &[
+                "siphon-rtp",
+                "--data-channel-max-message-size",
+                "8192",
+                "--data-channel-max-messages-per-second",
+                "60",
+                "--data-channel-burst",
+                "9",
+                "--data-channel-liveness-timeout-secs",
+                "45",
+            ],
+            file,
+        )
+        .data_channel
+        .resolve()
+        .expect("valid");
+        assert_eq!(from_flags.limits.max_message_size, 8192);
+        assert_eq!(from_flags.limits.max_messages_per_second, 60);
+        assert_eq!(from_flags.limits.burst, 9);
+        assert_eq!(from_flags.liveness_timeout_secs, 45);
+    }
+
+    /// With nothing set anywhere the settings are the defaults (and the environment, which a
+    /// developer's shell may set, is not consulted by this assertion's inputs: it is the absence).
+    #[test]
+    fn the_data_channel_options_are_unset_when_nothing_sets_them() {
+        assert_eq!(
+            resolve_from(&["siphon-rtp"], FileConfig::default()).data_channel,
+            crate::data_channel_settings::DataChannelOptions::default()
+        );
+    }
+
+    /// A zero or nonsensical value from the file or the CLI is refused when the settings are
+    /// resolved at start, naming the option.
+    #[test]
+    fn a_zero_data_channel_limit_from_the_file_or_the_flag_is_refused_at_start() {
+        let from_file = FileConfig::parse_yaml("data_channel_burst: 0\n").expect("yaml");
+        let error = resolve_from(&["siphon-rtp"], from_file)
+            .data_channel
+            .resolve()
+            .expect_err("zero burst");
+        assert!(
+            error.to_string().contains("--data-channel-burst"),
+            "{error}"
+        );
+        let error = resolve_from(
+            &["siphon-rtp", "--data-channel-max-message-size", "0"],
+            FileConfig::default(),
+        )
+        .data_channel
+        .resolve()
+        .expect_err("zero size");
+        assert!(
+            error.to_string().contains("data_channel_max_message_size"),
+            "{error}"
+        );
+    }
+
+    /// The daemon itself refuses to start on a zero or nonsensical data channel setting, naming the
+    /// option, before it binds or serves anything.
+    #[tokio::test]
+    async fn the_daemon_refuses_to_start_on_a_zero_data_channel_limit() {
+        for (options, named) in [
+            (
+                crate::data_channel_settings::DataChannelOptions {
+                    max_message_size: Some(0),
+                    ..Default::default()
+                },
+                "--data-channel-max-message-size",
+            ),
+            (
+                crate::data_channel_settings::DataChannelOptions {
+                    max_messages_per_second: Some(0),
+                    ..Default::default()
+                },
+                "--data-channel-max-messages-per-second",
+            ),
+            (
+                crate::data_channel_settings::DataChannelOptions {
+                    burst: Some(0),
+                    ..Default::default()
+                },
+                "--data-channel-burst",
+            ),
+            (
+                crate::data_channel_settings::DataChannelOptions {
+                    liveness_timeout_secs: Some(0),
+                    ..Default::default()
+                },
+                "--data-channel-liveness-timeout-secs",
+            ),
+        ] {
+            let mut config = bare_run_config();
+            config.data_channel = options;
+            let datapath = siphon_rtp_datapath::udp::UdpLoopbackDatapath::new();
+            let error = crate::daemon::run_with_datapath(datapath, config)
+                .await
+                .expect_err("a zero limit refuses the start");
+            assert!(error.to_string().contains(named), "{named}: {error}");
+        }
+    }
+
     #[test]
     fn the_built_datapath_batches_over_the_configured_window() {
         let mut config = bare_run_config();
@@ -2436,6 +2506,7 @@ mod tests {
             log_filter: None,
             node_id: None,
             max_sessions: 0,
+            data_channel: crate::data_channel_settings::DataChannelOptions::default(),
         }
     }
 

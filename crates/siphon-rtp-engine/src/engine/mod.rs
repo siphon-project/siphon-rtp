@@ -21,6 +21,7 @@ mod answer;
 mod answer_local;
 mod association;
 mod association_far;
+mod association_liveness;
 mod call_video;
 mod call_video_dtls;
 mod call_video_inject;
@@ -1217,6 +1218,8 @@ pub struct Engine<D: Datapath> {
     /// engine only *answers* checks (the RFC 7675 §4 ICE-lite posture) and dead paths are caught by
     /// the media-timeout sweep alone. Shared with the sweeper task, which drives it once per tick.
     consent: Option<Arc<ConsentSupervisor>>,
+    /// The data channel limits and liveness timeout every leg runs under.
+    data_channel_settings: crate::data_channel_settings::DataChannelSettings,
     /// The full RFC 8445 agents, when the operator enabled `--ice full`. `None` ⇒ the ICE-lite
     /// responder posture. Shared with the driver task, which polls them on a sub-second clock.
     ice_agents: Option<Arc<AgentSupervisor>>,

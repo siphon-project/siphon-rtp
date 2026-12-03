@@ -240,6 +240,18 @@ pub struct FileConfig {
     pub consent_interval_secs: Option<u64>,
     /// Seconds without a consent response before the pair is dead (`--consent-timeout-secs`).
     pub consent_timeout_secs: Option<u64>,
+    /// Largest WebRTC data channel message accepted and advertised as `a=max-message-size`, bytes
+    /// (`--data-channel-max-message-size`). 1024 to 16777216.
+    pub data_channel_max_message_size: Option<usize>,
+    /// Sustained inbound messages per second one data channel may receive
+    /// (`--data-channel-max-messages-per-second`). At least 1.
+    pub data_channel_max_messages_per_second: Option<u32>,
+    /// Messages one data channel may receive back to back before the rate applies
+    /// (`--data-channel-burst`). At least 1.
+    pub data_channel_burst: Option<u32>,
+    /// Seconds an ICE-lite data channel peer may send no valid consent check before its association
+    /// is lost (`--data-channel-liveness-timeout-secs`). 10 to 3600.
+    pub data_channel_liveness_timeout_secs: Option<u64>,
     /// Realm of the built-in TURN server (`--turn-realm`).
     pub turn_realm: Option<String>,
     /// File holding the built-in TURN server's static-auth-secret (`--turn-secret-file`).
@@ -563,6 +575,31 @@ mod tests {
         assert_eq!(resolve_list(cli.clone(), file.clone()), cli);
         assert_eq!(resolve_list(Vec::new(), file), vec!["b".to_string()]);
         assert!(resolve_list::<String>(Vec::new(), None).is_empty());
+    }
+
+    #[test]
+    fn deserializes_the_data_channel_limits_and_liveness_timeout_from_yaml_and_toml() {
+        let yaml = FileConfig::parse_yaml(concat!(
+            "data_channel_max_message_size: 262144\n",
+            "data_channel_max_messages_per_second: 500\n",
+            "data_channel_burst: 40\n",
+            "data_channel_liveness_timeout_secs: 25\n",
+        ))
+        .expect("yaml");
+        let toml = FileConfig::parse_toml(concat!(
+            "data_channel_max_message_size = 262144\n",
+            "data_channel_max_messages_per_second = 500\n",
+            "data_channel_burst = 40\n",
+            "data_channel_liveness_timeout_secs = 25\n",
+        ))
+        .expect("toml");
+        assert_eq!(yaml, toml);
+        assert_eq!(yaml.data_channel_max_message_size, Some(262_144));
+        assert_eq!(yaml.data_channel_max_messages_per_second, Some(500));
+        assert_eq!(yaml.data_channel_burst, Some(40));
+        assert_eq!(yaml.data_channel_liveness_timeout_secs, Some(25));
+        assert!(FileConfig::parse_yaml("data_channel_burst: -1\n").is_err());
+        assert!(FileConfig::parse_yaml("data_channel_burst: many\n").is_err());
     }
 
     #[test]

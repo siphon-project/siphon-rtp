@@ -88,6 +88,9 @@ pub struct Metrics {
     video_bytes_total: [AtomicU64; 2],
     /// The built-in TURN server's counters, once one is running ([`Metrics::attach_turn`]).
     turn: OnceLock<Arc<TurnMetrics>>,
+    /// WebRTC data channel closes by reason and messages and bytes by direction, bumped by every
+    /// leg's driver.
+    data_channel: Arc<crate::data_channel_metrics::DataChannelMetrics>,
 }
 
 /// Why a WebSocket dial failed, as counted in the metrics and named in the log line.
@@ -221,6 +224,12 @@ impl Metrics {
     /// when the server starts; a second call is ignored. Without it the series render as zero.
     pub fn attach_turn(&self, turn: Arc<TurnMetrics>) {
         let _ = self.turn.set(turn);
+    }
+
+    /// The data channel counters every leg's driver bumps.
+    #[must_use]
+    pub fn data_channel(&self) -> &Arc<crate::data_channel_metrics::DataChannelMetrics> {
+        &self.data_channel
     }
 
     /// Add one ended call's anchored video counters.
@@ -558,8 +567,54 @@ impl Metrics {
             .map(|turn| turn.snapshot())
             .unwrap_or_default();
         render_turn(&mut output, &turn);
+        render_data_channels(&mut output, &self.data_channel);
         output
     }
+}
+
+/// Append the WebRTC data channel series: closes by reason, then messages and bytes by direction.
+/// Every label value is always present (zero before the first event).
+fn render_data_channels(
+    output: &mut String,
+    channels: &crate::data_channel_metrics::DataChannelMetrics,
+) {
+    use crate::data_channel_metrics::{MessageDirection, CLOSE_REASONS};
+    labeled_series(
+        output,
+        (
+            "siphon_rtp_data_channel_closed_total",
+            "WebRTC data channels closed and reported to the controller, by reason.",
+            "counter",
+        ),
+        "reason",
+        CLOSE_REASONS.map(|(reason, label)| (label, channels.closes(reason))),
+    );
+    labeled_series(
+        output,
+        (
+            "siphon_rtp_data_channel_messages_total",
+            "WebRTC data channel messages carried, by direction (in from a peer, out toward one).",
+            "counter",
+        ),
+        "direction",
+        [
+            ("in", channels.messages(MessageDirection::In)),
+            ("out", channels.messages(MessageDirection::Out)),
+        ],
+    );
+    labeled_series(
+        output,
+        (
+            "siphon_rtp_data_channel_bytes_total",
+            "WebRTC data channel message bytes carried, by direction (in from a peer, out toward one).",
+            "counter",
+        ),
+        "direction",
+        [
+            ("in", channels.bytes(MessageDirection::In)),
+            ("out", channels.bytes(MessageDirection::Out)),
+        ],
+    );
 }
 
 /// Append the built-in TURN server's series: the live allocations per client transport, the relayed
@@ -869,6 +924,77 @@ impl RateLimiter {
 mod tests {
     use super::*;
 
+    /// The data channel series: every close reason and both directions are always present, zero
+    /// before the first event, so an alert never has to cope with a series that appears late.
+    #[test]
+    fn renders_the_data_channel_series_with_every_label_present() {
+        use crate::data_channel_metrics::MessageDirection;
+        use siphon_rtp_proto::DataChannelCloseReason as Reason;
+        let metrics = Metrics::new();
+        let live = || LiveGauges {
+            sessions: 0,
+            conference_rooms: 0,
+            conference_participants: 0,
+            max_sessions: 0,
+            transcode_sessions: 0,
+            load_permille: 0,
+            cpu_permille: None,
+            draining: false,
+            ws_tees: 0,
+            ws_bridges: 0,
+            ws_tee_frames_sent: 0,
+            ws_tee_frames_dropped: 0,
+            srtcp_ledger_entries: 0,
+            srtcp_lease_refused: 0,
+            srtcp_ledger_install_refused: 0,
+        };
+        let before = metrics.render(live(), 0);
+        for label in [
+            "peer",
+            "local",
+            "overflow",
+            "rate",
+            "too_large",
+            "association_lost",
+        ] {
+            assert!(
+                before.contains(&format!(
+                    "siphon_rtp_data_channel_closed_total{{reason=\"{label}\"}} 0\n"
+                )),
+                "{label} missing from {before}"
+            );
+        }
+        for direction in ["in", "out"] {
+            assert!(before.contains(&format!(
+                "siphon_rtp_data_channel_messages_total{{direction=\"{direction}\"}} 0\n"
+            )));
+            assert!(before.contains(&format!(
+                "siphon_rtp_data_channel_bytes_total{{direction=\"{direction}\"}} 0\n"
+            )));
+        }
+        assert!(before.contains("# TYPE siphon_rtp_data_channel_closed_total counter\n"));
+        assert!(before.contains("# TYPE siphon_rtp_data_channel_messages_total counter\n"));
+        assert!(before.contains("# TYPE siphon_rtp_data_channel_bytes_total counter\n"));
+
+        let channels = metrics.data_channel();
+        channels.record_close(Reason::AssociationLost);
+        channels.record_close(Reason::AssociationLost);
+        channels.record_close(Reason::TooLarge);
+        channels.record_message(MessageDirection::In, 100);
+        channels.record_message(MessageDirection::Out, 40);
+        channels.record_message(MessageDirection::Out, 2);
+        let after = metrics.render(live(), 0);
+        assert!(
+            after.contains("siphon_rtp_data_channel_closed_total{reason=\"association_lost\"} 2\n")
+        );
+        assert!(after.contains("siphon_rtp_data_channel_closed_total{reason=\"too_large\"} 1\n"));
+        assert!(after.contains("siphon_rtp_data_channel_closed_total{reason=\"peer\"} 0\n"));
+        assert!(after.contains("siphon_rtp_data_channel_messages_total{direction=\"in\"} 1\n"));
+        assert!(after.contains("siphon_rtp_data_channel_messages_total{direction=\"out\"} 2\n"));
+        assert!(after.contains("siphon_rtp_data_channel_bytes_total{direction=\"in\"} 100\n"));
+        assert!(after.contains("siphon_rtp_data_channel_bytes_total{direction=\"out\"} 42\n"));
+    }
+
     #[test]
     fn renders_all_series_with_help_and_type() {
         let metrics = Metrics::new();
@@ -974,9 +1100,10 @@ mod tests {
         }
         assert!(body.contains("# TYPE siphon_rtp_scoped_offers_total counter\n"));
         assert!(body.contains("siphon_rtp_scoped_offers_total 0\n"));
-        // Every series carries a HELP + TYPE line (41 with the CPU sample present).
-        assert_eq!(body.matches("# HELP ").count(), 41);
-        assert_eq!(body.matches("# TYPE ").count(), 41);
+        // Every series carries a HELP + TYPE line (44 with the CPU sample present: the three data
+        // channel series are the last of them).
+        assert_eq!(body.matches("# HELP ").count(), 44);
+        assert_eq!(body.matches("# TYPE ").count(), 44);
     }
 
     #[test]
@@ -998,8 +1125,8 @@ mod tests {
         );
         assert!(body.contains("siphon_rtp_load_permille 500\n"));
         assert!(body.contains("siphon_rtp_draining 0\n"));
-        // One fewer series than the CPU-present case (40 vs 41).
-        assert_eq!(body.matches("# TYPE ").count(), 40);
+        // One fewer series than the CPU-present case (43 vs 44).
+        assert_eq!(body.matches("# TYPE ").count(), 43);
     }
 
     #[test]

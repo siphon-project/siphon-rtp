@@ -279,6 +279,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }
             }
         }
+        // A data-only call whose peer has stopped sending consent checks on its selected pair
+        // (RFC 7675 §5.1) is lost too, on the same clock.
+        failed.extend(self.drive_full_agent_liveness(now_ms).await);
         failed
     }
 
@@ -495,7 +498,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// ICE-state event yet, and to a controller both mean the same thing — this call's media path is
     /// gone, tear the dialog down. The distinction is preserved in the CDR `reason`, the log, and (for
     /// the two idle rules) the event's own [`MediaTimeoutReason`].
-    async fn reap_call(
+    pub(super) async fn reap_call(
         &self,
         call_id: &str,
         reason: &str,
@@ -512,6 +515,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let Some((_, call)) = self.calls.remove(call_id) else {
             return false;
         };
+        // A phone call riding this call's association ends with it (`finish_call`, CDR
+        // `association_lost`), so its controller is told here: nobody else will.
+        let phone = self.phone_call_riding(call_id);
         self.finish_call(call_id, &call, reason).await;
         self.push_event(
             call.owner,
@@ -522,6 +528,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 reason: timeout_reason,
             },
         );
+        if let Some((phone_id, owner, from_tag)) = phone {
+            self.push_event(
+                owner,
+                Event::MediaTimeout {
+                    call_id: phone_id,
+                    from_tag,
+                    conference_id: None,
+                    reason: timeout_reason,
+                },
+            );
+        }
         true
     }
 

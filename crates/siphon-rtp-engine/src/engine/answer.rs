@@ -451,7 +451,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         // Only a leg whose DTLS the engine terminates has a channel to answer (`NearDtls`).
         let channel = data_channel.filter(|_| near_dtls_presentation.is_some());
-        Ok(answer_data_channel(presented, channel))
+        let limit = self.data_channel_settings.limits.max_message_size;
+        Ok(answer_data_channel(presented, channel, limit))
     }
 }
 
@@ -964,9 +965,15 @@ fn terminated_data_channel(
 }
 
 /// A's answer with the data channel section the engine answers itself (see `NearDtls`).
-fn answer_data_channel(answer: String, channel: Option<&(String, String)>) -> String {
+fn answer_data_channel(
+    answer: String,
+    channel: Option<&(String, String)>,
+    max_message_size: usize,
+) -> String {
     match channel {
-        Some((audio_mid, mid)) => sdp::answer_terminated_data_channel(&answer, audio_mid, mid),
+        Some((audio_mid, mid)) => {
+            sdp::answer_terminated_data_channel(&answer, audio_mid, mid, max_message_size)
+        }
         None => answer,
     }
 }

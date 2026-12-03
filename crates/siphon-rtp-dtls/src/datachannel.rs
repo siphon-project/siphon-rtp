@@ -63,6 +63,21 @@ use crate::DtlsRole;
 /// (but DTLS-authenticated) peer from making the engine reassemble megabytes.
 pub const MAX_MESSAGE_SIZE: usize = 65_536;
 
+/// What a peer's absent `a=max-message-size` means (RFC 8841 §6.1: 64 KiB). It bounds what **we**
+/// send to a peer that said nothing, and is independent of the limit we accept
+/// ([`DataChannelLimits::max_message_size`], which an operator may change).
+pub const PEER_DEFAULT_MAX_MESSAGE_SIZE: usize = 65_536;
+
+/// The smallest `max_message_size` a limit may carry: the room a DATA_CHANNEL_OPEN with a long label
+/// and protocol needs (RFC 8832 §5.1: two 16-bit lengths, each up to 65 535 octets in theory, a few
+/// hundred in practice) plus a usable control message. Below it a channel could not even open.
+pub const MIN_CONFIGURABLE_MESSAGE_SIZE: usize = 1024;
+
+/// The largest `max_message_size` a limit may carry. The SCTP receive window is twice it and a
+/// message is reassembled in memory before it is delivered, so this bounds what one authenticated
+/// peer can make the engine hold (RFC 8841 §6.1 lets a peer ask for no bound; we never grant that).
+pub const MAX_CONFIGURABLE_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+
 /// RFC 8841 §5: the SCTP port both ends use inside the DTLS association. The SCTP
 /// stack here keys an association by address pair only, so the number is purely what the SDP's
 /// `a=sctp-port` signals and the SCTP common header carries.
@@ -100,6 +115,50 @@ pub struct DataChannelLimits {
     /// Messages one channel may receive back to back before the rate applies (the token bucket's
     /// capacity). `0` is treated as `1`.
     pub burst: u32,
+}
+
+/// Why a [`DataChannelLimits`] is refused ([`DataChannelLimits::validate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DataChannelLimitsError {
+    /// `max_message_size` is outside `MIN_CONFIGURABLE_MESSAGE_SIZE..=MAX_CONFIGURABLE_MESSAGE_SIZE`.
+    #[error(
+        "the data channel message size limit is {value}; it must be between \
+         {MIN_CONFIGURABLE_MESSAGE_SIZE} and {MAX_CONFIGURABLE_MESSAGE_SIZE} bytes"
+    )]
+    MessageSize {
+        /// The value given.
+        value: usize,
+    },
+    /// `max_messages_per_second` is zero: a channel could never receive past its burst.
+    #[error("the data channel message rate must be at least 1 message per second")]
+    MessagesPerSecond,
+    /// `burst` is zero: a channel could not receive a single message.
+    #[error("the data channel burst must be at least 1 message")]
+    Burst,
+}
+
+impl DataChannelLimits {
+    /// Refuse a zero or nonsensical limit, so a bad configuration is a fatal start and never a
+    /// channel that cannot receive (a zero rate or burst) or that reassembles without bound.
+    ///
+    /// # Errors
+    /// The first limit out of range ([`DataChannelLimitsError`]).
+    pub fn validate(&self) -> Result<(), DataChannelLimitsError> {
+        if !(MIN_CONFIGURABLE_MESSAGE_SIZE..=MAX_CONFIGURABLE_MESSAGE_SIZE)
+            .contains(&self.max_message_size)
+        {
+            return Err(DataChannelLimitsError::MessageSize {
+                value: self.max_message_size,
+            });
+        }
+        if self.max_messages_per_second == 0 {
+            return Err(DataChannelLimitsError::MessagesPerSecond);
+        }
+        if self.burst == 0 {
+            return Err(DataChannelLimitsError::Burst);
+        }
+        Ok(())
+    }
 }
 
 impl Default for DataChannelLimits {
@@ -288,7 +347,7 @@ impl Default for PeerSctp {
     fn default() -> Self {
         Self {
             port: SCTP_PORT,
-            max_message_size: Some(MAX_MESSAGE_SIZE),
+            max_message_size: Some(PEER_DEFAULT_MAX_MESSAGE_SIZE),
         }
     }
 }
@@ -1927,6 +1986,88 @@ mod tests {
         settle(now, &mut client, &mut server);
         assert!(server.is_open(0));
         (client, server)
+    }
+
+    #[test]
+    fn the_default_limits_are_valid() {
+        assert_eq!(DataChannelLimits::default().validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_zero_or_nonsensical_limit_is_refused_with_the_field_named() {
+        let default = DataChannelLimits::default();
+        let refused = |limits: DataChannelLimits| limits.validate().expect_err("must be refused");
+        assert_eq!(
+            refused(DataChannelLimits {
+                max_message_size: 0,
+                ..default
+            }),
+            DataChannelLimitsError::MessageSize { value: 0 }
+        );
+        assert_eq!(
+            refused(DataChannelLimits {
+                max_message_size: MIN_CONFIGURABLE_MESSAGE_SIZE - 1,
+                ..default
+            }),
+            DataChannelLimitsError::MessageSize {
+                value: MIN_CONFIGURABLE_MESSAGE_SIZE - 1
+            }
+        );
+        assert_eq!(
+            refused(DataChannelLimits {
+                max_message_size: MAX_CONFIGURABLE_MESSAGE_SIZE + 1,
+                ..default
+            }),
+            DataChannelLimitsError::MessageSize {
+                value: MAX_CONFIGURABLE_MESSAGE_SIZE + 1
+            }
+        );
+        assert_eq!(
+            refused(DataChannelLimits {
+                max_messages_per_second: 0,
+                ..default
+            }),
+            DataChannelLimitsError::MessagesPerSecond
+        );
+        assert_eq!(
+            refused(DataChannelLimits {
+                burst: 0,
+                ..default
+            }),
+            DataChannelLimitsError::Burst
+        );
+    }
+
+    #[test]
+    fn the_range_edges_are_accepted_and_the_error_says_which_limit_and_why() {
+        let edge = |max_message_size| DataChannelLimits {
+            max_message_size,
+            ..DataChannelLimits::default()
+        };
+        assert_eq!(edge(MIN_CONFIGURABLE_MESSAGE_SIZE).validate(), Ok(()));
+        assert_eq!(edge(MAX_CONFIGURABLE_MESSAGE_SIZE).validate(), Ok(()));
+        let text = DataChannelLimitsError::MessageSize { value: 7 }.to_string();
+        assert!(
+            text.contains("7") && text.contains("1024") && text.contains("16777216"),
+            "{text}"
+        );
+        assert!(DataChannelLimitsError::MessagesPerSecond
+            .to_string()
+            .contains("at least 1"));
+        assert!(DataChannelLimitsError::Burst
+            .to_string()
+            .contains("at least 1"));
+    }
+
+    #[test]
+    fn a_peer_that_says_nothing_of_its_message_size_is_bounded_at_the_rfc_default_not_at_our_limit()
+    {
+        // RFC 8841 §6.1: an absent a=max-message-size is 64 KiB, whatever we chose to accept.
+        assert_eq!(PEER_DEFAULT_MAX_MESSAGE_SIZE, 65_536);
+        assert_eq!(
+            PeerSctp::default().max_message_size,
+            Some(PEER_DEFAULT_MAX_MESSAGE_SIZE)
+        );
     }
 
     #[test]
