@@ -645,3 +645,156 @@ pub fn dtfs_pole_filter(x_fx: &mut DtfsStructure, lpc: &[i16], n: i16, s_fx: &[i
 
     x_fx.q = qmin;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evs::com::wi::{dtfs_new, get_sin_cos_tab};
+
+    fn silent_prototype(lag: i16) -> DtfsStructure {
+        let mut x = dtfs_new();
+        x.lag = lag;
+        x.nh = lag / 2;
+        x.nh_4khz = lag / 2;
+        x.upper_cut_off_freq = 0x2800;
+        x.upper_cut_off_freq_of_interest = 8448;
+        x
+    }
+
+    #[test]
+    fn the_power_spectrum_of_the_flat_filter_is_one() {
+        // 1 / A(z) with A(z) = 1: 1.0 in Q7 at every frequency
+        let mut out = [0_i16; 4];
+        lpc_pow_spect(&[1000, 5000, 9000, 20000], 4, &[0; 17], 17, &mut out);
+        assert_eq!(out, [128; 4]);
+    }
+
+    #[test]
+    fn a_low_pass_synthesis_filter_has_more_power_at_low_frequencies() {
+        // A(z) = 1 - 0.5 z^-1 (the reference adds the coefficients): |1/A|^2 is 4 at DC and 4/9 at
+        // half the sampling rate, 512 and 57 in Q7
+        let mut lpc = [0_i16; 17];
+        lpc[0] = -2048;
+        let mut out = [0_i16; 2];
+        lpc_pow_spect(&[0, 16384], 2, &lpc, 1, &mut out);
+        assert_eq!(out, [512, 57]);
+    }
+
+    #[test]
+    fn the_speech_domain_energy_of_a_silent_prototype_is_zero() {
+        let x = silent_prototype(40);
+        let (mut s, mut c) = ([0_i16; 925], [0_i16; 925]);
+        get_sin_cos_tab(40, &mut s, &mut c);
+        let mut lpc = [0_i16; 17];
+        lpc[0] = 4096;
+        assert_eq!(get_sp_engy_from_res_amp(&x, 0, 2828, &lpc, &s, &c), 0);
+    }
+
+    #[test]
+    fn the_speech_domain_energy_of_a_loud_low_harmonic_is_in_the_low_band_only() {
+        let mut x = silent_prototype(40);
+        x.q = 3;
+        x.a[2] = 4000; // 640 Hz, below 2828 / 32768 * 12800 = 1105 Hz
+        let (mut s, mut c) = ([0_i16; 925], [0_i16; 925]);
+        get_sin_cos_tab(40, &mut s, &mut c);
+        let mut lpc = [0_i16; 17];
+        lpc[0] = 4096;
+        assert!(get_sp_engy_from_res_amp(&x, 0, 2828, &lpc, &s, &c) > 0);
+        assert_eq!(get_sp_engy_from_res_amp(&x, 2828, 0x2800, &lpc, &s, &c), 0);
+    }
+
+    #[test]
+    fn the_erb_search_picks_the_entry_closest_to_the_difference() {
+        // four entries of two bands: the second is the exact difference
+        let codebook = [100, 100, 0, 0, -100, -100, 50, 50];
+        let (prev, curr) = ([5000_i16, 5000], [5000_i16, 5000]);
+        let difference = [0_i16, 0];
+        let power = [128_i16, 128];
+        let mut erb = [0_i16; 2];
+        let mut index = [0_i16; 2];
+        erb_diff_codebook_probe(
+            &codebook,
+            &prev,
+            &curr,
+            &difference,
+            &power,
+            &mut erb,
+            &mut index,
+        );
+        assert_eq!(index[0], 1);
+    }
+
+    /// `erb_diff_search` through a two-band codebook of four entries.
+    fn erb_diff_codebook_probe(
+        codebook: &[i16],
+        prev: &[i16],
+        curr: &[i16],
+        difference: &[i16],
+        power: &[i16],
+        _erb: &mut [i16],
+        index: &mut [i16],
+    ) {
+        index[0] = erb_diff_search(prev, curr, difference, power, codebook, 4, 2, 0);
+    }
+
+    #[test]
+    fn an_erb_count_without_codebooks_reads_nothing_out_of_bounds() {
+        let (prev, curr) = ([0_i16; 24], [0_i16; 24]);
+        let mut lpc = [0_i16; 17];
+        lpc[0] = 4096;
+        let mut index = [-7_i16; 2];
+        erb_diff(&prev, 30, &curr, 30, &lpc, &mut index, 5);
+        // the reference dereferences a null codebook; here every entry is zero
+        assert!((-1..64).contains(&index[0]), "{index:?}");
+    }
+
+    #[test]
+    fn the_pole_filter_with_no_coefficients_keeps_the_prototype_shape() {
+        let mut x = silent_prototype(40);
+        x.q = 5;
+        for k in 0..=20 {
+            x.a[k] = 3 * (20 - k as i16) + 1;
+            x.b[k] = k as i16;
+        }
+        let before = x;
+        let (mut s, mut c) = ([0_i16; 925], [0_i16; 925]);
+        get_sin_cos_tab(40, &mut s, &mut c);
+        dtfs_pole_filter(&mut x, &[0; 17], 0, &s, &c);
+        // the harmonics are renormalised to a common Q: the shape of the spectrum is kept
+        let scale = f64::from(1_i32 << (x.q - before.q).abs());
+        for k in 1..=20 {
+            let ratio = f64::from(x.a[k]) / f64::from(before.a[k]);
+            let first = f64::from(x.a[1]) / f64::from(before.a[1]);
+            assert!(
+                (ratio - first).abs() < 0.2 * first.abs().max(scale),
+                "{k}: {ratio} {first}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_quantiser_without_a_cut_off_it_knows_codes_nothing_and_stays_in_bounds() {
+        // neither 4000 nor 6400 Hz: the reference dereferences a null codebook here
+        let mut x = silent_prototype(40);
+        x.upper_cut_off_freq = 1234;
+        let (mut s, mut c) = ([0_i16; 925], [0_i16; 925]);
+        get_sin_cos_tab(40, &mut s, &mut c);
+        let mut lpc = [0_i16; 17];
+        lpc[0] = 4096;
+        let (mut power, mut amp) = (-1_i16, [-1_i16; 2]);
+        let (mut last_l, mut last_h, mut erb) = (0_i16, 0_i16, [0_i16; 24]);
+        let flag = dtfs_quant_cw(
+            &mut x,
+            40,
+            &lpc,
+            &mut power,
+            &mut amp,
+            &mut last_l,
+            &mut last_h,
+            &mut erb,
+            &s,
+            &c,
+        );
+        assert!(flag == 0 || flag == 1);
+    }
+}

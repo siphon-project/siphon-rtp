@@ -216,3 +216,92 @@ pub fn encod_ppp(
     st.rate_control = rate_ctrl;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evs::cnst::{IND_AMP0, IND_POWER, NB};
+
+    fn bumped(set_ppp_generic: i16, rate_control: i16) -> (Box<EncoderState>, i16) {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.bwidth = NB;
+        st.first_time_voicedenc = 1;
+        st.old_pitch_buf[2 * NB_SUBFR as usize - 1] = 60 << 6;
+        st.last_coder_type_raw = VOICED;
+        st.snr_thld = 17152;
+        st.ppp_mode = 1;
+        st.pppcount_e = 1;
+        st.core_brate = 2800;
+        st.set_ppp_generic = set_ppp_generic;
+        st.rate_control = rate_control;
+        st.last_core = 0;
+        let speech = [0_i16; 16 + 256];
+        let mut a = [0_i16; 4 * 17];
+        for subframe in a.chunks_mut(17) {
+            subframe[0] = 4096;
+        }
+        let (mut syn, mut exc, mut exc2) = ([0_i16; 256], [0_i16; 320 + 256 + 1], [0_i16; 256]);
+        let (mut pitch_buf, mut voice_factors) = ([0_i16; 5], [0_i16; 5]);
+        let mut bwe_exc = [0_i16; 578 + 640];
+        let mut coder_type = VOICED;
+        // a silent residual has no prototype: the frame is bumped up to CELP
+        encod_ppp(
+            &mut st,
+            &speech,
+            16,
+            &a,
+            &a,
+            &mut coder_type,
+            0,
+            &[60, 60, 60],
+            &[0; 3],
+            &[0; 256],
+            &mut syn,
+            &mut exc,
+            320,
+            &mut exc2,
+            &mut pitch_buf,
+            &mut voice_factors,
+            &mut bwe_exc,
+            578,
+            3,
+            0,
+        )
+        .expect("the signalling of a bumped frame");
+        (st, coder_type)
+    }
+
+    #[test]
+    fn a_frame_without_a_prototype_is_bumped_up_to_a_voiced_celp_frame() {
+        let (st, coder_type) = bumped(0, 1);
+        assert_eq!(st.bump_up, 1);
+        assert_eq!(st.ppp_mode, 0);
+        assert_eq!(st.core_brate, i32::from(ACELP_7K20));
+        assert_eq!(st.pppcount_e, 0);
+        assert_eq!(coder_type, VOICED);
+    }
+
+    #[test]
+    fn a_frame_bumped_after_a_dropped_ppp_frame_is_a_generic_celp_frame() {
+        let (_, coder_type) = bumped(1, 0);
+        assert_eq!(coder_type, GENERIC);
+    }
+
+    #[test]
+    fn the_rate_control_is_what_the_frame_found_whatever_the_voiced_encoder_did() {
+        // the voiced encoder clears it after a PPP frame; the reference puts it back
+        for rate_control in [0, 1] {
+            let (st, _) = bumped(0, rate_control);
+            assert_eq!(st.rate_control, rate_control);
+        }
+    }
+
+    #[test]
+    fn the_signalling_is_written_again_after_the_indices_are_deleted() {
+        let (st, _) = bumped(0, 0);
+        // the lists of indices holds only what the signalling wrote: no amplitude or alignment index
+        for id in [IND_AMP0, IND_POWER] {
+            assert_eq!(st.ind_list[id as usize].nb_bits, -1);
+        }
+    }
+}

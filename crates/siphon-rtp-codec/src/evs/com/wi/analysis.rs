@@ -600,8 +600,8 @@ pub fn ppp_extract_pitch_period(
             }
         }
     } else {
-        for i in 0..lu {
-            out[i] = before(i);
+        for (i, value) in out[..lu].iter_mut().enumerate() {
+            *value = before(i);
         }
     }
 
@@ -635,4 +635,196 @@ pub fn ppp_extract_pitch_period(
         }
     }
     spike_near_edge
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evs::com::wi::get_sin_cos_tab;
+
+    fn prototype(lag: i16, nh: i16, q: i16, fill: impl Fn(usize) -> (i16, i16)) -> DtfsStructure {
+        let mut x = super::super::dtfs_new();
+        x.lag = lag;
+        x.nh = nh;
+        x.nh_4khz = nh;
+        x.q = q;
+        for k in 0..=(lag / 2) as usize {
+            (x.a[k], x.b[k]) = fill(k);
+        }
+        x
+    }
+
+    #[test]
+    fn a_prototype_minus_itself_is_silent_in_its_own_q() {
+        let x = prototype(40, 20, 5, |k| (100 + k as i16, -3 * k as i16));
+        let difference = dtfs_sub(&x, &x);
+        assert!(difference.a.iter().chain(&difference.b).all(|&v| v == 0));
+        assert_eq!((difference.lag, difference.nh, difference.q), (40, 20, 5));
+    }
+
+    #[test]
+    fn the_difference_is_in_the_lower_q_of_the_two() {
+        let x1 = prototype(40, 20, 6, |_| (64, 32));
+        let x2 = prototype(40, 20, 4, |_| (10, 6));
+        // X1 has two more bits: shifted down to X2's Q
+        let difference = dtfs_sub(&x1, &x2);
+        assert_eq!((difference.q, difference.a[3], difference.b[3]), (4, 6, 2));
+        // the other way round X2 is shifted down to X1's Q
+        let difference = dtfs_sub(&x2, &x1);
+        assert_eq!(
+            (difference.q, difference.a[3], difference.b[3]),
+            (4, -6, -2)
+        );
+    }
+
+    #[test]
+    fn the_p2a_energy_counts_the_dc_term_once_and_the_harmonics_halved() {
+        // odd lag: harmonics 1..=10 only, (4^2 + 3^2) / 2 = 12 and the DC term 10^2
+        let x = prototype(21, 10, 0, |k| {
+            if k == 0 {
+                (10, 0)
+            } else if k == 1 {
+                (4, 3)
+            } else {
+                (0, 0)
+            }
+        });
+        assert_eq!(dtfs_get_engy_p2a(&x), 112);
+        // even lag: the Nyquist harmonic counts whole
+        let mut x = prototype(20, 10, 0, |k| if k == 0 { (10, 0) } else { (0, 0) });
+        x.a[10] = 7;
+        assert_eq!(dtfs_get_engy_p2a(&x), 100 + 49);
+    }
+
+    #[test]
+    fn the_band_energy_sums_the_harmonics_between_the_edges() {
+        // 40 samples: harmonic k is at k * 12800 / 40 = 320 k Hz
+        let x = prototype(41, 20, 0, |k| (k as i16, 0));
+        // 1500 Hz is above harmonic 4 (1280), below 5 (1600); 2000 Hz is harmonic 6.25 (1920 below)
+        let band = dtfs_get_engy_band(&x, 1500, 2000);
+        assert_eq!(band, 25 + 36);
+        // the wide-band variant halves the sum
+        assert_eq!(dtfs_get_engy_band_wb(&x, 1500, 2000), (25 + 36) / 2);
+    }
+
+    #[test]
+    fn the_time_domain_alignment_finds_a_rotated_pulse() {
+        let lag = 40_usize;
+        let mut x1 = vec![0_i16; lag];
+        x1[10] = 1000;
+        x1[11] = 400;
+        let mut x2 = vec![0_i16; lag];
+        for (i, value) in x2.iter_mut().enumerate() {
+            *value = x1[(i + 3) % lag];
+        }
+        assert_eq!(dtfs_alignment_extract_td(&x1, &x2, lag as i16), 3);
+        assert_eq!(dtfs_alignment_extract_td(&x1, &x1, lag as i16), 0);
+    }
+
+    #[test]
+    fn the_fine_alignment_of_a_prototype_with_itself_is_zero() {
+        let x = prototype(40, 20, 4, |k| {
+            (
+                (1000 / (k as i16 + 1)) * (1 - 2 * (k as i16 % 2)),
+                300 / (k as i16 + 1),
+            )
+        });
+        let (mut s, mut c) = ([0_i16; 925], [0_i16; 925]);
+        get_sin_cos_tab(40, &mut s, &mut c);
+        assert_eq!(dtfs_alignment_fine_new(x, &x, &s, &c), 0);
+    }
+
+    #[test]
+    fn the_correlation_of_a_prototype_with_itself_is_positive_and_with_its_negative_the_opposite() {
+        let x = prototype(40, 20, 4, |k| (200 - 5 * k as i16, 90 - 3 * k as i16));
+        let mut negative = x;
+        for value in negative.a.iter_mut().chain(negative.b.iter_mut()) {
+            *value = -*value;
+        }
+        let mut q = 0;
+        let same = dtfs_freq_corr(x, &x, 100, 3700, &mut q);
+        // the reference's Q bookkeeping puts the correlation of a prototype with itself at 2.0 in Q`q`
+        let one = f64::from(1_i32 << q);
+        assert!((f64::from(same) / one - 2.0).abs() < 0.01, "{same} Q{q}");
+        let opposite = dtfs_freq_corr(x, &negative, 100, 3700, &mut q);
+        // (the rounding of a negative mantissa is not the mirror image of a positive one's)
+        assert!(
+            i64::from(opposite + same).abs() < i64::from(same) / 1000,
+            "{opposite} {same}"
+        );
+    }
+
+    #[test]
+    fn the_peak_to_average_ratio_of_silence_is_zero_and_leaves_the_q_alone() {
+        let x = prototype(40, 20, 4, |_| (0, 0));
+        let (mut pos, mut neg, mut q_pos, mut q_neg) = (7, 7, -3, -4);
+        dtfs_peaktoaverage(&x, &mut pos, &mut q_pos, &mut neg, &mut q_neg);
+        assert_eq!((pos, neg, q_pos, q_neg), (0, 0, -3, -4));
+    }
+
+    #[test]
+    fn a_single_pulse_has_a_peak_far_above_the_average() {
+        // a flat spectrum is one pulse: the positive peak is high, the negative one has no energy
+        let x = prototype(40, 20, 6, |_| (400, 0));
+        let (mut pos, mut neg, mut q_pos, mut q_neg) = (0, 0, 0, 0);
+        dtfs_peaktoaverage(&x, &mut pos, &mut q_pos, &mut neg, &mut q_neg);
+        assert!(pos > 0 && q_pos < 31, "{pos} {q_pos}");
+        assert!(f64::from(pos) / f64::from(1_i32 << q_pos.min(30)) > 2.0);
+    }
+
+    fn pulse_train(lag: usize, at: usize) -> Vec<i16> {
+        let mut frame = vec![0_i16; 256];
+        // a pulse every `lag` samples, the last one `at` samples before the end of the frame
+        let mut position = 256 - at;
+        loop {
+            frame[position] = 2000;
+            frame[position + 1] = -900;
+            if position < lag {
+                break;
+            }
+            position -= lag;
+        }
+        frame
+    }
+
+    #[test]
+    fn the_prototype_of_a_mid_period_pulse_is_the_last_period() {
+        let frame = pulse_train(60, 28);
+        let mut out = [0_i16; 256];
+        let mut out_of_bound = -1;
+        let near_edge = ppp_extract_pitch_period(&frame, &mut out, 60, &mut out_of_bound, 0);
+        assert_eq!((near_edge, out_of_bound), (0, 0));
+        assert_eq!(&out[..60], &frame[196..256]);
+    }
+
+    #[test]
+    fn a_pulse_at_the_edge_of_the_period_is_taken_from_one_lag_before() {
+        let frame = pulse_train(60, 52);
+        let mut out = [0_i16; 256];
+        let mut out_of_bound = -1;
+        let near_edge = ppp_extract_pitch_period(&frame, &mut out, 60, &mut out_of_bound, 0);
+        assert_eq!(out_of_bound, 0);
+        assert_eq!(near_edge, 1);
+    }
+
+    #[test]
+    fn silence_has_no_prototype() {
+        let mut out = [0x1234_i16; 256];
+        let mut out_of_bound = 0;
+        ppp_extract_pitch_period(&[0; 256], &mut out, 60, &mut out_of_bound, 0);
+        assert_eq!(out_of_bound, 1);
+        assert!(out.iter().all(|&value| value == 0x1234));
+    }
+
+    #[test]
+    fn a_period_longer_than_half_the_frame_has_no_room_to_grab_from_before() {
+        // the pulse in the first 6 samples of a 160 sample period: needs one lag before the frame
+        let mut frame = vec![0_i16; 256];
+        frame[256 - 160 + 2] = 3000;
+        frame[256 - 160 + 3] = -2000;
+        let mut out = [0_i16; 256];
+        let mut out_of_bound = 0;
+        ppp_extract_pitch_period(&frame, &mut out, 160, &mut out_of_bound, 0);
+        assert_eq!(out_of_bound, 1);
+    }
 }

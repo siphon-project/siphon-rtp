@@ -160,3 +160,148 @@ pub fn encod_nelp(
     interp_code_5over2(exc2, &mut bwe_exc[bwe_exc_at..], L_FRAME);
     set16(voice_factors, 0, NB_SUBFR16K);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evs::cnst::WB;
+
+    fn state(bwidth: i16) -> Box<EncoderState> {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.bwidth = bwidth;
+        st.input_fs = 16000;
+        st
+    }
+
+    /// A NELP frame of the given residual through `encod_nelp`; the outputs.
+    struct Frame {
+        res: [i16; 256],
+        syn: [i16; 256],
+        exc: [i16; 320 + 256 + 1],
+        exc2: [i16; 256],
+        bwe_exc: [i16; 578 + 640],
+        pitch_buf: [i16; 5],
+        voice_factors: [i16; 5],
+        tmp_noise: i16,
+    }
+
+    fn run(st: &mut EncoderState, res: [i16; 256], q_new: i16) -> Frame {
+        let mut frame = Frame {
+            res,
+            syn: [0; 256],
+            exc: [0; 320 + 256 + 1],
+            exc2: [0; 256],
+            bwe_exc: [0; 578 + 640],
+            pitch_buf: [9; 5],
+            voice_factors: [9; 5],
+            tmp_noise: 7,
+        };
+        let speech = [0_i16; 16 + 256];
+        let mut a = [0_i16; 4 * 17];
+        for subframe in a.chunks_mut(17) {
+            subframe[0] = 4096;
+        }
+        encod_nelp(
+            st,
+            &speech,
+            16,
+            &a,
+            &a,
+            &mut frame.res,
+            &mut frame.syn,
+            &mut frame.tmp_noise,
+            &mut frame.exc,
+            320,
+            &mut frame.exc2,
+            &mut frame.pitch_buf,
+            &mut frame.voice_factors,
+            &mut frame.bwe_exc,
+            578,
+            q_new,
+            0,
+        );
+        frame
+    }
+
+    fn noise() -> [i16; 256] {
+        let mut seed = 12345_u32;
+        let mut res = [0_i16; 256];
+        for value in &mut res {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            *value = ((seed >> 16) as i16) >> 4;
+        }
+        res
+    }
+
+    #[test]
+    fn a_nelp_frame_sets_the_subframe_pitch_and_clears_the_voicing() {
+        let mut st = state(WB);
+        let frame = run(&mut st, noise(), 3);
+        assert_eq!(&frame.pitch_buf[..4], &[4096; 4]);
+        // the fifth value belongs to the 16 kHz subframes: untouched
+        assert_eq!(frame.pitch_buf[4], 9);
+        assert_eq!(frame.voice_factors, [0; 5]);
+        assert_eq!(frame.tmp_noise, 0);
+    }
+
+    #[test]
+    fn the_excitation_of_the_frame_is_the_nelp_excitation_and_its_copy() {
+        let mut st = state(WB);
+        let frame = run(&mut st, noise(), 3);
+        assert!(frame.exc[320..320 + 256].iter().any(|&value| value != 0));
+        assert_eq!(&frame.exc[320..320 + 256], &frame.exc2[..]);
+        // the synthesis memories follow
+        assert!(frame.syn.iter().any(|&value| value != 0));
+    }
+
+    #[test]
+    fn a_nelp_frame_resets_the_pitch_gain_memories_of_the_other_coders() {
+        let mut st = state(WB);
+        st.prev_ppp_gain_pit = 1234;
+        st.prev_tilt_code = 77;
+        st.dm.prev_state = 5;
+        st.dm.prev_gain_pit = [1, 2, 3, 4, 5, 6];
+        st.lp_dmem.tilt_code = 99;
+        run(&mut st, noise(), 3);
+        assert_eq!(
+            (
+                st.prev_ppp_gain_pit,
+                st.prev_tilt_code,
+                st.lp_dmem.tilt_code
+            ),
+            (0, 0, 0)
+        );
+        assert_eq!(st.dm.prev_state, 0);
+        assert_eq!(&st.dm.prev_gain_pit[..5], &[0; 5]);
+        assert_eq!(st.dm.prev_gain_pit[5], 6);
+    }
+
+    #[test]
+    fn narrowband_input_at_16_khz_is_low_pass_filtered_in_place() {
+        let mut st = state(NB);
+        let input = noise();
+        let frame = run(&mut st, input, 3);
+        assert_ne!(frame.res, input);
+        // 8 kHz input is not
+        let mut st = state(NB);
+        st.input_fs = 8000;
+        let frame = run(&mut st, input, 3);
+        assert_eq!(frame.res, input);
+    }
+
+    #[test]
+    fn the_gain_indices_of_the_frame_are_written() {
+        let mut st = state(WB);
+        crate::evs::com::bitstream::reset_indices_enc(&mut st);
+        run(&mut st, noise(), 3);
+        use crate::evs::cnst::{IND_IG1, IND_IG2A, IND_IG2B, IND_NELP_FID};
+        for (id, width) in [
+            (IND_IG1, 5),
+            (IND_IG2A, 6),
+            (IND_IG2B, 6),
+            (IND_NELP_FID, 2),
+        ] {
+            assert_eq!(st.ind_list[id as usize].nb_bits, width, "{id}");
+        }
+    }
+}

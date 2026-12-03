@@ -261,3 +261,270 @@ pub fn set_ppp_mode(
         st.core_brate = i32::from(ACELP_7K20);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evs::cnst::AUDIO;
+
+    fn state() -> Box<EncoderState> {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.ini_frame = 100;
+        st.last_opt_sc_vbr = 1;
+        st.bwidth = NB;
+        st.last_coder_type = GENERIC;
+        st
+    }
+
+    /// `set_ppp_mode_fx` of a voiced active frame, lags and flags at their defaults.
+    fn decide(st: &mut EncoderState, coder_type: i16) -> (i16, i16) {
+        let (mut coder_type, mut vad_flag) = (coder_type, 1);
+        set_ppp_mode(
+            st,
+            &mut coder_type,
+            0,
+            0,
+            0,
+            1,
+            1,
+            &mut vad_flag,
+            &[60, 60, 60],
+            0,
+        );
+        (coder_type, vad_flag)
+    }
+
+    #[test]
+    fn the_first_five_frames_are_unvoiced_and_active() {
+        let mut st = state();
+        st.ini_frame = 4;
+        let (mut coder_type, mut vad_flag) = (GENERIC, 0);
+        set_ppp_mode(
+            &mut st,
+            &mut coder_type,
+            0,
+            0,
+            0,
+            0,
+            0,
+            &mut vad_flag,
+            &[60; 3],
+            0,
+        );
+        assert_eq!((coder_type, vad_flag), (UNVOICED, 1));
+    }
+
+    #[test]
+    fn a_hangover_frame_of_noisy_speech_is_unvoiced() {
+        let mut st = state();
+        for (noisy, clean, nb) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            let (mut coder_type, mut vad_flag) = (GENERIC, 1);
+            set_ppp_mode(
+                &mut st,
+                &mut coder_type,
+                noisy,
+                clean,
+                nb,
+                1,
+                0,
+                &mut vad_flag,
+                &[60; 3],
+                0,
+            );
+            assert_eq!(coder_type, UNVOICED);
+        }
+        // with the local VAD on both ways the hangover is not one
+        let (mut coder_type, mut vad_flag) = (GENERIC, 1);
+        set_ppp_mode(
+            &mut st,
+            &mut coder_type,
+            1,
+            0,
+            0,
+            1,
+            1,
+            &mut vad_flag,
+            &[60; 3],
+            0,
+        );
+        assert_eq!(coder_type, GENERIC);
+    }
+
+    #[test]
+    fn an_inactive_frame_after_nelp_stays_unvoiced() {
+        let mut st = state();
+        st.last_nelp_mode = 1;
+        let (mut coder_type, mut vad_flag) = (INACTIVE, 0);
+        set_ppp_mode(
+            &mut st,
+            &mut coder_type,
+            0,
+            0,
+            0,
+            0,
+            0,
+            &mut vad_flag,
+            &[60; 3],
+            0,
+        );
+        assert_eq!(coder_type, UNVOICED);
+    }
+
+    #[test]
+    fn the_first_voiced_frame_of_a_pattern_is_coded_by_ppp() {
+        let mut st = state();
+        st.mode_qqf = 1;
+        decide(&mut st, VOICED);
+        assert_eq!((st.pppcount_e, st.ppp_mode), (1, 1));
+        assert_eq!(st.core_brate, i32::from(PPP_NELP_2K80));
+        // the second one too in the QQF mode, the third falls back to CELP
+        decide(&mut st, VOICED);
+        assert_eq!((st.pppcount_e, st.ppp_mode), (2, 1));
+        decide(&mut st, VOICED);
+        assert_eq!((st.pppcount_e, st.ppp_mode), (0, 0));
+    }
+
+    #[test]
+    fn the_qff_mode_follows_a_ppp_frame_with_celp() {
+        let mut st = state();
+        st.mode_qqf = 0;
+        st.pppcount_e = 1;
+        st.last_ppp_mode = 1;
+        st.ppp_mode = 1;
+        decide(&mut st, VOICED);
+        assert_eq!((st.pppcount_e, st.ppp_mode), (2, 0));
+    }
+
+    #[test]
+    fn a_frame_that_is_not_voiced_or_follows_a_transition_resets_the_pattern() {
+        let mut st = state();
+        st.mode_qqf = 1;
+        st.pppcount_e = 1;
+        decide(&mut st, GENERIC);
+        assert_eq!(st.pppcount_e, 0);
+        st.last_coder_type = TRANSITION;
+        decide(&mut st, VOICED);
+        assert_eq!((st.pppcount_e, st.ppp_mode), (0, 0));
+    }
+
+    #[test]
+    fn a_dropped_ppp_frame_is_coded_generic_and_an_hq_frame_a_transition() {
+        let mut st = state();
+        st.set_ppp_generic = 1;
+        st.last_last_ppp_mode = 1; // no first frame of a pattern
+        assert_eq!(decide(&mut st, VOICED).0, GENERIC);
+        assert_eq!(st.set_ppp_generic, 0);
+        st.last_core = HQ_CORE;
+        st.set_ppp_generic = 1;
+        assert_eq!(decide(&mut st, VOICED).0, TRANSITION);
+        assert_eq!((st.ppp_mode, st.set_ppp_generic), (0, 0));
+    }
+
+    #[test]
+    fn narrowband_music_after_ppp_or_nelp_is_not_sent_to_the_hq_core() {
+        for (last_ppp, last_nelp) in [(1, 0), (0, 1)] {
+            let mut st = state();
+            st.opt_sc_vbr = 1;
+            st.last_ppp_mode = last_ppp;
+            st.last_nelp_mode = last_nelp;
+            let (mut coder_type, mut vad_flag) = (AUDIO, 1);
+            set_ppp_mode(
+                &mut st,
+                &mut coder_type,
+                0,
+                0,
+                0,
+                1,
+                1,
+                &mut vad_flag,
+                &[60; 3],
+                1,
+            );
+            assert_eq!((coder_type, st.avoid_hq_vbr_nb), (GENERIC, 1));
+        }
+    }
+
+    #[test]
+    fn a_long_lag_or_no_previous_sc_vbr_frame_refuses_ppp() {
+        let mut st = state();
+        st.mode_qqf = 1;
+        let (mut coder_type, mut vad_flag) = (VOICED, 1);
+        set_ppp_mode(
+            &mut st,
+            &mut coder_type,
+            0,
+            0,
+            0,
+            1,
+            1,
+            &mut vad_flag,
+            &[60, 181, 60],
+            0,
+        );
+        assert_eq!((st.ppp_mode, st.core_brate), (0, i32::from(ACELP_7K20)));
+        let mut st = state();
+        st.mode_qqf = 1;
+        st.last_opt_sc_vbr = 0;
+        decide(&mut st, VOICED);
+        assert_eq!(st.ppp_mode, 0);
+        let mut st = state();
+        st.mode_qqf = 1;
+        st.old_pitch_buf[7] = 181 << 6;
+        decide(&mut st, VOICED);
+        assert_eq!(st.ppp_mode, 0);
+    }
+
+    fn prototype(lag: i16, pulse_at: usize) -> DtfsStructure {
+        let mut cycle = [0_i16; 160];
+        cycle[pulse_at] = 6000;
+        cycle[pulse_at + 1] = -2500;
+        let (mut s, mut c) = ([0_i16; 925], [0_i16; 925]);
+        crate::evs::com::wi::get_sin_cos_tab(lag, &mut s, &mut c);
+        let mut x = dtfs_new();
+        crate::evs::com::wi::dtfs_to_fs(&cycle, lag, &mut x, 8000, 0, &s, &c);
+        x
+    }
+
+    #[test]
+    fn a_prototype_is_quantised_into_the_amplitude_power_and_alignment_indices() {
+        let (curr, prev) = (prototype(60, 20), prototype(58, 22));
+        let mut st = Box::new(EncoderState::zeroed());
+        crate::evs::com::bitstream::reset_indices_enc(&mut st);
+        let (mut quantised, mut target) = (dtfs_new(), dtfs_new());
+        let (mut s, mut c) = ([0_i16; 925], [0_i16; 925]);
+        let mut lasterb = [3000_i16; 24];
+        let (mut last_l, mut last_h) = (500_i16, 400_i16);
+        let mut lpc = [0_i16; 17];
+        lpc[0] = 4096;
+        let flag = ppp_quarter_encoder(
+            &mut quantised,
+            &mut target,
+            58,
+            curr,
+            &lpc,
+            &mut last_l,
+            &mut last_h,
+            &mut lasterb,
+            prev,
+            &mut s,
+            &mut c,
+            &mut st,
+        );
+        assert!(flag == 0 || flag == 1);
+        assert_eq!((quantised.lag, target.lag), (60, 60));
+        // the cut-offs are back in Hz
+        assert_eq!(quantised.upper_cut_off_freq, 4000);
+        for (id, width) in [
+            (IND_AMP0, 6),
+            (IND_AMP1, 6),
+            (IND_POWER, 6),
+            (IND_GLOBAL_ALIGNMENT, 3),
+        ] {
+            assert_eq!(st.ind_list[id as usize].nb_bits, width, "{id}");
+        }
+        // the band gains follow the quantised prototype; the ERB vector is only read here (the
+        // reference's quantiser does not update it)
+        assert_ne!((last_l, last_h), (500, 400));
+        assert_eq!(lasterb, [3000; 24]);
+    }
+}

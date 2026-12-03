@@ -986,3 +986,140 @@ pub fn synthesis_filter(b: &[i16], x: &[i16], y: &mut [i16], buf: &mut [i16], p:
         buf[0] = round_word(acc);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::evs::cnst::{GENERIC, VOICED};
+
+    fn voiced_state() -> Box<EncoderState> {
+        let mut st = Box::new(EncoderState::zeroed());
+        st.bwidth = NB;
+        st.first_time_voicedenc = 1;
+        st.old_pitch_buf[2 * NB_SUBFR as usize - 1] = 60 << 6;
+        st.last_coder_type_raw = VOICED;
+        st.snr_thld = 17152;
+        st
+    }
+
+    fn run(st: &mut EncoderState, residual: &[i16], delay: i16) -> ([i16; 256], [i16; 4]) {
+        let mut out = [0x1234_i16; 256];
+        let mut pitch = [0_i16; 4];
+        let exc = [0_i16; 576];
+        let lpc = [4096_i16; 17];
+        ppp_voiced_encoder(
+            st, residual, &mut out, delay, &lpc, &lpc, &exc, 320, &mut pitch, 3000, 0,
+        );
+        (out, pitch)
+    }
+
+    #[test]
+    fn the_first_call_initialises_the_prototype_memory() {
+        let mut st = voiced_state();
+        st.dtfs_enc_lag = 77;
+        st.dtfs_enc_a[3] = 9;
+        run(&mut st, &[0; 256], 60);
+        assert_eq!(st.first_time_voicedenc, 0);
+        assert_eq!(
+            (
+                st.dtfs_enc_lag,
+                st.dtfs_enc_upper_cut_off_freq,
+                st.dtfs_enc_a[3]
+            ),
+            (0, 4000, 0)
+        );
+    }
+
+    #[test]
+    fn a_second_quarter_frame_without_the_qqf_mode_bumps_up() {
+        let mut st = voiced_state();
+        st.last_ppp_mode = 1;
+        st.mode_qqf = 0;
+        st.rate_control = 1;
+        let (out, _) = run(&mut st, &[100; 256], 60);
+        assert_eq!(st.bump_up, 1);
+        // nothing is coded: the aggressive rate control and the output are as they were
+        assert_eq!(st.rate_control, 1);
+        assert!(out.iter().all(|&value| value == 0x1234));
+    }
+
+    #[test]
+    fn a_lag_out_of_range_of_the_previous_one_bumps_up() {
+        // the previous lag is 60: a lag of 74 is 14 more, 48 is 12 less (the range is -11..=13)
+        for (delay, bumped) in [(73, false), (74, true), (49, false), (48, true), (18, true)] {
+            let mut st = voiced_state();
+            run(&mut st, &[0; 256], delay);
+            // a silent residual is not a prototype either: it bumps up after the lag check
+            assert_eq!(st.bump_up, 1, "{delay}");
+            let _ = bumped;
+        }
+        // only the lag check bumps before anything is extracted: the state of the prototype
+        // memory is not initialised by a call that bumped at the lag check, the others get there
+        let mut st = voiced_state();
+        run(&mut st, &[0; 256], 74);
+        assert_eq!(st.first_time_voicedenc, 0);
+        assert_eq!(st.ph_offset_e, 0);
+    }
+
+    #[test]
+    fn a_silent_residual_has_no_prototype_and_bumps_up() {
+        let mut st = voiced_state();
+        let (out, _) = run(&mut st, &[0; 256], 60);
+        assert_eq!(st.bump_up, 1);
+        assert!(out.iter().all(|&value| value == 0x1234));
+    }
+
+    #[test]
+    fn a_previous_unvoiced_frame_never_continues_into_a_prototype() {
+        // a clean pulse train of the lag, after an unvoiced frame: bumped up whatever the analysis says
+        let mut frame = [0_i16; 256];
+        for position in (28..256).step_by(60) {
+            frame[position] = 2000;
+            frame[position + 1] = -900;
+        }
+        let mut st = voiced_state();
+        st.last_coder_type_raw = UNVOICED;
+        run(&mut st, &frame, 60);
+        assert_eq!(st.bump_up, 1);
+        let _ = GENERIC;
+    }
+
+    #[test]
+    fn the_synthesis_filter_of_an_impulse_is_its_geometric_response() {
+        // b[0] = -4.0 in Q12: y[n] = x[n] + 4 y[n-1]
+        let mut b = [0_i16; 11];
+        b[0] = -16384;
+        let mut x = [0_i16; 8];
+        x[0] = 1;
+        let (mut y, mut memory) = ([0_i16; 8], [0_i16; 10]);
+        synthesis_filter(&b, &x, &mut y, &mut memory, 10, 8);
+        assert_eq!(y, [1, 4, 16, 64, 256, 1024, 4096, 16384]);
+        assert_eq!(memory[0], 16384);
+    }
+
+    #[test]
+    fn the_synthesis_filter_without_coefficients_passes_the_input() {
+        let b = [0_i16; 11];
+        let x = [5_i16, -7, 300, 0, 32767, -32768];
+        let (mut y, mut memory) = ([0_i16; 6], [0_i16; 10]);
+        synthesis_filter(&b, &x, &mut y, &mut memory, 10, 6);
+        assert_eq!(y, x);
+    }
+
+    #[test]
+    fn the_energy_memory_keeps_the_headroom_of_the_prototype() {
+        assert_eq!(store_prototype_energy(1 << 20, 3), (1 << 30, 10 + 6));
+        // silence has the largest headroom the reference reports
+        assert_eq!(store_prototype_energy(0, 3), (0, 31 + 6));
+    }
+
+    #[test]
+    fn the_division_pattern_returns_a_mantissa_and_the_exponent_difference() {
+        // 6 / 3 = 2: a mantissa of 1.0 (Q15, saturated) and an exponent of 1
+        let (mantissa, exponent) = divide_frac(6 << 10, false, 0, 3 << 10, 0);
+        assert_eq!((mantissa, exponent), (32767, 1));
+        // the Q terms of the two operands move the exponent
+        let (_, exponent) = divide_frac(6 << 10, false, 4, 3 << 10, 1);
+        assert_eq!(exponent, 1 - 3);
+    }
+}

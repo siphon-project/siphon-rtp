@@ -48,7 +48,7 @@ pub fn quantize_uvg(g: &[i16], ig1: &mut i16, ig2: &mut [i16], quant_g: &mut [i1
     let mut g2 = [0_i16; NUM_NELP_GAINS];
     let mut lexp = [0_i32; 2];
 
-    for i in 0..2_usize {
+    for (i, g1_i) in g1.iter_mut().enumerate() {
         let mut lacc = l_deposit_l(0);
         for j in 0..5_usize {
             let ind = i * 5 + j;
@@ -66,9 +66,9 @@ pub fn quantize_uvg(g: &[i16], ig1: &mut i16, ig2: &mut [i16], quant_g: &mut [i1
             let frac = log2_norm_lc(l_shl(l_tmp, exp));
             exp = 30 - exp - 1; // (+1)=/2 in log
             l_tmp = mpy_32_16(exp, frac, 4932); // Q16 ;  0.5*log10(2) in Q15
-            g1[i] = round_word(l_shl(l_tmp, 13)); // Q13
+            *g1_i = round_word(l_shl(l_tmp, 13)); // Q13
         } else {
-            g1[i] = 0;
+            *g1_i = 0;
         }
     }
 
@@ -131,7 +131,7 @@ pub fn quantize_uvg(g: &[i16], ig1: &mut i16, ig2: &mut [i16], quant_g: &mut [i1
 
 /// `normalize_arr` (static in the reference): scale `arr` left by the headroom of its largest
 /// magnitude less `hdr`, saturating, and return that shift (the Q gained).
-fn normalize_arr(arr: &mut [i16], size: usize, hdr: i16) -> i16 {
+pub fn normalize_arr(arr: &mut [i16], size: usize, hdr: i16) -> i16 {
     let mut max_s: i16 = 0;
     for &value in &arr[..size] {
         max_s = max_s.max(abs_s(value));
@@ -321,9 +321,7 @@ fn nelp_feedback(var_db_fx: i32) -> (i16, i16) {
     let etmp = extract_l(pow2(14, f_noise)); // Put 14 as exponent
     e_noise = sub(e_noise, 14); // Retreive exponent of etmp
 
-    let fdbck;
-    let exp1;
-    if e_noise > 0 {
+    let (fdbck, exp1) = if e_noise > 0 {
         l_tmp = l_shl(i32::from(etmp), e_noise); // Result in Q30
         l_tmp = l_add(1, l_tmp);
 
@@ -331,8 +329,7 @@ fn nelp_feedback(var_db_fx: i32) -> (i16, i16) {
         let tmp1 = extract_h(l_shl(l_tmp, e)); // exp1-16
         let tmp1 = div_s(16384, tmp1); // 14-(exp1-16)-> 30+15-exp1
         let f = mult(26870, tmp1); // 45-exp1+15-15=>45-exp1
-        fdbck = shr_r(f, 14);
-        exp1 = sub(31, e);
+        (shr_r(f, 14), sub(31, e))
     } else {
         l_tmp = l_shl(i32::from(etmp), add(e_noise, 14)); // Result in Q30
         l_tmp = l_add(16384, l_tmp);
@@ -340,9 +337,9 @@ fn nelp_feedback(var_db_fx: i32) -> (i16, i16) {
         let e = norm_l(l_tmp);
         let tmp1 = extract_h(l_shl(l_tmp, e)); // 14+exp1-16
         let tmp1 = div_s(16384, tmp1); // 14-(14+exp1-16)-> 16+15-exp1
-        fdbck = mult(26870, tmp1); // 31-exp1+15-15=>31-exp1
-        exp1 = sub(31, e);
-    }
+                                       // 31-exp1+15-15=>31-exp1
+        (mult(26870, tmp1), sub(31, e))
+    };
     (fdbck, exp1)
 }
 

@@ -1,9 +1,9 @@
 //! TS 26.442 `lib_enc/evs_enc_fx.c`: the EVS primary mode encoder, one frame (TS 26.445 §5.2).
 //!
 //! MODE1 (ACELP and HQ core) and MODE2 (ACELP, TCX20 and TCX10 cores) at the rates whose whole chain
-//! is ported. A frame that would reach a
-//! function of a later stage (SC-VBR, channel-aware) returns
-//! [`CodecError::Unsupported`] naming the missing reference function; nothing is skipped silently.
+//! is ported, with SC-VBR. A frame that would reach a function of a later stage (channel-aware)
+//! returns [`CodecError::Unsupported`] naming the missing reference function; nothing is skipped
+//! silently.
 //!
 //! `Overflow` and `Carry`: nothing in this file reads them.
 

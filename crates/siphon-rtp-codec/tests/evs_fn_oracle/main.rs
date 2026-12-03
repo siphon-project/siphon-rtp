@@ -82,6 +82,8 @@ mod enc_lsf_fns;
 mod enc_lsf_mslvq;
 mod enc_params_bit_map;
 mod enc_rom;
+mod enc_scvbr;
+mod enc_scvbr_wi;
 mod enc_state_dump;
 mod enc_tbe;
 mod enc_tbe_leaves;

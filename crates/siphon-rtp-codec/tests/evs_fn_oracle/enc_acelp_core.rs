@@ -23,12 +23,10 @@ use siphon_rtp_codec::evs::cnst::IND_CORE_SWITCHING_AUDIO_DELAY;
 use siphon_rtp_codec::evs::enc::acelp_core_enc::{acelp_core_enc, AcelpCoreInput, AcelpCoreOutput};
 use siphon_rtp_codec::evs::enc::acelp_core_switch_enc::acelp_core_switch_enc;
 use siphon_rtp_codec::evs::enc::acelp_core_switch_enc::bwe_switch::dotprod_satcont;
-use siphon_rtp_codec::CodecError;
 
 use crate::common::{corpus_sized, mismatch, oracle_binary, parse_line, Case};
 use crate::enc_acelp_modes::{
-    check_state, context, higher_rates, is_configuration_table, par_map, phase_a, state_before,
-    Tally,
+    check_state, context, higher_rates, par_map, phase_a, state_before, Tally,
 };
 use crate::evs_enc_cases::{all_cases, required, vectors_dir, EncCase};
 
@@ -187,15 +185,14 @@ const BELOW_8K: usize = 11;
 const ABOVE_8K: usize = 12;
 const BWE_SWITCH: usize = 13;
 const SWITCH_16K: usize = 14;
-const REFUSED_NELP: usize = 15;
-const REFUSED_PPP: usize = 16;
+const NELP_FRAMES: usize = 15;
+const PPP_FRAMES: usize = 16;
+const BUMPED_FRAMES: usize = 19;
 const SID_FRAMES: usize = 17;
 const NO_DATA_FRAMES: usize = 18;
 
-/// Replay the calls of `core` for `case`; with `allow_refusal` a call the port refuses as
-/// unsupported (NELP and PPP frames) must leave the state
-/// as it was.
-fn replay_core(setup: &Setup, case: &EncCase, stride: u32, max: u32, allow_refusal: bool) -> Tally {
+/// Replay the calls of `core` for `case`.
+fn replay_core(setup: &Setup, case: &EncCase, stride: u32, max: u32) -> Tally {
     let mut tally = Tally::default();
     for (index, record) in stream(&setup.binary, &setup.root, "core", stride, max, case).enumerate()
     {
@@ -258,37 +255,7 @@ fn replay_core(setup: &Setup, case: &EncCase, stride: u32, max: u32, allow_refus
                 unbits: &mut unbits,
             },
         );
-        match result {
-            Ok(()) => {}
-            Err(CodecError::Unsupported(what)) if allow_refusal => {
-                let touched: Vec<_> =
-                    crate::enc_state_dump::differences(&mut st, &record.inputs, "in.")
-                        .into_iter()
-                        .filter(|(key, _)| !is_configuration_table(&key.replacen("in.", "st.", 1)))
-                        .collect();
-                assert!(
-                    touched.is_empty(),
-                    "{context}: refused ({what}) after changing {:?}",
-                    touched
-                        .iter()
-                        .map(|(key, _)| key)
-                        .take(10)
-                        .collect::<Vec<_>>()
-                );
-                tally.add(CALLS, 1);
-                tally.add(REFUSED_NELP, usize::from(what.contains("NELP")));
-                tally.add(REFUSED_PPP, usize::from(what.contains("PPP")));
-                assert!(
-                    what.contains("NELP") || what.contains("PPP"),
-                    "{context}: unexpected refusal: {what}"
-                );
-                continue;
-            }
-            Err(CodecError::Unsupported(what)) => {
-                panic!("{context}: refused as unsupported: {what}")
-            }
-            Err(error) => panic!("{context}: {error}"),
-        }
+        result.unwrap_or_else(|error| panic!("{context}: {error}"));
         check_buffer(&context, "a", &a, &record.out_i16s("a"));
         check_buffer(&context, "aw", &aw, &record.out_i16s("aw"));
         check_buffer(&context, "lsp_new", &lsp_new, &record.out_i16s("lsp_new"));
@@ -342,17 +309,18 @@ fn replay_core(setup: &Setup, case: &EncCase, stride: u32, max: u32, allow_refus
         );
         tally.add(SID_FRAMES, usize::from(core_brate == 2400));
         tally.add(NO_DATA_FRAMES, usize::from(core_brate == 0));
+        tally.add(NELP_FRAMES, usize::from(st.nelp_mode == 1));
+        tally.add(PPP_FRAMES, usize::from(st.ppp_mode == 1));
+        tally.add(BUMPED_FRAMES, usize::from(st.bump_up == 1));
         tally.add(BELOW_8K, usize::from(core_brate <= 8000));
         tally.add(ABOVE_8K, usize::from(core_brate > 8000));
     }
     eprintln!(
-        "  {:?}: {} calls, {} at 16 kHz, {} rate switches, {} refused",
+        "  {:?}: {} calls, {} at 16 kHz, {} rate switches",
         &case.args[..case.args.len() - 2],
         tally.0.get(CALLS).copied().unwrap_or(0),
         tally.0.get(L_FRAME_16K).copied().unwrap_or(0),
         tally.0.get(RATE_SWITCH).copied().unwrap_or(0),
-        tally.0.get(REFUSED_NELP).copied().unwrap_or(0)
-            + tally.0.get(REFUSED_PPP).copied().unwrap_or(0)
     );
     tally
 }
@@ -403,7 +371,7 @@ fn acelp_core_enc_matches_the_reference_on_every_call_of_the_phase_a_vectors() {
         "the twelve 7.2 and 8.0 kbit/s NB and WB vectors"
     );
     let total = Tally::sum(par_map(&cases, |case| {
-        replay_core(&setup, case, 1, u32::MAX, false)
+        replay_core(&setup, case, 1, u32::MAX)
     }));
     eprintln!(
         "acelp_core_enc: {} calls, {} unvoiced, {} voiced, {} generic, {} transition, {} inactive, \
@@ -432,9 +400,7 @@ fn acelp_core_enc_matches_the_reference_at_the_higher_acelp_rates() {
     };
     let cases = higher_rates(&setup.cases);
     assert!(cases.iter().any(|case| case.config.total_brate > 24400));
-    let total = Tally::sum(par_map(&cases, |case| {
-        replay_core(&setup, case, 5, 200, false)
-    }));
+    let total = Tally::sum(par_map(&cases, |case| replay_core(&setup, case, 5, 200)));
     eprintln!(
         "acelp_core_enc (higher rates): {} calls, {} generic, {} voiced, {} audio, {} inactive",
         total[CALLS], total[GENERIC], total[VOICED], total[AUDIO], total[INACTIVE]
@@ -450,9 +416,7 @@ fn acelp_core_enc_matches_the_reference_on_the_comfort_noise_frames_and_the_dtx_
     };
     let cases = dtx_cases(&setup.cases);
     assert!(cases.len() >= 10, "{} DTX vectors", cases.len());
-    let total = Tally::sum(par_map(&cases, |case| {
-        replay_core(&setup, case, 1, 400, false)
-    }));
+    let total = Tally::sum(par_map(&cases, |case| replay_core(&setup, case, 1, 400)));
     eprintln!(
         "acelp_core_enc (DTX): {} calls, {} SID frames, {} no-data frames, {} active",
         total[CALLS],
@@ -471,17 +435,35 @@ fn acelp_core_enc_matches_the_reference_across_rate_and_bandwidth_switching() {
     };
     let cases = switching_cases(&setup.cases);
     assert!(cases.len() >= 6, "{} switching vectors", cases.len());
-    let total = Tally::sum(par_map(&cases, |case| {
-        replay_core(&setup, case, 2, 150, true)
-    }));
+    let total = Tally::sum(par_map(&cases, |case| replay_core(&setup, case, 2, 150)));
     eprintln!(
-        "acelp_core_enc (switching): {} calls, {} rate switches, {} after HQ, {} refused as NELP, \
-         {} as PPP",
-        total[CALLS], total[RATE_SWITCH], total[FROM_HQ], total[REFUSED_NELP], total[REFUSED_PPP]
+        "acelp_core_enc (switching): {} calls, {} rate switches, {} after HQ, {} NELP, {} PPP",
+        total[CALLS], total[RATE_SWITCH], total[FROM_HQ], total[NELP_FRAMES], total[PPP_FRAMES]
     );
     assert!(total[CALLS] > 200, "{total:?}");
     assert!(total[RATE_SWITCH] > 0, "12.8 kHz <-> 16 kHz: {total:?}");
     assert!(total[FROM_HQ] > 0, "HQ -> ACELP: {total:?}");
+}
+
+#[test]
+fn acelp_core_enc_matches_the_reference_on_every_call_of_the_sc_vbr_vectors() {
+    let Some(setup) = setup() else {
+        return;
+    };
+    let cases: Vec<&EncCase> = setup
+        .cases
+        .iter()
+        .filter(|case| case.config.opt_sc_vbr && case.config.rate_schedule.is_none())
+        .collect();
+    assert_eq!(cases.len(), 6, "the six 5.9 kbit/s SC-VBR vectors");
+    let total = Tally::sum(par_map(&cases, |case| replay_core(&setup, case, 1, 400)));
+    eprintln!(
+        "acelp_core_enc (SC-VBR): {} calls, {} NELP, {} PPP, {} PPP bumped up to CELP, {} unvoiced, {} voiced",
+        total[CALLS], total[NELP_FRAMES], total[PPP_FRAMES], total[BUMPED_FRAMES], total[UNVOICED], total[VOICED]
+    );
+    assert!(total[NELP_FRAMES] > 100, "NELP: {total:?}");
+    assert!(total[PPP_FRAMES] > 30, "PPP: {total:?}");
+    assert!(total[BUMPED_FRAMES] > 100, "bumped up: {total:?}");
 }
 
 #[test]
