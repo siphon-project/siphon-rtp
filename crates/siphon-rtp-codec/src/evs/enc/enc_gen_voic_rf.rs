@@ -216,15 +216,15 @@ pub fn coder_acelp_rf(
     Ok(())
 }
 
-/// One subframe of `coder_acelp_rf`: see [`coder_acelp_rf`].
+/// The excitation part of one subframe of `coder_acelp_rf` (the non-`RF_NELP` frame types): the
+/// targets, the pitch, the innovation, the gains and the enhanced total excitation.
 #[allow(clippy::too_many_lines)]
-fn coder_acelp_rf_subframe(
+fn rf_subframe_excitation(
     st: &mut EncoderState,
     input: &RfFrameInput<'_>,
     state: &mut RfLoop,
     exc_buf: &mut [i16],
-    syn_buf: &mut [i16],
-    syn2: &mut [i16],
+    syn_buf: &[i16],
     i_subfr: i16,
 ) {
     let RfFrameInput {
@@ -531,6 +531,23 @@ fn coder_acelp_rf_subframe(
             q_new,
         );
     }
+}
+
+/// One subframe of `coder_acelp_rf`: the excitation of the subframe, then its synthesis (every
+/// subframe but the last of an `RF_NELP` frame, see [`coder_acelp_rf`]).
+fn coder_acelp_rf_subframe(
+    st: &mut EncoderState,
+    input: &RfFrameInput<'_>,
+    state: &mut RfLoop,
+    exc_buf: &mut [i16],
+    syn_buf: &mut [i16],
+    syn2: &mut [i16],
+    i_subfr: i16,
+) {
+    rf_subframe_excitation(st, input, state, exc_buf, syn_buf, i_subfr);
+
+    let subframe = usize::try_from(i_subfr).unwrap_or(0);
+    let p_aq = &input.aq[state.j_subfr * (ORDER + 1)..];
 
     // compute the synthesis speech
     e_util_synthesis(
