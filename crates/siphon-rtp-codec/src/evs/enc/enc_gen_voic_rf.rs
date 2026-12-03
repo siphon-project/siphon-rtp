@@ -60,7 +60,6 @@ struct RfFrameInput<'a> {
     q_xn: i16,
     q_new_p5: i16,
     l_frame: i16,
-    rf_frame_type: i16,
     es_pred_rf: i16,
 }
 
@@ -187,7 +186,6 @@ pub fn coder_acelp_rf(
         q_xn,
         q_new_p5,
         l_frame,
-        rf_frame_type,
         es_pred_rf,
     };
     let mut state = RfLoop {
@@ -240,7 +238,6 @@ fn rf_subframe_excitation(
         q_xn,
         q_new_p5,
         l_frame,
-        rf_frame_type: _,
         es_pred_rf,
     } = *input;
     let subframe = usize::try_from(i_subfr).unwrap_or(0);
@@ -444,7 +441,7 @@ fn rf_subframe_excitation(
                 acelp_cfg_rf.gains_mode[state.j_subfr],
                 es_pred_rf,
                 clip_gain,
-                &mut state.g_corr,
+                &state.g_corr,
                 &mut state.gain_pit,
                 &mut state.gain_code,
                 st.rf_indx_gain.as_flattened_mut(),

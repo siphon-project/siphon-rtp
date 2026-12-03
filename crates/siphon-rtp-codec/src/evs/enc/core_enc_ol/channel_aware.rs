@@ -139,26 +139,27 @@ pub fn bits_alloc_acelp_config_rf(
 
     // (`sub(x, 0) <= 0` of the reference is `x <= 0`)
     let steady = |limit: i16| dpit1 <= limit && dpit2 <= limit && dpit3 <= limit;
-    if sub(rf_fec_indicator, 1) == 0 {
-        if sub(max_tilt_code, 15729 /* 0.48f Q15 */) > 0
-            && steady(0)
-            && sub(coder_type, VOICED) == 0
-        {
-            en_partial_red = false;
-        } else if sub(max_tilt_code, 15401 /* 0.47f Q15 */) > 0
-            && steady(64)
-            && sub(coder_type, GENERIC) == 0
-        {
-            en_partial_red = false;
-        }
-    } else if sub(max_tilt_code, 15401 /* 0.47f Q15 */) > 0
-        && steady(16)
-        && sub(coder_type, VOICED) == 0
-    {
-        en_partial_red = false;
-    } else if sub(max_tilt_code, 14746 /* 0.45f Q15 */) > 0
-        && steady(80)
-        && sub(coder_type, GENERIC) == 0
+    // (both branches of the reference clear the flag, so the two conditions are one)
+    let (voiced_limit, voiced_steady, generic_limit, generic_steady) =
+        if sub(rf_fec_indicator, 1) == 0 {
+            (
+                15729, /* 0.48f Q15 */
+                0, 15401, /* 0.47f Q15 */
+                64,
+            )
+        } else {
+            (
+                15401, /* 0.47f Q15 */
+                16, 14746, /* 0.45f Q15 */
+                80,
+            )
+        };
+    if (sub(max_tilt_code, voiced_limit) > 0
+        && steady(voiced_steady)
+        && sub(coder_type, VOICED) == 0)
+        || (sub(max_tilt_code, generic_limit) > 0
+            && steady(generic_steady)
+            && sub(coder_type, GENERIC) == 0)
     {
         en_partial_red = false;
     }
@@ -515,4 +516,83 @@ fn encode_tcx_partial_copy(
     // RF frame type in the buffer
     st.rf_indx_frametype[0] = st.rf_frame_type;
     st.rf_targetbits_buff[0] = st.rf_target_bits;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closest_centroid_rf_finds_the_codebook_row_and_keeps_the_first_of_a_tie() {
+        let weights = [1000i16; 16];
+        let mut index = -1;
+        let row = &LSF_Q_DIFF_CB_8B_RF[77 * 16..78 * 16];
+        closest_centroid_rf(row, &weights, &LSF_Q_DIFF_CB_8B_RF, 256, 16, &mut index);
+        assert_eq!(index, 77);
+        // a codebook of two equal rows: the first wins
+        let quantizer = [5i16; 32];
+        closest_centroid_rf(&[5; 16], &weights, &quantizer, 2, 16, &mut index);
+        assert_eq!(index, 0);
+    }
+
+    #[test]
+    fn the_tcx_partial_copy_picks_its_type_and_bits() {
+        let (mut frame_type, mut bits) = (0, 0);
+        // frequency domain concealment: header 6 + class 2 + gain 7 + LSF 13
+        bits_alloc_tcx_config_rf(&mut frame_type, &mut bits, 1, GENERIC, TCX_20_CORE, 1);
+        assert_eq!((frame_type, bits), (RF_TCXFD, 28));
+        // time domain: header 6 + class 2 + LTP 9, TD1 or TD2 by the gain drop decision
+        bits_alloc_tcx_config_rf(&mut frame_type, &mut bits, 0, GENERIC, TCX_20_CORE, 0);
+        assert_eq!((frame_type, bits), (RF_TCXTD1, 17));
+        bits_alloc_tcx_config_rf(&mut frame_type, &mut bits, 0, GENERIC, TCX_20_CORE, 1);
+        assert_eq!((frame_type, bits), (RF_TCXTD2, 17));
+        // no data after an ACELP frame or for an inactive one
+        bits_alloc_tcx_config_rf(&mut frame_type, &mut bits, 1, GENERIC, ACELP_CORE, 1);
+        assert_eq!((frame_type, bits), (RF_NO_DATA, 6));
+        bits_alloc_tcx_config_rf(&mut frame_type, &mut bits, 1, INACTIVE, TCX_20_CORE, 1);
+        assert_eq!((frame_type, bits), (RF_NO_DATA, 6));
+    }
+
+    #[test]
+    fn the_acelp_partial_copy_type_follows_the_coder_type_and_the_tilt() {
+        let (mut frame_type, mut bits) = (0, 0);
+        let pitch = [4000i16, 4100, 4200, 4300];
+        let low_tilt = [100i16; 5];
+        bits_alloc_acelp_config_rf(
+            INACTIVE,
+            &low_tilt,
+            &mut frame_type,
+            &mut bits,
+            4,
+            1,
+            &pitch,
+        );
+        assert_eq!((frame_type, bits), (RF_NO_DATA, 6));
+        bits_alloc_acelp_config_rf(
+            UNVOICED,
+            &low_tilt,
+            &mut frame_type,
+            &mut bits,
+            4,
+            1,
+            &pitch,
+        );
+        assert_eq!(
+            (frame_type, bits),
+            (RF_NELP, 22 + 19 + NUM_BITS_SHB_FRAMEGAIN)
+        );
+        // a generic frame with a very low tilt needs no prediction, a stable high-tilt one no copy
+        bits_alloc_acelp_config_rf(GENERIC, &low_tilt, &mut frame_type, &mut bits, 4, 1, &pitch);
+        assert_eq!(frame_type, RF_NOPRED);
+        bits_alloc_acelp_config_rf(
+            GENERIC,
+            &[20000; 5],
+            &mut frame_type,
+            &mut bits,
+            4,
+            1,
+            &[4000; 4],
+        );
+        assert_eq!(frame_type, RF_NO_DATA);
+    }
 }
