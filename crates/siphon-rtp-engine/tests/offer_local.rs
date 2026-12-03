@@ -97,6 +97,7 @@ async fn answer(engine: &Engine<Datapath>, call: &str, sdp: String) -> CmdResult
                 to_tag: "tag-b".into(),
                 sdp,
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await

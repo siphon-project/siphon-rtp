@@ -76,6 +76,7 @@ async fn offer_with(
                     flags: flags.iter().map(|flag| (*flag).to_string()).collect(),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await
@@ -96,6 +97,7 @@ async fn answer_with(
                 to_tag: "tag-b".into(),
                 sdp,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await

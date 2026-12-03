@@ -2059,6 +2059,40 @@ DTLS driver and no media actor. The enforcement points are the ones above, and t
 - **Interception and media verbs are refused by name.** There is no media to tap or record, so
   `attach_x3`, `start_recording` and the rest answer `data-only-call` instead of succeeding hollowly.
 
+#### A phone call on a data-only association (`offer` / `answer` with an `association`)
+
+A phone call whose WebRTC side rides a data-only call's transport (RFC 8843, RFC 8842 §5.5) adds no
+endpoint, no handshake and no ICE session of its own, so nothing in the latch or the source gate is
+new, and the data-only call's enforcement points stay the ones that decide what the shared endpoint
+accepts:
+
+- **One owner of the association's media.** The bridge flow of the data-only call's endpoint hands an
+  accepted RTP datagram to the owner it names: nothing while no phone call rides it (a datagram that
+  is not STUN or DTLS is dropped, as above), the phone call's media actor while one does
+  (`DtlsBridge::set_media_owner`). The actor is keyed with the key the association's own handshake
+  produced and retained (RFC 5764 §4.2); it holds the only copy of the crypto, as for any DTLS leg.
+  The key is never produced by a second handshake, and an association whose handshake negotiated no
+  `use_srtp` has none to give (`dtls-association-unkeyed`).
+- **The gate is the data-only call's, not the phone call's.** Under ICE the datapath's layer-4 gate
+  admits only the pair a connectivity check validated (§4 layer 4), and the actor's own gate narrows
+  to the selected pair (RFC 8445 §12.1.1, §8.1.1) as the association follows a restart and a later
+  nomination (`follow_association_ice`). Without ICE the gate is the exact signalled address, drawn by
+  `AnswerWiring::near_gate` and **never** by the answer's profile: `symmetric` and `subnet-source` on
+  the phone call are about the far party (they widen its leg, which owns its endpoint), and applying
+  them to the borrowed leg would let a stranger holding SRTP latch the app's call before the app sent
+  a packet. A regression test pins it: a valid-SRTP datagram from another host is relayed to nobody.
+- **No re-latch, no void.** The actor latches the first accepted source and never moves to another
+  (§4.7); until a pair is validated the leg sends nothing.
+- **One association at a time, one offer at a time.** The registry reserves the association atomically
+  (`association-busy`) and an offer is outstanding until its answer (`association-offer-pending`, RFC
+  3264 §4), so two controllers' commands cannot both take the transport.
+- **The DTLS identity is the association's.** An offer naming another certificate or `a=tls-id` is
+  refused (`association-dtls-changed`, RFC 8842 §3.1); a re-offer of the data-only call that replaces
+  the association ends the phone call with it.
+- **Teardown.** The phone call's end hands the media back to the data-only call (the association, its
+  channels and its retained key untouched), and the data-only call's end ends the phone call first
+  (`association_lost`), while the endpoint is still bound.
+
 ### Layer 5e — The WebSocket-takeover Redirect path
 A **takeover** call (`ProfileFlags.ws_uri`, `PipelineKind::Ws`) points leg A's RTP endpoint at
 `FlowAction::Redirect` and makes an external WebSocket media server A's far side; the A↔B

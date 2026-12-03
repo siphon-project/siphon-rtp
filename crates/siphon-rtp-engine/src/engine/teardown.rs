@@ -27,6 +27,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }) {
             // A seated leg leaves its room with the call.
             self.release_seat_of(&call).await;
+            // A phone call riding this call's association ends with it.
+            self.end_phone_of_data_only(call_id).await;
             let endpoints: Vec<EndpointId> = call.all_endpoint_ids().collect();
             // A URL playback still fetching for this call dies with it: abort the task before the
             // media actor is deregistered, and release the controller awaiting it. Without this the
@@ -56,6 +58,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.stop_x3(call_id, X3EndReason::CallEnded).await;
             self.bridge.deregister(endpoints.iter().copied());
             self.media.deregister(call_id);
+            // A phone call hands the association's media back to the data-only call it rode.
+            self.release_phone_association(call_id);
             // The isolation went with the actor; the mark must not outlive it, or a call made under
             // this id later would start isolated.
             self.media.unmark_split(call_id);
@@ -125,6 +129,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // freed and its roster (`siphon_rtp_conference_participants`) drops the seat with the call.
         // The counters below are the endpoint's own, so they span the time before and after the seat.
         self.release_seat_of(call).await;
+        // A phone call riding this call's association loses its transport with it and ends first,
+        // while the association's endpoint is still bound.
+        self.end_phone_of_data_only(call_id).await;
         let near_counters = self.leg_counters(&call.near);
         let far_counters = call
             .far
@@ -348,6 +355,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.stop_x3(call_id, X3EndReason::CallEnded).await;
         self.bridge.deregister(endpoints.iter().copied());
         self.media.deregister(call_id);
+        // A phone call hands the association's media back to the data-only call it rode.
+        self.release_phone_association(call_id);
         // The isolation went with the actor; the mark must not outlive it, or a call made under
         // this id later would start isolated.
         self.media.unmark_split(call_id);

@@ -290,6 +290,7 @@ async fn offer_answer_delete(engine: &Engine<UdpLoopbackDatapath>, index: usize)
                 from_tag: "tag-a".into(),
                 sdp: sdp_for("198.51.100.1", 40_000),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -304,6 +305,7 @@ async fn offer_answer_delete(engine: &Engine<UdpLoopbackDatapath>, index: usize)
                 to_tag: "tag-b".into(),
                 sdp: sdp_for("203.0.113.1", 41_000),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -346,6 +348,7 @@ async fn controller_connect_call_disconnect(engine: &Engine<UdpLoopbackDatapath>
                 from_tag: "tag-a".into(),
                 sdp: sdp_for("198.51.100.1", 40_000),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -360,6 +363,7 @@ async fn controller_connect_call_disconnect(engine: &Engine<UdpLoopbackDatapath>
                 to_tag: "tag-b".into(),
                 sdp: sdp_for("203.0.113.1", 41_000),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -424,6 +428,7 @@ async fn offer_answer_reoffer_both_ways_delete(engine: &Engine<UdpLoopbackDatapa
         to_tag: to_tag.into(),
         sdp,
         profile: Default::default(),
+        association: None,
     };
     let reoffer = |from_tag: &str, sdp: String| Command::Reoffer {
         call_id: call_id.clone(),
@@ -440,6 +445,7 @@ async fn offer_answer_reoffer_both_ways_delete(engine: &Engine<UdpLoopbackDatapa
                 from_tag: "tag-a".into(),
                 sdp: a_sdp(),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -541,6 +547,7 @@ async fn answer_local_replace_and_refuse_delete(
                 from_tag: "tag-a".into(),
                 sdp: sdp_for("198.51.100.1", 42_000),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -554,6 +561,7 @@ async fn answer_local_replace_and_refuse_delete(
                 to_tag: "tag-b".into(),
                 sdp: sdp_for("203.0.113.1", 41_000),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -656,6 +664,7 @@ async fn offer_far_grow_and_release(engine: &Engine<UdpLoopbackDatapath>, index:
                         to_tag: "tag-b".into(),
                         sdp: sdp_for("203.0.113.1", 41_000),
                         profile: Default::default(),
+                        association: None,
                     },
                 )
                 .await;
@@ -766,6 +775,7 @@ async fn floor_call_offer_answer_delete(engine: &Engine<UdpLoopbackDatapath>, in
                 from_tag: "tag-a".into(),
                 sdp: with_floor("198.51.100.1", 40_000, 40_010),
                 profile: profile(),
+                association: None,
             },
         )
         .await;
@@ -779,6 +789,7 @@ async fn floor_call_offer_answer_delete(engine: &Engine<UdpLoopbackDatapath>, in
                 to_tag: "tag-b".into(),
                 sdp: with_floor("203.0.113.1", 41_000, 41_010),
                 profile: profile(),
+                association: None,
             },
         )
         .await;
@@ -863,6 +874,7 @@ async fn floor_call_checkpoint_restore_delete(engine: &Engine<UdpLoopbackDatapat
                     from_tag: "tag-a".into(),
                     sdp: with_floor("198.51.100.1", 40_000, 40_010),
                     profile: profile(1),
+                    association: None,
                 },
             )
             .await,
@@ -878,6 +890,7 @@ async fn floor_call_checkpoint_restore_delete(engine: &Engine<UdpLoopbackDatapat
                     to_tag: "tag-b".into(),
                     sdp: with_floor("203.0.113.1", 41_000, 41_010),
                     profile: profile(2),
+                    association: None,
                 },
             )
             .await,
@@ -974,6 +987,7 @@ async fn g729_transcode_offer_answer_delete(engine: &Engine<UdpLoopbackDatapath>
                     flags: vec!["codec-transcode-PCMA".into()],
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -988,6 +1002,7 @@ async fn g729_transcode_offer_answer_delete(engine: &Engine<UdpLoopbackDatapath>
                 to_tag: "tag-b".into(),
                 sdp: sdp_for("203.0.113.1", 41_000),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -1263,6 +1278,7 @@ async fn record_start_stop(engine: &Engine<UdpLoopbackDatapath>, dir: &str, inde
                 from_tag: "tag-a".into(),
                 sdp: sdp_for("198.51.100.1", 40_000),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -1276,6 +1292,7 @@ async fn record_start_stop(engine: &Engine<UdpLoopbackDatapath>, dir: &str, inde
                 to_tag: "tag-b".into(),
                 sdp: sdp_for("203.0.113.1", 41_000),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -1360,6 +1377,7 @@ async fn record_call_cycle(engine: &Engine<UdpLoopbackDatapath>, dir: &str, inde
         from_tag: "tag-a".into(),
         sdp,
         profile: Default::default(),
+        association: None,
     };
     let answer = |profile: ProfileFlags| Command::Answer {
         call_id: call_id.clone(),
@@ -1367,6 +1385,7 @@ async fn record_call_cycle(engine: &Engine<UdpLoopbackDatapath>, dir: &str, inde
         to_tag: "tag-b".into(),
         sdp: sdp_for("203.0.113.1", 41_000),
         profile,
+        association: None,
     };
     assert_ok(
         &engine
@@ -1474,6 +1493,7 @@ async fn overlay_play_cycle(engine: &Engine<UdpLoopbackDatapath>, index: usize) 
                 from_tag: "tag-a".into(),
                 sdp: sdp_for("198.51.100.1", 40_000),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -1680,6 +1700,7 @@ async fn conference_seat_leave_delete(
                 from_tag: "tag-a".into(),
                 sdp: sdp_for("198.51.100.1", 40_000),
                 profile: Default::default(),
+                association: None,
             },
             "offer",
         ),
@@ -1690,6 +1711,7 @@ async fn conference_seat_leave_delete(
                 to_tag: "tag-b".into(),
                 sdp: sdp_for("203.0.113.1", 41_000),
                 profile: Default::default(),
+                association: None,
             },
             "answer",
         ),
@@ -1849,6 +1871,7 @@ async fn ws_tee_attach_detach(engine: &Engine<UdpLoopbackDatapath>, uri: &str, i
                     from_tag: "tag-a".into(),
                     sdp: sdp_for("198.51.100.1", 40_000),
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await,
@@ -1864,6 +1887,7 @@ async fn ws_tee_attach_detach(engine: &Engine<UdpLoopbackDatapath>, uri: &str, i
                     to_tag: "tag-b".into(),
                     sdp: sdp_for("203.0.113.1", 41_000),
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await,
@@ -1970,6 +1994,7 @@ async fn ws_bridge_attach_repoint_detach(
                     from_tag: "tag-a".into(),
                     sdp: sdp_for("198.51.100.1", 40_000),
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await,
@@ -1985,6 +2010,7 @@ async fn ws_bridge_attach_repoint_detach(
                     to_tag: "tag-b".into(),
                     sdp: sdp_for("203.0.113.1", 41_000),
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await,
@@ -2210,6 +2236,7 @@ async fn secure_bridge_call(engine: &Engine<UdpLoopbackDatapath>, call_id: &str)
                         transport_protocol: Some("RTP/SAVP".into()),
                         ..Default::default()
                     },
+                    association: None,
                 },
             )
             .await,
@@ -2235,6 +2262,7 @@ async fn secure_bridge_call(engine: &Engine<UdpLoopbackDatapath>, call_id: &str)
                     to_tag: "tag-b".into(),
                     sdp: answer,
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await,
@@ -2709,6 +2737,7 @@ async fn dtls_offerer_offer_answer_delete(
                         transport_protocol: Some("RTP/AVP".into()),
                         ..Default::default()
                     },
+                    association: None,
                 },
             )
             .await,
@@ -2724,6 +2753,7 @@ async fn dtls_offerer_offer_answer_delete(
                     to_tag: "tag-b".into(),
                     sdp: sdp_for("203.0.113.1", 41_000),
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await,
@@ -3027,6 +3057,7 @@ async fn video_offer_answer_reoffer_delete(engine: &Engine<UdpLoopbackDatapath>,
         to_tag: "tag-b".into(),
         sdp,
         profile: anchored.clone(),
+        association: None,
     };
     assert_ok(
         &engine
@@ -3037,6 +3068,7 @@ async fn video_offer_answer_reoffer_delete(engine: &Engine<UdpLoopbackDatapath>,
                     from_tag: "tag-a".into(),
                     sdp: sdp_with_video("198.51.100.1", 40_000, 40_010),
                     profile: anchored.clone(),
+                    association: None,
                 },
             )
             .await,
@@ -3116,6 +3148,7 @@ async fn ws_split_cycle(engine: &Engine<UdpLoopbackDatapath>, uri: &str, index: 
                     from_tag: "tag-a".into(),
                     sdp: sdp_for("198.51.100.1", 40_000),
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await,
@@ -3131,6 +3164,7 @@ async fn ws_split_cycle(engine: &Engine<UdpLoopbackDatapath>, uri: &str, index: 
                     to_tag: "tag-b".into(),
                     sdp: sdp_for("203.0.113.1", 41_000),
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await,

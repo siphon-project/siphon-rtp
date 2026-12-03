@@ -138,6 +138,7 @@ impl Rig {
                 from_tag: format!("{id}-target"),
                 sdp: plain_sdp(target.address, "sendrecv"),
                 profile: ProfileFlags::default(),
+                association: None,
             })
             .await;
         let toward_callee = Self::engine_address(&offer);
@@ -148,6 +149,7 @@ impl Rig {
                 to_tag: format!("{id}-callee"),
                 sdp: plain_sdp(callee.address, "sendrecv"),
                 profile: ProfileFlags::default(),
+                association: None,
             })
             .await;
         let toward_target = Self::engine_address(&answer);
@@ -1005,6 +1007,7 @@ async fn a_secure_seat_is_delivered_as_plaintext_never_ciphertext() {
                 transport_protocol: Some("RTP/SAVP".into()),
                 ..Default::default()
             },
+            association: None,
         })
         .await;
     let engine_key = match &offer {
@@ -1026,6 +1029,7 @@ async fn a_secure_seat_is_delivered_as_plaintext_never_ciphertext() {
             to_tag: "secure-callee".into(),
             sdp: savp_sdp(callee.address, &callee_key),
             profile: ProfileFlags::default(),
+            association: None,
         })
         .await;
     assert!(matches!(answer, CmdResult::Ok { .. }), "{answer:?}");

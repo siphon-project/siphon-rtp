@@ -112,39 +112,6 @@ pub const MAX_CONTROLLER_ID_LEN: usize = 128;
 /// for the life of the call.
 pub const MAX_SIP_CALL_ID_LEN: usize = 256;
 
-/// Smallest [`ProfileFlags::echo_delay_search_ms`] the engine accepts as a **search window**, in
-/// milliseconds. The floor keeps a request from rounding to a degenerate range.
-///
-/// Exported because the bound is enforced in two places — the engine refuses an out-of-range value
-/// per offer, and a controller wants to refuse it once at config load, where the operator can still
-/// see it. Restating the number on the controller side is what put a range in siphon's config
-/// validator that the engine did not accept, so a profile could load, register and report healthy
-/// and then fail every call. Read these rather than copying the digits.
-pub const ECHO_DELAY_SEARCH_MS_MIN: u32 = 16;
-/// Largest [`ProfileFlags::echo_delay_search_ms`] the engine accepts as a **search window**, in
-/// milliseconds — the widest any supported media rate can express. See
-/// [`ECHO_DELAY_SEARCH_MS_MIN`].
-pub const ECHO_DELAY_SEARCH_MS_MAX: u32 = 1_000;
-/// Smallest [`ProfileFlags::echo_delay_search_ms`] the engine accepts as a **tail length**, i.e.
-/// with [`ProfileFlags::echo_long_tail`] set. See [`ECHO_LONG_TAIL_MS_MAX`].
-pub const ECHO_LONG_TAIL_MS_MIN: u32 = 16;
-/// Largest [`ProfileFlags::echo_delay_search_ms`] the engine accepts as a **tail length**, i.e. with
-/// [`ProfileFlags::echo_long_tail`] set, in milliseconds.
-///
-/// Kept as its own constant even though it currently equals [`ECHO_DELAY_SEARCH_MS_MAX`], because
-/// the two bound different things — a window the estimator scans versus a filter the leg pays for
-/// every frame — and they have already moved independently once. The tail ceiling was 512 ms while
-/// the window ceiling was 1000, which is exactly the gap a controller validating both against one
-/// hardcoded range fell into. Collapsing them into a single constant now would rebuild that.
-pub const ECHO_LONG_TAIL_MS_MAX: u32 = 1_000;
-
-/// A floor at or above its ceiling would accept nothing, and both consumers format the pair into an
-/// error string that would then read as an empty range. Asserted rather than tested, so it stops the
-/// build instead of a call.
-const _: () = assert!(ECHO_DELAY_SEARCH_MS_MIN < ECHO_DELAY_SEARCH_MS_MAX);
-/// See the assert above.
-const _: () = assert!(ECHO_LONG_TAIL_MS_MIN < ECHO_LONG_TAIL_MS_MAX);
-
 /// serde `default` for a `bool` field that should default to `true`.
 fn default_true() -> bool {
     true
@@ -171,12 +138,19 @@ pub struct Request {
 #[non_exhaustive]
 pub enum Command {
     /// SDP offer (A→B). Allocates media ports, rewrites SDP, returns the rewritten SDP.
+    ///
+    /// With an `association` the named side of the call is a WebRTC app whose data-only call
+    /// already runs: that side rides the data-only call's ICE session and DTLS association, and its
+    /// SDP is the app's session re-offer (side `near`) or the session re-offer the engine returns
+    /// for the app (side `far`). See [`Association`].
     Offer {
         call_id: String,
         from_tag: String,
         sdp: String,
         #[serde(default)]
         profile: ProfileFlags,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        association: Option<Association>,
     },
     /// SDP **re-offer** on a live call (a SIP re-INVITE, RFC 3264 §8): renegotiate *on the existing
     /// media ports* rather than replacing the call.
@@ -243,6 +217,9 @@ pub enum Command {
     ///
     /// On a call made by [`Command::OfferLocal`] it carries the caller's answer: the SDP returned is
     /// the engine's own offer, unchanged, and the call then runs as an `answer_local` one.
+    ///
+    /// The `association` of the offer it answers is stated again here, so a controller that
+    /// restarts between the two still says which side is the app.
     Answer {
         call_id: String,
         from_tag: String,
@@ -250,6 +227,8 @@ pub enum Command {
         sdp: String,
         #[serde(default)]
         profile: ProfileFlags,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        association: Option<Association>,
     },
     /// Single-leg UAS answer — the engine *is* the far side (IVR / echo / announcement). Given the
     /// offerer's SDP (`sdp`) and no peer to answer for it, the engine allocates media, picks **one**
@@ -2846,12 +2825,18 @@ pub mod frame {
 
 mod base64;
 mod data_channel;
+mod echo_limits;
 mod floor_key;
 mod recording;
 mod stats;
 mod video;
 pub use data_channel::{
-    decode_data_channel_payload, encode_data_channel_payload, DataChannelCloseReason,
+    decode_data_channel_payload, encode_data_channel_payload, Association, AssociationSide,
+    DataChannelCloseReason,
+};
+pub use echo_limits::{
+    ECHO_DELAY_SEARCH_MS_MAX, ECHO_DELAY_SEARCH_MS_MIN, ECHO_LONG_TAIL_MS_MAX,
+    ECHO_LONG_TAIL_MS_MIN,
 };
 use floor_key::deserialize_floor_keys;
 pub use floor_key::{
@@ -2873,6 +2858,8 @@ pub use ws_split::{
     WsSplitRateError, WsSplitStarted, WS_SPLIT_DEFAULT_SAMPLE_RATE, WS_SPLIT_SAMPLE_RATES,
 };
 
+#[cfg(test)]
+mod association_tests;
 #[cfg(test)]
 mod forward_compat_tests;
 
@@ -3044,6 +3031,7 @@ mod tests {
                     ws_uri: Some("ws://127.0.0.1:9001/stream".to_string()),
                     ..Default::default()
                 },
+                association: None,
             },
         };
         roundtrip(&request);
@@ -4061,6 +4049,7 @@ mod tests {
                 to_tag: "t".into(),
                 sdp: "v=0".into(),
                 profile: ProfileFlags::default(),
+                association: None,
             },
             Command::AnswerLocal {
                 call_id: "c".into(),

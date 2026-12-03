@@ -489,6 +489,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .or_else(|| self.pending_offer_refusal(client, &command))
             .or_else(|| self.data_only_call_refusal(client, &command))
             .or_else(|| self.data_only_relay_refusal(client, &command))
+            .or_else(|| self.association_call_refusal(client, &command))
         {
             return refusal;
         }
@@ -553,16 +554,34 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 from_tag,
                 sdp,
                 profile,
+                association: None,
             } => self.offer(client, call_id, from_tag, &sdp, &profile).await,
+            Command::Offer {
+                call_id,
+                from_tag,
+                sdp,
+                profile,
+                association: Some(association),
+            } => {
+                self.offer_associated(client, (call_id, from_tag), &sdp, &profile, &association)
+                    .await
+            }
             Command::Answer {
                 call_id,
                 from_tag,
                 to_tag,
                 sdp,
                 profile,
+                association,
             } => {
-                self.answer_command(client, &call_id, &from_tag, to_tag, &sdp, &profile)
-                    .await
+                self.answer_associated_aware(
+                    client,
+                    (&call_id, &from_tag, to_tag),
+                    &sdp,
+                    &profile,
+                    association.as_ref(),
+                )
+                .await
             }
             Command::AnswerLocal {
                 call_id,
@@ -1061,6 +1080,18 @@ fn key_command<'a>(
     }
     if let Some(call_id) = command.call_id_mut() {
         *call_id = super::scope::compose(scope, call_id)?;
+    }
+    // The data-only call a phone call rides is named in the same scope as the phone call.
+    if let Command::Offer {
+        association: Some(association),
+        ..
+    }
+    | Command::Answer {
+        association: Some(association),
+        ..
+    } = command
+    {
+        association.call_id = super::scope::compose(scope, &association.call_id)?;
     }
     Ok(scope)
 }

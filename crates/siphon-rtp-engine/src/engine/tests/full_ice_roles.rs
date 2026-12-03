@@ -162,6 +162,7 @@ async fn a_full_agent_offering_to_a_browser_advertises_no_ice_lite_and_answers_i
                     ice: Some("force".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -186,6 +187,7 @@ async fn a_full_agent_offering_to_a_browser_advertises_no_ice_lite_and_answers_i
                 to_tag: "b".into(),
                 sdp: browser_ice_answer(addr_b),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -214,6 +216,7 @@ async fn a_full_agent_answering_a_browser_offer_advertises_no_ice_lite_and_is_co
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -226,6 +229,7 @@ async fn a_full_agent_answering_a_browser_offer_advertises_no_ice_lite_and_is_co
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -265,6 +269,7 @@ async fn without_the_full_agent_the_engine_still_advertises_lite() {
                     ice: Some("force".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -312,6 +317,7 @@ async fn a_full_agent_answers_checks_on_a_leg_advertised_at_a_different_address_
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: profile.clone(),
+                association: None,
             },
         )
         .await;
@@ -331,6 +337,7 @@ async fn a_full_agent_answers_checks_on_a_leg_advertised_at_a_different_address_
                 to_tag: "b".into(),
                 sdp: browser_ice_answer(addr_b),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -382,6 +389,7 @@ async fn a_full_agent_re_offer_toward_the_browser_leg_carries_no_ice_lite() {
                     from_tag: "a".into(),
                     sdp: sdp_for(addr_a, false),
                     profile: profile.clone(),
+                    association: None,
                 },
             )
             .await;
@@ -394,6 +402,7 @@ async fn a_full_agent_re_offer_toward_the_browser_leg_carries_no_ice_lite() {
                     to_tag: "b".into(),
                     sdp: browser_ice_answer(addr_b),
                     profile: profile.clone(),
+                    association: None,
                 },
             )
             .await;
@@ -500,6 +509,7 @@ async fn a_full_agent_serves_a_browser_that_answers_with_credentials_and_no_cand
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: profile.clone(),
+                association: None,
             },
         )
         .await;
@@ -522,6 +532,7 @@ async fn a_full_agent_serves_a_browser_that_answers_with_credentials_and_no_cand
                 to_tag: "b".into(),
                 sdp: answer,
                 profile,
+                association: None,
             },
         )
         .await;
@@ -555,6 +566,7 @@ async fn call_with_a_candidate_less_answer(call_id: &str) -> Engine<UdpLoopbackD
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: profile.clone(),
+                association: None,
             },
         )
         .await;
@@ -574,6 +586,7 @@ async fn call_with_a_candidate_less_answer(call_id: &str) -> Engine<UdpLoopbackD
                 to_tag: "b".into(),
                 sdp: answer,
                 profile,
+                association: None,
             },
         )
         .await;
@@ -750,6 +763,7 @@ async fn a_re_answer_with_unchanged_credentials_keeps_the_agent_that_learned_the
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: profile.clone(),
+                association: None,
             },
         )
         .await;
@@ -769,6 +783,7 @@ async fn a_re_answer_with_unchanged_credentials_keeps_the_agent_that_learned_the
                 to_tag: "b".into(),
                 sdp: answer.clone(),
                 profile: profile.clone(),
+                association: None,
             },
         )
         .await;
@@ -797,6 +812,7 @@ async fn a_re_answer_with_unchanged_credentials_keeps_the_agent_that_learned_the
                 to_tag: "b".into(),
                 sdp: answer,
                 profile,
+                association: None,
             },
         )
         .await;

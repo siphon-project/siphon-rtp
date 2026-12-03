@@ -257,6 +257,7 @@ mod decoding {
                     from_tag: "tag-a".into(),
                     sdp: evs_media("bw=nb-wb")(addr_a),
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await;
@@ -276,6 +277,7 @@ mod decoding {
                         record_path: Some(directory.path().display().to_string()),
                         ..Default::default()
                     },
+                    association: None,
                 },
             )
             .await;
@@ -398,6 +400,7 @@ mod decoding {
                         from_tag: "tag-a".into(),
                         sdp: evs_media("bw=nb-wb")(addr_a),
                         profile: Default::default(),
+                        association: None,
                     },
                 )
                 .await;
@@ -410,6 +413,7 @@ mod decoding {
                         to_tag: "tag-b".into(),
                         sdp: evs_media("bw=nb-wb")(addr_b),
                         profile,
+                        association: None,
                     },
                 )
                 .await;
@@ -552,6 +556,7 @@ async fn a_g711_to_evs_call_is_refused_in_both_directions_with_the_encoder_as_th
                     from_tag: "tag-a".into(),
                     sdp: offer,
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await;
@@ -564,6 +569,7 @@ async fn a_g711_to_evs_call_is_refused_in_both_directions_with_the_encoder_as_th
                     to_tag: "tag-b".into(),
                     sdp: answer,
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await;

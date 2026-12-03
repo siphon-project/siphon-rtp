@@ -49,6 +49,7 @@ const CLIENT: ClientId = ClientId(1);
 mod actor_reply;
 mod answer_local_sprop;
 mod answer_local_video;
+mod association;
 mod call_floor;
 mod call_table;
 mod call_video;
@@ -468,6 +469,7 @@ fn command_call_id_extracts_the_addressed_correlation_key() {
         from_tag: "ft".into(),
         sdp: String::new(),
         profile: ProfileFlags::default(),
+        association: None,
     };
     assert_eq!(command_call_id(&offer), Some("call-42"));
 
@@ -546,6 +548,7 @@ fn chatty_commands_are_the_polled_read_only_verbs() {
         from_tag: "ft".into(),
         sdp: String::new(),
         profile: ProfileFlags::default(),
+        association: None,
     };
     assert!(!is_chatty_command(&offer));
     let delete = Command::Delete {
@@ -973,6 +976,7 @@ async fn refresh_latched_destinations_reprograms_the_sibling_out_dst_from_the_ke
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -985,6 +989,7 @@ async fn refresh_latched_destinations_reprograms_the_sibling_out_dst_from_the_ke
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1074,6 +1079,7 @@ async fn refresh_latched_destinations_is_a_noop_on_the_loopback_backend() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1086,6 +1092,7 @@ async fn refresh_latched_destinations_is_a_noop_on_the_loopback_backend() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1128,6 +1135,7 @@ async fn offer_codec_strip_removes_the_codec_from_the_offered_sdp() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr, true),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -1157,6 +1165,7 @@ async fn offer_codec_transcode_adds_the_codec_to_the_offered_sdp() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr, true),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -1188,6 +1197,7 @@ async fn answer_ptime_override_advertises_the_re_framed_egress_ptime() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_single_codec(addr_a, 0, "PCMU"),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1210,6 +1220,7 @@ async fn answer_ptime_override_advertises_the_re_framed_egress_ptime() {
                     flags: vec!["ptime=40".into()],
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -1355,6 +1366,7 @@ async fn offer_codec_mask_hides_the_codec_from_the_far_side() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr, true),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -1387,6 +1399,7 @@ async fn offer_codec_offer_reorders_the_far_offer() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr, true),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -1425,6 +1438,7 @@ async fn offer_replace_origin_rewrites_the_o_line_to_the_engine_address() {
                 from_tag: "a".into(),
                 sdp: offer_sdp,
                 profile,
+                association: None,
             },
         )
         .await;
@@ -1526,6 +1540,7 @@ async fn offer_address_family_ip4_puts_the_far_leg_on_ipv4_for_a_v6_offer() {
                 from_tag: "a".into(),
                 sdp: offer_sdp.into(),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -1558,6 +1573,7 @@ async fn a_v6_offer_to_a_relay_with_no_v6_address_is_refused_not_answered_with_l
                 from_tag: "a".into(),
                 sdp: offer_sdp.into(),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1592,6 +1608,7 @@ async fn a_v6_offer_bridged_to_ipv4_is_still_refused_when_the_near_leg_has_no_ad
                     address_family: Some("IP4".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -1705,6 +1722,7 @@ async fn drain_refuses_new_offers_but_keeps_serving_control() {
         from_tag: "ft".to_string(),
         sdp: sdp_for(addr, true),
         profile: ProfileFlags::default(),
+        association: None,
     };
 
     // Enter drain mode: a new offer is refused with a "draining" reason...
@@ -1745,6 +1763,7 @@ async fn checkpoint_captures_a_plain_relay_snapshot() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1760,6 +1779,7 @@ async fn checkpoint_captures_a_plain_relay_snapshot() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1828,6 +1848,7 @@ async fn checkpoint_is_ownership_gated() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1868,6 +1889,7 @@ async fn restore_resumes_a_plain_relay_on_a_standby_at_the_same_ports() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1882,6 +1904,7 @@ async fn restore_resumes_a_plain_relay_on_a_standby_at_the_same_ports() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1956,6 +1979,7 @@ async fn restore_rejects_a_stale_or_duplicate_call() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1968,6 +1992,7 @@ async fn restore_rejects_a_stale_or_duplicate_call() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -2037,6 +2062,7 @@ async fn restore_resumes_a_secure_srtp_bridge_on_a_standby() {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -2053,6 +2079,7 @@ async fn restore_resumes_a_secure_srtp_bridge_on_a_standby() {
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_sdp(addr_b, &b_key),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -2186,6 +2213,7 @@ async fn restore_resumes_a_transcode_call_on_a_standby() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_single_codec(addr_a, 0, "PCMU"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -2201,6 +2229,7 @@ async fn restore_resumes_a_transcode_call_on_a_standby() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 8, "PCMA"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -2326,6 +2355,7 @@ async fn restore_resumes_a_secure_transcode_call_on_a_standby() {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -2342,6 +2372,7 @@ async fn restore_resumes_a_secure_transcode_call_on_a_standby() {
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_codec(addr_b, 8, "PCMA", &b_key),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -2593,6 +2624,7 @@ async fn savp_bridge_relays_avp_plaintext_to_savp_srtp_both_ways() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -2612,6 +2644,7 @@ async fn savp_bridge_relays_avp_plaintext_to_savp_srtp_both_ways() {
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_sdp(addr_b, &b_key),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -2679,6 +2712,7 @@ async fn a_secure_bridge_carrying_media_is_not_reaped_but_a_silent_one_still_is(
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -2694,6 +2728,7 @@ async fn a_secure_bridge_carrying_media_is_not_reaped_but_a_silent_one_still_is(
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_sdp(addr_b, &b_key),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -2776,6 +2811,7 @@ async fn savp_amr_wb_far_leg_transcodes_to_plain_g711_both_ways() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -2796,6 +2832,7 @@ async fn savp_amr_wb_far_leg_transcodes_to_plain_g711_both_ways() {
                 to_tag: "tag-b".into(),
                 sdp: savp_amr_wb_answer_sdp(addr_b, &b_key),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -2891,6 +2928,7 @@ async fn savp_transcode_relays_non_muxed_srtcp_both_ways() {
                 from_tag: "tag-a".into(),
                 sdp: offer_sdp,
                 profile,
+                association: None,
             },
         )
         .await;
@@ -2922,6 +2960,7 @@ async fn savp_transcode_relays_non_muxed_srtcp_both_ways() {
                 to_tag: "tag-b".into(),
                 sdp: answer_sdp,
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -3926,6 +3965,7 @@ async fn offer_answer_transcodes_amr_wb_to_g711a_end_to_end() {
                 from_tag: "tag-a".into(),
                 sdp: amr_offer,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -3943,6 +3983,7 @@ async fn offer_answer_transcodes_amr_wb_to_g711a_end_to_end() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 8, "PCMA"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -4061,6 +4102,7 @@ async fn beep_detection_promotes_a_same_codec_call_and_reports_the_tone_to_the_c
                 from_tag: "tag-a".into(),
                 sdp: sdp_single_codec(addr_a, 0, "PCMU"),
                 profile: profile.clone(),
+                association: None,
             },
         )
         .await;
@@ -4078,6 +4120,7 @@ async fn beep_detection_promotes_a_same_codec_call_and_reports_the_tone_to_the_c
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 0, "PCMU"),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -4197,6 +4240,7 @@ async fn answer_relays_when_b_selects_a_codec_a_also_offered() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_codec_list(addr_a, &[(18, "G729"), (8, "PCMA"), (0, "PCMU")]),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -4213,6 +4257,7 @@ async fn answer_relays_when_b_selects_a_codec_a_also_offered() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 8, "PCMA"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -4269,6 +4314,7 @@ async fn codec_mask_still_holds_the_near_leg_on_the_masked_codec() {
                     flags: vec!["codec-mask-PCMU".into()],
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -4281,6 +4327,7 @@ async fn codec_mask_still_holds_the_near_leg_on_the_masked_codec() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 8, "PCMA"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -4320,6 +4367,7 @@ async fn answer_naming_an_unimplemented_codec_says_which_codec_it_is() {
                     flags: vec!["codec-transcode-PCMA".into()],
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -4332,6 +4380,7 @@ async fn answer_naming_an_unimplemented_codec_says_which_codec_it_is() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 8, "PCMA"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -4363,6 +4412,7 @@ async fn a_g729_leg_transcodes_to_g711_with_the_g729_feature_built_in() {
                     flags: vec!["codec-transcode-PCMA".into()],
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -4375,6 +4425,7 @@ async fn a_g729_leg_transcodes_to_g711_with_the_g729_feature_built_in() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 8, "PCMA"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -4401,6 +4452,7 @@ async fn reoffer_accepts_a_restated_preference_order_after_a_lower_choice_was_an
                 from_tag: "tag-a".into(),
                 sdp: offered.clone(),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -4413,6 +4465,7 @@ async fn reoffer_accepts_a_restated_preference_order_after_a_lower_choice_was_an
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 8, "PCMA"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -4562,6 +4615,7 @@ async fn offer_answer_transcodes_ulaw_to_alaw_end_to_end() {
                     flags: vec!["codec-transcode-PCMA".into()],
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -4579,6 +4633,7 @@ async fn offer_answer_transcodes_ulaw_to_alaw_end_to_end() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 8, "PCMA"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -4668,6 +4723,7 @@ async fn final_quality_reports_per_direction_ingress_stats_for_the_cdr() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_single_codec(addr_a, 0, "PCMU"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -4680,6 +4736,7 @@ async fn final_quality_reports_per_direction_ingress_stats_for_the_cdr() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 8, "PCMA"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -4757,6 +4814,7 @@ async fn finish_call_emits_a_call_summary_event_for_the_cdr() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -4769,6 +4827,7 @@ async fn finish_call_emits_a_call_summary_event_for_the_cdr() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 0, "PCMU"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -4857,6 +4916,7 @@ async fn siprec_subscribe_forks_leg_a_to_an_srs_then_unsubscribe_and_delete() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_single_codec(addr_a, 0, "PCMU"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -4869,6 +4929,7 @@ async fn siprec_subscribe_forks_leg_a_to_an_srs_then_unsubscribe_and_delete() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 8, "PCMA"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -5021,6 +5082,7 @@ async fn siprec_subscription_is_freed_when_the_parent_call_is_deleted() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -5033,6 +5095,7 @@ async fn siprec_subscription_is_freed_when_the_parent_call_is_deleted() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 8, "PCMA"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -5118,6 +5181,7 @@ async fn siprec_subscribe_forks_a_plain_passthrough_relay_to_an_srs() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -5133,6 +5197,7 @@ async fn siprec_subscribe_forks_a_plain_passthrough_relay_to_an_srs() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 0, "PCMU"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -5303,6 +5368,7 @@ async fn subscribe_request_rejects_a_secure_call() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -5316,6 +5382,7 @@ async fn subscribe_request_rejects_a_secure_call() {
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_sdp(addr_b, &b_key),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -5432,6 +5499,7 @@ async fn offer_attaches_leg_a_to_a_websocket_server_end_to_end() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -5451,6 +5519,7 @@ async fn offer_attaches_leg_a_to_a_websocket_server_end_to_end() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -6319,6 +6388,7 @@ async fn offer_refuses_ws_takeover_on_an_sdes_srtp_offerer() {
                     ws_uri: Some(ws_uri),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -6355,6 +6425,7 @@ async fn offer_refuses_ws_takeover_on_a_dtls_srtp_offerer() {
                     ws_uri: Some(ws_uri),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -6735,6 +6806,7 @@ async fn a_secure_offerers_key_is_never_forwarded_to_the_callee() {
                 from_tag: "tag-a".into(),
                 sdp: sdes_offerer_sdp(addr_a, &caller_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -6757,6 +6829,7 @@ async fn a_secure_offerers_key_is_never_forwarded_to_the_callee() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -6807,6 +6880,7 @@ async fn a_secure_caller_reaches_a_plain_callee_through_the_bridge() {
                 from_tag: "tag-a".into(),
                 sdp: sdes_offerer_sdp(addr_a, &caller_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -6822,6 +6896,7 @@ async fn a_secure_caller_reaches_a_plain_callee_through_the_bridge() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -6912,6 +6987,7 @@ async fn two_secure_parties_are_bridged_under_their_own_keys() {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -6932,6 +7008,7 @@ async fn two_secure_parties_are_bridged_under_their_own_keys() {
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_sdp(addr_b, &callee_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -7038,6 +7115,7 @@ async fn two_secure_parties_are_transcoded_when_the_call_needs_the_decoded_audio
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -7059,6 +7137,7 @@ async fn two_secure_parties_are_transcoded_when_the_call_needs_the_decoded_audio
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_codec(addr_b, 8, "PCMA", &callee_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -7170,6 +7249,7 @@ async fn a_secure_transcode_pair_refuses_a_checkpoint_like_the_bridge_does() {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -7182,6 +7262,7 @@ async fn a_secure_transcode_pair_refuses_a_checkpoint_like_the_bridge_does() {
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_codec(addr_b, 8, "PCMA", &callee_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -7238,6 +7319,7 @@ async fn a_transcrypt_call_refuses_a_checkpoint_rather_than_replicating_half_of_
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -7250,6 +7332,7 @@ async fn a_transcrypt_call_refuses_a_checkpoint_rather_than_replicating_half_of_
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_sdp(addr_b, &callee_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -7303,6 +7386,7 @@ async fn a_secure_offerer_is_refused_where_the_bridge_cannot_carry_it() {
                     transport_protocol: Some("UDP/TLS/RTP/SAVPF".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -7331,6 +7415,7 @@ async fn a_secure_offerer_is_refused_where_the_bridge_cannot_carry_it() {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -7346,6 +7431,7 @@ async fn a_secure_offerer_is_refused_where_the_bridge_cannot_carry_it() {
                     record_call: true,
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -7379,6 +7465,7 @@ async fn a_secure_offerer_call_refuses_a_checkpoint_instead_of_failing_at_failov
                 from_tag: "tag-a".into(),
                 sdp: sdes_offerer_sdp(addr_a, &caller_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -7391,6 +7478,7 @@ async fn a_secure_offerer_call_refuses_a_checkpoint_instead_of_failing_at_failov
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -7460,6 +7548,7 @@ async fn a_recorded_plaintext_call_writes_its_wav_on_teardown() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -7476,6 +7565,7 @@ async fn a_recorded_plaintext_call_writes_its_wav_on_teardown() {
                     record_path: Some(directory.to_string_lossy().into_owned()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -7562,6 +7652,7 @@ async fn recording_a_secure_call_on_a_shared_codec_actually_writes_the_audio() {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -7586,6 +7677,7 @@ async fn recording_a_secure_call_on_a_shared_codec_actually_writes_the_audio() {
                     record_path: Some(directory.to_string_lossy().into_owned()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -7665,6 +7757,7 @@ async fn a_secure_offer_with_no_usable_key_is_refused_not_bridged_in_the_clear()
                 from_tag: "tag-a".into(),
                 sdp: savp_without_crypto,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -8851,6 +8944,7 @@ async fn offer_attaches_leg_a_to_a_secure_websocket_server_over_wss() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -8936,6 +9030,7 @@ async fn play_dtmf_emits_telephone_events_on_a_media_call() {
                 from_tag: "tag-a".into(),
                 sdp: offer_sdp,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -8948,6 +9043,7 @@ async fn play_dtmf_emits_telephone_events_on_a_media_call() {
                 to_tag: "tag-b".into(),
                 sdp: answer_sdp,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9028,6 +9124,7 @@ async fn play_dtmf_plays_every_digit_of_a_multi_digit_code() {
                 from_tag: "tag-a".into(),
                 sdp: offer_sdp,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9040,6 +9137,7 @@ async fn play_dtmf_plays_every_digit_of_a_multi_digit_code() {
                 to_tag: "tag-b".into(),
                 sdp: answer_sdp,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9114,6 +9212,7 @@ async fn play_dtmf_rejects_an_unsupported_digit_instead_of_truncating() {
                 from_tag: "tag-a".into(),
                 sdp: offer_sdp,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9126,6 +9225,7 @@ async fn play_dtmf_rejects_an_unsupported_digit_instead_of_truncating() {
                 to_tag: "tag-b".into(),
                 sdp: answer_sdp,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9182,6 +9282,7 @@ async fn play_dtmf_toward_a_leg_with_no_telephone_event_is_an_error_not_a_silent
                 from_tag: "tag-a".into(),
                 sdp: offer_sdp,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9194,6 +9295,7 @@ async fn play_dtmf_toward_a_leg_with_no_telephone_event_is_an_error_not_a_silent
                 to_tag: "tag-b".into(),
                 sdp: answer_sdp,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9240,6 +9342,7 @@ async fn echo_rejects_a_mismatched_to_tag() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9252,6 +9355,7 @@ async fn echo_rejects_a_mismatched_to_tag() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9312,6 +9416,7 @@ async fn offer_replace_unsupported_token_still_succeeds_without_rewriting_origin
                 from_tag: "a".into(),
                 sdp: offer_sdp,
                 profile,
+                association: None,
             },
         )
         .await;
@@ -9337,6 +9442,7 @@ async fn silence_on_a_passthrough_call_is_rejected() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9349,6 +9455,7 @@ async fn silence_on_a_passthrough_call_is_rejected() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9402,6 +9509,7 @@ async fn fax_pinned_call(
                 from_tag: "tag-a".into(),
                 sdp: sdp_one_g711(near.0, near.1),
                 profile: profile(),
+                association: None,
             },
         )
         .await;
@@ -9414,6 +9522,7 @@ async fn fax_pinned_call(
                 to_tag: "tag-b".into(),
                 sdp: sdp_one_g711(far.0, far.1),
                 profile: profile(),
+                association: None,
             },
         )
         .await
@@ -9469,6 +9578,7 @@ async fn a_fax_pinned_call_refuses_an_answer_that_would_transcode() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_one_g711(addr_a, 0),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9481,6 +9591,7 @@ async fn a_fax_pinned_call_refuses_an_answer_that_would_transcode() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_one_g711(addr_b, 8),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9517,6 +9628,7 @@ async fn a_fax_pinned_call_refuses_every_verb_that_would_decode_it() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_one_g711(addr_c, 0),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9529,6 +9641,7 @@ async fn a_fax_pinned_call_refuses_every_verb_that_would_decode_it() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_one_g711(addr_d, 0),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9691,6 +9804,7 @@ async fn a_fax_pinned_offer_that_also_asks_for_decoded_audio_is_refused() {
                     noise_suppression: true,
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -9718,6 +9832,7 @@ async fn offer_answer_relays_rtp_then_query_and_delete() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9734,6 +9849,7 @@ async fn offer_answer_relays_rtp_then_query_and_delete() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9830,6 +9946,7 @@ async fn offer_answer_honours_direction_bind_and_advertised_ips() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: profile.clone(),
+                association: None,
             },
         )
         .await;
@@ -9852,6 +9969,7 @@ async fn offer_answer_honours_direction_bind_and_advertised_ips() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -9906,6 +10024,7 @@ async fn offer_answer_advertises_the_public_ip_while_binding_private() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9929,6 +10048,7 @@ async fn offer_answer_advertises_the_public_ip_while_binding_private() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -9978,6 +10098,7 @@ async fn advertise_ip_v4_does_not_land_on_a_v6_leg() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -10011,6 +10132,7 @@ async fn offer_answer_relays_rtp_over_ipv6_loopback() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -10031,6 +10153,7 @@ async fn offer_answer_relays_rtp_over_ipv6_loopback() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -10096,6 +10219,7 @@ async fn companion_rtcp_relays_on_separate_ports() {
                 from_tag: "a".into(),
                 sdp: offer_sdp,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -10120,6 +10244,7 @@ async fn companion_rtcp_relays_on_separate_ports() {
                 to_tag: "b".into(),
                 sdp: answer_sdp,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -10162,6 +10287,7 @@ async fn rtcp_mux_relays_both_on_one_port() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -10181,6 +10307,7 @@ async fn rtcp_mux_relays_both_on_one_port() {
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -10221,6 +10348,7 @@ async fn rtcp_mux_offer_directive_forces_mux_and_allocates_one_far_port() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, false), // A did NOT offer mux
                 profile: mux_profile("offer"),
+                association: None,
             },
         )
         .await;
@@ -10256,6 +10384,7 @@ async fn rtcp_mux_demux_directive_keeps_near_muxed_but_splits_the_far_side() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, true), // A offered mux
                 profile: mux_profile("demux"),
+                association: None,
             },
         )
         .await;
@@ -10281,6 +10410,7 @@ async fn rtcp_mux_demux_directive_keeps_near_muxed_but_splits_the_far_side() {
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, false), // B answers non-muxed on its own two ports
                 profile: mux_profile("demux"),
+                association: None,
             },
         )
         .await;
@@ -10303,6 +10433,7 @@ async fn rtcp_mux_reject_directive_forces_two_ports_both_sides() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, true), // A offered mux
                 profile: mux_profile("reject"),
+                association: None,
             },
         )
         .await;
@@ -10325,6 +10456,7 @@ async fn rtcp_mux_reject_directive_forces_two_ports_both_sides() {
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: mux_profile("reject"),
+                association: None,
             },
         )
         .await;
@@ -10350,6 +10482,7 @@ async fn answer_and_delete_unknown_call_error() {
                 to_tag: "b".into(),
                 sdp: "v=0\r\nc=IN IP4 192.0.2.1\r\nm=audio 5000 RTP/AVP 0\r\n".into(),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -10404,6 +10537,7 @@ async fn subscribe_request_on_a_passthrough_call_promotes_and_offers() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -10416,6 +10550,7 @@ async fn subscribe_request_on_a_passthrough_call_promotes_and_offers() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -10516,6 +10651,7 @@ async fn start_recording_promotes_a_relay_and_captures_both_legs_to_pcap() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -10529,6 +10665,7 @@ async fn start_recording_promotes_a_relay_and_captures_both_legs_to_pcap() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -10658,6 +10795,7 @@ async fn start_recording_rejects_a_secure_call_and_unknown_call() {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -10671,6 +10809,7 @@ async fn start_recording_rejects_a_secure_call_and_unknown_call() {
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_sdp(addr_b, &b_key),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -10747,6 +10886,7 @@ async fn plain_relay_engine(
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -10759,6 +10899,7 @@ async fn plain_relay_engine(
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -10836,6 +10977,7 @@ async fn echo_promotes_a_passthrough_reflects_audio_then_disable_demotes() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -10849,6 +10991,7 @@ async fn echo_promotes_a_passthrough_reflects_audio_then_disable_demotes() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -10970,6 +11113,7 @@ async fn echo_promotes_an_offer_only_call_reflects_audio_then_disable_tears_down
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -11081,6 +11225,7 @@ async fn an_echo_promotion_sends_no_comfort_noise_before_the_echo_engages() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -11141,6 +11286,7 @@ async fn play_media_promotes_an_offer_only_call_and_plays_the_prompt() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -11687,6 +11833,7 @@ async fn a_pcap_recording_is_unchanged_by_the_wav_form() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -11699,6 +11846,7 @@ async fn a_pcap_recording_is_unchanged_by_the_wav_form() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -11766,6 +11914,7 @@ async fn an_endless_hold_bed_accepts_with_no_duration_and_keeps_playing_until_st
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -11881,6 +12030,7 @@ async fn a_duration_cap_still_bounds_an_endless_prompt() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -11942,6 +12092,7 @@ async fn a_prompt_played_to_many_callers_is_decoded_once() {
                     from_tag: "tag-a".into(),
                     sdp: sdp_for(addr, true),
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await;
@@ -12009,6 +12160,7 @@ async fn a_mu_law_prompt_plays_end_to_end() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -12063,6 +12215,7 @@ async fn re_recording_a_prompt_is_picked_up_without_restarting_the_engine() {
                         from_tag: "tag-a".into(),
                         sdp: sdp_for(addr, true),
                         profile: Default::default(),
+                        association: None,
                     },
                 )
                 .await;
@@ -12140,6 +12293,7 @@ async fn overlay_tone_playback_runs_end_to_end_through_the_control_plane() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -12333,6 +12487,7 @@ async fn play_media_from_a_url_rejects_a_bad_scheme_before_it_accepts() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -12408,6 +12563,7 @@ async fn play_media_from_a_url_that_never_answers_ends_with_play_finished_error(
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -12514,6 +12670,7 @@ async fn stopping_a_url_playback_before_its_fetch_lands_cancels_it() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -12591,6 +12748,7 @@ async fn play_media_rejects_a_malformed_tone_spec() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -12670,6 +12828,7 @@ async fn echo_single_leg_active_call_survives_timeout_but_silent_is_reaped() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -12755,6 +12914,7 @@ async fn echo_on_an_offer_only_call_with_no_codec_errors() {
                 from_tag: "tag-a".into(),
                 sdp,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -12799,6 +12959,7 @@ async fn echo_on_a_transcoding_call_works_and_does_not_demote_it() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_single_codec(addr_a, 0, "PCMU"), // PCMU primary
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -12811,6 +12972,7 @@ async fn echo_on_a_transcoding_call_works_and_does_not_demote_it() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_with_conn(addr_b.ip(), addr_b.port(), 8, "PCMA"), // PCMA ⇒ transcode
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -12976,6 +13138,7 @@ async fn block_dtmf_rejects_a_secure_call_and_unknown_call() {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -12989,6 +13152,7 @@ async fn block_dtmf_rejects_a_secure_call_and_unknown_call() {
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_sdp(addr_b, &b_key),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -13137,6 +13301,7 @@ async fn offer_far_sdp(sdp: &str, profile: ProfileFlags) -> String {
                 from_tag: "tag-a".into(),
                 sdp: sdp.to_string(),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -13358,6 +13523,7 @@ async fn dtls_srtp_offer_answer_bridges_media_end_to_end() {
                     transport_protocol: Some("UDP/TLS/RTP/SAVPF".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -13396,6 +13562,7 @@ async fn dtls_srtp_offer_answer_bridges_media_end_to_end() {
                 to_tag: "tag-b".into(),
                 sdp: answer_sdp,
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -13488,6 +13655,7 @@ async fn a_dtls_far_legs_srtcp_reaches_a_non_muxed_caller_on_its_rtcp_port() {
                     transport_protocol: Some("UDP/TLS/RTP/SAVPF".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -13508,6 +13676,7 @@ async fn a_dtls_far_legs_srtcp_reaches_a_non_muxed_caller_on_its_rtcp_port() {
                 to_tag: "tag-b".into(),
                 sdp: dtls_answer_sdp(addr_b, 0, "PCMU", &peer_cert, sdp::Setup::Active),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -13713,6 +13882,7 @@ async fn a_reversed_answer_presents_the_callees_own_rtcp_mux_not_the_callers() {
                 to_tag: "a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -13887,6 +14057,7 @@ async fn a_dtls_offerer_without_a_fingerprint_is_refused_and_frees_its_ports() {
                 from_tag: "a".into(),
                 sdp: dtls_offer_with(addr_a, None, Some("actpass"), None),
                 profile: plain_far_leg(),
+                association: None,
             },
         )
         .await;
@@ -13919,6 +14090,7 @@ async fn a_dtls_offerer_that_does_not_multiplex_rtcp_is_refused_and_frees_its_po
                 from_tag: "a".into(),
                 sdp,
                 profile: plain_far_leg(),
+                association: None,
             },
         )
         .await;
@@ -13951,6 +14123,7 @@ async fn a_dtls_offerer_toward_a_dtls_callee_is_refused() {
                     transport_protocol: Some("UDP/TLS/RTP/SAVPF".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -13993,6 +14166,7 @@ async fn a_dtls_offerer_needing_decoded_audio_is_carried_by_the_media_pipeline()
                     record_call: true,
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -14055,6 +14229,7 @@ async fn a_dtls_offerer_is_transcoded_to_a_plain_callee_on_a_different_codec() {
                 to_tag: "b".into(),
                 sdp: sdp_single_codec(addr_b, 8, "PCMA"),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -14228,6 +14403,7 @@ async fn a_dtls_offerers_answer_carries_a_tls_id_only_when_its_offer_did() {
                     to_tag: "b".into(),
                     sdp: sdp_for(addr_b, true),
                     profile: ProfileFlags::default(),
+                    association: None,
                 },
             )
             .await;
@@ -14626,6 +14802,7 @@ async fn a_reversed_answer_never_hands_the_callee_a_terminated_dtls_offerers_key
                 to_tag: "a".into(),
                 sdp: dtls_offer_with(addr_a, Some(&caller.fingerprint()), Some("passive"), None),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -14682,6 +14859,7 @@ async fn a_reversed_answer_never_hands_the_callee_a_terminated_sdes_offerers_key
                 to_tag: "a".into(),
                 sdp: sdes_offerer_sdp(addr_a, &caller_key),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -15062,6 +15240,7 @@ async fn a_reversed_answer_settles_a_dtls_offerers_role_and_fingerprint_from_tha
         to_tag: "a".into(),
         sdp,
         profile: ProfileFlags::default(),
+        association: None,
     };
     match engine
         .handle(
@@ -15272,6 +15451,7 @@ async fn a_dtls_leg_is_transcoded_to_a_plain_leg_with_a_different_codec_each_sid
                     transport_protocol: Some("UDP/TLS/RTP/SAVPF".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -15305,6 +15485,7 @@ async fn a_dtls_leg_is_transcoded_to_a_plain_leg_with_a_different_codec_each_sid
                 to_tag: "tag-b".into(),
                 sdp: answer_sdp,
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -15423,6 +15604,7 @@ async fn a_dtls_leg_can_be_ws_teed_on_the_media_path_and_on_the_bridge() {
                         transport_protocol: Some("UDP/TLS/RTP/SAVPF".into()),
                         ..Default::default()
                     },
+                    association: None,
                 },
             )
             .await;
@@ -15453,6 +15635,7 @@ async fn a_dtls_leg_can_be_ws_teed_on_the_media_path_and_on_the_bridge() {
                     to_tag: "tag-b".into(),
                     sdp: answer_sdp,
                     profile: ProfileFlags::default(),
+                    association: None,
                 },
             )
             .await;
@@ -15792,6 +15975,7 @@ async fn offer_answer_gates_out_an_off_path_rtpbleed_source() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -15806,6 +15990,7 @@ async fn offer_answer_gates_out_an_off_path_rtpbleed_source() {
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -15878,6 +16063,7 @@ async fn received_from_tightens_the_near_leg_gate_to_the_public_source() {
                 from_tag: "a".into(),
                 sdp: offer_sdp,
                 profile,
+                association: None,
             },
         )
         .await;
@@ -15890,6 +16076,7 @@ async fn received_from_tightens_the_near_leg_gate_to_the_public_source() {
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -15950,6 +16137,7 @@ async fn received_from_also_aims_the_relay_at_the_public_source_before_the_latch
                     received_from: Some(addr_a.ip()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -15965,6 +16153,7 @@ async fn received_from_also_aims_the_relay_at_the_public_source_before_the_latch
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16010,6 +16199,7 @@ async fn received_from_never_installs_the_private_address_as_a_destination() {
                     received_from: Some(addr_a.ip()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -16023,6 +16213,7 @@ async fn received_from_never_installs_the_private_address_as_a_destination() {
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16099,6 +16290,7 @@ async fn received_from_tightens_the_transcode_media_gate() {
                 from_tag: "a".into(),
                 sdp: offer_sdp,
                 profile,
+                association: None,
             },
         )
         .await;
@@ -16112,6 +16304,7 @@ async fn received_from_tightens_the_transcode_media_gate() {
                 to_tag: "b".into(),
                 sdp: sdp_single_codec(addr_b, 8, "PCMA"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16155,6 +16348,7 @@ async fn offer_fails_cleanly_when_port_pool_exhausted_and_frees_on_delete() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16171,6 +16365,7 @@ async fn offer_fails_cleanly_when_port_pool_exhausted_and_frees_on_delete() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16199,6 +16394,7 @@ async fn offer_fails_cleanly_when_port_pool_exhausted_and_frees_on_delete() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16223,6 +16419,7 @@ async fn a_call_is_private_to_its_creating_client() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16290,6 +16487,7 @@ async fn per_client_call_quota_is_enforced_and_freed_on_delete() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16303,6 +16501,7 @@ async fn per_client_call_quota_is_enforced_and_freed_on_delete() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16331,6 +16530,7 @@ async fn per_client_call_quota_is_enforced_and_freed_on_delete() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16371,6 +16571,7 @@ async fn list_enumerates_the_callers_calls() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16389,6 +16590,7 @@ async fn list_enumerates_the_callers_calls() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16414,6 +16616,7 @@ async fn list_is_scoped_to_the_owning_client() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16453,6 +16656,7 @@ async fn statistics_reports_global_counters_and_live_sessions() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16498,6 +16702,7 @@ async fn idle_calls_are_reaped_and_active_ones_survive() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16511,6 +16716,7 @@ async fn idle_calls_are_reaped_and_active_ones_survive() {
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16563,6 +16769,7 @@ async fn held_call(
                 from_tag: "tag-a".into(),
                 sdp: sdp_with_direction(addr_a, offer_direction),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16575,6 +16782,7 @@ async fn held_call(
                 to_tag: "tag-b".into(),
                 sdp: sdp_with_direction(addr_b, answer_direction),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16725,6 +16933,7 @@ async fn taking_a_call_off_hold_re_arms_the_dead_path_timer() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16876,6 +17085,7 @@ async fn a_call_that_is_still_ringing_is_not_reaped_as_a_dead_path() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -16968,6 +17178,7 @@ async fn a_zero_setup_ceiling_never_ages_out_an_unanswered_call() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -17078,6 +17289,7 @@ async fn reaping_pushes_a_media_timeout_event_to_the_owner() {
                 from_tag: "ft".into(),
                 sdp: sdp_for(addr, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -17146,6 +17358,7 @@ async fn ice_offer_advertises_lite_and_the_endpoint_answers_checks() {
                 from_tag: "a".into(),
                 sdp: offer_sdp,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -17169,6 +17382,7 @@ async fn ice_offer_advertises_lite_and_the_endpoint_answers_checks() {
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -17255,6 +17469,7 @@ async fn gathering_advertises_a_server_reflexive_candidate_from_a_stun_server() 
                 from_tag: "a".into(),
                 sdp: ice_offer_from(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -17322,6 +17537,7 @@ async fn a_dead_stun_server_still_yields_a_usable_offer() {
                 from_tag: "a".into(),
                 sdp: ice_offer_from(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -17349,6 +17565,7 @@ async fn host_only_gathering_adds_no_round_trip_and_no_candidate_change() {
                 from_tag: "a".into(),
                 sdp: ice_offer_from(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -17380,6 +17597,7 @@ async fn a_muxed_leg_gathers_only_the_rtp_component() {
                 from_tag: "a".into(),
                 sdp: muxed,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -17407,6 +17625,7 @@ async fn a_non_ice_answer_clears_the_ice_gate_gathering_installed_on_the_far_leg
                 from_tag: "a".into(),
                 sdp: ice_offer_from(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -17420,6 +17639,7 @@ async fn a_non_ice_answer_clears_the_ice_gate_gathering_installed_on_the_far_leg
                 // B answers plain RTP — no ICE at all.
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -17498,6 +17718,7 @@ async fn offer_text_from_a(
                 from_tag: "a".into(),
                 sdp,
                 profile,
+                association: None,
             },
         )
         .await;
@@ -17520,6 +17741,7 @@ async fn answer_text_from_b(
                 to_tag: "b".into(),
                 sdp,
                 profile,
+                association: None,
             },
         )
         .await;
@@ -17881,6 +18103,7 @@ async fn full_ice_call(engine: &Engine<UdpLoopbackDatapath>, call_id: &str) -> E
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -17893,6 +18116,7 @@ async fn full_ice_call(engine: &Engine<UdpLoopbackDatapath>, call_id: &str) -> E
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -18058,6 +18282,7 @@ async fn a_reoffer_keeps_the_media_ports_where_a_repeated_offer_would_move_them(
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -18073,6 +18298,7 @@ async fn a_reoffer_keeps_the_media_ports_where_a_repeated_offer_would_move_them(
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -18172,6 +18398,7 @@ async fn a_reoffer_reanchors_a_plaintext_rfc4103_text_stream_to_the_engine_text_
                 from_tag: "a".into(),
                 sdp: audio_plaintext_text_sdp(addr_a_audio, addr_a_text),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -18190,6 +18417,7 @@ async fn a_reoffer_reanchors_a_plaintext_rfc4103_text_stream_to_the_engine_text_
                 to_tag: "b".into(),
                 sdp: audio_plaintext_text_sdp(addr_b_audio, addr_b_text),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -18259,6 +18487,7 @@ async fn a_reoffer_reanchors_a_secure_text_stream_re_presenting_the_same_engine_
                 from_tag: "a".into(),
                 sdp: audio_secure_text_sdp(addr_a_audio, addr_a_text, &a_text_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -18282,6 +18511,7 @@ async fn a_reoffer_reanchors_a_secure_text_stream_re_presenting_the_same_engine_
                 to_tag: "b".into(),
                 sdp: audio_secure_text_sdp(addr_b_audio, addr_b_text, &b_text_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -18359,6 +18589,7 @@ async fn an_audio_only_reoffer_carries_no_text_section() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -18371,6 +18602,7 @@ async fn an_audio_only_reoffer_carries_no_text_section() {
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -18418,6 +18650,7 @@ async fn new_peer_credentials_on_a_reoffer_restart_ice_with_fresh_local_ones() {
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -18432,6 +18665,7 @@ async fn new_peer_credentials_on_a_reoffer_restart_ice_with_fresh_local_ones() {
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -18513,6 +18747,7 @@ async fn media_keeps_flowing_on_the_old_pair_across_an_ice_restart() {
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -18525,6 +18760,7 @@ async fn media_keeps_flowing_on_the_old_pair_across_an_ice_restart() {
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -18588,6 +18824,7 @@ async fn a_reoffer_is_owner_only_and_refuses_a_codec_change() {
                 from_tag: "a".into(),
                 sdp: sdp_single_codec(addr_a, 0, "PCMU"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -18600,6 +18837,7 @@ async fn a_reoffer_is_owner_only_and_refuses_a_codec_change() {
                 to_tag: "b".into(),
                 sdp: sdp_single_codec(addr_b, 0, "PCMU"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -18670,6 +18908,7 @@ async fn offer_from_a(
                 from_tag: "a".into(),
                 sdp,
                 profile,
+                association: None,
             },
         )
         .await;
@@ -18692,6 +18931,7 @@ async fn answer_from_b(
                 to_tag: "b".into(),
                 sdp,
                 profile,
+                association: None,
             },
         )
         .await;
@@ -19099,6 +19339,7 @@ async fn a_reoffer_from_b_presents_the_near_leg_and_the_reversed_answer_the_far_
                 to_tag: "a".into(),
                 sdp: sdp_for(addr_a, false),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -19177,6 +19418,7 @@ async fn a_reoffer_from_b_on_a_transcoded_call_keeps_each_party_on_its_own_codec
                 to_tag: "a".into(),
                 sdp: sdp_single_codec(addr_a, 0, "PCMU"),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -19257,6 +19499,7 @@ async fn a_reoffer_from_b_re_presents_the_near_text_key_to_a_and_the_far_one_to_
                 to_tag: "a".into(),
                 sdp: audio_secure_text_sdp(addr_a_audio, addr_a_text, &a_text_key),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -19330,6 +19573,7 @@ async fn a_reoffer_from_b_keeps_an_sdes_far_leg_secure_or_is_refused() {
                 to_tag: "a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -19986,6 +20230,7 @@ async fn a_reversed_answer_with_no_reoffer_from_b_outstanding_is_refused_and_cha
         to_tag: "a".into(),
         sdp: sdp_for(addr_x, false),
         profile: ProfileFlags::default(),
+        association: None,
     };
     let refused = engine.handle(CLIENT, stray()).await;
     assert!(matches!(refused, CmdResult::Error { .. }), "{refused:?}");
@@ -20135,6 +20380,7 @@ async fn a_reoffer_from_b_on_a_new_public_address_moves_the_far_gate_with_it() {
                 to_tag: "a".into(),
                 sdp: sdp_single_codec(addr_a, 0, "PCMU"),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -20236,6 +20482,7 @@ async fn a_repeated_offer_replaces_the_call_without_leaking_ports_or_quota() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -20257,6 +20504,7 @@ async fn a_repeated_offer_replaces_the_call_without_leaking_ports_or_quota() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -20305,6 +20553,7 @@ async fn a_repeated_offer_replaces_the_call_without_leaking_ports_or_quota() {
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -20328,6 +20577,7 @@ async fn another_client_cannot_replace_a_call_it_does_not_own() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -20344,6 +20594,7 @@ async fn another_client_cannot_replace_a_call_it_does_not_own() {
                 from_tag: "x".into(),
                 sdp: sdp_for(addr, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -20719,6 +20970,7 @@ async fn a_rewritten_offer_is_answered_with_ice_mismatch_and_no_ice() {
                 from_tag: "a".into(),
                 sdp: mangled,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -20747,6 +20999,7 @@ async fn a_consistent_ice_offer_is_not_treated_as_a_mismatch() {
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -20779,6 +21032,7 @@ async fn ice_force_overrides_the_mismatch_heuristic() {
                     ice: Some("force".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -20805,6 +21059,7 @@ async fn a_peer_answering_ice_mismatch_disables_ice_on_that_leg() {
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -20824,6 +21079,7 @@ async fn a_peer_answering_ice_mismatch_disables_ice_on_that_leg() {
                 to_tag: "b".into(),
                 sdp: answer_sdp,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -20922,6 +21178,7 @@ async fn a_full_ice_leg_opens_its_media_path_only_after_a_pair_is_selected() {
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -20934,6 +21191,7 @@ async fn a_full_ice_leg_opens_its_media_path_only_after_a_pair_is_selected() {
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -21795,6 +22053,7 @@ async fn an_ice_offer_gathers_and_advertises_a_relayed_candidate() {
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -21826,6 +22085,7 @@ async fn a_dead_turn_server_costs_a_bounded_delay_and_a_host_only_list() {
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -21856,6 +22116,7 @@ async fn no_relayed_candidate_is_advertised_without_a_turn_server() {
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -22356,6 +22617,7 @@ async fn ice_call_with_validated_a(
                 from_tag: "a".into(),
                 sdp: offer_sdp,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -22369,6 +22631,7 @@ async fn ice_call_with_validated_a(
                 to_tag: "b".into(),
                 sdp: sdp_for(answer_addr, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -22592,6 +22855,7 @@ async fn consent_is_not_started_for_a_leg_whose_peer_never_checks() {
                 from_tag: "a".into(),
                 sdp: ice_offer_from(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -22604,6 +22868,7 @@ async fn consent_is_not_started_for_a_leg_whose_peer_never_checks() {
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -22636,6 +22901,7 @@ async fn each_ice_leg_is_probed_with_its_own_peer_credentials() {
                 from_tag: "a".into(),
                 sdp: ice_offer_from(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -22658,6 +22924,7 @@ async fn each_ice_leg_is_probed_with_its_own_peer_credentials() {
                     port = addr_b.port()
                 ),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -22730,6 +22997,7 @@ async fn subnet_source_flag_admits_a_same_24_source() {
                 from_tag: "a".into(),
                 sdp: sdp_claiming("127.0.0.2", 5000),
                 profile: profile.clone(),
+                association: None,
             },
         )
         .await;
@@ -22744,6 +23012,7 @@ async fn subnet_source_flag_admits_a_same_24_source() {
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, false),
                 profile,
+                association: None,
             },
         )
         .await;
@@ -22792,6 +23061,7 @@ async fn relayed_rtcp_is_exported_to_the_hep_collector() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -22805,6 +23075,7 @@ async fn relayed_rtcp_is_exported_to_the_hep_collector() {
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -22865,6 +23136,7 @@ async fn relayed_rtcp_reception_report_emits_call_quality_on_the_control_channel
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -22877,6 +23149,7 @@ async fn relayed_rtcp_reception_report_emits_call_quality_on_the_control_channel
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -22957,6 +23230,7 @@ async fn offer_answer_aec(
                 from_tag: "a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: profile(),
+                association: None,
             },
         )
         .await;
@@ -22969,6 +23243,7 @@ async fn offer_answer_aec(
                 to_tag: "b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: profile(),
+                association: None,
             },
         )
         .await;
@@ -23123,6 +23398,7 @@ async fn single_leg_cdr_collapses_even_when_no_media_ever_flowed() {
                 from_tag: "caller".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -23283,6 +23559,7 @@ async fn answer_is_refused_on_a_locally_answered_call() {
                 to_tag: "callee".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -23834,6 +24111,7 @@ async fn two_party_relay(
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -23849,6 +24127,7 @@ async fn two_party_relay(
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 0, "PCMU"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -24215,6 +24494,7 @@ async fn attaching_a_ws_tee_to_a_websocket_takeover_call_is_rejected() {
                     ws_uri: Some(format!("ws://{ws_addr}/stream")),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -24354,6 +24634,7 @@ async fn an_answer_on_a_ws_takeover_call_does_not_wire_the_relay_to_leg_b() {
                     ws_uri: Some(format!("ws://{ws_addr}/stream")),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -24366,6 +24647,7 @@ async fn an_answer_on_a_ws_takeover_call_does_not_wire_the_relay_to_leg_b() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 0, "PCMU"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -24524,6 +24806,7 @@ async fn the_ws_tee_profile_flag_attaches_at_answer_time() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -24540,6 +24823,7 @@ async fn the_ws_tee_profile_flag_attaches_at_answer_time() {
                     ws_tee_direction: Some(WsTeeDirection::Caller),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -24610,6 +24894,7 @@ async fn a_ws_tee_on_the_answer_decodes_a_secure_callee_instead_of_bridging_it()
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -24629,6 +24914,7 @@ async fn a_ws_tee_on_the_answer_decodes_a_secure_callee_instead_of_bridging_it()
                     ws_tee_direction: Some(WsTeeDirection::Callee),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -24693,6 +24979,7 @@ async fn a_ws_tee_on_the_answer_decodes_two_secure_parties_instead_of_transcrypt
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -24709,6 +24996,7 @@ async fn a_ws_tee_on_the_answer_decodes_two_secure_parties_instead_of_transcrypt
                     ws_tee_direction: Some(WsTeeDirection::Caller),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -24898,6 +25186,7 @@ async fn the_ws_tee_sample_rate_profile_flag_is_honoured_at_answer_time() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -24915,6 +25204,7 @@ async fn the_ws_tee_sample_rate_profile_flag_is_honoured_at_answer_time() {
                     ws_tee_sample_rate: Some(16_000),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -24958,6 +25248,7 @@ async fn an_unserviceable_tee_wire_rate_in_the_profile_fails_the_answer() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -24974,6 +25265,7 @@ async fn an_unserviceable_tee_wire_rate_in_the_profile_fails_the_answer() {
                     ws_tee_sample_rate: Some(44_100),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -25055,6 +25347,7 @@ async fn a_ws_takeover_bridge_streams_at_the_requested_wire_rate_in_both_directi
                     ws_sample_rate: Some(16_000),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -25070,6 +25363,7 @@ async fn a_ws_takeover_bridge_streams_at_the_requested_wire_rate_in_both_directi
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -25235,6 +25529,7 @@ async fn a_ws_takeover_leg_reaches_the_turn_endpoint_within_the_configured_hango
                     ws_vad_hangover_ms: Some(HANGOVER_MS),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -25250,6 +25545,7 @@ async fn a_ws_takeover_leg_reaches_the_turn_endpoint_within_the_configured_hango
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -25374,6 +25670,7 @@ async fn an_unserviceable_ws_bridge_wire_rate_fails_the_offer_without_a_half_bui
                     ws_sample_rate: Some(44_100),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -25412,6 +25709,7 @@ async fn an_out_of_range_echo_delay_search_window_fails_the_offer() {
                     echo_delay_search_ms: Some(5_000),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -25445,6 +25743,7 @@ async fn an_out_of_range_echo_delay_search_window_fails_the_offer() {
                     echo_delay_search_ms: Some(512),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -26131,6 +26430,7 @@ async fn detaching_a_negotiated_takeover_on_a_two_leg_call_is_still_refused() {
                     ws_uri: Some(ws_uri),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -26144,6 +26444,7 @@ async fn detaching_a_negotiated_takeover_on_a_two_leg_call_is_still_refused() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 0, "PCMU"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -26217,6 +26518,7 @@ async fn attaching_a_ws_bridge_is_refused_where_the_media_path_could_not_be_give
                 from_tag: "tag-a".into(),
                 sdp: sdp_single_codec(addr_a, 0, "PCMU"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -26229,6 +26531,7 @@ async fn attaching_a_ws_bridge_is_refused_where_the_media_path_could_not_be_give
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 8, "PCMA"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -26262,6 +26565,7 @@ async fn attaching_a_ws_bridge_is_refused_where_the_media_path_could_not_be_give
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -26296,6 +26600,7 @@ async fn attaching_a_ws_bridge_is_refused_where_the_media_path_could_not_be_give
                 from_tag: "tag-a".into(),
                 sdp: sdes_offerer_sdp(addr_a, &peer_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -26720,6 +27025,7 @@ async fn a_controller_identity_resolves_to_the_same_client_across_connections() 
                 from_tag: "a".into(),
                 sdp: sdp_for(addr, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -26753,6 +27059,7 @@ async fn a_reconnecting_controller_still_owns_its_calls_and_a_stranger_does_not(
                 from_tag: "a".into(),
                 sdp: sdp_for(addr, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -26835,6 +27142,7 @@ async fn a_call_summary_that_predates_a_reconnect_reaches_the_new_connection() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -26947,6 +27255,7 @@ async fn events_emitted_while_no_connection_is_attached_arrive_on_the_reconnect(
                 from_tag: "a".into(),
                 sdp: sdp_for(addr, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -26995,6 +27304,7 @@ async fn a_controller_identity_is_reaped_once_nothing_depends_on_it() {
                 from_tag: "a".into(),
                 sdp: sdp_for(addr, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -27071,6 +27381,7 @@ async fn a_controller_identity_claim_is_range_checked_and_refused_over_live_call
                 from_tag: "a".into(),
                 sdp: sdp_for(addr, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -27155,6 +27466,7 @@ async fn an_sdes_callers_answer_names_the_offer_line_the_engine_accepted() {
                 from_tag: "tag-a".into(),
                 sdp: lead_with_unkeyable_crypto(&sdes_offerer_sdp(addr_a, &caller_key)),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -27167,6 +27479,7 @@ async fn an_sdes_callers_answer_names_the_offer_line_the_engine_accepted() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -27215,6 +27528,7 @@ async fn an_sdes_callers_secure_text_answer_names_the_offer_line_the_engine_acce
                     &a_text_key,
                 )),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -27228,6 +27542,7 @@ async fn an_sdes_callers_secure_text_answer_names_the_offer_line_the_engine_acce
                 to_tag: "b".into(),
                 sdp: audio_secure_text_sdp(addr_b_audio, addr_b_text, &b_text_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -27350,6 +27665,7 @@ async fn a_desk_phone_offering_sdes_without_rtcp_mux_is_heard_by_a_plain_callee(
                 from_tag: "tag-a".into(),
                 sdp: desk_phone_sdes_offer_sdp(addr_a, &caller_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -27365,6 +27681,7 @@ async fn a_desk_phone_offering_sdes_without_rtcp_mux_is_heard_by_a_plain_callee(
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec_nomux(addr_b, 8, "PCMA"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -27466,6 +27783,7 @@ async fn a_secure_caller_is_transcoded_toward_a_plain_callee() {
                 from_tag: "tag-a".into(),
                 sdp: sdes_offerer_sdp(addr_a, &caller_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -27479,6 +27797,7 @@ async fn a_secure_caller_is_transcoded_toward_a_plain_callee() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 8, "PCMA"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -27577,6 +27896,7 @@ async fn a_ws_tee_on_the_answer_decodes_a_secure_caller() {
                 from_tag: "tag-a".into(),
                 sdp: sdes_offerer_sdp(addr_a, &caller_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -27593,6 +27913,7 @@ async fn a_ws_tee_on_the_answer_decodes_a_secure_caller() {
                     ws_tee_direction: Some(WsTeeDirection::Caller),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -27642,6 +27963,7 @@ async fn two_secure_parties_on_different_codecs_are_each_shown_their_own() {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -27654,6 +27976,7 @@ async fn two_secure_parties_on_different_codecs_are_each_shown_their_own() {
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_codec(addr_b, 8, "PCMA", &callee_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -27705,6 +28028,7 @@ async fn a_ws_tee_attached_mid_call_hears_a_bridged_secure_leg() {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -27720,6 +28044,7 @@ async fn a_ws_tee_attached_mid_call_hears_a_bridged_secure_leg() {
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_sdp(addr_b, &callee_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -27817,6 +28142,7 @@ async fn a_ws_tee_attached_mid_call_hears_both_parties_of_a_transcrypt() {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -27832,6 +28158,7 @@ async fn a_ws_tee_attached_mid_call_hears_both_parties_of_a_transcrypt() {
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_sdp(addr_b, &callee_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -27968,6 +28295,7 @@ async fn transcrypt_bridge_call(
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -27983,6 +28311,7 @@ async fn transcrypt_bridge_call(
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_sdp(addr_b, callee_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -28202,6 +28531,7 @@ async fn a_tee_and_a_recording_share_a_bridged_leg_and_detach_independently() {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -28217,6 +28547,7 @@ async fn a_tee_and_a_recording_share_a_bridged_leg_and_detach_independently() {
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_sdp(addr_b, &callee_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -28399,6 +28730,7 @@ async fn plain_two_party_call(
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -28414,6 +28746,7 @@ async fn plain_two_party_call(
                 to_tag: "tag-b".into(),
                 sdp: sdp_for(addr_b, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -28659,6 +28992,7 @@ async fn a_tee_re_attached_to_a_bridged_call_streams_to_the_new_server() {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -28674,6 +29008,7 @@ async fn a_tee_re_attached_to_a_bridged_call_streams_to_the_new_server() {
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_sdp(addr_b, &callee_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -28864,6 +29199,7 @@ async fn each_legs_rtcp_is_exported_under_its_own_sip_call_id() {
                     sip_call_id: Some("7f3e0a1c-a-leg".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -28880,6 +29216,7 @@ async fn each_legs_rtcp_is_exported_under_its_own_sip_call_id() {
                     sip_call_id: Some("91c2b4d0-b-leg".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -28934,6 +29271,7 @@ async fn a_bridged_legs_srtcp_is_exported_decrypted() {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -28952,6 +29290,7 @@ async fn a_bridged_legs_srtcp_is_exported_decrypted() {
                     sip_call_id: Some("91c2b4d0-b-leg".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -29022,6 +29361,7 @@ async fn a_sip_call_id_that_cannot_be_one_is_refused() {
                         sip_call_id: Some(bad.into()),
                         ..Default::default()
                     },
+                    association: None,
                 },
             )
             .await;
@@ -29042,6 +29382,7 @@ async fn a_sip_call_id_that_cannot_be_one_is_refused() {
                     sip_call_id: Some(too_long),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -30006,6 +30347,7 @@ async fn each_leg_reports_its_first_packet_once() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -30019,6 +30361,7 @@ async fn each_leg_reports_its_first_packet_once() {
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 0, "PCMU"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -30555,6 +30898,7 @@ async fn an_srtp_answer_to_a_leg_that_was_offered_plain_rtp_is_refused() {
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -30572,6 +30916,7 @@ async fn an_srtp_answer_to_a_leg_that_was_offered_plain_rtp_is_refused() {
         to_tag: "tag-b".into(),
         sdp,
         profile: Default::default(),
+        association: None,
     };
     let refused = engine
         .handle(CLIENT, answer(savp_answer_sdp(addr_b, &callee_key)))
@@ -30669,6 +31014,7 @@ async fn an_anchored_caller_bridged_to_an_srtp_phone_hears_it() {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -30704,6 +31050,7 @@ async fn an_anchored_caller_bridged_to_an_srtp_phone_hears_it() {
                     received_from: Some(addr_b.ip()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -30971,6 +31318,7 @@ async fn a_relayed_offer_still_carries_an_active_video_stream_through() {
                 from_tag: "tag-a".into(),
                 sdp: audio_offer_with_sections(addr, &[ACTIVE_VIDEO_SECTION]),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -31020,6 +31368,7 @@ async fn a_relayed_answer_and_reoffer_keep_every_media_line_they_were_given() {
                 from_tag: "a".into(),
                 sdp: audio_offer_with_sections(addr_a, &[ACTIVE_VIDEO_SECTION]),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -31032,6 +31381,7 @@ async fn a_relayed_answer_and_reoffer_keep_every_media_line_they_were_given() {
                 to_tag: "b".into(),
                 sdp: audio_offer_with_sections(addr_b, &[video_from_b]),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -31155,6 +31505,7 @@ async fn renegotiate(
                 to_tag: "tag-b".into(),
                 sdp: answer,
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -31530,6 +31881,7 @@ async fn a_ws_tee_on_a_secure_bridge_keeps_hearing_the_callee_after_a_renegotiat
                 from_tag: "tag-a".into(),
                 sdp: sdp_for(addr_a, true),
                 profile: savp(),
+                association: None,
             },
         )
         .await;
@@ -31545,6 +31897,7 @@ async fn a_ws_tee_on_a_secure_bridge_keeps_hearing_the_callee_after_a_renegotiat
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_sdp(addr_b, &callee_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -31587,6 +31940,7 @@ async fn a_ws_tee_on_a_secure_bridge_keeps_hearing_the_callee_after_a_renegotiat
                 to_tag: "tag-b".into(),
                 sdp: savp_answer_sdp(addr_b, &callee_key),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;

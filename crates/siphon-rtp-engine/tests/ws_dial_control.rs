@@ -156,6 +156,7 @@ async fn two_party_call(control: &mut Control, call_id: &str) {
             from_tag: "tag-a".into(),
             sdp: sdp_for(phone().await),
             profile: ProfileFlags::default(),
+            association: None,
         })
         .await;
     assert!(matches!(offer, CmdResult::Ok { .. }), "{offer:?}");
@@ -166,6 +167,7 @@ async fn two_party_call(control: &mut Control, call_id: &str) {
             to_tag: "tag-b".into(),
             sdp: sdp_for(phone().await),
             profile: ProfileFlags::default(),
+            association: None,
         })
         .await;
     assert!(matches!(answer, CmdResult::Ok { .. }), "{answer:?}");
@@ -538,6 +540,7 @@ async fn a_server_that_stops_reading_changes_nothing_for_the_call_it_taps() {
             from_tag: "tag-a".into(),
             sdp: sdp_for(caller.local_addr().expect("addr")),
             profile: ProfileFlags::default(),
+            association: None,
         })
         .await;
     let answer = control
@@ -547,6 +550,7 @@ async fn a_server_that_stops_reading_changes_nothing_for_the_call_it_taps() {
             to_tag: "tag-b".into(),
             sdp: sdp_for(callee.local_addr().expect("addr")),
             profile: ProfileFlags::default(),
+            association: None,
         })
         .await;
     // The caller sends to the port the answer gave it; the callee's packets arrive from the
@@ -646,6 +650,7 @@ async fn a_dial_on_a_scoped_call_holds_its_own_scope_only() {
         from_tag: "tag-a".into(),
         sdp: sdp_for(phone().await),
         profile: ProfileFlags::default(),
+        association: None,
     };
     let answer = Command::Answer {
         call_id: "shared".into(),
@@ -653,6 +658,7 @@ async fn a_dial_on_a_scoped_call_holds_its_own_scope_only() {
         to_tag: "tag-b".into(),
         sdp: sdp_for(phone().await),
         profile: ProfileFlags::default(),
+        association: None,
     };
     for command in [offer, answer] {
         let id = control.send_scoped(Some("bgcf"), command).await;

@@ -19,6 +19,7 @@
 mod admin;
 mod answer;
 mod answer_local;
+mod association;
 mod call_video;
 mod call_video_dtls;
 mod call_video_inject;
@@ -318,41 +319,13 @@ struct Leg {
     /// This leg's anchored video stream (`video_relay: anchor`): its endpoints and the addresses
     /// its party signalled. `None` when the call carries no anchored video.
     video: Option<call_video::VideoLeg>,
+    /// The leg's audio rides the transport of another call, a data-only one whose ICE session and
+    /// DTLS association it borrows ([`association`]): `rtp` is that call's endpoint, which this leg
+    /// neither binds nor frees, as a bundled [`call_video::VideoLeg`] owns none of its audio's.
+    borrowed: bool,
 }
 
 impl Leg {
-    /// The **audio** datapath endpoints this leg owns (RTP + companion RTCP). Feeds the per-leg CDR
-    /// counters and the HA endpoint-role map, which are audio-only in PR 1 — the text stream's counters
-    /// and HA restore are deliberately not folded in here (see [`Leg::all_endpoint_ids`]).
-    fn endpoint_ids(&self) -> impl Iterator<Item = EndpointId> {
-        std::iter::once(self.rtp.id).chain(self.rtcp.map(|endpoint| endpoint.id))
-    }
-
-    /// Every datapath endpoint this leg owns, including the RFC 4103 text stream — for teardown, the
-    /// media-timeout sweep, and the call-id index, so text ports are freed and text activity keeps the
-    /// call alive. Kept separate from [`Leg::endpoint_ids`] so text is not counted into the audio CDR.
-    fn all_endpoint_ids(&self) -> impl Iterator<Item = EndpointId> + '_ {
-        self.endpoint_ids()
-            .chain(self.text.map(|endpoint| endpoint.id))
-            .chain(self.image.map(|endpoint| endpoint.id))
-            .chain(self.floor.map(|endpoint| endpoint.id))
-            .chain(
-                self.video
-                    .iter()
-                    .flat_map(call_video::VideoLeg::endpoint_ids),
-            )
-    }
-
-    /// The engine endpoints this leg presents in SDP: its RTP port, its RTCP port unless muxed, and
-    /// the leg's advertised address (the named interface's, which need not be the bound one).
-    fn engine_media(&self) -> EngineMedia {
-        EngineMedia {
-            rtp: self.rtp.local_addr,
-            rtcp: self.rtcp.map(|endpoint| endpoint.local_addr),
-            advertised_ip: self.advertised_ip,
-        }
-    }
-
     /// This leg's RFC 4103 text stream anchored at its own text endpoint and advertised address —
     /// SDES-secured with the engine's `crypto` when the leg keys text (RFC 4568), plain otherwise.
     /// `None` when the leg has no text endpoint.
@@ -1137,6 +1110,18 @@ pub struct Engine<D: Datapath> {
     /// The WebRTC data channel that carries the MCPTT floor of a two-party call's DTLS leg
     /// (`(call key, leg tag)`), where `send_rtcp_app` finds it. Drained with the call.
     call_floor_channels: DashMap<(String, String), floor::CallFloorChannel>,
+    /// The phone calls riding the transport of a data-only call, and the audio sections they freed
+    /// ([`association`]). Drained with the calls.
+    associations: association::Associations,
+    /// Test hook: the datapath refuses the redirect of this endpoint, so an install fails after it
+    /// registered its owners.
+    #[cfg(test)]
+    redirect_fault: std::sync::Mutex<Option<EndpointId>>,
+    /// Test hook: the next offer that reserves a session parks until released
+    /// (`reached`, `proceed`).
+    #[cfg(test)]
+    reservation_gate:
+        std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     /// The RTP endpoints whose first accepted packet has not been seen yet — what
     /// [`Engine::detect_media_started`] polls. Drained at teardown with `endpoint_calls`; the poll
     /// also drops any entry whose call is gone, as a backstop.
@@ -1416,6 +1401,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         context: &str,
     ) -> Result<(), Box<CmdResult>> {
         for endpoint in endpoints {
+            #[cfg(test)]
+            if *self
+                .redirect_fault
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                == Some(endpoint)
+            {
+                return Err(boxed_error_result(context, &"the datapath refused (test)"));
+            }
             if let Err(error) = self.datapath.install_flow(endpoint, FlowAction::Redirect) {
                 return Err(boxed_error_result(context, &error));
             }

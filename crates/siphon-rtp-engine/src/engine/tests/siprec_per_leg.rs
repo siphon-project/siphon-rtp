@@ -47,6 +47,7 @@ async fn rig() -> Rig {
                 from_tag: "tag-a".into(),
                 sdp: sdp_single_codec(addr_a, 0, "PCMU"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -62,6 +63,7 @@ async fn rig() -> Rig {
                 to_tag: "tag-b".into(),
                 sdp: sdp_single_codec(addr_b, 8, "PCMA"),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;

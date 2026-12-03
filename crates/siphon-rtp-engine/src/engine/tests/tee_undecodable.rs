@@ -43,6 +43,7 @@ pub(super) async fn relay_on(
                 from_tag: "tag-a".into(),
                 sdp: offer_media(addr_a),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -58,6 +59,7 @@ pub(super) async fn relay_on(
                 to_tag: "tag-b".into(),
                 sdp: answer_media(addr_b),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;

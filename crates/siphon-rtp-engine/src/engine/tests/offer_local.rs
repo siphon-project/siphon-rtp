@@ -64,6 +64,7 @@ async fn complete(
                 to_tag: CONTROLLER_TAG.into(),
                 sdp,
                 profile,
+                association: None,
             },
         )
         .await
@@ -270,6 +271,7 @@ async fn another_client_cannot_see_or_complete_the_offer() {
                 to_tag: CONTROLLER_TAG.into(),
                 sdp: plain_answer(addr),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -468,6 +470,7 @@ async fn a_bad_answer_is_an_error_with_a_token_and_the_call_stays_allocated() {
                 to_tag: CONTROLLER_TAG.into(),
                 sdp: plain_answer(addr),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -635,6 +638,7 @@ async fn an_answered_offer_local_call_can_grow_a_far_leg_like_an_answer_local_on
                 to_tag: "tag-far".into(),
                 sdp: plain_answer(callee_addr),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1313,6 +1317,7 @@ fn answer_command(sdp: String) -> Command {
         to_tag: CONTROLLER_TAG.into(),
         sdp,
         profile: ProfileFlags::default(),
+        association: None,
     }
 }
 
@@ -1771,6 +1776,7 @@ async fn an_offered_mux_keeps_a_fallback_port_and_accepts_an_answer_that_decline
                     to_tag: CONTROLLER_TAG.into(),
                     sdp: accepted,
                     profile: ProfileFlags::default(),
+                    association: None,
                 },
             )
             .await,
@@ -2552,6 +2558,7 @@ async fn a_failed_dial_on_the_offer_path_never_ends_a_replacement_call() {
                             ws_uri: Some(ws_uri),
                             ..Default::default()
                         },
+                        association: None,
                     },
                 )
                 .await
@@ -2567,6 +2574,7 @@ async fn a_failed_dial_on_the_offer_path_never_ends_a_replacement_call() {
                 from_tag: CALLER_TAG.into(),
                 sdp: sdp_for(caller_addr, false),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;

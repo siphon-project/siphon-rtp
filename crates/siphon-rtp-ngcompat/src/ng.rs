@@ -71,6 +71,7 @@ pub fn parse_command(request: &Value) -> Result<Command, NgError> {
             from_tag: required_str(request, "from-tag")?,
             sdp: required_str(request, "sdp")?,
             profile: parse_profile(request),
+            association: None,
         }),
         "answer" => Ok(Command::Answer {
             call_id: required_str(request, "call-id")?,
@@ -78,6 +79,7 @@ pub fn parse_command(request: &Value) -> Result<Command, NgError> {
             to_tag: required_str(request, "to-tag")?,
             sdp: required_str(request, "sdp")?,
             profile: parse_profile(request),
+            association: None,
         }),
         "delete" => Ok(Command::Delete {
             call_id: required_str(request, "call-id")?,
@@ -792,6 +794,7 @@ mod tests {
                 from_tag,
                 profile,
                 sdp,
+                ..
             } => {
                 assert_eq!(call_id, "cid-1");
                 assert_eq!(from_tag, "ftag");

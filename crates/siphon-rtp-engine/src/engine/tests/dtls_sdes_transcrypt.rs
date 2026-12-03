@@ -955,6 +955,7 @@ async fn a_dtls_caller_toward_an_sdes_callee_is_offered_and_answered_by_the_nego
                 from_tag: "a".into(),
                 sdp: caller_sdp(addr_a, &shape, &caller.fingerprint()),
                 profile: far_profile(&shape),
+                association: None,
             },
         )
         .await;
@@ -1157,6 +1158,7 @@ async fn renegotiate(
                 to_tag: "b".into(),
                 sdp: answer,
                 profile: answer_profile,
+                association: None,
             },
         )
         .await;
@@ -1333,6 +1335,7 @@ async fn the_switch_is_refused_before_anything_changes_when_the_caller_answers_t
                     noise_suppression: true,
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;

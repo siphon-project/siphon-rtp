@@ -62,6 +62,7 @@ async fn plain_call_with(
                 from_tag: format!("{call_id}-near"),
                 sdp: near_sdp(near_addr),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -77,6 +78,7 @@ async fn plain_call_with(
                 to_tag: format!("{call_id}-far"),
                 sdp: far_sdp(far_addr),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -788,6 +790,7 @@ async fn an_sdes_srtp_leg_is_seated_with_its_keys_intact() {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -804,6 +807,7 @@ async fn an_sdes_srtp_leg_is_seated_with_its_keys_intact() {
                 to_tag: "call-s-far".into(),
                 sdp: savp_answer_sdp(far_addr, &far_key),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -902,6 +906,7 @@ async fn a_dtls_srtp_leg_is_seated_with_its_association_intact() {
                     transport_protocol: Some("UDP/TLS/RTP/SAVPF".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -932,6 +937,7 @@ async fn a_dtls_srtp_leg_is_seated_with_its_association_intact() {
                     hash = peer_fingerprint.hash_function,
                 ),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1552,6 +1558,7 @@ async fn a_recording_on_a_secure_bridge_carries_over_a_seat() {
                     transport_protocol: Some("RTP/SAVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -1568,6 +1575,7 @@ async fn a_recording_on_a_secure_bridge_carries_over_a_seat() {
                 to_tag: "call-s-far".into(),
                 sdp: savp_answer_sdp(far_addr, &far_key),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1671,6 +1679,7 @@ async fn a_record_call_stream_follows_its_own_party_across_a_seat() {
                 from_tag: "call-r-near".into(),
                 sdp: sdp_for(near_addr, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1690,6 +1699,7 @@ async fn a_record_call_stream_follows_its_own_party_across_a_seat() {
                     record_path: Some(directory.path().to_string_lossy().into_owned()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;

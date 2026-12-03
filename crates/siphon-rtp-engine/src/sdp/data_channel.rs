@@ -19,7 +19,13 @@
 
 use super::{rewrite_media_line, CRLF};
 
+mod association;
 mod data_only;
+pub use association::{
+    answered_audio_section, application_section, declined_audio_section, inactive_audio_section,
+    retransport_audio, session_answer, split_session_offer, SectionKind, SessionAnswer,
+    SessionLayout, SessionOffer, SessionSection, SplitError,
+};
 pub use data_only::{
     data_only_description, is_data_only, parse_data_only, DataOnlyDescription, DataOnlyOffer,
 };

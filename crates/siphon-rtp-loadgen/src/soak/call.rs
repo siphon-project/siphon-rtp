@@ -172,6 +172,7 @@ impl Control<'_> {
                     from_tag: "tag-a".into(),
                     sdp,
                     profile,
+                    association: None,
                 },
             )
             .await?;
@@ -188,6 +189,7 @@ impl Control<'_> {
                     to_tag: "tag-b".into(),
                     sdp,
                     profile: ProfileFlags::default(),
+                    association: None,
                 },
             )
             .await?;

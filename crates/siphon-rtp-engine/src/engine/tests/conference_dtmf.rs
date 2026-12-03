@@ -73,6 +73,7 @@ async fn carrier_call(engine: &Engine<UdpLoopbackDatapath>, call_id: &str) -> Ca
                 from_tag: format!("{call_id}-near"),
                 sdp: carrier_sdp(near_addr),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -88,6 +89,7 @@ async fn carrier_call(engine: &Engine<UdpLoopbackDatapath>, call_id: &str) -> Ca
                 to_tag: format!("{call_id}-far"),
                 sdp: carrier_sdp(far_addr),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;

@@ -121,6 +121,7 @@ async fn bundled_call(call_id: &str, direction_a: &str, direction_b: &str) -> Dt
                 from_tag: "a".into(),
                 sdp: dtls_offer(a_addr, a_addr, &caller.fingerprint(), true, direction_a),
                 profile: dtls_caller_profile(),
+                association: None,
             },
         )
         .await;
@@ -137,6 +138,7 @@ async fn bundled_call(call_id: &str, direction_a: &str, direction_b: &str) -> Dt
                 to_tag: "b".into(),
                 sdp: plain_answer(b_audio_addr, b_video_addr, direction_b),
                 profile: dtls_caller_profile(),
+                association: None,
             },
         )
         .await;
@@ -413,6 +415,7 @@ async fn an_unbundled_dtls_caller_runs_a_second_association_on_the_video_endpoin
                     "sendrecv",
                 ),
                 profile: dtls_caller_profile(),
+                association: None,
             },
         )
         .await;
@@ -428,6 +431,7 @@ async fn an_unbundled_dtls_caller_runs_a_second_association_on_the_video_endpoin
                 to_tag: "b".into(),
                 sdp: plain_answer(b_audio_addr, b_video_addr, "sendrecv"),
                 profile: dtls_caller_profile(),
+                association: None,
             },
         )
         .await;
@@ -526,6 +530,7 @@ async fn a_dtls_callee_is_offered_video_on_an_association_of_its_own() {
                 from_tag: "a".into(),
                 sdp: plain_answer(a_audio_addr, a_video_addr, "sendrecv"),
                 profile: profile.clone(),
+                association: None,
             },
         )
         .await;
@@ -557,6 +562,7 @@ async fn a_dtls_callee_is_offered_video_on_an_association_of_its_own() {
                 to_tag: "b".into(),
                 sdp: answer_sdp,
                 profile,
+                association: None,
             },
         )
         .await;
@@ -630,6 +636,7 @@ async fn unbundled_dtls_video_with_ice_is_declined_with_the_reason() {
                 from_tag: "a".into(),
                 sdp: offer,
                 profile: dtls_caller_profile(),
+                association: None,
             },
         )
         .await;
@@ -659,6 +666,7 @@ async fn dtls_video_whose_audio_dtls_passes_through_is_declined_with_the_reason(
                 from_tag: "a".into(),
                 sdp: dtls_offer(a_addr, a_addr, &caller.fingerprint(), true, "sendrecv"),
                 profile: anchor(),
+                association: None,
             },
         )
         .await;
@@ -688,6 +696,7 @@ async fn a_dtls_callers_video_toward_an_sdes_callee_is_declined_while_its_audio_
                     transport_protocol: Some("RTP/SAVP".to_string()),
                     ..anchor()
                 },
+                association: None,
             },
         )
         .await;

@@ -76,6 +76,7 @@ async fn b_answers(rig: &Rig) -> sdp::MediaInfo {
                 to_tag: "tag-b".into(),
                 sdp: callee_sdp(rig),
                 profile: answer_profile(rig.shape),
+                association: None,
             },
         )
         .await;
@@ -107,6 +108,7 @@ async fn rig(shape: Shape, caller_key: &CryptoAttribute) -> Rig {
                     transport_protocol: shape.secure_callee.then(|| "RTP/SAVP".to_string()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -201,6 +203,7 @@ impl Rig {
                     to_tag: "tag-a".into(),
                     sdp: sdes_offerer_sdp(self.addr_a, key),
                     profile: answer_profile(self.shape),
+                    association: None,
                 },
             )
             .await;

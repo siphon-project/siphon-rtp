@@ -1147,6 +1147,7 @@ async fn a_rehandshake_that_also_needs_the_twin_is_refused_while_held_and_change
                     record_call: true,
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;

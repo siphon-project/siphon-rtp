@@ -1251,12 +1251,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // endpoints to `Drop` and `unblock` can restore them.
         // A held call's old actor stops here, right before its replacement is installed.
         self.carry_held_actor(call_id).await;
-        let relay_flows = match self.install_answer_pipeline(
+        let relay_flows = match self.install_answer_pipeline_on(
             pipeline,
             &wiring,
-            far_local_crypto,
-            near_local_crypto,
-            near_remote_crypto,
+            (far_local_crypto, near_local_crypto, near_remote_crypto),
             owner_events,
         ) {
             Ok(flows) => flows,

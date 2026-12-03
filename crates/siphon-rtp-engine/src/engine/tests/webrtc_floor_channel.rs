@@ -115,6 +115,9 @@ pub(super) enum Order {
     /// Drop the SCTP association and wait for the engine's INIT, as a peer does after the SDP closed
     /// the association and opened another (RFC 8841 §9.3). The DTLS association is untouched.
     ResetSctp,
+    /// Protect an RTP packet with the keys this peer's own handshake exported (RFC 5764 §4.2) and
+    /// send it to the engine.
+    Media(Vec<u8>),
 }
 
 /// The in-process browser: DTLS + SCTP + DCEP over `socket`, driven by [`Order`]s, reporting what the
@@ -123,6 +126,11 @@ pub(super) struct Browser {
     orders: flume::Sender<Order>,
     events: flume::Receiver<DataChannelEvent>,
     task: tokio::task::JoinHandle<()>,
+    /// The SRTP datagrams the engine sent, as they arrived.
+    media: flume::Receiver<Vec<u8>>,
+    /// This peer's own SRTP context, keyed from its own handshake's exporter once that completes
+    /// with `use_srtp`: independent of the engine's, which it shares no state with.
+    leg: Arc<std::sync::Mutex<Option<siphon_rtp_srtp::leg::SecureLeg>>>,
 }
 
 /// What a [`Browser`] does besides a plain DTLS-SRTP handshake.
@@ -163,7 +171,12 @@ impl Browser {
         );
         let (orders, order_queue) = flume::unbounded();
         let (event_sink, events) = flume::unbounded();
+        let (media_sink, media) = flume::unbounded();
+        let leg: Arc<std::sync::Mutex<Option<siphon_rtp_srtp::leg::SecureLeg>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let task_leg = leg.clone();
         let task = tokio::spawn(async move {
+            let leg = task_leg;
             let interval = Duration::from_millis(200);
             let mut session = if options.keyless {
                 DtlsSession::without_srtp(&certificate, role, expected, interval)
@@ -198,6 +211,11 @@ impl Browser {
                 tokio::select! {
                     received = socket.recv_from(&mut buffer) => {
                         let Ok((length, from)) = received else { return };
+                        // RFC 7983 §7: RTP or RTCP.
+                        if (128..=191).contains(&buffer[0]) {
+                            let _ = media_sink.send(buffer[..length].to_vec());
+                            continue;
+                        }
                         // RFC 7983 §7: a DTLS record.
                         if !(20..=63).contains(&buffer[0]) {
                             if let Some(stun) = &options.stun {
@@ -210,7 +228,12 @@ impl Browser {
                         };
                         for event in events {
                             match event {
-                                DtlsEvent::Keyed => host.start(Instant::now()).expect("SCTP starts"),
+                                DtlsEvent::Keyed => {
+                                    if let Some(keying) = session.keying() {
+                                        *leg.lock().expect("leg") = Some(keying.to_secure_leg());
+                                    }
+                                    host.start(Instant::now()).expect("SCTP starts");
+                                }
                                 DtlsEvent::ApplicationData(data) => {
                                     for event in host.handle_packet(Instant::now(), &data) {
                                         // A channel the engine opened becomes the one the next
@@ -253,6 +276,17 @@ impl Browser {
                             Order::Raw(datagram, to) => {
                                 socket.send_to(&datagram, to).await.expect("raw send");
                             }
+                            Order::Media(clear) => {
+                                let mut wire = Vec::new();
+                                let protected = leg
+                                    .lock()
+                                    .expect("leg")
+                                    .as_mut()
+                                    .map(|leg| leg.protect(&clear, &mut wire));
+                                if matches!(protected, Some(Ok(_))) {
+                                    socket.send_to(&wire, engine).await.expect("media send");
+                                }
+                            }
                         }
                     }
                     () = tokio::time::sleep(wait) => {
@@ -269,7 +303,58 @@ impl Browser {
             orders,
             events,
             task,
+            media,
+            leg,
         }
+    }
+
+    /// The next RTP packet the engine sent, unprotected by this peer's own context, within `window`.
+    pub(super) async fn receive_media(&self, window: Duration) -> Option<Vec<u8>> {
+        let deadline = tokio::time::Instant::now() + window;
+        while let Ok(Ok(wire)) = tokio::time::timeout_at(deadline, self.media.recv_async()).await {
+            let mut clear = Vec::new();
+            let unprotected = self
+                .leg
+                .lock()
+                .expect("leg")
+                .as_mut()
+                .map(|leg| leg.unprotect(&wire, &mut clear));
+            if matches!(unprotected, Some(Ok(siphon_rtp_srtp::leg::PacketKind::Rtp))) {
+                return Some(clear);
+            }
+        }
+        None
+    }
+
+    /// `clear` protected with this peer's own SRTP context, for a datagram the test sends from a
+    /// socket of its own (another ICE pair).
+    pub(super) fn protect_rtp(&self, clear: &[u8]) -> Option<Vec<u8>> {
+        let mut wire = Vec::new();
+        self.leg
+            .lock()
+            .expect("leg")
+            .as_mut()?
+            .protect(clear, &mut wire)
+            .ok()?;
+        Some(wire)
+    }
+
+    /// An SRTP datagram the engine sent to a socket of the test's own, unprotected by this peer.
+    pub(super) fn unprotect_rtp(&self, wire: &[u8]) -> Option<Vec<u8>> {
+        let mut clear = Vec::new();
+        let kind = self
+            .leg
+            .lock()
+            .expect("leg")
+            .as_mut()?
+            .unprotect(wire, &mut clear)
+            .ok()?;
+        (kind == siphon_rtp_srtp::leg::PacketKind::Rtp).then_some(clear)
+    }
+
+    /// Whether the handshake gave this peer SRTP keys.
+    pub(super) fn is_keyed(&self) -> bool {
+        self.leg.lock().expect("leg").is_some()
     }
 
     /// Wait for an SCTP event satisfying `wanted`, skipping the others.
@@ -929,6 +1014,7 @@ async fn a_two_party_call_answers_a_browsers_data_channel_and_carries_its_floor(
                     transport_protocol: Some("RTP/AVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -951,6 +1037,7 @@ async fn a_two_party_call_answers_a_browsers_data_channel_and_carries_its_floor(
                 to_tag: "callee".into(),
                 sdp: sdp_for(callee_address, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1100,6 +1187,7 @@ async fn a_dtls_caller_with_an_unbundled_channel_gets_no_floor_channel_and_the_c
                     transport_protocol: Some("RTP/AVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -1116,6 +1204,7 @@ async fn a_dtls_caller_with_an_unbundled_channel_gets_no_floor_channel_and_the_c
                 to_tag: "callee".into(),
                 sdp: sdp_for(callee_address, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -1148,6 +1237,7 @@ async fn a_call_with_a_data_channel_floor_is_still_refused_by_checkpoint() {
                     transport_protocol: Some("RTP/AVP".into()),
                     ..Default::default()
                 },
+                association: None,
             },
         )
         .await;
@@ -1160,6 +1250,7 @@ async fn a_call_with_a_data_channel_floor_is_still_refused_by_checkpoint() {
                 to_tag: "callee".into(),
                 sdp: sdp_for(callee_address, true),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;

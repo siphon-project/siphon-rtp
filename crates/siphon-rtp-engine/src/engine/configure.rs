@@ -101,6 +101,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             endpoint_calls: DashMap::new(),
             media_endpoints: Arc::new(crate::media_endpoints::MediaEndpointRegistry::new()),
             call_floor_channels: DashMap::new(),
+            associations: super::association::Associations::default(),
+            #[cfg(test)]
+            redirect_fault: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            reservation_gate: std::sync::Mutex::new(None),
             awaiting_media: DashMap::new(),
             bridge,
             media: Arc::new(MediaRegistry::default()),

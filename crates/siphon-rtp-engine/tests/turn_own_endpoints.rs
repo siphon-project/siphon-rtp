@@ -284,6 +284,7 @@ async fn call(
                 from_tag: "a".into(),
                 sdp: audio_sdp(near_media),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -298,6 +299,7 @@ async fn call(
                 to_tag: "b".into(),
                 sdp: audio_sdp(far_media),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;

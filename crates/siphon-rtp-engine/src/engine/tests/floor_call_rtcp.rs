@@ -133,6 +133,7 @@ async fn call(
                     from_tag: "tag-a".into(),
                     sdp: a.sdp(with_floor),
                     profile: profile(with_floor),
+                    association: None,
                 },
             )
             .await,
@@ -147,6 +148,7 @@ async fn call(
                     to_tag: "tag-b".into(),
                     sdp: b.sdp(with_floor),
                     profile: profile(with_floor),
+                    association: None,
                 },
             )
             .await,

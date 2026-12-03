@@ -83,6 +83,7 @@ async fn relayed_call(
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(remote),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -96,6 +97,7 @@ async fn relayed_call(
                 to_tag: "b".into(),
                 sdp: sdp_for(far, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -331,6 +333,7 @@ async fn the_first_server_that_allocates_wins_and_a_dead_one_is_skipped() {
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(remote_addr),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -366,6 +369,7 @@ async fn a_silent_first_server_does_not_delay_a_live_second_one() {
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(remote_addr),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -397,6 +401,7 @@ async fn racing_two_live_servers_deletes_the_losing_allocation() {
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(remote_addr),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;

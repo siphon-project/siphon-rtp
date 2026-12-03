@@ -642,6 +642,7 @@ async fn an_interception_attached_at_the_offer_is_delivered_once_the_answer_name
             from_tag: FROM_TAG.into(),
             sdp: plain_sdp(caller.address, "sendrecv"),
             profile: ProfileFlags::default(),
+            association: None,
         })
         .await;
     assert!(matches!(offer, CmdResult::Ok { .. }), "{offer:?}");
@@ -655,6 +656,7 @@ async fn an_interception_attached_at_the_offer_is_delivered_once_the_answer_name
             to_tag: "tag-b".into(),
             sdp: plain_sdp(callee.address, "sendrecv"),
             profile: profile_for(Some(&bot)),
+            association: None,
         })
         .await;
     let toward_engine = Rig::engine_address(&answer);
@@ -686,6 +688,7 @@ async fn an_intercepted_relay_taken_over_re_pointed_and_detached_keeps_one_deliv
             from_tag: FROM_TAG.into(),
             sdp: plain_sdp(caller.address, "sendrecv"),
             profile: ProfileFlags::default(),
+            association: None,
         })
         .await;
     let toward_callee_leg = Rig::engine_address(&offer);
@@ -696,6 +699,7 @@ async fn an_intercepted_relay_taken_over_re_pointed_and_detached_keeps_one_deliv
             to_tag: "tag-b".into(),
             sdp: plain_sdp(callee.address, "sendrecv"),
             profile: ProfileFlags::default(),
+            association: None,
         })
         .await;
     let toward_caller_leg = Rig::engine_address(&answer);
@@ -1002,6 +1006,7 @@ async fn intercepted_relay(rig: &Rig, call: &str, caller: &Phone) -> (SocketAddr
             from_tag: FROM_TAG.into(),
             sdp: plain_sdp(caller.address, "sendrecv"),
             profile: ProfileFlags::default(),
+            association: None,
         })
         .await;
     assert!(matches!(offer, CmdResult::Ok { .. }), "{offer:?}");
@@ -1012,6 +1017,7 @@ async fn intercepted_relay(rig: &Rig, call: &str, caller: &Phone) -> (SocketAddr
             to_tag: "tag-b".into(),
             sdp: plain_sdp(callee.address, "sendrecv"),
             profile: ProfileFlags::default(),
+            association: None,
         })
         .await;
     let toward = Rig::engine_address(&answer);

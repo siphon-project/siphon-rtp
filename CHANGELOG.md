@@ -41,6 +41,34 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Added
 
+- **A phone call on a data-only association: `association` on `offer` and `answer`.** The WebRTC side
+  of a phone call rides the transport of the app's data-only call (RFC 8841): its audio is a bundled
+  `m=audio` added to that session by re-offer (RFC 8843), keyed from the association's first
+  handshake (RFC 5764 §4.2), with no second endpoint and no second handshake, and the channels carry
+  on. The phone call is an ordinary call whose near leg borrows the data-only call's endpoint and whose
+  media actor owns the association's media while it lives. `offer` with `association {call_id,
+  from_tag, side: "near"}` takes the app's session re-offer (the data-only call answers its
+  `m=application`, restarting ICE if the credentials changed) and returns the offer for the far party,
+  plain, SDES or a DTLS-terminated leg, transcoded when the codecs differ; the far party's `answer`
+  returns the session answer, the sections in the order the app offered them. `offer` again on the
+  phone call is a re-offer of that side (direction honoured, RFC 3264 §8.4). An ICE restart in the
+  session re-offer keeps the audio and the association, and the audio follows a restart or a later
+  nomination, under the lite responder and `--ice-full`. `delete` of the phone call frees the m-line
+  for the next call (the same mid and port) and the app's late `reoffer` with the audio `a=inactive`
+  is answered inactive on it; `delete` of the data-only call ends the phone call (`call_summary`
+  reason `association_lost`) and closes every channel. Refusals are named and relayable verbatim:
+  `association-not-found`, `association-not-data-only`, `dtls-association-unkeyed`,
+  `dtls-association-pending`, `association-busy` (one phone call at a time),
+  `association-offer-pending`, `association-sdp-invalid`, `association-dtls-changed`,
+  `association-audio-not-bundled`, `association-audio-changed`, `association-profile`,
+  `association-lost`; every offer on the session is atomic (the phone call takes its half first, so a
+  refused one leaves the data-only call's ICE as it was), a failed install never deregisters the
+  data-only call's association, and a disabled audio section (port 0) stays disabled; a bare re-offer adding audio is now
+  `data-only-audio-needs-association` (it was `data-only-audio-add-pending`). The side `far` (the app
+  is rung) is refused with `association-side-unsupported` and is the next change. The leg is gated as
+  the data-only call is, never by the far party's `symmetric` or `subnet-source`. `node_info` lists
+  `data_only_association`.
+
 - **Data-only calls: a WebRTC data channel and no audio (RFC 8841).** `answer_local` takes an offer
   whose only section is `m=application <port> UDP/DTLS/SCTP webrtc-datachannel` and answers it with
   the engine's own ICE (the lite responder, or the full agent under `--ice-full`), fingerprint, the
@@ -59,7 +87,7 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   another pair moves where the association sends. A data-only SDP given to `offer`, `answer`,
   `conference_join`, `forward_join` or another verb that relays or mixes audio is refused with
   `data-only-offer-not-relayable`, and a re-offer that adds an `m=audio` with
-  `data-only-audio-add-pending` (adding audio is the next change). The SCTP packet size is bounded so
+  `data-only-audio-needs-association` (audio joins through `association`, below). The SCTP packet size is bounded so
   that every DTLS record carrying SCTP stays within about 1200 octets (RFC 8261 §5; it was 1228).
   `node_info` lists `data_only_calls`. The peer's `a=max-message-size` bounds what the engine sends
   (RFC 8841 §6.1), a re-offer with `a=sctp-port:0` closes the SCTP association and keeps the DTLS one,

@@ -101,6 +101,7 @@ async fn answer_far(
                 to_tag: to_tag.into(),
                 sdp,
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await
@@ -521,6 +522,7 @@ async fn offer_far_is_refused_where_it_cannot_grow_a_relay() {
                 from_tag: "tag-a".into(),
                 sdp: caller_offer(caller_addr),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;

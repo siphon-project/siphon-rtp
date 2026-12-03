@@ -19,14 +19,14 @@ use crate::dtls_bridge::AssociationKeying;
 use siphon_rtp_dtls::{DataChannelEvent, DtlsCertificate, DtlsRole};
 use siphon_rtp_proto::{DataChannelCloseReason, Event as ControlEvent};
 
-const PEER_UFRAG: &str = "pEer";
-const PEER_PWD: &str = "peerpasswordpeerpassword1";
-const RESTARTED_UFRAG: &str = "pEr2";
-const RESTARTED_PWD: &str = "peerpasswordpeerpassword2";
-const QUIET: Duration = Duration::from_millis(400);
+pub(super) const PEER_UFRAG: &str = "pEer";
+pub(super) const PEER_PWD: &str = "peerpasswordpeerpassword1";
+pub(super) const RESTARTED_UFRAG: &str = "pEr2";
+pub(super) const RESTARTED_PWD: &str = "peerpasswordpeerpassword2";
+pub(super) const QUIET: Duration = Duration::from_millis(400);
 
 /// The offer of a data-only app: one `m=application` section with its own ICE and DTLS.
-fn data_only_offer(
+pub(super) fn data_only_offer(
     address: SocketAddr,
     certificate: &DtlsCertificate,
     setup: &str,
@@ -55,7 +55,7 @@ fn data_only_offer(
     text
 }
 
-async fn bound() -> (Arc<UdpSocket>, SocketAddr) {
+pub(super) async fn bound() -> (Arc<UdpSocket>, SocketAddr) {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .expect("bind");
@@ -81,25 +81,33 @@ async fn answer_local_with(
         .await
 }
 
-async fn answer_text(engine: &Engine<UdpLoopbackDatapath>, offer: String) -> String {
+pub(super) async fn answer_text(engine: &Engine<UdpLoopbackDatapath>, offer: String) -> String {
     ok_sdp_text(&answer_local_with(engine, offer, ProfileFlags::default()).await)
 }
 
-async fn answer_local(engine: &Engine<UdpLoopbackDatapath>, offer: String) -> sdp::DataOnlyOffer {
+pub(super) async fn answer_local(
+    engine: &Engine<UdpLoopbackDatapath>,
+    offer: String,
+) -> sdp::DataOnlyOffer {
     sdp::parse_data_only(&answer_text(engine, offer).await)
         .expect("the answer is a data-only description")
 }
 
-fn engine_fingerprint(answer: &sdp::DataOnlyOffer) -> sdp::Fingerprint {
+pub(super) fn engine_fingerprint(answer: &sdp::DataOnlyOffer) -> sdp::Fingerprint {
     answer.info.fingerprint.clone().expect("engine fingerprint")
 }
 
-fn near_endpoint(engine: &Engine<UdpLoopbackDatapath>) -> EndpointId {
+pub(super) fn near_endpoint(engine: &Engine<UdpLoopbackDatapath>) -> EndpointId {
     engine.calls.get(CALL).expect("the call").near.rtp.id
 }
 
 /// The datapath-level ICE check a peer sends under `ufrag`, nominating with USE-CANDIDATE.
-fn check_for(answer: &sdp::MediaInfo, ufrag: &str, priority: u32, transaction: u8) -> Vec<u8> {
+pub(super) fn check_for(
+    answer: &sdp::MediaInfo,
+    ufrag: &str,
+    priority: u32,
+    transaction: u8,
+) -> Vec<u8> {
     let username = format!(
         "{}:{ufrag}",
         answer.ice_ufrag.as_deref().expect("engine ufrag")
@@ -116,7 +124,7 @@ fn check_for(answer: &sdp::MediaInfo, ufrag: &str, priority: u32, transaction: u
 
 /// [`nominate`] over the socket a running [`Browser`] reads, which would otherwise take the engine's
 /// answer: the check leaves through the browser and the answer comes back on its STUN channel.
-async fn nominate_via(
+pub(super) async fn nominate_via(
     browser: &Browser,
     stun: &flume::Receiver<(SocketAddr, Vec<u8>)>,
     answer: &sdp::MediaInfo,
@@ -138,7 +146,7 @@ async fn nominate_via(
     false
 }
 
-async fn nominate(
+pub(super) async fn nominate(
     socket: &UdpSocket,
     answer: &sdp::MediaInfo,
     ufrag: &str,
@@ -182,7 +190,7 @@ async fn datagrams_within(socket: &UdpSocket, window: Duration) -> Vec<u8> {
 
 /// Both directions of the `chat` channel the peer opens: what the engine receives is an event, what
 /// it sends is a verb.
-async fn chat_both_ways(
+pub(super) async fn chat_both_ways(
     engine: &Engine<UdpLoopbackDatapath>,
     browser: &Browser,
     inbox: &crate::data_events::DataEventReceiver,
@@ -491,7 +499,7 @@ async fn a_later_nomination_on_another_pair_moves_where_the_association_sends() 
     drop(signalled);
 }
 
-fn reoffer_with(
+pub(super) fn reoffer_with(
     address: SocketAddr,
     certificate: &DtlsCertificate,
     ice: Option<(&str, &str)>,
@@ -738,6 +746,7 @@ async fn offer_local_offers_a_data_channel_and_the_peers_answer_completes_it() {
                 to_tag: "app-answer".into(),
                 sdp: "v=0\r\nm=audio 4000 RTP/AVP 0\r\nc=IN IP4 127.0.0.1\r\n".into(),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -754,6 +763,7 @@ async fn offer_local_offers_a_data_channel_and_the_peers_answer_completes_it() {
                 to_tag: "app-answer".into(),
                 sdp: data_only_offer(address, &certificate, "actpass", None),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -770,6 +780,7 @@ async fn offer_local_offers_a_data_channel_and_the_peers_answer_completes_it() {
                 to_tag: "app-answer".into(),
                 sdp: peer_answer,
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -838,6 +849,7 @@ async fn a_data_only_offer_to_a_relay_verb_is_refused_by_name_and_allocates_noth
                 from_tag: "a".into(),
                 sdp: offer.clone(),
                 profile: ProfileFlags::default(),
+                association: None,
             },
         )
         .await;
@@ -884,7 +896,7 @@ async fn a_data_only_offer_to_a_relay_verb_is_refused_by_name_and_allocates_noth
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn adding_audio_to_a_data_only_call_is_refused_by_name_for_now() {
+async fn a_bare_reoffer_adding_audio_to_a_data_only_call_is_refused_by_name() {
     let engine = engine_with_dispatcher();
     let _events = engine.register_client(CLIENT);
     let (_socket, address) = bound().await;
@@ -913,7 +925,7 @@ async fn adding_audio_to_a_data_only_call_is_refused_by_name_for_now() {
         )
         .await;
     assert!(
-        error_reason(&refused).contains("data-only-audio-add-pending"),
+        error_reason(&refused).contains("data-only-audio-needs-association"),
         "{refused:?}"
     );
 }
@@ -1137,7 +1149,7 @@ async fn a_full_agent_restart_keeps_the_association_and_its_channels() {
 
 /// Run `agent` (the peer's RFC 8445 agent) through the browser's own socket until both agents have
 /// selected a pair, the engine's being driven here as the daemon does.
-async fn run_over_browser(
+pub(super) async fn run_over_browser(
     engine: &Engine<UdpLoopbackDatapath>,
     agent: &mut siphon_rtp_ice::IceAgent,
     browser: &Browser,
@@ -1172,7 +1184,7 @@ async fn run_over_browser(
 }
 
 /// A full-agent engine with its redirect dispatcher running.
-fn full_agent_engine() -> Arc<Engine<UdpLoopbackDatapath>> {
+pub(super) fn full_agent_engine() -> Arc<Engine<UdpLoopbackDatapath>> {
     let engine = Arc::new(Engine::new(UdpLoopbackDatapath::new()).with_full_ice());
     tokio::spawn(crate::srtp_bridge::run_redirect_dispatcher(
         engine.datapath().rx(),

@@ -130,6 +130,7 @@ async fn set_up(
                 from_tag: "tag-a".into(),
                 sdp: sdp_with_floor(a.audio_addr, a.floor_addr, muxed),
                 profile: profile(a_keys),
+                association: None,
             },
         )
         .await;
@@ -142,6 +143,7 @@ async fn set_up(
                 to_tag: "tag-b".into(),
                 sdp: sdp_with_floor(b.audio_addr, b.floor_addr, muxed),
                 profile: profile(b_keys),
+                association: None,
             },
         )
         .await;

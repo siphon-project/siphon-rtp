@@ -363,6 +363,7 @@ async fn establish_calls(
                     from_tag: "tag-a".into(),
                     sdp: pcmu_sdp(address_a, 1),
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await;
@@ -390,6 +391,7 @@ async fn establish_calls(
                     to_tag: "tag-b".into(),
                     sdp: pcmu_sdp(address_b, 2),
                     profile: Default::default(),
+                    association: None,
                 },
             )
             .await;

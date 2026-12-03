@@ -124,6 +124,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 floor_remote: None,
                 floor_format: siphon_rtp_proto::ControlFormat::Mcptt,
                 video: None,
+                borrowed: false,
             },
             // No B-facing leg, and never will be: this verb *is* the answer (see the allocation
             // comment above). `answer` refuses to run on such a call rather than inventing one.

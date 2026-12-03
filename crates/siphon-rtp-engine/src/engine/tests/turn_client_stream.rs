@@ -180,6 +180,7 @@ async fn relayed_call_with(
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(remote),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -193,6 +194,7 @@ async fn relayed_call_with(
                 to_tag: "b".into(),
                 sdp: sdp_for(far_addr, false),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -503,6 +505,7 @@ async fn a_tls_server_the_client_does_not_trust_yields_no_relay_and_a_host_only_
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(remote_addr),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;
@@ -535,6 +538,7 @@ async fn a_dead_udp_first_server_does_not_delay_a_live_stream_server() {
                 from_tag: "a".into(),
                 sdp: ice_offer_with_candidate(remote_addr),
                 profile: Default::default(),
+                association: None,
             },
         )
         .await;

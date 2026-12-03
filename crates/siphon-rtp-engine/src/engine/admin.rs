@@ -246,6 +246,10 @@ fn build_features() -> Vec<String> {
         // media; the call's `reoffer` keeps the association across an ICE restart. A controller gates
         // an app that signals over data channels before it adds audio on this entry.
         "data_only_calls".to_string(),
+        // `offer` and `answer` take an `association`: the offerer's side of a phone call rides the
+        // transport of a data-only call, its audio a bundled `m=audio` added by re-offer. A
+        // controller that adds a phone call to an app's data-only session gates on this entry.
+        "data_only_association".to_string(),
         // `forward_offer` with a `transport_protocol` of `UDP/TLS/RTP/SAVPF` offers a browser a seat:
         // a WebRTC offer (DTLS-SRTP, ICE-lite, and the `mcptt-floor` data channel when the profile
         // carries `floor_fmtp`), which `forward_answer` seats on the browser's answer. A controller

@@ -105,6 +105,7 @@ impl Rig {
                 from_tag: "tag-a".into(),
                 sdp,
                 profile,
+                association: None,
             })
             .await;
         Self::engine_address(&result)
@@ -131,6 +132,7 @@ impl Rig {
                 to_tag: "tag-b".into(),
                 sdp,
                 profile: ProfileFlags::default(),
+                association: None,
             })
             .await;
         Self::engine_address(&result)

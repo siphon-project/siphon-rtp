@@ -32,6 +32,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             from_tag,
             sdp,
             profile,
+            ..
         } = &command
         else {
             return self.handle(client, command).await;
