@@ -93,20 +93,16 @@ fn the_factory_refuses_an_evs_clock_other_than_16_khz_and_more_than_one_channel(
 }
 
 #[test]
-fn the_factory_builds_a_decoder_and_refuses_an_encoder_with_a_reason() {
+fn the_factory_builds_a_decoder_and_an_encoder() {
     let spec = spec("bw=nb-wb;br=5.9-24.4", 20);
     let decoder = decoder_for(&spec).expect("EVS decodes");
     assert_eq!(decoder.params().sample_rate_hz, 16_000);
-    match encoder_for(&spec) {
-        Err(CodecError::Unsupported(reason)) => {
-            assert!(reason.contains("no EVS encoder"), "{reason}");
-            assert!(reason.contains("passthrough/relay"), "{reason}");
-        }
-        other => panic!("EVS must have no encoder: {:?}", other.err()),
-    }
+    let encoder = encoder_for(&spec).expect("EVS encodes");
+    assert_eq!(encoder.params().sample_rate_hz, 16_000);
+    assert_eq!(encoder.rtp_clock_rate_hz(), 16_000);
     assert!(
-        !crate::factory::available_codecs().contains(&"EVS"),
-        "a decode-only codec is not advertised"
+        crate::factory::available_codecs().contains(&"EVS"),
+        "a codec with both halves is advertised"
     );
 }
 

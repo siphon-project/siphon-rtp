@@ -102,9 +102,93 @@ impl Cmr {
     }
 }
 
+impl Cmr {
+    /// The header-full CMR octet for this request (TS 26.445 A.2.2.1.1), the inverse of
+    /// [`Self::from_octet`]; `None` for a value that has no octet of its own: the compact format's
+    /// 3-bit field ([`Self::AmrWbIoCompact`]), a combination the table does not have (for example
+    /// narrowband at 128 kbit/s, or a partial copy offset other than 2, 3, 5 or 7), and
+    /// [`Self::Unassigned`], which is only ever read.
+    #[must_use]
+    pub fn to_octet(self) -> Option<u8> {
+        match self {
+            Self::Primary { bandwidth, rate } => {
+                let (selector, lowest, highest) = match bandwidth {
+                    EvsBandwidth::Narrowband => (0u8, 0u8, 6u8),
+                    EvsBandwidth::Wideband => (2, 0, 11),
+                    EvsBandwidth::SuperWideband => (3, 3, 11),
+                    EvsBandwidth::Fullband => (4, 5, 11),
+                };
+                let value = match rate {
+                    RequestedRate::SourceControlledVbr => 0,
+                    RequestedRate::Fixed(rate) => PrimaryRate::ALL
+                        .iter()
+                        .position(|candidate| *candidate == rate)
+                        .and_then(|index| u8::try_from(index).ok())?,
+                };
+                // 5.9 kbit/s (value 0) exists for narrowband and wideband only
+                (value >= lowest && value <= highest && (value != 0 || lowest == 0))
+                    .then_some(0x80 | (selector << 4) | value)
+            }
+            Self::AmrWbIo(mode) => Some(0x80 | 0x10 | mode.index()),
+            Self::ChannelAware {
+                bandwidth,
+                high_criticality,
+                offset,
+            } => {
+                let selector = match bandwidth {
+                    EvsBandwidth::Wideband => 5u8,
+                    EvsBandwidth::SuperWideband => 6,
+                    _ => return None,
+                };
+                let offset = [2u8, 3, 5, 7].iter().position(|value| *value == offset)?;
+                Some(0x80 | (selector << 4) | (u8::from(high_criticality) << 2) | offset as u8)
+            }
+            Self::NoRequest => Some(0xFF),
+            Self::AmrWbIoCompact(_) | Self::Unassigned(_) => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn to_octet_is_the_inverse_of_from_octet_for_every_assigned_value() {
+        let mut assigned = 0;
+        for octet in 0x80..=0xFFu8 {
+            let request = Cmr::from_octet(octet);
+            if matches!(request, Cmr::Unassigned(_)) {
+                assert_eq!(request.to_octet(), None, "{octet:#04x}");
+            } else {
+                assigned += 1;
+                assert_eq!(request.to_octet(), Some(octet), "{octet:#04x}");
+            }
+        }
+        // 7 + 9 + 12 + 9 + 7 + 8 + 8 + the "no request" octet
+        assert_eq!(assigned, 61);
+    }
+
+    #[test]
+    fn to_octet_refuses_a_request_the_table_has_no_octet_for() {
+        let narrowband_128 = Cmr::Primary {
+            bandwidth: EvsBandwidth::Narrowband,
+            rate: RequestedRate::Fixed(PrimaryRate::Rate128000),
+        };
+        assert_eq!(narrowband_128.to_octet(), None);
+        let super_wideband_vbr = Cmr::Primary {
+            bandwidth: EvsBandwidth::SuperWideband,
+            rate: RequestedRate::SourceControlledVbr,
+        };
+        assert_eq!(super_wideband_vbr.to_octet(), None);
+        let offset_4 = Cmr::ChannelAware {
+            bandwidth: EvsBandwidth::Wideband,
+            high_criticality: false,
+            offset: 4,
+        };
+        assert_eq!(offset_4.to_octet(), None);
+        assert_eq!(Cmr::AmrWbIoCompact(3).to_octet(), None);
+    }
 
     fn labelled(octet: u8) -> String {
         match Cmr::from_octet(octet) {

@@ -25,10 +25,12 @@
 //! header-full, with the AMR-WB IO bit sorting and the CMR), [`com::bitstream_rtp`] takes a
 //! frame so received into the decoder with the RTP side's DTX handling, and [`codec::EvsRtpDecoder`]
 //! is the engine's [`crate::Decoder`] over them, built by [`crate::factory::decoder_for`] from the
-//! peer's `a=fmtp` ([`crate::evs_fmtp`]). **Decode only**: there is no encoder, so
-//! [`crate::factory::encoder_for`] refuses EVS and the engine never offers it as a transcode
-//! target. `tests/evs_rtp_conformance.rs` holds the path to the same sequences, wrapped into both
-//! formats.
+//! peer's `a=fmtp` ([`crate::evs_fmtp`]). [`rtp::pack`] writes both formats and
+//! [`codec::EvsRtpEncoder`] is the engine's [`crate::Encoder`] (built by
+//! [`crate::factory::encoder_for`]): the bit-exact encoder run as the peer's parameters and codec
+//! mode requests say. `tests/evs_rtp_conformance.rs` holds the receive path to the same sequences,
+//! wrapped into both formats, and `tests/evs_rtp_encode_oracle.rs` the send path to the reference
+//! encoder and depacketizer.
 //!
 //! Gated behind the off-by-default `evs` Cargo feature, which gates **transcoding** only: relaying
 //! EVS never executes a codec and never reaches this module. EVS is covered by an active patent
