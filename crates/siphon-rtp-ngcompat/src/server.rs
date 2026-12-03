@@ -85,6 +85,7 @@ mod tests {
                 stats: None,
                 streams: Vec::new(),
                 video_declined: None,
+                stream_id: None,
             },
             Command::List => CmdResult::List {
                 call_ids: vec!["call-x".into()],

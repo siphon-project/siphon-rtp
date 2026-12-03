@@ -400,6 +400,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         sdp: &str,
         profile: &ProfileFlags,
     ) -> CmdResult {
+        // A data-only call, or a data-only SDP offered to a call that relays audio.
+        if let Some(result) = self
+            .reoffer_data_only_gate(client, call_id, from_tag, sdp, profile)
+            .await
+        {
+            return result;
+        }
         if let Some(refusal) = self.lite_reoffer_ice_refusal(client, call_id, from_tag, sdp) {
             return refusal;
         }

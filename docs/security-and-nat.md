@@ -2008,8 +2008,20 @@ association the seat's audio already runs, on the same `Redirect` endpoint:
 - **Bounded.** The advertised and enforced `a=max-message-size` is 65536, the receive window is twice
   that, and a larger message is dropped and counted. A floor message is parsed by the same
   `rtcp::app_packets` the UDP floor stream uses, which reads at most the message's own length fields.
-  A string message, a malformed binary one, a message on a channel that is not `mcptt-floor`, and a
-  message on a stream that never completed its DATA_CHANNEL_OPEN are counted and dropped with no event.
+  A string message, a malformed binary one, and a message on a stream that never completed its
+  DATA_CHANNEL_OPEN are counted and dropped with no event. A message on another channel of a
+  forwarding room's seat is too; on a two-party call's leg it is a general channel, below.
+- **General channels (a two-party call's leg).** A channel with any label but the floor's is reported
+  to the call's owner as `data_channel_open` / `data_channel_message` / `data_channel_closed` and is
+  written to with `send_data_channel` / `open_data_channel` (owner-only, through the same bounded
+  mailbox). The authenticated-before-parsed rule above covers it unchanged: these bytes are also
+  only SCTP user messages inside the keyed DTLS association, and the controller sees a message only
+  after the SCTP stack has reassembled it within `a=max-message-size`. Nothing here trusts the peer
+  for memory: a leg carries at most 64 general channels, a controller's events for all of them
+  share one bounded queue (512, counting a close slot reserved per open channel), and a channel that
+  cannot be delivered is reset (RFC 8831 §6.7) and reported `overflow` rather than shed from the
+  queue or buffered without bound. A peer cannot starve another controller: the queue is per
+  controller, and the per-channel rate limit (10 000 a second) and size limit are the SCTP host's.
 - **Teardown.** The channel lives and dies with the leg's endpoint: `forward_leave`, `delete` and a
   room's end drop the driver (and with it the association) and the channel plan together.
 - **What is relaxed.** A leg with a data channel keeps its DTLS driver for the life of the leg, not for
@@ -2017,6 +2029,35 @@ association the seat's audio already runs, on the same `Redirect` endpoint:
   200 ms retransmission guard, which would otherwise drop SCTP packets. The guard was a CPU and
   bandwidth bound on a source that is already gated twice; SCTP's own congestion control bounds the
   channel traffic.
+
+#### A data-only call (`PipelineKind::DataOnly`)
+
+A call whose only section is the data channel (RFC 8841; `answer_local`, `offer_local`) has the same
+DTLS driver and no media actor. The enforcement points are the ones above, and they are the same ones:
+
+- **The leg is gated like any ICE leg.** Under the lite responder the handshake is held until a
+  connectivity check validates a source (RFC 8445 §12) and the association's records go to it
+  (§12.1.1); a later nomination of another pair moves them (§8.1.1, the later-nomination handling),
+  and the old pair is sent nothing more. Under `--ice-full` the agent's selection does the same. An
+  offer with no usable ICE runs on the signalled address, behind the source gate the profile draws.
+  The bridge flow's own source gate is open under ICE, as for every ICE leg, because the datapath's
+  layer-4 gate admits only the validated pair.
+- **An ICE restart (RFC 8445 §9)** installs fresh credentials on the responder or agent while the
+  previous session's validated source keeps carrying the association until the new session nominates
+  one (§9.3); a check signed with the previous session's password is refused.
+- **The association is bound to the signalled fingerprint** (RFC 5763 §5) whether or not `use_srtp` is
+  negotiated. A **keyless** association (RFC 5764 §4.1.1) is therefore as authenticated as a keyed one;
+  it only carries no SRTP keys. Such a leg never receives RTP: a datagram that is not STUN or DTLS is
+  dropped before it reaches anything. A media leg still refuses a handshake that negotiated no
+  profile (`UnsupportedProfile`); only a data-only leg is built to accept one.
+- **A re-offer keeps the association only for an unchanged fingerprint and `a=tls-id`** (RFC 8842
+  §5.5). A changed one retires the association and every channel with it (`association_lost`), so a
+  stale peer cannot ride a new identity.
+- **Every DTLS record carrying SCTP is bounded to about 1200 octets** (RFC 8261 §5): the SCTP packet
+  size is capped at 1160, so a large message is fragmented into DATA chunks and never relies on IP
+  fragmentation.
+- **Interception and media verbs are refused by name.** There is no media to tap or record, so
+  `attach_x3`, `start_recording` and the rest answer `data-only-call` instead of succeeding hollowly.
 
 ### Layer 5e — The WebSocket-takeover Redirect path
 A **takeover** call (`ProfileFlags.ws_uri`, `PipelineKind::Ws`) points leg A's RTP endpoint at

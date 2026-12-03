@@ -93,7 +93,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     ///
     /// # Errors
     /// The refusal reason, led by the stable token `ws-takeover-ice-unsupported`.
-    pub(super) fn single_leg_ice_wanted(
+    pub(in crate::engine) fn single_leg_ice_wanted(
         &self,
         takeover: bool,
         offered_ice: bool,
@@ -239,7 +239,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// The validated source an ice-lite leg's DTLS handshake follows, `None` for a leg that is not
     /// gated on ICE or runs a full agent (which re-points the bridge through `set_ice_selected`).
-    pub(super) fn lite_validated_source(
+    pub(in crate::engine) fn lite_validated_source(
         &self,
         endpoint: EndpointId,
         gate_on_ice: bool,

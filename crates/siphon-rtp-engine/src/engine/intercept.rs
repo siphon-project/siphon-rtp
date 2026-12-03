@@ -540,6 +540,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         else {
             return Err("call no longer exists".to_string());
         };
+        // A data-only call carries SCTP data channels and no media: there is no content stream to
+        // tap (ETSI TS 103 221-2 X3 delivers media), and an interception that delivered nothing would
+        // look served.
+        if pipeline == PipelineKind::DataOnly {
+            return Err(
+                "a data-only call carries no media to intercept (it has data channels only)"
+                    .to_string(),
+            );
+        }
         // An engine-answered caller with no far party answering (yet): its own pipeline carries the
         // media, with an ingress and an egress tap on the one party.
         if single_leg && pipeline != PipelineKind::Ws {
@@ -553,6 +562,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // A leg seated in a conference room is tapped by the room that owns its media. The seat
             // is the target's own leg or its peer, as each warrant's `target_leg` and the seated
             // party say (§5.2.6 is target-relative).
+            // Refused above, before the single-leg shape is looked at.
+            PipelineKind::DataOnly => {
+                Err("a data-only call carries no media to intercept".to_string())
+            }
             PipelineKind::Seated => {
                 let Some((conference_id, tag, seat_is_caller)) = self.seated_party(call_id) else {
                     return Err(

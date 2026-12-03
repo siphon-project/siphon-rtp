@@ -29,7 +29,10 @@ use siphon_rtp_dtls::{DtlsCertificate, DtlsRole, Fingerprint};
 use siphon_rtp_srtp::leg::{PacketKind, SecureLeg};
 use tokio::task::JoinHandle;
 
-use crate::dtls_session::{spawn_session, DriverPlan, SessionOutcome};
+pub use crate::dtls_session::AssociationKeying;
+use crate::dtls_session::{
+    announce, spawn_session, DriverPlan, KeySignal, KeyingState, SessionOutcome,
+};
 use crate::egress_track::EgressTrack;
 use crate::floor_channel::FloorChannelPlan;
 use crate::ingress::RefusalLog;
@@ -353,6 +356,8 @@ pub struct DtlsBridge<D: Datapath> {
     /// renegotiation, which rebuilds that actor, can re-key it with the same leg. Shared with the
     /// handshake task that fills it.
     pipeline_keys: Arc<DashMap<EndpointId, Arc<Mutex<SecureLeg>>>>,
+    /// Per data-only secure endpoint, how its handshake ended ([`Self::association_keying`]).
+    keying: DashMap<EndpointId, Arc<KeyingState>>,
     /// Per secure endpoint, the WebRTC data channel (MCPTT floor) its association carries, when the
     /// leg negotiated one. Set before the leg is registered, handed to every driver spawned for the
     /// endpoint, and forgotten with the endpoint ([`Self::deregister`]).
@@ -360,6 +365,19 @@ pub struct DtlsBridge<D: Datapath> {
     /// Buffers the crypto transforms write into, reused from one datagram to the next, so the steady
     /// state allocates nothing per packet.
     scratch: ScratchPool,
+    /// One event per key that landed or leg that went away, for [`Self::wait_for_key`].
+    key_signal: KeySignal,
+}
+
+/// How a wait for a leg's DTLS key ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyWait {
+    /// The handshake has keyed the leg.
+    Keyed,
+    /// The leg is not on this bridge (any more): the call was torn down or never was DTLS.
+    Gone,
+    /// The bound elapsed with the leg still unkeyed.
+    TimedOut,
 }
 
 /// Dropping the bridge aborts every session it still owns, as per-call teardown does through
@@ -390,8 +408,10 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             destinations: DashMap::new(),
             associations: DashMap::new(),
             pipeline_keys: Arc::new(DashMap::new()),
+            keying: DashMap::new(),
             floor_channels: DashMap::new(),
             scratch: ScratchPool::default(),
+            key_signal: Arc::new(tokio::sync::watch::Sender::new(0)),
         }
     }
 
@@ -400,6 +420,20 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     /// SCTP association on the same DTLS association and does not retire it after the handshake.
     pub fn attach_floor_channel(&self, secure_endpoint: EndpointId, plan: FloorChannelPlan) {
         self.floor_channels.insert(secure_endpoint, plan);
+    }
+
+    /// Record what the peer signalled of its SCTP end (RFC 8841 §5.1, §6) for the driver the next
+    /// registration on `secure_endpoint` spawns. Returns the previous value, `None` when the
+    /// endpoint has no channel plan. A running driver is told through its handle
+    /// ([`crate::floor_channel::FloorChannelHandle::set_peer`]).
+    pub fn set_channel_peer(
+        &self,
+        secure_endpoint: EndpointId,
+        peer: siphon_rtp_dtls::PeerSctp,
+    ) -> Option<siphon_rtp_dtls::PeerSctp> {
+        self.floor_channels
+            .get_mut(&secure_endpoint)
+            .map(|mut plan| plan.replace_peer(peer))
     }
 
     /// Abort and forget the session currently owning `secure_endpoint` — the displaced half of a
@@ -413,6 +447,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         self.follow(secure_endpoint, None, None);
         self.associations.remove(&secure_endpoint);
         self.pipeline_keys.remove(&secure_endpoint);
+        self.keying.remove(&secure_endpoint);
     }
 
     /// Follow `validated` into `secure_endpoint`'s DTLS destination, replacing whatever followed it
@@ -615,11 +650,13 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             peer_fingerprint: plan.peer_fingerprint,
             outcome: SessionOutcome::Relay {
                 secure: secure.clone(),
+                signal: self.key_signal.clone(),
             },
             floor_channel: self
                 .floor_channels
                 .get(&plan.secure_endpoint)
                 .map(|channel| channel.clone()),
+            keying: None,
         });
 
         // A new association can come with a different plain RTCP layout: drop the flow on a port the
@@ -749,10 +786,33 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 role: plan.role,
             },
         );
-        let initial = (!plan.gate_on_ice).then_some(plan.secure_dst);
+        // A leg gated on ICE learns its destination from the selection, which a full agent reports
+        // once (RFC 8445 §12) and a lite responder's watcher replays: a replacement association on
+        // the same endpoint must start from the pair the displaced one was using (RFC 8445 §9.3: a
+        // new DTLS association does not restart ICE), or it would wait for a selection that never
+        // comes again.
+        let carried = plan
+            .gate_on_ice
+            .then(|| {
+                self.destinations
+                    .get(&plan.secure_endpoint)
+                    .and_then(|destination| *destination.borrow())
+            })
+            .flatten();
+        let initial = if plan.gate_on_ice {
+            carried
+        } else {
+            Some(plan.secure_dst)
+        };
         let destination: SecureDestination = Arc::new(tokio::sync::watch::Sender::new(initial));
         let (dtls_in, inbound) = flume::bounded(INBOUND_CAPACITY);
         let keyed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // A data-only leg may end its handshake with no keys and says which way it ended.
+        let keying = matches!(target, PipelineTarget::DataOnly).then(|| {
+            let state = Arc::new(KeyingState::default());
+            self.keying.insert(plan.secure_endpoint, state.clone());
+            state
+        });
 
         let session = spawn_session(DriverPlan {
             datapath: self.datapath.clone(),
@@ -767,11 +827,13 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 keyed: keyed.clone(),
                 retained: self.pipeline_keys.clone(),
                 secure_endpoint: plan.secure_endpoint,
+                signal: self.key_signal.clone(),
             },
             floor_channel: self
                 .floor_channels
                 .get(&plan.secure_endpoint)
                 .map(|channel| channel.clone()),
+            keying,
         });
 
         self.flows.insert(
@@ -947,6 +1009,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             self.floor_channels.remove(&endpoint);
             self.retire(endpoint);
         }
+        announce(&self.key_signal);
     }
 
     /// DTLS driver tasks currently owned (one per live association): the leak soak reads it, and it
@@ -954,6 +1017,14 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     #[must_use]
     pub fn session_count(&self) -> usize {
         self.sessions.len()
+    }
+
+    /// How the handshake of the data-only leg on `endpoint` ended, `None` for an endpoint that is not
+    /// one. A leg that ended [`AssociationKeying::Unkeyed`] cannot have audio added to it
+    /// (RFC 5764 §4.2); drains with the legs, like [`Self::session_count`].
+    #[must_use]
+    pub fn association_keying(&self, endpoint: EndpointId) -> Option<AssociationKeying> {
+        self.keying.get(&endpoint).map(|state| state.get())
     }
 
     /// Legs holding a data channel plan; drains to zero with the legs, like [`Self::session_count`].
@@ -1098,6 +1169,31 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                     .unwrap_or(false),
                 Direction::Encrypt => false,
             })
+    }
+
+    /// Wait up to `bound` for `endpoint`'s handshake to key it (RFC 5764 §4.2: the SRTP keys exist
+    /// only once the DTLS handshake completes). Awaits the bridge's key signal, which fires when a
+    /// key lands or a leg is deregistered; holds no lock across the await. [`KeyWait::Gone`] when the
+    /// leg is not on this bridge.
+    pub async fn wait_for_key(&self, endpoint: EndpointId, bound: std::time::Duration) -> KeyWait {
+        let mut events = self.key_signal.subscribe();
+        let wait = async {
+            loop {
+                // Checked after subscribing, so a key landing in between is not missed.
+                if self.has_key(endpoint) {
+                    return KeyWait::Keyed;
+                }
+                if !self.owns(endpoint) {
+                    return KeyWait::Gone;
+                }
+                if events.changed().await.is_err() {
+                    return KeyWait::Gone;
+                }
+            }
+        };
+        tokio::time::timeout(bound, wait)
+            .await
+            .unwrap_or(KeyWait::TimedOut)
     }
 
     /// Hand a **keyed** DTLS leg's media to a conference seat (`conference_seat`), keeping its

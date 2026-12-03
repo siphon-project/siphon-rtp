@@ -185,6 +185,7 @@ mod tests {
             stats: None,
             streams: vec!["audio".to_string(), "floor".to_string()],
             video_declined: Some("the seat's video is SRTP".to_string()),
+            stream_id: None,
         };
         let json = serde_json::to_string(&result).unwrap();
         assert_eq!(

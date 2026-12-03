@@ -51,6 +51,10 @@ mod negotiate;
 mod ng_offer;
 
 pub(crate) use media_started::MEDIA_STARTED_POLL_MS;
+mod data_channel;
+mod data_only;
+mod data_only_offer;
+mod data_only_reoffer;
 mod multi_source;
 mod near_dtls;
 mod offer;
@@ -73,7 +77,7 @@ mod snapshot_floor;
 mod split;
 mod srtcp_indices;
 use near_dtls::NearDtls;
-use results::{ok_empty, ok_sdp};
+use results::{ok_empty, ok_recording, ok_sdp, ok_stream};
 /// Parse a `restore_srtcp_indices` blob (exposed for the fuzz target of that parser).
 pub use srtcp_indices::decode as decode_srtcp_indices_blob;
 mod sweep;
@@ -207,6 +211,8 @@ struct ClientSink {
     receiver: flume::Receiver<Event>,
     /// The client's `rtcp_app` events, which are never shed silently (see [`crate::app_events`]).
     app: crate::app_events::AppEventQueue,
+    /// The client's data channel events, which are never shed (see [`crate::data_events`]).
+    data: crate::data_events::DataEventQueue,
 }
 
 /// A stable controller identity and the connection currently attached to it.
@@ -1090,6 +1096,11 @@ enum PipelineKind {
     /// the controller's view of it — `delete`, the summary, the events, the timeout — survives the
     /// move. Also the kind of a seated leg the controller has taken back out with `conference_leave`.
     Seated,
+    /// A call whose one leg is a WebRTC data channel and nothing else (`answer_local` or
+    /// `offer_local` of an SDP whose only section is `m=application`, RFC 8841). The leg owns a
+    /// transport endpoint, its ICE and the DTLS association SCTP rides on (RFC 8261), and no media
+    /// actor: there is no audio pipeline behind it until a later re-offer adds one.
+    DataOnly,
 }
 
 /// The session engine, generic over a [`Datapath`] backend.
@@ -1253,6 +1264,9 @@ pub struct Engine<D: Datapath> {
     recordings: DashMap<String, AudioRecording>,
     /// Monotonic source for `recording_id`, so two recordings on one call never collide.
     next_recording_id: std::sync::atomic::AtomicU64,
+    /// How long, in milliseconds, a seat or hold waits for a DTLS leg's handshake
+    /// (`DTLS_KEY_WAIT`); a field only so a test can shorten it.
+    dtls_key_wait_millis: std::sync::atomic::AtomicU64,
     /// Numbers each tee attach, so a replacement tee's taps never share a label with the tee it
     /// replaces (see `WsTee::tap_tag`).
     next_tee_attach: std::sync::atomic::AtomicU64,

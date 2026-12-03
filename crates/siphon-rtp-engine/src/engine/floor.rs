@@ -88,6 +88,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             tag: tag.to_string(),
             events: self.app_event_queue(owner),
             label: crate::floor_channel::channel_label(profile),
+            data_events: self.data_event_queue(owner),
         });
         self.call_floor_channels.insert(
             (call_id.to_string(), tag.to_string()),

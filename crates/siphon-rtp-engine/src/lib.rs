@@ -20,6 +20,7 @@ pub mod cluster;
 pub mod conference;
 pub mod config;
 pub mod daemon;
+pub mod data_events;
 pub mod dtls_bridge;
 mod dtls_session;
 pub mod egress_track;

@@ -408,6 +408,11 @@ pub struct Mdf {
 
 impl Mdf {
     pub fn check(&mut self, pdu: &DecodedPdu) {
+        // A keepalive (TS 103 221-2 §5.2.7) is no part of the interception: nil CID, no sequence
+        // attribute, and the connection owes one to an idle period, which a slow run can reach.
+        if pdu.header.pdu_type == siphon_rtp_li::PduType::Keepalive.to_u16() {
+            return;
+        }
         assert_eq!(pdu.header.correlation_id, CORRELATION_ID, "same CID");
         assert_eq!(
             pdu_sequence(pdu),

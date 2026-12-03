@@ -49,6 +49,12 @@ pub enum PipelineTarget {
         ws: Arc<crate::ws_bridge::WsRegistry>,
         call_id: String,
     },
+    /// A **data-only** leg (RFC 8841: `m=application` and nothing else): the association carries SCTP
+    /// and no media, so there is no actor to hand a key or a datagram to. The handshake runs with
+    /// [`siphon_rtp_dtls::KeyingPolicy::Optional`] (RFC 5764 §4.1.1 makes `use_srtp` optional) and a
+    /// key it does produce is kept for the audio a later re-offer adds to the same association (the
+    /// SRTP keys can only come from this handshake's exporter, RFC 5764 §4.2).
+    DataOnly,
 }
 
 impl KeyedParty {
@@ -70,6 +76,9 @@ impl PipelineTarget {
             Self::Conference { conference, .. } => conference.dispatch(packet),
             Self::Forward { forward, .. } => forward.dispatch(packet),
             Self::Ws { ws, .. } => ws.dispatch(packet),
+            // Nothing negotiated media on this leg: an RTP packet that reaches it is unsolicited
+            // and is dropped, as one reaching an unkeyed leg is.
+            Self::DataOnly => {}
         }
     }
 
@@ -122,6 +131,11 @@ impl PipelineTarget {
             // so the key is in place before `keyed` is published and therefore before this bridge
             // releases the first media packet.
             Self::Ws { ws, call_id } => ws.attach_secure_leg(call_id, leg),
+            // Kept, not consumed: it is the one thing that lets audio join this association later.
+            Self::DataOnly => {
+                retained.insert(secure_endpoint, Arc::new(Mutex::new(leg)));
+                true
+            }
         }
     }
 
@@ -131,6 +145,9 @@ impl PipelineTarget {
     /// handshake afresh), so the others report `false` and keep whatever key they hold.
     pub(super) fn reattach(&self, leg: Arc<Mutex<SecureLeg>>) -> bool {
         match self {
+            // No actor was rebuilt: the leg the association kept is still held, which is all there
+            // is to deliver.
+            Self::DataOnly => true,
             Self::Call {
                 media,
                 call_id,

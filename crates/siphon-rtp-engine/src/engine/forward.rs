@@ -296,6 +296,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 tag: from_tag.clone(),
                 events: self.app_event_queue(client),
                 label: crate::floor_channel::channel_label(profile),
+                data_events: None,
             });
             self.dtls_bridge().attach_floor_channel(endpoint.id, plan);
             if !forward.attach_floor_channel(room_id, &from_tag, handle) {

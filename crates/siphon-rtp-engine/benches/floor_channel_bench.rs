@@ -13,7 +13,7 @@
 //! and the SCTP stack keep); there is no per-message task or lock.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
@@ -55,7 +55,14 @@ fn settle(browser: &mut DataChannelHost, driver: &mut ChannelDriver) {
     }
 }
 
+/// The logical time one message advances the rig by. The SCTP host's per-channel rate limit
+/// (10 000 messages a second) reads the `now` it is given, so a bench that sent at memory speed on the
+/// wall clock would trip it and have the channel closed with `rate`; a logical clock at 1 000 messages
+/// a second stays inside it and makes the run deterministic.
+const MESSAGE_INTERVAL: Duration = Duration::from_millis(1);
+
 struct Rig {
+    clock: Instant,
     browser: DataChannelHost,
     driver: ChannelDriver,
     handle: FloorChannelHandle,
@@ -69,6 +76,7 @@ fn rig() -> Rig {
         tag: "seat".into(),
         events: Some(events.clone()),
         label: FLOOR_CHANNEL_LABEL.into(),
+        data_events: None,
     });
     let mut driver = ChannelDriver::new(DtlsRole::Server, plan);
     let mut browser = DataChannelHost::new(DtlsRole::Client);
@@ -80,6 +88,7 @@ fn rig() -> Rig {
     settle(&mut browser, &mut driver);
     assert!(handle.is_open(), "the floor channel opened");
     Rig {
+        clock: Instant::now(),
         browser,
         driver,
         handle,
@@ -96,7 +105,8 @@ fn bench(criterion: &mut Criterion) {
     let receiver = inbound.events.receiver();
     group.bench_function("ingress_to_event", |bencher| {
         bencher.iter(|| {
-            let now = Instant::now();
+            inbound.clock += MESSAGE_INTERVAL;
+            let now = inbound.clock;
             inbound.browser.send(now, 0, true, &request).unwrap();
             while let Some(packet) = inbound.browser.poll_transmit(now) {
                 inbound.driver.on_packet(now, black_box(&packet));
@@ -118,7 +128,8 @@ fn bench(criterion: &mut Criterion) {
     let writer = outbound.driver.writer().unwrap();
     group.bench_function("send_to_packet", |bencher| {
         bencher.iter(|| {
-            let now = Instant::now();
+            outbound.clock += MESSAGE_INTERVAL;
+            let now = outbound.clock;
             let pending = submit_floor_message(
                 &outbound.handle,
                 0x5566_7788,

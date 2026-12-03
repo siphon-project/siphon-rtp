@@ -270,16 +270,7 @@ impl Rig {
     /// The browser's DTLS handshake. The engine answered `actpass` with `active`, so the browser is
     /// the DTLS server.
     async fn handshake(&mut self) {
-        self.caller_leg = Some(
-            peer_dtls_handshake_server(
-                self.browser.clone(),
-                self.addr_a,
-                self.engine_near,
-                &self.caller,
-                &self.engine_fingerprint,
-            )
-            .await,
-        );
+        self.caller_leg = Some(self.peer_handshake().await);
         // The browser (DTLS server) keys as soon as it has sent its last flight; the engine (client)
         // keys when that flight arrives. A seat or hold needs the engine's key (the room or the
         // actor is built from it), and is refused until then, so wait for the engine's own signal.
@@ -296,6 +287,28 @@ impl Rig {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("the engine never keyed its side of the browser's handshake");
+    }
+
+    /// The browser's side of the handshake alone, for a test that issues a command while it runs.
+    async fn peer_handshake(&self) -> SecureLeg {
+        peer_dtls_handshake_server(
+            self.browser.clone(),
+            self.addr_a,
+            self.engine_near,
+            &self.caller,
+            &self.engine_fingerprint,
+        )
+        .await
+    }
+
+    fn seat_command(&self) -> Command {
+        Command::ConferenceSeat {
+            call_id: self.call_id.into(),
+            from_tag: "a".into(),
+            conference_id: "room".into(),
+            role: siphon_rtp_proto::ConferenceRole::Talker,
+            dtmf: siphon_rtp_proto::ConferenceDtmf::Events,
+        }
     }
 
     fn leg(&mut self) -> &mut SecureLeg {
@@ -1339,4 +1352,83 @@ async fn the_switch_is_refused_before_anything_changes_when_the_caller_answers_t
     assert_eq!(rig.browser_to_desk(&next).await, next);
     let reply = g711_rtp(0, 3, 0x0B0B_0B0B, 0x41);
     assert_eq!(rig.desk_to_browser(&reply).await, reply);
+}
+
+/// RFC 5764 §4.2: the keys come out of the DTLS handshake, which a browser starts some time after the
+/// SDP exchange. A seat issued before the engine has keyed waits for it instead of being refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seat_issued_during_the_dtls_handshake_waits_for_it() {
+    let rig = rig(Shape::transcoded("dtls-seat-waits")).await;
+    // The seat is polled first, before the browser has sent a flight: the engine cannot be keyed.
+    let (seat, _leg) = tokio::join!(
+        rig.engine.handle(CLIENT, rig.seat_command()),
+        rig.peer_handshake()
+    );
+    assert!(matches!(seat, CmdResult::Ok { .. }), "{seat:?}");
+    assert_eq!(rig.kind(), PipelineKind::Seated);
+}
+
+/// The same wait on the hold path (what `attach_ws_split` does once its bot is dialled): the actor is
+/// built from the handshake's keys, so a hold issued while it runs waits for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_issued_during_the_dtls_handshake_waits_for_it() {
+    let rig = rig(Shape::same_codec("dtls-hold-waits")).await;
+    let (held, _leg) = tokio::join!(rig.engine.hold_secure(rig.call_id), rig.peer_handshake());
+    assert_eq!(held, Ok(()), "the hold waited for the handshake");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_is_refused_when_the_handshake_never_completes() {
+    let rig = rig(Shape::same_codec("dtls-hold-never")).await;
+    rig.engine.set_dtls_key_wait(Duration::from_millis(200));
+    let started = tokio::time::Instant::now();
+    let held = rig.engine.hold_secure(rig.call_id).await;
+    assert!(started.elapsed() >= Duration::from_millis(200), "it waited");
+    assert_eq!(
+        held,
+        Err("the DTLS handshake has not completed".to_string())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seat_is_refused_when_the_handshake_never_completes() {
+    let rig = rig(Shape::transcoded("dtls-seat-never")).await;
+    rig.engine.set_dtls_key_wait(Duration::from_millis(200));
+    let started = tokio::time::Instant::now();
+    let seat = rig.engine.handle(CLIENT, rig.seat_command()).await;
+    assert!(started.elapsed() >= Duration::from_millis(200), "it waited");
+    match seat {
+        CmdResult::Error { reason } => assert!(
+            reason.contains("the leg's DTLS-SRTP handshake has not completed"),
+            "{reason}"
+        ),
+        other => panic!("expected the refusal after the bound, got {other:?}"),
+    }
+    assert_ne!(rig.kind(), PipelineKind::Seated, "the call is untouched");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_deleted_while_its_seat_waits_answers_unknown_call() {
+    let rig = rig(Shape::transcoded("dtls-seat-deleted")).await;
+    rig.engine.set_dtls_key_wait(Duration::from_secs(30));
+    let delete = async {
+        // Let the seat reach its wait first.
+        tokio::task::yield_now().await;
+        rig.engine
+            .handle(
+                CLIENT,
+                Command::Delete {
+                    call_id: rig.call_id.into(),
+                    from_tag: "a".into(),
+                    to_tag: None,
+                },
+            )
+            .await
+    };
+    let (seat, deleted) = tokio::join!(rig.engine.handle(CLIENT, rig.seat_command()), delete);
+    assert!(matches!(deleted, CmdResult::Ok { .. }), "{deleted:?}");
+    match seat {
+        CmdResult::Error { reason } => assert!(reason.contains("unknown call"), "{reason}"),
+        other => panic!("expected unknown call, got {other:?}"),
+    }
 }

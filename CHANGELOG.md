@@ -9,6 +9,9 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Fixed
 
+- **A busy X3 delivery connection no longer sends keepalives.** The keepalive timer ran on a fixed
+  period whether or not PDUs were flowing, so a long interception had a nil-CID keepalive in the middle
+  of its content. A PDU written now restarts the idle period (TS 103 221-2 §5.2.7).
 - **Removing an `--ice-full` endpoint no longer leaves its forward-only mark behind.** The userspace
   datapath records which endpoints a full ICE agent owns (so its own responder stays quiet there), and
   `remove_endpoint` cleared every other per-endpoint ICE map but not that one. Endpoint ids are never
@@ -17,6 +20,12 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Changed
 
+- **`conference_seat` and `attach_ws_split` wait for a DTLS leg's handshake instead of refusing.** A
+  browser connects some time after the SDP exchange, so a controller that seated (or split) a
+  DTLS-SRTP call right after answering was refused with "handshake has not completed". The command now
+  waits up to 5 s for the key (RFC 5764: the SRTP keys come out of the handshake), on a signal the
+  DTLS bridge publishes when a key lands, and refuses with the same reason only if it has not arrived.
+  Only that command waits; a call deleted meanwhile answers `unknown call`.
 - **`siphon-rtp-loadgen --soak` judges `allocated` at drained checkpoints.** Which calls are up swings
   `allocated` by about a megabyte at a hundred calls, so the slope through readings taken under load
   has a standard error of about 1.8 KB/min over four hours against a 1 KiB/min bar, and the 1.0.0 run
@@ -31,6 +40,50 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   checkpoint readings are samples with phase `checkpoint`.
 
 ### Added
+
+- **Data-only calls: a WebRTC data channel and no audio (RFC 8841).** `answer_local` takes an offer
+  whose only section is `m=application <port> UDP/DTLS/SCTP webrtc-datachannel` and answers it with
+  the engine's own ICE (the lite responder, or the full agent under `--ice-full`), fingerprint, the
+  `a=setup` that completes the offerer's (RFC 8842 §5.3), `a=sctp-port:5000`, `a=max-message-size`
+  and `a=end-of-candidates`, in a bundle of the one mid. The call has no media pipeline: a transport
+  endpoint, its ICE and the DTLS association SCTP rides on, whose channels are the general ones
+  (`data_channel_*`, `send_data_channel`, `open_data_channel`). The handshake may negotiate no
+  `use_srtp` (RFC 5764 §4.1.1): such an association is logged `dtls-association-unkeyed`, and audio
+  can only ever join one that is keyed, since the SRTP keys come from the first handshake's exporter
+  (§4.2). `offer_local` with `transport_protocol: "UDP/DTLS/SCTP"` offers the same section
+  (`actpass`, an `a=tls-id`, `use_srtp` offered) and the peer's `answer` completes it. A `reoffer`
+  with the same credentials and fingerprint changes nothing; new `a=ice-ufrag` / `a=ice-pwd` is an ICE
+  restart answered with fresh local credentials that keeps the association and its channels (RFC 8445
+  §9, RFC 8842 §5.5), under the lite responder and under `--ice-full`; a changed fingerprint or
+  `a=tls-id` is a new association and every channel closes `association_lost`; a later nomination of
+  another pair moves where the association sends. A data-only SDP given to `offer`, `answer`,
+  `conference_join`, `forward_join` or another verb that relays or mixes audio is refused with
+  `data-only-offer-not-relayable`, and a re-offer that adds an `m=audio` with
+  `data-only-audio-add-pending` (adding audio is the next change). The SCTP packet size is bounded so
+  that every DTLS record carrying SCTP stays within about 1200 octets (RFC 8261 §5; it was 1228).
+  `node_info` lists `data_only_calls`. The peer's `a=max-message-size` bounds what the engine sends
+  (RFC 8841 §6.1), a re-offer with `a=sctp-port:0` closes the SCTP association and keeps the DTLS one,
+  an offer without `a=sctp-port` or on a port other than 5000 is refused by name, the answer bundles
+  only what the offer bundled, and a replacement association on an `--ice-full` leg starts from the
+  pair already selected.
+
+- **General WebRTC data channels on a two-party call's DTLS leg.** Any channel whose label is not the
+  floor's (`mcptt-floor`, or the profile's `floor_channel_label`, which keeps `rtcp_app` exactly) is
+  raised as `data_channel_open {call_id, from_tag, label, stream_id, protocol}`,
+  `data_channel_message {.., binary, payload}` (UTF-8 text for an RFC 8831 string message, base64 for a
+  binary one) and `data_channel_closed {.., reason}` (`peer`, `overflow`, `rate`, `too_large`,
+  `association_lost`, `local`; exactly once per channel, RFC 8831 §6.7). New owner-only verbs
+  `send_data_channel` (by `label` or `stream_id`; refusals are the tokens `not_open`, `too_large` and
+  `congested`) and `open_data_channel` (answers the `stream_id`, even for a DTLS client and odd for a
+  server, RFC 8832 §6; the open event follows the peer's ACK). The events use a queue of their own per
+  controller, 512 events, that never sheds: a message it cannot hold closes that channel with
+  `overflow` after every earlier message was delivered, so signalling is never lost silently, which
+  neither the ordinary queue (64, sheds) nor the `rtcp_app` queue (sheds the oldest) can promise. A
+  call's deletion or a lost association reports each open channel `association_lost`, and a channel
+  whose events a dying control connection took off the queue without writing is closed with
+  `overflow` instead of resumed with a gap; a peer reset of a channel we opened before its ACK
+  now reports it closed too. `node_info`
+  lists `data_channels`. A forwarding room's seat is unchanged.
 
 - **Data channel host groundwork (`siphon-rtp-dtls`, no control or SDP change yet).** The DTLS
   handshake now tells a keyed association (`use_srtp` negotiated, RFC 5764 §4.1.2) from a keyless one

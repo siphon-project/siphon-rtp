@@ -19,6 +19,11 @@
 
 use super::{rewrite_media_line, CRLF};
 
+mod data_only;
+pub use data_only::{
+    data_only_description, is_data_only, parse_data_only, DataOnlyDescription, DataOnlyOffer,
+};
+
 /// The SCTP port the engine advertises (`a=sctp-port`, RFC 8841 §5). Both ends of a WebRTC data
 /// channel use 5000 (RFC 8831 §6.2); the number is signalled, not demultiplexed on, because the
 /// association rides a DTLS association that already identifies the peer.

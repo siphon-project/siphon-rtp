@@ -59,6 +59,7 @@ mod conference_dtmf;
 mod conference_received_from;
 mod conference_seat;
 mod conference_seat_call;
+mod data_only;
 mod dtls_sdes_transcrypt;
 mod early_ice_checks;
 mod evs_decode_only;
@@ -102,6 +103,7 @@ mod transcrypt_hold;
 mod transmission_control;
 mod turn_client;
 mod turn_client_stream;
+mod webrtc_data_channels;
 mod webrtc_floor_channel;
 mod ws_split;
 mod ws_takeover_order;
@@ -703,6 +705,7 @@ fn seated_with(streams: &[&str]) -> CmdResult {
         stats: None,
         streams: streams.iter().map(|stream| (*stream).to_string()).collect(),
         video_declined: None,
+        stream_id: None,
     }
 }
 
