@@ -612,3 +612,26 @@ fn every_evs_hq_fb_and_dtx_encoder_sequence_is_byte_identical() {
         bucket_with_dtx,
     );
 }
+
+/// The EVS 5.9 kbit/s SC-VBR sequences (`-dtx 5900`, NB and WB input), phase "j" of the encoder
+/// plan: NELP and quarter-rate PPP frames, with the PPP frames that cannot be coded bumped up to
+/// CELP.
+const EVS_SC_VBR_SEQUENCES: &[&str] = &[
+    "stv8c_dtx_5900_8kHz",
+    "stv8n1_dtx_5900_8kHz",
+    "stv8n2_dtx_5900_8kHz",
+    "stv16c_dtx_5900_16kHz",
+    "stv16n1_dtx_5900_16kHz",
+    "stv16n2_dtx_5900_16kHz",
+];
+
+/// Sequences of [`EVS_SC_VBR_SEQUENCES`] byte-identical to their `.COD`, per (bit rate, input kHz,
+/// DTX on). The encoder runs 5.9 kbit/s SC-VBR as 7.2 kbit/s with the SC-VBR option on (what
+/// `read_next_brate_fx` rewrites it to).
+const EVS_SC_VBR_IDENTICAL: &[((i32, i32, bool), usize)] =
+    &[((7200, 8, true), 3), ((7200, 16, true), 3)];
+
+#[test]
+fn every_evs_sc_vbr_encoder_sequence_is_byte_identical() {
+    check_evs_sequences_by(EVS_SC_VBR_SEQUENCES, EVS_SC_VBR_IDENTICAL, bucket_with_dtx);
+}

@@ -7,11 +7,9 @@
 //! `input_frame`, `signal_in` (always `st->input`) and `old_exc` (always `st->LPDmem.old_exc`) are
 //! read from the state.
 //!
-//! Branches that reach a function nobody has ported yet (channel-aware mode, SC-VBR, the FD-CNG
-//! first-SID adjustment) return
-//! `CodecError::Unsupported` naming it. [`unsupported_configuration`] refuses those frames before
-//! the state is touched (the checks look at the configuration the reference would act on); the
-//! call sites of the missing functions return the same error if a frame ever gets that far.
+//! The channel-aware configuration, which needs functions of its own part of the encoder, returns
+//! `CodecError::Unsupported` naming them. [`unsupported_configuration`] refuses those frames
+//! before the state is touched (the checks look at the configuration the reference would act on).
 
 mod classify;
 mod front;
@@ -268,28 +266,18 @@ impl Work {
     }
 }
 
-/// The reference function `function` is not ported yet (a later bundle does): reaching its call
-/// is an error, never a skipped step.
-pub(crate) fn unported(function: &'static str) -> Result<(), CodecError> {
-    Err(CodecError::Unsupported(function))
-}
-
 const NEEDS_MODE2: &str =
     "pre_proc_fx with channel-aware mode needs the channel-aware configuration (coder_acelp_rf, BITS_ALLOC_*_config_rf)";
-const NEEDS_SET_PPP_MODE: &str =
-    "pre_proc_fx with SC-VBR needs set_ppp_mode_fx (lib_enc/ppp_enc_fx.c), which is not ported";
 
 /// `Ok` when every branch `pre_proc_fx` can take for the configuration in `st` is ported; the
 /// error names the first missing reference function. Reads the state only.
 ///
-/// What it covers, by the configuration the reference tests: channel-aware mode and SC-VBR (`set_ppp_mode_fx`). The MODE1 switch to TCX20 (`SetModeIndex`,
+/// What it covers, by the configuration the reference tests: channel-aware mode. SC-VBR
+/// (`set_ppp_mode_fx`) and the MODE1 switch to TCX20 (`SetModeIndex`,
 /// `MDCT_selector`, `mdct_classifier_fx`, the forced TCX20 core) is ported.
 pub fn unsupported_configuration(st: &EncoderState) -> Result<(), CodecError> {
     if st.opt_rf_on != 0 {
         return Err(CodecError::Unsupported(NEEDS_MODE2));
-    }
-    if st.opt_sc_vbr != 0 {
-        return Err(CodecError::Unsupported(NEEDS_SET_PPP_MODE));
     }
     Ok(())
 }
@@ -387,10 +375,10 @@ mod tests {
     }
 
     #[test]
-    fn sc_vbr_names_set_ppp_mode() {
+    fn sc_vbr_is_a_supported_configuration() {
         let mut st = state();
         st.opt_sc_vbr = 1;
-        assert!(message(unsupported_configuration(&st)).contains("set_ppp_mode_fx"));
+        assert!(unsupported_configuration(&st).is_ok());
     }
 
     #[test]
@@ -408,7 +396,7 @@ mod tests {
     #[test]
     fn an_unsupported_frame_leaves_the_state_untouched() {
         let mut st = state();
-        st.opt_sc_vbr = 1;
+        st.opt_rf_on = 1;
         st.noise_lev = 1234;
         st.old_inp_12k8[3] = 77;
         let mut frame = Box::new(PreProcFrame::zeroed());
@@ -445,13 +433,5 @@ mod tests {
         frame.inp_at = 7;
         assert_eq!(frame.inp()[0], 16);
         assert_eq!(frame.inp().len(), L_INP as usize - 7);
-    }
-
-    #[test]
-    fn unported_branches_return_unsupported_with_the_function_name() {
-        assert!(matches!(
-            unported("set_ppp_mode_fx"),
-            Err(CodecError::Unsupported("set_ppp_mode_fx"))
-        ));
     }
 }

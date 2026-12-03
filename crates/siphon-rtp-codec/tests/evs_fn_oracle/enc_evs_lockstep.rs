@@ -224,6 +224,16 @@ const PHASE_F: [&str; 99] = [
     "stv48n2_dtx_128000_48kHz.COD",
 ];
 
+/// The phase "j" sequences (5.9 kbit/s SC-VBR with its DTX, NB and WB).
+const PHASE_J: [&str; 6] = [
+    "stv8c_dtx_5900_8kHz.COD",
+    "stv8n1_dtx_5900_8kHz.COD",
+    "stv8n2_dtx_5900_8kHz.COD",
+    "stv16c_dtx_5900_16kHz.COD",
+    "stv16n1_dtx_5900_16kHz.COD",
+    "stv16n2_dtx_5900_16kHz.COD",
+];
+
 /// Run `case` for `frame_count` frames in lockstep; the first divergence, if any.
 fn lockstep_case(root: &std::path::Path, case: &EncCase, frame_count: usize) -> Option<String> {
     let run = lockstep::run(case, root, &END.to_string(), frame_count)?;
@@ -240,12 +250,17 @@ fn lockstep_case(root: &std::path::Path, case: &EncCase, frame_count: usize) -> 
     let mut driver = FrameDriver::new(&case.config, inputs, frame_count.min(frames.len()), &st);
     let _ = init_encoder(&mut st);
     let mut workspace = EvsEncWorkspace::new();
+    // the SC-VBR frames the sequence reaches: NELP, PPP and PPP frames bumped up to CELP
+    let (mut nelp_frames, mut ppp_frames, mut bumped_frames) = (0usize, 0usize, 0usize);
     for dump in run {
         let frame = &frames[usize::try_from(dump.frame).expect("frame number")];
         driver.prepare(&case.config, &mut st);
         if let Err(error) = evs_enc(&mut st, &mut workspace, frame, frame.len() as i16) {
             return Some(format!("{}: frame {}: {error}", case.reference, dump.frame));
         }
+        nelp_frames += usize::from(st.nelp_mode == 1);
+        ppp_frames += usize::from(st.ppp_mode == 1);
+        bumped_frames += usize::from(st.bump_up == 1);
         if let Some(divergence) = first_divergence(&mut st, &dump) {
             let all = crate::enc_state_dump::differences(&mut st, &dump.fields, "st.");
             let names: Vec<&str> = all.iter().map(|(field, _)| field.as_str()).collect();
@@ -268,6 +283,12 @@ fn lockstep_case(root: &std::path::Path, case: &EncCase, frame_count: usize) -> 
         // the writer empties the list of indices for the next frame
         let mut sink = Vec::new();
         write_indices(&mut st, &mut sink, &[], 0).expect("write to memory");
+    }
+    if std::env::var("SIPHON_RTP_LOCKSTEP_STATS").is_ok() {
+        eprintln!(
+            "{}: nelp {nelp_frames} ppp {ppp_frames} bumped {bumped_frames}",
+            case.reference
+        );
     }
     None
 }
@@ -326,4 +347,9 @@ fn the_evs_encoder_state_follows_the_reference_frame_by_frame_with_full_band() {
 #[test]
 fn the_evs_encoder_state_follows_the_reference_frame_by_frame_with_dtx() {
     run_phase(&PHASE_F);
+}
+
+#[test]
+fn the_evs_encoder_state_follows_the_reference_frame_by_frame_with_sc_vbr() {
+    run_phase(&PHASE_J);
 }

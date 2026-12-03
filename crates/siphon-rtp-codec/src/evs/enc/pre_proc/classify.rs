@@ -3,7 +3,7 @@
 //! selection and the flags set from them.
 
 use super::mode2::mode2_core_switch;
-use super::{is_mode1, unported, PreProcFrame, Work, BRATE_24K40, INP_MEM};
+use super::{is_mode1, PreProcFrame, Work, BRATE_24K40, INP_MEM};
 use crate::evs::cnst::{
     ACELP_13K20, ACELP_16K40, ACELP_32K, ACELP_48K, ACELP_9K60, ACELP_LOOK_NS, AUDIO,
     AUDIO_COUNTER_MAX, AUDIO_COUNTER_STEP, CNA_MAX_BRATE, FB, FD_CNG,
@@ -17,6 +17,7 @@ use crate::evs::enc::decision_matrix_enc::decision_matrix_enc;
 use crate::evs::enc::long_enr::long_enr;
 use crate::evs::enc::mdct_classifier::mdct_classifier;
 use crate::evs::enc::mdct_selector::{mdct_selector, mdct_selector_reset};
+use crate::evs::enc::ppp_enc::set_ppp_mode;
 use crate::evs::enc::sig_clas::signal_clas;
 use crate::evs::enc::speech_music_classif::speech_music_classif;
 use crate::evs::enc::state::EncoderState;
@@ -111,7 +112,18 @@ pub(super) fn classify(
 
     // SC-VBR - decision about PPP/NELP mode
     if st.opt_sc_vbr != 0 {
-        unported("set_ppp_mode_fx (lib_enc/ppp_enc_fx.c) is not ported")?;
+        set_ppp_mode(
+            st,
+            &mut frame.coder_type,
+            w.noisy_speech_ho,
+            w.clean_speech_ho,
+            w.nb_speech_ho,
+            frame.local_vad,
+            w.local_vad_he_sad,
+            &mut frame.vad_flag,
+            &frame.pitch,
+            frame.sp_aud_decision1,
+        );
     }
     if st.opt_amr_wb == 0 && st.rf_mode == 0 {
         if l_sub(st.total_brate, i32::from(ACELP_13K20)) == 0
