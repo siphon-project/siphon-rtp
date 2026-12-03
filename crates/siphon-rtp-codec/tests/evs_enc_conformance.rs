@@ -635,3 +635,47 @@ const EVS_SC_VBR_IDENTICAL: &[((i32, i32, bool), usize)] =
 fn every_evs_sc_vbr_encoder_sequence_is_byte_identical() {
     check_evs_sequences_by(EVS_SC_VBR_SEQUENCES, EVS_SC_VBR_IDENTICAL, bucket_with_dtx);
 }
+
+/// The EVS channel-aware (`-rf`) sequences of phase "g" of the encoder plan: 13.2 kbit/s, WB and SWB
+/// input, with and without DTX, the fixed `HI 3` configuration and the `rf_config.cfg` schedule.
+const EVS_RF_SEQUENCES: &[&str] = &[
+    "stv16c_rfHI3_13200_16kHz",
+    "stv16c_rfrf_config.cfg_13200_16kHz",
+    "stv16c_dtx_rfHI3_13200_16kHz",
+    "stv16c_dtx_rfrf_config.cfg_13200_16kHz",
+    "stv16n1_rfHI3_13200_16kHz",
+    "stv16n1_rfrf_config.cfg_13200_16kHz",
+    "stv16n1_dtx_rfHI3_13200_16kHz",
+    "stv16n1_dtx_rfrf_config.cfg_13200_16kHz",
+    "stv16n2_rfHI3_13200_16kHz",
+    "stv16n2_rfrf_config.cfg_13200_16kHz",
+    "stv16n2_dtx_rfHI3_13200_16kHz",
+    "stv16n2_dtx_rfrf_config.cfg_13200_16kHz",
+    "stv32c_rfHI3_13200_32kHz",
+    "stv32c_rfrf_config.cfg_13200_32kHz",
+    "stv32c_dtx_rfHI3_13200_32kHz",
+    "stv32c_dtx_rfrf_config.cfg_13200_32kHz",
+    "stv32n1_rfHI3_13200_32kHz",
+    "stv32n1_rfrf_config.cfg_13200_32kHz",
+    "stv32n1_dtx_rfHI3_13200_32kHz",
+    "stv32n1_dtx_rfrf_config.cfg_13200_32kHz",
+    "stv32n2_rfHI3_13200_32kHz",
+    "stv32n2_rfrf_config.cfg_13200_32kHz",
+    "stv32n2_dtx_rfHI3_13200_32kHz",
+    "stv32n2_dtx_rfrf_config.cfg_13200_32kHz",
+];
+
+/// Sequences of [`EVS_RF_SEQUENCES`] byte-identical to their `.COD`, per (bit rate, input kHz, DTX
+/// on): the `HI 3` and the `rf_config.cfg` variant of each of the three sequences.
+const EVS_RF_IDENTICAL: &[((i32, i32, bool), usize)] = &[
+    ((13200, 16, false), 6),
+    ((13200, 32, false), 6),
+    ((13200, 16, true), 6),
+    ((13200, 32, true), 6),
+];
+
+#[test]
+fn every_evs_channel_aware_encoder_sequence_is_byte_identical() {
+    assert_eq!(EVS_RF_SEQUENCES.len(), 24);
+    check_evs_sequences_by(EVS_RF_SEQUENCES, EVS_RF_IDENTICAL, bucket_with_dtx);
+}
