@@ -106,6 +106,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             redirect_fault: std::sync::Mutex::new(None),
             #[cfg(test)]
             reservation_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            ring_gates: std::sync::Mutex::default(),
             awaiting_media: DashMap::new(),
             bridge,
             media: Arc::new(MediaRegistry::default()),

@@ -154,6 +154,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         {
             call.local_origin = Some(origin);
             call.refresh_local_answer(description);
+            // A phone call that rings the app restates this section in its session offer.
+            if call.pipeline == super::PipelineKind::DataOnly {
+                drop(call);
+                self.note_session_description(call_id, description);
+            }
         }
     }
 }

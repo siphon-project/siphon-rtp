@@ -11,7 +11,7 @@ use crate::ice;
 use crate::sdp::{self, ImageRewrite, SecurityAdvertisement, TextRewrite};
 use std::net::IpAddr;
 
-use super::association::NearBorrow;
+use super::association::Borrow;
 use super::negotiate::{
     bridge_source_filter, dtls_directive, far_security, held_on_withheld_codec, ice_directive,
     offered_dtls_setup, parse_codec_flags, peer_ice_credentials, present_leg, resolve_rtcp_mux,
@@ -181,6 +181,16 @@ fn decline_terminated_data_channel(offer_to_far: String, terminated: bool) -> St
         sdp::decline_data_channels(&offer_to_far)
     } else {
         offer_to_far
+    }
+}
+
+/// The profile of an offer whose far leg is the app's DTLS-SRTP association, whatever the controller's
+/// `transport_protocol` and `dtls` say about the far leg (RFC 8842 §5.5: it is kept as it is).
+fn ringing_far_profile(profile: &ProfileFlags) -> ProfileFlags {
+    ProfileFlags {
+        transport_protocol: Some("UDP/TLS/RTP/SAVPF".to_string()),
+        dtls: None,
+        ..profile.clone()
     }
 }
 
@@ -641,7 +651,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         near: (usize, AddressFamily, LegBind),
         far: (usize, AddressFamily, LegBind),
-        borrow: Option<&NearBorrow>,
+        borrow: Option<&Borrow>,
     ) -> Result<
         (
             Vec<siphon_rtp_datapath::Endpoint>,
@@ -649,18 +659,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         ),
         Box<CmdResult>,
     > {
-        // A near leg that borrows its transport binds nothing: the data-only call's endpoint is it.
-        let near_endpoints = match borrow {
+        // A leg that borrows its transport binds nothing: the data-only call's endpoint is it.
+        let near_borrow = borrow.filter(|borrow| !borrow.far);
+        let far_borrow = borrow.filter(|borrow| borrow.far);
+        let near_endpoints = match near_borrow {
             Some(borrow) => vec![borrow.endpoint],
             None => self
                 .alloc_endpoints(near.0, near.1, near.2)
                 .await
                 .map_err(|reason| Box::new(CmdResult::Error { reason }))?,
         };
-        match self.alloc_endpoints(far.0, far.1, far.2).await {
+        let far_endpoints = match far_borrow {
+            Some(borrow) => Ok(vec![borrow.endpoint]),
+            None => self.alloc_endpoints(far.0, far.1, far.2).await,
+        };
+        match far_endpoints {
             Ok(far_endpoints) => Ok((near_endpoints, far_endpoints)),
             Err(reason) => {
-                if borrow.is_none() {
+                if near_borrow.is_none() {
                     self.free(&near_endpoints).await;
                 }
                 Err(Box::new(CmdResult::Error { reason }))
@@ -680,10 +696,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .await
     }
 
-    /// [`Self::offer`] for a call whose near leg may ride the transport of a data-only call
-    /// (`borrow`, see [`super::association`]): the offerer's DTLS association is the one that call
-    /// already runs, so the leg binds no endpoint of its own, keeps that call's ICE credentials and
-    /// candidates, and is always terminated by the engine, never passed through to the far party.
+    /// [`Self::offer`] for a call one of whose legs may ride the transport of a data-only call
+    /// (`borrow`, see [`super::association`]): the DTLS association is the one that call already
+    /// runs, so the leg binds no endpoint of its own and is always terminated by the engine, never
+    /// passed through to the other party. The near (offerer's) leg keeps that call's ICE credentials
+    /// and candidates; a far leg (the app is rung) presents none of its own, and the session offer
+    /// toward the app takes its transport from the data-only call ([`super::association_far`]).
     pub(super) async fn offer_borrowing(
         &self,
         client: ClientId,
@@ -691,7 +709,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         from_tag: String,
         sdp: &str,
         profile: &ProfileFlags,
-        borrow: Option<&NearBorrow>,
+        borrow: Option<&Borrow>,
     ) -> CmdResult {
         // Soft per-client call quota (the datapath media-port pool is the hard cap). Reject before
         // allocating anything. (A3 / DoS — docs/security-and-nat.md §5.)
@@ -717,11 +735,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return refusal;
         }
 
+        // A leg that rides a data-only call's association: the offerer's (`near_borrow`, the app
+        // called out) or the answerer's (`far_borrow`, the app is rung).
+        let near_borrow = borrow.filter(|borrow| !borrow.far);
+        let far_borrow = borrow.filter(|borrow| borrow.far);
+        // The far leg of a ringing call is the app's DTLS-SRTP association, whatever the controller's
+        // `transport_protocol` and `dtls` say about the far leg (RFC 8842 §5.5: it is kept as it is).
+        let far_profile = far_borrow.map(|_| ringing_far_profile(profile));
+        let profile = far_profile.as_ref().unwrap_or(profile);
+
         let (far_ice_removed, ice_mismatch, ice_creds) = offer_ice(profile, &info, &call_id);
         // The offerer's ICE session is the data-only call's, not a new one (RFC 8843 §7.3).
-        let ice_creds = borrow
+        let ice_creds = near_borrow
             .filter(|_| ice_creds.is_some())
             .map_or(ice_creds, |borrow| borrow.ice.clone());
+        // The app's ICE session is the data-only call's too: this call neither gathers for it nor
+        // arms it, and presents none of its own on that leg (the session offer takes the data-only
+        // call's transport, RFC 8843 §7.3).
+        let far_ice_removed = far_ice_removed || far_borrow.is_some();
 
         // One RTP endpoint per leg, plus a companion RTCP endpoint unless the stream is muxed. The
         // *near* leg binds the family of the offer's signalled `c=` line (RFC 4566 §5.7). The *far*
@@ -745,23 +776,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             near_remote_crypto,
             far_dtls_presentation,
             near_dtls,
-        } = match self.offer_security(profile, &info, sdp, borrow.is_some()) {
+        } = match self.offer_security(profile, &info, sdp, near_borrow.is_some()) {
             Ok(security) => security,
             Err(result) => return *result,
         };
         // The association a borrowed leg rides is the data-only call's, whose role and `a=tls-id`
         // are settled already (RFC 8842 §5.5: a subsequent exchange keeps them).
-        let near_dtls = near_dtls.map(|own| borrow.map_or(own, |borrow| borrow.near_dtls.clone()));
+        let near_dtls =
+            near_dtls.map(|own| near_borrow.map_or(own, |borrow| borrow.near_dtls.clone()));
         // A DTLS-SRTP callee runs one association on its RTP port (RFC 5764 §3) and a browser requires
         // `a=rtcp-mux` (RFC 5761, RFC 8829), so B is offered multiplexed RTCP whatever A's layout: A's
         // own RTCP port stays on A's side, which the bridge relays (RFC 5761 §5.1.1). An answer without
         // it is refused (`refuse_unmuxed_dtls_answer`).
-        let far_mux = far_mux || (far_dtls && near_local_crypto.is_some());
+        // The app's leg is one association on one port, which multiplexes RTCP (RFC 8843 §7.3).
+        let far_mux = far_mux || far_borrow.is_some() || (far_dtls && near_local_crypto.is_some());
         // A terminated DTLS-SRTP offerer multiplexes RTCP and B is offered the same, but B may decline
         // `a=rtcp-mux` (RFC 5761 §5.1.1). So B's leg also binds a separate RTCP port, advertised with
         // `a=rtcp` beside `a=rtcp-mux`, which an offer may carry together; the DTLS bridge carries RTCP
         // on it when B declines, and the answer releases it when B multiplexes after all.
-        let far_rtcp_fallback = far_mux && near_dtls.is_some();
+        let far_rtcp_fallback = far_mux && near_dtls.is_some() && far_borrow.is_none();
         let near_per_leg = if near_mux { 1 } else { 2 };
         let far_per_leg = if far_mux && !far_rtcp_fallback { 1 } else { 2 };
         // Named-interface selection (rtpengine `direction`): `direction[0]` picks the near (A) leg's
@@ -791,15 +824,19 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Each leg's advertised IP: the interface override, else the address the datapath actually
         // bound (the pre-interface behaviour). The advertised IP is presentation-only — it never feeds
         // the source gate or latch, so it is not an RTPbleed vector (docs/security-and-nat.md §12.1).
-        let near_advertised = borrow
+        let near_advertised = near_borrow
             .map(|borrow| borrow.advertised)
             .or(near_advertised_override)
             .unwrap_or_else(|| near_rtp.local_addr.ip());
-        let far_advertised = far_advertised_override.unwrap_or_else(|| far_rtp.local_addr.ip());
+        let far_advertised = far_borrow
+            .map(|borrow| borrow.advertised)
+            .or(far_advertised_override)
+            .unwrap_or_else(|| far_rtp.local_addr.ip());
         // Combined list for teardown on any later error path: what this offer bound, not the
         // data-only call's endpoint.
-        let owned_near = near_endpoints.iter().filter(|_| borrow.is_none());
-        let mut endpoints: Vec<_> = owned_near.chain(&far_endpoints).copied().collect();
+        let owned_near = near_endpoints.iter().filter(|_| near_borrow.is_none());
+        let owned_far = far_endpoints.iter().filter(|_| far_borrow.is_none());
+        let mut endpoints: Vec<_> = owned_near.chain(owned_far).copied().collect();
 
         let (
             OfferText {
@@ -832,23 +869,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
         // The B-facing leg, as it will be recorded on the call. The rewritten offer is delivered to B,
         // so it presents this leg — its audio and text endpoints on the far interface.
+        // The far side's text, fax and floor addresses are unknown until its answer.
         let far_leg = Leg {
-            rtp: far_rtp,
-            rtcp: far_rtcp,
-            remote_rtp: None,
-            remote_rtcp: None,
-            advertised_ip: far_advertised,
             text: far_text_endpoint,
-            // The far side's text address is unknown until its answer.
-            text_remote_rtp: None,
             image: offer_image.far_image_endpoint,
-            // As with text, the far side's fax address arrives with its answer.
-            image_remote: None,
             floor: offer_floor.far,
-            floor_remote: None,
             floor_format: offer_floor.format,
-            video: None,
-            borrowed: false,
+            borrowed: far_borrow.is_some(),
+            ..Leg::audio_only(far_rtp, far_rtcp, far_advertised)
         };
         let text_rewrite = match far_leg.text_anchor(far_text_local_crypto) {
             Some(anchor) => anchor,
@@ -987,7 +1015,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 far_local_candidates: far_ice_candidates.clone(),
                 // Gathered at answer, when the near leg is first presented to A; a borrowed leg
                 // presents the data-only call's, which were gathered when it was answered.
-                near_local_candidates: borrow
+                near_local_candidates: near_borrow
                     .map(|borrow| borrow.local_candidates.clone())
                     .unwrap_or_default(),
                 far_ice_removed,
@@ -1003,7 +1031,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     floor: offer_floor.near,
                     floor_remote: offer_floor.near_remote,
                     floor_format: offer_floor.format,
-                    borrowed: borrow.is_some(),
+                    borrowed: near_borrow.is_some(),
                     ..Leg::audio_only(near_rtp, near_rtcp, near_advertised)
                 },
                 // An offer always allocates a B-facing leg: a B side may still answer, and the offer

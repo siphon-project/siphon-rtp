@@ -1245,6 +1245,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             near_dtls: near_dtls_settled.as_ref().map(NearDtlsAnswer::wiring),
             near_data_channel: near_data_channel.is_some() && near_dtls_settled.is_some(),
             agent_endpoints: &agent_endpoints,
+            directions: self.association_directions(call_id, reversed.is_none(), &info),
         };
         let pinned = self.pin_call_recordings(call_id, answered_before);
         // For a passthrough relay, remember the installed forward actions so `block` can flip the

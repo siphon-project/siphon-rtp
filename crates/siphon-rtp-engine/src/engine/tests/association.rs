@@ -23,13 +23,13 @@ use super::*;
 use siphon_rtp_dtls::{DtlsCertificate, DtlsRole};
 use siphon_rtp_proto::{Association, AssociationSide, Event as ControlEvent};
 
-const PHONE: &str = "phone-call";
-const DESK: &str = "desk";
+pub(super) const PHONE: &str = "phone-call";
+pub(super) const DESK: &str = "desk";
 
 /// The media the app and the desk exchange: G.711 mu-law, 20 ms.
-const PAYLOAD_TYPE: u8 = 0;
+pub(super) const PAYLOAD_TYPE: u8 = 0;
 
-fn association() -> Association {
+pub(super) fn association() -> Association {
     Association {
         call_id: CALL.into(),
         from_tag: LEG.into(),
@@ -37,7 +37,7 @@ fn association() -> Association {
     }
 }
 
-fn desk_profile() -> ProfileFlags {
+pub(super) fn desk_profile() -> ProfileFlags {
     ProfileFlags {
         transport_protocol: Some("RTP/AVP".into()),
         ice: Some("remove".into()),
@@ -46,7 +46,7 @@ fn desk_profile() -> ProfileFlags {
 }
 
 /// An RTP packet (RFC 3550 §5.1): version 2, no padding, extension or CSRC.
-fn rtp_packet(ssrc: u32, sequence: u16, payload_type: u8, fill: u8) -> Vec<u8> {
+pub(super) fn rtp_packet(ssrc: u32, sequence: u16, payload_type: u8, fill: u8) -> Vec<u8> {
     let mut packet = vec![0x80, payload_type];
     packet.extend_from_slice(&sequence.to_be_bytes());
     packet.extend_from_slice(&(u32::from(sequence) * 160).to_be_bytes());
@@ -57,7 +57,7 @@ fn rtp_packet(ssrc: u32, sequence: u16, payload_type: u8, fill: u8) -> Vec<u8> {
 
 /// The session the app offers: its data channel first (it came first in the session), then the
 /// audio of a phone call, bundled (RFC 8843 §7.1). `direction` is the audio's own attribute.
-fn session_offer(
+pub(super) fn session_offer(
     address: SocketAddr,
     fingerprint: &str,
     ice: Option<(&str, &str)>,
@@ -113,22 +113,22 @@ fn session_offer(
 }
 
 /// A data-only session that is up: answered by the engine, handshaken, a `chat` channel open.
-struct Session {
-    engine: Arc<Engine<UdpLoopbackDatapath>>,
-    events: flume::Receiver<ControlEvent>,
+pub(super) struct Session {
+    pub(super) engine: Arc<Engine<UdpLoopbackDatapath>>,
+    pub(super) events: flume::Receiver<ControlEvent>,
     /// The STUN responses the peer's socket received, for checks sent through it.
-    stun: flume::Receiver<(SocketAddr, Vec<u8>)>,
-    inbox: crate::data_events::DataEventReceiver,
-    browser: Browser,
-    address: SocketAddr,
-    fingerprint: String,
-    certificate: DtlsCertificate,
-    ice: Option<(&'static str, &'static str)>,
+    pub(super) stun: flume::Receiver<(SocketAddr, Vec<u8>)>,
+    pub(super) inbox: crate::data_events::DataEventReceiver,
+    pub(super) browser: Browser,
+    pub(super) address: SocketAddr,
+    pub(super) fingerprint: String,
+    pub(super) certificate: DtlsCertificate,
+    pub(super) ice: Option<(&'static str, &'static str)>,
     /// The engine's answer to the data-only offer.
-    answer: sdp::DataOnlyOffer,
+    pub(super) answer: sdp::DataOnlyOffer,
 }
 
-async fn connect(engine: Arc<Engine<UdpLoopbackDatapath>>, ice: bool) -> Session {
+pub(super) async fn connect(engine: Arc<Engine<UdpLoopbackDatapath>>, ice: bool) -> Session {
     let events = engine.register_client(CLIENT);
     let inbox = engine.data_event_receiver(CLIENT).expect("data queue");
     let (socket, address) = bound().await;
@@ -173,16 +173,16 @@ async fn connect(engine: Arc<Engine<UdpLoopbackDatapath>>, ice: bool) -> Session
     }
 }
 
-fn plain_engine() -> Arc<Engine<UdpLoopbackDatapath>> {
+pub(super) fn plain_engine() -> Arc<Engine<UdpLoopbackDatapath>> {
     Arc::new(engine_with_dispatcher())
 }
 
 impl Session {
-    fn offer(&self, direction: &str) -> String {
+    pub(super) fn offer(&self, direction: &str) -> String {
         session_offer(self.address, &self.fingerprint, self.ice, direction)
     }
 
-    async fn phone_offer(&self, call_id: &str, direction: &str) -> CmdResult {
+    pub(super) async fn phone_offer(&self, call_id: &str, direction: &str) -> CmdResult {
         self.phone_offer_with(call_id, self.offer(direction), Some(association()))
             .await
     }
@@ -207,7 +207,7 @@ impl Session {
             .await
     }
 
-    async fn phone_offer_with(
+    pub(super) async fn phone_offer_with(
         &self,
         call_id: &str,
         sdp: String,
@@ -227,11 +227,11 @@ impl Session {
             .await
     }
 
-    async fn desk_answer(&self, call_id: &str, desk: SocketAddr) -> CmdResult {
+    pub(super) async fn desk_answer(&self, call_id: &str, desk: SocketAddr) -> CmdResult {
         self.desk_answer_with(call_id, sdp_for(desk, true)).await
     }
 
-    async fn desk_answer_with(&self, call_id: &str, sdp: String) -> CmdResult {
+    pub(super) async fn desk_answer_with(&self, call_id: &str, sdp: String) -> CmdResult {
         self.engine
             .handle(
                 CLIENT,
@@ -257,14 +257,19 @@ impl Session {
     }
 
     /// The engine's own address for the association, where the app's media goes.
-    fn engine_media(&self) -> SocketAddr {
+    pub(super) fn engine_media(&self) -> SocketAddr {
         self.answer.info.remote_rtp
     }
 }
 
 /// Both directions of the audio of a connected phone call: the app's packet reaches the desk in the
 /// clear and the desk's reaches the app, which unprotects it with its own context.
-async fn media_both_ways(session: &Session, desk: &UdpSocket, engine_far: SocketAddr, ssrc: u32) {
+pub(super) async fn media_both_ways(
+    session: &Session,
+    desk: &UdpSocket,
+    engine_far: SocketAddr,
+    ssrc: u32,
+) {
     let mut buffer = [0u8; 2048];
     let mut heard_at_desk = false;
     for sequence in 0..10u16 {
@@ -589,25 +594,6 @@ async fn a_second_offer_before_the_first_is_answered_is_refused_as_a_pending_off
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_side_the_app_is_rung_on_is_refused_by_name_until_it_is_served() {
-    let session = connect(plain_engine(), false).await;
-    let refused = session
-        .phone_offer_with(
-            PHONE,
-            session.offer("sendrecv"),
-            Some(Association {
-                side: AssociationSide::Far,
-                ..association()
-            }),
-        )
-        .await;
-    assert!(
-        error_reason(&refused).contains("association-side-unsupported"),
-        "{refused:?}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_offer_with_another_dtls_identity_or_no_audio_is_refused_by_name() {
     let session = connect(plain_engine(), false).await;
     let other = DtlsCertificate::generate().expect("certificate");
@@ -645,7 +631,7 @@ async fn a_session_offer_with_another_dtls_identity_or_no_audio_is_refused_by_na
 }
 
 impl Session {
-    async fn delete_phone(&self, call_id: &str) {
+    pub(super) async fn delete_phone(&self, call_id: &str) {
         let deleted = self
             .engine
             .handle(
@@ -661,7 +647,7 @@ impl Session {
     }
 
     /// The engine's media actor owns the association's endpoint: a phone call is riding it.
-    fn phone_rides(&self) -> bool {
+    pub(super) fn phone_rides(&self) -> bool {
         self.engine.media().owns(near_endpoint(&self.engine))
     }
 }
@@ -957,7 +943,7 @@ async fn the_apps_hold_is_honoured_on_the_phone_calls_far_leg_and_in_the_answer(
 }
 
 /// The ICE credentials of the section of `answer` that starts with `prefix`.
-fn credentials_of(answer: &str, prefix: &str) -> (String, String) {
+pub(super) fn credentials_of(answer: &str, prefix: &str) -> (String, String) {
     let lines: Vec<&str> = answer.split("\r\n").collect();
     let start = lines
         .iter()
@@ -1176,7 +1162,7 @@ async fn a_renomination_moves_the_audio_to_the_new_pair_and_a_stranger_is_droppe
 }
 
 /// A session on an engine that runs the full RFC 8445 agent: the peer runs one too, over its socket.
-async fn connect_full() -> Session {
+pub(super) async fn connect_full() -> Session {
     use super::full_ice_roles::browser_agent;
     let engine = full_agent_engine();
     let events = engine.register_client(CLIENT);
@@ -1742,7 +1728,7 @@ async fn audio_outside_the_data_channels_bundle_is_refused_by_name() {
 }
 
 /// Park the next offer that reserves the session, and hand back the means to let it go.
-fn park_next_reservation(
+pub(super) fn park_next_reservation(
     engine: &Engine<UdpLoopbackDatapath>,
 ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
     let (reached, proceed) = (

@@ -206,6 +206,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             role = "uas_local_data_only_offer",
             "call created, offer made"
         );
+        self.note_session_description(call_id, &offer_text);
         ok_sdp(offer_text, None)
     }
 

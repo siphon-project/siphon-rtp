@@ -64,10 +64,25 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `association-lost`; every offer on the session is atomic (the phone call takes its half first, so a
   refused one leaves the data-only call's ICE as it was), a failed install never deregisters the
   data-only call's association, and a disabled audio section (port 0) stays disabled; a bare re-offer adding audio is now
-  `data-only-audio-needs-association` (it was `data-only-audio-add-pending`). The side `far` (the app
-  is rung) is refused with `association-side-unsupported` and is the next change. The leg is gated as
+  `data-only-audio-needs-association` (it was `data-only-audio-add-pending`). The leg is gated as
   the data-only call is, never by the far party's `symmetric` or `subnet-source`. `node_info` lists
   `data_only_association`.
+
+  The side `far` rings the app: the desk's offer (one audio section, a plain, SDES or DTLS desk) is
+  answered with the **session re-offer** for the app, the data-only call's `m=application` unchanged
+  (same mid, port and ICE credentials; `a=setup:actpass` with the unchanged fingerprint and `a=tls-id`, RFC 8842 §5.5)
+  plus a bundled `m=audio` that recycles the m-line an earlier call freed (RFC 3264 §8.2) or takes a
+  new mid, all live mids in one `a=group:BUNDLE` (RFC 8843); the app's answer to `answer` completes the
+  call and returns the desk's answer. An answer with new ICE credentials (the app's edge restarted ICE,
+  RFC 8445 §9) is adopted and keeps the association, under the lite responder and `--ice-full`; an
+  answer declining the audio (port 0) ends the call `association-audio-rejected`; an answer on another
+  certificate, `a=tls-id` or role is refused `association-dtls-changed` before anything moves. The
+  session offer is outstanding until answered, so an app re-offer meanwhile is
+  `association-offer-pending`. `offer` again on the call with the desk's SDP `a=inactive` is the
+  server-side hang-up: the session re-offer with that audio inactive on the same port and mid. Further
+  tokens: `association-side-changed`, `association-no-offer-pending`, `association-audio-rejected`;
+  `association-side-unsupported` is gone. The media path honours `sendonly`, `recvonly` and `inactive` on a phone call that rides an association, on both sides (RFC 3264 §5.1, §8.4); RTCP still flows in every direction. A phone call whose answer cannot be installed keeps its reservation until it is answered again or deleted. `checkpoint` and `conference_seat` of a phone call on an
+  association are refused `association-call`. `node_info` lists `data_only_association_ring`.
 
 - **Data-only calls: a WebRTC data channel and no audio (RFC 8841).** `answer_local` takes an offer
   whose only section is `m=application <port> UDP/DTLS/SCTP webrtc-datachannel` and answers it with
