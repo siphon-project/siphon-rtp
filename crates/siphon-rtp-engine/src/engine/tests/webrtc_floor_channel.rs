@@ -326,6 +326,27 @@ impl Browser {
         None
     }
 
+    /// The next RTCP packet the engine sent, unprotected by this peer's own context, within `window`.
+    pub(super) async fn receive_rtcp(&self, window: Duration) -> Option<Vec<u8>> {
+        let deadline = tokio::time::Instant::now() + window;
+        while let Ok(Ok(wire)) = tokio::time::timeout_at(deadline, self.media.recv_async()).await {
+            let mut clear = Vec::new();
+            let unprotected = self
+                .leg
+                .lock()
+                .expect("leg")
+                .as_mut()
+                .map(|leg| leg.unprotect(&wire, &mut clear));
+            if matches!(
+                unprotected,
+                Some(Ok(siphon_rtp_srtp::leg::PacketKind::Rtcp))
+            ) {
+                return Some(clear);
+            }
+        }
+        None
+    }
+
     /// `clear` protected with this peer's own SRTP context, for a datagram the test sends from a
     /// socket of its own (another ICE pair).
     pub(super) fn protect_rtp(&self, clear: &[u8]) -> Option<Vec<u8>> {

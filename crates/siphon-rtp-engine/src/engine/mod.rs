@@ -20,6 +20,7 @@ mod admin;
 mod answer;
 mod answer_local;
 mod association;
+mod association_far;
 mod call_video;
 mod call_video_dtls;
 mod call_video_inject;
@@ -1119,6 +1120,9 @@ pub struct Engine<D: Datapath> {
     redirect_fault: std::sync::Mutex<Option<EndpointId>>,
     /// Test hook: the next offer that reserves a session parks until released
     /// (`reached`, `proceed`).
+    /// Test hooks of a ring toward the app (`association_far`).
+    #[cfg(test)]
+    ring_gates: association_far::RingGates,
     #[cfg(test)]
     reservation_gate:
         std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,

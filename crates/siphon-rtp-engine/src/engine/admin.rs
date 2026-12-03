@@ -250,6 +250,10 @@ fn build_features() -> Vec<String> {
         // transport of a data-only call, its audio a bundled `m=audio` added by re-offer. A
         // controller that adds a phone call to an app's data-only session gates on this entry.
         "data_only_association".to_string(),
+        // The same `association` with `side: far`: `offer` takes the desk's SDP and returns the
+        // session re-offer that rings the app, `answer` takes the app's. A controller that rings an
+        // app on its data-only session gates on this entry.
+        "data_only_association_ring".to_string(),
         // `forward_offer` with a `transport_protocol` of `UDP/TLS/RTP/SAVPF` offers a browser a seat:
         // a WebRTC offer (DTLS-SRTP, ICE-lite, and the `mcptt-floor` data channel when the profile
         // carries `floor_fmtp`), which `forward_answer` seats on the browser's answer. A controller

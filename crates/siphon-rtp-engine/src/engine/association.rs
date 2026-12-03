@@ -17,8 +17,10 @@
 //! [`crate::sdp::session_answer`] writes the one answer the app receives, the sections in the order
 //! it offered them (RFC 3264 §6).
 //!
-//! Only the offerer's side is served here (`side: near`, the app calls out); the answerer's side
-//! (`side: far`, the app is rung) is refused by name until it is built.
+//! Both sides are served. `side: near` is the app calling out: it offers the session, the phone call
+//! answers its audio section. `side: far` is the app being rung (`super::association_far`): the
+//! phone call's far leg borrows the transport, the engine writes the session re-offer toward the app
+//! and the app's answer completes the phone call.
 
 use siphon_rtp_datapath::{Datapath, Endpoint, EndpointId};
 use siphon_rtp_proto::{Association, AssociationSide, CmdResult, ProfileFlags};
@@ -50,8 +52,12 @@ pub(super) const SDP_INVALID: &str = "association-sdp-invalid";
 /// The offer names another DTLS identity than the association's: a new association, which a phone
 /// call cannot ride before it has run its own handshake (RFC 8842 §3.1).
 pub(super) const DTLS_CHANGED: &str = "association-dtls-changed";
-/// The side asked for is not built yet.
-pub(super) const SIDE_UNSUPPORTED: &str = "association-side-unsupported";
+/// An offer names the other side of the association than the phone call already rides.
+pub(super) const SIDE_CHANGED: &str = "association-side-changed";
+/// An answer arrived on an association whose session offer is not waiting for one.
+pub(super) const NO_OFFER_PENDING: &str = "association-no-offer-pending";
+/// The app declined the phone call's audio section (port 0, RFC 3264 §6): the phone call ended.
+pub(super) const AUDIO_REJECTED: &str = "association-audio-rejected";
 /// The association a phone call rode was replaced by the re-offer (RFC 8842 §3.1) and the phone call
 /// ended with it; the new association has no audio yet.
 pub(super) const ASSOCIATION_LOST: &str = "association-lost";
@@ -62,9 +68,11 @@ pub(super) const AUDIO_NOT_BUNDLED: &str = "association-audio-not-bundled";
 /// A data-only call's re-offer carries audio, and no phone call is associated to give it.
 pub(super) const AUDIO_NEEDS_ASSOCIATION: &str = "data-only-audio-needs-association";
 
-/// What an offer on a borrowed near leg reads of the data-only call that owns its transport.
+/// What an offer on a borrowed leg reads of the data-only call that owns its transport.
 #[derive(Debug, Clone)]
-pub(super) struct NearBorrow {
+pub(super) struct Borrow {
+    /// The borrowed leg is the call's far leg: the app answers the offer (`side: far`).
+    pub(super) far: bool,
     pub(super) endpoint: Endpoint,
     pub(super) advertised: IpAddr,
     pub(super) ice: Option<IceCredentials>,
@@ -76,6 +84,9 @@ pub(super) struct NearBorrow {
 #[derive(Debug, Clone)]
 pub(super) struct Associated {
     pub(super) phone: String,
+    /// Which side of the phone call rides the association: the app offered (`near`) or is rung
+    /// (`far`).
+    pub(super) side: AssociationSide,
     /// The sections the app offered, in its order, for every answer to come.
     pub(super) layout: sdp::SessionLayout,
     /// The `m=application` section the data-only call answered it with.
@@ -94,6 +105,9 @@ pub(super) struct Associated {
 #[derive(Debug, Clone)]
 pub(super) struct FreedAudio {
     pub(super) mid: Option<String>,
+    /// The session's sections as the phone call left them: the next call recycles the audio
+    /// m-line in its place (RFC 3264 §8.2).
+    pub(super) layout: sdp::SessionLayout,
 }
 
 /// The phone calls riding associations, and the audio sections they freed. Drained with the calls.
@@ -104,6 +118,9 @@ pub(super) struct Associations {
     /// Phone call key → data-only call key.
     pub(super) by_phone: dashmap::DashMap<String, String>,
     pub(super) freed: dashmap::DashMap<String, FreedAudio>,
+    /// The `m=application` section each data-only call last described its session with, which a
+    /// session offer toward the app restates unchanged (RFC 3264 §8).
+    pub(super) descriptions: dashmap::DashMap<String, Vec<String>>,
     /// The task following the ICE-validated source of a phone call's association into its audio.
     pub(super) followers: dashmap::DashMap<String, tokio::task::JoinHandle<()>>,
 }
@@ -118,7 +135,7 @@ impl Associations {
     }
 }
 
-fn split_refusal(verb: &str, error: &sdp::SplitError) -> CmdResult {
+pub(super) fn split_refusal(verb: &str, error: &sdp::SplitError) -> CmdResult {
     match error {
         sdp::SplitError::Invalid(reason) => refusal(verb, SDP_INVALID, reason),
         sdp::SplitError::NotBundled => refusal(
@@ -135,6 +152,7 @@ impl Associated {
     fn transient() -> Self {
         Self {
             phone: String::new(),
+            side: AssociationSide::Near,
             layout: sdp::SessionLayout {
                 sections: Vec::new(),
             },
@@ -146,27 +164,28 @@ impl Associated {
     }
 }
 
-fn refusal(verb: &str, token: &str, reason: &str) -> CmdResult {
+pub(super) fn refusal(verb: &str, token: &str, reason: &str) -> CmdResult {
     error_result(verb, &format!("{token}: {reason}"))
 }
 
 /// What the data-only call an association names offers a phone call.
-struct DataOnlyCall {
-    key: String,
-    from_tag: String,
-    endpoint: Endpoint,
-    advertised: IpAddr,
-    ice: Option<IceCredentials>,
-    local_candidates: Vec<siphon_rtp_ice::Candidate>,
-    near_dtls: NearDtls,
+pub(super) struct DataOnlyCall {
+    pub(super) key: String,
+    pub(super) from_tag: String,
+    pub(super) endpoint: Endpoint,
+    pub(super) advertised: IpAddr,
+    pub(super) ice: Option<IceCredentials>,
+    pub(super) local_candidates: Vec<siphon_rtp_ice::Candidate>,
+    pub(super) near_dtls: NearDtls,
 }
 
 impl DataOnlyCall {
-    fn borrow(&self) -> NearBorrow {
+    pub(super) fn borrow(&self, far: bool) -> Borrow {
         // The data channel is the data-only call's: the phone call terminates audio only.
         let mut near_dtls = self.near_dtls.clone();
         near_dtls.data_channel = None;
-        NearBorrow {
+        Borrow {
+            far,
             endpoint: self.endpoint,
             advertised: self.advertised,
             ice: self.ice.clone(),
@@ -179,7 +198,7 @@ impl DataOnlyCall {
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// The data-only call `association` names, when this controller owns it and its association can
     /// carry audio.
-    fn data_only_call_of(
+    pub(super) fn data_only_call_of(
         &self,
         verb: &str,
         client: ClientId,
@@ -245,11 +264,84 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     /// Whether `phone` is a call riding the association of `data_only`.
-    fn rides(&self, phone: &str, data_only: &str) -> bool {
+    pub(super) fn rides(&self, phone: &str, data_only: &str) -> bool {
         self.associations
             .by_phone
             .get(phone)
             .is_some_and(|key| key.value() == data_only)
+    }
+
+    /// One phone call at a time, and one offer at a time: reserved before anything is built, so two
+    /// offers racing for the association cannot both get it (RFC 3264 §4). The reservation is the
+    /// data-only call's, whichever side of the phone call rides it.
+    pub(super) fn reserve_session(
+        &self,
+        verb: &str,
+        (data_only, phone): (&str, &str),
+        side: AssociationSide,
+        layout: &sdp::SessionLayout,
+    ) -> Result<Reservation, Box<CmdResult>> {
+        match self.associations.by_data_only.entry(data_only.to_string()) {
+            dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                vacant.insert(Associated {
+                    phone: phone.to_string(),
+                    side,
+                    layout: layout.clone(),
+                    application: Vec::new(),
+                    audio: Vec::new(),
+                    pending: true,
+                    transient: false,
+                });
+                Ok(Reservation::Fresh)
+            }
+            dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
+                if occupied.get().transient {
+                    return Err(Box::new(refusal(
+                        verb,
+                        OFFER_PENDING,
+                        "a re-offer of this session is being answered (RFC 3264 §4)",
+                    )));
+                }
+                if occupied.get().phone != phone {
+                    return Err(Box::new(refusal(
+                        verb,
+                        BUSY,
+                        "a phone call already rides this association; one at a time",
+                    )));
+                }
+                if occupied.get().side != side {
+                    return Err(Box::new(refusal(
+                        verb,
+                        SIDE_CHANGED,
+                        "the phone call rides this association on the other side; end it with \
+                         delete before the other side is used",
+                    )));
+                }
+                if occupied.get().pending {
+                    return Err(Box::new(refusal(
+                        verb,
+                        OFFER_PENDING,
+                        "an offer on this session is waiting for its answer (RFC 3264 §4)",
+                    )));
+                }
+                occupied.get_mut().pending = true;
+                Ok(Reservation::Renewed)
+            }
+        }
+    }
+
+    /// Give back a reservation [`Self::reserve_session`] made for an offer that will not be relayed.
+    pub(super) fn release_reservation(&self, data_only: &str, reserved: Reservation) {
+        match reserved {
+            Reservation::Fresh => {
+                self.associations.by_data_only.remove(data_only);
+            }
+            Reservation::Renewed => {
+                if let Some(mut record) = self.associations.by_data_only.get_mut(data_only) {
+                    record.pending = false;
+                }
+            }
+        }
     }
 
     /// `offer` with an `association`: the app's session re-offer, served by the data-only call for
@@ -265,12 +357,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     ) -> CmdResult {
         const VERB: &str = "offer";
         if association.side == AssociationSide::Far {
-            return refusal(
-                VERB,
-                SIDE_UNSUPPORTED,
-                "the answerer's side (side far, the app is rung) is not served yet; the offerer's \
-                 side (side near, the app calls out) is",
-            );
+            return self
+                .offer_ringing(client, (call_id, from_tag), sdp, profile, association)
+                .await;
         }
         if let Some(reason) = unsupported_profile(profile) {
             return refusal(VERB, "association-profile", reason);
@@ -322,57 +411,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Err(error) => return refusal(VERB, SDP_INVALID, &error.to_string()),
         }
 
-        // One phone call at a time, and one offer at a time: reserved before anything is built, so
-        // two offers racing for the association cannot both get it.
         let renews = self.rides(&call_id, &data_only.key);
-        let reserved = match self.associations.by_data_only.entry(data_only.key.clone()) {
-            dashmap::mapref::entry::Entry::Vacant(vacant) => {
-                vacant.insert(Associated {
-                    phone: call_id.clone(),
-                    layout: cut.layout.clone(),
-                    application: Vec::new(),
-                    audio: Vec::new(),
-                    pending: true,
-                    transient: false,
-                });
-                Reservation::Fresh
-            }
-            dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
-                if occupied.get().transient {
-                    return refusal(
-                        VERB,
-                        OFFER_PENDING,
-                        "a re-offer of this session is being answered (RFC 3264 §4)",
-                    );
-                }
-                if occupied.get().phone != call_id {
-                    return refusal(
-                        VERB,
-                        BUSY,
-                        "a phone call already rides this association; one at a time",
-                    );
-                }
-                if occupied.get().pending {
-                    return refusal(
-                        VERB,
-                        OFFER_PENDING,
-                        "an offer on this session is waiting for its answer (RFC 3264 §4)",
-                    );
-                }
-                occupied.get_mut().pending = true;
-                Reservation::Renewed
-            }
+        let reserved = match self.reserve_session(
+            VERB,
+            (&data_only.key, &call_id),
+            AssociationSide::Near,
+            &cut.layout,
+        ) {
+            Ok(reserved) => reserved,
+            Err(refused) => return *refused,
         };
-        let release = |engine: &Self| match reserved {
-            Reservation::Fresh => {
-                engine.associations.by_data_only.remove(&data_only.key);
-            }
-            Reservation::Renewed => {
-                if let Some(mut record) = engine.associations.by_data_only.get_mut(&data_only.key) {
-                    record.pending = false;
-                }
-            }
-        };
+        let release = |engine: &Self| engine.release_reservation(&data_only.key, reserved);
 
         #[cfg(test)]
         self.reservation_pause().await;
@@ -391,7 +440,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 from_tag,
                 &cut.audio_only,
                 profile,
-                Some(&data_only.borrow()),
+                Some(&data_only.borrow(false)),
             )
             .await
         };
@@ -477,6 +526,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 );
             }
         }
+        // The app is the far party of this phone call: its answer completes the ring.
+        if let Some(key) = riding
+            .as_deref()
+            .filter(|key| self.side_of(key) == Some(AssociationSide::Far))
+        {
+            return self
+                .answer_ringing(client, (call_id, from_tag, to_tag), sdp, profile, key)
+                .await;
+        }
         let result = self
             .answer_command(client, call_id, from_tag, to_tag, sdp, profile)
             .await;
@@ -532,6 +590,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .find(|section| section.kind == sdp::SectionKind::Audio)
             .and_then(|section| section.mid.clone());
         let (audio, audio_lite) = sdp::answered_audio_section(audio_answer, audio_mid.as_deref())?;
+        // The answer's direction is its media-level attribute, else its session-level one, which the
+        // section alone does not carry (RFC 3264 §5.1): it is written on the section the app gets.
+        let audio = match sdp::parse(audio_answer) {
+            Ok(info) => sdp::with_direction(&audio, info.direction),
+            Err(_) => audio,
+        };
         let (origin, advertised, lite) = {
             let call = self.calls.get(data_only)?;
             (
@@ -555,8 +619,42 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         Some(session)
     }
 
+    /// The directions a phone call on an association has negotiated once this answer lands: the
+    /// near party's as its offer stated them and the far party's as this answer states them. `None`
+    /// for a call that rides no association, and for the answer to a far party's re-offer (which an
+    /// association does not serve).
+    pub(super) fn association_directions(
+        &self,
+        call_id: &str,
+        answers_the_offer: bool,
+        answer: &sdp::MediaInfo,
+    ) -> Option<(sdp::MediaDirection, sdp::MediaDirection)> {
+        if !answers_the_offer || !self.associations.by_phone.contains_key(call_id) {
+            return None;
+        }
+        let near = self.calls.get(call_id)?.near_direction;
+        Some((near, answer.direction))
+    }
+
+    /// Which side of its phone call rides the association of the data-only call `data_only`.
+    pub(super) fn side_of(&self, data_only: &str) -> Option<AssociationSide> {
+        self.associations
+            .by_data_only
+            .get(data_only)
+            .filter(|record| !record.transient)
+            .map(|record| record.side)
+    }
+
     /// The phone call's ICE state follows the data-only call's, which a restart moved on.
-    fn sync_phone_from_data_only(&self, phone: &str, data_only: &DataOnlyCall) {
+    pub(super) fn sync_phone_from_data_only(&self, phone: &str, data_only: &DataOnlyCall) {
+        // The app's leg of a ringing call carries none of the call's own ICE state: its transport is
+        // presented and answered by the data-only call, and only the candidates it shows are kept.
+        if self.side_of(&data_only.key) == Some(AssociationSide::Far) {
+            if let Some(mut call) = self.calls.get_mut(phone) {
+                call.far_local_candidates = data_only.local_candidates.clone();
+            }
+            return;
+        }
         let remote = self.calls.get(&data_only.key).map(|call| {
             (
                 call.near_remote_ice.clone(),
@@ -572,7 +670,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             call.near_remote_candidates = remote_candidates;
             call.near_local_candidates = data_only.local_candidates.clone();
             call.near_peer_is_lite = peer_is_lite;
-            call.near_dtls = Some(data_only.borrow().near_dtls);
+            call.near_dtls = Some(data_only.borrow(false).near_dtls);
         }
     }
 
@@ -580,13 +678,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// the association's retained key is handed to the pipeline's actor by the install itself
     /// (`DtlsBridge::renegotiate`), and what arrives before then is dropped by the actor's own
     /// pending gate.
-    pub(super) fn claim_association_media(&self, call_id: &str, endpoint: EndpointId) -> bool {
+    pub(super) fn claim_association_media(
+        &self,
+        call_id: &str,
+        endpoint: EndpointId,
+        party: KeyedParty,
+    ) -> bool {
         self.dtls_bridge().set_media_owner(
             endpoint,
             PipelineTarget::Call {
                 media: self.media.clone(),
                 call_id: call_id.to_string(),
-                party: KeyedParty::Caller,
+                party,
             },
         )
     }
@@ -606,8 +709,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         ),
         owner_events: Option<flume::Sender<siphon_rtp_proto::Event>>,
     ) -> Result<Vec<(EndpointId, siphon_rtp_datapath::FlowAction)>, Box<CmdResult>> {
-        let riding = wiring.near.borrowed
-            && self.claim_association_media(wiring.call_id, wiring.near.rtp.id);
+        // The association is the near leg's (the app offered, its keys are the caller's) or the far
+        // leg's (the app was rung, its keys are the callee's).
+        let (rides, shared, party) = if wiring.near.borrowed {
+            (true, wiring.near.rtp.id, KeyedParty::Caller)
+        } else {
+            (wiring.far.borrowed, wiring.far.rtp.id, KeyedParty::Callee)
+        };
+        let riding = rides && self.claim_association_media(wiring.call_id, shared, party);
         let installed = self.install_answer_pipeline(
             pipeline,
             wiring,
@@ -618,9 +727,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         );
         if riding {
             if installed.is_ok() {
-                self.follow_association_ice(wiring.call_id, wiring.near.rtp.id);
+                self.follow_association_ice(wiring.call_id, shared);
             } else {
-                self.release_phone_association(wiring.call_id);
+                // The phone call stays in the table, and so does its reservation: the controller
+                // retries its answer or deletes the call, and until then no second phone call takes
+                // the transport and the data-only call's end reaches this one. Only the media goes
+                // back to the data-only call.
+                self.dtls_bridge()
+                    .set_media_owner(shared, PipelineTarget::DataOnly);
             }
         }
         installed
@@ -670,6 +784,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             follower.abort();
         }
         let Some((_, data_only)) = self.associations.by_phone.remove(call_id) else {
+            // Not mapped yet: an offer still making this call holds a reservation under its name,
+            // which its end releases (the offer then finds it gone and fails).
+            self.associations
+                .by_data_only
+                .retain(|_, record| record.transient || record.phone != call_id);
             return;
         };
         let freed = self
@@ -683,6 +802,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     .iter()
                     .find(|section| section.kind == sdp::SectionKind::Audio)
                     .and_then(|section| section.mid.clone()),
+                layout: record.layout,
             });
         // The data-only call is gone too when it is the one that ended first: nothing to hand back.
         let endpoint = self.calls.get(&data_only).map(|call| call.near.rtp.id);
@@ -699,6 +819,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// and ends with it, reported as `association_lost`, and the audio section it had is forgotten.
     pub(super) async fn end_phone_of_data_only(&self, call_id: &str) {
         self.associations.freed.remove(call_id);
+        self.associations.descriptions.remove(call_id);
         let Some(phone) = self
             .associations
             .by_data_only
@@ -726,26 +847,53 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         client: ClientId,
         command: &siphon_rtp_proto::Command,
     ) -> Option<CmdResult> {
+        // Verbs that would move the borrowed endpoint out of the data-only call's transport.
+        if let siphon_rtp_proto::Command::Checkpoint { call_id, .. }
+        | siphon_rtp_proto::Command::ConferenceSeat { call_id, .. } = command
+        {
+            self.associations.by_phone.get(call_id)?;
+            return Some(refusal(
+                super::dispatch::command_name(command),
+                "association-call",
+                "the phone call's WebRTC leg is the data-only call's transport, which an \
+                 established association cannot hand to a standby or to a room; end the phone call \
+                 first",
+            ));
+        }
         let siphon_rtp_proto::Command::Reoffer {
             call_id, from_tag, ..
         } = command
         else {
             return None;
         };
-        self.associations.by_phone.get(call_id)?;
+        let data_only = self.associations.by_phone.get(call_id)?.value().clone();
         let from_near = self.owned_call(client, call_id, |call| call.from_tag == *from_tag)?;
+        // The call's own party (its `from_tag`) offers the session: the app when it called out, the
+        // desk when it rings the app. Its re-offer is the session's, sent with `offer` and the
+        // association; the other party's is not served on this key.
+        let rings_the_app = self.side_of(&data_only) == Some(AssociationSide::Far);
         Some(if from_near {
             refusal(
                 "re-offer",
                 "association-reoffer-via-offer",
-                "the app's re-offer of a phone call on an association is its session's: send it \
-                 with offer and the association",
+                if rings_the_app {
+                    "the desk's re-offer of a phone call that rings the app is the session's next \
+                     offer: send it with offer and the association (side far)"
+                } else {
+                    "the app's re-offer of a phone call on an association is its session's: send it \
+                     with offer and the association"
+                },
             )
         } else {
             refusal(
                 "re-offer",
                 "association-reoffer-unsupported",
-                "a re-offer from the far party of a phone call on an association is not served yet",
+                if rings_the_app {
+                    "the app's re-offer of a phone call that rings it is its session's: it arrives on \
+                     the data-only call"
+                } else {
+                    "a re-offer from the far party of a phone call on an association is not served yet"
+                },
             )
         })
     }
@@ -936,16 +1084,26 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Why a session re-offer asks the phone call's audio for more than it last answered: a
     /// direction, or a codec the call negotiated that the offer no longer lists. `None` when it
     /// restates it, as an ICE restart does.
-    fn session_audio_change(&self, phone: &str, cut: &sdp::SessionOffer) -> Option<String> {
+    fn session_audio_change(
+        &self,
+        phone: &str,
+        far: bool,
+        cut: &sdp::SessionOffer,
+    ) -> Option<String> {
         if cut.audio_inactive || cut.audio_disabled {
             return Some("the session re-offer holds or disables the audio".to_string());
         }
         let offered = sdp::parse(&cut.audio_only).ok()?;
         let call = self.calls.get(phone)?;
-        if offered.direction != call.near_direction {
+        // The app's own leg: the near one when it offered, the far one when it was rung.
+        let (direction, negotiated) = if far {
+            (call.far_direction, call.far_codec.as_ref()?)
+        } else {
+            (call.near_direction, call.near_codec.as_ref()?)
+        };
+        if offered.direction != direction {
             return Some("the session re-offer changes the audio's direction".to_string());
         }
-        let negotiated = call.near_codec.as_ref()?;
         (!offered
             .audio_codecs()
             .iter()
@@ -968,7 +1126,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // The audio is answered as the phone call last answered it, so an offer that asks anything
         // else of it is the phone call's to renegotiate (`offer` with the association), and is
         // refused before the shared transport changes (RFC 3264 §6.1).
-        if let Some(reason) = self.session_audio_change(phone, cut) {
+        let far = self.side_of(call_id) == Some(AssociationSide::Far);
+        if let Some(reason) = self.session_audio_change(phone, far, cut) {
             return refusal(VERB, AUDIO_CHANGED, &reason);
         }
         let answered = self
@@ -1053,6 +1212,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.associations.is_empty()
     }
 
+    /// Session descriptions the data-only calls hold for a ring toward the app.
+    #[cfg(test)]
+    pub(super) fn associations_described(&self) -> usize {
+        self.associations.descriptions.len()
+    }
+
     /// Phone calls riding associations right now.
     #[cfg(test)]
     pub(super) fn associations_in_flight(&self) -> usize {
@@ -1060,13 +1225,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Reservation {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reservation {
     Fresh,
     Renewed,
 }
 
-fn data_only_origin<D: Datapath + Clone + Send + 'static>(
+pub(super) fn data_only_origin<D: Datapath + Clone + Send + 'static>(
     engine: &Engine<D>,
     call_id: &str,
 ) -> Option<LocalOrigin> {
@@ -1075,7 +1240,7 @@ fn data_only_origin<D: Datapath + Clone + Send + 'static>(
 
 /// The profile flags an association cannot honour: each acts on a media path of its own, which the
 /// associated leg does not have.
-fn unsupported_profile(profile: &ProfileFlags) -> Option<&'static str> {
+pub(super) fn unsupported_profile(profile: &ProfileFlags) -> Option<&'static str> {
     if profile.ws_uri.is_some() {
         Some("a WebSocket takeover needs a media endpoint of its own")
     } else if !profile.rtcp_mux.is_empty() {
@@ -1085,4 +1250,23 @@ fn unsupported_profile(profile: &ProfileFlags) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Whether media may flow toward the near party and toward the far party, from their negotiated
+/// directions: nothing toward a party that declared `sendonly` or `inactive`, nothing from one that
+/// declared `recvonly` or `inactive` (RFC 3264 §5.1, §8.4).
+pub(super) fn egress_gates(near: sdp::MediaDirection, far: sdp::MediaDirection) -> (bool, bool) {
+    let receives = |direction| {
+        matches!(
+            direction,
+            sdp::MediaDirection::SendRecv | sdp::MediaDirection::RecvOnly
+        )
+    };
+    let sends = |direction| {
+        matches!(
+            direction,
+            sdp::MediaDirection::SendRecv | sdp::MediaDirection::SendOnly
+        )
+    };
+    (receives(near) && sends(far), receives(far) && sends(near))
 }

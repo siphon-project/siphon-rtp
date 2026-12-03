@@ -35,7 +35,7 @@ impl AnswerWiring<'_> {
             secure_endpoint: self.far.rtp.id,
             secure_source: ice_bridge_source(
                 ice_validated.as_ref(),
-                bridge_source_filter(self.profile, self.far_gate_rtp),
+                self.far_gate(self.far_gate_rtp),
             ),
             secure_dst: self.far_media_dst,
             secure_local: self.far.rtp.local_addr,
@@ -145,7 +145,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         wiring: &AnswerWiring<'_>,
         endpoints: impl IntoIterator<Item = siphon_rtp_datapath::EndpointId>,
     ) {
-        let borrowed = wiring.near.borrowed.then_some(wiring.near.rtp.id);
+        let borrowed = if wiring.near.borrowed {
+            Some(wiring.near.rtp.id)
+        } else {
+            wiring.far.borrowed.then_some(wiring.far.rtp.id)
+        };
         self.dtls_bridge().deregister(
             endpoints
                 .into_iter()

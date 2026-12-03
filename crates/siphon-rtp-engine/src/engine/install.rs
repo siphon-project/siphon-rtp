@@ -79,6 +79,8 @@ pub(super) struct AnswerWiring<'a> {
     /// The terminated DTLS offerer bundled a WebRTC data channel with its audio and the engine
     /// answered it: A's MCPTT floor rides it (`NearDtls`).
     pub(super) near_data_channel: bool,
+    /// The negotiated directions of the two parties (near, far) of a phone call on an association.
+    pub(super) directions: Option<(crate::sdp::MediaDirection, crate::sdp::MediaDirection)>,
     /// Endpoints a full ICE agent runs on; a DTLS handshake waits for a selection only on those.
     pub(super) agent_endpoints: &'a [EndpointId],
 }
@@ -100,6 +102,16 @@ impl AnswerWiring<'_> {
     /// (docs/security-and-nat.md §4 layer 2).
     pub(super) fn near_gate(&self, addr: SocketAddr) -> SourceFilter {
         if self.near.borrowed {
+            SourcePosture::Exact.gate(addr)
+        } else {
+            bridge_source_filter(self.profile, addr)
+        }
+    }
+
+    /// The source gate around the far leg's address: [`Self::near_gate`]'s twin for a far leg that
+    /// rides a data-only call's association (the app was rung).
+    pub(super) fn far_gate(&self, addr: SocketAddr) -> SourceFilter {
+        if self.far.borrowed {
             SourcePosture::Exact.gate(addr)
         } else {
             bridge_source_filter(self.profile, addr)
@@ -146,7 +158,7 @@ impl AnswerWiring<'_> {
             near_source: self.near_gate(self.near_gate_rtp.unwrap_or(inputs.a_rtp)),
             near_dst: self.near_media_dst.unwrap_or(inputs.a_rtp),
             far_endpoint: self.far.rtp.id,
-            far_source: bridge_source_filter(self.profile, self.far_gate_rtp),
+            far_source: self.far_gate(self.far_gate_rtp),
             far_dst: self.far_media_dst,
             near_codec: &inputs.near_codec,
             far_codec: &inputs.far_codec,
@@ -165,14 +177,20 @@ impl AnswerWiring<'_> {
     /// The transcoding actor for this answer's two directions, latching unless `no-latch` is set.
     fn media_call(&self, (a_to_b, b_to_a): (DirectionConfig, DirectionConfig)) -> MediaCall {
         let latch = !self.profile.flags.iter().any(|flag| flag == "no-latch");
-        MediaCall::new(
+        let call = MediaCall::new(
             self.call_id.to_string(),
             self.from_tag.to_string(),
             Some(self.to_tag.to_string()),
             a_to_b,
             b_to_a,
             latch,
-        )
+        );
+        // A phone call on an association has its egress gates drawn from the directions this
+        // exchange negotiated, before the actor is registered or keyed.
+        let (toward_near, toward_far) = self.directions.map_or((true, true), |(near, far)| {
+            super::association::egress_gates(near, far)
+        });
+        call.with_egress_gates(toward_near, toward_far)
     }
 
     /// The secure RTCP relays of the companion RTCP endpoints, each gated to its peer's effective

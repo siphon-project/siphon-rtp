@@ -277,7 +277,7 @@ bridge a T.38 leg to a G.711 one.
 | Verb | Fields | Result |
 |---|---|---|
 | `load` | none | Live load snapshot for a dispatcher: `node_id`, `sessions`, `max_sessions`, `load_permille` (0..=1000), `transcode_sessions`, `cpu_permille?`, `jemalloc_allocated_bytes`, `draining`. |
-| `node_info` | none | Static identity: `node_id`, `version`, `media_addresses`, `codecs`, `features`, `max_sessions`, `draining`. Read once and cache; poll `load` instead. `codecs` names what this build transcodes in both directions, the licensed codecs (`G729`, `AMR`, `AMR-WB`) included when it was built with them; match on the names, not on their order. `features` includes `scope` on an engine that keys calls by [scope](#call-scope), and `record_ogg_opus` on one that writes `start_recording` `format: "ogg_opus"`. `record_multi_source` and `ws_tee_multi_source` on one that takes `additional_sources` on `start_recording` and `attach_ws_tee`. `answer_local_direction` on one whose `answer_local` answers the complement of the offered direction and sends no RTP to a caller that offered `sendonly` or `inactive`; check it before answering a SIPREC stream locally, since an engine without it answers `sendonly` and sends that caller comfort noise. `conference_seat` on one that serves the `conference_seat` verb, `conference_dtmf` on one whose conference seating verbs take `dtmf: "forward"` and `conference_route` takes `dtmf`, and `conference_received_from` on one whose `conference_join` and `conference_answer` honour a `received-from` hint. `forward_room` on one that serves `forward_join`, `forward_leave` and `forward_set_source`, `forward_dialout` on one that also serves `forward_offer` and `forward_answer`, and `forward_transcode` on one whose forwarding rooms transcode for a seat in another codec than the room's, and `forward_preserve` on one that serves `media: preserve` and writes `profile.key_mgmt` as `a=key-mgmt`, and `forward_preserve_media_srtcp` on one that also takes `profile.media_srtcp_keys` and `set_floor_keys` with `stream: audio` on a preserve seat. `mcptt_floor` and `rtcp_app` on one that carries MCPTT floor control, `transmission_control` on one that also takes `profile.transmission_control_formats` (MCVideo) and `profile.floor_channel_label`, `turn_client` on one configured with `--turn-client`, which offers relayed ICE candidates, and `webrtc_floor_channel` on one that also carries it over a WebRTC data channel for a browser seat (see [Floor control over a WebRTC data channel](#floor-control-over-a-webrtc-data-channel)); check it before offering a data channel to a browser. `forward_offer_webrtc` on one whose `forward_offer` can offer a browser a WebRTC seat, `forward_video` on one whose forwarding rooms carry a seat's video (`profile.video`) and report `streams` and `video_declined`, and `forward_video_keyframe` on one whose video rooms start receivers on a keyframe at a source change, answer `a=rtcp-fb` and raise `forward_keyframe`, and `forward_video_h264` on one that matches a later video seat by H.264 sub-profile and level rather than by the exact `profile-level-id`, and `forward_video_webrtc` on one that carries video on a browser seat, bundled with its audio (`forward_join` answers the browser's `m=video`; `forward_offer` with `transport_protocol` `UDP/TLS/RTP/SAVPF` offers one), and `call_video_anchor` on one whose two-party `offer`, `answer` and `reoffer` anchor video with `profile.video_relay: "anchor"`, and `call_video_sdes` on one that also carries that stream as SDES-SRTP, and `call_video_dtls` on one that also carries it as DTLS-SRTP, and `answer_local_video` on one whose `answer_local` and `offer_far` take `profile.video_relay: "anchor"` and relay a plain caller's video through the far party, and `forward_seat_reception` on one that serves `forward_set_reception`, and `forward_video_preserve` on one whose `media: preserve` rooms carry video (`profile.video`) under the seats' own SRTP keys, and `srtcp_index_ledger` on one that keeps one SRTCP send-index counter per key across seats, rooms and calls and serves `checkpoint_srtcp_indices` and `restore_srtcp_indices`, and `ws_split` on one that serves `attach_ws_split` and `detach_ws_split`, and `data_channels` on one that raises `data_channel_open`, `data_channel_message` and `data_channel_closed` and serves `send_data_channel` and `open_data_channel` (see [Data channels](#data-channels)), and `offer_local` on one that serves `offer_local` (the engine's own offer for an INVITE without SDP, completed by `answer`). `data_only_calls` on one whose `answer_local` and `offer_local` serve a data-channel-only session (see [Data-only calls](#data-only-calls)), and `data_only_association` on one whose `offer` and `answer` take an `association` that puts a phone call on that session's transport (see [A phone call on a data-only association](#a-phone-call-on-a-data-only-association)). |
+| `node_info` | none | Static identity: `node_id`, `version`, `media_addresses`, `codecs`, `features`, `max_sessions`, `draining`. Read once and cache; poll `load` instead. `codecs` names what this build transcodes in both directions, the licensed codecs (`G729`, `AMR`, `AMR-WB`) included when it was built with them; match on the names, not on their order. `features` includes `scope` on an engine that keys calls by [scope](#call-scope), and `record_ogg_opus` on one that writes `start_recording` `format: "ogg_opus"`. `record_multi_source` and `ws_tee_multi_source` on one that takes `additional_sources` on `start_recording` and `attach_ws_tee`. `answer_local_direction` on one whose `answer_local` answers the complement of the offered direction and sends no RTP to a caller that offered `sendonly` or `inactive`; check it before answering a SIPREC stream locally, since an engine without it answers `sendonly` and sends that caller comfort noise. `conference_seat` on one that serves the `conference_seat` verb, `conference_dtmf` on one whose conference seating verbs take `dtmf: "forward"` and `conference_route` takes `dtmf`, and `conference_received_from` on one whose `conference_join` and `conference_answer` honour a `received-from` hint. `forward_room` on one that serves `forward_join`, `forward_leave` and `forward_set_source`, `forward_dialout` on one that also serves `forward_offer` and `forward_answer`, and `forward_transcode` on one whose forwarding rooms transcode for a seat in another codec than the room's, and `forward_preserve` on one that serves `media: preserve` and writes `profile.key_mgmt` as `a=key-mgmt`, and `forward_preserve_media_srtcp` on one that also takes `profile.media_srtcp_keys` and `set_floor_keys` with `stream: audio` on a preserve seat. `mcptt_floor` and `rtcp_app` on one that carries MCPTT floor control, `transmission_control` on one that also takes `profile.transmission_control_formats` (MCVideo) and `profile.floor_channel_label`, `turn_client` on one configured with `--turn-client`, which offers relayed ICE candidates, and `webrtc_floor_channel` on one that also carries it over a WebRTC data channel for a browser seat (see [Floor control over a WebRTC data channel](#floor-control-over-a-webrtc-data-channel)); check it before offering a data channel to a browser. `forward_offer_webrtc` on one whose `forward_offer` can offer a browser a WebRTC seat, `forward_video` on one whose forwarding rooms carry a seat's video (`profile.video`) and report `streams` and `video_declined`, and `forward_video_keyframe` on one whose video rooms start receivers on a keyframe at a source change, answer `a=rtcp-fb` and raise `forward_keyframe`, and `forward_video_h264` on one that matches a later video seat by H.264 sub-profile and level rather than by the exact `profile-level-id`, and `forward_video_webrtc` on one that carries video on a browser seat, bundled with its audio (`forward_join` answers the browser's `m=video`; `forward_offer` with `transport_protocol` `UDP/TLS/RTP/SAVPF` offers one), and `call_video_anchor` on one whose two-party `offer`, `answer` and `reoffer` anchor video with `profile.video_relay: "anchor"`, and `call_video_sdes` on one that also carries that stream as SDES-SRTP, and `call_video_dtls` on one that also carries it as DTLS-SRTP, and `answer_local_video` on one whose `answer_local` and `offer_far` take `profile.video_relay: "anchor"` and relay a plain caller's video through the far party, and `forward_seat_reception` on one that serves `forward_set_reception`, and `forward_video_preserve` on one whose `media: preserve` rooms carry video (`profile.video`) under the seats' own SRTP keys, and `srtcp_index_ledger` on one that keeps one SRTCP send-index counter per key across seats, rooms and calls and serves `checkpoint_srtcp_indices` and `restore_srtcp_indices`, and `ws_split` on one that serves `attach_ws_split` and `detach_ws_split`, and `data_channels` on one that raises `data_channel_open`, `data_channel_message` and `data_channel_closed` and serves `send_data_channel` and `open_data_channel` (see [Data channels](#data-channels)), and `offer_local` on one that serves `offer_local` (the engine's own offer for an INVITE without SDP, completed by `answer`). `data_only_calls` on one whose `answer_local` and `offer_local` serve a data-channel-only session (see [Data-only calls](#data-only-calls)), and `data_only_association` on one whose `offer` and `answer` take an `association` that puts a phone call on that session's transport (see [A phone call on a data-only association](#a-phone-call-on-a-data-only-association)), and `data_only_association_ring` on one that also serves it with `side: far` (the app is rung). |
 | `drain` | none | Stop admitting new sessions (`offer`, `answer_local`, `offer_local`, `conference_join`, `forward_join`, `forward_offer`, `conference_offer` and `conference_seat` are rejected); live calls run to completion. Idempotent. |
 | `undrain` | none | Resume admitting new sessions. |
 
@@ -918,10 +918,9 @@ transport**: no second endpoint, no second handshake. `offer` and `answer` take 
 ```
 
 `call_id` and `from_tag` name the data-only call (made by `answer_local` or `offer_local`), `side` says
-which side of the phone call is the app: `near` (the offerer, the app calls out) is served. `far` (the
-app is rung) is refused with `association-side-unsupported`. The data-only call keeps the session: its
-`m=application` answer, its ICE state, its channels and the one outstanding offer. The phone call keeps
-the audio.
+which side of the phone call is the app: `near` (the offerer, the app calls out) or `far` (the app is
+rung by the desk). The data-only call keeps the session: its `m=application` answer, its ICE state, its
+channels and the one outstanding offer. The phone call keeps the audio.
 
 **The app calls out.** `offer` with `side: near` and the app's session re-offer returns the offer for the
 far party (an ordinary one: plain RTP, SDES or a DTLS-terminated far leg per the profile, transcoded
@@ -962,12 +961,15 @@ a=rtpmap:0 PCMU/8000
 | `dtls-association-pending` | The association's handshake has not completed. |
 | `association-busy` | A phone call already rides the association: one at a time. |
 | `association-offer-pending` | An offer on this session waits for its answer (RFC 3264 section 4). |
-| `association-sdp-invalid` | The session offer is not one `m=application` and one `m=audio`. |
-| `association-dtls-changed` | The offer names another certificate or `a=tls-id` than the association's: a new association (RFC 8842 section 3.1) cannot be ridden. |
+| `association-sdp-invalid` | The session offer (or the app's answer, with the sections in another order than offered) is not one `m=application` and one `m=audio`; on `side: far`, the desk's offer is not one audio section. |
+| `association-dtls-changed` | The offer (or, on `side: far`, the app's answer) names another certificate, `a=tls-id` or DTLS role than the association's: a new association (RFC 8842 section 3.1) cannot be ridden. |
 | `association-profile` | The profile asks for a media endpoint of its own (`ws_uri`, an `rtcp-mux` directive, `fax_passthrough`). |
 | `association-audio-not-bundled` | The offer's live audio is not in the same `a=group:BUNDLE` as the data channel (RFC 8843 section 7.3): it would have a transport of its own. A disabled audio section (port 0) needs no group. |
 | `association-audio-changed` | (on a `reoffer` of the data-only call's key) The session re-offer holds the audio, changes its direction or drops the codec the call negotiated, which is the phone call's to renegotiate with `offer` and the association. Refused before anything on the shared transport changes. |
-| `association-side-unsupported` | `side: far`. |
+| `association-side-changed` | The phone call rides the association on the other side than the offer names (a call that rings the app is not re-offered as `near`): `delete` it first. |
+| `association-no-offer-pending` | (`side: far`, on `answer`) No session offer toward the app is waiting for this answer. |
+| `association-audio-rejected` | (`side: far`, on `answer`) The app declined the audio section (port 0, RFC 3264 section 6): the phone call has ended and its m-line is free. |
+| `association-call` | `checkpoint` or `conference_seat` of a phone call that rides an association: its leg is the data-only call's transport, which cannot move to a standby or a room. |
 | `association-lost` | (on a `reoffer` of the data-only call) The session re-offer replaced the association the phone call rode (a new certificate or `a=tls-id`, RFC 8842 section 3.1): the phone call has ended (`call_summary` reason `association_lost`) and every channel reports `association_lost`. |
 
 **Offers are atomic.** An offer on the session (the phone call's, the data-only call's own re-offer, a session re-offer) holds it until it is answered or refused (`association-offer-pending`). The phone call takes its half of an offer first, so one it refuses leaves the data-only call's ICE session, credentials and channels exactly as they were.
@@ -980,8 +982,77 @@ audio follows the new pair, under the lite responder and under `--ice-full`; a l
 another pair (RFC 8445 section 8.1.1) moves the audio too. The re-offer of the **data-only call's own
 key** with its audio section while the phone call rides it (the app restarting ICE through the session
 it knows) is answered the same way. A `reoffer` addressed to the phone call is refused:
-`association-reoffer-via-offer` from the app (use `offer` with the association) and
-`association-reoffer-unsupported` from the far party.
+`association-reoffer-via-offer` from the call's own party (the app when it called out, the desk when it
+rings the app: use `offer` with the association) and `association-reoffer-unsupported` from the other
+one.
+
+**The app is rung (`side: far`).** The desk is the phone call's offerer, an ordinary leg (plain RTP, SDES
+or a DTLS-terminated one); the app is its far leg, which borrows the data-only call's transport.
+
+1. `offer` with the desk's SDP (one audio section) and `association {..., "side": "far"}` returns the
+   **session re-offer** for the app: the data-only call's `m=application` section unchanged (same mid,
+   port, ICE credentials and candidates, no restart; its `a=setup` names the role the association
+   keeps; the offer carries `a=setup:actpass`, the unchanged fingerprint and the association's `a=tls-id`, RFC 8842 section 5.5, and the app's answer must name the role that keeps the association) plus a bundled `m=audio`, all live mids in one
+   `a=group:BUNDLE` (RFC 8843 section 7.1), `a=ice-lite` when the association runs the lite responder.
+   The audio section recycles the m-line and the mid an earlier phone call freed, in its place in
+   the session (RFC 3264 section 8.2); with none freed it is appended with the smallest decimal mid the
+   session does not use. Its transport attributes are the data-only call's, identical across the
+   bundle (RFC 8843 section 7.3), with the `a=tls-id` the association has (RFC 8842 section 5.2).
+   The codecs offered are the desk's, in its order, as the profile's `codec-transcode-X`,
+   `codec-offer-X`, ... directives change them: the engine adds none of its own, so the offer is the
+   same for the same inputs. The profile's `transport_protocol`, `dtls` and `ice` describe the desk
+   leg only; the app's leg is the association.
+
+```
+v=0
+o=- <the data-only call's session id> <next version> IN IP4 <address>
+s=-
+t=0 0
+a=group:BUNDLE 0 1
+m=application <port> UDP/DTLS/SCTP webrtc-datachannel
+c=IN IP4 <address>
+a=mid:0
+a=fingerprint:sha-256 <the engine's>
+a=setup:actpass                    (RFC 8842 section 5.5: a subsequent offer on a kept association)
+a=sctp-port:5000
+a=max-message-size:65536
+m=audio <port> UDP/TLS/RTP/SAVPF 0 8
+c=IN IP4 <address>
+a=mid:1
+a=rtpmap:0 PCMU/8000
+a=rtcp-mux
+a=fingerprint:sha-256 <the same>
+a=setup:actpass
+```
+
+2. `answer` with the app's SDP on the phone call's key (`from_tag` the desk's, `to_tag` the app's) and
+   the same `association` completes the call and returns the answer for the desk. The sections must
+   be the offered ones in the offered order (RFC 3264 section 6); the `m=application` section must be
+   on the association (same fingerprint and `a=tls-id`, the role complementary to the engine's,
+   RFC 8842 section 5.5, else `association-dtls-changed` and nothing on the shared transport moves).
+   The app answering with **new ICE credentials** (its edge restarted ICE server-side, RFC 8445
+   section 9) is accepted: they become the association's peer credentials, under the lite responder and
+   under `--ice-full`, and the association and its channels carry on. The app declining the audio
+   (port 0) ends the phone call with `association-audio-rejected` and frees the m-line.
+3. **Glare.** The session offer is outstanding until the app answers it. An app re-offer of its session
+   (on the data-only call's key) arriving meanwhile is refused `association-offer-pending`, as is the
+   second of two offers racing for the session (RFC 3264 section 4).
+4. **Server-side hang-up.** `offer` again on the phone call with the same association and the desk's SDP
+   `a=inactive` returns the session re-offer with that `m=audio` `a=inactive` (port, mid and bundle
+   kept, RFC 3264 section 8.4); the app's answer goes to `answer`, then `delete` the phone call. The
+   app's late `reoffer` of the session with the audio `a=inactive` is then answered as above.
+
+**Directions are enforced.** On a phone call that rides an association, whichever side rang, the media
+path sends nothing toward a party that declared `sendonly` or `inactive`, and relays nothing from one
+that declared `recvonly` or `inactive` (RFC 3264 sections 5.1, 8.4), as the offers and answers negotiated them;
+RTCP is not held back in any direction (RFC 3264 section 5.1: it is still sent and received for `sendonly`, `recvonly` and `inactive` streams). A later exchange that changes the direction back resumes the media. The engine's answer to the app's own
+session re-offer is the complement of the app's direction (RFC 3264 section 6.1). A ring whose data-only
+call ended while it was being made fails `association-lost` and leaves no phone call behind. A phone
+call whose answer could not be installed stays in the table and keeps its reservation: answer
+again or `delete` it.
+
+The app's own ICE restart or renomination while the phone call is up is the session's, whichever side
+rung: it arrives as a `reoffer` of the data-only call's key and the audio follows it.
 
 **Ending.** `delete` of the phone call stops its audio and frees the m-line: the association is the
 data-only call's again and its channels carried on throughout. The next phone call recycles the m-line
@@ -997,7 +1068,7 @@ ICE validated under ICE, the exact signalled address otherwise, whatever the far
 its own leg (`symmetric`, `subnet-source`). See
 [docs/security-and-nat.md](../security-and-nat.md) (a phone call on a data-only association).
 
-Check `node_info` `features` for `data_only_association`.
+Check `node_info` `features` for `data_only_association`, and for `data_only_association_ring` before ringing the app (`side: far`).
 
 ## Worked examples
 
