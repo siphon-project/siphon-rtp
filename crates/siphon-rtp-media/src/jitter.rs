@@ -48,12 +48,22 @@ pub struct JitterStats {
 /// recent ones, in a fixed array, so nothing allocates.
 const EARLY_SKIPS: usize = 8;
 
+/// A buffered payload and the RTP timestamp it arrived with, when the caller gave one.
+#[derive(Debug)]
+struct Entry {
+    /// The RTP timestamp and SSRC (RFC 3550 §5.1) it arrived with.
+    stream: Option<(u32, u32)>,
+    payload: Bytes,
+}
+
 /// A jitter buffer holding RTP payloads keyed by 16-bit sequence number.
 #[derive(Debug)]
 pub struct JitterBuffer {
     target_depth: usize,
     max_depth: usize,
-    buffer: HashMap<u16, Bytes>,
+    buffer: HashMap<u16, Entry>,
+    /// The RTP timestamp and SSRC of the payload the last [`JitterBuffer::pop`] returned as a packet.
+    popped_stream: Option<(u32, u32)>,
     /// Sequence numbers consumed by packets that carry no audio (RFC 4733 telephone-events share the
     /// audio stream's sequence space): the playout cursor steps over them instead of reading the gap
     /// as a lost packet.
@@ -81,6 +91,7 @@ impl JitterBuffer {
             target_depth,
             max_depth: max_depth.max(target_depth),
             buffer: HashMap::new(),
+            popped_stream: None,
             skipped: std::collections::HashSet::new(),
             early_skips: [0; EARLY_SKIPS],
             early_len: 0,
@@ -105,10 +116,44 @@ impl JitterBuffer {
 
     /// Offer a packet to the buffer.
     pub fn push(&mut self, sequence: u16, payload: Bytes) -> PushResult {
+        self.insert(sequence, None, payload)
+    }
+
+    /// [`JitterBuffer::push`] of a packet that carried RTP timestamp `timestamp` and SSRC `ssrc`
+    /// (RFC 3550 §5.1), which [`JitterBuffer::popped_timestamp`] and [`JitterBuffer::popped_ssrc`]
+    /// give back when the packet is played, for a decoder that must tell a frame sent again in a
+    /// later packet (RFC 4867 §4.3.2) from a new one, and know when the source changed. The buffer
+    /// itself still orders and de-duplicates by sequence number alone.
+    pub fn push_at(
+        &mut self,
+        sequence: u16,
+        timestamp: u32,
+        ssrc: u32,
+        payload: Bytes,
+    ) -> PushResult {
+        self.insert(sequence, Some((timestamp, ssrc)), payload)
+    }
+
+    /// The RTP timestamp of the packet the last [`JitterBuffer::pop`] returned, `None` when it was
+    /// pushed without one or the last pop was not a packet.
+    #[must_use]
+    pub fn popped_timestamp(&self) -> Option<u32> {
+        self.popped_stream.map(|(timestamp, _)| timestamp)
+    }
+
+    /// The SSRC of the packet the last [`JitterBuffer::pop`] returned, `None` when it was pushed
+    /// without one or the last pop was not a packet.
+    #[must_use]
+    pub fn popped_ssrc(&self) -> Option<u32> {
+        self.popped_stream.map(|(_, ssrc)| ssrc)
+    }
+
+    fn insert(&mut self, sequence: u16, stream: Option<(u32, u32)>, payload: Bytes) -> PushResult {
+        let entry = Entry { stream, payload };
         let Some(base) = self.next_out else {
             // First packet seen sets the playout origin.
             self.next_out = Some(sequence);
-            self.buffer.insert(sequence, payload);
+            self.buffer.insert(sequence, entry);
             // Non-audio packets that arrived first and belong after the origin (serial order, so a
             // wrap is fine) are stepped over like any other.
             let early = self.early_skips;
@@ -132,7 +177,7 @@ impl JitterBuffer {
             self.stats.duplicates += 1;
             return PushResult::Duplicate;
         }
-        self.buffer.insert(sequence, payload);
+        self.buffer.insert(sequence, entry);
         self.enforce_cap();
         PushResult::Accepted
     }
@@ -207,6 +252,7 @@ impl JitterBuffer {
 
     /// Emit the next frame for this tick.
     pub fn pop(&mut self) -> JitterOutput {
+        self.popped_stream = None;
         let Some(base) = self.next_out else {
             return JitterOutput::Starved;
         };
@@ -218,9 +264,10 @@ impl JitterBuffer {
             }
         }
 
-        if let Some(payload) = self.buffer.remove(&base) {
+        if let Some(entry) = self.buffer.remove(&base) {
             self.next_out = Some(base.wrapping_add(1));
-            return JitterOutput::Packet(payload);
+            self.popped_stream = entry.stream;
+            return JitterOutput::Packet(entry.payload);
         }
 
         self.pop_miss()
@@ -235,9 +282,10 @@ impl JitterBuffer {
         let Some(base) = self.next_out else {
             return JitterOutput::Starved;
         };
-        if let Some(payload) = self.buffer.remove(&base) {
+        if let Some(entry) = self.buffer.remove(&base) {
             self.next_out = Some(base.wrapping_add(1));
-            return JitterOutput::Packet(payload);
+            self.popped_stream = entry.stream;
+            return JitterOutput::Packet(entry.payload);
         }
         if self.buffer.is_empty() {
             // Underrun: nothing to play and nothing ahead — re-prime before resuming.
@@ -424,6 +472,36 @@ mod tests {
         // Refill resumes from the next expected sequence.
         buffer.push(1, payload(1));
         assert_eq!(buffer.pop(), JitterOutput::Packet(payload(1)));
+    }
+
+    #[test]
+    fn a_pushed_timestamp_comes_back_with_its_packet() {
+        let mut buffer = JitterBuffer::new(1, 8);
+        buffer.push_at(7, 48_000, 0xAA, payload(7));
+        buffer.push_at(8, 48_320, 0xBB, payload(8));
+        buffer.push(9, payload(9));
+        assert_eq!(buffer.pop(), JitterOutput::Packet(payload(7)));
+        assert_eq!(buffer.popped_timestamp(), Some(48_000));
+        assert_eq!(buffer.popped_ssrc(), Some(0xAA));
+        assert_eq!(buffer.pop(), JitterOutput::Packet(payload(8)));
+        assert_eq!(buffer.popped_timestamp(), Some(48_320));
+        assert_eq!(buffer.popped_ssrc(), Some(0xBB));
+        assert_eq!(buffer.pop(), JitterOutput::Packet(payload(9)));
+        assert_eq!(buffer.popped_timestamp(), None, "pushed without one");
+    }
+
+    #[test]
+    fn a_pop_that_is_not_a_packet_has_no_timestamp() {
+        let mut buffer = JitterBuffer::new(1, 8);
+        buffer.push_at(0, 100, 1, payload(0));
+        buffer.push_at(2, 740, 1, payload(2));
+        assert_eq!(buffer.pop(), JitterOutput::Packet(payload(0)));
+        assert_eq!(buffer.pop(), JitterOutput::Conceal);
+        assert_eq!(buffer.popped_timestamp(), None);
+        assert_eq!(buffer.pop(), JitterOutput::Packet(payload(2)));
+        assert_eq!(buffer.popped_timestamp(), Some(740));
+        assert_eq!(buffer.pop(), JitterOutput::Starved);
+        assert_eq!(buffer.popped_timestamp(), None);
     }
 }
 

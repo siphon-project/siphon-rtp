@@ -198,6 +198,11 @@ impl Decoder for EvsRtpDecoder {
         self.skipped_ticks
     }
 
+    fn restart_repeat_tracking(&mut self) {
+        self.next_timestamp = None;
+        self.skipped_ticks = 0;
+    }
+
     /// Decode one EVS RTP payload in either format, every frame it carries.
     fn decode(&mut self, payload: &[u8], out: &mut [i16]) -> Result<usize, CodecError> {
         let packet = Packet::parse(payload, self.header_full_only).map_err(CodecError::from)?;

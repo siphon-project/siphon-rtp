@@ -1353,7 +1353,7 @@ fn select_feed(
     let transcoder = transcoder.as_mut()?;
     match plan.kind {
         PlanKind::Audio => {
-            if !transcoder.prepare_group(group, || payload_of(original)) {
+            if !transcoder.prepare_group(group, plan.point.timestamp, || payload_of(original)) {
                 return None;
             }
             let length =
@@ -1397,7 +1397,10 @@ fn convert_source(
         }
     };
     let Some(length) = converted else {
-        seat.counters.transcode_dropped += 1;
+        // a packet that only repeats frames already heard is not a failed transcode
+        if !transcoder.last_was_repeat() {
+            seat.counters.transcode_dropped += 1;
+        }
         return false;
     };
     let Ok(domain) = RtpPacket::parse(transcoder.domain(length)) else {

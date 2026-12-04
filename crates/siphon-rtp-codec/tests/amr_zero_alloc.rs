@@ -199,3 +199,64 @@ fn the_rtp_packet_path_makes_no_heap_allocation_in_either_payload_format() {
         }
     }
 }
+
+/// Decoding a frame once however many packets carry it (RFC 4867 §4.3.2) is per packet too: the
+/// timestamp check, the skipped repeat and the concealed gap must not reach the allocator.
+#[test]
+fn the_redundancy_check_makes_no_heap_allocation_in_either_payload_format() {
+    use siphon_rtp_codec::amr::{PayloadFormat, RtpConfig};
+    use siphon_rtp_codec::{Decoder, Encoder};
+
+    for format in [
+        PayloadFormat::BandwidthEfficient,
+        PayloadFormat::OctetAligned,
+    ] {
+        let config = RtpConfig {
+            format,
+            mode_set: &[0, 1, 2],
+            frames_per_packet: 1,
+            ..RtpConfig::default()
+        };
+        type Pair = (Box<dyn Encoder>, Box<dyn Decoder>, usize);
+        let mut codecs: [Pair; 2] = [
+            (
+                Box::new(AmrNb::negotiated(&config).expect("codec")),
+                Box::new(AmrNb::negotiated(&config).expect("codec")),
+                160,
+            ),
+            (
+                Box::new(AmrWb::negotiated(&config).expect("codec")),
+                Box::new(AmrWb::negotiated(&config).expect("codec")),
+                320,
+            ),
+        ];
+        for (encoder, decoder, frame) in &mut codecs {
+            let ticks = *frame as u32;
+            let pcm: Vec<i16> = (0..*frame as i32)
+                .map(|i| (((i * 137) % 8000) - 4000) as i16)
+                .collect();
+            let mut payload = [0u8; 256];
+            let mut decoded = [0i16; 640];
+            let mut timestamp = 1_000u32;
+            let mut step = |payload: &[u8], decoded: &mut [i16], decoder: &mut Box<dyn Decoder>| {
+                // a new frame, the same packet again (every frame a repeat), a lost packet
+                assert_eq!(decoder.decode_at(timestamp, payload, decoded), Ok(*frame));
+                assert_eq!(decoder.decode_at(timestamp, payload, decoded), Ok(0));
+                assert_eq!(decoder.last_skipped_ticks(), ticks);
+                decoder.conceal(decoded).expect("conceal");
+                timestamp = timestamp.wrapping_add(2 * ticks);
+            };
+            let length = encoder.encode(&pcm, &mut payload).expect("encode");
+            for _ in 0..200 {
+                step(&payload[..length], &mut decoded, decoder);
+            }
+            let allocations = count_allocations(2_000, || {
+                step(&payload[..length], &mut decoded, decoder);
+            });
+            assert_eq!(
+                allocations, 0,
+                "{format:?}, {frame}-sample frames: {allocations} allocations across 2k packets"
+            );
+        }
+    }
+}

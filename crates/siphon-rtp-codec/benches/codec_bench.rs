@@ -759,6 +759,81 @@ fn bench_amr_rtp_packet(criterion: &mut Criterion) {
             BatchSize::SmallInput,
         );
     });
+    // The redundancy check (RFC 4867 §4.3.2): the same packet through `decode_at`, to read off what
+    // the timestamp comparison adds to `decode`; fresh codec each time like the rows above, then a
+    // standing decoder fed a new frame a packet (the steady state) through either entry point.
+    criterion.bench_function("amrwb_rtp_decode_at_packet", |bencher| {
+        let mut pcm = [0i16; constants::L_FRAME16K];
+        bencher.iter_batched(
+            || wideband.clone(),
+            |mut codec| {
+                codec
+                    .decode_at(
+                        black_box(9_000),
+                        black_box(&wideband_payload),
+                        black_box(&mut pcm),
+                    )
+                    .expect("decode")
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    criterion.bench_function("amrnb_rtp_decode_at_packet", |bencher| {
+        let mut pcm = [0i16; FRAME];
+        bencher.iter_batched(
+            || narrowband.clone(),
+            |mut codec| {
+                codec
+                    .decode_at(
+                        black_box(9_000),
+                        black_box(&narrowband_payload),
+                        black_box(&mut pcm),
+                    )
+                    .expect("decode")
+            },
+            BatchSize::SmallInput,
+        );
+    });
+    criterion.bench_function("amrwb_rtp_decode_steady", |bencher| {
+        let mut codec = wideband.clone();
+        let mut pcm = [0i16; constants::L_FRAME16K];
+        bencher.iter(|| {
+            codec
+                .decode(black_box(&wideband_payload), black_box(&mut pcm))
+                .expect("decode")
+        });
+    });
+    criterion.bench_function("amrwb_rtp_decode_at_steady", |bencher| {
+        let mut codec = wideband.clone();
+        let mut pcm = [0i16; constants::L_FRAME16K];
+        let mut timestamp = 0u32;
+        bencher.iter(|| {
+            timestamp = timestamp.wrapping_add(320);
+            codec
+                .decode_at(
+                    black_box(timestamp),
+                    black_box(&wideband_payload),
+                    black_box(&mut pcm),
+                )
+                .expect("decode")
+        });
+    });
+    criterion.bench_function("amrwb_rtp_decode_at_repeat", |bencher| {
+        let mut codec = wideband.clone();
+        let mut pcm = [0i16; constants::L_FRAME16K];
+        codec
+            .decode_at(0, &wideband_payload, &mut pcm)
+            .expect("decode");
+        bencher.iter(|| {
+            codec
+                .decode_at(
+                    black_box(0),
+                    black_box(&wideband_payload),
+                    black_box(&mut pcm),
+                )
+                .expect("repeat")
+        });
+    });
     criterion.bench_function("amrnb_rtp_encode_packet", |bencher| {
         let mut out = [0u8; 64];
         bencher.iter_batched(

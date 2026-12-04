@@ -434,6 +434,29 @@ impl Decoder for AmrNb {
         decoded
     }
 
+    /// [`Decoder::decode`] that decodes a frame once however many packets carry it (RFC 4867
+    /// §4.3.2 redundancy, §8.1 `max-red`): frames an earlier packet already carried are skipped.
+    /// Interleaving, which would reorder frames in time, is refused when the codec is built.
+    fn decode_at(
+        &mut self,
+        rtp_timestamp: u32,
+        payload: &[u8],
+        out: &mut [i16],
+    ) -> Result<usize, CodecError> {
+        let mut stream = self.stream;
+        let decoded = stream::decode_payload_at(self, &mut stream, rtp_timestamp, payload, out);
+        self.stream = stream;
+        decoded
+    }
+
+    fn last_skipped_ticks(&self) -> u32 {
+        self.stream.skipped_ticks
+    }
+
+    fn restart_repeat_tracking(&mut self) {
+        self.stream.restart_repeat_tracking();
+    }
+
     /// Conceal one lost packet (bad-frame branch of `dec_amr.c`, 3GPP TS 26.091): LSF, pitch lag and
     /// gains extrapolated from the last frames and attenuated by the bad-frame state machine, 160
     /// samples for each frame of the packet. Never panics, never emits guessed bitstream audio.
@@ -445,6 +468,7 @@ impl Decoder for AmrNb {
         for frame in out.chunks_mut(nb::constants::L_FRAME) {
             self.conceal_frame(frame);
         }
+        self.stream.note_concealed(samples / nb::constants::L_FRAME);
         Ok(samples)
     }
 
@@ -693,6 +717,29 @@ impl Decoder for AmrWb {
         decoded
     }
 
+    /// [`Decoder::decode`] that decodes a frame once however many packets carry it (RFC 4867
+    /// §4.3.2 redundancy, §8.1 `max-red`): frames an earlier packet already carried are skipped.
+    /// Interleaving, which would reorder frames in time, is refused when the codec is built.
+    fn decode_at(
+        &mut self,
+        rtp_timestamp: u32,
+        payload: &[u8],
+        out: &mut [i16],
+    ) -> Result<usize, CodecError> {
+        let mut stream = self.stream;
+        let decoded = stream::decode_payload_at(self, &mut stream, rtp_timestamp, payload, out);
+        self.stream = stream;
+        decoded
+    }
+
+    fn last_skipped_ticks(&self) -> u32 {
+        self.stream.skipped_ticks
+    }
+
+    fn restart_repeat_tracking(&mut self) {
+        self.stream.restart_repeat_tracking();
+    }
+
     /// Conceal one lost packet (bad-frame branch of `dec_main.c`): lag/gain/ISF extrapolation and
     /// energy fade, producing a faded continuation of the last decoded mode, 320 samples for each
     /// frame of the packet. Never panics, never emits guessed bitstream audio.
@@ -704,6 +751,8 @@ impl Decoder for AmrWb {
         for frame in out.chunks_mut(wb::constants::L_FRAME16K) {
             self.conceal_frame(frame);
         }
+        self.stream
+            .note_concealed(samples / wb::constants::L_FRAME16K);
         Ok(samples)
     }
 

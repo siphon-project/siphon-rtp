@@ -6996,4 +6996,326 @@ mod tests {
             );
         }
     }
+    /// A frame a peer sends again in a later packet (RFC 4867 §4.3.2 / §8.1 `max-red`, and the EVS
+    /// registration that refers to it) is heard once by a conference seat: the seat's jitter path
+    /// hands the packet's RTP timestamp to the decoder, which decodes each frame once.
+    #[cfg(any(feature = "amr", feature = "evs"))]
+    mod redundancy {
+        use super::*;
+        use siphon_rtp_codec::factory::{decoder_for, encoder_for, CodecSpec};
+
+        /// A decoder that logs every non-empty PCM it produces, whichever entry point decoded it.
+        struct Recording {
+            inner: Box<dyn Decoder>,
+            heard: Arc<Mutex<Vec<Vec<i16>>>>,
+        }
+
+        impl Recording {
+            fn note(&self, out: &[i16], values: usize) {
+                if values > 0 {
+                    self.heard.lock().expect("log").push(out[..values].to_vec());
+                }
+            }
+        }
+
+        impl Decoder for Recording {
+            fn params(&self) -> siphon_rtp_codec::CodecParams {
+                self.inner.params()
+            }
+            fn frame_samples(&self) -> usize {
+                self.inner.frame_samples()
+            }
+            fn rtp_clock_rate_hz(&self) -> u32 {
+                self.inner.rtp_clock_rate_hz()
+            }
+            fn decode(
+                &mut self,
+                payload: &[u8],
+                out: &mut [i16],
+            ) -> Result<usize, siphon_rtp_codec::CodecError> {
+                let values = self.inner.decode(payload, out)?;
+                self.note(out, values);
+                Ok(values)
+            }
+            fn decode_at(
+                &mut self,
+                rtp_timestamp: u32,
+                payload: &[u8],
+                out: &mut [i16],
+            ) -> Result<usize, siphon_rtp_codec::CodecError> {
+                let values = self.inner.decode_at(rtp_timestamp, payload, out)?;
+                self.note(out, values);
+                Ok(values)
+            }
+            fn last_skipped_ticks(&self) -> u32 {
+                self.inner.last_skipped_ticks()
+            }
+            fn restart_repeat_tracking(&mut self) {
+                self.inner.restart_repeat_tracking();
+            }
+            fn conceal(&mut self, out: &mut [i16]) -> Result<usize, siphon_rtp_codec::CodecError> {
+                self.inner.conceal(out)
+            }
+        }
+
+        /// How a codec frames a payload of several frames, and its RTP clock.
+        #[derive(Clone, Copy)]
+        enum Kind {
+            /// RFC 4867 §4.4 octet-aligned AMR / AMR-WB: CMR octet, one ToC octet a frame, frames.
+            OctetAlignedAmr { frame_octets: usize, ticks: u32 },
+            /// 3GPP TS 26.445 A.2.2 header-full EVS at 13.2 kbit/s: a ToC octet a frame, frames.
+            HeaderFullEvs { ticks: u32 },
+        }
+
+        impl Kind {
+            fn ticks(self) -> u32 {
+                match self {
+                    Self::OctetAlignedAmr { ticks, .. } | Self::HeaderFullEvs { ticks } => ticks,
+                }
+            }
+
+            /// One frame as a payload of its own: its ToC octet and its bits.
+            fn frame(self, seed: u8) -> Vec<u8> {
+                let (toc, octets): (&[u8], usize) = match self {
+                    // F = 0, FT = 0 (mode 0), Q = 1
+                    Self::OctetAlignedAmr { frame_octets, .. } => (&[0xF0, 0x04], frame_octets),
+                    // F = 0, EVS primary 13.2 kbit/s
+                    Self::HeaderFullEvs { .. } => (&[0x04], 33),
+                };
+                let mut payload = toc.to_vec();
+                let mut state = u32::from(seed).wrapping_mul(2_654_435_761).wrapping_add(1);
+                for _ in 0..octets {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    payload.push((state >> 24) as u8);
+                }
+                payload
+            }
+
+            /// A payload of `frames` (each from [`Kind::frame`]), the first carrying the
+            /// packet's timestamp.
+            fn join(self, frames: &[&Vec<u8>]) -> Vec<u8> {
+                let header = match self {
+                    Self::OctetAlignedAmr { .. } => 1,
+                    Self::HeaderFullEvs { .. } => 0,
+                };
+                // one ToC octet a frame in both
+                let toc_octets = 1;
+                let mut payload: Vec<u8> = frames[0][..header].to_vec();
+                for (index, frame) in frames.iter().enumerate() {
+                    let more = if index + 1 < frames.len() { 0x80 } else { 0 };
+                    let more = match self {
+                        Self::OctetAlignedAmr { .. } => more,
+                        Self::HeaderFullEvs { .. } => more >> 1,
+                    };
+                    payload.push(frame[header] | more);
+                }
+                for frame in frames {
+                    payload.extend_from_slice(&frame[header + toc_octets..]);
+                }
+                payload
+            }
+        }
+
+        fn seat_config(decoder: Recording, spec: &CodecSpec) -> ParticipantConfig {
+            let (mut config, _) = probe_config(0, 16_000, 20);
+            config.decoder = Box::new(decoder);
+            config.encoder = encoder_for(spec).expect("encoder");
+            config
+        }
+
+        /// Feed frames `0..frames` as redundant packets (packet `n` repeats frame `n - 1` ahead of
+        /// frame `n`, at the timestamp of its first frame) to a seat, tick the room, and return what
+        /// the seat's decoder produced, next to what a decoder given each frame once produces.
+        fn heard_and_reference(
+            spec: &CodecSpec,
+            kind: Kind,
+            frames: u8,
+        ) -> (Vec<Vec<i16>>, Vec<Vec<i16>>) {
+            let single: Vec<Vec<u8>> = (0..frames).map(|seed| kind.frame(seed + 1)).collect();
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let recording = Recording {
+                inner: decoder_for(spec).expect("decoder"),
+                heard: heard.clone(),
+            };
+            let mut conference = Conference::new("room".into(), 0);
+            assert!(conference
+                .add_participant(seat_config(recording, spec))
+                .is_ok());
+            let (listener, _) = probe_config(1, 16_000, 20);
+            assert!(conference.add_participant(listener).is_ok());
+
+            let base = 90_000u32;
+            for (index, frame) in single.iter().enumerate() {
+                let (timestamp, payload) = match index.checked_sub(1) {
+                    None => (base, kind.join(&[frame])),
+                    Some(previous) => (
+                        base + previous as u32 * kind.ticks(),
+                        kind.join(&[&single[previous], frame]),
+                    ),
+                };
+                let header = RtpHeader {
+                    marker: false,
+                    payload_type: 111,
+                    sequence: index as u16,
+                    timestamp,
+                    ssrc: 0x3000_0000,
+                };
+                let mut buffer = vec![0u8; 12 + payload.len()];
+                let written = write_packet(&header, &payload, &mut buffer).expect("write");
+                buffer.truncate(written);
+                assert!(conference.ingest(&rx(1, "10.0.0.1:5000", buffer)).is_live());
+            }
+            for _ in 0..usize::from(frames) + 4 {
+                conference.tick(&mut Vec::new());
+            }
+
+            let mut plain = decoder_for(spec).expect("decoder");
+            let mut out = vec![0i16; 11_520];
+            let reference = single
+                .iter()
+                .map(|frame| {
+                    let values = plain.decode(frame, &mut out).expect("decode");
+                    out[..values].to_vec()
+                })
+                .collect();
+            let heard = heard.lock().expect("log").clone();
+            (heard, reference)
+        }
+
+        /// A seat whose peer changes SSRC (RFC 3550 §8.2) and restarts its timestamps lower, with
+        /// sequence numbers continuing: all of the new stream is heard, not discarded as repeats of
+        /// the old one. Returns the values the decoder produced, and the number expected.
+        fn heard_across_an_ssrc_change(spec: &CodecSpec, kind: Kind) -> (usize, usize) {
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let recording = Recording {
+                inner: decoder_for(spec).expect("decoder"),
+                heard: heard.clone(),
+            };
+            let mut conference = Conference::new("room".into(), 0);
+            assert!(conference
+                .add_participant(seat_config(recording, spec))
+                .is_ok());
+            let (listener, _) = probe_config(1, 16_000, 20);
+            assert!(conference.add_participant(listener).is_ok());
+            let (old, new) = (3u16, 40u16);
+            for index in 0..old + new {
+                let (ssrc, timestamp) = if index < old {
+                    (0x3000_0000, 8_000 + u32::from(index) * kind.ticks())
+                } else {
+                    (0x4000_0000, u32::from(index - old) * kind.ticks())
+                };
+                let header = RtpHeader {
+                    marker: false,
+                    payload_type: 111,
+                    sequence: index,
+                    timestamp,
+                    ssrc,
+                };
+                let payload = kind.join(&[&kind.frame(index as u8 + 1)]);
+                let mut buffer = vec![0u8; 12 + payload.len()];
+                let written = write_packet(&header, &payload, &mut buffer).expect("write");
+                buffer.truncate(written);
+                assert!(conference.ingest(&rx(1, "10.0.0.1:5000", buffer)).is_live());
+                // one packet and one tick, so the jitter buffer never holds more than it caps
+                conference.tick(&mut Vec::new());
+            }
+            for _ in 0..4 {
+                conference.tick(&mut Vec::new());
+            }
+            let values = heard.lock().expect("log").iter().map(Vec::len).sum();
+            (values, usize::from(old + new) * kind.ticks() as usize)
+        }
+
+        fn assert_each_frame_once(spec: &CodecSpec, kind: Kind) {
+            let (heard, reference) = heard_and_reference(spec, kind, 8);
+            let values = |frames: &[Vec<i16>]| frames.iter().map(Vec::len).sum::<usize>();
+            assert_eq!(
+                values(&heard),
+                values(&reference),
+                "every frame decoded exactly once, not twice"
+            );
+            assert_eq!(
+                heard, reference,
+                "the audio is that of a stream with no repeats"
+            );
+        }
+
+        #[cfg(feature = "amr")]
+        #[test]
+        fn an_amr_wb_seat_decodes_a_repeated_frame_once() {
+            let spec = CodecSpec::new(104, "AMR-WB", 16_000, 1, 20).with_amr_params(Some(
+                siphon_rtp_codec::factory::AmrParams {
+                    octet_align: Some(true),
+                    max_red: Some(40),
+                    ..Default::default()
+                },
+            ));
+            assert_each_frame_once(
+                &spec,
+                Kind::OctetAlignedAmr {
+                    frame_octets: 17,
+                    ticks: 320,
+                },
+            );
+        }
+
+        #[cfg(feature = "amr")]
+        #[test]
+        fn an_amr_nb_seat_decodes_a_repeated_frame_once() {
+            let spec = CodecSpec::new(102, "AMR", 8_000, 1, 20).with_amr_params(Some(
+                siphon_rtp_codec::factory::AmrParams {
+                    octet_align: Some(true),
+                    max_red: Some(40),
+                    ..Default::default()
+                },
+            ));
+            assert_each_frame_once(
+                &spec,
+                Kind::OctetAlignedAmr {
+                    frame_octets: 12,
+                    ticks: 160,
+                },
+            );
+        }
+
+        #[cfg(feature = "amr")]
+        #[test]
+        fn an_amr_wb_seat_hears_a_new_ssrc_that_restarts_its_timestamps() {
+            let spec = CodecSpec::new(104, "AMR-WB", 16_000, 1, 20).with_amr_params(Some(
+                siphon_rtp_codec::factory::AmrParams {
+                    octet_align: Some(true),
+                    max_red: Some(40),
+                    ..Default::default()
+                },
+            ));
+            let (values, expected) = heard_across_an_ssrc_change(
+                &spec,
+                Kind::OctetAlignedAmr {
+                    frame_octets: 17,
+                    ticks: 320,
+                },
+            );
+            assert_eq!(values, expected);
+        }
+
+        #[cfg(feature = "evs")]
+        #[test]
+        fn an_evs_seat_hears_a_new_ssrc_that_restarts_its_timestamps() {
+            let spec = CodecSpec::new(110, "EVS", 16_000, 1, 20).with_evs_params(Some(
+                siphon_rtp_codec::evs_fmtp::EvsParams::parse("bw=wb;max-red=40").expect("fmtp"),
+            ));
+            let (values, expected) =
+                heard_across_an_ssrc_change(&spec, Kind::HeaderFullEvs { ticks: 320 });
+            assert_eq!(values, expected);
+        }
+
+        #[cfg(feature = "evs")]
+        #[test]
+        fn an_evs_seat_decodes_a_repeated_frame_once() {
+            let spec = CodecSpec::new(110, "EVS", 16_000, 1, 20).with_evs_params(Some(
+                siphon_rtp_codec::evs_fmtp::EvsParams::parse("bw=wb;max-red=40").expect("fmtp"),
+            ));
+            assert_each_frame_once(&spec, Kind::HeaderFullEvs { ticks: 320 });
+        }
+    }
 }
