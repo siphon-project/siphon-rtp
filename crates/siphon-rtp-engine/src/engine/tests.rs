@@ -50,6 +50,7 @@ mod actor_reply;
 mod answer_local_sprop;
 mod answer_local_video;
 mod association;
+mod association_cdr;
 mod association_far;
 mod association_liveness;
 mod call_floor;

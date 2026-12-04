@@ -3017,6 +3017,9 @@ pub struct MediaCall {
     /// The owning controller's `rtcp_app` queue, for APP packets read out of either party's audio
     /// RTCP. `None` outside the engine (unit tests build a bare `MediaCall`).
     app_events: Option<AppEventQueue>,
+    /// The traffic of the party whose endpoint this call borrows from a data-only call's association,
+    /// counted by the actor ([`actor`]) because the endpoint's own counters are the whole association's.
+    borrowed_traffic: Option<(EndpointId, Arc<crate::leg_traffic::LegTraffic>)>,
 }
 
 /// The sink + per-leg engine-local addresses for an active raw-RTP pcap capture. The local address
@@ -3287,6 +3290,7 @@ impl MediaCall {
             rtcp: Vec::new(),
             capture: None,
             app_events: None,
+            borrowed_traffic: None,
         }
     }
 
@@ -3336,6 +3340,7 @@ impl MediaCall {
             rtcp: Vec::new(),
             capture: None,
             app_events: None,
+            borrowed_traffic: None,
         }
     }
 

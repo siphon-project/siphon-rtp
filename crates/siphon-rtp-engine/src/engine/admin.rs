@@ -24,6 +24,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             stats.bytes_out += leg.bytes_out;
             stats.packets_lost += leg.packets_dropped;
         }
+        // A leg that borrows its endpoint carries what its own actor counted, not the association's.
+        for leg in [Some(&call.near), call.far.as_ref()].into_iter().flatten() {
+            let counted = self.borrowed_leg_counters(call_id, leg);
+            stats.packets_in += counted.packets_in;
+            stats.packets_out += counted.packets_out;
+            stats.bytes_in += counted.bytes_in;
+            stats.bytes_out += counted.bytes_out;
+            stats.packets_lost += counted.packets_dropped;
+        }
         // The anchored video stream, summed over both legs the way the audio counters are.
         stats.video = [Some(&call.near), call.far.as_ref()]
             .into_iter()

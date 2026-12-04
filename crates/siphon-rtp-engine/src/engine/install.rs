@@ -5,7 +5,6 @@
 use siphon_rtp_codec::factory::CodecSpec;
 use siphon_rtp_datapath::{
     Datapath, EndpointId, FlowAction, ForwardRule, IceAgentMode, IceConfig, LatchPolicy,
-    SourceFilter,
 };
 use siphon_rtp_dtls::DtlsRole;
 use siphon_rtp_proto::{CmdResult, Event, ProfileFlags};
@@ -24,8 +23,7 @@ use crate::text_pipeline::{TextCall, TextDirectionConfig};
 use super::answer::{ingress_rule, with_ptime_override};
 use super::negotiate::{
     apply_received_from, bridge_source_filter, build_transcode_pair, filter_component,
-    ice_tie_breaker, peer_ice_credentials, secure_rtcp_relays, RtcpKeying, SourcePosture,
-    TranscodePair,
+    ice_tie_breaker, peer_ice_credentials, secure_rtcp_relays, RtcpKeying, TranscodePair,
 };
 use super::{boxed_error_result, Engine, Leg, PipelineKind};
 
@@ -81,6 +79,9 @@ pub(super) struct AnswerWiring<'a> {
     pub(super) near_data_channel: bool,
     /// The negotiated directions of the two parties (near, far) of a phone call on an association.
     pub(super) directions: Option<(crate::sdp::MediaDirection, crate::sdp::MediaDirection)>,
+    /// The borrowed endpoint of a phone call on an association and the traffic its actor counts for
+    /// the borrowing leg ([`crate::leg_traffic`]).
+    pub(super) traffic: Option<&'a (EndpointId, std::sync::Arc<crate::leg_traffic::LegTraffic>)>,
     /// Endpoints a full ICE agent runs on; a DTLS handshake waits for a selection only on those.
     pub(super) agent_endpoints: &'a [EndpointId],
 }
@@ -95,29 +96,6 @@ struct TranscodeInputs {
 }
 
 impl AnswerWiring<'_> {
-    /// The source gate around the near leg's address. A near leg that rides a data-only call's
-    /// association is gated as that call gated it, on the exact address: the answer's profile
-    /// (`symmetric`, `subnet-source`) is about the party that answered, and must not widen the gate
-    /// of a transport it does not own, or a stranger could latch the app's call
-    /// (docs/security-and-nat.md §4 layer 2).
-    pub(super) fn near_gate(&self, addr: SocketAddr) -> SourceFilter {
-        if self.near.borrowed {
-            SourcePosture::Exact.gate(addr)
-        } else {
-            bridge_source_filter(self.profile, addr)
-        }
-    }
-
-    /// The source gate around the far leg's address: [`Self::near_gate`]'s twin for a far leg that
-    /// rides a data-only call's association (the app was rung).
-    pub(super) fn far_gate(&self, addr: SocketAddr) -> SourceFilter {
-        if self.far.borrowed {
-            SourcePosture::Exact.gate(addr)
-        } else {
-            bridge_source_filter(self.profile, addr)
-        }
-    }
-
     /// A's signalled address and both codecs, or the refusal under `context`.
     fn transcode_inputs(&self, context: &str) -> Result<TranscodeInputs, Box<CmdResult>> {
         let Some(a_rtp) = self.near.remote_rtp else {
@@ -190,7 +168,11 @@ impl AnswerWiring<'_> {
         let (toward_near, toward_far) = self.directions.map_or((true, true), |(near, far)| {
             super::association::egress_gates(near, far)
         });
-        call.with_egress_gates(toward_near, toward_far)
+        let call = call.with_egress_gates(toward_near, toward_far);
+        match self.traffic {
+            Some((endpoint, traffic)) => call.with_borrowed_traffic(*endpoint, traffic.clone()),
+            None => call,
+        }
     }
 
     /// The secure RTCP relays of the companion RTCP endpoints, each gated to its peer's effective

@@ -1,11 +1,29 @@
 //! The media actor of one call: drains its mailbox, runs [`MediaCall::process`] and performs the
 //! datapath I/O and event emission around it. Moved out of the parent module unchanged.
 
-use siphon_rtp_datapath::Datapath;
+use std::sync::Arc;
+
+use siphon_rtp_datapath::{Datapath, EndpointId};
 use siphon_rtp_proto::Event;
 
 use super::{MediaCall, MediaControl, MediaInput, Outbound, INJECT_TICK, QUALITY_INTERVAL_TICKS};
 use crate::app_events::AppEventQueue;
+use crate::leg_traffic::LegTraffic;
+
+/// The endpoint a call borrows and what its party carried over it.
+type Borrowed = (EndpointId, Arc<LegTraffic>);
+
+impl MediaCall {
+    /// Count what the party behind `endpoint` sends and receives into `traffic`. For a call whose party
+    /// rides a transport it does not own (a phone call on a data-only call's association): the
+    /// endpoint's datapath counters are then the whole association's, and the actor is the one place
+    /// that sees this call's media alone.
+    #[must_use]
+    pub fn with_borrowed_traffic(mut self, endpoint: EndpointId, traffic: Arc<LegTraffic>) -> Self {
+        self.borrowed_traffic = Some((endpoint, traffic));
+        self
+    }
+}
 
 /// How long a stopped media actor is given to run its teardown — report any prompt still in flight —
 /// before it is aborted. An upper bound on a wedged actor, not an expected wait.
@@ -23,6 +41,7 @@ pub(super) async fn run_media_call<D>(
 {
     let inbox = crate::mailbox::ActorInbox::new(inbox); // drained on every exit, see crate::mailbox
     let app_events = call.app_events.clone();
+    let borrowed = call.borrowed_traffic.clone();
     let mut outbound = Vec::new();
     let mut emitted = Vec::new();
     // The playout clock drives injected prompts / DTMF (PlayMedia / PlayDtmf). It runs always but is
@@ -51,9 +70,16 @@ pub(super) async fn run_media_call<D>(
                         // Redirect arm doesn't, unlike the in-kernel Forward relay), so without this an
                         // actively-transcoding/echoing call would be reaped mid-call — same fix the
                         // conference actor already applies.
-                        call.process(&packet, &mut outbound, &mut emitted)
-                            .record(&datapath, packet.endpoint);
-                        send_all(&datapath, &mut outbound).await;
+                        let counted = borrowed.as_ref().filter(|(endpoint, _)| *endpoint == packet.endpoint);
+                        if let Some((_, traffic)) = counted {
+                            traffic.count_in(packet.data.len());
+                        }
+                        let ingress = call.process(&packet, &mut outbound, &mut emitted);
+                        if let (Some((_, traffic)), true) = (counted, ingress.is_dropped()) {
+                            traffic.count_dropped();
+                        }
+                        ingress.record(&datapath, packet.endpoint);
+                        send_counted(&datapath, &mut outbound, borrowed.as_ref()).await;
                         emit_events(&mut emitted, &events, &app_events);
                     }
                     MediaInput::Control(MediaControl::Silence(on)) => call.set_silenced(on),
@@ -213,7 +239,7 @@ pub(super) async fn run_media_call<D>(
                     // A prompt that drains this tick appends its `PlayFinished{Completed}`; a
                     // comfort-idle single-leg leg emits its continuous comfort-noise frame.
                     call.tick(&mut outbound, &mut emitted);
-                    send_all(&datapath, &mut outbound).await;
+                    send_counted(&datapath, &mut outbound, borrowed.as_ref()).await;
                     emit_events(&mut emitted, &events, &app_events);
                 }
                 // Periodic per-leg quality estimate (jitter/loss/MOS) on the control channel, so SIPhon
@@ -269,12 +295,29 @@ fn emit_events(
 /// Transmit every queued outbound datagram, draining the buffer. Send errors are logged, never
 /// propagated — a transient socket error must not stall the actor.
 pub(crate) async fn send_all<D: Datapath>(datapath: &D, outbound: &mut Vec<Outbound>) {
+    send_counted(datapath, outbound, None).await;
+}
+
+/// [`send_all`], counting each datagram sent from the borrowed endpoint into its party's traffic: the
+/// endpoint's own datapath counter also holds the association's other datagrams.
+async fn send_counted<D: Datapath>(
+    datapath: &D,
+    outbound: &mut Vec<Outbound>,
+    borrowed: Option<&Borrowed>,
+) {
     for datagram in outbound.drain(..) {
-        if let Err(error) = datapath
+        match datapath
             .send(datagram.endpoint, datagram.dst, &datagram.data)
             .await
         {
-            tracing::debug!(%error, "media-pipeline send failed");
+            Ok(sent) => {
+                if let Some((_, traffic)) =
+                    borrowed.filter(|(endpoint, _)| *endpoint == datagram.endpoint)
+                {
+                    traffic.count_out(sent);
+                }
+            }
+            Err(error) => tracing::debug!(%error, "media-pipeline send failed"),
         }
     }
 }

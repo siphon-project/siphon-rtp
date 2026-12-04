@@ -169,6 +169,11 @@ harness = false
 name = "association_bench"
 harness = false
 
+# What counting the media of a borrowing leg adds per packet in the media actor.
+[[bench]]
+name = "leg_traffic_bench"
+harness = false
+
 # The per-packet cost of the TURN own-media-endpoint check: one sharded-map read against a busy node.
 [[bench]]
 name = "media_endpoints_bench"

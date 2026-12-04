@@ -1108,6 +1108,20 @@ behind it; with the audio disabled (port 0) it is answered port 0 and out of the
 section 8.2), and the next call makes the line live again. `delete` of the **data-only call** while a phone call rides it ends the phone call's media (it
 reports a `call_summary` with reason `association_lost`) and closes every channel with `association_lost`.
 
+**Counters.** The phone call's WebRTC leg owns no endpoint, so the datapath's per-endpoint counters
+are not its own: they are the association's, with the DTLS handshake, the channels' SCTP and the ICE
+checks in them. The media actor that carries the phone call counts the leg's media itself, and the
+leg's `call_summary` entry (`packets_in`, `bytes_in`, `packets_out`, `bytes_out`, `packets_dropped`),
+`query` and `media_started` read that count, on both sides. The figures are the datagrams that
+reached the actor on the borrowed endpoint (counted before its gates, `packets_dropped` those it
+dropped) and the datagrams it sent from it, in bytes as they cross the wire (SRTP tag included), so a
+datagram the bridge refused before it reached the actor is not in them. They span renegotiations of
+the phone call, start at zero with each phone call, and are still reported when the association is
+lost mid-call. `media_started` fires once for the leg, at its first datagram that cleared the gates.
+The **data-only call's own** `call_summary` and `query` keep the endpoint's counters, so they **include
+the phone call's media** (and the handshake and SCTP): they are the whole transport's. Do not add a
+phone call's figures to its data-only call's.
+
 **Security.** The phone call's WebRTC leg is gated as the data-only call's transport is: only the source
 ICE validated under ICE, the exact signalled address otherwise, whatever the far party's profile asks of
 its own leg (`symmetric`, `subnet-source`). See

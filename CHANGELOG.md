@@ -26,6 +26,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Fixed
 
+- **A phone call on a data-only association reports its app leg's media.** The leg borrows the
+  data-only call's endpoint, so its CDR packet and byte counters and `query` read 0, and its
+  `media_started` never fired. The call's media actor now counts what the leg carries, on both
+  `side: near` and `side: far`, and the CDR, `query` and `media_started` read that, including the
+  counts of a call ended by `association_lost`. The data-only call's own counters stay the
+  endpoint's and include the phone call's media (documented in the control reference). A refused
+  redirect of the borrowed endpoint during install leaves the data-only call whole, now covered on
+  both sides.
 - **The engine's command dispatch future is boxed.** Deep control paths no longer exhaust a 2 MiB
   stack: a debug build gave every awaiting call site its own 24 KB copy, and a test awaiting a dozen
   commands sat within 4 KB of the default test-thread stack.

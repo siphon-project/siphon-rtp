@@ -22,17 +22,20 @@
 //! phone call's far leg borrows the transport, the engine writes the session re-offer toward the app
 //! and the app's answer completes the phone call.
 
-use siphon_rtp_datapath::{Datapath, Endpoint, EndpointId};
+use siphon_rtp_datapath::{Datapath, Endpoint, EndpointId, SourceFilter};
 use siphon_rtp_proto::{Association, AssociationSide, CmdResult, ProfileFlags};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use crate::dtls_bridge::{AssociationKeying, KeyedParty, PipelineTarget};
 use crate::ice::IceCredentials;
+use crate::leg_traffic::LegTraffic;
 use crate::sdp;
 
 use super::local_origin::LocalOrigin;
 use super::near_dtls::NearDtls;
-use super::{error_result, unknown_call, ClientId, Engine, PipelineKind};
+use super::negotiate::{bridge_source_filter, SourcePosture};
+use super::{error_result, unknown_call, ClientId, Engine, Leg, PipelineKind};
 
 /// The named call is not a live data-only call this controller owns.
 pub(super) const NOT_FOUND: &str = "association-not-found";
@@ -123,6 +126,10 @@ pub(super) struct Associations {
     pub(super) descriptions: dashmap::DashMap<String, Vec<String>>,
     /// The task following the ICE-validated source of a phone call's association into its audio.
     pub(super) followers: dashmap::DashMap<String, tokio::task::JoinHandle<()>>,
+    /// What each phone call's borrowing leg carried: the borrowed endpoint and the traffic its media
+    /// actor counted. Kept from the call's first answer to the end of its CDR, across the actor
+    /// rebuilds of its renegotiations ([`crate::leg_traffic`]).
+    pub(super) traffic: dashmap::DashMap<String, (EndpointId, Arc<LegTraffic>)>,
 }
 
 #[cfg(test)]
@@ -132,6 +139,7 @@ impl Associations {
             && self.by_phone.is_empty()
             && self.freed.is_empty()
             && self.followers.is_empty()
+            && self.traffic.is_empty()
     }
 }
 
@@ -191,6 +199,31 @@ impl DataOnlyCall {
             ice: self.ice.clone(),
             local_candidates: self.local_candidates.clone(),
             near_dtls,
+        }
+    }
+}
+
+impl super::install::AnswerWiring<'_> {
+    /// The source gate around the near leg's address. A near leg that rides a data-only call's
+    /// association is gated as that call gated it, on the exact address: the answer's profile
+    /// (`symmetric`, `subnet-source`) is about the party that answered, and must not widen the gate
+    /// of a transport it does not own, or a stranger could latch the app's call
+    /// (docs/security-and-nat.md §4 layer 2).
+    pub(super) fn near_gate(&self, addr: SocketAddr) -> SourceFilter {
+        if self.near.borrowed {
+            SourcePosture::Exact.gate(addr)
+        } else {
+            bridge_source_filter(self.profile, addr)
+        }
+    }
+
+    /// The source gate around the far leg's address: [`Self::near_gate`]'s twin for a far leg that
+    /// rides a data-only call's association (the app was rung).
+    pub(super) fn far_gate(&self, addr: SocketAddr) -> SourceFilter {
+        if self.far.borrowed {
+            SourcePosture::Exact.gate(addr)
+        } else {
+            bridge_source_filter(self.profile, addr)
         }
     }
 }
@@ -636,6 +669,46 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         Some((near, answer.direction))
     }
 
+    /// The traffic of `phone`'s borrowing leg, started on its first answer: the borrowed endpoint and
+    /// the counters its media actor adds to. `None` for a call that rides no association.
+    pub(super) fn association_traffic(
+        &self,
+        phone: &str,
+        (near, far): (&Leg, &Leg),
+    ) -> Option<(EndpointId, Arc<LegTraffic>)> {
+        let endpoint = if near.borrowed {
+            near.rtp.id
+        } else if far.borrowed {
+            far.rtp.id
+        } else {
+            return None;
+        };
+        let traffic = self
+            .associations
+            .traffic
+            .entry(phone.to_string())
+            .or_insert_with(|| (endpoint, Arc::default()));
+        Some(traffic.value().clone())
+    }
+
+    /// The counters of `leg` of the call `call_id`, when the leg borrows its endpoint: what its own
+    /// media actor counted, since the endpoint's datapath counters are the association's. Zero for a
+    /// leg that owns its endpoints, whose counters [`Engine::leg_counters`] reads from the datapath.
+    pub(super) fn borrowed_leg_counters(
+        &self,
+        call_id: &str,
+        leg: &Leg,
+    ) -> siphon_rtp_datapath::EndpointStats {
+        if !leg.borrowed {
+            return siphon_rtp_datapath::EndpointStats::default();
+        }
+        self.associations
+            .traffic
+            .get(call_id)
+            .map(|entry| entry.value().1.snapshot())
+            .unwrap_or_default()
+    }
+
     /// Which side of its phone call rides the association of the data-only call `data_only`.
     pub(super) fn side_of(&self, data_only: &str) -> Option<AssociationSide> {
         self.associations
@@ -780,6 +853,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// audio section the phone call had kept as an inactive m-line for the late re-offer that is
     /// still in flight (RFC 3264 §8.2, §6.1), which the next phone call recycles.
     pub(super) fn release_phone_association(&self, call_id: &str) {
+        // After the call's CDR, which read the counters of its borrowing leg.
+        self.associations.traffic.remove(call_id);
         if let Some((_, follower)) = self.associations.followers.remove(call_id) {
             follower.abort();
         }
