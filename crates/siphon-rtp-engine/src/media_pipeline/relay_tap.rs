@@ -8,6 +8,7 @@
 use siphon_rtp_codec::factory::CodecSpec;
 use siphon_rtp_codec::Decoder;
 use siphon_rtp_media::fanout::MediaSink;
+use siphon_rtp_media::ingress::SsrcWatch;
 use siphon_rtp_media::rtp::RtpPacket;
 
 use super::{Direction, LegMeta, MediaCall, PcapCapture, MAX_PCM};
@@ -28,6 +29,7 @@ pub(super) struct TapDecode {
     scratch: Vec<i16>,
     /// Ingress frames the decoder rejected. The first is logged at `warn!`, the rest at `debug!`.
     pub(super) undecodable: u64,
+    pub(super) decoded_ssrc: SsrcWatch,
 }
 
 impl TapDecode {
@@ -38,6 +40,7 @@ impl TapDecode {
             channels: 1,
             scratch: Vec::new(),
             undecodable: 0,
+            decoded_ssrc: SsrcWatch::default(),
         }
     }
 
@@ -122,6 +125,7 @@ impl Direction {
         if parsed.payload_type != tap.codec.payload_type {
             return;
         }
+        tap.decoded_ssrc.observe(parsed.ssrc, &mut **decoder);
         match decoder.decode_at(parsed.timestamp, parsed.payload, &mut tap.scratch) {
             // every frame was already decoded from an earlier payload that carried it again
             Ok(0) if decoder.last_skipped_ticks() > 0 => {}

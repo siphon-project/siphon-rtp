@@ -839,6 +839,7 @@ pub(super) async fn run_bridge_tap_decoder(
     let channels = decoder.params().channels.max(1);
     // Interleaved 48 kHz × 120 ms stereo — the largest frame any supported decoder produces.
     let mut decoded = vec![0i16; 48 * 120 * 2];
+    let mut decoded_ssrc: Option<u32> = None;
     while let Ok(packet) = packets.recv_async().await {
         let Ok(parsed) = siphon_rtp_media::rtp::RtpPacket::parse(&packet) else {
             continue;
@@ -846,6 +847,11 @@ pub(super) async fn run_bridge_tap_decoder(
         if parsed.payload_type != payload_type {
             continue;
         }
+        // RFC 3550 §8.2: a new SSRC is a new stream; none of its timestamps repeats the old one's.
+        if decoded_ssrc.is_some_and(|ssrc| ssrc != parsed.ssrc) {
+            decoder.restart_repeat_tracking();
+        }
+        decoded_ssrc = Some(parsed.ssrc);
         match decoder.decode_at(parsed.timestamp, parsed.payload, &mut decoded) {
             // every frame was already decoded from an earlier payload that carried it again
             Ok(0) if decoder.last_skipped_ticks() > 0 => {}

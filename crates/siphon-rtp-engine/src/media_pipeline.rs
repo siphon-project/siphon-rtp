@@ -2517,10 +2517,7 @@ impl Direction {
         events: &mut Vec<Event>,
     ) {
         let decoded = scratch;
-        let samples = match self
-            .decoder
-            .decode_at(parsed.timestamp, parsed.payload, decoded)
-        {
+        let samples = match self.ingress.decode_at(&mut *self.decoder, parsed, decoded) {
             Ok(samples) => samples,
             Err(error) => {
                 // An undecodable frame is a real loss of audio, not a no-op: log it (first occurrence
@@ -2885,8 +2882,8 @@ impl Direction {
         let channels = self.ingress_channels;
         let samples =
             match self
-                .decoder
-                .decode_at(parsed.timestamp, parsed.payload, &mut self.decode_scratch)
+                .ingress
+                .decode_at(&mut *self.decoder, &parsed, &mut self.decode_scratch)
             {
                 Ok(samples) => samples,
                 Err(error) => {
@@ -6862,6 +6859,143 @@ mod tests {
         );
     }
 
+    /// A peer that sends each AMR-WB frame again in the next packet (RFC 4867 §4.3.2, `max-red`
+    /// §8.1; the RTP timestamp is that of the packet's first frame) is decoded once per frame by the
+    /// two-leg pipeline: the G.711a it sends on is byte-identical to the stream with no repeats, and
+    /// a packet that holds nothing new sends nothing.
+    #[cfg(feature = "amr")]
+    #[test]
+    fn amr_wb_frames_sent_again_in_a_later_packet_are_transcoded_once() {
+        use siphon_rtp_codec::factory::{decoder_for, encoder_for, AmrParams, CodecSpec};
+
+        let amr = CodecSpec::new(96, "AMR-WB", 16000, 1, 20).with_amr_params(Some(AmrParams {
+            octet_align: Some(true),
+            max_red: Some(40),
+            ..AmrParams::default()
+        }));
+        let pcma = CodecSpec::new(8, "PCMA", 8000, 1, 20);
+        let direction = |decoder: &CodecSpec, encoder: &CodecSpec, from: u64, to: u64| {
+            let (source, destination) = if from == 1 {
+                (A_ADDR, B_ADDR)
+            } else {
+                (B_ADDR, A_ADDR)
+            };
+            DirectionConfig {
+                ingress_endpoint: endpoint(from),
+                accepted_source: SourceFilter::Exact(addr(source).ip()),
+                egress_endpoint: endpoint(to),
+                egress_dst: addr(destination),
+                decoder: decoder_for(decoder).expect("decoder"),
+                encoder: encoder_for(encoder).expect("encoder"),
+                egress_ssrc: 0xB000_0000 + to as u32,
+                egress_payload_type: encoder.payload_type,
+                telephone_event_in: None,
+                telephone_event_out: None,
+                noise_suppression: false,
+                echo: EchoProfile::default(),
+                beep_detection: false,
+                beep_cadence_guard_ms: None,
+                produce_echo_reference: false,
+                ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            }
+        };
+        let new_call = || {
+            MediaCall::new(
+                "amr-redundant",
+                "tag-a",
+                Some("tag-b".into()),
+                direction(&amr, &pcma, 1, 2),
+                direction(&pcma, &amr, 2, 1),
+                true,
+            )
+        };
+
+        // single-frame octet-aligned payloads of one encoder: CMR octet, ToC octet, bits
+        let mut encoder = encoder_for(&amr).expect("amr-wb encoder");
+        let frames: Vec<Vec<u8>> = (0..6)
+            .map(|step| {
+                let pcm: Vec<i16> = (0..320)
+                    .map(|n| (((step * 320 + n) as f32 * 0.20).sin() * 6000.0) as i16)
+                    .collect();
+                let mut payload = vec![0u8; 256];
+                let written = encoder.encode(&pcm, &mut payload).expect("encode");
+                payload.truncate(written);
+                payload
+            })
+            .collect();
+        let packet = |sequence: u16, timestamp: u32, payload: &[u8]| {
+            let header = RtpHeader {
+                marker: false,
+                payload_type: 96,
+                sequence,
+                timestamp,
+                ssrc: 0x1234_5678,
+            };
+            let mut buffer = vec![0u8; 12 + payload.len()];
+            let len = write_packet(&header, payload, &mut buffer).expect("write");
+            buffer.truncate(len);
+            buffer
+        };
+        let heard = |call: &mut MediaCall, packets: &[Vec<u8>]| -> Vec<Vec<u8>> {
+            let mut egress = Vec::new();
+            for datagram in packets {
+                let mut out = Vec::new();
+                call.process(&rx(1, A_ADDR, datagram.clone()), &mut out, &mut Vec::new());
+                egress.extend(out.iter().map(|sent| {
+                    RtpPacket::parse(&sent.data)
+                        .expect("parse")
+                        .payload
+                        .to_vec()
+                }));
+            }
+            egress
+        };
+
+        let plain: Vec<Vec<u8>> = frames
+            .iter()
+            .enumerate()
+            .map(|(n, frame)| packet(n as u16, 9_000 + n as u32 * 320, frame))
+            .collect();
+        let mut redundant: Vec<Vec<u8>> = (0..frames.len())
+            .map(|n| match n.checked_sub(1) {
+                None => packet(0, 9_000, &frames[0]),
+                Some(previous) => {
+                    // frame `previous` again ahead of frame `n`
+                    let mut payload = vec![
+                        frames[previous][0],
+                        frames[previous][1] | 0x80,
+                        frames[n][1],
+                    ];
+                    payload.extend_from_slice(&frames[previous][2..]);
+                    payload.extend_from_slice(&frames[n][2..]);
+                    packet(n as u16, 9_000 + previous as u32 * 320, &payload)
+                }
+            })
+            .collect();
+        // and the last packet once more under a new sequence number: nothing in it is new
+        let last = frames.len() - 1;
+        let mut payload = vec![
+            frames[last - 1][0],
+            frames[last - 1][1] | 0x80,
+            frames[last][1],
+        ];
+        payload.extend_from_slice(&frames[last - 1][2..]);
+        payload.extend_from_slice(&frames[last][2..]);
+        redundant.push(packet(
+            last as u16 + 1,
+            9_000 + (last as u32 - 1) * 320,
+            &payload,
+        ));
+
+        let reference = heard(&mut new_call(), &plain);
+        let with_repeats = heard(&mut new_call(), &redundant);
+        assert_eq!(reference.len(), frames.len());
+        assert_eq!(
+            with_repeats, reference,
+            "each frame decoded once, and a packet with nothing new sends nothing"
+        );
+    }
+
     /// A µ-law packet with an explicit timestamp and SSRC, for the egress-clock tests.
     fn ulaw_rtp_at(sequence: u16, timestamp: u32, ssrc: u32) -> Vec<u8> {
         let header = RtpHeader {
@@ -7239,6 +7373,145 @@ mod tests {
             8,
             "the request is withdrawn"
         );
+    }
+
+    /// An AMR-WB RTP packet (PT 96) with an explicit timestamp and SSRC.
+    #[cfg(feature = "amr")]
+    fn amr_wb_rtp_stream(sequence: u16, timestamp: u32, ssrc: u32, payload: &[u8]) -> Vec<u8> {
+        let header = RtpHeader {
+            marker: false,
+            payload_type: 96,
+            sequence,
+            timestamp,
+            ssrc,
+        };
+        let mut buffer = vec![0u8; 12 + payload.len()];
+        let len = write_packet(&header, payload, &mut buffer).expect("write");
+        buffer.truncate(len);
+        buffer
+    }
+
+    /// An octet-aligned AMR-WB pair of directions (`max-red` declared), A to B and back.
+    #[cfg(feature = "amr")]
+    fn amr_wb_call(name: &str) -> MediaCall {
+        use siphon_rtp_codec::factory::{decoder_for, encoder_for, AmrParams, CodecSpec};
+        let spec = || {
+            CodecSpec::new(96, "AMR-WB", 16000, 1, 20).with_amr_params(Some(AmrParams {
+                octet_align: Some(true),
+                max_red: Some(40),
+                ..AmrParams::default()
+            }))
+        };
+        let direction =
+            |ingress: u64, src: &str, egress: u64, dst: &str, ssrc: u32| DirectionConfig {
+                ingress_endpoint: endpoint(ingress),
+                accepted_source: SourceFilter::Exact(addr(src).ip()),
+                egress_endpoint: endpoint(egress),
+                egress_dst: addr(dst),
+                decoder: decoder_for(&spec()).expect("dec"),
+                encoder: encoder_for(&spec()).expect("enc"),
+                egress_ssrc: ssrc,
+                egress_payload_type: 96,
+                telephone_event_in: None,
+                telephone_event_out: None,
+                noise_suppression: false,
+                echo: EchoProfile::default(),
+                beep_detection: false,
+                beep_cadence_guard_ms: None,
+                produce_echo_reference: false,
+                ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            };
+        MediaCall::new(
+            name,
+            "tag-a",
+            Some("tag-b".into()),
+            direction(1, A_ADDR, 2, B_ADDR, 0xB000_0070),
+            direction(2, B_ADDR, 1, A_ADDR, 0xA000_0070),
+            true,
+        )
+    }
+
+    /// One encoded octet-aligned AMR-WB frame payload.
+    #[cfg(feature = "amr")]
+    fn amr_wb_frame(step: usize) -> Vec<u8> {
+        use siphon_rtp_codec::factory::{encoder_for, AmrParams, CodecSpec};
+        let spec = CodecSpec::new(96, "AMR-WB", 16000, 1, 20).with_amr_params(Some(AmrParams {
+            octet_align: Some(true),
+            ..AmrParams::default()
+        }));
+        let mut encoder = encoder_for(&spec).expect("enc");
+        let pcm: Vec<i16> = (0..320)
+            .map(|n| (((step * 320 + n) as f32 * 0.2).sin() * 6000.0) as i16)
+            .collect();
+        let mut payload = vec![0u8; 256];
+        let written = encoder.encode(&pcm, &mut payload).expect("encode");
+        payload.truncate(written);
+        payload
+    }
+
+    /// RFC 4867 §4.3.1: the CMR of a payload that repeats frames already heard is still the sender's
+    /// current request. A's repeat carrying CMR 15 withdraws the request A's first packet made, and
+    /// the stream sent back to A returns to the highest mode.
+    #[cfg(feature = "amr")]
+    #[test]
+    fn a_repeat_only_packet_still_updates_the_codec_mode_request() {
+        let mut call = amr_wb_call("cmr-repeat");
+        let mut frame = amr_wb_frame(0);
+        let mut out = Vec::new();
+        let mut events = Vec::new();
+        frame[0] = 0x00; // CMR 0
+        call.process(
+            &rx(1, A_ADDR, amr_wb_rtp_stream(1, 640, 0x1234_5678, &frame)),
+            &mut out,
+            &mut events,
+        );
+        frame[0] = 0xF0; // the same frame again, CMR 15: no request
+        call.process(
+            &rx(1, A_ADDR, amr_wb_rtp_stream(2, 640, 0x1234_5678, &frame)),
+            &mut out,
+            &mut events,
+        );
+        out.clear();
+        call.process(
+            &rx(2, B_ADDR, amr_wb_rtp(1, &amr_wb_frame(1))),
+            &mut out,
+            &mut events,
+        );
+        let packet = RtpPacket::parse(&out[0].data).expect("parse");
+        assert_eq!(
+            (packet.payload[1] >> 3) & 0x0F,
+            8,
+            "the request A withdrew in a repeat-only packet is gone"
+        );
+    }
+
+    /// A new SSRC is a new stream (RFC 3550 §8.2): its timestamps are unrelated to the last one's, so
+    /// it must not be read as repeats of frames the old one carried.
+    #[cfg(feature = "amr")]
+    #[test]
+    fn a_new_ssrc_starting_at_a_lower_timestamp_is_not_taken_for_repeats() {
+        let mut call = amr_wb_call("ssrc-restart");
+        let mut sent = 0usize;
+        let mut feed = |call: &mut MediaCall, sequence: u16, timestamp: u32, ssrc: u32| {
+            let mut out = Vec::new();
+            call.process(
+                &rx(
+                    1,
+                    A_ADDR,
+                    amr_wb_rtp_stream(sequence, timestamp, ssrc, &amr_wb_frame(sequence.into())),
+                ),
+                &mut out,
+                &mut Vec::new(),
+            );
+            sent += out.len();
+        };
+        for n in 0..3u16 {
+            feed(&mut call, n, 8_000 + u32::from(n) * 320, 0x1111_1111);
+        }
+        for n in 0..40u16 {
+            feed(&mut call, 3 + n, u32::from(n) * 320, 0x2222_2222);
+        }
+        assert_eq!(sent, 43, "every frame of both streams went out");
     }
 
     /// The conventional dynamic payload type a WebRTC peer offers Opus on (RFC 7587 §7 makes it

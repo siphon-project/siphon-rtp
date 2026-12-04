@@ -12,15 +12,38 @@
 //! clock reading (`observe_arrival`, `record_sent_report`, `record_reception_report`) is a
 //! caller-supplied logical microsecond value, never `Instant::now()`, so tests stay reproducible.
 
+use siphon_rtp_codec::{CodecError, Decoder};
+
 use crate::rtcp::ReportBlock;
+use crate::rtp::RtpPacket;
 
 /// Entries kept in the per-source sent-Sender-Report ring. A reception report echoes the LSR of the
 /// *last* SR its sender received, so only recent history is ever looked up (RFC 3550 §6.4.1).
 const SENT_REPORT_TABLE_LEN: usize = 8;
 
+/// The SSRC of the stream a decoder last decoded a payload of.
+///
+/// RFC 3550 §8.2: a new SSRC is a new stream, whose timestamps have nothing to do with the last
+/// one's, so the decoder drops the position it keeps to tell a repeated frame (RFC 4867 §4.3.2) from
+/// a new one.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SsrcWatch(Option<u32>);
+
+impl SsrcWatch {
+    /// Note that `decoder` is about to decode a payload of `ssrc`.
+    pub fn observe(&mut self, ssrc: u32, decoder: &mut dyn Decoder) {
+        if self.0.is_some_and(|last| last != ssrc) {
+            decoder.restart_repeat_tracking();
+        }
+        self.0 = Some(ssrc);
+    }
+}
+
 /// Receiver-side reception statistics for one inbound RTP source (RFC 3550 §6.4.1).
 #[derive(Debug, Clone)]
 pub struct IngressStats {
+    /// The stream the source's decoder last decoded (see [`Self::decode_at`]).
+    decoded: SsrcWatch,
     /// Ingress RTP clock rate (Hz) — the unit inbound RTP timestamps (and the interarrival jitter)
     /// advance in (RFC 3550 §6.4.1). Fixed for the source's codec.
     clock_rate_hz: u32,
@@ -69,6 +92,7 @@ impl IngressStats {
     pub fn new(clock_rate_hz: u32) -> Self {
         Self {
             clock_rate_hz,
+            decoded: SsrcWatch::default(),
             ssrc: None,
             max_sequence: 0,
             cycles: 0,
@@ -83,6 +107,22 @@ impl IngressStats {
             sent_reports_next: 0,
             last_rtt_micros: None,
         }
+    }
+
+    /// [`Decoder::decode_at`] of `packet`'s payload by this source's `decoder`, which is told when
+    /// the packet starts a new SSRC (RFC 3550 §8.2) so a restarted timestamp is not read as a frame
+    /// sent again.
+    ///
+    /// # Errors
+    /// As [`Decoder::decode_at`].
+    pub fn decode_at(
+        &mut self,
+        decoder: &mut dyn Decoder,
+        packet: &RtpPacket<'_>,
+        out: &mut [i16],
+    ) -> Result<usize, CodecError> {
+        self.decoded.observe(packet.ssrc, decoder);
+        decoder.decode_at(packet.timestamp, packet.payload, out)
     }
 
     /// Fold one accepted inbound RTP packet into the statistics: latch the SSRC + base sequence on the

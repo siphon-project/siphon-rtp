@@ -84,6 +84,11 @@ pub(super) struct RtpStream {
     /// Speech frames received in a mode the negotiated mode set does not have. They are decoded:
     /// the frame says what it is, and dropping audio the peer did send helps nobody.
     pub(super) frames_outside_mode_set: u64,
+    /// The RTP timestamp of the frame after the last one decoded by a timestamped decode: the frames
+    /// before it are already in the decoder's state. `None` until one is decoded.
+    next_timestamp: Option<u32>,
+    /// Ticks of the leading frames the last timestamped decode skipped.
+    pub(super) skipped_ticks: u32,
 }
 
 impl RtpStream {
@@ -99,6 +104,8 @@ impl RtpStream {
             last_request: None,
             in_silence_period: false,
             frames_outside_mode_set: 0,
+            next_timestamp: None,
+            skipped_ticks: 0,
         }
     }
 
@@ -126,7 +133,48 @@ impl RtpStream {
             last_request: None,
             in_silence_period: false,
             frames_outside_mode_set: 0,
+            next_timestamp: None,
+            skipped_ticks: 0,
         })
+    }
+
+    /// How many leading frames of a payload of `frames` frames at `rtp_timestamp` are repeats of
+    /// frames already decoded.
+    ///
+    /// RFC 4867 §8.1 `max-red` lets a peer send a frame again in a later packet, as an ordinary
+    /// frame of that packet (§4.3.2), and the RTP timestamp is that of the packet's first frame
+    /// (RFC 3550 §5.1; §4.1: frames of a packet are consecutive 20 ms intervals), so frame `k` is at
+    /// `timestamp + k * ticks`. A frame is a repeat when it ends at or before the end of what was
+    /// decoded. Everything else (ahead of the stream, a gap, a wrap of the 32-bit range, or more
+    /// than [`REPEAT_WINDOW_FRAMES`] behind it) is new: a timestamp far behind is a stream that
+    /// restarted, which must be decoded, not discarded. The window is our own limit, `max-red` may
+    /// be absent (no bound).
+    fn repeated_frames(&self, rtp_timestamp: u32, frames: usize) -> usize {
+        let Some(next) = self.next_timestamp else {
+            return 0;
+        };
+        let ticks = self.variant.frame_samples() as u32;
+        let behind = next.wrapping_sub(rtp_timestamp);
+        if behind == 0 || behind > REPEAT_WINDOW_FRAMES * ticks {
+            return 0;
+        }
+        ((behind / ticks) as usize).min(frames)
+    }
+
+    /// Forget the decoded position: the next timestamped payload is new whatever its timestamp, as
+    /// after a change of RTP source, whose timestamps are unrelated to the last one's.
+    pub(super) fn restart_repeat_tracking(&mut self) {
+        self.next_timestamp = None;
+        self.skipped_ticks = 0;
+    }
+
+    /// A lost packet of `frames` frames was concealed: its time is passed, so a late copy of its
+    /// frames is skipped (their time was already filled with concealment).
+    pub(super) fn note_concealed(&mut self, frames: usize) {
+        if let Some(next) = self.next_timestamp {
+            let ticks = self.variant.frame_samples() as u32;
+            self.next_timestamp = Some(next.wrapping_add(frames as u32 * ticks));
+        }
     }
 
     /// Note the codec mode request of a received payload (RFC 4867 §4.3.1): a speech mode is a
@@ -139,6 +187,10 @@ impl RtpStream {
         }
     }
 }
+
+/// How far behind the decoded stream a payload may start and still be read as a repeat of frames
+/// already decoded: 50 frames, one second.
+const REPEAT_WINDOW_FRAMES: u32 = 50;
 
 /// The speech codec under the payload format: one 20 ms frame at a time.
 pub(super) trait FrameCodec {
@@ -174,9 +226,47 @@ pub(super) fn decode_payload<C: FrameCodec>(
     payload: &[u8],
     out: &mut [i16],
 ) -> Result<usize, CodecError> {
+    stream.skipped_ticks = 0;
+    decode_frames(codec, stream, payload, 0, out)
+}
+
+/// [`decode_payload`] of a payload that carried RTP timestamp `rtp_timestamp`: the leading frames
+/// an earlier payload already carried (`RtpStream::repeated_frames`, RFC 4867 §4.3.2 / §8.1) are
+/// skipped, and a payload with nothing new gives 0 samples (its CMR still counts).
+pub(super) fn decode_payload_at<C: FrameCodec>(
+    codec: &mut C,
+    stream: &mut RtpStream,
+    rtp_timestamp: u32,
+    payload: &[u8],
+    out: &mut [i16],
+) -> Result<usize, CodecError> {
+    let layout = rtp::read_payload(payload, stream.format, stream.variant)?;
+    let frames = layout.frames().len();
+    let skip = stream.repeated_frames(rtp_timestamp, frames);
+    let ticks = stream.variant.frame_samples() as u32;
+    stream.skipped_ticks = skip as u32 * ticks;
+    if skip == frames {
+        // RFC 4867 §4.3.1: the CMR of each payload header is the sender's current request, so a
+        // packet whose frames are all repeats still carries it.
+        stream.note_request(layout.cmr);
+        return Ok(0);
+    }
+    let written = decode_frames(codec, stream, payload, skip, out)?;
+    stream.next_timestamp = Some(rtp_timestamp.wrapping_add(frames as u32 * ticks));
+    Ok(written)
+}
+
+/// Decode the frames of `payload` after the first `skip`.
+fn decode_frames<C: FrameCodec>(
+    codec: &mut C,
+    stream: &mut RtpStream,
+    payload: &[u8],
+    skip: usize,
+    out: &mut [i16],
+) -> Result<usize, CodecError> {
     let layout = rtp::read_payload(payload, stream.format, stream.variant)?;
     let frame_samples = stream.variant.frame_samples();
-    let needed = layout.frames().len() * frame_samples;
+    let needed = (layout.frames().len() - skip) * frame_samples;
     let Some(out) = out.get_mut(..needed) else {
         return Err(CodecError::OutputTooSmall {
             needed,
@@ -185,7 +275,8 @@ pub(super) fn decode_payload<C: FrameCodec>(
     };
     stream.note_request(layout.cmr);
     let mut frame = [0u8; MAX_FRAME_OCTETS];
-    for (slot, pcm) in layout.frames().iter().zip(out.chunks_mut(frame_samples)) {
+    let new_frames = layout.frames().iter().skip(skip);
+    for (slot, pcm) in new_frames.zip(out.chunks_mut(frame_samples)) {
         if slot.frame_type <= stream.variant.highest_mode() {
             if !stream.modes.is_allowed(slot.frame_type) {
                 stream.frames_outside_mode_set += 1;

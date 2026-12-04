@@ -191,6 +191,12 @@ pub trait Decoder: Send {
     fn last_skipped_ticks(&self) -> u32 {
         0
     }
+
+    /// The RTP source of the payloads given to [`Decoder::decode_at`] changed (a new SSRC, RFC 3550
+    /// §8.2): its timestamps are unrelated to the last source's, so the position the decoder keeps
+    /// to tell a repeated frame from a new one is dropped, and the next payload is new. Decoder
+    /// state is kept (the audio continues). A no-op for a codec that never repeats a frame.
+    fn restart_repeat_tracking(&mut self) {}
 }
 
 /// Encodes linear 16-bit PCM into codec payloads.

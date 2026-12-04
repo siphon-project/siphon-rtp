@@ -683,6 +683,7 @@ mod mode_request;
 mod preserve;
 mod preserve_video;
 mod reception;
+mod redundancy;
 mod srtcp_ledger;
 mod transcode;
 mod video;

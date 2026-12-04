@@ -29,6 +29,22 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 - **The engine's command dispatch future is boxed.** Deep control paths no longer exhaust a 2 MiB
   stack: a debug build gave every awaiting call site its own 24 KB copy, and a test awaiting a dozen
   commands sat within 4 KB of the default test-thread stack.
+- **A frame a peer sends again in a later packet is decoded once for AMR, AMR-WB, and on conference
+  seats and cross-codec room sources.** A peer with `max-red` above 0 (RFC 4867 §4.3.2, §8.1)
+  repeats earlier frames in a later packet that has a new sequence number, which the jitter buffer
+  cannot tell apart, so every repeat was decoded a second time: audio doubled up and the decoder
+  state ran ahead of the stream. AMR and AMR-WB now skip a frame whose RTP timestamp (packet
+  timestamp plus frame index times 20 ms) an earlier packet already carried, in both payload
+  formats (interleaving is not supported and is refused at negotiation). Conference seats hand the
+  packet timestamp through the jitter path, and forwarding rooms hand it to the decoder of a
+  cross-codec source and of the room codec, so EVS gets the same treatment there as on the two-leg
+  pipeline. A packet that holds nothing new plays no tick, sends nothing, leaves no sequence gap
+  for the receivers, and counts in the new `repeated` transcode statistic instead of as a drop. The
+  audio left after skipped repeats is stamped at its own time, not the packet's. The CMR of a
+  packet whose frames are all repeats still counts (RFC 4867 §4.3.1). A new SSRC restarts the
+  repeat check on seats, the two-leg pipeline and the tees (`Decoder::restart_repeat_tracking`).
+  Codecs without a hook decode as before.
+
 - **The soak always churns for a full drain interval between two checkpoints.** The checkpoint timer
   ran on a fixed grid, so under load a slow checkpoint left no calls between it and the next one and
   the flatness verdict rested on readings with nothing in between. The wait now counts from the

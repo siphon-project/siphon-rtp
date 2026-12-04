@@ -52,6 +52,8 @@ pub struct MediaLeg {
     decoder: Box<dyn Decoder>,
     encoder: Box<dyn Encoder>,
     jitter: JitterBuffer,
+    /// The SSRC of the stream the decoder last decoded a payload of.
+    decoded_ssrc: Option<u32>,
     egress_sequence: u16,
     egress_timestamp: u32,
     egress_ssrc: u32,
@@ -119,6 +121,7 @@ impl MediaLeg {
             decoder,
             encoder,
             jitter,
+            decoded_ssrc: None,
             egress_sequence: 0,
             egress_timestamp: 0,
             egress_ssrc,
@@ -160,9 +163,14 @@ impl MediaLeg {
         // count, and the RTP timestamp `observe_arrival` needs) — RFC 3550 §6.4.1 / Appendix A.
         self.ingress
             .on_rtp(parsed.ssrc, parsed.sequence, parsed.timestamp);
-        Ok(self
-            .jitter
-            .push(parsed.sequence, Bytes::copy_from_slice(parsed.payload)))
+        // The timestamp rides with the payload: a decoder whose peer may send a frame again in a
+        // later packet (RFC 4867 §4.3.2) needs it at playout to decode each frame once.
+        Ok(self.jitter.push_at(
+            parsed.sequence,
+            parsed.timestamp,
+            parsed.ssrc,
+            Bytes::copy_from_slice(parsed.payload),
+        ))
     }
 
     /// Account a packet that carries no audio (an RFC 4733 telephone-event) without playing it: it
@@ -324,16 +332,39 @@ impl MediaLeg {
     /// Produce the next PCM frame for playout: decode a buffered packet, conceal a gap, or report
     /// starvation. `out` must hold at least [`MediaLeg::frame_samples`] samples.
     pub fn next_pcm(&mut self, out: &mut [i16]) -> Result<PcmFrame, LegError> {
-        match self.jitter.pop() {
-            JitterOutput::Packet(payload) => {
-                let written = self.decoder.decode(&payload, out)?;
-                Ok(PcmFrame::Decoded(written))
+        loop {
+            match self.jitter.pop() {
+                JitterOutput::Packet(payload) => {
+                    // RFC 4867 §4.3.2 / §8.1 `max-red`: a frame may come again in a later packet,
+                    // which `decode_at` decodes once (other codecs decode as `decode`).
+                    let written = match self.jitter.popped_timestamp() {
+                        Some(timestamp) => {
+                            // RFC 3550 §8.2: a new SSRC is a new stream, whose timestamps have
+                            // nothing to do with the old one's, so none of it is a repeat.
+                            let ssrc = self.jitter.popped_ssrc();
+                            if self.decoded_ssrc != ssrc {
+                                if self.decoded_ssrc.is_some() {
+                                    self.decoder.restart_repeat_tracking();
+                                }
+                                self.decoded_ssrc = ssrc;
+                            }
+                            self.decoder.decode_at(timestamp, &payload, out)?
+                        }
+                        None => self.decoder.decode(&payload, out)?,
+                    };
+                    // every frame of this packet was played already: it is no tick of audio, so
+                    // the next packet plays now (the loop ends when the buffer does)
+                    if written == 0 && self.decoder.last_skipped_ticks() > 0 {
+                        continue;
+                    }
+                    return Ok(PcmFrame::Decoded(written));
+                }
+                JitterOutput::Conceal => {
+                    let written = self.decoder.conceal(out)?;
+                    return Ok(PcmFrame::Concealed(written));
+                }
+                JitterOutput::Starved => return Ok(PcmFrame::Starved),
             }
-            JitterOutput::Conceal => {
-                let written = self.decoder.conceal(out)?;
-                Ok(PcmFrame::Concealed(written))
-            }
-            JitterOutput::Starved => Ok(PcmFrame::Starved),
         }
     }
 
@@ -864,5 +895,155 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A decoder whose payload is one octet per 20 ms frame (the octet is the frame's id, which
+    /// fills its 160 samples) and that, like the AMR and EVS decoders, decodes a frame once however
+    /// many packets carry it when it is told the packet's RTP timestamp.
+    struct RepeatingDecoder {
+        next_timestamp: Option<u32>,
+        skipped_ticks: u32,
+        plain_decodes: usize,
+    }
+
+    impl RepeatingDecoder {
+        fn new() -> Self {
+            Self {
+                next_timestamp: None,
+                skipped_ticks: 0,
+                plain_decodes: 0,
+            }
+        }
+
+        fn fill(frames: &[u8], out: &mut [i16]) -> usize {
+            for (frame, pcm) in frames.iter().zip(out.chunks_mut(160)) {
+                pcm.fill(i16::from(*frame));
+            }
+            frames.len() * 160
+        }
+    }
+
+    impl Decoder for RepeatingDecoder {
+        fn params(&self) -> siphon_rtp_codec::CodecParams {
+            siphon_rtp_codec::CodecParams {
+                sample_rate_hz: 8000,
+                channels: 1,
+                ptime_ms: 20,
+            }
+        }
+        fn frame_samples(&self) -> usize {
+            160
+        }
+        fn decode(
+            &mut self,
+            payload: &[u8],
+            out: &mut [i16],
+        ) -> Result<usize, siphon_rtp_codec::CodecError> {
+            self.plain_decodes += 1;
+            Ok(Self::fill(payload, out))
+        }
+        fn conceal(&mut self, out: &mut [i16]) -> Result<usize, siphon_rtp_codec::CodecError> {
+            out[..160].fill(-1);
+            Ok(160)
+        }
+        fn decode_at(
+            &mut self,
+            rtp_timestamp: u32,
+            payload: &[u8],
+            out: &mut [i16],
+        ) -> Result<usize, siphon_rtp_codec::CodecError> {
+            let skip = match self.next_timestamp {
+                Some(next) => {
+                    let behind = next.wrapping_sub(rtp_timestamp);
+                    if behind == 0 || behind > 8000 {
+                        0
+                    } else {
+                        ((behind / 160) as usize).min(payload.len())
+                    }
+                }
+                None => 0,
+            };
+            self.skipped_ticks = skip as u32 * 160;
+            if skip == payload.len() {
+                return Ok(0);
+            }
+            self.next_timestamp = Some(rtp_timestamp.wrapping_add(payload.len() as u32 * 160));
+            Ok(Self::fill(&payload[skip..], out))
+        }
+        fn last_skipped_ticks(&self) -> u32 {
+            self.skipped_ticks
+        }
+    }
+
+    fn repeating_leg() -> MediaLeg {
+        MediaLeg::new(
+            Box::new(RepeatingDecoder::new()),
+            Box::new(G711::ulaw()),
+            JitterBuffer::new(1, 16),
+            0xABCD_1234,
+            0,
+        )
+    }
+
+    /// An RTP packet of payload type 0 carrying `frames`, at `timestamp`.
+    fn frames_packet(sequence: u16, timestamp: u32, frames: &[u8]) -> Vec<u8> {
+        let header = RtpHeader {
+            marker: false,
+            payload_type: 0,
+            sequence,
+            timestamp,
+            ssrc: 0x1111_2222,
+        };
+        let mut buffer = vec![0u8; 12 + frames.len()];
+        let len = write_packet(&header, frames, &mut buffer).expect("write");
+        buffer.truncate(len);
+        buffer
+    }
+
+    #[test]
+    fn a_frame_sent_again_in_a_later_packet_plays_once() {
+        let mut leg = repeating_leg();
+        // frame 1 at 1000; frame 1 again ahead of frame 2 at the timestamp of its first frame;
+        // frame 2 again ahead of frame 3
+        leg.ingest_rtp(&frames_packet(0, 1000, &[1])).expect("0");
+        leg.ingest_rtp(&frames_packet(1, 1000, &[1, 2])).expect("1");
+        leg.ingest_rtp(&frames_packet(2, 1160, &[2, 3])).expect("2");
+        let mut pcm = [0i16; 320];
+        let mut played = Vec::new();
+        for _ in 0..3 {
+            let frame = leg.next_pcm(&mut pcm).expect("decode");
+            assert_eq!(frame, PcmFrame::Decoded(160), "one new frame a tick");
+            played.push(pcm[0]);
+        }
+        assert_eq!(played, [1, 2, 3], "each frame once, in order");
+    }
+
+    #[test]
+    fn a_packet_with_nothing_new_takes_no_tick() {
+        let mut leg = repeating_leg();
+        leg.ingest_rtp(&frames_packet(0, 1000, &[1])).expect("0");
+        // a new sequence number repeating frame 1 alone, then frame 2
+        leg.ingest_rtp(&frames_packet(1, 1000, &[1])).expect("1");
+        leg.ingest_rtp(&frames_packet(2, 1160, &[2])).expect("2");
+        let mut pcm = [0i16; 320];
+        assert_eq!(leg.next_pcm(&mut pcm).expect("p0"), PcmFrame::Decoded(160));
+        assert_eq!(pcm[0], 1);
+        assert_eq!(
+            leg.next_pcm(&mut pcm).expect("p2"),
+            PcmFrame::Decoded(160),
+            "the all-repeat packet is passed over, not played as an empty tick"
+        );
+        assert_eq!(pcm[0], 2);
+        assert_eq!(leg.next_pcm(&mut pcm).expect("end"), PcmFrame::Starved);
+    }
+
+    #[test]
+    fn a_codec_without_the_hook_decodes_every_payload_as_before() {
+        let mut leg = ulaw_leg();
+        leg.ingest_rtp(&ulaw_packet(0, 0xFF)).expect("0");
+        leg.ingest_rtp(&ulaw_packet(1, 0xFF)).expect("1");
+        let mut pcm = [0i16; 160];
+        assert_eq!(leg.next_pcm(&mut pcm).expect("p0"), PcmFrame::Decoded(160));
+        assert_eq!(leg.next_pcm(&mut pcm).expect("p1"), PcmFrame::Decoded(160));
     }
 }

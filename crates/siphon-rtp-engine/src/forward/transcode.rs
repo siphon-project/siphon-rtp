@@ -92,6 +92,10 @@ pub struct TranscodeStats {
     /// Inbound packets that could not be transcoded (a payload the decoder refused, or a frame of
     /// another length than the one negotiated).
     pub dropped: u64,
+    /// Inbound packets whose every frame an earlier packet already carried (a peer's redundancy,
+    /// RFC 4867 §4.3.2 / §8.1 `max-red`): nothing new to decode, so they are not transcoded, and
+    /// they are not failures.
+    pub repeated: u64,
     /// Frames the decoder fed by the source concealed for lost source packets.
     pub concealed: u64,
     /// Concealed frames that could not be made (the decoder refused, or the frame was not the
@@ -318,6 +322,17 @@ pub(super) struct Transcoder {
     synthesized: Vec<u8>,
     event_buffer: Vec<u8>,
     pcm: Pcm,
+    /// The last audio packet decoded held nothing new (see [`TranscodeStats::repeated`]).
+    last_repeated: bool,
+    /// Packets of the current run that were not sent because every frame in them was a repeat. The
+    /// sequence numbers the transcoded receivers see skip them, so the stream they get has no hole
+    /// where a packet that was never lost was left out (RFC 3550 §5.1: a gap in the sequence is a
+    /// loss).
+    suppressed: u16,
+    /// RTP ticks, on the room codec's clock, of the leading repeats the room decoder skipped in the
+    /// packet being fanned out: the audio left is stamped that much after the packet's timestamp
+    /// (RFC 3550 §5.1: the timestamp is the sampling instant of the first octet of the payload).
+    skipped_room_ticks: u32,
     serial: u64,
     run: Option<Run>,
     stats: TranscodeStats,
@@ -366,6 +381,9 @@ impl Transcoder {
             synthesized: vec![0; MAX_DATAGRAM],
             event_buffer: Vec::with_capacity(MAX_PAYLOAD),
             pcm: Pcm::Stale,
+            last_repeated: false,
+            suppressed: 0,
+            skipped_room_ticks: 0,
             serial: 0,
             run: None,
             stats: TranscodeStats::default(),
@@ -540,6 +558,7 @@ impl Transcoder {
     pub(super) fn begin_packet(&mut self) {
         self.serial += 1;
         self.pcm = Pcm::Stale;
+        self.skipped_room_ticks = 0;
     }
 
     /// Note the stream of the packet being fanned out. A new SSRC (or the first packet after
@@ -549,6 +568,7 @@ impl Transcoder {
         if self.run.is_some_and(|run| run.ssrc == ssrc) {
             return false;
         }
+        self.suppressed = 0;
         self.run = Some(Run {
             ssrc,
             next_sequence: 0,
@@ -651,6 +671,13 @@ impl Transcoder {
     /// The source went away or changed: the next packet starts a run whatever its SSRC.
     pub(super) fn end_run(&mut self) {
         self.run = None;
+        self.suppressed = 0;
+    }
+
+    /// The sequence number a transcoded receiver is sent for the source's `sequence`: the packets
+    /// left out as repeats are not counted.
+    fn out_sequence(&self, sequence: u16) -> u16 {
+        sequence.wrapping_sub(self.suppressed)
     }
 
     /// The room-domain timestamp of a cross-codec source's `timestamp` (in `source_clock_hz`).
@@ -686,7 +713,20 @@ impl Transcoder {
         payload: &[u8],
     ) -> Option<usize> {
         self.stats.decodes += 1;
-        let values = match leg.decoder.decode(payload, &mut self.decode_buffer) {
+        self.last_repeated = false;
+        // RFC 4867 §4.3.2 / §8.1: the source may send a frame again in a later packet, which
+        // `decode_at` decodes once, on the source's own RTP clock (`point` is not yet rescaled).
+        let values = match leg
+            .decoder
+            .decode_at(point.timestamp, payload, &mut self.decode_buffer)
+        {
+            Ok(0) if leg.decoder.last_skipped_ticks() > 0 => {
+                self.last_repeated = true;
+                self.stats.repeated += 1;
+                self.suppressed = self.suppressed.wrapping_add(1);
+                self.pcm = Pcm::Failed;
+                return None;
+            }
             Ok(values) => values,
             Err(error) => {
                 tracing::debug!(
@@ -698,6 +738,7 @@ impl Transcoder {
                 return None;
             }
         };
+        let skipped_ticks = leg.decoder.last_skipped_ticks();
         let samples = downmix_to_mono(&mut self.decode_buffer[..values], leg.channels);
         self.room_pcm.clear();
         match leg.resampler.as_mut() {
@@ -727,8 +768,10 @@ impl Transcoder {
         let header = RtpHeader {
             marker: point.marker,
             payload_type: self.room_spec.payload_type,
-            sequence: point.sequence,
-            timestamp: self.domain_timestamp(point.timestamp, source_clock_hz),
+            sequence: self.out_sequence(point.sequence),
+            // the audio left after the skipped repeats starts that many ticks into the packet
+            timestamp: self
+                .domain_timestamp(point.timestamp.wrapping_add(skipped_ticks), source_clock_hz),
             ssrc: point.ssrc,
         };
         write_packet(&header, &self.uplink_payload[..length], &mut self.domain).ok()
@@ -753,11 +796,17 @@ impl Transcoder {
         let header = RtpHeader {
             marker: point.marker,
             payload_type: self.room_spec.payload_type,
-            sequence: point.sequence,
+            sequence: self.out_sequence(point.sequence),
             timestamp: self.domain_timestamp(point.timestamp, source_clock_hz),
             ssrc: point.ssrc,
         };
         write_packet(&header, &self.event_buffer, &mut self.domain).ok()
+    }
+
+    /// Whether the packet [`Self::uplink_audio`] last declined had nothing new in it, which is no
+    /// failure to count against the source.
+    pub(super) fn last_was_repeat(&self) -> bool {
+        self.last_repeated
     }
 
     /// The room-domain packet a cross-codec source's packet became.
@@ -773,6 +822,7 @@ impl Transcoder {
     pub(super) fn prepare_group<'a>(
         &mut self,
         group: usize,
+        rtp_timestamp: u32,
         room_payload: impl FnOnce() -> &'a [u8],
     ) -> bool {
         let Some(Some(entry)) = self.groups.get(group) else {
@@ -782,7 +832,7 @@ impl Transcoder {
             return entry.packet.ok;
         }
         if self.pcm == Pcm::Stale {
-            self.decode_room_payload(room_payload());
+            self.decode_room_payload(rtp_timestamp, room_payload());
         }
         let ok = self.pcm == Pcm::Ready && self.encode_group(group, false);
         if let Some(Some(entry)) = self.groups.get_mut(group) {
@@ -809,10 +859,19 @@ impl Transcoder {
         ok
     }
 
-    fn decode_room_payload(&mut self, payload: &[u8]) {
+    fn decode_room_payload(&mut self, rtp_timestamp: u32, payload: &[u8]) {
         self.stats.decodes += 1;
         self.pcm = Pcm::Failed;
-        let values = match self.decoder.decode(payload, &mut self.decode_buffer) {
+        // RFC 4867 §4.3.2 / §8.1: a frame the source sent again in a later packet is decoded once.
+        let values = match self
+            .decoder
+            .decode_at(rtp_timestamp, payload, &mut self.decode_buffer)
+        {
+            Ok(0) if self.decoder.last_skipped_ticks() > 0 => {
+                self.stats.repeated += 1;
+                self.suppressed = self.suppressed.wrapping_add(1);
+                return;
+            }
             Ok(values) => values,
             Err(error) => {
                 tracing::debug!(
@@ -823,6 +882,7 @@ impl Transcoder {
                 return;
             }
         };
+        self.skipped_room_ticks = self.decoder.last_skipped_ticks();
         let samples = downmix_to_mono(&mut self.decode_buffer[..values], self.decoder_channels);
         if samples != self.room_frame {
             tracing::debug!(
@@ -947,7 +1007,7 @@ impl Transcoder {
             let header = RtpHeader {
                 marker: false,
                 payload_type: self.room_spec.payload_type,
-                sequence: point.sequence,
+                sequence: self.out_sequence(point.sequence),
                 timestamp: point.timestamp,
                 ssrc: point.ssrc,
             };
@@ -987,8 +1047,13 @@ impl Transcoder {
         let header = RtpHeader {
             marker: point.marker,
             payload_type: self.room_spec.payload_type,
-            sequence: point.sequence,
-            timestamp: self.receiver_timestamp(point.timestamp, receiver_clock_hz),
+            sequence: self.out_sequence(point.sequence),
+            timestamp: self.receiver_timestamp(
+                point
+                    .timestamp
+                    .wrapping_add(if fill { 0 } else { self.skipped_room_ticks }),
+                receiver_clock_hz,
+            ),
             ssrc: point.ssrc,
         };
         let entry = self.groups.get(group)?.as_ref()?;
@@ -1024,7 +1089,7 @@ impl Transcoder {
         let header = RtpHeader {
             marker: point.marker,
             payload_type: self.room_spec.payload_type,
-            sequence: point.sequence,
+            sequence: self.out_sequence(point.sequence),
             timestamp: self.receiver_timestamp(point.timestamp, receiver_clock_hz),
             ssrc: point.ssrc,
         };
