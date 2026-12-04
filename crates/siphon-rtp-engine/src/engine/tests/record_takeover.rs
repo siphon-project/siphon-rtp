@@ -91,23 +91,38 @@ async fn both_talk(
     }
 }
 
+/// How long a test waits for `recording_finished` once the command that ended the recording has
+/// answered. The event is promised after the file is closed and synced (docs/control/json.md,
+/// `recording_finished`), with no bound relative to the reply: where a bot bridge stopped
+/// listening, the stop or delete answers at its own bound and the writer finalizes in the
+/// background when the bridge's taps drop, so the fsync can land well after the reply on a loaded
+/// disk. A deadline this size only turns a lost event into a failure instead of a hang.
+const FINISHED_DEADLINE: Duration = Duration::from_secs(30);
+
+/// Wait for the recording's `recording_finished`, skipping every other event.
 async fn finished(
     events: &flume::Receiver<Event>,
 ) -> (String, Option<String>, u64, RecordingEndReason) {
-    for _ in 0..60u16 {
-        match timeout(Duration::from_millis(200), events.recv_async()).await {
-            Ok(Ok(Event::RecordingFinished {
+    let wait = async {
+        while let Ok(event) = events.recv_async().await {
+            if let Event::RecordingFinished {
                 recording_id,
                 path,
                 duration_ms,
                 reason,
                 ..
-            })) => return (recording_id, path, duration_ms, reason),
-            Ok(Ok(_)) => continue,
-            _ => break,
+            } = event
+            {
+                return Some((recording_id, path, duration_ms, reason));
+            }
         }
+        None
+    };
+    match timeout(FINISHED_DEADLINE, wait).await {
+        Ok(Some(finished)) => finished,
+        Ok(None) => panic!("the event channel closed before recording_finished arrived"),
+        Err(_) => panic!("no recording_finished arrived within {FINISHED_DEADLINE:?}"),
     }
-    panic!("no recording_finished arrived");
 }
 
 /// Mean of one channel of an interleaved stereo buffer.
