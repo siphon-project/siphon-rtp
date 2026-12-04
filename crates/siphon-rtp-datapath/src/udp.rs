@@ -1487,6 +1487,37 @@ mod tests {
         (socket, addr)
     }
 
+    /// A phone whose receive buffer holds `datagrams` small datagrams. The kernel charges each
+    /// loopback datagram about 768 bytes of buffer however short it is, so the 208 KiB default
+    /// holds fewer than 300: a callee that a relay fills faster than the test task reads it
+    /// drops the excess (`UdpRcvbufErrors`), a loss of the harness's socket, not of the relay.
+    async fn phone_buffering(datagrams: usize) -> (UdpSocket, SocketAddr) {
+        let (socket, addr) = phone().await;
+        socket2::SockRef::from(&socket)
+            .set_recv_buffer_size(datagrams * 2048)
+            .expect("size phone receive buffer");
+        (socket, addr)
+    }
+
+    /// The reactor's `(waits, datagrams)` once it has counted `expected` datagrams since `before`.
+    /// A shard adds a pass's datagrams to its counter after the pass, which is after the last
+    /// of them was relayed, so a test that has just received it can read the counter a moment
+    /// early: the count is bookkeeping that trails the relay, not a datagram lost.
+    async fn counters_after(
+        datapath: &UdpLoopbackDatapath,
+        before: (u64, u64),
+        expected: u64,
+    ) -> (u64, u64) {
+        let deadline = std::time::Instant::now() + SHORT;
+        loop {
+            let (waits, datagrams) = datapath.inner.reactor.counters();
+            if datagrams - before.1 >= expected || std::time::Instant::now() >= deadline {
+                return (waits - before.0, datagrams - before.1);
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// Read back the kernel's actual TOS byte for an endpoint this backend bound — proof the
     /// marking reached the socket, not just our own copy of the setting.
     fn readback_tos(datapath: &UdpLoopbackDatapath, endpoint: EndpointId) -> u32 {
@@ -5197,8 +5228,7 @@ mod tests {
         for _ in 0..nears.len() {
             recv(&callee).await;
         }
-        let (waits, datagrams) = datapath.inner.reactor.counters();
-        let (waits, datagrams) = (waits - before.0, datagrams - before.1);
+        let (waits, datagrams) = counters_after(&datapath, before, 20).await;
         assert_eq!(datagrams, 20, "every datagram was read");
         assert!(
             waits <= 10,
@@ -5223,9 +5253,9 @@ mod tests {
                 .expect("send");
             recv(&callee).await;
         }
-        let (waits, datagrams) = datapath.inner.reactor.counters();
-        assert_eq!(datagrams - before.1, 5);
-        assert!(waits - before.0 >= 5, "one blocking wait per spaced packet");
+        let (waits, datagrams) = counters_after(&datapath, before, 5).await;
+        assert_eq!(datagrams, 5);
+        assert!(waits >= 5, "one blocking wait per spaced packet");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5291,7 +5321,7 @@ mod tests {
             .with_relay_threads(std::num::NonZeroUsize::MIN)
             .with_relay_batch_window(window);
         let (caller, _) = phone().await;
-        let (callee, callee_addr) = phone().await;
+        let (callee, callee_addr) = phone_buffering(300).await;
         // More ready sockets than one wait returns.
         let nears = fan_in(&datapath, 300, callee_addr).await;
         let started = std::time::Instant::now();
