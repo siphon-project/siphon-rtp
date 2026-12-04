@@ -47,7 +47,7 @@ struct AppAnswer<'a> {
 impl Session {
     /// The desk calls: `desk_sdp` is its offer, and the result is the engine's session re-offer
     /// toward the app.
-    async fn ring(&self, call_id: &str, desk_sdp: String) -> CmdResult {
+    pub(super) async fn ring(&self, call_id: &str, desk_sdp: String) -> CmdResult {
         self.ring_with(call_id, desk_sdp, desk_profile_far()).await
     }
 
@@ -67,7 +67,7 @@ impl Session {
     }
 
     /// The app's answer to the engine's session re-offer, as the controller relays it.
-    async fn app_answers(&self, call_id: &str, sdp: String) -> CmdResult {
+    pub(super) async fn app_answers(&self, call_id: &str, sdp: String) -> CmdResult {
         self.engine
             .handle(
                 CLIENT,
@@ -85,7 +85,11 @@ impl Session {
 
     /// The whole ring: the desk's offer, the engine's re-offer, the app's answer. Returns the
     /// session re-offer, the answer for the desk and where the engine takes the desk's media.
-    async fn ring_through(&self, call_id: &str, desk: SocketAddr) -> (String, String, SocketAddr) {
+    pub(super) async fn ring_through(
+        &self,
+        call_id: &str,
+        desk: SocketAddr,
+    ) -> (String, String, SocketAddr) {
         let offer = ok_sdp_text(&self.ring(call_id, sdp_for(desk, true)).await);
         let answer = self.answer_text(&offer, "sendrecv");
         let for_desk = ok_sdp_text(&self.app_answers(call_id, answer).await);
@@ -93,7 +97,7 @@ impl Session {
         (offer, for_desk, engine_near)
     }
 
-    fn answer_text(&self, offer: &str, direction: &str) -> String {
+    pub(super) fn answer_text(&self, offer: &str, direction: &str) -> String {
         app_answer(
             self,
             &AppAnswer {
@@ -112,7 +116,7 @@ fn desk_profile_far() -> ProfileFlags {
 
 impl Session {
     /// The desk hangs up, or the controller ends the ring: `delete` on the phone call's key.
-    async fn delete_ring(&self, call_id: &str) {
+    pub(super) async fn delete_ring(&self, call_id: &str) {
         let deleted = self
             .engine
             .handle(

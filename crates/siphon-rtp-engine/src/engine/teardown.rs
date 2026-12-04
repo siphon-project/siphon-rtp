@@ -132,11 +132,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // A phone call riding this call's association loses its transport with it and ends first,
         // while the association's endpoint is still bound.
         self.end_phone_of_data_only(call_id).await;
-        let near_counters = self.leg_counters(&call.near);
+        let near_counters = self.leg_counters(call_id, &call.near);
         let far_counters = call
             .far
             .as_ref()
-            .map(|far| self.leg_counters(far))
+            .map(|far| self.leg_counters(call_id, far))
             .unwrap_or_default();
         let quality = self.media.final_quality(call_id, CDR_QUALITY_TIMEOUT).await;
         // RFC 4103 content QoS from the userspace text processor, when the text stream was promoted for
@@ -404,8 +404,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// Sum the datapath byte/packet counters across every endpoint a leg owns (RTP + optional RTCP) —
     /// the same aggregation [`Self::query`] does, for the CDR's per-leg `in/out` figures.
-    fn leg_counters(&self, leg: &Leg) -> siphon_rtp_datapath::EndpointStats {
-        let mut total = siphon_rtp_datapath::EndpointStats::default();
+    fn leg_counters(&self, call_id: &str, leg: &Leg) -> siphon_rtp_datapath::EndpointStats {
+        // A leg that borrows its endpoint owns none, and reads what its own actor counted.
+        let mut total = self.borrowed_leg_counters(call_id, leg);
         for endpoint in leg.endpoint_ids() {
             let stats = self.datapath.stats(endpoint).unwrap_or_default();
             total.packets_in += stats.packets_in;

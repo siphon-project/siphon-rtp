@@ -56,58 +56,103 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             else {
                 continue;
             };
-            let now = super::unix_time_ms();
-            let Some((side, leg, from_tag, to_tag, conference_id)) =
-                self.calls.get_mut(&call_id).and_then(|mut call| {
-                    let (side, leg) = if call.near.rtp.id == endpoint {
-                        call.near_media_started_at_unix_ms = now;
-                        (LegSide::Near, call.near)
-                    } else {
-                        let far = call.far.filter(|far| far.rtp.id == endpoint)?;
-                        call.far_media_started_at_unix_ms = now;
-                        (LegSide::Far, far)
-                    };
-                    // A leg seated in a room before its first packet names the room beside its call.
-                    let conference_id = call
-                        .seat
-                        .as_ref()
-                        .filter(|seat| seat.seated)
-                        .map(|seat| seat.conference_id.clone());
-                    Some((
-                        side,
-                        leg,
-                        call.from_tag.clone(),
-                        call.to_tag.clone(),
-                        conference_id,
-                    ))
-                })
-            else {
-                continue;
+            let side_of = |call: &super::Call| {
+                if call.near.rtp.id == endpoint {
+                    Some(LegSide::Near)
+                } else {
+                    call.far
+                        .filter(|far| far.rtp.id == endpoint)
+                        .map(|_| LegSide::Far)
+                }
             };
-            // Read after the call's guard is released: it consults the bridge and media registries.
-            let source = self.latched_remote(&leg);
-            tracing::info!(
-                target: "siphon_rtp::media",
-                %call_id,
-                leg = ?side,
-                ?source,
-                signalled = ?leg.remote_rtp,
-                "media started"
-            );
-            self.emit_call_event(
-                &call_id,
-                Event::MediaStarted {
-                    call_id: call_id.clone(),
-                    from_tag,
-                    to_tag,
-                    leg: side,
-                    conference_id,
-                    source,
-                    signalled: leg.remote_rtp,
-                },
-            );
-            emitted += 1;
+            if self.announce_media_started(&call_id, side_of) {
+                emitted += 1;
+            }
+        }
+        // A leg that borrows its endpoint has none to watch: the datapath's stamp is the whole
+        // association's and was set by its handshake. Its own actor counts what cleared its gates.
+        let borrowing: Vec<_> = self
+            .associations
+            .traffic
+            .iter()
+            .filter(|entry| entry.value().1.started() && entry.value().1.announce())
+            .map(|entry| entry.key().clone())
+            .collect();
+        for call_id in borrowing {
+            let side_of = |call: &super::Call| {
+                if call.near.borrowed {
+                    Some(LegSide::Near)
+                } else {
+                    call.far.filter(|far| far.borrowed).map(|_| LegSide::Far)
+                }
+            };
+            if self.announce_media_started(&call_id, side_of) {
+                emitted += 1;
+            }
         }
         emitted
+    }
+
+    /// Stamp and announce the first packet of the leg of `call_id` that `side_of` picks, unless the
+    /// call or the leg is already gone. Returns whether an event was emitted.
+    fn announce_media_started(
+        &self,
+        call_id: &str,
+        side_of: impl FnOnce(&super::Call) -> Option<LegSide>,
+    ) -> bool {
+        let now = super::unix_time_ms();
+        let Some((side, leg, from_tag, to_tag, conference_id)) =
+            self.calls.get_mut(call_id).and_then(|mut call| {
+                let side = side_of(&call)?;
+                let leg = match side {
+                    LegSide::Near => {
+                        call.near_media_started_at_unix_ms = now;
+                        call.near
+                    }
+                    LegSide::Far => {
+                        call.far_media_started_at_unix_ms = now;
+                        call.far?
+                    }
+                };
+                // A leg seated in a room before its first packet names the room beside its call.
+                let conference_id = call
+                    .seat
+                    .as_ref()
+                    .filter(|seat| seat.seated)
+                    .map(|seat| seat.conference_id.clone());
+                Some((
+                    side,
+                    leg,
+                    call.from_tag.clone(),
+                    call.to_tag.clone(),
+                    conference_id,
+                ))
+            })
+        else {
+            return false;
+        };
+        // Read after the call's guard is released: it consults the bridge and media registries.
+        let source = self.latched_remote(&leg);
+        tracing::info!(
+            target: "siphon_rtp::media",
+            %call_id,
+            leg = ?side,
+            ?source,
+            signalled = ?leg.remote_rtp,
+            "media started"
+        );
+        self.emit_call_event(
+            call_id,
+            Event::MediaStarted {
+                call_id: call_id.to_string(),
+                from_tag,
+                to_tag,
+                leg: side,
+                conference_id,
+                source,
+                signalled: leg.remote_rtp,
+            },
+        );
+        true
     }
 }

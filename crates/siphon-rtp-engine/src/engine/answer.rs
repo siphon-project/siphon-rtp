@@ -1227,6 +1227,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
         // The `ptime=<N>` override (resolved with the pipeline, above) applied to A's codec from here on.
         let near_codec = near_codec.map(|codec| with_ptime_override(&codec, ptime_override));
+        let traffic = self.association_traffic(call_id, (&near, &far));
         let wiring = AnswerWiring {
             call_id,
             from_tag,
@@ -1253,6 +1254,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             near_data_channel: near_data_channel.is_some() && near_dtls_settled.is_some(),
             agent_endpoints: &agent_endpoints,
             directions: self.association_directions(call_id, reversed.is_none(), &info),
+            traffic: traffic.as_ref(),
         };
         let pinned = self.pin_call_recordings(call_id, answered_before);
         // For a passthrough relay, remember the installed forward actions so `block` can flip the

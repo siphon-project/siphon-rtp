@@ -37,6 +37,7 @@ pub mod hep_export;
 pub mod ice;
 pub mod ingress;
 pub mod interface;
+pub mod leg_traffic;
 mod mailbox;
 pub mod media_endpoints;
 pub mod media_fetch;
