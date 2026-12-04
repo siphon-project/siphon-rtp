@@ -265,10 +265,23 @@ mod decoding {
             (vec![0x0D, 1, 2, 3], false),
             (vec![0x04, 1, 2], false),
         ];
+        // the RTP timestamp runs on by the frames each payload carries (RFC 3550 §5.1), so the
+        // two-frame packet is not read as a repeat of the frame the next packet starts with
+        let mut timestamp = 0u32;
         let packets: Vec<Vec<u8>> = payloads
             .iter()
             .enumerate()
-            .map(|(index, (payload, _))| evs_packet(index as u16, payload))
+            .map(|(index, (payload, _))| {
+                let packet = rtp_packet(
+                    EVS_PAYLOAD_TYPE,
+                    index as u16,
+                    timestamp,
+                    0x0E0E_0E0E,
+                    payload,
+                );
+                timestamp += if index == 3 { 640 } else { 320 };
+                packet
+            })
             .collect();
         assert_relayed_verbatim((&phone_a, near_addr), &phone_b, &packets).await;
 
@@ -359,11 +372,11 @@ mod decoding {
         assert!(wav.samples().iter().any(|&sample| sample != 0));
     }
 
-    /// `record_call` on EVS runs the pipeline like it does for any codec with both halves: each
-    /// party is decoded into its own file, and what the other party hears is the EVS the pipeline
-    /// encoded from that audio.
+    /// `record_call` on EVS: a recording needs only the audio, so the live call is not decoded and
+    /// re-encoded (CPU, and a second coding generation, for nothing). The call stays a relay, each party is decoded beside it into its
+    /// own file, and what the parties hear is what they were sent.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn record_call_on_an_evs_call_records_both_parties_through_the_pipeline() {
+    async fn record_call_on_an_evs_call_records_both_parties_off_a_relay() {
         use crate::srtp_bridge::run_redirect_dispatcher;
         let engine = Engine::new(UdpLoopbackDatapath::new());
         let events = engine.register_client(CLIENT);
@@ -384,7 +397,7 @@ mod decoding {
                 Command::Offer {
                     call_id: "evs-rc".into(),
                     from_tag: "tag-a".into(),
-                    sdp: evs_media("bw=nb-wb;dtx=0")(addr_a),
+                    sdp: evs_media("bw=nb-wb")(addr_a),
                     profile: Default::default(),
                     association: None,
                 },
@@ -400,7 +413,7 @@ mod decoding {
                     call_id: "evs-rc".into(),
                     from_tag: "tag-a".into(),
                     to_tag: "tag-b".into(),
-                    sdp: evs_media("bw=nb-wb;dtx=0")(addr_b),
+                    sdp: evs_media("bw=nb-wb")(addr_b),
                     profile: ProfileFlags {
                         record_call: true,
                         record_path: Some(directory.path().display().to_string()),
@@ -417,20 +430,26 @@ mod decoding {
         let near_addr = sdp::parse(&ok_sdp_text(&answered))
             .expect("answer")
             .remote_rtp;
-        assert!(
-            engine.media().is_media_call("evs-rc"),
-            "the recorded call runs the pipeline"
-        );
+        {
+            // held in userspace by the recording as a promoted relay (its in-kernel `Forward` rules
+            // are what a demotion puts back), not rebuilt as a decode and re-encode pipeline
+            let call = engine.calls.get("evs-rc").expect("call");
+            assert!(
+                !call.relay_flows.is_empty(),
+                "a promoted relay keeps its flows"
+            );
+            assert!(call
+                .promotion_reasons
+                .contains(&PromotionReason::AudioRecording));
+        }
 
-        let tone = evs_tone_payloads("bw=nb-wb;dtx=0", 20, 1000);
-        for (sequence, payload) in tone.iter().enumerate() {
-            let sequence = sequence as u16;
-            let toward_b = evs_packet(sequence, payload);
+        for sequence in 0..20u16 {
+            let toward_b = evs_packet(sequence, &header_full_13k2(u32::from(sequence)));
             phone_a.send_to(&toward_b, near_addr).await.expect("a send");
-            assert!(!recv(&phone_b).await.0.is_empty(), "B hears A as EVS");
-            let toward_a = evs_packet(sequence, payload);
+            assert_eq!(recv(&phone_b).await.0, toward_b, "B hears what A sent");
+            let toward_a = evs_packet(sequence, &compact_13k2(100 + u32::from(sequence)));
             phone_b.send_to(&toward_a, far_addr).await.expect("b send");
-            assert!(!recv(&phone_a).await.0.is_empty(), "A hears B as EVS");
+            assert_eq!(recv(&phone_a).await.0, toward_a, "A hears what B sent");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
         engine
@@ -776,6 +795,55 @@ mod decoding {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_g711_caller_is_transcoded_to_an_evs_callee_and_back() {
         g711_evs_call_carries_a_tone_both_ways(false).await;
+    }
+
+    /// A peer that declares `max-red` sends each frame again in the next packet (the registration
+    /// refers to RFC 4867 §8.1, where a repeat is an ordinary frame of a later packet and the RTP
+    /// timestamp is that of the packet's first frame). The pipeline decodes each frame once: G.711
+    /// comes out at the rate the frames were made, not at twice that with the tone broken up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn frames_a_peer_sends_again_in_a_later_packet_are_decoded_once() {
+        let fmtp = "bw=nb-wb;dtx=0;hf-only=1;max-red=40";
+        let (engine, (phone_a, near_addr), (phone_b, _)) =
+            relay_on("evs-redundant", evs_media(fmtp), |addr| {
+                sdp_single_codec(addr, 8, "PCMA")
+            })
+            .await;
+        assert!(engine.media().is_media_call("evs-redundant"));
+        let frames = evs_tone_payloads(fmtp, 40, 1000);
+        // one frame is a table-of-contents octet and its bits (no CMR octet was asked for)
+        assert!(frames.iter().all(|frame| frame[0] & 0x80 == 0));
+        for (index, frame) in frames.iter().enumerate() {
+            let (timestamp, payload) = if index == 0 {
+                (0, frame.clone())
+            } else {
+                // the previous frame again, then this one: [ToC (F=1), ToC, bits, bits]
+                let previous = &frames[index - 1];
+                let mut payload = vec![previous[0] | 0x40, frame[0]];
+                payload.extend_from_slice(&previous[1..]);
+                payload.extend_from_slice(&frame[1..]);
+                ((index as u32 - 1) * 320, payload)
+            };
+            let packet = rtp_packet(
+                EVS_PAYLOAD_TYPE,
+                index as u16,
+                timestamp,
+                0x0E0E_0E0E,
+                &payload,
+            );
+            phone_a.send_to(&packet, near_addr).await.expect("send");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let heard = collect_packets(&phone_b, 100).await;
+        assert!(
+            (30..=40).contains(&heard.len()),
+            "one G.711 packet per frame sent, not per frame carried: {}",
+            heard.len()
+        );
+        let pcm = decode_g711(&heard, true);
+        let (rms, share) = tone_share(&pcm[pcm.len() / 2..], 8000, 1000);
+        assert!(rms > 1000.0, "audible: rms {rms}");
+        assert!(share > 0.8, "the tone is unbroken: share {share}");
     }
 
     /// A peer's codec mode request steers what is sent back to it (3GPP TS 26.445 A.2.2.1.1): the

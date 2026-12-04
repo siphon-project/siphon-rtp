@@ -167,6 +167,30 @@ pub trait Decoder: Send {
     fn last_mode_request(&self) -> Option<u8> {
         None
     }
+
+    /// [`Decoder::decode`] of a payload that carried RTP timestamp `rtp_timestamp` (RFC 3550 §5.1,
+    /// the time of its first frame, in [`Decoder::rtp_clock_rate_hz`] units), for a codec whose peer
+    /// may send a frame again in a later packet. Such a codec decodes each frame once, and returns
+    /// the values of the frames it decoded: 0 when every frame of the payload was already decoded.
+    /// The default is `decode`, for a codec whose payloads never repeat a frame.
+    ///
+    /// # Errors
+    /// As [`Decoder::decode`].
+    fn decode_at(
+        &mut self,
+        _rtp_timestamp: u32,
+        payload: &[u8],
+        out: &mut [i16],
+    ) -> Result<usize, CodecError> {
+        self.decode(payload, out)
+    }
+
+    /// RTP timestamp ticks of the leading frames the last [`Decoder::decode_at`] skipped because
+    /// an earlier payload carried them; the audio it returned starts that many ticks after the
+    /// payload's timestamp. 0 for a codec that never repeats a frame.
+    fn last_skipped_ticks(&self) -> u32 {
+        0
+    }
 }
 
 /// Encodes linear 16-bit PCM into codec payloads.

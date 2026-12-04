@@ -1280,15 +1280,15 @@ pub(super) fn resolve_pipeline_kind(
     }
 }
 
-/// Whether `record_call` is the **only** reason to decode a plain call whose two legs carry a codec
-/// the engine decodes and cannot encode. No codec is in that position in any build today (EVS was, until it
-/// had an encoder), so this holds for the next decode-only codec.
+/// Whether `record_call` is the **only** reason to decode a plain call whose two legs carry EVS, or
+/// a codec the engine decodes and cannot encode (none other today).
 ///
-/// The media pipeline decodes and re-encodes every packet, and a codec with no encoder cannot be
-/// re-encoded, so it would refuse the answer for something a recording does not need. A decoded
-/// recording only wants the audio, which a relay decodes a copy of beside the verbatim forward
-/// (`start_record_call_streams`). So the call stays a relay, which is also what keeps the recorded
-/// codec off a lossy decode and re-encode. Anything else that needs the pipeline (a codec mismatch,
+/// A decoded recording only wants the audio, which a relay decodes a copy of beside the verbatim
+/// forward (`start_record_call_streams`). Re-encoding the live call through the media pipeline
+/// would cost CPU and a second coding generation for nothing, so an EVS call stays a relay (the
+/// product decision for EVS; other codecs are recorded through the pipeline as they always were).
+/// For a codec with no encoder the pipeline would also refuse the answer for something a
+/// recording does not need. Anything else that needs the pipeline (a codec mismatch,
 /// noise suppression, echo cancellation, beep detection) still resolves to it and is refused there
 /// with the codec factory's reason.
 fn record_call_decodes_on_the_relay(
@@ -1305,11 +1305,12 @@ fn record_call_decodes_on_the_relay(
     {
         return false;
     }
-    let decodes_only = |codec: &CodecSpec| {
-        factory::decoder_for(codec).is_ok() && factory::encoder_for(codec).is_err()
+    let stays_on_the_relay = |codec: &CodecSpec| {
+        factory::decoder_for(codec).is_ok()
+            && (codec.is_evs() || factory::encoder_for(codec).is_err())
     };
     match (near_codec, far_codec) {
-        (Some(near), Some(far)) => decodes_only(near) && decodes_only(far),
+        (Some(near), Some(far)) => stays_on_the_relay(near) && stays_on_the_relay(far),
         _ => false,
     }
 }
@@ -1367,13 +1368,14 @@ mod tests {
         .expect("a well-formed EVS answer")
     }
 
-    /// EVS has both halves with the `evs` feature, so `record_call` on it is decoded and
-    /// re-encoded by the pipeline like any codec with a decoder and an encoder (before the encoder
-    /// existed it stayed a relay with a decoded copy beside it). A plain EVS relay is untouched, and a
-    /// secure leg keeps its decoding twin.
+    /// `record_call` on EVS stays a relay with a decoded copy beside it, though the engine can now
+    /// encode EVS: a recording needs only the audio, so re-encoding the live call would cost CPU and
+    /// a second coding generation for nothing. Everything else that needs the pipeline still
+    /// resolves to it, and a secure leg keeps its decoding twin rather than a bridge that would
+    /// record nothing.
     #[cfg(feature = "evs")]
     #[test]
-    fn record_call_on_an_evs_call_resolves_to_the_pipeline_like_any_codec_with_both_halves() {
+    fn record_call_on_an_evs_call_is_a_relay_and_nothing_else_is() {
         let info = evs_answer();
         let near = info.primary_codec();
         let resolve_evs = |profile: &ProfileFlags, near_sdes: bool, far_sdes: bool, dtls: bool| {
@@ -1397,8 +1399,8 @@ mod tests {
         );
         assert_eq!(
             resolve_evs(&recorded, false, false, false),
-            PipelineKind::Media,
-            "an EVS recording is decoded like any codec the engine both decodes and encodes"
+            PipelineKind::Passthrough,
+            "a recording decodes a copy beside the relay, the live call is not re-encoded"
         );
         for (name, profile) in [
             (
@@ -1448,7 +1450,7 @@ mod tests {
             resolve_pipeline_kind(pcmu.as_ref(), &info, &recorded, None, None, false, false),
             PipelineKind::Media
         );
-        // and a codec with both halves is recorded the way it always was
+        // and any other codec with both halves is recorded the way it always was (not changed here)
         let pcmu_info = pcmu_answer();
         assert_eq!(
             resolve_pipeline_kind(
