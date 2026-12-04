@@ -231,7 +231,10 @@ pub struct EvsParams {
     pub channel_aware_recv: Option<i8>,
     /// `mode-set`: the AMR-WB interoperable modes the peer uses, bit `n` for mode `n` (0 to 8).
     pub mode_set: Option<u16>,
-    /// `max-red`: the largest redundancy the peer accepts, in milliseconds.
+    /// `max-red`: the largest delay, in milliseconds, between the first transmission of a frame
+    /// and any redundant transmission of it that the SDP's author will send (the registration
+    /// defers to RFC 4867 §8.1: a declaration about the author's own sending, 0 meaning no
+    /// redundancy, omitted meaning no limitation).
     pub max_red: Option<u16>,
     /// A parameter carried a value the registration does not permit; see [`Self::parse`]. The
     /// payload type is then not one the engine can promise to honour.
@@ -395,13 +398,16 @@ impl EvsParams {
     /// available here. Each parameter is read from the SDP sender's side, so the answer is the
     /// offer seen from the other end:
     ///
-    /// - `hf-only`, `evs-mode-switch`, `mode-set`, `cmr`, `max-red`, `dtx`, `br` and `bw` apply to
+    /// - `hf-only`, `evs-mode-switch`, `mode-set`, `cmr`, `dtx`, `br` and `bw` apply to
     ///   both directions of the session. The engine can do everything the registration lets them
     ///   range over (every bit rate and bandwidth, both modes, both formats), so the answer
     ///   returns them as offered, which is the intersection with what it can do.
     /// - `br-send` / `bw-send` (what the offerer sends) become `br-recv` / `bw-recv` (what the
     ///   engine accepts), and `br-recv` / `bw-recv` (what the offerer accepts) become `br-send` /
     ///   `bw-send` (what the engine sends, which never leaves that range).
+    /// - `max-red` is not shared: it is what its author sends (RFC 4867 §8.1, which the registration
+    ///   refers to), so echoing the offerer's would claim redundancy this engine never sends. The
+    ///   answer always states `max-red=0`, since omitting it means "no limitation" (RFC 4867 §8.1).
     /// - `dtx-recv` and `ch-aw-recv` are the offerer's own wishes for what it receives, and are not
     ///   returned: the engine's own reception has no restriction, and per the registration the
     ///   absent defaults (DTX on, channel-aware off at the start) leave a request by CMR open.
@@ -421,7 +427,8 @@ impl EvsParams {
             cmr: self.cmr,
             channel_aware_recv: None,
             mode_set: self.mode_set,
-            max_red: self.max_red,
+            // RFC 4867 §8.1: the engine sends no redundant frames; omission would not say so
+            max_red: Some(0),
             malformed: false,
         }
     }
@@ -668,14 +675,17 @@ mod tests {
         let answer = offer.answered();
         assert_eq!(
             answer.to_fmtp(),
-            "hf-only=1;dtx=0;br=5.9-24.4;br-recv=13.2;bw=nb-swb;bw-send=wb;cmr=1;max-red=220"
+            "hf-only=1;dtx=0;br=5.9-24.4;br-recv=13.2;bw=nb-swb;bw-send=wb;cmr=1;max-red=0"
         );
         assert_eq!(answer.dtx_recv, None);
         assert_eq!(answer.channel_aware_recv, None);
         // and what the offerer wrote about itself reads back swapped
         assert_eq!(answer.answered().bitrate_send, offer.bitrate_send);
         assert_eq!(answer.answered().bandwidth_recv, offer.bandwidth_recv);
-        assert_eq!(EvsParams::default().answered(), EvsParams::default());
+        // the offerer's max-red is about its own sending and is never echoed
+        assert_eq!(offer.max_red, Some(220));
+        assert_eq!(answer.max_red, Some(0));
+        assert_eq!(EvsParams::default().answered().to_fmtp(), "max-red=0");
     }
 
     #[test]
@@ -683,7 +693,7 @@ mod tests {
         let offer = EvsParams::parse("evs-mode-switch=1;mode-set=0,2,8").expect("parses");
         assert_eq!(
             offer.answered().to_fmtp(),
-            "evs-mode-switch=1;mode-set=0,2,8"
+            "evs-mode-switch=1;mode-set=0,2,8;max-red=0"
         );
     }
 }

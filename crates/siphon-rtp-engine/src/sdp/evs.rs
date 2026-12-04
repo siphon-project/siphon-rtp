@@ -46,7 +46,8 @@ pub(super) fn fmtp_line(codec: &CodecSpec) -> Option<String> {
     if !codec.is_evs() {
         return None;
     }
-    let body = codec.evs?.answered().to_fmtp();
+    // an offer with no EVS parameters is still answered with `max-red=0` (RFC 4867 §8.1)
+    let body = codec.evs.unwrap_or_default().answered().to_fmtp();
     (!body.is_empty()).then(|| format!("a=fmtp:{} {body}", codec.payload_type))
 }
 
@@ -93,7 +94,7 @@ mod tests {
         let spec = offered(OFFERED_PAYLOAD_TYPE);
         assert_eq!(
             fmtp_line(&spec).as_deref(),
-            Some("a=fmtp:127 br=5.9-128;bw=nb-fb")
+            Some("a=fmtp:127 br=5.9-128;bw=nb-fb;max-red=0")
         );
         assert_eq!(spec.evs_unsupported(), None);
     }
@@ -106,10 +107,13 @@ mod tests {
         let spec = CodecSpec::new(110, "EVS", 16_000, 1, 20).with_evs_params(Some(offered_params));
         assert_eq!(
             fmtp_line(&spec).as_deref(),
-            Some("a=fmtp:110 br=5.9-24.4;br-send=13.2;bw=nb-swb")
+            Some("a=fmtp:110 br=5.9-24.4;br-send=13.2;bw=nb-swb;max-red=0")
         );
-        // nothing declared, nothing to state; another codec has none of this kind
-        assert_eq!(fmtp_line(&CodecSpec::new(110, "EVS", 16_000, 1, 20)), None);
+        // nothing declared still gets the engine's own max-red; another codec has none of this kind
+        assert_eq!(
+            fmtp_line(&CodecSpec::new(110, "EVS", 16_000, 1, 20)).as_deref(),
+            Some("a=fmtp:110 max-red=0")
+        );
         assert_eq!(fmtp_line(&CodecSpec::new(8, "PCMA", 8000, 1, 20)), None);
     }
 
@@ -118,26 +122,31 @@ mod tests {
     fn typical_volte_offers_are_answered_with_their_shared_parameters() {
         let rows = [
             // (the offer's fmtp, the answer's fmtp body, whether an encoder can be built)
-            ("br=5.9-24.4;bw=nb-swb", Some("br=5.9-24.4;bw=nb-swb"), true),
-            ("br=13.2;bw=wb", Some("br=13.2;bw=wb"), true),
+            (
+                "br=5.9-24.4;bw=nb-swb",
+                Some("br=5.9-24.4;bw=nb-swb;max-red=0"),
+                true,
+            ),
+            ("br=13.2;bw=wb", Some("br=13.2;bw=wb;max-red=0"), true),
             // the offerer's own wish for what it receives: not returned
-            ("ch-aw-recv=2", None, true),
-            ("hf-only=1", Some("hf-only=1"), true),
+            ("ch-aw-recv=2", Some("max-red=0"), true),
+            ("hf-only=1", Some("hf-only=1;max-red=0"), true),
             (
                 "br=5.9-24.4;bw=nb-swb;max-red=220",
-                Some("br=5.9-24.4;bw=nb-swb;max-red=220"),
+                // the offerer's max-red is about its own sending: ours is stated, never echoed
+                Some("br=5.9-24.4;bw=nb-swb;max-red=0"),
                 true,
             ),
             (
                 "evs-mode-switch=1;mode-set=0,2",
-                Some("evs-mode-switch=1;mode-set=0,2"),
+                Some("evs-mode-switch=1;mode-set=0,2;max-red=0"),
                 true,
             ),
             // a floor above wideband cannot be kept in the AMR-WB IO mode: no encoder, so the
             // payload type is not selected
             (
                 "bw=swb-fb;evs-mode-switch=1",
-                Some("evs-mode-switch=1;bw=swb-fb"),
+                Some("evs-mode-switch=1;bw=swb-fb;max-red=0"),
                 false,
             ),
         ];

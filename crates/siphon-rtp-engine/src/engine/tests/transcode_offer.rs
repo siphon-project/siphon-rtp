@@ -275,7 +275,7 @@ async fn a_masked_offer_led_by_evs_is_answered_evs_and_transcoded() {
         "{near_answer}"
     );
     assert!(
-        near_answer.contains("a=fmtp:110 br=5.9-24.4;bw=nb-swb;max-red=220\r\n"),
+        near_answer.contains("a=fmtp:110 br=5.9-24.4;bw=nb-swb;max-red=0\r\n"),
         "{near_answer}"
     );
     assert!(
@@ -696,7 +696,7 @@ async fn evs_alone_toward_a_g711_answer_is_transcoded() {
     let near_answer = ok_sdp_text(&answered);
     assert_eq!(audio_formats(&near_answer), "110 105", "{near_answer}");
     assert!(
-        near_answer.contains("a=fmtp:110 br=5.9-24.4;bw=nb-swb;max-red=220\r\n"),
+        near_answer.contains("a=fmtp:110 br=5.9-24.4;bw=nb-swb;max-red=0\r\n"),
         "{near_answer}"
     );
     assert!(engine.media().is_media_call("evs-only"));

@@ -147,7 +147,7 @@ async fn a_terminal_offer_led_by_evs_is_seated_in_evs() {
         codec_lines(&answer),
         [
             "a=rtpmap:110 EVS/16000",
-            "a=fmtp:110 br=5.9-24.4;bw=nb-swb;max-red=220",
+            "a=fmtp:110 br=5.9-24.4;bw=nb-swb;max-red=0",
             "a=rtpmap:105 telephone-event/16000",
         ],
         "{answer}"
