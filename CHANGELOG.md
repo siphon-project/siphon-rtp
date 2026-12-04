@@ -7,6 +7,10 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.2.0] — 2026-12-04
+
+EVS can now be offered, answered and transcoded, behind the `evs` cargo feature (off by default). A phone call on a data-only association reports its app leg's media in the CDR, `query` and `media_started`. AMR, conference seats and cross-codec rooms decode a frame sent again in a later packet once. The control protocol is unchanged.
+
 ### Added
 
 - **EVS encoder and transcoding (`evs` cargo feature, off by default).** The engine now offers,
