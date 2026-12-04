@@ -361,21 +361,24 @@ WAV) is a separate change; nothing in the codec work depends on it.
 |---|---|---|
 | Relay EVS to EVS | forwarded as it arrived, no codec | the same |
 | Decoded recording (`start_recording`), WS tee, SIPREC decoded forks | decoded off the relay beside the verbatim forward | refused: no decoder |
-| `record_call` | the call runs the media pipeline (EVS is decoded and re-encoded, as any codec with both halves) | refused: no decoder |
+| `record_call` | the call stays a relay and a decoded copy of each party is recorded beside it (a recording needs only the audio, so the live call is not re-encoded) | refused: no decoder |
 | A call that transcodes to or from EVS (G.711, AMR-WB, any other codec), noise suppression, echo cancellation, beep detection, echo, prompts, a WebSocket takeover, a conference seat | works | refused, naming the `evs` feature |
 | `codec-transcode-EVS` | offered, on payload type 127 | not offered (an unknown target) |
 | `node_info` `codecs` | listed | not listed |
 
 *What the engine offers and answers.* The offer and answer rules are those of the IANA `audio/EVS`
 registration (3GPP TS 26.445 A.3; the 3GPP text itself is not in this repository). When the engine
-offers EVS (`codec-transcode-EVS`, a conference seat offer) it states `br=5.9-128;bw=nb-fb`: every
+offers EVS (`codec-transcode-EVS`, a conference seat offer) it states `br=5.9-128;bw=nb-fb;max-red=0`: every
 bit rate and bandwidth the codec carries, the EVS primary mode, both payload formats. When it
 answers an offer that carries EVS (the leg is transcoded or seated), the parameters that apply to
-both directions (`hf-only`, `evs-mode-switch`, `mode-set`, `cmr`, `max-red`, `dtx`, `br`, `bw`) are
+both directions (`hf-only`, `evs-mode-switch`, `mode-set`, `cmr`, `dtx`, `br`, `bw`) are
 returned as offered, which is the intersection with what the engine does (everything). `br-send` and
 `bw-send` come back as `br-recv` and `bw-recv` and the other way round, since the answer is read from
 the other end; `dtx-recv` and `ch-aw-recv` are the offerer's own wishes for what it receives and are
-not returned. An offer that says nothing gets an answer that says nothing. On a relay the far side's
+not returned. `max-red` is a declaration about what its author sends (RFC 4867 §8.1, to which the
+registration refers), so the offerer's is never echoed: the engine sends no redundant frames and
+always states `max-red=0`, because leaving it out would mean no limit. A frame a peer sends again
+in a later packet is decoded once (see the decoder notes above). On a relay the far side's
 answer passes through untouched. In a transcode offer EVS goes where the caller listed it, and a
 codec the engine adds goes after the caller's own; EVS sits after AMR-WB and before G.722 among the
 codecs a conference seat is offered (the engine's own order).

@@ -17,10 +17,12 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `bw`, `dtx`, `ch-aw-recv`, `hf-only`, `cmr` and `evs-mode-switch` with `mode-set` all bound what is
   sent, starting at 13.2 kbit/s (12.65 kbit/s in the AMR-WB IO mode). A peer's codec mode request
   steers the rate sent back to it, clamped to what it accepts. EVS is a `codec-transcode` target
-  (payload type 127, `br=5.9-128;bw=nb-fb`), is listed in `node_info` codecs, and an answer returns
-  the offer's shared parameters with `-send` and `-recv` swapped. The low end of a `bw` range is kept
-  as a floor, where the reference encoder treats `bw` as a ceiling only. `record_call` on EVS now
-  runs the media pipeline like any codec with both halves. Without the feature nothing changes.
+  (payload type 127, `br=5.9-128;bw=nb-fb;max-red=0`), is listed in `node_info` codecs, and an answer
+  returns the offer's shared parameters with `-send` and `-recv` swapped and `max-red=0` (the engine
+  sends no redundant frames). The low end of a `bw` range is kept as a floor, where the reference
+  encoder treats `bw` as a ceiling only. A frame a peer sends again in a later packet (`max-red`) is
+  decoded once. `record_call` on an EVS call stays a relay with a decoded copy beside it. Without
+  the feature nothing changes.
 
 ### Fixed
 
