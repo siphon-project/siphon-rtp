@@ -208,7 +208,7 @@ impl Decoder for EvsRtpDecoder {
 
     /// [`Self::decode`] that decodes a frame once however many packets carry it: the frames of a
     /// payload that a packet before it already carried are skipped (see
-    /// [`EvsRtpDecoder::repeated_frames`]), and a payload with nothing new gives 0 values and leaves
+    /// `EvsRtpDecoder::repeated_frames`), and a payload with nothing new gives 0 values and leaves
     /// the codec mode request of the last new payload standing.
     fn decode_at(
         &mut self,
