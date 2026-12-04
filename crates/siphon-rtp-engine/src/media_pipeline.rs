@@ -2517,7 +2517,10 @@ impl Direction {
         events: &mut Vec<Event>,
     ) {
         let decoded = scratch;
-        let samples = match self.decoder.decode(parsed.payload, decoded) {
+        let samples = match self
+            .decoder
+            .decode_at(parsed.timestamp, parsed.payload, decoded)
+        {
             Ok(samples) => samples,
             Err(error) => {
                 // An undecodable frame is a real loss of audio, not a no-op: log it (first occurrence
@@ -2551,6 +2554,12 @@ impl Direction {
                 return;
             }
         };
+        // Every frame of this payload was already decoded from an earlier one that carried it again
+        // (EVS `max-red`): nothing to play, record or forward, and nothing for the clock to follow.
+        let skipped_ticks = self.decoder.last_skipped_ticks();
+        if samples == 0 && skipped_ticks > 0 {
+            return;
+        }
         // A multi-channel decoder (a stereo Opus ingress — RFC 7587 §6.1 `sprop-stereo=1`) hands back
         // interleaved PCM; the whole media path below is single-channel, so fold it here, once, at the
         // codec boundary. A no-op for every mono codec (`ingress_channels == 1`), and driven by the
@@ -2561,9 +2570,11 @@ impl Direction {
         // How much of the sender's clock passed with no packet before this one (DTX, loss). Taken
         // before any early return below so the ingress clock always follows the stream; spent on the
         // egress clock only where this frame is actually re-encoded.
-        let carried_gap = self
-            .ingress_clock
-            .advance(stream_ssrc, parsed.timestamp, samples);
+        let carried_gap = self.ingress_clock.advance(
+            stream_ssrc,
+            parsed.timestamp.wrapping_add(skipped_ticks),
+            samples,
+        );
         // Suppress noise in place first, so the forks (SIPREC, recordings) and the peer all receive the
         // cleaned audio. Streaming/WOLA — one ingress frame in, the same count out (delayed).
         if let Some(suppressor) = self.noise_suppressor.as_mut() {
@@ -2872,34 +2883,39 @@ impl Direction {
         // The same preallocated decode scratch `handle` uses (`egress` is a different `Direction`, so no
         // move out of `self` is needed here — the borrows are already disjoint).
         let channels = self.ingress_channels;
-        let samples = match self
-            .decoder
-            .decode(parsed.payload, &mut self.decode_scratch)
-        {
-            Ok(samples) => samples,
-            Err(error) => {
-                self.decode_errors += 1;
-                if self.decode_errors == 1 {
-                    tracing::error!(
-                        target: "siphon_rtp::media",
-                        %error,
-                        payload_type = parsed.payload_type,
-                        payload_len = parsed.payload.len(),
-                        ssrc = stream_ssrc,
-                        "echo-path ingress frame failed to decode — audio dropped \
-                         (further failures at debug)"
-                    );
-                } else {
-                    tracing::debug!(
-                        target: "siphon_rtp::media",
-                        %error,
-                        decode_errors = self.decode_errors,
-                        "echo-path ingress frame failed to decode — audio dropped"
-                    );
+        let samples =
+            match self
+                .decoder
+                .decode_at(parsed.timestamp, parsed.payload, &mut self.decode_scratch)
+            {
+                Ok(samples) => samples,
+                Err(error) => {
+                    self.decode_errors += 1;
+                    if self.decode_errors == 1 {
+                        tracing::error!(
+                            target: "siphon_rtp::media",
+                            %error,
+                            payload_type = parsed.payload_type,
+                            payload_len = parsed.payload.len(),
+                            ssrc = stream_ssrc,
+                            "echo-path ingress frame failed to decode — audio dropped \
+                             (further failures at debug)"
+                        );
+                    } else {
+                        tracing::debug!(
+                            target: "siphon_rtp::media",
+                            %error,
+                            decode_errors = self.decode_errors,
+                            "echo-path ingress frame failed to decode — audio dropped"
+                        );
+                    }
+                    return admitted;
                 }
-                return admitted;
-            }
-        };
+            };
+        // a payload whose frames an earlier one carried again has nothing new to reflect
+        if samples == 0 && self.decoder.last_skipped_ticks() > 0 {
+            return admitted;
+        }
         // Same single fold at the codec boundary as `handle` — the echo reflect re-encodes mono PCM.
         let samples =
             siphon_rtp_codec::downmix_to_mono(&mut self.decode_scratch[..samples], channels);

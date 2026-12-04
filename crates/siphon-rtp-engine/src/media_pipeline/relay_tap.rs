@@ -122,7 +122,9 @@ impl Direction {
         if parsed.payload_type != tap.codec.payload_type {
             return;
         }
-        match decoder.decode(parsed.payload, &mut tap.scratch) {
+        match decoder.decode_at(parsed.timestamp, parsed.payload, &mut tap.scratch) {
+            // every frame was already decoded from an earlier payload that carried it again
+            Ok(0) if decoder.last_skipped_ticks() > 0 => {}
             Ok(samples) => {
                 let samples =
                     siphon_rtp_codec::downmix_to_mono(&mut tap.scratch[..samples], tap.channels);

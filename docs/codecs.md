@@ -32,9 +32,7 @@ from the offer/answer, once, at `answer`:
   never saw.
 - **Something else needs the audio** — recording at answer (`record-call`), noise suppression, echo
   cancellation or record-tone detection put the call on the media path even when both legs share a
-  codec, and that path decodes. (A codec that only decodes, EVS, cannot take that path, which
-  re-encodes: `record-call` on it keeps the call a relay and decodes a copy for the files, and the
-  others are refused.)
+  codec, and that path decodes.
 
 Only the last three need the codec compiled in. On a call that transcodes, A is held on the first
 codec of its offer this build can transcode, in A's order, so an offer led by a codec the engine
@@ -58,7 +56,7 @@ relay a stream the far side cannot decode.
 | AMR-NB | `AMR` (dynamic) | all 8 modes | all 8 modes | 3GPP TS 26.074 vectors | `amr` |
 | Opus | `opus` (dynamic, `opus/48000/2`) | yes — SILK, CELT and Hybrid, mono and stereo, all bandwidths and frame durations, PLC and in-band FEC | yes — SILK, CELT and Hybrid, mono and stereo, VBR / constrained VBR / CBR, LBRR/FEC and DTX | all 12 official RFC 6716 vectors (mono + stereo), plus exact per-packet `final_range`; the encoder against libopus' own decoder over the full configuration matrix | none (royalty-free) |
 | G.729 (+ Annex B) | `G729` (18) | yes | yes | ITU-T G.729 Release 3 sequences — all nine decode byte-exact, all six with an input encode byte-exact; Annex B all six decode and all four encode byte-exact | `g729` |
-| EVS | `EVS` (dynamic, `EVS/16000`) | yes — EVS primary modes 1 and 2 and AMR-WB IO, both RTP payload formats | **no** | all 979 TS 26.444 EVS and all 1590 AMR-WB IO decoder sequences, byte for byte; the RTP path against the reference's own storage-format decoder | `evs` |
+| EVS | `EVS` (dynamic, `EVS/16000`) | yes — EVS primary modes 1 and 2 and AMR-WB IO, both RTP payload formats | yes — every mode, both payload formats, DTX, channel-aware, rate and bandwidth switching, AMR-WB IO | all 979 TS 26.444 EVS and all 1590 AMR-WB IO decoder sequences and all 818 encoder sequences, byte for byte; the RTP path against the reference's own storage-format codec and Wireshark's dissector | `evs` |
 
 **G.729 Annex B** — voice-activity detection, discontinuous transmission and comfort-noise
 generation — is implemented in both directions. An inactive frame becomes either a two-octet silence
@@ -92,9 +90,8 @@ Relaying is unaffected by any of this — the engine never executes a codec on t
 
 **What `node_info` lists.** The `codecs` list of `node_info` is derived from the codec factory, not
 kept beside it: a codec is listed exactly when this build both decodes and encodes it, so `G729`,
-`AMR` and `AMR-WB` appear on a build with their feature and on no other. `CN` is listed although it
-has no encoder (it is a generator), and `telephone-event` although it is not a codec. `EVS` is never
-listed: it decodes and has no encoder, and the list has no per-direction field.
+`AMR`, `AMR-WB` and `EVS` appear on a build with their feature and on no other. `CN` is listed
+although it has no encoder (it is a generator), and `telephone-event` although it is not a codec.
 
 The engine resolves a codec from the `a=rtpmap` encoding name (case-insensitive, RFC
 4566 §6), falling back to the RFC 3551 §6 static payload-type table (`PCMU` 0, `GSM` 3,
@@ -319,8 +316,8 @@ Going genuinely multi-channel end to end (a stereo mixer, a two-channel resample
 WAV) is a separate change; nothing in the codec work depends on it.
 
 <a id="evs"></a>
-**EVS.** Decode only, behind the `evs` feature (an active patent pool; see
-[Codec licensing](codec-licensing.md)). There is no EVS encoder.
+**EVS.** Encode and decode, behind the `evs` feature (an active patent pool; see
+[Codec licensing](codec-licensing.md)).
 
 *What works with `evs` built in.*
 
@@ -341,21 +338,50 @@ WAV) is a separate change; nothing in the codec work depends on it.
   The decoder's output rate is that of the widest bandwidth the peer may send (`bw-send`, else `bw`,
   else fullband): 8, 16, 32 or 48 kHz. The RTP clock stays 16000 whatever the output rate.
 - A lost packet is concealed by the decoder; in a silence period it keeps producing comfort noise.
-  The codec mode request (CMR) of every payload is parsed, and acted on by nothing, because it
-  is addressed to an encoder.
+- The encoder reproduces every TS 26.444 encoder sequence byte for byte (primary modes, SC-VBR,
+  channel-aware, DTX, rate and bandwidth switching, AMR-WB IO) and writes either payload format.
+  It is built from the peer's `a=fmtp`, read as limits on what the engine sends: `br-recv` / `br`
+  bound the rate, `bw-recv` / `bw` the bandwidth, `dtx-recv` / `dtx` switch DTX (on by default),
+  `ch-aw-recv` starts channel-aware mode at 13.2 kbit/s, `hf-only=1` makes every payload
+  header-full, `cmr=1` puts a CMR octet in every payload and `cmr=-1` turns the field off, and
+  `evs-mode-switch=1` with `mode-set` starts in the AMR-WB IO mode. With no `br` the stream starts
+  at 13.2 kbit/s (12.65 kbit/s in the AMR-WB IO mode).
+- The low end of a `bw` range is a floor the encoder keeps: `bw=wb` or `bw=wb-swb` never codes
+  narrowband, even for narrowband input. The reference encoder treats `bw` as a ceiling only, so
+  this is a deliberate deviation. A configuration the encoder cannot honour (a floor above wideband
+  with `evs-mode-switch=1`, a rate range the bandwidth cannot carry, `ch-aw-recv` without 13.2
+  kbit/s) is not selected: the payload type is answered by the next codec of the offer.
+- The codec mode request of a payload steers the encoder of the stream sent back to that peer, from
+  the next frame, clamped to the peer's `br-recv`, `bw-recv` and `mode-set` (TS 26.445 A.2.2.1.1);
+  "no request" returns to the start mode. It is wired in the two-leg media pipeline, as AMR's is.
 
 *What the engine does with an EVS leg.*
 
 | | with `evs` | without |
 |---|---|---|
 | Relay EVS to EVS | forwarded as it arrived, no codec | the same |
-| Decoded recording (`start_recording`, `record_call`), WS tee, SIPREC decoded forks | decoded off the relay beside the verbatim forward (`record_call` keeps the call a relay; nothing is decoded and re-encoded) | refused: no decoder |
-| A call that transcodes to or from EVS, noise suppression, echo cancellation, beep detection, a WebSocket takeover, a conference seat, a forwarding-room seat in another codec | refused, naming the EVS encoder that is missing | refused, naming the `evs` feature |
-| `codec-transcode-EVS` | not offered (an unknown target) | the same |
-| `node_info` `codecs` | not listed: the list means the build decodes **and** encodes it | the same |
+| Decoded recording (`start_recording`), WS tee, SIPREC decoded forks | decoded off the relay beside the verbatim forward | refused: no decoder |
+| `record_call` | the call stays a relay and a decoded copy of each party is recorded beside it (a recording needs only the audio, so the live call is not re-encoded) | refused: no decoder |
+| A call that transcodes to or from EVS (G.711, AMR-WB, any other codec), noise suppression, echo cancellation, beep detection, echo, prompts, a WebSocket takeover, a conference seat | works | refused, naming the `evs` feature |
+| `codec-transcode-EVS` | offered, on payload type 127 | not offered (an unknown target) |
+| `node_info` `codecs` | listed | not listed |
 
-*What does not work.* EVS cannot be sent by the engine in any form: there is no encoder, no EVS
-transcode target, no EVS conference seat.
+*What the engine offers and answers.* The offer and answer rules are those of the IANA `audio/EVS`
+registration (3GPP TS 26.445 A.3; the 3GPP text itself is not in this repository). When the engine
+offers EVS (`codec-transcode-EVS`, a conference seat offer) it states `br=5.9-128;bw=nb-fb;max-red=0`: every
+bit rate and bandwidth the codec carries, the EVS primary mode, both payload formats. When it
+answers an offer that carries EVS (the leg is transcoded or seated), the parameters that apply to
+both directions (`hf-only`, `evs-mode-switch`, `mode-set`, `cmr`, `dtx`, `br`, `bw`) are
+returned as offered, which is the intersection with what the engine does (everything). `br-send` and
+`bw-send` come back as `br-recv` and `bw-recv` and the other way round, since the answer is read from
+the other end; `dtx-recv` and `ch-aw-recv` are the offerer's own wishes for what it receives and are
+not returned. `max-red` is a declaration about what its author sends (RFC 4867 §8.1, to which the
+registration refers), so the offerer's is never echoed: the engine sends no redundant frames and
+always states `max-red=0`, because leaving it out would mean no limit. A frame a peer sends again
+in a later packet is decoded once (see the decoder notes above). On a relay the far side's
+answer passes through untouched. In a transcode offer EVS goes where the caller listed it, and a
+codec the engine adds goes after the caller's own; EVS sits after AMR-WB and before G.722 among the
+codecs a conference seat is offered (the engine's own order).
 
 **How the RTP path is validated.** The depacketizer is held to three references that do not share
 its code: the reference encoder's own storage-format output for every EVS rate and AMR-WB IO mode

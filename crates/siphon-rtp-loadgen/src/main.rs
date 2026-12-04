@@ -118,7 +118,7 @@ struct Arguments {
     soak_warmup: String,
 
     /// Call mix as shape=weight pairs, e.g. relay=4,transcode-opus=2,conference=1. Shapes: relay,
-    /// transcode-opus, transcode-amr-wb (needs --features amr), sdes-transcrypt, sdes-to-plain,
+    /// transcode-opus, transcode-amr-wb (needs --features amr), transcode-evs (needs --features evs), sdes-transcrypt, sdes-to-plain,
     /// conference, dtls-to-plain. Default: every available shape at its default weight.
     #[arg(long)]
     soak_mix: Option<String>,

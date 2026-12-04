@@ -8,7 +8,8 @@ use super::*;
 
 /// The audio formats of a terminal's offer, by payload type: `a=rtpmap` encoding and `a=fmtp`
 /// parameters. AMR-WB is offered in both RFC 4867 payload formats, bandwidth-efficient first, as
-/// 3GPP TS 26.114 Table A.3.1 has a terminal do. EVS is one the engine cannot decode.
+/// 3GPP TS 26.114 Table A.3.1 has a terminal do. EVS leads, and is seated only in a build with the
+/// `evs` feature.
 const TERMINAL_FORMATS: [(u8, &str, &str); 6] = [
     (110, "EVS/16000", "br=5.9-24.4;bw=nb-swb;max-red=220"),
     (104, "AMR-WB/16000", "mode-change-capability=2;max-red=220"),
@@ -116,20 +117,20 @@ fn audio_port(sdp: &str) -> u16 {
 }
 
 /// Every `a=rtpmap` and `a=fmtp` value of the body, in the order written.
-#[cfg(feature = "amr")]
+#[cfg(any(feature = "amr", feature = "evs"))]
 fn codec_lines(sdp: &str) -> Vec<&str> {
     sdp.lines()
         .filter(|line| line.starts_with("a=rtpmap:") || line.starts_with("a=fmtp:"))
         .collect()
 }
 
-/// The known-answer case. A terminal offers EVS first, AMR-WB in both payload formats, AMR, and
-/// telephone-event at both clock rates. The room seats it in AMR-WB, the first offered codec it can
-/// decode and encode, in the bandwidth-efficient format listed first, and answers that payload type
-/// with the parameters it was offered and the 16 kHz event.
-#[cfg(feature = "amr")]
+/// The known-answer case with the `evs` feature. A terminal offers EVS first, AMR-WB in both payload
+/// formats, AMR, and telephone-event at both clock rates. The room seats it in EVS, the first offered
+/// codec it can decode and encode, and answers that payload type with the parameters it was offered
+/// (3GPP TS 26.445 A.3: shared parameters returned as offered) and the 16 kHz event.
+#[cfg(feature = "evs")]
 #[tokio::test]
-async fn a_terminal_offer_led_by_evs_is_seated_in_amr_wb() {
+async fn a_terminal_offer_led_by_evs_is_seated_in_evs() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let (_terminal, terminal) = phone().await;
     let joined = join(
@@ -138,6 +139,41 @@ async fn a_terminal_offer_led_by_evs_is_seated_in_amr_wb() {
         "terminal",
         terminal_offer(terminal, &VOLTE),
         &[],
+    )
+    .await;
+    let answer = ok_sdp_text(&joined);
+    assert_eq!(audio_formats(&answer), "110 105", "{answer}");
+    assert_eq!(
+        codec_lines(&answer),
+        [
+            "a=rtpmap:110 EVS/16000",
+            "a=fmtp:110 br=5.9-24.4;bw=nb-swb;max-red=0",
+            "a=rtpmap:105 telephone-event/16000",
+        ],
+        "{answer}"
+    );
+    assert!(answer.contains("a=ptime:20\r\n"), "{answer}");
+    assert!(answer.contains("a=sendrecv\r\n"), "{answer}");
+}
+
+/// Without the `evs` feature the same offer, led by EVS, is seated in AMR-WB: the first offered codec
+/// it can decode and encode, in the bandwidth-efficient format listed first, answered with the
+/// parameters it was offered and the 16 kHz event. With the feature, masking EVS gives the same.
+#[cfg(feature = "amr")]
+#[tokio::test]
+async fn a_terminal_offer_led_by_evs_is_seated_in_amr_wb_without_evs() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let (_terminal, terminal) = phone().await;
+    let joined = join(
+        &engine,
+        "room",
+        "terminal",
+        terminal_offer(terminal, &VOLTE),
+        if cfg!(feature = "evs") {
+            &["codec-mask-EVS"][..]
+        } else {
+            &[]
+        },
     )
     .await;
     let answer = ok_sdp_text(&joined);
@@ -190,7 +226,11 @@ async fn a_masked_codec_is_not_seated() {
         "room",
         "terminal",
         terminal_offer(terminal, &VOLTE),
-        &["codec-mask-AMR-WB"],
+        if cfg!(feature = "evs") {
+            &["codec-mask-EVS", "codec-mask-AMR-WB"][..]
+        } else {
+            &["codec-mask-AMR-WB"][..]
+        },
     )
     .await;
     let answer = ok_sdp_text(&joined);
@@ -206,9 +246,9 @@ async fn a_masked_codec_is_not_seated() {
     );
 }
 
-/// Without the `amr` feature the same offer is refused, and the reason says, codec by codec, that
-/// EVS cannot be encoded (or, without the `evs` feature, decoded either) and that AMR needs the `amr` build feature.
-#[cfg(not(feature = "amr"))]
+/// Without the `amr` and `evs` features the same offer is refused, and the reason says, codec by
+/// codec, that EVS and AMR need their build features. (With `evs` the offer is seated in EVS.)
+#[cfg(not(any(feature = "amr", feature = "evs")))]
 #[tokio::test]
 async fn a_terminal_offer_is_refused_naming_the_missing_amr_feature() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
@@ -223,12 +263,9 @@ async fn a_terminal_offer_is_refused_naming_the_missing_amr_feature() {
     .await;
     let reason = refusal(&refused);
     assert!(
-        reason.starts_with(if cfg!(feature = "evs") {
-            // a room mixes: it decodes each seat and encodes the mix back, and EVS has no encoder
-            "conference_join: no offered codec can be seated: EVS/16000 payload type 110: no encoder: unsupported: there is no EVS encoder"
-        } else {
+        reason.starts_with(
             "conference_join: no offered codec can be seated: EVS/16000 payload type 110: no decoder: unsupported: EVS transcoding requires the `evs` build feature"
-        }),
+        ),
         "{reason}"
     );
     for payload_type in [104, 106] {
@@ -253,22 +290,22 @@ async fn a_terminal_offer_is_refused_naming_the_missing_amr_feature() {
     );
 }
 
-/// The first-codec rule is gone in every build: an offer led by a codec the engine cannot decode is
-/// seated in the next one.
+/// The first-codec rule is gone in every build: an offer led by a codec the engine has no
+/// implementation of (iLBC) is seated in the next one.
 #[tokio::test]
 async fn an_offer_led_by_an_undecodable_codec_is_seated_in_the_next_one() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let (_terminal, terminal) = phone().await;
     let offer = format!(
         "v=0\r\no=- 1 1 IN IP4 {ip}\r\ns=-\r\nc=IN IP4 {ip}\r\nt=0 0\r\n\
-         m=audio {port} RTP/AVP 110 8 100\r\na=rtpmap:110 EVS/16000\r\na=rtpmap:8 PCMA/8000\r\n\
+         m=audio {port} RTP/AVP 110 8 100\r\na=rtpmap:110 ILBC/8000\r\na=rtpmap:8 PCMA/8000\r\n\
          a=rtpmap:100 telephone-event/8000\r\na=ptime:20\r\n",
         ip = terminal.ip(),
         port = terminal.port(),
     );
     let answer = ok_sdp_text(&join(&engine, "room", "terminal", offer, &[]).await);
     assert_eq!(audio_formats(&answer), "8 100", "{answer}");
-    assert!(!answer.contains("EVS"), "{answer}");
+    assert!(!answer.contains("ILBC"), "{answer}");
 }
 
 /// Strip, the keep-list and the priority order each change the seat, and a profile that withholds
@@ -400,7 +437,7 @@ async fn a_packetization_interval_beyond_the_ceiling_is_refused() {
 }
 
 /// The Goertzel power of `frequency_hz` in `pcm` sampled at `rate_hz`, normalised by its length.
-#[cfg(feature = "amr")]
+#[cfg(any(feature = "amr", feature = "evs"))]
 fn tone_power(pcm: &[i16], rate_hz: u32, frequency_hz: f64) -> f64 {
     let coefficient = 2.0 * (2.0 * std::f64::consts::PI * frequency_hz / f64::from(rate_hz)).cos();
     let (mut previous, mut before_previous) = (0.0f64, 0.0f64);
@@ -415,7 +452,7 @@ fn tone_power(pcm: &[i16], rate_hz: u32, frequency_hz: f64) -> f64 {
 }
 
 /// One seat of the mixed-room test: its socket, the engine port it sends to, its codec and its tone.
-#[cfg(feature = "amr")]
+#[cfg(any(feature = "amr", feature = "evs"))]
 struct ToneSeat {
     socket: UdpSocket,
     engine: SocketAddr,
@@ -426,7 +463,7 @@ struct ToneSeat {
 
 /// Send `seat`'s tone for `frames` 20 ms frames, paced at the room tick, and decode what it hears
 /// with a decoder of its own. Returns the decoded PCM at the codec's rate.
-#[cfg(feature = "amr")]
+#[cfg(any(feature = "amr", feature = "evs"))]
 async fn run_tone_seat(seat: ToneSeat, frames: u16) -> Vec<i16> {
     use siphon_rtp_media::rtp::RtpPacket;
 
@@ -578,5 +615,87 @@ async fn a_mixed_room_of_g711_amr_wb_and_amr_seats_hears_each_other() {
                 );
             }
         }
+    }
+}
+
+/// A G.711 seat and an EVS seat share one room. Each sends its own tone and hears the other and not
+/// itself (mixed-minus-self), decoded on its own side by its own codec: the EVS seat is decoded
+/// by the bit-exact EVS decoder, and the room mixes at the EVS seat's 16 kHz.
+#[cfg(feature = "evs")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_room_of_g711_and_evs_seats_hears_each_other() {
+    use crate::srtp_bridge::run_redirect_dispatcher;
+
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    tokio::spawn(run_redirect_dispatcher(
+        engine.datapath().rx(),
+        engine.bridge(),
+        engine.media(),
+        engine.ws(),
+        engine.conference(),
+        None,
+    ));
+    let tones = [("g711", 500.0), ("evs", 1100.0)];
+    let (g711_socket, g711_address) = phone().await;
+    let (evs_socket, evs_address) = phone().await;
+    // DTX off, so that every frame the EVS seat sends is a packet (not a NO_DATA the test would
+    // send as an empty payload)
+    let evs_offer = format!(
+        "v=0\r\no=- 1 1 IN IP4 {ip}\r\ns=-\r\nc=IN IP4 {ip}\r\nt=0 0\r\n\
+         m=audio {port} RTP/AVP 110\r\na=rtpmap:110 EVS/16000\r\n\
+         a=fmtp:110 br=13.2;bw=wb;dtx=0\r\na=ptime:20\r\n",
+        ip = evs_address.ip(),
+        port = evs_address.port(),
+    );
+    let offers = [g711_offer(g711_address, &[0], 20), evs_offer];
+    let mut seats = Vec::new();
+    for ((socket, offer), (tag, tone_hz)) in
+        [g711_socket, evs_socket].into_iter().zip(offers).zip(tones)
+    {
+        let answer = ok_sdp_text(&join(&engine, "evs-room", tag, offer.clone(), &[]).await);
+        let codec = sdp::parse(&offer)
+            .expect("offer")
+            .audio_codecs()
+            .into_iter()
+            .next()
+            .expect("the offered codec");
+        assert_eq!(
+            audio_formats(&answer).split(' ').next(),
+            Some(codec.payload_type.to_string().as_str()),
+            "{tag}: {answer}"
+        );
+        seats.push(ToneSeat {
+            socket,
+            engine: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), audio_port(&answer)),
+            codec,
+            tone_hz,
+            ssrc: 0x5EA7_1000 + seats.len() as u32,
+        });
+    }
+    let mut tasks = Vec::new();
+    for seat in seats {
+        tasks.push(tokio::spawn(run_tone_seat(seat, 150)));
+    }
+    let mut heard = Vec::new();
+    for task in tasks {
+        heard.push(task.await.expect("seat task"));
+    }
+    let rates = [8000u32, 16_000];
+    for (index, ((tag, own_hz), pcm)) in tones.iter().zip(&heard).enumerate() {
+        let rate = rates[index];
+        let window = &pcm[pcm.len().saturating_sub(rate as usize)..];
+        assert!(
+            window.len() >= rate as usize / 2,
+            "{tag} heard {} samples",
+            pcm.len()
+        );
+        let own = tone_power(window, rate, *own_hz);
+        let (other_tag, other_hz) = tones[1 - index];
+        let other = tone_power(window, rate, other_hz);
+        assert!(other > 0.0, "{tag} does not hear {other_tag}");
+        assert!(
+            own < other / 1000.0,
+            "{tag} hears its own {own_hz} Hz tone ({own}) against {other_tag}'s ({other})"
+        );
     }
 }

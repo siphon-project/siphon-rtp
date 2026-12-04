@@ -172,8 +172,7 @@ calls rather than silently writing ciphertext.
 
 **Transcoding needs the codec compiled in.** Passthrough relays any codec. The transcoder ships
 G.711 (µ-law/A-law), L16, G.722, G.726, GSM-FR and comfort noise unconditionally; AMR-NB/AMR-WB
-require the `amr` build (`cargo install siphon-rtp --features amr`); Opus and EVS are not
-transcodable today. Check the [codec matrix](codecs.md) against your `codec-transcode-*` flags
+require the `amr` build (`cargo install siphon-rtp --features amr`); EVS needs the `evs` build. Check the [codec matrix](codecs.md) against your `codec-transcode-*` flags
 before cutover.
 
 **Configuration is not `rtpengine.conf`.** The daemon takes CLI flags or an rtpengine-style

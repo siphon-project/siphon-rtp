@@ -40,8 +40,8 @@ Be precise about AMR-NB: both the decoder and the encoder now cover every speech
 through MR122, MR795 included). The engine's default AMR-NB egress mode is MR122 (12.2 kbit/s, the
 GSM-EFR-compatible mode); the other modes are implemented and bit-exact but the SDP layer does not
 currently select them. AMR-WB egress defaults
-to mode 2 (12.65 kbit/s) and is clamped by the peer's `mode-set` (below). Opus is in progress and
-not usable yet; EVS is absent. Both still *relay* fine.
+to mode 2 (12.65 kbit/s) and is clamped by the peer's `mode-set` (below). Opus and EVS (behind the `evs`
+feature) are transcoded too, and every codec *relays*.
 
 ## The AMR-WB to G.711 call, end to end
 
@@ -140,7 +140,8 @@ A removal applies to every codec of the offer, the first one included: masking a
 naming `codec-transcode` targets offers the far side those targets and nothing else, with the
 targets ahead of telephone-event. The near leg then stays on a codec of its own offer, the first
 one the engine can transcode, in the offerer's order: an offer of `EVS AMR-WB AMR` bridged to
-G.711 leaves the offerer on AMR-WB, because EVS is relayed and never decoded. The `answer` is
+G.711 leaves the offerer on EVS on a build with `evs`, and on AMR-WB on one without it, where EVS is
+relayed and never decoded. The `answer` is
 refused only when nothing in the offer can be transcoded to the answered codec, and the error
 names both.
 

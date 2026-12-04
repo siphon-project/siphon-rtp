@@ -329,6 +329,7 @@ pub async fn run_call(
         Shape::Relay => setup_relay(&control, &call_id, index, ssrc).await,
         Shape::TranscodeOpus => setup_transcode(&control, &call_id, Target::Opus, ssrc).await,
         Shape::TranscodeAmrWb => setup_transcode(&control, &call_id, Target::AmrWb, ssrc).await,
+        Shape::TranscodeEvs => setup_transcode(&control, &call_id, Target::Evs, ssrc).await,
         Shape::SdesTranscrypt => setup_sdes(&control, &call_id, true, ssrc).await,
         Shape::SdesToPlain => setup_sdes(&control, &call_id, false, ssrc).await,
         Shape::DtlsToPlain => setup_dtls(&control, &call_id, &environment.certificate, ssrc).await,
@@ -433,7 +434,12 @@ async fn setup_relay(
 enum Target {
     Opus,
     AmrWb,
+    Evs,
 }
+
+/// What the callee of the EVS transcode answers: VoLTE-like rates, wideband, and no DTX so that every
+/// frame a phone sends is a packet the other end receives and counts.
+const EVS_ANSWER_FMTP: &str = "br=5.9-24.4;bw=nb-wb;dtx=0";
 
 /// G.711 caller, transcoded to `target` toward the callee: the engine adds the codec to its offer
 /// (`codec-transcode-X`), the callee answers it, and the call is promoted to the userspace pipeline.
@@ -448,6 +454,7 @@ async fn setup_transcode(
     let (flag, wanted) = match target {
         Target::Opus => ("codec-transcode-opus", "opus"),
         Target::AmrWb => ("codec-transcode-AMR-WB", "AMR-WB"),
+        Target::Evs => ("codec-transcode-EVS", "EVS"),
     };
     let offered = control
         .offer(
@@ -469,7 +476,7 @@ async fn setup_transcode(
             Target::AmrWb => offered.amr_fmtp.iter().any(|(payload_type, fmtp)| {
                 *payload_type == map.payload_type && fmtp.params.octet_aligned()
             }),
-            Target::Opus => true,
+            Target::Opus | Target::Evs => true,
         })
         .or_else(|| {
             offered
@@ -506,6 +513,15 @@ async fn setup_transcode(
                 String::new()
             };
             (spec, "AMR-WB/16000".to_owned(), line)
+        }
+        Target::Evs => {
+            let params = siphon_rtp_codec::evs_fmtp::EvsParams::parse(EVS_ANSWER_FMTP)
+                .map_err(|error| error.to_string())?;
+            (
+                CodecSpec::new(payload_type, "EVS", 16_000, 1, 20).with_evs_params(Some(params)),
+                "EVS/16000".to_owned(),
+                format!("a=fmtp:{payload_type} {EVS_ANSWER_FMTP}\r\n"),
+            )
         }
     };
     callee_spec.ptime_ms = 20;

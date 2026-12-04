@@ -94,16 +94,16 @@ fn the_factory_refuses_an_evs_clock_other_than_16_khz_and_more_than_one_channel(
 }
 
 #[test]
-fn the_factory_builds_a_decoder_and_the_encoder_is_built_directly() {
+fn the_factory_builds_a_decoder_and_an_encoder_matching_the_direct_one() {
     let spec = spec("bw=nb-wb;br=5.9-24.4", 20);
     let decoder = decoder_for(&spec).expect("EVS decodes");
     assert_eq!(decoder.params().sample_rate_hz, 16_000);
-    // `encoder_for` keeps refusing EVS until the engine can offer it as a transcode target
     let encoder = EvsRtpEncoder::negotiated(&spec.evs.unwrap_or_default(), spec.ptime_ms)
         .expect("EVS encodes");
     assert_eq!(encoder.params().sample_rate_hz, 16_000);
     assert_eq!(encoder.rtp_clock_rate_hz(), 16_000);
-    assert!(crate::factory::encoder_for(&spec).is_err());
+    let from_factory = crate::factory::encoder_for(&spec).expect("factory builds an EVS encoder");
+    assert_eq!(from_factory.params().sample_rate_hz, 16_000);
 }
 
 #[test]
@@ -259,4 +259,130 @@ fn every_frame_of_the_reference_storage_set_decodes() {
         decoded += 1;
     }
     assert!(decoded >= 60);
+}
+
+/// A header-full payload of the given 13.2 kbit/s frame bodies (33 octets each).
+fn packet_of(bodies: &[&[u8]]) -> Vec<u8> {
+    let mut payload: Vec<u8> = (0..bodies.len())
+        .map(|index| 0x04 | if index + 1 < bodies.len() { 0x40 } else { 0 })
+        .collect();
+    for body in bodies {
+        payload.extend_from_slice(body);
+    }
+    payload
+}
+
+/// Three distinct 13.2 kbit/s frame bodies.
+fn three_frames() -> Vec<Vec<u8>> {
+    let all = frames_13k2(3, 11);
+    all[3..].chunks(33).map(<[u8]>::to_vec).collect()
+}
+
+/// Frames a peer sends again in a later packet (`max-red`, RFC 4867 §8.1 model: the repeats are
+/// ordinary frames of the later packet, and the RTP timestamp is that of its first frame) are decoded
+/// once: the output and the decoder state are those of a stream that never repeated them.
+#[test]
+fn a_frame_sent_again_in_a_later_packet_is_decoded_once() {
+    let frames = three_frames();
+    let (f0, f1, f2) = (&frames[0], &frames[1], &frames[2]);
+    let mut redundant = decoder_for(&spec("bw=wb;max-red=40", 20)).expect("decoder");
+    let mut plain = decoder_for(&spec("bw=wb", 20)).expect("decoder");
+    let mut out = vec![0i16; 960];
+    let mut reference = vec![0i16; 960];
+
+    // packet 1: frames 0 and 1 at timestamp 1000; packet 2: frames 1 (again) and 2 at timestamp 1320
+    assert_eq!(
+        redundant.decode_at(1000, &packet_of(&[f0, f1]), &mut out),
+        Ok(640)
+    );
+    assert_eq!(plain.decode(&packet_of(&[f0, f1]), &mut reference), Ok(640));
+    assert_eq!(out[..640], reference[..640]);
+
+    assert_eq!(
+        redundant.decode_at(1320, &packet_of(&[f1, f2]), &mut out),
+        Ok(320),
+        "only the new frame is decoded"
+    );
+    assert_eq!(
+        redundant.last_skipped_ticks(),
+        320,
+        "and it starts a frame in"
+    );
+    assert_eq!(plain.decode(&packet_of(&[f2]), &mut reference), Ok(320));
+    assert_eq!(
+        out[..320],
+        reference[..320],
+        "the repeat did not advance the state"
+    );
+
+    // the stream goes on from the same state
+    let next = frames_13k2(1, 77);
+    assert_eq!(redundant.decode_at(1960, &next, &mut out), Ok(320));
+    assert_eq!(plain.decode(&next, &mut reference), Ok(320));
+    assert_eq!(out[..320], reference[..320]);
+}
+
+#[test]
+fn a_packet_whose_frames_were_all_decoded_gives_no_audio_and_no_request() {
+    let frames = three_frames();
+    let mut decoder = decoder_for(&spec("bw=wb;hf-only=1", 20)).expect("decoder");
+    let mut out = vec![0i16; 960];
+    let first = packet_of(&[&frames[0], &frames[1]]);
+    assert_eq!(decoder.decode_at(5000, &first, &mut out), Ok(640));
+    // the same packet again (a duplicate, or a repeat of both frames), and one frame of it
+    assert_eq!(decoder.decode_at(5000, &first, &mut out), Ok(0));
+    assert_eq!(
+        decoder.decode_at(5320, &packet_of(&[&frames[1]]), &mut out),
+        Ok(0)
+    );
+    // a CMR octet on a packet with nothing new is stale: the request of the last new one stands
+    let with_cmr = |request: u8, frame: &[u8]| {
+        let mut payload = vec![0xA0 | request];
+        payload.extend_from_slice(&packet_of(&[frame]));
+        payload
+    };
+    assert_eq!(
+        decoder.decode_at(5640, &with_cmr(0x04, &frames[2]), &mut out),
+        Ok(320)
+    );
+    let requested = decoder.last_mode_request();
+    assert!(requested.is_some(), "a new frame's CMR is a request");
+    assert_eq!(
+        decoder.decode_at(5640, &with_cmr(0x05, &frames[2]), &mut out),
+        Ok(0)
+    );
+    assert_eq!(decoder.last_mode_request(), requested);
+}
+
+#[test]
+fn timestamps_ahead_of_the_decoded_stream_and_far_behind_it_decode_everything() {
+    let frames = three_frames();
+    let mut decoder = decoder_for(&spec("bw=wb", 20)).expect("decoder");
+    let mut out = vec![0i16; 960];
+    let packet = packet_of(&[&frames[0], &frames[1]]);
+    assert_eq!(decoder.decode_at(0, &packet, &mut out), Ok(640));
+    // a gap (lost packets, DTX): nothing is skipped
+    assert_eq!(decoder.decode_at(64_000, &packet, &mut out), Ok(640));
+    // a timestamp that wrapped around the 32-bit range is a continuation, not a repeat
+    assert_eq!(
+        decoder.decode_at(u32::MAX - 100, &packet, &mut out),
+        Ok(640)
+    );
+    assert_eq!(
+        decoder.decode_at((u32::MAX - 100).wrapping_add(640), &packet, &mut out),
+        Ok(640)
+    );
+    // far behind (a restarted stream on the same decoder): decoded, not mistaken for a repeat
+    assert_eq!(decoder.decode_at(1_000_000, &packet, &mut out), Ok(640));
+    assert_eq!(decoder.decode_at(0, &packet, &mut out), Ok(640));
+}
+
+#[test]
+fn a_decoder_without_timestamps_decodes_every_payload_as_before() {
+    let frames = three_frames();
+    let mut decoder = decoder_for(&spec("bw=wb", 20)).expect("decoder");
+    let mut out = vec![0i16; 960];
+    let packet = packet_of(&[&frames[0], &frames[1]]);
+    assert_eq!(decoder.decode(&packet, &mut out), Ok(640));
+    assert_eq!(decoder.decode(&packet, &mut out), Ok(640));
 }

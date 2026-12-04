@@ -60,7 +60,7 @@ const G726_32_PAYLOAD_TYPE: u8 = 102;
 const TELEPHONE_EVENT_PAYLOAD_TYPES: [(u32, u8); 3] = [(8000, 101), (16_000, 100), (48_000, 110)];
 
 /// Every format a room could seat a participant in, widest band first: full-band Opus, the
-/// wideband pair (AMR-WB, G.722), then the narrowband codecs. A format this build cannot decode,
+/// wideband ones (AMR-WB, EVS, G.722), then the narrowband codecs. A format this build cannot decode,
 /// encode or hold in a room is filtered out by [`offerable_codecs`], so the list never promises a
 /// codec the answer would then fail to seat in.
 pub(super) fn candidate_codecs() -> Vec<CodecSpec> {
@@ -72,6 +72,9 @@ pub(super) fn candidate_codecs() -> Vec<CodecSpec> {
         20,
     )];
     candidates.extend(sdp::offered_amr(AMR_WB_PAYLOAD_TYPES, "AMR-WB", 16_000));
+    // EVS after AMR-WB, ahead of G.722: this order is the engine's own default (no clause of
+    // TS 26.445 or IR.92 that is available here ranks a media node's offer).
+    candidates.push(sdp::offered_evs(sdp::EVS_OFFERED_PAYLOAD_TYPE));
     candidates.push(CodecSpec::new(9, "G722", 8000, 1, 20));
     candidates.extend(sdp::offered_amr(AMR_PAYLOAD_TYPES, "AMR", 8000));
     candidates.push(CodecSpec::new(0, "PCMU", 8000, 1, 20));
@@ -527,6 +530,18 @@ mod tests {
             cfg!(feature = "g729"),
             "G.729 only with the g729 feature: {names:?}"
         );
+        // EVS only with the evs feature, and after the AMR-WB pair and ahead of G.722
+        assert_eq!(
+            position("EVS").is_some(),
+            cfg!(feature = "evs"),
+            "EVS only with the evs feature: {names:?}"
+        );
+        if cfg!(feature = "evs") {
+            assert!(position("EVS") < position("G722"), "{names:?}");
+            if cfg!(feature = "amr") {
+                assert!(position("AMR-WB") < position("EVS"), "{names:?}");
+            }
+        }
     }
 
     #[test]
@@ -548,7 +563,7 @@ mod tests {
         assert!(!names(&flags(&["codec-strip-OPUS"])).contains(&"OPUS".to_string()));
         assert_eq!(names(&flags(&["codec-offer-PCMA"]))[0], "PCMA");
         assert!(
-            names(&flags(&["codec-except-EVS"])).is_empty(),
+            names(&flags(&["codec-except-ILBC"])).is_empty(),
             "a keep-list naming nothing mixable leaves nothing to offer"
         );
     }

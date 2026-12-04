@@ -542,6 +542,9 @@ pub(super) fn transcode_codec_specs(name: &str) -> Vec<CodecSpec> {
         "G726-32" => (96, 8000, 1, 20),
         "AMR-WB" => return encodable(sdp::offered_amr([96, 97], &upper, 16000).to_vec()),
         "AMR" => return encodable(sdp::offered_amr([98, 99], &upper, 8000).to_vec()),
+        // The engine's own offer (`sdp::offered_evs`): present only in a build whose factory has an
+        // EVS encoder, which is the `evs` feature.
+        "EVS" => return encodable(vec![sdp::offered_evs(sdp::EVS_OFFERED_PAYLOAD_TYPE)]),
         // RFC 7587: 48 kHz clock (§4.1), rtpmap channel count 2 (§7 — normalised by `CodecSpec::new`
         // regardless), 20 ms default ptime (§6.1). The engine's egress is mono, declared as
         // `sprop-stereo=0` by `sdp::egress_fmtp_line`.
@@ -1277,14 +1280,15 @@ pub(super) fn resolve_pipeline_kind(
     }
 }
 
-/// Whether `record_call` is the **only** reason to decode a plain call whose two legs carry a codec
-/// the engine decodes and cannot encode (EVS).
+/// Whether `record_call` is the **only** reason to decode a plain call whose two legs carry EVS, or
+/// a codec the engine decodes and cannot encode (none other today).
 ///
-/// The media pipeline decodes and re-encodes every packet, and a codec with no encoder cannot be
-/// re-encoded, so it would refuse the answer for something a recording does not need. A decoded
-/// recording only wants the audio, which a relay decodes a copy of beside the verbatim forward
-/// (`start_record_call_streams`). So the call stays a relay, which is also what keeps the recorded
-/// codec off a lossy decode and re-encode. Anything else that needs the pipeline (a codec mismatch,
+/// A decoded recording only wants the audio, which a relay decodes a copy of beside the verbatim
+/// forward (`start_record_call_streams`). Re-encoding the live call through the media pipeline
+/// would cost CPU and a second coding generation for nothing, so an EVS call stays a relay (the
+/// product decision for EVS; other codecs are recorded through the pipeline as they always were).
+/// For a codec with no encoder the pipeline would also refuse the answer for something a
+/// recording does not need. Anything else that needs the pipeline (a codec mismatch,
 /// noise suppression, echo cancellation, beep detection) still resolves to it and is refused there
 /// with the codec factory's reason.
 fn record_call_decodes_on_the_relay(
@@ -1301,11 +1305,12 @@ fn record_call_decodes_on_the_relay(
     {
         return false;
     }
-    let decodes_only = |codec: &CodecSpec| {
-        factory::decoder_for(codec).is_ok() && factory::encoder_for(codec).is_err()
+    let stays_on_the_relay = |codec: &CodecSpec| {
+        factory::decoder_for(codec).is_ok()
+            && (codec.is_evs() || factory::encoder_for(codec).is_err())
     };
     match (near_codec, far_codec) {
-        (Some(near), Some(far)) => decodes_only(near) && decodes_only(far),
+        (Some(near), Some(far)) => stays_on_the_relay(near) && stays_on_the_relay(far),
         _ => false,
     }
 }
@@ -1363,14 +1368,14 @@ mod tests {
         .expect("a well-formed EVS answer")
     }
 
-    /// `record_call` is the one reason to decode that a codec with a decoder and no encoder can meet,
-    /// because a recording needs the audio and not the call decoded and re-encoded. It stays a relay
-    /// (which `start_record_call_streams` then decodes a copy of). Everything else that needs the
-    /// pipeline still resolves to it, and so to the codec factory's refusal, and a secure leg keeps
-    /// its decoding twin rather than a bridge that would record nothing.
+    /// `record_call` on EVS stays a relay with a decoded copy beside it, though the engine can now
+    /// encode EVS: a recording needs only the audio, so re-encoding the live call would cost CPU and
+    /// a second coding generation for nothing. Everything else that needs the pipeline still
+    /// resolves to it, and a secure leg keeps its decoding twin rather than a bridge that would
+    /// record nothing.
     #[cfg(feature = "evs")]
     #[test]
-    fn record_call_on_a_decode_only_codec_is_a_relay_and_nothing_else_is() {
+    fn record_call_on_an_evs_call_is_a_relay_and_nothing_else_is() {
         let info = evs_answer();
         let near = info.primary_codec();
         let resolve_evs = |profile: &ProfileFlags, near_sdes: bool, far_sdes: bool, dtls: bool| {
@@ -1395,7 +1400,7 @@ mod tests {
         assert_eq!(
             resolve_evs(&recorded, false, false, false),
             PipelineKind::Passthrough,
-            "a recording decodes a copy beside the relay"
+            "a recording decodes a copy beside the relay, the live call is not re-encoded"
         );
         for (name, profile) in [
             (
@@ -1423,7 +1428,7 @@ mod tests {
             assert_eq!(
                 resolve_evs(&profile, false, false, false),
                 PipelineKind::Media,
-                "{name} puts the audio back, which needs the pipeline (and is refused there)"
+                "{name} puts the audio back, which needs the pipeline"
             );
         }
         assert_eq!(
@@ -1445,7 +1450,7 @@ mod tests {
             resolve_pipeline_kind(pcmu.as_ref(), &info, &recorded, None, None, false, false),
             PipelineKind::Media
         );
-        // and a codec with both halves is recorded the way it always was
+        // and any other codec with both halves is recorded the way it always was (not changed here)
         let pcmu_info = pcmu_answer();
         assert_eq!(
             resolve_pipeline_kind(

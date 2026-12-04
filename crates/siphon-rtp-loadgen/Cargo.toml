@@ -81,6 +81,10 @@ libc = "0.2"
 # transcode shape to the soak mix. Off by default for the same licensing reason as the engine's own
 # `amr` feature (docs/codec-licensing.md); without it that shape is reported as unavailable.
 amr = ["siphon-rtp/amr", "siphon-rtp-codec/amr"]
+# Build the EVS codec into the engine this harness boots, which adds the G.711 to EVS transcode shape
+# to the soak mix. Off by default for the same licensing reason as the engine's own `evs` feature
+# (docs/codec-licensing.md); without it that shape is reported as unavailable.
+evs = ["siphon-rtp/evs", "siphon-rtp-codec/evs"]
 
 [lints]
 workspace = true

@@ -231,7 +231,10 @@ pub struct EvsParams {
     pub channel_aware_recv: Option<i8>,
     /// `mode-set`: the AMR-WB interoperable modes the peer uses, bit `n` for mode `n` (0 to 8).
     pub mode_set: Option<u16>,
-    /// `max-red`: the largest redundancy the peer accepts, in milliseconds.
+    /// `max-red`: the largest delay, in milliseconds, between the first transmission of a frame
+    /// and any redundant transmission of it that the SDP's author will send (the registration
+    /// defers to RFC 4867 §8.1: a declaration about the author's own sending, 0 meaning no
+    /// redundancy, omitted meaning no limitation).
     pub max_red: Option<u16>,
     /// A parameter carried a value the registration does not permit; see [`Self::parse`]. The
     /// payload type is then not one the engine can promise to honour.
@@ -386,6 +389,48 @@ impl EvsParams {
     pub fn unsupported(&self) -> Option<&'static str> {
         self.malformed
             .then_some("an EVS fmtp parameter has a value the registration does not permit")
+    }
+
+    /// The parameters this engine states in an **answer** to an offer that carried `self`, read
+    /// by the offerer.
+    ///
+    /// Source: the IANA `audio/EVS` registration (3GPP TS 26.445 A.3), whose text is the one
+    /// available here. Each parameter is read from the SDP sender's side, so the answer is the
+    /// offer seen from the other end:
+    ///
+    /// - `hf-only`, `evs-mode-switch`, `mode-set`, `cmr`, `dtx`, `br` and `bw` apply to
+    ///   both directions of the session. The engine can do everything the registration lets them
+    ///   range over (every bit rate and bandwidth, both modes, both formats), so the answer
+    ///   returns them as offered, which is the intersection with what it can do.
+    /// - `br-send` / `bw-send` (what the offerer sends) become `br-recv` / `bw-recv` (what the
+    ///   engine accepts), and `br-recv` / `bw-recv` (what the offerer accepts) become `br-send` /
+    ///   `bw-send` (what the engine sends, which never leaves that range).
+    /// - `max-red` is not shared: it is what its author sends (RFC 4867 §8.1, which the registration
+    ///   refers to), so echoing the offerer's would claim redundancy this engine never sends. The
+    ///   answer always states `max-red=0`, since omitting it means "no limitation" (RFC 4867 §8.1).
+    /// - `dtx-recv` and `ch-aw-recv` are the offerer's own wishes for what it receives, and are not
+    ///   returned: the engine's own reception has no restriction, and per the registration the
+    ///   absent defaults (DTX on, channel-aware off at the start) leave a request by CMR open.
+    #[must_use]
+    pub fn answered(&self) -> Self {
+        Self {
+            hf_only: self.hf_only,
+            evs_mode_switch: self.evs_mode_switch,
+            dtx: self.dtx,
+            dtx_recv: None,
+            bitrate: self.bitrate,
+            bitrate_send: self.bitrate_recv,
+            bitrate_recv: self.bitrate_send,
+            bandwidth: self.bandwidth,
+            bandwidth_send: self.bandwidth_recv,
+            bandwidth_recv: self.bandwidth_send,
+            cmr: self.cmr,
+            channel_aware_recv: None,
+            mode_set: self.mode_set,
+            // RFC 4867 §8.1: the engine sends no redundant frames; omission would not say so
+            max_red: Some(0),
+            malformed: false,
+        }
     }
 
     /// The parameters as an `a=fmtp` body, in a fixed order, so that [`Self::parse`] reads back
@@ -617,5 +662,38 @@ mod tests {
                 proptest::prop_assert_eq!(EvsParams::parse(&params.to_fmtp()), Ok(params));
             }
         }
+    }
+
+    #[test]
+    fn an_answer_returns_the_shared_parameters_and_swaps_the_directions() {
+        let offer = EvsParams::parse(
+            "br=5.9-24.4;bw=nb-swb;hf-only=1;cmr=1;dtx=0;dtx-recv=0;ch-aw-recv=3;max-red=220;\
+             br-send=13.2;bw-recv=wb",
+        );
+        // br and br-send together are legal for this parser, which reads each as written
+        let offer = offer.expect("parses");
+        let answer = offer.answered();
+        assert_eq!(
+            answer.to_fmtp(),
+            "hf-only=1;dtx=0;br=5.9-24.4;br-recv=13.2;bw=nb-swb;bw-send=wb;cmr=1;max-red=0"
+        );
+        assert_eq!(answer.dtx_recv, None);
+        assert_eq!(answer.channel_aware_recv, None);
+        // and what the offerer wrote about itself reads back swapped
+        assert_eq!(answer.answered().bitrate_send, offer.bitrate_send);
+        assert_eq!(answer.answered().bandwidth_recv, offer.bandwidth_recv);
+        // the offerer's max-red is about its own sending and is never echoed
+        assert_eq!(offer.max_red, Some(220));
+        assert_eq!(answer.max_red, Some(0));
+        assert_eq!(EvsParams::default().answered().to_fmtp(), "max-red=0");
+    }
+
+    #[test]
+    fn an_answer_keeps_the_mode_switch_and_mode_set_unmodified() {
+        let offer = EvsParams::parse("evs-mode-switch=1;mode-set=0,2,8").expect("parses");
+        assert_eq!(
+            offer.answered().to_fmtp(),
+            "evs-mode-switch=1;mode-set=0,2,8;max-red=0"
+        );
     }
 }

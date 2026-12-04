@@ -9,9 +9,11 @@
 use super::*;
 
 /// The audio formats of a terminal's offer, by payload type: `a=rtpmap` encoding and `a=fmtp`
-/// parameters. EVS is one the engine relays and cannot decode.
-const TERMINAL_FORMATS: [(u8, &str, &str); 5] = [
+/// parameters. EVS is transcoded only in a build with the `evs` feature, and iLBC (no implementation
+/// in the engine) never.
+const TERMINAL_FORMATS: [(u8, &str, &str); 6] = [
     (110, "EVS/16000", "br=5.9-24.4;bw=nb-swb;max-red=220"),
+    (103, "ILBC/8000", "mode=20"),
     (104, "AMR-WB/16000", "mode-change-capability=2;max-red=220"),
     (102, "AMR/8000", "mode-change-capability=2;max-red=220"),
     (105, "telephone-event/16000", "0-15"),
@@ -142,7 +144,7 @@ const MASK_TERMINAL_CODECS: [&str; 5] = [
 /// side is offered G.711 and nothing it was masked from, and the terminal is answered AMR-WB, the
 /// first codec of its offer the engine can transcode, with the telephone-event payload type it
 /// offered at AMR-WB's clock rate (RFC 4733 §2.1) under the rtpmap it gave it (RFC 3264 §6.1).
-#[cfg(feature = "amr")]
+#[cfg(all(feature = "amr", not(feature = "evs")))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_masked_offer_led_by_an_undecodable_codec_is_answered_the_next_one() {
     use crate::srtp_bridge::run_redirect_dispatcher;
@@ -223,6 +225,124 @@ async fn a_masked_offer_led_by_an_undecodable_codec_is_answered_the_next_one() {
         .await
         .expect("gateway event");
     assert_eq!(received_payload_type(&terminal).await, 105);
+}
+
+/// The same terminal and profile in a build with the `evs` feature. EVS leads the terminal's offer
+/// and the engine transcodes it, so the terminal is answered EVS: its own payload type, the
+/// parameters it offered returned as offered (the IANA `audio/EVS` registration, 3GPP TS 26.445
+/// A.3) and the telephone-event rate that goes with EVS's clock. The far side is offered G.711
+/// only. EVS reaches the gateway as A-law, and A-law comes back as EVS.
+#[cfg(feature = "evs")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_masked_offer_led_by_evs_is_answered_evs_and_transcoded() {
+    use super::evs_leg::{
+        alaw_tone_packet, collect_packets, decode_evs, decode_g711, evs_tone_payloads, tone_share,
+    };
+    use crate::srtp_bridge::run_redirect_dispatcher;
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    tokio::spawn(run_redirect_dispatcher(
+        engine.datapath().rx(),
+        engine.bridge(),
+        engine.media(),
+        engine.ws(),
+        engine.conference(),
+        None,
+    ));
+    let (terminal, terminal_addr) = phone().await;
+    let (gateway, gateway_addr) = phone().await;
+    let offered = offer_with(
+        &engine,
+        "evs-first",
+        terminal_offer(terminal_addr, &EVS_FIRST),
+        &[
+            "codec-mask-EVS",
+            "codec-mask-AMR-WB",
+            "codec-mask-AMR",
+            "codec-transcode-PCMA",
+            "codec-transcode-PCMU",
+        ],
+    )
+    .await;
+    let far_offer = ok_sdp_text(&offered);
+    assert_eq!(audio_formats(&far_offer), "8 0 105 100", "{far_offer}");
+
+    let answered = answer_with(&engine, "evs-first", gateway_answer(gateway_addr)).await;
+    let near_answer = ok_sdp_text(&answered);
+    assert_eq!(audio_formats(&near_answer), "110 105", "{near_answer}");
+    assert_eq!(
+        rtpmaps(&near_answer),
+        ["110 EVS/16000", "105 telephone-event/16000"],
+        "{near_answer}"
+    );
+    assert!(
+        near_answer.contains("a=fmtp:110 br=5.9-24.4;bw=nb-swb;max-red=0\r\n"),
+        "{near_answer}"
+    );
+    assert!(
+        engine.media().is_media_call("evs-first"),
+        "the call transcodes"
+    );
+
+    let near = SocketAddr::new(terminal_addr.ip(), media_port(&near_answer));
+    let far = SocketAddr::new(gateway_addr.ip(), media_port(&far_offer));
+    let fmtp = "br=5.9-24.4;bw=nb-swb";
+    for (sequence, payload) in evs_tone_payloads(fmtp, 40, 1000).iter().enumerate() {
+        let packet = rtp_packet_for(110, sequence as u16, 640, 0xAAAA_AAAA, payload);
+        terminal
+            .send_to(&packet, near)
+            .await
+            .expect("terminal send");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let heard = collect_packets(&gateway, 60).await;
+    assert!(heard.len() >= 20 && heard.iter().all(|packet| packet.payload_type == 8));
+    let pcm = decode_g711(&heard, true);
+    let (rms, share) = tone_share(&pcm[pcm.len() / 2..], 8000, 1000);
+    assert!(rms > 1000.0 && share > 0.8, "rms {rms} share {share}");
+    for index in 0..40u16 {
+        gateway
+            .send_to(&alaw_tone_packet(index, 0x0B0B_0B0B, 1000), far)
+            .await
+            .expect("gateway send");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let heard = collect_packets(&terminal, 60).await;
+    assert!(heard.len() >= 20 && heard.iter().all(|packet| packet.payload_type == 110));
+    let (pcm, rate) = decode_evs(&heard, fmtp);
+    let (rms, share) = tone_share(&pcm[pcm.len() / 2..], rate, 1000);
+    assert!(rms > 1000.0 && share > 0.8, "rms {rms} share {share}");
+
+    // An event crosses on each side's own payload type, as for any other pair.
+    terminal
+        .send_to(&event_rtp(105, 100), near)
+        .await
+        .expect("terminal event");
+    gateway
+        .send_to(&event_rtp(101, 300), far)
+        .await
+        .expect("gateway event");
+    let heard = collect_packets(&gateway, 10).await;
+    assert!(heard.iter().any(|packet| packet.payload_type == 101));
+    let heard = collect_packets(&terminal, 10).await;
+    assert!(heard.iter().any(|packet| packet.payload_type == 105));
+}
+
+/// An RTP packet of `payload_type` with the 12-octet header, for a payload the test built.
+#[cfg(feature = "evs")]
+fn rtp_packet_for(
+    payload_type: u8,
+    sequence: u16,
+    timestamp_step: u32,
+    ssrc: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    super::tee_undecodable::rtp_packet(
+        payload_type,
+        sequence,
+        u32::from(sequence) * timestamp_step,
+        ssrc,
+        payload,
+    )
 }
 
 /// The payload type of the next RTP packet `socket` receives.
@@ -308,7 +428,7 @@ async fn a_g711_offer_is_bridged_to_a_terminal_that_answers_amr_wb() {
 
 /// The last packet of an RFC 4733 event for digit 5 (end bit set, 1600 timestamp units long) on
 /// `payload_type`.
-#[cfg(feature = "amr")]
+#[cfg(any(feature = "amr", feature = "evs"))]
 fn event_rtp(payload_type: u8, sequence: u16) -> Vec<u8> {
     let mut packet = vec![0x80, 0x80 | payload_type];
     packet.extend_from_slice(&sequence.to_be_bytes());
@@ -318,11 +438,12 @@ fn event_rtp(payload_type: u8, sequence: u16) -> Vec<u8> {
 }
 
 /// The same offer with only `codec-transcode`: nothing is removed, the far side still answers a
-/// codec the terminal never offered, and the terminal is still answered AMR-WB instead of having
-/// the answer refused over the EVS it listed first.
-#[cfg(feature = "amr")]
+/// codec the terminal never offered, and the terminal is answered the first codec of its offer the
+/// engine can transcode: EVS in a build with the `evs` feature, else AMR-WB, instead of having the
+/// answer refused over the EVS it listed first.
+#[cfg(any(feature = "amr", feature = "evs"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_unmasked_offer_led_by_an_undecodable_codec_is_answered_the_next_one() {
+async fn an_unmasked_offer_is_answered_the_first_codec_the_engine_can_transcode() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let (_terminal, terminal_addr) = phone().await;
     let (_gateway, gateway_addr) = phone().await;
@@ -339,12 +460,21 @@ async fn an_unmasked_offer_led_by_an_undecodable_codec_is_answered_the_next_one(
     );
     let answered = answer_with(&engine, "evs-kept", gateway_answer(gateway_addr)).await;
     let near_answer = ok_sdp_text(&answered);
-    assert_eq!(audio_formats(&near_answer), "104 105", "{near_answer}");
-    assert_eq!(
-        rtpmaps(&near_answer),
-        ["104 AMR-WB/16000", "105 telephone-event/16000"],
-        "{near_answer}"
-    );
+    if cfg!(feature = "evs") {
+        assert_eq!(audio_formats(&near_answer), "110 105", "{near_answer}");
+        assert_eq!(
+            rtpmaps(&near_answer),
+            ["110 EVS/16000", "105 telephone-event/16000"],
+            "{near_answer}"
+        );
+    } else {
+        assert_eq!(audio_formats(&near_answer), "104 105", "{near_answer}");
+        assert_eq!(
+            rtpmaps(&near_answer),
+            ["104 AMR-WB/16000", "105 telephone-event/16000"],
+            "{near_answer}"
+        );
+    }
 }
 
 /// AMR-WB first, which was answered before and still is, now with its own telephone-event rate.
@@ -487,10 +617,41 @@ async fn a_restored_call_keeps_the_clock_rate_of_its_telephone_event() {
     );
 }
 
-/// EVS alone toward a far side that answers G.711: nothing in the offer can be transcoded, so the
-/// answer is refused, and the refusal names the offered codec and the answered one.
+/// A codec the engine has no implementation of (iLBC) alone toward a far side that answers G.711:
+/// nothing in the offer can be transcoded, so the answer is refused, and the refusal names the
+/// offered codec and the answered one and keeps the reason the codec gave.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_offer_with_nothing_to_transcode_is_refused_naming_both_codecs() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let (_terminal, terminal_addr) = phone().await;
+    let (_gateway, gateway_addr) = phone().await;
+    let offered = offer_with(
+        &engine,
+        "ilbc-only",
+        terminal_offer(terminal_addr, &[103, 105]),
+        &["codec-transcode-PCMA"],
+    )
+    .await;
+    assert_eq!(audio_formats(&ok_sdp_text(&offered)), "103 105 8");
+    let answered = answer_with(&engine, "ilbc-only", gateway_answer(gateway_addr)).await;
+    let CmdResult::Error { reason } = &answered else {
+        panic!("an answer the engine cannot bridge is refused, got {answered:?}");
+    };
+    assert!(
+        reason.contains("ILBC/8000") && reason.contains("PCMA/8000"),
+        "the refusal names the offered and the answered codec: {reason}"
+    );
+    assert!(
+        reason.contains("no implementation in the engine"),
+        "the codec's own reason: {reason}"
+    );
+}
+
+/// EVS alone toward a far side that answers G.711 in a build without the `evs` feature: nothing in
+/// the offer can be transcoded, and the refusal says EVS needs the build feature.
+#[cfg(not(feature = "evs"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evs_without_the_evs_feature_is_refused_naming_the_feature() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let (_terminal, terminal_addr) = phone().await;
     let (_gateway, gateway_addr) = phone().await;
@@ -510,14 +671,35 @@ async fn an_offer_with_nothing_to_transcode_is_refused_naming_both_codecs() {
         reason.contains("EVS/16000") && reason.contains("PCMA/8000"),
         "the refusal names the offered and the answered codec: {reason}"
     );
-    // and keeps the reason the codec gave: without the `evs` feature EVS has no codec at all, and
-    // with it EVS decodes and cannot be encoded toward the gateway
-    let given = if cfg!(feature = "evs") {
-        "there is no EVS encoder"
-    } else {
-        "EVS transcoding requires the `evs` build feature"
-    };
-    assert!(reason.contains(given), "the codec's own reason: {reason}");
+    assert!(
+        reason.contains("EVS transcoding requires the `evs` build feature"),
+        "the codec's own reason: {reason}"
+    );
+}
+
+/// EVS alone toward a far side that answers G.711 in a build with the `evs` feature is a transcode:
+/// the terminal is answered EVS with the parameters it offered, and the call runs the pipeline.
+#[cfg(feature = "evs")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evs_alone_toward_a_g711_answer_is_transcoded() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let (_terminal, terminal_addr) = phone().await;
+    let (_gateway, gateway_addr) = phone().await;
+    offer_with(
+        &engine,
+        "evs-only",
+        terminal_offer(terminal_addr, &[110, 105]),
+        &["codec-transcode-PCMA"],
+    )
+    .await;
+    let answered = answer_with(&engine, "evs-only", gateway_answer(gateway_addr)).await;
+    let near_answer = ok_sdp_text(&answered);
+    assert_eq!(audio_formats(&near_answer), "110 105", "{near_answer}");
+    assert!(
+        near_answer.contains("a=fmtp:110 br=5.9-24.4;bw=nb-swb;max-red=0\r\n"),
+        "{near_answer}"
+    );
+    assert!(engine.media().is_media_call("evs-only"));
 }
 
 /// EVS alone toward a far side that answers EVS is a relay: no codec is run, so none is needed.
@@ -644,9 +826,18 @@ async fn a_codec_directive_removes_the_first_offered_codec_like_any_other() {
 /// Removing the first codec with nothing to transcode to is not a request to transcode. EVS is
 /// stripped, masked or consumed, the far side is offered the rest and answers AMR-WB, which the
 /// terminal offered too: a relay on AMR-WB, with no codec run and the answer passed through.
+///
+/// With the `evs` feature (and `amr`, which the far side's AMR-WB needs) the engine can transcode
+/// EVS, so masking or consuming it is the request to hold the terminal on EVS and bridge it to the
+/// AMR-WB answer: the terminal is answered EVS and the call runs the pipeline. Stripping stays a
+/// plain removal in every build.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removing_the_first_codec_alone_leaves_a_relay_on_the_answered_one() {
     for directive in ["codec-strip-EVS", "codec-mask-EVS", "codec-consume-EVS"] {
+        let holds_on_evs = cfg!(feature = "evs") && directive != "codec-strip-EVS";
+        if holds_on_evs && !cfg!(feature = "amr") {
+            continue;
+        }
         let engine = Engine::new(UdpLoopbackDatapath::new());
         let (_terminal, terminal_addr) = phone().await;
         let (_peer, peer_addr) = phone().await;
@@ -659,6 +850,11 @@ async fn removing_the_first_codec_alone_leaves_a_relay_on_the_answered_one() {
         let answer = terminal_offer(peer_addr, &[104, 105]);
         let answered = answer_with(&engine, "removed", answer.clone()).await;
         let near_answer = ok_sdp_text(&answered);
+        if holds_on_evs {
+            assert_eq!(audio_formats(&near_answer), "110 105", "{directive}");
+            assert!(engine.media().is_media_call("removed"), "{directive}");
+            continue;
+        }
         assert_eq!(
             near_answer,
             with_media_port(&answer, peer_addr.port(), media_port(&near_answer)),

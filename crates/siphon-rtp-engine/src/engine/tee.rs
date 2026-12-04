@@ -846,7 +846,9 @@ pub(super) async fn run_bridge_tap_decoder(
         if parsed.payload_type != payload_type {
             continue;
         }
-        match decoder.decode(parsed.payload, &mut decoded) {
+        match decoder.decode_at(parsed.timestamp, parsed.payload, &mut decoded) {
+            // every frame was already decoded from an earlier payload that carried it again
+            Ok(0) if decoder.last_skipped_ticks() > 0 => {}
             Ok(samples) => {
                 let mono = siphon_rtp_codec::downmix_to_mono(&mut decoded[..samples], channels);
                 sink.write_pcm(&decoded[..mono]);

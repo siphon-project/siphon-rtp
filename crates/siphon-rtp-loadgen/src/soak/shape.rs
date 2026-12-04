@@ -23,6 +23,8 @@ pub enum Shape {
     TranscodeOpus,
     /// G.711 to AMR-WB: the VoLTE transcode (needs the `amr` build feature).
     TranscodeAmrWb,
+    /// G.711 to EVS: the same transcode with the EVS codec (needs the `evs` build feature).
+    TranscodeEvs,
     /// SDES-SRTP on both legs, each under its own keys: the crypto bridge re-keying (transcrypt).
     SdesTranscrypt,
     /// SDES-SRTP caller to a plain callee: the crypto bridge terminating one side.
@@ -35,10 +37,11 @@ pub enum Shape {
 
 impl Shape {
     /// Every shape, in a fixed order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Relay,
         Self::TranscodeOpus,
         Self::TranscodeAmrWb,
+        Self::TranscodeEvs,
         Self::SdesTranscrypt,
         Self::SdesToPlain,
         Self::Conference,
@@ -52,6 +55,7 @@ impl Shape {
             Self::Relay => "relay",
             Self::TranscodeOpus => "transcode-opus",
             Self::TranscodeAmrWb => "transcode-amr-wb",
+            Self::TranscodeEvs => "transcode-evs",
             Self::SdesTranscrypt => "sdes-transcrypt",
             Self::SdesToPlain => "sdes-to-plain",
             Self::Conference => "conference",
@@ -65,12 +69,14 @@ impl Shape {
         Self::ALL.into_iter().find(|shape| shape.name() == name)
     }
 
-    /// Whether this build can run the shape. Only AMR-WB depends on the build: its codec is behind
-    /// the `amr` feature for licensing reasons, and the engine refuses the call cleanly without it.
+    /// Whether this build can run the shape. AMR-WB and EVS depend on the build: their codecs are
+    /// behind the `amr` and `evs` features for licensing reasons, and the engine refuses the call
+    /// cleanly without them.
     #[must_use]
     pub fn available(self) -> bool {
         match self {
             Self::TranscodeAmrWb => cfg!(feature = "amr"),
+            Self::TranscodeEvs => cfg!(feature = "evs"),
             _ => true,
         }
     }
@@ -81,7 +87,10 @@ impl Shape {
     pub fn default_weight(self) -> u32 {
         match self {
             Self::Relay => 4,
-            Self::TranscodeOpus | Self::TranscodeAmrWb | Self::SdesTranscrypt => 2,
+            Self::TranscodeOpus
+            | Self::TranscodeAmrWb
+            | Self::TranscodeEvs
+            | Self::SdesTranscrypt => 2,
             Self::SdesToPlain => 2,
             Self::Conference | Self::DtlsToPlain => 1,
         }
@@ -234,6 +243,11 @@ mod tests {
     fn shape_indices_are_unique_and_dense() {
         let indices: Vec<usize> = Shape::ALL.into_iter().map(Shape::index).collect();
         assert_eq!(indices, (0..Shape::ALL.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn evs_is_available_exactly_when_the_feature_is_built() {
+        assert_eq!(Shape::TranscodeEvs.available(), cfg!(feature = "evs"));
     }
 
     #[test]
