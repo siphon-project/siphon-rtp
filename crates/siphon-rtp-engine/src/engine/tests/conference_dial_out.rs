@@ -337,7 +337,7 @@ async fn the_profile_edits_the_offer_and_unsupported_postures_are_refused() {
         "room",
         "dave",
         ProfileFlags {
-            flags: vec!["codec-except-EVS".into()],
+            flags: vec!["codec-except-ILBC".into()],
             ..Default::default()
         },
     )
@@ -400,8 +400,8 @@ async fn a_refused_answer_frees_the_offered_seat() {
             ProfileFlags::default(),
         ),
         (
-            answer_sdp(carol_addr, &[(127, "EVS/16000")], ""),
-            "conference_answer: the answer chose payload type 127, which was not offered",
+            answer_sdp(carol_addr, &[(126, "ILBC/8000")], ""),
+            "conference_answer: the answer chose payload type 126, which was not offered",
             ProfileFlags::default(),
         ),
         (

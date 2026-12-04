@@ -66,7 +66,7 @@ mod data_channel_limits;
 mod data_only;
 mod dtls_sdes_transcrypt;
 mod early_ice_checks;
-mod evs_decode_only;
+mod evs_leg;
 mod floor_call_rtcp;
 mod floor_checkpoint;
 mod floor_security_refusals;
@@ -381,7 +381,11 @@ fn transcode_codec_spec_advertises_only_what_the_factory_can_encode() {
         assert_eq!(spec.channels, 1, "{name}");
     }
     // An unknown name never resolves.
-    assert_eq!(transcode_codec_spec("EVS"), None);
+    assert_eq!(
+        transcode_codec_spec("EVS").is_some(),
+        cfg!(feature = "evs"),
+        "EVS is a transcode target exactly when the factory can encode it"
+    );
     assert_eq!(transcode_codec_spec(""), None);
 
     // Opus resolves exactly when the factory can encode it, never otherwise — the table is gated

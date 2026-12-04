@@ -44,6 +44,7 @@ pub use decline::{
     Answered,
 };
 pub use direction::{answer_direction, answer_video_direction};
+pub(crate) use evs::{offered as offered_evs, OFFERED_PAYLOAD_TYPE as EVS_OFFERED_PAYLOAD_TYPE};
 pub use floor::{
     anchor_floor, decline_floor, parse_floor, validate_floor_fmtp, FloorFmtpError, FloorMediaInfo,
     FloorRewrite,
@@ -2138,7 +2139,7 @@ pub fn apply_codec_policy(sdp: &str, policy: &CodecPolicy) -> String {
         if index == rtpmap_after {
             for spec in &added {
                 out.push(rtpmap_line(spec));
-                out.extend(amr::fmtp_line(spec));
+                out.extend(amr::fmtp_line(spec).or_else(|| evs::fmtp_line(spec)));
             }
         }
     }
@@ -2234,7 +2235,9 @@ fn egress_fmtp_line(codec: &CodecSpec) -> Option<String> {
         let value = if codec.annex_b { "yes" } else { "no" };
         return Some(format!("a=fmtp:{} annexb={value}", codec.payload_type));
     }
-    amr::fmtp_line(codec)
+    // 3GPP TS 26.445 A.3 / the IANA `audio/EVS` registration: the answer is the offer's parameters
+    // read from the answerer's end; see [`evs::fmtp_line`].
+    amr::fmtp_line(codec).or_else(|| evs::fmtp_line(codec))
 }
 
 /// The `a=maxptime` line the engine advertises for a codec, or `None` when it advertises none.

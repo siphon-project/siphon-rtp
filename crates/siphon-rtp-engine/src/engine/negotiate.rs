@@ -542,6 +542,9 @@ pub(super) fn transcode_codec_specs(name: &str) -> Vec<CodecSpec> {
         "G726-32" => (96, 8000, 1, 20),
         "AMR-WB" => return encodable(sdp::offered_amr([96, 97], &upper, 16000).to_vec()),
         "AMR" => return encodable(sdp::offered_amr([98, 99], &upper, 8000).to_vec()),
+        // The engine's own offer (`sdp::offered_evs`): present only in a build whose factory has an
+        // EVS encoder, which is the `evs` feature.
+        "EVS" => return encodable(vec![sdp::offered_evs(sdp::EVS_OFFERED_PAYLOAD_TYPE)]),
         // RFC 7587: 48 kHz clock (§4.1), rtpmap channel count 2 (§7 — normalised by `CodecSpec::new`
         // regardless), 20 ms default ptime (§6.1). The engine's egress is mono, declared as
         // `sprop-stereo=0` by `sdp::egress_fmtp_line`.
@@ -1278,7 +1281,8 @@ pub(super) fn resolve_pipeline_kind(
 }
 
 /// Whether `record_call` is the **only** reason to decode a plain call whose two legs carry a codec
-/// the engine decodes and cannot encode (EVS).
+/// the engine decodes and cannot encode. No codec is in that position in any build today (EVS was, until it
+/// had an encoder), so this holds for the next decode-only codec.
 ///
 /// The media pipeline decodes and re-encodes every packet, and a codec with no encoder cannot be
 /// re-encoded, so it would refuse the answer for something a recording does not need. A decoded
@@ -1363,14 +1367,13 @@ mod tests {
         .expect("a well-formed EVS answer")
     }
 
-    /// `record_call` is the one reason to decode that a codec with a decoder and no encoder can meet,
-    /// because a recording needs the audio and not the call decoded and re-encoded. It stays a relay
-    /// (which `start_record_call_streams` then decodes a copy of). Everything else that needs the
-    /// pipeline still resolves to it, and so to the codec factory's refusal, and a secure leg keeps
-    /// its decoding twin rather than a bridge that would record nothing.
+    /// EVS has both halves with the `evs` feature, so `record_call` on it is decoded and
+    /// re-encoded by the pipeline like any codec with a decoder and an encoder (before the encoder
+    /// existed it stayed a relay with a decoded copy beside it). A plain EVS relay is untouched, and a
+    /// secure leg keeps its decoding twin.
     #[cfg(feature = "evs")]
     #[test]
-    fn record_call_on_a_decode_only_codec_is_a_relay_and_nothing_else_is() {
+    fn record_call_on_an_evs_call_resolves_to_the_pipeline_like_any_codec_with_both_halves() {
         let info = evs_answer();
         let near = info.primary_codec();
         let resolve_evs = |profile: &ProfileFlags, near_sdes: bool, far_sdes: bool, dtls: bool| {
@@ -1394,8 +1397,8 @@ mod tests {
         );
         assert_eq!(
             resolve_evs(&recorded, false, false, false),
-            PipelineKind::Passthrough,
-            "a recording decodes a copy beside the relay"
+            PipelineKind::Media,
+            "an EVS recording is decoded like any codec the engine both decodes and encodes"
         );
         for (name, profile) in [
             (
@@ -1423,7 +1426,7 @@ mod tests {
             assert_eq!(
                 resolve_evs(&profile, false, false, false),
                 PipelineKind::Media,
-                "{name} puts the audio back, which needs the pipeline (and is refused there)"
+                "{name} puts the audio back, which needs the pipeline"
             );
         }
         assert_eq!(

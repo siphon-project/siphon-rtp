@@ -1424,7 +1424,7 @@ pub(super) fn with_ptime_override(codec: &CodecSpec, override_ms: Option<u8>) ->
 /// `codec-consume`). There A stays on a codec of its own offer and the engine bridges the two, which
 /// is what those flags exist to ask for: its first-listed one when the engine can transcode it, else
 /// the next it listed that the engine can, in A's order of preference. An offer that leads with a
-/// codec the engine only relays (EVS) and follows it with ones it runs is a call that works, so it is
+/// codec the engine only relays (EVS without the `evs` feature) and follows it with ones it runs is a call that works, so it is
 /// not refused over the one that leads.
 ///
 /// # Errors

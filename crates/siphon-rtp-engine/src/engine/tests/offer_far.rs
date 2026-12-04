@@ -6,8 +6,8 @@
 
 use super::*;
 
-/// The caller's offer: µ-law and A-law, telephone-event at 8 kHz, and EVS, which the engine relays
-/// but cannot transcode.
+/// The caller's offer: µ-law and A-law, telephone-event at 8 kHz, and EVS, which the engine
+/// transcodes only in a build with the `evs` feature.
 fn caller_offer(rtp: SocketAddr) -> String {
     format!(
         "v=0\r\no=caller 10 10 IN IP4 {ip}\r\ns=-\r\nc=IN IP4 {ip}\r\nt=0 0\r\n\
@@ -206,18 +206,28 @@ async fn the_far_offer_leads_with_the_callers_codec_then_its_others_then_transco
 
     let offered = offer_far(&engine, "of-order", &["codec-transcode-G722"]).await;
     let far_offer = ok_sdp_text(&offered);
-    // µ-law first (the caller's), then A-law (the caller's other one the engine can transcode µ-law
-    // to), then the G.722 transcode target, then telephone-event. EVS is gone: the engine cannot
-    // bridge it to µ-law, so a far party picking it could never be connected.
+    // µ-law first (the caller's), then the caller's other codecs the engine can transcode µ-law to
+    // in its order (EVS between them with the `evs` feature, which can: a far party picking it is
+    // connected; without the feature the engine cannot bridge it and it is gone), then the G.722
+    // transcode target, then telephone-event.
+    let expected: &[&str] = if cfg!(feature = "evs") {
+        &["0", "110", "8", "9", "101"]
+    } else {
+        &["0", "8", "9", "101"]
+    };
     assert_eq!(
         audio_line(&far_offer)
             .split(' ')
             .skip(3)
             .collect::<Vec<_>>(),
-        ["0", "8", "9", "101"],
+        expected,
         "{far_offer}"
     );
-    assert!(!far_offer.contains("EVS"), "{far_offer}");
+    assert_eq!(
+        far_offer.contains("EVS"),
+        cfg!(feature = "evs"),
+        "{far_offer}"
+    );
     assert!(
         far_offer.contains("a=rtpmap:9 G722/8000\r\n"),
         "{far_offer}"
