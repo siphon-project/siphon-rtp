@@ -1,6 +1,5 @@
 //! One negotiated EVS stream as the engine's [`Decoder`]: an RTP payload in, PCM out. The other
-//! direction is [`EvsRtpEncoder`] (in [`encoder`]), built directly: [`crate::factory::encoder_for`]
-//! does not offer EVS yet.
+//! direction is [`EvsRtpEncoder`] (in [`encoder`]), built by [`crate::factory::encoder_for`].
 //!
 //! # What a received frame becomes
 //!

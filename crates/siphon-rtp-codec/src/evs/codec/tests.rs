@@ -94,16 +94,16 @@ fn the_factory_refuses_an_evs_clock_other_than_16_khz_and_more_than_one_channel(
 }
 
 #[test]
-fn the_factory_builds_a_decoder_and_the_encoder_is_built_directly() {
+fn the_factory_builds_a_decoder_and_an_encoder_matching_the_direct_one() {
     let spec = spec("bw=nb-wb;br=5.9-24.4", 20);
     let decoder = decoder_for(&spec).expect("EVS decodes");
     assert_eq!(decoder.params().sample_rate_hz, 16_000);
-    // `encoder_for` keeps refusing EVS until the engine can offer it as a transcode target
     let encoder = EvsRtpEncoder::negotiated(&spec.evs.unwrap_or_default(), spec.ptime_ms)
         .expect("EVS encodes");
     assert_eq!(encoder.params().sample_rate_hz, 16_000);
     assert_eq!(encoder.rtp_clock_rate_hz(), 16_000);
-    assert!(crate::factory::encoder_for(&spec).is_err());
+    let from_factory = crate::factory::encoder_for(&spec).expect("factory builds an EVS encoder");
+    assert_eq!(from_factory.params().sample_rate_hz, 16_000);
 }
 
 #[test]
