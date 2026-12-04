@@ -218,27 +218,33 @@ impl SoakPlan {
         self.hold.saturating_mul(2)
     }
 
-    /// Checkpoints that can start while churn runs: one per interval, the first one interval in.
+    /// The longest one churn window plus one checkpoint can take: the next checkpoint starts a full
+    /// drain interval after the previous one resumed new calls, so checkpoints are spaced by at
+    /// least this much in the worst case.
+    fn checkpoint_period(&self) -> Duration {
+        self.drain_interval.saturating_add(self.checkpoint_margin())
+    }
+
+    /// Checkpoints that can be certain to start while churn runs: each waits a full interval after
+    /// the previous one resumed calls, and takes up to the margin itself, so the count is the soak
+    /// over interval plus margin (a fast checkpoint may fit one more).
     #[must_use]
     pub fn scheduled_checkpoints(&self) -> usize {
-        usize::try_from(self.duration.as_nanos() / self.drain_interval.as_nanos().max(1))
+        usize::try_from(self.duration.as_nanos() / self.checkpoint_period().as_nanos().max(1))
             .unwrap_or(usize::MAX)
     }
 
-    /// Of those, the ones certain to complete (they start at least twice the hold before
-    /// the stop) and to land after the warm-up: the readings the flatness fit can use.
+    /// Of those, the ones certain to complete before the stop (each one's reading lands by the end
+    /// of its period) and to land after the warm-up: the readings the flatness fit can use.
     #[must_use]
     pub fn scheduled_steady_checkpoints(&self) -> usize {
         let interval = self.drain_interval.as_nanos();
         if interval == 0 {
             return 0;
         }
-        let completing = self
-            .duration
-            .saturating_sub(self.checkpoint_margin())
-            .as_nanos()
-            / interval;
-        // Checkpoints k * interval for k >= 1 that start before the warm-up ends.
+        // Checkpoint k reads by k * (interval + margin) at the latest.
+        let completing = self.duration.as_nanos() / self.checkpoint_period().as_nanos();
+        // Checkpoints k * interval (at the earliest) for k >= 1 that start before the warm-up ends.
         let warming = self.warmup.as_nanos().div_ceil(interval).saturating_sub(1);
         usize::try_from(completing.saturating_sub(warming)).unwrap_or(usize::MAX)
     }
@@ -407,10 +413,12 @@ mod tests {
 
     #[test]
     fn a_plan_that_just_fits_four_steady_samples_is_accepted() {
-        // Ticks at 10, 15, 20, 25 s fall before the stop at 30 s.
+        // Ticks at 10, 15, 20, 25 s fall before the stop at 30 s. A 0.5 s hold keeps the checkpoint
+        // period at 3 s, so enough checkpoints still fit after the warm-up.
         let plan = SoakPlan {
             duration: Duration::from_secs(30),
-            drain_interval: Duration::from_secs(4),
+            hold: Duration::from_millis(500),
+            drain_interval: Duration::from_secs(2),
             ..short_plan()
         };
         assert_eq!(plan.scheduled_steady_samples(), 4);
@@ -496,12 +504,13 @@ mod tests {
     }
 
     #[test]
-    fn the_default_drain_interval_is_ten_minutes_and_leaves_twenty_one_checkpoints() {
+    fn the_default_drain_interval_is_ten_minutes_and_leaves_nineteen_steady_checkpoints() {
         let plan = SoakPlan::default();
         assert_eq!(plan.drain_interval, Duration::from_secs(600));
-        // Checkpoints at 30, 40, ..., 230 minutes: the 240 minute one would race the stop.
-        assert_eq!(plan.scheduled_steady_checkpoints(), 21);
-        assert_eq!(plan.scheduled_checkpoints(), 24);
+        // A checkpoint can take twice the 30 s hold, so the worst-case period is 11 minutes: 21
+        // checkpoints in four hours, the first two of them inside the 30 minute warm-up.
+        assert_eq!(plan.scheduled_steady_checkpoints(), 19);
+        assert_eq!(plan.scheduled_checkpoints(), 21);
     }
 
     #[test]
@@ -569,16 +578,16 @@ mod tests {
             drain_interval: Duration::from_secs(8),
             ..short_plan()
         };
-        // Checkpoints at 8, 16 (warm-up), 24, 32, 40, 48, 56 s; the margin is 4 s, so the ones that
-        // complete start at or before 56 s: 7; 8 and 16 are warm-up.
-        assert_eq!(plan.scheduled_checkpoints(), 7);
-        assert_eq!(plan.scheduled_steady_checkpoints(), 5);
+        // Each checkpoint follows a full 8 s of churn and takes up to the 4 s margin: a 12 s period,
+        // so five are certain to read by 60 s; the earliest two start inside the 24 s warm-up.
+        assert_eq!(plan.scheduled_checkpoints(), 5);
+        assert_eq!(plan.scheduled_steady_checkpoints(), 3);
         let racing = SoakPlan {
             duration: Duration::from_secs(58),
             ..plan
         };
-        // The one at 56 s now starts inside the 4 s margin.
-        assert_eq!(racing.scheduled_steady_checkpoints(), 4);
+        // The fifth period ends at 60 s, past the stop at 58 s.
+        assert_eq!(racing.scheduled_steady_checkpoints(), 2);
     }
 
     #[test]

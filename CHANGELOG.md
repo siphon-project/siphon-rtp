@@ -9,6 +9,18 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Fixed
 
+- **The soak always churns for a full drain interval between two checkpoints.** The checkpoint timer
+  ran on a fixed grid, so under load a slow checkpoint left no calls between it and the next one and
+  the flatness verdict rested on readings with nothing in between. The wait now counts from the
+  moment calls resume, and the scheduled checkpoint counts and plan validation allow for a
+  checkpoint's own duration.
+
+## [1.1.0] — 2026-12-03
+
+General WebRTC data channels: a data-only call, phone calls riding its association in both directions, limits in config and association_lost when the peer goes away. The TURN server's quotas and lifetimes are configurable. The control protocol only gains fields and events, so 1.0 controllers keep working.
+
+### Fixed
+
 - **A busy X3 delivery connection no longer sends keepalives.** The keepalive timer ran on a fixed
   period whether or not PDUs were flowing, so a long interception had a nil-CID keepalive in the middle
   of its content. A PDU written now restarts the idle period (TS 103 221-2 §5.2.7).

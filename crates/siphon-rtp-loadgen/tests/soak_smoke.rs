@@ -86,7 +86,7 @@ fn a_short_soak_of_every_shape_passes() -> Result<(), Box<dyn std::error::Error>
     let _one = serialised();
     let plan = SoakPlan {
         calls: 8,
-        duration: Duration::from_secs(45),
+        duration: Duration::from_secs(55),
         hold: Duration::from_secs(3),
         sample_interval: Duration::from_secs(1),
         // At least twice the hold, so calls churn between two checkpoints.
