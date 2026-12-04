@@ -7,6 +7,21 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **EVS encoder and transcoding (`evs` cargo feature, off by default).** The engine now offers,
+  answers and transcodes EVS: G.711 and AMR-WB to and from EVS, an EVS conference seat, and prompts,
+  echo, noise suppression, echo cancellation and WebSocket takeover on an EVS leg. The encoder is the
+  TS 26.442 encoder, bit-exact against the TS 26.444 encoder sequences, and writes both payload
+  formats of TS 26.445 Annex A. It is built from the peer's `a=fmtp`: `br-recv` / `br`, `bw-recv` /
+  `bw`, `dtx`, `ch-aw-recv`, `hf-only`, `cmr` and `evs-mode-switch` with `mode-set` all bound what is
+  sent, starting at 13.2 kbit/s (12.65 kbit/s in the AMR-WB IO mode). A peer's codec mode request
+  steers the rate sent back to it, clamped to what it accepts. EVS is a `codec-transcode` target
+  (payload type 127, `br=5.9-128;bw=nb-fb`), is listed in `node_info` codecs, and an answer returns
+  the offer's shared parameters with `-send` and `-recv` swapped. The low end of a `bw` range is kept
+  as a floor, where the reference encoder treats `bw` as a ceiling only. `record_call` on EVS now
+  runs the media pipeline like any codec with both halves. Without the feature nothing changes.
+
 ### Fixed
 
 - **The soak always churns for a full drain interval between two checkpoints.** The checkpoint timer
@@ -194,9 +209,9 @@ The SIPREC fork records each tapped party as its own stream. EVS decode below is
 - **EVS decode (`evs` cargo feature, off by default).** A pure-Rust port of the TS 26.442 fixed-point
   decoder, bit-exact against the TS 26.444 decoder sequences (MODE1, the bandwidth extensions, MODE2
   and AMR-WB IO), reading both RTP payload formats of TS 26.445 Annex A (compact and header-full) and
-  the EVS fmtp. EVS is decode-only: an EVS to EVS call relays unchanged, and recordings, `record_call`
-  and WS tees decode it, while anything that needs an EVS encoder (transcode, echo, `play_media`, WS
-  takeover, conference seats) is refused with a reason. The engine does not offer EVS yet.
+  the EVS fmtp. EVS is decode-only in this release: an EVS to EVS call relays unchanged, and recordings,
+  `record_call` and WS tees decode it, while anything that needs an EVS encoder (transcode, echo,
+  `play_media`, WS takeover, conference seats) is refused with a reason.
 
 ### Fixed
 

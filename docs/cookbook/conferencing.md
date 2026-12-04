@@ -101,8 +101,8 @@ The room picks the participant's codec the way `answer_local` picks a single leg
 audio codecs, in offer order, after the profile's codec flags (`codec-strip-X`, `codec-mask-X`,
 `codec-consume-X` remove X, `codec-except-X` / `codec-accept-X` keep only the listed codecs,
 `codec-offer-X` moves X to the front). The first one the engine can decode, encode and hold in the
-room is taken. A VoLTE terminal that offers EVS, AMR-WB and AMR is seated in AMR-WB on a build with
-`amr`. The answer names that one codec with the payload type and `a=fmtp` it was offered under
+room is taken. A VoLTE terminal that offers EVS, AMR-WB and AMR is seated in EVS on a build with `evs`, in AMR-WB on
+a build with `amr` only. The answer names that one codec with the payload type and `a=fmtp` it was offered under
 (for AMR, the payload format and `mode-set` as offered), and telephone-event at the same clock rate
 when the offer carries one.
 
