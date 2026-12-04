@@ -434,7 +434,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let started = std::time::Instant::now();
         // From here on the command names its call by key (see [`super::scope`]).
         let result = match key_command(scope, &mut command) {
-            Ok(scope) => self.dispatch(client, scope, command).await,
+            // Boxed so the 24 KB dispatch state machine lives on the heap, not inline in every
+            // caller's future: a debug build gives each awaiting call site its own copy, and a test
+            // that awaits a dozen commands outgrew the 2 MiB test-thread stack. Control path only.
+            Ok(scope) => Box::pin(self.dispatch(client, scope, command)).await,
             Err(reason) => CmdResult::Error { reason },
         };
         if scope.is_some_and(|scope| !scope.is_empty()) && anchors && !is_error(&result) {
