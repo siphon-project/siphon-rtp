@@ -26,6 +26,9 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Fixed
 
+- **The engine's command dispatch future is boxed.** Deep control paths no longer exhaust a 2 MiB
+  stack: a debug build gave every awaiting call site its own 24 KB copy, and a test awaiting a dozen
+  commands sat within 4 KB of the default test-thread stack.
 - **The soak always churns for a full drain interval between two checkpoints.** The checkpoint timer
   ran on a fixed grid, so under load a slow checkpoint left no calls between it and the next one and
   the flatness verdict rested on readings with nothing in between. The wait now counts from the
