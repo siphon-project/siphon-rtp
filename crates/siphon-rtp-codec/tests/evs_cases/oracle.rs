@@ -23,6 +23,12 @@ pub fn encoder() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// The reference's RTP depacketizer (`reference/evs/oracle/fn/enc_rtp_unpack.c`), if it is built.
+pub fn unpacker() -> Option<PathBuf> {
+    let path = build_dir().join("fn_enc_rtp_unpack");
+    path.is_file().then_some(path)
+}
+
 pub fn required() -> bool {
     std::env::var("SIPHON_RTP_REQUIRE_ORACLE").is_ok_and(|value| value == "1")
 }

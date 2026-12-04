@@ -74,6 +74,9 @@ pub struct EncoderState {
     pub bwidth: i16,
     /// `max_bwidth_fx`: maximum encoded bandwidth
     pub max_bwidth: i16,
+    /// Not in the reference encoder: the minimum encoded bandwidth, NB (0) for none. Set from the
+    /// `bw` / `bw-recv` floor of a negotiated stream; see [`crate::evs::enc::bw_detect::bw_detect`].
+    pub min_bwidth: i16,
     /// `last_bwidth_fx`: input signal bandwidth in the previous frame
     pub last_bwidth: i16,
     /// `last_bwidth_cng_fx`: input signal bandwidth in the previous inactive frame

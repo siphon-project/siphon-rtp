@@ -155,6 +155,32 @@ pub enum FrameType {
 }
 
 impl FrameType {
+    /// The frame a table-of-contents entry names: `E` (`amr_wb_io`) and the 4-bit `FT`, or `None`
+    /// for a type the specification reserves (primary 13, AMR-WB IO 10 to 13) or an index above 15.
+    #[must_use]
+    pub fn from_toc(amr_wb_io: bool, index: u8) -> Option<Self> {
+        if amr_wb_io {
+            match index {
+                0..=8 => AmrWbIoMode::from_index(index).map(Self::AmrWbIo),
+                9 => Some(Self::AmrWbIoSid),
+                14 => Some(Self::SpeechLost { amr_wb_io }),
+                15 => Some(Self::NoData { amr_wb_io }),
+                _ => None,
+            }
+        } else {
+            match index {
+                0..=11 => PrimaryRate::ALL
+                    .get(usize::from(index))
+                    .copied()
+                    .map(Self::Primary),
+                12 => Some(Self::PrimarySid),
+                14 => Some(Self::SpeechLost { amr_wb_io }),
+                15 => Some(Self::NoData { amr_wb_io }),
+                _ => None,
+            }
+        }
+    }
+
     /// The frame's speech bits (the SID's 35 for an IO SID), 0 for a frame with none.
     #[must_use]
     pub fn speech_bits(self) -> usize {
@@ -321,28 +347,8 @@ fn parse_toc(octet: u8) -> Result<TocEntry, PayloadError> {
         return Err(PayloadError::CmrInsteadOfToc);
     }
     let amr_wb_io = octet & 0x20 != 0;
-    let index = octet & 0x0F;
-    let frame_type = if amr_wb_io {
-        match index {
-            0..=8 => AmrWbIoMode::from_index(index).map(FrameType::AmrWbIo),
-            9 => Some(FrameType::AmrWbIoSid),
-            14 => Some(FrameType::SpeechLost { amr_wb_io }),
-            15 => Some(FrameType::NoData { amr_wb_io }),
-            _ => None,
-        }
-    } else {
-        match index {
-            0..=11 => PrimaryRate::ALL
-                .get(usize::from(index))
-                .copied()
-                .map(FrameType::Primary),
-            12 => Some(FrameType::PrimarySid),
-            14 => Some(FrameType::SpeechLost { amr_wb_io }),
-            15 => Some(FrameType::NoData { amr_wb_io }),
-            _ => None,
-        }
-    }
-    .ok_or(PayloadError::ReservedFrameType)?;
+    let frame_type =
+        FrameType::from_toc(amr_wb_io, octet & 0x0F).ok_or(PayloadError::ReservedFrameType)?;
     Ok(TocEntry {
         frame_type,
         // the `Q` bit is defined for the AMR-WB IO mode only

@@ -1,6 +1,7 @@
 use super::*;
 use crate::evs_fmtp::EvsBandwidth;
-use crate::factory::{decoder_for, encoder_for, CodecSpec};
+use crate::factory::{decoder_for, CodecSpec};
+use crate::Encoder;
 
 fn spec(fmtp: &str, ptime_ms: u8) -> CodecSpec {
     CodecSpec::new(96, "EVS", 16_000, 1, ptime_ms)
@@ -93,21 +94,16 @@ fn the_factory_refuses_an_evs_clock_other_than_16_khz_and_more_than_one_channel(
 }
 
 #[test]
-fn the_factory_builds_a_decoder_and_refuses_an_encoder_with_a_reason() {
+fn the_factory_builds_a_decoder_and_the_encoder_is_built_directly() {
     let spec = spec("bw=nb-wb;br=5.9-24.4", 20);
     let decoder = decoder_for(&spec).expect("EVS decodes");
     assert_eq!(decoder.params().sample_rate_hz, 16_000);
-    match encoder_for(&spec) {
-        Err(CodecError::Unsupported(reason)) => {
-            assert!(reason.contains("no EVS encoder"), "{reason}");
-            assert!(reason.contains("passthrough/relay"), "{reason}");
-        }
-        other => panic!("EVS must have no encoder: {:?}", other.err()),
-    }
-    assert!(
-        !crate::factory::available_codecs().contains(&"EVS"),
-        "a decode-only codec is not advertised"
-    );
+    // `encoder_for` keeps refusing EVS until the engine can offer it as a transcode target
+    let encoder = EvsRtpEncoder::negotiated(&spec.evs.unwrap_or_default(), spec.ptime_ms)
+        .expect("EVS encodes");
+    assert_eq!(encoder.params().sample_rate_hz, 16_000);
+    assert_eq!(encoder.rtp_clock_rate_hz(), 16_000);
+    assert!(crate::factory::encoder_for(&spec).is_err());
 }
 
 #[test]

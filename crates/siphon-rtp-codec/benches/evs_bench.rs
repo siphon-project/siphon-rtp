@@ -4,8 +4,7 @@
 //!
 //! `cargo bench -p siphon-rtp-codec --features evs --bench evs_bench`
 //!
-//! There is no EVS encoder, and the sequences are copyrighted and gitignored, so the bench reads
-//! them from `reference/evs/testvec` (`sh reference/evs/fetch.sh`, or `$SIPHON_RTP_EVS_VECTORS`)
+//! The sequences are copyrighted and gitignored, so the decode bench reads them from `reference/evs/testvec` (`sh reference/evs/fetch.sh`, or `$SIPHON_RTP_EVS_VECTORS`)
 //! and skips a sequence that is absent. Each iteration decodes the whole sequence on a fresh decoder
 //! (built outside the timed section); the throughput is in frames, so criterion reports the cost of
 //! one frame. `evs_rtp_*` time the RTP path (depacketize + decode) on the committed reference-encoder
@@ -206,9 +205,157 @@ fn bench_evs_rtp(criterion: &mut Criterion) {
 #[cfg(not(feature = "evs"))]
 fn bench_evs_rtp(_criterion: &mut Criterion) {}
 
+/// A synthetic signal at `khz` kHz: `speech` frames of a pulse train through a resonance with noise
+/// on it, then `silence` frames of digital silence.
+#[cfg(feature = "evs")]
+fn signal(khz: usize, speech: usize, silence: usize) -> Vec<i16> {
+    let frame = khz * 20;
+    let mut state = 12_345u32;
+    let (mut first, mut second) = (0.0f64, 0.0f64);
+    let mut pcm = Vec::with_capacity((speech + silence) * frame);
+    for index in 0..speech * frame {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let noise = f64::from((state >> 16) & 0xFFFF) / 65_536.0 - 0.5;
+        let pulse = if index % (100 * khz / 16) == 0 {
+            6000.0
+        } else {
+            0.0
+        };
+        let value = pulse + noise * 600.0 + 1.6 * first - 0.8 * second;
+        second = first;
+        first = value;
+        pcm.push((value * 0.5).clamp(-20_000.0, 20_000.0) as i16);
+    }
+    pcm.extend(std::iter::repeat_n(0i16, silence * frame));
+    pcm
+}
+
+/// Encode and packetize one 20 ms frame through [`EvsRtpEncoder`], the path the engine will
+/// run: per mode, after 50 frames of warm-up so the codec is in its steady state.
+#[cfg(feature = "evs")]
+fn bench_evs_encode(criterion: &mut Criterion) {
+    use siphon_rtp_codec::evs::codec::EvsRtpEncoder;
+    use siphon_rtp_codec::factory::EvsParams;
+    use siphon_rtp_codec::Encoder;
+
+    // (name, fmtp, input kHz, speech frames, silence frames)
+    let cases: &[(&str, &str, usize, usize, usize)] = &[
+        ("evs_encode_7k2_nb", "br=7.2;bw=nb;dtx=0", 8, 100, 0),
+        ("evs_encode_9k6_wb", "br=9.6;bw=nb-wb;dtx=0", 16, 100, 0),
+        ("evs_encode_13k2_wb", "br=13.2;bw=nb-wb;dtx=0", 16, 100, 0),
+        ("evs_encode_24k4_wb", "br=24.4;bw=nb-wb;dtx=0", 16, 100, 0),
+        (
+            "evs_encode_13k2_swb_channel_aware",
+            "br=13.2;bw=nb-swb;ch-aw-recv=5;dtx=0",
+            32,
+            100,
+            0,
+        ),
+        ("evs_encode_32k_swb", "br=32;bw=nb-swb;dtx=0", 32, 100, 0),
+        ("evs_encode_64k_fb", "br=64;bw=nb-fb;dtx=0", 48, 100, 0),
+        ("evs_encode_128k_fb", "br=128;bw=nb-fb;dtx=0", 48, 100, 0),
+        (
+            "evs_encode_amr_wb_io_12k65",
+            "evs-mode-switch=1;mode-set=2;bw=nb-wb;dtx=0",
+            16,
+            100,
+            0,
+        ),
+        ("evs_encode_5k9_sc_vbr", "br=5.9;bw=nb-wb;dtx=0", 16, 100, 0),
+        // DTX on silence: after the hangover, SID updates and NO_DATA
+        (
+            "evs_encode_13k2_wb_dtx_silence",
+            "br=13.2;bw=nb-wb",
+            16,
+            0,
+            100,
+        ),
+    ];
+    for &(name, fmtp, khz, speech, silence) in cases {
+        let mut encoder = EvsRtpEncoder::negotiated(&EvsParams::parse(fmtp).expect("fmtp"), 20)
+            .expect("EVS encoder");
+        let samples = encoder.frame_samples();
+        // silence-only runs warm up on speech so the DTX has a hangover to leave
+        let warm = signal(khz, 50, 0);
+        let pcm = signal(khz, speech, silence);
+        let mut out = vec![0u8; 4096];
+        for frame in warm.chunks_exact(samples) {
+            encoder.encode(frame, &mut out).expect("warm-up");
+        }
+        let frames = pcm.len() / samples;
+        let mut group = criterion.benchmark_group("evs_encode");
+        group.throughput(Throughput::Elements(frames as u64));
+        group.bench_function(name, |bencher| {
+            bencher.iter(|| {
+                for frame in pcm.chunks_exact(samples) {
+                    black_box(
+                        encoder
+                            .encode(black_box(frame), black_box(&mut out))
+                            .expect("encode"),
+                    );
+                }
+            });
+        });
+        group.finish();
+    }
+
+    // the packetizer alone, over frames of each shape: compact, header-full, and an IO SID
+    use siphon_rtp_codec::evs::frame::PrimaryRate;
+    use siphon_rtp_codec::evs::rtp::pack::{write_payload, FrameToWrite, PayloadStyle};
+    use siphon_rtp_codec::evs::rtp::FrameType;
+    let bits = [0x5Au8; 321];
+    let frames: Vec<(FrameType, PayloadStyle)> = vec![
+        (FrameType::Primary(PrimaryRate::Rate13200), compact_style()),
+        (
+            FrameType::Primary(PrimaryRate::Rate13200),
+            header_full_style(),
+        ),
+        (FrameType::Primary(PrimaryRate::Rate128000), compact_style()),
+        (FrameType::PrimarySid, compact_style()),
+        (FrameType::AmrWbIoSid, compact_style()),
+    ];
+    let mut out = vec![0u8; 4096];
+    let mut group = criterion.benchmark_group("evs_encode");
+    group.throughput(Throughput::Elements(frames.len() as u64));
+    group.bench_function("evs_encode_packetize", |bencher| {
+        bencher.iter(|| {
+            for (frame_type, style) in &frames {
+                let frame = [FrameToWrite {
+                    frame_type: *frame_type,
+                    bits: &bits,
+                }];
+                black_box(
+                    write_payload(black_box(&frame), *style, black_box(&mut out)).expect("write"),
+                );
+            }
+        });
+    });
+    group.finish();
+}
+
+#[cfg(feature = "evs")]
+fn compact_style() -> siphon_rtp_codec::evs::rtp::pack::PayloadStyle {
+    siphon_rtp_codec::evs::rtp::pack::PayloadStyle {
+        header_full_only: false,
+        cmr_octet: None,
+        compact_io_cmr: siphon_rtp_codec::evs::rtp::pack::COMPACT_IO_NO_REQUEST,
+    }
+}
+
+#[cfg(feature = "evs")]
+fn header_full_style() -> siphon_rtp_codec::evs::rtp::pack::PayloadStyle {
+    siphon_rtp_codec::evs::rtp::pack::PayloadStyle {
+        header_full_only: true,
+        ..compact_style()
+    }
+}
+
+#[cfg(not(feature = "evs"))]
+fn bench_evs_encode(_criterion: &mut Criterion) {}
+
 criterion_group! {
     name = benches;
     config = Criterion::default().sample_size(10);
-    targets = bench_evs_decode, bench_evs_rtp
+    targets = bench_evs_decode, bench_evs_rtp, bench_evs_encode
 }
 criterion_main!(benches);

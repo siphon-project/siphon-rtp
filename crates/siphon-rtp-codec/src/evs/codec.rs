@@ -1,9 +1,6 @@
-//! One negotiated EVS stream as the engine's [`Decoder`]: an RTP payload in, PCM out.
-//!
-//! **Decode only.** There is no EVS encoder, so [`crate::factory::encoder_for`] refuses EVS and the
-//! engine never offers it as a transcode target. A leg that carries EVS can still be relayed
-//! (nothing here runs), recorded, streamed to a WebSocket, forked and intercepted, all of which
-//! need the audio and no encoder.
+//! One negotiated EVS stream as the engine's [`Decoder`]: an RTP payload in, PCM out. The other
+//! direction is [`EvsRtpEncoder`] (in [`encoder`]), built directly: [`crate::factory::encoder_for`]
+//! does not offer EVS yet.
 //!
 //! # What a received frame becomes
 //!
@@ -25,6 +22,10 @@ use super::error::EvsError;
 use super::rtp::{Cmr, FrameType, Packet};
 use crate::evs_fmtp::EvsParams;
 use crate::{CodecError, CodecParams, Decoder};
+
+pub use encoder::EvsRtpEncoder;
+
+pub mod encoder;
 
 /// Samples of one 20 ms EVS frame at 8, 16, 32 and 48 kHz are 160, 320, 640 and 960.
 const FRAME_MS: u8 = 20;
@@ -71,8 +72,8 @@ impl EvsRtpDecoder {
         })
     }
 
-    /// The codec mode request in the last payload decoded, `None` if it had none. Nothing acts on
-    /// it yet: it is addressed to an encoder, and EVS has none.
+    /// The codec mode request in the last payload decoded, `None` if it had none. It is addressed
+    /// to the encoder of the stream sent back ([`EvsRtpEncoder::request_cmr`]).
     #[must_use]
     pub fn last_cmr(&self) -> Option<Cmr> {
         self.last_cmr
@@ -112,6 +113,16 @@ impl Decoder for EvsRtpDecoder {
     /// follow the bandwidth the decoder is run at.
     fn rtp_clock_rate_hz(&self) -> u32 {
         crate::factory::EVS_CLOCK_RATE_HZ
+    }
+
+    /// The header-full CMR octet (`H` bit included) of the last payload decoded, for the opposite
+    /// direction's [`crate::Encoder::request_mode`]; `None` when it had no CMR, "no request", or the
+    /// compact format's 3-bit field, which is not interpreted ([`Cmr::AmrWbIoCompact`]).
+    fn last_mode_request(&self) -> Option<u8> {
+        match self.last_cmr? {
+            Cmr::NoRequest | Cmr::AmrWbIoCompact(_) | Cmr::Unassigned(_) => None,
+            request => request.to_octet(),
+        }
     }
 
     /// Decode one EVS RTP payload in either format, every frame it carries.

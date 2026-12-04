@@ -278,7 +278,7 @@ pub fn pre_proc(st: &mut EncoderState, frame: &mut PreProcFrame) -> Result<(), C
     }
 
     let input_frame = st.input_frame;
-    let mut w = Box::new(Work::new(input_frame));
+    let mut w = Work::new(input_frame);
     let length = usize::try_from(input_frame)
         .ok()
         .filter(|&length| length <= L_FRAME48K as usize && st.input + length <= st.input_buff.len())

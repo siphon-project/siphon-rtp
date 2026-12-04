@@ -90,6 +90,18 @@ pub fn bw_detect(
         st.input_bwidth = st.max_bwidth;
     }
 
+    // Deviation from the reference encoder, which applies only the ceiling above and has no
+    // lowest bandwidth: never code below the negotiated floor. `bw` / `bw-recv` of the peer's
+    // `a=fmtp` is a range (TS 26.445 Annex A.3, the IANA audio/EVS registration: "bw=nb-wb"
+    // lists the bandwidths the receiver accepts), so a stream whose range excludes narrowband
+    // must not be sent as narrowband even when the detector sees narrowband input, as with 8 kHz
+    // content transcoded from G.711. `min_bwidth` is NB (0) unless the stream sets it, which
+    // leaves every reference behaviour untouched. The floor never exceeds `max_bwidth` (the
+    // caller validates `bw` as a range).
+    if sub(st.input_bwidth, st.min_bwidth) < 0 {
+        st.input_bwidth = st.min_bwidth;
+    }
+
     // Set and limit the encoded bandwidth
     if sub(st.codec_mode, MODE1) == 0 {
         st.bwidth = st.input_bwidth;
