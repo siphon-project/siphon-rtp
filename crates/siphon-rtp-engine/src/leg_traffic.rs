@@ -22,6 +22,7 @@ pub struct LegTraffic {
     packets_out: AtomicU64,
     bytes_out: AtomicU64,
     packets_dropped: AtomicU64,
+    accepted: AtomicBool,
     announced: AtomicBool,
 }
 
@@ -43,6 +44,15 @@ impl LegTraffic {
         self.packets_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A datagram counted by [`Self::count_in`] cleared the actor's gates. The actor marks it only
+    /// after its verdict, so a datagram still being processed (or about to be dropped for failing
+    /// SRTP authentication) never reads as started media.
+    pub fn count_accepted(&self) {
+        if !self.accepted.load(Ordering::Relaxed) {
+            self.accepted.store(true, Ordering::Release);
+        }
+    }
+
     /// The counters, in the shape of an endpoint's.
     #[must_use]
     pub fn snapshot(&self) -> EndpointStats {
@@ -56,12 +66,12 @@ impl LegTraffic {
         }
     }
 
-    /// Whether a datagram has cleared the actor's gates: the leg's media has started. Read before
-    /// `packets_in`, so a drop is never counted ahead of the packet it dropped.
+    /// Whether a datagram has cleared the actor's gates: the leg's media has started. This is the
+    /// actor's own verdict ([`Self::count_accepted`]), not inferred from `packets_in` and
+    /// `packets_dropped`, which the actor updates on either side of processing a datagram.
     #[must_use]
     pub fn started(&self) -> bool {
-        let dropped = self.packets_dropped.load(Ordering::Relaxed);
-        self.packets_in.load(Ordering::Relaxed) > dropped
+        self.accepted.load(Ordering::Acquire)
     }
 
     /// Claim the one `media_started` of this leg: `true` for the first caller only.
@@ -107,8 +117,21 @@ mod tests {
             "the only packet was dropped, so nothing was accepted"
         );
         traffic.count_in(10);
+        traffic.count_accepted();
         assert!(traffic.started());
         assert_eq!(traffic.snapshot().packets_dropped, 1);
+    }
+
+    #[test]
+    fn a_packet_still_in_the_actor_has_not_started_media() {
+        // The actor counts a datagram in before it runs the gates and SRTP, and only then knows
+        // whether it is dropped. A poll in between must not take an unauthenticated first packet
+        // for started media: that would spend the one announcement on nothing.
+        let traffic = LegTraffic::default();
+        traffic.count_in(10);
+        assert!(!traffic.started(), "no verdict on the packet yet");
+        traffic.count_accepted();
+        assert!(traffic.started());
     }
 
     #[test]

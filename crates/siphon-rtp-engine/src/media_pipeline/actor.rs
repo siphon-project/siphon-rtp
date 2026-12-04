@@ -75,8 +75,12 @@ pub(super) async fn run_media_call<D>(
                             traffic.count_in(packet.data.len());
                         }
                         let ingress = call.process(&packet, &mut outbound, &mut emitted);
-                        if let (Some((_, traffic)), true) = (counted, ingress.is_dropped()) {
-                            traffic.count_dropped();
+                        if let Some((_, traffic)) = counted {
+                            if ingress.is_dropped() {
+                                traffic.count_dropped();
+                            } else {
+                                traffic.count_accepted();
+                            }
                         }
                         ingress.record(&datapath, packet.endpoint);
                         send_counted(&datapath, &mut outbound, borrowed.as_ref()).await;

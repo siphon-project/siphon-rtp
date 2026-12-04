@@ -33,6 +33,7 @@ fn counting(criterion: &mut Criterion) {
         bencher.iter(|| {
             let traffic = black_box(&traffic);
             traffic.count_in(black_box(182));
+            traffic.count_accepted();
             traffic.count_out(black_box(182));
         });
     });
