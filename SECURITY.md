@@ -40,5 +40,5 @@ Every tagged release ships an SBOM (SPDX 2.3 + CycloneDX 1.4), and dependency
 advisories are audited daily, and before every release, with `cargo-deny`. The engine takes **zero C
 library dependencies** (a CI-enforced hard rule), which keeps the attack surface to
 Rust and the audited crate graph. See
-[Supply chain & SBOM](https://rtp.siphon-sip.org/supply-chain/) for how to consume
+[Supply chain & SBOM](https://siphon-rtp.org/supply-chain/) for how to consume
 the SBOM and reproduce the audit.

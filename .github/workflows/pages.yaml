@@ -2,7 +2,7 @@ name: docs
 
 # Builds the mkdocs-material site from docs/ and publishes it to GitHub Pages.
 # On pull requests it only builds (with --strict, so broken links/nav fail the
-# check); on push to main it builds and deploys to rtp.siphon-sip.org.
+# check); on push to main it builds and deploys to siphon-rtp.org.
 
 on:
   push:
@@ -37,7 +37,7 @@ jobs:
       - name: Build site (strict)
         run: mkdocs build --strict
       - name: Pin the custom domain
-        run: echo "rtp.siphon-sip.org" > site/CNAME
+        run: echo "siphon-rtp.org" > site/CNAME
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site
