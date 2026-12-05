@@ -124,11 +124,43 @@ impl TransportProtocol {
     }
 }
 
+/// Whether an allocation was bound to one call at Allocate (see [`crate::CallBinding`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AllocationBinding {
+    /// The credential named no live call: node-wide own-media (and cluster) reach, the compatibility
+    /// path.
+    Node,
+    /// The credential's id named a live call: that call's endpoints only.
+    Call,
+}
+
+impl AllocationBinding {
+    /// Both bindings, in the order [`TurnMetricsSnapshot`] reports them.
+    pub const ALL: [AllocationBinding; 2] = [AllocationBinding::Call, AllocationBinding::Node];
+
+    /// The metric label value.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            AllocationBinding::Call => "call",
+            AllocationBinding::Node => "node",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            AllocationBinding::Call => 0,
+            AllocationBinding::Node => 1,
+        }
+    }
+}
+
 /// The live counters. Shared by `Arc` between the allocation actor (the only writer) and whoever
 /// renders them.
 #[derive(Debug, Default)]
 pub struct TurnMetrics {
     allocations: [AtomicU64; 3],
+    allocations_total: [AtomicU64; 2],
     relayed_bytes: [AtomicU64; 2],
     refused: [AtomicU64; 6],
     cluster_relayed_packets: [AtomicU64; 2],
@@ -138,6 +170,11 @@ impl TurnMetrics {
     /// An allocation was created over `transport`.
     pub(crate) fn allocation_opened(&self, transport: TransportProtocol) {
         self.allocations[transport.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// An allocation was created with `binding` (a cumulative count, never decremented).
+    pub(crate) fn allocation_bound(&self, binding: AllocationBinding) {
+        self.allocations_total[binding.index()].fetch_add(1, Ordering::Relaxed);
     }
 
     /// An allocation over `transport` ended (deleted, refreshed to zero, or expired).
@@ -184,6 +221,10 @@ impl TurnMetrics {
                 read(&self.allocations[1]),
                 read(&self.allocations[2]),
             ],
+            allocations_total: [
+                read(&self.allocations_total[0]),
+                read(&self.allocations_total[1]),
+            ],
             relayed_bytes: [read(&self.relayed_bytes[0]), read(&self.relayed_bytes[1])],
             refused: [
                 read(&self.refused[0]),
@@ -205,6 +246,7 @@ impl TurnMetrics {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TurnMetricsSnapshot {
     allocations: [u64; 3],
+    allocations_total: [u64; 2],
     relayed_bytes: [u64; 2],
     refused: [u64; 6],
     cluster_relayed_packets: [u64; 2],
@@ -215,6 +257,12 @@ impl TurnMetricsSnapshot {
     #[must_use]
     pub fn allocations(&self, transport: TransportProtocol) -> u64 {
         self.allocations[transport.index()]
+    }
+
+    /// Allocations created since start with `binding`: bound to a call, or node-wide.
+    #[must_use]
+    pub fn allocations_total(&self, binding: AllocationBinding) -> u64 {
+        self.allocations_total[binding.index()]
     }
 
     /// Payload bytes relayed in `direction` since start.
@@ -274,6 +322,23 @@ mod tests {
         assert_eq!(snapshot.refused(RefusalReason::PeerDenied), 2);
         assert_eq!(snapshot.refused(RefusalReason::Unauthorized), 0);
         assert_eq!(snapshot.refused(RefusalReason::StaleNonce), 0);
+    }
+
+    #[test]
+    fn allocations_count_by_binding_and_never_go_down() {
+        let metrics = TurnMetrics::default();
+        metrics.allocation_bound(AllocationBinding::Call);
+        metrics.allocation_bound(AllocationBinding::Call);
+        metrics.allocation_bound(AllocationBinding::Node);
+        metrics.allocation_closed(TransportProtocol::Udp);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.allocations_total(AllocationBinding::Call), 2);
+        assert_eq!(snapshot.allocations_total(AllocationBinding::Node), 1);
+        let labels: Vec<_> = AllocationBinding::ALL.iter().map(|b| b.label()).collect();
+        assert_eq!(labels, ["call", "node"]);
+        for (position, binding) in AllocationBinding::ALL.iter().enumerate() {
+            assert_eq!(binding.index(), position);
+        }
     }
 
     #[test]

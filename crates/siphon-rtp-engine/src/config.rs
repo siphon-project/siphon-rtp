@@ -287,6 +287,8 @@ pub struct FileConfig {
     pub turn_max_lifetime: Option<u32>,
     /// Most bytes one TURN allocation may relay (`--turn-max-bytes-per-allocation`).
     pub turn_max_bytes_per_allocation: Option<u64>,
+    /// How long a retired TURN tag stays taken (`--turn-tag-retention`).
+    pub turn_tag_retention: Option<crate::turn_server::TurnTagRetention>,
     /// Bound on a WebSocket dial (connect, TLS and upgrade), milliseconds
     /// (`--ws-connect-timeout-ms`).
     pub ws_connect_timeout_ms: Option<u64>,

@@ -6,7 +6,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use crate::{PeerIpPolicy, PeerMode, TurnConfig};
+use crate::{CallBinding, PeerIpPolicy, PeerMode, TurnConfig};
 
 /// How the peer policy treats one peer IP (see [`TurnConfig::peer_access`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,10 +42,36 @@ impl TurnConfig {
     /// as loopback or private is [`PeerAccess::OwnEndpointsOnly`] when the host reports live media
     /// endpoints on it, and [`PeerAccess::Forbidden`] otherwise, as is anything the denylist denies
     /// for another reason (explicit entry, link-local, multicast, unspecified).
+    #[cfg(test)]
     pub(crate) fn peer_access(&self, ip: IpAddr) -> PeerAccess {
+        self.peer_access_bound(ip, None)
+    }
+
+    /// [`peer_access`](Self::peer_access) for an allocation that may be bound to a call.
+    ///
+    /// A bound allocation (RFC 8656 §21, [`CallBinding`]) is judged by that call's endpoints alone:
+    /// [`PeerAccess::OwnEndpointsOnly`] when the call has a live endpoint on `ip`, otherwise
+    /// [`PeerAccess::Forbidden`], in either [`PeerMode`]. Neither the denylist, the node's other
+    /// endpoints nor a cluster entry widens it, and an ended call hosts nothing.
+    pub(crate) fn peer_access_bound(
+        &self,
+        ip: IpAddr,
+        binding: Option<&CallBinding>,
+    ) -> PeerAccess {
         // One spelling per peer: an IPv4-mapped IPv6 address is the IPv4 address it wraps
         // (RFC 8656 §21).
         let ip = ip.to_canonical();
+        if let Some(binding) = binding {
+            let hosted = self
+                .own_media_endpoints
+                .as_ref()
+                .is_some_and(|own| binding.hosts_media_on(own.as_ref(), ip));
+            return if hosted {
+                PeerAccess::OwnEndpointsOnly
+            } else {
+                PeerAccess::Forbidden
+            };
+        }
         let hosted = || {
             self.own_media_endpoints
                 .as_ref()
@@ -91,9 +117,35 @@ impl TurnConfig {
         self.relay_peer_route(peer).is_some()
     }
 
+    /// [`relay_peer_permitted`](Self::relay_peer_permitted) for an allocation bound to the call
+    /// `binding` names: whether `peer` is a live media endpoint of that call right now.
+    #[must_use]
+    pub fn relay_peer_permitted_bound(&self, binding: &CallBinding, peer: SocketAddr) -> bool {
+        self.relay_peer_route_bound(peer, Some(binding)).is_some()
+    }
+
     /// Which rule lets a relayed packet to or from `peer` pass, `None` when none does.
     pub(crate) fn relay_peer_route(&self, peer: SocketAddr) -> Option<RelayPeer> {
+        self.relay_peer_route_bound(peer, None)
+    }
+
+    /// [`relay_peer_route`](Self::relay_peer_route) for an allocation that may be bound to a call
+    /// (RFC 8656 §21): a bound allocation passes a packet only to or from a live endpoint of its
+    /// call, in either [`PeerMode`], never through the denylist, a cluster entry or another call's
+    /// endpoint. Checked on every packet, both directions, and allocation-free.
+    pub(crate) fn relay_peer_route_bound(
+        &self,
+        peer: SocketAddr,
+        binding: Option<&CallBinding>,
+    ) -> Option<RelayPeer> {
         let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
+        if let Some(binding) = binding {
+            let live = self
+                .own_media_endpoints
+                .as_ref()
+                .is_some_and(|own| binding.is_live_endpoint(own.as_ref(), peer));
+            return live.then_some(RelayPeer::OwnMedia);
+        }
         let live = || {
             self.own_media_endpoints
                 .as_ref()
@@ -170,6 +222,122 @@ mod tests {
 
     fn endpoint(text: &str) -> SocketAddr {
         text.parse().expect("endpoint")
+    }
+
+    /// A host that also names a call: `call-a` (generation 3) owns `192.0.2.10:30000`.
+    struct CallHost;
+
+    impl OwnMediaEndpoints for CallHost {
+        fn hosts_media_on(&self, ip: IpAddr) -> bool {
+            ip == ip_of("192.0.2.10") || ip == ip_of("127.0.0.1")
+        }
+        fn is_live_media_endpoint(&self, endpoint: SocketAddr) -> bool {
+            endpoint == "192.0.2.10:30000".parse::<SocketAddr>().expect("endpoint")
+                || endpoint == "127.0.0.1:30002".parse::<SocketAddr>().expect("endpoint")
+        }
+        fn call_binding(&self, tag: &str) -> Option<u64> {
+            (tag == "call-a").then_some(3)
+        }
+        fn call_hosts_media_on(&self, tag: &str, generation: u64, ip: IpAddr) -> bool {
+            tag == "call-a" && generation == 3 && ip == ip_of("192.0.2.10")
+        }
+        fn is_call_media_endpoint(&self, tag: &str, generation: u64, endpoint: SocketAddr) -> bool {
+            tag == "call-a"
+                && generation == 3
+                && endpoint == "192.0.2.10:30000".parse::<SocketAddr>().expect("endpoint")
+        }
+    }
+
+    fn ip_of(text: &str) -> IpAddr {
+        text.parse().expect("ip")
+    }
+
+    fn call_config(mode: PeerMode) -> TurnConfig {
+        let mut config = TurnConfig::new("realm", b"secret".to_vec());
+        config.peer_mode = mode;
+        config.own_media_endpoints = Some(Arc::new(CallHost));
+        config.cluster_peers = vec![ClusterPeerSpec::parse("198.51.100.0/24:20000-20999")
+            .expect("entry")
+            .resolve(None)
+            .expect("ports")];
+        config
+    }
+
+    #[test]
+    fn a_bound_allocation_is_judged_by_its_calls_endpoints_in_both_modes() {
+        let binding = crate::CallBinding::pinned_to("call-a", 3);
+        for mode in [PeerMode::OwnMedia, PeerMode::Denylist] {
+            let config = call_config(mode);
+            assert_eq!(
+                config.peer_access_bound(ip("192.0.2.10"), Some(&binding)),
+                PeerAccess::OwnEndpointsOnly
+            );
+            // The node hosts media on 127.0.0.1 too, but not this call's.
+            for other in ["127.0.0.1", "198.51.100.7", "203.0.113.9", "198.51.100.99"] {
+                assert_eq!(
+                    config.peer_access_bound(ip(other), Some(&binding)),
+                    PeerAccess::Forbidden,
+                    "{mode:?} {other}"
+                );
+            }
+            assert_eq!(
+                config.relay_peer_route_bound(endpoint("192.0.2.10:30000"), Some(&binding)),
+                Some(RelayPeer::OwnMedia)
+            );
+            for other in [
+                "192.0.2.10:30001",
+                "127.0.0.1:30002",
+                "198.51.100.7:20500",
+                "203.0.113.9:40000",
+            ] {
+                assert_eq!(
+                    config.relay_peer_route_bound(endpoint(other), Some(&binding)),
+                    None,
+                    "{mode:?} {other}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_binding_of_another_generation_or_tag_reaches_nothing() {
+        let config = call_config(PeerMode::OwnMedia);
+        for binding in [
+            crate::CallBinding::pinned_to("call-a", 2),
+            crate::CallBinding::pinned_to("call-b", 3),
+        ] {
+            assert_eq!(
+                config.peer_access_bound(ip("192.0.2.10"), Some(&binding)),
+                PeerAccess::Forbidden
+            );
+            assert!(!config.relay_peer_permitted_bound(&binding, endpoint("192.0.2.10:30000")));
+        }
+    }
+
+    #[test]
+    fn an_unbound_allocation_keeps_the_node_wide_view_beside_a_bound_one() {
+        let config = call_config(PeerMode::OwnMedia);
+        assert_eq!(
+            config.peer_access_bound(ip("127.0.0.1"), None),
+            PeerAccess::OwnEndpointsOnly
+        );
+        assert_eq!(
+            config.peer_access_bound(ip("198.51.100.7"), None),
+            PeerAccess::OwnEndpointsOnly,
+            "the cluster entry is node-wide only"
+        );
+        assert!(config.relay_peer_permitted(endpoint("127.0.0.1:30002")));
+    }
+
+    #[test]
+    fn a_bound_allocation_without_a_host_view_fails_closed() {
+        let binding = crate::CallBinding::pinned_to("call-a", 3);
+        let config = TurnConfig::new("realm", b"secret".to_vec());
+        assert_eq!(
+            config.peer_access_bound(ip("203.0.113.9"), Some(&binding)),
+            PeerAccess::Forbidden
+        );
+        assert!(!config.relay_peer_permitted_bound(&binding, endpoint("203.0.113.9:40000")));
     }
 
     #[test]
