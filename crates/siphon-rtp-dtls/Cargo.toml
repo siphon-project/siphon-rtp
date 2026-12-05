@@ -20,7 +20,7 @@ categories = ["network-programming", "cryptography"]
 # task, so the engine drives it and the handshake's lifetime is ours to control. Pinned exactly —
 # the 0.20/0.21 line moves fast. 0.21.1 carries the RFC 6347 §4.2.4 last-flight retransmission fix
 # (webrtc-rs/rtc#243).
-rtc-dtls = { version = "=0.21.1", default-features = false, features = ["crypto-ring"] }
+rtc-dtls = { version = "=0.21.2", default-features = false, features = ["crypto-ring"] }
 # `TransportProtocol` for the endpoint constructor, and the `Marshal`/`Unmarshal` traits the DCEP messages
 # implement. Its features are empty markers.
 rtc-shared = { version = "=0.21.2", default-features = false, features = ["marshal"] }
