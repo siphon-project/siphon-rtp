@@ -28,10 +28,11 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use aes::Aes128;
+use aes::cipher::generic_array::GenericArray;
+use aes_gcm::aead::array::Array;
 use aes_gcm::aead::consts::{U12, U16};
-use aes_gcm::aead::generic_array::GenericArray;
-use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::aead::{AeadInOut, KeyInit};
+use aes_gcm::aes::Aes128;
 use aes_gcm::AesGcm;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
@@ -408,7 +409,7 @@ impl FloorMasterKey {
         use hmac::{Hmac, Mac};
         // RFC 2104 zero-pads a key shorter than the block: the 64-octet key below is the same HMAC key
         // as the 16 octets, and the fixed-size constructor cannot fail.
-        let mut block = GenericArray::<u8, aes_gcm::aead::consts::U64>::default();
+        let mut block = GenericArray::<u8, aes::cipher::consts::U64>::default();
         block[..MASTER_KEY_LEN].copy_from_slice(&self.master_key);
         let mut mac = <Hmac<sha1::Sha1> as Mac>::new(&block);
         block.zeroize();
@@ -436,7 +437,7 @@ pub const ORIGIN_SECRET_LEN: usize = 32;
 #[must_use]
 pub fn origin_tag(secret: &[u8; ORIGIN_SECRET_LEN], message: &[u8]) -> [u8; ORIGIN_TAG_LEN] {
     use hmac::{Hmac, Mac};
-    let mut block = GenericArray::<u8, aes_gcm::aead::consts::U64>::default();
+    let mut block = GenericArray::<u8, aes::cipher::consts::U64>::default();
     block[..ORIGIN_SECRET_LEN].copy_from_slice(secret);
     let mut mac = <Hmac<sha1::Sha1> as Mac>::new(&block);
     block.zeroize();
@@ -449,7 +450,7 @@ pub fn origin_tag(secret: &[u8; ORIGIN_SECRET_LEN], message: &[u8]) -> [u8; ORIG
 #[must_use]
 pub fn origin_tag_verifies(secret: &[u8; ORIGIN_SECRET_LEN], message: &[u8], tag: &[u8]) -> bool {
     use hmac::{Hmac, Mac};
-    let mut block = GenericArray::<u8, aes_gcm::aead::consts::U64>::default();
+    let mut block = GenericArray::<u8, aes::cipher::consts::U64>::default();
     block[..ORIGIN_SECRET_LEN].copy_from_slice(secret);
     let mut mac = <Hmac<sha1::Sha1> as Mac>::new(&block);
     block.zeroize();
@@ -510,7 +511,7 @@ impl Drop for GcmSession {
 impl GcmSession {
     fn from_session_keys(key: &[u8; 16], salt: &[u8; SESSION_SALT_LEN]) -> Self {
         Self {
-            cipher: Aes128Gcm::new(GenericArray::from_slice(key)),
+            cipher: Aes128Gcm::new(key.into()),
             salt: *salt,
         }
     }
@@ -561,7 +562,7 @@ impl GcmSession {
     ) -> Result<(), SrtpError> {
         let ssrc = u32::from_be_bytes([rtcp[4], rtcp[5], rtcp[6], rtcp[7]]);
         let mut iv = self.iv(ssrc, index);
-        let nonce = GenericArray::from_slice(&iv);
+        let nonce: &Array<u8, U12> = (&iv).into();
         let word = if encrypt { ENCRYPT_FLAG } else { 0 } | index;
         out.clear();
         out.extend_from_slice(rtcp);
@@ -570,14 +571,14 @@ impl GcmSession {
             aad[..CLEAR_HEADER_LEN].copy_from_slice(&rtcp[..CLEAR_HEADER_LEN]);
             aad[CLEAR_HEADER_LEN..].copy_from_slice(&word.to_be_bytes());
             self.cipher
-                .encrypt_in_place_detached(nonce, &aad, &mut out[CLEAR_HEADER_LEN..])
+                .encrypt_inout_detached(nonce, &aad, (&mut out[CLEAR_HEADER_LEN..]).into())
                 .map_err(|_| SrtpError::AuthFailed)
         } else {
             // §9.3: everything, then the ESRTCP word, is AAD; there is no plaintext.
             out.extend_from_slice(&word.to_be_bytes());
             let tag = self
                 .cipher
-                .encrypt_in_place_detached(nonce, out, &mut [])
+                .encrypt_inout_detached(nonce, out, (&mut [][..]).into())
                 .map_err(|_| SrtpError::AuthFailed);
             out.truncate(out.len() - ESRTCP_LEN);
             tag
@@ -613,10 +614,11 @@ impl GcmSession {
             return Err(SrtpError::Replayed);
         }
         let tag_at = word_at - GCM_TAG_LEN;
-        let tag = GenericArray::from_slice(&body[tag_at..word_at]);
+        let mut tag = Array::<u8, U16>::default();
+        tag.copy_from_slice(&body[tag_at..word_at]);
         let ssrc = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
         let mut iv = self.iv(ssrc, index);
-        let nonce = GenericArray::from_slice(&iv);
+        let nonce: &Array<u8, U12> = (&iv).into();
 
         out.clear();
         out.extend_from_slice(&body[..tag_at]);
@@ -624,13 +626,17 @@ impl GcmSession {
             let mut aad = [0u8; CLEAR_HEADER_LEN + ESRTCP_LEN];
             aad[..CLEAR_HEADER_LEN].copy_from_slice(&body[..CLEAR_HEADER_LEN]);
             aad[CLEAR_HEADER_LEN..].copy_from_slice(&word.to_be_bytes());
-            self.cipher
-                .decrypt_in_place_detached(nonce, &aad, &mut out[CLEAR_HEADER_LEN..], tag)
+            self.cipher.decrypt_inout_detached(
+                nonce,
+                &aad,
+                (&mut out[CLEAR_HEADER_LEN..]).into(),
+                &tag,
+            )
         } else {
             out.extend_from_slice(&word.to_be_bytes());
             let result = self
                 .cipher
-                .decrypt_in_place_detached(nonce, out, &mut [], tag);
+                .decrypt_inout_detached(nonce, out, (&mut [][..]).into(), &tag);
             out.truncate(out.len() - ESRTCP_LEN);
             result
         };
