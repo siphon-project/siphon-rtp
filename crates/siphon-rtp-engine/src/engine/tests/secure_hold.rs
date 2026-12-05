@@ -50,6 +50,49 @@ pub(super) struct Heard {
     pub(super) rtcp: Vec<Vec<u8>>,
     /// Datagrams that failed to authenticate or decrypt under the phone's own context.
     pub(super) rejected: usize,
+    /// Why and from where each of those was refused, in arrival order.
+    pub(super) rejections: Vec<Rejection>,
+}
+
+/// One datagram a phone could not decrypt under its own context.
+#[derive(Clone, Debug)]
+pub(super) struct Rejection {
+    pub(super) arrived: std::time::Instant,
+    pub(super) source: SocketAddr,
+    pub(super) rtcp: bool,
+    pub(super) length: usize,
+    /// The RTP SSRC and sequence number, or the RTCP sender SSRC and (HMAC-SHA1-80 suites) the
+    /// SRTCP index; read from the sealed bytes, which the header leaves in the clear.
+    pub(super) ssrc: u32,
+    pub(super) sequence_or_index: u32,
+    pub(super) error: String,
+}
+
+impl Rejection {
+    /// The datagram's origin, kind, stream position and why it was refused.
+    pub(super) fn describe(&self) -> String {
+        format!(
+            "{} from {} ssrc {:#010x} {} {} len {} error: {}",
+            if self.rtcp { "rtcp" } else { "rtp" },
+            self.source,
+            self.ssrc,
+            if self.rtcp { "index" } else { "seq" },
+            self.sequence_or_index,
+            self.length,
+            self.error
+        )
+    }
+}
+
+impl Heard {
+    /// One line per rejected datagram, for an assertion message.
+    pub(super) fn describe_rejections(&self) -> String {
+        self.rejections
+            .iter()
+            .map(Rejection::describe)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
 }
 
 impl Heard {
@@ -57,6 +100,7 @@ impl Heard {
         self.media.extend(other.media);
         self.rtcp.extend(other.rtcp);
         self.rejected += other.rejected;
+        self.rejections.extend(other.rejections);
     }
 }
 
@@ -134,7 +178,7 @@ impl Phone {
         let mut heard = Heard::default();
         let mut buffer = [0u8; 2048];
         let deadline = tokio::time::Instant::now() + window;
-        while let Ok(Ok((len, _))) =
+        while let Ok(Ok((len, source))) =
             tokio::time::timeout_at(deadline, self.socket.recv_from(&mut buffer)).await
         {
             let datagram = &buffer[..len];
@@ -146,8 +190,31 @@ impl Phone {
             let plain = match self.leg.as_mut() {
                 Some(leg) => {
                     let mut plain = Vec::new();
-                    if leg.unprotect(datagram, &mut plain).is_err() {
+                    if let Err(error) = leg.unprotect(datagram, &mut plain) {
                         heard.rejected += 1;
+                        let word = |at: usize| {
+                            datagram.get(at..at + 4).map_or(0, |bytes| {
+                                u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+                            })
+                        };
+                        let (ssrc, sequence_or_index) = if rtcp {
+                            let index = len.checked_sub(14).map_or(0, |at| word(at) & 0x7fff_ffff);
+                            (word(4), index)
+                        } else {
+                            (
+                                word(8),
+                                u32::from(u16::from_be_bytes([datagram[2], datagram[3]])),
+                            )
+                        };
+                        heard.rejections.push(Rejection {
+                            arrived: std::time::Instant::now(),
+                            source,
+                            rtcp,
+                            length: len,
+                            ssrc,
+                            sequence_or_index,
+                            error: error.to_string(),
+                        });
                         continue;
                     }
                     plain
@@ -261,7 +328,12 @@ impl Rig {
 /// `heard` is one unbroken stream of `ssrc`: the sequence number rises by one on every packet, the
 /// timestamp moves forward by whole 20 ms frames, and nothing failed to decrypt.
 pub(super) fn assert_one_stream(heard: &Heard, ssrc: u32, who: &str) {
-    assert_eq!(heard.rejected, 0, "{who}: every datagram decrypts");
+    assert_eq!(
+        heard.rejected,
+        0,
+        "{who}: every datagram decrypts; refused:\n{}",
+        heard.describe_rejections()
+    );
     assert!(heard.media.len() >= 8, "{who}: heard media: {heard:?}");
     for pair in heard.media.windows(2) {
         assert_eq!(pair[1].ssrc, ssrc, "{who}: one SSRC throughout");
@@ -1988,5 +2060,72 @@ async fn a_held_reoffer_that_moves_the_peer_does_not_keep_the_old_latch() {
         heard.media.len() >= 8,
         "the moved peer is served: {} packets",
         heard.media.len()
+    );
+}
+
+#[tokio::test]
+async fn a_phone_records_what_it_refuses_with_its_origin_and_cause() {
+    // A datagram sealed under someone else's key, from a socket that is not the engine's leg (what a
+    // stray sender on a shared loopback address looks like), and a replay from the engine itself.
+    let engine = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("engine");
+    let stray = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("stray");
+    let socket = Arc::new(
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("phone"),
+    );
+    let phone_addr = socket.local_addr().expect("phone address");
+    let (key_phone, key_engine, key_other) = (sdes_key(), sdes_key(), sdes_key());
+    let mut phone = Phone::new(
+        socket,
+        engine.local_addr().expect("engine address"),
+        Some(SecureLeg::new(&key_phone.key, &key_engine.key)),
+        0x0B0B_0B0B,
+    );
+    let mut engine_leg = SecureLeg::new(&key_engine.key, &key_phone.key);
+    let mut other_leg = SecureLeg::new(&key_other.key, &key_other.key);
+    let mut sealed = Vec::new();
+    engine_leg
+        .protect(&g711_rtp(0, 7, 0x0C0C_0C0C, 0x11), &mut sealed)
+        .expect("engine seals");
+    engine.send_to(&sealed, phone_addr).await.expect("sent");
+    engine.send_to(&sealed, phone_addr).await.expect("replayed");
+    let mut foreign = Vec::new();
+    other_leg
+        .protect(&g711_rtp(0, 9, 0x0D0D_0D0D, 0x22), &mut foreign)
+        .expect("stray seals");
+    stray
+        .send_to(&foreign, phone_addr)
+        .await
+        .expect("stray sent");
+
+    let heard = phone.listen(Duration::from_millis(100)).await;
+    assert_eq!(
+        heard.media.len(),
+        1,
+        "the first datagram of the engine decrypts"
+    );
+    assert_eq!(heard.rejected, 2);
+    let [replay, stranger] = heard.rejections.as_slice() else {
+        panic!("two rejections: {:?}", heard.rejections);
+    };
+    assert_eq!(replay.source, engine.local_addr().expect("engine address"));
+    assert_eq!((replay.ssrc, replay.sequence_or_index), (0x0C0C_0C0C, 7));
+    assert!(!replay.rtcp);
+    assert_eq!(replay.error, "replayed packet");
+    assert_eq!(stranger.source, stray.local_addr().expect("stray address"));
+    assert_eq!(
+        (stranger.ssrc, stranger.sequence_or_index),
+        (0x0D0D_0D0D, 9)
+    );
+    assert_eq!(stranger.error, "authentication failed");
+    let described = heard.describe_rejections();
+    assert!(
+        described.contains("rtp from") && described.contains("seq 9"),
+        "{described}"
     );
 }
