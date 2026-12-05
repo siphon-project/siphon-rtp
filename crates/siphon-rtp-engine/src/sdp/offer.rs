@@ -111,6 +111,9 @@ pub struct WebrtcOffer<'a> {
     /// The `a=max-message-size` of the data channel section (RFC 8841 §6.1): the limit the seat's
     /// SCTP stack enforces. Read only when `data_channel` is set.
     pub max_message_size: usize,
+    /// The floor channel to negotiate in the data channel section: `a=dcmap` and `a=dcsa`
+    /// (RFC 8864 §5, [`super::data_channel_map::FloorChannelSdp`]). Only with `data_channel`.
+    pub floor_channel: Option<super::data_channel_map::FloorChannelSdp<'a>>,
     /// Offer an `m=video` section bundled with the audio (RFC 8843).
     pub video: Option<WebrtcVideoOffer<'a>>,
 }
@@ -212,6 +215,11 @@ pub fn webrtc_seat_offer(
             port = rtp.port(),
             max_message_size = webrtc.max_message_size,
         );
+        // RFC 8864 §5, §6.1: the floor channel is mapped in the offer; the answer repeats the
+        // mapping (§6.5) to accept it.
+        for line in webrtc.floor_channel.iter().flat_map(|floor| floor.lines()) {
+            let _ = write!(sdp, "{line}{CRLF}");
+        }
     }
     if let Some(video) = &webrtc.video {
         // RFC 8843 §7.2: on the audio's own port and connection, with the transport attributes
@@ -365,6 +373,7 @@ mod tests {
                 fingerprint: &fingerprint,
                 data_channel,
                 max_message_size: 65_536,
+                floor_channel: None,
                 video,
             },
         )
@@ -396,11 +405,77 @@ mod tests {
                 fingerprint: &fingerprint,
                 data_channel: true,
                 max_message_size: 8192,
+                floor_channel: None,
                 video: None,
             },
         );
         assert!(sdp.contains("a=max-message-size:8192\r\n"), "{sdp}");
         assert!(!sdp.contains("a=max-message-size:65536"), "{sdp}");
+    }
+
+    fn webrtc_offer_with_floor(
+        floor_channel: Option<crate::sdp::data_channel_map::FloorChannelSdp<'_>>,
+    ) -> String {
+        let address: SocketAddr = "127.0.0.1:30000".parse().expect("address");
+        let fingerprint = Fingerprint {
+            hash_function: "sha-256".to_string(),
+            bytes: (0u8..32).collect(),
+        };
+        webrtc_seat_offer(
+            address,
+            "203.0.113.7".parse().expect("ip"),
+            42,
+            &[CodecSpec::new(0, "PCMU", 8000, 1, 20)],
+            &[],
+            &WebrtcOffer {
+                ufrag: "ENGUF",
+                pwd: "engpassword01234567",
+                candidates: &[],
+                lite: true,
+                fingerprint: &fingerprint,
+                data_channel: true,
+                max_message_size: 65_536,
+                floor_channel,
+                video: None,
+            },
+        )
+    }
+
+    fn floor_map(label: &str, subprotocol: &str) -> crate::sdp::data_channel_map::DataChannelMap {
+        crate::sdp::data_channel_map::DataChannelMap {
+            stream_id: 1,
+            label: Some(label.to_string()),
+            subprotocol: Some(subprotocol.to_string()),
+            ordered: true,
+            partially_reliable: false,
+        }
+    }
+
+    #[test]
+    fn the_data_channel_section_maps_the_floor_channel_after_its_sctp_attributes() {
+        // RFC 8864 §5, §6.1: the engine offers actpass, so it is the DTLS server when the browser
+        // answers active, and takes the odd stream id.
+        let map = floor_map("mcptt-floor", "MCPTT");
+        let sdp = webrtc_offer_with_floor(Some(crate::sdp::data_channel_map::FloorChannelSdp {
+            map: &map,
+            fmtp: Some((
+                siphon_rtp_proto::ControlFormat::Mcptt,
+                "mc_queueing;mc_priority=8",
+            )),
+        }));
+        let section = sdp.split("m=application ").nth(1).expect("section");
+        let tail: Vec<&str> = section
+            .split("\r\n")
+            .filter(|line| !line.is_empty())
+            .collect();
+        assert_eq!(
+            tail[tail.len() - 3..],
+            [
+                "a=max-message-size:65536",
+                "a=dcmap:1 label=\"mcptt-floor\";subprotocol=\"MCPTT\";ordered=true",
+                "a=dcsa:1 fmtp:MCPTT mc_queueing;mc_priority=8",
+            ]
+        );
     }
 
     #[test]
@@ -475,6 +550,51 @@ mod tests {
         assert_eq!(
             (channel.audio_mid.as_str(), channel.mid.as_str()),
             ("0", "1")
+        );
+    }
+
+    #[test]
+    fn an_mcvideo_floor_channel_is_mapped_with_its_label_and_token() {
+        let map = floor_map("mcvideo-tx", "MCVideo");
+        let sdp = webrtc_offer_with_floor(Some(crate::sdp::data_channel_map::FloorChannelSdp {
+            map: &map,
+            fmtp: Some((siphon_rtp_proto::ControlFormat::Mcvideo, "mc_queueing")),
+        }));
+        assert!(
+            sdp.contains(
+                "a=dcmap:1 label=\"mcvideo-tx\";subprotocol=\"MCVideo\";ordered=true\r\n\
+                 a=dcsa:1 fmtp:MCVideo mc_queueing\r\n"
+            ),
+            "{sdp}"
+        );
+    }
+
+    #[test]
+    fn an_empty_floor_fmtp_maps_the_channel_with_no_dcsa_and_none_maps_nothing() {
+        let map = floor_map("mcptt-floor", "MCPTT");
+        let sdp = webrtc_offer_with_floor(Some(crate::sdp::data_channel_map::FloorChannelSdp {
+            map: &map,
+            fmtp: Some((siphon_rtp_proto::ControlFormat::Mcptt, "")),
+        }));
+        assert!(sdp.contains("a=dcmap:1 "), "{sdp}");
+        assert!(!sdp.contains("a=dcsa:"), "{sdp}");
+        let plain = webrtc_offer_with_floor(None);
+        assert!(
+            !plain.contains("a=dcmap:") && !plain.contains("a=dcsa:"),
+            "{plain}"
+        );
+    }
+
+    #[test]
+    fn the_engines_own_parser_reads_the_offered_floor_mapping_back() {
+        let map = floor_map("mcptt-floor", "MCPTT");
+        let sdp = webrtc_offer_with_floor(Some(crate::sdp::data_channel_map::FloorChannelSdp {
+            map: &map,
+            fmtp: None,
+        }));
+        assert_eq!(
+            crate::sdp::data_channel_map::offered_floor_channel(&sdp, "mcptt-floor"),
+            crate::sdp::data_channel_map::FloorChannelOffer::Accepted(map)
         );
     }
 

@@ -263,6 +263,13 @@ fn build_features() -> Vec<String> {
         // session re-offer that rings the app, `answer` takes the app's. A controller that rings an
         // app on its data-only session gates on this entry.
         "data_only_association_ring".to_string(),
+        // The floor channel is also negotiated in SDP (RFC 8864): a `forward_join` offer whose data
+        // channel section maps the floor label with `a=dcmap` is answered with the mapping and, with
+        // `profile.floor_fmtp`, `a=dcsa:<id> fmtp:MCPTT <floor_fmtp>`; `forward_offer` writes the same
+        // pair. The channel is open once SCTP is up, with no DATA_CHANNEL_OPEN, so a seat can carry
+        // the TS 24.380 §14 `mc_queueing` / `mc_priority` parameters. A controller gates relying on
+        // them on a WebRTC seat on this entry.
+        "webrtc_floor_dcsa".to_string(),
         // `forward_offer` with a `transport_protocol` of `UDP/TLS/RTP/SAVPF` offers a browser a seat:
         // a WebRTC offer (DTLS-SRTP, ICE-lite, and the `mcptt-floor` data channel when the profile
         // carries `floor_fmtp`), which `forward_answer` seats on the browser's answer. A controller

@@ -17,6 +17,7 @@
 //! floor section: [`super::rewrite`] copies an unknown section through, and this pass then replaces
 //! everything transport-related in it with the audio section's.
 
+use super::data_channel_map::FloorChannelSdp;
 use super::{rewrite_media_line, CRLF};
 
 mod association;
@@ -63,7 +64,7 @@ pub(super) fn is_data_channel_media_line(value: &str) -> bool {
 }
 
 /// The SDP split into lines with their CRs removed.
-fn split_lines(sdp: &str) -> Vec<&str> {
+pub(super) fn split_lines(sdp: &str) -> Vec<&str> {
     sdp.split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
         .collect()
@@ -101,7 +102,7 @@ pub(super) fn bundled_mids<'a>(lines: &[&'a str]) -> Vec<&'a str> {
 
 /// Where the first live data channel section is: its `m=` line index and exclusive end. Live is a
 /// non-zero port, or port 0 with `a=bundle-only` (RFC 8843 §6), which an answerer may accept.
-fn locate_data_channel(lines: &[&str], any_port: bool) -> Option<(usize, usize)> {
+pub(super) fn locate_data_channel(lines: &[&str], any_port: bool) -> Option<(usize, usize)> {
     for (index, line) in lines.iter().enumerate() {
         let Some(value) = line.strip_prefix("m=") else {
             continue;
@@ -188,7 +189,22 @@ pub(super) fn is_shared_transport_line(line: &str) -> bool {
 /// returned unchanged.
 #[must_use]
 pub fn anchor_data_channel(answer: &str, max_message_size: usize) -> String {
-    anchor(answer, None, false, max_message_size)
+    anchor(answer, None, false, max_message_size, None)
+}
+
+/// [`anchor_data_channel`], with the floor channel the offer negotiated in SDP (RFC 8864): the
+/// section also carries `a=dcmap` and, when the controller has floor parameters, `a=dcsa`
+/// ([`FloorChannelSdp`]). Every other `a=dcmap` / `a=dcsa` of the offerer's copy is dropped with the
+/// rest of its attributes, which declines those mappings (RFC 8864 §6.5: a mapping left out of the
+/// answer is declined). Written the same way for each answer to the same offer, so a later answer
+/// (RFC 8864 §6.6) repeats the stream id, with the then-current `floor_fmtp`.
+#[must_use]
+pub fn anchor_data_channel_with_floor(
+    answer: &str,
+    floor: &FloorChannelSdp<'_>,
+    max_message_size: usize,
+) -> String {
+    anchor(answer, None, false, max_message_size, Some(floor))
 }
 
 /// Decline every data channel section of an offer the engine relays to a party that cannot carry one
@@ -253,7 +269,7 @@ pub fn answer_terminated_data_channel(
     } else {
         return answer.to_string();
     };
-    let anchored = anchor(answer, Some(mid), true, max_message_size);
+    let anchored = anchor(answer, Some(mid), true, max_message_size, None);
     let lines = split_lines(&anchored);
     let Some((audio_start, audio_end)) = locate_audio(&lines) else {
         return anchored;
@@ -294,6 +310,7 @@ fn anchor(
     mid_override: Option<&str>,
     any_port: bool,
     max_message_size: usize,
+    floor: Option<&FloorChannelSdp<'_>>,
 ) -> String {
     let lines = split_lines(answer);
     let (Some((start, end)), Some((audio_start, audio_end))) =
@@ -341,6 +358,9 @@ fn anchor(
     out.extend(shared.iter().map(|line| (*line).to_string()));
     out.push(format!("a=sctp-port:{DATA_CHANNEL_SCTP_PORT}"));
     out.push(format!("a=max-message-size:{max_message_size}"));
+    if let Some(floor) = floor {
+        out.extend(floor.lines());
+    }
     out.extend(std::iter::repeat_n(String::new(), trailing));
     out.extend(lines[end..].iter().map(|line| (*line).to_string()));
     out.join(CRLF)
@@ -348,7 +368,12 @@ fn anchor(
 
 #[cfg(test)]
 mod tests {
+    use super::super::data_channel_map::{
+        floor_channel_format, offered_floor_channel, parse_data_channel_maps, DataChannelMap,
+        FloorChannelOffer,
+    };
     use super::*;
+    use siphon_rtp_proto::ControlFormat;
 
     /// A Chrome-shaped offer: audio and a data channel, bundled, with ICE and DTLS on both.
     const OFFER: &str = concat!(
@@ -600,8 +625,155 @@ mod tests {
         assert_eq!(decline_data_channels(audio_only), audio_only);
     }
 
+    /// What a client that maps its floor channel in SDP offers (RFC 8864 §5): the stream, its label
+    /// and subprotocol, and the floor parameters it wants.
+    fn offer_with_dcmap(extra: &str) -> String {
+        format!(
+            "{OFFER}a=dcmap:0 label=\"mcptt-floor\";subprotocol=\"MCPTT\";ordered=true\r\n\
+             a=dcsa:0 fmtp:MCPTT mc_queueing;mc_priority=8;mc_implicit_request\r\n{extra}"
+        )
+    }
+
+    /// The engine's answer text for [`offer_with_dcmap`] before this pass: the offerer's copy of the
+    /// section, mappings included.
+    fn answer_before_with_dcmap(extra: &str) -> String {
+        format!(
+            "{ANSWER_BEFORE}a=dcmap:0 label=\"mcptt-floor\";subprotocol=\"MCPTT\";ordered=true\r\n\
+             a=dcsa:0 fmtp:MCPTT mc_queueing;mc_priority=8;mc_implicit_request\r\n{extra}"
+        )
+    }
+
+    fn floor_of(offer: &str, fmtp: &str) -> String {
+        let FloorChannelOffer::Accepted(map) = offered_floor_channel(offer, "mcptt-floor") else {
+            panic!("the offer maps the floor channel");
+        };
+        anchor_data_channel_with_floor(
+            &answer_before_with_dcmap(""),
+            &FloorChannelSdp {
+                map: &map,
+                fmtp: Some((floor_channel_format(&map, &[ControlFormat::Mcptt]), fmtp)),
+            },
+            65_536,
+        )
+    }
+
     /// RFC 8841 §6.1: the advertised bound is the limit the SCTP stack enforces, so it is whatever
     /// the operator configured, not a constant.
+    #[test]
+    fn a_join_answer_echoes_the_floor_mapping_and_carries_the_engines_floor_fmtp() {
+        let answer = floor_of(&offer_with_dcmap(""), "mc_queueing;mc_priority=8");
+        assert!(
+            answer.ends_with(concat!(
+                "a=max-message-size:65536\r\n",
+                "a=dcmap:0 label=\"mcptt-floor\";subprotocol=\"MCPTT\";ordered=true\r\n",
+                "a=dcsa:0 fmtp:MCPTT mc_queueing;mc_priority=8\r\n"
+            )),
+            "{answer}"
+        );
+        // The client's own wish list is not echoed: only the engine's parameters are in the answer.
+        assert!(!answer.contains("mc_implicit_request"), "{answer}");
+    }
+
+    #[test]
+    fn an_unrelated_dcmap_of_the_offer_is_left_out_of_the_answer() {
+        // RFC 8864 §6.5: a mapping the answer omits is declined.
+        let offer = offer_with_dcmap("a=dcmap:2 label=\"chat\"\r\na=dcsa:2 fmtp:x y\r\n");
+        let answer = anchor_data_channel_with_floor(
+            &answer_before_with_dcmap("a=dcmap:2 label=\"chat\"\r\na=dcsa:2 fmtp:x y\r\n"),
+            &FloorChannelSdp {
+                map: &DataChannelMap {
+                    stream_id: 0,
+                    label: Some("mcptt-floor".into()),
+                    subprotocol: Some("MCPTT".into()),
+                    ordered: true,
+                    partially_reliable: false,
+                },
+                fmtp: Some((ControlFormat::Mcptt, "mc_queueing")),
+            },
+            65_536,
+        );
+        assert!(offer.contains("a=dcmap:2"));
+        assert_eq!(answer.matches("a=dcmap:").count(), 1, "{answer}");
+        assert_eq!(answer.matches("a=dcsa:").count(), 1, "{answer}");
+        assert!(
+            !answer.contains("chat") && !answer.contains("fmtp:x"),
+            "{answer}"
+        );
+    }
+
+    #[test]
+    fn an_empty_floor_fmtp_echoes_the_mapping_with_no_dcsa() {
+        let answer = floor_of(&offer_with_dcmap(""), "");
+        assert!(
+            answer.contains("a=dcmap:0 label=\"mcptt-floor\""),
+            "{answer}"
+        );
+        assert!(!answer.contains("a=dcsa:"), "{answer}");
+    }
+
+    #[test]
+    fn a_client_without_a_dcmap_is_answered_exactly_as_before() {
+        // The DCEP path is unchanged: no dcmap in the offer, no floor mapping to write.
+        assert_eq!(
+            offered_floor_channel(OFFER, "mcptt-floor"),
+            FloorChannelOffer::Absent
+        );
+        assert!(!anchor_data_channel(ANSWER_BEFORE, 65_536).contains("a=dcmap"));
+    }
+
+    #[test]
+    fn a_later_answer_repeats_the_stream_id_with_the_current_floor_fmtp() {
+        // RFC 8864 §6.6: a re-offer repeats the mapping; the answer repeats it with the same id.
+        let offer = offer_with_dcmap("");
+        let first = floor_of(&offer, "mc_queueing;mc_priority=8");
+        let second = floor_of(&offer, "mc_queueing;mc_priority=9;mc_granted");
+        assert!(first.contains("a=dcmap:0 ") && second.contains("a=dcmap:0 "));
+        assert!(second.ends_with("a=dcsa:0 fmtp:MCPTT mc_queueing;mc_priority=9;mc_granted\r\n"));
+        assert!(!second.contains("mc_priority=8"));
+    }
+
+    #[test]
+    fn the_mcvideo_variant_answers_with_its_label_and_token() {
+        let offer = OFFER.to_string()
+            + "a=dcmap:0 label=\"mcvideo-tx\";subprotocol=\"MCVideo\";ordered=true\r\n";
+        let FloorChannelOffer::Accepted(map) = offered_floor_channel(&offer, "mcvideo-tx") else {
+            panic!("mapped");
+        };
+        let answer = anchor_data_channel_with_floor(
+            ANSWER_BEFORE,
+            &FloorChannelSdp {
+                map: &map,
+                fmtp: Some((
+                    floor_channel_format(&map, &[ControlFormat::Mcvideo]),
+                    "mc_queueing",
+                )),
+            },
+            65_536,
+        );
+        assert!(
+            answer.ends_with(concat!(
+                "a=dcmap:0 label=\"mcvideo-tx\";subprotocol=\"MCVideo\";ordered=true\r\n",
+                "a=dcsa:0 fmtp:MCVideo mc_queueing\r\n"
+            )),
+            "{answer}"
+        );
+    }
+
+    #[test]
+    fn anchoring_with_the_floor_is_idempotent() {
+        let once = floor_of(&offer_with_dcmap(""), "mc_queueing");
+        let map = parse_data_channel_maps(&once).remove(0);
+        let twice = anchor_data_channel_with_floor(
+            &once,
+            &FloorChannelSdp {
+                map: &map,
+                fmtp: Some((ControlFormat::Mcptt, "mc_queueing")),
+            },
+            65_536,
+        );
+        assert_eq!(twice, once);
+    }
+
     #[test]
     fn the_anchored_section_advertises_the_configured_max_message_size() {
         let answer = anchor_data_channel(ANSWER_BEFORE, 4096);

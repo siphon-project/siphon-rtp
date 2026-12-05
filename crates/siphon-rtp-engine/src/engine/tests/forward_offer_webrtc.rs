@@ -11,9 +11,9 @@ use super::*;
 use siphon_rtp_dtls::{DataChannelEvent, DtlsCertificate, DtlsRole};
 use siphon_rtp_proto::ForwardMedia;
 
-const FLOOR_FMTP: &str = "mc_queueing;mc_priority=5;mc_granted";
+pub(super) const FLOOR_FMTP: &str = "mc_queueing;mc_priority=5;mc_granted";
 
-fn webrtc_profile(with_floor: bool) -> ProfileFlags {
+pub(super) fn webrtc_profile(with_floor: bool) -> ProfileFlags {
     ProfileFlags {
         transport_protocol: Some("UDP/TLS/RTP/SAVPF".into()),
         floor_fmtp: with_floor.then(|| FLOOR_FMTP.to_string()),
@@ -21,7 +21,7 @@ fn webrtc_profile(with_floor: bool) -> ProfileFlags {
     }
 }
 
-async fn offer_browser(
+pub(super) async fn offer_browser(
     engine: &Engine<UdpLoopbackDatapath>,
     tag: &str,
     profile: ProfileFlags,
@@ -40,7 +40,11 @@ async fn offer_browser(
         .await
 }
 
-async fn answer_browser(engine: &Engine<UdpLoopbackDatapath>, tag: &str, sdp: String) -> CmdResult {
+pub(super) async fn answer_browser(
+    engine: &Engine<UdpLoopbackDatapath>,
+    tag: &str,
+    sdp: String,
+) -> CmdResult {
     engine
         .handle(
             CLIENT,
@@ -62,17 +66,17 @@ fn refusal(result: &CmdResult) -> &str {
 }
 
 /// A browser that has set the engine's offer as its remote description and answers it with `setup`.
-struct Answering {
-    socket: Arc<UdpSocket>,
-    certificate: DtlsCertificate,
-    engine: SocketAddr,
-    fingerprint: sdp::Fingerprint,
-    answer: String,
+pub(super) struct Answering {
+    pub(super) socket: Arc<UdpSocket>,
+    pub(super) certificate: DtlsCertificate,
+    pub(super) engine: SocketAddr,
+    pub(super) fingerprint: sdp::Fingerprint,
+    pub(super) answer: String,
 }
 
 /// Offer a browser seat and write its answer (same shape as a Chrome answer: audio and the data
 /// channel bundled, `setup` as the DTLS role). Nothing is sent to the engine yet.
-async fn browser_answering(
+pub(super) async fn browser_answering(
     engine: &Engine<UdpLoopbackDatapath>,
     tag: &str,
     setup: &str,
@@ -104,7 +108,7 @@ async fn browser_answering(
 }
 
 impl Answering {
-    fn start(self, role: DtlsRole) -> Browser {
+    pub(super) fn start(self, role: DtlsRole) -> Browser {
         Browser::start(
             self.socket,
             self.engine,
@@ -148,7 +152,7 @@ async fn the_offer_is_a_webrtc_offer_with_the_floor_on_a_data_channel() {
         "the channel rides the audio port: {offer}"
     );
     assert!(
-        !offer.contains("MCPTT") && !offer.contains("a=crypto"),
+        !offer.contains("udp MCPTT") && !offer.contains("a=crypto"),
         "the UDP floor section is replaced, not added to: {offer}"
     );
     // Our own parser reads it, with the engine's certificate in it and a candidate on the audio port.
