@@ -394,6 +394,14 @@ control: "127.0.0.1:8080"
 # media addresses. This node's own entry may be in the list.
 # turn_cluster_peers: ["198.51.100.20", "198.51.100.21:30000-40000", "[2001:db8::20]:30000-40000"]
 
+# How long a TURN tag a call has held stays taken after the call ends (CLI: --turn-tag-retention;
+# env SIPHON_RTP_TURN_TAG_RETENTION is the fallback). A tag is single-use inside this window: no call
+# under another call-id can claim it, so a credential minted for the first call (username id
+# tag.<turn_tag>) can never reach the second. Seconds, or <n>s / <n>m / <n>h / <n>d; zero or an
+# unparsable value refuses the start. Set it at least as long as the longest credential lifetime you
+# mint. Default 24h.
+# turn_tag_retention: "24h"
+
 # Public IP to advertise in XOR-RELAYED-ADDRESS when the relay socket's bound IP is not the
 # reachable one, e.g. a NAT'd host (CLI: --turn-relay-ip). Defaults to the datapath-assigned address.
 # turn_relay_ip: "203.0.113.7"

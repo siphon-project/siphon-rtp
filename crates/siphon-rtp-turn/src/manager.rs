@@ -18,9 +18,9 @@ use siphon_rtp_stun::{self as stun, turn, StunMessage};
 
 use crate::credentials::{AuthResult, CredentialVerifier, NonceFactory};
 use crate::fastpath::{ChannelRoute, TurnFastPath};
-use crate::metrics::{RefusalReason, RelayDirection, TurnMetrics};
+use crate::metrics::{AllocationBinding, RefusalReason, RelayDirection, TurnMetrics};
 use crate::peer_policy::{PeerAccess, RelayPeer};
-use crate::{ClientTransport, FiveTuple, TransportProtocol, TurnConfig, UnixClock};
+use crate::{CallBinding, ClientTransport, FiveTuple, TransportProtocol, TurnConfig, UnixClock};
 
 /// A message into the allocation actor.
 pub(crate) enum Message {
@@ -87,6 +87,9 @@ struct Allocation {
     relay: Endpoint,
     /// The credential username (for the per-credential quota).
     username: String,
+    /// The call this allocation is bound to, decided once at Allocate (RFC 8656 §21,
+    /// [`CallBinding`]). `None` is the node-wide compatibility path.
+    binding: Option<CallBinding>,
     /// Expiry tick (logical clock).
     expires_at: u64,
     /// Install-time permissions: peer IP → expiry tick (RFC 5766 §8; per-IP, port-independent).
@@ -426,10 +429,15 @@ impl<D: Datapath> AllocationManager<D> {
             )
             .finish(Some(&key), self.config.include_fingerprint);
 
+        // RFC 8656 §21: a credential whose REST id names a live call is bound to that call here,
+        // once, and stays bound however the call's tag changes afterwards.
+        let binding = self.config.call_binding_for(&username);
+        let call_bound = binding.is_some();
         let allocation = Allocation {
             transport: transport.clone(),
             relay,
             username: username.clone(),
+            binding,
             expires_at: now_tick + u64::from(lifetime),
             permissions: IndexMap::new(),
             channels: IndexMap::new(),
@@ -442,11 +450,17 @@ impl<D: Datapath> AllocationManager<D> {
         *self.quota.entry(username).or_insert(0) += 1;
         *self.client_quota.entry(client_ip(&five_tuple)).or_insert(0) += 1;
         self.metrics.allocation_opened(five_tuple.transport);
+        self.metrics.allocation_bound(if call_bound {
+            AllocationBinding::Call
+        } else {
+            AllocationBinding::Node
+        });
         tracing::info!(
             client = %five_tuple.client,
             transport = five_tuple.transport.label(),
             relay = %relay_addr,
             quota = self.config.max_allocations_per_user,
+            call_bound,
             "TURN allocation created"
         );
         transport.send(&response).await;
@@ -563,9 +577,14 @@ impl<D: Datapath> AllocationManager<D> {
         // In own-media mode that is every peer the host has no media endpoint on; in denylist mode a
         // denied range (a host IP of the engine's own endpoints passes). Either way only live
         // ports get packets (`TurnConfig::peer_access`).
+        // A call-bound allocation is judged by its call's endpoints alone (`peer_access_bound`).
+        let binding = self
+            .allocations
+            .get(&five_tuple)
+            .and_then(|allocation| allocation.binding.as_ref());
         if peers
             .iter()
-            .any(|peer| self.config.peer_access(peer.ip()) == PeerAccess::Forbidden)
+            .any(|peer| self.config.peer_access_bound(peer.ip(), binding) == PeerAccess::Forbidden)
         {
             self.metrics.refused(RefusalReason::PeerDenied);
             self.send_error(
@@ -668,7 +687,11 @@ impl<D: Datapath> AllocationManager<D> {
             return;
         }
         // 403 Forbidden for a peer the peer policy refuses (RFC 8656 §11.2, §21).
-        let access = self.config.peer_access(peer.ip());
+        let binding = self
+            .allocations
+            .get(&five_tuple)
+            .and_then(|allocation| allocation.binding.as_ref());
+        let access = self.config.peer_access_bound(peer.ip(), binding);
         if access == PeerAccess::Forbidden {
             self.metrics.refused(RefusalReason::PeerDenied);
             self.send_error(
@@ -728,7 +751,11 @@ impl<D: Datapath> AllocationManager<D> {
         ) else {
             return;
         };
-        let Some(route) = self.relay_peer_allowed(peer) else {
+        let binding = self
+            .allocations
+            .get(&five_tuple)
+            .and_then(|allocation| allocation.binding.as_ref());
+        let Some(route) = self.relay_peer_allowed(peer, binding) else {
             return;
         };
         let now_tick = self.datapath.now_ticks();
@@ -761,16 +788,18 @@ impl<D: Datapath> AllocationManager<D> {
                 return;
             };
             match allocation.channels.get(&channel_data.channel) {
-                Some(binding) if binding.expires_at > now_tick => {
-                    Some((allocation.relay.id, binding.peer))
-                }
+                Some(channel) if channel.expires_at > now_tick => Some((
+                    allocation.relay.id,
+                    channel.peer,
+                    allocation.binding.as_ref(),
+                )),
                 _ => None, // no/expired channel → drop
             }
         };
-        let Some((relay_id, peer)) = target else {
+        let Some((relay_id, peer, binding)) = target else {
             return;
         };
-        let Some(route) = self.relay_peer_allowed(peer) else {
+        let Some(route) = self.relay_peer_allowed(peer, binding) else {
             return;
         };
         self.relay_to_peer(&five_tuple, relay_id, peer, route, channel_data.data)
@@ -829,7 +858,7 @@ impl<D: Datapath> AllocationManager<D> {
             {
                 return;
             }
-            let Some(route) = self.relay_peer_allowed(peer) else {
+            let Some(route) = self.relay_peer_allowed(peer, allocation.binding.as_ref()) else {
                 return;
             };
             // Only a permitted peer's packet can spend the byte cap, so a stranger flooding the
@@ -881,8 +910,12 @@ impl<D: Datapath> AllocationManager<D> {
     /// Whether a relayed packet to or from `peer` may pass, checked on **every** packet (RFC 8656 §21;
     /// the rule is [`TurnConfig::relay_peer_permitted`]) and by which rule. A refused packet is
     /// dropped and counted.
-    fn relay_peer_allowed(&self, peer: SocketAddr) -> Option<RelayPeer> {
-        let route = self.config.relay_peer_route(peer);
+    fn relay_peer_allowed(
+        &self,
+        peer: SocketAddr,
+        binding: Option<&CallBinding>,
+    ) -> Option<RelayPeer> {
+        let route = self.config.relay_peer_route_bound(peer, binding);
         if route.is_none() {
             self.metrics.refused(RefusalReason::PeerDenied);
             tracing::debug!(%peer, "TURN dropped a relayed packet: peer not permitted by the peer policy");

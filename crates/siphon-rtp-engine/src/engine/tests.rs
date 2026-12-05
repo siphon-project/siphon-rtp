@@ -108,6 +108,7 @@ mod transcrypt_hold;
 mod transmission_control;
 mod turn_client;
 mod turn_client_stream;
+mod turn_tag_race;
 mod webrtc_data_channels;
 mod webrtc_floor_channel;
 mod ws_split;

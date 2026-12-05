@@ -25,6 +25,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some((_, call)) = self.calls.remove_if(call_id, |_, call| {
             instance.is_none_or(|wanted| call.instance == wanted)
         }) {
+            // The call's TURN tag goes with it (RFC 8656 §21): a credential bound to it relays
+            // nothing from here on, and the tag is retired for the retention window. Done first,
+            // straight after the removal from the registry, so a settle racing this sees the call
+            // gone.
+            self.media_endpoints.unbind_call(
+                call_id,
+                Some(call.instance),
+                self.datapath.now_ticks(),
+            );
             // A seated leg leaves its room with the call.
             self.release_seat_of(&call).await;
             // A phone call riding this call's association ends with it.
@@ -128,6 +137,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // A seated leg leaves its room first, so the room stops sending from an endpoint about to be
         // freed and its roster (`siphon_rtp_conference_participants`) drops the seat with the call.
         // The counters below are the endpoint's own, so they span the time before and after the seat.
+        // The call's TURN tag goes with it (RFC 8656 §21), as in `teardown_call_instance`.
+        self.media_endpoints
+            .unbind_call(call_id, Some(call.instance), self.datapath.now_ticks());
         self.release_seat_of(call).await;
         // A phone call riding this call's association loses its transport with it and ends first,
         // while the association's endpoint is still bound.

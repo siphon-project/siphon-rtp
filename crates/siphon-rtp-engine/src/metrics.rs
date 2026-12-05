@@ -15,7 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use siphon_rtp_turn::{
-    RefusalReason, RelayDirection, TransportProtocol, TurnMetrics, TurnMetricsSnapshot,
+    AllocationBinding, RefusalReason, RelayDirection, TransportProtocol, TurnMetrics,
+    TurnMetricsSnapshot,
 };
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -635,6 +636,17 @@ fn render_turn(output: &mut String, turn: &TurnMetricsSnapshot) {
     labeled_series(
         output,
         (
+            "siphon_rtp_turn_allocations_total",
+            "TURN allocations created since start, by binding: call (the credential's id named a \
+             live call, so the allocation reaches that call's media only) or node (it named none).",
+            "counter",
+        ),
+        "binding",
+        AllocationBinding::ALL.map(|binding| (binding.label(), turn.allocations_total(binding))),
+    );
+    labeled_series(
+        output,
+        (
             "siphon_rtp_turn_relayed_bytes_total",
             "Payload bytes the TURN server has relayed, by direction.",
             "counter",
@@ -1121,10 +1133,10 @@ mod tests {
         }
         assert!(body.contains("# TYPE siphon_rtp_scoped_offers_total counter\n"));
         assert!(body.contains("siphon_rtp_scoped_offers_total 0\n"));
-        // Every series carries a HELP + TYPE line (44 with the CPU sample present: the three data
-        // channel series are the last of them).
-        assert_eq!(body.matches("# HELP ").count(), 44);
-        assert_eq!(body.matches("# TYPE ").count(), 44);
+        // Every series carries a HELP + TYPE line (45 with the CPU sample present: the three data
+        // channel series, then the call-bound allocation counter).
+        assert_eq!(body.matches("# HELP ").count(), 45);
+        assert_eq!(body.matches("# TYPE ").count(), 45);
     }
 
     #[test]
@@ -1146,8 +1158,8 @@ mod tests {
         );
         assert!(body.contains("siphon_rtp_load_permille 500\n"));
         assert!(body.contains("siphon_rtp_draining 0\n"));
-        // One fewer series than the CPU-present case (43 vs 44).
-        assert_eq!(body.matches("# TYPE ").count(), 43);
+        // One fewer series than the CPU-present case (44 vs 45).
+        assert_eq!(body.matches("# TYPE ").count(), 44);
     }
 
     #[test]
@@ -1175,6 +1187,10 @@ mod tests {
             "siphon_rtp_turn_allocations{transport=\"udp\"} 0\n",
             "siphon_rtp_turn_allocations{transport=\"tcp\"} 0\n",
             "siphon_rtp_turn_allocations{transport=\"tls\"} 0\n",
+            "# HELP siphon_rtp_turn_allocations_total ",
+            "# TYPE siphon_rtp_turn_allocations_total counter\n",
+            "siphon_rtp_turn_allocations_total{binding=\"call\"} 0\n",
+            "siphon_rtp_turn_allocations_total{binding=\"node\"} 0\n",
             "# HELP siphon_rtp_turn_relayed_bytes_total ",
             "# TYPE siphon_rtp_turn_relayed_bytes_total counter\n",
             "siphon_rtp_turn_relayed_bytes_total{direction=\"client_to_peer\"} 0\n",

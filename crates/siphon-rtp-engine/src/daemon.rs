@@ -35,6 +35,7 @@ use crate::interface::{InterfaceEntry, InterfaceTable};
 use crate::media_fetch::{self, MediaFetchLimits};
 use crate::srtp_bridge::run_redirect_dispatcher_with_text;
 use crate::turn_server::{spawn_turn, turn_startup_settings};
+
 use crate::{cluster, metrics, server, shutdown, ClientId, Engine};
 
 mod x3_resolve;
@@ -124,6 +125,10 @@ pub struct EngineArgs {
     /// Quotas and the lifetime cap of the built-in TURN server (`--turn-max-*`).
     #[command(flatten)]
     pub turn_limits: crate::turn_limits::TurnLimitArgs,
+    /// How long a TURN tag stays taken after its call ends: seconds or `<n>s|m|h|d`, default 24 h
+    /// (config `turn_tag_retention`, env `SIPHON_RTP_TURN_TAG_RETENTION`; docs/deployment.md).
+    #[arg(long, value_name = "DURATION")]
+    pub turn_tag_retention: Option<String>,
     /// PEM certificate chain presented to the lawful-interception Mediation Function (ETSI
     /// TS 103 221-2 X3). Interception needs this, `--x3-client-key` and `--x3-ca`; without all
     /// three, `attach_x3` is refused rather than silently delivering nowhere.
@@ -552,6 +557,8 @@ pub struct RunConfig {
     /// The TURN quotas and lifetime cap from flags and config keys; the environment fills the rest
     /// at startup.
     pub turn_limits: crate::turn_limits::TurnLimits,
+    /// How long a retired TURN tag stays taken (`--turn-tag-retention`), as written.
+    pub turn_tag_retention: Option<String>,
     /// Lawful-interception content delivery (ETSI TS 103 221-2 X3). `None` ⇒ this node is not
     /// provisioned for interception and `attach_x3` is refused.
     pub x3: Option<crate::x3::X3Config>,
@@ -750,6 +757,11 @@ impl RunConfig {
             ),
             turn_cluster_peers: resolve_list(args.turn_cluster_peers, file.turn_cluster_peers),
             turn_limits,
+            turn_tag_retention: resolve_optional(
+                args.turn_tag_retention,
+                file.turn_tag_retention
+                    .map(crate::turn_server::TurnTagRetention::into_text),
+            ),
             // Interception is provisioned only when all three PEM paths are present. Anything less
             // is treated as "not configured" rather than half-configured: a partially-provisioned
             // node would accept a warrant it cannot deliver on.
@@ -978,6 +990,24 @@ const DEFAULT_CONSENT_INTERVAL_SECS: u64 = 5;
 /// Built-in default for `--consent-timeout-secs` (RFC 7675 §5.1: consent expires after 30 s).
 const DEFAULT_CONSENT_TIMEOUT_SECS: u64 = 30;
 
+/// The first-media detector's own 20 ms-scale ticker (`Event::MediaStarted`), apart from the 1 Hz
+/// sweep. A missed tick is skipped, not replayed.
+fn spawn_media_started_watcher<D>(engine: Arc<Engine<D>>)
+where
+    D: Datapath + Clone + Send + Sync + 'static,
+{
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(
+            crate::engine::MEDIA_STARTED_POLL_MS,
+        ));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            engine.detect_media_started();
+        }
+    });
+}
+
 /// Run every post-datapath subsystem over the selected `datapath`: the cluster/engine, control
 /// server, built-in TURN server, the single redirect dispatcher, the media-timeout + TURN sweeper,
 /// the optional metrics/HEP/NG front-ends, and the graceful-shutdown drain. Generic over the
@@ -1046,7 +1076,8 @@ where
         .with_interfaces(interfaces)
         .with_prompt_cache_bytes(usize::try_from(config.prompt_cache_bytes).unwrap_or(usize::MAX))
         .with_ws_connect_timeout(config.ws_connect_timeout)
-        .with_media_fetch_limits(config.media_fetch.clone());
+        .with_media_fetch_limits(config.media_fetch.clone())
+        .with_turn_tag_retention_secs(crate::turn_server::turn_tag_retention_for(&config)?);
     // 0, the default, never drops a key's SRTCP send-index counter (RFC 7714 §8).
     engine
         .conference()
@@ -1184,17 +1215,7 @@ where
     // First-media detection (`Event::MediaStarted`): one packetization interval, far finer than the
     // 1 Hz sweep below, because a controller holding a prompt until media flows waits on it. Visits
     // only the endpoints still awaiting their first packet, so it is idle on a settled box.
-    let media_watcher = engine.clone();
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(std::time::Duration::from_millis(
-            crate::engine::MEDIA_STARTED_POLL_MS,
-        ));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            ticker.tick().await;
-            media_watcher.detect_media_started();
-        }
-    });
+    spawn_media_started_watcher(engine.clone());
 
     // Media-timeout sweep: advance the logical clock ~1 tick/second, reap calls idle past the
     // timeout (docs/security-and-nat.md §4 layer 6), and reap expired TURN allocations on the same
@@ -1235,6 +1256,8 @@ where
             // idle reap so a call the peer just refreshed is not also evaluated as idle this tick.
             sweeper.drive_consent().await;
             sweeper.drive_association_liveness().await;
+            // Retired TURN tags whose retention window has ended are forgotten (RFC 8656 §21).
+            sweeper.prune_turn_tags();
             for call_id in sweeper
                 .reap_idle(timeout_ticks, held_timeout_ticks, setup_timeout_ticks)
                 .await
@@ -1715,6 +1738,37 @@ mod tests {
             FileConfig::default(),
         );
         assert!(from_flag.turn_permit_private_peers);
+    }
+
+    #[test]
+    fn the_turn_tag_retention_comes_from_the_flag_then_the_file_and_a_bad_one_refuses_the_start() {
+        use crate::turn_server::{turn_startup_settings, TurnTagRetention};
+        let none = resolve_from(&["siphon-rtp"], FileConfig::default());
+        assert_eq!(none.turn_tag_retention, None);
+        let from_file = resolve_from(
+            &["siphon-rtp"],
+            FileConfig {
+                turn_tag_retention: Some(TurnTagRetention::Seconds(7200)),
+                ..FileConfig::default()
+            },
+        );
+        assert_eq!(from_file.turn_tag_retention.as_deref(), Some("7200"));
+        let from_flag = resolve_from(
+            &["siphon-rtp", "--turn-tag-retention", "36h"],
+            FileConfig {
+                turn_tag_retention: Some(TurnTagRetention::Seconds(7200)),
+                ..FileConfig::default()
+            },
+        );
+        assert_eq!(from_flag.turn_tag_retention.as_deref(), Some("36h"));
+        assert!(turn_startup_settings(&from_flag).is_ok());
+        for bad in ["0", "", "soon"] {
+            let refused = resolve_from(
+                &["siphon-rtp", "--turn-tag-retention", bad],
+                FileConfig::default(),
+            );
+            assert!(turn_startup_settings(&refused).is_err(), "{bad:?}");
+        }
     }
 
     #[tokio::test]
@@ -2531,6 +2585,7 @@ mod tests {
             turn_permit_private_peers: false,
             turn_cluster_peers: Vec::new(),
             turn_limits: crate::turn_limits::TurnLimits::default(),
+            turn_tag_retention: None,
             x3: None,
             media_fetch: MediaFetchLimits::default(),
             ws_connect_timeout: crate::engine::DEFAULT_WS_CONNECT_TIMEOUT,
