@@ -1942,9 +1942,9 @@ dependencies = [
 
 [[package]]
 name = "rtc-crypto"
-version = "0.21.1"
+version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "404ea28682271626739dfb1f3a04e96c596490b948d7629d9e4651dd4ba6aaf3"
+checksum = "d4568a9ae8e5330d200ae056caa55236818f973b6f3f7f934da8d7cc5cf35c56"
 dependencies = [
  "aes 0.8.4",
  "ccm",
@@ -1974,9 +1974,9 @@ dependencies = [
 
 [[package]]
 name = "rtc-dtls"
-version = "0.21.1"
+version = "0.21.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a2fe5767d6caf61018d52189b3b8e37075799eeb81cd5ab452307c7e7ebd97e"
+checksum = "cf83ad238534fbf45ad4c8d8fe4e62ed3fbbb2302b85ca72634c9ebf333474e7"
 dependencies = [
  "bytecheck",
  "byteorder",
