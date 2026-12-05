@@ -1,6 +1,6 @@
 site_name: siphon-rtp
 site_description: Pure-Rust, kernel-accelerated media engine for SIPhon — RTP/SRTP relay, bit-exact VoLTE codecs, transcoding, conferencing, and RTP↔WebSocket for voice-AI
-site_url: https://rtp.siphon-sip.org/
+site_url: https://siphon-rtp.org/
 repo_url: https://github.com/siphon-project/siphon-rtp
 repo_name: siphon-project/siphon-rtp
 edit_uri: edit/main/docs/

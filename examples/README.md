@@ -10,8 +10,8 @@ self-contained with its own README.
 | [`voice-ai/`](voice-ai/) | A **voice-AI** WebSocket media server for the RTP↔WebSocket bridge. Set `ws_uri` on an offer and the engine streams decoded PCM to your agent and encodes replies back to the caller. |
 
 Prose walkthroughs of these live in the docs at
-[rtp.siphon-sip.org](https://rtp.siphon-sip.org/): the [Cookbook](https://rtp.siphon-sip.org/cookbook/)
-for the per-feature control exchanges, and [Migrating from rtpengine](https://rtp.siphon-sip.org/migrating-from-rtpengine/)
+[siphon-rtp.org](https://siphon-rtp.org/): the [Cookbook](https://siphon-rtp.org/cookbook/)
+for the per-feature control exchanges, and [Migrating from rtpengine](https://siphon-rtp.org/migrating-from-rtpengine/)
 for the Kamailio/OpenSIPS cutover.
 
 ## The two control planes these use

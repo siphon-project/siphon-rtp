@@ -11,11 +11,13 @@
   <img src="https://img.shields.io/badge/Tokio-actor%20model-blue" alt="Tokio">
   <img src="https://img.shields.io/badge/codecs-pure%20Rust%2C%20zero%20C-success" alt="Pure Rust codecs">
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License">
+  <a href="https://siphon-rtp.org/"><img src="https://img.shields.io/badge/docs-siphon--rtp.org-blue" alt="Documentation"></a>
 </p>
 
 <p align="center">
   A pure-Rust, kernel-accelerated <b>media engine</b> for
   <a href="https://github.com/siphon-project/siphon-sip">SIPhon</a>.
+  Documentation: <a href="https://siphon-rtp.org/">siphon-rtp.org</a>.
 </p>
 
 <p align="center">
@@ -264,7 +266,7 @@ Two front-ends onto one internal engine:
 That XDP fast/slow split ships in the separate **`siphon-rtp-xdp-daemon`** binary (the same engine
 via `run_with_datapath`), which probes the NIC's XDP capability and falls back to UDP. The default
 `siphon-rtp` binary runs the userspace UDP datapath; see the
-[datapath](https://rtp.siphon-sip.org/datapath/) page.
+[datapath](https://siphon-rtp.org/datapath/) page.
 
 Crates:
 
@@ -314,7 +316,7 @@ resampler, energy and neural VAD, single-channel noise suppression and echo canc
 WebSocket-bridge paths), SIPREC forking, the N-party conferencing MCU, the RTP↔WebSocket bridge,
 runtime pcap recording, and cluster load / drain with warm-standby checkpoint/restore.
 
-On the forward track: the OpenAI-Realtime / gRPC / direct-WebRTC voice-AI adapters. See the [docs](https://rtp.siphon-sip.org/) for the full picture.
+On the forward track: the OpenAI-Realtime / gRPC / direct-WebRTC voice-AI adapters. See the [docs](https://siphon-rtp.org/) for the full picture.
 
 ## Known limits
 
