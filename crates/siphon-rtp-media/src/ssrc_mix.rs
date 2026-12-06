@@ -265,12 +265,21 @@ impl SsrcMixer {
         let Some(source) = sources.get_mut(index) else {
             return Err(MixError::Ignored);
         };
+        // Each source has a decoder of its own, so a frame the source sends again in a later packet
+        // (RFC 4867 §4.3.2 `max-red`, 3GPP TS 26.445 A.2) is decoded once, and what is decoded is
+        // placed where its first new frame belongs: the packet's timestamp moved past the frames
+        // already decoded.
         let decoded = source
             .decoder
-            .decode(payload, scratch)
+            .decode_at(timestamp, payload, scratch)
             .map_err(MixError::Undecodable)?;
-        let samples = downmix_to_mono(&mut scratch[..decoded], self.channels);
         source.last_arrival = arrival_micros;
+        let skipped_ticks = source.decoder.last_skipped_ticks();
+        if decoded == 0 && skipped_ticks > 0 {
+            return Ok(());
+        }
+        let timestamp = timestamp.wrapping_add(skipped_ticks);
+        let samples = downmix_to_mono(&mut scratch[..decoded], self.channels);
         if source.started {
             let step = timestamp.wrapping_sub(source.last_timestamp) as i32;
             source.extended += i64::from(step);

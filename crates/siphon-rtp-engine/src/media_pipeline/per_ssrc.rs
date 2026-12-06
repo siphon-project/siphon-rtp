@@ -652,11 +652,14 @@ mod tests {
     }
 
     /// Two interleaved AMR-WB sources that each send every frame again in the next packet
-    /// (RFC 4867 §4.3.2 `max-red`): the mix decodes each frame of a source once, so the recording
-    /// is the call's length and not one repeated frame longer per packet.
+    /// (RFC 4867 §4.3.2 `max-red`): each source's decoder decodes a frame once, so the mix is
+    /// exactly that of the same frames each sent once. Decoding the repeat again would add the
+    /// frame a second time on the timeline and advance the decoder's state past the stream's.
     #[cfg(feature = "amr")]
     #[test]
-    fn a_mixed_source_that_repeats_its_frames_is_recorded_once() {
+    fn a_mixed_source_that_repeats_its_frames_mixes_each_frame_once() {
+        use siphon_rtp_media::ssrc_mix::SsrcMixer;
+        const TICKS: u32 = 320;
         let spec = CodecSpec::new(104, "AMR-WB", 16_000, 1, 20).with_amr_params(Some(
             siphon_rtp_codec::factory::AmrParams {
                 octet_align: Some(true),
@@ -664,16 +667,8 @@ mod tests {
                 ..Default::default()
             },
         ));
-        let mut config = direction(true);
-        config.decoder = decoder_for(&spec).expect("decoder");
-        config.encoder = encoder_for(&spec).expect("encoder");
-        config.egress_payload_type = 104;
-        config.ingress_codec = Some(spec.clone());
-        let mut call = MediaCall::new("single", "tag-a", None, config, direction(true), true)
-            .with_comfort_idle(None);
-        let collected = recorded(&mut call);
-        // RFC 4867 §4.4 octet-aligned AMR-WB mode 0: CMR octet, ToC (F, FT = 0, Q = 1), 17 octets.
-        let frame = |seed: u8| -> Vec<u8> {
+        // RFC 4867 §4.4 octet-aligned AMR-WB mode 0: 17 octets of speech bits a frame.
+        let bits = |seed: u8| -> Vec<u8> {
             let mut state = u32::from(seed).wrapping_mul(2_654_435_761).wrapping_add(1);
             (0..17)
                 .map(|_| {
@@ -682,56 +677,52 @@ mod tests {
                 })
                 .collect()
         };
-        let packet = |ssrc: u32, sequence: u16, timestamp: u32, frames: &[Vec<u8>]| {
+        // CMR octet, a ToC octet a frame (F set on all but the last, FT = 0, Q = 1), the frames.
+        let payload = |frames: &[Vec<u8>]| -> Vec<u8> {
             let mut payload = vec![0xF0];
             for index in 0..frames.len() {
                 payload.push(if index + 1 < frames.len() { 0x84 } else { 0x04 });
             }
-            for bits in frames {
-                payload.extend_from_slice(bits);
+            for frame in frames {
+                payload.extend_from_slice(frame);
             }
-            let header = RtpHeader {
-                marker: false,
-                payload_type: 104,
-                sequence,
-                timestamp,
-                ssrc,
-            };
-            let mut buffer = vec![0u8; 12 + payload.len()];
-            let length = write_packet(&header, &payload, &mut buffer).expect("write");
-            buffer.truncate(length);
-            buffer
+            payload
         };
-        const TICKS: u32 = 320;
-        let frames = 60u16;
-        for index in 0..frames {
-            let arrival = u64::from(index) * 20_000;
-            for (offset, ssrc, base) in [(0u64, FIRST, 50_000u32), (1_000, SECOND, 9_000_000)] {
-                let seed = |frame: u16| (frame as u8).wrapping_add(ssrc as u8);
-                // packet n repeats frame n - 1 ahead of frame n, at the first frame's timestamp
-                let (timestamp, carried) = if index == 0 {
-                    (base, vec![frame(seed(0))])
-                } else {
-                    (
-                        base + u32::from(index - 1) * TICKS,
-                        vec![frame(seed(index - 1)), frame(seed(index))],
-                    )
-                };
-                deliver(
-                    &mut call,
-                    arrival + offset,
-                    packet(ssrc, 1_000 + index, timestamp, &carried),
-                );
+        let run = |repeat: bool| -> Vec<i16> {
+            let mut mixer = SsrcMixer::new(spec.clone()).expect("mixer");
+            let mut output = Vec::new();
+            for index in 0..60u32 {
+                let arrival = u64::from(index) * 20_000;
+                for (offset, ssrc, base) in [(0u64, FIRST, 50_000u32), (1_000, SECOND, 9_000_000)] {
+                    let seed = |frame: u32| (frame as u8).wrapping_add(ssrc as u8);
+                    // packet n repeats frame n - 1 ahead of frame n, at the first frame's timestamp
+                    let (timestamp, frames) = if repeat && index > 0 {
+                        (
+                            base + (index - 1) * TICKS,
+                            vec![bits(seed(index - 1)), bits(seed(index))],
+                        )
+                    } else {
+                        (base + index * TICKS, vec![bits(seed(index))])
+                    };
+                    mixer
+                        .push(ssrc, timestamp, arrival + offset, &payload(&frames))
+                        .expect("push");
+                    while let Some(chunk) = mixer.drain() {
+                        output.extend_from_slice(chunk);
+                    }
+                }
             }
-        }
-        call.remove_forks(true);
-        let length = collected.lock().expect("collected").pcm.len();
-        let call_samples = usize::from(frames) * TICKS as usize;
+            while let Some(chunk) = mixer.flush() {
+                output.extend_from_slice(chunk);
+            }
+            output
+        };
+        let once = run(false);
         assert!(
-            length <= call_samples + 2 * TICKS as usize && length + TICKS as usize >= call_samples,
-            "{length} samples for a {call_samples}-sample call (each frame twice would be about {})",
-            2 * call_samples
+            once.iter().any(|&sample| sample != 0),
+            "the frames decode to audio"
         );
+        assert_eq!(run(true), once, "each repeated frame mixed once");
     }
 
     /// Three sources taking turns: every one is seen again after two others.
