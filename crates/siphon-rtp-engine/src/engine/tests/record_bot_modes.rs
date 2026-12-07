@@ -119,17 +119,24 @@ async fn recorded_call(
             let _ = expect_bridge_start(&frames).await;
         }
     }
+    // Both parties speak a 1 kHz square wave, never a constant level: the Ogg Opus encoder
+    // high-passes its input (RFC 6716 §5 leaves the pre-filter to the encoder; libopus VoIP
+    // `hp_cutoff` sits at 60 Hz or above), so a DC level is gone from the file within a frame.
+    let bot_pcm: Vec<i16> = (0..320)
+        .map(|index| if (index / 8) % 2 == 0 { 8000 } else { -8000 })
+        .collect();
     let mut l16 = vec![0u8; 640];
-    siphon_rtp_media::bridge::pcm_to_l16_le(&[8000i16; 320], &mut l16);
+    siphon_rtp_media::bridge::pcm_to_l16_le(&bot_pcm, &mut l16);
     tokio::time::sleep(Duration::from_millis(350)).await;
     for sequence in 0..60u16 {
         phone
             .send_to(
                 &if pcma_bursty {
-                    // A-law 0x2A is the loudest negative level (ITU-T G.711).
-                    g711_rtp(8, sequence, 0x0A0A_0A0A, 0x2A)
+                    // A-law 0x2A / 0xAA and mu-law 0x00 / 0x80 are the loudest negative and
+                    // positive levels (ITU-T G.711).
+                    square_wave_rtp(8, sequence, 0x2A, 0xAA)
                 } else {
-                    g711_rtp(0, sequence, 0x0A0A_0A0A, 0x00)
+                    square_wave_rtp(0, sequence, 0x00, 0x80)
                 },
                 target,
             )
@@ -170,6 +177,17 @@ async fn recorded_call(
         }
     }
     panic!("no recording_finished arrived");
+}
+
+/// A 20 ms G.711 packet of a 1 kHz square wave between two code words, `negative` first.
+fn square_wave_rtp(payload_type: u8, sequence: u16, negative: u8, positive: u8) -> Vec<u8> {
+    let mut packet = g711_rtp(payload_type, sequence, 0x0A0A_0A0A, negative);
+    for (index, byte) in packet[12..].iter_mut().enumerate() {
+        if (index / 4) % 2 == 1 {
+            *byte = positive;
+        }
+    }
+    packet
 }
 
 /// A decoded recording: interleaved samples, the channel count the file declares, and the length
@@ -281,8 +299,8 @@ async fn the_bot_is_recorded_with_every_stage_off_when_recording_started_first()
     assert_both_parties("modes-raw-first", profile(false, false, false), true).await;
 }
 
-// The combination that loses audio: Ogg Opus stereo, a PCMA near leg, a bursty bot, the
-// recording started 350 ms before the attach's burst, under each profile.
+// Ogg Opus stereo, a PCMA near leg and a bot that speaks in a burst, with the recording started
+// before the bot attaches, under each profile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ogg_opus_recording_of_a_pcma_call_holds_a_bursty_bot_under_bot_turns() {
     assert_pcma_bursty("dep-turns", profile(true, false, false), true, true).await;
