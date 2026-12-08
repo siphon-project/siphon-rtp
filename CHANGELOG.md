@@ -7,6 +7,10 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.3.0] — 2026-12-08
+
+A bridged party keeps the payload-type numbers it agreed: with `receiver_formats` the engine presents each party its own numbers and the relay and SRTP bridges carry every packet on them (RFC 3264 §8.3.2). A TURN credential can be bound to one call (`turn_tag`), a WebRTC floor channel carries its RFC 8864 parameters, and a leg receiving several sources on one stream reports and records each apart. `--max-control-rps` defaults to 5000, and `serde_json` moves to 1.0.157 for three advisories. The control protocol gains two optional profile fields and the refusals `payload-type-map-needs-termination` and `payload-type-map-unavailable`; `offer_far` no longer refuses a renumbered answer (`renumbered-near-codec`, `renumbered-payload-types`), it translates it.
+
 ### Added
 
 - **A bridged party can be kept on the payload-type numbers it agreed (`receiver_formats`).** RFC 3264
