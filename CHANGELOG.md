@@ -106,6 +106,13 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   nothing in the engine log. The first refusal in each one-second window now logs one warning per
   connection, naming the cap; a flood does not become a log flood.
 
+### Security
+
+- **`serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659).** Parsing a
+  `Value` from untrusted input could overflow the stack, a `RawValue` read from a map skipped JSON
+  validation, and a `bool` map key could produce a non-UTF-8 error message. The control protocol
+  parses JSON from its controller with it; bumped to the fixed patch release in every lockfile.
+
 ## [1.2.0] — 2026-12-04
 
 EVS can now be offered, answered and transcoded, behind the `evs` cargo feature (off by default). A phone call on a data-only association reports its app leg's media in the CDR, `query` and `media_started`. AMR, conference seats and cross-codec rooms decode a frame sent again in a later packet once. The control protocol is unchanged.
