@@ -9,6 +9,20 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Added
 
+- **A bridged party can be kept on the payload-type numbers it agreed (`receiver_formats`).** RFC 3264
+  §8.3.2 holds a number agreed for a format steady for the session, but the SDP a bridge hands one party
+  carried the other party's numbers. A new optional `profile.receiver_formats` (a list of
+  `{payload_type, encoding, clock_rate, channels}`; `channels` defaults to 1) on `offer`, `answer` and
+  `reoffer` names the formats the party the command's SDP is delivered to has already agreed, by its own
+  numbers. The engine presents it those: a format it agreed (matched by encoding without regard to case,
+  clock rate and channels, a telephone-event per clock rate) takes its number, and the `m=` list,
+  `a=rtpmap`, `a=fmtp` and `a=rtcp-fb` follow; a format it never saw keeps its number when no agreed
+  number holds it, else takes a free dynamic number (96 to 127) that no agreed number uses. Empty, the
+  default, presents the SDP exactly as before, and the engine remembers where the two parties' numbers
+  differ (kept in the HA checkpoint, absent from it when they do not). A malformed list is refused with
+  its reason before anything is allocated. A native extension, the NG front-end has no key for it. The proto crate gains a
+  field (`ProfileFlags::receiver_formats`), `AgreedFormat` and `validate_receiver_formats`: a minor bump.
+
 - **A TURN credential can be bound to one call (`turn_tag`).** Under the default `own-media` peer
   policy any valid credential reaches every live media endpoint of the node, and a browser holds its
   credential by construction, so a credential issued for call A could relay into call B. A new
@@ -67,6 +81,25 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   arrived), so the recording is as long as the call. A frame a source sends again in a later packet
   (`max-red`) is mixed once. A plain SSRC change keeps the one decoder. A recording of a leg carried
   through a crypto bridge still decodes its taps one packet after another.
+- **A bridge no longer hands a party the other party's payload-type numbers once the controller names
+  the ones it agreed.** A caller that agreed `101 telephone-event` was re-INVITEd with the phone's `96`,
+  and a transcoded caller was answered on the number the other party answered, which a strict endpoint
+  answers with a 488 or by dropping the media. With `receiver_formats` set, `offer`, `answer` and
+  `reoffer` present each party its own numbers (RFC 3264 §8.3.2), and the codec and event numbers the
+  call stores for the caller are the ones it was shown. The relay carries each party's numbers too:
+  while the two parties number a format differently the call is held in the userspace relay (never on
+  kernel forwarding), every packet leaves on the number its receiver expects with the marker bit
+  kept, and the SDES and DTLS bridges do the same on the plaintext between decrypt and encrypt. A
+  transcoded call already stamps its own numbers. An SRTP association that runs end to end between the
+  parties cannot be carried on another number (the payload type is authenticated), so `offer`,
+  `answer` and `reoffer` refuse it with `payload-type-map-needs-termination`. When a later
+  presentation makes the numbers agree the call returns to the kernel path. A crypto bridge a
+  `ws_split` held and released carries its translation again. A call grown by `offer_far` is
+  relayed on each party's numbers too: a far party that answers the caller's codec or event stream
+  on other numbers, and an `offer_local` caller whose answer renumbered a format, are carried
+  instead of refused (`renumbered-near-codec`, `renumbered-payload-types`), and `receiver_formats`
+  on `offer_far` presents the far party its agreed numbers. `several-formats-answered` stays: the
+  caller may send any format it answered.
 
 - **A connection over its control rate cap is now logged.** Refused requests were only counted in
   `siphon_rtp_control_rate_limited_total`, so a controller hitting the cap saw calls fail with

@@ -137,7 +137,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // What was attached to the call rides the path it is on now: a tee or a recording that
         // followed a re-offer onto the actor's sinks is put back on the bridge's taps.
         self.carry_holds_across_answer(call_id).await;
-        Ok(())
+        // The bridge's flows were registered with no payload-type translation: put the call's back.
+        self.sync_payload_type_map(call_id).await
     }
 
     async fn release_sdes_bridge(

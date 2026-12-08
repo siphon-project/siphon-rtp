@@ -618,6 +618,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             PromotionReason::AudioRecording | PromotionReason::MediaOp => None,
             PromotionReason::Recording => Some("a pcap recording (start_recording format pcap)"),
             PromotionReason::DtmfBlock => Some("a DTMF block (block_dtmf)"),
+            // The room mixes decoded audio and stamps its own numbers, so there is nothing to carry.
+            PromotionReason::PayloadTypeMap => None,
             PromotionReason::Echo => Some("echo mode (echo)"),
             PromotionReason::WsTee => Some("a WebSocket tee (attach_ws_tee)"),
             // A split holds both legs in the actor, which a room cannot take from it.

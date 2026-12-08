@@ -47,9 +47,9 @@ pub(super) struct LocalAnswer {
     /// The answer the caller holds, returned unchanged when the far party answers.
     answer_sdp: String,
     /// The one codec the caller was answered with. It never changes for the life of the call.
-    codec: CodecSpec,
+    pub(super) codec: CodecSpec,
     /// The telephone-event payload type that went with it.
-    telephone_event: Option<sdp::TelephoneEvent>,
+    pub(super) telephone_event: Option<sdp::TelephoneEvent>,
     /// The comfort-noise payload type the local pipeline idles on.
     comfort_noise_payload_type: Option<u8>,
     /// The audio codecs the current far offer listed; empty while there is none.
@@ -110,28 +110,12 @@ fn far_offer_refusal(call: &Call) -> Option<&'static str> {
              be grown into a relay",
         );
     }
-    // An `offer_local` call whose answer renumbered a format (RFC 3264 §5.1, §6.1): the caller sends
-    // on the payload types of the engine's offer and receives on those of its own answer. A plain
-    // relay forwards the payload type unchanged, so the far party would be sent numbers it never
-    // negotiated, and the two-party install has no separate ingress mapping to honour. Refused,
-    // rather than relayed wrong. The same for an answer that listed several formats, of which the
-    // caller may send any (the far offer lists only the one the call runs on).
+    // An `offer_local` call whose answer renumbered a format (RFC 3264 §5.1, §6.1) sends on the
+    // payload types of the engine's offer and receives on those of its own answer: the relay carries
+    // both (see [`PayloadTypeMap::between_caller_and_far`]). What it cannot carry is an answer that
+    // listed several formats, of which the caller may send any (the far offer lists only the one the
+    // call runs on).
     if let Some(ingress) = call.local_ingress() {
-        let audio_renumbered = call
-            .near_codec
-            .as_ref()
-            .is_some_and(|codec| codec.payload_type != ingress.audio_payload_type);
-        let event_renumbered = matches!(
-            (ingress.event_payload_type, call.near_telephone_event),
-            (Some(offered), Some(answered)) if offered != answered.payload_type
-        );
-        if audio_renumbered || event_renumbered {
-            return Some(
-                "offer_far: renumbered-payload-types: the caller answered the engine's offer with \
-                 other payload numbers (audio or telephone-event) than the ones offered, and a \
-                 relay to a far party cannot carry that mapping; answer with the offered numbers",
-            );
-        }
         if ingress.other_formats_answered {
             return Some(
                 "offer_far: several-formats-answered: the caller's answer listed more formats than \
@@ -153,14 +137,9 @@ fn far_offer_refusal(call: &Call) -> Option<&'static str> {
 ///
 /// RFC 3264 §6.1: an answer selects from the formats its offer listed. The caller keeps its codec
 /// whatever the far party picks, so a codec the far offer did not list could only be met by a
-/// transcoder nobody negotiated. A plain relay also forwards the payload type as received, so the
-/// caller's own codec under another number would reach the caller on a payload type it was never
-/// told about (RFC 3551 §3).
-fn far_answer_refusal(
-    info: &sdp::MediaInfo,
-    codec: &CodecSpec,
-    offered: &[CodecSpec],
-) -> Option<CmdResult> {
+/// transcoder nobody negotiated. The caller's own codec answered under another number is carried by
+/// the relay, which puts each party's packets on the number it expects (RFC 3264 §8.3.2).
+fn far_answer_refusal(info: &sdp::MediaInfo, offered: &[CodecSpec]) -> Option<CmdResult> {
     let answered = info.primary_codec()?;
     if !offered.iter().any(|listed| same_codec(listed, &answered)) {
         return Some(CmdResult::Error {
@@ -168,17 +147,6 @@ fn far_answer_refusal(
                 "answer: codec-not-offered: the far party answered {}, which the far offer did not \
                  list (RFC 3264 §6.1)",
                 describe_codec(&answered)
-            ),
-        });
-    }
-    if same_codec(&answered, codec) && answered.payload_type != codec.payload_type {
-        return Some(CmdResult::Error {
-            reason: format!(
-                "answer: renumbered-near-codec: the far party answered the caller's codec as {}, \
-                 but the caller was answered with {}; a relay would forward a payload type the \
-                 caller never agreed",
-                describe_codec(&answered),
-                describe_codec(codec)
             ),
         });
     }
@@ -381,16 +349,26 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .answer(client, call_id, from_tag, to_tag, sdp_text, profile)
                 .await;
         };
-        match sdp::parse(sdp_text) {
+        // The numbers the far party answered the caller's codec and its event stream on, when the
+        // call relays that codec (a far party that picked another is transcoded to, which stamps
+        // its own numbers).
+        let far_numbers = match sdp::parse(sdp_text) {
             Ok(info) => {
-                if let Some(refusal) =
-                    far_answer_refusal(&info, &local.codec, &local.far_offered_codecs)
-                {
+                if let Some(refusal) = far_answer_refusal(&info, &local.far_offered_codecs) {
                     return refusal;
                 }
+                info.primary_codec()
+                    .filter(|answered| same_codec(answered, &local.codec))
+                    .map(|answered| {
+                        (
+                            answered.payload_type,
+                            info.primary_telephone_event()
+                                .map(|event| event.payload_type),
+                        )
+                    })
             }
             Err(error) => return error_result("answer SDP parse failed", &error),
-        }
+        };
         // The caller's video was answered up front and cannot change, so a far video stream that
         // does not keep the offered formats is declined alone: the audio relay is unaffected.
         let video_problem = far_video_answer_problem(&local.offer_sdp, sdp_text);
@@ -450,6 +428,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     call_id = %call_id,
                     "far party answered; the locally answered caller is relayed to it"
                 );
+                if let Err(reason) = self
+                    .relay_local_caller_numbers(call_id, &local, far_numbers)
+                    .await
+                {
+                    tracing::error!(
+                        target: "siphon_rtp::media",
+                        call_id = %call_id,
+                        reason,
+                        "the far party answered but its payload-type translation could not be installed"
+                    );
+                    return error_result("answer: payload-type-map-unavailable", &reason);
+                }
                 let video_declined = video_problem.or(video_declined).or_else(|| {
                     self.calls
                         .get(call_id)
@@ -737,7 +727,12 @@ fn far_offer_sdp(
         .iter()
         .map(|event| event.payload_type)
         .collect();
-    Ok(order_audio_formats(&presented, codec.payload_type, &events))
+    let ordered = order_audio_formats(&presented, codec.payload_type, &events);
+    // RFC 3264 §8.3.2: the far party is offered the numbers it has already agreed. The relay learns
+    // the translation from the numbers the far party then answers on.
+    sdp::renumber_to_receiver(&ordered, &profile.receiver_formats)
+        .map(|renumbered| renumbered.sdp)
+        .map_err(|error| error.to_string())
 }
 
 /// The index of the first `m=audio` line in `lines`, and the end of its media section.
@@ -886,7 +881,7 @@ mod tests {
     }
 
     #[test]
-    fn a_far_answer_outside_the_offer_or_renumbering_the_caller_is_refused() {
+    fn a_far_answer_outside_the_offer_is_refused_and_a_renumbered_one_is_not() {
         let pcmu = CodecSpec::new(0, "PCMU", 8000, 1, 20);
         let pcma = CodecSpec::new(8, "PCMA", 8000, 1, 20);
         let offered = vec![pcmu.clone(), pcma.clone()];
@@ -896,25 +891,18 @@ mod tests {
             ))
             .expect("parse")
         };
-        assert!(
-            far_answer_refusal(&answer("m=audio 5000 RTP/AVP 0\r\n"), &pcmu, &offered).is_none()
-        );
-        assert!(
-            far_answer_refusal(&answer("m=audio 5000 RTP/AVP 8\r\n"), &pcmu, &offered).is_none()
-        );
-        let refused = far_answer_refusal(&answer("m=audio 5000 RTP/AVP 9\r\n"), &pcmu, &offered);
+        assert!(far_answer_refusal(&answer("m=audio 5000 RTP/AVP 0\r\n"), &offered).is_none());
+        assert!(far_answer_refusal(&answer("m=audio 5000 RTP/AVP 8\r\n"), &offered).is_none());
+        let refused = far_answer_refusal(&answer("m=audio 5000 RTP/AVP 9\r\n"), &offered);
         assert!(
             matches!(&refused, Some(CmdResult::Error { reason }) if reason.contains("codec-not-offered")),
             "{refused:?}"
         );
-        let renumbered = far_answer_refusal(
+        // The caller's codec answered under another number is carried by the relay, not refused.
+        assert!(far_answer_refusal(
             &answer("m=audio 5000 RTP/AVP 96\r\na=rtpmap:96 PCMU/8000\r\n"),
-            &pcmu,
-            &offered,
-        );
-        assert!(
-            matches!(&renumbered, Some(CmdResult::Error { reason }) if reason.contains("renumbered-near-codec")),
-            "{renumbered:?}"
-        );
+            &offered
+        )
+        .is_none());
     }
 }

@@ -91,6 +91,8 @@ mod multi_source_tee;
 mod offer_far;
 mod offer_local;
 mod ogg_opus_recording;
+mod payload_type_relay;
+mod receiver_formats;
 mod record_bot_modes;
 mod record_call_streams;
 mod record_handover;

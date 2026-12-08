@@ -33,6 +33,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             far_telephone_event,
             near_codec,
             far_codec,
+            payload_type_map,
         )) = self.owned_call_internal(call_id, |call| {
             (
                 call.from_tag.clone(),
@@ -42,6 +43,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 call.far_telephone_event,
                 call.near_codec.clone(),
                 call.far_codec.clone(),
+                // RFC 3264 §8.3.2: a relay that carries two numberings is built carrying them.
+                call.payload_type_map.entries(),
             )
         })
         else {
@@ -59,6 +62,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             egress_dst: layout.b_dst,
             telephone_event: near_telephone_event, // leg A's ingress
             tap_codec: near_codec,
+            payload_type_map: payload_type_map.0,
         };
         let b_to_a = RelayConfig {
             ingress_endpoint: layout.far_endpoint,
@@ -67,6 +71,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             egress_dst: layout.a_dst,
             telephone_event: far_telephone_event, // leg B's ingress
             tap_codec: far_codec,
+            payload_type_map: payload_type_map.1,
         };
 
         let call = MediaCall::new_relay(
@@ -585,21 +590,28 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// across the install (see [`Self::pin_call_recordings`]); they are re-tapped onto the new path
     /// here and released once they are. The `record_call` streams start here too, once the media
     /// actor is up.
+    ///
+    /// # Errors
+    /// The reason when the answer's payload-type translation could not be put on the media path
+    /// ([`Self::sync_payload_type_map`]).
     pub(super) async fn settle_answered_media(
         &self,
         call_id: &str,
         pinned: Option<super::record_call::PinnedRecordings>,
         profile: &siphon_rtp_proto::ProfileFlags,
-    ) {
+    ) -> Result<(), String> {
         if let Some(pinned) = pinned {
             self.carry_holds_across_answer(call_id).await;
             drop(pinned);
         }
+        // After the carry, which puts a stranded actor back using the map the answer just recorded.
+        let numbering = self.sync_payload_type_map(call_id).await;
         // A lawful interception belongs to the call: put its taps on the path just installed.
         self.carry_x3_across_answer(call_id).await;
         self.clear_hold_carry(call_id);
         self.start_record_call_streams(call_id, profile).await;
         self.maybe_promote_text_for_events(call_id).await;
+        numbering
     }
 
     /// Carry what holds a call in userspace across an answer that **re-installed** its media path —

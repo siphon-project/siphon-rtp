@@ -190,6 +190,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             secure_hold: None,
             local_offer: None,
             local_origin: origin,
+            payload_type_map: super::payload_type_map::PayloadTypeMap::default(),
             instance: super::next_call_instance(),
         }
     }

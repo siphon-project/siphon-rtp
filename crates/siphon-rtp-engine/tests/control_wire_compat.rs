@@ -454,3 +454,87 @@ async fn the_split_verbs_answer_on_the_wire() {
         "node_info lists the feature: {info}"
     );
 }
+
+/// An SDP body as it sits inside a JSON string: PCMU and a telephone-event on payload type 96.
+fn sdp_json_with_event_96(addr: SocketAddr) -> String {
+    format!(
+        "v=0\\r\\no=- 1 1 IN IP4 {ip}\\r\\ns=-\\r\\nc=IN IP4 {ip}\\r\\nt=0 0\\r\\n\
+         m=audio {port} RTP/AVP 0 96\\r\\na=rtpmap:0 PCMU/8000\\r\\n\
+         a=rtpmap:96 telephone-event/8000\\r\\na=fmtp:96 0-15\\r\\n",
+        ip = addr.ip(),
+        port = addr.port()
+    )
+}
+
+/// The `m=audio` format list of a response's SDP, read off the text.
+fn response_audio_formats(response: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(response).expect("response is JSON");
+    assert_eq!(value["result"], "ok", "expected ok, got {response}");
+    let text = value["sdp"].as_str().expect("response carries sdp");
+    let media = text
+        .lines()
+        .find(|line| line.starts_with("m=audio "))
+        .expect("an m=audio line");
+    media.splitn(4, ' ').nth(3).unwrap_or_default().to_string()
+}
+
+#[test]
+fn a_profile_without_receiver_formats_reads_as_none_agreed() {
+    // A controller built before the field existed sends none: the profile reads as empty, which is
+    // the behaviour the engine had.
+    let absent: siphon_rtp_proto::ProfileFlags = serde_json::from_str("{}").expect("empty profile");
+    assert!(absent.receiver_formats.is_empty());
+    let other: siphon_rtp_proto::ProfileFlags =
+        serde_json::from_str(r#"{"replace":["origin"]}"#).expect("profile");
+    assert!(other.receiver_formats.is_empty());
+}
+
+#[test]
+fn an_empty_receiver_formats_list_is_not_written_to_the_wire() {
+    // A controller built before the field existed must read what a newer engine writes back.
+    let profile = siphon_rtp_proto::ProfileFlags::default();
+    assert_eq!(serde_json::to_string(&profile).expect("serialises"), "{}");
+    let agreed = siphon_rtp_proto::ProfileFlags {
+        receiver_formats: vec![siphon_rtp_proto::AgreedFormat {
+            payload_type: 101,
+            encoding: "telephone-event".into(),
+            clock_rate: 8000,
+            channels: 1,
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_string(&agreed).expect("serialises"),
+        r#"{"receiver_formats":[{"payload_type":101,"encoding":"telephone-event","clock_rate":8000,"channels":1}]}"#
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receiver_formats_on_the_wire_renumber_the_presented_offer() {
+    let (_engine, control_addr) = serve().await;
+    let mut control = RawControl::connect(control_addr).await;
+    let (_phone, addr) = phone().await;
+
+    // Positive control: no `receiver_formats`, so today's numbers.
+    let plain = control
+        .request(&format!(
+            r#"{{"id":1,"command":"offer","call_id":"plain@192.0.2.20","from_tag":"a","sdp":"{}","profile":{{}}}}"#,
+            sdp_json_with_event_96(addr)
+        ))
+        .await;
+    assert_eq!(response_audio_formats(&plain), "0 96");
+
+    // The receiver agreed its event on 101: it is offered 101, and the other numbers stay.
+    let renumbered = control
+        .request(&format!(
+            r#"{{"id":2,"command":"offer","call_id":"agreed@192.0.2.20","from_tag":"a","sdp":"{}","profile":{{"receiver_formats":[{{"payload_type":0,"encoding":"PCMU","clock_rate":8000}},{{"payload_type":101,"encoding":"telephone-event","clock_rate":8000,"channels":1}}]}}}}"#,
+            sdp_json_with_event_96(addr)
+        ))
+        .await;
+    assert_eq!(response_audio_formats(&renumbered), "0 101");
+    assert!(
+        renumbered.contains(r"a=rtpmap:101 telephone-event/8000")
+            && renumbered.contains(r"a=fmtp:101 0-15"),
+        "the event's rtpmap and fmtp follow its number: {renumbered}"
+    );
+}

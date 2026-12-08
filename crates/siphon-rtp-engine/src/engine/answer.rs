@@ -13,9 +13,10 @@ use crate::sdp::{self, IceRewrite, SecurityAdvertisement, TextRewrite};
 use super::install::{AnswerIce, AnswerText, AnswerWiring, AnsweredText};
 use super::negotiate::{
     answer_gate_addresses, answered_ice, cannot_bridge, describe_codec, far_received_from_hint,
-    far_security, near_security, peer_ice_credentials, present_leg, same_codec, setup_for_role,
-    CodecPresentation, LegPresentation, NearDtlsAnswer,
+    far_security, near_security, peer_ice_credentials, present_leg_in_receiver_numbers, same_codec,
+    setup_for_role, CodecPresentation, LegPresentation, NearDtlsAnswer,
 };
+use super::payload_type_map::{settle_answer_numbers, PayloadTypeChanges, PayloadTypeMap};
 use super::takeover::AnswerTakeover;
 
 mod steps;
@@ -276,7 +277,10 @@ struct AnswerPresentation<'a> {
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Rewrite the answer SDP for the party it is delivered to: the near leg to A when B answered,
     /// the far leg to B when A answered B's re-offer.
-    fn present_answer(&self, presented: &AnswerPresentation<'_>) -> Result<String, Box<CmdResult>> {
+    fn present_answer(
+        &self,
+        presented: &AnswerPresentation<'_>,
+    ) -> Result<(String, PayloadTypeChanges), Box<CmdResult>> {
         let AnswerPresentation {
             call_id,
             sdp,
@@ -441,18 +445,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }
             }
         };
-        let presented = match present_leg(sdp, presentation, &profile.replace, call_id) {
-            Ok(rewritten) => rewritten,
-            Err(error) => {
-                return Err(Box::new(CmdResult::Error {
-                    reason: format!("answer SDP rewrite failed: {error}"),
-                }))
-            }
-        };
+        let receiver_numbers = (&profile.replace[..], &profile.receiver_formats[..]);
+        let (presented, changes) =
+            match present_leg_in_receiver_numbers(sdp, presentation, receiver_numbers, call_id) {
+                Ok(rewritten) => rewritten,
+                Err(error) => {
+                    return Err(Box::new(CmdResult::Error {
+                        reason: format!("answer SDP rewrite failed: {error}"),
+                    }))
+                }
+            };
         // Only a leg whose DTLS the engine terminates has a channel to answer (`NearDtls`).
         let channel = data_channel.filter(|_| near_dtls_presentation.is_some());
         let limit = self.data_channel_settings.limits.max_message_size;
-        Ok(answer_data_channel(presented, channel, limit))
+        Ok((answer_data_channel(presented, channel, limit), changes))
     }
 }
 
@@ -647,6 +653,7 @@ struct AnswerRecord<'a> {
     far_image_remote: Option<std::net::SocketAddr>,
     near_codec: Option<&'a CodecSpec>,
     near_telephone_event: Option<sdp::TelephoneEvent>,
+    payload_type_map: PayloadTypeMap,
     ptime_override: Option<u8>,
     pipeline: PipelineKind,
     relay_flows: Vec<(
@@ -859,6 +866,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             far_image_remote,
             near_codec,
             near_telephone_event,
+            payload_type_map,
             ptime_override,
             pipeline,
             relay_flows,
@@ -896,6 +904,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .primary_codec()
                 .map(|codec| with_ptime_override(&codec, ptime_override));
             call.near_telephone_event = near_telephone_event;
+            call.payload_type_map = payload_type_map;
             // The far leg's RFC 4733 telephone-event PT from its answer, so `block DTMF` can gate leg
             // B's telephone-event even on a plain relay.
             call.far_telephone_event = info
@@ -979,6 +988,7 @@ fn answer_data_channel(
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn answer(
         &self,
         client: ClientId,
@@ -1135,7 +1145,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Err(result) => return *result,
         };
         let dtls_role = answer_dtls_role(reversed.as_ref(), info.setup);
-        let rewritten = match self.present_answer(&AnswerPresentation {
+        let (rewritten, presented_changes) = match self.present_answer(&AnswerPresentation {
             call_id,
             sdp,
             profile,
@@ -1166,6 +1176,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Ok(rewritten) => rewritten,
             Err(result) => return *result,
         };
+        // SRTP that runs end to end cannot be carried on another payload type (RFC 3711 §3.4).
+        if !presented_changes.is_empty()
+            && pipeline == PipelineKind::Passthrough
+            && near_secure
+            && near_local_crypto.is_none()
+            && near_dtls_settled.is_none()
+        {
+            return super::payload_type_map::end_to_end_srtp_refusal("answer");
+        }
+        // The party the answer was delivered to may have been shown its own numbers (RFC 3264 §8.3.2).
+        let (payload_type_map, near_codec, near_telephone_event) = settle_answer_numbers(
+            &presented_changes,
+            (!profile.receiver_formats.is_empty(), reversed.is_some()),
+            (near_codec, near_telephone_event),
+            (info.primary_telephone_event(), transcoding),
+        );
 
         // WebSocket bridge: if this call is (or is now being) bridged to a WS media server, leg A's
         // audio is already (or now) pumped to the WS — the A↔B relay/transcode path is deliberately
@@ -1317,6 +1343,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 far_image_remote,
                 near_codec: near_codec.as_ref(),
                 near_telephone_event,
+                payload_type_map,
                 ptime_override,
                 pipeline,
                 relay_flows,

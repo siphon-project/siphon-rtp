@@ -519,6 +519,7 @@ mod tests {
             egress_dst: CALLER.parse().expect("addr"),
             telephone_event: None,
             tap_codec: Some(spec()),
+            payload_type_map: Vec::new(),
         };
         let mut call = MediaCall::new_relay(
             "relay",

@@ -145,6 +145,11 @@ pub struct CallSnapshot {
     /// the rate it was presented at when that snapshot was written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub near_telephone_event_clock_rate_hz: Option<u32>,
+    /// How the two parties' payload-type numbers differ (RFC 3264 §8.3.2), empty when they do not.
+    /// Defaulted, so a snapshot written before the field restores with every number the same on both
+    /// sides, which is how that call relayed.
+    #[serde(default, skip_serializing_if = "PayloadTypeMapSnapshot::is_empty")]
+    pub payload_type_map: PayloadTypeMapSnapshot,
     /// The near (offerer) leg: local media ports + the peer's remote addresses.
     pub near: LegSnapshot,
     /// The far (answerer) leg.
@@ -161,6 +166,26 @@ pub struct CallSnapshot {
     /// flow plans — present only for an `Srtp` pipeline. `None` for a plain relay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secure: Option<SecureSnapshot>,
+}
+
+/// The payload-type translation between a call's parties: for each direction, `(number the sender
+/// uses, number the receiver expects)` for every format whose number differs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PayloadTypeMapSnapshot {
+    /// Packets from the near party.
+    #[serde(default)]
+    pub from_near: Vec<(u8, u8)>,
+    /// Packets from the far party.
+    #[serde(default)]
+    pub from_far: Vec<(u8, u8)>,
+}
+
+impl PayloadTypeMapSnapshot {
+    /// Whether the parties use the same number for every format.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.from_near.is_empty() && self.from_far.is_empty()
+    }
 }
 
 /// One side of the call: the engine's local media sockets (the exact ports to re-bind on a standby)
@@ -889,6 +914,32 @@ mod tests {
         assert!(CallSnapshot::from_json(&snapshot.to_json().expect("json")).is_err());
     }
 
+    #[test]
+    fn a_payload_type_map_is_carried_and_an_empty_one_is_not_written() {
+        let mut snapshot = sample();
+        let blob = snapshot.to_json().expect("serialises");
+        assert!(
+            !blob.contains("payload_type_map"),
+            "a call that translates nothing keeps the blob it always had: {blob}"
+        );
+        snapshot.payload_type_map = PayloadTypeMapSnapshot {
+            from_near: vec![(101, 96)],
+            from_far: vec![(96, 101)],
+        };
+        let blob = snapshot.to_json().expect("serialises");
+        assert!(
+            blob.contains(r#""payload_type_map":{"from_near":[[101,96]],"from_far":[[96,101]]}"#)
+        );
+        assert_eq!(CallSnapshot::from_json(&blob).expect("parses"), snapshot);
+    }
+
+    #[test]
+    fn a_snapshot_written_before_the_payload_type_map_restores_with_none() {
+        let blob = sample().to_json().expect("serialises");
+        let parsed = CallSnapshot::from_json(&blob).expect("parses");
+        assert!(parsed.payload_type_map.is_empty());
+    }
+
     fn sample() -> CallSnapshot {
         CallSnapshot {
             version: SNAPSHOT_VERSION,
@@ -928,6 +979,7 @@ mod tests {
             far_codec: None,
             near_telephone_event: Some(101),
             near_telephone_event_clock_rate_hz: Some(8000),
+            payload_type_map: PayloadTypeMapSnapshot::default(),
             near: LegSnapshot {
                 rtp_local: "203.0.113.10:30000".parse().unwrap(),
                 rtcp_local: Some("203.0.113.10:30001".parse().unwrap()),

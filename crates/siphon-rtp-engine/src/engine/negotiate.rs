@@ -64,6 +64,20 @@ pub(super) fn present_leg(
     replace: &[String],
     call_id: &str,
 ) -> Result<String, sdp::SdpError> {
+    present_leg_in_receiver_numbers(sdp, presentation, (replace, &[]), call_id)
+        .map(|(presented, _)| presented)
+}
+
+/// [`present_leg`], with the audio formats renumbered to the ones the receiving party has already
+/// agreed (`profile.receiver_formats`, RFC 3264 §8.3.2), after the codec presentation has chosen what
+/// is listed. Also returns what moved, as `(number before, number presented)`, which is the
+/// translation between the two parties' numbers; empty when no number moved.
+pub(super) fn present_leg_in_receiver_numbers(
+    sdp: &str,
+    presentation: LegPresentation<'_>,
+    (replace, receiver_formats): (&[String], &[siphon_rtp_proto::AgreedFormat]),
+    call_id: &str,
+) -> Result<(String, Vec<(u8, u8)>), sdp::SdpError> {
     let advertised_ip = presentation.engine.advertised_ip;
     let presented = sdp::rewrite(
         sdp,
@@ -93,6 +107,10 @@ pub(super) fn present_leg(
             presented = sdp::force_answer_codec(&presented, codec, telephone_event);
         }
     }
+    let sdp::Renumbered {
+        sdp: presented,
+        changes,
+    } = sdp::renumber_to_receiver(&presented, receiver_formats)?;
     // rtpengine `replace`: rewrite the o= line to the leg's advertised address (topology hiding) —
     // the interface's advertised IP, not the bound one.
     let (replaced, unsupported_replace) =
@@ -104,7 +122,7 @@ pub(super) fn present_leg(
             "ignoring unsupported rtpengine `replace` directive(s); only `origin` is honoured",
         );
     }
-    Ok(replaced)
+    Ok((replaced, changes))
 }
 
 /// The audio transport security the far leg presents to B. One rule for every SDP B is sent, so B is

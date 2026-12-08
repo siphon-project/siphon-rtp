@@ -95,6 +95,9 @@ pub(super) async fn run_media_call<D>(
                     MediaInput::Control(MediaControl::BlockDtmf { source_a, blocked }) => {
                         call.set_dtmf_blocked(source_a, blocked);
                     }
+                    MediaInput::Control(MediaControl::SetPayloadTypeMap { a_to_b, b_to_a }) => {
+                        call.set_payload_type_map(a_to_b, b_to_a);
+                    }
                     MediaInput::Control(MediaControl::PlayAudio {
                         toward_a,
                         request,

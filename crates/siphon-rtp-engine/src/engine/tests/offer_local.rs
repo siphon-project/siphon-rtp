@@ -2124,7 +2124,7 @@ async fn an_attached_bridge_follows_the_callers_direction_across_a_resume() {
 // offer_far on a renumbered offer_local call
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn offer_far_is_refused_on_a_renumbered_or_multi_format_answer_and_changes_nothing() {
+async fn offer_far_grows_a_renumbered_answer_and_refuses_a_multi_format_one() {
     let engine = engine_with_dispatcher();
     let (_caller, caller_addr) = phone().await;
     let offer = ok_sdp_text(&offer_local(&engine, CALL, profile(None, &["G726-32"])).await);
@@ -2150,14 +2150,15 @@ async fn offer_far_is_refused_on_a_renumbered_or_multi_format_answer_and_changes
             },
         )
     };
-    let refused = far_offer(CALL).await;
+    // A renumbered answer is no longer a reason to refuse: the relay carries both numberings.
+    let offered_far = far_offer(CALL).await;
     assert!(
-        is_error_containing(&refused, "renumbered-payload-types"),
-        "{refused:?}"
+        matches!(offered_far, CmdResult::Ok { .. }),
+        "{offered_far:?}"
     );
     assert!(
-        engine.calls.get(CALL).expect("call").far.is_none(),
-        "no far leg was bound"
+        engine.calls.get(CALL).expect("call").far.is_some(),
+        "the far leg was bound"
     );
 
     // Several answered formats: the caller may send any, and a relay would forward them unchanged.
@@ -2176,6 +2177,66 @@ async fn offer_far_is_refused_on_a_renumbered_or_multi_format_answer_and_changes
         is_error_containing(&refused, "several-formats-answered"),
         "{refused:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renumbered_answer_is_relayed_to_a_far_party_on_each_partys_numbers() {
+    // The caller sends on the number the engine offered and is sent the one its own answer named;
+    // the far party answers the same codec on a third. Each party's packets leave on its own number.
+    let engine = engine_with_dispatcher();
+    let (caller, caller_addr) = phone().await;
+    let (callee, callee_addr) = phone().await;
+    let offer = ok_sdp_text(&offer_local(&engine, CALL, profile(None, &["G726-32"])).await);
+    let info = sdp::parse(&offer).expect("offer");
+    let (offered_audio, engine_addr) = (info.payload_types[0], info.remote_rtp);
+    let answered_audio = offered_audio + 1;
+    complete_call(
+        &engine,
+        CALL,
+        g726_answer(caller_addr, answered_audio, info.payload_types[1]),
+    )
+    .await;
+    let far_offer = engine
+        .handle(
+            CLIENT,
+            Command::OfferFar {
+                call_id: CALL.into(),
+                from_tag: CALLER_TAG.into(),
+                profile: ProfileFlags::default(),
+            },
+        )
+        .await;
+    let far = sdp::parse(&ok_sdp_text(&far_offer))
+        .expect("far offer")
+        .remote_rtp;
+    let far_audio = offered_audio + 2;
+    complete_call(
+        &engine,
+        CALL,
+        format!(
+            "v=0\r\no=callee 20 20 IN IP4 {ip}\r\ns=-\r\nc=IN IP4 {ip}\r\nt=0 0\r\n\
+             m=audio {port} RTP/AVP {far_audio}\r\na=rtpmap:{far_audio} G726-32/8000\r\n\
+             a=sendrecv\r\na=rtcp-mux\r\n",
+            ip = callee_addr.ip(),
+            port = callee_addr.port(),
+        ),
+    )
+    .await;
+    assert!(
+        engine.media().is_relay_call(CALL),
+        "a translating relay is held in userspace"
+    );
+
+    caller
+        .send_to(&rtp_on(offered_audio, 1, &[0x11; 80]), engine_addr)
+        .await
+        .expect("caller sends");
+    assert!(hears_payload_type(&callee, far_audio, Duration::from_secs(1)).await);
+    callee
+        .send_to(&rtp_on(far_audio, 1, &[0x22; 80]), far)
+        .await
+        .expect("callee sends");
+    assert!(hears_payload_type(&caller, answered_audio, Duration::from_secs(1)).await);
 }
 
 async fn complete_call(engine: &Engine<UdpLoopbackDatapath>, call_id: &str, sdp: String) {

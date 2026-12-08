@@ -282,6 +282,12 @@ pub(super) fn fmtp_line(codec: &CodecSpec) -> Option<String> {
     Some(format!("a=fmtp:{} {}", codec.payload_type, items.join(";")))
 }
 
+/// The lowest dynamic payload type (RFC 3551 §3: 96 to 127) that is not in `taken`, or `None` when
+/// all of them are.
+pub(super) fn free_dynamic_payload_type(taken: &[u8]) -> Option<u8> {
+    (96..=127).find(|number| !taken.contains(number))
+}
+
 /// The codecs the engine adds to an offer, each on a payload type the offer does not use yet.
 ///
 /// `present` is the offer's payload types with their encoding names. A codec the offer already
@@ -302,7 +308,7 @@ pub(super) fn place_added(add: &[CodecSpec], present: &[(u8, Option<String>)]) -
         }
         let mut spec = spec.clone();
         if taken.contains(&spec.payload_type) {
-            let Some(free) = (96..=127).find(|number| !taken.contains(number)) else {
+            let Some(free) = free_dynamic_payload_type(&taken) else {
                 continue;
             };
             spec.payload_type = free;

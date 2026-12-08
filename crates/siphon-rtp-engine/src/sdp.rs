@@ -29,6 +29,7 @@ mod key_mgmt;
 mod local_offer;
 mod offer;
 mod origin;
+mod receiver_formats;
 mod stream_identity;
 pub use local_offer::{local_audio_offer, LocalOffer, LocalOfferIce, LocalOfferKeying};
 pub use offer::{
@@ -36,6 +37,7 @@ pub use offer::{
     WEBRTC_DATA_CHANNEL_MID, WEBRTC_VIDEO_MID,
 };
 pub use origin::{rewrite_origin, set_origin};
+pub use receiver_formats::{renumber_to_receiver, Renumbered};
 
 pub(crate) use amr::offered as offered_amr;
 pub use amr::{set_policy as set_amr_policy, AmrFmtp, AmrPolicy};
@@ -82,6 +84,12 @@ pub enum SdpError {
     /// (RFC 4566 §5.7).
     #[error("no connection address for audio stream")]
     ConnectionAddress,
+    /// The receiver's agreed formats are not a payload-type table (`receiver_formats`).
+    #[error("{0}")]
+    ReceiverFormats(#[from] siphon_rtp_proto::ReceiverFormatsError),
+    /// Renumbering to the receiver's formats found no free dynamic payload type (RFC 3551 §3).
+    #[error("no free dynamic payload type to present a format the receiver has not agreed")]
+    NoFreePayloadType,
 }
 
 /// Line ending emitted by the rewriter (SDP mandates CRLF; RFC 4566 §5).

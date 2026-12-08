@@ -29,6 +29,7 @@ use siphon_rtp_srtp::leg::{SecureLeg, SecureLegRollover};
 use crate::dtls_bridge::DtlsBridge;
 use crate::egress_track::{continue_stream, EgressTrack};
 use crate::ingress::{Refusal, RefusalContext, RefusalLog};
+use crate::payload_type_retag::RetagTable;
 use crate::plain_tap::{PlainTapSender, PlainTaps};
 use crate::reply_latch::{ReplyLatch, SymmetricLatch};
 use crate::video_injector::{Verdict, VideoInjector};
@@ -144,6 +145,10 @@ struct Flow {
     /// What this flow forwards toward its peer last, so a hold in the decoding actor and the release
     /// that follows continue one RTP stream (`crate::egress_track`, RFC 3711 §3.3.1).
     track: Arc<EgressTrack>,
+    /// The payload types this flow's receiver expects, where they differ from the sender's
+    /// (RFC 3264 §8.3.2). Applied to the plaintext between the two transforms; the taps above see the
+    /// sender's own numbering.
+    payload_type_map: RetagTable,
 }
 
 /// The bridge registry: redirected endpoint → its `Flow`. Shared (`Arc`) between the control path
@@ -185,6 +190,8 @@ pub(crate) struct Scratch {
     pub(crate) injected: Vec<u8>,
     /// A datagram renumbered to continue a stream a hold interrupted ([`crate::egress_track`]).
     pub(crate) rewritten: Vec<u8>,
+    /// A datagram carried on the payload type its receiver expects (RFC 3264 §8.3.2).
+    pub(crate) retagged: Vec<u8>,
 }
 
 /// A few [`Scratch`]es, so a datagram takes one for its life and gives it back, whatever way it
@@ -384,6 +391,7 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                     plain_taps,
                     injector: None,
                     track,
+                    payload_type_map: RetagTable::default(),
                 },
             );
         }
@@ -575,6 +583,17 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
         self.dtls.clear_x3_tap(endpoint);
     }
 
+    /// Set the payload types one bridged endpoint's receiver expects, as `(number the sender uses,
+    /// number the receiver expects)`; empty clears it (RFC 3264 §8.3.2). Whichever bridge, SDES or
+    /// DTLS, owns the endpoint takes it. Returns whether one did.
+    pub fn set_payload_type_map(&self, endpoint: EndpointId, entries: &[(u8, u8)]) -> bool {
+        if let Some(mut flow) = self.flows.get_mut(&endpoint) {
+            flow.payload_type_map = RetagTable::new(entries);
+            return true;
+        }
+        self.dtls.set_payload_type_map(endpoint, entries)
+    }
+
     /// Add a tap labelled `tag` on one bridged endpoint: every plaintext RTP datagram the endpoint's
     /// peer sends, after its crypto, is offered to it. Whichever bridge — SDES or DTLS — owns the
     /// endpoint takes it. Returns whether one did.
@@ -618,7 +637,7 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
             refusals,
             plain_taps,
             injector,
-            track,
+            (track, payload_type_map),
         )) = self.flows.get(&packet.endpoint).map(|flow| {
             (
                 flow.accepted_source,
@@ -631,7 +650,7 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                 flow.refusals.clone(),
                 flow.plain_taps.clone(),
                 flow.injector.clone(),
-                flow.track.clone(),
+                (flow.track.clone(), flow.payload_type_map.clone()),
             )
         })
         else {
@@ -673,6 +692,7 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
             sealed,
             injected,
             rewritten,
+            retagged,
         } = &mut *scratch;
         let plaintext: &[u8] = if let Some(side) = &ingress_leg {
             let transformed = {
@@ -751,6 +771,16 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
         }) else {
             self.datapath.note_dropped(packet.endpoint);
             return;
+        };
+        // What the receiver expects its formats numbered (RFC 3264 §8.3.2), on a copy so the taps and
+        // the interception above keep the sender's numbering.
+        let forwarded: &[u8] = if payload_type_map.moves(forwarded) {
+            retagged.clear();
+            retagged.extend_from_slice(forwarded);
+            payload_type_map.apply(retagged);
+            retagged
+        } else {
+            forwarded
         };
         let out: &[u8] = if let Some(side) = &egress_leg {
             let transformed = {

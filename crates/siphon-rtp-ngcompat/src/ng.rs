@@ -520,6 +520,9 @@ fn parse_profile(request: &Value) -> ProfileFlags {
         // rtpengine's NG dictionary has no per-call TURN key, so an NG-controlled call keeps the
         // node-wide own-media credential (docs/security-and-nat.md §11).
         turn_tag: None,
+        // The formats a bridged party has agreed are a native siphon-rtp (JSON control) extension:
+        // rtpengine's NG dictionary has no such key, so an NG-controlled call presents as before.
+        receiver_formats: Vec::new(),
     }
 }
 
