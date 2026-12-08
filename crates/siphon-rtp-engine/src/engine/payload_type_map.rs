@@ -23,6 +23,39 @@ use crate::ha::PayloadTypeMapSnapshot;
 use crate::sdp::TelephoneEvent;
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Carry a locally answered caller and the far party that answered its `offer_far` on the
+    /// numbers each of them uses (RFC 3264 §8.3.2): the relay the far answer just installed
+    /// forwards the caller's packets on the far party's numbers and the far party's on the caller's.
+    /// `far` is what the far party answered the caller's codec and event stream on, `None` when the
+    /// call transcodes (which stamps its own numbers).
+    pub(super) async fn relay_local_caller_numbers(
+        &self,
+        call_id: &str,
+        local: &super::offer_far::LocalAnswer,
+        far: Option<(u8, Option<u8>)>,
+    ) -> Result<(), String> {
+        let Some(far) = far else {
+            return Ok(());
+        };
+        let map = {
+            let Some(call) = self.calls.get(call_id) else {
+                return Ok(());
+            };
+            let heard = (
+                local.codec.payload_type,
+                local.telephone_event.map(|event| event.payload_type),
+            );
+            let sends = call.local_ingress().map_or(heard, |ingress| {
+                (ingress.audio_payload_type, ingress.event_payload_type)
+            });
+            PayloadTypeMap::between_caller_and_far(sends, heard, far)
+        };
+        if let Some(mut call) = self.calls.get_mut(call_id) {
+            call.payload_type_map = map;
+        }
+        self.sync_payload_type_map(call_id).await
+    }
+
     /// Make the call's media path carry what [`PayloadTypeMap`] says (RFC 3264 §8.3.2).
     ///
     /// * A plain relay: while the map translates anything the call is held in the userspace relay
@@ -180,6 +213,37 @@ impl PayloadTypeMap {
         }
     }
 
+    /// The map of a locally answered caller relayed to the far party that answered the engine's
+    /// `offer_far` (RFC 3264 §8.3.2): the caller sends on `caller_sends` and is sent `caller_hears`
+    /// (the numbers of its own offer and answer, which differ on an `offer_local` call), the far party
+    /// uses `far` for the same formats. Each pair is `(audio, event)`; a format the far party did not
+    /// answer, or the caller does not run, translates nothing.
+    pub(super) fn between_caller_and_far(
+        caller_sends: (u8, Option<u8>),
+        caller_hears: (u8, Option<u8>),
+        far: (u8, Option<u8>),
+    ) -> Self {
+        let mut map = Self::default();
+        let formats = [
+            (caller_sends.0, caller_hears.0, Some(far.0)),
+            (
+                caller_sends.1.unwrap_or_default(),
+                caller_hears.1.unwrap_or_default(),
+                caller_sends.1.zip(caller_hears.1).and(far.1),
+            ),
+        ];
+        for (sends, hears, far) in formats {
+            let Some(far) = far else { continue };
+            if sends != far {
+                map.from_near.push((sends, far));
+            }
+            if far != hears {
+                map.from_far.push((far, hears));
+            }
+        }
+        map
+    }
+
     /// The two directions' translations as a relay applies them: `(what a packet from the near party
     /// becomes toward the far party, what a packet from the far party becomes toward the near one)`,
     /// each a list of `(number it carries, number to carry)`.
@@ -304,6 +368,32 @@ mod tests {
         assert!(map.is_identity());
         assert_eq!(map, PayloadTypeMap::default());
         assert_eq!(map.translate(Party::Near, 96), 96);
+    }
+
+    #[test]
+    fn a_caller_and_a_far_party_on_other_numbers_translate_each_way() {
+        // The caller sends audio 0 and events on 101 and is sent 0 and 105; the far party uses 0 and 96.
+        let map =
+            PayloadTypeMap::between_caller_and_far((0, Some(101)), (0, Some(105)), (0, Some(96)));
+        assert_eq!(map.translate(Party::Near, 101), 96);
+        assert_eq!(map.translate(Party::Far, 96), 105);
+        assert_eq!(
+            map.translate(Party::Near, 0),
+            0,
+            "audio agrees, so nothing moves"
+        );
+        assert_eq!(map.translate(Party::Far, 0), 0);
+    }
+
+    #[test]
+    fn a_caller_and_a_far_party_on_the_same_numbers_translate_nothing() {
+        let map =
+            PayloadTypeMap::between_caller_and_far((0, Some(101)), (0, Some(101)), (0, Some(101)));
+        assert!(map.is_identity());
+        // A far party that answered no event stream leaves the caller's events untranslated.
+        let none =
+            PayloadTypeMap::between_caller_and_far((0, Some(101)), (0, Some(105)), (0, None));
+        assert!(none.is_identity());
     }
 
     #[test]

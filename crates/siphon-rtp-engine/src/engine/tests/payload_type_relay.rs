@@ -235,23 +235,39 @@ async fn a_reoffer_that_makes_the_numbers_agree_puts_the_call_back_on_the_kernel
     drop(call);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_relayed_event_crosses_an_sdes_bridge_on_the_receivers_number() {
-    use siphon_rtp_srtp::SrtpContext;
-    let engine = Engine::new(UdpLoopbackDatapath::new());
-    spawn_dispatcher(&engine);
+/// A plain caller bridged to an SDES phone, with the keys each side holds.
+struct SdesLive {
+    caller: UdpSocket,
+    phone: UdpSocket,
+    near: SocketAddr,
+    far: SocketAddr,
+    engine_key: CryptoAttribute,
+    phone_key: CryptoAttribute,
+}
+
+async fn sdes_live(
+    engine: &Engine<UdpLoopbackDatapath>,
+    call_id: &str,
+    numbered: bool,
+) -> SdesLive {
+    spawn_dispatcher(engine);
     let (caller, caller_addr) = phone().await;
     let (phone, phone_addr) = phone().await;
     let offered = engine
         .handle(
             CLIENT,
             Command::Offer {
-                call_id: "sdes".into(),
+                call_id: call_id.into(),
                 from_tag: "a".into(),
                 sdp: sdp_with_event(caller_addr, 101),
                 profile: ProfileFlags {
                     transport_protocol: Some("RTP/SAVP".into()),
-                    ..formats_of(96)
+                    receiver_formats: if numbered {
+                        formats_of(96).receiver_formats
+                    } else {
+                        Vec::new()
+                    },
+                    ..Default::default()
                 },
                 association: None,
             },
@@ -276,11 +292,15 @@ async fn a_relayed_event_crosses_an_sdes_bridge_on_the_receivers_number() {
         .handle(
             CLIENT,
             Command::Answer {
-                call_id: "sdes".into(),
+                call_id: call_id.into(),
                 from_tag: "a".into(),
                 to_tag: "b".into(),
                 sdp: phone_sdp,
-                profile: formats_of(101),
+                profile: if numbered {
+                    formats_of(101)
+                } else {
+                    ProfileFlags::default()
+                },
                 association: None,
             },
         )
@@ -288,28 +308,95 @@ async fn a_relayed_event_crosses_an_sdes_bridge_on_the_receivers_number() {
     let near = sdp::parse(&ok_sdp_text(&answered))
         .expect("answer reply")
         .remote_rtp;
+    SdesLive {
+        caller,
+        phone,
+        near,
+        far,
+        engine_key,
+        phone_key,
+    }
+}
 
-    // Caller (plain) to phone (SRTP): the phone decrypts what the engine sealed and finds its 96.
-    let sent = event_packet(1, 101, true);
-    caller.send_to(&sent, near).await.expect("caller sends");
-    let (sealed, _) = recv(&phone).await;
-    let mut phone_context = SrtpContext::from_key_material(&engine_key.key);
+/// The payload type the phone finds on the event the caller sends (authenticated under the key the
+/// engine sealed it with), and the marker bit it carries.
+async fn event_to_the_phone(call: &SdesLive, sequence: u16) -> (u8, u8) {
+    use siphon_rtp_srtp::SrtpContext;
+    let sent = event_packet(sequence, 101, true);
+    call.caller
+        .send_to(&sent, call.near)
+        .await
+        .expect("caller sends");
+    let (sealed, _) = recv(&call.phone).await;
+    let mut phone_context = SrtpContext::from_key_material(&call.engine_key.key);
     let mut opened = Vec::new();
     phone_context
         .unprotect(&sealed, &mut opened)
         .expect("the phone authenticates what the engine sealed");
-    assert_eq!(opened[1], MARKER | 96, "the phone's number, marker kept");
-    assert_eq!(&opened[2..], &sent[2..]);
+    // A bridge that took a held call back continues the stream, so only the payload is compared.
+    assert_eq!(&opened[12..], &sent[12..], "the payload is untouched");
+    (opened[1] & 0x7f, opened[1] & MARKER)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relayed_event_crosses_an_sdes_bridge_on_the_receivers_number() {
+    use siphon_rtp_srtp::SrtpContext;
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let call = sdes_live(&engine, "sdes", true).await;
+
+    // Caller (plain) to phone (SRTP): the phone decrypts what the engine sealed and finds its 96.
+    assert_eq!(event_to_the_phone(&call, 1).await, (96, MARKER));
 
     // Phone (SRTP) to caller (plain): its 96 arrives as the caller's 101.
-    let mut phone_sender = SrtpContext::from_key_material(&phone_key.key);
+    let mut phone_sender = SrtpContext::from_key_material(&call.phone_key.key);
     let mut sealed = Vec::new();
     phone_sender
         .protect(&event_packet(2, 96, false), &mut sealed)
         .expect("phone seals");
-    phone.send_to(&sealed, far).await.expect("phone sends");
-    let arrived = next_rtp_with_payload_type(&caller, 101).await;
+    call.phone
+        .send_to(&sealed, call.far)
+        .await
+        .expect("phone sends");
+    let arrived = next_rtp_with_payload_type(&call.caller, 101).await;
     assert_eq!(&arrived[2..], &event_packet(2, 101, false)[2..]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_translating_sdes_bridge_keeps_its_numbers_after_a_hold_and_its_release() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let call = sdes_live(&engine, "held", true).await;
+    assert_eq!(event_to_the_phone(&call, 1).await, (96, MARKER));
+
+    engine
+        .hold_secure("held")
+        .await
+        .expect("the bridge is held in the actor");
+    assert!(engine.is_secure_held("held"));
+    engine
+        .release_secure_hold("held")
+        .await
+        .expect("the bridge takes the call back");
+    assert!(!engine.is_secure_held("held"));
+
+    assert_eq!(
+        event_to_the_phone(&call, 2).await,
+        (96, MARKER),
+        "the bridge that took the call back still carries the phone's own number"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_receiver_formats_a_held_and_released_sdes_bridge_keeps_the_original_numbers() {
+    // The positive control: nothing is translated before or after the hold.
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let call = sdes_live(&engine, "held-control", false).await;
+    assert_eq!(event_to_the_phone(&call, 1).await, (101, MARKER));
+    engine.hold_secure("held-control").await.expect("held");
+    engine
+        .release_secure_hold("held-control")
+        .await
+        .expect("released");
+    assert_eq!(event_to_the_phone(&call, 2).await, (101, MARKER));
 }
 
 /// A DTLS-SRTP offerer carrying an event stream on 101.

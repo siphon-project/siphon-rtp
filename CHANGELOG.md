@@ -93,7 +93,13 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   transcoded call already stamps its own numbers. An SRTP association that runs end to end between the
   parties cannot be carried on another number (the payload type is authenticated), so `offer`,
   `answer` and `reoffer` refuse it with `payload-type-map-needs-termination`. When a later
-  presentation makes the numbers agree the call returns to the kernel path.
+  presentation makes the numbers agree the call returns to the kernel path. A crypto bridge a
+  `ws_split` held and released carries its translation again. A call grown by `offer_far` is
+  relayed on each party's numbers too: a far party that answers the caller's codec or event stream
+  on other numbers, and an `offer_local` caller whose answer renumbered a format, are carried
+  instead of refused (`renumbered-near-codec`, `renumbered-payload-types`), and `receiver_formats`
+  on `offer_far` presents the far party its agreed numbers. `several-formats-answered` stays: the
+  caller may send any format it answered.
 
 - **A connection over its control rate cap is now logged.** Refused requests were only counted in
   `siphon_rtp_control_rate_limited_total`, so a controller hitting the cap saw calls fail with

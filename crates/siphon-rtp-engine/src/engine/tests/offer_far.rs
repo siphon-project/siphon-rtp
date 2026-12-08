@@ -485,17 +485,6 @@ async fn a_far_answer_outside_the_offer_is_refused_and_the_caller_keeps_the_loca
         is_error_containing(&refused, "codec-not-offered"),
         "{refused:?}"
     );
-    let renumbered = answer_far(
-        &engine,
-        "of-488",
-        "tag-b",
-        far_answer(callee_addr, 96, "PCMU"),
-    )
-    .await;
-    assert!(
-        is_error_containing(&renumbered, "renumbered-near-codec"),
-        "{renumbered:?}"
-    );
     assert!(
         engine
             .calls
@@ -623,4 +612,168 @@ async fn deleting_a_call_with_an_offered_far_leg_releases_both_legs() {
     assert_eq!(engine.session_count(), 0);
     assert_eq!(engine.endpoint_calls.len(), 0);
     assert_eq!(engine.client_calls.get(&CLIENT).map(|count| *count), None);
+}
+
+/// The far party's answer with the caller's codec and its event stream on numbers of its own.
+fn far_answer_numbered(rtp: SocketAddr, audio: u8, event: u8) -> String {
+    format!(
+        "v=0\r\no=callee 20 20 IN IP4 {ip}\r\ns=-\r\nc=IN IP4 {ip}\r\nt=0 0\r\n\
+         m=audio {port} RTP/AVP {audio} {event}\r\na=rtpmap:{audio} PCMU/8000\r\n\
+         a=rtpmap:{event} telephone-event/8000\r\na=fmtp:{event} 0-15\r\na=sendrecv\r\n\
+         a=rtcp-mux\r\n",
+        ip = rtp.ip(),
+        port = rtp.port(),
+    )
+}
+
+fn event_rtp(payload_type: u8, sequence: u16, ssrc: u32) -> Vec<u8> {
+    let mut packet = vec![0x80, 0x80 | payload_type];
+    packet.extend_from_slice(&sequence.to_be_bytes());
+    packet.extend_from_slice(&[0, 0, 0, 160]);
+    packet.extend_from_slice(&ssrc.to_be_bytes());
+    packet.extend_from_slice(&[1, 0x0a, 0, 160]);
+    packet
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_far_party_that_numbers_the_callers_formats_differently_is_relayed_on_each_partys_numbers(
+) {
+    // The caller offered PCMU on 0 and its events on 101 and was answered on them; the far party
+    // answers PCMU on 96 and its events on 97 (RFC 3264 §8.3.2: each party keeps its own numbers).
+    let engine = engine_with_dispatcher();
+    let (caller, caller_addr) = phone().await;
+    let (callee, callee_addr) = phone().await;
+    let answer = answer_locally(&engine, "of-numbers", caller_addr).await;
+    let near = sdp::parse(&answer).expect("answer").remote_rtp;
+    let far = sdp::parse(&ok_sdp_text(&offer_far(&engine, "of-numbers", &[]).await))
+        .expect("far offer")
+        .remote_rtp;
+    let completed = answer_far(
+        &engine,
+        "of-numbers",
+        "tag-b",
+        far_answer_numbered(callee_addr, 96, 97),
+    )
+    .await;
+    assert!(matches!(completed, CmdResult::Ok { .. }), "{completed:?}");
+    assert_eq!(
+        ok_sdp_text(&completed),
+        answer,
+        "the caller's answer is unchanged"
+    );
+    assert!(
+        engine.media().is_relay_call("of-numbers"),
+        "a relay that translates is held in userspace"
+    );
+
+    // Caller to callee: audio 0 arrives as 96, the event 101 as 97 with its marker bit.
+    caller
+        .send_to(&g711_rtp(0, 1, 0x0A0A_0A0A, 0x21), near)
+        .await
+        .expect("caller audio");
+    let (relayed, _) = next_from_ssrc(&callee, 0x0A0A_0A0A).await;
+    assert_eq!(relayed[1] & 0x7f, 96);
+    caller
+        .send_to(&event_rtp(101, 2, 0x0A0A_0A0A), near)
+        .await
+        .expect("caller event");
+    let relayed = loop {
+        let (packet, _) = next_from_ssrc(&callee, 0x0A0A_0A0A).await;
+        if packet[1] & 0x7f != 96 {
+            break packet;
+        }
+    };
+    assert_eq!(relayed[1], 0x80 | 97);
+
+    // Callee to caller: its 96 arrives as 0, its 97 as 101.
+    callee
+        .send_to(
+            &{
+                let mut packet = g711_rtp(0, 1, 0x0B0B_0B0B, 0x42);
+                packet[1] = 96;
+                packet
+            },
+            far,
+        )
+        .await
+        .expect("callee audio");
+    let (relayed, from) = next_from_ssrc(&caller, 0x0B0B_0B0B).await;
+    assert_eq!(relayed[1] & 0x7f, 0);
+    assert_eq!(from, near);
+    callee
+        .send_to(&event_rtp(97, 2, 0x0B0B_0B0B), far)
+        .await
+        .expect("callee event");
+    let relayed = loop {
+        let (packet, _) = next_from_ssrc(&caller, 0x0B0B_0B0B).await;
+        if packet[1] & 0x7f != 0 {
+            break packet;
+        }
+    };
+    assert_eq!(relayed[1], 0x80 | 101);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_far_party_on_the_callers_own_numbers_is_relayed_untouched_and_stays_on_the_kernel_path()
+{
+    // The positive control of the test above: nothing differs, nothing is translated.
+    let engine = engine_with_dispatcher();
+    let (caller, caller_addr) = phone().await;
+    let (callee, callee_addr) = phone().await;
+    let answer = answer_locally(&engine, "of-same", caller_addr).await;
+    let near = sdp::parse(&answer).expect("answer").remote_rtp;
+    offer_far(&engine, "of-same", &[]).await;
+    let completed = answer_far(
+        &engine,
+        "of-same",
+        "tag-b",
+        far_answer_numbered(callee_addr, 0, 101),
+    )
+    .await;
+    assert!(matches!(completed, CmdResult::Ok { .. }), "{completed:?}");
+    assert!(!engine.media().is_media_call("of-same"));
+    caller
+        .send_to(&event_rtp(101, 1, 0x0A0A_0A0A), near)
+        .await
+        .expect("caller event");
+    let (relayed, _) = next_from_ssrc(&callee, 0x0A0A_0A0A).await;
+    assert_eq!(relayed[1], 0x80 | 101);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_far_offer_is_presented_in_the_numbers_the_far_party_agreed() {
+    use siphon_rtp_proto::AgreedFormat;
+    let engine = engine_with_dispatcher();
+    let (_caller, caller_addr) = phone().await;
+    answer_locally(&engine, "of-agreed", caller_addr).await;
+    let profile = |formats: Vec<AgreedFormat>| ProfileFlags {
+        receiver_formats: formats,
+        ..Default::default()
+    };
+    let offered = engine
+        .handle(
+            CLIENT,
+            Command::OfferFar {
+                call_id: "of-agreed".into(),
+                from_tag: "tag-a".into(),
+                profile: profile(vec![
+                    AgreedFormat {
+                        payload_type: 0,
+                        encoding: "PCMU".into(),
+                        clock_rate: 8000,
+                        channels: 1,
+                    },
+                    AgreedFormat {
+                        payload_type: 97,
+                        encoding: "telephone-event".into(),
+                        clock_rate: 8000,
+                        channels: 1,
+                    },
+                ]),
+            },
+        )
+        .await;
+    let text = ok_sdp_text(&offered);
+    assert!(text.contains("a=rtpmap:97 telephone-event/8000"), "{text}");
+    assert!(!text.contains("a=rtpmap:101 "), "{text}");
 }
