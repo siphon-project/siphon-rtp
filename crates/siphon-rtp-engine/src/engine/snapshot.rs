@@ -601,6 +601,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some((call_id, _)) = &split {
             self.media.mark_split(call_id);
         }
+        let restored_call_id = snapshot.call_id.clone();
         // Whichever step refuses from here on, the endpoints bound above are rolled back.
         if let Err(result) = self.restore_bound(client, snapshot, &bound, floors) {
             if let Some((call_id, _)) = &split {
@@ -611,6 +612,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         if let Some((call_id, from_tag)) = split {
             self.adopt_restored_split(client, &call_id, &from_tag);
+        }
+        // A call that translated payload types comes back carrying them (RFC 3264 §8.3.2).
+        if let Err(reason) = self.sync_payload_type_map(&restored_call_id).await {
+            return error_result("restore: payload-type translation", &reason);
         }
         ok_empty()
     }
@@ -726,6 +731,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let rtcp_legs = restored_rtcp_relay_legs(&snapshot, &near, &media.relay_flows);
         let tags = (snapshot.from_tag.clone(), snapshot.to_tag.clone());
         let (near_floor, far_floor) = (near.floor, far.floor);
+        let payload_type_map =
+            super::payload_type_map::PayloadTypeMap::restore(&snapshot.payload_type_map)
+                .map_err(|reason| boxed_error_result("restore: payload type map", &reason))?;
         let restored_video = super::call_video::restored_call_video(&snapshot, &near)?;
         let video_flows = self.restore_video_flows(&snapshot, bound)?;
         // A floor stream is terminated here, not relayed: its endpoint redirects to the call-floor
@@ -889,6 +897,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 secure_hold: None,
                 local_offer: None,
                 local_origin: None,
+                payload_type_map,
                 instance: super::next_call_instance(),
             }),
         );

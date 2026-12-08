@@ -743,17 +743,26 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .negotiate_call_video(call_id, party, sdp, profile, false)
             .await;
         let advertised = presentation.engine.advertised_ip;
-        let reply =
-            match super::negotiate::present_leg(sdp, presentation, &profile.replace, call_id) {
-                Ok(presented) => with_video_declined(
+        let reply = match super::negotiate::present_leg_in_receiver_numbers(
+            sdp,
+            presentation,
+            (&profile.replace, &profile.receiver_formats),
+            call_id,
+        ) {
+            Ok((presented, changes)) => {
+                if let Err(refusal) = self.record_reoffer_numbers(call_id, party, &changes) {
+                    return *refusal;
+                }
+                with_video_declined(
                     super::key_mgmt::ok_sdp_keyed_in_place(
                         &video.rewrite.apply(&presented),
                         profile,
                     ),
                     video.declined,
-                ),
-                Err(error) => super::error_result("re-offer rewrite", &error),
-            };
+                )
+            }
+            Err(error) => super::error_result("re-offer rewrite", &error),
+        };
         // The description of a call with no far party is the engine's own (RFC 4566 §5.2).
         self.with_local_origin(call_id, reply, advertised)
     }

@@ -36,6 +36,7 @@ use crate::dtls_session::{
 use crate::egress_track::EgressTrack;
 use crate::floor_channel::FloorChannelPlan;
 use crate::ingress::RefusalLog;
+use crate::payload_type_retag::RetagTable;
 use crate::plain_tap::{PlainTapSender, PlainTaps};
 use crate::seat_gate::rtcp_is_about_video;
 use crate::srtp_bridge::ScratchPool;
@@ -163,6 +164,9 @@ struct Flow {
     /// The RTP stream this flow forwards toward its peer, so a hold in the decoding actor and the
     /// release after it continue one stream (`crate::egress_track`).
     track: Arc<EgressTrack>,
+    /// The payload types the receiver of what this flow relays expects, where they differ from the
+    /// sender's (RFC 3264 §8.3.2). The taps and interception on the flow see the sender's numbering.
+    payload_type_map: RetagTable,
 }
 
 /// The two SSRCs a bundled video stream is told apart by in RTCP: the DTLS peer's own video sender
@@ -514,6 +518,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             rtp_closed: false,
             rtcp_out: None,
             track: Arc::default(),
+            payload_type_map: RetagTable::default(),
         }
     }
 
@@ -709,6 +714,15 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 .get(&plan.secure_endpoint)
                 .map(|previous| previous.track.clone())
         });
+        // The payload types the receivers expect belong to the call too (RFC 3264 §8.3.2).
+        let carried_map = |endpoint: EndpointId| {
+            self.flows
+                .get(&endpoint)
+                .map(|previous| previous.payload_type_map.clone())
+                .unwrap_or_default()
+        };
+        let carried_plain_map = carried_map(plan.plain_endpoint);
+        let carried_secure_map = carried_map(plan.secure_endpoint);
         let (plain_side_x3, plain_side_taps) = carried_taps(plan.plain_endpoint);
         let (secure_side_x3, secure_side_taps) = carried_taps(plan.secure_endpoint);
         self.flows.insert(
@@ -730,6 +744,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 rtp_closed: false,
                 rtcp_out: None,
                 track: Arc::new(EgressTrack::guarded()),
+                payload_type_map: carried_plain_map,
             },
         );
         // The plain peer's separate RTCP port, when it has one: RTCP only, as SRTCP on the same leg.
@@ -764,6 +779,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 // Decrypted RTCP goes to the plain peer's own RTCP port when it has one.
                 rtcp_out: plan.plain_rtcp.map(|rtcp| (rtcp.endpoint, rtcp.dst)),
                 track: carried_track.unwrap_or_default(),
+                payload_type_map: carried_secure_map,
             },
         );
         self.sessions.insert(plan.secure_endpoint, session);
@@ -874,6 +890,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 rtp_closed: false,
                 rtcp_out: None,
                 track: Arc::default(),
+                payload_type_map: RetagTable::default(),
             },
         );
         self.sessions.insert(plan.secure_endpoint, session);
@@ -950,6 +967,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 video: Some(route),
                 rtp_closed: !plan.to_secure,
                 track: Arc::new(EgressTrack::guarded()),
+                payload_type_map: RetagTable::default(),
             },
         );
         drop(previous);
@@ -1347,6 +1365,20 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         if let Some(mut flow) = self.flows.get_mut(&endpoint) {
             flow.x3 = X3Taps::default();
         }
+    }
+
+    /// Set the payload types the receiver of one flow expects, as `(number the sender uses, number the
+    /// receiver expects)`; empty clears it (RFC 3264 §8.3.2). A pipeline flow hands its media to the
+    /// actor, which stamps its own numbers, so it takes none. Returns whether the flow took it.
+    pub fn set_payload_type_map(&self, endpoint: EndpointId, entries: &[(u8, u8)]) -> bool {
+        let Some(mut flow) = self.flows.get_mut(&endpoint) else {
+            return false;
+        };
+        if matches!(flow.direction, Direction::Pipeline { .. }) {
+            return false;
+        }
+        flow.payload_type_map = RetagTable::new(entries);
+        true
     }
 }
 

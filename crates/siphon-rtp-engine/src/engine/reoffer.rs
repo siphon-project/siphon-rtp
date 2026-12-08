@@ -92,7 +92,8 @@ impl ReofferState {
             text_relayed: call.far.is_some_and(|far| far.text_remote_rtp.is_some()),
             near_codec: call.near_codec.clone(),
             near_telephone_event: call.near_telephone_event,
-            transcoding: call.pipeline.is_transcode(),
+            // A relay promoted to userspace keeps `Media` on the call but transcodes nothing.
+            transcoding: call.pipeline.is_transcode() && call.relay_flows.is_empty(),
         }
     }
 }

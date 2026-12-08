@@ -1979,6 +1979,14 @@ pub struct ProfileFlags {
     /// extension: the NG/bencode front-end does not set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_tag: Option<String>,
+    /// The audio formats the party this command's resulting SDP is delivered to has already agreed in
+    /// its own dialog, by its own payload-type numbers. The engine presents that party those numbers
+    /// instead of the other party's (RFC 3264 §8.3.2: a number agreed for a format stays for the
+    /// session). Empty, the default, presents the SDP as before. Honoured on `offer`, `answer` and
+    /// `reoffer`; see `docs/control/json.md`. A native extension: the NG/bencode front-end does not
+    /// set it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receiver_formats: Vec<AgreedFormat>,
 }
 
 impl ProfileFlags {
@@ -2835,6 +2843,7 @@ mod base64;
 mod data_channel;
 mod echo_limits;
 mod floor_key;
+mod receiver_formats;
 mod recording;
 mod stats;
 mod turn_tag;
@@ -2850,6 +2859,9 @@ pub use echo_limits::{
 use floor_key::deserialize_floor_keys;
 pub use floor_key::{
     FloorKey, FloorKeyError, FLOOR_KEY_LEN, FLOOR_SALT_LEN, FLOOR_SALT_LEN_LONG, MAX_FLOOR_KEYS,
+};
+pub use receiver_formats::{
+    validate_receiver_formats, AgreedFormat, ReceiverFormatsError, MAX_RECEIVER_FORMATS,
 };
 pub use recording::{
     RecordingChannels, RecordingDirection, RecordingEndReason, RecordingFormat, RecordingSource,

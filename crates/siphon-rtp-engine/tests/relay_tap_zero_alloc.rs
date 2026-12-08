@@ -73,6 +73,7 @@ fn gsm_relay(with_sink: bool) -> MediaCall {
         egress_dst: addr(dst),
         telephone_event: None,
         tap_codec: Some(gsm.clone()),
+        payload_type_map: Vec::new(),
     };
     let mut call = MediaCall::new_relay(
         "relay-tap-alloc",

@@ -14,12 +14,13 @@ use std::net::IpAddr;
 use super::association::Borrow;
 use super::negotiate::{
     bridge_source_filter, dtls_directive, far_security, held_on_withheld_codec, ice_directive,
-    offered_dtls_setup, parse_codec_flags, peer_ice_credentials, present_leg, resolve_rtcp_mux,
-    same_codec, CodecPresentation, DtlsDirective, IceDirective, LegPresentation,
+    offered_dtls_setup, parse_codec_flags, peer_ice_credentials, present_leg_in_receiver_numbers,
+    resolve_rtcp_mux, same_codec, CodecPresentation, DtlsDirective, IceDirective, LegPresentation,
 };
+use super::payload_type_map::PayloadTypeMap;
 use super::takeover::{ws_takeover_media_address, WsBridgeProcessing, WsBridgeSetup};
 use super::{
-    error_result, unknown_call, Call, CallerMediaLeg, ClientId, Engine, Leg, PipelineKind,
+    error_result, unknown_call, Call, CallerMediaLeg, ClientId, Engine, Leg, Party, PipelineKind,
 };
 
 /// The transport the **far** leg presents when the engine terminates a secure *offerer*.
@@ -702,6 +703,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// passed through to the other party. The near (offerer's) leg keeps that call's ICE credentials
     /// and candidates; a far leg (the app is rung) presents none of its own, and the session offer
     /// toward the app takes its transport from the data-only call ([`super::association_far`]).
+    #[allow(clippy::too_many_lines)]
     pub(super) async fn offer_borrowing(
         &self,
         client: ClientId,
@@ -906,7 +908,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // codec, transcode/offer add or reorder, except/accept keep it (see `parse_codec_flags`). The
         // far side may then select a transcode/offer codec, engaging the transcoder at answer.
         let codec_policy = parse_codec_flags(&profile.flags);
-        let rewritten = match present_leg(
+        let (rewritten, presented_changes) = match present_leg_in_receiver_numbers(
             sdp,
             LegPresentation {
                 engine: far_leg.engine_media(),
@@ -923,10 +925,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 floor: far_leg.floor_rewrite(profile.floor_fmtp.as_deref()),
                 codec: CodecPresentation::Policy(&codec_policy),
             },
-            &profile.replace,
+            (&profile.replace, &profile.receiver_formats),
             &call_id,
         ) {
-            Ok(rewritten) => decline_terminated_data_channel(rewritten, near_dtls.is_some()),
+            Ok((rewritten, changes)) => (
+                decline_terminated_data_channel(rewritten, near_dtls.is_some()),
+                changes,
+            ),
             Err(error) => {
                 self.free(&endpoints).await;
                 return CmdResult::Error {
@@ -934,6 +939,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 };
             }
         };
+        // A DTLS-SRTP offerer whose association runs end to end cannot be carried on another number.
+        if !presented_changes.is_empty() && info.dtls && near_dtls.is_none() {
+            self.free(&endpoints).await;
+            return super::payload_type_map::end_to_end_srtp_refusal("offer");
+        }
 
         // WebSocket bridge (mod_audio_stream / voice-AI): a native siphon-rtp extension. When the
         // profile carries `ws_uri`, leg A (the offerer) is bridged to that WS server using A's
@@ -1101,6 +1111,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 secure_hold: None,
                 local_offer: None,
                 local_origin: None,
+                // B was shown its own numbers where it had agreed some; A's stay A's.
+                payload_type_map: PayloadTypeMap::from_presentation(Party::Far, &presented_changes),
                 instance: super::next_call_instance(),
             }),
         );

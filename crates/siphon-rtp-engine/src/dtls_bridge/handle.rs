@@ -25,7 +25,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             rtcp_out,
             refusals,
             (video, rtp_closed),
-            track,
+            (track, payload_type_map),
         )) = self.flows.get(&packet.endpoint).map(|flow| {
             (
                 flow.direction.clone(),
@@ -42,7 +42,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 flow.rtcp_out,
                 flow.refusals.clone(),
                 (flow.video.clone(), flow.rtp_closed),
-                flow.track.clone(),
+                (flow.track.clone(), flow.payload_type_map.clone()),
             )
         })
         else {
@@ -129,6 +129,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             sealed: resealed,
             injected: opened,
             rewritten,
+            retagged,
         } = &mut *scratch;
         // A plain peer keyed by SDES (RFC 4568) sends SRTP, which is opened under its own key before
         // the DTLS protect, and only once the DTLS peer is keyed: an unkeyed association drops before
@@ -163,7 +164,16 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 self.datapath.note_dropped(packet.endpoint);
                 return;
             };
-            datagram
+            // The DTLS peer expects its own numbers for what the plain peer sent (RFC 3264 §8.3.2);
+            // the taps and interception below see the sender's.
+            if payload_type_map.moves(datagram) && !is_rtcp(datagram) {
+                retagged.clear();
+                retagged.extend_from_slice(datagram);
+                payload_type_map.apply(retagged);
+                retagged.as_slice()
+            } else {
+                datagram
+            }
         } else {
             &packet.data
         };
@@ -239,6 +249,18 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             _ => (out_endpoint, out_dst),
         };
 
+        // What the DTLS peer sent, carried on the numbers the plain peer expects (RFC 3264 §8.3.2). The
+        // taps and interception see the sender's numbering, so they are handed the packet as it was.
+        let mut sender_numbered: Option<Vec<u8>> = None;
+        if matches!(direction, Direction::Decrypt { .. })
+            && kind == PacketKind::Rtp
+            && !is_video
+            && payload_type_map.moves(out.as_slice())
+        {
+            sender_numbered = Some(out.clone());
+            payload_type_map.apply(out.as_mut_slice());
+        }
+
         // A plain peer keyed by SDES is sent what the DTLS peer sent, protected under the key the
         // engine offered it (RFC 3711 §3.3 for RTP, §3.4 for RTCP). After the numbering was continued
         // and the closed direction checked, so what is sealed is exactly what is relayed, and before
@@ -273,7 +295,9 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         // forged or replayed packet is never delivered.
         let plaintext = match direction {
             Direction::Encrypt => plaintext_in,
-            Direction::Decrypt { .. } | Direction::Pipeline { .. } => out.as_slice(),
+            Direction::Decrypt { .. } | Direction::Pipeline { .. } => {
+                sender_numbered.as_deref().unwrap_or(out.as_slice())
+            }
         };
         // Audio only: interception, a tee and a recording take the call's audio, and a bundled
         // video stream is none of it (docs/security-and-nat.md, "Video on a two-party call").

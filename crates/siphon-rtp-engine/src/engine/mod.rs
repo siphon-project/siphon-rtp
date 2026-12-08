@@ -63,6 +63,7 @@ mod near_dtls;
 mod offer;
 mod offer_far;
 mod offer_local;
+mod payload_type_map;
 mod pipeline_kind;
 mod play;
 mod promote;
@@ -718,9 +719,9 @@ struct Call {
     /// of this single-leg call, so the next one continues it (RFC 3264 §8). `None` on a call whose
     /// descriptions are the parties' own.
     local_origin: Option<local_origin::LocalOrigin>,
-    /// Which creation of this call-id this is. A call-id can be deleted and created again while a
-    /// command that began on the first is still awaiting (a WebSocket dial), so that command must
-    /// know whether the call it comes back to is still the one it started on.
+    /// Where the two parties' payload-type numbers differ (RFC 3264 §8.3.2); empty when they agree.
+    payload_type_map: payload_type_map::PayloadTypeMap,
+    /// Which creation of this call-id this is, so a command that awaited knows it is still the one.
     instance: u64,
 }
 
@@ -742,6 +743,7 @@ enum PromotionReason {
     /// A per-leg RFC 4733 telephone-event (DTMF) relay block is active (`block DTMF`) — the relay is
     /// held in userspace so the actor can gate the telephone-event PT per direction.
     DtmfBlock,
+    PayloadTypeMap, // the parties number a format differently (RFC 3264 §8.3.2); the kernel cannot retag
     /// Control-plane RFC 4103 text-event observability is on (`ProfileFlags.text_events`) — holds the
     /// **text** stream (never audio) in the userspace [`crate::text_pipeline`] so it emits
     /// [`Event::Text`]. Only ever appears in a call's `text_promotion_reasons`, never `promotion_reasons`.
@@ -963,6 +965,7 @@ impl Call {
             near_telephone_event_clock_rate_hz: self
                 .near_telephone_event
                 .map(|event| event.clock_rate_hz),
+            payload_type_map: self.payload_type_map.snapshot(),
             near: leg_snapshot(&self.near),
             far: leg_snapshot(far),
             flows,

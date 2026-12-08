@@ -43,6 +43,7 @@ pub mod media_endpoints;
 pub mod media_fetch;
 pub mod media_pipeline;
 pub mod metrics;
+mod payload_type_retag;
 pub mod plain_tap;
 pub mod prompt_cache;
 pub mod recording;

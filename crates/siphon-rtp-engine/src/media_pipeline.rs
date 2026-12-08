@@ -58,6 +58,7 @@ mod actor;
 mod direction_gate;
 mod ingress_clock;
 mod per_ssrc;
+mod payload_type_relay;
 mod relay_tap;
 mod secure_hold;
 mod split;
@@ -747,6 +748,9 @@ pub struct Direction {
     /// When `true`, forward the ingress RTP verbatim to the peer (no transcode) — a promoted
     /// passthrough relay. The codec fields below are unused in this mode.
     relay_only: bool,
+    /// On a relay-only direction, how the forwarded copy's payload type changes (see
+    /// [`RelayConfig::payload_type_map`]).
+    payload_type_map: Vec<(u8, u8)>,
     /// On a relay-only direction, the decode that feeds `forks` and `egress_taps` without touching
     /// the forwarded packet. `None` on a transcoding direction, whose own decode feeds them.
     tap: Option<TapDecode>,
@@ -1279,6 +1283,9 @@ pub struct RelayConfig {
     /// decoded recording) while one is attached. The relay itself never reads it: every packet is
     /// still forwarded as it arrived. `None` when the leg has no codec to decode (offer-only).
     pub tap_codec: Option<CodecSpec>,
+    /// `(number this leg sends, number its peer expects)` for every format whose numbers differ
+    /// (RFC 3264 §8.3.2); empty when they agree. Applied to the copy the relay forwards.
+    pub payload_type_map: Vec<(u8, u8)>,
 }
 
 /// A companion **RTCP** relay for a *non-muxed* secure-transcode (`SrtpMedia`) leg. RTCP is never
@@ -1642,6 +1649,7 @@ impl Direction {
             egress_endpoint: config.egress_endpoint,
             egress_dst: config.egress_dst,
             relay_only: false,
+            payload_type_map: Vec::new(),
             tap: None,
             raw_tee: Vec::new(),
             x3: X3Taps::default(),
@@ -1734,6 +1742,7 @@ impl Direction {
             egress_endpoint: config.egress_endpoint,
             egress_dst: config.egress_dst,
             relay_only: true,
+            payload_type_map: config.payload_type_map,
             tap: config.tap_codec.map(TapDecode::new),
             raw_tee: Vec::new(),
             x3: X3Taps::default(),
@@ -2358,7 +2367,7 @@ impl Direction {
                 out.push(Outbound {
                     endpoint: self.egress_endpoint,
                     dst: self.egress_dst,
-                    data: Bytes::copy_from_slice(data),
+                    data: self.relayed_copy(data),
                 });
                 // The packet is on its way, exactly as it arrived. Only now is a copy decoded for
                 // the sinks, so nothing the decode does can reach the forward above.
@@ -3610,6 +3619,12 @@ impl MediaCall {
         self.ingress_direction(source_a).dtmf_blocked = blocked;
     }
 
+    /// Replace the payload-type translation of a relay-only call (`MediaControl::SetPayloadTypeMap`).
+    pub fn set_payload_type_map(&mut self, a_to_b: Vec<(u8, u8)>, b_to_a: Vec<(u8, u8)>) {
+        self.a_to_b.payload_type_map = a_to_b;
+        self.b_to_a.payload_type_map = b_to_a;
+    }
+
     /// Begin a raw-RTP pcap capture (`MediaControl::StartRecording`): every accepted ingress datagram
     /// on either leg is copied byte-for-byte to the sink. Replacing an existing capture drops the old
     /// sink, closing its channel so the engine's drain task finalizes that file.
@@ -4189,6 +4204,12 @@ pub enum MediaControl {
     /// (`block DTMF`). `source_a` selects the blocked source leg (`true` ⇒ leg A). Detection still
     /// fires while blocked, so the controller sees the digit — only the peer-bound relay is dropped.
     BlockDtmf { source_a: bool, blocked: bool },
+    /// Replace how a relay-only call carries each party's payload types (RFC 3264 §8.3.2): for each
+    /// direction `(number the sender uses, number the receiver expects)`, empty when they agree.
+    SetPayloadTypeMap {
+        a_to_b: Vec<(u8, u8)>,
+        b_to_a: Vec<(u8, u8)>,
+    },
     /// Play a prompt / announcement / tone toward a party (`toward_a`).
     ///
     /// The request carries the source at its own rate (or a tone cadence to synthesise); the actor
@@ -9418,6 +9439,7 @@ mod tests {
             egress_dst: addr(B_ADDR),
             telephone_event: Some(101),
             tap_codec: Some(codec.clone()),
+            payload_type_map: Vec::new(),
         };
         let b_to_a = RelayConfig {
             ingress_endpoint: endpoint(2),
@@ -9426,6 +9448,7 @@ mod tests {
             egress_dst: addr(A_ADDR),
             telephone_event: Some(101),
             tap_codec: Some(codec),
+            payload_type_map: Vec::new(),
         };
         MediaCall::new_relay("relay", "tag-a", Some("tag-b".into()), a_to_b, b_to_a, true)
     }
@@ -9587,6 +9610,40 @@ mod tests {
         assert_eq!(out[0].endpoint, endpoint(2), "forwarded out B's socket");
         assert_eq!(out[0].dst, addr(B_ADDR));
         assert_eq!(&out[0].data[..], &original[..], "forwarded byte-for-byte");
+    }
+
+    #[test]
+    fn a_relay_carries_each_direction_on_the_number_its_receiver_expects() {
+        // RFC 3264 §8.3.2: A's 101 is B's 96. The marker bit stays the sender's, and a number the map
+        // does not hold (the audio) crosses as it came.
+        let mut call = relay_call();
+        call.set_payload_type_map(vec![(101, 96)], vec![(96, 101)]);
+        let mut event = ulaw_rtp(7, 0xAB);
+        event[1] = 0x80 | 101;
+        let mut out = Vec::new();
+        call.process(&rx(1, A_ADDR, event.clone()), &mut out, &mut Vec::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].data[1],
+            0x80 | 96,
+            "B receives its own number, marker kept"
+        );
+        assert_eq!(&out[0].data[2..], &event[2..], "nothing else changes");
+
+        let mut back = ulaw_rtp(8, 0xCD);
+        back[1] = 96;
+        let mut out = Vec::new();
+        call.process(&rx(2, B_ADDR, back), &mut out, &mut Vec::new());
+        assert_eq!(out[0].data[1], 101, "A receives its own number");
+
+        let audio = ulaw_rtp(9, 0xEF);
+        let mut out = Vec::new();
+        call.process(&rx(1, A_ADDR, audio.clone()), &mut out, &mut Vec::new());
+        assert_eq!(
+            &out[0].data[..],
+            &audio[..],
+            "an unmapped number is untouched"
+        );
     }
 
     /// Build a redirected datagram with an explicit arrival time (the capture timestamp).

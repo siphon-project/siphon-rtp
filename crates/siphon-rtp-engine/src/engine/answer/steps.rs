@@ -89,7 +89,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             pipeline,
             pinned,
         } = finish;
-        self.settle_answered_media(call_id, pinned, profile).await;
+        if let Err(reason) = self.settle_answered_media(call_id, pinned, profile).await {
+            // A relay that cannot carry the two numberings must not forward the call on one.
+            tracing::error!(
+                target: "siphon_rtp::media",
+                call_id,
+                reason,
+                "answer applied but its payload-type translation could not be installed"
+            );
+            return CmdResult::Error {
+                reason: format!("answer: payload-type-map-unavailable: {reason}"),
+            };
+        }
         log_answer_applied(call_id, to_tag, reversed, near, info, near_codec, pipeline);
         self.video_reply(
             call_id,
@@ -291,11 +302,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         answered: &sdp::MediaInfo,
         far: &mut sdp::MediaInfo,
     ) {
-        let Some((transcoding, stored)) = self
-            .calls
-            .get(call_id)
-            .map(|call| (call.pipeline.is_transcode(), call.far_codec.clone()))
-        else {
+        let Some((transcoding, stored)) = self.calls.get(call_id).map(|call| {
+            (
+                // A relay promoted to userspace keeps `Media` on the call but transcodes nothing.
+                call.pipeline.is_transcode() && call.relay_flows.is_empty(),
+                call.far_codec.clone(),
+            )
+        }) else {
             return;
         };
         let far_codec = match answered.primary_codec() {
