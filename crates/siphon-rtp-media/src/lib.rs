@@ -24,6 +24,7 @@ pub mod player;
 pub mod repacketize;
 pub mod rtcp;
 pub mod rtp;
+pub mod ssrc_mix;
 pub mod t140;
 pub mod text_mixer;
 pub mod tone;

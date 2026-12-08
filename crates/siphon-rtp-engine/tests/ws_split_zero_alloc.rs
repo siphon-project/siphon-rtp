@@ -76,6 +76,7 @@ fn ulaw_call() -> MediaCall {
         telephone_event_in: None,
         telephone_event_out: None,
         ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+        ingress_codec: None,
         noise_suppression: false,
         echo: siphon_rtp_engine::media_pipeline::EchoProfile::default(),
         beep_detection: false,

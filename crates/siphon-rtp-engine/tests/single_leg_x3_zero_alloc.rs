@@ -81,6 +81,7 @@ fn direction() -> DirectionConfig {
         beep_cadence_guard_ms: None,
         produce_echo_reference: false,
         ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+        ingress_codec: None,
     }
 }
 

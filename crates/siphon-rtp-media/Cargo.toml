@@ -98,3 +98,8 @@ workspace = true
 [[bench]]
 name = "ogg_opus_bench"
 harness = false
+
+# Per-packet receive statistics, one source and two interleaved sources.
+[[bench]]
+name = "ingress_bench"
+harness = false

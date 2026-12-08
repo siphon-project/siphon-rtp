@@ -49,6 +49,25 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Fixed
 
+- **A leg that receives several sources on one stream reports and records each source apart.** RTP
+  allows several SSRCs in one session (RFC 3550 §8), for instance a SIPREC recorder fed both parties
+  on one `m=` line, and the engine kept one sequence space for the whole leg. Packets of a second
+  SSRC read as a wrap or a gap in the first, so the end-of-call record showed one source, nothing
+  dropped, and a loss of tens of percent with a MOS near 1. Expected, lost, extended highest sequence
+  and interarrival jitter are now kept per SSRC (RFC 3550 §6.4.1, A.1, A.3, A.8; a new source is on
+  probation until it sends two in sequence). The leg's `ssrc`, `lost`, `loss_percent` and `jitter_ms`
+  describe the source that carried the most packets, so a one-source leg reports what it always did.
+  The CDR leg line gains `sources`, `source_detail` (`ssrc:received:lost:loss_percent:jitter_ms` per
+  source, primary first) and `ignored_source_packets`. At most 8 sources per stream are tracked, a
+  source quiet for 30 s makes room for a new one, and packets of a source past the cap are ignored and
+  counted. The same stream recorded as decoded audio (a recording or a WebSocket tee, on a transcoding,
+  local or relayed leg) wrote every packet one after another through one decoder, so a 29 s call gave a
+  56 s choppy file. Once a source comes back after another was heard, each SSRC gets its own decoder and
+  the sources are mixed on the RTP timeline (each placed by its timestamps from where its first packet
+  arrived), so the recording is as long as the call. A frame a source sends again in a later packet
+  (`max-red`) is mixed once. A plain SSRC change keeps the one decoder. A recording of a leg carried
+  through a crypto bridge still decodes its taps one packet after another.
+
 - **A connection over its control rate cap is now logged.** Refused requests were only counted in
   `siphon_rtp_control_rate_limited_total`, so a controller hitting the cap saw calls fail with
   nothing in the engine log. The first refusal in each one-second window now logs one warning per
