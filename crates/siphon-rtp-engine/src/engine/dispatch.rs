@@ -308,8 +308,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // The room is where a seated leg's media is, so that is where it is intercepted.
             | Command::AttachX3 { .. }
             | Command::DetachX3 { .. } => seated,
-            // A recording kept running across a leave can still be stopped.
-            Command::StopRecording { .. } => true,
+            // A recording kept running across a leave can still be stopped, and lose a source.
+            Command::StopRecording { .. } | Command::RemoveRecordingSource { .. } => true,
             _ => false,
         };
         if allowed {
@@ -680,7 +680,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             | Command::Unsubscribe { .. }
             | Command::Echo { .. }
             | Command::StartRecording { .. }
-            | Command::StopRecording { .. }) => self.dispatch_call_media(client, command).await,
+            | Command::StopRecording { .. }
+            | Command::AddRecordingSource { .. }
+            | Command::RemoveRecordingSource { .. }) => {
+                self.dispatch_call_media(client, command).await
+            }
             command @ (Command::ConferenceJoin { .. }
             | Command::ConferenceOffer { .. }
             | Command::ConferenceAnswer { .. }
@@ -965,6 +969,37 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 self.stop_recording(client, &call_id, recording_id.as_deref())
                     .await
             }
+            Command::AddRecordingSource {
+                call_id,
+                from_tag,
+                recording_id,
+                source,
+                ingress,
+                egress,
+                owner_egress,
+                label,
+            } => {
+                let request = super::record::AddSource {
+                    call_id,
+                    from_tag,
+                    recording_id,
+                    source,
+                    ingress,
+                    egress,
+                    owner_egress,
+                    label,
+                };
+                self.add_recording_source(client, request).await
+            }
+            Command::RemoveRecordingSource {
+                call_id,
+                recording_id,
+                source,
+                ..
+            } => {
+                self.remove_recording_source(client, &call_id, &recording_id, &source)
+                    .await
+            }
             other => CmdResult::Error {
                 reason: format!("unsupported command: {}", command_name(&other)),
             },
@@ -1118,6 +1153,7 @@ fn key_command<'a>(
     if let Some(call_id) = command.call_id_mut() {
         *call_id = super::scope::compose(scope, call_id)?;
     }
+    super::scope::compose_sources(scope, command)?;
     // The data-only call a phone call rides is named in the same scope as the phone call.
     if let Command::Offer {
         association: Some(association),
@@ -1173,6 +1209,8 @@ pub(super) fn command_name(command: &Command) -> &'static str {
         Command::UnblockDtmf { .. } => "unblock_dtmf",
         Command::StartRecording { .. } => "start_recording",
         Command::StopRecording { .. } => "stop_recording",
+        Command::AddRecordingSource { .. } => "add_recording_source",
+        Command::RemoveRecordingSource { .. } => "remove_recording_source",
         Command::SubscribeRequest { .. } => "subscribe_request",
         Command::SubscribeAnswer { .. } => "subscribe_answer",
         Command::Unsubscribe { .. } => "unsubscribe",
@@ -1244,6 +1282,8 @@ pub(super) fn command_call_id(command: &Command) -> Option<&str> {
         | Command::UnblockDtmf { call_id, .. }
         | Command::StartRecording { call_id, .. }
         | Command::StopRecording { call_id, .. }
+        | Command::AddRecordingSource { call_id, .. }
+        | Command::RemoveRecordingSource { call_id, .. }
         | Command::SubscribeRequest { call_id, .. }
         | Command::SubscribeAnswer { call_id, .. }
         | Command::Unsubscribe { call_id, .. }

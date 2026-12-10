@@ -57,6 +57,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         held_idle_ticks: u64,
         setup_ticks: u64,
     ) -> Vec<String> {
+        // A recording that ended on its own still holds its added sources until something lets
+        // them go; this sweep is that something.
+        self.release_sources_of_ended_recordings().await;
         let now = self.datapath.now_ticks();
         // First pass (no `.await`, so holding the shard guards is fine): find the idle calls.
         let mut stale = Vec::new();

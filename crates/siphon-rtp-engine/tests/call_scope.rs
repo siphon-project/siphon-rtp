@@ -1019,3 +1019,179 @@ async fn a_shared_call_reports_to_the_instance_that_offered_it() {
     );
     assert!(terminating.events.is_empty(), "{:?}", terminating.events);
 }
+
+/// Start a decoded stereo recording of `call_id` under `scope`, with `additional_sources`.
+async fn start_wav(
+    control: &mut Control,
+    scope: Option<&str>,
+    call_id: &str,
+    directory: &std::path::Path,
+    additional_sources: Vec<siphon_rtp_proto::RecordingSource>,
+) -> CmdResult {
+    control
+        .request(
+            scope,
+            Command::StartRecording {
+                call_id: call_id.into(),
+                from_tag: FROM_TAG.into(),
+                recording_dir: Some(directory.to_string_lossy().into_owned()),
+                format: Some(siphon_rtp_proto::RecordingFormat::Wav),
+                direction: Some(siphon_rtp_proto::RecordingDirection::Ingress),
+                channels: Some(siphon_rtp_proto::RecordingChannels::Stereo),
+                max_duration_ms: None,
+                silence_ms: None,
+                path: None,
+                bitrate_bps: None,
+                additional_sources,
+            },
+        )
+        .await
+}
+
+/// Anchor `call_id` under `scope` between two fresh phones.
+async fn anchor(control: &mut Control, scope: Option<&str>, call_id: &str) -> [UdpSocket; 2] {
+    let (phone_a, addr_a) = phone().await;
+    let (phone_b, addr_b) = phone().await;
+    let offered = control
+        .request(
+            scope,
+            Command::Offer {
+                call_id: call_id.into(),
+                from_tag: FROM_TAG.into(),
+                sdp: sdp_for(addr_a),
+                profile: Default::default(),
+                association: None,
+            },
+        )
+        .await;
+    engine_addr(&offered);
+    let answered = control
+        .request(
+            scope,
+            Command::Answer {
+                call_id: call_id.into(),
+                from_tag: FROM_TAG.into(),
+                to_tag: TO_TAG.into(),
+                sdp: sdp_for(addr_b),
+                profile: Default::default(),
+                association: None,
+            },
+        )
+        .await;
+    engine_addr(&answered);
+    [phone_a, phone_b]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_scoped_controller_names_its_recording_sources_in_its_own_scope() {
+    // A source is another call of the same controller, so it is named the way that controller
+    // names every call: by its own `call_id`, in the scope of the frame. The engine keys it, and
+    // the removal event hands it back unkeyed.
+    let (_engine, control_addr) = serve().await;
+    let mut control = Control::connect(control_addr).await;
+    let directory = tempfile::tempdir().expect("tempdir");
+    let scope = Some("mrf");
+    let _owner = anchor(&mut control, scope, CALL_ID).await;
+    let _consult = anchor(&mut control, scope, "consult-1").await;
+    let consult = siphon_rtp_proto::RecordingSource {
+        call_id: "consult-1".into(),
+        from_tag: FROM_TAG.into(),
+    };
+
+    // Start-time sources: one recording of both calls.
+    let started = start_wav(
+        &mut control,
+        scope,
+        CALL_ID,
+        directory.path(),
+        vec![consult.clone()],
+    )
+    .await;
+    assert!(matches!(started, CmdResult::Ok { .. }), "{started:?}");
+    let stopped = control
+        .request(
+            scope,
+            Command::StopRecording {
+                call_id: CALL_ID.into(),
+                from_tag: FROM_TAG.into(),
+                recording_id: None,
+            },
+        )
+        .await;
+    assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
+
+    // Added sources.
+    let started = start_wav(&mut control, scope, CALL_ID, directory.path(), Vec::new()).await;
+    let recording_id = match started {
+        CmdResult::Ok {
+            recording_id: Some(id),
+            ..
+        } => id,
+        other => panic!("expected a recording id, got {other:?}"),
+    };
+    let added = control
+        .request(
+            scope,
+            Command::AddRecordingSource {
+                call_id: CALL_ID.into(),
+                from_tag: FROM_TAG.into(),
+                recording_id: recording_id.clone(),
+                source: consult.clone(),
+                ingress: siphon_rtp_proto::RecordingInput::Right,
+                egress: siphon_rtp_proto::RecordingInput::None,
+                owner_egress: Default::default(),
+                label: None,
+            },
+        )
+        .await;
+    assert!(matches!(added, CmdResult::Ok { .. }), "{added:?}");
+    let removed = control
+        .request(
+            scope,
+            Command::RemoveRecordingSource {
+                call_id: CALL_ID.into(),
+                from_tag: FROM_TAG.into(),
+                recording_id: recording_id.clone(),
+                source: consult.clone(),
+            },
+        )
+        .await;
+    assert!(matches!(removed, CmdResult::Ok { .. }), "{removed:?}");
+    let event = loop {
+        let event = control.next_event().await;
+        if matches!(event.inner, Event::RecordingSourceRemoved { .. }) {
+            break event;
+        }
+    };
+    assert_eq!(event.scope.as_deref(), Some("mrf"));
+    match event.inner {
+        Event::RecordingSourceRemoved {
+            call_id, source, ..
+        } => {
+            assert_eq!(call_id, CALL_ID);
+            assert_eq!(source.call_id, "consult-1");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+
+    // A raw key smuggled in as a source is refused like any other call_id with the separator.
+    let forged = control
+        .request(
+            scope,
+            Command::AddRecordingSource {
+                call_id: CALL_ID.into(),
+                from_tag: FROM_TAG.into(),
+                recording_id,
+                source: siphon_rtp_proto::RecordingSource {
+                    call_id: "consult-1\u{1f} scope=mrf".into(),
+                    from_tag: FROM_TAG.into(),
+                },
+                ingress: siphon_rtp_proto::RecordingInput::Right,
+                egress: siphon_rtp_proto::RecordingInput::None,
+                owner_egress: Default::default(),
+                label: None,
+            },
+        )
+        .await;
+    assert!(error_reason(&forged).contains("U+001F"), "{forged:?}");
+}

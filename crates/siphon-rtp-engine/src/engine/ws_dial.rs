@@ -117,7 +117,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         Self::command_dials(command)
             || matches!(
                 command,
-                Command::Delete { .. } | Command::StopRecording { .. }
+                Command::Delete { .. }
+                    | Command::StopRecording { .. }
+                    | Command::RemoveRecordingSource { .. }
             )
     }
 

@@ -3,8 +3,8 @@
 use siphon_rtp_codec::factory::CodecSpec;
 use siphon_rtp_datapath::{Datapath, EndpointId};
 use siphon_rtp_proto::{
-    CmdResult, Event, LegSummary, PlayEndReason, RecordingEndReason, WsBridgeEndReason,
-    WsTeeEndReason, X3EndReason,
+    CmdResult, Event, LegSummary, PlayEndReason, RecordingEndReason, RecordingSourceRemovedReason,
+    WsBridgeEndReason, WsTeeEndReason, X3EndReason,
 };
 
 use crate::media_pipeline::{DirectionQuality, FinalCallQuality};
@@ -59,6 +59,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // zero samples: it detaches the sinks, waits for the writer to finalize the header, and
             // lets the completion event go out naming `call_ended`. A voicemail box depends on it —
             // the caller hanging up is the normal way a message ends.
+            // A call added to another call's recording comes off it; that recording goes on.
+            self.release_added_sources_for_call(call_id, RecordingSourceRemovedReason::SourceEnded)
+                .await;
             self.stop_wav_recordings_for_call(call_id, RecordingEndReason::CallEnded)
                 .await;
             // …and any lawful interception, so the controller gets a final `x3_ended` carrying the
@@ -360,6 +363,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // and awaiting it is what keeps the call from being reported gone while its file is still
         // being written. Left to `media.deregister` below, the writer finished whenever the dropped
         // actor let go of it, after `delete` had already answered, and the recording stayed registered.
+        self.release_added_sources_for_call(call_id, RecordingSourceRemovedReason::SourceEnded)
+            .await;
         self.stop_wav_recordings_for_call(call_id, RecordingEndReason::CallEnded)
             .await;
         // …and any lawful interception, for the same reason: a final `x3_ended` with the delivery

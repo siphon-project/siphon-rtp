@@ -538,3 +538,91 @@ async fn receiver_formats_on_the_wire_renumber_the_presented_offer() {
         "the event's rtpmap and fmtp follow its number: {renumbered}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_recording_source_is_added_and_removed_on_the_wire() {
+    // A controller adds a second call to a running stereo WAV, then takes it off again. Both
+    // verbs answer `ok` and the removal is reported once, as `requested`, with the label the
+    // controller chose.
+    let (_engine, control_addr) = serve().await;
+    let mut control = RawControl::connect(control_addr).await;
+    let mut id = 0;
+    for call in ["owner", "consult"] {
+        let (_a, addr_a) = phone().await;
+        let (_b, addr_b) = phone().await;
+        id += 1;
+        let offer = control
+            .request(&format!(
+                r#"{{"id":{id},"command":"offer","call_id":"{call}","from_tag":"a","sdp":"{}"}}"#,
+                sdp_json(addr_a)
+            ))
+            .await;
+        engine_addr(&offer);
+        id += 1;
+        let answer = control
+            .request(&format!(
+                r#"{{"id":{id},"command":"answer","call_id":"{call}","from_tag":"a","to_tag":"b","sdp":"{}"}}"#,
+                sdp_json(addr_b)
+            ))
+            .await;
+        engine_addr(&answer);
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let directory = dir.path().to_string_lossy().replace('\\', "\\\\");
+    let started = control
+        .request(&format!(
+            r#"{{"id":10,"command":"start_recording","call_id":"owner","from_tag":"a","recording_dir":"{directory}","format":"wav","direction":"both","channels":"stereo"}}"#
+        ))
+        .await;
+    let started: serde_json::Value = serde_json::from_str(&started).expect("JSON");
+    assert_eq!(started["result"], "ok", "{started}");
+    let recording_id = started["recording_id"]
+        .as_str()
+        .expect("recording_id")
+        .to_owned();
+
+    let added = control
+        .request(&format!(
+            r#"{{"id":11,"command":"add_recording_source","call_id":"owner","from_tag":"a","recording_id":"{recording_id}","source":{{"call_id":"consult","from_tag":"a"}},"ingress":"right","egress":"left","label":"consult-1"}}"#
+        ))
+        .await;
+    assert!(
+        added.contains(r#""id":11,"result":"ok""#),
+        "add answered: {added}"
+    );
+
+    let removed = control
+        .request(&format!(
+            r#"{{"id":12,"command":"remove_recording_source","call_id":"owner","from_tag":"a","recording_id":"{recording_id}","source":{{"call_id":"consult","from_tag":"a"}}}}"#
+        ))
+        .await;
+    assert!(
+        removed.contains(r#""id":12,"result":"ok""#),
+        "remove answered: {removed}"
+    );
+
+    let event = loop {
+        let frame = control.next_frame().await;
+        if frame.contains(r#""recording_source_removed""#) {
+            break frame;
+        }
+    };
+    let event: serde_json::Value = serde_json::from_str(&event).expect("JSON");
+    assert_eq!(event["call_id"], "owner");
+    assert_eq!(event["recording_id"], recording_id.as_str());
+    assert_eq!(event["source"]["call_id"], "consult");
+    assert_eq!(event["label"], "consult-1");
+    assert_eq!(event["reason"], "requested");
+
+    let again = control
+        .request(&format!(
+            r#"{{"id":13,"command":"remove_recording_source","call_id":"owner","from_tag":"a","recording_id":"{recording_id}","source":{{"call_id":"consult","from_tag":"a"}}}}"#
+        ))
+        .await;
+    let again: serde_json::Value = serde_json::from_str(&again).expect("JSON");
+    assert_eq!(
+        again["result"], "error",
+        "a second remove is refused: {again}"
+    );
+}

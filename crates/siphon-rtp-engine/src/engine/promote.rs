@@ -675,6 +675,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.retap_call_recordings(call_id).await;
         // …and the streams fed by this call and others (SIPREC): only this source's sink moves.
         self.retap_multi_source(call_id).await;
+        // …and the recordings this call was added to, which keep it as a source.
+        self.retap_added_sources(call_id).await;
     }
 
     /// Release a userspace hold taken by [`Self::hold_in_userspace`] and demote the relay back to the

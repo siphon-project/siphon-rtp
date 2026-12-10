@@ -18,7 +18,8 @@ use super::LegBind;
 use siphon_rtp_codec::factory::CodecSpec;
 use siphon_rtp_datapath::{AddressFamily, Datapath, FlowAction};
 use siphon_rtp_proto::{
-    CmdResult, PlayEndReason, ProfileFlags, RecordingEndReason, VideoRelay, WsTeeEndReason,
+    CmdResult, PlayEndReason, ProfileFlags, RecordingEndReason, RecordingSourceRemovedReason,
+    VideoRelay, WsTeeEndReason,
 };
 
 use crate::media_pipeline::MediaControl;
@@ -525,6 +526,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.drop_subscriptions(call_id).await;
         self.stop_ws_tee(call_id, WsTeeEndReason::Detached).await;
         self.stop_wav_recordings_for_call(call_id, RecordingEndReason::Stopped)
+            .await;
+        self.release_added_sources_for_call(call_id, RecordingSourceRemovedReason::SourceReleased)
             .await;
         // The interception belongs to the call, so it outlives the pipeline: its taps go with the
         // actor being stopped, and the pipeline that replaces it (the relay the far answer installs,

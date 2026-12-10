@@ -43,6 +43,9 @@ use crate::bridge::ws::WS_WRITE_TIMEOUT;
 use crate::bridge::ws::{send_within, BridgeError};
 use crate::fanout::MediaSink;
 
+mod overlay;
+pub use overlay::{mute_channel, overlay_sink, TeeMute, TeeOverlaySink};
+
 /// How many wire frames the tee buffers between the sink and the socket. Bounded: a stalled server
 /// drops frames rather than growing a queue (late media is worthless).
 const CHANNEL_DEPTH: usize = 16;
@@ -194,6 +197,19 @@ pub struct TeeMixer {
     spare: Vec<Vec<u8>>,
     forwarded: u64,
     dropped: u64,
+    /// Other calls summed into the frames ([`overlay_sink`]); empty for an ordinary tee.
+    overlays: Vec<overlay::Overlay>,
+    next_overlay: u64,
+    /// Per wire channel, how many [`TeeMute`]s silence it.
+    muted: [u32; 2],
+    /// The overlay clock ([`overlay`] module docs): when the owner last pushed, how far the frames
+    /// reach in wall time, and one frame's duration (set when the first overlay attaches).
+    overlay_clock: overlay::OverlayClock,
+    /// One channel's frame of overlay audio (preallocated).
+    overlay_scratch: Vec<i16>,
+    /// The frame being summed, wide, so the owner and every overlay are clamped once (sized when the
+    /// first overlay attaches).
+    overlay_sum: Vec<i32>,
 }
 
 impl TeeMixer {
@@ -242,6 +258,12 @@ impl TeeMixer {
             spare,
             forwarded: 0,
             dropped: 0,
+            overlays: Vec::new(),
+            next_overlay: 0,
+            muted: [0; 2],
+            overlay_clock: overlay::OverlayClock::new(),
+            overlay_scratch: vec![0i16; frame_samples],
+            overlay_sum: Vec::new(),
         };
         (mixer, frames, recycle_tx)
     }
@@ -311,6 +333,11 @@ impl TeeMixer {
         if !self.stereo_source && index != usize::from(self.callee_only) {
             return;
         }
+        // The owner is talking: it carries the frames, and any overlay is summed into them.
+        if !self.overlays.is_empty() {
+            self.overlay_clock.owner_pushed(std::time::Instant::now());
+            self.drain_overlays();
+        }
         if self.stereo_source {
             // The other party has sent nothing for as long as this ring could wait. Send what is
             // waiting here with silence on the other side, rather than overwrite it.
@@ -351,11 +378,16 @@ impl TeeMixer {
     /// Assemble one wire frame from the rings and hand it to the transport.
     fn emit(&mut self) {
         let samples = self.frame_samples;
+        // Whether the owner's frame is already in `overlay_sum`, unclamped.
+        let mut owner_wide = false;
         if self.stereo_source {
             // A channel short of a frame is a party that sent nothing: its share is silence.
             self.rings[0].pad_to(samples);
             self.rings[1].pad_to(samples);
             self.rings[0].read_into(&mut self.channel_scratch[..samples]);
+            if self.is_muted(0) {
+                self.channel_scratch[..samples].fill(0);
+            }
             if self.channels == 2 {
                 // Caller → even wire slots.
                 for (index, &sample) in self.channel_scratch[..samples].iter().enumerate() {
@@ -365,11 +397,24 @@ impl TeeMixer {
                 self.wire_scratch[..samples].copy_from_slice(&self.channel_scratch[..samples]);
             }
             self.rings[1].read_into(&mut self.channel_scratch[..samples]);
+            if self.is_muted(1) {
+                self.channel_scratch[..samples].fill(0);
+            }
             if self.channels == 2 {
                 // Callee → odd wire slots.
                 for (index, &sample) in self.channel_scratch[..samples].iter().enumerate() {
                     self.wire_scratch[index * 2 + 1] = sample;
                 }
+            } else if !self.overlays.is_empty() {
+                // Mono mix of both legs with overlays to come: summed wide, clamped once with them.
+                for ((sum, &own), &other) in self.overlay_sum[..samples]
+                    .iter_mut()
+                    .zip(self.wire_scratch[..samples].iter())
+                    .zip(self.channel_scratch[..samples].iter())
+                {
+                    *sum = i32::from(own) + i32::from(other);
+                }
+                owner_wide = true;
             } else {
                 // Mono mix of both legs: saturating sum, never a wrap (a wrap would read as a click).
                 for (slot, &other) in self.wire_scratch[..samples]
@@ -381,7 +426,15 @@ impl TeeMixer {
             }
         } else {
             let fed = usize::from(self.callee_only);
+            // Short only when an overlay drives the frame while this party is quiet.
+            self.rings[fed].pad_to(samples);
             self.rings[fed].read_into(&mut self.wire_scratch[..samples]);
+            if self.is_muted(fed) {
+                self.wire_scratch[..samples].fill(0);
+            }
+        }
+        if !self.overlays.is_empty() {
+            self.sum_overlays(samples, owner_wide);
         }
 
         let wire_samples = samples * usize::from(self.channels);

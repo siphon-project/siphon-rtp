@@ -390,6 +390,46 @@ A bot that displaced one party of a **relayed** two-party call refuses it
 (`recording-needs-an-anchored-takeover`): handing that leg back restores an
 in-kernel relay, which has no decoded audio to carry the recording on.
 
+### Adding a call to a running recording (warm transfer)
+
+A bot that puts the caller on hold and dials a consult wants the consult in the
+caller's recording, on the same timeline, inside the hold. `add_recording_source`
+sums a second call into a recording that is already running, and
+`remove_recording_source` takes it off again:
+
+```json
+{"id":20,"command":"add_recording_source","call_id":"call-7","from_tag":"tag-a",
+ "recording_id":"call-7-r1","source":{"call_id":"consult-1","from_tag":"tag-c"},
+ "ingress":"right","egress":"right","owner_egress":"mute","label":"consult-1"}
+{"id":21,"command":"remove_recording_source","call_id":"call-7","from_tag":"tag-a",
+ "recording_id":"call-7-r1","source":{"call_id":"consult-1","from_tag":"tag-c"}}
+```
+
+- **Placement.** `ingress` is what the consult's party said, `egress` what it was
+  told (the bot's side of the consult); each goes to `left`, `right` or `none`.
+  The source is summed into that channel, clamped once per frame, and a gap in it
+  is silence: the file never jumps. While the caller's call is quiet (the hold),
+  the engine runs the file on a wall clock, one frame per frame period, so a
+  consult added on both directions does not run it twice as fast and a consult
+  that goes quiet (DTX) is silence for that long. A stretch with nothing from
+  either call for longer than 16 frames is shortened to that.
+- **Muting the hold music.** `owner_egress: "mute"` records silence where the
+  caller was being played ringback or a hold prompt, for as long as the consult
+  is on. The caller still hears it. It needs a `direction: both`, `channels:
+  stereo` recording, where that audio has a channel of its own.
+- **Ending.** An added source never ends the recording. Its call ending sends
+  `recording_source_removed` with `source_ended`, a bot takeover, conference seat
+  or released far leg sends `source_released`, `remove_recording_source` sends
+  `requested`, and the recording carries on each time. A re-offer on the consult
+  keeps it on. When the recording ends first, its added sources go with it and
+  `recording_finished` is the only event. Start-time `additional_sources` are
+  different: their call ending ends the recording.
+- **Scope.** A decoded single-call recording only (`wav` or `ogg_opus`), and the
+  source a call of the same client. Up to eight sources in all, the recording's
+  own call included. A bot-bridged consult is tapped through its bridge.
+
+Check `node_info` `features` for `record_live_sources` first.
+
 ### Compressed recordings: Ogg Opus
 
 A WAV is the right file for a voicemail box on the same node, and the wrong one for

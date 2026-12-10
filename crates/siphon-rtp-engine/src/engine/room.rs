@@ -992,6 +992,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 seat: None,
                 parked: std::sync::Mutex::new(Vec::new()),
                 multi: None,
+                added: Vec::new(),
             },
         );
         CmdResult::Ok {

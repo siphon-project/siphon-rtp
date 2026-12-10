@@ -177,6 +177,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // seat, before anything moves — they hold the recording's file open across the handover,
         // and a rate this build cannot convert refuses the seat with the call untouched.
         let party_is_a = plan.party == Party::Near;
+        // A recording this call was added to cannot follow it into the room: it loses the source.
+        self.release_added_sources_for_call(
+            call_id,
+            siphon_rtp_proto::RecordingSourceRemovedReason::SourceReleased,
+        )
+        .await;
         let carried = match self.carried_recording_sinks(call_id, party_is_a, &plan.codec) {
             Ok(carried) => carried,
             Err(reason) => return error_result("conference_seat", &reason),

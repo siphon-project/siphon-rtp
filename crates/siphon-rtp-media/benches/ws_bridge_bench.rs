@@ -342,6 +342,28 @@ fn bench_tee(criterion: &mut Criterion) {
         });
     });
 
+    // A stereo recording with another call summed into its right channel (a warm transfer's
+    // consult): the owner's two frames plus the overlay's, per 20 ms. Against `stereo_8k` this is
+    // what an added source costs the recorded call's actor.
+    group.bench_function("stereo_8k_with_overlay", |bencher| {
+        use siphon_rtp_media::bridge::tee::overlay_sink;
+        let plan = plan_ws_tee(format(8000, 2), true, false);
+        let mut caller = WsTeeSink::new(TeeChannel::Caller, plan.mixer.clone(), "tee", None);
+        let mut callee = WsTeeSink::new(TeeChannel::Callee, plan.mixer.clone(), "tee", None);
+        let Some(mut consult) = overlay_sink(&plan.mixer, TeeChannel::Callee, 8000, None, "tee+c2")
+        else {
+            panic!("the mixer is up");
+        };
+        bencher.iter(|| {
+            consult.write_pcm(black_box(&frame));
+            caller.write_pcm(black_box(&frame));
+            callee.write_pcm(black_box(&frame));
+            if let Ok(buffer) = plan.frames.try_recv() {
+                let _ = plan.recycle.send(buffer);
+            }
+        });
+    });
+
     group.bench_function("mono_8k_to_16k", |bencher| {
         // The selectable-wire-rate shape: a narrowband leg upsampled into a wideband tee. Send-only,
         // so this is the uplink conversion cost on its own, with no downlink in the measurement.

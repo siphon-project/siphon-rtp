@@ -7,6 +7,29 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **Add and remove sources on a running recording.** `add_recording_source` sums another call of the
+  same client into a running decoded single-call recording (`wav` or `ogg_opus`) from that moment on,
+  each direction of it (`ingress`, `egress`) into a chosen channel, with gaps as silence and the frame
+  clamped once. While the recorded call's own parties are quiet, the engine runs the file on a wall
+  clock, one frame per frame period, so the consult inside a hold is kept on the caller's timeline.
+  `owner_egress: "mute"` records silence in place of what the recording's own call is sent while the
+  source is on, for a hold prompt under a warm-transfer consult. `remove_recording_source` takes it off.
+  Each removal is reported once by the new `recording_source_removed` event (`requested`,
+  `source_ended`, `source_released`), and the recording goes on: unlike a start-time
+  `additional_sources` entry, an added source never ends the recording. A re-offer on the source keeps
+  it on. `node_info` lists `record_live_sources`. A recording with no added source is written exactly
+  as before.
+
+### Fixed
+
+- **A scoped controller's recording sources are keyed in its scope.** `start_recording` and
+  `attach_ws_tee` passed `additional_sources` call ids through unkeyed, so a controller using
+  [call scope](docs/control/json.md#call-scope) could not name its own scoped calls as sources, and a
+  raw key holding U+001F slipped past the refusal every other `call_id` gets. Each source is now keyed
+  in the frame's scope, the same as `call_id`.
+
 ## [1.3.1] — 2026-12-10
 
 Clock fixes. On the XDP daemon a tick was 20 ms where the engine reads a second, so setup and media timeouts fired 50 times early and CDR durations read 50 times long; XDP now also ends a data-only call whose browser stops sending consent checks. On the UDP daemon the microsecond clock ran 50 times slow, so jitter, DLSR and forward-room sender report timestamps were wrong. A removed endpoint's port is free when `remove_endpoint` returns. The control protocol is unchanged.
