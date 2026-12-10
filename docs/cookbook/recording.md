@@ -407,9 +407,12 @@ sums a second call into a recording that is already running, and
 
 - **Placement.** `ingress` is what the consult's party said, `egress` what it was
   told (the bot's side of the consult); each goes to `left`, `right` or `none`.
-  The source is summed (saturating) into that channel as its audio arrives, so a
-  gap is silence and the file never jumps. While the caller's own call is quiet,
-  the consult keeps the file running.
+  The source is summed into that channel, clamped once per frame, and a gap in it
+  is silence: the file never jumps. While the caller's call is quiet (the hold),
+  the engine runs the file on a wall clock, one frame per frame period, so a
+  consult added on both directions does not run it twice as fast and a consult
+  that goes quiet (DTX) is silence for that long. A stretch with nothing from
+  either call for longer than 16 frames is shortened to that.
 - **Muting the hold music.** `owner_egress: "mute"` records silence where the
   caller was being played ringback or a hold prompt, for as long as the consult
   is on. The caller still hears it. It needs a `direction: both`, `channels:

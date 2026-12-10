@@ -1153,6 +1153,7 @@ fn key_command<'a>(
     if let Some(call_id) = command.call_id_mut() {
         *call_id = super::scope::compose(scope, call_id)?;
     }
+    super::scope::compose_sources(scope, command)?;
     // The data-only call a phone call rides is named in the same scope as the phone call.
     if let Command::Offer {
         association: Some(association),

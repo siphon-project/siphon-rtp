@@ -11,8 +11,9 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 - **Add and remove sources on a running recording.** `add_recording_source` sums another call of the
   same client into a running decoded single-call recording (`wav` or `ogg_opus`) from that moment on,
-  each direction of it (`ingress`, `egress`) into a chosen channel, placed by arrival time with gaps as
-  silence. While the recorded call's own parties are quiet, the added source keeps the file running.
+  each direction of it (`ingress`, `egress`) into a chosen channel, with gaps as silence and the frame
+  clamped once. While the recorded call's own parties are quiet, the engine runs the file on a wall
+  clock, one frame per frame period, so the consult inside a hold is kept on the caller's timeline.
   `owner_egress: "mute"` records silence in place of what the recording's own call is sent while the
   source is on, for a hold prompt under a warm-transfer consult. `remove_recording_source` takes it off.
   Each removal is reported once by the new `recording_source_removed` event (`requested`,
@@ -20,6 +21,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `additional_sources` entry, an added source never ends the recording. A re-offer on the source keeps
   it on. `node_info` lists `record_live_sources`. A recording with no added source is written exactly
   as before.
+
+### Fixed
+
+- **A scoped controller's recording sources are keyed in its scope.** `start_recording` and
+  `attach_ws_tee` passed `additional_sources` call ids through unkeyed, so a controller using
+  [call scope](docs/control/json.md#call-scope) could not name its own scoped calls as sources, and a
+  raw key holding U+001F slipped past the refusal every other `call_id` gets. Each source is now keyed
+  in the frame's scope, the same as `call_id`.
 
 ## [1.3.1] — 2026-12-10
 

@@ -133,8 +133,10 @@ pub struct RecordingSource {
 
 /// Which channel of a running recording a source added with [`Command::AddRecordingSource`] is
 /// summed into, for one direction of that source's audio: `ingress` is what the source call's party
-/// sent, `egress` what it was sent. The source is placed by when its audio arrives, and a gap in it
-/// is silence, never a jump in the recording.
+/// sent, `egress` what it was sent. While the recorded call is talking the source is summed into
+/// the frame it arrives during; while that call is quiet the engine runs the file on its own clock,
+/// one frame per frame period, and the source is summed into those. A gap in it is silence, never a
+/// jump in the recording.
 ///
 /// It stays on until [`Command::RemoveRecordingSource`], its call ends or its media moves where the
 /// recording cannot follow, and the recording goes on each time ([`Event::RecordingSourceRemoved`],

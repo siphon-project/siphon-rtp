@@ -11,26 +11,33 @@
 //!   bounded queue, dropping the newest frame when full: never blocking, never allocating in steady
 //!   state (the [`super::super::multi_source::MultiSourceSink`] contract).
 //! * The mixer drains every overlay queue whenever the owner pushes, and sums each overlay into its
-//!   channel (saturating) as it emits a frame. With no overlay the owner's frames are byte for byte
-//!   what they were.
+//!   channel as it emits a frame, the owner and every overlay added wide and clamped once. With no
+//!   overlay the owner's frames are byte for byte what they were.
 //! * The owner sends nothing while it is on hold, and a recording that has no frames has no
-//!   timeline. So once the owner has been quiet for [`OWNER_QUIET_FRAMES`] of overlay audio, the
-//!   overlay drives the frames itself: after queueing it `try_lock`s the mixer, and if it wins it
-//!   emits what it completed, the owner's channels as silence. If it loses, the owner is pushing and
-//!   drains the queue itself. Nothing waits on the lock.
+//!   timeline. So once the owner has been quiet for [`OWNER_QUIET_FRAMES`] frame periods, the
+//!   overlays drive the frames on a wall clock ([`OverlayClock`]): after queueing, a sink `try_lock`s
+//!   the mixer, and if it wins it emits one frame for every frame period that elapsed since the last
+//!   one, the owner's channels as silence. The clock is time, not overlay writes: a consult added
+//!   on both directions writes twice per period and still emits once, and a source that goes quiet
+//!   (DTX) between writes is silence for that long, not a gap cut out of the file. If the sink loses
+//!   the lock, the owner is pushing and drains the queue itself. Nothing waits on the lock.
+//! * A catch-up is bounded by the room in the frame channel ([`super::CHANNEL_DEPTH`] frames): a
+//!   period in which no party of either call sends anything for longer than that, so nothing runs
+//!   the mixer at all, is shortened to it.
 //!
-//! An overlay is placed by when its audio arrives. It primes on [`PRIME_FRAMES`] frames (so a source
-//! with a longer ptime than the recording does not stutter), and a gap in it is silence, never a
-//! jump in the recording's timeline.
+//! While the owner talks, an overlay is placed in the owner's frame it arrives during; while the
+//! owner is quiet, in the clock's frame. It primes on [`PRIME_FRAMES`] frames (so a source with a
+//! longer ptime than the recording does not stutter), and a gap in it is silence, never a jump.
 //!
 //! Overlay sinks and mutes hold the mixer **weakly**: the owner's own sinks are what keep it, and the
 //! recording it feeds, alive. An overlay never holds a recording open after its call has gone.
 
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use siphon_rtp_dsp::resample::Resampler;
 
-use super::{SampleRing, TeeChannel, TeeMixer, RESAMPLE_SLACK_SAMPLES, RING_FRAMES};
+use super::{SampleRing, TeeChannel, TeeMixer, CHANNEL_DEPTH, RESAMPLE_SLACK_SAMPLES, RING_FRAMES};
 use crate::bridge::audio::MAX_PTIME_MS;
 use crate::fanout::MediaSink;
 
@@ -40,8 +47,55 @@ const OVERLAY_QUEUE: usize = 16;
 const OVERLAY_POOL: usize = OVERLAY_QUEUE + 2;
 /// Frames an overlay waits for before it is summed, and again after it ran dry.
 pub(super) const PRIME_FRAMES: usize = 2;
-/// Frames of overlay audio the owner can stay silent for before the overlay drives the frames.
-pub(super) const OWNER_QUIET_FRAMES: usize = RING_FRAMES / 2;
+/// Frame periods the owner can stay silent for before the overlays drive the frames.
+pub(super) const OWNER_QUIET_FRAMES: u32 = (RING_FRAMES / 2) as u32;
+
+/// The wall clock overlays drive a mixer's frames on while its owner is quiet.
+pub(super) struct OverlayClock {
+    /// When the owner last pushed a frame.
+    owner_pushed_at: Instant,
+    /// How far the emitted frames reach in wall time.
+    written_to: Instant,
+    /// One frame's duration; zero until the first overlay attaches.
+    period: Duration,
+}
+
+impl OverlayClock {
+    pub(super) fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            owner_pushed_at: now,
+            written_to: now,
+            period: Duration::ZERO,
+        }
+    }
+
+    /// The owner pushed at `now`: it carries the frames up to here.
+    pub(super) fn owner_pushed(&mut self, now: Instant) {
+        self.owner_pushed_at = now;
+        self.written_to = now;
+    }
+
+    /// The first overlay attached at `now`; one frame lasts `period`.
+    fn start(&mut self, period: Duration, now: Instant) {
+        self.period = period;
+        self.owner_pushed(now);
+    }
+
+    /// Frames the overlays emit at `now`, at most `room`: none while the owner was heard within
+    /// [`OWNER_QUIET_FRAMES`] periods, else one per whole period since the last frame. Time past
+    /// `room` frames is dropped from the clock, not owed.
+    fn due(&mut self, now: Instant, room: usize) -> usize {
+        if self.period.is_zero() || now < self.owner_pushed_at + self.period * OWNER_QUIET_FRAMES {
+            return 0;
+        }
+        let elapsed = now.saturating_duration_since(self.written_to).as_nanos();
+        let lag = elapsed / self.period.as_nanos();
+        let lag = u32::try_from(lag).unwrap_or(u32::MAX);
+        self.written_to += self.period * lag;
+        usize::try_from(lag).unwrap_or(usize::MAX).min(room)
+    }
+}
 
 /// One overlay's state inside the mixer.
 pub(super) struct Overlay {
@@ -56,15 +110,12 @@ pub(super) struct Overlay {
 }
 
 impl Overlay {
-    /// Move whatever the sink queued into the ring. Returns the samples that arrived.
-    fn drain(&mut self, dropped: &mut u64) -> usize {
-        let mut arrived = 0;
+    /// Move whatever the sink queued into the ring.
+    fn drain(&mut self, dropped: &mut u64) {
         while let Ok(buffer) = self.queue.try_recv() {
-            arrived += buffer.len();
             *dropped += self.ring.push(&buffer) as u64;
             let _ = self.returned.try_send(buffer);
         }
-        arrived
     }
 
     fn prime(&mut self, frame_samples: usize) {
@@ -72,17 +123,23 @@ impl Overlay {
             self.playing = true;
         }
     }
-
-    fn has_frame(&self, frame_samples: usize) -> bool {
-        self.playing && self.ring.len() >= frame_samples
-    }
 }
 
 impl TeeMixer {
     fn add_overlay(
         &mut self,
         channel: TeeChannel,
+        rate: u32,
     ) -> (u64, flume::Sender<Vec<i16>>, flume::Receiver<Vec<i16>>) {
+        if self.overlays.is_empty() {
+            let micros = self.frame_samples as u64 * 1_000_000 / u64::from(rate.max(1));
+            self.overlay_clock
+                .start(Duration::from_micros(micros.max(1)), Instant::now());
+            let wire = self.frame_samples * usize::from(self.channels);
+            if self.overlay_sum.len() < wire {
+                self.overlay_sum.resize(wire, 0);
+            }
+        }
         let (queue_sender, queue) = flume::bounded(OVERLAY_QUEUE);
         let (returned, returned_receiver) = flume::bounded(OVERLAY_QUEUE);
         let id = self.next_overlay;
@@ -113,47 +170,37 @@ impl TeeMixer {
         self.overlays.len()
     }
 
-    /// Drain every overlay queue into its ring and count the overlay audio that arrived as time the
-    /// owner was quiet. The owner's own push resets that count.
+    /// Drain every overlay queue into its ring.
     pub(super) fn drain_overlays(&mut self) {
-        let mut arrived = 0;
         let mut dropped = 0;
         for overlay in &mut self.overlays {
-            arrived = arrived.max(overlay.drain(&mut dropped));
+            overlay.drain(&mut dropped);
         }
         self.dropped += dropped;
-        if self.frame_samples > 0 {
-            self.owner_quiet_samples = self.owner_quiet_samples.saturating_add(arrived);
-        }
     }
 
-    /// An overlay sink queued a frame and won the lock: drain, and if the owner has been quiet for
-    /// long enough, emit every frame an overlay completed.
-    fn drive_from_overlay(&mut self) {
+    /// An overlay sink queued a frame at `now` and won the lock: drain, and if the owner has been
+    /// quiet for long enough, emit the frames the clock says are due.
+    fn drive_from_overlay(&mut self, now: Instant) {
         self.drain_overlays();
-        if self.owner_quiet_samples < self.frame_samples * OWNER_QUIET_FRAMES {
-            return;
-        }
-        let samples = self.frame_samples;
-        loop {
-            for overlay in &mut self.overlays {
-                overlay.prime(samples);
-            }
-            if !self
-                .overlays
-                .iter()
-                .any(|overlay| overlay.has_frame(samples))
-            {
-                break;
-            }
+        let room = CHANNEL_DEPTH.saturating_sub(self.out.len());
+        for _ in 0..self.overlay_clock.due(now, room) {
             self.emit();
         }
     }
 
     /// Sum every playing overlay into the frame being assembled in `wire_scratch` (`samples` per
-    /// channel). An overlay short of a frame contributes what it has, then silence, and primes again.
+    /// channel), wide, and clamp once: the result does not depend on the order of the sources. An
+    /// overlay short of a frame contributes what it has, then silence, and primes again.
     pub(super) fn sum_overlays(&mut self, samples: usize) {
         let channels = usize::from(self.channels);
+        let wire = samples * channels;
+        for (sum, &sample) in self.overlay_sum[..wire]
+            .iter_mut()
+            .zip(self.wire_scratch[..wire].iter())
+        {
+            *sum = i32::from(sample);
+        }
         for overlay in &mut self.overlays {
             overlay.prime(samples);
             if !overlay.playing {
@@ -168,9 +215,15 @@ impl TeeMixer {
                 overlay.playing = false;
             }
             for (index, &sample) in self.overlay_scratch[..samples].iter().enumerate() {
-                let slot = &mut self.wire_scratch[index * channels + overlay.channel];
-                *slot = slot.saturating_add(sample);
+                self.overlay_sum[index * channels + overlay.channel] += i32::from(sample);
             }
+        }
+        for (slot, &sum) in self.wire_scratch[..wire]
+            .iter_mut()
+            .zip(self.overlay_sum[..wire].iter())
+        {
+            *slot = i16::try_from(sum.clamp(i32::from(i16::MIN), i32::from(i16::MAX)))
+                .unwrap_or_default();
         }
     }
 
@@ -191,7 +244,7 @@ pub fn overlay_sink(
     resampler: Option<Resampler>,
     tag: impl Into<String>,
 ) -> Option<TeeOverlaySink> {
-    let (id, queue, returned) = mixer.lock().ok()?.add_overlay(channel);
+    let (id, queue, returned) = mixer.lock().ok()?.add_overlay(channel, rate);
     // One frame at the mixer's rate and the ptime ceiling, plus the polyphase remainder: a source
     // frame never outgrows the buffer it is copied into.
     let capacity = rate as usize / 1000 * MAX_PTIME_MS + RESAMPLE_SLACK_SAMPLES;
@@ -236,8 +289,9 @@ impl TeeOverlaySink {
     }
 }
 
-impl MediaSink for TeeOverlaySink {
-    fn write_pcm(&mut self, pcm: &[i16]) {
+impl TeeOverlaySink {
+    /// [`MediaSink::write_pcm`] at `now`: the clock reading the overlay drives the mixer by.
+    fn write_at(&mut self, pcm: &[i16], now: Instant) {
         let frame: &[i16] = match self.resampler.as_mut() {
             Some(resampler) => {
                 self.resampled.clear();
@@ -268,9 +322,15 @@ impl MediaSink for TeeOverlaySink {
         // Never wait: a busy lock is the owner pushing, and the owner drains this queue itself.
         if let Some(mixer) = self.mixer.upgrade() {
             if let Ok(mut guard) = mixer.try_lock() {
-                guard.drive_from_overlay();
+                guard.drive_from_overlay(now);
             }
         }
+    }
+}
+
+impl MediaSink for TeeOverlaySink {
+    fn write_pcm(&mut self, pcm: &[i16]) {
+        self.write_at(pcm, Instant::now());
     }
 
     fn frame_undecodable(&mut self) {
@@ -422,6 +482,8 @@ mod tests {
         assert!(out[0].iter().all(|&sample| sample == 12));
     }
 
+    const PERIOD: Duration = Duration::from_millis(20);
+
     #[test]
     fn an_overlay_drives_the_frames_while_the_owner_is_quiet() {
         // The caller is on hold and nothing plays to it: the recording still has to run for as long
@@ -429,14 +491,110 @@ mod tests {
         let (plan, _caller, _heard) = stereo();
         let mut consult = overlay_sink(&plan.mixer, TeeChannel::Callee, 8000, None, "rec-1+c2")
             .expect("mixer is up");
-        for _ in 0..(OWNER_QUIET_FRAMES + 10) {
-            consult.write_pcm(&[500i16; 160]);
+        let start = Instant::now();
+        let mut out = Vec::new();
+        for tick in 1..=40u32 {
+            consult.write_at(&[500i16; 160], start + PERIOD * tick);
+            out.extend(frames(&plan));
         }
+        // One frame per elapsed period, give or take the one the clock started inside.
+        assert!((39..=40).contains(&out.len()), "{} frames", out.len());
+        // The caller's side is silence; the consult is in its channel once primed.
+        assert!(out
+            .iter()
+            .all(|frame| frame.chunks(2).all(|pair| pair[0] == 0)));
+        assert!(out[out.len() - 30..]
+            .iter()
+            .all(|frame| frame.chunks(2).all(|pair| pair == [0, 500])));
+    }
+
+    #[test]
+    fn a_consult_on_both_channels_drives_one_frame_per_period_not_per_write() {
+        // The warm-transfer case: one consult added on ingress and egress writes two frames each
+        // period, one per direction, interleaved. The file must run at wall time, not twice it.
+        let (plan, _caller, _heard) = stereo();
+        let mut said = overlay_sink(&plan.mixer, TeeChannel::Callee, 8000, None, "rec-1+c2")
+            .expect("mixer is up");
+        let mut heard = overlay_sink(&plan.mixer, TeeChannel::Caller, 8000, None, "rec-1+c2")
+            .expect("mixer is up");
+        let start = Instant::now();
+        let mut out = Vec::new();
+        for tick in 1..=100u32 {
+            let at = start + PERIOD * tick;
+            said.write_at(&[300i16; 160], at);
+            heard.write_at(&[-300i16; 160], at + Duration::from_millis(3));
+            out.extend(frames(&plan));
+        }
+        assert!(
+            (99..=100).contains(&out.len()),
+            "{} frames for 100 periods",
+            out.len()
+        );
+        // Both directions land, each in its own channel, in steady state.
+        assert!(out[out.len() - 80..]
+            .iter()
+            .all(|frame| frame.chunks(2).all(|pair| pair == [-300, 300])));
+    }
+
+    #[test]
+    fn a_source_that_stops_sending_is_silence_for_that_long_not_a_cut() {
+        // DTX: the consult sends nothing for 200 ms, then resumes. Those 200 ms are in the file.
+        let (plan, _caller, _heard) = stereo();
+        let mut consult = overlay_sink(&plan.mixer, TeeChannel::Callee, 8000, None, "rec-1+c2")
+            .expect("mixer is up");
+        let start = Instant::now();
+        let mut out = Vec::new();
+        for tick in (1..=20u32).chain(31..=50) {
+            consult.write_at(&[500i16; 160], start + PERIOD * tick);
+            out.extend(frames(&plan));
+        }
+        assert!(
+            (49..=50).contains(&out.len()),
+            "{} frames for 50 periods",
+            out.len()
+        );
+        let silent = out
+            .iter()
+            .filter(|frame| frame.iter().all(|&sample| sample == 0))
+            .count();
+        assert!(silent >= 10, "the gap is {silent} silent frames");
+    }
+
+    #[test]
+    fn a_catch_up_is_bounded_by_the_frame_channel() {
+        let (plan, _caller, _heard) = stereo();
+        let mut consult = overlay_sink(&plan.mixer, TeeChannel::Callee, 8000, None, "rec-1+c2")
+            .expect("mixer is up");
+        consult.write_at(&[1i16; 160], Instant::now() + Duration::from_secs(60));
         let out = frames(&plan);
-        assert!(out.len() >= 10, "the consult drove {} frames", out.len());
-        for frame in &out {
-            assert!(frame.chunks(2).all(|pair| pair == [0, 500]));
+        assert_eq!(
+            out.len(),
+            CHANNEL_DEPTH,
+            "one minute of silence is not a burst"
+        );
+        assert_eq!(plan.mixer.lock().expect("lock").dropped, 0);
+    }
+
+    #[test]
+    fn overlays_and_the_owner_are_clamped_once_not_in_order() {
+        // +30000 then -30000 sums to 0; clamping after the first add would leave a residue.
+        let (plan, mut caller, mut heard) = stereo();
+        let mut up = overlay_sink(&plan.mixer, TeeChannel::Caller, 8000, None, "rec-1+c2")
+            .expect("mixer is up");
+        let mut down = overlay_sink(&plan.mixer, TeeChannel::Caller, 8000, None, "rec-1+c3")
+            .expect("mixer is up");
+        for _ in 0..2 {
+            up.write_pcm(&[30_000i16; 160]);
+            down.write_pcm(&[-30_000i16; 160]);
         }
+        caller.write_pcm(&[10_000i16; 160]);
+        heard.write_pcm(&[0i16; 160]);
+        let out = frames(&plan);
+        assert!(
+            out[0].chunks(2).all(|pair| pair == [10_000, 0]),
+            "{:?}",
+            &out[0][..2]
+        );
     }
 
     #[test]

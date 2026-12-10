@@ -23,7 +23,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use siphon_rtp_proto::{Event, Scoped};
+use siphon_rtp_proto::{Command, Event, Scoped};
 
 /// U+001F, which no `call_id` may contain.
 const SEPARATOR: char = '\u{1f}';
@@ -88,6 +88,30 @@ impl fmt::Display for Key<'_> {
     }
 }
 
+/// Key every *other* call a command names besides its own `call_id`: the sources of a recording or
+/// tee. A scoped controller names its own calls, so a source is keyed in the command's scope, and a
+/// raw key smuggled in as a source is refused like any other `call_id` holding the separator.
+pub(crate) fn compose_sources(scope: Option<&str>, command: &mut Command) -> Result<(), String> {
+    match command {
+        Command::StartRecording {
+            additional_sources, ..
+        }
+        | Command::AttachWsTee {
+            additional_sources, ..
+        } => {
+            for source in additional_sources {
+                source.call_id = compose(scope, &source.call_id)?;
+            }
+        }
+        Command::AddRecordingSource { source, .. }
+        | Command::RemoveRecordingSource { source, .. } => {
+            source.call_id = compose(scope, &source.call_id)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Take the key out of an event the engine emitted: its `call_id` becomes the controller's own
 /// again, and the scope moves to the frame.
 ///
@@ -102,6 +126,12 @@ pub fn scoped_event(mut event: Event) -> Scoped<Event> {
             scope = Some(found.to_string());
             let plain_len = plain.len();
             call_id.truncate(plain_len);
+        }
+    }
+    // The source an event names is a call of the same controller, so it is in the same scope.
+    if let Event::RecordingSourceRemoved { source, .. } = &mut event {
+        if let Some(plain_len) = source.call_id.find(MARKER) {
+            source.call_id.truncate(plain_len);
         }
     }
     Scoped::new(scope, event)

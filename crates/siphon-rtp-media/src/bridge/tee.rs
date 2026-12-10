@@ -202,10 +202,14 @@ pub struct TeeMixer {
     next_overlay: u64,
     /// Per wire channel, how many [`TeeMute`]s silence it.
     muted: [u32; 2],
-    /// Overlay audio that arrived since the owner last pushed, in samples.
-    owner_quiet_samples: usize,
+    /// The overlay clock ([`overlay`] module docs): when the owner last pushed, how far the frames
+    /// reach in wall time, and one frame's duration (set when the first overlay attaches).
+    overlay_clock: overlay::OverlayClock,
     /// One channel's frame of overlay audio (preallocated).
     overlay_scratch: Vec<i16>,
+    /// The frame being summed, wide, so the owner and every overlay are clamped once (sized when the
+    /// first overlay attaches).
+    overlay_sum: Vec<i32>,
 }
 
 impl TeeMixer {
@@ -257,8 +261,9 @@ impl TeeMixer {
             overlays: Vec::new(),
             next_overlay: 0,
             muted: [0; 2],
-            owner_quiet_samples: 0,
+            overlay_clock: overlay::OverlayClock::new(),
             overlay_scratch: vec![0i16; frame_samples],
+            overlay_sum: Vec::new(),
         };
         (mixer, frames, recycle_tx)
     }
@@ -329,8 +334,8 @@ impl TeeMixer {
             return;
         }
         // The owner is talking: it carries the frames, and any overlay is summed into them.
-        self.owner_quiet_samples = 0;
         if !self.overlays.is_empty() {
+            self.overlay_clock.owner_pushed(std::time::Instant::now());
             self.drain_overlays();
         }
         if self.stereo_source {

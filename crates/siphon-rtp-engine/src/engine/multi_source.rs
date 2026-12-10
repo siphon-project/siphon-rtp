@@ -95,11 +95,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let ids = std::iter::once(call_id).chain(additional.iter().map(|s| s.call_id.as_str()));
         let mut sources: Vec<ResolvedSource> = Vec::with_capacity(total);
         for id in ids {
+            let named = super::scope::Key(id);
             // A call is one source however many times it is listed (its tag does not matter: a
             // SIPREC session shares one across all its calls), and tapping it twice would put its
             // audio on two channels.
             if sources.iter().any(|source| source.call_id == id) {
-                return Err(format!("call {id} is listed as a source twice"));
+                return Err(format!("call {named} is listed as a source twice"));
             }
             let Some((pipeline, codec, ptime, to_tag, owner)) =
                 self.owned_call(client, id, |call| {
@@ -118,13 +119,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             };
             if pipeline == PipelineKind::Seated {
                 return Err(format!(
-                    "call {id} is seated in a conference room, whose audio is the room's, not a \
+                    "call {named} is seated in a conference room, whose audio is the room's, not a \
                      stream a multi-source recording can take"
                 ));
             }
             if pipeline.is_crypto_bridge() {
                 return Err(format!(
-                    "call {id} relays through a crypto bridge, which decodes nothing to tap"
+                    "call {named} relays through a crypto bridge, which decodes nothing to tap"
                 ));
             }
             if pipeline == PipelineKind::Ws
@@ -132,12 +133,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 || self.bridge_recording_target(id).is_some()
             {
                 return Err(format!(
-                    "call {id} is taken over by a WebSocket bridge, so its audio does not reach \
+                    "call {named} is taken over by a WebSocket bridge, so its audio does not reach \
                      the media pipeline; a multi-source stream cannot tap it"
                 ));
             }
             let codec =
-                codec.ok_or_else(|| format!("call {id} has no negotiated codec to record"))?;
+                codec.ok_or_else(|| format!("call {named} has no negotiated codec to record"))?;
             sources.push(ResolvedSource {
                 call_id: id.to_string(),
                 rate: pcm_rate_of(&codec)?,
