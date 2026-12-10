@@ -613,6 +613,7 @@ fn summarise_plan(plan: &SoakPlan) -> PlanSummary {
         max_loss_ratio: plan.thresholds.max_loss_ratio,
         seed: plan.seed,
         amr_built: cfg!(feature = "amr"),
+        warmup_warning: plan.warmup_warning(),
     }
 }
 
@@ -792,8 +793,10 @@ async fn soak(plan: &SoakPlan, observer: Option<Observer>) -> Result<SoakReport,
         resident_fit: evaluation.resident_fit,
         steady_samples: evaluation.steady_samples,
         checkpoint_fit: evaluation.checkpoint_fit,
-        allocated_slope_upper_bound: evaluation.allocated_slope_upper_bound,
         checkpoint_samples: evaluation.checkpoint_samples,
+        settled_checkpoint_fit: evaluation.settled_checkpoint_fit,
+        allocated_slope_upper_bound: evaluation.allocated_slope_upper_bound,
+        settled_checkpoint_samples: evaluation.settled_checkpoint_samples,
         checkpoint_failures,
         totals,
         canary: shared.canary.totals(),
@@ -1169,5 +1172,11 @@ mod tests {
         assert_eq!(summary.shapes.len(), plan.mix.shapes().len());
         assert_eq!(summary.max_slope_bytes_per_minute, 1024.0);
         assert_eq!(summary.amr_built, cfg!(feature = "amr"));
+        assert_eq!(summary.warmup_warning, None);
+        let short = SoakPlan {
+            warmup: Duration::from_secs(60),
+            ..SoakPlan::default()
+        };
+        assert!(summarise_plan(&short).warmup_warning.is_some());
     }
 }
