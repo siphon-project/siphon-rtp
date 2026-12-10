@@ -7,6 +7,13 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Changed
+
+- **rustls 0.23.48.** 0.23.47 and later deprecate rustls's ring crypto provider because ring has no
+  post-quantum key exchange; every provider that has one is built on aws-lc-rs, a C library, so the
+  engine stays on ring and allows the deprecation where it installs the provider. TLS key exchange
+  (`turns:` and `wss://`) remains X25519, P-256 and P-384. Dependabot no longer holds rustls back.
+
 ## [1.4.0] — 2026-12-10
 
 A running recording can take another call's audio and let go of it again, for a warm transfer's consult inside a hold. A scoped controller's recording sources are now keyed in its scope. The control protocol gains `add_recording_source`, `remove_recording_source` and the `recording_source_removed` event; everything else on the wire is unchanged.

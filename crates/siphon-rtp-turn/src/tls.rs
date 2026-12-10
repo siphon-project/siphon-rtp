@@ -16,7 +16,15 @@ use crate::TurnError;
 /// Install the ring crypto provider as the process default. Idempotent in effect: a second call
 /// (after another component installed one) is ignored. Call once before building an acceptor.
 pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // rustls 0.23.48 deprecates the ring provider because it has no post-quantum key exchange
+    // (X25519MLKEM768). Every rustls provider that has one is built on aws-lc-rs, which bundles
+    // C/asm and is barred by the zero-C rule (the workspace `rustls` entry builds ring only), so ring
+    // stays and key exchange remains the classical X25519 / P-256 / P-384 groups (RFC 8446 §4.2.7).
+    // This is the only call into the deprecated constructor: the `turns:` listener, the `wss://`
+    // bridge dial and the tests all install their provider through this function.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let _ = provider.install_default();
 }
 
 /// Build a [`TlsAcceptor`] from a PEM certificate-chain file and a PEM private-key file. The crypto
