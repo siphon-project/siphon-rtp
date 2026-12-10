@@ -5505,6 +5505,74 @@ mod tests {
         );
     }
 
+    /// `count` PCMU packets paced exactly 20 ms apart, sent through a real UDP endpoint and read
+    /// back with the arrival stamp the datapath gave them.
+    async fn paced_arrivals(
+        datapath: &siphon_rtp_datapath::udp::UdpLoopbackDatapath,
+        count: u16,
+    ) -> Vec<RxPacket> {
+        use siphon_rtp_datapath::{Datapath, FlowAction};
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        datapath
+            .install_flow(leg.id, FlowAction::Redirect)
+            .expect("redirect flow");
+        let rx_stream = datapath.rx();
+        let phone = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let pcm = [3000i16; 160];
+        let mut arrivals = Vec::new();
+        for sequence in 0..count {
+            phone
+                .send_to(&ulaw_rtp(0, sequence, &pcm), leg.local_addr)
+                .await
+                .expect("send");
+            let packet =
+                tokio::time::timeout(std::time::Duration::from_secs(2), rx_stream.recv_async())
+                    .await
+                    .expect("no timeout")
+                    .expect("packet");
+            arrivals.push(packet);
+        }
+        arrivals
+    }
+
+    /// RFC 3550 §6.4.1: packets paced exactly at their RTP timestamp spacing have zero
+    /// interarrival jitter, but only if the arrival stamp is in real microseconds. On the logical
+    /// clock (one tick a second) a whole run shares one stamp, so jitter climbs on a clean stream.
+    #[tokio::test]
+    async fn evenly_paced_packets_read_zero_jitter_on_the_monotonic_clock() {
+        let next = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let source = {
+            let next = next.clone();
+            Arc::new(move || {
+                1_000_000 + 20_000 * next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            })
+        };
+        let datapath =
+            siphon_rtp_datapath::udp::UdpLoopbackDatapath::new().with_micros_source(source);
+        let arrivals = paced_arrivals(&datapath, 12).await;
+
+        let mut conference = Conference::new("room".into(), 0);
+        conference
+            .add_participant(ulaw_config(0, "10.0.0.1", "10.0.0.1:4000"))
+            .expect("seated");
+        for packet in arrivals {
+            conference.ingest(&RxPacket {
+                endpoint: EndpointId(1),
+                source: addr("10.0.0.1:5000"),
+                ..packet
+            });
+        }
+        let mut reports = Vec::new();
+        conference.build_sender_reports(0x1122_3344_5566_7788, 0, &mut reports);
+        let parsed = siphon_rtp_media::rtcp::parse_compound(&reports[0].data).expect("parse SR");
+        let siphon_rtp_media::rtcp::RtcpPacket::SenderReport(report) = &parsed[0] else {
+            panic!("expected SR");
+        };
+        assert_eq!(report.reports[0].jitter, 0, "even pacing is zero jitter");
+    }
+
     #[test]
     fn quality_events_carry_jitter_loss_and_mos() {
         let mut conference = Conference::new("room".into(), 0);

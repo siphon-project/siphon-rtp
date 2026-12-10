@@ -274,6 +274,17 @@ fn bench_dispatch(criterion: &mut Criterion) {
             });
         });
     });
+    // --- The arrival stamp every redirected packet takes: `now_micros` is the same read the receive
+    // path makes. The logical clock is one atomic load; the monotonic one adds a clock read.
+    let logical = UdpLoopbackDatapath::new();
+    let monotonic = UdpLoopbackDatapath::new().with_monotonic_micros();
+    group.throughput(Throughput::Elements(1));
+    group.bench_function("arrival_stamp_logical", |bencher| {
+        bencher.iter(|| black_box(logical.now_micros()));
+    });
+    group.bench_function("arrival_stamp_monotonic", |bencher| {
+        bencher.iter(|| black_box(monotonic.now_micros()));
+    });
     group.finish();
 
     // --- The gate's own lookups, isolated from the syscalls above.

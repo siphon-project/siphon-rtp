@@ -900,8 +900,10 @@ pub fn build_udp_datapath(
         },
     };
     // The DSCP marking (RFC 2474) every media socket this backend binds carries — see
-    // `RunConfig::media_dscp`.
+    // `RunConfig::media_dscp`. The microsecond clock is real time (RFC 3550 §6.4.1): the tick clock
+    // moves once a second, far too coarse for interarrival jitter, DLSR or an SR's timestamps.
     let datapath = datapath
+        .with_monotonic_micros()
         .with_dscp(config.media_dscp)
         .with_relay_batch_window(std::time::Duration::from_micros(
             config.relay_batch_window_us,
@@ -2313,6 +2315,19 @@ mod tests {
                 .await
                 .expect_err("a zero limit refuses the start");
             assert!(error.to_string().contains(named), "{named}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_built_datapath_stamps_real_microseconds() {
+        // The daemon (and the xdp daemon's fallback) build through `build_udp_datapath`: RFC 3550
+        // §6.4.1 jitter, DLSR and the SR timestamp pairing need a clock in real microseconds.
+        let config = bare_run_config();
+        for port_range in [None, Some((40_000, 40_100))] {
+            assert_eq!(
+                crate::daemon::build_udp_datapath(&config, port_range).microsecond_clock(),
+                siphon_rtp_datapath::udp::MicrosecondClock::Monotonic
+            );
         }
     }
 
