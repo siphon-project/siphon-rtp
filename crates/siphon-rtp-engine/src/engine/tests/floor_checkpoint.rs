@@ -192,6 +192,7 @@ async fn fail_over(
         )
         .await;
     drop(primary);
+    wait_for_free_ports(min, max).await;
     let standby = node(min, max);
     let _events = standby.register_client(CLIENT);
     let restored = standby.handle(CLIENT, Command::Restore { snapshot }).await;
@@ -254,7 +255,7 @@ fn is_floor_request(event: &Event, tag: &str) -> bool {
 
 #[tokio::test]
 async fn a_plain_floor_call_resumes_on_the_standby_with_its_ports_and_ssrc() {
-    let range = (30_000u16, 30_040u16);
+    let range = free_port_window(40);
     let primary = node(range.0, range.1);
     let _events = primary.register_client(CLIENT);
     let app_events = primary.app_event_receiver(CLIENT).unwrap();
@@ -301,7 +302,7 @@ async fn a_plain_floor_call_resumes_on_the_standby_with_its_ports_and_ssrc() {
 
 #[tokio::test]
 async fn a_keyed_floor_call_resumes_with_an_index_past_everything_the_primary_sent() {
-    let range = (30_100u16, 30_140u16);
+    let range = free_port_window(40);
     let primary = node(range.0, range.1);
     let _events = primary.register_client(CLIENT);
     let app_events = primary.app_event_receiver(CLIENT).unwrap();
@@ -388,7 +389,7 @@ async fn a_keyed_floor_call_resumes_with_an_index_past_everything_the_primary_se
 
 #[tokio::test]
 async fn a_restored_latch_stays_closed_to_a_new_source() {
-    let range = (30_200u16, 30_240u16);
+    let range = free_port_window(40);
     let primary = node(range.0, range.1);
     let _events = primary.register_client(CLIENT);
     let app_events = primary.app_event_receiver(CLIENT).unwrap();
@@ -426,7 +427,7 @@ async fn a_restored_latch_stays_closed_to_a_new_source() {
 
 #[tokio::test]
 async fn audio_rtcp_app_is_reported_on_the_standby_of_a_plain_relay_floor_call() {
-    for (muxed, range) in [(true, (30_300u16, 30_340u16)), (false, (30_400, 30_440))] {
+    for (muxed, range) in [(true, free_port_window(40)), (false, free_port_window(40))] {
         let primary = node(range.0, range.1);
         let _events = primary.register_client(CLIENT);
         let (a, b) = (party().await, party().await);
@@ -463,7 +464,7 @@ async fn audio_rtcp_app_is_reported_on_the_standby_of_a_plain_relay_floor_call()
 
 #[tokio::test]
 async fn a_floor_call_checkpoint_carries_the_stream_and_a_blob_without_it_still_restores() {
-    let range = (30_500u16, 30_540u16);
+    let range = free_port_window(40);
     let primary = node(range.0, range.1);
     let _events = primary.register_client(CLIENT);
     let (a, b) = (party().await, party().await);
@@ -499,7 +500,7 @@ async fn a_floor_call_checkpoint_carries_the_stream_and_a_blob_without_it_still_
 
 #[tokio::test]
 async fn a_restore_that_cannot_keep_the_index_margin_is_refused_and_binds_nothing() {
-    let range = (30_600u16, 30_640u16);
+    let range = free_port_window(40);
     let primary = node(range.0, range.1);
     let _events = primary.register_client(CLIENT);
     let (a, b) = (party().await, party().await);
@@ -525,6 +526,7 @@ async fn a_restore_that_cannot_keep_the_index_margin_is_refused_and_binds_nothin
         )
         .await;
     drop(primary);
+    wait_for_free_ports(range.0, range.1).await;
     let standby = node(range.0, range.1);
     let _events = standby.register_client(CLIENT);
     let CmdResult::Error { reason } = standby
@@ -555,7 +557,7 @@ async fn a_restore_that_cannot_keep_the_index_margin_is_refused_and_binds_nothin
 
 #[tokio::test]
 async fn a_reoffer_on_the_standby_keeps_the_floor_parameters_the_controller_supplied() {
-    let range = (30_700u16, 30_740u16);
+    let range = free_port_window(40);
     let primary = node(range.0, range.1);
     let _events = primary.register_client(CLIENT);
     let (a, b) = (party().await, party().await);
@@ -584,7 +586,7 @@ async fn a_reoffer_on_the_standby_keeps_the_floor_parameters_the_controller_supp
 
 #[tokio::test]
 async fn a_restore_whose_floor_keys_the_full_ledger_cannot_take_is_refused_and_binds_nothing() {
-    let range = (30_800u16, 30_840u16);
+    let range = free_port_window(40);
     let primary = node(range.0, range.1);
     let _events = primary.register_client(CLIENT);
     let (a, b) = (party().await, party().await);
@@ -607,6 +609,7 @@ async fn a_restore_whose_floor_keys_the_full_ledger_cannot_take_is_refused_and_b
         )
         .await;
     drop(primary);
+    wait_for_free_ports(range.0, range.1).await;
     let standby = node(range.0, range.1);
     let _events = standby.register_client(CLIENT);
     let ledger = standby.conference().srtcp_ledger().clone();
@@ -639,7 +642,7 @@ async fn a_restore_whose_floor_keys_the_full_ledger_cannot_take_is_refused_and_b
 
 #[tokio::test]
 async fn a_reoffer_carrying_a_new_floor_key_is_refused_at_the_entry_cap() {
-    let range = (30_900u16, 30_940u16);
+    let range = free_port_window(40);
     let primary = node(range.0, range.1);
     let _events = primary.register_client(CLIENT);
     let (a, b) = (party().await, party().await);
@@ -689,7 +692,7 @@ async fn a_restored_floor_stream_owns_its_endpoints_before_they_are_redirected()
     use super::redirect_after_register::{
         assert_owned_at_redirect, recording_engine_over, Handler,
     };
-    let range = (31_400u16, 31_440u16);
+    let range = free_port_window(40);
     let primary = node(range.0, range.1);
     let _events = primary.register_client(CLIENT);
     let (a, b) = (party().await, party().await);
@@ -706,6 +709,7 @@ async fn a_restored_floor_stream_owns_its_endpoints_before_they_are_redirected()
         )
         .await;
     drop(primary);
+    wait_for_free_ports(range.0, range.1).await;
     let datapath = LatchLearningDatapath::over(UdpLoopbackDatapath::with_port_range(
         bind(),
         range.0,

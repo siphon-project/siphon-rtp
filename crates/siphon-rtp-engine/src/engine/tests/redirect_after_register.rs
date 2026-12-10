@@ -603,6 +603,7 @@ async fn restored_redirects(
         )
         .await;
     drop(primary);
+    wait_for_free_ports(range.0, range.1).await;
     let datapath =
         LatchLearningDatapath::over(UdpLoopbackDatapath::with_port_range(bind, range.0, range.1));
     let (standby, redirects) = recording_engine_over(datapath, Handler::Audio);
@@ -618,7 +619,7 @@ async fn a_restored_srtp_bridge_owns_its_endpoints_before_they_are_redirected() 
     let (_b, b_addr) = phone().await;
     let key = savp_key();
     let redirects = restored_redirects(
-        (31_100, 31_140),
+        free_port_window(40),
         "restore-srtp-bridge",
         sdp_for(a_addr, true),
         secure_far(false),
@@ -633,7 +634,7 @@ async fn a_restored_transcoding_call_owns_its_endpoints_before_they_are_redirect
     let (_a, a_addr) = phone().await;
     let (_b, b_addr) = phone().await;
     let redirects = restored_redirects(
-        (31_200, 31_240),
+        free_port_window(40),
         "restore-media",
         sdp_single_codec(a_addr, 0, "PCMU"),
         ProfileFlags::default(),
@@ -649,7 +650,7 @@ async fn a_restored_secure_transcode_owns_its_endpoints_before_they_are_redirect
     let (_b, b_addr) = phone().await;
     let key = savp_key();
     let redirects = restored_redirects(
-        (31_300, 31_340),
+        free_port_window(40),
         "restore-srtp-media",
         sdp_single_codec(a_addr, 0, "PCMU"),
         secure_far(false),
