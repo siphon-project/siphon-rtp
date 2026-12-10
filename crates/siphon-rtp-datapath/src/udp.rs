@@ -47,6 +47,7 @@ use ice::handle_stun;
 pub use micros::{MicrosSource, MicrosecondClock};
 mod reactor;
 mod route;
+mod socket_close;
 
 /// Lock-free per-endpoint counters, mutated from the endpoint's single receive task and snapshotted
 /// by `stats`.
@@ -1174,12 +1175,13 @@ impl Datapath for UdpLoopbackDatapath {
                 }
             }
             // Stop the relay shard receiving on it and wait for the shard to drop its socket clone,
-            // then drop ours, so the OS socket is fully closed before we return. A range port is
-            // then immediately re-bindable — needed for a same-port HA restore and for tight
-            // port-churn. (A peer's cached route holds the socket only weakly.)
+            // then wait out every other holder and drop ours, so the OS socket is fully closed
+            // before we return. A range port is then immediately re-bindable — needed for a
+            // same-port HA restore and for tight port-churn. (A peer's cached route holds the
+            // socket only weakly, but upgrades it for the length of a send; so does `send`.)
             let EndpointEntry { socket, shard, .. } = entry;
             shard.unregister(endpoint, &socket).await;
-            drop(socket);
+            socket_close::close_when_unshared(socket).await;
             // Release the pool slot only when an endpoint was actually removed (idempotent).
             self.inner.live.fetch_sub(1, Ordering::AcqRel);
         }
@@ -2820,6 +2822,62 @@ mod tests {
             datapath.install_flow(leg.id, FlowAction::Drop),
             Err(DatapathError::UnknownEndpoint(_))
         ));
+    }
+
+    /// `remove_endpoint` promises the OS socket is closed when it returns, so a range port is at once
+    /// re-bindable (an HA restore on the same host). A send in flight holds a clone of the socket the
+    /// way `send` does (`entry.socket.clone()`), and a relay thread upgrades its route's weak
+    /// reference for the length of a send; the removal has to outlast both.
+    #[tokio::test]
+    async fn remove_endpoint_returns_only_once_the_socket_is_closed_even_with_a_send_in_flight() {
+        let datapath = UdpLoopbackDatapath::new();
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        let port = leg.local_addr.port();
+        let in_flight = datapath
+            .inner
+            .endpoints
+            .get(&leg.id)
+            .map(|entry| entry.socket.clone())
+            .expect("the endpoint's socket");
+        let rebindable = || std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok();
+        assert!(!rebindable(), "the endpoint holds its port");
+
+        let removal = datapath.remove_endpoint(leg.id);
+        tokio::pin!(removal);
+        for _ in 0..50 {
+            tokio::select! {
+                () = &mut removal => panic!("remove_endpoint returned with a send still in flight"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        assert!(!rebindable(), "the in-flight send still holds the socket");
+
+        drop(in_flight);
+        timeout(Duration::from_secs(5), removal)
+            .await
+            .expect("remove_endpoint returns once the send is done");
+        assert!(
+            rebindable(),
+            "the port is free the moment remove_endpoint returns"
+        );
+    }
+
+    /// A holder that never lets go cannot wedge the removal: it gives up after its bound and the
+    /// endpoint is gone from the backend regardless.
+    #[tokio::test]
+    async fn remove_endpoint_gives_up_on_a_socket_holder_that_never_lets_go() {
+        let datapath = UdpLoopbackDatapath::new();
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        let _stuck = datapath
+            .inner
+            .endpoints
+            .get(&leg.id)
+            .map(|entry| entry.socket.clone())
+            .expect("the endpoint's socket");
+        timeout(Duration::from_secs(5), datapath.remove_endpoint(leg.id))
+            .await
+            .expect("the removal is bounded");
+        assert!(datapath.stats(leg.id).is_none());
     }
 
     #[tokio::test]

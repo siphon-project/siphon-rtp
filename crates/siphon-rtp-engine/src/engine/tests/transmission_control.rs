@@ -435,7 +435,7 @@ async fn a_reoffer_keeps_mcvideo_whatever_the_reoffers_profile_accepts() {
 
 #[tokio::test]
 async fn a_standby_restores_the_stream_with_its_format_and_a_reoffer_keeps_it() {
-    let range = (30_760u16, 30_800u16);
+    let range = free_port_window(40);
     let node = |min, max| {
         let engine = Engine::new(UdpLoopbackDatapath::with_port_range(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -481,6 +481,7 @@ async fn a_standby_restores_the_stream_with_its_format_and_a_reoffer_keeps_it() 
         )
         .await;
     drop(primary);
+    wait_for_free_ports(range.0, range.1).await;
     let standby = node(range.0, range.1);
     let _standby_events = standby.register_client(CLIENT);
     let restored = standby.handle(CLIENT, Command::Restore { snapshot }).await;

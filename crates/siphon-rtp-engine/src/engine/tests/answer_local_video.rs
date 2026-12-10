@@ -876,7 +876,7 @@ async fn node_info_advertises_answer_local_video() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_checkpoint_keeps_the_callers_video_when_the_far_party_declined_its_own() {
     use crate::srtp_bridge::run_redirect_dispatcher;
-    let range = (19_800u16, 19_840u16);
+    let range = free_port_window(40);
     let node = || {
         let engine = Engine::new(UdpLoopbackDatapath::with_port_range(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -925,6 +925,7 @@ async fn a_checkpoint_keeps_the_callers_video_when_the_far_party_declined_its_ow
     delete(&primary, CALL, None).await;
     drop(primary);
 
+    wait_for_free_ports(range.0, range.1).await;
     let standby = node();
     let _events = standby.register_client(CLIENT);
     let restored = standby.handle(CLIENT, Command::Restore { snapshot }).await;
@@ -1156,8 +1157,8 @@ async fn free_ports(datapath: &UdpLoopbackDatapath) -> usize {
 
 #[tokio::test]
 async fn a_video_drop_that_cannot_be_installed_frees_every_endpoint_of_the_call_floor_included() {
-    let inner =
-        UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), 19_900, 19_915);
+    let (min, max) = free_port_window(15);
+    let inner = UdpLoopbackDatapath::with_port_range(IpAddr::V4(Ipv4Addr::LOCALHOST), min, max);
     let datapath = LatchLearningDatapath::over(inner.clone());
     let engine = Engine::new(datapath.clone());
     let capacity = free_ports(&inner).await;
