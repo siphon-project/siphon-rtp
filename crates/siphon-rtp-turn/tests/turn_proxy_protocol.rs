@@ -397,7 +397,7 @@ async fn two_clients_behind_one_proxy_address_are_two_allocations() {
 // --- TLS ------------------------------------------------------------------------------------------
 
 fn tls_pair() -> (TlsAcceptor, TlsConnector) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    siphon_rtp_turn::tls::install_crypto_provider();
     let certified =
         rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("cert");
     let cert_der = CertificateDer::from(certified.cert.der().to_vec());

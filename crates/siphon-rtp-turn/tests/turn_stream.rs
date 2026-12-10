@@ -378,7 +378,7 @@ fn assert_allocation_counted_under(server: &Server, transport: TransportProtocol
 /// A rustls acceptor + connector pair sharing a fresh self-signed `localhost` certificate.
 fn tls_pair() -> (TlsAcceptor, TlsConnector) {
     // Install the ring crypto provider once per process (ignored if already installed).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    siphon_rtp_turn::tls::install_crypto_provider();
 
     let certified =
         rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("cert");

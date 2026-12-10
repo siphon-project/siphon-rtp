@@ -179,6 +179,26 @@ mod tests {
     }
 
     #[test]
+    fn generated_certificate_carries_an_ecdsa_p256_key_signed_with_sha256() {
+        // RFC 8827 §6.5: WebRTC endpoints MUST support ECDSA over P-256 for DTLS, so it is the key
+        // every peer can verify. rtc-dtls pins it (rcgen's own default moved to P-384 in 0.14.11);
+        // this holds that choice against a future change in either crate.
+        let certificate = DtlsCertificate::generate().expect("generate");
+        let der = &certificate.leaf_der;
+        // SubjectPublicKeyInfo algorithm (RFC 5480 §2.1.1): id-ecPublicKey, then secp256r1.
+        let p256_key: &[u8] = &[
+            0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, // 1.2.840.10045.2.1
+            0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, // 1.2.840.10045.3.1.7
+        ];
+        // Signature algorithm (RFC 5758 §3.2): ecdsa-with-SHA256.
+        let ecdsa_sha256: &[u8] = &[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
+        assert!(der.windows(p256_key.len()).any(|window| window == p256_key));
+        assert!(der
+            .windows(ecdsa_sha256.len())
+            .any(|window| window == ecdsa_sha256));
+    }
+
+    #[test]
     fn fingerprint_verifies_its_own_certificate_and_rejects_others() {
         let a = DtlsCertificate::generate().expect("a");
         let b = DtlsCertificate::generate().expect("b");
