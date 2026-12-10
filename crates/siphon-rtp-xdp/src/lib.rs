@@ -99,7 +99,7 @@ mod ice_demux;
 pub mod neighbor;
 pub mod xsk;
 
-use ice_demux::{publish_adopted, IceDemux, StunDisposition};
+use ice_demux::{adopt_source_in_kernel, publish_adopted, IceDemux, StunDisposition};
 use neighbor::{NeighborResolver, Resolution, ResolverConfig};
 
 /// `#[repr(transparent)]` POD wrappers so the shared ABI types can key/value aya maps.
@@ -434,6 +434,11 @@ struct Inner {
     /// media-timeout sweep and be reaped. The loopback backend gets this for free (its responder
     /// stamps the same counter media does); this is what keeps the two backends agreeing.
     ice_last_check: Arc<DashMap<EndpointId, u64>>,
+    /// Tick (on [`Datapath::now_ticks`]) of the last check that passed MESSAGE-INTEGRITY from the
+    /// endpoint's ICE-validated source: the peer's RFC 7675 §5.1 consent, behind
+    /// [`Datapath::ice_consent_tick`]. Written by the datapath thread, read by the engine's
+    /// association-liveness sweep; rebased by a restart and cleared with the credentials.
+    ice_consent: Arc<DashMap<EndpointId, u64>>,
     /// Redirected datagrams userspace refused ([`Datapath::note_dropped`]), added to the kernel's count.
     userspace_dropped: DashMap<EndpointId, u64>,
     /// Per-endpoint publisher of the adopted source, created when a consumer subscribes through
@@ -532,6 +537,7 @@ impl XdpDatapath {
         let ice_agents: Arc<DashMap<EndpointId, IceAgentRegistration>> = Arc::new(DashMap::new());
         let ice_adopted: Arc<DashMap<EndpointId, SocketAddr>> = Arc::new(DashMap::new());
         let ice_last_check: Arc<DashMap<EndpointId, u64>> = Arc::new(DashMap::new());
+        let ice_consent: Arc<DashMap<EndpointId, u64>> = Arc::new(DashMap::new());
         let ice_nominated: Arc<DashMap<EndpointId, u32>> = Arc::new(DashMap::new());
         let ice_generation: Arc<DashMap<EndpointId, u64>> = Arc::new(DashMap::new());
         let ice_validated: Arc<
@@ -557,6 +563,7 @@ impl XdpDatapath {
             ice_nominated: ice_nominated.clone(),
             ice_generation: ice_generation.clone(),
             ice_last_check: ice_last_check.clone(),
+            ice_consent: ice_consent.clone(),
             userspace_dropped: DashMap::new(),
             ice_validated: ice_validated.clone(),
             next_id: AtomicU64::new(0),
@@ -602,6 +609,7 @@ impl XdpDatapath {
                         nominated: ice_nominated,
                         generation: ice_generation,
                         last_check: ice_last_check,
+                        consent: ice_consent,
                         validated: ice_validated,
                     },
                     thread_loader,
@@ -931,56 +939,6 @@ fn apply_forward_target(
         }
     } else {
         kernel.out_local_ipv4 = u32::from_be_bytes(local_ip.octets());
-    }
-}
-
-/// Write an ICE-adopted source into `endpoint`'s kernel flow, which is what the classifier's layer-4
-/// gate compares every media datagram against (`rewrite::ice_media_allowed`). Until this lands, an
-/// ICE flow forwards nothing at all — that is the intended posture: media follows ICE's decision, not
-/// the first packet to arrive.
-///
-/// Best-effort by design: an endpoint with no flow installed yet simply has nothing to write to, and
-/// the adoption is re-applied when the flow is installed (`install_flow` carries the adopted latch
-/// forward). Never panics — a poisoned lock is recovered, a map error is logged.
-fn adopt_source_in_kernel(
-    loader: &Mutex<Loader>,
-    endpoints: &DashMap<EndpointId, EndpointRecord>,
-    endpoint: EndpointId,
-    source: SocketAddr,
-) {
-    let SocketAddr::V4(source) = source else {
-        // The kernel ABI is IPv4-only; a v6 ICE leg cannot be gated in-kernel, so leave the flow
-        // ungated-but-empty rather than adopt something the classifier cannot represent.
-        tracing::debug!(
-            target: "siphon_rtp::datapath",
-            ?endpoint,
-            "ICE adopted an IPv6 source; the IPv4 kernel flow ABI cannot express it"
-        );
-        return;
-    };
-    let Some(key) = endpoints.get(&endpoint).map(|record| record.flow_key) else {
-        return;
-    };
-    let mut loader = loader
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let existing = match loader.flow(key) {
-        Ok(Some(action)) => action,
-        Ok(None) => return,
-        Err(error) => {
-            tracing::warn!(target: "siphon_rtp::datapath", ?endpoint, %error, "reading the flow to adopt an ICE source failed");
-            return;
-        }
-    };
-    let mut updated = existing;
-    // Host order, matching what the kernel's latch state machine reads and compares (see
-    // `siphon-rtp-ebpf::forward_in_kernel`).
-    updated.latched_ipv4 = u32::from_be_bytes(source.ip().octets());
-    updated.latched_port = source.port();
-    updated.latched_ssrc = 0; // Unused on an ICE flow: authentication, not SSRC continuity, gates it.
-    updated.latch_valid = 1;
-    if let Err(error) = loader.set_flow(key, updated) {
-        tracing::warn!(target: "siphon_rtp::datapath", ?endpoint, %error, "writing the ICE-adopted source into the kernel flow failed");
     }
 }
 
@@ -1334,6 +1292,7 @@ impl Datapath for XdpDatapath {
         self.inner.ice_nominated.remove(&endpoint);
         self.inner.ice_generation.remove(&endpoint);
         self.inner.ice_last_check.remove(&endpoint);
+        self.inner.ice_consent.remove(&endpoint);
         self.inner.ice_validated.remove(&endpoint);
     }
 
@@ -1444,6 +1403,15 @@ impl Datapath for XdpDatapath {
         Some(media_tick.max(check_tick))
     }
 
+    fn ice_consent_tick(&self, endpoint: EndpointId) -> Option<u64> {
+        // RFC 7675 §5.1, as the loopback backend reports it: `None` for an unknown endpoint or one
+        // without ICE credentials, `Some(0)` until a check from the validated source arrives.
+        if !self.inner.endpoints.contains_key(&endpoint) {
+            return None;
+        }
+        ice_demux::consent_tick(&self.inner.ice, &self.inner.ice_consent, endpoint)
+    }
+
     fn learned_source(&self, endpoint: EndpointId) -> Option<std::net::SocketAddr> {
         // Mirror the kernel's own validated latch (symmetric RTP, RFC 3550 §8) into the trait so the
         // engine can propagate it to the sibling leg's `out_dst` (docs/security-and-nat.md §4 layer 3).
@@ -1457,11 +1425,15 @@ impl Datapath for XdpDatapath {
         let cleared = config.is_none();
         let inner = &self.inner;
         ice_demux::swap_credentials(
-            &inner.ice,
-            &inner.ice_nominated,
-            &inner.ice_generation,
+            ice_demux::Maps {
+                ice: &inner.ice,
+                nominated: &inner.ice_nominated,
+                generation: &inner.ice_generation,
+                consent: &inner.ice_consent,
+            },
             endpoint,
             config,
+            self.now_ticks().max(1),
         );
         if cleared {
             self.inner.ice_agents.remove(&endpoint);
@@ -1943,6 +1915,7 @@ mod tests {
             ice_agents: Arc::new(DashMap::new()),
             adopted: Arc::new(DashMap::new()),
             last_check: Arc::new(DashMap::new()),
+            consent: Arc::new(DashMap::new()),
             validated: Arc::new(DashMap::new()),
         }
     }
@@ -1991,11 +1964,15 @@ mod tests {
         let old = ice_config();
         let swap = |config: &IceConfig| {
             ice_demux::swap_credentials(
-                &demux.ice,
-                &demux.nominated,
-                &demux.generation,
+                ice_demux::Maps {
+                    ice: &demux.ice,
+                    nominated: &demux.nominated,
+                    generation: &demux.generation,
+                    consent: &demux.consent,
+                },
                 ICE_ENDPOINT,
                 Some(config.clone()),
+                1,
             );
         };
         swap(&old);
@@ -2307,6 +2284,193 @@ mod tests {
 
         demux.classify(ICE_ENDPOINT, peer(), &forged, 4_200);
         assert!(demux.last_check.get(&ICE_ENDPOINT).is_none());
+    }
+
+    /// Arrival stamp (microseconds on this backend) of tick `ticks` of the one-second clock.
+    fn arrival_of_tick(ticks: u64) -> u64 {
+        ticks * 1_000_000
+    }
+
+    fn restart_credentials(demux: &IceDemux, config: &IceConfig, now_tick: u64) {
+        let restarted = IceConfig {
+            local_ufrag: format!("{}2", config.local_ufrag),
+            local_pwd: config.local_pwd.clone(),
+        };
+        ice_demux::swap_credentials(
+            ice_demux::Maps {
+                ice: &demux.ice,
+                nominated: &demux.nominated,
+                generation: &demux.generation,
+                consent: &demux.consent,
+            },
+            ICE_ENDPOINT,
+            Some(restarted),
+            now_tick,
+        );
+    }
+
+    #[test]
+    fn an_endpoint_without_ice_has_no_consent_to_track() {
+        let demux = demux();
+        assert_eq!(demux.consent_tick(ICE_ENDPOINT), None);
+        assert_eq!(demux.consent_tick(EndpointId(9_999)), None);
+    }
+
+    #[test]
+    fn an_ice_endpoint_with_no_validated_check_reports_zero_consent() {
+        let demux = demux();
+        let config = ice_config();
+        demux.ice.insert(ICE_ENDPOINT, config.clone());
+        assert_eq!(demux.consent_tick(ICE_ENDPOINT), Some(0));
+
+        // RFC 7675 §5.1: a valid check before any source is validated is answered, not consent.
+        demux.classify(
+            ICE_ENDPOINT,
+            peer(),
+            &nomination_check(&config, 100, false),
+            arrival_of_tick(100),
+        );
+        assert_eq!(demux.consent_tick(ICE_ENDPOINT), Some(0));
+    }
+
+    #[test]
+    fn the_nominating_check_validates_the_peer_and_counts_as_consent_at_its_tick() {
+        let demux = demux();
+        let config = ice_config();
+        demux.ice.insert(ICE_ENDPOINT, config.clone());
+        demux.classify(
+            ICE_ENDPOINT,
+            peer(),
+            &signed_check(&config),
+            arrival_of_tick(100),
+        );
+        assert_eq!(demux.consent_tick(ICE_ENDPOINT), Some(100));
+    }
+
+    #[test]
+    fn a_later_check_from_the_validated_source_advances_consent() {
+        let demux = demux();
+        let config = ice_config();
+        demux.ice.insert(ICE_ENDPOINT, config.clone());
+        demux.classify(
+            ICE_ENDPOINT,
+            peer(),
+            &signed_check(&config),
+            arrival_of_tick(100),
+        );
+        // The browser's periodic consent check carries no USE-CANDIDATE.
+        demux.classify(
+            ICE_ENDPOINT,
+            peer(),
+            &nomination_check(&config, 100, false),
+            arrival_of_tick(350),
+        );
+        assert_eq!(demux.consent_tick(ICE_ENDPOINT), Some(350));
+    }
+
+    #[test]
+    fn a_strangers_check_does_not_refresh_consent() {
+        // RFC 7675 §5.1: only the validated path's checks are consent, so a source that merely holds
+        // the credentials cannot keep a dead path looking alive.
+        let demux = demux();
+        let config = ice_config();
+        demux.ice.insert(ICE_ENDPOINT, config.clone());
+        demux.classify(
+            ICE_ENDPOINT,
+            peer(),
+            &signed_check(&config),
+            arrival_of_tick(100),
+        );
+        let stranger = demux.classify(
+            ICE_ENDPOINT,
+            source_at(77),
+            &nomination_check(&config, 100, false),
+            arrival_of_tick(200),
+        );
+        assert!(
+            matches!(
+                stranger,
+                StunDisposition::Consumed {
+                    respond: Some(_),
+                    ..
+                }
+            ),
+            "the stranger's valid check is still answered"
+        );
+        assert_eq!(demux.consent_tick(ICE_ENDPOINT), Some(100));
+    }
+
+    #[test]
+    fn a_forged_check_from_the_validated_source_does_not_refresh_consent() {
+        // RFC 8445 §7.3: a check that fails MESSAGE-INTEGRITY is dropped, so it is no consent.
+        let demux = demux();
+        let config = ice_config();
+        demux.ice.insert(ICE_ENDPOINT, config.clone());
+        demux.classify(
+            ICE_ENDPOINT,
+            peer(),
+            &signed_check(&config),
+            arrival_of_tick(100),
+        );
+        let forged = siphon_rtp_stun::binding_request(
+            &[3u8; 12],
+            &format!("{}:peerUfrag", config.local_ufrag),
+            b"the-wrong-password",
+        );
+        demux.classify(ICE_ENDPOINT, peer(), &forged, arrival_of_tick(200));
+        assert_eq!(demux.consent_tick(ICE_ENDPOINT), Some(100));
+    }
+
+    #[test]
+    fn an_ice_restart_rebases_consent_to_the_restart() {
+        // RFC 8445 §9.1.1.1 / RFC 7675 §5.1: consent belongs to an ICE session, so the new session
+        // starts its own window at the restart instead of inheriting a nearly expired stamp.
+        let demux = demux();
+        let config = ice_config();
+        demux.ice.insert(ICE_ENDPOINT, config.clone());
+        demux.classify(
+            ICE_ENDPOINT,
+            peer(),
+            &signed_check(&config),
+            arrival_of_tick(100),
+        );
+        restart_credentials(&demux, &config, 1_400);
+        assert_eq!(demux.consent_tick(ICE_ENDPOINT), Some(1_400));
+    }
+
+    #[test]
+    fn an_ice_restart_without_a_validated_peer_leaves_consent_at_zero() {
+        let demux = demux();
+        let config = ice_config();
+        demux.ice.insert(ICE_ENDPOINT, config.clone());
+        restart_credentials(&demux, &config, 1_400);
+        assert_eq!(demux.consent_tick(ICE_ENDPOINT), Some(0));
+    }
+
+    #[test]
+    fn clearing_the_credentials_drops_the_consent_record() {
+        let demux = demux();
+        let config = ice_config();
+        demux.ice.insert(ICE_ENDPOINT, config.clone());
+        demux.classify(
+            ICE_ENDPOINT,
+            peer(),
+            &signed_check(&config),
+            arrival_of_tick(100),
+        );
+        ice_demux::swap_credentials(
+            ice_demux::Maps {
+                ice: &demux.ice,
+                nominated: &demux.nominated,
+                generation: &demux.generation,
+                consent: &demux.consent,
+            },
+            ICE_ENDPOINT,
+            None,
+            1_400,
+        );
+        assert_eq!(demux.consent_tick(ICE_ENDPOINT), None);
+        assert!(demux.consent.get(&ICE_ENDPOINT).is_none());
     }
 
     #[test]
