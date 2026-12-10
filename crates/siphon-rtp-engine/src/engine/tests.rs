@@ -266,6 +266,61 @@ fn a_neural_detector_that_cannot_be_built_fails_the_bridge_rather_than_downgradi
     );
 }
 
+/// A media-port window of `span` + 1 consecutive loopback ports that nothing is bound on, for a test
+/// that needs a fixed range (an HA restore re-binds the exact ports the first node advertised).
+///
+/// The windows are carved from 20 000..31 000, below the ephemeral range the phones bind in, and
+/// handed out per process (the process id and a counter pick the slot), so neither the tests of this
+/// process nor another run of the suite on the same host (another worktree, another session) holds
+/// the ports a restore is about to re-bind. A window with any port already in use is skipped.
+fn free_port_window(span: u16) -> (u16, u16) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    const BASE: u32 = 20_000;
+    const STRIDE: u32 = 64;
+    const SLOTS: u32 = 170;
+    let start = std::process::id().wrapping_mul(7) + NEXT.fetch_add(1, Ordering::Relaxed);
+    for offset in 0..SLOTS {
+        let min = BASE + ((start + offset) % SLOTS) * STRIDE;
+        let max = min + u32::from(span);
+        let free = (min..=max).all(|port| {
+            u16::try_from(port)
+                .ok()
+                .is_some_and(|port| std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok())
+        });
+        if free {
+            if let (Ok(min), Ok(max)) = (u16::try_from(min), u16::try_from(max)) {
+                return (min, max);
+            }
+        }
+    }
+    panic!("no free {span}-port window on loopback between 20000 and 31000");
+}
+
+/// Waits until every port of `min..=max` can be bound again, for the restore half of an HA test.
+///
+/// `drop(engine_a)` and a `Delete` leave an endpoint's socket open for a few milliseconds when a relay
+/// thread is still finishing a send that holds a clone of it (a route holds its peer's socket weakly
+/// and upgrades it for the duration of a send), and under CPU contention that thread can be
+/// descheduled mid-send. The standby re-binds exactly those ports, so it starts once they are free,
+/// under one deadline, and panics naming the ports still held if they never are.
+async fn wait_for_free_ports(min: u16, max: u16) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let held: Vec<u16> = (min..=max)
+            .filter(|port| std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, *port)).is_err())
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "ports {held:?} of {min}-{max} were never released"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 async fn phone() -> (UdpSocket, SocketAddr) {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -1940,7 +1995,7 @@ async fn restore_resumes_a_plain_relay_on_a_standby_at_the_same_ports() {
     // (A dies, freeing its ports), then restored on a fresh "node B" that re-binds the *same*
     // media ports (as a floating-IP standby would) — and media relays through B with no
     // re-negotiation. Both nodes use the same deterministic port range on loopback.
-    let (min, max) = (26_000u16, 26_040u16);
+    let (min, max) = free_port_window(40);
     let bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let engine_a = Engine::new(UdpLoopbackDatapath::with_port_range(bind, min, max));
     let (phone_a, addr_a) = phone().await;
@@ -2005,6 +2060,7 @@ async fn restore_resumes_a_plain_relay_on_a_standby_at_the_same_ports() {
     drop(engine_a);
 
     // Node B (same port range + bind IP) restores from the blob, re-binding the same ports.
+    wait_for_free_ports(min, max).await;
     let engine_b = Engine::new(UdpLoopbackDatapath::with_port_range(bind, min, max));
     assert!(
         matches!(
@@ -2101,7 +2157,7 @@ async fn restore_resumes_a_secure_srtp_bridge_on_a_standby() {
     // Secure warm-standby HA: an AVP↔SAVP bridge is set up on node A, checkpointed (capturing the
     // peer's key + the leg rollover + the bridge flows), torn down, then restored on node B which
     // re-binds the same ports and rebuilds the SRTP bridge — and secure media flows through B.
-    let (min, max) = (28_000u16, 28_060u16);
+    let (min, max) = free_port_window(60);
     let bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     let engine_a = Engine::new(UdpLoopbackDatapath::with_port_range(bind, min, max));
@@ -2201,6 +2257,7 @@ async fn restore_resumes_a_secure_srtp_bridge_on_a_standby() {
     drop(engine_a);
 
     // Node B (same range) restores the secure call and rebuilds the SRTP bridge at the same ports.
+    wait_for_free_ports(min, max).await;
     let engine_b = Engine::new(UdpLoopbackDatapath::with_port_range(bind, min, max));
     tokio::spawn(run_redirect_dispatcher(
         engine_b.datapath().rx(),
@@ -2255,7 +2312,7 @@ async fn restore_resumes_a_transcode_call_on_a_standby() {
     // Transcode warm-standby HA: a PCMU↔PCMA transcoding call is set up on node A, checkpointed,
     // torn down, then restored on node B which re-binds the same ports and rebuilds the
     // transcoding actor — and media transcodes through B (fresh actor state, same ports).
-    let (min, max) = (29_000u16, 29_040u16);
+    let (min, max) = free_port_window(40);
     let bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     let engine_a = Engine::new(UdpLoopbackDatapath::with_port_range(bind, min, max));
@@ -2336,6 +2393,7 @@ async fn restore_resumes_a_transcode_call_on_a_standby() {
     drop(engine_a);
 
     // Node B restores the transcode call and rebuilds the actor at the same ports.
+    wait_for_free_ports(min, max).await;
     let engine_b = Engine::new(UdpLoopbackDatapath::with_port_range(bind, min, max));
     tokio::spawn(run_redirect_dispatcher(
         engine_b.datapath().rx(),
@@ -2392,7 +2450,7 @@ async fn restore_resumes_a_secure_transcode_call_on_a_standby() {
     // rebuilds the transcode actor AND the shared SecureLeg (re-keyed + rollover re-seeded), and
     // proves media transcodes+crypts through B both ways with the SRTP rollover *continued* (no
     // ROC reset → no two-time-pad, RFC 3711 §3.3.1).
-    let (min, max) = (29_100u16, 29_160u16);
+    let (min, max) = free_port_window(60);
     let bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let b_ssrc = 0x0B0B_0B0Bu32;
 
@@ -2553,6 +2611,7 @@ async fn restore_resumes_a_secure_transcode_call_on_a_standby() {
     drop(engine_a);
 
     // Node B (same range) restores the secure-transcode call and rebuilds the actor + SecureLeg.
+    wait_for_free_ports(min, max).await;
     let engine_b = Engine::new(UdpLoopbackDatapath::with_port_range(bind, min, max));
     tokio::spawn(run_redirect_dispatcher(
         engine_b.datapath().rx(),
@@ -17285,7 +17344,7 @@ async fn a_restored_call_keeps_the_dead_path_ceiling_it_was_checkpointed_under()
     // than a call still in setup — giving it the setup ceiling would hold a genuinely dead call open
     // long past the media timeout. Proven the same way: the setup ceiling is disabled and the
     // restored call is still reaped.
-    let (min, max) = (26_200u16, 26_240u16);
+    let (min, max) = free_port_window(40);
     let bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let engine_a = Engine::new(UdpLoopbackDatapath::with_port_range(bind, min, max));
     let (_phone_a, addr_a) = phone().await;
@@ -17318,6 +17377,7 @@ async fn a_restored_call_keeps_the_dead_path_ceiling_it_was_checkpointed_under()
         .await;
     drop(engine_a);
 
+    wait_for_free_ports(min, max).await;
     let engine_b = Engine::new(UdpLoopbackDatapath::with_port_range(bind, min, max));
     assert!(
         matches!(
