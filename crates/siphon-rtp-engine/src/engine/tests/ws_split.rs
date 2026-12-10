@@ -1211,7 +1211,11 @@ async fn a_recording_keeps_the_original_voices_and_never_the_bots() {
         let mut rig = rig;
         let events = rig.engine.register_client(CLIENT);
         rig.warm_up().await;
-        let directory = std::env::temp_dir().join(format!("split-rec-{}", rig.call_id));
+        // Named by process as well: the shared temp directory is the whole machine's, and a second
+        // run of this suite (another worktree, a CI shard on the same host) removes a directory of
+        // the same name at the end of its own run, mid-recording here.
+        let directory =
+            std::env::temp_dir().join(format!("split-rec-{}-{}", std::process::id(), rig.call_id));
         std::fs::create_dir_all(&directory).expect("dir");
         let started = rig
             .engine
@@ -1849,7 +1853,7 @@ async fn no_forward_rule_is_installed_on_a_split_call() {
         "the second re-offer is the one after an unasked end"
     );
     reoffer_cycle().await;
-    let directory = std::env::temp_dir().join("split-no-forward");
+    let directory = std::env::temp_dir().join(format!("split-no-forward-{}", std::process::id()));
     std::fs::create_dir_all(&directory).expect("dir");
     let started = engine
         .handle(
