@@ -721,9 +721,12 @@ impl XdpDatapath {
     }
 }
 
-/// Nanoseconds per logical media tick: 20 ms — the RTP media frame period and the engine's sweep
-/// cadence (the same 20 ms/tick the [`Datapath::now_micros`] default uses).
-const NS_PER_TICK: u64 = 20_000_000;
+/// Nanoseconds per [`Datapath`] tick: one wall-second. The trait's tick clock is ~one tick per second
+/// (`Datapath::advance_clock`), and the engine reads ticks as seconds everywhere: the daemon passes the
+/// `*_secs` timeouts straight in as ticks, a CDR's `duration_s` is a tick difference, and the
+/// association-liveness sweep compares against `liveness_timeout_secs`. A finer unit here made every
+/// such timeout fire early by the same factor. Sub-second time is [`Datapath::now_micros`].
+const NS_PER_TICK: u64 = 1_000_000_000;
 
 /// Read `CLOCK_MONOTONIC` in nanoseconds — the same clock domain the kernel's `bpf_ktime_get_ns()`
 /// stamps in and that `std::time::Instant` reads on Linux. Captured once at construction as the origin
@@ -1754,13 +1757,33 @@ mod tests {
 
     #[test]
     fn kernel_ns_to_tick_maps_relative_to_origin() {
+        // The `Datapath` clock is one tick per wall-second (the daemon advances the loopback clock
+        // once a second and passes every `*_secs` setting straight in as ticks).
         let origin = 5_000_000_000; // 5 s since boot (CLOCK_MONOTONIC)
-                                    // 60 ms after the origin = 3 ticks of 20 ms.
-        assert_eq!(kernel_ns_to_tick(origin + 60_000_000, origin), 3);
-        // Exactly one tick.
+        assert_eq!(kernel_ns_to_tick(origin + 3_000_000_000, origin), 3);
         assert_eq!(kernel_ns_to_tick(origin + NS_PER_TICK, origin), 1);
-        // Sub-tick rounds down (floor division): 19.999 ms is still tick 0.
+        assert_eq!(NS_PER_TICK, 1_000_000_000);
+        // Sub-tick rounds down (floor division): 999.999999 ms is still tick 0.
         assert_eq!(kernel_ns_to_tick(origin + NS_PER_TICK - 1, origin), 0);
+        // 20 ms is far from a tick: the old 20 ms unit would have read 1 here.
+        assert_eq!(kernel_ns_to_tick(origin + 20_000_000, origin), 0);
+    }
+
+    #[test]
+    fn a_media_timeout_of_n_seconds_needs_n_seconds_of_silence() {
+        // `reap_idle` ends a call when `now_ticks - last_activity >= timeout_secs`; both sides are
+        // `kernel_ns_to_tick` readings against one origin, so injected nanoseconds pin the arithmetic.
+        let origin = 7_000_000_000;
+        let timeout_secs = 30;
+        let last_seen_ns = origin + 12_500_000_000; // last packet 12.5 s in
+        let last_activity = kernel_ns_to_tick(last_seen_ns, origin);
+        let idle = |now_ns: u64| kernel_ns_to_tick(now_ns, origin) - last_activity;
+        // 29.4 s of silence: not yet.
+        assert!(idle(last_seen_ns + 29_400_000_000) < timeout_secs);
+        // 0.4 s of silence: nowhere near (30 twenty-millisecond ticks would be 0.6 s).
+        assert_eq!(idle(last_seen_ns + 400_000_000), 0);
+        // Whole-second boundary at the timeout.
+        assert!(idle(origin + 12_000_000_000 + 30_000_000_000) >= timeout_secs);
     }
 
     #[test]
@@ -2262,7 +2285,7 @@ mod tests {
         let config = ice_config();
         demux.ice.insert(ICE_ENDPOINT, config.clone());
 
-        demux.classify(ICE_ENDPOINT, peer(), &signed_check(&config), 4_200);
+        demux.classify(ICE_ENDPOINT, peer(), &signed_check(&config), 4_200_000_000);
         assert_eq!(
             demux.last_check.get(&ICE_ENDPOINT).map(|e| *e),
             Some(4_200),

@@ -127,6 +127,16 @@ pub(crate) fn adopt_in_session(
     true
 }
 
+/// Microseconds per [`Datapath::now_ticks`] tick (one wall-second). The datapath thread's arrival
+/// stamps are microseconds; [`Datapath::last_activity`] and the consent tick are in ticks.
+const MICROS_PER_TICK: u64 = 1_000_000;
+
+/// The tick an arrival stamp (microseconds since the datapath origin) falls in. Never `0`, the
+/// "no packet yet" sentinel, so a check in the very first second still counts.
+pub(crate) fn tick_of_arrival(arrival_micros: u64) -> u64 {
+    (arrival_micros / MICROS_PER_TICK).max(1)
+}
+
 /// One STUN datagram's disposition on the datapath thread, decided by [`IceDemux::classify`].
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StunDisposition {
@@ -267,7 +277,7 @@ impl IceDemux {
                 // An authenticated check proves the path is alive, so it counts as activity for the
                 // media-timeout sweep exactly as it does on the loopback backend — otherwise a leg
                 // still establishing (or held, exchanging only consent checks) would be reaped.
-                self.last_check.insert(endpoint, tick);
+                self.last_check.insert(endpoint, tick_of_arrival(tick));
                 // Every authenticated check is answered (RFC 8445 §7.3), but a lite agent selects a
                 // pair only on a USE-CANDIDATE check (§7.3.1.5 / §6.1.3.2), and the highest
                 // nominated PRIORITY wins (§8.1.1): a peer checking from every interface moves the
