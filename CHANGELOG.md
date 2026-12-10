@@ -7,6 +7,10 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.3.1] — 2026-12-10
+
+Clock fixes. On the XDP daemon a tick was 20 ms where the engine reads a second, so setup and media timeouts fired 50 times early and CDR durations read 50 times long; XDP now also ends a data-only call whose browser stops sending consent checks. On the UDP daemon the microsecond clock ran 50 times slow, so jitter, DLSR and forward-room sender report timestamps were wrong. A removed endpoint's port is free when `remove_endpoint` returns. The control protocol is unchanged.
+
 ### Fixed
 
 - **The XDP backend's tick clock ran 50 times fast.** `Datapath::now_ticks` and `last_activity` counted
