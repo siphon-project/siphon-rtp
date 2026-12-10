@@ -584,6 +584,43 @@ impl Drop for Teardown {
     }
 }
 
+/// How long a removed endpoint waits for a send still holding its socket before it lets go anyway.
+const SOCKET_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Close `socket` once nothing else holds it: the OS socket, and with it a range port, is released
+/// only when its last `Arc` drops, and a send in flight holds one for as long as it runs — `send` and
+/// the stream-frame path across their `emit`, a relay thread through the upgrade of its route's weak
+/// reference (`receive`'s forward arm). Each is a single non-blocking send, so the wait is
+/// microseconds, but a thread descheduled mid-send under load stretches it to milliseconds, and the
+/// removal's promise (the port is re-bindable on return) must not depend on that.
+///
+/// [`Arc::try_unwrap`] is the check and the claim in one step: it succeeds only when ours is the last
+/// reference, and from then on no route can upgrade its weak one. No per-packet path is touched; the
+/// cost is the removal's own, off the relay. Bounded by [`SOCKET_CLOSE_WAIT`] so a holder that never
+/// lets go (a send blocked on a full buffer) delays the removal, never wedges it: past the bound the
+/// socket closes when that holder does, as it always did.
+async fn close_when_unshared(mut socket: Arc<MediaSocket>) {
+    let deadline = tokio::time::Instant::now() + SOCKET_CLOSE_WAIT;
+    loop {
+        match Arc::try_unwrap(socket) {
+            Ok(unshared) => {
+                drop(unshared);
+                return;
+            }
+            Err(shared) => {
+                if tokio::time::Instant::now() >= deadline {
+                    tracing::debug!(
+                        "a send still holds a removed endpoint's socket; it closes when that send ends"
+                    );
+                    return;
+                }
+                socket = shared;
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }
+    }
+}
+
 /// The always-available, NIC-free datapath backend. Cheaply cloned (shares one `Arc<Inner>`).
 #[derive(Clone)]
 pub struct UdpLoopbackDatapath {
@@ -1174,12 +1211,13 @@ impl Datapath for UdpLoopbackDatapath {
                 }
             }
             // Stop the relay shard receiving on it and wait for the shard to drop its socket clone,
-            // then drop ours, so the OS socket is fully closed before we return. A range port is
-            // then immediately re-bindable — needed for a same-port HA restore and for tight
-            // port-churn. (A peer's cached route holds the socket only weakly.)
+            // then wait out every other holder and drop ours, so the OS socket is fully closed
+            // before we return. A range port is then immediately re-bindable — needed for a
+            // same-port HA restore and for tight port-churn. (A peer's cached route holds the
+            // socket only weakly, but upgrades it for the length of a send; so does `send`.)
             let EndpointEntry { socket, shard, .. } = entry;
             shard.unregister(endpoint, &socket).await;
-            drop(socket);
+            close_when_unshared(socket).await;
             // Release the pool slot only when an endpoint was actually removed (idempotent).
             self.inner.live.fetch_sub(1, Ordering::AcqRel);
         }
@@ -2820,6 +2858,62 @@ mod tests {
             datapath.install_flow(leg.id, FlowAction::Drop),
             Err(DatapathError::UnknownEndpoint(_))
         ));
+    }
+
+    /// `remove_endpoint` promises the OS socket is closed when it returns, so a range port is at once
+    /// re-bindable (an HA restore on the same host). A send in flight holds a clone of the socket the
+    /// way `send` does (`entry.socket.clone()`), and a relay thread upgrades its route's weak
+    /// reference for the length of a send; the removal has to outlast both.
+    #[tokio::test]
+    async fn remove_endpoint_returns_only_once_the_socket_is_closed_even_with_a_send_in_flight() {
+        let datapath = UdpLoopbackDatapath::new();
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        let port = leg.local_addr.port();
+        let in_flight = datapath
+            .inner
+            .endpoints
+            .get(&leg.id)
+            .map(|entry| entry.socket.clone())
+            .expect("the endpoint's socket");
+        let rebindable = || std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok();
+        assert!(!rebindable(), "the endpoint holds its port");
+
+        let removal = datapath.remove_endpoint(leg.id);
+        tokio::pin!(removal);
+        for _ in 0..50 {
+            tokio::select! {
+                () = &mut removal => panic!("remove_endpoint returned with a send still in flight"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+        assert!(!rebindable(), "the in-flight send still holds the socket");
+
+        drop(in_flight);
+        timeout(Duration::from_secs(5), removal)
+            .await
+            .expect("remove_endpoint returns once the send is done");
+        assert!(
+            rebindable(),
+            "the port is free the moment remove_endpoint returns"
+        );
+    }
+
+    /// A holder that never lets go cannot wedge the removal: it gives up after its bound and the
+    /// endpoint is gone from the backend regardless.
+    #[tokio::test]
+    async fn remove_endpoint_gives_up_on_a_socket_holder_that_never_lets_go() {
+        let datapath = UdpLoopbackDatapath::new();
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        let _stuck = datapath
+            .inner
+            .endpoints
+            .get(&leg.id)
+            .map(|entry| entry.socket.clone())
+            .expect("the endpoint's socket");
+        timeout(Duration::from_secs(5), datapath.remove_endpoint(leg.id))
+            .await
+            .expect("the removal is bounded");
+        assert!(datapath.stats(leg.id).is_none());
     }
 
     #[tokio::test]

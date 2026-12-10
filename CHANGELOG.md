@@ -35,6 +35,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   clock. The daemon (and the xdp daemon's UDP fallback) now stamps real monotonic microseconds, the
   way the XDP backend does. The tick clock, and every test, stay on the logical clock.
 
+- **`remove_endpoint` returns with the socket closed, as it says.** The UDP backend promised a removed
+  endpoint's socket was closed on return so a range port is re-bindable at once (a same-port HA restore
+  on the same host, port churn under a range), but a send in flight holds a clone of the socket (`send`
+  across its `emit`, a relay thread through the upgrade of its route's weak reference), and the port
+  stayed bound for as long as that send ran, milliseconds under CPU contention. The removal now waits
+  for the other holders, bounded at 200 ms so a send blocked on a full buffer cannot wedge it. The
+  per-packet path is untouched.
+
 ## [1.3.0] — 2026-12-08
 
 A bridged party keeps the payload-type numbers it agreed: with `receiver_formats` the engine presents each party its own numbers and the relay and SRTP bridges carry every packet on them (RFC 3264 §8.3.2). A TURN credential can be bound to one call (`turn_tag`), a WebRTC floor channel carries its RFC 8864 parameters, and a leg receiving several sources on one stream reports and records each apart. `--max-control-rps` defaults to 5000, and `serde_json` moves to 1.0.157 for three advisories. The control protocol gains two optional profile fields and the refusals `payload-type-map-needs-termination` and `payload-type-map-unavailable`; `offer_far` no longer refuses a renumbered answer (`renumbered-near-codec`, `renumbered-payload-types`), it translates it.
