@@ -163,6 +163,38 @@ fn assert_desk_leg(leg: &LegSummary) {
     assert_eq!(leg.bytes_out, COUNT as u64 * wire, "{leg:?}");
 }
 
+/// Waits until the mid-call `query` of `call_id` reads the whole `exchange`, under one deadline.
+///
+/// The engine counts an outbound datagram only after the send returns (what the kernel accepted),
+/// so the receiving test phone can hold the last datagram before the count lands, and a query, or
+/// an end of call, right then reads one short. Polling here, before anything reads the counts,
+/// removes that race without a fixed sleep; a call that never reaches the totals panics with the
+/// last stats it read.
+async fn settle(session: &Session, call_id: &str, overhead: usize) -> SessionStats {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let stats = query(session, call_id).await;
+        if query_is_complete(&stats, overhead) {
+            return stats;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the counts never reached the exchange: {stats:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn query_is_complete(stats: &SessionStats, overhead: usize) -> bool {
+    let app = (CLEAR_LENGTH + overhead) as u64;
+    let desk = CLEAR_LENGTH as u64;
+    let count = COUNT as u64;
+    stats.packets_in == 2 * count
+        && stats.packets_out == 2 * count
+        && stats.bytes_in == count * (app + desk)
+        && stats.bytes_out == count * (app + desk)
+}
+
 /// The mid-call `query` sums the legs of the phone call: both parties' traffic.
 fn assert_query(stats: &SessionStats, overhead: usize) {
     let app = (CLEAR_LENGTH + overhead) as u64;
@@ -190,7 +222,7 @@ async fn a_phone_call_the_app_places_counts_its_media_on_the_borrowing_near_leg(
     exchange(&session, &desk, engine_desk).await;
     poll_media_started(&session);
 
-    assert_query(&query(&session, PHONE).await, overhead);
+    assert_query(&settle(&session, PHONE, overhead).await, overhead);
 
     session.delete_phone(PHONE).await;
     let events: Vec<ControlEvent> = session.events.try_iter().collect();
@@ -216,7 +248,7 @@ async fn a_phone_call_that_rings_the_app_counts_its_media_on_the_borrowing_far_l
     exchange(&session, &desk, engine_desk).await;
     poll_media_started(&session);
 
-    assert_query(&query(&session, PHONE).await, overhead);
+    assert_query(&settle(&session, PHONE, overhead).await, overhead);
 
     session.delete_phone(PHONE).await;
     let events: Vec<ControlEvent> = session.events.try_iter().collect();
@@ -240,6 +272,7 @@ async fn the_data_only_call_reports_the_whole_transport_phone_media_included() {
     let overhead = srtp_overhead(&session);
     let (_, engine_desk) = session.call_out(PHONE, desk_address).await;
     exchange(&session, &desk, engine_desk).await;
+    settle(&session, PHONE, overhead).await;
     session.delete_phone(PHONE).await;
     delete_data_only(&session).await;
 
@@ -262,6 +295,7 @@ async fn a_phone_call_ended_by_a_lost_association_keeps_the_counts_it_had() {
     let overhead = srtp_overhead(&session);
     let (_, engine_desk) = session.call_out(PHONE, desk_address).await;
     exchange(&session, &desk, engine_desk).await;
+    settle(&session, PHONE, overhead).await;
     delete_data_only(&session).await;
 
     let events: Vec<ControlEvent> = session.events.try_iter().collect();
@@ -278,11 +312,13 @@ async fn the_next_phone_call_on_the_association_starts_from_zero() {
     let overhead = srtp_overhead(&session);
     let (_, engine_desk) = session.call_out(PHONE, desk_address).await;
     exchange(&session, &desk, engine_desk).await;
+    settle(&session, PHONE, overhead).await;
     session.delete_phone(PHONE).await;
     let _ = session.events.try_iter().count();
 
     let (_, engine_desk) = session.call_out("phone-two", desk_address).await;
     exchange_as(&session, &desk, engine_desk, (0xA22C, 0xDE6C)).await;
+    settle(&session, "phone-two", overhead).await;
     session.delete_phone("phone-two").await;
     let events: Vec<ControlEvent> = session.events.try_iter().collect();
     let (_, legs) = summary_of(&events, "phone-two");
