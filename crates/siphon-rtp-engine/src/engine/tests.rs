@@ -1640,6 +1640,59 @@ async fn recv(socket: &UdpSocket) -> (Vec<u8>, SocketAddr) {
     (buffer[..len].to_vec(), from)
 }
 
+/// The first datagram `socket` receives from `engine`, the endpoint the call advertised to it.
+///
+/// Test phones bind an ephemeral loopback port, and the whole suite shares that address space: a
+/// datagram from a socket that is not this call's engine endpoint (another test's engine still
+/// sending to a port this phone has since been handed) is no evidence about this call. Those are
+/// set aside rather than taken for the engine's media, and named when the expected datagram never
+/// arrives, so the source assertion stays meaningful: only `engine` satisfies it.
+async fn recv_from_engine(socket: &UdpSocket, engine: SocketAddr) -> Vec<u8> {
+    let mut buffer = [0u8; 2048];
+    let mut strays = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        match tokio::time::timeout_at(deadline, socket.recv_from(&mut buffer)).await {
+            Ok(Ok((len, from))) if from == engine => return buffer[..len].to_vec(),
+            Ok(Ok((len, from))) => strays.push(format!(
+                "{from} len {len} head {:02x?}",
+                &buffer[..len.min(12)]
+            )),
+            Ok(Err(error)) => panic!("recv: {error}"),
+            Err(_) => panic!("nothing arrived from {engine}; set aside: {strays:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn recv_from_engine_sets_aside_a_datagram_from_any_other_socket() {
+    let (phone_socket, phone_addr) = phone().await;
+    let (engine_socket, engine_addr) = phone().await;
+    let (stray_socket, _) = phone().await;
+    stray_socket
+        .send_to(b"stray", phone_addr)
+        .await
+        .expect("stray send");
+    engine_socket
+        .send_to(b"media", phone_addr)
+        .await
+        .expect("engine send");
+    assert_eq!(recv_from_engine(&phone_socket, engine_addr).await, b"media");
+}
+
+#[tokio::test]
+#[should_panic(expected = "set aside")]
+async fn recv_from_engine_does_not_take_a_stray_for_the_engine() {
+    let (phone_socket, phone_addr) = phone().await;
+    let (_engine_socket, engine_addr) = phone().await;
+    let (stray_socket, _) = phone().await;
+    stray_socket
+        .send_to(b"stray", phone_addr)
+        .await
+        .expect("stray send");
+    recv_from_engine(&phone_socket, engine_addr).await;
+}
+
 /// A `RTP/SAVP` answer SDP at `addr` carrying `crypto` (rtcp-mux, so it is a single port).
 fn savp_answer_sdp(addr: SocketAddr, crypto: &CryptoAttribute) -> String {
     format!(
@@ -2587,8 +2640,7 @@ async fn restore_resumes_a_secure_transcode_call_on_a_standby() {
     // A → engine(near): plaintext PCMU → transcode PCMU→PCMA → encrypt → B gets SRTP it decrypts.
     let from_a = g711_rtp(0, 100, 0x0A0A_0A0A, 0xFF);
     phone_a.send_to(&from_a, engine_near).await.expect("a send");
-    let (srtp_to_b, from) = recv(&phone_b).await;
-    assert_eq!(from, engine_far, "media leaves the engine's B-facing port");
+    let srtp_to_b = recv_from_engine(&phone_b, engine_far).await;
     assert_ne!(srtp_to_b, from_a, "B receives SRTP, not plaintext");
     let mut b_decrypt = SrtpContext::from_key_material(&engine_far_key.key);
     let mut recovered = Vec::new();
@@ -2672,8 +2724,7 @@ async fn savp_bridge_relays_avp_plaintext_to_savp_srtp_both_ways() {
     // A → engine(near) → bridge encrypts → B receives SRTP, decryptable with the engine's key.
     let from_a = rtp_packet(100, 0x0A0A_0A0A);
     phone_a.send_to(&from_a, near_addr).await.expect("a send");
-    let (srtp, from) = recv(&phone_b).await;
-    assert_eq!(from, far_addr, "media leaves the engine's B-facing port");
+    let srtp = recv_from_engine(&phone_b, far_addr).await;
     assert_ne!(srtp, from_a, "B receives SRTP, not plaintext");
     let mut b_decrypt = SrtpContext::from_key_material(&engine_far_key.key);
     let mut recovered = Vec::new();
@@ -2688,8 +2739,7 @@ async fn savp_bridge_relays_avp_plaintext_to_savp_srtp_both_ways() {
     let mut srtp_b = Vec::new();
     b_encrypt.protect(&from_b, &mut srtp_b).expect("B encrypts");
     phone_b.send_to(&srtp_b, far_addr).await.expect("b send");
-    let (recovered_a, from) = recv(&phone_a).await;
-    assert_eq!(from, near_addr, "media leaves the engine's A-facing port");
+    let recovered_a = recv_from_engine(&phone_a, near_addr).await;
     assert_eq!(recovered_a, from_b, "A receives the decrypted plaintext");
 }
 
@@ -2860,8 +2910,7 @@ async fn savp_amr_wb_far_leg_transcodes_to_plain_g711_both_ways() {
     // A → engine(near): plaintext G.711 in; B receives SRTP that decrypts to transcoded AMR-WB.
     let from_a = g711_rtp(0, 100, 0x0A0A_0A0A, 0xFF);
     phone_a.send_to(&from_a, near_addr).await.expect("a send");
-    let (srtp, from) = recv(&phone_b).await;
-    assert_eq!(from, far_addr, "media leaves the engine's B-facing port");
+    let srtp = recv_from_engine(&phone_b, far_addr).await;
     assert_ne!(srtp, from_a, "B receives SRTP, not plaintext");
     let mut b_decrypt = SrtpContext::from_key_material(&engine_far_key.key);
     let mut amr = Vec::new();
@@ -2879,8 +2928,7 @@ async fn savp_amr_wb_far_leg_transcodes_to_plain_g711_both_ways() {
         .protect(&amr_wb_rtp(7, 0x0B0B_0B0B), &mut srtp_b)
         .expect("B encrypts");
     phone_b.send_to(&srtp_b, far_addr).await.expect("b send");
-    let (plain_a, from) = recv(&phone_a).await;
-    assert_eq!(from, near_addr, "media leaves the engine's A-facing port");
+    let plain_a = recv_from_engine(&phone_a, near_addr).await;
     let g711 = siphon_rtp_media::rtp::RtpPacket::parse(&plain_a).expect("parse plaintext");
     assert_eq!(g711.payload_type, 0, "A receives G.711 µ-law (PT 0)");
     assert_eq!(g711.payload.len(), 160, "20 ms at 8 kHz, 1 byte/sample");
