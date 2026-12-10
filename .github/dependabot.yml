@@ -30,6 +30,11 @@ updates:
       # webrtc-rs stack, never as a standalone PR.
       - dependency-name: "webrtc-util"
         update-types: ["version-update:semver-minor", "version-update:semver-major"]
+      # rustls is held at 0.23.46: 0.23.47+ deprecates rustls::crypto::ring::default_provider (no PQ) with
+      # no ring replacement, and the only alternative, aws-lc-rs, is C. Revisit when rustls ships a
+      # non-deprecated ring constructor.
+      - dependency-name: "rustls"
+        versions: [">= 0.23.47"]
 
   # The fuzz crate is its own (detached) workspace, so it needs a separate cargo entry. Grouped for
   # the same reason as "/", and more so: every bump here touches the one file fuzz/Cargo.lock, so
@@ -43,6 +48,11 @@ updates:
     groups:
       cargo-minor-patch:
         update-types: ["minor", "patch"]
+    ignore:
+      # Held with the root entry: rustls 0.23.47+ deprecates the ring default_provider (no PQ, no ring
+      # replacement; aws-lc-rs is C). Revisit when rustls ships a non-deprecated ring constructor.
+      - dependency-name: "rustls"
+        versions: [">= 0.23.47"]
 
   # Pinned action versions in the workflows (checkout, rust-cache, docker/*, cargo-deny, …).
   - package-ecosystem: github-actions

@@ -284,8 +284,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install valgrind
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind
-      - name: Install iai-callgrind-runner
-        run: cargo install iai-callgrind-runner --version 0.16.1 --locked
       - name: Compare PR against the base baseline (fail on >10% instruction regression)
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -293,10 +291,23 @@ jobs:
         run: |
           set -euo pipefail
           BENCHES="--bench codec_iai --bench media_iai --bench srtp_iai"
+          # The runner must be exactly the iai-callgrind version in the checkout's Cargo.lock, and a
+          # PR that bumps it has a different one on base and head: install the matching runner
+          # before each side instead of pinning one here.
+          INSTALLED=""
+          runner_for_checkout() {
+            local version
+            version=$(awk '/^name = "iai-callgrind"$/ { getline; gsub(/"/, "", $3); print $3; exit }' Cargo.lock)
+            if [ -n "$version" ] && [ "$version" != "$INSTALLED" ]; then
+              cargo install iai-callgrind-runner --version "$version" --locked --force
+              INSTALLED=$version
+            fi
+          }
           # Baseline from the base commit (main) in this same runner, so instruction counts are
           # directly comparable. If base predates these benches (the PR that introduces them), there is
           # nothing to compare against yet, so just prove the PR benches build and run.
           git checkout --quiet "$BASE_SHA"
+          runner_for_checkout
           if cargo bench $BENCHES --no-run >/dev/null 2>&1; then
             cargo bench $BENCHES -- --save-baseline=main
             HAVE_BASE=1
@@ -305,6 +316,7 @@ jobs:
             HAVE_BASE=0
           fi
           git checkout --quiet "$HEAD_SHA"
+          runner_for_checkout
           if [ "$HAVE_BASE" = 1 ]; then
             cargo bench $BENCHES -- --baseline=main
           else
