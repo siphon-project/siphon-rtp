@@ -554,3 +554,42 @@ fn the_counters_are_per_seat_and_per_stream() {
     );
     assert_eq!(three.forwarded_packets, 3);
 }
+
+/// The RTP timestamp of the SR a room builds for `endpoint` at `now_micros`.
+fn sender_report_rtp_timestamp(room: &mut ForwardRoom, now_micros: u64, endpoint: u64) -> u32 {
+    let mut out = Vec::new();
+    room.build_reports(0xE000_0000_0000_0000, now_micros, &mut out);
+    let report = out
+        .iter()
+        .find(|outbound| outbound.endpoint == EndpointId(endpoint))
+        .unwrap();
+    match &rtcp::parse_compound(&report.data).unwrap()[0] {
+        rtcp::RtcpPacket::SenderReport(report) => report.rtp_timestamp,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// RFC 3550 §6.4.1: an SR pairs an NTP time with an RTP timestamp, so the timestamp must advance at
+/// the media clock rate against wall time. The room reads `Datapath::now_micros`; on a clock that
+/// moves once a second the pairing ran 50 times slow.
+#[test]
+fn the_sender_report_timestamp_advances_at_the_media_rate_over_the_monotonic_clock() {
+    use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
+    use siphon_rtp_datapath::Datapath as _;
+    let times = std::sync::Arc::new(std::sync::Mutex::new(vec![7_000_000u64, 8_000_000]));
+    let source = {
+        let times = times.clone();
+        std::sync::Arc::new(move || times.lock().unwrap().remove(0))
+    };
+    let datapath = UdpLoopbackDatapath::new().with_micros_source(source);
+    let mut room = room_of(2);
+    room.set_source(Some("seat-1")).unwrap();
+    audio_from_one(&mut room, 1);
+    let first = sender_report_rtp_timestamp(&mut room, datapath.now_micros(), 2);
+    let second = sender_report_rtp_timestamp(&mut room, datapath.now_micros(), 2);
+    assert_eq!(
+        second.wrapping_sub(first),
+        16_000,
+        "one second of an AMR-WB (16 kHz) clock"
+    );
+}

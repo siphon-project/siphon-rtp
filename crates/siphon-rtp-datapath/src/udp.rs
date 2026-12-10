@@ -8,7 +8,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use dashmap::{DashMap, DashSet};
@@ -42,7 +42,9 @@ const FIRST_TICK: u64 = 1;
 
 mod epoll;
 mod ice;
+mod micros;
 use ice::handle_stun;
+pub use micros::{MicrosSource, MicrosecondClock};
 mod reactor;
 mod route;
 
@@ -206,6 +208,10 @@ struct Inner {
     /// only differences between ticks are ever read — but the sentinel is not, and the media-timeout
     /// sweep reasons from it.
     clock: AtomicU64,
+    /// The microsecond clock, when it is not the logical one (set once, before the first endpoint).
+    /// RFC 3550 §6.4.1 interarrival jitter, DLSR and the SR's NTP/RTP pairing need a clock that runs
+    /// in real microseconds; the logical clock moves once a second.
+    micros_source: OnceLock<MicrosSource>,
     /// Live (reserved) endpoint count, capped at `max_endpoints` to bound port/FD use.
     live: AtomicUsize,
     /// Maximum concurrent media endpoints; `usize::MAX` is unbounded.
@@ -352,7 +358,7 @@ impl Inner {
                     let packet = RxPacket {
                         endpoint,
                         source,
-                        arrival: self.clock.load(Ordering::Relaxed).saturating_mul(20_000),
+                        arrival: self.micros(),
                         data: Bytes::copy_from_slice(payload),
                     };
                     if self.redirect_tx.send(packet).is_err() {
@@ -440,10 +446,9 @@ impl Inner {
                 let packet = RxPacket {
                     endpoint,
                     source,
-                    // Loopback (CI) backend: derive arrival from the logical tick clock (one tick =
-                    // 20 ms) so it stays deterministic and `Instant`-free. Real-time precision is the
-                    // XDP backend's job; jitter unit tests stamp `arrival` on the packet directly.
-                    arrival: self.clock.load(Ordering::Relaxed).saturating_mul(20_000),
+                    // The microsecond clock: real time in the daemon (RFC 3550 §6.4.1 jitter needs
+                    // it), the logical tick clock in tests so they stay deterministic.
+                    arrival: self.micros(),
                     data: Bytes::copy_from_slice(payload),
                 };
                 if self.redirect_tx.send(packet).is_err() {
@@ -701,6 +706,7 @@ impl UdpLoopbackDatapath {
         let inner = Arc::new(Inner {
             next_id: AtomicU64::new(0),
             clock: AtomicU64::new(FIRST_TICK),
+            micros_source: OnceLock::new(),
             live: AtomicUsize::new(0),
             max_endpoints,
             bind_ip,
@@ -1230,6 +1236,10 @@ impl Datapath for UdpLoopbackDatapath {
         self.inner.clock.load(Ordering::Relaxed)
     }
 
+    fn now_micros(&self) -> u64 {
+        self.inner.micros()
+    }
+
     /// The loopback backend's clock is purely logical, so the media-timeout sweep drives it through
     /// the trait. Delegates to the inherent [`Self::advance_clock`] (which concrete call sites still
     /// resolve to directly, inherent-over-trait), keeping the advance logic in one place.
@@ -1756,6 +1766,87 @@ mod tests {
         assert_eq!(packet.endpoint, leg.id);
         assert_eq!(packet.source, addr);
         assert_eq!(&packet.data[..], b"media-frame");
+    }
+
+    /// A scripted microsecond source: returns the next value of `script`, repeating the last.
+    fn scripted(script: &'static [u64]) -> MicrosSource {
+        let next = Arc::new(AtomicUsize::new(0));
+        Arc::new(move || {
+            let at = next.fetch_add(1, Ordering::Relaxed).min(script.len() - 1);
+            script[at]
+        })
+    }
+
+    #[test]
+    fn the_logical_clock_is_the_default_microsecond_source() {
+        let datapath = UdpLoopbackDatapath::new();
+        assert_eq!(datapath.microsecond_clock(), MicrosecondClock::Logical);
+        assert_eq!(datapath.now_micros(), FIRST_TICK * 20_000);
+        datapath.advance_clock(3);
+        assert_eq!(datapath.now_micros(), (FIRST_TICK + 3) * 20_000);
+    }
+
+    #[test]
+    fn a_monotonic_source_drives_now_micros_at_microsecond_resolution() {
+        let datapath =
+            UdpLoopbackDatapath::new().with_micros_source(scripted(&[10, 17, 1_000_003]));
+        assert_eq!(datapath.microsecond_clock(), MicrosecondClock::Monotonic);
+        assert_eq!(datapath.now_micros(), 10);
+        assert_eq!(datapath.now_micros(), 17);
+        assert_eq!(datapath.now_micros(), 1_000_003);
+        // The tick clock stays logical: a source never moves it.
+        assert_eq!(datapath.now_ticks(), FIRST_TICK);
+        datapath.advance_clock(2);
+        assert_eq!(datapath.now_ticks(), FIRST_TICK + 2);
+    }
+
+    #[test]
+    fn the_real_monotonic_clock_never_runs_backwards() {
+        let datapath = UdpLoopbackDatapath::new().with_monotonic_micros();
+        assert_eq!(datapath.microsecond_clock(), MicrosecondClock::Monotonic);
+        let first = datapath.now_micros();
+        let second = datapath.now_micros();
+        assert!(second >= first);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn redirect_arrival_follows_the_monotonic_source_at_microsecond_resolution() {
+        let datapath = UdpLoopbackDatapath::new().with_micros_source(scripted(&[123_457]));
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        let (phone, _) = phone().await;
+        datapath
+            .install_flow(leg.id, FlowAction::Redirect)
+            .expect("redirect flow");
+        let rx = datapath.rx();
+        phone
+            .send_to(b"media-frame", leg.local_addr)
+            .await
+            .expect("send");
+        let packet = timeout(SHORT, rx.recv_async())
+            .await
+            .expect("no timeout")
+            .expect("packet");
+        assert_eq!(packet.arrival, 123_457);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn redirect_arrival_on_the_logical_clock_is_unchanged() {
+        let datapath = UdpLoopbackDatapath::new();
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        let (phone, _) = phone().await;
+        datapath
+            .install_flow(leg.id, FlowAction::Redirect)
+            .expect("redirect flow");
+        let rx = datapath.rx();
+        phone
+            .send_to(b"media-frame", leg.local_addr)
+            .await
+            .expect("send");
+        let packet = timeout(SHORT, rx.recv_async())
+            .await
+            .expect("no timeout")
+            .expect("packet");
+        assert_eq!(packet.arrival, FIRST_TICK * 20_000);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

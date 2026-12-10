@@ -26,6 +26,15 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   starts a fresh window, and the liveness sweep reads it, as on UDP. A fix rather than a feature: the
   1.1.0 behaviour was documented parity the second backend lacked.
 
+- **The UDP daemon's microsecond clock ran 50 times slow, in whole-second steps.** `now_micros` and
+  the arrival stamp on every redirected packet came from the tick clock times 20 ms, but the daemon
+  advances that clock once a second. Interarrival jitter (RFC 3550 §6.4.1) on conference, forward-room
+  and two-leg legs was therefore meaningless (a clean stream read as jittery), the DLSR in a report was
+  50 times too small, a forward room's SR paired its NTP time with an RTP timestamp that advanced 50
+  times slower, and the call-quality jitter, MOS inputs and capture timestamps inherited the coarse
+  clock. The daemon (and the xdp daemon's UDP fallback) now stamps real monotonic microseconds, the
+  way the XDP backend does. The tick clock, and every test, stay on the logical clock.
+
 ## [1.3.0] — 2026-12-08
 
 A bridged party keeps the payload-type numbers it agreed: with `receiver_formats` the engine presents each party its own numbers and the relay and SRTP bridges carry every packet on them (RFC 3264 §8.3.2). A TURN credential can be bound to one call (`turn_tag`), a WebRTC floor channel carries its RFC 8864 parameters, and a leg receiving several sources on one stream reports and records each apart. `--max-control-rps` defaults to 5000, and `serde_json` moves to 1.0.157 for three advisories. The control protocol gains two optional profile fields and the refusals `payload-type-map-needs-termination` and `payload-type-map-unavailable`; `offer_far` no longer refuses a renumbered answer (`renumbered-near-codec`, `renumbered-payload-types`), it translates it.
