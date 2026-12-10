@@ -32,7 +32,7 @@ list, so none can sneak in transitively. The **`deny` CI job runs
 a crate outside the OSI-permissive licence allow-list, or any crate from outside crates.io
 (unknown registries and git sources are denied), fails before review.
 The workspace carries no git or patched dependency: `rtc-dtls`, `rtc-shared` and `rtc-crypto` come from
-crates.io at 0.21.1, which includes the RFC 6347 §4.2.4 last-flight retransmission fix (webrtc-rs/rtc#243).
+crates.io at 0.21.3, which includes the RFC 6347 §4.2.4 last-flight retransmission fix (webrtc-rs/rtc#243).
 The former fork pin and its `allow-git` entry are retired.
 
 Two vendored exceptions, stated so the claim stays honest: the jemalloc allocator
@@ -81,8 +81,8 @@ pinned exactly like `rtc-dtls`.
 
 | Crate | Why | Licence |
 | --- | --- | --- |
-| `rtc-sctp` `=0.21.1` | The SCTP association (RFC 9260) under the data channel. | MIT/Apache-2.0 |
-| `rtc-datachannel` `=0.21.1` | DCEP (RFC 8832) open/ack framing and the data-channel message types. | MIT/Apache-2.0 |
+| `rtc-sctp` `=0.21.3` | The SCTP association (RFC 9260) under the data channel. | MIT/Apache-2.0 |
+| `rtc-datachannel` `=0.21.3` | DCEP (RFC 8832) open/ack framing and the data-channel message types. | MIT/Apache-2.0 |
 | `crc32c` 0.6.8 | CRC32c checksum of every SCTP packet. Single owner (zowens); its `build.rs` only writes the CRC tables to `OUT_DIR`; the hardware paths use SIMD `unsafe`; last release 2024-06. | MIT/Apache-2.0 |
 | `rustc-hash` 2.x | Fast hasher for the association's stream maps (rust-lang), no `unsafe`. | MIT/Apache-2.0 |
 | `sansio` 1.0.1 | The sans-I/O trait both crates implement (rainliu + yapprtc), no dependencies, no `unsafe`. | MIT/Apache-2.0 |
