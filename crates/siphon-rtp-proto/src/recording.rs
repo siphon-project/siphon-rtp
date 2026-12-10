@@ -130,3 +130,88 @@ pub struct RecordingSource {
     /// Its offerer tag, as every verb that names a call carries it.
     pub from_tag: String,
 }
+
+/// Which channel of a running recording a source added with [`Command::AddRecordingSource`] is
+/// summed into, for one direction of that source's audio: `ingress` is what the source call's party
+/// sent, `egress` what it was sent. The source is placed by when its audio arrives, and a gap in it
+/// is silence, never a jump in the recording.
+///
+/// It stays on until [`Command::RemoveRecordingSource`], its call ends or its media moves where the
+/// recording cannot follow, and the recording goes on each time ([`Event::RecordingSourceRemoved`],
+/// which echoes the add's opaque `label`). This differs from a source named at start
+/// (`additional_sources`), whose call ending ends the recording. A recording that ends takes its
+/// added sources with it, reported once by [`Event::RecordingFinished`]. The recording must be a
+/// decoded single-call one (`wav` or `ogg_opus`), and the source a call of the same client.
+///
+/// Exhaustive for the same reason as [`RecordingFormat`]: audio summed into a channel nobody asked
+/// for is a ruined file that nobody notices until playback, so an engine that does not know a value
+/// refuses the command. On a mono recording `left` and `right` are both the one channel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingInput {
+    /// Not recorded. The default, so a direction the controller did not name adds nothing.
+    #[default]
+    None,
+    /// The left channel: the recorded call's own party on a stereo recording.
+    Left,
+    /// The right channel: what that party heard on a stereo recording.
+    Right,
+}
+
+impl RecordingInput {
+    /// Whether this direction feeds the recording at all.
+    #[must_use]
+    pub fn is_none(&self) -> bool {
+        *self == Self::None
+    }
+}
+
+/// What a running recording does with the audio its own call sends to its party (its egress) while
+/// a source added with [`Command::AddRecordingSource`] is on it.
+///
+/// Exhaustive for the same reason as [`RecordingFormat`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordingOwnerEgress {
+    /// Keep recording it, summed with the added source. The default.
+    #[default]
+    Record,
+    /// Record silence in its place for as long as the source is on the recording, so the source is
+    /// heard alone. The party still hears it: this changes the file, never the call. A looping
+    /// ringback or hold prompt under a warm transfer's consult is the case it exists for. Restored
+    /// when the source is removed, whatever removed it.
+    Mute,
+}
+
+impl RecordingOwnerEgress {
+    /// Whether this is the default, so the wire omits it.
+    #[must_use]
+    pub fn is_record(&self) -> bool {
+        *self == Self::Record
+    }
+}
+
+/// Why a source added with [`Command::AddRecordingSource`] came off its recording
+/// ([`Event::RecordingSourceRemoved`]). The recording itself goes on in every case.
+///
+/// `#[non_exhaustive]`: engine-emitted and informational.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RecordingSourceRemovedReason {
+    /// [`Command::RemoveRecordingSource`] took it off.
+    Requested,
+    /// The source call ended (hangup, `delete`, or a media timeout).
+    SourceEnded,
+    /// The source call's media moved somewhere the recording cannot follow: a bot takeover, a
+    /// conference seat, a far leg released or re-anchored.
+    SourceReleased,
+    /// A reason this build does not know: what a newer engine's reason decodes to here. This
+    /// engine never sends it.
+    #[serde(other)]
+    Unknown,
+}
+
+#[cfg(test)]
+#[path = "live_source_tests.rs"]
+mod live_source_tests;

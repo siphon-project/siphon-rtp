@@ -348,6 +348,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     task,
                     rate,
                 }),
+                added: Vec::new(),
             },
         );
         tracing::info!(

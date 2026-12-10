@@ -591,6 +591,29 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recording_id: Option<String>,
     },
+    /// Sum another call's audio into a running decoded recording of this call (see
+    /// [`RecordingInput`]); [`Event::RecordingSourceRemoved`] when it comes off again.
+    AddRecordingSource {
+        call_id: String,
+        from_tag: String,
+        recording_id: String,
+        source: RecordingSource,
+        #[serde(default, skip_serializing_if = "RecordingInput::is_none")]
+        ingress: RecordingInput,
+        #[serde(default, skip_serializing_if = "RecordingInput::is_none")]
+        egress: RecordingInput,
+        #[serde(default, skip_serializing_if = "RecordingOwnerEgress::is_record")]
+        owner_egress: RecordingOwnerEgress,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    /// Stop summing a source [`Command::AddRecordingSource`] added; the recording goes on.
+    RemoveRecordingSource {
+        call_id: String,
+        from_tag: String,
+        recording_id: String,
+        source: RecordingSource,
+    },
     /// Create a media subscription (SIPREC / MPTY). `from_tags` may list multiple legs.
     SubscribeRequest {
         call_id: String,
@@ -2432,6 +2455,16 @@ pub enum Event {
         duration_ms: u64,
         reason: RecordingEndReason,
     },
+    /// A source [`Command::AddRecordingSource`] added came off a recording that goes on.
+    RecordingSourceRemoved {
+        call_id: String,
+        from_tag: String,
+        recording_id: String,
+        source: RecordingSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        reason: RecordingSourceRemovedReason,
+    },
     /// The active (dominant) speaker in a conference changed. `from_tag` is the new speaker's leg
     /// tag, or `None` when the floor went silent (no one speaking). Drives floor control / UI.
     ActiveSpeaker {
@@ -2864,8 +2897,9 @@ pub use receiver_formats::{
     validate_receiver_formats, AgreedFormat, ReceiverFormatsError, MAX_RECEIVER_FORMATS,
 };
 pub use recording::{
-    RecordingChannels, RecordingDirection, RecordingEndReason, RecordingFormat, RecordingSource,
-    MAX_RECORDING_SOURCES, RECORDING_OPUS_BITRATE_BPS_MAX, RECORDING_OPUS_BITRATE_BPS_MIN,
+    RecordingChannels, RecordingDirection, RecordingEndReason, RecordingFormat, RecordingInput,
+    RecordingOwnerEgress, RecordingSource, RecordingSourceRemovedReason, MAX_RECORDING_SOURCES,
+    RECORDING_OPUS_BITRATE_BPS_MAX, RECORDING_OPUS_BITRATE_BPS_MIN,
     RECORDING_OPUS_BITRATE_BPS_PER_CHANNEL_DEFAULT,
 };
 pub use stats::{EngineStatistics, NodeInfo, NodeLoad, SessionStats};

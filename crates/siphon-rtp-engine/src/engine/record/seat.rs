@@ -144,6 +144,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 seat: Some((conference_id, tag)),
                 parked: std::sync::Mutex::new(Vec::new()),
                 multi: None,
+                added: Vec::new(),
             },
         );
         Ok(recording_id)

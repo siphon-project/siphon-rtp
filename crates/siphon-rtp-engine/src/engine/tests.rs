@@ -85,6 +85,7 @@ mod full_ice_roles;
 mod ice_force_plain_caller;
 mod ice_lite_local;
 mod joined_seat_owner;
+mod live_recording_source;
 mod local_origin;
 mod multi_source_recording;
 mod multi_source_tee;

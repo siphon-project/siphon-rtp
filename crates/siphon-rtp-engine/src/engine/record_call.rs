@@ -15,7 +15,7 @@ use siphon_rtp_datapath::Datapath;
 use siphon_rtp_media::bridge::taps::TakenRecordingTaps;
 use siphon_rtp_media::bridge::tee::{TeeChannel, TeeMixer, WsTeeSink};
 use siphon_rtp_media::bridge::wire_rate::wire_resampler;
-use siphon_rtp_proto::RecordingEndReason;
+use siphon_rtp_proto::{RecordingEndReason, RecordingSourceRemovedReason};
 
 use super::record::{pcm_rate_of, StandUp};
 use super::{Engine, PipelineKind, PromoteMode, PromotionReason};
@@ -309,6 +309,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// this runs. An interception does not refuse it and is not moved by this take: its taps stay on
     /// the actor, and the engine rebuilds them on whatever carries the call next.
     pub(super) async fn take_pipeline_recordings(&self, call_id: &str) -> TakenRecordingTaps {
+        // A recording this call was added to cannot follow it onto a bridge: it loses the source.
+        self.release_added_sources_for_call(call_id, RecordingSourceRemovedReason::SourceReleased)
+            .await;
         if !self.records(call_id) {
             return TakenRecordingTaps::default();
         }
@@ -364,6 +367,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// or there is no bridge.
     pub(super) async fn take_bridge_recordings(&self, call_id: &str) -> TakenRecordingTaps {
         use siphon_rtp_media::bridge::ws::BridgeControl;
+        self.release_added_sources_for_call(call_id, RecordingSourceRemovedReason::SourceReleased)
+            .await;
         if !self.records(call_id) {
             return TakenRecordingTaps::default();
         }

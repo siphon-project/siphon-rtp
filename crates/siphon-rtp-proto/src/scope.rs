@@ -136,6 +136,8 @@ impl Command {
             | Command::UnblockDtmf { call_id, .. }
             | Command::StartRecording { call_id, .. }
             | Command::StopRecording { call_id, .. }
+            | Command::AddRecordingSource { call_id, .. }
+            | Command::RemoveRecordingSource { call_id, .. }
             | Command::SubscribeRequest { call_id, .. }
             | Command::SubscribeAnswer { call_id, .. }
             | Command::Unsubscribe { call_id, .. }
@@ -236,6 +238,7 @@ impl Event {
             | Event::MediaStarted { call_id, .. }
             | Event::PlayFinished { call_id, .. }
             | Event::RecordingFinished { call_id, .. }
+            | Event::RecordingSourceRemoved { call_id, .. }
             | Event::CallSummary { call_id, .. }
             | Event::WsTeeStarted { call_id, .. }
             | Event::BeepDetected { call_id, .. }

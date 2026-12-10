@@ -2946,6 +2946,128 @@ async fn multi_source_recording_start_end_does_not_leak() {
     gate.assert_no_leak();
 }
 
+/// One cycle of a source added to a running recording: two streams, a recording on the first and
+/// the second added to it, taken off by a remove, by its call ending, or with the recording's stop,
+/// in turn; then both calls deleted.
+async fn live_recording_source_cycle(
+    engine: &Engine<UdpLoopbackDatapath>,
+    dir: &str,
+    index: usize,
+) {
+    let ids = answer_two_streams(engine, index).await;
+    let started = engine
+        .handle(
+            CLIENT,
+            Command::StartRecording {
+                call_id: ids[0].clone(),
+                from_tag: "siprec-session".into(),
+                recording_dir: Some(dir.to_string()),
+                format: Some(siphon_rtp_proto::RecordingFormat::Wav),
+                direction: None,
+                channels: None,
+                max_duration_ms: None,
+                silence_ms: None,
+                path: None,
+                bitrate_bps: None,
+                additional_sources: Vec::new(),
+            },
+        )
+        .await;
+    let recording_id = match started {
+        CmdResult::Ok {
+            recording_id: Some(id),
+            ..
+        } => id,
+        other => panic!("start_recording: {other:?}"),
+    };
+    let source = siphon_rtp_proto::RecordingSource {
+        call_id: ids[1].clone(),
+        from_tag: "siprec-session".into(),
+    };
+    assert_ok(
+        &engine
+            .handle(
+                CLIENT,
+                Command::AddRecordingSource {
+                    call_id: ids[0].clone(),
+                    from_tag: "siprec-session".into(),
+                    recording_id: recording_id.clone(),
+                    source: source.clone(),
+                    ingress: siphon_rtp_proto::RecordingInput::Left,
+                    egress: siphon_rtp_proto::RecordingInput::None,
+                    owner_egress: siphon_rtp_proto::RecordingOwnerEgress::Record,
+                    label: None,
+                },
+            )
+            .await,
+        "add_recording_source",
+    );
+    match index % 3 {
+        0 => assert_ok(
+            &engine
+                .handle(
+                    CLIENT,
+                    Command::RemoveRecordingSource {
+                        call_id: ids[0].clone(),
+                        from_tag: "siprec-session".into(),
+                        recording_id,
+                        source,
+                    },
+                )
+                .await,
+            "remove_recording_source",
+        ),
+        1 => delete_call(engine, &ids[1]).await,
+        _ => {}
+    }
+    for call_id in &ids {
+        // A call already deleted answers unknown_call, which is fine here.
+        let _ = engine
+            .handle(
+                CLIENT,
+                Command::Delete {
+                    call_id: call_id.clone(),
+                    from_tag: "siprec-session".into(),
+                    to_tag: None,
+                },
+            )
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_recording_source_add_remove_does_not_leak() {
+    let _serialized = SOAK.lock().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_string_lossy().into_owned();
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+
+    // Each cycle adds an overlay, a sink on the source call and a hold, and takes them off through
+    // one of the three doors. Nothing may outlive it: not an overlay, a sink, a mute or a registry
+    // entry.
+    let mut gate = LeakGate::new("live recording source", 100, 50).await;
+    let mut index = 0;
+    while gate.needs_more_churn() {
+        for _ in 0..gate.cycles_per_segment() {
+            live_recording_source_cycle(&engine, &path, index).await;
+            index += 1;
+        }
+        quiesce().await;
+        assert_eq!(
+            engine.session_count(),
+            0,
+            "registry drained after every segment"
+        );
+        assert_eq!(
+            engine.recording_count(),
+            0,
+            "recording registry drained after every segment"
+        );
+        gate.sample().await;
+    }
+    gate.assert_no_leak();
+}
+
 /// One multi-source tee cycle: two streams, one tee over both, ended by detaching on even cycles and
 /// by deleting a source call on odd ones.
 async fn multi_source_tee_cycle(engine: &Engine<UdpLoopbackDatapath>, uri: &str, index: usize) {

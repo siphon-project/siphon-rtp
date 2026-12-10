@@ -360,6 +360,7 @@ fn build_features() -> Vec<String> {
         // engine's, not the contract crate's.
         "answer_local_direction".to_string(),
         "record_multi_source".to_string(),
+        "record_live_sources".to_string(),
         "ws_tee_multi_source".to_string(),
         // `attach_ws_split` / `detach_ws_split`: both legs of a live two-party call on one duplex
         // stereo WebSocket, the parties isolated from each other, on a plain relay and on every

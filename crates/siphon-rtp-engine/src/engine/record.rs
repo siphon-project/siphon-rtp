@@ -14,7 +14,10 @@ use crate::conference::ConferenceControl;
 use crate::media_pipeline::{MediaControl, PcapCapture};
 use crate::text_pipeline::TextControl;
 
+mod live_source;
 mod seat;
+
+pub(super) use live_source::{AddSource, AddedSource};
 
 use super::tee::{run_bridge_tap_decoder, BRIDGE_TAP_QUEUE};
 use super::{
@@ -70,6 +73,8 @@ pub(super) struct AudioRecording {
     pub(super) parked: std::sync::Mutex<Vec<Box<dyn siphon_rtp_media::fanout::MediaSink>>>,
     /// Several calls feeding this one recording (SIPREC); `call_id` is source 0.
     pub(super) multi: Option<super::multi_source::MultiSourceFeed>,
+    /// Calls added while it runs ([`siphon_rtp_proto::Command::AddRecordingSource`]).
+    pub(super) added: Vec<AddedSource>,
 }
 
 /// What a call recording taps and into what, so its sinks can be rebuilt on another owner of the
@@ -863,6 +868,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 seat: None,
                 parked: std::sync::Mutex::new(Vec::new()),
                 multi: None,
+                added: Vec::new(),
             },
         );
         Ok(())
@@ -1079,6 +1085,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 seat: None,
                 parked: std::sync::Mutex::new(Vec::new()),
                 multi: None,
+                added: Vec::new(),
             },
         );
         tracing::info!(
@@ -1242,6 +1249,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let Some((_, mut recording)) = self.recordings.remove(recording_id) else {
             return;
         };
+        self.drop_added_sources(&mut recording).await;
         if recording.multi.is_some() {
             return self
                 .stop_multi_source_recording(recording_id, recording, reason)
@@ -1296,7 +1304,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // on one call by construction.
                 let another_still_taps = self.recordings.iter().any(|entry| {
                     let other = entry.value();
-                    other.call_id_matches(&recording.call_id)
+                    other.taps_call(&recording.call_id)
                         && other.room.is_none()
                         && other.bridge_taps.is_empty()
                 });
