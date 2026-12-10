@@ -7,6 +7,10 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.4.0] — 2026-12-10
+
+A running recording can take another call's audio and let go of it again, for a warm transfer's consult inside a hold. A scoped controller's recording sources are now keyed in its scope. The control protocol gains `add_recording_source`, `remove_recording_source` and the `recording_source_removed` event; everything else on the wire is unchanged.
+
 ### Added
 
 - **Add and remove sources on a running recording.** `add_recording_source` sums another call of the
@@ -21,6 +25,10 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `additional_sources` entry, an added source never ends the recording. A re-offer on the source keeps
   it on. `node_info` lists `record_live_sources`. A recording with no added source is written exactly
   as before.
+
+### Changed
+
+- **rtc 0.21.3 and rcgen 0.14.12.** rcgen 0.14.11 started generating P-384 keys by default, which rtc-dtls 0.21.2 refused for its certificate; rtc-dtls 0.21.3 pins its DTLS certificate key to ECDSA P-256. rustls stays at 0.23.46: later releases deprecate the ring crypto provider, and the replacement is a C library.
 
 ### Fixed
 
