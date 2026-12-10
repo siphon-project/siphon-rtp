@@ -25,6 +25,12 @@
 //!   period in which no party of either call sends anything for longer than that, so nothing runs
 //!   the mixer at all, is shortened to it.
 //!
+//! The quiet test is the owner not pushing for [`OWNER_QUIET_FRAMES`] periods, and every owner push
+//! sets the clock to now. An owner that keeps pushing, but sparsely (heavy loss with no concealment,
+//! a frame every 60 ms), therefore still paces the frames itself, and an overlay arriving faster than
+//! those frames overflows its ring. That is the owner's own push-driven timeline, as it was before
+//! overlays existed.
+//!
 //! While the owner talks, an overlay is placed in the owner's frame it arrives during; while the
 //! owner is quiet, in the clock's frame. It primes on [`PRIME_FRAMES`] frames (so a source with a
 //! longer ptime than the recording does not stutter), and a gap in it is silence, never a jump.
@@ -192,14 +198,18 @@ impl TeeMixer {
     /// Sum every playing overlay into the frame being assembled in `wire_scratch` (`samples` per
     /// channel), wide, and clamp once: the result does not depend on the order of the sources. An
     /// overlay short of a frame contributes what it has, then silence, and primes again.
-    pub(super) fn sum_overlays(&mut self, samples: usize) {
+    /// `owner_wide`: the owner's frame is already in `overlay_sum` (a mono mix of both legs, summed
+    /// wide), so it is not read back from `wire_scratch`.
+    pub(super) fn sum_overlays(&mut self, samples: usize, owner_wide: bool) {
         let channels = usize::from(self.channels);
         let wire = samples * channels;
-        for (sum, &sample) in self.overlay_sum[..wire]
-            .iter_mut()
-            .zip(self.wire_scratch[..wire].iter())
-        {
-            *sum = i32::from(sample);
+        if !owner_wide {
+            for (sum, &sample) in self.overlay_sum[..wire]
+                .iter_mut()
+                .zip(self.wire_scratch[..wire].iter())
+            {
+                *sum = i32::from(sample);
+            }
         }
         for overlay in &mut self.overlays {
             overlay.prime(samples);
@@ -573,6 +583,25 @@ mod tests {
             "one minute of silence is not a burst"
         );
         assert_eq!(plan.mixer.lock().expect("lock").dropped, 0);
+    }
+
+    #[test]
+    fn a_mono_mix_of_both_legs_is_clamped_once_with_its_overlays() {
+        let plan = plan_ws_tee(format(1), true, false);
+        let mut caller = WsTeeSink::new(TeeChannel::Caller, plan.mixer.clone(), "rec-1", None);
+        let mut heard = WsTeeSink::new(TeeChannel::Callee, plan.mixer.clone(), "rec-1", None);
+        let mut consult = overlay_sink(&plan.mixer, TeeChannel::Caller, 8000, None, "rec-1+c2")
+            .expect("mixer is up");
+        consult.write_pcm(&[-30_000i16; 160]);
+        consult.write_pcm(&[-30_000i16; 160]);
+        caller.write_pcm(&[30_000i16; 160]);
+        heard.write_pcm(&[30_000i16; 160]);
+        let out = frames(&plan);
+        assert!(
+            out[0].iter().all(|&sample| sample == 30_000),
+            "{:?}",
+            &out[0][..2]
+        );
     }
 
     #[test]

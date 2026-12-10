@@ -378,6 +378,8 @@ impl TeeMixer {
     /// Assemble one wire frame from the rings and hand it to the transport.
     fn emit(&mut self) {
         let samples = self.frame_samples;
+        // Whether the owner's frame is already in `overlay_sum`, unclamped.
+        let mut owner_wide = false;
         if self.stereo_source {
             // A channel short of a frame is a party that sent nothing: its share is silence.
             self.rings[0].pad_to(samples);
@@ -403,6 +405,16 @@ impl TeeMixer {
                 for (index, &sample) in self.channel_scratch[..samples].iter().enumerate() {
                     self.wire_scratch[index * 2 + 1] = sample;
                 }
+            } else if !self.overlays.is_empty() {
+                // Mono mix of both legs with overlays to come: summed wide, clamped once with them.
+                for ((sum, &own), &other) in self.overlay_sum[..samples]
+                    .iter_mut()
+                    .zip(self.wire_scratch[..samples].iter())
+                    .zip(self.channel_scratch[..samples].iter())
+                {
+                    *sum = i32::from(own) + i32::from(other);
+                }
+                owner_wide = true;
             } else {
                 // Mono mix of both legs: saturating sum, never a wrap (a wrap would read as a click).
                 for (slot, &other) in self.wire_scratch[..samples]
@@ -422,7 +434,7 @@ impl TeeMixer {
             }
         }
         if !self.overlays.is_empty() {
-            self.sum_overlays(samples);
+            self.sum_overlays(samples, owner_wide);
         }
 
         let wire_samples = samples * usize::from(self.channels);

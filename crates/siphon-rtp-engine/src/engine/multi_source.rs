@@ -491,7 +491,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             if self.tee_involves(&source.call_id) {
                 return Err(format!(
                     "call {} already carries a WebSocket tee",
-                    source.call_id
+                    super::scope::Key(&source.call_id)
                 ));
             }
         }
