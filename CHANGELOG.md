@@ -7,6 +7,25 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Fixed
+
+- **The XDP backend's tick clock ran 50 times fast.** `Datapath::now_ticks` and `last_activity` counted
+  20 ms per tick, but the engine reads a tick as one second: the daemon passes `--media-timeout-secs`,
+  the held, setup and forward-room timeouts straight in as ticks, a CDR's `duration_s` is a tick
+  difference, and the liveness sweeps compare against `*_secs`. On the XDP daemon setup and media
+  timeouts therefore fired 50 times early (30 s read as 0.6 s) and CDR durations read 50 times long.
+  The tick is now one second, as on the UDP backend; `now_micros` stays the real microsecond clock.
+  The XDP responder also stamped its last validated check in microseconds and folded it into
+  `last_activity` beside ticks, so a leg with any check never looked idle; it stamps ticks now.
+
+- **The XDP backend counts RFC 7675 consent on an ICE-lite leg.** `Datapath::ice_consent_tick` was
+  implemented only by the UDP backend, so on XDP a data-only call (and its phone calls) with a silent
+  browser ended only on DTLS loss or the media timeout, never with `association_lost` after
+  `data_channel_liveness_timeout_secs`. The AF_XDP loop now stamps the tick of every check that passes
+  MESSAGE-INTEGRITY from the validated source (a stranger's or a forged check never does), an ICE restart
+  starts a fresh window, and the liveness sweep reads it, as on UDP. A fix rather than a feature: the
+  1.1.0 behaviour was documented parity the second backend lacked.
+
 ## [1.3.0] — 2026-12-08
 
 A bridged party keeps the payload-type numbers it agreed: with `receiver_formats` the engine presents each party its own numbers and the relay and SRTP bridges carry every packet on them (RFC 3264 §8.3.2). A TURN credential can be bound to one call (`turn_tag`), a WebRTC floor channel carries its RFC 8864 parameters, and a leg receiving several sources on one stream reports and records each apart. `--max-control-rps` defaults to 5000, and `serde_json` moves to 1.0.157 for three advisories. The control protocol gains two optional profile fields and the refusals `payload-type-map-needs-termination` and `payload-type-map-unavailable`; `offer_far` no longer refuses a renumbered answer (`renumbered-near-codec`, `renumbered-payload-types`), it translates it.

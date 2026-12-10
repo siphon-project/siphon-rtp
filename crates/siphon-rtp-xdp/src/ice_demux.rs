@@ -5,12 +5,13 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use bytes::Bytes;
 use dashmap::DashMap;
 use siphon_rtp_datapath::{EndpointId, IceAgentMode, IceConfig, IceDatapathEvent};
 
-use crate::IceAgentRegistration;
+use crate::{EndpointRecord, IceAgentRegistration, Loader};
 
 /// The ICE state the datapath thread needs to demux STUN out of the redirected stream: the
 /// per-endpoint credentials (to answer a check) and the full-agent registrations (where to forward
@@ -30,6 +31,9 @@ pub(crate) struct IceDemux {
     pub(crate) generation: Arc<DashMap<EndpointId, u64>>,
     /// Tick of the last validated check per endpoint — see `Inner::ice_last_check`.
     pub(crate) last_check: Arc<DashMap<EndpointId, u64>>,
+    /// Tick of the last check that counts as RFC 7675 consent per endpoint — see
+    /// `Inner::ice_consent`.
+    pub(crate) consent: Arc<DashMap<EndpointId, u64>>,
     /// Subscribers to `adopted` — see `Inner::ice_validated`.
     pub(crate) validated: Arc<DashMap<EndpointId, tokio::sync::watch::Sender<Option<SocketAddr>>>>,
 }
@@ -54,6 +58,56 @@ pub(crate) fn publish_adopted(
     }
 }
 
+/// Write an ICE-adopted source into `endpoint`'s kernel flow, which is what the classifier's layer-4
+/// gate compares every media datagram against (`rewrite::ice_media_allowed`). Until this lands, an
+/// ICE flow forwards nothing at all — that is the intended posture: media follows ICE's decision, not
+/// the first packet to arrive.
+///
+/// Best-effort by design: an endpoint with no flow installed yet simply has nothing to write to, and
+/// the adoption is re-applied when the flow is installed (`install_flow` carries the adopted latch
+/// forward). Never panics — a poisoned lock is recovered, a map error is logged.
+pub(crate) fn adopt_source_in_kernel(
+    loader: &Mutex<Loader>,
+    endpoints: &DashMap<EndpointId, EndpointRecord>,
+    endpoint: EndpointId,
+    source: SocketAddr,
+) {
+    let SocketAddr::V4(source) = source else {
+        // The kernel ABI is IPv4-only; a v6 ICE leg cannot be gated in-kernel, so leave the flow
+        // ungated-but-empty rather than adopt something the classifier cannot represent.
+        tracing::debug!(
+            target: "siphon_rtp::datapath",
+            ?endpoint,
+            "ICE adopted an IPv6 source; the IPv4 kernel flow ABI cannot express it"
+        );
+        return;
+    };
+    let Some(key) = endpoints.get(&endpoint).map(|record| record.flow_key) else {
+        return;
+    };
+    let mut loader = loader
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let existing = match loader.flow(key) {
+        Ok(Some(action)) => action,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(target: "siphon_rtp::datapath", ?endpoint, %error, "reading the flow to adopt an ICE source failed");
+            return;
+        }
+    };
+    let mut updated = existing;
+    // Host order, matching what the kernel's latch state machine reads and compares (see
+    // `siphon-rtp-ebpf::forward_in_kernel`).
+    updated.latched_ipv4 = u32::from_be_bytes(source.ip().octets());
+    updated.latched_port = source.port();
+    updated.latched_ssrc = 0; // Unused on an ICE flow: authentication, not SSRC continuity, gates it.
+    updated.latch_valid = 1;
+    if let Err(error) = loader.set_flow(key, updated) {
+        tracing::warn!(target: "siphon_rtp::datapath", ?endpoint, %error, "writing the ICE-adopted source into the kernel flow failed");
+    }
+}
+
 /// The endpoint's current ICE session generation (`0` before any credentials were installed). Read it
 /// **before** the credentials a check is validated against: [`swap_credentials`] installs the
 /// credentials first and bumps the generation second, so a generation read first can only be older
@@ -73,13 +127,18 @@ pub(crate) fn session_generation(
 /// back to what they were. Taken under the nomination entry [`IceDemux::commit_nomination`] commits
 /// under, so the swap and a commit never interleave.
 pub(crate) fn swap_credentials(
-    ice: &DashMap<EndpointId, IceConfig>,
-    nominated: &DashMap<EndpointId, u32>,
-    generation: &DashMap<EndpointId, u64>,
+    maps: Maps<'_>,
     endpoint: EndpointId,
     config: Option<IceConfig>,
+    now_tick: u64,
 ) {
     use dashmap::mapref::entry::Entry;
+    let Maps {
+        ice,
+        nominated,
+        generation,
+        consent,
+    } = maps;
     let entry = nominated.entry(endpoint);
     let changed = ice.get(&endpoint).map(|installed| installed.clone()) != config;
     match (entry, config) {
@@ -89,23 +148,61 @@ pub(crate) fn swap_credentials(
                 .is_some_and(|previous| previous.local_ufrag != config.local_ufrag);
             ice.insert(endpoint, config);
             if restarted {
+                rebase_consent(consent, endpoint, now_tick);
                 nominated.remove();
             }
         }
         (Entry::Occupied(nominated), None) => {
             ice.remove(&endpoint);
+            consent.remove(&endpoint);
             nominated.remove();
         }
         (Entry::Vacant(_vacant), Some(config)) => {
+            let restarted = ice
+                .get(&endpoint)
+                .is_some_and(|previous| previous.local_ufrag != config.local_ufrag);
             ice.insert(endpoint, config);
+            if restarted {
+                rebase_consent(consent, endpoint, now_tick);
+            }
         }
         (Entry::Vacant(_vacant), None) => {
             ice.remove(&endpoint);
+            consent.remove(&endpoint);
         }
     }
     if changed {
         *generation.entry(endpoint).or_insert(0) += 1;
     }
+}
+
+/// The per-endpoint ICE maps [`swap_credentials`] changes together.
+pub(crate) struct Maps<'a> {
+    pub(crate) ice: &'a DashMap<EndpointId, IceConfig>,
+    pub(crate) nominated: &'a DashMap<EndpointId, u32>,
+    pub(crate) generation: &'a DashMap<EndpointId, u64>,
+    pub(crate) consent: &'a DashMap<EndpointId, u64>,
+}
+
+/// RFC 7675 §5.1 consent is a property of the ICE session: a restart starts its window at `now_tick`
+/// rather than inheriting a stamp that may be nearly expired. An endpoint with no validated peer
+/// (no record) has no window to rebase. Mirrors the loopback backend's `Inner::install_ice`.
+fn rebase_consent(consent: &DashMap<EndpointId, u64>, endpoint: EndpointId, now_tick: u64) {
+    if let Some(mut stamp) = consent.get_mut(&endpoint) {
+        *stamp = now_tick;
+    }
+}
+
+/// The tick of the last check that counted as RFC 7675 consent for `endpoint`: `None` without ICE
+/// credentials, `Some(0)` when no check from a validated source has arrived yet. Shared by the
+/// `Datapath` impl and the NIC-free tests.
+pub(crate) fn consent_tick(
+    ice: &DashMap<EndpointId, IceConfig>,
+    consent: &DashMap<EndpointId, u64>,
+    endpoint: EndpointId,
+) -> Option<u64> {
+    ice.contains_key(&endpoint)
+        .then(|| consent.get(&endpoint).map_or(0, |stamp| *stamp))
 }
 
 /// Run `adopt` for a full agent's selection made under session `session`, if that session is still the
@@ -125,6 +222,16 @@ pub(crate) fn adopt_in_session(
     }
     adopt();
     true
+}
+
+/// Microseconds per [`Datapath::now_ticks`] tick (one wall-second). The datapath thread's arrival
+/// stamps are microseconds; [`Datapath::last_activity`] and the consent tick are in ticks.
+const MICROS_PER_TICK: u64 = 1_000_000;
+
+/// The tick an arrival stamp (microseconds since the datapath origin) falls in. Never `0`, the
+/// "no packet yet" sentinel, so a check in the very first second still counts.
+pub(crate) fn tick_of_arrival(arrival_micros: u64) -> u64 {
+    (arrival_micros / MICROS_PER_TICK).max(1)
 }
 
 /// One STUN datagram's disposition on the datapath thread, decided by [`IceDemux::classify`].
@@ -203,6 +310,12 @@ impl IceDemux {
         changed
     }
 
+    /// See [`consent_tick`].
+    #[cfg(test)]
+    pub(crate) fn consent_tick(&self, endpoint: EndpointId) -> Option<u64> {
+        consent_tick(&self.ice, &self.consent, endpoint)
+    }
+
     /// Decide what happens to a STUN datagram that arrived on `endpoint` from `source`, performing
     /// the forward-to-agent side-effect. Mirrors the loopback backend's `recv_loop` demux exactly:
     /// forward to the agent first (so it sees Binding responses too), then let the responder answer
@@ -267,7 +380,7 @@ impl IceDemux {
                 // An authenticated check proves the path is alive, so it counts as activity for the
                 // media-timeout sweep exactly as it does on the loopback backend — otherwise a leg
                 // still establishing (or held, exchanging only consent checks) would be reaped.
-                self.last_check.insert(endpoint, tick);
+                self.last_check.insert(endpoint, tick_of_arrival(tick));
                 // Every authenticated check is answered (RFC 8445 §7.3), but a lite agent selects a
                 // pair only on a USE-CANDIDATE check (§7.3.1.5 / §6.1.3.2), and the highest
                 // nominated PRIORITY wins (§8.1.1): a peer checking from every interface moves the
@@ -276,6 +389,21 @@ impl IceDemux {
                 let changed = nomination.is_some_and(|priority| {
                     self.commit_nomination(endpoint, (source, priority), session, write_adopted)
                 });
+                // RFC 7675 §5.1: a valid check from the source ICE validated is the peer's consent
+                // to keep sending; one from any other source is answered but proves nothing about
+                // the validated path. Read after the nomination, so the check that validates a
+                // source also stamps it, and only for the session the check was validated under: a
+                // restart that landed since makes it one of the previous session's (RFC 8445
+                // §9.1.1.1). One in-place store, no allocation once the endpoint has a record.
+                if self.ice.contains_key(&endpoint)
+                    && session_generation(&self.generation, endpoint) == session
+                    && self
+                        .adopted
+                        .get(&endpoint)
+                        .is_some_and(|adopted| *adopted == source)
+                {
+                    self.consent.insert(endpoint, tick_of_arrival(tick));
+                }
                 StunDisposition::Consumed {
                     respond: Some(response),
                     adopt: changed.then_some(source),

@@ -896,8 +896,7 @@ A browser sends a consent check about every 5 s (RFC 7675 §5.1), so the default
 checks. An ICE restart (new credentials) starts a fresh window, and a check validated under the previous session's credentials is not consent in the new one. Only the validated (lite) or selected (full) source counts: a valid check from any other source
 is answered but proves nothing about the pair the engine sends on, so a stranger cannot keep a dead
 association alive. A leg that never ran ICE has no consent to wait for and is judged by DTLS alone. The
-XDP backend does not yet count consent for an ICE-lite leg, so there the first row and the media timeout
-(`--media-timeout-secs`) are what end a lost association.
+XDP backend counts consent for an ICE-lite leg the same way, in its AF_XDP loop.
 
 ## Data-only calls
 
