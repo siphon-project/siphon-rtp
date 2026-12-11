@@ -61,7 +61,7 @@ At the end it stops new calls, lets the live ones finish, waits for the registri
 |---|---|
 | registries drained | every registry at 0 after the drain, and the drain finished inside `--soak-drain-timeout` |
 | drained checkpoints reached | every checkpoint drained to 0 live calls and every registry at 0 |
-| allocated flat | least-squares slope of `allocated` through the drained checkpoints after `--soak-warmup`, with its one-sided 95% upper bound (slope plus t times the standard error) at most `--soak-max-slope` bytes/min (default 1024), over at least 4 checkpoints |
+| allocated flat | least-squares slope of `allocated` through the drained checkpoints after `--soak-warmup`, with its one-sided 95% upper bound (slope plus t times the standard error) at most `--soak-max-slope` bytes/min (default 1024), through every checkpoint or through the later half of them (never fewer than 4) |
 | 0 failed calls | no failed setup, no refused teardown, no leg that sent and got almost nothing back, no call slot that panicked (a panic is a failed call and the slot stays dead) |
 | 0 failed frames | every received frame decodes |
 | 0 engine-side refusals | the engine's own counters read 0 for every call: ingress frames a media actor failed to decode, packets it refused for a payload type, and datagrams the datapath dropped (the `packets_dropped` of the call summary) |
@@ -97,6 +97,16 @@ interval gives about 21 checkpoints after the warm-up. The t quantile comes from
 in `soak/fit.rs`, no new crate. The slope through the readings under load (every
 `--soak-sample-interval`) stays in the report, marked information only. Tighten or loosen
 `--soak-max-slope` on evidence, and never lower it to make a run go green.
+
+The engine's per-call hash maps never shrink, and a shard grows each time its own occupancy reaches
+a new peak. With fresh keys on every call those peaks creep up and then saturate, so `allocated` at
+the checkpoints climbs at first and levels off. A straight line through the whole window reads that
+fill as growth, so a run that fails the bound over every checkpoint gets a second look at the later
+half of them. A leak grows as fast there as anywhere and fails both. On a 4 h run at 100 calls
+(AMR-WB transcode, relay and conference) the whole-window bound was +925 B/min and the later half's
++310 B/min; 2.5 h into the same run the whole-window bound was still +1593. A warm-up shorter than
+30 minutes prints a warning: the fill is still under way and a FAIL on flatness is not evidence of a
+leak.
 
 ### Running it on a separate host
 

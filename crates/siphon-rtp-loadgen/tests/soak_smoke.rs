@@ -177,6 +177,14 @@ fn every_checkpoint_is_read_with_no_live_call_and_every_registry_at_zero(
             .count()
     );
     assert!(report.allocated_slope_upper_bound.is_some());
+    // The verdict reads the later half, never fewer than the four the plan guarantees.
+    assert!(
+        report.settled_checkpoint_samples >= 4
+            && report.settled_checkpoint_samples <= report.checkpoint_samples,
+        "{} of {}",
+        report.settled_checkpoint_samples,
+        report.checkpoint_samples
+    );
     Ok(())
 }
 
