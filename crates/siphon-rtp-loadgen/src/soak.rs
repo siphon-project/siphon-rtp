@@ -48,6 +48,13 @@ pub use shape::{Shape, ShapeMix};
 pub use summary::SoakReport;
 pub use verdict::{Sample, Thresholds};
 
+/// The shortest warm-up after which the engine's per-call tables have mostly stopped growing. Its
+/// hash maps never shrink and a shard grows each time its own occupancy reaches a new peak, so with
+/// fresh keys on every call `allocated` climbs at first and levels off; on a 4 h run with 100 calls
+/// the slope through the drained checkpoints was still over 1 KiB/min 45 min in. A shorter warm-up
+/// is allowed (a quick run is still worth having) but its flatness verdict reads that fill.
+pub const FILL_WARMUP: Duration = Duration::from_secs(30 * 60);
+
 /// What to run.
 #[derive(Debug, Clone)]
 pub struct SoakPlan {
@@ -172,6 +179,19 @@ impl SoakPlan {
             return invalid("thresholds must not be negative".into());
         }
         self.validate_checkpoints()
+    }
+
+    /// A warning when the warm-up is shorter than [`FILL_WARMUP`], for the run's header and report.
+    #[must_use]
+    pub fn warmup_warning(&self) -> Option<String> {
+        (self.warmup < FILL_WARMUP).then(|| {
+            format!(
+                "the {:?} warm-up is shorter than {:?}: the engine's per-call tables are still \
+                 filling, so the allocated slope reads that fill and a FAIL on it is not evidence of \
+                 a leak; use --soak-warmup 30m or longer for a release gate",
+                self.warmup, FILL_WARMUP
+            )
+        })
     }
 
     /// The checks on the drained checkpoints the flatness verdict rests on.
@@ -511,6 +531,23 @@ mod tests {
         // checkpoints in four hours, the first two of them inside the 30 minute warm-up.
         assert_eq!(plan.scheduled_steady_checkpoints(), 19);
         assert_eq!(plan.scheduled_checkpoints(), 21);
+    }
+
+    #[test]
+    fn a_warmup_shorter_than_the_fill_warns_and_the_default_does_not() {
+        assert_eq!(SoakPlan::default().warmup_warning(), None);
+        let at_the_fill = SoakPlan {
+            warmup: FILL_WARMUP,
+            ..SoakPlan::default()
+        };
+        assert_eq!(at_the_fill.warmup_warning(), None);
+        let short = SoakPlan {
+            warmup: Duration::from_secs(6 * 60),
+            ..SoakPlan::default()
+        };
+        let warning = short.warmup_warning().expect("a warning");
+        assert!(warning.contains("360s warm-up"), "{warning}");
+        assert!(warning.contains("--soak-warmup 30m"), "{warning}");
     }
 
     #[test]

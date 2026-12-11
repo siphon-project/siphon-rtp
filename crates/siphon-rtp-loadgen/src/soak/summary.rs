@@ -40,6 +40,8 @@ pub struct PlanSummary {
     pub seed: u64,
     /// Whether the AMR codecs were built in.
     pub amr_built: bool,
+    /// Set when the warm-up is too short for the engine's tables to finish filling.
+    pub warmup_warning: Option<String>,
 }
 
 /// One shape's totals.
@@ -71,12 +73,18 @@ pub struct SoakReport {
     pub resident_fit: Option<LinearFit>,
     /// Steady-state samples under load the two fits above used.
     pub steady_samples: usize,
-    /// The line through the post-warm-up drained checkpoints: what the flatness verdict is read from.
+    /// The line through every post-warm-up drained checkpoint.
     pub checkpoint_fit: Option<LinearFit>,
-    /// The one-sided 95% upper bound of the checkpoint slope, in bytes per minute.
-    pub allocated_slope_upper_bound: Option<f64>,
-    /// Post-warm-up drained checkpoints the verdict used.
+    /// Post-warm-up drained checkpoints.
     pub checkpoint_samples: usize,
+    /// The line through the later half of those checkpoints, the second look for tables that filled
+    /// up and stopped.
+    pub settled_checkpoint_fit: Option<LinearFit>,
+    /// The lower of the two lines' one-sided 95% upper bounds, in bytes per minute: what the flatness
+    /// verdict is read from.
+    pub allocated_slope_upper_bound: Option<f64>,
+    /// Checkpoints in the later half.
+    pub settled_checkpoint_samples: usize,
     /// Why each checkpoint that could not drain failed.
     pub checkpoint_failures: Vec<String>,
     /// Totals across every call the soak made, the canary round included.
@@ -143,6 +151,9 @@ impl SoakReport {
             clock(self.plan.hold_seconds),
             self.plan.shapes.join(", "),
         );
+        if let Some(warning) = &self.plan.warmup_warning {
+            let _ = writeln!(text, "warning: {warning}");
+        }
         let _ = writeln!(text, "\ncriteria:");
         for criterion in &self.criteria {
             let _ = writeln!(
@@ -223,15 +234,23 @@ impl SoakReport {
         if let Some(fit) = &self.checkpoint_fit {
             let _ = writeln!(
                 text,
-                "  allocated slope {:+.1} B/min (standard error {:.1}, 95% upper bound {}) over {} \
-                 drained checkpoints (the verdict)",
-                fit.slope,
-                fit.slope_standard_error,
-                self.allocated_slope_upper_bound
-                    .map_or_else(|| "n/a".to_owned(), |bound| format!("{bound:+.1}")),
-                self.checkpoint_samples
+                "  allocated slope {:+.1} B/min (standard error {:.1}) over {} drained checkpoints",
+                fit.slope, fit.slope_standard_error, self.checkpoint_samples
             );
         }
+        if let Some(fit) = &self.settled_checkpoint_fit {
+            let _ = writeln!(
+                text,
+                "  allocated slope {:+.1} B/min (standard error {:.1}) over the later {} of them",
+                fit.slope, fit.slope_standard_error, self.settled_checkpoint_samples
+            );
+        }
+        let _ = writeln!(
+            text,
+            "  allocated slope 95% upper bound {}, the lower of the two (the verdict)",
+            self.allocated_slope_upper_bound
+                .map_or_else(|| "n/a".to_owned(), |bound| format!("{bound:+.1} B/min"))
+        );
         if let Some(fit) = &self.allocated_fit {
             let _ = writeln!(
                 text,
@@ -290,6 +309,7 @@ mod tests {
                 max_loss_ratio: 0.01,
                 seed: 1,
                 amr_built: false,
+                warmup_warning: None,
             },
             elapsed_seconds: 14_460.0,
             criteria: vec![
@@ -315,13 +335,20 @@ mod tests {
             resident_fit: None,
             steady_samples: 43,
             checkpoint_fit: Some(LinearFit {
+                slope: 900.0,
+                intercept: 1.0,
+                slope_standard_error: 150.0,
+                points: 21,
+            }),
+            checkpoint_samples: 21,
+            settled_checkpoint_fit: Some(LinearFit {
                 slope: 4.5,
                 intercept: 1.0,
                 slope_standard_error: 2.0,
-                points: 21,
+                points: 11,
             }),
             allocated_slope_upper_bound: Some(8.0),
-            checkpoint_samples: 21,
+            settled_checkpoint_samples: 11,
             checkpoint_failures: Vec::new(),
             totals: Totals {
                 calls_set_up: 10,
@@ -405,11 +432,35 @@ mod tests {
     }
 
     #[test]
+    fn a_warmup_warning_is_printed_under_the_header() {
+        let mut with_warning = report(true);
+        with_warning.plan.warmup_warning = Some("the 360s warm-up is short".into());
+        let text = with_warning.to_text();
+        assert!(
+            text.contains("shapes: relay, conference\nwarning: the 360s warm-up is short\n"),
+            "{text}"
+        );
+        assert!(!report(true).to_text().contains("warning:"));
+    }
+
+    #[test]
     fn the_summary_shows_the_slope_and_the_memory_endpoints() {
         let text = report(true).to_text();
         assert!(
             text.contains(
-                "allocated slope +4.5 B/min (standard error 2.0, 95% upper bound +8.0) over 21 drained checkpoints (the verdict)"
+                "allocated slope +900.0 B/min (standard error 150.0) over 21 drained checkpoints"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "allocated slope +4.5 B/min (standard error 2.0) over the later 11 of them"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "allocated slope 95% upper bound +8.0 B/min, the lower of the two (the verdict)"
             ),
             "{text}"
         );
@@ -432,8 +483,10 @@ mod tests {
             "criteria",
             "allocated_fit",
             "checkpoint_fit",
-            "allocated_slope_upper_bound",
             "checkpoint_samples",
+            "settled_checkpoint_fit",
+            "allocated_slope_upper_bound",
+            "settled_checkpoint_samples",
             "checkpoint_failures",
             "totals",
             "canary",
