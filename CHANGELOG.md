@@ -7,12 +7,25 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.4.1] — 2026-12-11
+
+rustls moves to 0.23.48, staying on the ring crypto provider, and the soak harness stops reading the engine's hash-table fill as a leak. The control protocol is unchanged.
+
 ### Changed
 
 - **rustls 0.23.48.** 0.23.47 and later deprecate rustls's ring crypto provider because ring has no
   post-quantum key exchange; every provider that has one is built on aws-lc-rs, a C library, so the
   engine stays on ring and allows the deprecation where it installs the provider. TLS key exchange
   (`turns:` and `wss://`) remains X25519, P-256 and P-384. Dependabot no longer holds rustls back.
+
+### Fixed
+
+- **The soak no longer reads hash-table fill as a leak.** The engine's per-call maps grow to their
+  peak occupancy and stay there, so `allocated` at the drained checkpoints climbs and levels off,
+  and a line through the whole window kept a slope from that fill for hours. The flatness criterion
+  now also passes when the 95% upper bound through the later half of the checkpoints is under the
+  bar; a steady leak still fails both. The report shows both lines, and a warm-up under 30 minutes
+  prints a warning.
 
 ## [1.4.0] — 2026-12-10
 

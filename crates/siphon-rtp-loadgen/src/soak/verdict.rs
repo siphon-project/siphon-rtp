@@ -11,6 +11,16 @@
 //! reading carries no in-flight state, and the verdict is the one-sided 95% upper bound of the slope,
 //! not the point estimate.
 //!
+//! A run that fails that bound over the whole window gets a second look at the later half of the
+//! post-warm-up checkpoints (never fewer than [`Thresholds::min_checkpoints`]). The engine's
+//! per-call hash maps never shrink, and a shard grows each time its own occupancy reaches a new
+//! peak; with fresh keys on every call those peaks creep up and then saturate, so `allocated` at
+//! the checkpoints climbs steeply at first and levels off. A straight line through the whole window
+//! reads that bounded fill as a leak whenever the warm-up is short. A real leak grows as fast in the
+//! later half as over the whole window, so it fails both. The second look costs power, not safety
+//! against a clear leak: half the points widen the bound, and taking the better of two 95% bounds
+//! lets a leak sitting right at the bar through at most twice as often as one bound would.
+//!
 //! The criteria fail closed. Too few samples to fit, no stream measured for loss, a shape that never
 //! ran: each is a FAIL rather than a vacuous PASS, because a soak that checked nothing must not read
 //! as a soak that found nothing.
@@ -149,12 +159,18 @@ pub struct Evaluation {
     pub resident_fit: Option<LinearFit>,
     /// Steady-state samples under load the two fits above used.
     pub steady_samples: usize,
-    /// The line through the post-warm-up drained checkpoints: what the flatness verdict is read from.
+    /// The line through every post-warm-up drained checkpoint.
     pub checkpoint_fit: Option<LinearFit>,
-    /// The one-sided 95% upper bound of that slope, in bytes per minute.
-    pub allocated_slope_upper_bound: Option<f64>,
-    /// Post-warm-up drained checkpoints the verdict used.
+    /// Post-warm-up drained checkpoints.
     pub checkpoint_samples: usize,
+    /// The line through the later half of those checkpoints, the second look for tables that filled
+    /// up and stopped.
+    pub settled_checkpoint_fit: Option<LinearFit>,
+    /// The lower of the two lines' one-sided 95% upper bounds, in bytes per minute: what the flatness
+    /// verdict is read from.
+    pub allocated_slope_upper_bound: Option<f64>,
+    /// Checkpoints in the later half.
+    pub settled_checkpoint_samples: usize,
 }
 
 impl Evaluation {
@@ -184,6 +200,23 @@ fn steady_points(
         .collect()
 }
 
+/// The later half of the post-warm-up checkpoints, in time order, never fewer than `minimum` (nor
+/// more than there are).
+fn settled_points(points: &[(f64, f64)], minimum: usize) -> Vec<(f64, f64)> {
+    let mut ordered = points.to_vec();
+    ordered.sort_by(|left, right| left.0.total_cmp(&right.0));
+    let keep = points.len().div_ceil(2).max(minimum).min(points.len());
+    ordered.split_off(points.len() - keep)
+}
+
+/// The lower of two optional bounds; either alone when the other is missing.
+fn lower_bound(whole: Option<f64>, settled: Option<f64>) -> Option<f64> {
+    match (whole, settled) {
+        (Some(whole), Some(settled)) => Some(whole.min(settled)),
+        (whole, settled) => whole.or(settled),
+    }
+}
+
 /// Judge a run.
 #[must_use]
 pub fn evaluate(evidence: &Evidence<'_>, thresholds: &Thresholds) -> Evaluation {
@@ -199,13 +232,25 @@ pub fn evaluate(evidence: &Evidence<'_>, thresholds: &Thresholds) -> Evaluation 
     });
     let allocated_fit = LinearFit::through(&allocated_points);
     let resident_fit = LinearFit::through(&resident_points);
+    let settled_points = settled_points(&checkpoint_points, thresholds.min_checkpoints.max(3));
     let checkpoint_fit = LinearFit::through(&checkpoint_points);
-    let allocated_slope_upper_bound = checkpoint_fit.and_then(|fit| fit.slope_upper_bound_95());
+    let settled_checkpoint_fit = LinearFit::through(&settled_points);
+    let allocated_slope_upper_bound = lower_bound(
+        checkpoint_fit.and_then(|fit| fit.slope_upper_bound_95()),
+        settled_checkpoint_fit.and_then(|fit| fit.slope_upper_bound_95()),
+    );
 
     let criteria = vec![
         registries_drained(evidence),
         checkpoints_drained(evidence),
-        allocated_flat(checkpoint_fit.as_ref(), checkpoint_points.len(), thresholds),
+        allocated_flat(
+            Fits {
+                whole: checkpoint_fit.as_ref(),
+                settled: settled_checkpoint_fit.as_ref(),
+            },
+            checkpoint_points.len(),
+            thresholds,
+        ),
         no_failed_calls(&evidence.totals),
         no_failed_frames(&evidence.totals),
         no_engine_refusals(&evidence.totals),
@@ -221,8 +266,10 @@ pub fn evaluate(evidence: &Evidence<'_>, thresholds: &Thresholds) -> Evaluation 
         resident_fit,
         steady_samples: allocated_points.len(),
         checkpoint_fit,
-        allocated_slope_upper_bound,
         checkpoint_samples: checkpoint_points.len(),
+        settled_checkpoint_fit,
+        allocated_slope_upper_bound,
+        settled_checkpoint_samples: settled_points.len(),
     }
 }
 
@@ -266,15 +313,31 @@ fn registries_drained(evidence: &Evidence<'_>) -> Criterion {
     )
 }
 
-fn allocated_flat(
-    fit: Option<&LinearFit>,
-    checkpoints: usize,
-    thresholds: &Thresholds,
-) -> Criterion {
+/// The two checkpoint lines the flatness criterion judges.
+struct Fits<'a> {
+    /// Through every post-warm-up checkpoint.
+    whole: Option<&'a LinearFit>,
+    /// Through the later half.
+    settled: Option<&'a LinearFit>,
+}
+
+/// One line's reading: slope, standard error and 95% upper bound, or why there is none.
+fn describe(fit: Option<&LinearFit>) -> String {
+    match fit.and_then(|fit| Some((fit, fit.slope_upper_bound_95()?))) {
+        Some((fit, bound)) => format!(
+            "slope {:+.1} B/min (standard error {:.1}, 95% upper bound {bound:+.1})",
+            fit.slope, fit.slope_standard_error
+        ),
+        None => "no line".to_owned(),
+    }
+}
+
+fn allocated_flat(fits: Fits<'_>, checkpoints: usize, thresholds: &Thresholds) -> Criterion {
     const NAME: &str = "allocated flat at steady state";
     let requirement = format!(
         "one-sided 95% upper bound of the slope of jemalloc allocated at drained checkpoints <= {:.0} \
-         B/min, over >= {} checkpoints after the warm-up",
+         B/min, through every checkpoint after the warm-up or through the later half of them, over \
+         >= {} checkpoints",
         thresholds.max_slope_bytes_per_minute, thresholds.min_checkpoints
     );
     // Three points is the least that leaves a degree of freedom for the error bar.
@@ -286,7 +349,11 @@ fn allocated_flat(
             requirement,
         );
     }
-    let Some((fit, bound)) = fit.and_then(|fit| Some((fit, fit.slope_upper_bound_95()?))) else {
+    let bound = lower_bound(
+        fits.whole.and_then(LinearFit::slope_upper_bound_95),
+        fits.settled.and_then(LinearFit::slope_upper_bound_95),
+    );
+    let Some(bound) = bound else {
         return Criterion::new(
             NAME,
             false,
@@ -294,13 +361,14 @@ fn allocated_flat(
             requirement,
         );
     };
+    let settled_points = fits.settled.map_or(0, |fit| fit.points);
     Criterion::new(
         NAME,
         bound <= thresholds.max_slope_bytes_per_minute,
         format!(
-            "slope {:+.1} B/min (standard error {:.1}, 95% upper bound {:+.1}) over {} drained \
-             checkpoints",
-            fit.slope, fit.slope_standard_error, bound, fit.points
+            "{} over {checkpoints} drained checkpoints; {} over the later {settled_points} of them",
+            describe(fits.whole),
+            describe(fits.settled)
         ),
         requirement,
     )
@@ -1051,6 +1119,134 @@ mod tests {
             .expect("criterion")
             .observed;
         assert!(observed.contains("3 calls still live"), "{observed}");
+    }
+
+    /// Checkpoints every 5 minutes from minute 0: tables that fill up and stop, `allocated` = 50 MB +
+    /// `step` * (1 - e^(-minute / 5)), plus a steady `per_minute` on top. The shape a DashMap shard
+    /// ratchet gives: a shard grows when its own occupancy hits a new peak, and those peaks saturate.
+    fn saturating_series(step: f64, per_minute: f64, checkpoints: usize) -> Vec<Sample> {
+        (0..checkpoints)
+            .map(|index| {
+                let minute = index as f64 * 5.0;
+                let filled = step * (1.0 - (-minute / 5.0).exp());
+                sample(minute, (50_000_000.0 + filled + per_minute * minute) as u64)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tables_that_fill_up_and_stop_pass_where_a_whole_window_line_would_fail() {
+        let samples = saturating_series(1_500_000.0, 0.0, 14);
+        let shapes = one_shape();
+        let evaluation = evaluate(
+            &evidence(&samples, &shapes, healthy_totals()),
+            &Thresholds::default(),
+        );
+        let whole = evaluation.checkpoint_fit.expect("whole-window fit");
+        let whole_bound = whole.slope_upper_bound_95().expect("bound");
+        assert!(
+            whole_bound > Thresholds::default().max_slope_bytes_per_minute,
+            "the series must fail a whole-window line for this to prove anything: {whole_bound}"
+        );
+        assert!(evaluation.passed(), "failed: {:?}", failing(&evaluation));
+        assert_eq!(evaluation.checkpoint_samples, 12);
+        assert_eq!(evaluation.settled_checkpoint_samples, 6);
+    }
+
+    #[test]
+    fn a_steady_leak_under_tables_that_fill_up_still_fails() {
+        let samples = saturating_series(1_500_000.0, 2048.0, 14);
+        let shapes = one_shape();
+        let evaluation = evaluate(
+            &evidence(&samples, &shapes, healthy_totals()),
+            &Thresholds::default(),
+        );
+        assert_eq!(failing(&evaluation), vec!["allocated flat at steady state"]);
+        let settled = evaluation.settled_checkpoint_fit.expect("settled fit");
+        assert!(
+            (settled.slope - 2048.0).abs() < 300.0,
+            "the later half reads the leak, not the fill: {}",
+            settled.slope
+        );
+    }
+
+    #[test]
+    fn the_settled_window_is_never_shorter_than_the_minimum() {
+        // Minutes 10 to 30 after the warm-up: five checkpoints, half would be three, the floor is four.
+        let samples = checkpoint_series(0.0, &[0.0; 7]);
+        let shapes = one_shape();
+        let evaluation = evaluate(
+            &evidence(&samples, &shapes, healthy_totals()),
+            &Thresholds::default(),
+        );
+        assert_eq!(evaluation.checkpoint_samples, 5);
+        assert_eq!(evaluation.settled_checkpoint_samples, 4);
+        assert!(evaluation.passed(), "failed: {:?}", failing(&evaluation));
+    }
+
+    #[test]
+    fn the_settled_window_is_the_latest_checkpoints_whatever_order_they_arrive_in() {
+        let mut samples = saturating_series(1_500_000.0, 0.0, 14);
+        samples.reverse();
+        let shapes = one_shape();
+        let evaluation = evaluate(
+            &evidence(&samples, &shapes, healthy_totals()),
+            &Thresholds::default(),
+        );
+        assert!(evaluation.passed(), "failed: {:?}", failing(&evaluation));
+    }
+
+    #[test]
+    fn the_verdict_bound_is_the_lower_of_the_two_and_survives_a_missing_one() {
+        assert_eq!(lower_bound(Some(900.0), Some(300.0)), Some(300.0));
+        assert_eq!(lower_bound(Some(200.0), Some(300.0)), Some(200.0));
+        assert_eq!(lower_bound(None, Some(300.0)), Some(300.0));
+        assert_eq!(lower_bound(Some(900.0), None), Some(900.0));
+        assert_eq!(lower_bound(None, None), None);
+    }
+
+    #[test]
+    fn a_run_the_whole_window_clears_passes_even_when_the_later_half_alone_would_not() {
+        // The healthy fixture: ten checkpoints with a 40 KB wobble. Five points cannot bound the
+        // slope under the bar; ten can, and the whole-window line is still a valid verdict.
+        let samples = healthy_samples();
+        let shapes = one_shape();
+        let evaluation = evaluate(
+            &evidence(&samples, &shapes, healthy_totals()),
+            &Thresholds::default(),
+        );
+        let settled_bound = evaluation
+            .settled_checkpoint_fit
+            .and_then(|fit| fit.slope_upper_bound_95())
+            .expect("settled bound");
+        assert!(
+            settled_bound > Thresholds::default().max_slope_bytes_per_minute,
+            "the later half must fail alone for this to prove anything: {settled_bound}"
+        );
+        assert!(evaluation.passed(), "failed: {:?}", failing(&evaluation));
+    }
+
+    #[test]
+    fn the_flatness_observation_names_both_windows() {
+        let criterion = flatness(
+            &saturating_series(1_500_000.0, 0.0, 14),
+            &Thresholds::default(),
+        );
+        assert!(
+            criterion.observed.contains("over 12 drained checkpoints"),
+            "{}",
+            criterion.observed
+        );
+        assert!(
+            criterion.observed.contains("over the later 6 of them"),
+            "{}",
+            criterion.observed
+        );
+        assert!(
+            criterion.requirement.contains("later half"),
+            "{}",
+            criterion.requirement
+        );
     }
 
     #[test]

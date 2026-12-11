@@ -266,6 +266,9 @@ fn run_soak(arguments: &Arguments) -> ExitCode {
         plan.sample_interval,
         plan.drain_interval
     );
+    if let Some(warning) = plan.warmup_warning() {
+        eprintln!("warning: {warning}");
+    }
     let report = match soak::run_soak(&plan, Some(Arc::new(print_progress))) {
         Ok(report) => report,
         Err(error) => {
