@@ -7,6 +7,10 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.4.1] — 2026-12-11
+
+rustls moves to 0.23.48, staying on the ring crypto provider, and the soak harness stops reading the engine's hash-table fill as a leak. The control protocol is unchanged.
+
 ### Changed
 
 - **rustls 0.23.48.** 0.23.47 and later deprecate rustls's ring crypto provider because ring has no
