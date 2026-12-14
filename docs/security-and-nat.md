@@ -966,6 +966,10 @@ datapath's Forward-path layer-2 gate.
   `follow_association_ice`. Under `--ice-full` the sweep reports a selection only when it changes, and
   a re-answer with the same credentials keeps the running agent and its pair (RFC 8445 §9), so an actor
   built after the selection is seeded with it, read back from the datapath where the agent adopted it.
+  The actor reads it when it takes the seed (`MediaControl::IceSeed`), not when the seed is sent: the
+  sweep adopts a selection before it reports it, so a newer pair selected in between (an ICE restart
+  nominating, §9) is either what the seed reads or reported after it, and the seed can never put the
+  actor back on the older pair.
   One helper does both, `Engine::follow_actor_ice` (`install/lite_ice.rs`), for every actor that takes
   over an ICE leg: the answer's `*Media` install, a crypto bridge held in the actor, and a plain relay
   promoted into it (`promote_passthrough`, `promote_to_processing`), whose actor is built from the

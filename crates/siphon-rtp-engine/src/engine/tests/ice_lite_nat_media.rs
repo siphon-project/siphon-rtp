@@ -720,3 +720,86 @@ async fn a_media_actor_rebuilt_by_a_reanswer_keeps_the_full_agents_selected_pair
     assert_heard_both_ways(&mut rig, "after the re-answer").await;
     assert_stranger_dropped(&mut rig, answered.remote_rtp, false).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_selection_that_lands_while_a_rebuilt_actor_is_seeded_is_the_one_kept() {
+    // A re-answer rebuilds the actor and seeds it with the full agent's pair, while the agent selects
+    // another (an ICE restart nominating its new pair, RFC 8445 §9) and the sweep reports it. That
+    // report is made once; the seed must not land on top of it and put the actor back on the old pair.
+    use siphon_rtp_datapath::Datapath as _;
+    let engine = Engine::new(UdpLoopbackDatapath::new()).with_full_ice();
+    tokio::spawn(crate::srtp_bridge::run_redirect_dispatcher(
+        engine.datapath().rx(),
+        engine.bridge(),
+        engine.media(),
+        engine.ws(),
+        engine.conference(),
+        None,
+    ));
+    let (_old_a, old_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+    let (new_a, new_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 5)).await;
+    let (phone_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+    let signalled: SocketAddr = SIGNALLED.parse().expect("signalled");
+    let call_id = "full-ice-seed-race";
+    let offer_sdp = natted(
+        &sdp_for(signalled, true),
+        A_UFRAG,
+        A_PWD,
+        signalled,
+        old_addr,
+    );
+    let offered = offer_from_a(&engine, call_id, offer_sdp.clone(), Default::default()).await;
+    let answered = answer_from_b(&engine, call_id, sdp_for(addr_b, true), decoding()).await;
+    let near_rtp = engine
+        .calls
+        .get(call_id)
+        .map(|call| call.near.rtp.id)
+        .expect("call");
+    // The pair the agent selected first, as the sweep adopts it.
+    engine.datapath().adopt_source(near_rtp, old_addr);
+    engine.media().ice_selected(near_rtp, old_addr);
+
+    // Between the seed being decided and delivered, the agent selects the new pair and the sweep
+    // adopts it and reports it to the actor, as `drive_ice_agents` does.
+    let datapath = engine.datapath().clone();
+    let media = engine.media();
+    let hook: Arc<dyn Fn(EndpointId) + Send + Sync> = Arc::new(move |endpoint| {
+        if endpoint == near_rtp {
+            datapath.adopt_source(near_rtp, new_addr);
+            media.ice_selected(near_rtp, new_addr);
+        }
+    });
+    super::super::install::lite_ice::ICE_SEED_HOOK
+        .scope(hook, async {
+            let result = reoffer_from(
+                &engine,
+                call_id,
+                "a",
+                offer_sdp.replace("o=- 1 1", "o=- 1 2"),
+                Default::default(),
+            )
+            .await;
+            assert!(
+                matches!(result, CmdResult::Ok { .. }),
+                "re-offer: {result:?}"
+            );
+            answer_from_b(&engine, call_id, sdp_for(addr_b, true), decoding()).await;
+        })
+        .await;
+    assert_eq!(
+        engine.datapath().ice_validated_source(near_rtp),
+        Some(new_addr)
+    );
+
+    let mut rig = Rig {
+        engine,
+        call_id,
+        a: Phone::new(Arc::new(new_a), answered.remote_rtp, None, 0x0A0A_0A0A),
+        b: Phone::new(Arc::new(phone_b), offered.remote_rtp, None, 0x0B0B_0B0B),
+        original: PipelineKind::Media,
+        held: PipelineKind::Media,
+        reoffer: None,
+    };
+    assert_eq!(rig.kind(), PipelineKind::Media);
+    assert_heard_both_ways(&mut rig, "on the newer pair").await;
+}

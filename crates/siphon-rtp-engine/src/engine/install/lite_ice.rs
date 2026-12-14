@@ -17,6 +17,13 @@ use crate::media_pipeline::{MediaCall, MediaControl};
 use super::super::Engine;
 use super::AnswerWiring;
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Test hook: runs in `follow_actor_ice` after a full agent's seed is decided and before it is
+    /// delivered, so a test can land a newer selection in between. Scoped to the test's own task.
+    pub(in crate::engine) static ICE_SEED_HOOK: std::sync::Arc<dyn Fn(EndpointId) + Send + Sync>;
+}
+
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Whether connectivity checks run on a leg toward a peer that is (`peer_is_lite`) or is not a lite
     /// agent. Between a lite engine (no `--ice-full`) and a lite peer none do: neither side initiates
@@ -70,7 +77,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// Point a media actor registered for `call_id` at the pair ICE selected on each of `endpoints`
     /// that carries ICE (RFC 8445 §12.1.1), and keep it there:
-    /// - a full agent's selection is read back from the datapath, where the agent adopted it. The sweep
+    /// - a full agent's selection is read back from the datapath, where the agent adopted it, by the
+    ///   actor itself when it takes the seed ([`MediaControl::IceSeed`]), so a newer one cannot be
+    ///   overtaken by it. The sweep
     ///   reports a selection only when it changes, and a re-answer with the same credentials keeps the
     ///   running agent and its pair (§9), so an actor built after it would otherwise never hear of it;
     ///   a later selection still arrives through the sweep;
@@ -89,10 +98,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 continue;
             }
             if self.ice_agents.is_some() {
-                if let Some(remote) = self.datapath.ice_validated_source(endpoint) {
-                    self.media
-                        .control(call_id, MediaControl::IceSelected { endpoint, remote });
-                }
+                // The actor reads the pair when it takes the seed, not here: a selection the sweep
+                // adopts and reports between now and then is queued ahead of the seed, and a seed
+                // carrying the pair read here would land on top of it and put the actor back on the
+                // older pair for good (the sweep reports each selection once).
+                #[cfg(test)]
+                let _ = ICE_SEED_HOOK.try_with(|hook| hook(endpoint));
+                self.media
+                    .control(call_id, MediaControl::IceSeed { endpoint });
             }
             self.follow_single_leg_ice(endpoint);
         }

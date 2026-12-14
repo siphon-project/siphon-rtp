@@ -28,7 +28,7 @@ use super::negotiate::{
 use super::{boxed_error_result, Engine, Leg, PipelineKind};
 
 mod dtls;
-mod lite_ice;
+pub(super) mod lite_ice;
 
 /// Which of a bridged call's two parties are secure, and the key pair that keys each: the engine's
 /// own key toward that party (what it advertised in the SDP that party received) and that party's
