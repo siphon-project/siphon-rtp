@@ -28,7 +28,8 @@ use crate::media_pipeline::{HeldBack, HeldEgress, HeldResume, HeldTaps, MediaCal
 use crate::srtp_bridge::hold::{CarriedFlow, FinishedFlow, SharedBridgePlan};
 use crate::srtp_bridge::{BridgeFlowPlan, BridgeLeg};
 
-use super::super::{Engine, Leg, PipelineKind};
+use super::super::{Engine, Leg, Party, PipelineKind};
+use super::party_keying::{PartyKeying, Presented};
 use super::secure_hold::{HeldDirections, SdesRtcp, SecureHold};
 
 /// What an actor stopped for a re-offer's answer leaves its replacement.
@@ -282,7 +283,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         near: Leg,
         far: Leg,
     ) -> Result<(), String> {
-        let secure_is_near = hold.original.dtls_party_is_near();
+        let secure_is_near = hold.original.sole_dtls_party()? == Party::Near;
         let (secure, plain) = if secure_is_near {
             (near, far)
         } else {
@@ -359,17 +360,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         call_id: &str,
         original: PipelineKind,
     ) -> Result<Option<Arc<Mutex<SecureLeg>>>, String> {
-        if !matches!(
-            original,
-            PipelineKind::DtlsOffererTranscrypt | PipelineKind::DtlsTranscrypt
-        ) {
+        // The party across the association, when the engine keys it by SDES.
+        let Some(sdes_party) = original
+            .party_keying()
+            .and_then(PartyKeying::sdes_peer_of_dtls)
+        else {
             return Ok(None);
-        }
+        };
         let (near_leg, far_leg) = self.media.secure_legs(call_id);
-        let leg = if original.dtls_party_is_near() {
-            far_leg
-        } else {
-            near_leg
+        let leg = match sdes_party {
+            Party::Near => near_leg,
+            Party::Far => far_leg,
         };
         leg.map(Some)
             .ok_or_else(|| "the held call's actor holds no SDES leg to give back".to_string())
@@ -377,55 +378,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     // ---- A re-offer while held -----------------------------------------------------------------
 
-    /// Whether the answer presents a DTLS certificate other than the one the call's secure party is
-    /// on, for a call whose own kind carries DTLS in the decoding actor (no bridge hold behind it).
-    fn dtls_peer_rekeyed(
-        &self,
-        call_id: &str,
-        fingerprints: (
-            Option<&crate::sdp::Fingerprint>,
-            Option<&crate::sdp::Fingerprint>,
-        ),
-    ) -> bool {
+    /// Whether the answer presents a DTLS certificate other than the one a DTLS party of the call is
+    /// on, for a call whose own kind carries DTLS (no bridge hold behind it). Each DTLS party is
+    /// judged against the fingerprint its own peer presents.
+    fn dtls_peer_rekeyed(&self, call_id: &str, fingerprints: Presented<'_>) -> bool {
         let Some((pipeline, near, far)) = self
             .owned_call_internal(call_id, |call| Some((call.pipeline, call.near, call.far?)))
             .flatten()
         else {
             return false;
         };
-        let (secure, changed) = match pipeline {
-            PipelineKind::Dtls
-            | PipelineKind::DtlsMedia
-            | PipelineKind::DtlsTranscrypt
-            | PipelineKind::DtlsTranscryptMedia => (far.rtp.id, fingerprints.0),
-            PipelineKind::DtlsOfferer
-            | PipelineKind::DtlsOffererMedia
-            | PipelineKind::DtlsOffererTranscrypt
-            | PipelineKind::DtlsOffererTranscryptMedia => (near.rtp.id, fingerprints.1),
-            // Two associations: either party presenting a new certificate is a re-handshake.
-            PipelineKind::DtlsBothMedia | PipelineKind::DtlsBoth => {
-                return [(far.rtp.id, fingerprints.0), (near.rtp.id, fingerprints.1)]
-                    .into_iter()
-                    .any(|(secure, changed)| self.fingerprint_changed(secure, changed));
-            }
-            _ => return false,
-        };
-        self.fingerprint_changed(secure, changed)
-    }
-
-    /// Whether `presented` is a certificate other than the one the association on `secure` runs
-    /// under (RFC 8842 §3.1: a new fingerprint is a new association).
-    fn fingerprint_changed(
-        &self,
-        secure: siphon_rtp_datapath::EndpointId,
-        presented: Option<&crate::sdp::Fingerprint>,
-    ) -> bool {
-        presented.is_some_and(|fingerprint| {
-            self.dtls_bridge().fingerprint_differs(
-                secure,
-                &fingerprint.hash_function,
-                &fingerprint.bytes,
-            )
+        pipeline.party_keying().is_some_and(|keying| {
+            self.dtls_rekeyed(keying, (near.rtp.id, far.rtp.id), fingerprints)
         })
     }
 
@@ -438,10 +402,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         call_id: &str,
         resolved: PipelineKind,
-        fingerprints: (
-            Option<&crate::sdp::Fingerprint>,
-            Option<&crate::sdp::Fingerprint>,
-        ),
+        fingerprints: Presented<'_>,
     ) -> HeldAnswer {
         let Some((hold, near, far)) = self
             .owned_call_internal(call_id, |call| {
@@ -457,19 +418,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
             return HeldAnswer::Unheld(resolved);
         };
-        let (secure, changed) = match hold.original {
-            PipelineKind::Dtls | PipelineKind::DtlsTranscrypt => (far.rtp.id, fingerprints.0),
-            PipelineKind::DtlsOfferer | PipelineKind::DtlsOffererTranscrypt => {
-                (near.rtp.id, fingerprints.1)
-            }
-            _ => (far.rtp.id, None),
-        };
-        let rekeyed = changed.is_some_and(|fingerprint| {
-            self.dtls_bridge().fingerprint_differs(
-                secure,
-                &fingerprint.hash_function,
-                &fingerprint.bytes,
-            )
+        // Only a held bridge's own associations are judged here: a re-offer that already moved the
+        // hold onto a decoding kind has no bridge association left to differ from.
+        let held_keying = hold
+            .original
+            .is_crypto_bridge()
+            .then(|| hold.original.party_keying())
+            .flatten();
+        let rekeyed = held_keying.is_some_and(|keying| {
+            self.dtls_rekeyed(keying, (near.rtp.id, far.rtp.id), fingerprints)
         });
         if rekeyed && self.has_split_verb(call_id) {
             // A split's isolation is lifted by its detach and by nothing else. Releasing the hold
@@ -479,10 +436,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return HeldAnswer::SplitRefusesRekey(resolved);
         }
         if rekeyed
-            && matches!(
-                hold.original,
-                PipelineKind::DtlsOffererTranscrypt | PipelineKind::DtlsTranscrypt
-            )
+            && held_keying.is_some_and(|keying| keying.sdes_peer_of_dtls().is_some())
             && resolved.is_transcode()
         {
             return HeldAnswer::SwitchRefused(resolved);
@@ -751,7 +705,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }
             }
             _ => {
-                let secure_is_near = hold.original.dtls_party_is_near();
+                let dtls_party = hold.original.sole_dtls_party()?;
+                let secure_is_near = dtls_party == Party::Near;
                 let secure = if secure_is_near {
                     inputs.near
                 } else {
@@ -762,10 +717,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     .retained(secure.rtp.id)
                     .ok_or_else(|| "the DTLS leg is no longer retained".to_string())?;
                 // A transcrypted call's SDES leg is the carried one: the very object, not a rebuild.
-                let sdes = match hold.original {
-                    PipelineKind::DtlsOffererTranscrypt => Some(carry.far_leg.clone()),
-                    PipelineKind::DtlsTranscrypt => Some(carry.near_leg.clone()),
-                    _ => None,
+                let sdes = match hold
+                    .original
+                    .party_keying()
+                    .and_then(PartyKeying::sdes_peer_of_dtls)
+                {
+                    Some(Party::Far) => Some(carry.far_leg.clone()),
+                    Some(Party::Near) => Some(carry.near_leg.clone()),
+                    None => None,
                 }
                 .map(|carried| {
                     carried.ok_or_else(|| "the old actor reported no SDES leg".to_string())
@@ -796,11 +755,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }
                 self.media
                     .register(call, self.datapath.clone(), self.event_sink(inputs.owner));
-                let attach = if secure_is_near {
-                    MediaControl::AttachCallerSecureLeg { leg }
-                } else {
-                    MediaControl::AttachSecureLeg { leg }
-                };
+                let attach = dtls_party.attach_dtls_leg(leg);
                 if self
                     .media
                     .control(call_id, MediaControl::ResumeHeld(Box::new(resume)))

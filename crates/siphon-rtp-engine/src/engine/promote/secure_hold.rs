@@ -24,7 +24,7 @@ use siphon_rtp_datapath::{Datapath, EndpointId, SourceFilter};
 use siphon_rtp_srtp::leg::SecureLeg;
 
 use crate::dtls_bridge::hold::{DtlsGiveBack, DtlsHeld};
-use crate::dtls_bridge::{KeyedParty, PipelineTarget, PlainRtcp};
+use crate::dtls_bridge::{PipelineTarget, PlainRtcp};
 use crate::media_pipeline::{
     EchoProfile, HeldEgress, HeldResume, HeldTaps, MediaCall, MediaControl, RtcpRelay, SecureLegs,
     SecureSide,
@@ -35,7 +35,8 @@ use crate::srtp_bridge::BridgeFlowPlan;
 use super::super::negotiate::{
     build_transcode_pair, secure_rtcp_relays, RtcpKeying, TranscodePair,
 };
-use super::super::{Engine, Leg, PipelineKind, PromotionReason};
+use super::super::{Engine, Leg, Party, PipelineKind, PromotionReason};
+use super::party_keying::PartyKeying;
 use super::secure_release::HeldCarry;
 use crate::engine::ClientId;
 
@@ -101,10 +102,13 @@ impl PipelineKind {
         })
     }
 
-    /// Whether a DTLS bridge's DTLS-keyed party is the caller (A) rather than the callee (B). The
-    /// transcrypt kinds are the same two shapes with the plain party keyed by SDES.
-    pub(super) fn dtls_party_is_near(self) -> bool {
-        matches!(self, Self::DtlsOfferer | Self::DtlsOffererTranscrypt)
+    /// The one DTLS party of a one-association DTLS bridge (B on a `Dtls` call, A on a `DtlsOfferer`
+    /// one; the transcrypt kinds are the same two shapes with the other party keyed by SDES), read off
+    /// [`PipelineKind::party_keying`]. Refused by name for a kind that has none, or two.
+    pub(super) fn sole_dtls_party(self) -> Result<Party, String> {
+        self.party_keying()
+            .and_then(PartyKeying::sole_dtls_party)
+            .ok_or_else(|| format!("a {self:?} call has no single DTLS party to hold or release"))
     }
 }
 
@@ -465,7 +469,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let (near, far) = (inputs.near, inputs.far);
         let kind = inputs.pipeline;
         // The DTLS party is B on a `Dtls` call and A on a `DtlsOfferer` one.
-        let secure_is_near = kind.dtls_party_is_near();
+        let dtls_party = kind.sole_dtls_party()?;
+        let secure_is_near = dtls_party == Party::Near;
         let (secure, plain) = if secure_is_near {
             (near, far)
         } else {
@@ -525,11 +530,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.media
             .register(call, self.datapath.clone(), self.event_sink(inputs.owner));
 
-        let party = if secure_is_near {
-            KeyedParty::Caller
-        } else {
-            KeyedParty::Callee
-        };
+        let party = dtls_party.keyed_party();
         let held = match dtls.hold(
             secure.rtp.id,
             plain.rtp.id,
@@ -578,11 +579,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // The key follows, and lifts the gate itself.
             ungate: false,
         };
-        let attach = if secure_is_near {
-            MediaControl::AttachCallerSecureLeg { leg: leg.clone() }
-        } else {
-            MediaControl::AttachSecureLeg { leg: leg.clone() }
-        };
+        let attach = dtls_party.attach_dtls_leg(leg.clone());
         let delivered = self
             .media
             .control(call_id, MediaControl::ResumeHeld(Box::new(resume)))
