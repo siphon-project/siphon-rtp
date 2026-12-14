@@ -129,6 +129,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             PipelineKind::Srtp | PipelineKind::SrtpOfferer | PipelineKind::SrtpTranscrypt => {
                 self.release_sdes_bridge(call_id, &hold, near, far).await?;
             }
+            PipelineKind::DtlsBoth => self.release_dtls_both(call_id, (near, far)).await?,
             _ => self.release_dtls_bridge(call_id, &hold, near, far).await?,
         }
         if let Some(mut call) = self.calls.get_mut(call_id) {

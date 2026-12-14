@@ -674,6 +674,7 @@ async fn x3_survives_a_reoffer_of_a_split_plain_call() {
             profile: ProfileFlags::default(),
             answer: sdp_for(addr_b, true),
             far_addr: addr_b,
+            answer_profile: ProfileFlags::default(),
         });
         assert_x3_through_a_reoffer_while_split(rig, target_is_caller).await;
     }

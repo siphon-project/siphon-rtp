@@ -100,9 +100,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// offer refuses a DTLS caller that does not, the answer a DTLS callee), so their SRTCP rides
     /// the RTP directions and there is no companion RTCP port.
     ///
-    /// A hold carry is not applied: a carry is what a crypto bridge held in the actor leaves its
-    /// replacement, and this kind is the actor from the start. A split rides it as it rides
-    /// `DtlsMedia`, with both associations kept by the renegotiation below.
+    /// On a call held off its `DtlsBoth` bridge (a split), a re-offer's answer rebuilds this actor:
+    /// the carry the stopped one left (each stream's position and the taps) is applied before it is
+    /// registered, and each kept association re-keys it with its party's retained leg below, so both
+    /// streams continue under their own keys (RFC 3711 §3.3.1). A split on a call that was this kind
+    /// from the start carries nothing and rides it as it rides `DtlsMedia`.
     pub(super) fn install_dtls_both_media(
         &self,
         wiring: &AnswerWiring<'_>,
@@ -137,10 +139,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Both endpoints go to `Redirect`, last, once the actor and both associations own them. The
         // dispatcher checks the bridge first, so each party's datagrams reach its own leg's demux.
         let redirected = [near.rtp.id, far.rtp.id];
-        let mut call = wiring
+        let call = wiring
             .media_call(directions)
             .with_caller_secure_pending()
             .with_far_secure_pending();
+        let mut call = self.apply_hold_carry(
+            wiring.call_id,
+            call,
+            None,
+            (wiring.near.remote_rtp, Some(wiring.info.remote_rtp)),
+        );
         // A rebuilt actor on an intercepted call is tapped before it can take its first packet
         // (ETSI TS 103 221-2 §5.2).
         self.pretap_relay(wiring.call_id, &mut call);

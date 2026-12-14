@@ -8,6 +8,7 @@ use crate::text_pipeline::{TextCall, TextDirectionConfig};
 use super::negotiate::{apply_received_from, build_direction};
 use super::{Engine, PipelineKind, PromoteMode, PromotionReason};
 
+mod dtls_both_hold;
 pub(in crate::engine) mod held_parties;
 pub(in crate::engine) mod party_keying;
 pub(in crate::engine) mod secure_hold;

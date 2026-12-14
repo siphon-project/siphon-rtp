@@ -923,6 +923,7 @@ async fn a_reoffer_while_a_plain_call_is_split_keeps_the_split() {
         profile: ProfileFlags::default(),
         answer: sdp_for(addr_b, true),
         far_addr: addr_b,
+        answer_profile: ProfileFlags::default(),
     });
     assert_reoffer_while_split(rig).await;
 }
@@ -1741,6 +1742,7 @@ async fn a_plain_call_never_crosses_while_a_reoffer_is_answered() {
         profile: ProfileFlags::default(),
         answer: sdp_for(addr_b, true),
         far_addr: addr_b,
+        answer_profile: ProfileFlags::default(),
     });
     assert_no_crossing_through_reoffer(rig, false).await;
 }
@@ -1755,6 +1757,7 @@ async fn an_ended_split_on_a_plain_call_never_crosses_while_a_reoffer_is_answere
         profile: ProfileFlags::default(),
         answer: sdp_for(addr_b, true),
         far_addr: addr_b,
+        answer_profile: ProfileFlags::default(),
     });
     assert_no_crossing_through_reoffer(rig, true).await;
 }

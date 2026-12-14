@@ -43,6 +43,7 @@ use crate::srtp_bridge::ScratchPool;
 use crate::x3::X3Taps;
 
 mod both;
+pub(crate) mod both_hold;
 mod handle;
 pub(crate) mod hold;
 mod latch;

@@ -524,14 +524,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 )
             }
             PipelineKind::Seated => return refuse("the call's leg is already seated"),
-            // A seat takes one party's leg into the room and leaves the other with its association;
-            // the hand-over of a leg out of a bridge relaying between two associations is not wired.
-            PipelineKind::DtlsBoth => {
-                return refuse(
-                    "secure-dtls-both-seat-unsupported: the call runs a DTLS-SRTP association on \
-                     each leg, and a seat is not taken out of a bridge between two associations",
-                )
-            }
             _ => {}
         }
         if call.fax_passthrough {
@@ -832,6 +824,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 });
         // A URL prompt still fetching for this call would start playing into a pipeline that is gone.
         self.cancel_pending_fetches_for_call(call_id, siphon_rtp_proto::PlayEndReason::Stopped);
+        // A bridge relaying between two DTLS associations cannot hand one party's leg to the room
+        // while the other relays toward it: the call moves into the decoding actor first, both legs
+        // whole (promote/dtls_both_hold.rs), and the actor hands the seated party's leg over below
+        // as it does for `DtlsBothMedia`. The other party's association leaves with its leg.
+        if plan.pipeline == PipelineKind::DtlsBoth && !self.media.is_media_call(call_id) {
+            self.dtls_both_into_actor(call_id).await?;
+        }
 
         if self.media.is_media_call(call_id) {
             // The userspace pipeline: a transcode, a secure transcode, a DTLS media leg, or a relay

@@ -4,8 +4,9 @@
 //! associations, one per leg, each judged against its own peer's certificate (RFC 8842 §3.1) and
 //! each keying the actor for its own party (RFC 5764 §4.2).
 //!
-//! [`dtls_both_rig`] brings such a call (`PipelineKind::DtlsBothMedia`) up with two real DTLS peers on
-//! G.711, in the shape the hold and split suites drive: A a DTLS caller (the DTLS server, its
+//! [`dtls_both_rig`] brings such a call up with two real DTLS peers on G.711, as either kind
+//! ([`Twin`]: the `DtlsBoth` bridge or the `DtlsBothMedia` actor), in the shape the hold and split
+//! suites drive: A a DTLS caller (the DTLS server, its
 //! `actpass` answered active), B a DTLS callee (the client). Each peer holds its own SRTP context
 //! from its own handshake, never the engine's objects, so a hand-over that disturbed a key, a
 //! rollover counter or a replay window shows as a datagram that does not decrypt.
@@ -110,6 +111,35 @@ pub(super) struct DtlsBoth {
     pub(super) caller_ice: Option<CallerIce>,
     /// The control client's events, registered before the offer as a real client is.
     pub(super) events: flume::Receiver<Event>,
+    /// What B answers with, every time: what keeps the call on the kind it was answered as.
+    pub(super) answer_profile: ProfileFlags,
+}
+
+/// Which of the two kinds a call with DTLS on both legs runs as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Twin {
+    /// The crypto bridge between the two associations (`PipelineKind::DtlsBoth`): nothing on the
+    /// answer needs the decoded audio.
+    Bridge,
+    /// The media actor (`PipelineKind::DtlsBothMedia`): every answer asks for beep detection, which
+    /// needs the decoded audio and leaves it as it is.
+    Media,
+}
+
+impl Twin {
+    fn kind(self) -> PipelineKind {
+        match self {
+            Self::Bridge => PipelineKind::DtlsBoth,
+            Self::Media => PipelineKind::DtlsBothMedia,
+        }
+    }
+
+    fn answer_profile(self) -> ProfileFlags {
+        ProfileFlags {
+            beep_detection: self == Self::Media,
+            ..Default::default()
+        }
+    }
 }
 
 /// An ICE caller's own credentials (RFC 8445 §5.3), what it offers and signs its checks with.
@@ -192,15 +222,16 @@ async fn nominate(
 }
 
 /// Bring up a call terminated by DTLS-SRTP on both legs with no transport directive (the default for
-/// a DTLS caller), both handshakes run by real peers.
-pub(super) async fn dtls_both(call_id: &'static str) -> DtlsBoth {
-    dtls_both_with(call_id, None).await
+/// a DTLS caller), as `twin`, both handshakes run by real peers.
+pub(super) async fn dtls_both(call_id: &'static str, twin: Twin) -> DtlsBoth {
+    dtls_both_with(call_id, twin, None).await
 }
 
 /// [`dtls_both`], with A running ICE under `caller_ice` when given: A's check is answered before
 /// either handshake starts.
 pub(super) async fn dtls_both_with(
     call_id: &'static str,
+    twin: Twin,
     caller_ice: Option<CallerIce>,
 ) -> DtlsBoth {
     let engine = engine_with_dispatcher();
@@ -234,12 +265,12 @@ pub(super) async fn dtls_both_with(
         &engine,
         call_id,
         dtls_answer_sdp(addr_b, 0, "PCMU", &callee, sdp::Setup::Active),
-        Default::default(),
+        twin.answer_profile(),
     )
     .await;
     assert_eq!(
         engine.calls.get(call_id).expect("call").pipeline,
-        PipelineKind::DtlsBothMedia
+        twin.kind()
     );
     let toward_a = answered
         .fingerprint
@@ -267,7 +298,7 @@ pub(super) async fn dtls_both_with(
             call_id,
             a: Phone::new(socket_a, engine_near, Some(leg_a), 0x0A0A_0A0A),
             b: Phone::new(socket_b, offered.remote_rtp, Some(leg_b), 0x0B0B_0B0B),
-            original: PipelineKind::DtlsBothMedia,
+            original: twin.kind(),
             held: PipelineKind::DtlsBothMedia,
             reoffer: None,
         },
@@ -277,33 +308,35 @@ pub(super) async fn dtls_both_with(
         addr_b,
         caller_ice,
         events,
+        answer_profile: twin.answer_profile(),
     };
     both.rig.reoffer = Some(Reoffer {
         sdp: both.caller_sdp(&both.caller, "sendrecv"),
         profile: ProfileFlags::default(),
         answer: both.callee_sdp(&both.callee, "sendrecv"),
         far_addr: addr_b,
+        answer_profile: twin.answer_profile(),
     });
     both
 }
 
 /// The rig of [`dtls_both`], for the shared hold and split suites.
-pub(super) async fn dtls_both_rig(call_id: &'static str) -> Rig {
-    dtls_both(call_id).await.rig
+pub(super) async fn dtls_both_rig(call_id: &'static str, twin: Twin) -> Rig {
+    dtls_both(call_id, twin).await.rig
 }
 
 // ---- the split ---------------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_call_with_dtls_on_both_legs_is_split_and_restored() {
+async fn a_call_with_dtls_on_both_legs_is_split_and_restored(twin: Twin) {
     // The actor holds both parties' legs from the start, so the split takes the call where it is and
     // each party keeps its own association throughout.
-    assert_split_cycle(dtls_both_rig("dtls-both-split").await).await;
+    assert_split_cycle(dtls_both_rig("dtls-both-split", twin).await).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_reoffer_while_a_call_with_dtls_on_both_legs_is_split_keeps_both_associations() {
-    let rig = dtls_both_rig("dtls-both-split-reoffer").await;
+async fn a_reoffer_while_a_call_with_dtls_on_both_legs_is_split_keeps_both_associations(
+    twin: Twin,
+) {
+    let rig = dtls_both_rig("dtls-both-split-reoffer", twin).await;
     let (near, far) = {
         let call = rig.engine.calls.get(rig.call_id).expect("call");
         (call.near.rtp.id, call.far.expect("answered").rtp.id)
@@ -314,9 +347,8 @@ async fn a_reoffer_while_a_call_with_dtls_on_both_legs_is_split_keeps_both_assoc
     assert_eq!(engine.session_count(), 2, "no association was replaced");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn deleting_a_split_call_with_dtls_on_both_legs_drains_both_associations() {
-    let rig = dtls_both_rig("dtls-both-split-delete").await;
+async fn deleting_a_split_call_with_dtls_on_both_legs_drains_both_associations(twin: Twin) {
+    let rig = dtls_both_rig("dtls-both-split-delete", twin).await;
     let dtls = rig.engine.dtls_bridge();
     assert_delete_while_split_drains(rig).await;
     assert_eq!(dtls.session_count(), 0, "both associations are gone");
@@ -333,6 +365,7 @@ async fn assert_directional_reoffer_while_split(
         both.caller_sdp(&both.caller, caller_direction),
         both.callee_sdp(&both.callee, callee_direction),
     );
+    let answer_profile = both.answer_profile.clone();
     let rig = &mut both.rig;
     let mut frame = 0usize;
     let mut log = (Heard::default(), Heard::default());
@@ -345,13 +378,8 @@ async fn assert_directional_reoffer_while_split(
     )
     .await;
     assert!(matches!(reoffer, CmdResult::Ok { .. }), "{reoffer:?}");
-    answer_from_b(
-        &rig.engine,
-        rig.call_id,
-        callee_sdp,
-        ProfileFlags::default(),
-    )
-    .await;
+    answer_from_b(&rig.engine, rig.call_id, callee_sdp, answer_profile).await;
+    // A split holds the call on the actor, whichever kind it started as.
     assert_eq!(rig.kind(), PipelineKind::DtlsBothMedia);
     assert_eq!(rig.engine.ws_split_count(), 1, "the split stays");
     assert_eq!(rig.engine.dtls_bridge().session_count(), 2);
@@ -363,9 +391,8 @@ async fn assert_directional_reoffer_while_split(
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_sendonly_reoffer_while_split_keeps_both_associations() {
-    let mut both = dtls_both("dtls-both-split-sendonly").await;
+async fn a_sendonly_reoffer_while_split_keeps_both_associations(twin: Twin) {
+    let mut both = dtls_both("dtls-both-split-sendonly", twin).await;
     both.rig.warm_up().await;
     let bot = bot().await;
     let attached = both
@@ -394,14 +421,18 @@ async fn a_sendonly_reoffer_while_split_keeps_both_associations() {
     assert_eq!(after_a.rejected + after_b.rejected, 0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_rehandshake_of_either_party_while_split_is_refused_and_both_associations_stay() {
+async fn a_rehandshake_of_either_party_while_split_is_refused_and_both_associations_stay(
+    twin: Twin,
+) {
     for party in ["a", "b"] {
-        let mut both = dtls_both(if party == "a" {
-            "dtls-both-split-rekey-a"
-        } else {
-            "dtls-both-split-rekey-b"
-        })
+        let mut both = dtls_both(
+            if party == "a" {
+                "dtls-both-split-rekey-a"
+            } else {
+                "dtls-both-split-rekey-b"
+            },
+            twin,
+        )
         .await;
         both.rig.warm_up().await;
         let bot = bot().await;
@@ -438,7 +469,7 @@ async fn a_rehandshake_of_either_party_while_split_is_refused_and_both_associati
                     from_tag: "a".into(),
                     to_tag: "b".into(),
                     sdp: both.callee_sdp(callee, "sendrecv"),
-                    profile: ProfileFlags::default(),
+                    profile: both.answer_profile.clone(),
                     association: None,
                 },
             )
@@ -463,13 +494,13 @@ async fn a_rehandshake_of_either_party_while_split_is_refused_and_both_associati
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_ice_restart_on_the_callers_leg_while_split_keeps_both_associations() {
+async fn an_ice_restart_on_the_callers_leg_while_split_keeps_both_associations(twin: Twin) {
     // A restarts ICE on its re-offer (RFC 8445 §9: a new ufrag and pwd) while the call is split. The
     // DTLS associations are not tied to the ICE session (RFC 8842 §5.5), so both are kept, the split
     // stays, and A's checks against the engine's new credentials are answered.
     let mut both = dtls_both_with(
         "dtls-both-split-ice-restart",
+        twin,
         Some(CallerIce {
             ufrag: "AAAA",
             pwd: "aaaaaaaaaaaaaaaaaaaaaaaa",
@@ -514,7 +545,7 @@ async fn an_ice_restart_on_the_callers_leg_while_split_keeps_both_associations()
         &both.rig.engine,
         both.rig.call_id,
         both.callee_sdp(&both.callee, "sendrecv"),
-        ProfileFlags::default(),
+        both.answer_profile.clone(),
     )
     .await;
     assert_ne!(
@@ -566,10 +597,10 @@ async fn an_ice_restart_on_the_callers_leg_while_split_keeps_both_associations()
 /// A prompt played toward `target` while a call with DTLS on both legs is held reaches that party
 /// alone, under its own association: the other party keeps hearing only the target's voice, and
 /// each hears one stream (one SSRC, contiguous sequence) before, during and after it.
-async fn assert_prompt_reaches_only(target: &str, call_id: &'static str) {
+async fn assert_prompt_reaches_only(target: &str, call_id: &'static str, twin: Twin) {
     let DtlsBoth {
         mut rig, events, ..
-    } = dtls_both(call_id).await;
+    } = dtls_both(call_id, twin).await;
     rig.warm_up().await;
     let (mut at_a, mut at_b) = rig.run(6, LOUD, None).await;
     rig.hold().await.expect("held");
@@ -642,14 +673,12 @@ async fn assert_prompt_reaches_only(target: &str, call_id: &'static str) {
     assert_one_stream(&at_b, first(&at_b), "B hears one stream through the prompt");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_prompt_plays_to_the_caller_alone_of_a_held_call_with_dtls_on_both_legs() {
-    assert_prompt_reaches_only("a", "dtls-both-prompt-a").await;
+async fn a_prompt_plays_to_the_caller_alone_of_a_held_call_with_dtls_on_both_legs(twin: Twin) {
+    assert_prompt_reaches_only("a", "dtls-both-prompt-a", twin).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_prompt_plays_to_the_callee_alone_of_a_held_call_with_dtls_on_both_legs() {
-    assert_prompt_reaches_only("b", "dtls-both-prompt-b").await;
+async fn a_prompt_plays_to_the_callee_alone_of_a_held_call_with_dtls_on_both_legs(twin: Twin) {
+    assert_prompt_reaches_only("b", "dtls-both-prompt-b", twin).await;
 }
 
 // ---- a seat ------------------------------------------------------------------------------------
@@ -668,8 +697,8 @@ fn loud(heard: &Heard) -> bool {
 /// Seat `tag`'s party of a call with DTLS on both legs in a room with a plain joiner: the seated
 /// party keeps its own association on the port it already uses and hears the joiner, the joiner
 /// hears it, and the other party's association leaves with its leg.
-async fn assert_party_seated(call_id: &'static str, tag: &str) {
-    let DtlsBoth { mut rig, .. } = dtls_both(call_id).await;
+async fn assert_party_seated(call_id: &'static str, tag: &str, twin: Twin) {
+    let DtlsBoth { mut rig, .. } = dtls_both(call_id, twin).await;
     rig.warm_up().await;
     let seated = rig
         .engine
@@ -741,12 +770,175 @@ async fn assert_party_seated(call_id: &'static str, tag: &str) {
     );
 }
 
+async fn the_caller_of_a_call_with_dtls_on_both_legs_is_seated_with_its_association(twin: Twin) {
+    assert_party_seated("dtls-both-seat-a", "a", twin).await;
+}
+
+async fn the_callee_of_a_call_with_dtls_on_both_legs_is_seated_with_its_association(twin: Twin) {
+    assert_party_seated("dtls-both-seat-b", "b", twin).await;
+}
+
+// ---- a hold of the bridge ----------------------------------------------------------------------
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_caller_of_a_call_with_dtls_on_both_legs_is_seated_with_its_association() {
-    assert_party_seated("dtls-both-seat-a", "a").await;
+async fn a_bridge_between_two_dtls_associations_is_held_and_released_on_one_stream_under_its_own_keys(
+) {
+    // Both legs move into the actor whole and back: each party keeps one stream (same SSRC, a
+    // contiguous sequence) and every datagram decrypts under its own handshake's context, so no
+    // rollover counter slipped and no index was sent twice (RFC 3711 §3.3.1).
+    assert_hold_cycle(dtls_both_rig("dtls-both-hold", Twin::Bridge).await).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_callee_of_a_call_with_dtls_on_both_legs_is_seated_with_its_association() {
-    assert_party_seated("dtls-both-seat-b", "b").await;
+async fn a_reoffer_while_a_bridge_between_two_dtls_associations_is_held_keeps_both_associations() {
+    let rig = dtls_both_rig("dtls-both-hold-reoffer", Twin::Bridge).await;
+    let dtls = rig.engine.dtls_bridge();
+    assert_reoffer_while_held(rig).await;
+    assert_eq!(dtls.session_count(), 2, "no association was replaced");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_held_bridge_between_two_dtls_associations_drains_both() {
+    assert_delete_while_held_drains(dtls_both_rig("dtls-both-hold-delete", Twin::Bridge).await)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_and_release_is_no_switch_between_the_bridge_and_the_media_twin() {
+    // A hold puts the call on the media twin by the hold, not by a renegotiation: a re-offer after
+    // the release is answered on the bridge again, with both associations kept (RFC 8842 §5.5), and
+    // is not refused as a switch between the two (secure-dtls-both-renegotiation-unsupported).
+    let mut rig = dtls_both_rig("dtls-both-hold-no-switch", Twin::Bridge).await;
+    rig.warm_up().await;
+    rig.hold().await.expect("held");
+    assert_eq!(rig.kind(), PipelineKind::DtlsBothMedia);
+    rig.run(4, LOUD, None).await;
+    rig.release().await;
+    assert_eq!(rig.kind(), PipelineKind::DtlsBoth);
+    rig.reoffer().await;
+    assert_eq!(
+        rig.kind(),
+        PipelineKind::DtlsBoth,
+        "the re-offer stays on the bridge"
+    );
+    assert_eq!(rig.engine.dtls_bridge().session_count(), 2);
+    let (heard_a, heard_b) = rig.run(10, LOUD, None).await;
+    assert!(!heard_a.media.is_empty() && !heard_b.media.is_empty());
+    assert_eq!(heard_a.rejected + heard_b.rejected, 0);
+}
+
+// ---- every scenario on both kinds ------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_with_dtls_on_both_legs_is_split_and_restored_on_the_bridge() {
+    a_call_with_dtls_on_both_legs_is_split_and_restored(Twin::Bridge).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_with_dtls_on_both_legs_is_split_and_restored_on_the_media_twin() {
+    a_call_with_dtls_on_both_legs_is_split_and_restored(Twin::Media).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reoffer_while_a_call_with_dtls_on_both_legs_is_split_keeps_both_associations_on_the_bridge(
+) {
+    a_reoffer_while_a_call_with_dtls_on_both_legs_is_split_keeps_both_associations(Twin::Bridge)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reoffer_while_a_call_with_dtls_on_both_legs_is_split_keeps_both_associations_on_the_media_twin(
+) {
+    a_reoffer_while_a_call_with_dtls_on_both_legs_is_split_keeps_both_associations(Twin::Media)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_split_call_with_dtls_on_both_legs_drains_both_associations_on_the_bridge() {
+    deleting_a_split_call_with_dtls_on_both_legs_drains_both_associations(Twin::Bridge).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_split_call_with_dtls_on_both_legs_drains_both_associations_on_the_media_twin() {
+    deleting_a_split_call_with_dtls_on_both_legs_drains_both_associations(Twin::Media).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sendonly_reoffer_while_split_keeps_both_associations_on_the_bridge() {
+    a_sendonly_reoffer_while_split_keeps_both_associations(Twin::Bridge).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sendonly_reoffer_while_split_keeps_both_associations_on_the_media_twin() {
+    a_sendonly_reoffer_while_split_keeps_both_associations(Twin::Media).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rehandshake_of_either_party_while_split_is_refused_and_both_associations_stay_on_the_bridge(
+) {
+    a_rehandshake_of_either_party_while_split_is_refused_and_both_associations_stay(Twin::Bridge)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rehandshake_of_either_party_while_split_is_refused_and_both_associations_stay_on_the_media_twin(
+) {
+    a_rehandshake_of_either_party_while_split_is_refused_and_both_associations_stay(Twin::Media)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ice_restart_on_the_callers_leg_while_split_keeps_both_associations_on_the_bridge() {
+    an_ice_restart_on_the_callers_leg_while_split_keeps_both_associations(Twin::Bridge).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ice_restart_on_the_callers_leg_while_split_keeps_both_associations_on_the_media_twin() {
+    an_ice_restart_on_the_callers_leg_while_split_keeps_both_associations(Twin::Media).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prompt_plays_to_the_caller_alone_of_a_held_call_with_dtls_on_both_legs_on_the_bridge() {
+    a_prompt_plays_to_the_caller_alone_of_a_held_call_with_dtls_on_both_legs(Twin::Bridge).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prompt_plays_to_the_caller_alone_of_a_held_call_with_dtls_on_both_legs_on_the_media_twin(
+) {
+    a_prompt_plays_to_the_caller_alone_of_a_held_call_with_dtls_on_both_legs(Twin::Media).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prompt_plays_to_the_callee_alone_of_a_held_call_with_dtls_on_both_legs_on_the_bridge() {
+    a_prompt_plays_to_the_callee_alone_of_a_held_call_with_dtls_on_both_legs(Twin::Bridge).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_prompt_plays_to_the_callee_alone_of_a_held_call_with_dtls_on_both_legs_on_the_media_twin(
+) {
+    a_prompt_plays_to_the_callee_alone_of_a_held_call_with_dtls_on_both_legs(Twin::Media).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_caller_of_a_call_with_dtls_on_both_legs_is_seated_with_its_association_on_the_bridge()
+{
+    the_caller_of_a_call_with_dtls_on_both_legs_is_seated_with_its_association(Twin::Bridge).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_caller_of_a_call_with_dtls_on_both_legs_is_seated_with_its_association_on_the_media_twin(
+) {
+    the_caller_of_a_call_with_dtls_on_both_legs_is_seated_with_its_association(Twin::Media).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_callee_of_a_call_with_dtls_on_both_legs_is_seated_with_its_association_on_the_bridge()
+{
+    the_callee_of_a_call_with_dtls_on_both_legs_is_seated_with_its_association(Twin::Bridge).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_callee_of_a_call_with_dtls_on_both_legs_is_seated_with_its_association_on_the_media_twin(
+) {
+    the_callee_of_a_call_with_dtls_on_both_legs_is_seated_with_its_association(Twin::Media).await;
 }

@@ -927,13 +927,13 @@ is wrong, and encryption defeats A2 eavesdrop.
 > retired before the new actor is built, so a handshake of it still running can never key that actor), and the other association's gate is left as it was. Each leg's
 > ICE candidates are gathered in that leg's own address family, so a v4 caller toward a v6 callee
 > (and the reverse) is carried, and a `sendonly` re-offer or an ICE restart keeps both associations.
-> On `DtlsBothMedia` a **split** (Layer 5d-iii) rides the actor the call already is, isolating each party with both
-> associations kept, and a re-handshake of either party under it is refused (`ws-split-renegotiation`,
-> each party judged against its own association, RFC 8842 §3.1). A **conference seat** takes the
-> seated party's leg into the room with its own association, the very `SecureLeg` the actor held
-> (RFC 3711 §3.3.1), and the released party's association leaves with its leg (Layer 5d-ii). On
-> `DtlsBoth` both are refused by name (`secure-dtls-both-split-unsupported`,
-> `secure-dtls-both-seat-unsupported`).
+> A **split** (Layer 5d-iii) rides the actor: `DtlsBothMedia` is one already, and `DtlsBoth` is held
+> in one first, both legs moved out of the bridge whole (Layer 5d-ii). Each party stays isolated with
+> both associations kept, and a re-handshake of either party under it is refused
+> (`ws-split-renegotiation`, each party judged against its own association, RFC 8842 §3.1). A
+> **conference seat** takes the seated party's leg into the room with its own association, the very
+> `SecureLeg` the actor held (RFC 3711 §3.3.1), and the released party's association leaves with its
+> leg; a `DtlsBoth` call is moved into the actor first, as for a split.
 > Refused by name rather than half-carried: **bundled video** (declined, audio only), and a DTLS far
 > leg on a data-only association
 > (`secure-offerer-unsupported`); `checkpoint` refuses it like every DTLS kind. This replaces the old
@@ -1335,13 +1335,13 @@ is the same shape SDES secure-transcode (`SrtpMedia`) already had; DTLS now join
 
 > **Status (landed — `PromotionReason::WsSplit`, no control verb yet):** a call on a crypto bridge
 > (`Srtp`, `SrtpOfferer`, `SrtpTranscrypt`, `Dtls`, `DtlsOfferer`, `DtlsOffererTranscrypt`,
-> `DtlsTranscrypt`; not `DtlsBoth`, whose split is refused by name, while `DtlsBothMedia` is split
-> where it is) can be moved at runtime into the
+> `DtlsTranscrypt`, `DtlsBoth`; `DtlsBothMedia` is split where it is) can be moved at runtime into the
 > decoding `MediaCall` actor and moved back, **with no re-INVITE and no rebuilt crypto state**. It is
 > the foundation a split bridge (both legs to one stereo stream) stands on; this change adds no wire
 > verb, only the engine's `hold_in_userspace(WsSplit, Processing)` and `release_userspace_hold`.
-> Code: `engine/promote/secure_hold.rs`, `srtp_bridge/hold.rs`, `dtls_bridge/hold.rs`,
-> `media_pipeline/secure_hold.rs`, `egress_track.rs`.
+> Code: `engine/promote/secure_hold.rs`, `engine/promote/dtls_both_hold.rs`, `srtp_bridge/hold.rs`,
+> `dtls_bridge/hold.rs`, `dtls_bridge/both_hold.rs`, `media_pipeline/secure_hold.rs`,
+> `egress_track.rs`.
 
 A bridge relays ciphertext it never decodes, so nothing that needs the audio can attach to such a call.
 Holding moves the two legs' media into an actor that decodes it. What changes owner, and what must not:
@@ -1355,6 +1355,18 @@ Holding moves the two legs' media into an actor that decodes it. What changes ow
   party's own association and the certificate its own peer presents (RFC 8842 §3.1). A call keyed by
   DTLS on both legs (`DtlsBothMedia`) is the actor from the start: a split and a seat take it as it
   is, and both associations stay on their own endpoints.
+- **Two associations, held together** (`DtlsBoth`, `held_twin` = `DtlsBothMedia`). The hold checks
+  that both legs relay toward each other and both handshakes have keyed, registers the gated actor,
+  then seals both relaying flows (their positions are final) and moves each association's
+  `SecureLeg` out of its slot into the actor for its own party; both flows become pipeline flows and
+  both legs are retained for a renegotiation. Neither association restarts (RFC 8842 §5.5). Release
+  stops the actor and turns both pipeline flows back into relaying ones around the same two legs,
+  each opening what its own peer sends and sealing it under the other's association, each stream
+  continuing from the actor's last packet toward that party under a guarded track (RFC 3711 §3.3.1,
+  RFC 3550 §7.1). A re-offer answered while held rebuilds the media twin from the carry with both
+  retained legs; a hold is not a renegotiation, so it never trips
+  `secure-dtls-both-renegotiation-unsupported`, and a re-offer after the release is answered on the
+  bridge again.
 
 | What | On hold | On release |
 |---|---|---|

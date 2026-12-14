@@ -1,6 +1,8 @@
 //! Holding a crypto-bridged call in the decoding media actor.
 //!
-//! A call on a crypto bridge (`Srtp`, `SrtpOfferer`, `SrtpTranscrypt`, `Dtls`, `DtlsOfferer`) relays
+//! A call on a crypto bridge (`Srtp`, `SrtpOfferer`, `SrtpTranscrypt`, `Dtls`, `DtlsOfferer`, the
+//! transcrypt kinds, and `DtlsBoth`, whose two associations are held together in
+//! [`dtls_both_hold`](super::dtls_both_hold)) relays
 //! SRTP without decoding it, so nothing that needs the audio can attach to it. Holding it moves the
 //! two legs' media into a [`MediaCall`] **without a re-INVITE and without rebuilding any crypto
 //! state**: the actor takes the very `SecureLeg`s the bridge held (master keys, rollover counters,
@@ -49,10 +51,6 @@ pub(in crate::engine) const ANSWER_LOCAL: &str = "ws-split-answer-local";
 pub(in crate::engine) const ALREADY_BRIDGED: &str = "ws-split-already-bridged";
 /// The refusal token for a call with no far party answered yet.
 pub(in crate::engine) const NOT_ANSWERED: &str = "ws-split-not-answered";
-/// The refusal token for a call relayed between two DTLS-SRTP associations (`PipelineKind::DtlsBoth`):
-/// holding the bridge in the actor, which a split starts with, is not wired for two associations yet.
-/// Its decoding twin (`PipelineKind::DtlsBothMedia`) is split where it is.
-pub(in crate::engine) const DTLS_BOTH: &str = "secure-dtls-both-split-unsupported";
 
 /// What a call remembers while a crypto bridge is held in the decoding actor.
 #[derive(Clone)]
@@ -97,6 +95,7 @@ impl PipelineKind {
             Self::DtlsOfferer => Self::DtlsOffererMedia,
             Self::DtlsOffererTranscrypt => Self::DtlsOffererTranscryptMedia,
             Self::DtlsTranscrypt => Self::DtlsTranscryptMedia,
+            Self::DtlsBoth => Self::DtlsBothMedia,
             _ => return None,
         })
     }
@@ -158,12 +157,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     ))
                 } else if call.is_single_leg() || call.far_codec.is_none() {
                     Some((NOT_ANSWERED, "the call has no answered far party"))
-                } else if call.pipeline == PipelineKind::DtlsBoth {
-                    Some((
-                        DTLS_BOTH,
-                        "the call runs a DTLS-SRTP association on each leg, and a split is not \
-                         carried across two associations",
-                    ))
                 } else {
                     None
                 }
@@ -250,11 +243,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             | PipelineKind::DtlsOfferer
             | PipelineKind::DtlsOffererTranscrypt
             | PipelineKind::DtlsTranscrypt => self.hold_dtls_bridge(call_id, inputs).await,
+            PipelineKind::DtlsBoth => self.hold_dtls_both(call_id, inputs).await,
             other => Err(format!("a {other:?} call is not on a crypto bridge")),
         }
     }
 
-    fn record_hold(&self, call_id: &str, hold: SecureHold) {
+    pub(super) fn record_hold(&self, call_id: &str, hold: SecureHold) {
         if let Some(mut call) = self.calls.get_mut(call_id) {
             if let Some(twin) = hold.original.held_twin() {
                 call.pipeline = twin;
