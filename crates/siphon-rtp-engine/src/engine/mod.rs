@@ -1018,6 +1018,10 @@ pub struct Engine<D: Datapath> {
     /// registered its owners.
     #[cfg(test)]
     redirect_fault: std::sync::Mutex<Option<EndpointId>>,
+    /// Test hook: run once by the next DTLS media install, right after it registers its new actor
+    /// and before it wires the associations, the window a retired handshake must not key in.
+    #[cfg(test)]
+    dtls_actor_registered: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Test hook: the next offer that reserves a session parks until released
     /// (`reached`, `proceed`).
     /// Test hooks of a ring toward the app (`association_far`).

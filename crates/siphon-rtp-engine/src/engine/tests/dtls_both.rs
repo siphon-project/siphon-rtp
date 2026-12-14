@@ -74,12 +74,18 @@ fn webrtc_sdp(
         "v=0\r\no=- 4611731400430051336 2 IN {family} {ip}\r\ns=-\r\nt=0 0\r\n\
          a=group:BUNDLE 0\r\na=extmap-allow-mixed\r\na=msid-semantic: WMS\r\n\
          m=audio {port} UDP/TLS/RTP/SAVPF {OPUS}\r\nc=IN {family} {ip}\r\n\
-         a=rtcp:9 IN IP4 0.0.0.0\r\n{ice_lines}a=fingerprint:{hash} {hex}\r\na=setup:{setup}\r\n\
+         a=rtcp:9 IN IP4 0.0.0.0\r\n{ice_lines}a=fingerprint:{hash} {hex}\r\n{setup_line}\
          a=mid:0\r\na={direction}\r\na=rtcp-mux\r\na=rtpmap:{OPUS} opus/48000/2\r\n\
          a=rtcp-fb:{OPUS} transport-cc\r\na=fmtp:{OPUS} minptime=10;useinbandfec=1\r\n",
         ip = address.ip(),
         port = address.port(),
         hash = fingerprint.hash_function,
+        // `none` leaves `a=setup` out, for the RFC 4145 §4.1 default.
+        setup_line = if setup == "none" {
+            String::new()
+        } else {
+            format!("a=setup:{setup}\r\n")
+        },
     )
 }
 
@@ -139,7 +145,8 @@ struct Shape {
     call_id: &'static str,
     caller_ip: IpAddr,
     callee_ip: IpAddr,
-    /// What the callee answers the engine's `actpass` with: `active` or `passive`.
+    /// What the callee answers the engine's `actpass` with: `active`, `passive`, or `none` for no
+    /// `a=setup` at all (passive by the RFC 4145 §4.1 default).
     callee_setup: &'static str,
     /// Both parties run ICE, and the offer asks for ICE (`ice: force`) toward the callee.
     ice: bool,
@@ -575,6 +582,12 @@ fn opus_crosses_both_ways_when_the_callee_answers_active() {
 #[test]
 fn opus_crosses_both_ways_when_the_callee_answers_passive() {
     on_big_stack(carries_opus_both_ways("dtls-both-passive", "passive"));
+}
+
+#[test]
+fn opus_crosses_both_ways_when_the_callee_answers_without_a_setup() {
+    // RFC 4145 §4.1: an answer without `a=setup` is `passive`, so the engine is the DTLS client.
+    on_big_stack(carries_opus_both_ways("dtls-both-no-setup", "none"));
 }
 
 #[test]
@@ -1238,6 +1251,155 @@ fn a_callers_answer_to_a_reoffer_must_multiplex_rtcp_and_pick_a_dtls_role() {
             "the refused answers leave B's re-offer outstanding"
         );
         assert_eq!(rig.engine.dtls_bridge().session_count(), 2);
+        rig.assert_opus_both_ways().await;
+    });
+}
+
+/// The caller's DTLS-server handshake, run until the caller is keyed but with its last flight
+/// (ChangeCipherSpec + Finished, RFC 6347 §4.2.4) held back, so the engine's side of the association
+/// is still open. Returns the caller's keyed leg and the held records.
+async fn caller_handshake_withholding_last_flight(rig: &Rig) -> (SecureLeg, Vec<Vec<u8>>) {
+    use std::time::Instant;
+    let engine_fingerprint = rig
+        .answered_to_a
+        .fingerprint
+        .clone()
+        .expect("the engine's fingerprint toward A");
+    let expected = siphon_rtp_dtls::Fingerprint::new(
+        engine_fingerprint.hash_function,
+        engine_fingerprint.bytes,
+    );
+    let mut session = siphon_rtp_dtls::DtlsSession::new(
+        &rig.caller.certificate,
+        DtlsRole::Server,
+        expected,
+        Duration::from_millis(200),
+    )
+    .expect("caller session");
+    session.start(Instant::now()).expect("caller start");
+    let mut buffer = [0u8; 2048];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let Ok(Ok((len, _))) = tokio::time::timeout(
+            Duration::from_millis(200),
+            rig.caller.socket.recv_from(&mut buffer),
+        )
+        .await
+        else {
+            session
+                .handle_timeout(Instant::now())
+                .expect("caller timer");
+            continue;
+        };
+        if !(20..=63).contains(&buffer[0]) {
+            continue;
+        }
+        session
+            .handle_datagram(Instant::now(), &buffer[..len])
+            .expect("caller takes the record");
+        let mut flight = Vec::new();
+        while let Some(record) = session.poll_transmit() {
+            flight.push(record.to_vec());
+        }
+        if session.is_keyed() {
+            let leg = session
+                .keying()
+                .map(|keying| keying.to_secure_leg())
+                .expect("caller keys");
+            return (leg, flight);
+        }
+        for record in flight {
+            rig.caller
+                .socket
+                .send_to(&record, rig.engine_near())
+                .await
+                .expect("caller send");
+        }
+    }
+    panic!("the caller never keyed");
+}
+
+#[test]
+fn a_handshake_that_completes_after_its_association_was_replaced_never_keys_the_new_actor() {
+    // A's first handshake is still open on the engine's side when A re-offers under a new
+    // `a=tls-id` (a new association, RFC 8842 §3.1). Its last flight reaches the engine only once the
+    // answer has registered the call's new actor. Those keys belong to the association A has left:
+    // they must key nothing, so media A seals under them never crosses, and only A's new handshake
+    // opens the call.
+    on_big_stack(async {
+        let mut rig = rig(Shape::new("dtls-both-stale-handshake")).await;
+        rig.handshake_callee().await;
+        let (stale_leg, held) = caller_handshake_withholding_last_flight(&rig).await;
+        ok_sdp_text(
+            &reoffer_from(
+                &rig.engine,
+                rig.call_id(),
+                "a",
+                with_tls_id(
+                    &webrtc_sdp(
+                        rig.caller.address,
+                        &rig.caller.certificate,
+                        "actpass",
+                        None,
+                        "sendrecv",
+                    ),
+                    "0123456789abcdefghij",
+                ),
+                ProfileFlags::default(),
+            )
+            .await,
+        );
+        // In the window between the new actor and the associations: the old handshake completes.
+        let (near, _) = rig.endpoints();
+        let socket = rig.caller.socket.clone();
+        let toward = rig.engine_near();
+        let bridge = rig.engine.dtls_bridge();
+        *rig.engine.dtls_actor_registered.lock().expect("hook") = Some(Box::new(move || {
+            for record in &held {
+                let _ = socket.try_send_to(record, toward);
+            }
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            while !bridge.has_key(near) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }));
+        rig.answered_to_a = answer_from_b(
+            &rig.engine,
+            rig.call_id(),
+            webrtc_sdp(
+                rig.callee.address,
+                &rig.callee.certificate,
+                rig.shape.callee_setup,
+                None,
+                "sendrecv",
+            ),
+            ProfileFlags::default(),
+        )
+        .await;
+        assert!(rig
+            .engine
+            .dtls_actor_registered
+            .lock()
+            .expect("hook")
+            .is_none());
+        rig.caller.leg = Some(stale_leg);
+        assert!(
+            rig.callee_to_caller(50).await.is_none(),
+            "nothing is sent to A under the replaced association's keys"
+        );
+        assert!(
+            rig.caller_to_callee(20).await.is_none(),
+            "and nothing A seals under them crosses"
+        );
+        // Only the new association opens the call.
+        while tokio::time::timeout(
+            Duration::from_millis(100),
+            rig.caller.socket.recv_from(&mut [0u8; 2048]),
+        )
+        .await
+        .is_ok()
+        {}
+        rig.handshake_caller().await;
         rig.assert_opus_both_ways().await;
     });
 }

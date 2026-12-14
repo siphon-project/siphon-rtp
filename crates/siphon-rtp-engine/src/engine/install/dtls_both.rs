@@ -70,22 +70,28 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // A rebuilt actor on an intercepted call is tapped before it can take its first packet
         // (ETSI TS 103 221-2 §5.2).
         self.pretap_relay(wiring.call_id, &mut call);
-        self.media
-            .register(call, self.datapath.clone(), owner_events);
-        self.attach_offerer_data_channel(wiring);
-        let caller_plan = wiring.offerer_dtls_call_plan(
+        let mut caller_plan = wiring.offerer_dtls_call_plan(
             inputs.a_rtp,
             certificate.clone(),
             caller_fingerprint,
             caller_role,
             self.datapath.watch_ice_validated(near.rtp.id),
         );
-        let callee_plan = wiring.dtls_call_plan(
+        let mut callee_plan = wiring.dtls_call_plan(
             inputs.a_rtp,
             certificate,
             callee_fingerprint,
             self.datapath.watch_ice_validated(far.rtp.id),
         );
+        // A party whose association this answer replaces has it retired before the new actor exists
+        // (a handshake of it still running must not key that actor).
+        self.register_dtls_actor(
+            wiring,
+            &mut [&mut caller_plan, &mut callee_plan],
+            call,
+            owner_events,
+        );
+        self.attach_offerer_data_channel(wiring);
         // Each association is kept or registered on its own endpoint. A renegotiation that keeps a
         // party's association re-keys the actor this answer just rebuilt with that party's leg,
         // rather than waiting for a handshake the party will never start again (RFC 8842 §5.5); the

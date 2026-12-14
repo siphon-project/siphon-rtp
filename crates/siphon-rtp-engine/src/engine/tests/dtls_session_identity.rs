@@ -186,3 +186,65 @@ async fn a_dtls_callee_answer_that_picks_no_role_is_refused_before_anything_is_i
         PipelineKind::Dtls
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dtls_callee_answer_without_a_setup_makes_the_engine_the_client() {
+    // RFC 4145 §4.1: "The default value of the setup attribute ... is 'passive' in the answer", so a
+    // callee that answers the engine's `actpass` offer without `a=setup` is passive and the engine is
+    // the DTLS client (RFC 5763 §5). Both waiting for a ClientHello would never key the call.
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    dispatch(&engine);
+    let (phone_a, addr_a) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+    let peer_b = Arc::new(
+        UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 3), 0))
+            .await
+            .expect("bind b"),
+    );
+    let addr_b = peer_b.local_addr().expect("addr b");
+    let callee = DtlsCertificate::generate().expect("callee cert");
+    let call_id = "dtls-callee-no-setup";
+    let offered = offer_from_a(
+        &engine,
+        call_id,
+        sdp_for(addr_a, true),
+        ProfileFlags {
+            transport_protocol: Some("UDP/TLS/RTP/SAVPF".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let engine_fingerprint = offered.fingerprint.clone().expect("engine fingerprint");
+    answer_from_b(
+        &engine,
+        call_id,
+        dtls_offer_with(addr_b, Some(&callee.fingerprint()), None, None),
+        ProfileFlags::default(),
+    )
+    .await;
+    let mut leg = drive_peer_dtls(
+        peer_b.clone(),
+        offered.remote_rtp,
+        &callee,
+        &engine_fingerprint,
+        siphon_rtp_dtls::DtlsRole::Server,
+        false,
+    )
+    .await;
+    let media = rtp(0x0B0B_0B01);
+    let mut sealed = Vec::new();
+    leg.protect(&media, &mut sealed).expect("callee protect");
+    let mut buffer = [0u8; 2048];
+    for _ in 0..25 {
+        peer_b
+            .send_to(&sealed, offered.remote_rtp)
+            .await
+            .expect("b send");
+        if let Ok(Ok((len, _))) =
+            timeout(Duration::from_millis(150), phone_a.recv_from(&mut buffer)).await
+        {
+            assert_eq!(&buffer[..len], media.as_slice());
+            return;
+        }
+    }
+    panic!("B's media never reached A");
+}

@@ -170,6 +170,49 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .set_media_owner(endpoint, crate::dtls_bridge::PipelineTarget::DataOnly);
         }
     }
+
+    /// Register the actor a DTLS media install built, with the call's associations made ready for it
+    /// first. Shared by every install whose DTLS keys go to a media actor (`DtlsMedia`,
+    /// `DtlsOffererMedia`, the transcrypt twins, `DtlsBothMedia`):
+    ///
+    /// * A plan on a leg that rides a data-only call's association takes that association's
+    ///   `a=tls-id` values: the identity is the association's, negotiated by the data-only exchange
+    ///   and kept by this one (RFC 8842 §5.5), so the install keeps it rather than replace it.
+    /// * Every association a plan no longer describes (RFC 8842 §3.1) is retired **before** the new
+    ///   actor exists, so its handshake, still running or completing on another worker, can never
+    ///   key the new actor with keys the peer has left. A kept association is untouched: its key, or
+    ///   its handshake's, belongs to the new actor.
+    pub(super) fn register_dtls_actor(
+        &self,
+        wiring: &AnswerWiring<'_>,
+        plans: &mut [&mut DtlsCallPlan],
+        call: crate::media_pipeline::MediaCall,
+        owner_events: Option<flume::Sender<Event>>,
+    ) {
+        let bridge = self.dtls_bridge();
+        for plan in plans.iter_mut() {
+            let borrowed = (wiring.near.borrowed && plan.secure_endpoint == wiring.near.rtp.id)
+                || (wiring.far.borrowed && plan.secure_endpoint == wiring.far.rtp.id);
+            if let Some(tls_ids) = borrowed
+                .then(|| bridge.association_tls_ids(plan.secure_endpoint))
+                .flatten()
+            {
+                plan.tls_ids = tls_ids;
+            }
+            bridge.retire_unless_kept(plan);
+        }
+        self.media
+            .register(call, self.datapath.clone(), owner_events);
+        #[cfg(test)]
+        if let Some(hook) = self
+            .dtls_actor_registered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            hook();
+        }
+    }
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
@@ -367,18 +410,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // once the carry that follows the answer puts the taps back (ETSI TS 103 221-2 §5.2).
         let mut call = call;
         self.pretap_relay(wiring.call_id, &mut call);
-        self.media
-            .register(call, self.datapath.clone(), owner_events);
         // Now the handshake half: the bridge owns B's endpoint for the demux and keys the actor when
         // it completes. As on the bridge path, a renegotiation keeps the live association, which also
         // re-keys the actor this answer just rebuilt (it starts pending, and the handshake that would
         // key it already happened).
-        let plan = wiring.dtls_call_plan(
+        let mut plan = wiring.dtls_call_plan(
             inputs.a_rtp,
             certificate,
             peer_fingerprint,
             self.datapath.watch_ice_validated(far.rtp.id),
         );
+        self.register_dtls_actor(wiring, &mut [&mut plan], call, owner_events);
         if !self.dtls_bridge().renegotiate(&plan) {
             self.dtls_bridge().register_for_pipeline(
                 plan,
@@ -454,16 +496,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // once the carry that follows the answer puts the taps back (ETSI TS 103 221-2 §5.2).
         let mut call = call;
         self.pretap_relay(wiring.call_id, &mut call);
-        self.media
-            .register(call, self.datapath.clone(), owner_events);
-        self.attach_offerer_data_channel(wiring);
-        let plan = wiring.offerer_dtls_call_plan(
+        let mut plan = wiring.offerer_dtls_call_plan(
             inputs.a_rtp,
             certificate,
             peer_fingerprint,
             role,
             self.datapath.watch_ice_validated(near.rtp.id),
         );
+        self.register_dtls_actor(wiring, &mut [&mut plan], call, owner_events);
+        self.attach_offerer_data_channel(wiring);
         // A renegotiation that keeps A's association re-keys the actor this answer just rebuilt,
         // rather than waiting for a handshake A will never start again (RFC 8842 §5.5).
         if !self.dtls_bridge().renegotiate(&plan) {
@@ -702,7 +743,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         const CONTEXT: &str = "DTLS-SRTP transcrypt transcode";
         let AnswerWiring { near, far, .. } = *wiring;
         let inputs = wiring.transcode_inputs(CONTEXT)?;
-        let (plan, secure_endpoint) =
+        let (mut plan, secure_endpoint) =
             self.transcrypt_dtls_plan(wiring, secure_is_near, inputs.a_rtp, CONTEXT)?;
         let directions = build_transcode_pair(&wiring.transcode_pair(&inputs)).map_err(
             |(direction, reason)| boxed_error_result(&format!("{CONTEXT} ({direction})"), &reason),
@@ -762,8 +803,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // once the carry that follows the answer puts the taps back (ETSI TS 103 221-2 §5.2).
         let mut call = call;
         self.pretap_relay(wiring.call_id, &mut call);
-        self.media
-            .register(call, self.datapath.clone(), owner_events);
+        self.register_dtls_actor(wiring, &mut [&mut plan], call, owner_events);
         if secure_is_near {
             self.attach_offerer_data_channel(wiring);
         }

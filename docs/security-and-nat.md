@@ -841,7 +841,8 @@ is wrong, and encryption defeats A2 eavesdrop.
 > offered `a=rtcp-mux` and its separate RTCP port is kept only when it declines. A renegotiation from
 > either party touches only that party's association: the same fingerprint, role and `a=tls-id`
 > values keep it (RFC 8842 §5.5), a change to any of them is a new association handshaken afresh
-> (§3.1; the tls-ids are part of the bridge's association identity), and the other association's gate is left as it was. Each leg's
+> (§3.1; the tls-ids are part of the bridge's association identity, and a replaced association is
+> retired before the new actor is built, so a handshake of it still running can never key that actor), and the other association's gate is left as it was. Each leg's
 > ICE candidates are gathered in that leg's own address family, so a v4 caller toward a v6 callee
 > (and the reverse) is carried, and a `sendonly` re-offer or an ICE restart keeps both associations.
 > Refused by name rather than half-carried: a **split** (the Layer 5d-ii userspace hold behind it,

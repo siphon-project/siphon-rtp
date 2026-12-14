@@ -396,6 +396,9 @@ pub struct DtlsBridge<D: Datapath> {
     /// renegotiation, which rebuilds that actor, can re-key it with the same leg. Shared with the
     /// handshake task that fills it.
     pipeline_keys: Arc<DashMap<EndpointId, Arc<Mutex<SecureLeg>>>>,
+    /// Per pipeline secure endpoint, whether its running session may still deliver its key
+    /// (`SessionOutcome::Pipeline::live`). Cleared by [`Self::retire`].
+    deliveries: DashMap<EndpointId, Arc<Mutex<bool>>>,
     /// Per data-only secure endpoint, how its handshake ended ([`Self::association_keying`]).
     keying: DashMap<EndpointId, Arc<KeyingState>>,
     /// Per secure endpoint, the WebRTC data channel (MCPTT floor) its association carries, when the
@@ -448,6 +451,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             destinations: DashMap::new(),
             associations: DashMap::new(),
             pipeline_keys: Arc::new(DashMap::new()),
+            deliveries: DashMap::new(),
             keying: DashMap::new(),
             floor_channels: DashMap::new(),
             scratch: ScratchPool::default(),
@@ -496,6 +500,13 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     /// driver: it would keep pumping the old association against the same endpoint, unreachable and
     /// forever, and would still be answering retransmissions for a leg that no longer exists.
     fn retire(&self, secure_endpoint: EndpointId) {
+        // First, so a handshake completing on another worker right now cannot key anything after
+        // this returns: aborting its task does not stop a delivery already under way.
+        if let Some((_, live)) = self.deliveries.remove(&secure_endpoint) {
+            *live
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        }
         if let Some((_, task)) = self.sessions.remove(&secure_endpoint) {
             task.abort();
         }
@@ -680,6 +691,29 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             "DTLS association kept across a renegotiation; no new handshake"
         );
         true
+    }
+
+    /// Retire the association on `plan`'s secure endpoint when `plan` no longer describes it (a
+    /// changed fingerprint, role or `a=tls-id`, RFC 8842 §3.1), and leave a kept one alone. A media
+    /// install calls it **before** it registers the actor that replaces the call's old one: a
+    /// handshake of the retired association that completes afterwards delivers nothing, so it can
+    /// never key the new actor with keys the peer has already left behind.
+    pub fn retire_unless_kept(&self, plan: &DtlsCallPlan) {
+        let replaced = self
+            .associations
+            .get(&plan.secure_endpoint)
+            .is_some_and(|association| !association.matches(plan));
+        if replaced {
+            self.retire(plan.secure_endpoint);
+        }
+    }
+
+    /// The `a=tls-id` values of the association running on `secure_endpoint`, if one does.
+    #[must_use]
+    pub fn association_tls_ids(&self, secure_endpoint: EndpointId) -> Option<SessionTlsIds> {
+        self.associations
+            .get(&secure_endpoint)
+            .map(|association| association.tls_ids.clone())
     }
 
     /// Register a call's DTLS-SRTP bridge: install the two endpoint flows and spawn the handshake +
@@ -889,6 +923,11 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 retained: self.pipeline_keys.clone(),
                 secure_endpoint: plan.secure_endpoint,
                 signal: self.key_signal.clone(),
+                live: {
+                    let live = Arc::new(Mutex::new(true));
+                    self.deliveries.insert(plan.secure_endpoint, live.clone());
+                    live
+                },
             },
             floor_channel: self
                 .floor_channels

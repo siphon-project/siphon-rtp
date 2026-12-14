@@ -37,7 +37,16 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `a=tls-id` on the same certificate and roles kept the old DTLS session and its SRTP keys, while the
   party had started a new association (RFC 8842 §3.1, §5.5), so media stopped behind an `ok`. The
   negotiated tls-ids are now part of the association's identity on a two-party call's DTLS legs
-  (a DTLS caller, a DTLS callee, or both).
+  (a DTLS caller, a DTLS callee, or both) and on a data-only association, so a phone call that
+  borrows a data-only association keeps it.
+- **A replaced association's handshake keys nothing.** A handshake still running when a re-offer
+  replaced its association could complete after the answer built the call's new media actor and key
+  it, so the actor sent toward that party under keys the party had left. A DTLS media install now
+  retires every replaced association before it builds the actor, and a retired handshake can no
+  longer deliver its key.
+- **A DTLS answer without `a=setup` makes the engine the client.** RFC 4145 §4.1 defaults an
+  answer's `a=setup` to `passive`, but the engine took the server role too, so both sides waited
+  for a ClientHello and the call never keyed.
 - **A DTLS answer that picks no role is refused.** An answer with `a=setup:actpass` or
   `a=setup:holdconn` to the engine's DTLS offer, or to its re-offer toward a DTLS caller, was
   accepted with a role guessed for it, so no handshake ran. It is now refused before anything is
