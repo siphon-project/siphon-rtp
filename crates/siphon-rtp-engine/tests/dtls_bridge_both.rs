@@ -590,7 +590,14 @@ async fn a_new_tls_id_on_one_leg_restarts_that_leg_only() {
 /// association is kept, and its context already sent those indices: the restarted stream must be
 /// renumbered past them (RFC 3550 §7.1), or the kept context refuses every packet as a reused index
 /// (RFC 3711 §3.3.1) and the re-keyed party is mute until its numbering catches up.
-async fn a_rekeyed_party_restarting_its_stream_is_still_heard(rekeyed_is_alice: bool) {
+///
+/// `sent_before` packets go out before the re-key: 64 puts the restart inside the reorder tolerance
+/// of the old numbering, where only knowing the association changed tells a restart from a late
+/// packet; 100 puts it beyond.
+async fn a_rekeyed_party_restarting_its_stream_is_still_heard(
+    rekeyed_is_alice: bool,
+    sent_before: u16,
+) {
     const SSRC: u32 = 0x0C0C_0C0C;
     let mut call = Call::new(DtlsRole::Server, DtlsRole::Server).await;
     let (alice_leg, bob_leg) = call
@@ -601,7 +608,7 @@ async fn a_rekeyed_party_restarting_its_stream_is_still_heard(rekeyed_is_alice: 
     } else {
         (bob_leg, alice_leg)
     };
-    for sequence in 1..=100 {
+    for sequence in 1..=sent_before {
         let (sender, receiver) = if rekeyed_is_alice {
             (&call.alice, &call.bob)
         } else {
@@ -655,7 +662,7 @@ async fn a_rekeyed_party_restarting_its_stream_is_still_heard(rekeyed_is_alice: 
             .expect("the restarted stream reaches the kept association");
         assert_eq!(
             u16::from_be_bytes([heard[2], heard[3]]),
-            100 + sequence,
+            sent_before + sequence,
             "carried on past what the kept context sent"
         );
         assert_eq!(&heard[8..12], &SSRC.to_be_bytes(), "the same source");
@@ -666,12 +673,22 @@ async fn a_rekeyed_party_restarting_its_stream_is_still_heard(rekeyed_is_alice: 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rekeyed_caller_restarting_its_stream_is_still_heard_by_the_kept_callee() {
-    a_rekeyed_party_restarting_its_stream_is_still_heard(true).await;
+    a_rekeyed_party_restarting_its_stream_is_still_heard(true, 100).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rekeyed_caller_restarting_within_the_reorder_window_is_still_heard() {
+    a_rekeyed_party_restarting_its_stream_is_still_heard(true, 64).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rekeyed_callee_restarting_within_the_reorder_window_is_still_heard() {
+    a_rekeyed_party_restarting_its_stream_is_still_heard(false, 64).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rekeyed_callee_restarting_its_stream_is_still_heard_by_the_kept_caller() {
-    a_rekeyed_party_restarting_its_stream_is_still_heard(false).await;
+    a_rekeyed_party_restarting_its_stream_is_still_heard(false, 100).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

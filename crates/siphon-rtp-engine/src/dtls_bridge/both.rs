@@ -253,6 +253,14 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             )
         });
         let (x3, plain_taps, payload_type_map, rtp_closed, track) = previous.unwrap_or_default();
+        // This leg's own association restarted: its peer handshook anew and may restart its streams
+        // anywhere, inside the reorder tolerance included. The engine knows, so it does not guess: the
+        // incoming numbering is forgotten and the outgoing high-water marks toward the kept peer stay.
+        if !own.kept {
+            if let Some(track) = &track {
+                track.forget_incoming();
+            }
+        }
         self.flows.insert(
             endpoint,
             Flow {

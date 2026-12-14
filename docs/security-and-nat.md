@@ -1246,10 +1246,17 @@ is the same shape SDES secure-transcode (`SrtpMedia`) already had; DTLS now join
     `a_new_tls_id_on_one_leg_restarts_that_leg_only`).
     A party that re-keys may restart its stream at sequence 1 under the same SSRC, while the kept
     context toward the other party has already sent those indices and would refuse them (RFC 3711
-    §3.3.1). Each flow's egress track is guarded, so such a restart is renumbered past what the
-    sealing context sent (RFC 3550 §7.1), and the packet becomes the flow's high-water mark only
-    once that context has protected it (`a_rekeyed_caller_restarting_its_stream_is_still_heard_by_the_kept_callee`
-    and its callee twin). Taps, interception and payload-type maps belong to
+    §3.3.1). Each flow's egress track is guarded, and when a leg's association restarts the engine
+    knows it, so the track toward the kept party forgets the restarted party's incoming numbering
+    (`EgressTrack::forget_incoming`) and keeps its own outgoing high-water marks: the next packet is
+    placed after what the sealing context sent (RFC 3550 §7.1) wherever the party restarts, a few
+    packets behind its old position included, never read as a late packet. It becomes the flow's
+    high-water mark only once that context has protected it
+    (`a_rekeyed_caller_restarting_within_the_reorder_window_is_still_heard` and its siblings).
+    RTCP on such a flow is relayed untranslated: an SR keeps the sender's own RTP timestamp and
+    report blocks keep the receiver's view of the renumbered stream (RFC 3550 §7.2, §7.3 would
+    have a translator rewrite them). That gap is engine-wide, shared with every path that
+    renumbers RTP (the SDES and DTLS bridges' guarded and hold-continued tracks). Taps, interception and payload-type maps belong to
     the call and stay on the rebuilt flows.
   - **Taps sit at the plaintext point between the two transforms**, after the gate, after the leg is
     keyed and after the sender's association authenticated the packet, as on the transcrypt: X3
