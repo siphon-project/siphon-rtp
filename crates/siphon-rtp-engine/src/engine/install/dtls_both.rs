@@ -97,11 +97,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // rather than waiting for a handshake the party will never start again (RFC 8842 §5.5); the
         // other party's association is untouched by it (`DtlsBridge::renegotiate` re-points only
         // the flows of the association it is given).
+        // A kept association outlives a failed install below: its keys are the party's, and a
+        // retried answer re-attaches them (the party never handshakes again, RFC 8842 §5.5).
+        let mut kept = Vec::new();
         for (plan, party) in [
             (caller_plan, KeyedParty::Caller),
             (callee_plan, KeyedParty::Callee),
         ] {
-            if !self.dtls_bridge().renegotiate(&plan) {
+            let kept_here = self.keep_association(&plan);
+            let registers = kept_here.is_empty();
+            kept.extend(kept_here);
+            if registers {
                 self.dtls_bridge().register_for_pipeline(
                     plan,
                     PipelineTarget::Call {
@@ -114,7 +120,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         self.redirect_registered(redirected, "install DTLS both-legs redirect", || {
             self.media.deregister(wiring.call_id);
-            self.rollback_dtls(wiring, redirected);
+            self.rollback_dtls(wiring, redirected, &kept);
         })
     }
 }

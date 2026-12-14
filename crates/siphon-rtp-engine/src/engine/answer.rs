@@ -555,13 +555,14 @@ fn accept_answer_text(
 /// takes the complement of B's `a=setup` (RFC 5763 §5): a `passive` peer, or one that answered no
 /// `a=setup` (passive by the RFC 4145 §4.1 answer default), makes it the client, an `active` one
 /// the server. A answering B's re-offer makes the engine B's answerer: to `active` or `passive` it
-/// takes the complement (RFC 4145 §4.1), and to `actpass` it keeps the role in force — a change of
-/// negotiated roles is a new association (RFC 8842 §3.1).
+/// takes the complement (RFC 4145 §4.1; a re-offer without `a=setup` is `active` by the offer
+/// default), and to `actpass` it keeps the role in force — a change of negotiated roles is a new
+/// association (RFC 8842 §3.1).
 fn answer_dtls_role(reversed: Option<&ReversedAnswer>, setup: Option<sdp::Setup>) -> DtlsRole {
     match (reversed, setup) {
         (None, Some(sdp::Setup::Passive) | None) => DtlsRole::Client,
         (None, _) => DtlsRole::Server,
-        (Some(_), Some(sdp::Setup::Active)) => DtlsRole::Server,
+        (Some(_), Some(sdp::Setup::Active) | None) => DtlsRole::Server,
         (Some(_), Some(sdp::Setup::Passive)) => DtlsRole::Client,
         (Some(reversed), _) => reversed.far_dtls_role.unwrap_or(DtlsRole::Server),
     }

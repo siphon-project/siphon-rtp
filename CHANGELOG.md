@@ -44,9 +44,15 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   it, so the actor sent toward that party under keys the party had left. A DTLS media install now
   retires every replaced association before it builds the actor, and a retired handshake can no
   longer deliver its key.
-- **A DTLS answer without `a=setup` makes the engine the client.** RFC 4145 §4.1 defaults an
-  answer's `a=setup` to `passive`, but the engine took the server role too, so both sides waited
-  for a ClientHello and the call never keyed.
+- **A missing `a=setup` takes the RFC 4145 §4.1 default.** An answer without `a=setup` is
+  `passive`, but the engine took the server role too, so both sides waited for a ClientHello and the
+  call never keyed; it is now the client. A callee's re-offer without `a=setup` is `active`, but the
+  engine kept the role it had, so both sides could start the handshake; it now answers it as the
+  server.
+- **A failed install keeps the associations it kept.** A re-answer that kept one party's DTLS
+  association and then failed to install deregistered that association with the rest, so a retried
+  answer waited for a handshake the party never repeats. Only the associations the install started
+  are rolled back now.
 - **A DTLS answer that picks no role is refused.** An answer with `a=setup:actpass` or
   `a=setup:holdconn` to the engine's DTLS offer, or to its re-offer toward a DTLS caller, was
   accepted with a role guessed for it, so no handshake ran. It is now refused before anything is
