@@ -1173,8 +1173,12 @@ async fn split_and_seat_of_a_call_with_dtls_on_both_legs_are_refused_by_name() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn split_and_seat_of_the_media_twin_are_refused_by_name() {
-    split_and_seat_refused(Twin::Media).await;
+async fn the_media_twin_admits_a_split() {
+    // Splitting and seating the decoding twin are carried (tests/dtls_both_hold.rs drives them end to
+    // end); only the bridge still refuses them by name.
+    let rig = rig(Shape::new("dtls-both-split-admitted", Twin::Media)).await;
+    assert_eq!(rig.engine.ws_split_refusal(rig.call_id()), Ok(()));
+    assert_eq!(rig.kind(), PipelineKind::DtlsBothMedia);
 }
 
 async fn delete_drains(twin: Twin) {

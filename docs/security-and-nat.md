@@ -927,9 +927,15 @@ is wrong, and encryption defeats A2 eavesdrop.
 > retired before the new actor is built, so a handshake of it still running can never key that actor), and the other association's gate is left as it was. Each leg's
 > ICE candidates are gathered in that leg's own address family, so a v4 caller toward a v6 callee
 > (and the reverse) is carried, and a `sendonly` re-offer or an ICE restart keeps both associations.
-> Refused by name rather than half-carried: a **split** (the Layer 5d-ii userspace hold behind it,
-> `secure-dtls-both-split-unsupported`), a **conference seat** (`secure-dtls-both-seat-unsupported`),
-> **bundled video** (declined, audio only), and a DTLS far leg on a data-only association
+> On `DtlsBothMedia` a **split** (Layer 5d-iii) rides the actor the call already is, isolating each party with both
+> associations kept, and a re-handshake of either party under it is refused (`ws-split-renegotiation`,
+> each party judged against its own association, RFC 8842 §3.1). A **conference seat** takes the
+> seated party's leg into the room with its own association, the very `SecureLeg` the actor held
+> (RFC 3711 §3.3.1), and the released party's association leaves with its leg (Layer 5d-ii). On
+> `DtlsBoth` both are refused by name (`secure-dtls-both-split-unsupported`,
+> `secure-dtls-both-seat-unsupported`).
+> Refused by name rather than half-carried: **bundled video** (declined, audio only), and a DTLS far
+> leg on a data-only association
 > (`secure-offerer-unsupported`); `checkpoint` refuses it like every DTLS kind. This replaces the old
 > default, which relayed a DTLS offerer's packets toward a DTLS callee untouched: that never carried
 > media, because the datapath drops DTLS on a relayed flow (RFC 7983 demux). The resolver maps a
@@ -1329,7 +1335,8 @@ is the same shape SDES secure-transcode (`SrtpMedia`) already had; DTLS now join
 
 > **Status (landed — `PromotionReason::WsSplit`, no control verb yet):** a call on a crypto bridge
 > (`Srtp`, `SrtpOfferer`, `SrtpTranscrypt`, `Dtls`, `DtlsOfferer`, `DtlsOffererTranscrypt`,
-> `DtlsTranscrypt`; not `DtlsBoth` or `DtlsBothMedia`, whose split is refused by name) can be moved at runtime into the
+> `DtlsTranscrypt`; not `DtlsBoth`, whose split is refused by name, while `DtlsBothMedia` is split
+> where it is) can be moved at runtime into the
 > decoding `MediaCall` actor and moved back, **with no re-INVITE and no rebuilt crypto state**. It is
 > the foundation a split bridge (both legs to one stereo stream) stands on; this change adds no wire
 > verb, only the engine's `hold_in_userspace(WsSplit, Processing)` and `release_userspace_hold`.
@@ -1338,6 +1345,16 @@ is the same shape SDES secure-transcode (`SrtpMedia`) already had; DTLS now join
 
 A bridge relays ciphertext it never decodes, so nothing that needs the audio can attach to such a call.
 Holding moves the two legs' media into an actor that decodes it. What changes owner, and what must not:
+
+- **Keying is read per party.** The hold, the release, the rebuild after a failed re-offer and a
+  conference seat read how each party is keyed (none, SDES, or a DTLS association on its own leg)
+  from one table (`engine/promote/party_keying.rs`), never from "is the DTLS party A?". Each DTLS
+  party's leg is handed to the actor for that party alone (`KeyedParty::Caller` for A,
+  `KeyedParty::Callee` for B; `engine/promote/held_parties.rs`), a rebuilt actor takes back every
+  party's retained leg rather than a new one, and a re-handshake is judged per party against that
+  party's own association and the certificate its own peer presents (RFC 8842 §3.1). A call keyed by
+  DTLS on both legs (`DtlsBothMedia`) is the actor from the start: a split and a seat take it as it
+  is, and both associations stay on their own endpoints.
 
 | What | On hold | On release |
 |---|---|---|
@@ -1472,7 +1489,9 @@ plain peer's separate RTCP port on a DTLS leg is carried while held: its RTCP go
 ### Layer 5d-iii — The split bridge: two parties and a bot, nothing between them
 
 `attach_ws_split` holds a call in the decoding actor (5d-ii) and plays each party a bot instead of
-the other party. What it adds to the media path is an *isolation*, and the rule is that it fails
+the other party. A call already on the actor (a transcode, `DtlsMedia`, or `DtlsBothMedia` with an
+association on each leg) is split where it is; each DTLS association stays on its own leg and keeps
+keying its own party. What it adds to the media path is an *isolation*, and the rule is that it fails
 closed:
 
 - **Isolation is a property of the direction, set before the direction is fed.** An isolated

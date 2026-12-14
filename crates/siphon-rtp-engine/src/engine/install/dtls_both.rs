@@ -100,8 +100,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// offer refuses a DTLS caller that does not, the answer a DTLS callee), so their SRTCP rides
     /// the RTP directions and there is no companion RTCP port.
     ///
-    /// A hold carry is not applied: a split, which is what holds a call, is refused on this kind
-    /// (`secure-dtls-both-split-unsupported`), so there is never one to carry.
+    /// A hold carry is not applied: a carry is what a crypto bridge held in the actor leaves its
+    /// replacement, and this kind is the actor from the start. A split rides it as it rides
+    /// `DtlsMedia`, with both associations kept by the renegotiation below.
     pub(super) fn install_dtls_both_media(
         &self,
         wiring: &AnswerWiring<'_>,

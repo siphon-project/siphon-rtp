@@ -102,10 +102,11 @@ handshakes are done. When nothing needs the decoded audio the call is a pure cry
 bridge (packets are re-keyed, not decoded); a recording, noise suppression, a tee or a
 codec mismatch runs it through the media actor instead. A re-answer that would move
 it between the two is refused (`secure-dtls-both-renegotiation-unsupported`).
-Recording and lawful interception work. Video is declined,
-and a split (`secure-dtls-both-split-unsupported`) or conference seat
-(`secure-dtls-both-seat-unsupported`) is refused by name. Ask for `dtls: off` to
-get a plain callee instead.
+Recording and lawful interception work. Video is declined. On the media actor a
+split and a conference seat of either browser work, each browser keeping its own
+association; on the bridge they are refused by name
+(`secure-dtls-both-split-unsupported`, `secure-dtls-both-seat-unsupported`). Ask
+for `dtls: off` to get a plain callee instead.
 
 Refusals for a DTLS caller come on the **`offer`**, because the far leg's keying
 comes from the offer's own `transport_protocol`, so the engine knows before it

@@ -18,11 +18,18 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   before its own association opens it. X3, a tee and a recording tap the plaintext between the two
   transforms; a `sendonly` re-offer, an ICE restart and a new certificate on one leg keep the other
   association. A re-answer that would move the call between the bridge and the decoding path is
-  refused (`secure-dtls-both-renegotiation-unsupported`), and split, seat and video are refused as
-  on the decoding path.
+  refused (`secure-dtls-both-renegotiation-unsupported`). A split
+  (`secure-dtls-both-split-unsupported`) and a conference seat (`secure-dtls-both-seat-unsupported`)
+  are refused by name, and bundled video is declined.
   A leg without ICE latches its reply to the first authenticated source and drops a second stream
   from another transport (another port of the same address included), as the SDES bridge does; a
   party moved by a re-answer cannot re-latch from its old transport while it keeps its association.
+- **Split and seat a call with DTLS on both legs.** `attach_ws_split` isolates each party of a
+  decoding (`DtlsBothMedia`) call with both associations kept, through a `sendonly` re-offer and a
+  re-offer that keeps both certificates; a re-handshake of either party while split is refused
+  (`ws-split-renegotiation`). `conference_seat` seats either party with its own association intact.
+  Hold, release and seat read each party's keying (none, SDES or DTLS) instead of assuming one DTLS
+  party per call.
 
 ### Changed
 

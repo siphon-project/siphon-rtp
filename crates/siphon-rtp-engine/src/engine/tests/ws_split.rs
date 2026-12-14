@@ -826,7 +826,7 @@ async fn a_bot_that_cannot_be_dialled_leaves_the_call_exactly_as_it_was() {
 
 /// The call is re-offered and answered while split: both parties still hear only the bot, nothing of
 /// the other party gets through in between, the keys carry on, and the detach restores the bridge.
-async fn assert_reoffer_while_split(mut rig: Rig) {
+pub(super) async fn assert_reoffer_while_split(mut rig: Rig) {
     let events = rig.engine.register_client(CLIENT);
     rig.warm_up().await;
     let mut frame = 0usize;
