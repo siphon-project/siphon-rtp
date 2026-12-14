@@ -709,8 +709,8 @@ is wrong, and encryption defeats A2 eavesdrop.
 > any crypto, exactly as on the far-leg bridge, except that an ICE-gated caller's endpoint runs that
 > filter open and leaves the discrimination to the datapath's layer-4 gate (see the source gate below).
 > The handshake, and the records and SRTP toward the caller, go to the pair ICE selected (nominated) rather than
-> to the caller's `c=`. A DTLS far leg (a second association), a caller that does not multiplex
-> RTCP, and a call that needs the decoded audio are refused (`secure-offerer-unsupported`), and a
+> to the caller's `c=`. A DTLS far leg is the both-legs termination below. A caller that does not
+> multiplex RTCP, and a call that needs the decoded audio, are refused (`secure-offerer-unsupported`), and a
 > caller with no `a=fingerprint` is refused as unkeyable, rather than any of them being relayed in
 > the clear. A renegotiation from either party restates the caller's keying on `Call.near_dtls`: the
 > same fingerprint and `a=tls-id` keep the running association and its roles (RFC 8842 §5.5), a changed
@@ -817,8 +817,37 @@ is wrong, and encryption defeats A2 eavesdrop.
 > every DTLS kind. A re-answer that would move a live call between the bridge and its
 > transcode twin (say, `noise_suppression` named on the answer) is refused before anything changes with
 > `secure-transcrypt-renegotiation-unsupported`: the kept association's flows and the callee's SDES leg
-> cannot yet move together. What is still refused is a DTLS caller toward a DTLS callee (two
-> associations), `secure-offerer-unsupported`.
+> cannot yet move together.
+>
+> **A DTLS-SRTP caller toward a DTLS-SRTP callee is terminated on both legs**
+> (`PipelineKind::DtlsBothMedia`). It is what a DTLS offerer gets by default: an `offer` from a DTLS
+> caller with no `transport_protocol` and no `dtls` directive offers the callee DTLS-SRTP under the
+> engine's own `a=fingerprint`, as does naming `UDP/TLS/RTP/SAVPF`. The engine is the DTLS peer of
+> *each* party (RFC 5764 §3): one certificate, presented on both legs (RFC 8842 §5.1), two
+> associations, each authenticated against that party's own `a=fingerprint` (RFC 5763 §5). Neither
+> party's fingerprint, `a=setup` or `a=tls-id` is ever presented to the other. The caller's handshake
+> runs as on `DtlsOfferer` (engine role from the RFC 4145 §4.1 answer table); the callee's role is the
+> complement of its answered `a=setup`, and an `actpass` answer is refused. Both associations are
+> registered on the `DtlsBridge` against the one `MediaCall` actor (caller as `KeyedParty::Caller`,
+> callee as `KeyedParty::Callee`), each endpoint re-enforcing `bridge_source_filter` and the RFC 7983
+> demux before any crypto. The actor holds both directions pending until **both** handshakes have
+> delivered keys: one party keyed opens nothing, so no SRTP is ever sent under a half-keyed call and
+> nothing from a keyed party crosses to an unkeyed one. Every datagram is SRTP-`unprotect`ed under
+> the sending party's keys and `protect`ed under the receiving party's (RFC 3711); the payload is
+> decoded on the way, so recording, X3 and transcoding work as on any media actor. The callee is
+> offered `a=rtcp-mux` and its separate RTCP port is kept only when it declines. A renegotiation from
+> either party touches only that party's association: the same fingerprint keeps it (RFC 8842 §5.5),
+> a changed one is handshaken afresh, and the other association's gate is left as it was. Each leg's
+> ICE candidates are gathered in that leg's own address family, so a v4 caller toward a v6 callee
+> (and the reverse) is carried, and a `sendonly` re-offer or an ICE restart keeps both associations.
+> Refused by name rather than half-carried: a **split** (the Layer 5d-ii userspace hold behind it,
+> `secure-dtls-both-split-unsupported`), a **conference seat** (`secure-dtls-both-seat-unsupported`),
+> **bundled video** (declined, audio only), and a DTLS far leg on a data-only association
+> (`secure-offerer-unsupported`); `checkpoint` refuses it like every DTLS kind. This replaces the old
+> default, which relayed a DTLS offerer's packets toward a DTLS callee untouched: that never carried
+> media, because the datapath drops DTLS on a relayed flow (RFC 7983 demux). The resolver maps every
+> call with DTLS on both legs to `DtlsBothMedia`; a byte-relaying `DtlsBoth` variant (no decode)
+> is reserved and not built yet.
 >
 > **An SDES-SRTP caller toward a DTLS-SRTP callee is the mirror** (`PipelineKind::DtlsTranscrypt`, and
 > `DtlsTranscryptMedia` when the call needs the decoded audio), asked for with `transport_protocol:
@@ -1119,7 +1148,7 @@ is the same shape SDES secure-transcode (`SrtpMedia`) already had; DTLS now join
 
 > **Status (landed — `PromotionReason::WsSplit`, no control verb yet):** a call on a crypto bridge
 > (`Srtp`, `SrtpOfferer`, `SrtpTranscrypt`, `Dtls`, `DtlsOfferer`, `DtlsOffererTranscrypt`,
-> `DtlsTranscrypt`) can be moved at runtime into the
+> `DtlsTranscrypt`; not `DtlsBothMedia`, whose split is refused by name) can be moved at runtime into the
 > decoding `MediaCall` actor and moved back, **with no re-INVITE and no rebuilt crypto state**. It is
 > the foundation a split bridge (both legs to one stereo stream) stands on; this change adds no wire
 > verb, only the engine's `hold_in_userspace(WsSplit, Processing)` and `release_userspace_hold`.

@@ -140,7 +140,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Take back the DTLS registrations an install made. A near leg that borrows its transport never
     /// owned the association on its endpoint, so it is never deregistered: the data-only call's flow,
     /// retained key and channels stay, and the media goes back to it.
-    fn rollback_dtls(
+    pub(super) fn rollback_dtls(
         &self,
         wiring: &AnswerWiring<'_>,
         endpoints: impl IntoIterator<Item = siphon_rtp_datapath::EndpointId>,
@@ -166,7 +166,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Hand A's data channel plan to the bridge before A's association is registered (both offerer
     /// installs below). A kept association (a re-answer) keeps its channel, so a second plan is never
     /// attached.
-    fn attach_offerer_data_channel(&self, wiring: &AnswerWiring<'_>) {
+    pub(super) fn attach_offerer_data_channel(&self, wiring: &AnswerWiring<'_>) {
         let key = (wiring.call_id.to_string(), wiring.from_tag.to_string());
         if !wiring.near_data_channel || self.call_floor_channels.contains_key(&key) {
             return;

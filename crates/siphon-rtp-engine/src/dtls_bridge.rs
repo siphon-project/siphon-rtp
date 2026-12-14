@@ -258,6 +258,13 @@ fn follow_ice_validation(
     })
 }
 
+/// Whether `flow` is the plain side of the association on `secure_endpoint`: an encrypting flow
+/// toward it. A flow of another association (its own secure flow, or one relaying toward another
+/// secure endpoint) is not this association's to re-point.
+fn flow_serves(flow: &Flow, secure_endpoint: EndpointId) -> bool {
+    matches!(flow.direction, Direction::Encrypt) && flow.out_endpoint == secure_endpoint
+}
+
 /// A whole call's DTLS-SRTP bridge plan: the two endpoint flows plus the handshake parameters.
 pub struct DtlsCallPlan {
     /// The insecure endpoint (plaintext RTP in, SRTP out to the DTLS peer).
@@ -576,7 +583,17 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         // Each side's source gate, and — on whichever flow forwards to a fixed address — where the
         // plain peer now is. The encrypt direction's destination is not fixed: it follows the DTLS
         // peer's published address below.
-        if let Some(mut flow) = self.flows.get_mut(&plan.plain_endpoint) {
+        //
+        // Only a flow of this association is touched. A pipeline association owns its secure
+        // endpoint alone, and on a call with DTLS on both legs the plan's plain endpoint is the
+        // **other** association's secure endpoint: rewriting that flow's gate with this plan's
+        // signalled source would clobber the gate the other association (and its ICE) set
+        // (docs/security-and-nat.md §4).
+        if let Some(mut flow) = self
+            .flows
+            .get_mut(&plan.plain_endpoint)
+            .filter(|flow| flow_serves(flow, plan.secure_endpoint))
+        {
             flow.accepted_source = plan.plain_source;
             flow.out_dst = flow.out_dst.map(|_| plan.plain_dst);
         }
@@ -2414,6 +2431,64 @@ mod tests {
             bridge.take_retained(secure.id).is_none(),
             "nothing keyed, nothing retained"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn renegotiating_one_of_two_pipeline_associations_leaves_the_others_gate_alone() {
+        // DTLS on both legs: A's association on one endpoint, B's on the other, each plan naming the
+        // other's secure endpoint as its plain side. Keeping A's association across a re-offer must
+        // not rewrite B's source gate with the address A's plan signals for B.
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let bridge = DtlsBridge::new(datapath.clone());
+        let media = Arc::new(crate::media_pipeline::MediaRegistry::default());
+        let caller = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 40000));
+        let callee = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 3), 40002));
+        let certificate = DtlsCertificate::generate().expect("cert");
+        let caller_fingerprint = DtlsCertificate::generate().expect("cert").fingerprint();
+        let plan = |secure: &Endpoint, plain: &Endpoint, peer: SocketAddr, other: SocketAddr| {
+            DtlsCallPlan {
+                plain_endpoint: plain.id,
+                plain_source: SourceFilter::Exact(other.ip()),
+                plain_dst: other,
+                secure_endpoint: secure.id,
+                secure_source: SourceFilter::Any,
+                secure_dst: peer,
+                secure_local: secure.local_addr,
+                certificate: certificate.clone(),
+                role: DtlsRole::Server,
+                peer_fingerprint: Fingerprint::new(
+                    caller_fingerprint.hash_function.clone(),
+                    caller_fingerprint.bytes.clone(),
+                ),
+                gate_on_ice: false,
+                ice_validated: None,
+                plain_rtcp: None,
+            }
+        };
+        let target = |party| PipelineTarget::Call {
+            media: media.clone(),
+            call_id: "both".to_string(),
+            party,
+        };
+        bridge.register_for_pipeline(
+            plan(&near, &far, caller, callee),
+            target(KeyedParty::Caller),
+        );
+        bridge.register_for_pipeline(
+            plan(&far, &near, callee, caller),
+            target(KeyedParty::Callee),
+        );
+        assert!(bridge.renegotiate(&plan(&near, &far, caller, callee)));
+        assert_eq!(
+            bridge.accepted_source(far.id),
+            Some(SourceFilter::Any),
+            "B's association keeps its own gate"
+        );
+        assert!(bridge.renegotiate(&plan(&far, &near, callee, caller)));
+        assert_eq!(bridge.accepted_source(near.id), Some(SourceFilter::Any));
+        assert_eq!(bridge.session_count(), 2, "both associations kept");
     }
 
     /// An empty RTCP receiver report (RFC 3550 §6.4.2): V=2, RC=0, PT=201, length 1, sender SSRC.

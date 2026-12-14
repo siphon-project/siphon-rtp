@@ -7,6 +7,30 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **DTLS-SRTP on both legs.** A DTLS caller toward a DTLS callee (browser to browser) is terminated
+  on both legs: the engine offers the callee DTLS-SRTP under its own `a=fingerprint`, runs one
+  association with each party under one certificate (RFC 5764 §3, RFC 8842 §5.1), authenticates
+  each against that party's own fingerprint (RFC 5763 §5), and re-keys every packet from one party's
+  SRTP keys to the other's (RFC 3711). Media opens only once both handshakes are done. Recording, X3
+  and transcoding work; a `sendonly` re-offer and an ICE restart keep both associations, and a
+  renegotiation of one leg no longer touches the other leg's gate. A split
+  (`secure-dtls-both-split-unsupported`) and a conference seat (`secure-dtls-both-seat-unsupported`)
+  are refused by name, bundled video is declined, and `checkpoint` refuses the call like every DTLS
+  kind. Every call with DTLS on both legs resolves to this decoding path; a byte-relaying variant is
+  not built yet.
+
+### Changed
+
+- **A DTLS offerer is terminated by default.** An `offer` from a DTLS caller with no
+  `transport_protocol` and no `dtls` directive used to relay the caller's DTLS toward the callee
+  untouched. That never carried media, because the datapath drops DTLS on a relayed flow (RFC 7983
+  demux), so the pass-through is gone and such an offer now terminates DTLS on both legs.
+  `dtls: off`, a plain transport and an SDES transport keep their existing behaviour. A naming of
+  `UDP/TLS/RTP/SAVPF` toward a DTLS caller, previously refused (`secure-offerer-unsupported`), is
+  carried the same way.
+
 ## [1.4.1] — 2026-12-11
 
 rustls moves to 0.23.48, staying on the ring crypto provider, and the soak harness stops reading the engine's hash-table fill as a leak. The control protocol is unchanged.

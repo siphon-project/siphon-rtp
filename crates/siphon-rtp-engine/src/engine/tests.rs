@@ -65,6 +65,7 @@ mod conference_seat;
 mod conference_seat_call;
 mod data_channel_limits;
 mod data_only;
+mod dtls_both;
 mod dtls_sdes_transcrypt;
 mod early_ice_checks;
 mod evs_leg;
@@ -14142,26 +14143,38 @@ async fn a_dtls_offerer_is_terminated_by_dtls_off_alone() {
 }
 
 #[tokio::test]
-async fn a_dtls_offerer_without_a_transport_directive_still_passes_through() {
-    // Two DTLS peers may run their association end to end through the relay: with no far-leg
-    // transport or DTLS directive the offer's keying is passed through untouched, as before.
+async fn a_dtls_offerer_without_a_transport_directive_is_terminated_on_both_legs() {
+    // With no far-leg transport or DTLS directive the offer's keying used to be passed through to B
+    // untouched, for an association run end to end through the relay. That never carried media: the
+    // datapath drops DTLS on a relayed flow, so the handshake could not complete. The engine now
+    // terminates both legs (`PipelineKind::DtlsBothMedia`): B is offered DTLS-SRTP under the engine's
+    // own fingerprint, and A's keying never reaches it.
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let (_phone_a, addr_a) = phone().await;
     let caller = siphon_rtp_dtls::DtlsCertificate::generate().expect("caller cert");
     let offered = offer_from_a(
         &engine,
-        "dtls-passthrough",
+        "dtls-default",
         dtls_offerer_sdp(addr_a, &caller.fingerprint(), "actpass"),
         ProfileFlags::default(),
     )
     .await;
-    assert!(offered.dtls, "B is offered the caller's own DTLS transport");
+    assert!(offered.dtls, "B is offered DTLS-SRTP");
     assert_eq!(
         offered.fingerprint.map(|fingerprint| fingerprint.bytes),
-        Some(caller.fingerprint().bytes),
-        "with the caller's own fingerprint"
+        engine
+            .engine_fingerprint()
+            .map(|fingerprint| fingerprint.bytes),
+        "under the engine's own fingerprint, not the caller's"
     );
     assert_eq!(offered.setup, Some(sdp::Setup::Actpass));
+    assert!(
+        engine
+            .calls
+            .get("dtls-default")
+            .is_some_and(|call| call.near_dtls.is_some() && call.far_dtls),
+        "both legs are the engine's own associations"
+    );
 }
 
 #[tokio::test]
@@ -14227,36 +14240,51 @@ async fn a_dtls_offerer_that_does_not_multiplex_rtcp_is_refused_and_frees_its_po
 }
 
 #[tokio::test]
-async fn a_dtls_offerer_toward_a_dtls_callee_is_refused() {
-    // Terminating A's DTLS toward a DTLS B would need two associations, which the engine does not
-    // run. (An SDES callee, `RTP/SAVP`, is carried: see `dtls_sdes_transcrypt`.)
+async fn a_dtls_offerer_toward_a_dtls_callee_is_terminated_on_both_legs() {
+    // Terminating A's DTLS toward a DTLS B runs two associations, one per leg, both the engine's own
+    // (`PipelineKind::DtlsBothMedia`). This used to be refused (`secure-offerer-unsupported`).
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let (_phone_a, addr_a) = phone().await;
+    let (_phone_b, addr_b) = phone().await;
     let caller = siphon_rtp_dtls::DtlsCertificate::generate().expect("caller cert");
-    let offer = engine
-        .handle(
-            CLIENT,
-            Command::Offer {
-                call_id: "dtls-to-dtls".into(),
-                from_tag: "a".into(),
-                sdp: dtls_offerer_sdp(addr_a, &caller.fingerprint(), "actpass"),
-                profile: ProfileFlags {
-                    transport_protocol: Some("UDP/TLS/RTP/SAVPF".into()),
-                    ..Default::default()
-                },
-                association: None,
-            },
-        )
-        .await;
-    match offer {
-        CmdResult::Error { reason } => assert!(
-            reason.contains("secure-offerer-unsupported"),
-            "refused by name: {reason}"
-        ),
-        other => panic!("expected a refusal, got {other:?}"),
-    }
-    assert_eq!(engine.session_count(), 0, "nothing left behind");
-    assert!(engine.endpoint_calls.is_empty(), "and no port is held");
+    let callee = siphon_rtp_dtls::DtlsCertificate::generate().expect("callee cert");
+    let offered = offer_from_a(
+        &engine,
+        "dtls-to-dtls",
+        dtls_offerer_sdp(addr_a, &caller.fingerprint(), "actpass"),
+        ProfileFlags {
+            transport_protocol: Some("UDP/TLS/RTP/SAVPF".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(offered.dtls, "B is offered DTLS-SRTP");
+    assert_eq!(
+        offered
+            .fingerprint
+            .as_ref()
+            .map(|fingerprint| &fingerprint.bytes),
+        engine
+            .engine_fingerprint()
+            .as_ref()
+            .map(|fingerprint| &fingerprint.bytes),
+        "under the engine's own fingerprint"
+    );
+    let answered = answer_from_b(
+        &engine,
+        "dtls-to-dtls",
+        dtls_offerer_sdp(addr_b, &callee.fingerprint(), "active"),
+        ProfileFlags::default(),
+    )
+    .await;
+    assert!(answered.dtls, "A is answered as a DTLS peer");
+    assert_eq!(answered.fingerprint, engine.engine_fingerprint());
+    assert_eq!(answered.setup, Some(sdp::Setup::Active));
+    assert_eq!(
+        engine.calls.get("dtls-to-dtls").map(|call| call.pipeline),
+        Some(PipelineKind::DtlsBothMedia)
+    );
+    assert_eq!(engine.dtls_bridge().session_count(), 2, "one per leg");
 }
 
 #[tokio::test]

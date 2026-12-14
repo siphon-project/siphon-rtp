@@ -410,34 +410,38 @@ fn dtls_offerer_with_event(addr: SocketAddr, fingerprint: &siphon_rtp_dtls::Fing
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dtls_association_that_runs_end_to_end_cannot_be_carried_on_other_numbers() {
+async fn a_dtls_offerer_terminated_on_both_legs_can_be_carried_on_other_numbers() {
+    // A DTLS offerer is terminated on both legs, so the engine holds each party's SRTP keys and
+    // stamps each party's own number under its own key (RFC 3711 §3.4 authenticates the header it
+    // seals, not the sender's). The callee is shown its own number and the engine's fingerprint.
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let (_caller, caller_addr) = phone().await;
     let certificate = siphon_rtp_dtls::DtlsCertificate::generate().expect("certificate");
-    let offer_of = |call_id: &str, event: u8| Command::Offer {
-        call_id: call_id.into(),
-        from_tag: "a".into(),
-        sdp: dtls_offerer_with_event(caller_addr, &certificate.fingerprint()),
-        profile: formats_of(event),
-        association: None,
+    let offered = engine
+        .handle(
+            CLIENT,
+            Command::Offer {
+                call_id: "dtls-moved".into(),
+                from_tag: "a".into(),
+                sdp: dtls_offerer_with_event(caller_addr, &certificate.fingerprint()),
+                profile: formats_of(96),
+                association: None,
+            },
+        )
+        .await;
+    let CmdResult::Ok { sdp: Some(sdp), .. } = offered else {
+        panic!("expected the offer to be accepted, got {offered:?}");
     };
-
-    // The phone numbers its event 96, the caller 101: relaying the caller's packets as 96 would
-    // break the SRTP authentication of an association the engine holds no key for.
-    let refused = engine.handle(CLIENT, offer_of("dtls-moved", 96)).await;
-    match refused {
-        CmdResult::Error { reason } => assert!(
-            reason.contains("payload-type-map-needs-termination"),
-            "{reason}"
-        ),
-        other => panic!("expected a refusal, got {other:?}"),
-    }
-    assert_eq!(engine.session_count(), 0, "no call is left behind");
-
-    // The positive control: the same call with both parties on 101 translates nothing and is
-    // accepted, so the refusal above is the translation and nothing else.
-    let accepted = engine.handle(CLIENT, offer_of("dtls-same", 101)).await;
-    assert!(matches!(accepted, CmdResult::Ok { .. }), "{accepted:?}");
+    assert!(sdp.contains("UDP/TLS/RTP/SAVPF 0 96\r\n"), "{sdp}");
+    assert!(
+        sdp.contains("a=rtpmap:96 telephone-event/8000\r\n"),
+        "{sdp}"
+    );
+    assert!(
+        !sdp.contains(&certificate.fingerprint().hex()),
+        "the caller's fingerprint is never presented to the callee: {sdp}"
+    );
+    assert_eq!(engine.session_count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

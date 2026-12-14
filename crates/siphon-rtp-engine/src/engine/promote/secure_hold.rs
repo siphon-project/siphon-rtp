@@ -47,6 +47,10 @@ pub(in crate::engine) const ANSWER_LOCAL: &str = "ws-split-answer-local";
 pub(in crate::engine) const ALREADY_BRIDGED: &str = "ws-split-already-bridged";
 /// The refusal token for a call with no far party answered yet.
 pub(in crate::engine) const NOT_ANSWERED: &str = "ws-split-not-answered";
+/// The refusal token for a call with DTLS-SRTP on both legs (`PipelineKind::DtlsBothMedia`). Its
+/// actor waits for two keys from two associations, and isolating its parties, holding it and
+/// re-keying it under a split are not wired for two associations yet.
+pub(in crate::engine) const DTLS_BOTH: &str = "secure-dtls-both-split-unsupported";
 
 /// What a call remembers while a crypto bridge is held in the decoding actor.
 #[derive(Clone)]
@@ -149,6 +153,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     ))
                 } else if call.is_single_leg() || call.far_codec.is_none() {
                     Some((NOT_ANSWERED, "the call has no answered far party"))
+                } else if call.pipeline == PipelineKind::DtlsBothMedia {
+                    Some((
+                        DTLS_BOTH,
+                        "the call runs a DTLS-SRTP association on each leg, and a split is not \
+                         carried across two associations",
+                    ))
                 } else {
                     None
                 }

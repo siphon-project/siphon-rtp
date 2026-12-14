@@ -28,6 +28,7 @@ use super::negotiate::{
 use super::{boxed_error_result, Engine, Leg, PipelineKind};
 
 mod dtls;
+mod dtls_both;
 
 /// Which of a bridged call's two parties are secure, and the key pair that keys each: the engine's
 /// own key toward that party (what it advertised in the SDP that party received) and that party's
@@ -327,6 +328,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             PipelineKind::DtlsOffererMedia => {
                 self.install_dtls_offerer_media(wiring, owner_events)?;
             }
+            PipelineKind::DtlsBothMedia => self.install_dtls_both_media(wiring, owner_events)?,
             PipelineKind::SrtpMedia => {
                 self.install_srtp_media(wiring, far_local_crypto, owner_events)?;
             }

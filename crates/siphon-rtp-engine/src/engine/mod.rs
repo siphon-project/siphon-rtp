@@ -81,6 +81,7 @@ mod snapshot_floor;
 mod split;
 mod srtcp_indices;
 use near_dtls::NearDtls;
+use pipeline_kind::PipelineKind;
 use results::{ok_empty, ok_recording, ok_sdp, ok_stream};
 /// Parse a `restore_srtcp_indices` blob (exposed for the fuzz target of that parser).
 pub use srtcp_indices::decode as decode_srtcp_indices_blob;
@@ -974,108 +975,6 @@ impl Call {
             secure: None,
         })
     }
-}
-
-/// How a call's media is carried once answered. The resolver picks this from the profile + the two
-/// legs' negotiated codecs (see [`Engine::resolve_pipeline`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PipelineKind {
-    /// Plain in-datapath relay (the `Forward` fast path) — both legs share a codec, no record/stream.
-    Passthrough,
-    /// Userspace SRTP bridge (an `RTP/AVP` ↔ `RTP/SAVP` secure leg) — the **far** (answerer) leg is
-    /// the secure one.
-    Srtp,
-    /// Userspace SRTP bridge where the **near** (offerer) leg is the secure one: a secure caller
-    /// toward a plain callee. The mirror of [`PipelineKind::Srtp`] — the same flows with the
-    /// endpoints and crypto ops swapped — over the engine's own key toward A.
-    SrtpOfferer,
-    /// Userspace SRTP **transcrypt** bridge: *both* parties negotiated SDES-SRTP (RFC 4568), under
-    /// keys that have nothing to do with each other. The engine is the cryptographic far side of
-    /// each, holding one [`SecureLeg`](siphon_rtp_srtp::leg::SecureLeg) per party, and re-encrypts
-    /// every datagram from one party's key to the other's. It is a crypto bridge, not a transcode:
-    /// the payload is never decoded, so any codec crosses — including ones the engine has no decoder
-    /// for — and neither party's key is ever presented to the other. Two SRTP-only desk phones
-    /// calling each other resolve here, which used to be refused outright.
-    SrtpTranscrypt,
-    /// Userspace media slow path: transcode / record / DTMF-extraction via a [`MediaCall`] actor.
-    Media,
-    /// Secure **and** transcoding: the far (`RTP/SAVP`) leg's codec differs from the near (plaintext)
-    /// leg's, so the [`MediaCall`] actor decrypts the secure ingress, transcodes, and encrypts the
-    /// secure egress — one shared SRTP leg threaded into both directions (BGCF/SBC PSTN breakout).
-    SrtpMedia,
-    /// **Both** parties on SDES-SRTP *and* the call needs the decoded audio: the transcode twin of
-    /// [`PipelineKind::SrtpTranscrypt`]. The crypto bridge relays the payload without ever decoding
-    /// it, so a recording, a prompt, noise suppression, echo cancellation, beep detection or a codec
-    /// mismatch has nothing to attach to — and two SRTP desk phones calling each other is exactly
-    /// the call an operator wants to record. The [`MediaCall`] actor therefore holds **two**
-    /// [`SecureLeg`](siphon_rtp_srtp::leg::SecureLeg)s, one per party, and each direction decrypts
-    /// under the sending party's and encrypts under the receiving party's. Neither party's key is
-    /// ever presented to the other, exactly as on the bridge; what differs is that the plaintext
-    /// reaches the pipeline instead of living only in a stack buffer.
-    SrtpTranscryptMedia,
-    /// A secure **offerer** toward a plain callee *and* the call needs the decoded audio: the
-    /// transcode twin of [`PipelineKind::SrtpOfferer`]. The [`MediaCall`] actor holds the caller's
-    /// [`SecureLeg`](siphon_rtp_srtp::leg::SecureLeg) — decrypting what A sends, encrypting what
-    /// goes back to A — and the callee's side is plaintext. Without it an SRTP phone calling out to
-    /// a plain trunk could be bridged but never transcoded, recorded, teed or noise-suppressed.
-    SrtpOffererMedia,
-    /// WebSocket bridge: leg A's audio is attached to an external WS media server (mod_audio_stream /
-    /// voice-AI). The A↔B relay/transcode path is not wired — the WS server is A's far side.
-    Ws,
-    /// Userspace DTLS-SRTP bridge (an `RTP/AVP` ↔ `UDP/TLS/RTP/SAVPF` secure leg, RFC 5764): like
-    /// [`PipelineKind::Srtp`] but the far leg is keyed by a DTLS handshake, not SDES.
-    Dtls,
-    /// DTLS-SRTP **and** media-processing: the DTLS analogue of [`PipelineKind::SrtpMedia`]. The
-    /// far (`UDP/TLS/RTP/SAVPF`) leg's media reaches the [`MediaCall`] actor instead of being relayed
-    /// opaquely, so a WebRTC leg can be transcoded, recorded, noise-suppressed, WS-bridged or teed.
-    /// The [`crate::dtls_bridge::DtlsBridge`] keeps the RFC 7983 demux and the handshake; the actor
-    /// owns the crypto and is keyed asynchronously when the handshake completes.
-    DtlsMedia,
-    /// Userspace DTLS-SRTP bridge where the **near** (offerer) leg is the DTLS one: a WebRTC caller
-    /// toward a plain callee. The mirror of [`PipelineKind::Dtls`], with the bridge's secure side
-    /// facing A and the engine's own fingerprint in A's answer, as [`PipelineKind::SrtpOfferer`]
-    /// mirrors [`PipelineKind::Srtp`].
-    DtlsOfferer,
-    /// A DTLS-SRTP **offerer** toward a plain callee *and* the call needs the decoded audio: the
-    /// transcode twin of [`PipelineKind::DtlsOfferer`], as [`PipelineKind::SrtpOffererMedia`] is of
-    /// [`PipelineKind::SrtpOfferer`]. The bridge keeps the RFC 7983 demux and the handshake on A's
-    /// endpoint; the [`MediaCall`] actor holds A's leg once the handshake delivers it, and both of its
-    /// directions stay pending until then.
-    DtlsOffererMedia,
-    /// A DTLS-SRTP **offerer** (A, a browser: RFC 5764) toward an **SDES-SRTP** callee (B, a desk
-    /// phone: RFC 4568), the engine keying each side under its own mechanism. The DTLS bridge
-    /// terminates A's association exactly as for [`PipelineKind::DtlsOfferer`]; B's plain side is
-    /// re-keyed with the engine's own SDES key, so A's media is DTLS-decrypted and SDES-encrypted on
-    /// its way to B and the reverse (RFC 3711 on both). Neither party's keying is ever shown to the
-    /// other, and the payload is never decoded.
-    DtlsOffererTranscrypt,
-    /// The transcode twin of [`PipelineKind::DtlsOffererTranscrypt`], for a call that needs the
-    /// decoded audio (a codec mismatch, a recording, a tee). The [`MediaCall`] actor holds B's SDES
-    /// [`SecureLeg`](siphon_rtp_srtp::leg::SecureLeg) from the start and A's once the handshake
-    /// delivers it, so A's directions stay pending until then.
-    DtlsOffererTranscryptMedia,
-    /// An **SDES-SRTP** offerer (A, a desk phone: RFC 4568) toward a **DTLS-SRTP** callee (B, a
-    /// browser: RFC 5764), the mirror of [`PipelineKind::DtlsOffererTranscrypt`]. The engine answers
-    /// A's key with its own and terminates B's DTLS association on the bridge's secure side; A's plain
-    /// side is re-keyed with A's SDES leg, so what B sends is DTLS-decrypted and SDES-encrypted on its
-    /// way to A and the reverse (RFC 3711 on both). Neither party's keying is shown to the other and
-    /// the payload is never decoded.
-    DtlsTranscrypt,
-    /// The transcode twin of [`PipelineKind::DtlsTranscrypt`], for a call that needs the decoded
-    /// audio. The [`MediaCall`] actor holds A's SDES [`SecureLeg`](siphon_rtp_srtp::leg::SecureLeg)
-    /// from the start and B's once the handshake delivers it, so B's directions stay pending until
-    /// then.
-    DtlsTranscryptMedia,
-    /// The call's one remaining leg is a seat in a conference room (`conference_seat`): the room's
-    /// actor owns its media, decrypting and mixing it like any participant's, and the call is kept so
-    /// the controller's view of it — `delete`, the summary, the events, the timeout — survives the
-    /// move. Also the kind of a seated leg the controller has taken back out with `conference_leave`.
-    Seated,
-    /// A call whose one leg is a WebRTC data channel and nothing else (`answer_local` or
-    /// `offer_local` of an SDP whose only section is `m=application`, RFC 8841). The leg owns a
-    /// transport endpoint, its ICE and the DTLS association SCTP rides on (RFC 8261), and no media
-    /// actor: there is no audio pipeline behind it until a later re-offer adds one.
-    DataOnly,
 }
 
 /// The session engine, generic over a [`Datapath`] backend.

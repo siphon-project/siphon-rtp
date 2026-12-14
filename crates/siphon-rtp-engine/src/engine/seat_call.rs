@@ -526,6 +526,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 )
             }
             PipelineKind::Seated => return refuse("the call's leg is already seated"),
+            // A seat takes one party's leg into the room and leaves the other with its association;
+            // the hand-over of a leg out of an actor that holds two associations is not wired.
+            PipelineKind::DtlsBothMedia => {
+                return refuse(
+                    "secure-dtls-both-seat-unsupported: the call runs a DTLS-SRTP association on \
+                     each leg, and a seat is not taken out of a call with two associations",
+                )
+            }
             _ => {}
         }
         if call.fax_passthrough {

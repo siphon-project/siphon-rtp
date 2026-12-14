@@ -283,20 +283,21 @@ pub(super) fn settle_secure_offerer(
                     | super::PipelineKind::DtlsOffererMedia
                     | super::PipelineKind::DtlsOffererTranscrypt
                     | super::PipelineKind::DtlsOffererTranscryptMedia
+                    | super::PipelineKind::DtlsBothMedia
             ))
     {
         // Naming the *actual* obstacle matters here, because neither "both parties are secure" nor
         // "the call needs the audio decoded" is one any more: an SDES↔SDES pair is carried by
-        // `SrtpTranscrypt` or its transcode twin, and a secure caller toward a plain callee by an
-        // offerer bridge or its transcode twin, whichever keying it used. What is left is two keying
-        // *mechanisms* on one call, and of those only two DTLS associations (a DTLS party facing a DTLS
-        // one) is still uncarried: a DTLS caller toward an SDES callee is `DtlsOffererTranscrypt` and
-        // an SDES caller toward a DTLS callee `DtlsTranscrypt`, or their transcode twins.
-        let why = "both parties are secure and the pair needs a transcrypt this engine does not \
-                   run: two DTLS associations";
+        // `SrtpTranscrypt` or its transcode twin, a secure caller toward a plain callee by an
+        // offerer bridge or its transcode twin, whichever keying it used, an SDES and a DTLS party by
+        // `DtlsOffererTranscrypt` / `DtlsTranscrypt` or their twins, and two DTLS parties by
+        // `DtlsBothMedia`. A resolver that left a secure offerer on any other kind is a bug, refused
+        // here rather than answered with the offerer's keying carried nowhere.
+        let why = "both parties are secure and the pair resolved to a pipeline that does not \
+                   carry the offerer's keying";
         let supported = if far_secure {
-            "two SDES parties, or an SDES and a DTLS party, are bridged as a transcrypt, \
-             and transcoded as one where the call needs the decoded audio"
+            "two SDES parties, an SDES and a DTLS party, or two DTLS parties are bridged as a \
+             transcrypt, and transcoded as one where the call needs the decoded audio"
         } else {
             "a secure caller toward a plain callee is bridged, or transcoded where the call needs \
              the decoded audio"
@@ -1208,6 +1209,15 @@ pub(super) fn resolve_pipeline_kind(
     // and holds no media actor to fan out from), so a bridge chosen here is a tee refused there. The
     // plain arm at the bottom therefore tests `decodes_for_the_whole_call`, every other arm this.
     let needs_decoded_audio = decodes_for_the_whole_call || profile.ws_tee.is_some();
+    // DTLS-SRTP on **both** legs (two WebRTC endpoints): the engine terminates each association and
+    // re-encrypts between them (RFC 5764 §3, RFC 3711). Tested ahead of every arm below, each of
+    // which assumes one party is plaintext or SDES-keyed and would take the other's still-encrypted
+    // datagrams for plaintext (the DTLS far-leg arm would encrypt A's SRTP a second time). Always the
+    // media actor for now, whether or not anything needs the decoded audio: the DTLS-to-DTLS crypto
+    // bridge (`DtlsBoth`) is not built yet, and the actor carries a same-codec call as well.
+    if near_dtls && far_dtls {
+        return PipelineKind::DtlsBothMedia;
+    }
     // A terminated DTLS-SRTP **offerer** toward a plain callee: the mirror of the DTLS far leg below.
     // The bridge when nothing needs the decoded audio; the transcode twin, which keys the caller's
     // directions of the media actor from the handshake, when something does.

@@ -234,18 +234,20 @@ fn on_association(kind: PipelineKind) -> PipelineKind {
     }
 }
 
-/// Refuse a DTLS-SRTP callee that does not multiplex RTCP on a call whose caller is SDES-keyed. B was
-/// offered `a=rtcp-mux` (an SDES caller's own RTCP layout never decides B's), and DTLS-SRTP runs one
-/// association on the RTP port (RFC 5764 §3): the callee's RTCP on a port of its own would have no
-/// keying and no bridge, so the answer is refused rather than left with an RTCP flow that never works
-/// (RFC 5761 §5.1.1: without mux the offerer would have to use separate ports).
+/// Refuse a DTLS-SRTP callee that does not multiplex RTCP on a call whose caller is SDES- or
+/// DTLS-keyed. B was offered `a=rtcp-mux` (a secure caller's own RTCP layout never decides B's), and
+/// DTLS-SRTP runs one association on the RTP port (RFC 5764 §3): the callee's RTCP on a port of its
+/// own would have no keying and no bridge, so the answer is refused rather than left with an RTCP
+/// flow that never works (RFC 5761 §5.1.1: without mux the offerer would have to use separate ports).
 fn refuse_unmuxed_dtls_answer(
     resolved: PipelineKind,
     info: &sdp::MediaInfo,
 ) -> Result<(), Box<CmdResult>> {
     if matches!(
         resolved,
-        PipelineKind::DtlsTranscrypt | PipelineKind::DtlsTranscryptMedia
+        PipelineKind::DtlsTranscrypt
+            | PipelineKind::DtlsTranscryptMedia
+            | PipelineKind::DtlsBothMedia
     ) && !info.rtcp_mux
     {
         return Err(Box::new(CmdResult::Error {

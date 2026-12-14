@@ -402,9 +402,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             | PipelineKind::DtlsOffererMedia
             | PipelineKind::DtlsOffererTranscrypt
             | PipelineKind::DtlsOffererTranscryptMedia => (near.rtp.id, fingerprints.1),
+            // Two associations: either party presenting a new certificate is a re-handshake.
+            PipelineKind::DtlsBothMedia => {
+                return [(far.rtp.id, fingerprints.0), (near.rtp.id, fingerprints.1)]
+                    .into_iter()
+                    .any(|(secure, changed)| self.fingerprint_changed(secure, changed));
+            }
             _ => return false,
         };
-        changed.is_some_and(|fingerprint| {
+        self.fingerprint_changed(secure, changed)
+    }
+
+    /// Whether `presented` is a certificate other than the one the association on `secure` runs
+    /// under (RFC 8842 §3.1: a new fingerprint is a new association).
+    fn fingerprint_changed(
+        &self,
+        secure: siphon_rtp_datapath::EndpointId,
+        presented: Option<&crate::sdp::Fingerprint>,
+    ) -> bool {
+        presented.is_some_and(|fingerprint| {
             self.dtls_bridge().fingerprint_differs(
                 secure,
                 &fingerprint.hash_function,
