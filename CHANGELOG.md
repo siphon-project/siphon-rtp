@@ -108,6 +108,11 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   and its key installed a fresh latch that had forgotten the learned stream, so a stranger that sent
   first afterwards was adopted as the reply destination. The learned source and SSRC now carry into
   the new latch, and are dropped when the peer's SRTP key changes.
+- **A held DTLS caller gets its actor back after a failed re-offer.** When a call held for a split
+  was re-offered, the answer moved it onto the decoding DTLS caller twin, and that install failed,
+  the rebuild looked for the retained DTLS leg on the callee's endpoint. It found none there, so the
+  call was left with no media path. The rebuild now reads each party's keying, so it takes the
+  caller's own association and keeps it (RFC 3711 §3.3.1).
 
 ## [1.5.0] — 2026-12-14
 

@@ -84,6 +84,7 @@ mod forward_stream_identity;
 mod forward_video;
 mod forward_video_webrtc;
 mod full_ice_roles;
+mod held_dtls_rebuild;
 mod ice_force_plain_caller;
 mod ice_lite_local;
 mod ice_lite_nat_media;
