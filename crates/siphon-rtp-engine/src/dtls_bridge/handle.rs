@@ -3,7 +3,7 @@
 use siphon_rtp_datapath::{classify, Datapath, ObservedRtcp, PacketClass, RxPacket};
 use siphon_rtp_srtp::leg::{is_rtcp, PacketKind};
 
-use crate::egress_track::{continue_in_place, continue_stream};
+use crate::egress_track::{continue_in_place_with, continue_stream};
 use crate::ingress::{Refusal, RefusalContext};
 use crate::srtp_bridge::Scratch;
 
@@ -247,17 +247,25 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             }
             None => (out_endpoint, out_dst),
         };
-        // What the DTLS peer sent, continued toward the plain peer across a hold in the decoding actor.
+        // What the DTLS peer sent, continued toward the plain peer across a hold in the decoding actor,
+        // or toward a peer that seals it (SDES, or a second DTLS association that outlived a re-key of
+        // this one): a restarted stream is renumbered past what that peer's context already sent
+        // (RFC 3550 §7.1; RFC 3711 §3.3.1 refuses a reused index). Asked of the sealing leg's record.
+        let peer_sent = |ssrc| plain_leg.as_ref()?.with(|leg| leg.highest_sent(ssrc))?;
+        let reseals = matches!(direction, Direction::Decrypt { .. }) && plain_leg.is_some();
         if matches!(direction, Direction::Decrypt { .. })
             && !is_video
             && kind == PacketKind::Rtp
-            && !continue_in_place(&track, out.as_mut_slice())
+            && !continue_in_place_with(&track, out.as_mut_slice(), peer_sent)
         {
             self.datapath.note_dropped(packet.endpoint);
             return;
         }
         // Sent as far as the sender is concerned: only now does it become the flow's high-water mark.
-        track.commit();
+        // A packet another leg still seals is committed once that leg has protected it.
+        if !reseals {
+            track.commit();
+        }
         // The same for a leg of an association of its own, whose direction was negotiated closed.
         if rtp_closed && kind == PacketKind::Rtp && matches!(direction, Direction::Decrypt { .. }) {
             self.datapath.note_dropped(packet.endpoint);
@@ -272,13 +280,17 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
 
         // What the DTLS peer sent, carried on the numbers the plain peer expects (RFC 3264 §8.3.2). The
         // taps and interception see the sender's numbering, so they are handed the packet as it was.
-        let mut sender_numbered: Option<Vec<u8>> = None;
+        // The copy goes into the flow's scratch (unused on this direction), so a translating call
+        // allocates nothing per packet.
+        let mut sender_numbered = false;
         if matches!(direction, Direction::Decrypt { .. })
             && kind == PacketKind::Rtp
             && !is_video
             && payload_type_map.moves(out.as_slice())
         {
-            sender_numbered = Some(out.clone());
+            retagged.clear();
+            retagged.extend_from_slice(out.as_slice());
+            sender_numbered = true;
             payload_type_map.apply(out.as_mut_slice());
         }
 
@@ -297,9 +309,11 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             };
             if let (Err(error), refused) = sealed {
                 crate::egress_track::log_protect_failure(&error, "dtls-bridge", refused);
+                track.refused(&error, peer_sent);
                 self.datapath.note_dropped(packet.endpoint);
                 return;
             }
+            track.commit();
             sealed_for_plain = true;
         }
 
@@ -316,7 +330,11 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         let plaintext = match direction {
             Direction::Encrypt => plaintext_in,
             Direction::Decrypt { .. } | Direction::Pipeline { .. } => {
-                sender_numbered.as_deref().unwrap_or(out.as_slice())
+                if sender_numbered {
+                    retagged.as_slice()
+                } else {
+                    out.as_slice()
+                }
             }
         };
         // Audio only: interception, a tee and a recording take the call's audio, and a bundled

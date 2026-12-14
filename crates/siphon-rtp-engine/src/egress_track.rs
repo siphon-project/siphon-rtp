@@ -727,7 +727,17 @@ pub fn continue_stream<'a>(
 /// [`continue_stream`] for a packet the caller already owns: continue it in place. `false` when the
 /// flow has been sealed and the packet must not be sent.
 pub fn continue_in_place(track: &EgressTrack, packet: &mut [u8]) -> bool {
-    match track.admit(packet) {
+    continue_in_place_with(track, packet, |_| None)
+}
+
+/// [`continue_in_place`] where `sent` reports the highest sequence number the leg that seals the
+/// packet has sent under an SSRC, so a guarded flow renumbers a stream that returns behind it.
+pub fn continue_in_place_with(
+    track: &EgressTrack,
+    packet: &mut [u8],
+    sent: impl FnOnce(u32) -> Option<u16>,
+) -> bool {
+    match track.admit_with(packet, Instant::now(), sent) {
         Admission::Forward => true,
         Admission::Refuse => false,
         Admission::Rewrite {

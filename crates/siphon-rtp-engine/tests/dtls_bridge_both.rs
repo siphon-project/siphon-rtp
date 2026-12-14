@@ -585,6 +585,95 @@ async fn a_new_tls_id_on_one_leg_restarts_that_leg_only() {
     assert_eq!(call.bridge.session_count(), 2);
 }
 
+/// One party re-keys (a new tls-id: a new association on its leg only) and restarts its stream at
+/// sequence 1 under the same SSRC, as a browser that rebuilt its transport does. The other party's
+/// association is kept, and its context already sent those indices: the restarted stream must be
+/// renumbered past them (RFC 3550 §7.1), or the kept context refuses every packet as a reused index
+/// (RFC 3711 §3.3.1) and the re-keyed party is mute until its numbering catches up.
+async fn a_rekeyed_party_restarting_its_stream_is_still_heard(rekeyed_is_alice: bool) {
+    const SSRC: u32 = 0x0C0C_0C0C;
+    let mut call = Call::new(DtlsRole::Server, DtlsRole::Server).await;
+    let (alice_leg, bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    let (mut rekeyed_leg, mut kept_leg) = if rekeyed_is_alice {
+        (alice_leg, bob_leg)
+    } else {
+        (bob_leg, alice_leg)
+    };
+    for sequence in 1..=100 {
+        let (sender, receiver) = if rekeyed_is_alice {
+            (&call.alice, &call.bob)
+        } else {
+            (&call.bob, &call.alice)
+        };
+        sender.send(&mut rekeyed_leg, &rtp(sequence, SSRC)).await;
+        assert_eq!(
+            receiver.receive(&mut kept_leg).await,
+            Some(rtp(sequence, SSRC))
+        );
+    }
+    let tls_ids = SessionTlsIds {
+        peer: Some("0123456789abcdefghij".into()),
+        local: None,
+    };
+    if rekeyed_is_alice {
+        call.alice.tls_ids = tls_ids;
+    } else {
+        call.bob.tls_ids = tls_ids;
+    }
+    call.bridge.register_both(
+        call.alice.plan(&call.bob, &call.engine, DtlsRole::Server),
+        call.bob.plan(&call.alice, &call.engine, DtlsRole::Server),
+    );
+    let (sender, receiver) = if rekeyed_is_alice {
+        (&call.alice, &call.bob)
+    } else {
+        (&call.bob, &call.alice)
+    };
+    assert!(
+        !call.bridge.has_key(sender.endpoint.id),
+        "a new association"
+    );
+    assert!(
+        call.bridge.has_key(receiver.endpoint.id),
+        "the other is kept"
+    );
+    let mut rekeyed_leg = sender.handshake(&call.engine, DtlsRole::Client).await;
+    assert_eq!(
+        call.bridge
+            .wait_for_key(sender.endpoint.id, Duration::from_secs(2))
+            .await,
+        KeyWait::Keyed
+    );
+    let dropped = call.dropped(sender);
+    for sequence in 1..=20u16 {
+        sender.send(&mut rekeyed_leg, &rtp(sequence, SSRC)).await;
+        let heard = receiver
+            .receive(&mut kept_leg)
+            .await
+            .expect("the restarted stream reaches the kept association");
+        assert_eq!(
+            u16::from_be_bytes([heard[2], heard[3]]),
+            100 + sequence,
+            "carried on past what the kept context sent"
+        );
+        assert_eq!(&heard[8..12], &SSRC.to_be_bytes(), "the same source");
+        assert_eq!(&heard[12..], &rtp(sequence, SSRC)[12..], "the same payload");
+    }
+    assert_eq!(call.dropped(sender), dropped, "nothing was refused");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rekeyed_caller_restarting_its_stream_is_still_heard_by_the_kept_callee() {
+    a_rekeyed_party_restarting_its_stream_is_still_heard(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rekeyed_callee_restarting_its_stream_is_still_heard_by_the_kept_caller() {
+    a_rekeyed_party_restarting_its_stream_is_still_heard(false).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn taps_and_interception_read_the_plaintext_between_the_two_transforms() {
     let call = Call::new(DtlsRole::Server, DtlsRole::Server).await;

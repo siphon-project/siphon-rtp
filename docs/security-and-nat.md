@@ -1243,7 +1243,13 @@ is the same shape SDES secure-transcode (`SrtpMedia`) already had; DTLS now join
     tls-id included) starts a new handshake on a fresh key slot and the other leg relays toward it
     once it keys. The retired session is aborted and could only ever key its own old slot, so a late
     key from it never reaches the replacement (`a_retired_association_cannot_key_the_one_that_replaced_it`,
-    `a_new_tls_id_on_one_leg_restarts_that_leg_only`). Taps, interception and payload-type maps belong to
+    `a_new_tls_id_on_one_leg_restarts_that_leg_only`).
+    A party that re-keys may restart its stream at sequence 1 under the same SSRC, while the kept
+    context toward the other party has already sent those indices and would refuse them (RFC 3711
+    §3.3.1). Each flow's egress track is guarded, so such a restart is renumbered past what the
+    sealing context sent (RFC 3550 §7.1), and the packet becomes the flow's high-water mark only
+    once that context has protected it (`a_rekeyed_caller_restarting_its_stream_is_still_heard_by_the_kept_callee`
+    and its callee twin). Taps, interception and payload-type maps belong to
     the call and stay on the rebuilt flows.
   - **Taps sit at the plaintext point between the two transforms**, after the gate, after the leg is
     keyed and after the sender's association authenticated the packet, as on the transcrypt: X3

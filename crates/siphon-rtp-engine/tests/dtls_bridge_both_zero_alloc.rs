@@ -16,7 +16,6 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,17 +29,18 @@ use tokio::net::UdpSocket;
 
 struct CountingAllocator;
 
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-
 thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
+    // Per thread, like `ARMED`: two tests measuring at once on their own threads must not count each
+    // other's allocations.
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
-// SAFETY: delegates straight to the system allocator; only bumps a relaxed counter when armed.
+// SAFETY: delegates straight to the system allocator; only bumps a thread-local counter when armed.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if ARMED.with(Cell::get) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            ALLOCATIONS.with(|count| count.set(count.get() + 1));
         }
         System.alloc(layout)
     }
@@ -156,8 +156,9 @@ fn plan(own: &Peer, other: &Peer, engine: &DtlsCertificate) -> DtlsCallPlan {
 }
 
 /// Allocations over `FRAMES` relayed packets from the sender's association, toward a second DTLS
-/// association (`both`) or toward a plain peer, RTCP or RTP.
-async fn allocations_over(both: bool, rtcp: bool) -> usize {
+/// association (`both`) or toward a plain peer, RTCP or RTP. `retag`: the receiver expects another
+/// payload type number for the same codec, so every RTP packet is renumbered (RFC 3264 §8.3.2).
+async fn allocations_over(both: bool, rtcp: bool, retag: bool) -> usize {
     let datapath = UdpLoopbackDatapath::new();
     let sender = peer(&datapath, 2).await;
     let receiver = peer(&datapath, 3).await;
@@ -170,6 +171,9 @@ async fn allocations_over(both: bool, rtcp: bool) -> usize {
         );
     } else {
         bridge.register(plan(&sender, &receiver, &engine));
+    }
+    if retag {
+        assert!(bridge.set_payload_type_map(sender.endpoint.id, &[(111, 96)]));
     }
     let rx = datapath.rx();
     let dispatch = bridge.clone();
@@ -237,20 +241,20 @@ async fn allocations_over(both: bool, rtcp: bool) -> usize {
     for warm in measured {
         bridge.handle(warm).await;
     }
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    let before = ALLOCATIONS.with(Cell::get);
     ARMED.with(|armed| armed.set(true));
     for item in timed {
         bridge.handle(item).await;
     }
     ARMED.with(|armed| armed.set(false));
-    ALLOCATIONS.load(Ordering::Relaxed) - before
+    ALLOCATIONS.with(Cell::get) - before
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn the_second_association_of_a_both_dtls_relay_allocates_no_more_than_a_plain_peers() {
     for (label, rtcp) in [("SRTP", false), ("SRTCP", true)] {
-        let single = allocations_over(false, rtcp).await;
-        let double = allocations_over(true, rtcp).await;
+        let single = allocations_over(false, rtcp, false).await;
+        let double = allocations_over(true, rtcp, false).await;
         println!(
             "{label}: {double} allocations over {FRAMES} packets against {single} for a plain peer"
         );
@@ -258,6 +262,25 @@ async fn the_second_association_of_a_both_dtls_relay_allocates_no_more_than_a_pl
             double <= single,
             "{label} between two DTLS associations allocates {double} times over {FRAMES} packets \
              against {single} for a plain peer through the same bridge"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn translating_the_payload_type_allocates_nothing_per_packet() {
+    // The same codec under another number on each side: every packet is renumbered, while the taps
+    // and interception still see the sender's number. Toward a plain peer and toward a second DTLS
+    // association, that adds no allocation over the untranslated relay.
+    for (label, both) in [("plain peer", false), ("second association", true)] {
+        let untranslated = allocations_over(both, false, false).await;
+        let translated = allocations_over(both, false, true).await;
+        println!(
+            "{label}: {translated} allocations over {FRAMES} translated packets against {untranslated}"
+        );
+        assert!(
+            translated <= untranslated,
+            "{label}: translating the payload type allocates {translated} times over {FRAMES} \
+             packets against {untranslated} without it"
         );
     }
 }

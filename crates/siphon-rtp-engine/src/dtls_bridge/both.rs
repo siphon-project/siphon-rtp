@@ -274,7 +274,11 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 rtp_closed,
                 // Both peers multiplex: RTCP goes where RTP goes, as SRTCP.
                 rtcp_out: None,
-                track: track.unwrap_or_else(|| Arc::new(EgressTrack::default())),
+                // Guarded: the other peer's association may outlive a re-key of this one, and this
+                // peer's new association may restart its stream's numbering under the same SSRC. The
+                // kept context toward the other peer would refuse those indices as reused (RFC 3711
+                // §3.3.1), so the flow renumbers a restart past what that context sent (RFC 3550 §7.1).
+                track: track.unwrap_or_else(|| Arc::new(EgressTrack::guarded())),
                 payload_type_map,
             },
         );
