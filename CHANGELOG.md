@@ -62,6 +62,15 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   the `a=rtcp-mux` check read the callee's re-offer, never the caller's answer, so a caller dropping
   `a=rtcp-mux` was accepted with its RTCP unkeyed. It is now refused (`secure-answerer-unsupported`, RFC 5764 §3).
 
+- **A renegotiation that moves a passthrough peer to another port no longer loses its media to a
+  straggler from the old port.** The re-answer drops the stale latch, but the replaced socket often
+  keeps sending its old stream for a moment (a B2BUA tears its old media down only when its second
+  re-INVITE completes). On the same address it passed the source gate and latched again, after which
+  the new port's stream was refused as a new source with a new SSRC and the reply went to the old
+  port, so the call went silent both ways for good. The source a move superseded is now refused until
+  the endpoint has latched again, on the UDP datapath, in the SRTP bridge and in the XDP classifier.
+
+
 ## [1.4.1] — 2026-12-11
 
 rustls moves to 0.23.48, staying on the ring crypto provider, and the soak harness stops reading the engine's hash-table fill as a leak. The control protocol is unchanged.

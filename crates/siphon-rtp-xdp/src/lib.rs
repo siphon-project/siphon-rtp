@@ -91,12 +91,14 @@ use siphon_rtp_datapath::{
     ObservedRtcp, PacketClass, RxPacket, SourceFilter,
 };
 use siphon_rtp_ebpf_common::{
-    action, latch, source, FlowAction, FlowKey, FlowStats, RtcpTapRecord, RTCP_TAP_MAX_PAYLOAD,
+    action, latch, latch_state, source, FlowAction, FlowKey, FlowStats, RtcpTapRecord,
+    RTCP_TAP_MAX_PAYLOAD,
 };
 
 pub mod headers;
 mod ice_demux;
 pub mod neighbor;
+mod supersede;
 pub mod xsk;
 
 use ice_demux::{adopt_source_in_kernel, publish_adopted, IceDemux, StunDisposition};
@@ -441,6 +443,8 @@ struct Inner {
     ice_consent: Arc<DashMap<EndpointId, u64>>,
     /// Redirected datagrams userspace refused ([`Datapath::note_dropped`]), added to the kernel's count.
     userspace_dropped: DashMap<EndpointId, u64>,
+    /// What keeps a transport a renegotiation superseded from re-latching ([`supersede`]).
+    supersede: supersede::Supersede,
     /// Per-endpoint publisher of the adopted source, created when a consumer subscribes through
     /// [`Datapath::watch_ice_validated`]. Shared with the datapath thread, which publishes when the
     /// ice-lite responder adopts a source; [`Datapath::adopt_source`] publishes on the control plane.
@@ -565,6 +569,7 @@ impl XdpDatapath {
             ice_last_check: ice_last_check.clone(),
             ice_consent: ice_consent.clone(),
             userspace_dropped: DashMap::new(),
+            supersede: supersede::Supersede::default(),
             ice_validated: ice_validated.clone(),
             next_id: AtomicU64::new(0),
             next_port: AtomicU64::new(0),
@@ -808,7 +813,7 @@ pub struct LearnedLatch {
 /// and the raw port reconstruct the peer transport directly. Pure — unit-tested with a synthetic
 /// action, no map / NIC needed.
 fn learned_latch_from_action(action: &FlowAction) -> Option<LearnedLatch> {
-    if action.latch_valid == 0 {
+    if action.latch_valid != latch_state::LATCHED {
         return None;
     }
     Some(LearnedLatch {
@@ -1249,9 +1254,10 @@ impl Datapath for XdpDatapath {
         // Re-stamp the ICE posture: a flow is reinstalled whenever the answer or destination changes
         // (and on an RFC 8445 §9 restart), and a rebuilt action would otherwise drop the flag and the
         // adopted source — silently reverting an ICE leg to the signalled-source gate mid-call.
+        let is_ice = self.inner.ice.contains_key(&endpoint);
         apply_ice_posture(
             &mut kernel_action,
-            self.inner.ice.contains_key(&endpoint),
+            is_ice,
             self.inner.ice_adopted.get(&endpoint).map(|entry| *entry),
         );
         // Recover from a poisoned lock (a prior holder panicked); the loader is still usable, and
@@ -1261,9 +1267,26 @@ impl Datapath for XdpDatapath {
             .loader
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !is_ice {
+            let supersede = &self.inner.supersede;
+            supersede.before_rewrite(&loader, endpoint, record.flow_key, &mut kernel_action);
+        }
         loader
             .set_flow(record.flow_key, kernel_action)
-            .map_err(|error| DatapathError::Send(std::io::Error::other(error.to_string())))
+            .map_err(|error| DatapathError::Send(std::io::Error::other(error.to_string())))?;
+        if let DpFlowAction::Forward(rule) = action {
+            let peer = rule.out_endpoint;
+            let key = self
+                .inner
+                .endpoints
+                .get(&peer)
+                .map(|record| record.flow_key);
+            let is_ice = self.inner.ice.contains_key(&peer);
+            self.inner
+                .supersede
+                .after_forward(&mut loader, &rule, key, is_ice);
+        }
+        Ok(())
     }
 
     fn remove_flow(&self, endpoint: EndpointId) {
@@ -1288,6 +1311,7 @@ impl Datapath for XdpDatapath {
         self.inner.ice.remove(&endpoint);
         self.inner.ice_agents.remove(&endpoint);
         self.inner.userspace_dropped.remove(&endpoint);
+        self.inner.supersede.forget(endpoint);
         self.inner.ice_adopted.remove(&endpoint);
         self.inner.ice_nominated.remove(&endpoint);
         self.inner.ice_generation.remove(&endpoint);
@@ -1820,7 +1844,7 @@ mod tests {
     }
 
     /// A `FORWARD` action carrying a latched peer (host-order fields, as the kernel writes them).
-    fn latched_action(latch_valid: u8) -> FlowAction {
+    pub(crate) fn latched_action(latch_valid: u8) -> FlowAction {
         FlowAction {
             kind: action::FORWARD,
             latch_policy: latch::SYMMETRIC,
