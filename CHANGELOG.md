@@ -31,6 +31,21 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `UDP/TLS/RTP/SAVPF` toward a DTLS caller, previously refused (`secure-offerer-unsupported`), is
   carried the same way.
 
+### Fixed
+
+- **A new `a=tls-id` runs a new DTLS handshake.** A re-offer or answer that changed a party's
+  `a=tls-id` on the same certificate and roles kept the old DTLS session and its SRTP keys, while the
+  party had started a new association (RFC 8842 §3.1, §5.5), so media stopped behind an `ok`. The
+  negotiated tls-ids are now part of the association's identity on a two-party call's DTLS legs
+  (a DTLS caller, a DTLS callee, or both).
+- **A DTLS answer that picks no role is refused.** An answer with `a=setup:actpass` or
+  `a=setup:holdconn` to the engine's DTLS offer, or to its re-offer toward a DTLS caller, was
+  accepted with a role guessed for it, so no handshake ran. It is now refused before anything is
+  installed (`secure-answer-unkeyable`, RFC 5763 §5, RFC 8842 §5.3).
+- **A DTLS caller's answer to the callee's re-offer must multiplex RTCP.** On that reversed exchange
+  the `a=rtcp-mux` check read the callee's re-offer, never the caller's answer, so a caller dropping
+  `a=rtcp-mux` was accepted with its RTCP unkeyed. It is now refused (`secure-answerer-unsupported`, RFC 5764 §3).
+
 ## [1.4.1] — 2026-12-11
 
 rustls moves to 0.23.48, staying on the ring crypto provider, and the soak harness stops reading the engine's hash-table fill as a leak. The control protocol is unchanged.

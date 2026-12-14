@@ -1019,3 +1019,225 @@ async fn deleting_the_call_drains_both_associations() {
     assert!(!rig.engine.dtls_bridge().owns(far));
     assert!(!rig.engine.media().is_media_call(rig.call_id()));
 }
+
+/// `sdp` with an `a=tls-id` (RFC 8842 §4) in its audio section.
+fn with_tls_id(sdp: &str, tls_id: &str) -> String {
+    sdp.replace("a=mid:0\r\n", &format!("a=tls-id:{tls_id}\r\na=mid:0\r\n"))
+}
+
+#[test]
+fn a_new_tls_id_on_the_same_certificate_runs_a_new_handshake_on_that_leg() {
+    // RFC 8842 §3.1 / §5.5: a changed `a=tls-id` is a new DTLS association even when the certificate
+    // and the roles stay the same. A re-offers under a new tls-id and starts a fresh handshake, so the
+    // engine must run one too on A's leg (keying the actor from it), and keep B's association.
+    on_big_stack(async {
+        let mut rig = rig(Shape::new("dtls-both-tls-id")).await;
+        rig.handshake_caller().await;
+        rig.handshake_callee().await;
+        rig.assert_opus_both_ways().await;
+        for tls_id in ["0123456789abcdefghij", "klmnopqrstuvwxyz0123"] {
+            let reoffer = reoffer_from(
+                &rig.engine,
+                rig.call_id(),
+                "a",
+                with_tls_id(
+                    &webrtc_sdp(
+                        rig.caller.address,
+                        &rig.caller.certificate,
+                        "actpass",
+                        None,
+                        "sendrecv",
+                    ),
+                    tls_id,
+                ),
+                ProfileFlags::default(),
+            )
+            .await;
+            ok_sdp_text(&reoffer);
+            rig.answered_to_a = answer_from_b(
+                &rig.engine,
+                rig.call_id(),
+                webrtc_sdp(
+                    rig.callee.address,
+                    &rig.callee.certificate,
+                    rig.shape.callee_setup,
+                    None,
+                    "sendrecv",
+                ),
+                ProfileFlags::default(),
+            )
+            .await;
+            assert!(
+                rig.answered_to_a.tls_id.is_some(),
+                "a new association is answered with a tls-id"
+            );
+            assert_eq!(
+                rig.answered_to_a.setup,
+                Some(sdp::Setup::Active),
+                "the engine stays the client"
+            );
+            // A's new association: a fresh handshake, new keys on A's side.
+            rig.handshake_caller().await;
+            assert_eq!(rig.engine.dtls_bridge().session_count(), 2);
+            rig.assert_opus_both_ways().await;
+        }
+    });
+}
+
+/// An answer from B (to the engine's DTLS offer) with B's `a=setup` set to `setup`.
+async fn callee_answers_with_setup(
+    engine: &Engine<UdpLoopbackDatapath>,
+    call_id: &str,
+    callee: &Party,
+    setup: &str,
+) -> CmdResult {
+    engine
+        .handle(
+            CLIENT,
+            Command::Answer {
+                call_id: call_id.into(),
+                from_tag: "a".into(),
+                to_tag: "b".into(),
+                sdp: webrtc_sdp(callee.address, &callee.certificate, setup, None, "sendrecv"),
+                profile: ProfileFlags::default(),
+                association: None,
+            },
+        )
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_callee_answer_that_picks_no_dtls_role_is_refused_before_anything_is_installed() {
+    // RFC 5763 §5 / RFC 8842 §5.3: the answerer MUST pick `active` or `passive`. An `actpass` or
+    // `holdconn` answer leaves no one to start the handshake, so the call would sit muted behind an
+    // ok; it is refused by name, before any association is registered or any call state is written,
+    // and a proper answer afterwards still completes the call.
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let caller = Party::bind(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))).await;
+    let callee = Party::bind(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3))).await;
+    let call_id = "dtls-both-no-role";
+    offer_from_a(
+        &engine,
+        call_id,
+        webrtc_sdp(
+            caller.address,
+            &caller.certificate,
+            "actpass",
+            None,
+            "sendrecv",
+        ),
+        ProfileFlags::default(),
+    )
+    .await;
+    for setup in ["actpass", "holdconn"] {
+        match callee_answers_with_setup(&engine, call_id, &callee, setup).await {
+            CmdResult::Error { reason } => {
+                assert!(
+                    reason.contains("secure-answer-unkeyable"),
+                    "{setup}: {reason}"
+                );
+                assert!(reason.contains("a=setup"), "{setup}: {reason}");
+            }
+            other => panic!("{setup}: expected a refusal, got {other:?}"),
+        }
+        assert_eq!(
+            engine.dtls_bridge().session_count(),
+            0,
+            "{setup}: no association is registered"
+        );
+        let call = engine.calls.get(call_id).expect("the call stays");
+        assert!(call.to_tag.is_none(), "{setup}: the call stays unanswered");
+    }
+    assert!(matches!(
+        callee_answers_with_setup(&engine, call_id, &callee, "active").await,
+        CmdResult::Ok { .. }
+    ));
+    let kind = engine.calls.get(call_id).expect("call").pipeline;
+    assert_eq!(kind, PipelineKind::DtlsBothMedia);
+    assert_eq!(engine.dtls_bridge().session_count(), 2);
+}
+
+/// A's answer to B's re-offer, relayed by the engine as its own re-offer toward A.
+async fn caller_answers_reoffer(rig: &Rig, sdp: String) -> CmdResult {
+    rig.engine
+        .handle(
+            CLIENT,
+            Command::Answer {
+                call_id: rig.call_id().into(),
+                from_tag: "b".into(),
+                to_tag: "a".into(),
+                sdp,
+                profile: ProfileFlags::default(),
+                association: None,
+            },
+        )
+        .await
+}
+
+#[test]
+fn a_callers_answer_to_a_reoffer_must_multiplex_rtcp_and_pick_a_dtls_role() {
+    // B re-offers, so the answer comes from A. A's DTLS-SRTP leg runs one association on its RTP
+    // port (RFC 5764 §3): an answer that drops `a=rtcp-mux` leaves A's separate RTCP unkeyed, and one
+    // that answers `actpass` / `holdconn` picks no role (RFC 5763 §5). Both are refused before the call
+    // changes, and the associations and the media go on as they were.
+    on_big_stack(async {
+        let mut rig = rig(Shape::new("dtls-both-reversed")).await;
+        rig.handshake_caller().await;
+        rig.handshake_callee().await;
+        rig.assert_opus_both_ways().await;
+        let reoffer = reoffer_from(
+            &rig.engine,
+            rig.call_id(),
+            "b",
+            webrtc_sdp(
+                rig.callee.address,
+                &rig.callee.certificate,
+                "actpass",
+                None,
+                "sendrecv",
+            ),
+            ProfileFlags::default(),
+        )
+        .await;
+        ok_sdp_text(&reoffer);
+        let caller_answer = |setup: &str| {
+            webrtc_sdp(
+                rig.caller.address,
+                &rig.caller.certificate,
+                setup,
+                None,
+                "sendrecv",
+            )
+        };
+        let unmuxed = caller_answer("passive").replace("a=rtcp-mux\r\n", "");
+        match caller_answers_reoffer(&rig, unmuxed).await {
+            CmdResult::Error { reason } => {
+                assert!(reason.contains("rtcp-mux"), "{reason}");
+            }
+            other => panic!("expected the unmuxed answer refused, got {other:?}"),
+        }
+        for setup in ["actpass", "holdconn"] {
+            match caller_answers_reoffer(&rig, caller_answer(setup)).await {
+                CmdResult::Error { reason } => {
+                    assert!(
+                        reason.contains("secure-answer-unkeyable"),
+                        "{setup}: {reason}"
+                    );
+                    assert!(reason.contains("a=setup"), "{setup}: {reason}");
+                }
+                other => panic!("{setup}: expected a refusal, got {other:?}"),
+            }
+        }
+        assert!(
+            rig.engine
+                .calls
+                .get(rig.call_id())
+                .expect("call")
+                .pending_far_reoffer
+                .is_some(),
+            "the refused answers leave B's re-offer outstanding"
+        );
+        assert_eq!(rig.engine.dtls_bridge().session_count(), 2);
+        rig.assert_opus_both_ways().await;
+    });
+}

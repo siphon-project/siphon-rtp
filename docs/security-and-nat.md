@@ -827,7 +827,10 @@ is wrong, and encryption defeats A2 eavesdrop.
 > associations, each authenticated against that party's own `a=fingerprint` (RFC 5763 §5). Neither
 > party's fingerprint, `a=setup` or `a=tls-id` is ever presented to the other. The caller's handshake
 > runs as on `DtlsOfferer` (engine role from the RFC 4145 §4.1 answer table); the callee's role is the
-> complement of its answered `a=setup`, and an `actpass` answer is refused. Both associations are
+> complement of its answered `a=setup`, and an `actpass` or `holdconn` answer, which picks no role,
+> is refused before anything is installed (`secure-answer-unkeyable`, RFC 5763 §5; the same holds on
+> every two-party DTLS leg, and for the caller's answer to a re-offer from the callee, which must also
+> keep `a=rtcp-mux`). Both associations are
 > registered on the `DtlsBridge` against the one `MediaCall` actor (caller as `KeyedParty::Caller`,
 > callee as `KeyedParty::Callee`), each endpoint re-enforcing `bridge_source_filter` and the RFC 7983
 > demux before any crypto. The actor holds both directions pending until **both** handshakes have
@@ -836,8 +839,9 @@ is wrong, and encryption defeats A2 eavesdrop.
 > the sending party's keys and `protect`ed under the receiving party's (RFC 3711); the payload is
 > decoded on the way, so recording, X3 and transcoding work as on any media actor. The callee is
 > offered `a=rtcp-mux` and its separate RTCP port is kept only when it declines. A renegotiation from
-> either party touches only that party's association: the same fingerprint keeps it (RFC 8842 §5.5),
-> a changed one is handshaken afresh, and the other association's gate is left as it was. Each leg's
+> either party touches only that party's association: the same fingerprint, role and `a=tls-id`
+> values keep it (RFC 8842 §5.5), a change to any of them is a new association handshaken afresh
+> (§3.1; the tls-ids are part of the bridge's association identity), and the other association's gate is left as it was. Each leg's
 > ICE candidates are gathered in that leg's own address family, so a v4 caller toward a v6 callee
 > (and the reverse) is carried, and a `sendonly` re-offer or an ICE restart keeps both associations.
 > Refused by name rather than half-carried: a **split** (the Layer 5d-ii userspace hold behind it,

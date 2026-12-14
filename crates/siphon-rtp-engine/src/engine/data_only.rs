@@ -356,6 +356,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
         }
         let plan = crate::dtls_bridge::DtlsCallPlan {
+            tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
             ice_validated: self.lite_validated_source(leg.near_rtp.id, ice_running),
             ..plan
         };

@@ -43,7 +43,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         // `answer` sets this whenever it resolved a terminated DTLS offerer; its absence is an
         // internal invariant, refused rather than keyed against nothing.
-        let Some((caller_fingerprint, caller_role)) = wiring.near_dtls else {
+        let Some((caller_fingerprint, caller_role, _)) = wiring.near_dtls else {
             return Err(boxed_error_result(
                 CONTEXT,
                 &"no stored keying for the offerer (internal)",

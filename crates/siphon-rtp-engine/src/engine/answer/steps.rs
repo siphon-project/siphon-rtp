@@ -136,6 +136,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             far_dtls,
             near_dtls.is_some(),
         );
+        // B answering the engine's DTLS offer must pick the role; B's own re-offer may leave it open.
+        if !reversed && far_dtls {
+            refuse_roleless_dtls_answer("the callee's answer", info.setup)?;
+        }
         refuse_unmuxed_dtls_answer(resolved, info)?;
         // A call on a data-only association runs its media in an actor, never in a crypto bridge
         // (below): the kind an answer resolves to is compared with the live one as that actor's.
@@ -232,6 +236,58 @@ fn on_association(kind: PipelineKind) -> PipelineKind {
         PipelineKind::DtlsTranscrypt => PipelineKind::DtlsTranscryptMedia,
         other => other,
     }
+}
+
+/// Refuse a DTLS-SRTP answer that picks no role. The engine offers `actpass` (or a role a `dtls`
+/// directive chose), and the answerer MUST answer `active` or `passive` (RFC 5763 §5, RFC 8842
+/// §5.3): an `actpass` or `holdconn` answer leaves no side to start the handshake, so the leg would
+/// never key and a call gated on its keys would stay muted behind an `ok`. An answer without
+/// `a=setup` takes the RFC 4145 §4.1 default and is not refused here.
+fn refuse_roleless_dtls_answer(
+    whose: &str,
+    setup: Option<sdp::Setup>,
+) -> Result<(), Box<CmdResult>> {
+    if matches!(setup, Some(sdp::Setup::Actpass | sdp::Setup::Holdconn)) {
+        let setup = if setup == Some(sdp::Setup::Actpass) {
+            "actpass"
+        } else {
+            "holdconn"
+        };
+        return Err(Box::new(CmdResult::Error {
+            reason: format!(
+                "answer: secure-answer-unkeyable: {whose} on a DTLS-SRTP leg carries \
+                 a=setup:{setup}, which picks no DTLS role; the answerer must answer \
+                 a=setup:active or a=setup:passive (RFC 5763 §5, RFC 8842 §5.3)"
+            ),
+        }));
+    }
+    Ok(())
+}
+
+/// The fingerprint of a terminated DTLS caller's answer to a re-offer from the callee, or the
+/// refusal, before anything on the call changes. The answer must name the certificate the handshake
+/// verifies (RFC 5763 §5), pick a role ([`refuse_roleless_dtls_answer`]) and multiplex RTCP: A's
+/// DTLS-SRTP leg runs one association on its RTP port (RFC 5764 §3), so A's RTCP on a port of its
+/// own would have no keying (RFC 5761 §5.1.1).
+pub(super) fn keyable_caller_answer(
+    answered: &sdp::MediaInfo,
+) -> Result<sdp::Fingerprint, Box<CmdResult>> {
+    let Some(fingerprint) = answered.fingerprint.clone() else {
+        return Err(Box::new(crate::engine::error_result(
+            "answer",
+            &"the caller's answer to a re-offer on its DTLS-SRTP leg carries no a=fingerprint",
+        )));
+    };
+    refuse_roleless_dtls_answer("the caller's answer to a re-offer", answered.setup)?;
+    if !answered.rtcp_mux {
+        return Err(Box::new(CmdResult::Error {
+            reason: "answer: secure-answerer-unsupported: the caller's answer to a re-offer on its \
+                     DTLS-SRTP leg does not multiplex RTCP, which needs a DTLS association per port \
+                     (RFC 5764 §3); answer a=rtcp-mux"
+                .to_string(),
+        }));
+    }
+    Ok(fingerprint)
 }
 
 /// Refuse a DTLS-SRTP callee that does not multiplex RTCP on a call whose caller is SDES- or

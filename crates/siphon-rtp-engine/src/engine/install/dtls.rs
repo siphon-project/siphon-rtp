@@ -29,6 +29,11 @@ impl AnswerWiring<'_> {
         ice_validated: Option<tokio::sync::watch::Receiver<Option<SocketAddr>>>,
     ) -> DtlsCallPlan {
         DtlsCallPlan {
+            // B's `a=tls-id` from its answer (or its re-offer); the engine signals none toward B.
+            tls_ids: crate::dtls_bridge::SessionTlsIds {
+                peer: self.info.tls_id.clone(),
+                local: None,
+            },
             plain_endpoint: self.near.rtp.id,
             plain_source: bridge_source_filter(self.profile, self.near_gate_rtp.unwrap_or(a_rtp)),
             plain_dst: self.near_media_dst.unwrap_or(a_rtp),
@@ -94,6 +99,11 @@ impl AnswerWiring<'_> {
         ice_validated: Option<tokio::sync::watch::Receiver<Option<SocketAddr>>>,
     ) -> DtlsCallPlan {
         DtlsCallPlan {
+            // A's `a=tls-id` and the one the engine answered it with (RFC 8842 §5.3).
+            tls_ids: self
+                .near_dtls
+                .map(|(_, _, tls_ids)| tls_ids.clone())
+                .unwrap_or_default(),
             plain_endpoint: self.far.rtp.id,
             plain_source: bridge_source_filter(self.profile, self.far_gate_rtp),
             plain_dst: self.far_media_dst,
@@ -251,7 +261,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         // `answer` sets this exactly when it resolved `DtlsOfferer`, so its absence is an internal
         // invariant; refuse rather than install a bridge with nothing to authenticate the peer against.
-        let Some((peer_fingerprint, role)) = wiring.near_dtls else {
+        let Some((peer_fingerprint, role, _)) = wiring.near_dtls else {
             return Err(boxed_error_result(
                 "DTLS-SRTP offerer",
                 &"no stored keying for the offerer (internal)",
@@ -409,7 +419,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         // `answer` sets this whenever it resolved a DTLS offerer; its absence is an internal
         // invariant, refused rather than keyed against nothing.
-        let Some((peer_fingerprint, role)) = wiring.near_dtls else {
+        let Some((peer_fingerprint, role, _)) = wiring.near_dtls else {
             return Err(boxed_error_result(
                 "DTLS-SRTP offerer transcode",
                 &"no stored keying for the offerer (internal)",
@@ -570,7 +580,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if secure_is_near {
             // `answer` sets this whenever it resolved a DTLS offerer; its absence is an internal
             // invariant, refused rather than keyed against nothing.
-            let Some((peer_fingerprint, role)) = wiring.near_dtls else {
+            let Some((peer_fingerprint, role, _)) = wiring.near_dtls else {
                 return Err(boxed_error_result(
                     context,
                     &"no stored keying for the offerer (internal)",

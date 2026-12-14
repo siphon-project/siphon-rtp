@@ -235,6 +235,9 @@ pub(super) struct NearDtlsAnswer {
     presentation: (sdp::Fingerprint, sdp::Setup, Option<String>),
     role: siphon_rtp_dtls::DtlsRole,
     peer_fingerprint: sdp::Fingerprint,
+    /// A's `a=tls-id` and the engine's, which identify the association with the fingerprint and
+    /// the role (RFC 8842 §3.1).
+    tls_ids: crate::dtls_bridge::SessionTlsIds,
 }
 
 impl NearDtlsAnswer {
@@ -243,9 +246,16 @@ impl NearDtlsAnswer {
         &self.presentation
     }
 
-    /// What the bridge is wired with: A's fingerprint and the settled role.
-    pub(super) fn wiring(&self) -> (&sdp::Fingerprint, siphon_rtp_dtls::DtlsRole) {
-        (&self.peer_fingerprint, self.role)
+    /// What the bridge is wired with: A's fingerprint, the settled role and the association's
+    /// `a=tls-id` values.
+    pub(super) fn wiring(
+        &self,
+    ) -> (
+        &sdp::Fingerprint,
+        siphon_rtp_dtls::DtlsRole,
+        &crate::dtls_bridge::SessionTlsIds,
+    ) {
+        (&self.peer_fingerprint, self.role, &self.tls_ids)
     }
 
     /// What the call records for a renegotiation: the settled role and the engine's `a=tls-id`.
@@ -351,6 +361,10 @@ pub(super) fn near_dtls_answer(
         },
     };
     Ok(NearDtlsAnswer {
+        tls_ids: crate::dtls_bridge::SessionTlsIds {
+            peer: near.peer_tls_id.clone(),
+            local: tls_id.clone(),
+        },
         presentation: (fingerprint, setup, tls_id),
         role,
         peer_fingerprint: near.peer_fingerprint.clone(),

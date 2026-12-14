@@ -140,6 +140,7 @@ async fn harness() -> Harness {
     let from_desk = SrtpKeyMaterial::generate().expect("key");
     let bridge = Arc::new(DtlsBridge::new(datapath.clone()));
     bridge.register(DtlsCallPlan {
+        tls_ids: siphon_rtp_engine::dtls_bridge::SessionTlsIds::default(),
         plain_endpoint: plain.id,
         plain_source: SourceFilter::Exact(desk_addr.ip()),
         plain_dst: desk_addr,

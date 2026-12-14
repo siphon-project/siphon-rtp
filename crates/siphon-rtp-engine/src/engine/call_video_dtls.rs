@@ -313,6 +313,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 return Err("the DTLS video association is not settled".to_string());
             };
             let plan = DtlsCallPlan {
+                tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
                 plain_endpoint: plain,
                 plain_source: bridge_source_filter(profile, legs.plain_address),
                 plain_dst: legs.plain_address,
