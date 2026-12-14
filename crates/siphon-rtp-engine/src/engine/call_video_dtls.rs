@@ -14,7 +14,8 @@
 //! per `m=` line), video without `a=rtcp-mux` (an association protects one port pair, RFC 5764 §5.1.2),
 //! video of a DTLS party bridged to an SDES one (the audio is transcrypted, see
 //! `PipelineKind::DtlsOffererTranscrypt` and its mirror `DtlsTranscrypt`, the video is not), a DTLS leg
-//! whose DTLS the engine does not terminate, and a bundled leg whose audio the media pipeline owns.
+//! whose DTLS the engine does not terminate, a bundled leg whose audio the media pipeline owns, and
+//! video on a call with DTLS on both legs (`PipelineKind::DtlsBothMedia`).
 
 use siphon_rtp_datapath::{Datapath, EndpointId, FlowAction};
 use siphon_rtp_dtls::{DtlsRole, Fingerprint as DtlsFingerprint};
@@ -143,6 +144,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         let valid = if !engine_ready {
             Err("DTLS-SRTP video needs the engine's DTLS certificate, which it has none of")
+        } else if near_terminated && far_dtls {
+            // Two WebRTC parties (`PipelineKind::DtlsBothMedia`): their audio runs one association
+            // per leg through the media actor, and their video would need the same on the video
+            // stream, which is carried with one DTLS party only. Declined with the reason rather
+            // than relayed under one party's keying alone.
+            Err(
+                "DTLS-SRTP video with DTLS-SRTP on both legs is not carried yet (the audio is): it \
+                 would need an association of the engine's own toward each party for the video too",
+            )
         } else if party == Party::Near && !near_terminated {
             Err(
                 "DTLS-SRTP video is carried where the engine terminates the leg's DTLS, and this \
@@ -303,6 +313,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 return Err("the DTLS video association is not settled".to_string());
             };
             let plan = DtlsCallPlan {
+                tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
                 plain_endpoint: plain,
                 plain_source: bridge_source_filter(profile, legs.plain_address),
                 plain_dst: legs.plain_address,

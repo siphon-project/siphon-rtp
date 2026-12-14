@@ -105,6 +105,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             #[cfg(test)]
             redirect_fault: std::sync::Mutex::new(None),
             #[cfg(test)]
+            dtls_actor_registered: std::sync::Mutex::new(None),
+            #[cfg(test)]
             reservation_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
             ring_gates: std::sync::Mutex::default(),

@@ -124,11 +124,32 @@ pub(super) struct Session {
     pub(super) fingerprint: String,
     pub(super) certificate: DtlsCertificate,
     pub(super) ice: Option<(&'static str, &'static str)>,
+    /// The app's `a=tls-id` (RFC 8842 §4), repeated in every offer on the association.
+    pub(super) tls_id: Option<&'static str>,
     /// The engine's answer to the data-only offer.
     pub(super) answer: sdp::DataOnlyOffer,
 }
 
+/// `sdp` with `a=tls-id:<tls_id>` after each `a=setup` line, when there is one.
+pub(super) fn with_tls_id(sdp: String, tls_id: Option<&str>) -> String {
+    match tls_id {
+        Some(tls_id) => sdp.replace(
+            "a=setup:actpass\r\n",
+            &format!("a=setup:actpass\r\na=tls-id:{tls_id}\r\n"),
+        ),
+        None => sdp,
+    }
+}
+
 pub(super) async fn connect(engine: Arc<Engine<UdpLoopbackDatapath>>, ice: bool) -> Session {
+    connect_with(engine, ice, None).await
+}
+
+pub(super) async fn connect_with(
+    engine: Arc<Engine<UdpLoopbackDatapath>>,
+    ice: bool,
+    tls_id: Option<&'static str>,
+) -> Session {
     let events = engine.register_client(CLIENT);
     let inbox = engine.data_event_receiver(CLIENT).expect("data queue");
     let (socket, address) = bound().await;
@@ -137,7 +158,10 @@ pub(super) async fn connect(engine: Arc<Engine<UdpLoopbackDatapath>>, ice: bool)
     let ice = ice.then_some((PEER_UFRAG, PEER_PWD));
     let answer = answer_local(
         &engine,
-        data_only_offer(address, &certificate, "actpass", ice),
+        with_tls_id(
+            data_only_offer(address, &certificate, "actpass", ice),
+            tls_id,
+        ),
     )
     .await;
     if ice.is_some() {
@@ -169,6 +193,7 @@ pub(super) async fn connect(engine: Arc<Engine<UdpLoopbackDatapath>>, ice: bool)
         fingerprint,
         certificate,
         ice,
+        tls_id,
         answer,
     }
 }
@@ -179,7 +204,10 @@ pub(super) fn plain_engine() -> Arc<Engine<UdpLoopbackDatapath>> {
 
 impl Session {
     pub(super) fn offer(&self, direction: &str) -> String {
-        session_offer(self.address, &self.fingerprint, self.ice, direction)
+        with_tls_id(
+            session_offer(self.address, &self.fingerprint, self.ice, direction),
+            self.tls_id,
+        )
     }
 
     pub(super) async fn phone_offer(&self, call_id: &str, direction: &str) -> CmdResult {
@@ -383,6 +411,28 @@ async fn the_app_calls_out_over_its_data_only_association_and_the_channels_keep_
         "no second handshake, no second association"
     );
     assert_eq!(session.engine.calls.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audio_added_to_an_association_that_negotiated_a_tls_id_keeps_it() {
+    // RFC 8842 §5.5: the app's session re-offer repeats the association's fingerprint, role and
+    // `a=tls-id`, so the phone call rides the association the data-only call runs: no second
+    // handshake, audio both ways, and the channels go on.
+    let session = connect_with(plain_engine(), false, Some("0123456789abcdefghij")).await;
+    assert!(
+        session.answer.info.tls_id.is_some(),
+        "the engine answered the app's tls-id with its own"
+    );
+    let (desk, desk_address) = phone().await;
+    assert_eq!(session.engine.dtls_bridge().session_count(), 1);
+    let (_, engine_far) = session.call_out(PHONE, desk_address).await;
+    media_both_ways(&session, &desk, engine_far, 0xA11D).await;
+    chat_both_ways(&session.engine, &session.browser, &session.inbox, "after").await;
+    assert_eq!(
+        session.engine.dtls_bridge().session_count(),
+        1,
+        "the association is kept, not handshaken again"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1208,6 +1258,7 @@ pub(super) async fn connect_full() -> Session {
         fingerprint,
         certificate,
         ice,
+        tls_id: None,
         answer,
     }
 }

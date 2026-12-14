@@ -194,6 +194,7 @@ fn dtls_bridge_handle(criterion: &mut Criterion) {
     let peer_cert = DtlsCertificate::generate().expect("peer cert");
     let plan = |plain_endpoint: EndpointId, secure_endpoint: EndpointId, secure_local, rtcp| {
         DtlsCallPlan {
+            tls_ids: siphon_rtp_engine::dtls_bridge::SessionTlsIds::default(),
             plain_endpoint,
             plain_source: SourceFilter::Exact(addr_a.ip()),
             plain_dst: addr_a,
@@ -504,6 +505,7 @@ fn dtls_bridge_transcrypt(criterion: &mut Criterion) {
     let from_desk = SrtpKeyMaterial::generate().expect("key");
     let bridge = Arc::new(DtlsBridge::new(datapath.clone()));
     bridge.register(DtlsCallPlan {
+        tls_ids: siphon_rtp_engine::dtls_bridge::SessionTlsIds::default(),
         plain_endpoint: plain.id,
         plain_source: SourceFilter::Exact(addr_desk.ip()),
         plain_dst: addr_desk,

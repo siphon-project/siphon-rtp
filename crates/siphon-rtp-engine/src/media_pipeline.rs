@@ -56,6 +56,7 @@ use crate::x3::X3Taps;
 
 mod actor;
 mod direction_gate;
+mod dtls_keys;
 mod ingress_clock;
 mod payload_type_relay;
 mod per_ssrc;
@@ -2966,6 +2967,8 @@ pub struct MediaCall {
     /// The traffic of the party whose endpoint this call borrows from a data-only call's association,
     /// counted by the actor ([`actor`]) because the endpoint's own counters are the whole association's.
     borrowed_traffic: Option<(EndpointId, Arc<crate::leg_traffic::LegTraffic>)>,
+    /// The parties whose DTLS handshake has not keyed their leg yet ([`dtls_keys`]).
+    awaited_keys: dtls_keys::AwaitedKeys,
 }
 
 /// The sink + per-leg engine-local addresses for an active raw-RTP pcap capture. The local address
@@ -3071,6 +3074,7 @@ impl MediaCall {
     pub fn with_far_secure_pending(mut self) -> Self {
         self.a_to_b.secure_pending = true;
         self.b_to_a.secure_pending = true;
+        self.awaited_keys.callee = true;
         self
     }
 
@@ -3083,18 +3087,19 @@ impl MediaCall {
     pub fn with_caller_secure_pending(mut self) -> Self {
         self.a_to_b.secure_pending = true;
         self.b_to_a.secure_pending = true;
+        self.awaited_keys.caller = true;
         self
     }
 
     /// Install the caller's DTLS-derived [`SecureLeg`] on a two-party call whose callee is plaintext,
     /// on the directions [`MediaCall::with_near_secure_leg`] names — A→B decrypts, B→A encrypts —
-    /// and open both. A's RTCP rides its muxed RTP port (a DTLS offerer is refused without
-    /// `a=rtcp-mux`), so there is no companion relay to key.
+    /// and open both, unless the callee's own handshake is still to key its leg
+    /// (`PipelineKind::DtlsBothMedia`, see the `dtls_keys` module). A's RTCP rides its muxed RTP port (a DTLS
+    /// offerer is refused without `a=rtcp-mux`), so there is no companion relay to key.
     pub fn attach_caller_secure_leg(&mut self, leg: Arc<Mutex<SecureLeg>>) {
         self.a_to_b.secure_ingress = Some(leg.clone());
         self.b_to_a.secure_egress = Some(leg.clone());
-        self.a_to_b.secure_pending = false;
-        self.b_to_a.secure_pending = false;
+        self.key_landed(dtls_keys::KeyedSide::Caller);
         for relay in &mut self.rtcp {
             relay.attach_secure_leg(&leg);
         }
@@ -3174,13 +3179,13 @@ impl MediaCall {
 
     /// Install the far (B) leg's [`SecureLeg`] once the DTLS handshake has produced it
     /// ([`MediaControl::AttachSecureLeg`]), keying the same two directions
-    /// [`MediaCall::with_far_secure_leg`] does and clearing the pending gate so media starts flowing.
-    /// Also keys any companion (non-muxed) RTCP relays, which share the one leg.
+    /// [`MediaCall::with_far_secure_leg`] does and clearing the pending gate so media starts flowing,
+    /// unless the caller's own handshake is still to key its leg (see the `dtls_keys` module). Also keys any
+    /// companion (non-muxed) RTCP relays, which share the one leg.
     pub fn attach_secure_leg(&mut self, leg: Arc<Mutex<SecureLeg>>) {
         self.a_to_b.secure_egress = Some(leg.clone());
-        self.a_to_b.secure_pending = false;
         self.b_to_a.secure_ingress = Some(leg.clone());
-        self.b_to_a.secure_pending = false;
+        self.key_landed(dtls_keys::KeyedSide::Callee);
         for relay in &mut self.rtcp {
             relay.attach_secure_leg(&leg);
         }
@@ -3237,6 +3242,7 @@ impl MediaCall {
             capture: None,
             app_events: None,
             borrowed_traffic: None,
+            awaited_keys: dtls_keys::AwaitedKeys::default(),
         }
     }
 
@@ -3287,6 +3293,7 @@ impl MediaCall {
             capture: None,
             app_events: None,
             borrowed_traffic: None,
+            awaited_keys: dtls_keys::AwaitedKeys::default(),
         }
     }
 
@@ -4936,6 +4943,66 @@ mod tests {
             .is_some_and(|egress| Arc::ptr_eq(egress, &leg)));
         assert!(call.a_to_b.secure_egress.is_none(), "B is plaintext");
         assert!(call.b_to_a.secure_ingress.is_none(), "B is plaintext");
+    }
+
+    /// `DtlsBothMedia`: both parties are keyed by their own handshake, in either order. A direction
+    /// opens only once its ingress and its egress leg are both keyed (RFC 5764: no key, no traffic),
+    /// whichever party's handshake finished first.
+    #[test]
+    fn a_call_keyed_on_both_parties_opens_only_once_both_legs_arrive() {
+        for caller_first in [true, false] {
+            let mut call = ulaw_alaw_call()
+                .with_caller_secure_pending()
+                .with_far_secure_pending();
+            let caller_key = siphon_rtp_srtp::sdes::SrtpKeyMaterial::from_inline_bytes(&[4u8; 30])
+                .expect("30 bytes");
+            let callee_key = siphon_rtp_srtp::sdes::SrtpKeyMaterial::from_inline_bytes(&[5u8; 30])
+                .expect("30 bytes");
+            let caller = Arc::new(Mutex::new(SecureLeg::new(&caller_key, &caller_key)));
+            let callee = Arc::new(Mutex::new(SecureLeg::new(&callee_key, &callee_key)));
+            if caller_first {
+                call.attach_caller_secure_leg(caller.clone());
+            } else {
+                call.attach_secure_leg(callee.clone());
+            }
+            assert!(
+                call.a_to_b.secure_pending && call.b_to_a.secure_pending,
+                "one keyed party opens nothing (caller first: {caller_first})"
+            );
+            if caller_first {
+                call.attach_secure_leg(callee.clone());
+            } else {
+                call.attach_caller_secure_leg(caller.clone());
+            }
+            assert!(
+                !call.a_to_b.secure_pending && !call.b_to_a.secure_pending,
+                "both keyed opens both directions (caller first: {caller_first})"
+            );
+            let same = |slot: &Option<Arc<Mutex<SecureLeg>>>, leg: &Arc<Mutex<SecureLeg>>| {
+                slot.as_ref().is_some_and(|held| Arc::ptr_eq(held, leg))
+            };
+            assert!(same(&call.a_to_b.secure_ingress, &caller), "A→B opens A's");
+            assert!(same(&call.a_to_b.secure_egress, &callee), "A→B seals B's");
+            assert!(same(&call.b_to_a.secure_ingress, &callee), "B→A opens B's");
+            assert!(same(&call.b_to_a.secure_egress, &caller), "B→A seals A's");
+        }
+    }
+
+    #[test]
+    fn a_one_sided_dtls_call_still_opens_on_its_one_key() {
+        // The existing one-sided kinds are untouched: their other party is never awaited.
+        let key =
+            siphon_rtp_srtp::sdes::SrtpKeyMaterial::from_inline_bytes(&[6u8; 30]).expect("bytes");
+        let mut callee_side = ulaw_alaw_call().with_far_secure_pending();
+        callee_side.attach_secure_leg(Arc::new(Mutex::new(SecureLeg::new(&key, &key))));
+        assert!(!callee_side.a_to_b.secure_pending && !callee_side.b_to_a.secure_pending);
+        let mut caller_side = ulaw_alaw_call().with_caller_secure_pending();
+        caller_side.attach_caller_secure_leg(Arc::new(Mutex::new(SecureLeg::new(&key, &key))));
+        assert!(!caller_side.a_to_b.secure_pending && !caller_side.b_to_a.secure_pending);
+        // A hold gate lifted by a DTLS key, as before: the key opens a held one-sided call.
+        let mut held = ulaw_alaw_call().gated_for_hold().with_far_secure_pending();
+        held.attach_secure_leg(Arc::new(Mutex::new(SecureLeg::new(&key, &key))));
+        assert!(!held.a_to_b.secure_pending && !held.b_to_a.secure_pending);
     }
 
     #[test]

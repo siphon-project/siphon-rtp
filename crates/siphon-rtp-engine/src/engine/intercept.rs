@@ -623,7 +623,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             | PipelineKind::DtlsMedia
             | PipelineKind::DtlsOffererMedia
             | PipelineKind::DtlsOffererTranscryptMedia
-            | PipelineKind::DtlsTranscryptMedia => {
+            | PipelineKind::DtlsTranscryptMedia
+            | PipelineKind::DtlsBothMedia => {
                 self.hold_in_userspace(call_id, PromotionReason::X3, PromoteMode::RelayOnly)
                     .await?;
                 // Applied, not merely queued: this is also how a detach of one warrant removes its
