@@ -405,8 +405,11 @@ fn dtls_bridge_handle(criterion: &mut Criterion) {
     // the measurement; the copy is paid on every packet whether or not the consumer has room.
     let (tap, tapped) = flume::bounded(64);
     assert!(bridge.add_plain_tap(secure.id, "rec-1", tap));
-    // `sequence` carries on from `secure_rtp_to_plain`: restarting it would hand the leg packets
-    // behind its replay window (RFC 3711 §3.3.2) and measure the reject branch instead.
+    // A stream of its own: a fresh SSRC is a fresh SRTP crypto context on the peer and on the bridge
+    // (RFC 3711 §3.2.3), so no point can hand the peer an index another point already sent under the
+    // same SSRC (RFC 3711 §3.3.1), and the sequence wraps on (rollover counter) however long it runs.
+    const TAPPED_SSRC: u32 = 0x0D0D_0D0D;
+    let mut sequence = 1_000u16;
     group.bench_function("secure_rtp_to_plain_tapped", |bencher| {
         bencher.iter_batched(
             || {
@@ -414,7 +417,7 @@ fn dtls_bridge_handle(criterion: &mut Criterion) {
                 sequence = sequence.wrapping_add(1);
                 let mut sealed = Vec::new();
                 peer_leg
-                    .protect(&rtp_packet(sequence, 0x0B0B_0B0B), &mut sealed)
+                    .protect(&rtp_packet(sequence, TAPPED_SSRC), &mut sealed)
                     .expect("peer protect rtp");
                 Bytes::from(sealed)
             },

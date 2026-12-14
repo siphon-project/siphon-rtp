@@ -14,7 +14,6 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -28,17 +27,18 @@ use tokio::net::UdpSocket;
 
 struct CountingAllocator;
 
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-
 thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
+    // Per thread, like `ARMED`: two tests measuring at once on their own threads must not count each
+    // other's allocations.
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
-// SAFETY: delegates straight to the system allocator; only bumps a relaxed counter when armed.
+// SAFETY: delegates straight to the system allocator; only bumps a thread-local counter when armed.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if ARMED.with(Cell::get) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            ALLOCATIONS.with(|count| count.set(count.get() + 1));
         }
         System.alloc(layout)
     }
@@ -230,13 +230,13 @@ async fn allocations_over(shape: Shape) -> usize {
     for warm in measured {
         bridge.handle(warm).await;
     }
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    let before = ALLOCATIONS.with(Cell::get);
     ARMED.with(|armed| armed.set(true));
     for item in timed {
         bridge.handle(item).await;
     }
     ARMED.with(|armed| armed.set(false));
-    ALLOCATIONS.load(Ordering::Relaxed) - before
+    ALLOCATIONS.with(Cell::get) - before
 }
 
 #[tokio::test(flavor = "current_thread")]
