@@ -1221,11 +1221,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .await;
         }
 
-        // ICE applies to a leg only when both ends use it: `near` faces A (ICE iff A offered it, since
-        // `ice: force` mints creds for B alone), `far` faces B (ICE iff its answer carries ICE and
-        // `ice: remove` left ICE on B's leg — the credentials alone do not say).
-        let near_ice = ice_creds.is_some() && near_remote_ice.is_some();
-        let far_ice = ice_creds.is_some() && info.is_ice() && !far_ice_removed;
+        // ICE per leg only when both ends use it and a check is coming (`Engine::ice_leg`).
+        let creds = ice_creds.is_some();
+        let near_ice = self.ice_leg(creds && near_remote_ice.is_some(), near_peer_is_lite);
+        let far_ice = self.ice_leg(creds && info.is_ice() && !far_ice_removed, info.ice_lite);
 
         // Enable the ICE connectivity-check responder on the endpoints facing an ICE peer *before*
         // any relay flow is installed, so an ICE leg is STUN-gated from its first packet — the

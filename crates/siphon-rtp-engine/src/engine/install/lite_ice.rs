@@ -17,15 +17,35 @@ use super::super::Engine;
 use super::AnswerWiring;
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Whether connectivity checks run on a leg toward a peer that is (`peer_is_lite`) or is not a lite
+    /// agent. Between a lite engine (no `--ice-full`) and a lite peer none do: neither side initiates
+    /// a check, and each sends to the other's candidate, which for a lite agent is its host candidate,
+    /// the address its `c=` names (RFC 8445 §2.5, §8.2.2). Such a leg is run as a non-ICE leg: no
+    /// responder on it, so the layer-4 gate does not wait for a validation that never comes, and the
+    /// signalled-source gate and destination of layers 2 and 3 apply instead.
+    pub(in crate::engine) fn checks_run_against(&self, peer_is_lite: bool) -> bool {
+        self.ice_agents.is_some() || !peer_is_lite
+    }
+
+    /// Whether an answered leg whose SDP put ICE on it (`signalled`) is run as an ICE leg: only when
+    /// a check is coming ([`Engine::checks_run_against`]). `signalled` is, for the near leg (A), that
+    /// A offered ICE (`ice: force` mints credentials toward B alone); for the far leg (B), that B's
+    /// answer carries ICE and `ice: remove` left it on — the credentials alone do not say.
+    pub(in crate::engine) fn ice_leg(&self, signalled: bool, peer_is_lite: bool) -> bool {
+        signalled && self.checks_run_against(peer_is_lite)
+    }
+
     /// The legs of an answered call whose source an ice-lite responder validates and the actor must
-    /// therefore follow: an ICE-armed endpoint, no full agent (its selection arrives through the
-    /// sweep), and not a borrowed association endpoint (`follow_association_ice` follows that one).
+    /// therefore follow: an ICE leg whose endpoint is armed, no full agent (its selection arrives
+    /// through the sweep), and not a borrowed association endpoint (`follow_association_ice` follows
+    /// that one). A lite peer's leg is not an ICE leg ([`Engine::checks_run_against`]), so it keeps
+    /// its signalled destination and is never held for a selection.
     fn lite_ice_endpoints(&self, wiring: &AnswerWiring<'_>) -> Vec<EndpointId> {
-        [wiring.near, wiring.far]
+        [(wiring.near, wiring.near_ice), (wiring.far, wiring.far_ice)]
             .into_iter()
-            .filter(|leg| !leg.borrowed)
-            .map(|leg| leg.rtp.id)
-            .filter(|endpoint| self.lite_validated_source(*endpoint, true).is_some())
+            .filter(|(leg, _)| !leg.borrowed)
+            .filter(|(leg, ice)| self.lite_validated_source(leg.rtp.id, *ice).is_some())
+            .map(|(leg, _)| leg.rtp.id)
             .collect()
     }
 

@@ -94,6 +94,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 return Err(format!("install relay redirect: {error}"));
             }
         }
+        self.follow_promoted_ice(call_id, &[layout.near_endpoint, layout.far_endpoint]);
 
         // Record the promotion on the Call so demotion can restore the in-kernel Forward rules.
         if let Some(mut call) = self.calls.get_mut(call_id) {
@@ -383,6 +384,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 return Err(format!("install processing redirect: {error}"));
             }
         }
+        // A single-leg call's leg already has its follower (`answer_local`); a 2-leg one's gets one here.
+        if offer_only_restore.is_none() {
+            self.follow_promoted_ice(call_id, &redirect_endpoints);
+        }
 
         // Record the promotion on the Call so demotion can restore the pre-promote datapath state: the
         // 2-leg case keeps its answer-installed `Forward` rules (already in `relay_flows`); the
@@ -394,6 +399,28 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
         }
         Ok(())
+    }
+
+    /// Point an actor a relay was promoted into at the pair ICE selected on each of its ICE legs (RFC
+    /// 8445 §12.1.1). It is built from the relay's rules, whose destination toward an ICE party is the
+    /// signalled `c=`, and an ICE leg's rule latches nothing on media (layer 4 owns its source), so
+    /// without this a NATed ICE party is sent nothing. A full agent's selection is read from the
+    /// datapath, where the agent adopted it, since the sweep reported it before this actor existed;
+    /// an ice-lite leg gets the follower, which replays the validated source and follows a later
+    /// nomination. A leg without ICE is left to the actor's own signalled-source gate and latch.
+    fn follow_promoted_ice(&self, call_id: &str, endpoints: &[EndpointId]) {
+        for &endpoint in endpoints {
+            if self.datapath.watch_ice_validated(endpoint).is_none() {
+                continue;
+            }
+            if self.ice_agents.is_some() {
+                if let Some(remote) = self.datapath.ice_validated_source(endpoint) {
+                    self.media
+                        .control(call_id, MediaControl::IceSelected { endpoint, remote });
+                }
+            }
+            self.follow_single_leg_ice(endpoint);
+        }
     }
 
     /// Demote a *promoted passthrough* relay back to the in-kernel `FlowAction::Forward` fast path once

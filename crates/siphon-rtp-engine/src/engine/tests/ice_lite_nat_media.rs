@@ -403,3 +403,217 @@ async fn a_natted_dtls_callee_is_heard_through_the_media_actor() {
     assert_eq!(rig.kind(), PipelineKind::DtlsMedia);
     assert_heard_both_ways(&mut rig, "DTLS callee media").await;
 }
+
+// ---- a lite peer of a lite engine ------------------------------------------------------------
+
+/// `base` as a lite ICE agent presents it (RFC 8445 §2.5): `a=ice-lite`, its credentials and its one
+/// host candidate, the address its `c=` already names.
+fn lite(base: &str, ufrag: &str, pwd: &str, host: SocketAddr) -> String {
+    base.replacen(
+        "t=0 0\r\n",
+        &format!("t=0 0\r\na=ice-lite\r\na=ice-ufrag:{ufrag}\r\na=ice-pwd:{pwd}\r\n"),
+        1,
+    ) + &format!(
+        "a=candidate:host 1 UDP 2130706431 {} {} typ host\r\n",
+        host.ip(),
+        host.port()
+    )
+}
+
+fn forced(profile: ProfileFlags) -> ProfileFlags {
+    ProfileFlags {
+        ice: Some("force".into()),
+        ..profile
+    }
+}
+
+/// Media sent to `engine` from a source nobody signalled never reaches the other party.
+async fn assert_stranger_toward_far_dropped(rig: &mut Rig, engine: SocketAddr) {
+    let _ = rig.a.listen(Duration::from_millis(150)).await;
+    let stranger = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 4), 0))
+        .await
+        .expect("bind stranger");
+    for sequence in 0..5u16 {
+        let packet = g711_rtp(0, 40_000 + sequence, 0x5555_5555, LOUD);
+        stranger.send_to(&packet, engine).await.expect("stranger");
+    }
+    let heard = rig.a.listen(Duration::from_millis(300)).await;
+    assert!(
+        heard.media.is_empty(),
+        "media from an unsignalled source never reaches A (RTPbleed), A heard {}",
+        heard.media.len()
+    );
+}
+
+/// A plain caller toward a lite callee under `ice: force`, with `profile` at the answer. Neither the
+/// engine (no `--ice-full`) nor the callee runs checks, so ICE selects nothing on that leg.
+async fn lite_callee_rig(call_id: &'static str, profile: ProfileFlags) -> (Rig, SocketAddr) {
+    let engine = engine_with_dispatcher();
+    let (phone_a, addr_a) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+    let (phone_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+    let offered = offer_from_a(
+        &engine,
+        call_id,
+        sdp_for(addr_a, true),
+        forced(ProfileFlags::default()),
+    )
+    .await;
+    assert!(offered.ice_ufrag.is_some(), "B is offered ICE");
+    let answered = answer_from_b(
+        &engine,
+        call_id,
+        lite(&sdp_for(addr_b, true), B_UFRAG, B_PWD, addr_b),
+        forced(profile),
+    )
+    .await;
+    let rig = Rig {
+        engine,
+        call_id,
+        a: Phone::new(Arc::new(phone_a), answered.remote_rtp, None, 0x0A0A_0A0A),
+        b: Phone::new(Arc::new(phone_b), offered.remote_rtp, None, 0x0B0B_0B0B),
+        original: PipelineKind::Media,
+        held: PipelineKind::Media,
+        reoffer: None,
+    };
+    (rig, offered.remote_rtp)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lite_callee_of_a_lite_engine_is_heard_through_the_media_actor() {
+    // RFC 8445 §8.2.2: when both agents are lite no checks run, and each sends to the peer's
+    // candidate, which for a lite agent is its host candidate, the address its `c=` names (§2.5).
+    let (mut rig, far) = lite_callee_rig("lite-callee-media", decoding()).await;
+    assert_eq!(rig.kind(), PipelineKind::Media);
+    assert_heard_both_ways(&mut rig, "lite callee, media actor").await;
+    assert_stranger_toward_far_dropped(&mut rig, far).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lite_callee_of_a_lite_engine_is_heard_through_the_relay() {
+    let (mut rig, far) = lite_callee_rig("lite-callee-relay", ProfileFlags::default()).await;
+    assert_eq!(rig.kind(), PipelineKind::Passthrough);
+    assert_heard_both_ways(&mut rig, "lite callee, relay").await;
+    assert_stranger_toward_far_dropped(&mut rig, far).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lite_caller_of_a_lite_engine_is_heard_through_the_media_actor() {
+    let engine = engine_with_dispatcher();
+    let (phone_a, addr_a) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+    let (phone_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+    let call_id = "lite-caller-media";
+    let offered = offer_from_a(
+        &engine,
+        call_id,
+        lite(&sdp_for(addr_a, true), A_UFRAG, A_PWD, addr_a),
+        Default::default(),
+    )
+    .await;
+    let answered = answer_from_b(&engine, call_id, sdp_for(addr_b, true), decoding()).await;
+    assert!(answered.ice_ufrag.is_some(), "A is answered with ICE");
+    let mut rig = Rig {
+        engine,
+        call_id,
+        a: Phone::new(Arc::new(phone_a), answered.remote_rtp, None, 0x0A0A_0A0A),
+        b: Phone::new(Arc::new(phone_b), offered.remote_rtp, None, 0x0B0B_0B0B),
+        original: PipelineKind::Media,
+        held: PipelineKind::Media,
+        reoffer: None,
+    };
+    assert_eq!(rig.kind(), PipelineKind::Media);
+    assert_heard_both_ways(&mut rig, "lite caller, media actor").await;
+    assert_stranger_dropped(&mut rig, answered.remote_rtp, false).await;
+}
+
+// ---- a promoted relay between two NATed ICE parties -------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_between_two_natted_ice_parties_promoted_to_the_processing_actor_is_heard() {
+    assert_promoted_between_natted_parties("nat-both-processing", PromoteMode::Processing).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_between_two_natted_ice_parties_promoted_to_the_relay_actor_is_heard() {
+    assert_promoted_between_natted_parties("nat-both-relay", PromoteMode::RelayOnly).await;
+}
+
+/// Neither leg latches on media (layer 4 owns an ICE leg's source), so the actor the relay is promoted
+/// into has no latch to find either party's real transport with: it has to follow what ICE validated.
+async fn assert_promoted_between_natted_parties(call_id: &'static str, mode: PromoteMode) {
+    let engine = engine_with_dispatcher();
+    let (phone_a, addr_a) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+    let (phone_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+    let signalled_a: SocketAddr = SIGNALLED.parse().expect("signalled a");
+    let signalled_b: SocketAddr = "192.0.2.11:40002".parse().expect("signalled b");
+    let offered = offer_from_a(
+        &engine,
+        call_id,
+        natted(
+            &sdp_for(signalled_a, true),
+            A_UFRAG,
+            A_PWD,
+            signalled_a,
+            addr_a,
+        ),
+        Default::default(),
+    )
+    .await;
+    let answered = answer_from_b(
+        &engine,
+        call_id,
+        natted(
+            &sdp_for(signalled_b, true),
+            B_UFRAG,
+            B_PWD,
+            signalled_b,
+            addr_b,
+        ),
+        Default::default(),
+    )
+    .await;
+    let engine_ufrag = answered.ice_ufrag.clone().expect("engine ufrag");
+    let engine_pwd = answered.ice_pwd.clone().expect("engine pwd");
+    nominate(
+        &phone_a,
+        answered.remote_rtp,
+        &format!("{engine_ufrag}:{A_UFRAG}"),
+        &engine_pwd,
+        0x7E00_00FF,
+        7,
+    )
+    .await;
+    nominate(
+        &phone_b,
+        offered.remote_rtp,
+        &format!(
+            "{}:{B_UFRAG}",
+            offered.ice_ufrag.clone().expect("engine ufrag toward B")
+        ),
+        &offered.ice_pwd.clone().expect("engine pwd toward B"),
+        0x7E00_00FF,
+        8,
+    )
+    .await;
+    let mut rig = Rig {
+        engine,
+        call_id,
+        a: Phone::new(Arc::new(phone_a), answered.remote_rtp, None, 0x0A0A_0A0A),
+        b: Phone::new(Arc::new(phone_b), offered.remote_rtp, None, 0x0B0B_0B0B),
+        original: PipelineKind::Passthrough,
+        held: PipelineKind::Media,
+        reoffer: None,
+    };
+    assert_eq!(rig.kind(), PipelineKind::Passthrough);
+    assert_heard_both_ways(&mut rig, "on the relay").await;
+    let reason = match mode {
+        PromoteMode::Processing => PromotionReason::WsSplit,
+        PromoteMode::RelayOnly => PromotionReason::DtmfBlock,
+    };
+    rig.engine
+        .hold_in_userspace(call_id, reason, mode)
+        .await
+        .expect("promoted");
+    assert_eq!(rig.kind(), PipelineKind::Media);
+    assert_heard_both_ways(&mut rig, "promoted").await;
+    assert_stranger_dropped(&mut rig, answered.remote_rtp, false).await;
+}

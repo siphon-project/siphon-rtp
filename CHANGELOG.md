@@ -18,6 +18,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   validated (RFC 8445 §7.3.1.5, §12.1.1), holds its egress until there is one, and keeps following a
   later nomination, also across a re-offer and while a crypto bridge is held in the actor. The bridge
   kinds and `--ice-full` were not affected. A source no check validated is still dropped.
+- **A relay promoted into the media actor sends to a NATed ICE party.** A relay promoted for a
+  feature that needs userspace (a DTMF block, a recording, echo, a split) aimed its egress at the
+  `c=` of each ICE leg and never latched it, so a call between two NATed ICE parties went silent
+  the moment it was promoted. The promoted actor now follows the selected pair too.
+- **A lite peer of a lite engine is carried again.** Without `--ice-full`, a peer that signals
+  `a=ice-lite` never sends a check, and neither does the engine (RFC 8445 §8.2.2), so the layer-4
+  gate dropped all of its media: it heard the call and nobody heard it. Its leg now runs as a non-ICE
+  leg, on the signalled-source gate and the signalled address.
 
 ## [1.4.1] — 2026-12-11
 
