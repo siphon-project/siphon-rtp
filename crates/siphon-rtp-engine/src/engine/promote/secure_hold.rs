@@ -36,6 +36,7 @@ use super::super::negotiate::{
     build_transcode_pair, secure_rtcp_relays, RtcpKeying, TranscodePair,
 };
 use super::super::{Engine, Leg, Party, PipelineKind, PromotionReason};
+use super::held_parties::{held_resume, HeldSide};
 use super::party_keying::PartyKeying;
 use super::secure_release::HeldCarry;
 use crate::engine::ClientId;
@@ -554,36 +555,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             plain_taps,
             plain_leg,
         } = held;
-        let (toward_a, toward_b, taps_a, taps_b) = if secure_is_near {
-            (toward_secure, toward_plain, secure_taps, plain_taps)
+        let secure_side = HeldSide {
+            last_toward: toward_secure,
+            taps: secure_taps,
+            rtcp: None,
+        };
+        // RTCP toward the plain peer goes to the port it keeps RTCP on.
+        let plain_side = HeldSide {
+            last_toward: toward_plain,
+            taps: plain_taps,
+            rtcp: view.plain_rtcp.map(|rtcp| (rtcp.endpoint, rtcp.dst)),
+        };
+        let resume = if secure_is_near {
+            held_resume(&directions, secure_side, plain_side)
         } else {
-            (toward_plain, toward_secure, plain_taps, secure_taps)
+            held_resume(&directions, plain_side, secure_side)
         };
-        let rtcp_out = view.plain_rtcp.map(|rtcp| (rtcp.endpoint, rtcp.dst));
-        let resume = HeldResume {
-            toward_a: HeldEgress {
-                last: toward_a,
-                destination: Some(directions.near_dst),
-                // RTCP toward the plain peer goes to the port it keeps RTCP on.
-                rtcp: if secure_is_near { None } else { rtcp_out },
-                ..HeldEgress::default()
-            },
-            toward_b: HeldEgress {
-                last: toward_b,
-                destination: Some(directions.far_dst),
-                rtcp: if secure_is_near { rtcp_out } else { None },
-                ..HeldEgress::default()
-            },
-            taps_a,
-            taps_b,
-            // The key follows, and lifts the gate itself.
-            ungate: false,
-        };
-        let attach = dtls_party.attach_dtls_leg(leg.clone());
-        let delivered = self
-            .media
-            .control(call_id, MediaControl::ResumeHeld(Box::new(resume)))
-            && self.media.control(call_id, attach);
+        // The key follows the resume, and lifts the gate itself.
+        let delivered = self.deliver_held_dtls(call_id, resume, &[(dtls_party, leg.clone())]);
         if !delivered {
             // Hand the leg back to the bridge it came from; nothing was sent, so no stream moved.
             self.media.stop(call_id).await;

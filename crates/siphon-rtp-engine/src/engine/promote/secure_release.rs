@@ -283,7 +283,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         near: Leg,
         far: Leg,
     ) -> Result<(), String> {
-        let secure_is_near = hold.original.sole_dtls_party()? == Party::Near;
+        let dtls_party = hold.original.sole_dtls_party()?;
+        let keying = hold
+            .original
+            .party_keying()
+            .ok_or_else(|| format!("a {:?} call keys no party", hold.original))?;
+        let secure_is_near = dtls_party == Party::Near;
         let (secure, plain) = if secure_is_near {
             (near, far)
         } else {
@@ -312,10 +317,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                  peers' own numbering under a fresh SSRC"
             );
         }
-        let retained = dtls.take_retained(secure.rtp.id);
-        let leg = retained
-            .as_ref()
-            .and_then(take_leg)
+        let leg = self
+            .take_retained_dtls_legs(keying, (near.rtp.id, far.rtp.id))?
+            .into_iter()
+            .find_map(|(party, leg)| (party == dtls_party).then_some(leg))
             .ok_or_else(|| "the held DTLS leg is no longer retained".to_string())?;
         // The stream toward each party is the other direction's egress.
         let [near_back, far_back] = match &surrendered {
@@ -705,23 +710,23 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }
             }
             _ => {
-                let dtls_party = hold.original.sole_dtls_party()?;
-                let secure_is_near = dtls_party == Party::Near;
-                let secure = if secure_is_near {
-                    inputs.near
-                } else {
-                    inputs.far
-                };
-                let leg = self
-                    .dtls_bridge()
-                    .retained(secure.rtp.id)
-                    .ok_or_else(|| "the DTLS leg is no longer retained".to_string())?;
-                // A transcrypted call's SDES leg is the carried one: the very object, not a rebuild.
-                let sdes = match hold
+                let keying = hold
                     .original
                     .party_keying()
-                    .and_then(PartyKeying::sdes_peer_of_dtls)
-                {
+                    .ok_or_else(|| format!("a {:?} call keys no party", hold.original))?;
+                // Each DTLS party's own retained leg, the very object: one on a one-association
+                // call, one per leg on a call keyed by DTLS on both.
+                let legs =
+                    self.retained_dtls_legs(keying, (inputs.near.rtp.id, inputs.far.rtp.id))?;
+                if legs.is_empty() {
+                    return Err(format!(
+                        "a {:?} call has no DTLS party to rebuild",
+                        hold.original
+                    ));
+                }
+                // A transcrypted call's SDES leg is the carried one: the very object, not a rebuild.
+                let sdes_party = keying.sdes_peer_of_dtls();
+                let sdes = match sdes_party {
                     Some(Party::Far) => Some(carry.far_leg.clone()),
                     Some(Party::Near) => Some(carry.near_leg.clone()),
                     None => None,
@@ -731,36 +736,33 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 })
                 .transpose()?;
                 let mut call = self.held_media_call(call_id, &inputs, &directions, true)?;
-                if let Some(leg) = &sdes {
-                    call = if secure_is_near {
-                        call.with_far_secure_leg(leg.clone())
-                    } else {
-                        call.with_near_secure_leg(leg.clone())
+                if let (Some(party), Some(leg)) = (sdes_party, &sdes) {
+                    call = match party {
+                        Party::Near => call.with_near_secure_leg(leg.clone()),
+                        Party::Far => call.with_far_secure_leg(leg.clone()),
                     };
                 }
                 let mut call = call
                     .with_app_events(self.call_app_queue(call_id))
                     .gated_for_hold();
-                if let Some((_, _, Some(rtcp))) = hold.plain {
+                // A plain or SDES peer's separate RTCP port faces the one association's party.
+                if let (Some((_, _, Some(rtcp))), Some(party)) =
+                    (hold.plain, keying.sole_dtls_party())
+                {
+                    let (secure, destination) = match party {
+                        Party::Near => (inputs.near.rtp.id, directions.near_dst),
+                        Party::Far => (inputs.far.rtp.id, directions.far_dst),
+                    };
                     call = call.with_rtcp_relays(vec![Self::plain_rtcp_relay(
                         &rtcp,
-                        secure.rtp.id,
-                        if secure_is_near {
-                            directions.near_dst
-                        } else {
-                            directions.far_dst
-                        },
+                        secure,
+                        destination,
                         sdes.as_ref(),
                     )]);
                 }
                 self.media
                     .register(call, self.datapath.clone(), self.event_sink(inputs.owner));
-                let attach = dtls_party.attach_dtls_leg(leg);
-                if self
-                    .media
-                    .control(call_id, MediaControl::ResumeHeld(Box::new(resume)))
-                    && self.media.control(call_id, attach)
-                {
+                if self.deliver_held_dtls(call_id, resume, &legs) {
                     Ok(())
                 } else {
                     Err("media actor unavailable".to_string())
