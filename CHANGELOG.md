@@ -52,7 +52,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 - **A failed install keeps the associations it kept.** A re-answer that kept one party's DTLS
   association and then failed to install deregistered that association with the rest, so a retried
   answer waited for a handshake the party never repeats. Only the associations the install started
-  are rolled back now.
+  are rolled back now, and a kept one stays whole: its plain RTP and RTCP flows too, which a retry
+  re-points but never rebuilds.
 - **A DTLS answer that picks no role is refused.** An answer with `a=setup:actpass` or
   `a=setup:holdconn` to the engine's DTLS offer, or to its re-offer toward a DTLS caller, was
   accepted with a role guessed for it, so no handshake ran. It is now refused before anything is

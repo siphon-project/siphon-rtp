@@ -176,14 +176,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     /// Keep the association `plan` describes, re-pointed, when it is the one running on its endpoint
-    /// ([`crate::dtls_bridge::DtlsBridge::renegotiate`]): its secure endpoint when kept, nothing
-    /// when the install must register a new one.
+    /// ([`crate::dtls_bridge::DtlsBridge::renegotiate`]): every endpoint whose flow belongs to it
+    /// when kept (the secure flow and the plain flows relaying toward it), so a rollback leaves the
+    /// kept association exactly as it was; nothing when the install must register a new one.
     pub(super) fn keep_association(
         &self,
         plan: &DtlsCallPlan,
     ) -> Vec<siphon_rtp_datapath::EndpointId> {
         if self.dtls_bridge().renegotiate(plan) {
-            vec![plan.secure_endpoint]
+            self.dtls_bridge()
+                .association_endpoints(plan.secure_endpoint)
         } else {
             Vec::new()
         }

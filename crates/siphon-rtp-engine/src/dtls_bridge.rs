@@ -708,6 +708,23 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         }
     }
 
+    /// Every endpoint whose flow belongs to the association on `secure_endpoint`: the secure flow and
+    /// the plain flows relaying toward it (the plain RTP endpoint and its separate RTCP port, when
+    /// the plain peer keeps one). A failed install that kept the association leaves all of them, not
+    /// only the secure one: [`Self::renegotiate`] re-points an existing plain flow but never rebuilds
+    /// a missing one, so a plain flow removed under a kept association would stay gone.
+    #[must_use]
+    pub fn association_endpoints(&self, secure_endpoint: EndpointId) -> Vec<EndpointId> {
+        let mut endpoints = vec![secure_endpoint];
+        endpoints.extend(
+            self.flows
+                .iter()
+                .filter(|entry| flow_serves(entry.value(), secure_endpoint))
+                .map(|entry| *entry.key()),
+        );
+        endpoints
+    }
+
     /// The `a=tls-id` values of the association running on `secure_endpoint`, if one does.
     #[must_use]
     pub fn association_tls_ids(&self, secure_endpoint: EndpointId) -> Option<SessionTlsIds> {
