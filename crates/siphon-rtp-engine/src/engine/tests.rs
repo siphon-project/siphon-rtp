@@ -67,6 +67,7 @@ mod data_channel_limits;
 mod data_only;
 mod dtls_both;
 mod dtls_both_hold;
+mod dtls_both_hold_rekey;
 mod dtls_sdes_transcrypt;
 mod dtls_session_identity;
 mod early_ice_checks;

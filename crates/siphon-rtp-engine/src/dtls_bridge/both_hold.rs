@@ -235,6 +235,11 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             return Err("the DTLS leg is not held");
         };
         let dtls_in = dtls_in.clone();
+        // A new track, not the sealed one: its outgoing position is the actor's next (and a guarded
+        // track asks the other leg what it has sent before it follows a stream). It carries no
+        // incoming epochs, the state `forget_incoming` resets a re-keyed leg's track to, so a peer
+        // that re-keyed while held (or re-keys right after) is never judged against numbering from
+        // before the hold.
         let track = if lost {
             let track = EgressTrack::default();
             track.resolve_lost();
