@@ -234,6 +234,13 @@ struct Inner {
     /// A packet from a new source re-latches only with a matching SSRC — the RTPBleed/hijack gate, not
     /// a blind first-source latch.
     latched: DashMap<EndpointId, SourceLatch<SocketAddr>>,
+    /// Per-endpoint source a renegotiation superseded: the latch [`Inner::forget_stale_latches`]
+    /// dropped because the signalled peer moved. Until the endpoint latches again, that exact
+    /// transport may not be learned: the superseded socket can keep sending its old stream after the
+    /// move (its own teardown waits on another exchange), and on the same address it passes the
+    /// layer-2 gate, so it would take the empty latch first and lock the new stream out by SSRC.
+    /// Read only when the endpoint has no latch, so it costs the per-packet path nothing.
+    superseded: DashMap<EndpointId, SocketAddr>,
     /// Per-endpoint TURN allocation the leg relays through (RFC 5766 §11 ChannelData). Present only
     /// for a leg whose ICE selected a **relayed** local candidate.
     turn_relay: DashMap<EndpointId, crate::TurnRelay>,
@@ -510,7 +517,13 @@ impl Inner {
                 && signalled_peer_moved(previous.out_dst, rule.out_dst)
                 && !self.ice.contains_key(&rule.out_endpoint)
             {
-                self.latched.remove(&rule.out_endpoint);
+                // A move replaces any earlier bar: the peer may come back to a transport it left.
+                self.superseded.remove(&rule.out_endpoint);
+                if let Some((_, stale)) = self.latched.remove(&rule.out_endpoint) {
+                    if Some(stale.source) != rule.out_dst {
+                        self.superseded.insert(rule.out_endpoint, stale.source);
+                    }
+                }
             }
         }
     }
@@ -538,6 +551,17 @@ impl Inner {
         match source_latch_verdict(current, source, ssrc) {
             SourceLatchVerdict::Keep => LatchOutcome::Accept,
             SourceLatchVerdict::Learn(latch) => {
+                if current.is_none() {
+                    // The first latch after a move: never the transport the move superseded.
+                    if self
+                        .superseded
+                        .get(&endpoint)
+                        .is_some_and(|superseded| *superseded == source)
+                    {
+                        return LatchOutcome::Reject;
+                    }
+                    self.superseded.remove(&endpoint);
+                }
                 self.latched.insert(endpoint, latch);
                 // Both legs' routes read this latch (the reply destination is the peer's latch).
                 self.touch(endpoint);
@@ -716,6 +740,7 @@ impl UdpLoopbackDatapath {
             endpoints: DashMap::new(),
             flows: DashMap::new(),
             latched: DashMap::new(),
+            superseded: DashMap::new(),
             ice: DashMap::new(),
             ice_nominated: DashMap::new(),
             ice_generation: DashMap::new(),
@@ -1187,6 +1212,7 @@ impl Datapath for UdpLoopbackDatapath {
         }
         self.inner.flows.remove(&endpoint);
         self.inner.latched.remove(&endpoint);
+        self.inner.superseded.remove(&endpoint);
         self.inner.ice.remove(&endpoint);
         self.inner.ice_nominated.remove(&endpoint);
         self.inner.ice_generation.remove(&endpoint);
@@ -3163,6 +3189,137 @@ mod tests {
                 .is_err(),
             "near media must not go to the port the re-answer replaced"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_straggler_from_the_superseded_port_cannot_take_the_latch_back() {
+        // The far side moves to another port on the same box, but its old socket keeps sending the
+        // old stream after the re-answer (its teardown waits on another exchange). The re-answer
+        // dropped the latch, the old port passes the address-only gate, and it must not latch again:
+        // otherwise layer 3 refuses the new port's stream for the rest of the call and the reply
+        // keeps going to the old port.
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let (phone_near, addr_near) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (old_port, addr_old) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        let (new_port, addr_new) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        let answer = |far_peer: SocketAddr| {
+            datapath
+                .install_flow(
+                    near.id,
+                    FlowAction::Forward(ForwardRule::signalled(
+                        far.id,
+                        Some(far_peer),
+                        addr_near.ip(),
+                    )),
+                )
+                .expect("near flow");
+            datapath
+                .install_flow(
+                    far.id,
+                    FlowAction::Forward(ForwardRule::signalled(
+                        near.id,
+                        Some(addr_near),
+                        far_peer.ip(),
+                    )),
+                )
+                .expect("far flow");
+        };
+
+        answer(addr_old);
+        old_port
+            .send_to(&rtp(0x01D0_0001, 1), far.local_addr)
+            .await
+            .expect("send from the old port");
+        assert_eq!(recv(&phone_near).await.0, rtp(0x01D0_0001, 1));
+
+        answer(addr_new);
+        let mut scratch = [0u8; MAX_DATAGRAM];
+        for sequence in 2..5 {
+            old_port
+                .send_to(&rtp(0x01D0_0001, sequence), far.local_addr)
+                .await
+                .expect("straggler from the old port");
+        }
+        assert!(
+            timeout(NEGATIVE, phone_near.recv_from(&mut scratch))
+                .await
+                .is_err(),
+            "the superseded port's stream is not relayed"
+        );
+
+        new_port
+            .send_to(&rtp(0x0E30_0002, 1), far.local_addr)
+            .await
+            .expect("send from the new port");
+        assert_eq!(recv(&phone_near).await.0, rtp(0x0E30_0002, 1));
+        phone_near
+            .send_to(&rtp(0x0EA2_0003, 1), near.local_addr)
+            .await
+            .expect("send near");
+        assert_eq!(recv(&new_port).await.0, rtp(0x0EA2_0003, 1));
+        assert!(
+            timeout(NEGATIVE, old_port.recv_from(&mut scratch))
+                .await
+                .is_err(),
+            "near media must not go to the port the re-answer replaced"
+        );
+        assert_eq!(
+            datapath.inner.superseded.len(),
+            0,
+            "the bar lifts once the new port has latched"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_superseded_source_is_forgotten_with_its_endpoint() {
+        // A peer that never sends from its new port leaves the bar in place; removing the endpoint
+        // must take it with it, or every such call leaks one entry.
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let (phone_near, addr_near) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (old_port, addr_old) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        let (_new_port, addr_new) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        let install = |far_peer: SocketAddr| {
+            datapath
+                .install_flow(
+                    near.id,
+                    FlowAction::Forward(ForwardRule::signalled(
+                        far.id,
+                        Some(far_peer),
+                        addr_near.ip(),
+                    )),
+                )
+                .expect("near flow");
+            datapath
+                .install_flow(
+                    far.id,
+                    FlowAction::Forward(ForwardRule::signalled(
+                        near.id,
+                        Some(addr_near),
+                        far_peer.ip(),
+                    )),
+                )
+                .expect("far flow");
+        };
+        install(addr_old);
+        old_port
+            .send_to(&rtp(0x01D0_0001, 1), far.local_addr)
+            .await
+            .expect("send from the old port");
+        assert_eq!(recv(&phone_near).await.0, rtp(0x01D0_0001, 1));
+        install(addr_new);
+        assert_eq!(
+            datapath.inner.superseded.len(),
+            1,
+            "the move bars the old port"
+        );
+
+        datapath.remove_endpoint(near.id).await;
+        datapath.remove_endpoint(far.id).await;
+        assert_eq!(datapath.inner.superseded.len(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -99,6 +99,7 @@ mod record_call_streams;
 mod record_handover;
 mod record_takeover;
 mod redirect_after_register;
+mod reoffer_relatch;
 mod sdes_dtls_transcrypt;
 mod sdes_rekey;
 mod secure_hold;

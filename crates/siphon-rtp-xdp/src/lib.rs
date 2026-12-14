@@ -91,7 +91,8 @@ use siphon_rtp_datapath::{
     ObservedRtcp, PacketClass, RxPacket, SourceFilter,
 };
 use siphon_rtp_ebpf_common::{
-    action, latch, source, FlowAction, FlowKey, FlowStats, RtcpTapRecord, RTCP_TAP_MAX_PAYLOAD,
+    action, latch, latch_state, source, FlowAction, FlowKey, FlowStats, RtcpTapRecord,
+    RTCP_TAP_MAX_PAYLOAD,
 };
 
 pub mod headers;
@@ -441,6 +442,13 @@ struct Inner {
     ice_consent: Arc<DashMap<EndpointId, u64>>,
     /// Redirected datagrams userspace refused ([`Datapath::note_dropped`]), added to the kernel's count.
     userspace_dropped: DashMap<EndpointId, u64>,
+    /// The signalled destination the latest `Forward` rule toward each endpoint names: the peer that
+    /// endpoint hears from. A rule naming another one is a renegotiation moving that peer, which
+    /// supersedes the endpoint's in-kernel latch (docs/security-and-nat.md §4 layer 3).
+    peer_signalled: DashMap<EndpointId, SocketAddr>,
+    /// The source each endpoint's kernel latch held when its own flow was last rewritten, which
+    /// rebuilds the action with nothing latched. A move noticed after that rewrite supersedes this.
+    replaced_latch: DashMap<EndpointId, SocketAddrV4>,
     /// Per-endpoint publisher of the adopted source, created when a consumer subscribes through
     /// [`Datapath::watch_ice_validated`]. Shared with the datapath thread, which publishes when the
     /// ice-lite responder adopts a source; [`Datapath::adopt_source`] publishes on the control plane.
@@ -565,6 +573,8 @@ impl XdpDatapath {
             ice_last_check: ice_last_check.clone(),
             ice_consent: ice_consent.clone(),
             userspace_dropped: DashMap::new(),
+            peer_signalled: DashMap::new(),
+            replaced_latch: DashMap::new(),
             ice_validated: ice_validated.clone(),
             next_id: AtomicU64::new(0),
             next_port: AtomicU64::new(0),
@@ -660,6 +670,50 @@ impl XdpDatapath {
         apply_ice_posture(&mut updated, is_ice, adopted);
         if let Err(error) = loader.set_flow(key, updated) {
             tracing::warn!(target: "siphon_rtp::datapath", ?endpoint, %error, "writing the ICE flag into the kernel flow failed");
+        }
+    }
+
+    /// When `rule` names a different signalled destination for its out endpoint than the rule before
+    /// it did, the peer that endpoint hears from has moved: bar the transport its latch held from
+    /// being learned again, since the replaced socket can keep sending its old stream after the move
+    /// (docs/security-and-nat.md §4 layer 3). An ICE endpoint is left alone; its latch is the
+    /// check-validated path.
+    fn supersede_moved_peer(&self, loader: &mut Loader, rule: &ForwardRule) {
+        let peer = rule.out_endpoint;
+        let Some(destination) = rule.out_dst else {
+            return;
+        };
+        let previous = self.inner.peer_signalled.insert(peer, destination);
+        if !siphon_rtp_datapath::signalled_peer_moved(previous, Some(destination))
+            || self.inner.ice.contains_key(&peer)
+        {
+            return;
+        }
+        let Some(key) = self
+            .inner
+            .endpoints
+            .get(&peer)
+            .map(|record| record.flow_key)
+        else {
+            return;
+        };
+        let replaced = self
+            .inner
+            .replaced_latch
+            .remove(&peer)
+            .map(|(_, source)| source);
+        let existing = match loader.flow(key) {
+            Ok(Some(existing)) => existing,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(target: "siphon_rtp::datapath", endpoint = ?peer, %error, "reading the flow to supersede its latch failed");
+                return;
+            }
+        };
+        if let Some(updated) = superseded_action(&existing, replaced, destination) {
+            if let Err(error) = loader.set_flow(key, updated) {
+                tracing::warn!(target: "siphon_rtp::datapath", endpoint = ?peer, %error, "writing the superseded latch into the kernel flow failed");
+            }
         }
     }
 
@@ -808,13 +862,51 @@ pub struct LearnedLatch {
 /// and the raw port reconstruct the peer transport directly. Pure — unit-tested with a synthetic
 /// action, no map / NIC needed.
 fn learned_latch_from_action(action: &FlowAction) -> Option<LearnedLatch> {
-    if action.latch_valid == 0 {
+    if action.latch_valid != latch_state::LATCHED {
         return None;
     }
     Some(LearnedLatch {
         source: SocketAddrV4::new(Ipv4Addr::from(action.latched_ipv4), action.latched_port),
         ssrc: action.latched_ssrc,
     })
+}
+
+/// `existing` with its latch superseded by a move of its peer to `destination`: the source it had
+/// latched (or, when its own rewrite already emptied the latch, `replaced`) is stored as the one
+/// transport it may not learn. `None` when there is nothing to bar, the latch is already superseded,
+/// or the barred transport would be the new peer itself.
+fn superseded_action(
+    existing: &FlowAction,
+    replaced: Option<SocketAddrV4>,
+    destination: SocketAddr,
+) -> Option<FlowAction> {
+    let barred = match existing.latch_valid {
+        latch_state::LATCHED => {
+            SocketAddrV4::new(Ipv4Addr::from(existing.latched_ipv4), existing.latched_port)
+        }
+        latch_state::NONE => replaced?,
+        _ => return None,
+    };
+    if SocketAddr::V4(barred) == destination {
+        return None;
+    }
+    let mut updated = *existing;
+    updated.latched_ipv4 = u32::from(*barred.ip());
+    updated.latched_port = barred.port();
+    updated.latched_ssrc = 0;
+    updated.latch_valid = latch_state::SUPERSEDED;
+    Some(updated)
+}
+
+/// Keep a superseded transport barred across a rewrite of the flow, which builds the action with
+/// nothing latched: the bar lasts until the flow learns a source, not until its next install.
+fn carry_superseded(previous: &FlowAction, fresh: &mut FlowAction) {
+    if previous.latch_valid == latch_state::SUPERSEDED && fresh.latch_valid == latch_state::NONE {
+        fresh.latched_ipv4 = previous.latched_ipv4;
+        fresh.latched_port = previous.latched_port;
+        fresh.latched_ssrc = 0;
+        fresh.latch_valid = latch_state::SUPERSEDED;
+    }
 }
 
 /// Translate a userspace [`DpFlowAction`] into the kernel ABI [`FlowAction`], resolving the peer
@@ -1249,9 +1341,10 @@ impl Datapath for XdpDatapath {
         // Re-stamp the ICE posture: a flow is reinstalled whenever the answer or destination changes
         // (and on an RFC 8445 §9 restart), and a rebuilt action would otherwise drop the flag and the
         // adopted source — silently reverting an ICE leg to the signalled-source gate mid-call.
+        let is_ice = self.inner.ice.contains_key(&endpoint);
         apply_ice_posture(
             &mut kernel_action,
-            self.inner.ice.contains_key(&endpoint),
+            is_ice,
             self.inner.ice_adopted.get(&endpoint).map(|entry| *entry),
         );
         // Recover from a poisoned lock (a prior holder panicked); the loader is still usable, and
@@ -1261,9 +1354,23 @@ impl Datapath for XdpDatapath {
             .loader
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !is_ice {
+            // The rewrite empties the latch. Remember what it held, for a move noticed afterwards,
+            // and keep a superseded transport barred across it.
+            if let Ok(Some(previous)) = loader.flow(record.flow_key) {
+                if let Some(latched) = learned_latch_from_action(&previous) {
+                    self.inner.replaced_latch.insert(endpoint, latched.source);
+                }
+                carry_superseded(&previous, &mut kernel_action);
+            }
+        }
         loader
             .set_flow(record.flow_key, kernel_action)
-            .map_err(|error| DatapathError::Send(std::io::Error::other(error.to_string())))
+            .map_err(|error| DatapathError::Send(std::io::Error::other(error.to_string())))?;
+        if let DpFlowAction::Forward(rule) = action {
+            self.supersede_moved_peer(&mut loader, &rule);
+        }
+        Ok(())
     }
 
     fn remove_flow(&self, endpoint: EndpointId) {
@@ -1288,6 +1395,8 @@ impl Datapath for XdpDatapath {
         self.inner.ice.remove(&endpoint);
         self.inner.ice_agents.remove(&endpoint);
         self.inner.userspace_dropped.remove(&endpoint);
+        self.inner.peer_signalled.remove(&endpoint);
+        self.inner.replaced_latch.remove(&endpoint);
         self.inner.ice_adopted.remove(&endpoint);
         self.inner.ice_nominated.remove(&endpoint);
         self.inner.ice_generation.remove(&endpoint);
@@ -1841,6 +1950,71 @@ mod tests {
             rtcp_to_userspace: 0,
             reserved: [0; 3],
         }
+    }
+
+    #[test]
+    fn a_move_supersedes_the_latched_source_and_never_the_new_peer() {
+        let old: SocketAddr = "198.51.100.10:5000".parse().expect("address");
+        let moved: SocketAddr = "198.51.100.10:5004".parse().expect("address");
+        let updated = superseded_action(&latched_action(latch_state::LATCHED), None, moved)
+            .expect("the latched source is barred");
+        assert_eq!(updated.latch_valid, latch_state::SUPERSEDED);
+        assert_eq!(
+            SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from(updated.latched_ipv4),
+                updated.latched_port
+            )),
+            old
+        );
+        assert_eq!(updated.latched_ssrc, 0);
+        // A superseded flow reports nothing learned to the sweep.
+        assert_eq!(learned_latch_from_action(&updated), None);
+        // The peer moving back onto the latched transport is not barred from it.
+        assert_eq!(
+            superseded_action(&latched_action(latch_state::LATCHED), None, old),
+            None
+        );
+    }
+
+    #[test]
+    fn a_move_noticed_after_the_flows_own_rewrite_bars_what_that_rewrite_replaced() {
+        let replaced = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 5000);
+        let moved: SocketAddr = "198.51.100.10:5004".parse().expect("address");
+        let updated = superseded_action(&latched_action(latch_state::NONE), Some(replaced), moved)
+            .expect("the replaced source is barred");
+        assert_eq!(updated.latch_valid, latch_state::SUPERSEDED);
+        assert_eq!(updated.latched_port, 5000);
+        // Nothing latched and nothing replaced: nothing to bar.
+        assert_eq!(
+            superseded_action(&latched_action(latch_state::NONE), None, moved),
+            None
+        );
+    }
+
+    #[test]
+    fn a_rewrite_keeps_a_superseded_transport_barred_but_never_overwrites_a_latch() {
+        let previous = superseded_action(
+            &latched_action(latch_state::LATCHED),
+            None,
+            "198.51.100.10:5004".parse().expect("address"),
+        )
+        .expect("superseded");
+        let mut fresh = latched_action(latch_state::NONE);
+        fresh.latched_ipv4 = 0;
+        fresh.latched_port = 0;
+        carry_superseded(&previous, &mut fresh);
+        assert_eq!(fresh.latch_valid, latch_state::SUPERSEDED);
+        assert_eq!(fresh.latched_port, 5000);
+        // An ICE posture that stamped an adoption is not touched.
+        let mut adopted = latched_action(latch_state::LATCHED);
+        adopted.latched_port = 7000;
+        carry_superseded(&previous, &mut adopted);
+        assert_eq!(adopted.latch_valid, latch_state::LATCHED);
+        assert_eq!(adopted.latched_port, 7000);
+        // A plain previous latch is not carried: a rewrite empties it, as it always has.
+        let mut fresh = latched_action(latch_state::NONE);
+        carry_superseded(&latched_action(latch_state::LATCHED), &mut fresh);
+        assert_eq!(fresh.latch_valid, latch_state::NONE);
     }
 
     #[test]

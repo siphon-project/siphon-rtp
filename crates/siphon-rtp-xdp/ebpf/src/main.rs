@@ -59,11 +59,11 @@ use aya_ebpf::{
     EbpfContext,
 };
 use siphon_rtp_ebpf_common::{
-    action, latch,
+    action, latch, latch_state,
     loss::{rtp_loss_update, RTP_SEQ_NONE},
     rewrite::{
         ice_media_allowed, ipv4_checksum_after_addr_rewrite, ipv4_checksum_after_tos_rewrite,
-        is_rtp_or_rtcp, is_stun, latch_decision, rtp_media_ssrc, udp_checksum_after_rewrite,
+        is_rtp_or_rtcp, is_stun, rtp_media_ssrc, stored_latch_decision, udp_checksum_after_rewrite,
         LatchVerdict, Latched,
     },
     source, FlowAction, FlowKey, FlowStats, RtcpTapRecord, RTCP_TAP_MAX_PAYLOAD,
@@ -338,7 +338,7 @@ fn try_classify(ctx: &XdpContext) -> Result<u32, ()> {
                     Err(()) => false,
                 };
                 if !is_check {
-                    let adopted = if rule.latch_valid != 0 {
+                    let adopted = if rule.latch_valid == latch_state::LATCHED {
                         Some(Latched {
                             ipv4: rule.latched_ipv4,
                             port: rule.latched_port,
@@ -525,7 +525,7 @@ fn forward_in_kernel(
     // and no other. Media never creates or moves the adoption, so an ICE leg cannot blind-latch the
     // first RTP sender the way a plain relay's layer 3 may.
     if rule.ice != 0 {
-        let adopted = if rule.latch_valid != 0 {
+        let adopted = if rule.latch_valid == latch_state::LATCHED {
             Some(Latched {
                 ipv4: rule.latched_ipv4,
                 port: rule.latched_port,
@@ -554,16 +554,14 @@ fn forward_in_kernel(
             Ok(rtp_header) => rtp_media_ssrc(&rtp_header),
             Err(()) => None,
         };
-        let current = if rule.latch_valid != 0 {
-            Some(Latched {
-                ipv4: rule.latched_ipv4,
-                port: rule.latched_port,
-                ssrc: rule.latched_ssrc,
-            })
-        } else {
-            None
+        // A superseded flow (a renegotiation moved the peer) learns like an empty one, except from
+        // the very transport it moved away from (docs/security-and-nat.md §4 layer 3).
+        let stored = Latched {
+            ipv4: rule.latched_ipv4,
+            port: rule.latched_port,
+            ssrc: rule.latched_ssrc,
         };
-        match latch_decision(current, src_ip_host, src_port_host, ssrc) {
+        match stored_latch_decision(rule.latch_valid, stored, src_ip_host, src_port_host, ssrc) {
             LatchVerdict::Drop => {
                 // A hijack spray (new source, wrong/absent SSRC) — drop, keep the existing latch.
                 account(stats_entry, |s| s.packets_dropped += 1);
@@ -576,7 +574,7 @@ fn forward_in_kernel(
                     (*rule_ptr).latched_ipv4 = learned.ipv4;
                     (*rule_ptr).latched_port = learned.port;
                     (*rule_ptr).latched_ssrc = learned.ssrc;
-                    (*rule_ptr).latch_valid = 1;
+                    (*rule_ptr).latch_valid = latch_state::LATCHED;
                 }
             }
             LatchVerdict::Forward => {}
