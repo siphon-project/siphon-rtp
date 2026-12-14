@@ -304,8 +304,11 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         if !is_video {
             x3.deliver(packet.source, plaintext);
             // A tee's or a recording's copy of the same plaintext (the SDES bridge taps identically).
-            if !plain_taps.is_empty() && kind != PacketKind::Rtcp {
-                plain_taps.offer(plaintext);
+            if !plain_taps.is_empty() && kind != PacketKind::Rtcp && plain_taps.offer(plaintext) {
+                // A removed tap's consumer is gone; drop it from the flow (src/plain_tap.rs).
+                if let Some(mut flow) = self.flows.get_mut(&packet.endpoint) {
+                    flow.plain_taps.prune_closed();
+                }
             }
         }
         // Telemetry: the plaintext RTCP either party sent, which the datapath's relay tap never sees

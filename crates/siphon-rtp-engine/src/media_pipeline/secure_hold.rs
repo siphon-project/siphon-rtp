@@ -122,7 +122,8 @@ impl Direction {
 
     fn adopt_taps(&mut self, taps: HeldTaps) {
         self.x3 = taps.x3;
-        self.plain_taps = taps.plain;
+        // Without the taps removed while they were in transit (src/plain_tap.rs).
+        self.plain_taps = taps.plain.live();
         self.source_latch = taps.latch;
     }
 

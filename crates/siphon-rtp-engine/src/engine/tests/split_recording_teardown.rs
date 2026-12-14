@@ -369,3 +369,96 @@ async fn a_delete_whose_actor_never_confirms_the_tap_removal_still_frees_the_cal
     assert_eq!(rig.engine.session_count(), 0);
     assert_sockets_released(&addresses).await;
 }
+
+/// A stop that runs while a release is handing the held call back to the bridge: the release has
+/// registered the bridge's flows empty and is waiting for the actor's surrender, which already took
+/// the actor out of the registry, so the stop finds the tap on neither. The surrender then hands the
+/// actor's taps back. The interleaving is pinned by holding the surrender message itself, not by
+/// timing: the release is parked on it, the stop runs to completion, then the message is delivered.
+async fn assert_a_stop_during_a_release_is_not_undone(mut rig: Rig) {
+    let events = rig.engine.register_client(CLIENT);
+    let directory = tempfile::tempdir().expect("tempdir");
+    rig.warm_up().await;
+    let started = answered(&rig, start_recording(&rig, directory.path()), "start").await;
+    let CmdResult::Ok {
+        recording_id: Some(recording_id),
+        ..
+    } = started
+    else {
+        panic!("the recording starts, got {started:?}");
+    };
+    rig.hold().await.expect("held");
+    let mut log = (Heard::default(), Heard::default());
+    talk(&mut rig, &mut 0, 5, &mut log).await;
+    let endpoints = {
+        let call = rig.engine.calls.get(rig.call_id).expect("call");
+        [call.near.rtp.id, call.far.as_ref().expect("far").rtp.id]
+    };
+    let (actor_mailbox, held) = rig
+        .engine
+        .media
+        .wedge_mailbox_unbounded(rig.call_id)
+        .expect("the held call's actor");
+
+    let release = rig.release();
+    let stop_while_released = async {
+        // The release is parked on the actor's surrender once its message is here.
+        let surrender = held.recv_async().await.expect("the surrender message");
+        assert!(matches!(
+            surrender,
+            crate::media_pipeline::MediaInput::Control(
+                crate::media_pipeline::MediaControl::Surrender { .. }
+            )
+        ));
+        // Prompt: well inside the surrender's own grace, and without waiting out a decoder bound.
+        let stopped = answered_promptly(
+            &rig,
+            Command::StopRecording {
+                call_id: rig.call_id.into(),
+                from_tag: "a".into(),
+                recording_id: Some(recording_id.clone()),
+            },
+            "stop_recording",
+        )
+        .await;
+        assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
+        actor_mailbox
+            .send_async(surrender)
+            .await
+            .expect("the actor takes its surrender");
+    };
+    timeout(VERB_DEADLINE, async {
+        tokio::join!(release, stop_while_released)
+    })
+    .await
+    .expect("the release and the stop both complete");
+
+    assert!(!rig.engine.media.is_media_call(rig.call_id), "released");
+    for endpoint in endpoints {
+        assert!(
+            !rig.engine
+                .bridge
+                .plain_tap_tags(endpoint)
+                .contains(&recording_id),
+            "the stopped recording's tap came back on {endpoint:?}"
+        );
+    }
+    let (_, _, reason) = recording_finished(&events, &recording_id).await;
+    assert_eq!(reason, RecordingEndReason::Stopped);
+    talk(&mut rig, &mut 100, 5, &mut log).await;
+    let again = events
+        .try_iter()
+        .filter(|event| matches!(event, Event::RecordingFinished { .. }))
+        .count();
+    assert_eq!(again, 0, "recording_finished arrives once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_while_an_sdes_hold_is_released_is_not_undone_by_the_release() {
+    assert_a_stop_during_a_release_is_not_undone(srtp_rig().await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_while_a_dtls_hold_is_released_is_not_undone_by_the_release() {
+    assert_a_stop_during_a_release_is_not_undone(dtls_offerer_rig().await).await;
+}

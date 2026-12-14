@@ -2301,8 +2301,11 @@ impl Direction {
         // declares payload format 8, "RTP packet").
         self.deliver_x3_ingress(source, data);
         // A tee's or a recording's copy, taken off the bridge while this call is held (RTCP is not audio).
-        if !self.plain_taps.is_empty() && !(64..=95).contains(&(data[1] & 0x7f)) {
-            self.plain_taps.offer(data);
+        if !self.plain_taps.is_empty()
+            && !(64..=95).contains(&(data[1] & 0x7f))
+            && self.plain_taps.offer(data)
+        {
+            self.plain_taps.prune_closed();
         }
 
         // Telemetry: the party's RTCP, as plaintext, for the HEP export. A leg carried here never

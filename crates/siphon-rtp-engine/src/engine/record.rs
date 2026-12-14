@@ -1,7 +1,7 @@
 //! Runtime recording: raw-RTP pcap, and decoded audio as WAV or Ogg Opus.
 
 use siphon_rtp_codec::factory::{self, CodecSpec};
-use siphon_rtp_datapath::{Datapath, EndpointId};
+use siphon_rtp_datapath::Datapath;
 use siphon_rtp_media::pcap::{self, CapturedPacket};
 use siphon_rtp_proto::{
     CmdResult, Event, RecordingChannels, RecordingDirection, RecordingEndReason, RecordingFormat,
@@ -19,7 +19,7 @@ mod seat;
 
 pub(super) use live_source::{AddSource, AddedSource};
 
-use super::tee::{run_bridge_tap_decoder, BRIDGE_TAP_QUEUE};
+use super::tee::{BridgeTap, BRIDGE_TAP_QUEUE};
 use super::{
     error_result, ok_empty, ok_recording, unknown_call, ClientId, Engine, PipelineKind,
     PromoteMode, PromotionReason,
@@ -51,7 +51,7 @@ pub(super) struct AudioRecording {
     pub(super) room: Option<String>,
     /// On a crypto-bridged call: each tapped endpoint and the task decoding its plaintext for the
     /// recording. Empty on a pipeline call, whose sinks sit on the actor's own post-decode fan-out.
-    pub(super) bridge_taps: Vec<(EndpointId, tokio::task::JoinHandle<()>)>,
+    pub(super) bridge_taps: Vec<BridgeTap>,
     /// Why the recording ended when the *source* simply went away. Set by an explicit stop before it
     /// detaches; left at `CallEnded` otherwise, because a writer cannot tell a stop from a hangup —
     /// both are just "the sinks are gone" — and guessing would report one as the other.
@@ -1038,13 +1038,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     .await;
                 return Err("the call's crypto bridge is no longer installed".to_string());
             }
-            let task = tokio::spawn(run_bridge_tap_decoder(
+            bridge_taps.push(BridgeTap::spawn(
+                endpoint,
                 received,
                 decoder,
                 payload_type,
                 sink,
             ));
-            bridge_taps.push((endpoint, task));
         }
 
         let source_reason = new_source_reason();

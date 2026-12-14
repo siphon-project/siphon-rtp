@@ -16,7 +16,9 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   a bound for a decoder the actor still fed. The command never answered and blocked every later
   command on its lane; the call's actor, bridge state and sockets stayed in place, no
   `recording_finished` was sent, and the open recording kept decoding whatever still arrived on
-  the call's ports. The actor now removes the tap too, confirmed before the engine goes on. The wait
+  the call's ports. The actor now removes the tap too, confirmed before the engine goes on, and
+  the removal stops the tap's decoder outright, so a tap a concurrent hold or release hands back
+  afterwards is dead and is dropped wherever it lands. The wait
   for each decoder is bounded at 2 s, past which the decoder is aborted with an error log naming
   the call and the recording. `delete` also tears down the media path and releases every socket
   even when a recording is slow to close. The recording still ends with `recording_finished` and
