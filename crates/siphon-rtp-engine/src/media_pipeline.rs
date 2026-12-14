@@ -4342,6 +4342,8 @@ pub enum MediaControl {
     /// The bridge has let go of a held call: continue its egress streams, adopt its taps and, unless a
     /// DTLS key is still to come, start taking media (media_pipeline/secure_hold.rs).
     ResumeHeld(Box<HeldResume>),
+    /// Remove the plaintext taps labelled `tag` a held call carries (media_pipeline/secure_hold.rs).
+    RemovePlainTap { tag: String },
     /// Isolate the two parties and play each its playout queue (media_pipeline/split.rs).
     SplitAttach(Box<split::SplitAttach>),
     /// Take a split's forks (labelled `tag`) off and end the isolation, **if** the split is still the

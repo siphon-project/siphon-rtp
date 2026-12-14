@@ -214,6 +214,9 @@ pub(super) async fn run_media_call<D>(
                         tracing::debug!(target: "siphon_rtp::media", "DTLS-SRTP key installed on the media pipeline");
                     }
                     MediaInput::Control(MediaControl::ResumeHeld(resume)) => call.resume_held(*resume),
+                    MediaInput::Control(MediaControl::RemovePlainTap { tag }) => {
+                        call.remove_plain_tap(&tag);
+                    }
                     MediaInput::Control(MediaControl::SplitAttach(attach)) => call.attach_split(*attach),
                     MediaInput::Control(MediaControl::SplitDetach { epoch, tag, reply }) => {
                         let outcome = call.end_split(epoch, &tag);

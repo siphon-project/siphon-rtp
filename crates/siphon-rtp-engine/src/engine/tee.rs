@@ -13,6 +13,8 @@ use super::{
     PromotionReason,
 };
 
+pub(super) mod bridge_tap;
+
 pub(super) struct WsTee {
     /// The tee's stream id — the event correlator, and what the consumer sees in `start`.
     pub(super) stream_id: String,
@@ -335,10 +337,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             let sink = WsTeeSink::new(channel, mixer.clone(), tap_tag.to_string(), resampler);
             let (packets, received) = flume::bounded(BRIDGE_TAP_QUEUE);
             if !self.bridge.add_plain_tap(endpoint, tap_tag, packets) {
-                for (attached, task) in bridge_taps.drain(..) {
-                    self.bridge.remove_plain_tap(attached, tap_tag);
-                    let _ = task.await;
-                }
+                self.remove_bridge_taps(call_id, tap_tag, bridge_taps).await;
                 return Err("the call's crypto bridge is no longer installed".to_string());
             }
             let task = tokio::spawn(run_bridge_tap_decoder(
@@ -383,10 +382,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Off the path the answer replaced. A bridge keeps its plain taps across re-registration,
         // and their decoders were built for the old codec; an actor's sinks are re-added under the
         // same label, so the stale ones come off first (the mailbox keeps the order).
-        for (endpoint, task) in old_bridge_taps {
-            self.bridge.remove_plain_tap(endpoint, &tap_tag);
-            let _ = task.await;
-        }
+        self.remove_bridge_taps(call_id, &tap_tag, old_bridge_taps)
+            .await;
         for source_a in &legs {
             self.media.control(
                 call_id,
@@ -690,13 +687,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let Some((_, tee)) = self.ws_tees.remove(call_id) else {
             return;
         };
-        // A bridged call's tee: take the taps off the bridge, which drops each decoder's feed, and
-        // wait for the decoders to drain and finish. No hold was taken, so none is released below.
+        // A bridged call's tee: take the taps off the bridge, or the actor holding the call, which
+        // drops each decoder's feed, and wait for the decoders to drain and finish. No hold was
+        // taken, so none is released below.
         let bridged = !tee.bridge_taps.is_empty();
-        for (endpoint, task) in tee.bridge_taps {
-            self.bridge.remove_plain_tap(endpoint, &tee.tap_tag);
-            let _ = task.await;
-        }
+        self.remove_bridge_taps(call_id, &tee.tap_tag, tee.bridge_taps)
+            .await;
         for source_a in &tee.tapped_legs {
             self.media.control(
                 call_id,

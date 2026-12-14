@@ -189,6 +189,17 @@ impl MediaCall {
         self
     }
 
+    /// Remove the plaintext taps labelled `tag` from both parties' ingress.
+    ///
+    /// A tee or a decoded recording puts its tap on a bridge flow, and a hold moves the flow's taps
+    /// here ([`Self::resume_held`]), so ending one while the call is held has to remove it here too:
+    /// its decoder ends only once its last sender is gone. Removed here, the tap is also not handed
+    /// back to the bridge by [`Self::held_back`] on release. Idempotent.
+    pub fn remove_plain_tap(&mut self, tag: &str) {
+        self.a_to_b.plain_taps.remove(tag);
+        self.b_to_a.plain_taps.remove(tag);
+    }
+
     /// What goes back to a bridge: A's side (the `a_to_b` direction) and B's (the `b_to_a`).
     pub fn held_back(&mut self) -> [HeldBack; 2] {
         let held = [self.a_to_b.held_back(), self.b_to_a.held_back()];
@@ -256,6 +267,40 @@ mod tests {
             call.a_to_b.secure_pending,
             "the gate stays until a key lands"
         );
+    }
+
+    #[test]
+    fn a_plain_tap_removed_while_held_is_dropped_and_not_handed_back() {
+        let mut call = super::super::tests::ulaw_alaw_call().gated_for_hold();
+        let (recording_a, recording_a_received) = flume::bounded(4);
+        let (recording_b, recording_b_received) = flume::bounded(4);
+        let (tee, tee_received) = flume::bounded(4);
+        let mut taps_a = HeldTaps::default();
+        taps_a.plain.add("rec-1", recording_a);
+        taps_a.plain.add("tee-1", tee);
+        let mut taps_b = HeldTaps::default();
+        taps_b.plain.add("rec-1", recording_b);
+        call.resume_held(HeldResume {
+            toward_a: HeldEgress::default(),
+            toward_b: HeldEgress::default(),
+            taps_a,
+            taps_b,
+            ungate: true,
+        });
+
+        call.remove_plain_tap("rec-1");
+        assert!(
+            recording_a_received.is_disconnected() && recording_b_received.is_disconnected(),
+            "the actor held the last sender of each party's tap, so its decoder now ends"
+        );
+        let [a, b] = call.held_back();
+        assert!(b.taps.plain.is_empty(), "nothing goes back to B's flow");
+        a.taps.plain.offer(&[0x80]);
+        assert!(
+            tee_received.try_recv().is_ok(),
+            "another consumer's tap is left in place and handed back"
+        );
+        call.remove_plain_tap("rec-1");
     }
 
     #[test]

@@ -1034,7 +1034,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             let sink = WsTeeSink::new(channel, plan.mixer.clone(), recording_id.clone(), resampler);
             let (packets, received) = flume::bounded(BRIDGE_TAP_QUEUE);
             if !self.bridge.add_plain_tap(endpoint, &recording_id, packets) {
-                self.remove_bridge_taps(&recording_id, bridge_taps).await;
+                self.remove_bridge_taps(call_id, &recording_id, bridge_taps)
+                    .await;
                 return Err("the call's crypto bridge is no longer installed".to_string());
             }
             let task = tokio::spawn(run_bridge_tap_decoder(
@@ -1097,19 +1098,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             "decoded recording started on a crypto bridge"
         );
         Ok(recording_id)
-    }
-
-    /// Take a recording's taps off the bridge and wait for their decoders, which end once the tap
-    /// that fed them is gone.
-    async fn remove_bridge_taps(
-        &self,
-        recording_id: &str,
-        bridge_taps: Vec<(EndpointId, tokio::task::JoinHandle<()>)>,
-    ) {
-        for (endpoint, task) in bridge_taps {
-            self.bridge.remove_plain_tap(endpoint, recording_id);
-            let _ = task.await;
-        }
     }
 
     /// The next recording id — also the tag on everything the recording attaches.
@@ -1285,11 +1273,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 settle_writer(recording.writer, &recording.call_id, recording_id).await;
             }
             None => {
-                // A bridged call's recording: the taps come off the bridge, which ends each
-                // decoder's feed. No hold was taken, so none is released below.
+                // A bridged call's recording: the taps come off the bridge, or the actor holding
+                // the call, which ends each decoder's feed. No hold was taken, so none is released
+                // below.
                 let bridged = !recording.bridge_taps.is_empty();
-                self.remove_bridge_taps(&recording.recording_id, recording.bridge_taps)
-                    .await;
+                self.remove_bridge_taps(
+                    &recording.call_id,
+                    &recording.recording_id,
+                    recording.bridge_taps,
+                )
+                .await;
                 self.detach_recording_sinks(
                     &recording.call_id,
                     &recording.recording_id,
