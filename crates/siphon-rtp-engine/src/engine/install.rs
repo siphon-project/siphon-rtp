@@ -378,7 +378,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         // Every arm left is a media actor's (the bridges follow ICE themselves).
         if pipeline.is_transcode() {
-            self.follow_lite_ice(wiring);
+            self.follow_answer_ice(wiring);
         }
         Ok(Vec::new())
     }

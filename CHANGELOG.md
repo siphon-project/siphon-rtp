@@ -26,6 +26,10 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `a=ice-lite` never sends a check, and neither does the engine (RFC 8445 §8.2.2), so the layer-4
   gate dropped all of its media: it heard the call and nobody heard it. Its leg now runs as a non-ICE
   leg, on the signalled-source gate and the signalled address.
+- **A media actor rebuilt by a re-answer keeps the full agent's pair.** Under `--ice-full` a re-answer
+  with the same ICE credentials keeps the running agent and the pair it selected, and the selection is
+  reported only when it changes, so the actor the re-answer rebuilt sent to the `c=` again and refused
+  the party's media. The rebuilt actor is now seeded with the selected pair.
 
 ## [1.4.1] — 2026-12-11
 

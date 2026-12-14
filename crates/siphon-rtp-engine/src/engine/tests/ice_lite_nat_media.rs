@@ -617,3 +617,106 @@ async fn assert_promoted_between_natted_parties(call_id: &'static str, mode: Pro
     assert_heard_both_ways(&mut rig, "promoted").await;
     assert_stranger_dropped(&mut rig, answered.remote_rtp, false).await;
 }
+
+// ---- a rebuilt actor under --ice-full -----------------------------------------------------------
+
+/// Run A's agent against the engine's until the engine has selected A's real transport, then a while
+/// longer, so the sweep has reported the selection to whatever owns the leg.
+async fn select_with_full_agents(
+    engine: &Engine<UdpLoopbackDatapath>,
+    socket: &UdpSocket,
+    local: SocketAddr,
+    engine_sdp: &sdp::MediaInfo,
+    endpoint: EndpointId,
+) {
+    let mut peer = peer_agent(engine_sdp, local);
+    let mut buffer = [0u8; 2048];
+    let mut now = 0u64;
+    let mut after = 0;
+    while now < 4_000 && after < 10 {
+        if engine.datapath().ice_validated_source(endpoint).is_some() {
+            after += 1;
+        }
+        for action in peer.poll(now) {
+            if let siphon_rtp_ice::AgentAction::Send { to, datagram, .. } = action {
+                socket.send_to(&datagram, to).await.expect("peer send");
+            }
+        }
+        engine.drive_ice_agents(now).await;
+        while let Ok(Ok((len, from))) =
+            timeout(Duration::from_millis(20), socket.recv_from(&mut buffer)).await
+        {
+            if siphon_rtp_stun::parse(&buffer[..len]).is_err() {
+                continue;
+            }
+            for action in peer.on_datagram(local, from, &buffer[..len], now) {
+                if let siphon_rtp_ice::AgentAction::Send { to, datagram, .. } = action {
+                    socket.send_to(&datagram, to).await.expect("peer send");
+                }
+            }
+            engine.drive_ice_agents(now).await;
+        }
+        now += 20;
+    }
+    assert_eq!(
+        engine.datapath().ice_validated_source(endpoint),
+        Some(local),
+        "ICE selected A's real transport, not its connection address"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_media_actor_rebuilt_by_a_reanswer_keeps_the_full_agents_selected_pair() {
+    // A re-answer with the same credentials keeps the running agent and its selection (RFC 8445 §9),
+    // so the sweep reports nothing new: the rebuilt actor has to be told the pair it already has.
+    let engine = Engine::new(UdpLoopbackDatapath::new()).with_full_ice();
+    tokio::spawn(crate::srtp_bridge::run_redirect_dispatcher(
+        engine.datapath().rx(),
+        engine.bridge(),
+        engine.media(),
+        engine.ws(),
+        engine.conference(),
+        None,
+    ));
+    let (phone_a, addr_a) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+    let (phone_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+    let signalled: SocketAddr = SIGNALLED.parse().expect("signalled");
+    let call_id = "full-ice-media-rebuilt";
+    let offer_sdp = natted(&sdp_for(signalled, true), A_UFRAG, A_PWD, signalled, addr_a);
+    let offered = offer_from_a(&engine, call_id, offer_sdp.clone(), Default::default()).await;
+    let answered = answer_from_b(&engine, call_id, sdp_for(addr_b, true), decoding()).await;
+    let near_rtp = engine
+        .calls
+        .get(call_id)
+        .map(|call| call.near.rtp.id)
+        .expect("call");
+    select_with_full_agents(&engine, &phone_a, addr_a, &answered, near_rtp).await;
+    let mut rig = Rig {
+        engine,
+        call_id,
+        a: Phone::new(Arc::new(phone_a), answered.remote_rtp, None, 0x0A0A_0A0A),
+        b: Phone::new(Arc::new(phone_b), offered.remote_rtp, None, 0x0B0B_0B0B),
+        original: PipelineKind::Media,
+        held: PipelineKind::Media,
+        reoffer: None,
+    };
+    assert_eq!(rig.kind(), PipelineKind::Media);
+    assert_heard_both_ways(&mut rig, "before the re-answer").await;
+
+    let result = reoffer_from(
+        &rig.engine,
+        rig.call_id,
+        "a",
+        offer_sdp.replace("o=- 1 1", "o=- 1 2"),
+        Default::default(),
+    )
+    .await;
+    assert!(
+        matches!(result, CmdResult::Ok { .. }),
+        "re-offer: {result:?}"
+    );
+    answer_from_b(&rig.engine, rig.call_id, sdp_for(addr_b, true), decoding()).await;
+    assert_eq!(rig.kind(), PipelineKind::Media);
+    assert_heard_both_ways(&mut rig, "after the re-answer").await;
+    assert_stranger_dropped(&mut rig, answered.remote_rtp, false).await;
+}

@@ -1,5 +1,5 @@
-//! An ice-lite leg of a decoding (media-actor) call: the actor follows the source the lite responder
-//! validates, as the crypto bridges and the single-leg calls already do.
+//! An ICE leg of a decoding (media-actor) call: the actor follows the pair ICE selected, as the
+//! crypto bridges and the single-leg calls already do.
 //!
 //! The answer builds the actor from the SDP, so it gates each party's media to the `c=` address and
 //! aims its egress there. For an ICE party behind a NAT that is its srflx candidate (or an address
@@ -7,11 +7,12 @@
 //! it. The datapath's layer-4 gate admits only the source a nominating check validated (§7.3.1.5,
 //! docs/security-and-nat.md §4), and the actor then refused every packet of it as unsignalled and
 //! sent its own into the void. Under `--ice-full` the agent's selection reaches the actor through the
-//! sweep; on a lite engine nothing did.
+//! sweep, but only when it changes: an actor built after it (a re-answer that rebuilds it, a relay
+//! promoted into it) is seeded from the datapath instead. On a lite engine nothing reached it at all.
 
 use siphon_rtp_datapath::{Datapath, EndpointId};
 
-use crate::media_pipeline::MediaCall;
+use crate::media_pipeline::{MediaCall, MediaControl};
 
 use super::super::Engine;
 use super::AnswerWiring;
@@ -35,36 +36,64 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         signalled && self.checks_run_against(peer_is_lite)
     }
 
-    /// The legs of an answered call whose source an ice-lite responder validates and the actor must
-    /// therefore follow: an ICE leg whose endpoint is armed, no full agent (its selection arrives
-    /// through the sweep), and not a borrowed association endpoint (`follow_association_ice` follows
-    /// that one). A lite peer's leg is not an ICE leg ([`Engine::checks_run_against`]), so it keeps
-    /// its signalled destination and is never held for a selection.
-    fn lite_ice_endpoints(&self, wiring: &AnswerWiring<'_>) -> Vec<EndpointId> {
+    /// The ICE legs of an answered call the actor must follow: an ICE leg whose endpoint carries ICE,
+    /// and not a borrowed association endpoint (`follow_association_ice` follows that one). A lite
+    /// peer's leg of a lite engine is not an ICE leg ([`Engine::checks_run_against`]), so it keeps its
+    /// signalled destination and is never held for a selection.
+    fn ice_endpoints(&self, wiring: &AnswerWiring<'_>) -> Vec<EndpointId> {
         [(wiring.near, wiring.near_ice), (wiring.far, wiring.far_ice)]
             .into_iter()
-            .filter(|(leg, _)| !leg.borrowed)
-            .filter(|(leg, ice)| self.lite_validated_source(leg.rtp.id, *ice).is_some())
+            .filter(|(leg, ice)| *ice && !leg.borrowed)
             .map(|(leg, _)| leg.rtp.id)
+            .filter(|endpoint| self.datapath.watch_ice_validated(*endpoint).is_some())
             .collect()
     }
 
     /// Withhold the actor's egress toward every ice-lite leg until the follower delivers the source a
     /// nominating check validated: a lite agent sends nothing before it has a valid pair, and then to
     /// that pair's remote candidate, not to the `c=` (RFC 8445 §12.1.1). Applied before the actor is
-    /// registered, so its first tick cannot beat it.
+    /// registered, so its first tick cannot beat it. A full agent's leg is not held: its selection
+    /// is seeded or reported by the sweep.
     pub(super) fn await_lite_ice(&self, wiring: &AnswerWiring<'_>, call: MediaCall) -> MediaCall {
-        self.lite_ice_endpoints(wiring)
+        if self.ice_agents.is_some() {
+            return call;
+        }
+        self.ice_endpoints(wiring)
             .into_iter()
             .fold(call, MediaCall::with_egress_awaiting_ice)
     }
 
-    /// Follow each ice-lite leg's validated source into the actor the answer just registered. The
-    /// follower replays the current source first, so an actor rebuilt by a re-offer starts from the
-    /// pair already validated, and it keeps following a later nomination (§8.1.1). It ends with the
-    /// endpoint ([`Engine::release_endpoint`]) or once no owner takes the source.
-    pub(super) fn follow_lite_ice(&self, wiring: &AnswerWiring<'_>) {
-        for endpoint in self.lite_ice_endpoints(wiring) {
+    /// Point the actor the answer just registered at the pair ICE selected on each of its ICE legs.
+    pub(super) fn follow_answer_ice(&self, wiring: &AnswerWiring<'_>) {
+        self.follow_actor_ice(wiring.call_id, self.ice_endpoints(wiring));
+    }
+
+    /// Point a media actor registered for `call_id` at the pair ICE selected on each of `endpoints`
+    /// that carries ICE (RFC 8445 §12.1.1), and keep it there:
+    /// - a full agent's selection is read back from the datapath, where the agent adopted it. The sweep
+    ///   reports a selection only when it changes, and a re-answer with the same credentials keeps the
+    ///   running agent and its pair (§9), so an actor built after it would otherwise never hear of it;
+    ///   a later selection still arrives through the sweep;
+    /// - an ice-lite leg gets the follower ([`Engine::follow_single_leg_ice`]), which replays the
+    ///   validated source and follows a later nomination (§8.1.1). It ends with the endpoint
+    ///   ([`Engine::release_endpoint`]) or once no owner takes the source.
+    ///
+    /// A leg without ICE is left to the actor's own signalled-source gate and latch.
+    pub(in crate::engine) fn follow_actor_ice(
+        &self,
+        call_id: &str,
+        endpoints: impl IntoIterator<Item = EndpointId>,
+    ) {
+        for endpoint in endpoints {
+            if self.datapath.watch_ice_validated(endpoint).is_none() {
+                continue;
+            }
+            if self.ice_agents.is_some() {
+                if let Some(remote) = self.datapath.ice_validated_source(endpoint) {
+                    self.media
+                        .control(call_id, MediaControl::IceSelected { endpoint, remote });
+                }
+            }
             self.follow_single_leg_ice(endpoint);
         }
     }

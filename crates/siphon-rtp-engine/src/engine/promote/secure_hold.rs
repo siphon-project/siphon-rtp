@@ -584,22 +584,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             );
             return Err("media actor unavailable".to_string());
         }
-        // An ICE leg follows the pair its agent selected (RFC 8445 §8.1.1). A full agent's later
-        // selection reaches the actor through the sweep, so the bridge's current pair seeds it here;
-        // an ice-lite leg has no sweep, so its follower replays the validated source and keeps
-        // following a later nomination for as long as the actor holds the leg.
-        if self.datapath.watch_ice_validated(secure.rtp.id).is_some() {
-            if let Some(selected) = view.secure_destination {
-                self.media.control(
-                    call_id,
-                    MediaControl::IceSelected {
-                        endpoint: secure.rtp.id,
-                        remote: selected,
-                    },
-                );
-            }
-            self.follow_single_leg_ice(secure.rtp.id);
-        }
+        // An ICE leg follows the pair ICE selected (RFC 8445 §8.1.1), and a later selection.
+        self.follow_actor_ice(call_id, [secure.rtp.id]);
         self.record_hold(
             call_id,
             SecureHold {
