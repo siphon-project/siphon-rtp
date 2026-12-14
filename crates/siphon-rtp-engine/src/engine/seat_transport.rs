@@ -420,6 +420,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let ice_validated = self.datapath.watch_ice_validated(endpoint.id);
         self.dtls_bridge().register_for_pipeline(
             DtlsCallPlan {
+                tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
                 // A room seat is one muxed endpoint; the "plain" side is unused in pipeline mode
                 // (the room owns egress), so it mirrors the secure one.
                 plain_endpoint: endpoint.id,

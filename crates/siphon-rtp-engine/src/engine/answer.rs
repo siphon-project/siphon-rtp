@@ -165,17 +165,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     return Err(Box::new(unknown_call(call_id)));
                 };
                 // A terminated DTLS offerer answers the engine's `actpass` re-offer (RFC 8842 §5.5): its
-                // answer settles the roles and names the certificate the handshake verifies. Without an
-                // `a=fingerprint` it cannot key A's leg (RFC 5763 §5), so it is refused before anything
-                // on the call changes.
+                // answer settles the roles and names the certificate the handshake verifies. One that
+                // cannot key A's leg is refused before anything on the call changes (steps.rs).
                 if let Some(near_dtls) = call.near_dtls.as_mut() {
-                    let Some(fingerprint) = answered.fingerprint.clone() else {
-                        return Err(Box::new(error_result(
-                            "answer",
-                            &"the caller's answer to a re-offer on its DTLS-SRTP leg carries no \
-                              a=fingerprint",
-                        )));
-                    };
+                    let fingerprint = steps::keyable_caller_answer(&answered)?;
                     near_dtls.answered(fingerprint, answered.setup, answered.tls_id.clone());
                 }
                 call.near.remote_rtp = Some(answered.remote_rtp);
@@ -559,15 +552,17 @@ fn accept_answer_text(
 }
 
 /// The engine's DTLS role on a DTLS-SRTP far leg. Answering B, the engine is the offerer and
-/// takes the complement of B's `a=setup` (RFC 5763 §5): a `passive` peer makes it the client,
-/// anything else the server. A answering B's re-offer makes the engine B's answerer: to
-/// `active` or `passive` it takes the complement (RFC 4145 §4.1), and to `actpass` it keeps the
-/// role in force — a change of negotiated roles is a new association (RFC 8842 §3.1).
+/// takes the complement of B's `a=setup` (RFC 5763 §5): a `passive` peer, or one that answered no
+/// `a=setup` (passive by the RFC 4145 §4.1 answer default), makes it the client, an `active` one
+/// the server. A answering B's re-offer makes the engine B's answerer: to `active` or `passive` it
+/// takes the complement (RFC 4145 §4.1; a re-offer without `a=setup` is `active` by the offer
+/// default), and to `actpass` it keeps the role in force — a change of negotiated roles is a new
+/// association (RFC 8842 §3.1).
 fn answer_dtls_role(reversed: Option<&ReversedAnswer>, setup: Option<sdp::Setup>) -> DtlsRole {
     match (reversed, setup) {
-        (None, Some(sdp::Setup::Passive)) => DtlsRole::Client,
+        (None, Some(sdp::Setup::Passive) | None) => DtlsRole::Client,
         (None, _) => DtlsRole::Server,
-        (Some(_), Some(sdp::Setup::Active)) => DtlsRole::Server,
+        (Some(_), Some(sdp::Setup::Active) | None) => DtlsRole::Server,
         (Some(_), Some(sdp::Setup::Passive)) => DtlsRole::Client,
         (Some(reversed), _) => reversed.far_dtls_role.unwrap_or(DtlsRole::Server),
     }

@@ -216,13 +216,14 @@ struct OfferSecurity {
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Settle an offer's transport security: the far leg's (DTLS-SRTP, SDES, a `dtls: off`
     /// downgrade, or the offer's own) and the engine's key toward a secure SDES offerer. The caller
-    /// frees the offer's endpoints on a refusal.
+    /// frees the offer's endpoints on a refusal. `borrowed` is `(near, far)`: whether either leg rides
+    /// a data-only call's association.
     fn offer_security(
         &self,
         profile: &ProfileFlags,
         info: &sdp::MediaInfo,
         offer: &str,
-        terminate_dtls: bool,
+        (terminate_dtls, far_borrowed): (bool, bool),
     ) -> Result<OfferSecurity, Box<CmdResult>> {
         // Secure far leg: when the control profile asks for a secure far leg, either DTLS-SRTP
         // (`UDP/TLS/RTP/SAVP[F]`, RFC 5764) — advertise the engine's fingerprint + `a=setup` role,
@@ -238,7 +239,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Downgrading forces AVP and strips the offer's DTLS keying (`a=fingerprint`/`a=setup`).
         let dtls_off = matches!(dtls_directive, Some(DtlsDirective::Off));
         let far_downgraded_to_plain = dtls_transport && dtls_off;
-        let far_dtls = dtls_transport && !dtls_off;
+        // A DTLS-SRTP offerer with no far-leg transport (and no `dtls: off`) is terminated on both
+        // legs: B is offered DTLS-SRTP under the engine's own fingerprint, exactly as an explicit
+        // `UDP/TLS/RTP/SAVPF` asks. Passing A's keying through to B is not an option: the datapath
+        // drops DTLS on a relayed flow (the RFC 7983 demux runs only in userspace), so an association
+        // run end to end through the relay never completes and the call never carries media. A
+        // leg on a data-only call's association keeps its own rules (below).
+        let dtls_by_default = info.dtls && far_transport.is_empty() && !dtls_off && !terminate_dtls;
+        let far_dtls = (dtls_transport || dtls_by_default) && !dtls_off;
         let far_sdes = !dtls_transport && far_transport.contains("SAVP");
         let far_local_crypto = if far_sdes {
             match CryptoAttribute::generate(1, CryptoSuite::AesCm128HmacSha1_80) {
@@ -286,28 +294,31 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // from one party's key to the other's for an SDES far leg (`SrtpTranscrypt`). The answer keeps
         // the checks for what only it knows: a codec mismatch, a decode-forcing flag first named on the
         // answer profile, and a renegotiation that changes the posture.
-        // A **DTLS-SRTP** offerer (`UDP/TLS/RTP/SAVP[F]`, RFC 5764). With no far-leg transport and no
-        // DTLS directive its keying passes through to B untouched, as before: two DTLS peers may run
-        // their association end to end through the relay. Asking for a plaintext far leg (`dtls: off`,
-        // or a transport that is not a secure profile) terminates it instead: the engine becomes A's
-        // DTLS peer, answers A with its own fingerprint, and presents B plain RTP. Asking for an SDES
-        // far leg (`RTP/SAVP`, RFC 4568) terminates it the same way and keys B with the engine's own
-        // SDES key (`PipelineKind::DtlsOffererTranscrypt`), so neither party's keying reaches the
-        // other. Only a DTLS far leg is refused: that would be a second association.
+        // A **DTLS-SRTP** offerer (`UDP/TLS/RTP/SAVP[F]`, RFC 5764) is always terminated: the engine
+        // becomes A's DTLS peer and answers A with its own fingerprint (RFC 8842 §5.3). Toward B it is
+        // keyed by whatever B's leg is: a DTLS far leg (asked for, or the default with no far-leg
+        // transport) is a second association of the engine's own, under the same certificate
+        // (`PipelineKind::DtlsBothMedia`, RFC 5764 §3 / RFC 8842), a plain far leg (`dtls: off`, or a
+        // transport that is not a secure profile) is presented plain RTP, and an SDES far leg
+        // (`RTP/SAVP`, RFC 4568) the engine's own SDES key (`PipelineKind::DtlsOffererTranscrypt`).
+        // Neither party's keying ever reaches the other.
         let near_dtls = if info.dtls {
-            if far_dtls {
+            // A leg riding a data-only call's association hands its media to that association's one
+            // owner (`super::association`); a second association on the other leg of such a call is
+            // not wired, so it is refused rather than answered with a leg nothing keys.
+            if far_dtls && (terminate_dtls || far_borrowed) {
                 return Err(Box::new(error_result(
                     "offer",
-                    &"secure-offerer-unsupported: a DTLS-SRTP offerer toward a DTLS-SRTP far leg \
-                      needs a second DTLS association; a DTLS caller toward an SDES (RTP/SAVP) or a \
-                      plain callee is supported",
+                    &"secure-offerer-unsupported: a DTLS-SRTP offerer toward a DTLS-SRTP far leg on \
+                      a data-only call's association needs a second association there; a DTLS \
+                      caller toward an SDES (RTP/SAVP) or a plain callee is supported",
                 )));
             }
             let plain_far =
                 dtls_off || (!far_transport.is_empty() && !far_transport.contains("SAVP"));
             // A DTLS offerer whose association is another call's is always terminated here: passing
             // its keying to the far party would hand it a handshake that association already ran.
-            if plain_far || far_sdes || terminate_dtls {
+            if plain_far || far_sdes || far_dtls || terminate_dtls {
                 // RFC 5763 §5: "The endpoint MUST use the certificate fingerprint attribute". Without
                 // one there is nothing to authenticate the handshake against.
                 let Some(peer_fingerprint) = info.fingerprint.clone() else {
@@ -778,7 +789,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             near_remote_crypto,
             far_dtls_presentation,
             near_dtls,
-        } = match self.offer_security(profile, &info, sdp, near_borrow.is_some()) {
+        } = match self.offer_security(
+            profile,
+            &info,
+            sdp,
+            (near_borrow.is_some(), far_borrow.is_some()),
+        ) {
             Ok(security) => security,
             Err(result) => return *result,
         };
@@ -791,12 +807,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // own RTCP port stays on A's side, which the bridge relays (RFC 5761 §5.1.1). An answer without
         // it is refused (`refuse_unmuxed_dtls_answer`).
         // The app's leg is one association on one port, which multiplexes RTCP (RFC 8843 §7.3).
-        let far_mux = far_mux || far_borrow.is_some() || (far_dtls && near_local_crypto.is_some());
+        // A terminated DTLS caller multiplexes (it is refused otherwise), so B is offered the same.
+        let far_mux = far_mux
+            || far_borrow.is_some()
+            || (far_dtls && (near_local_crypto.is_some() || near_dtls.is_some()));
         // A terminated DTLS-SRTP offerer multiplexes RTCP and B is offered the same, but B may decline
         // `a=rtcp-mux` (RFC 5761 §5.1.1). So B's leg also binds a separate RTCP port, advertised with
         // `a=rtcp` beside `a=rtcp-mux`, which an offer may carry together; the DTLS bridge carries RTCP
         // on it when B declines, and the answer releases it when B multiplexes after all.
-        let far_rtcp_fallback = far_mux && near_dtls.is_some() && far_borrow.is_none();
+        // A DTLS callee has no such choice (RFC 5764 §3, refused at answer without it), so no fallback
+        // port is bound for one.
+        let far_rtcp_fallback = far_mux && near_dtls.is_some() && !far_dtls && far_borrow.is_none();
         let near_per_leg = if near_mux { 1 } else { 2 };
         let far_per_leg = if far_mux && !far_rtcp_fallback { 1 } else { 2 };
         // Named-interface selection (rtpengine `direction`): `direction[0]` picks the near (A) leg's

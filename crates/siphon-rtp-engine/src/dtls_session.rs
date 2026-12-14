@@ -110,6 +110,11 @@ pub(crate) enum SessionOutcome {
         retained: Arc<DashMap<EndpointId, Arc<Mutex<SecureLeg>>>>,
         secure_endpoint: EndpointId,
         signal: KeySignal,
+        /// `true` while this session's association is the one on its endpoint. Retiring the
+        /// association clears it under the same lock the key is delivered under, so a handshake that
+        /// completes after its association was replaced keys nothing (RFC 8842 §3.1: its keys belong to
+        /// an association the peer has left), even when it finishes on another worker mid-retire.
+        live: Arc<Mutex<bool>>,
     },
 }
 
@@ -134,7 +139,16 @@ impl SessionOutcome {
                 retained,
                 secure_endpoint,
                 signal,
+                live,
             } => {
+                // Held across the delivery: a retire either waits for it (and then retires what it
+                // delivered) or has already cleared the flag, and the key goes nowhere.
+                let live = live
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if !*live {
+                    return false;
+                }
                 // Key the actor before publishing `keyed`, so its mailbox holds the key ahead of any
                 // media the bridge then releases.
                 if target.key(leg, retained, *secure_endpoint) {

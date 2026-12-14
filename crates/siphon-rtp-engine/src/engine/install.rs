@@ -28,6 +28,7 @@ use super::negotiate::{
 use super::{boxed_error_result, Engine, Leg, PipelineKind};
 
 mod dtls;
+mod dtls_both;
 pub(super) mod lite_ice;
 
 /// Which of a bridged call's two parties are secure, and the key pair that keys each: the engine's
@@ -72,9 +73,13 @@ pub(super) struct AnswerWiring<'a> {
     pub(super) ptime_override: Option<u8>,
     /// The engine's DTLS role on a DTLS-SRTP far leg.
     pub(super) dtls_role: DtlsRole,
-    /// A terminated DTLS-SRTP offerer: A's fingerprint, which the handshake verifies, and the role
-    /// the engine answered A with. `None` unless the call is a [`PipelineKind::DtlsOfferer`].
-    pub(super) near_dtls: Option<(&'a sdp::Fingerprint, DtlsRole)>,
+    /// A terminated DTLS-SRTP offerer: A's fingerprint, which the handshake verifies, the role the
+    /// engine answered A with, and the `a=tls-id` values of that association (RFC 8842 §3.1). `None` unless the call is a [`PipelineKind::DtlsOfferer`].
+    pub(super) near_dtls: Option<(
+        &'a sdp::Fingerprint,
+        DtlsRole,
+        &'a crate::dtls_bridge::SessionTlsIds,
+    )>,
     /// The terminated DTLS offerer bundled a WebRTC data channel with its audio and the engine
     /// answered it: A's MCPTT floor rides it (`NearDtls`).
     pub(super) near_data_channel: bool,
@@ -328,6 +333,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             PipelineKind::DtlsOffererMedia => {
                 self.install_dtls_offerer_media(wiring, owner_events)?;
             }
+            PipelineKind::DtlsBothMedia => self.install_dtls_both_media(wiring, owner_events)?,
             PipelineKind::SrtpMedia => {
                 self.install_srtp_media(wiring, far_local_crypto, owner_events)?;
             }

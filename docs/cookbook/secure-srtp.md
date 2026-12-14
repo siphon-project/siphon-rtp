@@ -93,14 +93,22 @@ DTLS-SRTP with its own fingerprint, terminating the browser's association, and
 carries a phone that keeps RTCP on a port of its own. The same limits apply: video
 is declined, and a hold, split or conference seat is refused by name.
 
-One shape is refused rather than half-carried, because the media path behind it
-is not built: a DTLS caller toward a DTLS callee, which would need two associations.
-It is refused on the **`offer`**,
-because the far leg's keying comes from the offer's own `transport_protocol`, so
-the engine knows before it hands back an SDP and declines there rather than after
-the callee has rung and answered. The reason carries the stable
-`secure-offerer-unsupported` token, so a controller can match on it without
-parsing the sentence that follows.
+A **DTLS caller toward a DTLS callee** (browser to browser) is terminated on both
+legs, and it is the default: an `offer` of a `UDP/TLS/RTP/SAVPF` offer with no
+`transport_protocol` and no `dtls` directive offers the callee DTLS-SRTP under the
+engine's own fingerprint, as `transport_protocol: "UDP/TLS/RTP/SAVPF"` does. The
+engine runs one DTLS association with each browser, and media opens once both
+handshakes are done. Recording and lawful interception work. Video is declined,
+and a split (`secure-dtls-both-split-unsupported`) or conference seat
+(`secure-dtls-both-seat-unsupported`) is refused by name. Ask for `dtls: off` to
+get a plain callee instead.
+
+Refusals for a DTLS caller come on the **`offer`**, because the far leg's keying
+comes from the offer's own `transport_protocol`, so the engine knows before it
+hands back an SDP and declines there rather than after the callee has rung and
+answered (a caller without `a=rtcp-mux`, or a DTLS far leg on a data-only
+association). The reason carries the stable `secure-offerer-unsupported` token,
+so a controller can match on it without parsing the sentence that follows.
 
 The other refusal is on the **`answer`**: `secure-answer-to-plain-offer`. A leg
 that was offered plain `RTP/AVP` (no `transport_protocol` asked the engine to

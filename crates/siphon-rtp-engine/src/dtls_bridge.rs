@@ -100,22 +100,48 @@ enum Direction {
     },
 }
 
-/// The identity of a live DTLS association: the peer certificate it authenticated and the role the
-/// engine took. RFC 8842 §3.1 makes a change to either (or to the `tls-id`, which this engine does
-/// not signal) the definition of a *new* association — so while both hold, a renegotiation keeps the
-/// one that is already established rather than handshaking again.
+/// The identity of a live DTLS association: the peer certificate it authenticated, the role the
+/// engine took and the negotiated `a=tls-id` values. RFC 8842 §3.1 makes a change to any of them the
+/// definition of a *new* association, so while all hold, a renegotiation keeps the one that is
+/// already established rather than handshaking again; a peer that changes its `a=tls-id` (or is
+/// answered a new one by the engine) has started a new handshake, and the old session's keys are
+/// gone on its side (RFC 8842 §5.5).
 struct Association {
     peer_fingerprint: Fingerprint,
     role: DtlsRole,
+    tls_ids: SessionTlsIds,
 }
 
 impl Association {
+    fn of(plan: &DtlsCallPlan) -> Self {
+        Self {
+            peer_fingerprint: Fingerprint::new(
+                plan.peer_fingerprint.hash_function.clone(),
+                plan.peer_fingerprint.bytes.clone(),
+            ),
+            role: plan.role,
+            tls_ids: plan.tls_ids.clone(),
+        }
+    }
+
     /// Whether `plan` describes the association already running on this endpoint.
     fn matches(&self, plan: &DtlsCallPlan) -> bool {
         self.role == plan.role
             && self.peer_fingerprint.hash_function == plan.peer_fingerprint.hash_function
             && self.peer_fingerprint.bytes == plan.peer_fingerprint.bytes
+            && self.tls_ids == plan.tls_ids
     }
+}
+
+/// The `a=tls-id` values negotiated for a DTLS association (RFC 8842 §4): the peer's and the
+/// engine's own, each `None` where that side signalled none. Part of the association's identity
+/// (RFC 8842 §3.1): either changing means a new association on that leg.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionTlsIds {
+    /// The peer's `a=tls-id`.
+    pub peer: Option<String>,
+    /// The engine's own `a=tls-id` toward the peer.
+    pub local: Option<String>,
 }
 
 /// One redirected endpoint's flow: how to gate it, which crypto direction, and where to forward.
@@ -258,6 +284,13 @@ fn follow_ice_validation(
     })
 }
 
+/// Whether `flow` is the plain side of the association on `secure_endpoint`: an encrypting flow
+/// toward it. A flow of another association (its own secure flow, or one relaying toward another
+/// secure endpoint) is not this association's to re-point.
+fn flow_serves(flow: &Flow, secure_endpoint: EndpointId) -> bool {
+    matches!(flow.direction, Direction::Encrypt) && flow.out_endpoint == secure_endpoint
+}
+
 /// A whole call's DTLS-SRTP bridge plan: the two endpoint flows plus the handshake parameters.
 pub struct DtlsCallPlan {
     /// The insecure endpoint (plaintext RTP in, SRTP out to the DTLS peer).
@@ -280,6 +313,9 @@ pub struct DtlsCallPlan {
     pub role: DtlsRole,
     /// The DTLS peer's certificate fingerprint (from its SDP `a=fingerprint`), verified per RFC 5763 §5.
     pub peer_fingerprint: Fingerprint,
+    /// The negotiated `a=tls-id` values (RFC 8842 §4), part of the association's identity: a
+    /// renegotiation that changes either is a new association (RFC 8842 §3.1).
+    pub tls_ids: SessionTlsIds,
     /// Hold the handshake until ICE has chosen the peer's transport, and then use that address.
     ///
     /// `true` on an ICE-gated leg: under a full agent the handshake waits for the selected pair
@@ -360,6 +396,9 @@ pub struct DtlsBridge<D: Datapath> {
     /// renegotiation, which rebuilds that actor, can re-key it with the same leg. Shared with the
     /// handshake task that fills it.
     pipeline_keys: Arc<DashMap<EndpointId, Arc<Mutex<SecureLeg>>>>,
+    /// Per pipeline secure endpoint, whether its running session may still deliver its key
+    /// (`SessionOutcome::Pipeline::live`). Cleared by [`Self::retire`].
+    deliveries: DashMap<EndpointId, Arc<Mutex<bool>>>,
     /// Per data-only secure endpoint, how its handshake ended ([`Self::association_keying`]).
     keying: DashMap<EndpointId, Arc<KeyingState>>,
     /// Per secure endpoint, the WebRTC data channel (MCPTT floor) its association carries, when the
@@ -412,6 +451,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             destinations: DashMap::new(),
             associations: DashMap::new(),
             pipeline_keys: Arc::new(DashMap::new()),
+            deliveries: DashMap::new(),
             keying: DashMap::new(),
             floor_channels: DashMap::new(),
             scratch: ScratchPool::default(),
@@ -460,6 +500,13 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     /// driver: it would keep pumping the old association against the same endpoint, unreachable and
     /// forever, and would still be answering retransmissions for a leg that no longer exists.
     fn retire(&self, secure_endpoint: EndpointId) {
+        // First, so a handshake completing on another worker right now cannot key anything after
+        // this returns: aborting its task does not stop a delivery already under way.
+        if let Some((_, live)) = self.deliveries.remove(&secure_endpoint) {
+            *live
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        }
         if let Some((_, task)) = self.sessions.remove(&secure_endpoint) {
             task.abort();
         }
@@ -576,7 +623,17 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         // Each side's source gate, and — on whichever flow forwards to a fixed address — where the
         // plain peer now is. The encrypt direction's destination is not fixed: it follows the DTLS
         // peer's published address below.
-        if let Some(mut flow) = self.flows.get_mut(&plan.plain_endpoint) {
+        //
+        // Only a flow of this association is touched. A pipeline association owns its secure
+        // endpoint alone, and on a call with DTLS on both legs the plan's plain endpoint is the
+        // **other** association's secure endpoint: rewriting that flow's gate with this plan's
+        // signalled source would clobber the gate the other association (and its ICE) set
+        // (docs/security-and-nat.md §4).
+        if let Some(mut flow) = self
+            .flows
+            .get_mut(&plan.plain_endpoint)
+            .filter(|flow| flow_serves(flow, plan.secure_endpoint))
+        {
             flow.accepted_source = plan.plain_source;
             flow.out_dst = flow.out_dst.map(|_| plan.plain_dst);
         }
@@ -636,22 +693,54 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         true
     }
 
+    /// Retire the association on `plan`'s secure endpoint when `plan` no longer describes it (a
+    /// changed fingerprint, role or `a=tls-id`, RFC 8842 §3.1), and leave a kept one alone. A media
+    /// install calls it **before** it registers the actor that replaces the call's old one: a
+    /// handshake of the retired association that completes afterwards delivers nothing, so it can
+    /// never key the new actor with keys the peer has already left behind.
+    pub fn retire_unless_kept(&self, plan: &DtlsCallPlan) {
+        let replaced = self
+            .associations
+            .get(&plan.secure_endpoint)
+            .is_some_and(|association| !association.matches(plan));
+        if replaced {
+            self.retire(plan.secure_endpoint);
+        }
+    }
+
+    /// Every endpoint whose flow belongs to the association on `secure_endpoint`: the secure flow and
+    /// the plain flows relaying toward it (the plain RTP endpoint and its separate RTCP port, when
+    /// the plain peer keeps one). A failed install that kept the association leaves all of them, not
+    /// only the secure one: [`Self::renegotiate`] re-points an existing plain flow but never rebuilds
+    /// a missing one, so a plain flow removed under a kept association would stay gone.
+    #[must_use]
+    pub fn association_endpoints(&self, secure_endpoint: EndpointId) -> Vec<EndpointId> {
+        let mut endpoints = vec![secure_endpoint];
+        endpoints.extend(
+            self.flows
+                .iter()
+                .filter(|entry| flow_serves(entry.value(), secure_endpoint))
+                .map(|entry| *entry.key()),
+        );
+        endpoints
+    }
+
+    /// The `a=tls-id` values of the association running on `secure_endpoint`, if one does.
+    #[must_use]
+    pub fn association_tls_ids(&self, secure_endpoint: EndpointId) -> Option<SessionTlsIds> {
+        self.associations
+            .get(&secure_endpoint)
+            .map(|association| association.tls_ids.clone())
+    }
+
     /// Register a call's DTLS-SRTP bridge: install the two endpoint flows and spawn the handshake +
     /// outbound-record drain tasks. The caller installs `FlowAction::Redirect` on both endpoints and
     /// tears them down on delete via [`Self::deregister`].
     pub fn register(&self, plan: DtlsCallPlan) {
         // A re-registration replaces whatever association this endpoint had; retire it first.
         self.retire(plan.secure_endpoint);
-        self.associations.insert(
-            plan.secure_endpoint,
-            Association {
-                peer_fingerprint: Fingerprint::new(
-                    plan.peer_fingerprint.hash_function.clone(),
-                    plan.peer_fingerprint.bytes.clone(),
-                ),
-                role: plan.role,
-            },
-        );
+        self.associations
+            .insert(plan.secure_endpoint, Association::of(&plan));
         let secure: SharedSecureLeg = Arc::new(Mutex::new(None));
         // Undecided until ICE selects a pair on a gated leg; fixed from the start otherwise.
         let initial = (!plan.gate_on_ice).then_some(plan.secure_dst);
@@ -807,16 +896,8 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     pub fn register_for_pipeline(&self, plan: DtlsCallPlan, target: PipelineTarget) {
         // As in [`Self::register`]: retire the displaced association before installing this one.
         self.retire(plan.secure_endpoint);
-        self.associations.insert(
-            plan.secure_endpoint,
-            Association {
-                peer_fingerprint: Fingerprint::new(
-                    plan.peer_fingerprint.hash_function.clone(),
-                    plan.peer_fingerprint.bytes.clone(),
-                ),
-                role: plan.role,
-            },
-        );
+        self.associations
+            .insert(plan.secure_endpoint, Association::of(&plan));
         // A leg gated on ICE learns its destination from the selection, which a full agent reports
         // once (RFC 8445 §12) and a lite responder's watcher replays: a replacement association on
         // the same endpoint must start from the pair the displaced one was using (RFC 8445 §9.3: a
@@ -859,6 +940,11 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 retained: self.pipeline_keys.clone(),
                 secure_endpoint: plan.secure_endpoint,
                 signal: self.key_signal.clone(),
+                live: {
+                    let live = Arc::new(Mutex::new(true));
+                    self.deliveries.insert(plan.secure_endpoint, live.clone());
+                    live
+                },
             },
             floor_channel: self
                 .floor_channels
@@ -1400,6 +1486,7 @@ mod tests {
 
         let bridge = DtlsBridge::new(datapath.clone());
         bridge.register(DtlsCallPlan {
+            tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
             plain_endpoint: plain.id,
             plain_source: SourceFilter::Any,
             plain_dst: "192.0.2.1:20000".parse().expect("addr"),
@@ -1464,6 +1551,7 @@ mod tests {
 
         let bridge = DtlsBridge::new(datapath.clone());
         bridge.register(DtlsCallPlan {
+            tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
             plain_endpoint: plain.id,
             plain_source: SourceFilter::Any,
             plain_dst: "192.0.2.1:20000".parse().expect("addr"),
@@ -1534,6 +1622,7 @@ mod tests {
 
         let bridge = DtlsBridge::new(datapath.clone());
         bridge.register(DtlsCallPlan {
+            tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
             plain_endpoint: plain.id,
             plain_source: SourceFilter::Any,
             plain_dst: "192.0.2.1:20000".parse().expect("addr"),
@@ -1619,6 +1708,7 @@ mod tests {
 
         let bridge = DtlsBridge::new(datapath.clone());
         bridge.register(DtlsCallPlan {
+            tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
             plain_endpoint: plain.id,
             plain_source: SourceFilter::Any,
             plain_dst: "192.0.2.1:20000".parse().expect("addr"),
@@ -1664,6 +1754,7 @@ mod tests {
                 let plain = datapath.alloc_endpoint().await.expect("alloc plain");
                 let secure = datapath.alloc_endpoint().await.expect("alloc secure");
                 bridge.register(DtlsCallPlan {
+                    tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
                     plain_endpoint: plain.id,
                     plain_source: SourceFilter::Any,
                     plain_dst: "192.0.2.1:20000".parse().expect("addr"),
@@ -1827,6 +1918,7 @@ mod tests {
         let peer_cert = DtlsCertificate::generate().expect("peer cert");
         let bridge = Arc::new(DtlsBridge::new(datapath.clone()));
         bridge.register(DtlsCallPlan {
+            tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
             plain_endpoint: plain_audio.id,
             plain_source: SourceFilter::Exact(Ipv4Addr::new(127, 0, 0, 2).into()),
             plain_dst: audio_phone.local_addr().expect("addr"),
@@ -2084,6 +2176,7 @@ mod tests {
         // Register the bridge: engine is the DTLS server; A↔B bridged through it.
         let bridge = Arc::new(DtlsBridge::new(datapath.clone()));
         bridge.register(DtlsCallPlan {
+            tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
             plain_endpoint: plain.id,
             plain_source: SourceFilter::Exact(addr_a.ip()),
             plain_dst: addr_a,
@@ -2236,6 +2329,7 @@ mod tests {
         let engine_cert = DtlsCertificate::generate().expect("engine cert");
         let peer_cert = DtlsCertificate::generate().expect("peer cert");
         let plan = || DtlsCallPlan {
+            tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
             plain_endpoint: plain.id,
             plain_source: SourceFilter::Exact(addr_a.ip()),
             plain_dst: addr_a,
@@ -2327,6 +2421,7 @@ mod tests {
 
         let bridge = DtlsBridge::new(datapath.clone());
         bridge.register(DtlsCallPlan {
+            tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
             plain_endpoint: plain.id,
             plain_source: SourceFilter::Exact(addr_a.ip()),
             plain_dst: addr_a,
@@ -2384,6 +2479,7 @@ mod tests {
         let peer = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 40000));
         bridge.register_for_pipeline(
             DtlsCallPlan {
+                tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
                 plain_endpoint: plain.id,
                 plain_source: SourceFilter::Any,
                 plain_dst: peer,
@@ -2414,6 +2510,65 @@ mod tests {
             bridge.take_retained(secure.id).is_none(),
             "nothing keyed, nothing retained"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn renegotiating_one_of_two_pipeline_associations_leaves_the_others_gate_alone() {
+        // DTLS on both legs: A's association on one endpoint, B's on the other, each plan naming the
+        // other's secure endpoint as its plain side. Keeping A's association across a re-offer must
+        // not rewrite B's source gate with the address A's plan signals for B.
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let bridge = DtlsBridge::new(datapath.clone());
+        let media = Arc::new(crate::media_pipeline::MediaRegistry::default());
+        let caller = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 40000));
+        let callee = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 3), 40002));
+        let certificate = DtlsCertificate::generate().expect("cert");
+        let caller_fingerprint = DtlsCertificate::generate().expect("cert").fingerprint();
+        let plan = |secure: &Endpoint, plain: &Endpoint, peer: SocketAddr, other: SocketAddr| {
+            DtlsCallPlan {
+                tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
+                plain_endpoint: plain.id,
+                plain_source: SourceFilter::Exact(other.ip()),
+                plain_dst: other,
+                secure_endpoint: secure.id,
+                secure_source: SourceFilter::Any,
+                secure_dst: peer,
+                secure_local: secure.local_addr,
+                certificate: certificate.clone(),
+                role: DtlsRole::Server,
+                peer_fingerprint: Fingerprint::new(
+                    caller_fingerprint.hash_function.clone(),
+                    caller_fingerprint.bytes.clone(),
+                ),
+                gate_on_ice: false,
+                ice_validated: None,
+                plain_rtcp: None,
+            }
+        };
+        let target = |party| PipelineTarget::Call {
+            media: media.clone(),
+            call_id: "both".to_string(),
+            party,
+        };
+        bridge.register_for_pipeline(
+            plan(&near, &far, caller, callee),
+            target(KeyedParty::Caller),
+        );
+        bridge.register_for_pipeline(
+            plan(&far, &near, callee, caller),
+            target(KeyedParty::Callee),
+        );
+        assert!(bridge.renegotiate(&plan(&near, &far, caller, callee)));
+        assert_eq!(
+            bridge.accepted_source(far.id),
+            Some(SourceFilter::Any),
+            "B's association keeps its own gate"
+        );
+        assert!(bridge.renegotiate(&plan(&far, &near, callee, caller)));
+        assert_eq!(bridge.accepted_source(near.id), Some(SourceFilter::Any));
+        assert_eq!(bridge.session_count(), 2, "both associations kept");
     }
 
     /// An empty RTCP receiver report (RFC 3550 §6.4.2): V=2, RC=0, PT=201, length 1, sender SSRC.
@@ -2458,6 +2613,7 @@ mod tests {
         let peer_cert = DtlsCertificate::generate().expect("peer cert");
         let bridge = Arc::new(DtlsBridge::new(datapath.clone()));
         bridge.register(DtlsCallPlan {
+            tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
             plain_endpoint: plain.id,
             plain_source: SourceFilter::Exact(addr_a.ip()),
             plain_dst: addr_a,
@@ -2588,6 +2744,7 @@ mod tests {
             .expect("peer cert")
             .fingerprint();
         let plan = |rtcp: Option<PlainRtcp>| DtlsCallPlan {
+            tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
             plain_endpoint: plain.id,
             plain_source: SourceFilter::Any,
             plain_dst: "192.0.2.1:20000".parse().expect("addr"),
@@ -2668,6 +2825,7 @@ mod tests {
         let peer_cert = DtlsCertificate::generate().expect("peer cert");
         let bridge = Arc::new(DtlsBridge::new(datapath.clone()));
         bridge.register(DtlsCallPlan {
+            tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
             plain_endpoint: plain.id,
             plain_source: SourceFilter::Exact(addr_a.ip()),
             plain_dst: addr_a,
@@ -2733,6 +2891,7 @@ mod tests {
         let peer_cert = DtlsCertificate::generate().expect("cert");
         let bridge = DtlsBridge::new(datapath.clone());
         bridge.register(DtlsCallPlan {
+            tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
             plain_endpoint: plain.id,
             plain_source: SourceFilter::Any,
             plain_dst: addr,
