@@ -382,7 +382,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 return self.install_plain_relay(wiring)
             }
         }
-        // Every arm left is a media actor's (the bridges follow ICE themselves).
         if pipeline.is_transcode() {
             self.follow_answer_ice(wiring);
         }

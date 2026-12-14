@@ -71,6 +71,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     /// Point the actor the answer just registered at the pair ICE selected on each of its ICE legs.
+    /// Called for the media-actor kinds only: the crypto bridges follow ICE themselves.
     pub(super) fn follow_answer_ice(&self, wiring: &AnswerWiring<'_>) {
         self.follow_actor_ice(wiring.call_id, self.ice_endpoints(wiring));
     }
