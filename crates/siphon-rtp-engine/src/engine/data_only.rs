@@ -316,6 +316,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(role) = kept_role {
             plan.role = role;
         }
+        // The `a=tls-id` values this exchange settled (RFC 8842 §4), recorded on the call before the
+        // leg is brought up: part of the association's identity (§3.1), which a phone call that
+        // later borrows the association presents the same way.
+        if let Some(call) = self.calls.get(leg.call_id) {
+            if let Some(near_dtls) = call.near_dtls.as_ref() {
+                plan.tls_ids = crate::dtls_bridge::SessionTlsIds {
+                    peer: near_dtls.peer_tls_id.clone(),
+                    local: near_dtls.local_tls_id.clone(),
+                };
+            }
+        }
         Some(plan)
     }
 

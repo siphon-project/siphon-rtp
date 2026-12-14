@@ -527,6 +527,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let (_, role): (sdp::Setup, DtlsRole) =
             super::negotiate::answerer_dtls_setup(dtls.peer_setup, None);
         Some(DtlsCallPlan {
+            tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
             // One muxed endpoint; the "plain" side is unused in pipeline mode (the target owns
             // egress), so it mirrors the secure one.
             plain_endpoint: dtls.near_rtp.id,

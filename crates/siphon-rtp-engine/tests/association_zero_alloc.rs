@@ -170,6 +170,7 @@ async fn allocations_over(owner: Owner) -> usize {
     let peer_cert = DtlsCertificate::generate().expect("cert");
     let bridge = Arc::new(DtlsBridge::new(datapath.clone()));
     let plan = || DtlsCallPlan {
+        tls_ids: siphon_rtp_engine::dtls_bridge::SessionTlsIds::default(),
         plain_endpoint: plain.id,
         plain_source: SourceFilter::Exact(desk_addr.ip()),
         plain_dst: desk_addr,

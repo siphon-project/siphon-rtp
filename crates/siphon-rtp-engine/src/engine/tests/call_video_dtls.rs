@@ -654,7 +654,10 @@ async fn unbundled_dtls_video_with_ice_is_declined_with_the_reason() {
 }
 
 #[tokio::test]
-async fn dtls_video_whose_audio_dtls_passes_through_is_declined_with_the_reason() {
+async fn dtls_video_of_a_call_with_dtls_on_both_legs_is_declined_with_the_reason() {
+    // With no far-leg transport the DTLS caller's audio is terminated on both legs
+    // (`PipelineKind::DtlsBothMedia`); its video is not carried that way yet, and is declined with
+    // the reason rather than relayed under one party's keying.
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let (_a, a_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
     let caller = DtlsCertificate::generate().expect("cert");
@@ -674,7 +677,7 @@ async fn dtls_video_whose_audio_dtls_passes_through_is_declined_with_the_reason(
         panic!("{offered:?}");
     };
     let reason = video_declined.expect("declined");
-    assert!(reason.contains("passes through"), "{reason}");
+    assert!(reason.contains("DTLS-SRTP on both legs"), "{reason}");
 }
 
 #[tokio::test]

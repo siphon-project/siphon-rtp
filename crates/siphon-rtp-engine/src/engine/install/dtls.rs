@@ -29,6 +29,11 @@ impl AnswerWiring<'_> {
         ice_validated: Option<tokio::sync::watch::Receiver<Option<SocketAddr>>>,
     ) -> DtlsCallPlan {
         DtlsCallPlan {
+            // B's `a=tls-id` from its answer (or its re-offer); the engine signals none toward B.
+            tls_ids: crate::dtls_bridge::SessionTlsIds {
+                peer: self.info.tls_id.clone(),
+                local: None,
+            },
             plain_endpoint: self.near.rtp.id,
             plain_source: bridge_source_filter(self.profile, self.near_gate_rtp.unwrap_or(a_rtp)),
             plain_dst: self.near_media_dst.unwrap_or(a_rtp),
@@ -94,6 +99,11 @@ impl AnswerWiring<'_> {
         ice_validated: Option<tokio::sync::watch::Receiver<Option<SocketAddr>>>,
     ) -> DtlsCallPlan {
         DtlsCallPlan {
+            // A's `a=tls-id` and the one the engine answered it with (RFC 8842 §5.3).
+            tls_ids: self
+                .near_dtls
+                .map(|(_, _, tls_ids)| tls_ids.clone())
+                .unwrap_or_default(),
             plain_endpoint: self.far.rtp.id,
             plain_source: bridge_source_filter(self.profile, self.far_gate_rtp),
             plain_dst: self.far_media_dst,
@@ -140,10 +150,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Take back the DTLS registrations an install made. A near leg that borrows its transport never
     /// owned the association on its endpoint, so it is never deregistered: the data-only call's flow,
     /// retained key and channels stay, and the media goes back to it.
-    fn rollback_dtls(
+    ///
+    /// The associations in `kept` were kept by this install (RFC 8842 §5.5) and stay registered with
+    /// their keys: the install did not start them, and a retried answer re-attaches them.
+    pub(super) fn rollback_dtls(
         &self,
         wiring: &AnswerWiring<'_>,
         endpoints: impl IntoIterator<Item = siphon_rtp_datapath::EndpointId>,
+        kept: &[siphon_rtp_datapath::EndpointId],
     ) {
         let borrowed = if wiring.near.borrowed {
             Some(wiring.near.rtp.id)
@@ -153,11 +167,70 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.dtls_bridge().deregister(
             endpoints
                 .into_iter()
-                .filter(|endpoint| Some(*endpoint) != borrowed),
+                .filter(|endpoint| Some(*endpoint) != borrowed && !kept.contains(endpoint)),
         );
         if let Some(endpoint) = borrowed {
             self.dtls_bridge()
                 .set_media_owner(endpoint, crate::dtls_bridge::PipelineTarget::DataOnly);
+        }
+    }
+
+    /// Keep the association `plan` describes, re-pointed, when it is the one running on its endpoint
+    /// ([`crate::dtls_bridge::DtlsBridge::renegotiate`]): every endpoint whose flow belongs to it
+    /// when kept (the secure flow and the plain flows relaying toward it), so a rollback leaves the
+    /// kept association exactly as it was; nothing when the install must register a new one.
+    pub(super) fn keep_association(
+        &self,
+        plan: &DtlsCallPlan,
+    ) -> Vec<siphon_rtp_datapath::EndpointId> {
+        if self.dtls_bridge().renegotiate(plan) {
+            self.dtls_bridge()
+                .association_endpoints(plan.secure_endpoint)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Register the actor a DTLS media install built, with the call's associations made ready for it
+    /// first. Shared by every install whose DTLS keys go to a media actor (`DtlsMedia`,
+    /// `DtlsOffererMedia`, the transcrypt twins, `DtlsBothMedia`):
+    ///
+    /// * A plan on a leg that rides a data-only call's association takes that association's
+    ///   `a=tls-id` values: the identity is the association's, negotiated by the data-only exchange
+    ///   and kept by this one (RFC 8842 §5.5), so the install keeps it rather than replace it.
+    /// * Every association a plan no longer describes (RFC 8842 §3.1) is retired **before** the new
+    ///   actor exists, so its handshake, still running or completing on another worker, can never
+    ///   key the new actor with keys the peer has left. A kept association is untouched: its key, or
+    ///   its handshake's, belongs to the new actor.
+    pub(super) fn register_dtls_actor(
+        &self,
+        wiring: &AnswerWiring<'_>,
+        plans: &mut [&mut DtlsCallPlan],
+        call: crate::media_pipeline::MediaCall,
+        owner_events: Option<flume::Sender<Event>>,
+    ) {
+        let bridge = self.dtls_bridge();
+        for plan in plans.iter_mut() {
+            let borrowed = (wiring.near.borrowed && plan.secure_endpoint == wiring.near.rtp.id)
+                || (wiring.far.borrowed && plan.secure_endpoint == wiring.far.rtp.id);
+            if let Some(tls_ids) = borrowed
+                .then(|| bridge.association_tls_ids(plan.secure_endpoint))
+                .flatten()
+            {
+                plan.tls_ids = tls_ids;
+            }
+            bridge.retire_unless_kept(plan);
+        }
+        self.media
+            .register(call, self.datapath.clone(), owner_events);
+        #[cfg(test)]
+        if let Some(hook) = self
+            .dtls_actor_registered
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            hook();
         }
     }
 }
@@ -166,7 +239,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Hand A's data channel plan to the bridge before A's association is registered (both offerer
     /// installs below). A kept association (a re-answer) keeps its channel, so a second plan is never
     /// attached.
-    fn attach_offerer_data_channel(&self, wiring: &AnswerWiring<'_>) {
+    pub(super) fn attach_offerer_data_channel(&self, wiring: &AnswerWiring<'_>) {
         let key = (wiring.call_id.to_string(), wiring.from_tag.to_string());
         if !wiring.near_data_channel || self.call_floor_channels.contains_key(&key) {
             return;
@@ -221,7 +294,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // On a renegotiation of a live call, keep the association already running and just re-point
         // it: B keeps its own (RFC 8842 §5.5 — the fingerprint did not change), so a fresh
         // registration would wait for a handshake that never comes.
-        if !self.dtls_bridge().renegotiate(&plan) {
+        // A kept association outlives a failed install below: its keys are the party's, and a
+        // retried answer re-attaches them (the party never handshakes again, RFC 8842 §5.5).
+        let kept = self.keep_association(&plan);
+        if kept.is_empty() {
             self.dtls_bridge().register(plan);
         }
         // Registered first: the first redirected datagram must find its association.
@@ -229,7 +305,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             redirected.iter().copied(),
             "install DTLS bridge redirect",
             || {
-                self.rollback_dtls(wiring, redirected.iter().copied());
+                self.rollback_dtls(wiring, redirected.iter().copied(), &kept);
             },
         )
     }
@@ -251,7 +327,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         // `answer` sets this exactly when it resolved `DtlsOfferer`, so its absence is an internal
         // invariant; refuse rather than install a bridge with nothing to authenticate the peer against.
-        let Some((peer_fingerprint, role)) = wiring.near_dtls else {
+        let Some((peer_fingerprint, role, _)) = wiring.near_dtls else {
             return Err(boxed_error_result(
                 "DTLS-SRTP offerer",
                 &"no stored keying for the offerer (internal)",
@@ -278,14 +354,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .collect();
         // As for a DTLS far leg: a renegotiation that keeps A's association re-points it rather than
         // waiting for a handshake A will never start again (RFC 8842 §5.5).
-        if !self.dtls_bridge().renegotiate(&plan) {
+        // A kept association outlives a failed install below: its keys are the party's, and a
+        // retried answer re-attaches them (the party never handshakes again, RFC 8842 §5.5).
+        let kept = self.keep_association(&plan);
+        if kept.is_empty() {
             self.dtls_bridge().register(plan);
         }
         // Registered first: the first redirected datagram must find its association.
         self.redirect_registered(
             redirected.iter().copied(),
             "install DTLS offerer bridge redirect",
-            || self.rollback_dtls(wiring, redirected.iter().copied()),
+            || self.rollback_dtls(wiring, redirected.iter().copied(), &kept),
         )
     }
 
@@ -357,19 +436,21 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // once the carry that follows the answer puts the taps back (ETSI TS 103 221-2 §5.2).
         let mut call = call;
         self.pretap_relay(wiring.call_id, &mut call);
-        self.media
-            .register(call, self.datapath.clone(), owner_events);
         // Now the handshake half: the bridge owns B's endpoint for the demux and keys the actor when
         // it completes. As on the bridge path, a renegotiation keeps the live association, which also
         // re-keys the actor this answer just rebuilt (it starts pending, and the handshake that would
         // key it already happened).
-        let plan = wiring.dtls_call_plan(
+        let mut plan = wiring.dtls_call_plan(
             inputs.a_rtp,
             certificate,
             peer_fingerprint,
             self.datapath.watch_ice_validated(far.rtp.id),
         );
-        if !self.dtls_bridge().renegotiate(&plan) {
+        self.register_dtls_actor(wiring, &mut [&mut plan], call, owner_events);
+        // A kept association outlives a failed install below: its keys are the party's, and a
+        // retried answer re-attaches them (the party never handshakes again, RFC 8842 §5.5).
+        let kept = self.keep_association(&plan);
+        if kept.is_empty() {
             self.dtls_bridge().register_for_pipeline(
                 plan,
                 crate::dtls_bridge::PipelineTarget::Call {
@@ -384,7 +465,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             "install DTLS media redirect",
             || {
                 self.media.deregister(wiring.call_id);
-                self.rollback_dtls(wiring, redirected.iter().copied());
+                self.rollback_dtls(wiring, redirected.iter().copied(), &kept);
             },
         )
     }
@@ -409,7 +490,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         // `answer` sets this whenever it resolved a DTLS offerer; its absence is an internal
         // invariant, refused rather than keyed against nothing.
-        let Some((peer_fingerprint, role)) = wiring.near_dtls else {
+        let Some((peer_fingerprint, role, _)) = wiring.near_dtls else {
             return Err(boxed_error_result(
                 "DTLS-SRTP offerer transcode",
                 &"no stored keying for the offerer (internal)",
@@ -444,19 +525,21 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // once the carry that follows the answer puts the taps back (ETSI TS 103 221-2 §5.2).
         let mut call = call;
         self.pretap_relay(wiring.call_id, &mut call);
-        self.media
-            .register(call, self.datapath.clone(), owner_events);
-        self.attach_offerer_data_channel(wiring);
-        let plan = wiring.offerer_dtls_call_plan(
+        let mut plan = wiring.offerer_dtls_call_plan(
             inputs.a_rtp,
             certificate,
             peer_fingerprint,
             role,
             self.datapath.watch_ice_validated(near.rtp.id),
         );
+        self.register_dtls_actor(wiring, &mut [&mut plan], call, owner_events);
+        self.attach_offerer_data_channel(wiring);
         // A renegotiation that keeps A's association re-keys the actor this answer just rebuilt,
         // rather than waiting for a handshake A will never start again (RFC 8842 §5.5).
-        if !self.dtls_bridge().renegotiate(&plan) {
+        // A kept association outlives a failed install below: its keys are the party's, and a
+        // retried answer re-attaches them (the party never handshakes again, RFC 8842 §5.5).
+        let kept = self.keep_association(&plan);
+        if kept.is_empty() {
             self.dtls_bridge().register_for_pipeline(
                 plan,
                 crate::dtls_bridge::PipelineTarget::Call {
@@ -471,7 +554,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             "install DTLS offerer transcode redirect",
             || {
                 self.media.deregister(wiring.call_id);
-                self.rollback_dtls(wiring, redirected);
+                self.rollback_dtls(wiring, redirected, &kept);
             },
         )
     }
@@ -570,7 +653,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if secure_is_near {
             // `answer` sets this whenever it resolved a DTLS offerer; its absence is an internal
             // invariant, refused rather than keyed against nothing.
-            let Some((peer_fingerprint, role)) = wiring.near_dtls else {
+            let Some((peer_fingerprint, role, _)) = wiring.near_dtls else {
                 return Err(boxed_error_result(
                     context,
                     &"no stored keying for the offerer (internal)",
@@ -651,13 +734,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         // A renegotiation that keeps the DTLS peer's association re-points it rather than waiting for
         // a handshake the peer will never start again (RFC 8842 §5.5).
-        if !self.dtls_bridge().renegotiate(&plan) {
+        // A kept association outlives a failed install below: its keys are the party's, and a
+        // retried answer re-attaches them (the party never handshakes again, RFC 8842 §5.5).
+        let kept = self.keep_association(&plan);
+        if kept.is_empty() {
             self.dtls_bridge().register(plan);
         }
         // Before the redirect: a datagram relayed without the SDES party's transform would reach it in
         // the clear (or the DTLS peer as its ciphertext).
         if !self.dtls_bridge().set_plain_leg(secure_endpoint, leg) {
-            self.rollback_dtls(wiring, redirected.iter().copied());
+            self.rollback_dtls(wiring, redirected.iter().copied(), &kept);
             return Err(boxed_error_result(
                 CONTEXT,
                 &"the association did not take the SDES leg (internal)",
@@ -666,7 +752,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.redirect_registered(
             redirected.iter().copied(),
             "install DTLS transcrypt redirect",
-            || self.rollback_dtls(wiring, redirected.iter().copied()),
+            || self.rollback_dtls(wiring, redirected.iter().copied(), &kept),
         )
     }
 
@@ -692,7 +778,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         const CONTEXT: &str = "DTLS-SRTP transcrypt transcode";
         let AnswerWiring { near, far, .. } = *wiring;
         let inputs = wiring.transcode_inputs(CONTEXT)?;
-        let (plan, secure_endpoint) =
+        let (mut plan, secure_endpoint) =
             self.transcrypt_dtls_plan(wiring, secure_is_near, inputs.a_rtp, CONTEXT)?;
         let directions = build_transcode_pair(&wiring.transcode_pair(&inputs)).map_err(
             |(direction, reason)| boxed_error_result(&format!("{CONTEXT} ({direction})"), &reason),
@@ -752,14 +838,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // once the carry that follows the answer puts the taps back (ETSI TS 103 221-2 §5.2).
         let mut call = call;
         self.pretap_relay(wiring.call_id, &mut call);
-        self.media
-            .register(call, self.datapath.clone(), owner_events);
+        self.register_dtls_actor(wiring, &mut [&mut plan], call, owner_events);
         if secure_is_near {
             self.attach_offerer_data_channel(wiring);
         }
         // A renegotiation that keeps the DTLS party's association re-keys the actor this answer just
         // rebuilt, rather than waiting for a handshake it will never start again (RFC 8842 §5.5).
-        if !self.dtls_bridge().renegotiate(&plan) {
+        // A kept association outlives a failed install below: its keys are the party's, and a
+        // retried answer re-attaches them (the party never handshakes again, RFC 8842 §5.5).
+        let kept = self.keep_association(&plan);
+        if kept.is_empty() {
             self.dtls_bridge().register_for_pipeline(
                 plan,
                 crate::dtls_bridge::PipelineTarget::Call {
@@ -778,7 +866,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             "install DTLS transcrypt transcode redirect",
             || {
                 self.media.deregister(wiring.call_id);
-                self.rollback_dtls(wiring, redirected.iter().copied());
+                self.rollback_dtls(wiring, redirected.iter().copied(), &kept);
             },
         )
     }

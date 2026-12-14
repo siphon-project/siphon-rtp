@@ -1435,3 +1435,40 @@ async fn a_call_deleted_while_its_seat_waits_answers_unknown_call() {
         other => panic!("expected unknown call, got {other:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_reanswer_keeps_every_flow_of_the_kept_association_on_a_transcrypted_call() {
+    // A re-answer keeps the association (RFC 8842 §5.5) and then fails to install. The retry must find
+    // the association whole: B's RTP and RTCP flows toward A included, since A never handshakes again.
+    let mut shape = Shape::same_codec("dtls-sdes-failed-reanswer");
+    shape.callee_muxes_rtcp = false;
+    let mut rig = rig(shape).await;
+    rig.handshake().await;
+    let probe = g711_rtp(0, 1, 0x0A0A_0A0A, 0x20);
+    assert_eq!(rig.browser_to_desk(&probe).await, probe);
+    let answer = || {
+        let rtcp = rig.desk_rtcp.as_ref().map(|(_, address)| *address);
+        callee_sdp(rig.addr_b, rtcp, &Shape::same_codec("x"), &rig.callee_key)
+    };
+    let far = rig.engine.calls.get(rig.call_id).and_then(|call| call.far);
+    *rig.engine.redirect_fault.lock().expect("hook") = far.map(|far| far.rtp.id);
+    let (_, failed) = renegotiate(&rig, answer(), ProfileFlags::default()).await;
+    *rig.engine.redirect_fault.lock().expect("hook") = None;
+    assert!(matches!(failed, CmdResult::Error { .. }), "{failed:?}");
+    answer_from_b(&rig.engine, rig.call_id, answer(), ProfileFlags::default()).await;
+    assert_eq!(
+        rig.engine.dtls_bridge().session_count(),
+        1,
+        "no new handshake"
+    );
+
+    let packet = g711_rtp(0, 2, 0x0A0A_0A0A, 0x21);
+    assert_eq!(rig.browser_to_desk(&packet).await, packet);
+    let reply = g711_rtp(0, 40, 0x0B0B_0B0B, 0x41);
+    assert_eq!(rig.desk_to_browser(&reply).await, reply);
+    assert!(
+        rig.desk_rtcp_to_browser(&receiver_report(0x0B0B_0B0B))
+            .await,
+        "B's RTCP still reaches A"
+    );
+}
