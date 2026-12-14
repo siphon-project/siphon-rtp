@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-12-14
+
 ### Added
 
 - **DTLS-SRTP on both legs.** A DTLS caller toward a DTLS callee (browser to browser) is terminated
@@ -61,7 +63,6 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 - **A DTLS caller's answer to the callee's re-offer must multiplex RTCP.** On that reversed exchange
   the `a=rtcp-mux` check read the callee's re-offer, never the caller's answer, so a caller dropping
   `a=rtcp-mux` was accepted with its RTCP unkeyed. It is now refused (`secure-answerer-unsupported`, RFC 5764 §3).
-
 - **A renegotiation that moves a passthrough peer to another port no longer loses its media to a
   straggler from the old port.** The re-answer drops the stale latch, but the replaced socket often
   keeps sending its old stream for a moment (a B2BUA tears its old media down only when its second
