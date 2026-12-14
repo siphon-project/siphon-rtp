@@ -7,6 +7,18 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A NATed ICE party is heard on the decoding kinds of an ice-lite engine.** A party whose checks and
+  media come from its NAT mapping rather than its `c=` (a browser behind NAT signals its srflx
+  candidate) heard nothing and was heard by no one on `Media`, `SrtpMedia`, `SrtpOffererMedia`,
+  `SrtpTranscryptMedia`, `DtlsMedia`, `DtlsOffererMedia`, `DtlsTranscryptMedia` and
+  `DtlsOffererTranscryptMedia`: the media actor refused its media as an unsignalled source and sent
+  its own to the `c=`. The actor now follows the source the lite responder's nominating check
+  validated (RFC 8445 §7.3.1.5, §12.1.1), holds its egress until there is one, and keeps following a
+  later nomination, also across a re-offer and while a crypto bridge is held in the actor. The bridge
+  kinds and `--ice-full` were not affected. A source no check validated is still dropped.
+
 ## [1.4.1] — 2026-12-11
 
 rustls moves to 0.23.48, staying on the ring crypto provider, and the soak harness stops reading the engine's hash-table fill as a leak. The control protocol is unchanged.

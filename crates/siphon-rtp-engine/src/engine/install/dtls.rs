@@ -357,6 +357,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // once the carry that follows the answer puts the taps back (ETSI TS 103 221-2 §5.2).
         let mut call = call;
         self.pretap_relay(wiring.call_id, &mut call);
+        let call = self.await_lite_ice(wiring, call);
         self.media
             .register(call, self.datapath.clone(), owner_events);
         // Now the handshake half: the bridge owns B's endpoint for the demux and keys the actor when
@@ -444,6 +445,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // once the carry that follows the answer puts the taps back (ETSI TS 103 221-2 §5.2).
         let mut call = call;
         self.pretap_relay(wiring.call_id, &mut call);
+        let call = self.await_lite_ice(wiring, call);
         self.media
             .register(call, self.datapath.clone(), owner_events);
         self.attach_offerer_data_channel(wiring);
@@ -752,6 +754,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // once the carry that follows the answer puts the taps back (ETSI TS 103 221-2 §5.2).
         let mut call = call;
         self.pretap_relay(wiring.call_id, &mut call);
+        let call = self.await_lite_ice(wiring, call);
         self.media
             .register(call, self.datapath.clone(), owner_events);
         if secure_is_near {

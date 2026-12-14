@@ -947,6 +947,24 @@ datapath's Forward-path layer-2 gate.
   a forged, auth-failing packet from the gated address is dropped before it can move the reply
   direction (it never reaches the latch). Enforced in the actor because `Redirect` skips the datapath
   latch (`MediaCall::process` → `Direction::source_latch`).
+- **An ICE leg follows the validated pair, on every decoding kind** (RFC 8445 §12.1.1, §7.3.1.5). The
+  actor is built from the SDP, so its gate and egress start at the `c=`, which for a NATed ICE party
+  is its srflx candidate (or nothing it signalled, §7.3.1.3) while its checks and media come from the
+  NAT's mapping. Under `--ice-full` the agent's selection reaches the actor through the sweep. On an
+  ice-lite engine the answer arms the same follower the single-leg calls use
+  (`Engine::follow_single_leg_ice` over `Datapath::watch_ice_validated`) for each ICE leg of every
+  `*Media` kind (`install/lite_ice.rs`), and builds the actor with that leg's egress **held**
+  (`with_egress_awaiting_ice`) until the first nominated source arrives. Each source a nominating check
+  validates then narrows the direction's gate to it and re-points the egress (`MediaCall::ice_selected`);
+  a later, better nomination moves both. Nothing here widens what is accepted: the follower delivers
+  only a source a USE-CANDIDATE check authenticated with the engine's credentials, the datapath's
+  layer-4 gate still drops every other source first, and a stranger stays dropped at both layers. The
+  follower replays the current source on start, so an actor a re-offer rebuilds starts on the
+  validated pair, and a crypto bridge held in the actor (Layer 5d-ii) gets one too, so a nomination
+  made while held is followed. It ends with the endpoint (`Engine::release_endpoint`), or once no
+  owner has taken the source for several seconds. A borrowed association endpoint is left to
+  `follow_association_ice`. Before this, a NATed ICE caller on any decoding kind was refused as
+  `UnsignalledSource` and heard nothing (tests `tests/ice_lite_nat_media.rs`).
 - **RTCP & unknown packets** are relayed verbatim (RFC 5761 demux on the payload-type byte); only audio
   RTP is transcoded. On the plaintext `Media` path, companion (non-mux) RTCP stays on the in-datapath
   Forward fast path. On the **secure** transcode (`SrtpMedia`) path it cannot ride the datapath (it is
