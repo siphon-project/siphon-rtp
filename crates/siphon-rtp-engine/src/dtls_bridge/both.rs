@@ -105,7 +105,12 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     /// other leg relays toward it once it keys. Taps, interception and payload-type maps are the
     /// call's, so they stay on the rebuilt flows. The caller installs `FlowAction::Redirect` on both
     /// endpoints and tears the call down with [`Self::deregister`].
-    pub fn register_both(&self, near: DtlsCallPlan, far: DtlsCallPlan) {
+    ///
+    /// Returns the secure endpoints whose association was kept. An install that fails after this
+    /// leaves those registered (their flow, key and session): the party never handshakes again
+    /// (RFC 8842 §5.5), so a retried answer must find them, and only the legs this call started are
+    /// taken back.
+    pub fn register_both(&self, near: DtlsCallPlan, far: DtlsCallPlan) -> Vec<EndpointId> {
         let (near_endpoint, far_endpoint) = (near.secure_endpoint, far.secure_endpoint);
         // Neither endpoint keeps a stream of a previous shape: no bundled video, no plain RTCP port.
         for endpoint in [near_endpoint, far_endpoint] {
@@ -130,6 +135,11 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             (far_endpoint, far_gate, &far_leg),
             (near_endpoint, &near_leg),
         );
+        [(near_endpoint, &near_leg), (far_endpoint, &far_leg)]
+            .into_iter()
+            .filter(|(_, leg)| leg.kept)
+            .map(|(endpoint, _)| endpoint)
+            .collect()
     }
 
     /// Keep the association running on `plan`'s secure endpoint when it is the one `plan` describes

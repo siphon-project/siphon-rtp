@@ -7,6 +7,20 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **A crypto bridge between two DTLS associations.** A call with DTLS on both legs that needs no
+  decoded audio is relayed on the bridge instead of the decoding path 1.5.0 used for every such call
+  (which still carries a codec mismatch, `record_call`, noise suppression, echo cancellation, beep
+  detection and `ws_tee`): each datagram is unprotected under the sender's
+  association and protected under the receiver's (RFC 3711), the payload never decoded, so any codec
+  crosses. Nothing crosses until both handshakes are done, and what arrives before is dropped
+  before its own association opens it. X3, a tee and a recording tap the plaintext between the two
+  transforms; a `sendonly` re-offer, an ICE restart and a new certificate on one leg keep the other
+  association. A re-answer that would move the call between the bridge and the decoding path is
+  refused (`secure-dtls-both-renegotiation-unsupported`), and split, seat and video are refused as
+  on the decoding path.
+
 ### Fixed
 
 - **A NATed ICE party is heard on the decoding kinds of an ice-lite engine.** A party whose checks and

@@ -100,12 +100,19 @@ pub(super) enum PipelineKind {
     /// once both its ingress and its egress leg are keyed, so nothing crosses, and nothing is taken
     /// for plaintext, while either association is still handshaking.
     ///
-    /// The transcode twin of a DTLS-to-DTLS crypto bridge (`DtlsBoth`, the name reserved for it),
-    /// which is not built yet: until it is, every call with DTLS on both legs resolves here, whether
-    /// or not it needs the decoded audio, as the actor carries a same-codec call as well. Passing the
+    /// The transcode twin of [`PipelineKind::DtlsBoth`], for a call with DTLS on both legs that needs
+    /// the decoded audio (a codec mismatch, a recording, a tee, noise suppression). Passing the
     /// parties' keying through end to end is never an option: the datapath drops DTLS on a relayed
     /// flow (RFC 7983 demux happens only in userspace), so such a call could never carry media.
     DtlsBothMedia,
+    /// **Both** parties on DTLS-SRTP and nothing needs the decoded audio: the crypto bridge between
+    /// two associations, the DTLS twin of [`PipelineKind::SrtpTranscrypt`]. The engine terminates each
+    /// association exactly as for [`PipelineKind::DtlsBothMedia`] (its own fingerprint on each leg,
+    /// each handshake authenticated against that party's own, RFC 5763 §5 / RFC 8842), and the
+    /// [`crate::dtls_bridge::DtlsBridge`] unprotects each datagram under the sender's association and
+    /// protects it under the receiver's (RFC 3711), the payload never decoded. Nothing crosses while
+    /// either association is still handshaking.
+    DtlsBoth,
     /// The call's one remaining leg is a seat in a conference room (`conference_seat`): the room's
     /// actor owns its media, decrypting and mixing it like any participant's, and the call is kept so
     /// the controller's view of it — `delete`, the summary, the events, the timeout — survives the
@@ -148,7 +155,8 @@ impl PipelineKind {
             | Self::DtlsOffererTranscryptMedia
             | Self::DtlsTranscrypt
             | Self::DtlsTranscryptMedia
-            | Self::DtlsBothMedia => Some(
+            | Self::DtlsBothMedia
+            | Self::DtlsBoth => Some(
                 "a DTLS-SRTP call's keys come from the handshake rather than the SDP, so an \
                  established association cannot move to a standby",
             ),
@@ -180,6 +188,7 @@ impl PipelineKind {
                 | Self::DtlsOfferer
                 | Self::DtlsOffererTranscrypt
                 | Self::DtlsTranscrypt
+                | Self::DtlsBoth
         )
     }
 

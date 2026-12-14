@@ -7,7 +7,7 @@ use crate::egress_track::{continue_in_place, continue_stream};
 use crate::ingress::{Refusal, RefusalContext};
 use crate::srtp_bridge::Scratch;
 
-use super::{Direction, DtlsBridge, VideoSsrcs};
+use super::{Direction, DtlsBridge, PeerLeg, VideoSsrcs};
 
 impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     /// Handle one redirected datagram: gate the source, then either feed the DTLS handshake or apply
@@ -51,8 +51,14 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         // A relaying flow needs a destination; a pipeline flow forwards into the actor's mailbox and
         // has none. On a gated leg with no pair selected yet there is nowhere ICE has approved, and
         // the leg is unkeyed anyway (docs/security-and-nat.md §4 layer 4).
+        //
+        // A flow relaying toward a second DTLS association is the exception: its destination is the
+        // *other* leg's, which waits for that leg's ICE, while its own handshake records must still
+        // reach its own session (RFC 7983), or the first leg could not key before the second one has a
+        // pair. Its media is dropped for the missing destination after the demux instead.
         let pipeline_mode = matches!(direction, Direction::Pipeline { .. });
-        if out_dst.is_none() && !pipeline_mode {
+        let toward_dtls = plain_leg.as_ref().is_some_and(PeerLeg::is_dtls);
+        if out_dst.is_none() && !pipeline_mode && !toward_dtls {
             self.datapath.note_dropped(packet.endpoint);
             return;
         }
@@ -123,7 +129,10 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             target.dispatch(packet);
             return;
         }
-        let Some(out_dst) = out_dst else { return };
+        let Some(out_dst) = out_dst else {
+            self.datapath.note_dropped(packet.endpoint);
+            return;
+        };
         let mut scratch = self.scratch.take();
         let Scratch {
             decrypted: out,

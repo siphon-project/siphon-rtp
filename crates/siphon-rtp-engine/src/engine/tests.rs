@@ -14245,8 +14245,9 @@ async fn a_dtls_offerer_that_does_not_multiplex_rtcp_is_refused_and_frees_its_po
 
 #[tokio::test]
 async fn a_dtls_offerer_toward_a_dtls_callee_is_terminated_on_both_legs() {
-    // Terminating A's DTLS toward a DTLS B runs two associations, one per leg, both the engine's own
-    // (`PipelineKind::DtlsBothMedia`). This used to be refused (`secure-offerer-unsupported`).
+    // Terminating A's DTLS toward a DTLS B runs two associations, one per leg, both the engine's own.
+    // A call that needs no decoded audio is the byte-relaying bridge (`PipelineKind::DtlsBoth`).
+    // This used to be refused (`secure-offerer-unsupported`).
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let (_phone_a, addr_a) = phone().await;
     let (_phone_b, addr_b) = phone().await;
@@ -14286,7 +14287,7 @@ async fn a_dtls_offerer_toward_a_dtls_callee_is_terminated_on_both_legs() {
     assert_eq!(answered.setup, Some(sdp::Setup::Active));
     assert_eq!(
         engine.calls.get("dtls-to-dtls").map(|call| call.pipeline),
-        Some(PipelineKind::DtlsBothMedia)
+        Some(PipelineKind::DtlsBoth)
     );
     assert_eq!(engine.dtls_bridge().session_count(), 2, "one per leg");
 }

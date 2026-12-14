@@ -1,6 +1,10 @@
+#![cfg(test)]
+
 //! Two WebRTC endpoints (libwebrtc-shaped: `UDP/TLS/RTP/SAVPF`, `a=rtcp-mux`, one Opus m-line in a
 //! BUNDLE group, `actpass` offer) calling each other through the engine: DTLS-SRTP terminated on
-//! **both** legs (`PipelineKind::DtlsBothMedia`). The engine is the DTLS peer of each party, under
+//! **both** legs, on the crypto bridge between the two associations (`PipelineKind::DtlsBoth`) and on
+//! its transcode twin (`PipelineKind::DtlsBothMedia`), each test run on both. The engine is the DTLS
+//! peer of each party, under
 //! its own certificate (RFC 8842 allows one certificate on both legs), authenticates each handshake
 //! against that party's own fingerprint (RFC 5763 §5) and re-encrypts media between the two
 //! associations (RFC 3711); neither party's fingerprint is ever presented to the other.
@@ -157,10 +161,31 @@ struct Shape {
     /// srflx candidate, RFC 5737), while its checks, records and media come from its host candidate.
     nat: bool,
     answer_profile: ProfileFlags,
+    twin: Twin,
+}
+
+/// Which of the two kinds carries the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Twin {
+    /// The crypto bridge between the two associations (`PipelineKind::DtlsBoth`): nothing on the
+    /// answer needs the decoded audio.
+    Bridge,
+    /// The media actor (`PipelineKind::DtlsBothMedia`): every answer asks for noise suppression,
+    /// which needs the decoded audio.
+    Media,
+}
+
+impl Twin {
+    fn kind(self) -> PipelineKind {
+        match self {
+            Self::Bridge => PipelineKind::DtlsBoth,
+            Self::Media => PipelineKind::DtlsBothMedia,
+        }
+    }
 }
 
 impl Shape {
-    fn new(call_id: &'static str) -> Self {
+    fn new(call_id: &'static str, twin: Twin) -> Self {
         Self {
             call_id,
             caller_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
@@ -169,6 +194,15 @@ impl Shape {
             ice: false,
             nat: false,
             answer_profile: ProfileFlags::default(),
+            twin,
+        }
+    }
+
+    /// The profile of every answer on the call, so a renegotiation stays on the same twin.
+    fn answer_profile(&self) -> ProfileFlags {
+        ProfileFlags {
+            noise_suppression: self.twin == Twin::Media || self.answer_profile.noise_suppression,
+            ..self.answer_profile.clone()
         }
     }
 }
@@ -252,7 +286,7 @@ async fn rig(shape: Shape) -> Rig {
             shape.callee_setup,
             shape.ice.then_some(CALLEE_ICE),
         ),
-        shape.answer_profile.clone(),
+        shape.answer_profile(),
     )
     .await;
     Rig {
@@ -378,6 +412,11 @@ async fn opus_across(
 impl Rig {
     fn call_id(&self) -> &'static str {
         self.shape.call_id
+    }
+
+    /// The kind the call should be on.
+    fn expected(&self) -> PipelineKind {
+        self.shape.twin.kind()
     }
 
     fn kind(&self) -> PipelineKind {
@@ -527,11 +566,10 @@ fn hex_of(fingerprint: &sdp::Fingerprint) -> Vec<u8> {
     fingerprint.bytes.clone()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn each_leg_is_presented_the_engines_own_fingerprint_never_the_other_partys() {
-    let rig = rig(Shape::new("dtls-both-sdp")).await;
+async fn presents_the_engines_own_fingerprint(twin: Twin) {
+    let rig = rig(Shape::new("dtls-both-sdp", twin)).await;
     let engine_fingerprint = rig.engine.engine_fingerprint().expect("engine certificate");
-    assert_eq!(rig.kind(), PipelineKind::DtlsBothMedia);
+    assert_eq!(rig.kind(), rig.expected());
 
     // Toward B: DTLS-SRTP under the engine's fingerprint, offered `actpass` as any DTLS offer is.
     assert!(rig.offered_to_b.dtls, "B is offered UDP/TLS/RTP/SAVPF");
@@ -571,14 +609,24 @@ async fn each_leg_is_presented_the_engines_own_fingerprint_never_the_other_party
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_leg_is_presented_the_engines_own_fingerprint_never_the_other_partys() {
+    presents_the_engines_own_fingerprint(Twin::Bridge).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_leg_of_the_media_twin_is_presented_the_engines_own_fingerprint() {
+    presents_the_engines_own_fingerprint(Twin::Media).await;
+}
+
 /// Both handshakes, Opus both ways, the legs' counters, for a callee answering `setup`.
-async fn carries_opus_both_ways(call_id: &'static str, setup: &'static str) {
+async fn carries_opus_both_ways(call_id: &'static str, setup: &'static str, twin: Twin) {
     let mut rig = rig(Shape {
         callee_setup: setup,
-        ..Shape::new(call_id)
+        ..Shape::new(call_id, twin)
     })
     .await;
-    assert_eq!(rig.kind(), PipelineKind::DtlsBothMedia);
+    assert_eq!(rig.kind(), rig.expected());
     rig.handshake_caller().await;
     rig.handshake_callee().await;
     rig.assert_opus_both_ways().await;
@@ -598,165 +646,232 @@ async fn carries_opus_both_ways(call_id: &'static str, setup: &'static str) {
 
 #[test]
 fn opus_crosses_both_ways_when_the_callee_answers_active() {
-    on_big_stack(carries_opus_both_ways("dtls-both-active", "active"));
+    on_big_stack(carries_opus_both_ways(
+        "dtls-both-active",
+        "active",
+        Twin::Bridge,
+    ));
 }
 
 #[test]
 fn opus_crosses_both_ways_when_the_callee_answers_passive() {
-    on_big_stack(carries_opus_both_ways("dtls-both-passive", "passive"));
+    on_big_stack(carries_opus_both_ways(
+        "dtls-both-passive",
+        "passive",
+        Twin::Bridge,
+    ));
+}
+
+#[test]
+fn opus_crosses_the_media_twin_both_ways_when_the_callee_answers_active() {
+    on_big_stack(carries_opus_both_ways(
+        "dtls-both-active",
+        "active",
+        Twin::Media,
+    ));
+}
+
+#[test]
+fn opus_crosses_the_media_twin_both_ways_when_the_callee_answers_passive() {
+    on_big_stack(carries_opus_both_ways(
+        "dtls-both-passive",
+        "passive",
+        Twin::Media,
+    ));
+}
+
+async fn only_the_caller_keyed(twin: Twin) {
+    let mut rig = rig(Shape::new("dtls-both-caller-only", twin)).await;
+    rig.handshake_caller().await;
+    // The callee has no keys yet, so it cannot open anything; what matters is that nothing at
+    // all reaches it, in the clear or sealed under any key.
+    let mut encoder = encoder_for(&opus()).expect("opus encoder");
+    for _ in 0..20u16 {
+        let (_, sealed) = rig.caller.next_sealed(&mut encoder, CALLER_SSRC);
+        rig.caller
+            .socket
+            .send_to(&sealed, rig.engine_near())
+            .await
+            .expect("send");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        receive_media(&rig.callee.socket, Duration::from_millis(400))
+            .await
+            .is_none(),
+        "nothing reaches a callee whose leg is not keyed"
+    );
+    // Once the callee is keyed, the call opens.
+    rig.handshake_callee().await;
+    rig.assert_opus_both_ways().await;
 }
 
 #[test]
 fn opus_crosses_both_ways_when_the_callee_answers_without_a_setup() {
     // RFC 4145 §4.1: an answer without `a=setup` is `passive`, so the engine is the DTLS client.
-    on_big_stack(carries_opus_both_ways("dtls-both-no-setup", "none"));
+    on_big_stack(carries_opus_both_ways(
+        "dtls-both-no-setup",
+        "none",
+        Twin::Bridge,
+    ));
+}
+
+#[test]
+fn opus_crosses_the_media_twin_both_ways_when_the_callee_answers_without_a_setup() {
+    on_big_stack(carries_opus_both_ways(
+        "dtls-both-no-setup",
+        "none",
+        Twin::Media,
+    ));
 }
 
 #[test]
 fn nothing_crosses_while_only_the_caller_is_keyed() {
-    on_big_stack(async {
-        let mut rig = rig(Shape::new("dtls-both-caller-only")).await;
-        rig.handshake_caller().await;
-        // The callee has no keys yet, so it cannot open anything; what matters is that nothing at
-        // all reaches it, in the clear or sealed under any key.
-        let mut encoder = encoder_for(&opus()).expect("opus encoder");
-        for _ in 0..20u16 {
-            let (_, sealed) = rig.caller.next_sealed(&mut encoder, CALLER_SSRC);
-            rig.caller
-                .socket
-                .send_to(&sealed, rig.engine_near())
-                .await
-                .expect("send");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            receive_media(&rig.callee.socket, Duration::from_millis(400))
-                .await
-                .is_none(),
-            "nothing reaches a callee whose leg is not keyed"
-        );
-        // Once the callee is keyed, the call opens.
-        rig.handshake_callee().await;
-        rig.assert_opus_both_ways().await;
-    });
+    on_big_stack(only_the_caller_keyed(Twin::Bridge));
+}
+
+#[test]
+fn nothing_crosses_the_media_twin_while_only_the_caller_is_keyed() {
+    on_big_stack(only_the_caller_keyed(Twin::Media));
+}
+
+async fn only_the_callee_keyed(twin: Twin) {
+    let mut rig = rig(Shape::new("dtls-both-callee-only", twin)).await;
+    rig.handshake_callee().await;
+    let mut encoder = encoder_for(&opus()).expect("opus encoder");
+    for _ in 0..20u16 {
+        let (_, sealed) = rig.callee.next_sealed(&mut encoder, CALLEE_SSRC);
+        rig.callee
+            .socket
+            .send_to(&sealed, rig.engine_far())
+            .await
+            .expect("send");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        receive_media(&rig.caller.socket, Duration::from_millis(400))
+            .await
+            .is_none(),
+        "nothing reaches a caller whose leg is not keyed"
+    );
+    rig.handshake_caller().await;
+    rig.assert_opus_both_ways().await;
 }
 
 #[test]
 fn nothing_crosses_while_only_the_callee_is_keyed() {
-    on_big_stack(async {
-        let mut rig = rig(Shape::new("dtls-both-callee-only")).await;
-        rig.handshake_callee().await;
-        let mut encoder = encoder_for(&opus()).expect("opus encoder");
-        for _ in 0..20u16 {
-            let (_, sealed) = rig.callee.next_sealed(&mut encoder, CALLEE_SSRC);
-            rig.callee
-                .socket
-                .send_to(&sealed, rig.engine_far())
-                .await
-                .expect("send");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(
-            receive_media(&rig.caller.socket, Duration::from_millis(400))
-                .await
-                .is_none(),
-            "nothing reaches a caller whose leg is not keyed"
-        );
-        rig.handshake_caller().await;
-        rig.assert_opus_both_ways().await;
-    });
+    on_big_stack(only_the_callee_keyed(Twin::Bridge));
+}
+
+#[test]
+fn nothing_crosses_the_media_twin_while_only_the_callee_is_keyed() {
+    on_big_stack(only_the_callee_keyed(Twin::Media));
+}
+
+async fn stranger_dropped(twin: Twin) {
+    // RTPbleed (docs/security-and-nat.md §4): a source neither party signalled injects nothing, on
+    // either of the engine's endpoints, and the call goes on for the real parties.
+    let mut rig = rig(Shape::new("dtls-both-stranger", twin)).await;
+    rig.handshake_caller().await;
+    rig.handshake_callee().await;
+    rig.assert_opus_both_ways().await;
+    let (stranger, _) = phone_at(Ipv4Addr::new(127, 0, 0, 9)).await;
+    let mut encoder = encoder_for(&opus()).expect("opus encoder");
+    // Sealed under the caller's own keys: even a stranger holding them is not the caller.
+    for _ in 0..10u16 {
+        let (_, sealed) = rig.caller.next_sealed(&mut encoder, 0x0BAD_0BAD);
+        stranger
+            .send_to(&sealed, rig.engine_near())
+            .await
+            .expect("send");
+        stranger
+            .send_to(&sealed, rig.engine_far())
+            .await
+            .expect("send");
+    }
+    assert!(
+        receive_media(&rig.callee.socket, Duration::from_millis(300))
+            .await
+            .is_none(),
+        "the stranger's media is not relayed to the callee"
+    );
+    assert!(
+        receive_media(&rig.caller.socket, Duration::from_millis(300))
+            .await
+            .is_none(),
+        "nor to the caller"
+    );
+    rig.assert_opus_both_ways().await;
 }
 
 #[test]
 fn a_stranger_is_dropped_on_either_leg() {
-    // RTPbleed (docs/security-and-nat.md §4): a source neither party signalled injects nothing, on
-    // either of the engine's endpoints, and the call goes on for the real parties.
-    on_big_stack(async {
-        let mut rig = rig(Shape::new("dtls-both-stranger")).await;
-        rig.handshake_caller().await;
-        rig.handshake_callee().await;
-        rig.assert_opus_both_ways().await;
-        let (stranger, _) = phone_at(Ipv4Addr::new(127, 0, 0, 9)).await;
-        let mut encoder = encoder_for(&opus()).expect("opus encoder");
-        // Sealed under the caller's own keys: even a stranger holding them is not the caller.
-        for _ in 0..10u16 {
-            let (_, sealed) = rig.caller.next_sealed(&mut encoder, 0x0BAD_0BAD);
-            stranger
-                .send_to(&sealed, rig.engine_near())
-                .await
-                .expect("send");
-            stranger
-                .send_to(&sealed, rig.engine_far())
-                .await
-                .expect("send");
+    on_big_stack(stranger_dropped(Twin::Bridge));
+}
+
+#[test]
+fn a_stranger_is_dropped_on_either_leg_of_the_media_twin() {
+    on_big_stack(stranger_dropped(Twin::Media));
+}
+
+async fn interception_both_ways(twin: Twin) {
+    let mut rig = rig(Shape::new("dtls-both-x3", twin)).await;
+    rig.handshake_caller().await;
+    rig.handshake_callee().await;
+    let delivery = inject_session(&rig.engine, rig.call_id());
+    let sources = rig.engine.x3_tap_sources(rig.call_id());
+    rig.engine
+        .install_x3_taps(rig.call_id(), &sources)
+        .await
+        .expect("X3 attaches to the call");
+    let (_, from_a) = rig.caller_to_callee(150).await.expect("A reaches B");
+    let (_, from_b) = rig.callee_to_caller(150).await.expect("B reaches A");
+    let mut seen_a = false;
+    let mut seen_b = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !(seen_a && seen_b) {
+        let Ok(Ok(delivered)) =
+            tokio::time::timeout_at(deadline, delivery.packets.recv_async()).await
+        else {
+            break;
+        };
+        match delivered.direction {
+            PayloadDirection::FromTarget => {
+                assert!(
+                    from_a.contains(&delivered.payload.to_vec()),
+                    "the caller's plaintext, as it sent it"
+                );
+                seen_a = true;
+            }
+            PayloadDirection::ToTarget => {
+                assert!(
+                    from_b.contains(&delivered.payload.to_vec()),
+                    "the callee's plaintext, as it sent it"
+                );
+                seen_b = true;
+            }
+            _ => {}
         }
-        assert!(
-            receive_media(&rig.callee.socket, Duration::from_millis(300))
-                .await
-                .is_none(),
-            "the stranger's media is not relayed to the callee"
-        );
-        assert!(
-            receive_media(&rig.caller.socket, Duration::from_millis(300))
-                .await
-                .is_none(),
-            "nor to the caller"
-        );
-        rig.assert_opus_both_ways().await;
-    });
+    }
+    assert!(seen_a, "X3 carries what the caller sends, in the clear");
+    assert!(seen_b, "X3 carries what the callee sends, in the clear");
 }
 
 #[test]
 fn lawful_interception_carries_plaintext_both_ways() {
-    on_big_stack(async {
-        let mut rig = rig(Shape::new("dtls-both-x3")).await;
-        rig.handshake_caller().await;
-        rig.handshake_callee().await;
-        let delivery = inject_session(&rig.engine, rig.call_id());
-        let sources = rig.engine.x3_tap_sources(rig.call_id());
-        rig.engine
-            .install_x3_taps(rig.call_id(), &sources)
-            .await
-            .expect("X3 attaches to the call");
-        let (_, from_a) = rig.caller_to_callee(150).await.expect("A reaches B");
-        let (_, from_b) = rig.callee_to_caller(150).await.expect("B reaches A");
-        let mut seen_a = false;
-        let mut seen_b = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while !(seen_a && seen_b) {
-            let Ok(Ok(delivered)) =
-                tokio::time::timeout_at(deadline, delivery.packets.recv_async()).await
-            else {
-                break;
-            };
-            match delivered.direction {
-                PayloadDirection::FromTarget => {
-                    assert!(
-                        from_a.contains(&delivered.payload.to_vec()),
-                        "the caller's plaintext, as it sent it"
-                    );
-                    seen_a = true;
-                }
-                PayloadDirection::ToTarget => {
-                    assert!(
-                        from_b.contains(&delivered.payload.to_vec()),
-                        "the callee's plaintext, as it sent it"
-                    );
-                    seen_b = true;
-                }
-                _ => {}
-            }
-        }
-        assert!(seen_a, "X3 carries what the caller sends, in the clear");
-        assert!(seen_b, "X3 carries what the callee sends, in the clear");
-    });
+    on_big_stack(interception_both_ways(Twin::Bridge));
+}
+
+#[test]
+fn lawful_interception_on_the_media_twin_carries_plaintext_both_ways() {
+    on_big_stack(interception_both_ways(Twin::Media));
 }
 
 #[test]
 fn record_call_writes_both_parties() {
     on_big_stack(async {
         let directory = tempfile::tempdir().expect("tempdir");
-        let mut shape = Shape::new("dtls-both-record");
+        let mut shape = Shape::new("dtls-both-record", Twin::Bridge);
         shape.answer_profile = ProfileFlags {
             record_call: true,
             record_path: Some(directory.path().to_string_lossy().into_owned()),
@@ -801,87 +916,16 @@ fn record_call_writes_both_parties() {
     });
 }
 
-#[test]
-fn a_sendonly_reoffer_keeps_both_associations() {
+async fn sendonly_reoffer(twin: Twin) {
     // A puts B on hold (RFC 3264 §8.4: sendonly) and takes it back. Both parties keep their
     // association (RFC 8842 §5.5: the fingerprints did not change), so no handshake runs again and the
     // legs the parties already hold go on working.
-    on_big_stack(async {
-        let mut rig = rig(Shape::new("dtls-both-hold")).await;
-        rig.handshake_caller().await;
-        rig.handshake_callee().await;
-        rig.assert_opus_both_ways().await;
-        for (caller_direction, callee_direction) in
-            [("sendonly", "recvonly"), ("sendrecv", "sendrecv")]
-        {
-            let reoffer = reoffer_from(
-                &rig.engine,
-                rig.call_id(),
-                "a",
-                webrtc_sdp(
-                    rig.caller.address,
-                    &rig.caller.certificate,
-                    "actpass",
-                    None,
-                    caller_direction,
-                ),
-                ProfileFlags::default(),
-            )
-            .await;
-            let toward_b = sdp::parse(&ok_sdp_text(&reoffer)).expect("re-offer toward B");
-            assert!(toward_b.dtls, "B is re-offered DTLS-SRTP");
-            assert_eq!(
-                toward_b.fingerprint.as_ref().map(hex_of),
-                rig.engine.engine_fingerprint().as_ref().map(hex_of),
-                "under the engine's own fingerprint"
-            );
-            let answered = answer_from_b(
-                &rig.engine,
-                rig.call_id(),
-                webrtc_sdp(
-                    rig.callee.address,
-                    &rig.callee.certificate,
-                    rig.shape.callee_setup,
-                    None,
-                    callee_direction,
-                ),
-                ProfileFlags::default(),
-            )
-            .await;
-            assert_eq!(
-                answered.fingerprint.as_ref().map(hex_of),
-                rig.engine.engine_fingerprint().as_ref().map(hex_of)
-            );
-            assert_eq!(rig.kind(), PipelineKind::DtlsBothMedia);
-            assert_eq!(rig.engine.dtls_bridge().session_count(), 2);
-            let (at_b, _) = rig
-                .caller_to_callee(150)
-                .await
-                .expect("A's media still reaches B under the kept associations");
-            assert_eq!(at_b[1] & 0x7f, OPUS);
-        }
-        rig.assert_opus_both_ways().await;
-    });
-}
-
-#[test]
-fn an_ice_restart_on_one_leg_keeps_both_associations() {
-    // A restarts ICE (RFC 8445 §9: new ufrag and pwd) on its re-offer. The DTLS associations are
-    // not tied to the ICE session (RFC 8842 §5.5), so both are kept: A checks the engine's new
-    // credentials and the legs both parties hold carry media again without a new handshake.
-    on_big_stack(async {
-        let mut rig = rig(Shape {
-            ice: true,
-            ..Shape::new("dtls-both-ice-restart")
-        })
-        .await;
-        rig.handshake_caller().await;
-        rig.handshake_callee().await;
-        rig.assert_opus_both_ways().await;
-        let restarted = Ice {
-            ufrag: "CCCC",
-            pwd: "cccccccccccccccccccccccc",
-        };
+    let mut rig = rig(Shape::new("dtls-both-hold", twin)).await;
+    rig.handshake_caller().await;
+    rig.handshake_callee().await;
+    rig.assert_opus_both_ways().await;
+    for (caller_direction, callee_direction) in [("sendonly", "recvonly"), ("sendrecv", "sendrecv")]
+    {
         let reoffer = reoffer_from(
             &rig.engine,
             rig.call_id(),
@@ -890,16 +934,19 @@ fn an_ice_restart_on_one_leg_keeps_both_associations() {
                 rig.caller.address,
                 &rig.caller.certificate,
                 "actpass",
-                Some(restarted),
-                "sendrecv",
+                None,
+                caller_direction,
             ),
-            ProfileFlags {
-                ice: Some("force".into()),
-                ..Default::default()
-            },
+            ProfileFlags::default(),
         )
         .await;
         let toward_b = sdp::parse(&ok_sdp_text(&reoffer)).expect("re-offer toward B");
+        assert!(toward_b.dtls, "B is re-offered DTLS-SRTP");
+        assert_eq!(
+            toward_b.fingerprint.as_ref().map(hex_of),
+            rig.engine.engine_fingerprint().as_ref().map(hex_of),
+            "under the engine's own fingerprint"
+        );
         let answered = answer_from_b(
             &rig.engine,
             rig.call_id(),
@@ -907,38 +954,119 @@ fn an_ice_restart_on_one_leg_keeps_both_associations() {
                 rig.callee.address,
                 &rig.callee.certificate,
                 rig.shape.callee_setup,
-                Some(CALLEE_ICE),
-                "sendrecv",
+                None,
+                callee_direction,
             ),
-            ProfileFlags::default(),
+            rig.shape.answer_profile(),
         )
         .await;
-        assert_eq!(rig.kind(), PipelineKind::DtlsBothMedia);
+        assert_eq!(
+            answered.fingerprint.as_ref().map(hex_of),
+            rig.engine.engine_fingerprint().as_ref().map(hex_of)
+        );
+        assert_eq!(rig.kind(), rig.expected());
         assert_eq!(rig.engine.dtls_bridge().session_count(), 2);
-        // Each party checks whatever credentials the engine now presents it.
-        nominate(
-            &rig.caller.socket,
-            answered.remote_rtp,
-            &answered,
-            restarted.ufrag,
-            3,
-        )
-        .await;
-        nominate(
-            &rig.callee.socket,
-            toward_b.remote_rtp,
-            &toward_b,
-            CALLEE_ICE.ufrag,
-            4,
-        )
-        .await;
-        rig.answered_to_a = answered;
-        rig.offered_to_b = toward_b;
-        let (near, far) = rig.endpoints();
-        assert!(rig.engine.dtls_bridge().has_key(near));
-        assert!(rig.engine.dtls_bridge().has_key(far));
-        rig.assert_opus_both_ways().await;
-    });
+        let (at_b, _) = rig
+            .caller_to_callee(150)
+            .await
+            .expect("A's media still reaches B under the kept associations");
+        assert_eq!(at_b[1] & 0x7f, OPUS);
+    }
+    rig.assert_opus_both_ways().await;
+}
+
+#[test]
+fn a_sendonly_reoffer_keeps_both_associations() {
+    on_big_stack(sendonly_reoffer(Twin::Bridge));
+}
+
+#[test]
+fn a_sendonly_reoffer_on_the_media_twin_keeps_both_associations() {
+    on_big_stack(sendonly_reoffer(Twin::Media));
+}
+
+async fn ice_restart_on_one_leg(twin: Twin) {
+    // A restarts ICE (RFC 8445 §9: new ufrag and pwd) on its re-offer. The DTLS associations are
+    // not tied to the ICE session (RFC 8842 §5.5), so both are kept: A checks the engine's new
+    // credentials and the legs both parties hold carry media again without a new handshake.
+    let mut rig = rig(Shape {
+        ice: true,
+        ..Shape::new("dtls-both-ice-restart", twin)
+    })
+    .await;
+    rig.handshake_caller().await;
+    rig.handshake_callee().await;
+    rig.assert_opus_both_ways().await;
+    let restarted = Ice {
+        ufrag: "CCCC",
+        pwd: "cccccccccccccccccccccccc",
+    };
+    let reoffer = reoffer_from(
+        &rig.engine,
+        rig.call_id(),
+        "a",
+        webrtc_sdp(
+            rig.caller.address,
+            &rig.caller.certificate,
+            "actpass",
+            Some(restarted),
+            "sendrecv",
+        ),
+        ProfileFlags {
+            ice: Some("force".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let toward_b = sdp::parse(&ok_sdp_text(&reoffer)).expect("re-offer toward B");
+    let answered = answer_from_b(
+        &rig.engine,
+        rig.call_id(),
+        webrtc_sdp(
+            rig.callee.address,
+            &rig.callee.certificate,
+            rig.shape.callee_setup,
+            Some(CALLEE_ICE),
+            "sendrecv",
+        ),
+        rig.shape.answer_profile(),
+    )
+    .await;
+    assert_eq!(rig.kind(), rig.expected());
+    assert_eq!(rig.engine.dtls_bridge().session_count(), 2);
+    // Each party checks whatever credentials the engine now presents it.
+    nominate(
+        &rig.caller.socket,
+        answered.remote_rtp,
+        &answered,
+        restarted.ufrag,
+        3,
+    )
+    .await;
+    nominate(
+        &rig.callee.socket,
+        toward_b.remote_rtp,
+        &toward_b,
+        CALLEE_ICE.ufrag,
+        4,
+    )
+    .await;
+    rig.answered_to_a = answered;
+    rig.offered_to_b = toward_b;
+    let (near, far) = rig.endpoints();
+    assert!(rig.engine.dtls_bridge().has_key(near));
+    assert!(rig.engine.dtls_bridge().has_key(far));
+    rig.assert_opus_both_ways().await;
+}
+
+#[test]
+fn an_ice_restart_on_one_leg_keeps_both_associations() {
+    on_big_stack(ice_restart_on_one_leg(Twin::Bridge));
+}
+
+#[test]
+fn an_ice_restart_on_one_leg_of_the_media_twin_keeps_both_associations() {
+    on_big_stack(ice_restart_on_one_leg(Twin::Media));
 }
 
 /// Every candidate in `info` is in the family of `ip`.
@@ -958,15 +1086,15 @@ fn assert_candidates_in_family(info: &sdp::MediaInfo, ip: IpAddr, leg: &str) {
     assert_eq!(info.remote_rtp.is_ipv6(), ip.is_ipv6(), "{leg}'s c= family");
 }
 
-async fn cross_family(call_id: &'static str, caller_ip: IpAddr, callee_ip: IpAddr) {
+async fn cross_family(call_id: &'static str, (caller_ip, callee_ip): (IpAddr, IpAddr), twin: Twin) {
     let mut rig = rig(Shape {
         caller_ip,
         callee_ip,
         ice: true,
-        ..Shape::new(call_id)
+        ..Shape::new(call_id, twin)
     })
     .await;
-    assert_eq!(rig.kind(), PipelineKind::DtlsBothMedia);
+    assert_eq!(rig.kind(), rig.expected());
     assert_candidates_in_family(&rig.answered_to_a, caller_ip, "the caller");
     assert_candidates_in_family(&rig.offered_to_b, callee_ip, "the callee");
     rig.handshake_caller().await;
@@ -977,27 +1105,37 @@ async fn cross_family(call_id: &'static str, caller_ip: IpAddr, callee_ip: IpAdd
     assert!(rig.stats(far).packets_in > 0);
 }
 
+const V4_TO_V6: (IpAddr, IpAddr) = (
+    IpAddr::V4(Ipv4Addr::LOCALHOST),
+    IpAddr::V6(Ipv6Addr::LOCALHOST),
+);
+const V6_TO_V4: (IpAddr, IpAddr) = (
+    IpAddr::V6(Ipv6Addr::LOCALHOST),
+    IpAddr::V4(Ipv4Addr::LOCALHOST),
+);
+
 #[test]
 fn a_v4_caller_reaches_a_v6_callee_with_dtls_on_both_legs() {
-    on_big_stack(cross_family(
-        "dtls-both-v4-v6",
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(Ipv6Addr::LOCALHOST),
-    ));
+    on_big_stack(cross_family("dtls-both-v4-v6", V4_TO_V6, Twin::Bridge));
 }
 
 #[test]
 fn a_v6_caller_reaches_a_v4_callee_with_dtls_on_both_legs() {
-    on_big_stack(cross_family(
-        "dtls-both-v6-v4",
-        IpAddr::V6(Ipv6Addr::LOCALHOST),
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
-    ));
+    on_big_stack(cross_family("dtls-both-v6-v4", V6_TO_V4, Twin::Bridge));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn split_and_seat_of_a_call_with_dtls_on_both_legs_are_refused_by_name() {
-    let rig = rig(Shape::new("dtls-both-refusals")).await;
+#[test]
+fn a_v4_caller_reaches_a_v6_callee_on_the_media_twin() {
+    on_big_stack(cross_family("dtls-both-v4-v6", V4_TO_V6, Twin::Media));
+}
+
+#[test]
+fn a_v6_caller_reaches_a_v4_callee_on_the_media_twin() {
+    on_big_stack(cross_family("dtls-both-v6-v4", V6_TO_V4, Twin::Media));
+}
+
+async fn split_and_seat_refused(twin: Twin) {
+    let rig = rig(Shape::new("dtls-both-refusals", twin)).await;
     let seat = rig
         .engine
         .handle(
@@ -1026,16 +1164,21 @@ async fn split_and_seat_of_a_call_with_dtls_on_both_legs_are_refused_by_name() {
         refused.contains("secure-dtls-both-split-unsupported"),
         "{refused}"
     );
-    assert_eq!(
-        rig.kind(),
-        PipelineKind::DtlsBothMedia,
-        "the call is untouched"
-    );
+    assert_eq!(rig.kind(), rig.expected(), "the call is untouched");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deleting_the_call_drains_both_associations() {
-    let rig = rig(Shape::new("dtls-both-delete")).await;
+async fn split_and_seat_of_a_call_with_dtls_on_both_legs_are_refused_by_name() {
+    split_and_seat_refused(Twin::Bridge).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_and_seat_of_the_media_twin_are_refused_by_name() {
+    split_and_seat_refused(Twin::Media).await;
+}
+
+async fn delete_drains(twin: Twin) {
+    let rig = rig(Shape::new("dtls-both-delete", twin)).await;
     let (near, far) = rig.endpoints();
     assert_eq!(rig.engine.dtls_bridge().session_count(), 2);
     rig.engine
@@ -1053,4 +1196,178 @@ async fn deleting_the_call_drains_both_associations() {
     assert!(!rig.engine.dtls_bridge().owns(near));
     assert!(!rig.engine.dtls_bridge().owns(far));
     assert!(!rig.engine.media().is_media_call(rig.call_id()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_the_call_drains_both_associations() {
+    delete_drains(Twin::Bridge).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_media_twin_call_drains_both_associations() {
+    delete_drains(Twin::Media).await;
+}
+
+#[test]
+fn the_bridge_runs_no_media_actor() {
+    // The relay twin decodes nothing: the payload crosses as it came, re-keyed, with no actor
+    // registered for the call.
+    on_big_stack(async {
+        let mut rig = rig(Shape::new("dtls-both-no-actor", Twin::Bridge)).await;
+        assert!(!rig.engine.media().is_media_call(rig.call_id()));
+        rig.handshake_caller().await;
+        rig.handshake_callee().await;
+        let (at_b, sent) = rig.caller_to_callee(50).await.expect("A reaches B");
+        assert!(
+            sent.contains(&at_b),
+            "the callee opens exactly a packet the caller sent: never decoded or re-encoded"
+        );
+        assert!(!rig.engine.media().is_media_call(rig.call_id()));
+    });
+}
+
+/// A re-offer whose answer would move the call between the bridge and its twin: refused by name, and
+/// the call carries on, on the kind and the associations it had (RFC 8842 §5.5: no party starts a
+/// new handshake for a renegotiation that kept its fingerprint).
+async fn switch_refused(twin: Twin) {
+    let mut rig = rig(Shape::new("dtls-both-switch", twin)).await;
+    rig.handshake_caller().await;
+    rig.handshake_callee().await;
+    rig.assert_opus_both_ways().await;
+    let reoffer = reoffer_from(
+        &rig.engine,
+        rig.call_id(),
+        "a",
+        webrtc_sdp(
+            rig.caller.address,
+            &rig.caller.certificate,
+            "actpass",
+            None,
+            "sendrecv",
+        ),
+        ProfileFlags::default(),
+    )
+    .await;
+    assert!(
+        matches!(reoffer, CmdResult::Ok { .. }),
+        "the re-offer itself goes through: {reoffer:?}"
+    );
+    // The other twin's answer profile: decoding asked for on the bridge, dropped on the twin.
+    let switched = ProfileFlags {
+        noise_suppression: twin == Twin::Bridge,
+        ..ProfileFlags::default()
+    };
+    let answer = rig
+        .engine
+        .handle(
+            CLIENT,
+            Command::Answer {
+                call_id: rig.call_id().into(),
+                from_tag: "a".into(),
+                to_tag: "b".into(),
+                sdp: webrtc_sdp(
+                    rig.callee.address,
+                    &rig.callee.certificate,
+                    rig.shape.callee_setup,
+                    None,
+                    "sendrecv",
+                ),
+                profile: switched,
+                association: None,
+            },
+        )
+        .await;
+    match answer {
+        CmdResult::Error { reason } => assert!(
+            reason.contains("secure-dtls-both-renegotiation-unsupported"),
+            "{reason}"
+        ),
+        other => panic!("expected a refusal by name, got {other:?}"),
+    }
+    assert_eq!(rig.kind(), rig.expected(), "the call stays on its kind");
+    assert_eq!(rig.engine.dtls_bridge().session_count(), 2);
+    rig.assert_opus_both_ways().await;
+}
+
+#[test]
+fn a_reanswer_that_would_move_the_bridge_to_the_media_twin_is_refused() {
+    on_big_stack(switch_refused(Twin::Bridge));
+}
+
+#[test]
+fn a_reanswer_that_would_move_the_media_twin_to_the_bridge_is_refused() {
+    on_big_stack(switch_refused(Twin::Media));
+}
+
+#[test]
+fn a_recording_started_on_the_bridge_taps_both_parties_without_moving_the_call() {
+    // `start_recording` on the relay twin: the bridge holds each party's plaintext between its two
+    // transforms, so the recording decodes a copy of that (`add_plain_tap`) and the call stays on
+    // the bridge, its associations untouched.
+    on_big_stack(async {
+        use siphon_rtp_proto::{RecordingChannels, RecordingDirection, RecordingFormat};
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut rig = rig(Shape::new("dtls-both-wav", Twin::Bridge)).await;
+        rig.handshake_caller().await;
+        rig.handshake_callee().await;
+        rig.assert_opus_both_ways().await;
+        let started = rig
+            .engine
+            .handle(
+                CLIENT,
+                Command::StartRecording {
+                    call_id: rig.call_id().into(),
+                    from_tag: "a".into(),
+                    recording_dir: Some(directory.path().to_string_lossy().into_owned()),
+                    format: Some(RecordingFormat::Wav),
+                    direction: Some(RecordingDirection::Ingress),
+                    channels: Some(RecordingChannels::Stereo),
+                    max_duration_ms: None,
+                    silence_ms: None,
+                    path: None,
+                    bitrate_bps: None,
+                    additional_sources: Vec::new(),
+                },
+            )
+            .await;
+        let recording_id = match started {
+            CmdResult::Ok {
+                recording_id: Some(id),
+                ..
+            } => id,
+            other => panic!("the bridge takes a recording, got {other:?}"),
+        };
+        assert_eq!(rig.kind(), PipelineKind::DtlsBoth, "the call stays bridged");
+        rig.assert_opus_both_ways().await;
+        let stopped = rig
+            .engine
+            .handle(
+                CLIENT,
+                Command::StopRecording {
+                    call_id: rig.call_id().into(),
+                    from_tag: "a".into(),
+                    recording_id: Some(recording_id.clone()),
+                },
+            )
+            .await;
+        assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut finished = None;
+        while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, rig.events.recv_async()).await {
+            if let Event::RecordingFinished {
+                recording_id: id,
+                duration_ms,
+                ..
+            } = event
+            {
+                if id == recording_id {
+                    finished = Some(duration_ms);
+                    break;
+                }
+            }
+        }
+        let duration_ms = finished.expect("the recording finishes");
+        assert!(duration_ms > 0, "the parties' audio was recorded");
+        assert_eq!(rig.engine.dtls_bridge().session_count(), 2);
+    });
 }

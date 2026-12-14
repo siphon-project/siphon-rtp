@@ -334,6 +334,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 self.install_dtls_offerer_media(wiring, owner_events)?;
             }
             PipelineKind::DtlsBothMedia => self.install_dtls_both_media(wiring, owner_events)?,
+            PipelineKind::DtlsBoth => self.install_dtls_both_bridge(wiring)?,
             PipelineKind::SrtpMedia => {
                 self.install_srtp_media(wiring, far_local_crypto, owner_events)?;
             }

@@ -489,9 +489,14 @@ async fn a_new_association_on_one_leg_keeps_the_other() {
 
     // Bob re-offers with a new certificate: a new association on his leg only (RFC 8842 §3.1).
     call.bob.cert = DtlsCertificate::generate().expect("cert");
-    call.bridge.register_both(
+    let kept = call.bridge.register_both(
         call.alice.plan(&call.bob, &call.engine, DtlsRole::Server),
         call.bob.plan(&call.alice, &call.engine, DtlsRole::Server),
+    );
+    assert_eq!(
+        kept,
+        vec![call.alice.endpoint.id],
+        "only Alice's is reported kept"
     );
     assert!(
         call.bridge.has_key(call.alice.endpoint.id),
@@ -570,10 +575,11 @@ async fn a_new_tls_id_on_one_leg_restarts_that_leg_only() {
         Some(rtp(1, 0x0B0B_0B0B))
     );
     // The same tls-ids again keep both.
-    call.bridge.register_both(
+    let kept = call.bridge.register_both(
         call.alice.plan(&call.bob, &call.engine, DtlsRole::Server),
         call.bob.plan(&call.alice, &call.engine, DtlsRole::Server),
     );
+    assert_eq!(kept, vec![call.alice.endpoint.id, call.bob.endpoint.id]);
     assert!(call.bridge.has_key(call.alice.endpoint.id));
     assert!(call.bridge.has_key(call.bob.endpoint.id));
     assert_eq!(call.bridge.session_count(), 2);
@@ -682,4 +688,56 @@ async fn a_bridged_dtls_leg_refuses_what_only_a_plain_peer_can_take_and_deregist
     assert_eq!(call.bridge.session_count(), 0);
     assert!(!call.bridge.owns(call.alice.endpoint.id));
     assert!(!call.bridge.owns(call.bob.endpoint.id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_leg_keys_while_the_other_waits_for_its_ice_pair() {
+    // Bob's leg is ICE-gated and no pair has been selected (RFC 8445 §12): there is nowhere to send
+    // toward him yet. Alice's handshake records must still reach her own session (RFC 7983), so her
+    // leg keys now rather than after Bob's ICE completes; only media toward Bob waits.
+    let datapath = UdpLoopbackDatapath::new();
+    let alice = Party::at(&datapath, 2).await;
+    let bob = Party::at(&datapath, 3).await;
+    let engine = DtlsCertificate::generate().expect("cert");
+    let bridge = Arc::new(DtlsBridge::new(datapath.clone()));
+    let mut bob_plan = bob.plan(&alice, &engine, DtlsRole::Server);
+    bob_plan.gate_on_ice = true;
+    bridge.register_both(alice.plan(&bob, &engine, DtlsRole::Server), bob_plan);
+    let rx = datapath.rx();
+    let dispatch = bridge.clone();
+    tokio::spawn(async move {
+        while let Ok(received) = rx.recv_async().await {
+            dispatch.handle(received).await;
+        }
+    });
+    let mut alice_leg = alice.handshake(&engine, DtlsRole::Client).await;
+    assert_eq!(
+        bridge
+            .wait_for_key(alice.endpoint.id, Duration::from_secs(2))
+            .await,
+        KeyWait::Keyed
+    );
+    let dropped_before = datapath
+        .stats(alice.endpoint.id)
+        .expect("endpoint")
+        .packets_dropped;
+    assert_eq!(dropped_before, 0, "handshake records are not drops");
+    alice.send(&mut alice_leg, &rtp(1, 0x0A0A_0A0A)).await;
+    let mut buffer = [0u8; 2048];
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            bob.socket.recv_from(&mut buffer)
+        )
+        .await
+        .is_err(),
+        "nothing goes to a leg ICE has not approved"
+    );
+    assert_eq!(
+        datapath
+            .stats(alice.endpoint.id)
+            .expect("endpoint")
+            .packets_dropped,
+        1
+    );
 }

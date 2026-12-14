@@ -294,6 +294,7 @@ pub(super) fn settle_secure_offerer(
                     | super::PipelineKind::DtlsOffererTranscrypt
                     | super::PipelineKind::DtlsOffererTranscryptMedia
                     | super::PipelineKind::DtlsBothMedia
+                    | super::PipelineKind::DtlsBoth
             ))
     {
         // Naming the *actual* obstacle matters here, because neither "both parties are secure" nor
@@ -301,7 +302,7 @@ pub(super) fn settle_secure_offerer(
         // `SrtpTranscrypt` or its transcode twin, a secure caller toward a plain callee by an
         // offerer bridge or its transcode twin, whichever keying it used, an SDES and a DTLS party by
         // `DtlsOffererTranscrypt` / `DtlsTranscrypt` or their twins, and two DTLS parties by
-        // `DtlsBothMedia`. A resolver that left a secure offerer on any other kind is a bug, refused
+        // `DtlsBoth` or its twin `DtlsBothMedia`. A resolver that left a secure offerer on any other kind is a bug, refused
         // here rather than answered with the offerer's keying carried nowhere.
         let why = "both parties are secure and the pair resolved to a pipeline that does not \
                    carry the offerer's keying";
@@ -1226,11 +1227,16 @@ pub(super) fn resolve_pipeline_kind(
     // DTLS-SRTP on **both** legs (two WebRTC endpoints): the engine terminates each association and
     // re-encrypts between them (RFC 5764 §3, RFC 3711). Tested ahead of every arm below, each of
     // which assumes one party is plaintext or SDES-keyed and would take the other's still-encrypted
-    // datagrams for plaintext (the DTLS far-leg arm would encrypt A's SRTP a second time). Always the
-    // media actor for now, whether or not anything needs the decoded audio: the DTLS-to-DTLS crypto
-    // bridge (`DtlsBoth`) is not built yet, and the actor carries a same-codec call as well.
+    // datagrams for plaintext (the DTLS far-leg arm would encrypt A's SRTP a second time). The crypto
+    // bridge between the two associations when nothing needs the decoded audio; the transcode twin,
+    // which keys each party's directions of the media actor from its own handshake, when something
+    // does.
     if near_dtls && far_dtls {
-        return PipelineKind::DtlsBothMedia;
+        return if needs_decoded_audio {
+            PipelineKind::DtlsBothMedia
+        } else {
+            PipelineKind::DtlsBoth
+        };
     }
     // A terminated DTLS-SRTP **offerer** toward a plain callee: the mirror of the DTLS far leg below.
     // The bridge when nothing needs the decoded audio; the transcode twin, which keys the caller's
@@ -1643,6 +1649,62 @@ mod tests {
                 true,
             ),
             PipelineKind::DtlsOffererTranscryptMedia
+        );
+    }
+
+    /// Two DTLS parties: the crypto bridge between the two associations when nothing needs the
+    /// decoded audio, its transcode twin when something does, and never a one-DTLS-leg kind that
+    /// would take one party's SRTP for plaintext.
+    #[test]
+    fn a_dtls_caller_toward_a_dtls_callee_resolves_to_the_bridge_or_its_twin() {
+        let dtls_to_dtls = (false, false, true, true);
+        assert_eq!(
+            resolve(&ProfileFlags::default(), dtls_to_dtls),
+            PipelineKind::DtlsBoth
+        );
+        let decoding = [
+            ProfileFlags {
+                record_call: true,
+                ..ProfileFlags::default()
+            },
+            ProfileFlags {
+                noise_suppression: true,
+                ..ProfileFlags::default()
+            },
+            ProfileFlags {
+                echo_cancellation: true,
+                ..ProfileFlags::default()
+            },
+            ProfileFlags {
+                beep_detection: true,
+                ..ProfileFlags::default()
+            },
+            ProfileFlags {
+                ws_tee: Some("ws://example.invalid/tee".to_string()),
+                ..ProfileFlags::default()
+            },
+        ];
+        for profile in &decoding {
+            assert_eq!(
+                resolve(profile, dtls_to_dtls),
+                PipelineKind::DtlsBothMedia,
+                "anything that needs the audio takes the transcode twin"
+            );
+        }
+        let info = pcmu_answer();
+        let pcma = CodecSpec::new(8, "PCMA", 8000, 1, 20);
+        assert_eq!(
+            resolve_pipeline_kind(
+                Some(&pcma),
+                &info,
+                &ProfileFlags::default(),
+                None,
+                None,
+                true,
+                true,
+            ),
+            PipelineKind::DtlsBothMedia,
+            "a codec mismatch is a transcode too"
         );
     }
 
