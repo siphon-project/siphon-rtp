@@ -1,0 +1,685 @@
+//! Two DTLS-SRTP associations under one call (`PipelineKind::DtlsBoth`): a WebRTC caller and a WebRTC
+//! callee, each terminated by the engine with its own handshake (RFC 5764 §4), and every datagram
+//! unprotected under the sender's association and protected under the receiver's (RFC 3711 on both).
+//! The payload is never decoded.
+//!
+//! Each peer runs a real handshake against the engine certificate, over the datapath, through the
+//! redirect dispatcher, so neither shares a code path with the bridge's own crypto.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test harness: a panic reports failure"
+)]
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
+use siphon_rtp_datapath::{Datapath, Endpoint, FlowAction, SourceFilter};
+use siphon_rtp_dtls::{DtlsCertificate, DtlsRole, DtlsSession, Fingerprint};
+use siphon_rtp_engine::dtls_bridge::{
+    DtlsBridge, DtlsCallPlan, DtlsVideoPlan, KeyWait, PipelineTarget, SessionTlsIds,
+};
+use siphon_rtp_srtp::leg::SecureLeg;
+use tokio::net::UdpSocket;
+
+fn rtp(sequence: u16, ssrc: u32) -> Vec<u8> {
+    let mut packet = vec![0x80, 111];
+    packet.extend_from_slice(&sequence.to_be_bytes());
+    packet.extend_from_slice(&(u32::from(sequence) * 960).to_be_bytes());
+    packet.extend_from_slice(&ssrc.to_be_bytes());
+    packet.resize(92, 0xAB);
+    packet
+}
+
+fn receiver_report(ssrc: u32) -> Vec<u8> {
+    let mut report = vec![0x80, 201, 0x00, 0x01];
+    report.extend_from_slice(&ssrc.to_be_bytes());
+    report
+}
+
+/// Drive one WebRTC peer's side of its handshake with the engine until it keys. A client opens with
+/// its own flight; a server waits for the engine's (RFC 6347 §4.2).
+async fn peer_handshake(
+    socket: Arc<UdpSocket>,
+    engine: SocketAddr,
+    cert: &DtlsCertificate,
+    fingerprint: &Fingerprint,
+    role: DtlsRole,
+) -> SecureLeg {
+    let mut session = DtlsSession::new(cert, role, fingerprint.clone(), Duration::from_millis(200))
+        .expect("session");
+    session.start(Instant::now()).expect("flight");
+    while let Some(record) = session.poll_transmit() {
+        socket.send_to(&record, engine).await.expect("send");
+    }
+    let mut buffer = [0u8; 2048];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !session.is_keyed() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = session.poll_timeout().map_or(remaining, |at| {
+            at.saturating_duration_since(Instant::now()).min(remaining)
+        });
+        match tokio::time::timeout(wait, socket.recv_from(&mut buffer)).await {
+            Ok(Ok((len, _))) => {
+                // RFC 7983: only DTLS records (first byte 20..=63) belong to the handshake.
+                if (20..=63).contains(&buffer[0]) {
+                    session
+                        .handle_datagram(Instant::now(), &buffer[..len])
+                        .expect("record");
+                }
+            }
+            _ => session.handle_timeout(Instant::now()).expect("timer"),
+        }
+        while let Some(record) = session.poll_transmit() {
+            socket.send_to(&record, engine).await.expect("send");
+        }
+    }
+    session
+        .keying()
+        .map(|keying| keying.to_secure_leg())
+        .expect("keyed")
+}
+
+/// One WebRTC party: its socket, its own certificate, and the engine endpoint facing it.
+struct Party {
+    socket: Arc<UdpSocket>,
+    address: SocketAddr,
+    cert: DtlsCertificate,
+    /// The `a=tls-id` values of this party's association (RFC 8842 §4).
+    tls_ids: SessionTlsIds,
+    endpoint: Endpoint,
+}
+
+impl Party {
+    async fn at(datapath: &UdpLoopbackDatapath, octet: u8) -> Self {
+        let endpoint = datapath.alloc_endpoint().await.expect("endpoint");
+        datapath
+            .install_flow(endpoint.id, FlowAction::Redirect)
+            .expect("redirect");
+        let socket = Arc::new(
+            UdpSocket::bind((Ipv4Addr::new(127, 0, 0, octet), 0))
+                .await
+                .expect("bind"),
+        );
+        Self {
+            address: socket.local_addr().expect("addr"),
+            socket,
+            cert: DtlsCertificate::generate().expect("cert"),
+            tls_ids: SessionTlsIds::default(),
+            endpoint,
+        }
+    }
+
+    /// The plan of this party's association, as `offerer_dtls_call_plan` / `dtls_call_plan` build it:
+    /// the secure side is this party, the other side is `other`.
+    fn plan(&self, other: &Self, engine: &DtlsCertificate, role: DtlsRole) -> DtlsCallPlan {
+        DtlsCallPlan {
+            tls_ids: self.tls_ids.clone(),
+            plain_endpoint: other.endpoint.id,
+            plain_source: SourceFilter::Exact(other.address.ip()),
+            plain_dst: other.address,
+            secure_endpoint: self.endpoint.id,
+            secure_source: SourceFilter::Exact(self.address.ip()),
+            secure_dst: self.address,
+            secure_local: self.endpoint.local_addr,
+            certificate: engine.clone(),
+            role,
+            peer_fingerprint: self.cert.fingerprint(),
+            gate_on_ice: false,
+            ice_validated: None,
+            plain_rtcp: None,
+        }
+    }
+
+    async fn handshake(&self, engine: &DtlsCertificate, role: DtlsRole) -> SecureLeg {
+        peer_handshake(
+            self.socket.clone(),
+            self.endpoint.local_addr,
+            &self.cert,
+            &engine.fingerprint(),
+            role,
+        )
+        .await
+    }
+
+    /// Seal `plaintext` under this party's own association and send it to the engine.
+    async fn send(&self, leg: &mut SecureLeg, plaintext: &[u8]) {
+        let mut sealed = Vec::new();
+        leg.protect(plaintext, &mut sealed).expect("seal");
+        assert_ne!(sealed, plaintext, "sealed on the wire");
+        self.socket
+            .send_to(&sealed, self.endpoint.local_addr)
+            .await
+            .expect("send");
+    }
+
+    /// The next datagram that is not a DTLS record, opened under this party's own association.
+    async fn receive(&self, leg: &mut SecureLeg) -> Option<Vec<u8>> {
+        let mut buffer = [0u8; 2048];
+        loop {
+            let (len, _) = tokio::time::timeout(
+                Duration::from_millis(400),
+                self.socket.recv_from(&mut buffer),
+            )
+            .await
+            .ok()?
+            .expect("recv");
+            if (20..=63).contains(&buffer[0]) {
+                continue;
+            }
+            let mut opened = Vec::new();
+            leg.unprotect(&buffer[..len], &mut opened)
+                .expect("the party opens it under its own association");
+            return Some(opened);
+        }
+    }
+}
+
+struct Call {
+    bridge: Arc<DtlsBridge<UdpLoopbackDatapath>>,
+    datapath: UdpLoopbackDatapath,
+    engine: DtlsCertificate,
+    alice: Party,
+    bob: Party,
+}
+
+impl Call {
+    /// Alice (the caller, on the near endpoint) and Bob (the callee, on the far one), each on its own
+    /// association with the engine; the engine takes `near_role` toward Alice and `far_role` toward Bob.
+    async fn new(near_role: DtlsRole, far_role: DtlsRole) -> Self {
+        let datapath = UdpLoopbackDatapath::new();
+        let alice = Party::at(&datapath, 2).await;
+        let bob = Party::at(&datapath, 3).await;
+        let engine = DtlsCertificate::generate().expect("cert");
+        let bridge = Arc::new(DtlsBridge::new(datapath.clone()));
+        bridge.register_both(
+            alice.plan(&bob, &engine, near_role),
+            bob.plan(&alice, &engine, far_role),
+        );
+        let rx = datapath.rx();
+        let dispatch = bridge.clone();
+        tokio::spawn(async move {
+            while let Ok(received) = rx.recv_async().await {
+                dispatch.handle(received).await;
+            }
+        });
+        Self {
+            bridge,
+            datapath,
+            engine,
+            alice,
+            bob,
+        }
+    }
+
+    fn dropped(&self, party: &Party) -> u64 {
+        self.datapath
+            .stats(party.endpoint.id)
+            .expect("endpoint")
+            .packets_dropped
+    }
+
+    /// Both peers handshake at once, as two browsers answering the same call do.
+    async fn both_handshakes(
+        &self,
+        alice_role: DtlsRole,
+        bob_role: DtlsRole,
+    ) -> (SecureLeg, SecureLeg) {
+        let legs = tokio::join!(
+            self.alice.handshake(&self.engine, alice_role),
+            self.bob.handshake(&self.engine, bob_role)
+        );
+        for party in [&self.alice, &self.bob] {
+            assert_eq!(
+                self.bridge
+                    .wait_for_key(party.endpoint.id, Duration::from_secs(2))
+                    .await,
+                KeyWait::Keyed
+            );
+        }
+        legs
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn media_crosses_two_dtls_associations_in_both_directions_with_rtcp() {
+    let call = Call::new(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+
+    for sequence in 1..=3u16 {
+        call.alice
+            .send(&mut alice_leg, &rtp(sequence, 0x0A0A_0A0A))
+            .await;
+        assert_eq!(
+            call.bob.receive(&mut bob_leg).await.as_deref(),
+            Some(rtp(sequence, 0x0A0A_0A0A).as_slice()),
+            "Bob opens what Alice sent under his own association"
+        );
+        call.bob
+            .send(&mut bob_leg, &rtp(sequence, 0x0B0B_0B0B))
+            .await;
+        assert_eq!(
+            call.alice.receive(&mut alice_leg).await.as_deref(),
+            Some(rtp(sequence, 0x0B0B_0B0B).as_slice()),
+            "and Alice what Bob sent under hers"
+        );
+    }
+    // SRTCP on the multiplexed ports (RFC 5761, RFC 5764 §4.1), both ways.
+    call.alice
+        .send(&mut alice_leg, &receiver_report(0x0A0A_0A0A))
+        .await;
+    assert_eq!(
+        call.bob.receive(&mut bob_leg).await,
+        Some(receiver_report(0x0A0A_0A0A))
+    );
+    call.bob
+        .send(&mut bob_leg, &receiver_report(0x0B0B_0B0B))
+        .await;
+    assert_eq!(
+        call.alice.receive(&mut alice_leg).await,
+        Some(receiver_report(0x0B0B_0B0B))
+    );
+    // The handshakes went to their sessions and every datagram crossed: nothing counted as dropped.
+    assert_eq!(call.dropped(&call.alice), 0, "no drop on Alice's leg");
+    assert_eq!(call.dropped(&call.bob), 0, "no drop on Bob's leg");
+    assert_eq!(call.bridge.session_count(), 2, "one association per leg");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_leg_keeps_its_own_setup_role() {
+    // RFC 5763 §5 / RFC 8842: the engine is passive toward the actpass caller (it answered active)
+    // and active toward a callee that answered passive. Two roles, two handshakes, one call.
+    let call = Call::new(DtlsRole::Server, DtlsRole::Client).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Server)
+        .await;
+    call.alice.send(&mut alice_leg, &rtp(1, 0x0A0A_0A0A)).await;
+    assert_eq!(
+        call.bob.receive(&mut bob_leg).await,
+        Some(rtp(1, 0x0A0A_0A0A))
+    );
+    call.bob.send(&mut bob_leg, &rtp(1, 0x0B0B_0B0B)).await;
+    assert_eq!(
+        call.alice.receive(&mut alice_leg).await,
+        Some(rtp(1, 0x0B0B_0B0B))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_crosses_while_one_association_is_unkeyed() {
+    let call = Call::new(DtlsRole::Server, DtlsRole::Server).await;
+    // Only Alice handshakes. Her media has nowhere keyed to go: it must reach Bob neither in the clear,
+    // nor as her own ciphertext, nor sealed under a key that does not exist.
+    let mut alice_leg = call.alice.handshake(&call.engine, DtlsRole::Client).await;
+    assert_eq!(
+        call.bridge
+            .wait_for_key(call.alice.endpoint.id, Duration::from_secs(2))
+            .await,
+        KeyWait::Keyed
+    );
+    assert!(call.bridge.has_key(call.alice.endpoint.id));
+    assert!(!call.bridge.has_key(call.bob.endpoint.id));
+    let mut held_back = Vec::new();
+    for sequence in 1..=5u16 {
+        let mut sealed = Vec::new();
+        alice_leg
+            .protect(&rtp(sequence, 0x0A0A_0A0A), &mut sealed)
+            .expect("seal");
+        call.alice
+            .socket
+            .send_to(&sealed, call.alice.endpoint.local_addr)
+            .await
+            .expect("send");
+        held_back.push(sealed);
+    }
+    // Bob, unkeyed, sends plaintext RTP: it must not be taken for media.
+    for sequence in 1..=5u16 {
+        call.bob
+            .socket
+            .send_to(&rtp(sequence, 0x0B0B_0B0B), call.bob.endpoint.local_addr)
+            .await
+            .expect("send");
+    }
+    let mut buffer = [0u8; 2048];
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            call.bob.socket.recv_from(&mut buffer)
+        )
+        .await
+        .is_err(),
+        "nothing reaches the unkeyed callee"
+    );
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            call.alice.socket.recv_from(&mut buffer)
+        )
+        .await
+        .is_err(),
+        "and nothing reaches the keyed caller"
+    );
+    assert_eq!(
+        call.dropped(&call.alice),
+        5,
+        "pre-key drops on the keyed leg"
+    );
+    assert_eq!(call.dropped(&call.bob), 5, "and on the unkeyed one");
+
+    // Bob keys: the same stream flows, and the packets held back never advanced Alice's replay window.
+    let mut bob_leg = call.bob.handshake(&call.engine, DtlsRole::Client).await;
+    assert_eq!(
+        call.bridge
+            .wait_for_key(call.bob.endpoint.id, Duration::from_secs(2))
+            .await,
+        KeyWait::Keyed
+    );
+    // Alice's network repeats the datagrams that were held back: they were dropped before her own
+    // association opened them, so they are not replays to it (RFC 3711 §3.3.2) and now cross.
+    for (sealed, sequence) in held_back.iter().zip(1u16..) {
+        call.alice
+            .socket
+            .send_to(sealed, call.alice.endpoint.local_addr)
+            .await
+            .expect("send");
+        assert_eq!(
+            call.bob.receive(&mut bob_leg).await,
+            Some(rtp(sequence, 0x0A0A_0A0A))
+        );
+    }
+    call.alice.send(&mut alice_leg, &rtp(6, 0x0A0A_0A0A)).await;
+    assert_eq!(
+        call.bob.receive(&mut bob_leg).await,
+        Some(rtp(6, 0x0A0A_0A0A))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stranger_is_dropped_on_either_leg() {
+    let call = Call::new(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    // Valid SRTP under Alice's association, from an address nobody signalled (RTPBleed): dropped.
+    let stranger = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 9), 0))
+        .await
+        .expect("bind");
+    let mut sealed = Vec::new();
+    alice_leg
+        .protect(&rtp(1, 0x0A0A_0A0A), &mut sealed)
+        .expect("seal");
+    stranger
+        .send_to(&sealed, call.alice.endpoint.local_addr)
+        .await
+        .expect("send");
+    let mut sealed = Vec::new();
+    bob_leg
+        .protect(&rtp(1, 0x0B0B_0B0B), &mut sealed)
+        .expect("seal");
+    stranger
+        .send_to(&sealed, call.bob.endpoint.local_addr)
+        .await
+        .expect("send");
+    assert_eq!(call.bob.receive(&mut bob_leg).await, None);
+    assert_eq!(call.alice.receive(&mut alice_leg).await, None);
+    assert_eq!(call.dropped(&call.alice), 1);
+    assert_eq!(call.dropped(&call.bob), 1);
+    // Genuine media still flows: the stranger advanced nobody's replay window.
+    call.alice.send(&mut alice_leg, &rtp(2, 0x0A0A_0A0A)).await;
+    assert_eq!(
+        call.bob.receive(&mut bob_leg).await,
+        Some(rtp(2, 0x0A0A_0A0A))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn re_registration_keeps_both_associations() {
+    let call = Call::new(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    call.alice.send(&mut alice_leg, &rtp(1, 0x0A0A_0A0A)).await;
+    assert!(call.bob.receive(&mut bob_leg).await.is_some());
+
+    // A re-offer with both fingerprints and roles unchanged is the same two associations (RFC 8842
+    // §3.1, §5.5): no peer starts a new handshake, so the kept keys must carry on.
+    let (tap, taken) = flume::bounded(8);
+    assert!(call
+        .bridge
+        .add_plain_tap(call.alice.endpoint.id, "rec", tap));
+    call.bridge.register_both(
+        call.alice.plan(&call.bob, &call.engine, DtlsRole::Server),
+        call.bob.plan(&call.alice, &call.engine, DtlsRole::Server),
+    );
+    assert_eq!(call.bridge.session_count(), 2);
+    assert!(call.bridge.has_key(call.alice.endpoint.id));
+    assert!(call.bridge.has_key(call.bob.endpoint.id));
+    call.alice.send(&mut alice_leg, &rtp(2, 0x0A0A_0A0A)).await;
+    assert_eq!(
+        call.bob.receive(&mut bob_leg).await,
+        Some(rtp(2, 0x0A0A_0A0A))
+    );
+    call.bob.send(&mut bob_leg, &rtp(2, 0x0B0B_0B0B)).await;
+    assert_eq!(
+        call.alice.receive(&mut alice_leg).await,
+        Some(rtp(2, 0x0B0B_0B0B))
+    );
+    assert_eq!(
+        taken
+            .try_recv()
+            .expect("the tap outlives the re-registration")
+            .as_ref(),
+        rtp(2, 0x0A0A_0A0A).as_slice()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_association_on_one_leg_keeps_the_other() {
+    let mut call = Call::new(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    call.alice.send(&mut alice_leg, &rtp(1, 0x0A0A_0A0A)).await;
+    assert!(call.bob.receive(&mut bob_leg).await.is_some());
+
+    // Bob re-offers with a new certificate: a new association on his leg only (RFC 8842 §3.1).
+    call.bob.cert = DtlsCertificate::generate().expect("cert");
+    call.bridge.register_both(
+        call.alice.plan(&call.bob, &call.engine, DtlsRole::Server),
+        call.bob.plan(&call.alice, &call.engine, DtlsRole::Server),
+    );
+    assert!(
+        call.bridge.has_key(call.alice.endpoint.id),
+        "Alice's is kept"
+    );
+    assert!(!call.bridge.has_key(call.bob.endpoint.id), "Bob's is new");
+    // Until Bob keys again, Alice's media goes nowhere.
+    call.alice.send(&mut alice_leg, &rtp(2, 0x0A0A_0A0A)).await;
+    let mut buffer = [0u8; 2048];
+    assert!(tokio::time::timeout(
+        Duration::from_millis(300),
+        call.bob.socket.recv_from(&mut buffer)
+    )
+    .await
+    .is_err());
+    let mut bob_leg = call.bob.handshake(&call.engine, DtlsRole::Client).await;
+    assert_eq!(
+        call.bridge
+            .wait_for_key(call.bob.endpoint.id, Duration::from_secs(2))
+            .await,
+        KeyWait::Keyed
+    );
+    // Alice never handshook again: her association carries on, toward Bob's new one.
+    call.alice.send(&mut alice_leg, &rtp(3, 0x0A0A_0A0A)).await;
+    assert_eq!(
+        call.bob.receive(&mut bob_leg).await,
+        Some(rtp(3, 0x0A0A_0A0A))
+    );
+    call.bob.send(&mut bob_leg, &rtp(1, 0x0B0B_0B0B)).await;
+    assert_eq!(
+        call.alice.receive(&mut alice_leg).await,
+        Some(rtp(1, 0x0B0B_0B0B))
+    );
+    assert_eq!(call.bridge.session_count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_tls_id_on_one_leg_restarts_that_leg_only() {
+    // RFC 8842 §3.1 / §5.5: a changed `a=tls-id` is a new association even under the same
+    // certificate and roles, so Bob's leg handshakes again while Alice's keys carry on.
+    let mut call = Call::new(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, _) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    call.bob.tls_ids = SessionTlsIds {
+        peer: Some("0123456789abcdefghij".into()),
+        local: Some("klmnopqrstuvwxyz0123".into()),
+    };
+    call.bridge.register_both(
+        call.alice.plan(&call.bob, &call.engine, DtlsRole::Server),
+        call.bob.plan(&call.alice, &call.engine, DtlsRole::Server),
+    );
+    assert!(
+        call.bridge.has_key(call.alice.endpoint.id),
+        "Alice's is kept"
+    );
+    assert!(
+        !call.bridge.has_key(call.bob.endpoint.id),
+        "Bob's tls-id changed: a new association"
+    );
+    let mut bob_leg = call.bob.handshake(&call.engine, DtlsRole::Client).await;
+    assert_eq!(
+        call.bridge
+            .wait_for_key(call.bob.endpoint.id, Duration::from_secs(2))
+            .await,
+        KeyWait::Keyed
+    );
+    call.alice.send(&mut alice_leg, &rtp(2, 0x0A0A_0A0A)).await;
+    assert_eq!(
+        call.bob.receive(&mut bob_leg).await,
+        Some(rtp(2, 0x0A0A_0A0A))
+    );
+    call.bob.send(&mut bob_leg, &rtp(1, 0x0B0B_0B0B)).await;
+    assert_eq!(
+        call.alice.receive(&mut alice_leg).await,
+        Some(rtp(1, 0x0B0B_0B0B))
+    );
+    // The same tls-ids again keep both.
+    call.bridge.register_both(
+        call.alice.plan(&call.bob, &call.engine, DtlsRole::Server),
+        call.bob.plan(&call.alice, &call.engine, DtlsRole::Server),
+    );
+    assert!(call.bridge.has_key(call.alice.endpoint.id));
+    assert!(call.bridge.has_key(call.bob.endpoint.id));
+    assert_eq!(call.bridge.session_count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn taps_and_interception_read_the_plaintext_between_the_two_transforms() {
+    let call = Call::new(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    let (factory, delivery) = siphon_rtp_engine::x3::x3_channel(32);
+    assert!(call.bridge.set_x3_tap(
+        call.alice.endpoint.id,
+        factory.tap(
+            call.alice.endpoint.local_addr,
+            siphon_rtp_li::PayloadDirection::FromTarget
+        ),
+    ));
+    assert!(call.bridge.set_x3_tap(
+        call.bob.endpoint.id,
+        factory.tap(
+            call.bob.endpoint.local_addr,
+            siphon_rtp_li::PayloadDirection::ToTarget
+        ),
+    ));
+    let (bob_tap, bob_taken) = flume::bounded(8);
+    assert!(call
+        .bridge
+        .add_plain_tap(call.bob.endpoint.id, "rec", bob_tap));
+
+    call.alice.send(&mut alice_leg, &rtp(1, 0x0A0A_0A0A)).await;
+    assert!(call.bob.receive(&mut bob_leg).await.is_some());
+    call.bob.send(&mut bob_leg, &rtp(1, 0x0B0B_0B0B)).await;
+    assert!(call.alice.receive(&mut alice_leg).await.is_some());
+
+    let first = delivery.packets.recv_async().await.expect("delivered");
+    let second = delivery.packets.recv_async().await.expect("delivered");
+    assert_eq!(first.payload.as_slice(), rtp(1, 0x0A0A_0A0A).as_slice());
+    assert_eq!(second.payload.as_slice(), rtp(1, 0x0B0B_0B0B).as_slice());
+    assert_eq!(
+        bob_taken.try_recv().expect("a copy").as_ref(),
+        rtp(1, 0x0B0B_0B0B).as_slice(),
+        "a tap reads RTP in the clear, not SRTP of either association"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_direction_drops_its_rtp_and_keeps_its_rtcp() {
+    let call = Call::new(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    // Alice holds (sendonly, RFC 3264 §6.1): her media still goes to Bob, Bob's RTP no longer comes back.
+    call.bridge
+        .set_rtp_directions(call.alice.endpoint.id, call.bob.endpoint.id, (false, true));
+    call.alice.send(&mut alice_leg, &rtp(1, 0x0A0A_0A0A)).await;
+    assert_eq!(
+        call.bob.receive(&mut bob_leg).await,
+        Some(rtp(1, 0x0A0A_0A0A))
+    );
+    call.bob.send(&mut bob_leg, &rtp(1, 0x0B0B_0B0B)).await;
+    assert_eq!(call.alice.receive(&mut alice_leg).await, None);
+    call.bob
+        .send(&mut bob_leg, &receiver_report(0x0B0B_0B0B))
+        .await;
+    assert_eq!(
+        call.alice.receive(&mut alice_leg).await,
+        Some(receiver_report(0x0B0B_0B0B)),
+        "receiver feedback still flows against the media"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bridged_dtls_leg_refuses_what_only_a_plain_peer_can_take_and_deregisters_whole() {
+    let call = Call::new(DtlsRole::Server, DtlsRole::Server).await;
+    let _legs = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    let sdes = Arc::new(std::sync::Mutex::new(SecureLeg::new(
+        &siphon_rtp_srtp::sdes::SrtpKeyMaterial::generate().expect("key"),
+        &siphon_rtp_srtp::sdes::SrtpKeyMaterial::generate().expect("key"),
+    )));
+    assert!(
+        !call.bridge.set_plain_leg(call.alice.endpoint.id, sdes),
+        "the other side is a DTLS association, not an SDES peer"
+    );
+    assert!(call.bridge.plain_leg(call.alice.endpoint.id).is_none());
+    assert!(!call.bridge.attach_video(&DtlsVideoPlan {
+        secure_endpoint: call.alice.endpoint.id,
+        plain_endpoint: call.bob.endpoint.id,
+        plain_source: SourceFilter::Any,
+        plain_dst: call.bob.address,
+        payload_types: vec![96],
+        to_secure: true,
+        to_plain: true,
+    }));
+    assert!(call
+        .bridge
+        .hand_to_conference(call.alice.endpoint.id, PipelineTarget::DataOnly)
+        .is_err());
+    assert!(call.bridge.has_key(call.alice.endpoint.id));
+
+    call.bridge
+        .deregister([call.alice.endpoint.id, call.bob.endpoint.id]);
+    assert_eq!(call.bridge.session_count(), 0);
+    assert!(!call.bridge.owns(call.alice.endpoint.id));
+    assert!(!call.bridge.owns(call.bob.endpoint.id));
+}

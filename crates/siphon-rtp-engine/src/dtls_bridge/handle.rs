@@ -72,8 +72,9 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             return;
         }
 
-        // On the secure endpoint a DTLS record drives the handshake, never SRTP crypto. Both
-        // secure-side modes demux the same way — that is precisely what stays in the bridge.
+        // On the secure endpoint a DTLS record (RFC 7983 §7: first byte 20..=63) drives the handshake,
+        // never SRTP crypto. Both secure-side modes demux the same way — that is precisely what stays
+        // in the bridge — and on a call whose both legs are DTLS each endpoint feeds its own session.
         match &direction {
             Direction::Decrypt { dtls_in } | Direction::Pipeline { dtls_in, .. }
                 if classify(&packet.data) == PacketClass::Dtls =>
@@ -141,18 +142,19 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                     self.datapath.note_dropped(packet.endpoint);
                     return;
                 }
-                let Ok(mut leg) = leg.lock() else {
-                    tracing::error!("DTLS bridge SDES-leg mutex poisoned; dropping packet");
-                    return;
-                };
                 // RFC 3711 §3.3 / RFC 4568: a packet that does not authenticate is never relayed.
-                if let Err(error) = leg.unprotect(&packet.data, opened) {
-                    drop(leg);
-                    refusals.log_undecryptable(&error, &packet.data, "plain", context);
-                    self.datapath.note_dropped(packet.endpoint);
-                    return;
+                match leg.with(|leg| leg.unprotect(&packet.data, opened)) {
+                    Some(Ok(_)) => opened.as_slice(),
+                    Some(Err(error)) => {
+                        refusals.log_undecryptable(&error, &packet.data, "plain", context);
+                        self.datapath.note_dropped(packet.endpoint);
+                        return;
+                    }
+                    None => {
+                        self.datapath.note_dropped(packet.endpoint);
+                        return;
+                    }
                 }
-                opened.as_slice()
             }
             _ => &packet.data,
         };
@@ -177,6 +179,16 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         } else {
             &packet.data
         };
+        // Toward a second DTLS association that has not keyed yet there is nothing to seal under
+        // (RFC 5764 §4.2): dropped as pre-key, not as a stranger, and before this leg's own association
+        // opens it, so a packet that cannot be relayed never advances its replay window (RFC 3711
+        // §3.3.2).
+        if matches!(direction, Direction::Decrypt { .. })
+            && plain_leg.as_ref().is_some_and(|leg| !leg.is_keyed())
+        {
+            self.datapath.note_dropped(packet.endpoint);
+            return;
+        }
         let transformed = {
             let Ok(mut guard) = secure.lock() else {
                 tracing::error!("DTLS secure-leg mutex poisoned; dropping packet");
@@ -261,19 +273,18 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             payload_type_map.apply(out.as_mut_slice());
         }
 
-        // A plain peer keyed by SDES is sent what the DTLS peer sent, protected under the key the
-        // engine offered it (RFC 3711 §3.3 for RTP, §3.4 for RTCP). After the numbering was continued
-        // and the closed direction checked, so what is sealed is exactly what is relayed, and before
-        // the taps and liveness stamp, so a packet the SDES leg refuses (a reused index, RFC 3711
-        // §9.1) is neither delivered to an interception nor counted as carried.
+        // A plain peer keyed by SDES, or the peer of a second DTLS association, is sent what the DTLS
+        // peer sent, protected under its own keys (RFC 3711 §3.3 for RTP, §3.4 for RTCP). After the
+        // numbering was continued and the closed direction checked, so what is sealed is exactly what
+        // is relayed, and before the taps and liveness stamp, so a packet that leg refuses (a reused
+        // index, RFC 3711 §9.1) is neither delivered to an interception nor counted as carried.
         let mut sealed_for_plain = false;
         if let (Some(leg), Direction::Decrypt { .. }) = (&plain_leg, &direction) {
-            let sealed = {
-                let Ok(mut leg) = leg.lock() else {
-                    tracing::error!("DTLS bridge SDES-leg mutex poisoned; dropping packet");
-                    return;
-                };
-                (leg.protect(out.as_slice(), resealed), leg.reuse_refusals())
+            let Some(sealed) =
+                leg.with(|leg| (leg.protect(out.as_slice(), resealed), leg.reuse_refusals()))
+            else {
+                self.datapath.note_dropped(packet.endpoint);
+                return;
             };
             if let (Err(error), refused) = sealed {
                 crate::egress_track::log_protect_failure(&error, "dtls-bridge", refused);

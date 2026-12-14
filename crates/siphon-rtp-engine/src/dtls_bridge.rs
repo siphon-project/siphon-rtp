@@ -42,10 +42,12 @@ use crate::seat_gate::rtcp_is_about_video;
 use crate::srtp_bridge::ScratchPool;
 use crate::x3::X3Taps;
 
+mod both;
 mod handle;
 pub(crate) mod hold;
 mod pipeline_target;
 
+use both::PeerLeg;
 pub use pipeline_target::{KeyedParty, PipelineTarget};
 
 /// How many inbound DTLS records a leg's driver will queue. Bounded so a stalled association cannot
@@ -156,12 +158,14 @@ struct Flow {
     secure_dst: Option<SecureDestination>,
     /// Shared with the call's other direction; `None` until the handshake completes.
     secure: SharedSecureLeg,
-    /// The plain peer's own SDES-SRTP leg, when that peer is keyed by SDES rather than plaintext (a
-    /// DTLS caller toward an SDES callee, `PipelineKind::DtlsOffererTranscrypt`). Set on the three
-    /// flows that face it: the secure flow re-keys what it decrypts for it (DTLS unprotect, then SDES
-    /// protect, RFC 3711) and the plain flows unprotect what it sends before the DTLS protect.
-    /// `None` on a plain peer, where the datagram is relayed as it is.
-    plain_leg: Option<SharedPlainLeg>,
+    /// The other side's own leg, when that side is keyed rather than plaintext. An SDES leg (a DTLS
+    /// caller toward an SDES callee, `PipelineKind::DtlsOffererTranscrypt`) is set on the three flows
+    /// that face it: the secure flow re-keys what it decrypts for it (DTLS unprotect, then SDES
+    /// protect, RFC 3711) and the plain flows unprotect what it sends before the DTLS protect. A DTLS
+    /// leg is the other association of a call whose both legs are DTLS (`PipelineKind::DtlsBoth`,
+    /// `both.rs`), set on each secure flow. `None` on a plain peer, where the datagram is relayed as
+    /// it is.
+    plain_leg: Option<PeerLeg>,
     /// Lawful-interception content tap for this endpoint's ingress (ETSI TS 103 221-2 X3).
     ///
     /// Only the two *relaying* directions consult it. A [`Direction::Pipeline`] flow hands its
@@ -193,6 +197,13 @@ struct Flow {
     /// The payload types the receiver of what this flow relays expects, where they differ from the
     /// sender's (RFC 3264 §8.3.2). The taps and interception on the flow see the sender's numbering.
     payload_type_map: RetagTable,
+}
+
+impl Flow {
+    /// This flow re-keys for a second DTLS association (`PipelineKind::DtlsBoth`, `both.rs`).
+    fn bridges_dtls(&self) -> bool {
+        self.plain_leg.as_ref().is_some_and(PeerLeg::is_dtls)
+    }
 }
 
 /// The two SSRCs a bundled video stream is told apart by in RTCP: the DTLS peer's own video sender
@@ -546,7 +557,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         rtcp: PlainRtcp,
         secure_endpoint: EndpointId,
         destination: SecureDestination,
-        (secure, plain_leg): (SharedSecureLeg, Option<SharedPlainLeg>),
+        (secure, plain_leg): (SharedSecureLeg, Option<PeerLeg>),
     ) -> Flow {
         Flow {
             direction: Direction::Encrypt,
@@ -576,7 +587,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         &self,
         plan: &DtlsCallPlan,
         previous: Option<EndpointId>,
-        legs: (SharedSecureLeg, Option<SharedPlainLeg>),
+        legs: (SharedSecureLeg, Option<PeerLeg>),
     ) {
         let current = plan.plain_rtcp.map(|rtcp| rtcp.endpoint);
         if let Some(previous) = previous.filter(|previous| Some(*previous) != current) {
@@ -641,8 +652,9 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         if let Some(mut flow) = self.flows.get_mut(&plan.secure_endpoint) {
             flow.accepted_source = plan.secure_source;
             flow.out_dst = flow.out_dst.map(|_| plan.plain_dst);
-            // Only a relaying leg carries plain RTCP; a pipeline leg's actor relays its own.
-            if matches!(flow.direction, Direction::Decrypt { .. }) {
+            // Only a relaying leg toward a plain peer carries plain RTCP; a pipeline leg's actor relays
+            // its own, and the peer of a second DTLS association multiplexes (RFC 5764 §4.1).
+            if matches!(flow.direction, Direction::Decrypt { .. }) && !flow.bridges_dtls() {
                 let previous = flow.rtcp_out.map(|(endpoint, _)| endpoint);
                 flow.rtcp_out = plan.plain_rtcp.map(|rtcp| (rtcp.endpoint, rtcp.dst));
                 relayed_rtcp = Some((previous, (flow.secure.clone(), flow.plain_leg.clone())));
@@ -794,7 +806,8 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         let carried_leg = self
             .flows
             .get(&plan.secure_endpoint)
-            .and_then(|previous| previous.plain_leg.clone());
+            .and_then(|previous| previous.plain_leg.as_ref().and_then(PeerLeg::sdes))
+            .map(PeerLeg::Sdes);
         // The stream toward that SDES peer is the call's too: the new association's flow numbers what
         // the DTLS peer sends after the last packet the SDES leg sent, or the index it reuses is
         // refused (RFC 3711 §3.3.1).
@@ -903,19 +916,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         // the same endpoint must start from the pair the displaced one was using (RFC 8445 §9.3: a
         // new DTLS association does not restart ICE), or it would wait for a selection that never
         // comes again.
-        let carried = plan
-            .gate_on_ice
-            .then(|| {
-                self.destinations
-                    .get(&plan.secure_endpoint)
-                    .and_then(|destination| *destination.borrow())
-            })
-            .flatten();
-        let initial = if plan.gate_on_ice {
-            carried
-        } else {
-            Some(plan.secure_dst)
-        };
+        let initial = self.initial_destination(&plan);
         let destination: SecureDestination = Arc::new(tokio::sync::watch::Sender::new(initial));
         let (dtls_in, inbound) = flume::bounded(INBOUND_CAPACITY);
         let keyed = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -997,8 +998,9 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     /// leg's own secure endpoint, toward the address the audio already goes to. Calling it again
     /// replaces the route and keeps what the stream had learned.
     ///
-    /// Returns `false` when there is no association to carry it: none registered on that endpoint, or
-    /// one whose media belongs to a pipeline actor, which owns the crypto itself.
+    /// Returns `false` when there is no association to carry it: none registered on that endpoint, one
+    /// whose media belongs to a pipeline actor, which owns the crypto itself, or one bridged to a
+    /// second DTLS association, whose other side is no plain video endpoint.
     pub fn attach_video(&self, plan: &DtlsVideoPlan) -> bool {
         let Some(destination) = self
             .destinations
@@ -1010,7 +1012,8 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         let Some(mut secure_flow) = self.flows.get_mut(&plan.secure_endpoint) else {
             return false;
         };
-        if !matches!(secure_flow.direction, Direction::Decrypt { .. }) {
+        if !matches!(secure_flow.direction, Direction::Decrypt { .. }) || secure_flow.bridges_dtls()
+        {
             return false;
         }
         let ssrcs = secure_flow
@@ -1177,13 +1180,13 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     ///
     /// Call it after [`Self::register`] and before the endpoints are redirected: a datagram handled
     /// in between would be relayed without the transform. Returns `false`, changing nothing, when
-    /// `secure_endpoint` has no relaying association (none registered, or one whose media belongs to a
-    /// pipeline actor, which holds its own legs).
+    /// `secure_endpoint` has no relaying association toward a plain peer (none registered, one whose
+    /// media belongs to a pipeline actor, which holds its own legs, or one bridged to a second DTLS
+    /// association).
     pub fn set_plain_leg(&self, secure_endpoint: EndpointId, leg: SharedPlainLeg) -> bool {
-        let relays = self
-            .flows
-            .get(&secure_endpoint)
-            .is_some_and(|flow| matches!(flow.direction, Direction::Decrypt { .. }));
+        let relays = self.flows.get(&secure_endpoint).is_some_and(|flow| {
+            matches!(flow.direction, Direction::Decrypt { .. }) && !flow.bridges_dtls()
+        });
         if !relays {
             return false;
         }
@@ -1192,7 +1195,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 && matches!(flow.direction, Direction::Encrypt)
                 && flow.video.is_none();
             if faces_plain_peer || *flow.key() == secure_endpoint {
-                flow.plain_leg = Some(leg.clone());
+                flow.plain_leg = Some(PeerLeg::Sdes(leg.clone()));
             }
         }
         true
@@ -1204,7 +1207,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     pub fn plain_leg(&self, secure_endpoint: EndpointId) -> Option<SharedPlainLeg> {
         self.flows
             .get(&secure_endpoint)
-            .and_then(|flow| flow.plain_leg.clone())
+            .and_then(|flow| flow.plain_leg.as_ref().and_then(PeerLeg::sdes))
     }
 
     /// Take back the leg retained for a media-pipeline owner of `endpoint` (see
@@ -1354,8 +1357,9 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     /// owner is re-pointed at `target` and returns `None`; its key is wherever that owner left it
     /// (the retained copy [`Self::take_retained`] returns, or the call's own record).
     ///
-    /// Refused, with nothing changed, while the handshake has not keyed the leg, and for the plain
-    /// side of a bridge (an encrypting flow) — that leg is not the DTLS one.
+    /// Refused, with nothing changed, while the handshake has not keyed the leg, for the plain side
+    /// of a bridge (an encrypting flow) — that leg is not the DTLS one — and for a leg bridged to a
+    /// second DTLS association, whose other party would be left relaying toward a key that left.
     pub fn hand_to_conference(
         &self,
         endpoint: EndpointId,
@@ -1364,6 +1368,9 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         let Some(mut flow) = self.flows.get_mut(&endpoint) else {
             return Err("no DTLS flow on the endpoint");
         };
+        if flow.bridges_dtls() {
+            return Err("the DTLS leg is bridged to a second DTLS association");
+        }
         match &mut flow.direction {
             Direction::Pipeline {
                 target: current,

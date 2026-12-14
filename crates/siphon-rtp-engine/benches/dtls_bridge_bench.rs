@@ -27,6 +27,13 @@
 //!   `secure_rtp_to_plain` is what the second transform costs.
 //! - `transcrypt_plain_rtcp_port_to_secure` and `transcrypt_secure_rtcp_to_plain_port` — the same on
 //!   the plain peer's separate RTCP port (an SDES caller that does not multiplex RTCP).
+//! - `dtls_both_near_rtp_to_far`, `dtls_both_far_rtp_to_near` and `dtls_both_near_rtcp_to_far` — a
+//!   call whose both legs are DTLS-SRTP (`PipelineKind::DtlsBoth`): unprotected under the sender's
+//!   association, protected under the receiver's (RFC 3711 under two DTLS keyings). The delta against
+//!   `transcrypt_secure_rtp_to_plain` is what a second DTLS association costs over an SDES one, and
+//!   against `secure_rtp_to_plain` what the second transform costs.
+//! - `dtls_both_pre_key_drop` — SRTP from a keyed leg while the other association has not keyed. It
+//!   is dropped before any crypto, so it has to stay cheaper than a relayed packet.
 //! - `unkeyed_drop` — SRTP arriving before any handshake has keyed the leg. It has to stay cheaper
 //!   than a keyed packet: a peer that floods before the handshake must not cost more than one that
 //!   completes it.
@@ -635,10 +642,168 @@ fn dtls_bridge_transcrypt(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// Two WebRTC peers, each on its own DTLS association with the engine, keyed by real handshakes.
+fn dtls_bridge_both(criterion: &mut Criterion) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _guard = runtime.enter();
+
+    let datapath = UdpLoopbackDatapath::new();
+    let (near, far, lone, waiting) = runtime.block_on(async {
+        (
+            datapath.alloc_endpoint().await.expect("near"),
+            datapath.alloc_endpoint().await.expect("far"),
+            datapath.alloc_endpoint().await.expect("lone"),
+            datapath.alloc_endpoint().await.expect("waiting"),
+        )
+    });
+    for endpoint in [&near, &far, &lone, &waiting] {
+        datapath
+            .install_flow(endpoint.id, FlowAction::Redirect)
+            .expect("redirect");
+    }
+    let bind = |octet| async move {
+        Arc::new(
+            UdpSocket::bind((Ipv4Addr::new(127, 0, 0, octet), 0))
+                .await
+                .expect("bind"),
+        )
+    };
+    let (alice, bob, carol, dave) =
+        runtime.block_on(async { (bind(2).await, bind(3).await, bind(4).await, bind(5).await) });
+    let address = |socket: &Arc<UdpSocket>| socket.local_addr().expect("addr");
+    let (addr_alice, addr_bob, addr_carol) = (address(&alice), address(&bob), address(&carol));
+    let engine_cert = DtlsCertificate::generate().expect("engine cert");
+    let certs: Vec<DtlsCertificate> = (0..4)
+        .map(|_| DtlsCertificate::generate().expect("peer cert"))
+        .collect();
+    let plan = |own: &siphon_rtp_datapath::Endpoint,
+                own_addr: SocketAddr,
+                cert: &DtlsCertificate,
+                other: &siphon_rtp_datapath::Endpoint,
+                other_addr: SocketAddr| DtlsCallPlan {
+        tls_ids: siphon_rtp_engine::dtls_bridge::SessionTlsIds::default(),
+        plain_endpoint: other.id,
+        plain_source: SourceFilter::Exact(other_addr.ip()),
+        plain_dst: other_addr,
+        secure_endpoint: own.id,
+        secure_source: SourceFilter::Exact(own_addr.ip()),
+        secure_dst: own_addr,
+        secure_local: own.local_addr,
+        certificate: engine_cert.clone(),
+        role: DtlsRole::Server,
+        peer_fingerprint: cert.fingerprint(),
+        gate_on_ice: false,
+        ice_validated: None,
+        plain_rtcp: None,
+    };
+    let addr_dave = address(&dave);
+    let bridge = Arc::new(DtlsBridge::new(datapath.clone()));
+    bridge.register_both(
+        plan(&near, addr_alice, &certs[0], &far, addr_bob),
+        plan(&far, addr_bob, &certs[1], &near, addr_alice),
+    );
+    // A second call where only Carol's leg keys: Dave never answers his handshake.
+    bridge.register_both(
+        plan(&lone, addr_carol, &certs[2], &waiting, addr_dave),
+        plan(&waiting, addr_dave, &certs[3], &lone, addr_carol),
+    );
+    let (mut alice_leg, mut bob_leg, mut carol_leg) = runtime.block_on(async {
+        let rx = datapath.rx();
+        let dispatch = bridge.clone();
+        let dispatcher = tokio::spawn(async move {
+            while let Ok(packet) = rx.recv_async().await {
+                dispatch.handle(packet).await;
+            }
+        });
+        let fingerprint = engine_cert.fingerprint();
+        let legs = tokio::join!(
+            peer_handshake(alice.clone(), near.local_addr, &certs[0], &fingerprint),
+            peer_handshake(bob.clone(), far.local_addr, &certs[1], &fingerprint),
+            peer_handshake(carol.clone(), lone.local_addr, &certs[2], &fingerprint),
+        );
+        for endpoint in [near.id, far.id, lone.id] {
+            bridge.wait_for_key(endpoint, Duration::from_secs(5)).await;
+        }
+        dispatcher.abort();
+        legs
+    });
+
+    let mut group = criterion.benchmark_group("dtls_bridge_handle");
+    let mut sequence = 1_000u16;
+    group.bench_function("dtls_both_near_rtp_to_far", |bencher| {
+        bencher.iter_batched(
+            || {
+                sequence = sequence.wrapping_add(1);
+                let mut sealed = Vec::new();
+                alice_leg
+                    .protect(&rtp_packet(sequence, 0x0A0A_0A0A), &mut sealed)
+                    .expect("alice protect");
+                Bytes::from(sealed)
+            },
+            |sealed| {
+                runtime.block_on(bridge.handle(black_box(packet(near.id, addr_alice, sealed))))
+            },
+            BatchSize::SmallInput,
+        )
+    });
+    let mut sequence = 1_000u16;
+    group.bench_function("dtls_both_far_rtp_to_near", |bencher| {
+        bencher.iter_batched(
+            || {
+                sequence = sequence.wrapping_add(1);
+                let mut sealed = Vec::new();
+                bob_leg
+                    .protect(&rtp_packet(sequence, 0x0B0B_0B0B), &mut sealed)
+                    .expect("bob protect");
+                Bytes::from(sealed)
+            },
+            |sealed| runtime.block_on(bridge.handle(black_box(packet(far.id, addr_bob, sealed)))),
+            BatchSize::SmallInput,
+        )
+    });
+    group.bench_function("dtls_both_near_rtcp_to_far", |bencher| {
+        bencher.iter_batched(
+            || {
+                let mut sealed = Vec::new();
+                alice_leg
+                    .protect(&rtcp_receiver_report(0x0A0A_0A0A), &mut sealed)
+                    .expect("alice protect rtcp");
+                Bytes::from(sealed)
+            },
+            |sealed| {
+                runtime.block_on(bridge.handle(black_box(packet(near.id, addr_alice, sealed))))
+            },
+            BatchSize::SmallInput,
+        )
+    });
+    let mut sequence = 1_000u16;
+    group.bench_function("dtls_both_pre_key_drop", |bencher| {
+        bencher.iter_batched(
+            || {
+                sequence = sequence.wrapping_add(1);
+                let mut sealed = Vec::new();
+                carol_leg
+                    .protect(&rtp_packet(sequence, 0x0C0C_0C0C), &mut sealed)
+                    .expect("carol protect");
+                Bytes::from(sealed)
+            },
+            |sealed| {
+                runtime.block_on(bridge.handle(black_box(packet(lone.id, addr_carol, sealed))))
+            },
+            BatchSize::SmallInput,
+        )
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     dtls_bridge_handle,
     dtls_bridge_transcrypt,
+    dtls_bridge_both,
     egress_track
 );
 criterion_main!(benches);

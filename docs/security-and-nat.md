@@ -1214,6 +1214,33 @@ is the same shape SDES secure-transcode (`SrtpMedia`) already had; DTLS now join
     also retires the endpoint from the bridge, beside the follower it already stopped. Proven by
     `a_conference_leave_retires_the_seats_dtls_bridge` and
     `reaping_an_idle_conference_seat_retires_its_dtls_bridge`.
+- **Two DTLS associations under one call, relayed without decoding (`DtlsBridge::register_both`).**
+  A WebRTC caller and a WebRTC callee each get an association of their own with the engine: its own
+  handshake, its own peer fingerprint verified per RFC 5763 §5, its own setup role (RFC 8842), and its
+  own ICE gate and destination. Neither party ever sees the other's certificate or keys. It is the
+  DTLS twin of the SDES transcrypt: both endpoints are relaying secure flows, and each flow's
+  other-side slot is the leg the *other* association's driver fills. Per datagram, after the source
+  gate (Layer 2, re-enforced because `Redirect` bypasses the datapath's), the RFC 7983 demux hands a
+  DTLS record to the endpoint's **own** session, and SRTP/SRTCP is unprotected under the sender's
+  association and protected under the receiver's (RFC 3711 on both); the payload is never decoded.
+  - **Nothing crosses until both legs are keyed** (RFC 5764 §4.2: no SRTP keys before the handshake).
+    A datagram toward a leg that has not keyed is dropped as *pre-key*, counted in `packets_dropped`
+    and never logged as a stranger, and it is dropped **before** its own association opens it, so a
+    packet that could not be relayed never advances that leg's replay window (RFC 3711 §3.3.2).
+    Proven by `nothing_crosses_while_one_association_is_unkeyed` (tests/dtls_bridge_both.rs), which
+    replays the held-back datagrams once the other leg keys and sees them cross.
+  - **Renegotiation keeps what is unchanged.** Registering the call again keeps a leg whose peer
+    fingerprint and engine role are unchanged (RFC 8842 §3.1, §5.5: the peer starts no new handshake),
+    and only its gate and destination follow; a leg whose identity changed starts a new handshake and
+    the other leg relays toward it once it keys. Taps, interception and payload-type maps belong to
+    the call and stay on the rebuilt flows.
+  - **Taps sit at the plaintext point between the two transforms**, after the gate, after the leg is
+    keyed and after the sender's association authenticated the packet, as on the transcrypt: X3
+    (`set_x3_tap`) and a tee or decoded recording (`add_plain_tap`) never see ciphertext of either
+    association, and a forged or replayed packet never reaches them.
+  - **What only a plain peer can take is refused by name** on such a leg: an SDES plain leg, bundled
+    video, a conference seat handover and a hold in the decoding actor. Each would leave the other
+    association relaying toward a key that left.
 
 ### Layer 5d-ii — Holding a crypto-bridged call in the decoding actor, and releasing it
 
