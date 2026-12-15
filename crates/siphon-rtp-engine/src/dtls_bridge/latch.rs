@@ -1,0 +1,525 @@
+//! The symmetric reply latch of a both-DTLS leg (`PipelineKind::DtlsBoth`, `both.rs`): the same
+//! SSRC-consistent [`SymmetricLatch`] the SDES bridge runs (docs/security-and-nat.md §4 layer 3),
+//! decided after the leg's own association authenticated the datagram (RFC 3711 §3.3).
+//!
+//! The source gate checks an address, and on a `symmetric` leg nothing at all, so without the latch a
+//! second transport sending a stream under a new SSRC that authenticates would be relayed beside the
+//! party's own, and a NAT rebind of the party's stream would be heard while the reply stayed on the
+//! old port. The latch adopts the first authenticated RTP source, follows a rebind of that stream (a
+//! new source keeping its SSRC, RFC 3550 §8, RFC 4961), and drops anything else. Every leg not
+//! managed by ICE carries one, as on the SDES bridge; an ICE leg moves only on an authenticated
+//! check (§4 layer 4, RFC 8445 §7.3).
+//!
+//! A latch belongs to one registration. Its moves are published into the destination watch it was
+//! bound to, under its own lock, and the next registration retires it under the same lock before it
+//! re-points the leg: a handler still holding a replaced flow can admit, but never steer the
+//! destination the new registration set, even when a kept association reuses the watch.
+
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use siphon_rtp_datapath::{signalled_peer_moved, Datapath, EndpointId};
+
+use crate::reply_latch::{ReplyLatch, SymmetricLatch};
+
+use super::{DtlsBridge, DtlsCallPlan, SecureDestination};
+
+/// One registration's latch on a both-DTLS leg, and the address that registration signalled.
+pub(super) struct IngressLatch {
+    state: Mutex<LatchState>,
+    signalled: SocketAddr,
+    /// Where this registration's reply goes: the leg's destination watch, which the other leg's flow
+    /// and this leg's association read. Bound once the leg's runtime exists.
+    destination: OnceLock<SecureDestination>,
+}
+
+#[derive(Default)]
+struct LatchState {
+    latch: SymmetricLatch,
+    /// The source the latch last steered the reply to.
+    adopted: Option<SocketAddr>,
+    /// A later registration replaced this one: it publishes nothing more.
+    retired: bool,
+}
+
+/// What a registration takes over from the latch of the one it replaces.
+#[derive(Clone)]
+struct Handover {
+    signalled: SocketAddr,
+    adopted: Option<SocketAddr>,
+    /// The transport a move barred, while nothing has latched since.
+    superseded: Option<SocketAddr>,
+    /// The stream the latch learned (its source and SSRC, RFC 3550 §8), once it learned one.
+    stream: Option<SymmetricLatch>,
+}
+
+/// What the latch made of one authenticated datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Admission {
+    /// A new source that cannot prove it is the latched stream: dropped.
+    Refused,
+    /// Accepted, and the reply stays where it was.
+    Unchanged,
+    /// Accepted, and the reply now goes to this source.
+    Moved(SocketAddr),
+}
+
+impl IngressLatch {
+    fn new(latch: SymmetricLatch, signalled: SocketAddr, adopted: Option<SocketAddr>) -> Self {
+        Self {
+            state: Mutex::new(LatchState {
+                latch,
+                adopted,
+                retired: false,
+            }),
+            signalled,
+            destination: OnceLock::new(),
+        }
+    }
+
+    /// Publish this latch's moves into `destination` from now on.
+    pub(super) fn bind(&self, destination: SecureDestination) {
+        let _ = self.destination.set(destination);
+    }
+
+    /// Admit one datagram from `source` that already authenticated under the leg's association;
+    /// `ssrc` is its [`rtp_media_ssrc`](siphon_rtp_datapath::rtp_media_ssrc). A move is published
+    /// before the lock is released, unless a later registration retired the latch, which then
+    /// reports none. A poisoned lock refuses, as a latch that can no longer decide must not admit.
+    pub(super) fn admit(&self, source: SocketAddr, ssrc: Option<u32>) -> Admission {
+        let Ok(mut state) = self.state.lock() else {
+            tracing::error!(
+                "DTLS bridge latch mutex poisoned; dropping the datagram rather than admitting it \
+                 past a latch that can no longer decide"
+            );
+            return Admission::Refused;
+        };
+        match state.latch.admit(source, ssrc) {
+            ReplyLatch::Reject => Admission::Refused,
+            ReplyLatch::Accept(Some(adopted))
+                if state.adopted != Some(adopted) && !state.retired =>
+            {
+                state.adopted = Some(adopted);
+                if let Some(destination) = self.destination.get() {
+                    destination.send_replace(Some(adopted));
+                }
+                Admission::Moved(adopted)
+            }
+            ReplyLatch::Accept(_) => Admission::Unchanged,
+        }
+    }
+
+    /// The leg's association was replaced by a new handshake: drop what was carried from the one
+    /// before, the bar on a superseded transport, the stream the replaced latch learned and the
+    /// source it adopted. The new association starts at the signalled address, where its handshake
+    /// is answered, until its own stream latches.
+    ///
+    /// Both hold only while the association, and so its keys, is kept: the bar keeps out the old
+    /// transport's stragglers, which can still authenticate, and the stream keeps out a second one.
+    /// A new association has new keys (RFC 5764 §4.2), so the old stream no longer authenticates
+    /// (RFC 3711 §3.3), and a datagram that does comes from the party that just handshook, from
+    /// whatever transport and under whatever SSRC it now sends. Kept, the bar would shut that party
+    /// out of its own old port for good, and the stream out of a restarted SSRC.
+    pub(super) fn forget_association(&self) {
+        match self.state.lock() {
+            Ok(mut state) => {
+                state.latch = SymmetricLatch::default();
+                state.adopted = None;
+            }
+            Err(_) => tracing::error!(
+                "DTLS bridge latch mutex poisoned; it refuses every datagram until re-registered"
+            ),
+        }
+    }
+
+    /// The source the latch steers the reply to, once one was adopted.
+    pub(super) fn adopted(&self) -> Option<SocketAddr> {
+        self.state.lock().ok()?.adopted
+    }
+
+    /// Stop publishing, and hand over what the next registration carries on from. Under the lock
+    /// [`Self::admit`] publishes under, so no move of this latch lands after it.
+    fn retire(&self) -> Handover {
+        let mut handover = Handover {
+            signalled: self.signalled,
+            adopted: None,
+            superseded: None,
+            stream: None,
+        };
+        match self.state.lock() {
+            Ok(mut state) => {
+                state.retired = true;
+                handover.adopted = state.adopted;
+                handover.superseded = state.latch.superseded();
+                handover.stream = state.latch.ssrc().map(|_| state.latch.clone());
+            }
+            Err(_) => tracing::error!(
+                "DTLS bridge latch mutex poisoned; the replacing registration starts afresh"
+            ),
+        }
+        handover
+    }
+}
+
+/// The latch a registration of `plan` installs, and the adopted source its reply keeps, from
+/// `previous`, the latch of the registration it replaces, which this retires.
+///
+/// A fresh latch per registration, as the SDES bridge builds one: a renegotiation re-points the leg.
+/// What the previous one adopted keeps the reply while the gate still accepts it and the peer was
+/// not moved. A re-answer that moves the peer drops it, and the fresh latch refuses exactly that
+/// transport until it latches again: the replaced socket can keep sending its old stream, which the
+/// gate would let take the empty latch. The bar is carried across further registrations until a
+/// source latches, so a repeated answer cannot lift it (docs/security-and-nat.md §4 layer 3,
+/// "superseded"). Where the reply is kept, so is the stream the replaced latch learned (its source
+/// and SSRC): a fresh latch that kept only the address would adopt whoever sends first after the
+/// registration (RFC 3550 §8). Bar, stream and kept reply hold only while the association is kept:
+/// when the leg starts a new one the caller drops them ([`IngressLatch::forget_association`]) and
+/// does not apply the returned reply, so the new handshake is answered at the signalled address.
+pub(super) fn latch_for(
+    plan: &DtlsCallPlan,
+    previous: Option<&IngressLatch>,
+) -> (Option<Arc<IngressLatch>>, Option<SocketAddr>) {
+    // Retired whatever this registration becomes, before the caller re-points the leg.
+    let handover = previous.map(IngressLatch::retire);
+    if plan.gate_on_ice {
+        return (None, None);
+    }
+    let bar = |transport: SocketAddr| {
+        if transport == plan.secure_dst {
+            SymmetricLatch::default()
+        } else {
+            SymmetricLatch::superseding(transport)
+        }
+    };
+    let (latch, kept) = match handover {
+        Some(Handover {
+            signalled,
+            adopted: Some(adopted),
+            ..
+        }) if signalled_peer_moved(Some(signalled), Some(plan.secure_dst)) => (bar(adopted), None),
+        Some(Handover {
+            adopted: None,
+            superseded: Some(superseded),
+            ..
+        }) => (bar(superseded), None),
+        Some(Handover {
+            adopted: Some(adopted),
+            stream,
+            ..
+        }) if plan.secure_source.accepts(adopted.ip()) => {
+            (stream.unwrap_or_default(), Some(adopted))
+        }
+        _ => (SymmetricLatch::default(), None),
+    };
+    (
+        Some(Arc::new(IngressLatch::new(latch, plan.secure_dst, kept))),
+        kept,
+    )
+}
+
+impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
+    /// Where `endpoint`'s both-DTLS peer is sending from, once its symmetric latch adopted a source.
+    /// `None` before then, and on a leg that carries no latch.
+    pub fn latched_source(&self, endpoint: EndpointId) -> Option<SocketAddr> {
+        self.flows.get(&endpoint)?.latch.as_ref()?.adopted()
+    }
+
+    /// Admit one authenticated datagram to `latch`, the latch of the flow the handler read for
+    /// `endpoint`; a move it reports was already published into that latch's own destination.
+    pub(super) fn admit_to_latch(
+        &self,
+        endpoint: EndpointId,
+        latch: &IngressLatch,
+        source: SocketAddr,
+        ssrc: Option<u32>,
+    ) -> Admission {
+        let admission = latch.admit(source, ssrc);
+        if let Admission::Moved(adopted) = admission {
+            tracing::info!(
+                target: "siphon_rtp::media",
+                ?endpoint,
+                %adopted,
+                "DTLS bridge latched its reply to the observed media source"
+            );
+        }
+        admission
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use siphon_rtp_datapath::SourceFilter;
+
+    fn address(text: &str) -> SocketAddr {
+        text.parse().expect("address")
+    }
+
+    #[test]
+    fn the_latch_reports_a_move_only_when_the_reply_changes() {
+        let first = address("127.0.0.2:5000");
+        let rebound = address("127.0.0.2:5002");
+        let other = address("127.0.0.4:5000");
+        let latch = IngressLatch::new(SymmetricLatch::default(), first, None);
+        assert_eq!(
+            latch.admit(first, None),
+            Admission::Unchanged,
+            "RTCP aims nothing"
+        );
+        assert_eq!(latch.adopted(), None);
+        assert_eq!(latch.admit(first, Some(1)), Admission::Moved(first));
+        assert_eq!(latch.admit(first, Some(1)), Admission::Unchanged);
+        assert_eq!(
+            latch.admit(other, Some(2)),
+            Admission::Refused,
+            "a second stream"
+        );
+        assert_eq!(
+            latch.admit(rebound, Some(1)),
+            Admission::Moved(rebound),
+            "a rebind"
+        );
+        assert_eq!(latch.adopted(), Some(rebound));
+    }
+
+    fn plan(source: SourceFilter, gate_on_ice: bool, dst: &str) -> DtlsCallPlan {
+        use siphon_rtp_dtls::{DtlsCertificate, DtlsRole};
+        let certificate = DtlsCertificate::generate().expect("cert");
+        DtlsCallPlan {
+            tls_ids: super::super::SessionTlsIds::default(),
+            plain_endpoint: EndpointId(2),
+            plain_source: SourceFilter::Any,
+            plain_dst: address("192.0.2.9:4000"),
+            secure_endpoint: EndpointId(1),
+            secure_source: source,
+            secure_dst: address(dst),
+            secure_local: address("127.0.0.1:30000"),
+            peer_fingerprint: certificate.fingerprint(),
+            certificate,
+            role: DtlsRole::Server,
+            gate_on_ice,
+            ice_validated: None,
+            plain_rtcp: None,
+        }
+    }
+
+    #[test]
+    fn every_leg_not_managed_by_ice_carries_a_latch() {
+        // An exact gate checks the address, not the port: a second stream from another port of the
+        // party's address, or a NAT rebind to one, is the latch's to decide (RFC 3550 §8, RFC 4961).
+        let signalled = "192.0.2.1:4000";
+        let exact = SourceFilter::Exact(address(signalled).ip());
+        let (latch, kept) = latch_for(&plan(exact, false, signalled), None);
+        let latch = latch.expect("an exactly gated leg latches");
+        assert_eq!(kept, None);
+        assert_eq!(
+            latch.admit(address(signalled), Some(1)),
+            Admission::Moved(address(signalled))
+        );
+        assert_eq!(
+            latch.admit(address("192.0.2.1:4002"), Some(2)),
+            Admission::Refused,
+            "a second stream from another port of the same address"
+        );
+        assert!(latch_for(&plan(SourceFilter::Any, true, signalled), None)
+            .0
+            .is_none());
+        assert!(latch_for(&plan(exact, true, signalled), None).0.is_none());
+        let (latch, kept) = latch_for(&plan(SourceFilter::Any, false, signalled), None);
+        assert!(latch.is_some());
+        assert_eq!(kept, None);
+    }
+
+    #[test]
+    fn a_repeated_registration_before_the_moved_peer_sends_keeps_the_superseded_bar() {
+        let old = address("198.51.100.7:31000");
+        let (first, _) = latch_for(&plan(SourceFilter::Any, false, "192.0.2.1:4000"), None);
+        let first = first.expect("latch");
+        assert_eq!(first.admit(old, Some(7)), Admission::Moved(old));
+        // A re-answer moves the peer: the fresh latch bars the old transport.
+        let moved = plan(SourceFilter::Any, false, "192.0.2.2:4000");
+        let (barred, _) = latch_for(&moved, Some(&first));
+        let barred = barred.expect("latch");
+        // The same answer again, before the new transport has sent anything.
+        let (again, kept) = latch_for(&moved, Some(&barred));
+        assert_eq!(kept, None);
+        let again = again.expect("latch");
+        assert_eq!(
+            again.admit(old, Some(7)),
+            Admission::Refused,
+            "the old transport's stream still cannot take the latch"
+        );
+        // Moved once more, still before anything latched: the bar stays.
+        let (onward, _) = latch_for(
+            &plan(SourceFilter::Any, false, "192.0.2.3:4000"),
+            Some(&again),
+        );
+        let onward = onward.expect("latch");
+        assert_eq!(onward.admit(old, Some(7)), Admission::Refused);
+        let new = address("192.0.2.3:4000");
+        assert_eq!(onward.admit(new, Some(8)), Admission::Moved(new));
+        // Lifted by the first latch, as `SymmetricLatch` lifts it.
+        let (after, _) = latch_for(
+            &plan(SourceFilter::Any, false, "192.0.2.3:4000"),
+            Some(&onward),
+        );
+        assert_eq!(after.expect("latch").adopted(), Some(new));
+    }
+
+    #[test]
+    fn a_new_association_lifts_the_bar_and_a_kept_one_does_not() {
+        let old = address("198.51.100.7:31000");
+        let (first, _) = latch_for(&plan(SourceFilter::Any, false, "192.0.2.1:4000"), None);
+        let first = first.expect("latch");
+        assert_eq!(first.admit(old, Some(7)), Admission::Moved(old));
+        let moved = plan(SourceFilter::Any, false, "192.0.2.2:4000");
+        let (kept, _) = latch_for(&moved, Some(&first));
+        let kept = kept.expect("latch");
+        let (rekeyed, _) = latch_for(&moved, Some(&kept));
+        let rekeyed = rekeyed.expect("latch");
+        assert_eq!(kept.admit(old, Some(7)), Admission::Refused, "kept: barred");
+        rekeyed.forget_association();
+        assert_eq!(
+            rekeyed.admit(old, Some(9)),
+            Admission::Moved(old),
+            "a new association's stream is heard from the old transport"
+        );
+    }
+
+    #[test]
+    fn a_kept_reply_keeps_the_stream_it_was_learned_from() {
+        let signalled = "192.0.2.1:4000";
+        let behind_nat = address("198.51.100.7:31000");
+        let stranger = address("198.51.100.8:31000");
+        let (first, _) = latch_for(&plan(SourceFilter::Any, false, signalled), None);
+        let first = first.expect("latch");
+        assert_eq!(
+            first.admit(behind_nat, Some(7)),
+            Admission::Moved(behind_nat)
+        );
+        let (again, kept) = latch_for(&plan(SourceFilter::Any, false, signalled), Some(&first));
+        let again = again.expect("latch");
+        assert_eq!(kept, Some(behind_nat));
+        assert_eq!(
+            again.admit(stranger, Some(9)),
+            Admission::Refused,
+            "a repeated registration does not hand the latched leg to whoever sends first"
+        );
+        let rebound = address("198.51.100.7:31002");
+        assert_eq!(
+            again.admit(rebound, Some(7)),
+            Admission::Moved(rebound),
+            "its own stream still rebinds"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_handler_of_a_replaced_registration_cannot_steer_the_new_one() {
+        // A handler read the flow (and its latch) before control re-registered the endpoint, and
+        // admits a rebind under the old registration afterwards. The new registration's destination,
+        // which the other leg's flow and this leg's association both read, must not move.
+        use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
+        use siphon_rtp_dtls::{DtlsCertificate, DtlsRole};
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("near");
+        let far = datapath.alloc_endpoint().await.expect("far");
+        let engine = DtlsCertificate::generate().expect("cert");
+        let near_fingerprint = DtlsCertificate::generate().expect("cert").fingerprint();
+        let far_fingerprint = DtlsCertificate::generate().expect("cert").fingerprint();
+        let leg = |own: &siphon_rtp_datapath::Endpoint,
+                   other: &siphon_rtp_datapath::Endpoint,
+                   fingerprint: &siphon_rtp_dtls::Fingerprint,
+                   dst: &str| DtlsCallPlan {
+            tls_ids: super::super::SessionTlsIds::default(),
+            plain_endpoint: other.id,
+            plain_source: SourceFilter::Any,
+            plain_dst: address("192.0.2.9:4000"),
+            secure_endpoint: own.id,
+            secure_source: SourceFilter::Any,
+            secure_dst: address(dst),
+            secure_local: own.local_addr,
+            certificate: engine.clone(),
+            role: DtlsRole::Server,
+            peer_fingerprint: siphon_rtp_dtls::Fingerprint::new(
+                fingerprint.hash_function.clone(),
+                fingerprint.bytes.clone(),
+            ),
+            gate_on_ice: false,
+            ice_validated: None,
+            plain_rtcp: None,
+        };
+        let bridge = DtlsBridge::new(datapath.clone());
+        bridge.register_both(
+            leg(&near, &far, &near_fingerprint, "192.0.2.1:4000"),
+            leg(&far, &near, &far_fingerprint, "192.0.2.2:4000"),
+        );
+        let stale = bridge
+            .flows
+            .get(&near.id)
+            .and_then(|flow| flow.latch.clone())
+            .expect("the near leg latches");
+        // Control moves the near party; both associations are kept, so the destination watch is the
+        // same one.
+        let kept = bridge.register_both(
+            leg(&near, &far, &near_fingerprint, "192.0.2.3:4000"),
+            leg(&far, &near, &far_fingerprint, "192.0.2.2:4000"),
+        );
+        assert_eq!(kept.len(), 2);
+        let destination = || {
+            bridge
+                .flows
+                .get(&far.id)
+                .and_then(|flow| flow.secure_dst.as_ref().and_then(|dst| *dst.borrow()))
+        };
+        assert_eq!(destination(), Some(address("192.0.2.3:4000")));
+        // The stale handler admits a rebind under the replaced registration.
+        let rebound = address("198.51.100.7:31000");
+        let _ = bridge.admit_to_latch(near.id, &stale, rebound, Some(7));
+        assert_eq!(
+            destination(),
+            Some(address("192.0.2.3:4000")),
+            "the other leg still sends where the new registration points"
+        );
+        assert_eq!(bridge.latched_source(near.id), None);
+        bridge.deregister([near.id, far.id]);
+    }
+
+    #[test]
+    fn a_re_registration_keeps_the_reply_unless_the_peer_moved_and_then_refuses_its_old_transport()
+    {
+        let signalled = "192.0.2.1:4000";
+        let behind_nat = address("198.51.100.7:31000");
+        let (first, _) = latch_for(&plan(SourceFilter::Any, false, signalled), None);
+        let first = first.expect("latch");
+        assert_eq!(
+            first.admit(behind_nat, Some(7)),
+            Admission::Moved(behind_nat)
+        );
+
+        // The same answer again: a fresh latch, but the reply stays where the last one steered it.
+        let (again, kept) = latch_for(&plan(SourceFilter::Any, false, signalled), Some(&first));
+        assert_eq!(kept, Some(behind_nat));
+        let again = again.expect("latch");
+        assert_eq!(again.adopted(), Some(behind_nat));
+        assert_eq!(again.admit(behind_nat, Some(7)), Admission::Unchanged);
+
+        // A gate that no longer accepts the adopted source drops it.
+        let subnet = SourceFilter::Subnet(address(signalled).ip(), 24);
+        assert_eq!(
+            latch_for(&plan(subnet, false, signalled), Some(&first)).1,
+            None
+        );
+
+        // A re-answer that moves the peer: nothing kept, and the old transport cannot take the latch.
+        let moved = "192.0.2.2:4000";
+        let (fresh, kept) = latch_for(&plan(SourceFilter::Any, false, moved), Some(&first));
+        assert_eq!(kept, None);
+        let fresh = fresh.expect("latch");
+        assert_eq!(fresh.adopted(), None);
+        assert_eq!(fresh.admit(behind_nat, Some(7)), Admission::Refused);
+        assert_eq!(
+            fresh.admit(address(moved), Some(8)),
+            Admission::Moved(address(moved))
+        );
+    }
+}

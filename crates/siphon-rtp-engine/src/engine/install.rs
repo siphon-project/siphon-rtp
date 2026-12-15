@@ -23,7 +23,7 @@ use crate::text_pipeline::{TextCall, TextDirectionConfig};
 use super::answer::{ingress_rule, with_ptime_override};
 use super::negotiate::{
     apply_received_from, bridge_source_filter, build_transcode_pair, filter_component,
-    ice_tie_breaker, peer_ice_credentials, secure_rtcp_relays, RtcpKeying, TranscodePair,
+    ice_tie_breaker, peer_ice_credentials, RtcpKeying, TranscodePair,
 };
 use super::{boxed_error_result, Engine, Leg, PipelineKind};
 
@@ -180,26 +180,6 @@ impl AnswerWiring<'_> {
             None => call,
         }
     }
-
-    /// The secure RTCP relays of the companion RTCP endpoints, each gated to its peer's effective
-    /// source: A's toward B's signalled RTCP address, B's toward `a_rtcp`.
-    fn rtcp_relays(
-        &self,
-        near_rtcp: EndpointId,
-        far_rtcp: EndpointId,
-        a_rtcp: SocketAddr,
-        keying: &RtcpKeying,
-    ) -> Vec<RtcpRelay> {
-        secure_rtcp_relays(
-            near_rtcp,
-            bridge_source_filter(self.profile, self.near_gate_rtcp.unwrap_or(a_rtcp)),
-            self.info.remote_rtcp,
-            far_rtcp,
-            bridge_source_filter(self.profile, self.far_gate_rtcp),
-            a_rtcp,
-            keying,
-        )
-    }
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
@@ -334,6 +314,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 self.install_dtls_offerer_media(wiring, owner_events)?;
             }
             PipelineKind::DtlsBothMedia => self.install_dtls_both_media(wiring, owner_events)?,
+            PipelineKind::DtlsBoth => self.install_dtls_both_bridge(wiring)?,
             PipelineKind::SrtpMedia => {
                 self.install_srtp_media(wiring, far_local_crypto, owner_events)?;
             }

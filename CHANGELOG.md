@@ -7,6 +7,23 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **A crypto bridge between two DTLS associations.** A call with DTLS on both legs that needs no
+  decoded audio is relayed on the bridge instead of the decoding path 1.5.0 used for every such call
+  (which still carries a codec mismatch, `record_call`, noise suppression, echo cancellation, beep
+  detection and `ws_tee`): each datagram is unprotected under the sender's
+  association and protected under the receiver's (RFC 3711), the payload never decoded, so any codec
+  crosses. Nothing crosses until both handshakes are done, and what arrives before is dropped
+  before its own association opens it. X3, a tee and a recording tap the plaintext between the two
+  transforms; a `sendonly` re-offer, an ICE restart and a new certificate on one leg keep the other
+  association. A re-answer that would move the call between the bridge and the decoding path is
+  refused (`secure-dtls-both-renegotiation-unsupported`), and split, seat and video are refused as
+  on the decoding path.
+  A leg without ICE latches its reply to the first authenticated source and drops a second stream
+  from another transport (another port of the same address included), as the SDES bridge does; a
+  party moved by a re-answer cannot re-latch from its old transport while it keeps its association.
+
 ### Changed
 
 - **Quieter default log for browser DTLS handshakes.** A DTLS-1.3-capable browser offers TLS 1.3

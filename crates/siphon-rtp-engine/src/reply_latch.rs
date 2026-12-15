@@ -67,6 +67,12 @@ impl SymmetricLatch {
         }
     }
 
+    /// The transport a renegotiation barred, while nothing has latched since: a registration that
+    /// replaces this latch before then carries the bar on (docs/security-and-nat.md §4 layer 3).
+    pub(crate) fn superseded(&self) -> Option<SocketAddr> {
+        self.superseded
+    }
+
     /// The SSRC of the stream this latch adopted, once one has been (RFC 3550 §8).
     pub(crate) fn ssrc(&self) -> Option<u32> {
         self.latch.and_then(|latch| latch.ssrc)

@@ -98,7 +98,11 @@ legs, and it is the default: an `offer` of a `UDP/TLS/RTP/SAVPF` offer with no
 `transport_protocol` and no `dtls` directive offers the callee DTLS-SRTP under the
 engine's own fingerprint, as `transport_protocol: "UDP/TLS/RTP/SAVPF"` does. The
 engine runs one DTLS association with each browser, and media opens once both
-handshakes are done. Recording and lawful interception work. Video is declined,
+handshakes are done. When nothing needs the decoded audio the call is a pure crypto
+bridge (packets are re-keyed, not decoded); a recording, noise suppression, a tee or a
+codec mismatch runs it through the media actor instead. A re-answer that would move
+it between the two is refused (`secure-dtls-both-renegotiation-unsupported`).
+Recording and lawful interception work. Video is declined,
 and a split (`secure-dtls-both-split-unsupported`) or conference seat
 (`secure-dtls-both-seat-unsupported`) is refused by name. Ask for `dtls: off` to
 get a plain callee instead.

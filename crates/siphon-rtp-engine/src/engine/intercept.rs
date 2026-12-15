@@ -596,7 +596,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             | PipelineKind::Dtls
             | PipelineKind::DtlsOfferer
             | PipelineKind::DtlsOffererTranscrypt
-            | PipelineKind::DtlsTranscrypt => {
+            | PipelineKind::DtlsTranscrypt
+            | PipelineKind::DtlsBoth => {
                 let Some(b_endpoint) = b_endpoint else {
                     return Err("the call has no answered second leg to intercept".to_string());
                 };

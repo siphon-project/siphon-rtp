@@ -1,7 +1,8 @@
 //! DTLS-SRTP on both legs between two browsers behind NATs, on an ice-lite engine: each signals an
 //! address nothing answers on (its `c=` and srflx candidate) and sends its checks, DTLS records and
-//! media from its host candidate (RFC 8445 §7.3.1.3). The media actor has to follow the source each
-//! leg's nominating check validated (§7.3.1.5, §12.1.1), on both legs.
+//! media from its host candidate (RFC 8445 §7.3.1.3). Each leg has to follow the source its
+//! nominating check validated (§7.3.1.5, §12.1.1): on the media actor, and on the crypto bridge, whose
+//! flows read each leg's ICE-published destination per packet.
 
 use super::*;
 
@@ -36,51 +37,58 @@ pub(super) fn natted_webrtc_sdp(
     )
 }
 
+async fn natted_browsers(twin: Twin) {
+    let mut rig = rig(Shape {
+        ice: true,
+        nat: true,
+        ..Shape::new("dtls-both-nat", twin)
+    })
+    .await;
+    assert_eq!(rig.kind(), twin.kind());
+    assert!(
+        rig.answered_to_a.ice_ufrag.is_some() && rig.offered_to_b.ice_ufrag.is_some(),
+        "both legs run ICE"
+    );
+    rig.handshake_caller().await;
+    rig.handshake_callee().await;
+    rig.assert_opus_both_ways().await;
+
+    // A source no check validated injects nothing on either leg (RTPbleed), sealed under the
+    // caller's own keys or not.
+    let (stranger, _) = phone_at(Ipv4Addr::new(127, 0, 0, 9)).await;
+    let mut encoder = encoder_for(&opus()).expect("opus encoder");
+    for _ in 0..10u16 {
+        let (_, sealed) = rig.caller.next_sealed(&mut encoder, 0x0BAD_0BAD);
+        stranger
+            .send_to(&sealed, rig.engine_near())
+            .await
+            .expect("send");
+        stranger
+            .send_to(&sealed, rig.engine_far())
+            .await
+            .expect("send");
+    }
+    assert!(
+        receive_media(&rig.callee.socket, Duration::from_millis(300))
+            .await
+            .is_none(),
+        "the stranger's media is not relayed to the callee"
+    );
+    assert!(
+        receive_media(&rig.caller.socket, Duration::from_millis(300))
+            .await
+            .is_none(),
+        "nor to the caller"
+    );
+    rig.assert_opus_both_ways().await;
+}
+
 #[test]
 fn opus_crosses_both_ways_between_two_natted_browsers() {
-    on_big_stack(async {
-        let mut rig = rig(Shape {
-            ice: true,
-            nat: true,
-            ..Shape::new("dtls-both-nat")
-        })
-        .await;
-        assert_eq!(rig.kind(), PipelineKind::DtlsBothMedia);
-        assert!(
-            rig.answered_to_a.ice_ufrag.is_some() && rig.offered_to_b.ice_ufrag.is_some(),
-            "both legs run ICE"
-        );
-        rig.handshake_caller().await;
-        rig.handshake_callee().await;
-        rig.assert_opus_both_ways().await;
+    on_big_stack(natted_browsers(Twin::Media));
+}
 
-        // A source no check validated injects nothing on either leg (RTPbleed), sealed under the
-        // caller's own keys or not.
-        let (stranger, _) = phone_at(Ipv4Addr::new(127, 0, 0, 9)).await;
-        let mut encoder = encoder_for(&opus()).expect("opus encoder");
-        for _ in 0..10u16 {
-            let (_, sealed) = rig.caller.next_sealed(&mut encoder, 0x0BAD_0BAD);
-            stranger
-                .send_to(&sealed, rig.engine_near())
-                .await
-                .expect("send");
-            stranger
-                .send_to(&sealed, rig.engine_far())
-                .await
-                .expect("send");
-        }
-        assert!(
-            receive_media(&rig.callee.socket, Duration::from_millis(300))
-                .await
-                .is_none(),
-            "the stranger's media is not relayed to the callee"
-        );
-        assert!(
-            receive_media(&rig.caller.socket, Duration::from_millis(300))
-                .await
-                .is_none(),
-            "nor to the caller"
-        );
-        rig.assert_opus_both_ways().await;
-    });
+#[test]
+fn opus_crosses_the_bridge_both_ways_between_two_natted_browsers() {
+    on_big_stack(natted_browsers(Twin::Bridge));
 }

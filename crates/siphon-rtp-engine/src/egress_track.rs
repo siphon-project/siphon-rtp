@@ -600,6 +600,19 @@ impl EgressTrack {
         }
     }
 
+    /// The peer whose streams this flow forwards started a new association (a new DTLS handshake,
+    /// RFC 8842 §3.1), so it may restart their numbering anywhere, even a few packets behind where it
+    /// stood: nothing it sends next is a late packet of the old numbering. Forget how the peer
+    /// numbered its streams and keep what this flow sent, so a guarded flow places the next packet of
+    /// each stream after the sender's own position (RFC 3550 §7.1; RFC 3711 §3.3.1 refuses a reused
+    /// index) rather than reading a restart inside the reorder tolerance as reordering.
+    pub fn forget_incoming(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.epochs = [None; EPOCH_SLOTS];
+            state.pending = None;
+        }
+    }
+
     /// A track for a flow that feeds an SRTP leg, which renumbers a stream that restarts.
     #[must_use]
     pub fn guarded() -> Self {
@@ -727,7 +740,17 @@ pub fn continue_stream<'a>(
 /// [`continue_stream`] for a packet the caller already owns: continue it in place. `false` when the
 /// flow has been sealed and the packet must not be sent.
 pub fn continue_in_place(track: &EgressTrack, packet: &mut [u8]) -> bool {
-    match track.admit(packet) {
+    continue_in_place_with(track, packet, |_| None)
+}
+
+/// [`continue_in_place`] where `sent` reports the highest sequence number the leg that seals the
+/// packet has sent under an SSRC, so a guarded flow renumbers a stream that returns behind it.
+pub fn continue_in_place_with(
+    track: &EgressTrack,
+    packet: &mut [u8],
+    sent: impl FnOnce(u32) -> Option<u16>,
+) -> bool {
+    match track.admit_with(packet, Instant::now(), sent) {
         Admission::Forward => true,
         Admission::Refuse => false,
         Admission::Rewrite {
@@ -1182,6 +1205,46 @@ mod tests {
         for sequence in [65_534u16, 65_535, 0, 1] {
             assert_eq!(track.sent(&rtp(sequence, 0, 9)), Admission::Forward);
         }
+    }
+
+    #[test]
+    fn a_restart_inside_the_reorder_tolerance_carries_on_once_the_peer_is_known_to_have_restarted()
+    {
+        // The peer sent 1..=64 and its association restarted; it starts again at 1. Read against
+        // the old numbering that is 63 behind, a late packet, and would go out on an index already
+        // sent. Once told the peer restarted, the flow places it after its own position.
+        let sent_by_the_sender = |_| Some(64u16);
+        let stale = guarded();
+        let fresh = guarded();
+        for track in [&stale, &fresh] {
+            for sequence in 1..=64u16 {
+                track.sent(&rtp(sequence, u32::from(sequence) * 160, 9));
+            }
+        }
+        assert_eq!(
+            stale.admit_with(&rtp(1, 160, 9), Instant::now(), sent_by_the_sender),
+            Admission::Forward,
+            "without the restart known, a reordering"
+        );
+        fresh.forget_incoming();
+        match fresh.admit_with(&rtp(1, 160, 9), Instant::now(), sent_by_the_sender) {
+            Admission::Rewrite {
+                sequence,
+                timestamp,
+                ssrc,
+            } => {
+                assert_eq!(sequence, 65, "after the sender's own high-water mark");
+                assert!(
+                    timestamp > 64 * 160,
+                    "the timestamp moves on too: {timestamp}"
+                );
+                assert_eq!(ssrc, 9, "the same source");
+            }
+            other => panic!("expected a renumbering, got {other:?}"),
+        }
+        fresh.commit();
+        let (next, _, _) = numbered(&fresh, &rtp(2, 320, 9));
+        assert_eq!(next, 66, "and the stream carries on from there");
     }
 
     #[test]

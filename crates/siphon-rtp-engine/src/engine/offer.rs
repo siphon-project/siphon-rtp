@@ -298,7 +298,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // becomes A's DTLS peer and answers A with its own fingerprint (RFC 8842 §5.3). Toward B it is
         // keyed by whatever B's leg is: a DTLS far leg (asked for, or the default with no far-leg
         // transport) is a second association of the engine's own, under the same certificate
-        // (`PipelineKind::DtlsBothMedia`, RFC 5764 §3 / RFC 8842), a plain far leg (`dtls: off`, or a
+        // (`PipelineKind::DtlsBoth`, or `DtlsBothMedia` where the call needs the decoded audio,
+        // RFC 5764 §3 / RFC 8842), a plain far leg (`dtls: off`, or a
         // transport that is not a secure profile) is presented plain RTP, and an SDES far leg
         // (`RTP/SAVP`, RFC 4568) the engine's own SDES key (`PipelineKind::DtlsOffererTranscrypt`).
         // Neither party's keying ever reaches the other.

@@ -403,7 +403,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             | PipelineKind::DtlsOffererTranscrypt
             | PipelineKind::DtlsOffererTranscryptMedia => (near.rtp.id, fingerprints.1),
             // Two associations: either party presenting a new certificate is a re-handshake.
-            PipelineKind::DtlsBothMedia => {
+            PipelineKind::DtlsBothMedia | PipelineKind::DtlsBoth => {
                 return [(far.rtp.id, fingerprints.0), (near.rtp.id, fingerprints.1)]
                     .into_iter()
                     .any(|(secure, changed)| self.fingerprint_changed(secure, changed));

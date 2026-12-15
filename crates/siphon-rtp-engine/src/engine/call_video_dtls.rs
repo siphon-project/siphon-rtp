@@ -145,8 +145,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let valid = if !engine_ready {
             Err("DTLS-SRTP video needs the engine's DTLS certificate, which it has none of")
         } else if near_terminated && far_dtls {
-            // Two WebRTC parties (`PipelineKind::DtlsBothMedia`): their audio runs one association
-            // per leg through the media actor, and their video would need the same on the video
+            // Two WebRTC parties (`PipelineKind::DtlsBoth` / `DtlsBothMedia`): their audio runs one
+            // association per leg through the bridge or the media actor, and their video would need the same on the video
             // stream, which is carried with one DTLS party only. Declined with the reason rather
             // than relayed under one party's keying alone.
             Err(

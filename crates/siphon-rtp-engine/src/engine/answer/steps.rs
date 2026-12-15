@@ -234,6 +234,7 @@ fn on_association(kind: PipelineKind) -> PipelineKind {
         PipelineKind::DtlsOffererTranscrypt => PipelineKind::DtlsOffererTranscryptMedia,
         PipelineKind::Dtls => PipelineKind::DtlsMedia,
         PipelineKind::DtlsTranscrypt => PipelineKind::DtlsTranscryptMedia,
+        PipelineKind::DtlsBoth => PipelineKind::DtlsBothMedia,
         other => other,
     }
 }
@@ -304,6 +305,7 @@ fn refuse_unmuxed_dtls_answer(
         PipelineKind::DtlsTranscrypt
             | PipelineKind::DtlsTranscryptMedia
             | PipelineKind::DtlsBothMedia
+            | PipelineKind::DtlsBoth
     ) && !info.rtcp_mux
     {
         return Err(Box::new(CmdResult::Error {
@@ -317,7 +319,9 @@ fn refuse_unmuxed_dtls_answer(
 }
 
 /// Refuse an answer that would move a live DTLS-to-SDES transcrypt between its crypto
-/// bridge and its transcode twin (secure-transcrypt-renegotiation-unsupported). The kept
+/// bridge and its transcode twin (secure-transcrypt-renegotiation-unsupported), or a live call with
+/// DTLS on both legs between `DtlsBoth` and `DtlsBothMedia`
+/// (secure-dtls-both-renegotiation-unsupported). The kept
 /// association's flows either relay or feed an actor, and the callee's SDES leg lives in the bridge
 /// or in the actor accordingly; moving both together is not carried. A pure comparison of the live
 /// kind with the one the answer resolves to, so it can run ahead of every side effect of the answer
@@ -342,6 +346,20 @@ fn refuse_transcrypt_switch(
             reason: "answer: secure-transcrypt-renegotiation-unsupported: the answer would move a \
                      live DTLS-to-SDES transcrypt between the crypto bridge and the \
                      media pipeline"
+                .to_string(),
+        }));
+    }
+    // Two DTLS associations: on the bridge each flow holds its own association's key and relays it,
+    // on the twin each association keys the media actor (and its retained copy is the actor's). A
+    // kept association never runs a new handshake (RFC 8842 §5.5), so moving it between the two would
+    // leave the new owner without a key the peer has no reason to produce again.
+    if matches!(
+        (current, resolved),
+        (Some(PipelineKind::DtlsBoth), PipelineKind::DtlsBothMedia)
+            | (Some(PipelineKind::DtlsBothMedia), PipelineKind::DtlsBoth)
+    ) {
+        return Err(Box::new(CmdResult::Error {
+            reason: "answer: secure-dtls-both-renegotiation-unsupported: the answer would move a                      live call with a DTLS-SRTP association on each leg between the crypto bridge                      and the media pipeline"
                 .to_string(),
         }));
     }

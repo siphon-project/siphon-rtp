@@ -299,7 +299,8 @@ Latch state machine, per direction:
 - **The `Redirect` consumers drop on reject, as the `Forward` path does.** On the `Forward` path a
   latch rejection is a **drop**: `Inner::update_latch` returns `Reject` and `dispatch` discards the
   packet. The userspace consumers (`SrtpBridge::handle`, `MediaCall::process`, `Conference::ingest`
-  and its text path, `ForwardRoom::ingest`, the text pipeline, and the WebSocket takeover's `WsEgress`) do the same through
+  and its text path, `ForwardRoom::ingest`, the text pipeline, the WebSocket takeover's `WsEgress`,
+  and the both-DTLS relay's `DtlsBridge::handle`) do the same through
   `SymmetricLatch::admit`: they decide the latch after SRTP authentication and **before** the packet
   is teed, intercepted, relayed, decoded, mixed or forwarded, and a rejected packet is dropped without
   counting as media activity. They used to only decline to move the reply address and still consume
@@ -318,7 +319,8 @@ Latch state machine, per direction:
   new rule's source gate (layer 2) no longer admits it, and a peer endpoint's latch goes when the rule
   toward it moved to a **different** signalled destination, which also catches a move to another port
   on the same address that an address-only gate cannot see. The UDP backend applies it in
-  `install_flow` (`Inner::forget_stale_latches`), the SRTP bridge in `SrtpBridge::register`. This is
+  `install_flow` (`Inner::forget_stale_latches`), the SRTP bridge in `SrtpBridge::register`, the
+  both-DTLS relay in `DtlsBridge::register_both` (`dtls_bridge/latch.rs`, `latch_for`). This is
   never a blind re-latch: the new peer latches only through the new rule's gate, so the replaced peer
   and an off-path source carrying the new stream's SSRC both stay out. A reinstall that names the same
   destination (a hold or refresh re-INVITE), or a first destination after an unanswered offer, is not a
@@ -336,7 +338,12 @@ Latch state machine, per direction:
   transport until the endpoint latches again. A NATed peer still latches its real source on the new
   port, and until something latches the reply goes to the new signalled destination. The bar is
   lifted by the next latch, replaced by the next move, and removed with the endpoint. The SRTP
-  bridge builds a moved peer's fresh reply latch the same way (`SymmetricLatch::superseding`). The
+  bridge and the both-DTLS relay build a moved peer's fresh reply latch the same way
+  (`SymmetricLatch::superseding`), whether the move keeps the party's association or re-keys it;
+  the both-DTLS relay also carries a bar nothing has lifted yet into the next registration's latch
+  (`SymmetricLatch::superseded`), so a repeated answer before the new transport sends keeps it,
+  and drops it when the leg's association is replaced, whose new keys the old stream cannot
+  authenticate under. The
   XDP backend stores the bar in the flow's own latch fields, as a third `latch_valid` state
   (`latch_state::SUPERSEDED`): the loader writes it when a rule toward the endpoint moves its
   signalled destination and carries it across the endpoint's own rewrite, and the classifier refuses
@@ -835,7 +842,8 @@ is wrong, and encryption defeats A2 eavesdrop.
 > cannot yet move together.
 >
 > **A DTLS-SRTP caller toward a DTLS-SRTP callee is terminated on both legs**
-> (`PipelineKind::DtlsBothMedia`). It is what a DTLS offerer gets by default: an `offer` from a DTLS
+> (`PipelineKind::DtlsBoth`, or `PipelineKind::DtlsBothMedia` where the call needs the decoded
+> audio). It is what a DTLS offerer gets by default: an `offer` from a DTLS
 > caller with no `transport_protocol` and no `dtls` directive offers the callee DTLS-SRTP under the
 > engine's own `a=fingerprint`, as does naming `UDP/TLS/RTP/SAVPF`. The engine is the DTLS peer of
 > *each* party (RFC 5764 §3): one certificate, presented on both legs (RFC 8842 §5.1), two
@@ -845,14 +853,50 @@ is wrong, and encryption defeats A2 eavesdrop.
 > complement of its answered `a=setup`, and an `actpass` or `holdconn` answer, which picks no role,
 > is refused before anything is installed (`secure-answer-unkeyable`, RFC 5763 §5; the same holds on
 > every two-party DTLS leg, and for the caller's answer to a re-offer from the callee, which must also
-> keep `a=rtcp-mux`). Both associations are
-> registered on the `DtlsBridge` against the one `MediaCall` actor (caller as `KeyedParty::Caller`,
-> callee as `KeyedParty::Callee`), each endpoint re-enforcing `bridge_source_filter` and the RFC 7983
-> demux before any crypto. The actor holds both directions pending until **both** handshakes have
+> keep `a=rtcp-mux`). Both associations are registered on the `DtlsBridge`: on `DtlsBoth` as two
+> relaying flows, each re-keying for the other association (`register_both`, Layer 5d); on
+> `DtlsBothMedia` against the one `MediaCall` actor (caller as `KeyedParty::Caller`, callee as
+> `KeyedParty::Callee`). Each endpoint re-enforces `bridge_source_filter` and the RFC 7983 demux
+> before any crypto, and feeds its own handshake even while the other leg has no ICE pair yet.
+> On `DtlsBoth` every leg not managed by ICE also runs
+> the Layer 3 reply latch, whether gated on any source (signalled `symmetric`) or exactly (the gate
+> checks the address, not the port) (`SymmetricLatch`, `dtls_bridge/latch.rs`), decided after its own
+> association authenticated the datagram (RFC 3711 §3.3) and before the payload-type retag, the
+> re-seal and the taps: the first RTP source is adopted and the reply toward that party (its
+> association's DTLS records included) goes there, a NAT rebind keeping the stream's SSRC is
+> followed (RFC 3550 §8, RFC 4961), and a second transport sending a stream under a new SSRC is
+> dropped (`Refusal::NewSource`) even though it authenticates. Each registration builds a fresh
+> latch, keeping the reply on the adopted source while the gate still admits it and the party was
+> not moved, and with it the stream that source was learned from (its SSRC), so a second stream that
+> sends first after a repeated answer is refused as before rather than adopted; a re-answer that moves the party, with its association kept or re-keyed, refuses the
+> superseded transport until the new one latches, and a repeated registration before then carries
+> the bar on (Layer 3, "superseded"). The bar and the learned stream hold only while the party's
+> association is kept, since only then can the old stream still authenticate: a registration that
+> starts a new association (a new fingerprint, role or `a=tls-id`) drops both, because a datagram that
+> authenticates under the new keys comes from the party that just handshook, from whichever
+> transport it sends on (RFC 5764 §4.2, RFC 3711 §3.3). As everywhere on Layer 3, an SSRC change on
+> the latched source keeps the first SSRC as the rebind key, so a later rebind carrying only the
+> newer SSRC is refused until the next registration's fresh latch. A registration that starts a
+> new association also drops the adopted source: the new handshake is answered at the signalled
+> address, never where the replaced association's media was latched. **Known gap:** without ICE
+> the bridge answers a DTLS handshake only at that address and does not follow the source of a
+> DTLS record, which authenticates nothing, so a NATed party whose handshake comes from elsewhere
+> (its first one, or a re-key from a rebound port) never keys; ICE is what carries a NATed WebRTC
+> party. A latch belongs to one registration: it publishes its moves
+> into the destination it was bound to under its own lock, and the next registration retires it
+> under that lock before re-pointing the leg, so a handler still holding the replaced flow cannot
+> steer the destination the new registration set (a kept association reuses the same watch). An
+> ICE-managed leg moves only on an authenticated check (Layer 4), so it carries no latch.
+> The bridge drops media toward an unkeyed leg as pre-key; the actor holds both directions pending
+> until **both** handshakes have
 > delivered keys: one party keyed opens nothing, so no SRTP is ever sent under a half-keyed call and
 > nothing from a keyed party crosses to an unkeyed one. Every datagram is SRTP-`unprotect`ed under
-> the sending party's keys and `protect`ed under the receiving party's (RFC 3711); the payload is
-> decoded on the way, so recording, X3 and transcoding work as on any media actor. The callee is
+> the sending party's keys and `protect`ed under the receiving party's (RFC 3711). On `DtlsBoth` the
+> payload is never decoded, and X3, a tee or a recording tap the plaintext between the two
+> transforms; on `DtlsBothMedia` it is decoded on the way, so recording, X3 and transcoding work as
+> on any media actor. A re-answer that would move the call between the two is refused
+> (`secure-dtls-both-renegotiation-unsupported`): a kept association never handshakes again
+> (RFC 8842 §5.5), so its key cannot move from the bridge to the actor or back. The callee is
 > offered `a=rtcp-mux` and its separate RTCP port is kept only when it declines. A renegotiation from
 > either party touches only that party's association: the same fingerprint, role and `a=tls-id`
 > values keep it (RFC 8842 §5.5), a change to any of them is a new association handshaken afresh
@@ -865,9 +909,9 @@ is wrong, and encryption defeats A2 eavesdrop.
 > **bundled video** (declined, audio only), and a DTLS far leg on a data-only association
 > (`secure-offerer-unsupported`); `checkpoint` refuses it like every DTLS kind. This replaces the old
 > default, which relayed a DTLS offerer's packets toward a DTLS callee untouched: that never carried
-> media, because the datapath drops DTLS on a relayed flow (RFC 7983 demux). The resolver maps every
-> call with DTLS on both legs to `DtlsBothMedia`; a byte-relaying `DtlsBoth` variant (no decode)
-> is reserved and not built yet.
+> media, because the datapath drops DTLS on a relayed flow (RFC 7983 demux). The resolver maps a
+> call with DTLS on both legs to `DtlsBoth` when nothing needs the decoded audio and to
+> `DtlsBothMedia` when something does.
 >
 > **An SDES-SRTP caller toward a DTLS-SRTP callee is the mirror** (`PipelineKind::DtlsTranscrypt`, and
 > `DtlsTranscryptMedia` when the call needs the decoded audio), asked for with `transport_protocol:
@@ -1214,12 +1258,55 @@ is the same shape SDES secure-transcode (`SrtpMedia`) already had; DTLS now join
     also retires the endpoint from the bridge, beside the follower it already stopped. Proven by
     `a_conference_leave_retires_the_seats_dtls_bridge` and
     `reaping_an_idle_conference_seat_retires_its_dtls_bridge`.
+- **Two DTLS associations under one call, relayed without decoding (`DtlsBridge::register_both`).**
+  A WebRTC caller and a WebRTC callee each get an association of their own with the engine: its own
+  handshake, its own peer fingerprint verified per RFC 5763 §5, its own setup role (RFC 8842), and its
+  own ICE gate and destination. Neither party ever sees the other's certificate or keys. It is the
+  DTLS twin of the SDES transcrypt: both endpoints are relaying secure flows, and each flow's
+  other-side slot is the leg the *other* association's driver fills. Per datagram, after the source
+  gate (Layer 2, re-enforced because `Redirect` bypasses the datapath's), the RFC 7983 demux hands a
+  DTLS record to the endpoint's **own** session, and SRTP/SRTCP is unprotected under the sender's
+  association and protected under the receiver's (RFC 3711 on both); the payload is never decoded.
+  - **Nothing crosses until both legs are keyed** (RFC 5764 §4.2: no SRTP keys before the handshake).
+    A datagram toward a leg that has not keyed is dropped as *pre-key*, counted in `packets_dropped`
+    and never logged as a stranger, and it is dropped **before** its own association opens it, so a
+    packet that could not be relayed never advances that leg's replay window (RFC 3711 §3.3.2).
+    Proven by `nothing_crosses_while_one_association_is_unkeyed` (tests/dtls_bridge_both.rs), which
+    replays the held-back datagrams once the other leg keys and sees them cross.
+  - **Renegotiation keeps what is unchanged.** Registering the call again keeps a leg whose peer
+    fingerprint, engine role and `a=tls-id` values are unchanged (RFC 8842 §3.1, §5.5: the peer starts
+    no new handshake), and only its gate and destination follow; a leg whose identity changed (a new
+    tls-id included) starts a new handshake on a fresh key slot and the other leg relays toward it
+    once it keys. The retired session is aborted and could only ever key its own old slot, so a late
+    key from it never reaches the replacement (`a_retired_association_cannot_key_the_one_that_replaced_it`,
+    `a_new_tls_id_on_one_leg_restarts_that_leg_only`).
+    A party that re-keys may restart its stream at sequence 1 under the same SSRC, while the kept
+    context toward the other party has already sent those indices and would refuse them (RFC 3711
+    §3.3.1). Each flow's egress track is guarded, and when a leg's association restarts the engine
+    knows it, so the track toward the kept party forgets the restarted party's incoming numbering
+    (`EgressTrack::forget_incoming`) and keeps its own outgoing high-water marks: the next packet is
+    placed after what the sealing context sent (RFC 3550 §7.1) wherever the party restarts, a few
+    packets behind its old position included, never read as a late packet. It becomes the flow's
+    high-water mark only once that context has protected it
+    (`a_rekeyed_caller_restarting_within_the_reorder_window_is_still_heard` and its siblings).
+    RTCP on such a flow is relayed untranslated: an SR keeps the sender's own RTP timestamp and
+    report blocks keep the receiver's view of the renumbered stream (RFC 3550 §7.2, §7.3 would
+    have a translator rewrite them). That gap is engine-wide, shared with every path that
+    renumbers RTP (the SDES and DTLS bridges' guarded and hold-continued tracks). Taps, interception and payload-type maps belong to
+    the call and stay on the rebuilt flows.
+  - **Taps sit at the plaintext point between the two transforms**, after the gate, after the leg is
+    keyed and after the sender's association authenticated the packet, as on the transcrypt: X3
+    (`set_x3_tap`) and a tee or decoded recording (`add_plain_tap`) never see ciphertext of either
+    association, and a forged or replayed packet never reaches them.
+  - **What only a plain peer can take is refused by name** on such a leg: an SDES plain leg, bundled
+    video, a conference seat handover and a hold in the decoding actor. Each would leave the other
+    association relaying toward a key that left.
 
 ### Layer 5d-ii — Holding a crypto-bridged call in the decoding actor, and releasing it
 
 > **Status (landed — `PromotionReason::WsSplit`, no control verb yet):** a call on a crypto bridge
 > (`Srtp`, `SrtpOfferer`, `SrtpTranscrypt`, `Dtls`, `DtlsOfferer`, `DtlsOffererTranscrypt`,
-> `DtlsTranscrypt`; not `DtlsBothMedia`, whose split is refused by name) can be moved at runtime into the
+> `DtlsTranscrypt`; not `DtlsBoth` or `DtlsBothMedia`, whose split is refused by name) can be moved at runtime into the
 > decoding `MediaCall` actor and moved back, **with no re-INVITE and no rebuilt crypto state**. It is
 > the foundation a split bridge (both legs to one stereo stream) stands on; this change adds no wire
 > verb, only the engine's `hold_in_userspace(WsSplit, Processing)` and `release_userspace_hold`.
