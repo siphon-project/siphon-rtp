@@ -19,8 +19,12 @@ use siphon_rtp_ebpf_common::{latch_state, FlowAction, FlowKey};
 use crate::{learned_latch_from_action, Loader};
 
 /// Per-endpoint state the supersede step needs across flow installs.
-#[derive(Default)]
 pub(crate) struct Supersede {
+    /// This process's time-namespace offset of `CLOCK_MONOTONIC` in nanoseconds
+    /// (time_namespaces(7)), read once at start: what the loader's clock reads minus what the
+    /// kernel's `bpf_ktime_get_ns` reads. `None` when `/proc/self/timens_offsets` exists but could
+    /// not be parsed, in which case no deadline is armed.
+    monotonic_offset_ns: Option<i64>,
     /// The signalled destination the latest `Forward` rule toward each endpoint names: the peer that
     /// endpoint hears from. A rule naming another one is a move of that peer.
     peer_signalled: DashMap<EndpointId, SocketAddr>,
@@ -29,7 +33,95 @@ pub(crate) struct Supersede {
     replaced_latch: DashMap<EndpointId, SocketAddrV4>,
 }
 
+impl Default for Supersede {
+    fn default() -> Self {
+        Self::with_monotonic_offset(read_monotonic_offset())
+    }
+}
+
+/// The time namespace's `CLOCK_MONOTONIC` offset, from `/proc/self/timens_offsets`. No file (a
+/// kernel before 5.6, which has no time namespaces) means none. An unreadable or unparseable one is
+/// logged and gives `None`: the bar's deadline is then not armed rather than guessed.
+fn read_monotonic_offset() -> Option<i64> {
+    match std::fs::read("/proc/self/timens_offsets") {
+        Ok(text) => match parse_monotonic_offset(&text) {
+            Ok(offset) => Some(offset),
+            Err(reason) => {
+                tracing::error!(target: "siphon_rtp::datapath", %reason, "cannot parse /proc/self/timens_offsets; a superseded transport stays barred until the flow learns a source");
+                None
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(0),
+        Err(error) => {
+            tracing::error!(target: "siphon_rtp::datapath", %error, "cannot read /proc/self/timens_offsets; a superseded transport stays barred until the flow learns a source");
+            None
+        }
+    }
+}
+
+/// The `monotonic` offset in `/proc/self/timens_offsets` (time_namespaces(7): one
+/// `<clock> <seconds> <nanoseconds>` line per clock), in nanoseconds. A file without a `monotonic`
+/// line means none.
+fn parse_monotonic_offset(text: &[u8]) -> Result<i64, &'static str> {
+    let text = std::str::from_utf8(text).map_err(|_| "not UTF-8")?;
+    let Some(line) = text
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some("monotonic"))
+    else {
+        return Ok(0);
+    };
+    let mut fields = line.split_whitespace().skip(1);
+    let (Some(seconds), Some(nanoseconds), None) = (fields.next(), fields.next(), fields.next())
+    else {
+        return Err("the monotonic line is not `monotonic <seconds> <nanoseconds>`");
+    };
+    let seconds: i64 = seconds
+        .parse()
+        .map_err(|_| "the seconds are not a number")?;
+    let nanoseconds: i64 = nanoseconds
+        .parse()
+        .map_err(|_| "the nanoseconds are not a number")?;
+    if !(0..1_000_000_000).contains(&nanoseconds) {
+        return Err("the nanoseconds are out of range");
+    }
+    seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|whole| whole.checked_add(nanoseconds))
+        .ok_or("the offset overflows")
+}
+
+/// The kernel clock's reading (`bpf_ktime_get_ns`, outside any time namespace) at the moment this
+/// process reads `user_now_ns` on its own `CLOCK_MONOTONIC`, which carries `offset_ns`.
+fn kernel_now_ns(user_now_ns: u64, offset_ns: i64) -> u64 {
+    // user = kernel + offset (time_namespaces(7)), so kernel = user - offset; saturating both ways.
+    match offset_ns.checked_neg() {
+        Some(back) => user_now_ns.saturating_add_signed(back),
+        // i64::MIN: subtracting it adds more than any u64 holds.
+        None => u64::MAX,
+    }
+}
+
 impl Supersede {
+    /// The kernel-clock deadline of a bar set now, `user_now_ns` being this process's
+    /// `CLOCK_MONOTONIC`: [`SUPERSEDED_BAR_MICROS`](siphon_rtp_datapath::SUPERSEDED_BAR_MICROS)
+    /// after the kernel's now, saturating so it never wraps into the past. With no known namespace
+    /// offset none is armed (`u64::MAX`): the bar lifts on the flow's next latch, never early.
+    fn bar_deadline(&self, user_now_ns: u64) -> u64 {
+        let window_ns = siphon_rtp_datapath::SUPERSEDED_BAR_MICROS.saturating_mul(1_000);
+        match self.monotonic_offset_ns {
+            Some(offset_ns) => kernel_now_ns(user_now_ns, offset_ns).saturating_add(window_ns),
+            None => u64::MAX,
+        }
+    }
+
+    fn with_monotonic_offset(monotonic_offset_ns: Option<i64>) -> Self {
+        Self {
+            monotonic_offset_ns,
+            peer_signalled: DashMap::new(),
+            replaced_latch: DashMap::new(),
+        }
+    }
+
     /// Before `endpoint`'s flow at `key` is rewritten with `fresh`: remember the source its latch
     /// held, and keep a superseded transport barred across the rewrite.
     pub(crate) fn before_rewrite(
@@ -78,9 +170,12 @@ impl Supersede {
                 return;
             }
         };
-        if let Some(updated) =
-            superseded_action(&existing, replaced, destination, crate::monotonic_ns())
-        {
+        if let Some(updated) = superseded_action(
+            &existing,
+            replaced,
+            destination,
+            self.bar_deadline(crate::monotonic_ns()),
+        ) {
             if let Err(error) = loader.set_flow(key, updated) {
                 tracing::warn!(target: "siphon_rtp::datapath", endpoint = ?peer, %error, "writing the superseded latch into the kernel flow failed");
             }
@@ -94,17 +189,16 @@ impl Supersede {
     }
 }
 
-/// `existing` with its latch superseded by a move of its peer to `destination` at `now_ns` (the
-/// kernel clock, `CLOCK_MONOTONIC` nanoseconds): the source it had latched (or, when its own rewrite
-/// already emptied the latch, `replaced`) is stored as the one transport it may not learn, until
-/// [`SUPERSEDED_BAR_MICROS`](siphon_rtp_datapath::SUPERSEDED_BAR_MICROS) have passed. `None` when
-/// there is nothing to bar, the latch is already superseded, or the barred transport would be the
-/// new peer itself.
+/// `existing` with its latch superseded by a move of its peer to `destination`: the source it had
+/// latched (or, when its own rewrite already emptied the latch, `replaced`) is stored as the one
+/// transport it may not learn, until the kernel clock reaches `until_ns`
+/// ([`Supersede::bar_deadline`]). `None` when there is nothing to bar, the latch is already
+/// superseded, or the barred transport would be the new peer itself.
 fn superseded_action(
     existing: &FlowAction,
     replaced: Option<SocketAddrV4>,
     destination: SocketAddr,
-    now_ns: u64,
+    until_ns: u64,
 ) -> Option<FlowAction> {
     let barred = match existing.latch_valid {
         latch_state::LATCHED => {
@@ -121,9 +215,7 @@ fn superseded_action(
     updated.latched_port = barred.port();
     updated.latched_ssrc = 0;
     updated.latch_valid = latch_state::SUPERSEDED;
-    // In the kernel clock's unit; saturating, so a deadline never wraps into the past.
-    updated.superseded_until_ns =
-        now_ns.saturating_add(siphon_rtp_datapath::SUPERSEDED_BAR_MICROS.saturating_mul(1_000));
+    updated.superseded_until_ns = until_ns;
     Some(updated)
 }
 
@@ -152,10 +244,62 @@ mod tests {
     const WINDOW_NS: u64 = siphon_rtp_datapath::SUPERSEDED_BAR_MICROS * 1_000;
 
     #[test]
+    fn the_monotonic_offset_is_read_from_the_time_namespace_file() {
+        let host = b"monotonic           0         0\nboottime            0         0\n";
+        assert_eq!(parse_monotonic_offset(host), Ok(0));
+        let ahead = b"monotonic        3600         0\nboottime            0         0\n";
+        assert_eq!(parse_monotonic_offset(ahead), Ok(3_600_000_000_000));
+        // The kernel keeps nanoseconds in [0, 1e9) and the sign on the seconds.
+        let behind = b"monotonic         -61 500000000\nboottime            0         0\n";
+        assert_eq!(parse_monotonic_offset(behind), Ok(-60_500_000_000));
+        let no_monotonic = b"boottime            5         0\n";
+        assert_eq!(parse_monotonic_offset(no_monotonic), Ok(0));
+        assert_eq!(parse_monotonic_offset(b""), Ok(0));
+        for garbage in [
+            &b"monotonic abc 0\n"[..],
+            b"monotonic 5\n",
+            b"monotonic 5 1000000000\n",
+            b"monotonic 5 -1\n",
+            b"monotonic 5 0 7\n",
+            b"monotonic 99999999999999999999 0\n",
+            b"\xff\xfe\n",
+        ] {
+            assert!(
+                parse_monotonic_offset(garbage).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(garbage)
+            );
+        }
+    }
+
+    #[test]
+    fn a_namespace_offset_never_moves_the_kernel_deadline() {
+        let kernel_now = 100_000_000_000u64;
+        for offset in [-60_000_000_000i64, 3_600_000_000_000, 0] {
+            let user_now = kernel_now.saturating_add_signed(offset);
+            let barred = Supersede::with_monotonic_offset(Some(offset)).bar_deadline(user_now);
+            assert_eq!(barred, kernel_now + WINDOW_NS, "offset {offset}");
+        }
+        // Saturating at both ends rather than wrapping.
+        assert_eq!(kernel_now_ns(5, 10), 0);
+        assert_eq!(kernel_now_ns(u64::MAX, -10), u64::MAX);
+        // An offset that could not be read arms no deadline: the bar stands until a latch.
+        assert_eq!(
+            Supersede::with_monotonic_offset(None).bar_deadline(kernel_now),
+            u64::MAX
+        );
+    }
+
+    #[test]
     fn a_bar_runs_out_a_window_after_the_move_and_a_rewrite_keeps_its_deadline() {
         let moved: SocketAddr = "198.51.100.10:5004".parse().expect("address");
-        let barred = superseded_action(&latched_action(latch_state::LATCHED), None, moved, NOW)
-            .expect("barred");
+        let barred = superseded_action(
+            &latched_action(latch_state::LATCHED),
+            None,
+            moved,
+            NOW + WINDOW_NS,
+        )
+        .expect("barred");
         assert_eq!(barred.superseded_until_ns, NOW + WINDOW_NS);
         // A rewrite of the flow later on carries the bar with the deadline the move set.
         let mut fresh = latched_action(latch_state::NONE);
@@ -189,17 +333,23 @@ mod tests {
             siphon_rtp_ebpf_common::rewrite::LatchVerdict::Learn(_)
         ));
         // A deadline that would overflow saturates rather than wrapping into the past.
-        let late = superseded_action(&latched_action(latch_state::LATCHED), None, moved, u64::MAX)
-            .expect("barred");
-        assert_eq!(late.superseded_until_ns, u64::MAX);
+        assert_eq!(
+            Supersede::with_monotonic_offset(Some(0)).bar_deadline(u64::MAX),
+            u64::MAX
+        );
     }
 
     #[test]
     fn a_move_supersedes_the_latched_source_and_never_the_new_peer() {
         let old: SocketAddr = "198.51.100.10:5000".parse().expect("address");
         let moved: SocketAddr = "198.51.100.10:5004".parse().expect("address");
-        let updated = superseded_action(&latched_action(latch_state::LATCHED), None, moved, NOW)
-            .expect("the latched source is barred");
+        let updated = superseded_action(
+            &latched_action(latch_state::LATCHED),
+            None,
+            moved,
+            NOW + WINDOW_NS,
+        )
+        .expect("the latched source is barred");
         assert_eq!(updated.latch_valid, latch_state::SUPERSEDED);
         assert_eq!(
             SocketAddr::V4(SocketAddrV4::new(
@@ -213,7 +363,12 @@ mod tests {
         assert_eq!(learned_latch_from_action(&updated), None);
         // The peer moving back onto the latched transport is not barred from it.
         assert_eq!(
-            superseded_action(&latched_action(latch_state::LATCHED), None, old, NOW),
+            superseded_action(
+                &latched_action(latch_state::LATCHED),
+                None,
+                old,
+                NOW + WINDOW_NS
+            ),
             None
         );
     }
@@ -233,7 +388,12 @@ mod tests {
         assert_eq!(updated.latched_port, 5000);
         // Nothing latched and nothing replaced: nothing to bar.
         assert_eq!(
-            superseded_action(&latched_action(latch_state::NONE), None, moved, NOW),
+            superseded_action(
+                &latched_action(latch_state::NONE),
+                None,
+                moved,
+                NOW + WINDOW_NS
+            ),
             None
         );
     }
@@ -244,7 +404,7 @@ mod tests {
             &latched_action(latch_state::LATCHED),
             None,
             "198.51.100.10:5004".parse().expect("address"),
-            NOW,
+            NOW + WINDOW_NS,
         )
         .expect("superseded");
         let mut fresh = latched_action(latch_state::NONE);

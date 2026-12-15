@@ -362,13 +362,19 @@ async fn both_parties_rekeying_while_held_relay_latched_after_the_release() {
             .all(|packet| packet.ssrc != 0x0D0D_000B),
         "B's leg drops the second stream"
     );
+    // Media both ways after the intrusions: it still reaches the parties, and none of it, nor
+    // anything else, goes to an intruder (a reply steered there is queued on its socket by now).
+    let (after_a, after_b) = both.rig.run(10, LOUD, None).await;
+    assert!(!after_a.media.is_empty(), "A still hears B: {after_a:?}");
+    assert!(!after_b.media.is_empty(), "B still hears A: {after_b:?}");
+    assert_eq!(after_a.rejected + after_b.rejected, 0);
     let mut buffer = [0u8; 2048];
-    for socket in [&intruder_a, &intruder_b] {
+    for (who, socket) in [("A's", &intruder_a), ("B's", &intruder_b)] {
         assert!(
             tokio::time::timeout(Duration::from_millis(100), socket.recv_from(&mut buffer))
                 .await
                 .is_err(),
-            "an intruder is never replied to"
+            "{who} intruder is never replied to"
         );
     }
 }

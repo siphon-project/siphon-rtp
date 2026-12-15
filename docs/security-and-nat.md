@@ -371,7 +371,12 @@ Latch state machine, per direction:
   - The XDP backend stores the bar in the flow's own latch fields, as a third `latch_valid` state
     (`latch_state::SUPERSEDED`), with its deadline in `FlowAction::superseded_until_ns`
     (`CLOCK_MONOTONIC` nanoseconds: the loader's `clock_gettime` and the classifier's
-    `bpf_ktime_get_ns` read the same clock). The loader writes it when a rule toward the endpoint
+    `bpf_ktime_get_ns` read the same clock, except that inside a time namespace, such as a
+    container, the loader's carries the namespace's offset and the kernel's does not
+    (time_namespaces(7)). The loader reads that offset once from `/proc/self/timens_offsets`
+    (none when the file or its `monotonic` line is missing) and takes it off every deadline it
+    writes; a file it cannot parse is logged and arms no deadline, so the bar then lifts only on a
+    latch rather than at a guessed time). The loader writes it when a rule toward the endpoint
     moves its signalled destination and carries it, deadline included, across the endpoint's own
     rewrite; the classifier reads the clock only for a superseded flow, refuses that transport while
     the clock is before the deadline (a plain comparison, no arithmetic in the kernel), and learns
