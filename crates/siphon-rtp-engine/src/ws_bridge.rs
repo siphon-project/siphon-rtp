@@ -321,7 +321,7 @@ impl WsEgress {
     ///
     /// An ICE leg is admitted without consulting the latch: the agent's selection owns its transport
     /// (§4 layer 4).
-    fn admit_ingress(&self, source: SocketAddr, data: &[u8]) -> bool {
+    fn admit_ingress(&self, source: SocketAddr, data: &[u8], arrival_micros: u64) -> bool {
         if self.ice_managed {
             return true;
         }
@@ -334,7 +334,7 @@ impl WsEgress {
                 );
                 return false;
             };
-            match latch.admit(source, rtp_media_ssrc(data)) {
+            match latch.admit(source, rtp_media_ssrc(data), arrival_micros) {
                 ReplyLatch::Reject => return false,
                 ReplyLatch::Accept(None) => return true,
                 ReplyLatch::Accept(Some(adopted)) => adopted,
@@ -683,7 +683,10 @@ impl WsRegistry {
         // re-aimed by the datapath's own latch on the peer's first accepted packet; a takeover leg has
         // no reverse relay direction and no forward rule, so a destination the signalling got wrong
         // stays wrong for the life of the call unless it is fixed here.
-        if !route.egress.admit_ingress(packet.source, &payload) {
+        if !route
+            .egress
+            .admit_ingress(packet.source, &payload, packet.arrival)
+        {
             route.refusals.log(Refusal::NewSource, context);
             route.activity.dropped(packet.endpoint);
             return;

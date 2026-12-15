@@ -997,10 +997,8 @@ impl Conference {
             // this participant's text stream is dropped and not counted as activity, and an accepted
             // stream aims the text reply address at the latched source.
             if text.latch {
-                match text
-                    .reverse_latch
-                    .admit(packet.source, rtp_media_ssrc(plaintext))
-                {
+                let (source, ssrc) = (packet.source, rtp_media_ssrc(plaintext));
+                match text.reverse_latch.admit(source, ssrc, packet.arrival) {
                     ReplyLatch::Reject => {
                         text.refusals.log(Refusal::NewSource, context);
                         return Ingress::Refused;

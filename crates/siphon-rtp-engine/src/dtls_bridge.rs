@@ -3329,7 +3329,7 @@ mod tests {
         let mut keyed = keyed_bridge_gated(true).await;
         let rebound: SocketAddr = "127.0.0.3:41000".parse().expect("addr");
         let mut learned = SymmetricLatch::default();
-        learned.admit(rebound, Some(0x0B0B_0B0B));
+        learned.admit(rebound, Some(0x0B0B_0B0B), 0);
         hold_and_release(&keyed, learned);
         assert_eq!(
             keyed.bridge.latched_source(keyed.secure.id),
@@ -3385,7 +3385,7 @@ mod tests {
         // Put the held leg back as `hold_and_release` would, the actor having learned the stream.
         let addr_b = keyed.shape.addr_b;
         let mut learned = SymmetricLatch::default();
-        learned.admit(addr_b, Some(0x0B0B_0B0B));
+        learned.admit(addr_b, Some(0x0B0B_0B0B), 0);
         assert!(keyed.bridge.take_retained(keyed.secure.id).is_some());
         give_back(&keyed, held, learned);
         assert_eq!(keyed.bridge.latched_source(keyed.secure.id), Some(addr_b));
@@ -3415,7 +3415,7 @@ mod tests {
         assert_eq!(
             keyed
                 .bridge
-                .admit_to_latch(keyed.secure.id, &latch, rebound, Some(0x0B0B_0B0B)),
+                .admit_to_latch(keyed.secure.id, &latch, rebound, Some(0x0B0B_0B0B), 0),
             latch::Admission::Moved(rebound)
         );
         // The publish of the repeated answer must not put the reply back on the old transport.

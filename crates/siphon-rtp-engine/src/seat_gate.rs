@@ -94,7 +94,7 @@ pub(crate) fn admit<'p>(
     if gate.latch {
         match gate
             .reverse_latch
-            .admit(packet.source, rtp_media_ssrc(data))
+            .admit(packet.source, rtp_media_ssrc(data), packet.arrival)
         {
             ReplyLatch::Reject => {
                 gate.refusals.log(Refusal::NewSource, context);

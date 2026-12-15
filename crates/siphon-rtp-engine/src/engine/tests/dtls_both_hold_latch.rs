@@ -93,24 +93,9 @@ async fn a_released_bridge_keeps_refusing_a_second_source_the_actor_had_latched_
     assert_intruder_refused(&mut both, &socket, &heard_b).await;
 }
 
-/// A, held in the actor, re-offers from another port on the same address, keeping its certificate
-/// and so its association (RFC 8842 §5.5). The old socket keeps sending its old stream for a
-/// moment; it still authenticates. The rebuilt actor's latch starts barred against exactly that
-/// transport (docs/security-and-nat.md §4 layer 3, "superseded"): the one it had latched, or the
-/// one A signalled when nothing had latched yet. So A's stream from the new port, under a new SSRC,
-/// latches and is heard.
-async fn a_moved_party_is_not_captured_by_a_straggler(call_id: &'static str, latched: bool) {
-    let mut both = dtls_both(call_id, Twin::Bridge).await;
-    if latched {
-        both.rig.warm_up().await;
-        both.rig.run(4, LOUD, None).await;
-    }
-    both.rig.hold().await.expect("held");
-    if latched {
-        both.rig.run(4, LOUD, None).await;
-    }
-    let old_socket = both.rig.a.socket.clone();
-    let moved = Arc::new(intruder(&both).await);
+/// A re-offers from `moved`, another port on its own address, keeping its certificate and so its
+/// association (RFC 8842 §5.5), and B answers. A's phone itself goes on sending from its old port.
+async fn move_a(both: &mut DtlsBoth, moved: &UdpSocket) {
     both.addr_a = moved.local_addr().expect("moved address");
     let reoffered = reoffer_from(
         &both.rig.engine,
@@ -137,6 +122,27 @@ async fn a_moved_party_is_not_captured_by_a_straggler(call_id: &'static str, lat
         )
         .await;
     assert!(matches!(answered, CmdResult::Ok { .. }), "{answered:?}");
+}
+
+/// A, held in the actor, re-offers from another port on the same address, keeping its certificate
+/// and so its association (RFC 8842 §5.5). The old socket keeps sending its old stream for a
+/// moment; it still authenticates. The rebuilt actor's latch starts barred against exactly that
+/// transport (docs/security-and-nat.md §4 layer 3, "superseded"): the one it had latched, or the
+/// one A signalled when nothing had latched yet. So A's stream from the new port, under a new SSRC,
+/// latches and is heard.
+async fn a_moved_party_is_not_captured_by_a_straggler(call_id: &'static str, latched: bool) {
+    let mut both = dtls_both(call_id, Twin::Bridge).await;
+    if latched {
+        both.rig.warm_up().await;
+        both.rig.run(4, LOUD, None).await;
+    }
+    both.rig.hold().await.expect("held");
+    if latched {
+        both.rig.run(4, LOUD, None).await;
+    }
+    let old_socket = both.rig.a.socket.clone();
+    let moved = Arc::new(intruder(&both).await);
+    move_a(&mut both, &moved).await;
     assert!(both.rig.engine.is_secure_held(both.rig.call_id));
     // The straggler: A's old stream, from A's old port, under A's own keys.
     for _ in 0..3 {
@@ -281,4 +287,74 @@ async fn a_seated_party_keeps_the_latch_its_call_had_learned() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_party_seated_again_after_leaving_keeps_the_latch_its_seat_had_learned() {
     a_seat_keeps_the_latch("dtls-both-reseat-latch", true).await;
+}
+
+/// The logical ticks after which a bar set now has run out (one tick is 20 ms on the loopback
+/// datapath's microsecond clock).
+fn bar_ticks() -> u64 {
+    crate::reply_latch::SUPERSEDED_BAR_MICROS / 20_000
+}
+
+/// Send three frames from A's phone and return what B heard of them.
+async fn a_sends_a_few(both: &mut DtlsBoth) -> Heard {
+    for _ in 0..3 {
+        both.rig.a.send_frame(LOUD, 0).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    both.rig.b.listen(Duration::from_millis(60)).await
+}
+
+/// A and B hear each other on A's phone as it is, with nothing rejected.
+async fn assert_both_heard(both: &mut DtlsBoth, context: &str) {
+    let (at_a, at_b) = both.rig.run(10, LOUD, None).await;
+    assert!(!at_b.media.is_empty(), "B hears A {context}: {at_b:?}");
+    assert!(!at_a.media.is_empty(), "A hears B {context}: {at_a:?}");
+    assert_eq!(at_a.rejected + at_b.rejected, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_party_that_moved_but_stays_on_its_old_port_is_heard_once_the_bar_runs_out() {
+    // Held before any media, A re-offers a new port and goes on sending only from the one it
+    // signalled before. Inside the bar's window that is a straggler; after it, it is A, and a bar
+    // that never lifted would leave A mute for the rest of the call (docs/security-and-nat.md §4
+    // layer 3, "superseded").
+    let mut both = dtls_both("dtls-both-hold-latch-stays", Twin::Bridge).await;
+    both.rig.hold().await.expect("held");
+    let moved = intruder(&both).await;
+    move_a(&mut both, &moved).await;
+    assert!(both.rig.engine.is_secure_held(both.rig.call_id));
+    let barred = a_sends_a_few(&mut both).await;
+    assert!(
+        barred.media.is_empty(),
+        "inside the window the old port is barred: {barred:?}"
+    );
+    both.rig.engine.datapath().advance_clock(bar_ticks());
+    assert_both_heard(&mut both, "from the port A stayed on").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bar_carried_into_a_hold_keeps_the_deadline_its_move_set() {
+    // The bridge latched A, then A re-offered a new port: the bridge bars the old one from that
+    // moment. Carried into the actor by a hold, the bar runs out when it would have on the bridge;
+    // a hold that restarted the window would keep A, still on its old port, mute for longer.
+    let mut both = dtls_both("dtls-both-hold-latch-deadline", Twin::Bridge).await;
+    both.rig.warm_up().await;
+    both.rig.run(4, LOUD, None).await;
+    let moved = intruder(&both).await;
+    move_a(&mut both, &moved).await;
+    assert!(!both.rig.engine.is_secure_held(both.rig.call_id));
+    let early = bar_ticks() * 3 / 4;
+    both.rig.engine.datapath().advance_clock(early);
+    let barred = a_sends_a_few(&mut both).await;
+    assert!(
+        barred.media.is_empty(),
+        "inside the window the bridge bars the old port: {barred:?}"
+    );
+    both.rig.hold().await.expect("held");
+    both.rig
+        .engine
+        .datapath()
+        .advance_clock(bar_ticks() - early + 1);
+    assert_both_heard(&mut both, "once the bar set by the move ran out").await;
+    both.rig.release().await;
 }

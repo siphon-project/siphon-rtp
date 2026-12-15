@@ -595,10 +595,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // keys, win the first packet, so it starts barred against exactly that transport (or, when
         // nothing had latched yet, the address the peer signalled before), as the bridges'
         // re-registrations do (docs/security-and-nat.md §4 layer 3, "superseded").
+        // A bar set by this move runs from now; one carried from an earlier move keeps its deadline.
+        let moved_at = self.datapath().now_micros();
         let kept = |was: Option<SocketAddr>, now: Option<SocketAddr>, taps: &HeldTaps| {
             let mut taps = taps.clone();
             if was != now {
-                taps.latch = taps.latch.after_move(was, now);
+                taps.latch = taps.latch.after_move(was, now, moved_at);
             }
             taps
         };

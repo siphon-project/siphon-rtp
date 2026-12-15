@@ -349,7 +349,20 @@ Latch state machine, per direction:
   The SRTP bridge tells a key change by `SecureLeg::inbound_key_identity`, recorded per flow. A
   registration that neither moves the peer nor changes its key also carries the stream the previous
   latch learned (source and SSRC) into the fresh one, so a repeated answer does not leave an empty
-  latch that adopts whoever sends first; a new key drops it. The
+  latch that adopts whoever sends first; a new key drops it.
+  In userspace the bar is also time-bounded: `SymmetricLatch` lifts it once
+  `SUPERSEDED_BAR_MICROS` (2 s) have passed since it was set, on the datapath's microsecond clock
+  (`Datapath::now_micros`, the clock each `RxPacket::arrival` is stamped on, so the check reads no
+  clock of its own), even when nothing has latched. After that the old transport latches like any
+  source. The bar exists for stragglers, and those are short-lived (an in-flight burst, a jitter
+  buffer draining), while a party that re-offers a new port and goes on sending from its old one is
+  still the party: barred for good it would be mute for the rest of the call, and so would a party
+  whose signalled destination changed under a latched source that stays where it was. A bar keeps
+  the deadline it was set with wherever it is carried, by a repeated registration, a hold, a seat,
+  a `conference_leave` and a later seat, or a further move
+  (`SymmetricLatch::after_move`), so moving a call between pipelines never extends the window. The
+  datapath's own bar on the `Forward` path (`Inner::superseded`, `latch_state::SUPERSEDED`) is not
+  timed: it still lifts only on the next latch, move or endpoint removal. The
   XDP backend stores the bar in the flow's own latch fields, as a third `latch_valid` state
   (`latch_state::SUPERSEDED`): the loader writes it when a rule toward the endpoint moves its
   signalled destination and carries it across the endpoint's own rewrite, and the classifier refuses
@@ -1367,10 +1380,17 @@ Holding moves the two legs' media into an actor that decodes it. What changes ow
   with its leg: the hold hands the actor what the bridge's latch learned (`IngressLatch::carry`), so
   a second stream that authenticates and sends first while held is refused as the bridge would
   refuse it, and the release gives the bridge's latch what the actor learned
-  (`IngressLatch::resume`), a stream it latched or a rebind it followed (RFC 3550 §8). A party a
+  (`IngressLatch::resume`), a stream it latched or a rebind it followed (RFC 3550 §8), with its
+  source adopted and the reply on it at once, so a repeated answer before the next datagram keeps
+  them. A renegotiation answered while held re-decides the held leg's bridge latch as a relaying
+  leg's would be (`DtlsBridge::relatch`): a leg that drops ICE gets one, and a leg that moved starts
+  barred against the transport it left; a leg whose association the renegotiation replaced is
+  registered with a fresh one (`register_for_pipeline`). So no leg without ICE comes back from a
+  hold unlatched. A party a
   re-offer moves while held keeps its keys, so the rebuilt actor's latch starts barred against the
   transport it left (`SymmetricLatch::after_move`: the one it had latched, else the address it had
-  signalled), and a seat takes the party's latch with its leg (`SeatActivation::latch`), kept across
+  signalled), for the bar's window from the move (layer 3, "superseded"), a bar carried in from the
+  bridge keeping the deadline the bridge set; and a seat takes the party's latch with its leg (`SeatActivation::latch`), kept across
   a `conference_leave` for a later seat of the same leg (`CallSeat::latch`). The actor opens on the second party's key, never the first: each
   direction faces both parties, and each key arrives on its own control after the resume
   (`MediaCall::gated_for_held_keys`, RFC 5764 §4.2). Only live

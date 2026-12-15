@@ -155,7 +155,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             .flows
             .get(&plan.secure_endpoint)
             .and_then(|flow| flow.latch.clone());
-        let (latch, _) = latch_for(&plan, previous.as_deref());
+        let (latch, _) = latch_for(&plan, previous.as_deref(), self.datapath.now_micros());
         let mut leg = self.keep_or_start_association(plan);
         if let Some(latch) = &latch {
             latch.bind(leg.destination.clone());

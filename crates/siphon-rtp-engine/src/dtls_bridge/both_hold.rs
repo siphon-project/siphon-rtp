@@ -441,6 +441,242 @@ mod tests {
         assert!(bridge.hold_both_view(near, far).is_ok(), "relaying again");
     }
 
+    /// `own`'s plan toward `other`'s association, its peer authenticated by `peer`; with `ice`, the
+    /// leg is managed by ICE and its pair is what `ice` publishes.
+    fn plan_of(
+        own: &siphon_rtp_datapath::Endpoint,
+        other: &siphon_rtp_datapath::Endpoint,
+        (engine, peer): (&DtlsCertificate, &DtlsCertificate),
+        dst: &str,
+        ice: Option<tokio::sync::watch::Receiver<Option<SocketAddr>>>,
+    ) -> DtlsCallPlan {
+        DtlsCallPlan {
+            peer_fingerprint: peer.fingerprint(),
+            gate_on_ice: ice.is_some(),
+            ice_validated: ice,
+            ..plan(own, other, engine, dst)
+        }
+    }
+
+    /// Hold both legs and give them back at once, A's actor having learned `learned`.
+    fn hold_and_release(
+        bridge: &DtlsBridge<UdpLoopbackDatapath>,
+        (near, far): (EndpointId, EndpointId),
+        learned: crate::reply_latch::SymmetricLatch,
+    ) {
+        let (near_held, far_held) = bridge
+            .hold_both(
+                (near, far),
+                (PipelineTarget::DataOnly, PipelineTarget::DataOnly),
+            )
+            .expect("held");
+        let take =
+            |held: &BothLegHeld| std::mem::replace(&mut *held.leg.lock().expect("leg"), leg());
+        let back = |leg: SecureLeg, latch| BothLegGiveBack {
+            leg,
+            gate: SourceFilter::Any,
+            next_toward: None,
+            taps: HeldTaps {
+                latch,
+                ..HeldTaps::default()
+            },
+        };
+        bridge
+            .release_both(
+                (near, far),
+                (
+                    back(take(&near_held), learned),
+                    back(take(&far_held), Default::default()),
+                ),
+                false,
+            )
+            .expect("released");
+    }
+
+    /// Whether `endpoint`'s latch refuses an authenticated stream under a new SSRC from `stranger`.
+    fn refuses_stranger(
+        bridge: &DtlsBridge<UdpLoopbackDatapath>,
+        endpoint: EndpointId,
+        stranger: &str,
+    ) -> bool {
+        let latch = bridge
+            .flows
+            .get(&endpoint)
+            .and_then(|flow| flow.latch.clone())
+            .expect("the leg is latched");
+        latch.admit(stranger.parse().expect("addr"), Some(0x0D0D_0001), 0)
+            == super::super::latch::Admission::Refused
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stream_the_actor_learned_is_the_latch_after_the_release_and_a_repeated_answer() {
+        // Held before any RTP reached the bridge: the actor learned A's stream, from a rebind of the
+        // signalled port. The release hands the bridge the stream, the source and the reply, and a
+        // repeated answer keeps all three, so a stranger SSRC from another port is dropped.
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("near");
+        let far = datapath.alloc_endpoint().await.expect("far");
+        let engine = DtlsCertificate::generate().expect("cert");
+        let (peer_a, peer_b) = (
+            DtlsCertificate::generate().expect("cert"),
+            DtlsCertificate::generate().expect("cert"),
+        );
+        let bridge = DtlsBridge::new(datapath);
+        let register = || {
+            bridge.register_both(
+                plan_of(&near, &far, (&engine, &peer_a), "192.0.2.1:4000", None),
+                plan_of(&far, &near, (&engine, &peer_b), "192.0.2.2:4000", None),
+            )
+        };
+        register();
+        key_both(&bridge, near.id, far.id);
+        let rebound: SocketAddr = "192.0.2.1:4010".parse().expect("addr");
+        let mut learned = crate::reply_latch::SymmetricLatch::default();
+        learned.admit(rebound, Some(0x0A0A_0A0A), 0);
+        hold_and_release(&bridge, (near.id, far.id), learned);
+        assert_eq!(bridge.latched_source(near.id), Some(rebound));
+        let reply = |bridge: &DtlsBridge<UdpLoopbackDatapath>| {
+            bridge
+                .destinations
+                .get(&near.id)
+                .and_then(|destination| *destination.borrow())
+        };
+        assert_eq!(
+            reply(&bridge),
+            Some(rebound),
+            "the reply follows the rebind"
+        );
+        register();
+        assert_eq!(bridge.latched_source(near.id), Some(rebound));
+        assert_eq!(reply(&bridge), Some(rebound));
+        assert!(refuses_stranger(&bridge, near.id, "192.0.2.1:4020"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_leg_that_leaves_ice_relays_latched_after_the_release() {
+        // An ICE leg carries no latch (its pair is ICE's, §4 layer 4). A re-offer that drops ICE but
+        // keeps the association, answered while the actor holds the call, must leave the leg latched
+        // by the time it relays again.
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("near");
+        let far = datapath.alloc_endpoint().await.expect("far");
+        let engine = DtlsCertificate::generate().expect("cert");
+        let (peer_a, peer_b) = (
+            DtlsCertificate::generate().expect("cert"),
+            DtlsCertificate::generate().expect("cert"),
+        );
+        let signalled = "192.0.2.1:4000";
+        let pair = tokio::sync::watch::Sender::new(Some(signalled.parse().expect("addr")));
+        let bridge = DtlsBridge::new(datapath);
+        bridge.register_both(
+            plan_of(
+                &near,
+                &far,
+                (&engine, &peer_a),
+                signalled,
+                Some(pair.subscribe()),
+            ),
+            plan_of(&far, &near, (&engine, &peer_b), "192.0.2.2:4000", None),
+        );
+        key_both(&bridge, near.id, far.id);
+        assert!(bridge
+            .flows
+            .get(&near.id)
+            .is_some_and(|flow| flow.latch.is_none()));
+        let (near_held, far_held) = bridge
+            .hold_both(
+                (near.id, far.id),
+                (PipelineTarget::DataOnly, PipelineTarget::DataOnly),
+            )
+            .expect("held");
+        assert!(bridge.renegotiate(&plan_of(&near, &far, (&engine, &peer_a), signalled, None)));
+        let source: SocketAddr = signalled.parse().expect("addr");
+        let mut learned = crate::reply_latch::SymmetricLatch::default();
+        learned.admit(source, Some(0x0A0A_0A0A), 0);
+        let take =
+            |held: &BothLegHeld| std::mem::replace(&mut *held.leg.lock().expect("leg"), leg());
+        let back = |leg: SecureLeg, latch| BothLegGiveBack {
+            leg,
+            gate: SourceFilter::Any,
+            next_toward: None,
+            taps: HeldTaps {
+                latch,
+                ..HeldTaps::default()
+            },
+        };
+        bridge
+            .release_both(
+                (near.id, far.id),
+                (
+                    back(take(&near_held), learned),
+                    back(take(&far_held), Default::default()),
+                ),
+                false,
+            )
+            .expect("released");
+        assert_eq!(bridge.latched_source(near.id), Some(source));
+        assert!(refuses_stranger(&bridge, near.id, "192.0.2.1:4020"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_leg_whose_association_was_replaced_relays_latched_after_the_release() {
+        // A re-offer with a new certificate while the actor holds the call starts a new association
+        // on A's leg (RFC 8842 §3.1), registered as a pipeline leg. When the release turns it back
+        // into a relaying leg, it must carry a latch like any leg without ICE.
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("near");
+        let far = datapath.alloc_endpoint().await.expect("far");
+        let engine = DtlsCertificate::generate().expect("cert");
+        let (peer_a, peer_b) = (
+            DtlsCertificate::generate().expect("cert"),
+            DtlsCertificate::generate().expect("cert"),
+        );
+        let signalled = "192.0.2.1:4000";
+        let bridge = DtlsBridge::new(datapath);
+        bridge.register_both(
+            plan_of(&near, &far, (&engine, &peer_a), signalled, None),
+            plan_of(&far, &near, (&engine, &peer_b), "192.0.2.2:4000", None),
+        );
+        key_both(&bridge, near.id, far.id);
+        let (near_held, far_held) = bridge
+            .hold_both(
+                (near.id, far.id),
+                (PipelineTarget::DataOnly, PipelineTarget::DataOnly),
+            )
+            .expect("held");
+        let renewed = DtlsCertificate::generate().expect("cert");
+        let replacing = plan_of(&near, &far, (&engine, &renewed), signalled, None);
+        assert!(!bridge.renegotiate(&replacing), "a new association");
+        bridge.retire_unless_kept(&replacing);
+        bridge.register_for_pipeline(replacing, PipelineTarget::DataOnly);
+        let source: SocketAddr = signalled.parse().expect("addr");
+        let mut learned = crate::reply_latch::SymmetricLatch::default();
+        learned.admit(source, Some(0x0A0A_0A0A), 0);
+        let take =
+            |held: &BothLegHeld| std::mem::replace(&mut *held.leg.lock().expect("leg"), leg());
+        let back = |leg: SecureLeg, latch| BothLegGiveBack {
+            leg,
+            gate: SourceFilter::Any,
+            next_toward: None,
+            taps: HeldTaps {
+                latch,
+                ..HeldTaps::default()
+            },
+        };
+        bridge
+            .release_both(
+                (near.id, far.id),
+                (
+                    back(take(&near_held), learned),
+                    back(take(&far_held), Default::default()),
+                ),
+                false,
+            )
+            .expect("released");
+        assert_eq!(bridge.latched_source(near.id), Some(source));
+        assert!(refuses_stranger(&bridge, near.id, "192.0.2.1:4020"));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_release_of_a_call_that_is_not_held_changes_nothing() {
         let (bridge, near, far) = bridge().await;

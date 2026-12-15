@@ -35,6 +35,13 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Changed
 
+- **The bar on a superseded port now runs out after 2 s.** Since 1.5.0 a peer that a re-answer moved
+  to a new port could not re-latch from the port it left until something else latched, on the SDES
+  bridge and, in this release, on both-DTLS calls and in the media actor. A party that re-offered a
+  new port but went on sending from its old one stayed mute for the rest of the call. The bar now
+  lifts after 2 s on the datapath's clock even when nothing has latched, which still covers the old
+  socket's stragglers, and keeps its original deadline when a hold or a seat carries it. The
+  datapath's own bar on a plain relayed (`Forward`) leg is unchanged.
 - **Quieter default log for browser DTLS handshakes.** A DTLS-1.3-capable browser offers TLS 1.3
   extensions (`supported_versions`, `psk_key_exchange_modes`, `key_share`) in its DTLS 1.2
   ClientHello, which a DTLS 1.2 server ignores (RFC 5246 section 7.4.1.4, RFC 8446 section 4.1.2); the
