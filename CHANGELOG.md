@@ -81,6 +81,12 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   the peer does not move and refuses the moved peer's old transport while the association is kept
   (a new association lifts that bar); a leg handed to the decoding
   actor carries its latch with it and takes it back.
+- **A repeated answer no longer lifts the SRTP bridge's superseded-port bar.** After a re-answer
+  moved the plain peer to another port of its address, a second registration before the new port
+  sent anything installed an empty latch, and the old socket's stragglers could take it, locking the
+  new stream out by SSRC. The bar now carries until a source latches or the party moves back to the
+  barred address, and is dropped when the re-answer changes the peer's SRTP key, which the old
+  transport's stragglers cannot authenticate under.
 
 ## [1.5.0] — 2026-12-14
 

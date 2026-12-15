@@ -340,10 +340,13 @@ Latch state machine, per direction:
   lifted by the next latch, replaced by the next move, and removed with the endpoint. The SRTP
   bridge and the both-DTLS relay build a moved peer's fresh reply latch the same way
   (`SymmetricLatch::superseding`), whether the move keeps the party's association or re-keys it;
-  the both-DTLS relay also carries a bar nothing has lifted yet into the next registration's latch
-  (`SymmetricLatch::superseded`), so a repeated answer before the new transport sends keeps it,
-  and drops it when the leg's association is replaced, whose new keys the old stream cannot
-  authenticate under. The
+  the SRTP bridge and the DTLS relays also carry a bar nothing has lifted yet into the next
+  registration's latch (`SymmetricLatch::superseded`), so a repeated answer before the new transport
+  sends keeps it, until a source latches, the party moves back to the barred address itself, or its
+  key changes. The bar holds only while the key the leg opens under does: under a new key (a new
+  `a=crypto` master key, or a replaced DTLS association) nothing the old transport sent authenticates
+  (RFC 3711 §3.3), so a packet that does is the party itself, from whatever address, and is latched.
+  The SRTP bridge tells a key change by `SecureLeg::inbound_key_identity`, recorded per flow. The
   XDP backend stores the bar in the flow's own latch fields, as a third `latch_valid` state
   (`latch_state::SUPERSEDED`): the loader writes it when a rule toward the endpoint moves its
   signalled destination and carries it across the endpoint's own rewrite, and the classifier refuses

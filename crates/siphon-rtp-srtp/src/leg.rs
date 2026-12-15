@@ -108,6 +108,16 @@ impl SecureLeg {
         }
     }
 
+    /// An identity of the key this leg opens what its peer sends under, for telling a re-answer that
+    /// changed the peer's key (a new `a=crypto` master key and salt) from one that repeated it. Not
+    /// the key itself, and not secret-bearing: a digest of the derived session keys, equal for equal
+    /// master key and salt whatever the MKI (RFC 3711 §3.4). The one thing it must not do is differ
+    /// for the same key, and the 64-bit digest errs toward "same" on a collision.
+    #[must_use]
+    pub fn inbound_key_identity(&self) -> u64 {
+        self.inbound_rtp.key_identity()
+    }
+
     /// The highest sequence number this leg has sent for `ssrc`, which is the authority on where that
     /// stream's SRTP index stands.
     #[must_use]
@@ -506,5 +516,21 @@ mod tests {
         assert_eq!(snapshot.outbound_rtcp_index, 1, "nor is the SRTCP index");
         leg.protect(&rtp(1, 7), &mut wire)
             .expect("under the new key");
+    }
+
+    #[test]
+    fn the_inbound_key_identity_follows_the_key_and_not_the_mki() {
+        let mut with_mki = key(1);
+        with_mki.mki = Some(crate::sdes::Mki::new(7, 2).expect("mki"));
+        let leg = SecureLeg::new(&key(9), &key(1));
+        assert_eq!(
+            leg.inbound_key_identity(),
+            SecureLeg::new(&key(8), &with_mki).inbound_key_identity(),
+            "the same master key and salt, whatever the MKI or the sending key"
+        );
+        assert_ne!(
+            leg.inbound_key_identity(),
+            SecureLeg::new(&key(9), &key(2)).inbound_key_identity()
+        );
     }
 }
