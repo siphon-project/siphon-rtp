@@ -2301,8 +2301,11 @@ impl Direction {
         // declares payload format 8, "RTP packet").
         self.deliver_x3_ingress(source, data);
         // A tee's or a recording's copy, taken off the bridge while this call is held (RTCP is not audio).
-        if !self.plain_taps.is_empty() && !(64..=95).contains(&(data[1] & 0x7f)) {
-            self.plain_taps.offer(data);
+        if !self.plain_taps.is_empty()
+            && !(64..=95).contains(&(data[1] & 0x7f))
+            && self.plain_taps.offer(data)
+        {
+            self.plain_taps.prune_closed();
         }
 
         // Telemetry: the party's RTCP, as plaintext, for the HEP export. A leg carried here never
@@ -4347,6 +4350,8 @@ pub enum MediaControl {
     /// The bridge has let go of a held call: continue its egress streams, adopt its taps and, unless a
     /// DTLS key is still to come, start taking media (media_pipeline/secure_hold.rs).
     ResumeHeld(Box<HeldResume>),
+    /// Remove the plaintext taps labelled `tag` a held call carries (media_pipeline/secure_hold.rs).
+    RemovePlainTap { tag: String },
     /// Isolate the two parties and play each its playout queue (media_pipeline/split.rs).
     SplitAttach(Box<split::SplitAttach>),
     /// Take a split's forks (labelled `tag`) off and end the isolation, **if** the split is still the

@@ -367,6 +367,22 @@ independently. Two things differ from a call on the media path:
   concealment in front of the file, so a lost packet is a gap rather than a
   concealed frame.
 
+The tap does not stay on the bridge for the whole call. A WS split
+(`attach_ws_split`) holds the call in the decoding media actor, and the bridge's
+taps move into the actor with it, then back on `detach_ws_split`. A
+`stop_recording` or a `delete` takes the tap off wherever it is at that moment
+and stops its decoder, so a tap that a detach running at the same time hands back
+delivers nothing and is dropped. The recording ends the same way split or not.
+
+On `delete` the engine ends a call's attachments first, while its media path is
+still up: tees, the split, decoded recordings (each closed, then reported with
+`recording_finished` and `call_ended`), interception. Only then does it tear down
+the media path and release the call's sockets. Every wait in the first part is
+bounded, so a recording can delay the teardown by a few seconds at worst, never
+hold it. If a tap's decoder does not finish within its bound, the engine aborts
+it and logs an error naming the call and the recording; the file is still closed and
+still reported with `call_ended`, short of the audio the aborted decoder held.
+
 ### Recording a call a voice bot has taken over
 
 A call the engine answered and handed to a bot (`ws_uri` on `answer_local`, or
