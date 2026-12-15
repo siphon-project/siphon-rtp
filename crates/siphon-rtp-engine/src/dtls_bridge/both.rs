@@ -282,7 +282,9 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 other.kept && flow.plain_leg.as_ref().is_some_and(PeerLeg::is_dtls);
             (
                 flow.x3.clone(),
-                flow.plain_taps.clone(),
+                // Without the taps whose consumer has gone, as at every hand-over
+                // (src/plain_tap.rs): a removed recording or tee is not handed back.
+                flow.plain_taps.clone().live(),
                 flow.payload_type_map.clone(),
                 flow.rtp_closed,
                 toward_same_peer.then(|| flow.track.clone()),
@@ -407,6 +409,50 @@ mod tests {
             .is_err());
         assert!(bridge.owns(near.id) && bridge.owns(far.id));
         assert_eq!(bridge.session_count(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_re_registration_hands_over_only_the_live_taps() {
+        // A removed tap's consumer is gone (its decoder was stopped, src/plain_tap.rs): the flow a
+        // re-registration builds takes over the live taps only, as every hand-over does.
+        use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
+        use siphon_rtp_datapath::SourceFilter;
+        use siphon_rtp_dtls::{DtlsCertificate, DtlsRole};
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("near");
+        let far = datapath.alloc_endpoint().await.expect("far");
+        let engine = DtlsCertificate::generate().expect("cert");
+        let fingerprint = DtlsCertificate::generate().expect("cert").fingerprint();
+        let plan = |own: &siphon_rtp_datapath::Endpoint, other: &siphon_rtp_datapath::Endpoint| {
+            DtlsCallPlan {
+                tls_ids: super::super::SessionTlsIds::default(),
+                plain_endpoint: other.id,
+                plain_source: SourceFilter::Any,
+                plain_dst: "192.0.2.9:4000".parse().expect("addr"),
+                secure_endpoint: own.id,
+                secure_source: SourceFilter::Any,
+                secure_dst: "192.0.2.1:4000".parse().expect("addr"),
+                secure_local: own.local_addr,
+                certificate: engine.clone(),
+                role: DtlsRole::Server,
+                peer_fingerprint: siphon_rtp_dtls::Fingerprint::new(
+                    fingerprint.hash_function.clone(),
+                    fingerprint.bytes.clone(),
+                ),
+                gate_on_ice: false,
+                ice_validated: None,
+                plain_rtcp: None,
+            }
+        };
+        let bridge = DtlsBridge::new(datapath.clone());
+        bridge.register_both(plan(&near, &far), plan(&far, &near));
+        let (live, _kept) = flume::bounded(4);
+        let (gone, consumer) = flume::bounded(4);
+        assert!(bridge.add_plain_tap(near.id, "tee", live));
+        assert!(bridge.add_plain_tap(near.id, "rec", gone));
+        drop(consumer);
+        bridge.register_both(plan(&near, &far), plan(&far, &near));
+        assert_eq!(bridge.plain_tap_tags(near.id), vec!["tee".to_string()]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

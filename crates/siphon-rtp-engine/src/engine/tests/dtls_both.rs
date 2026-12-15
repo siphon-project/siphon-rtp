@@ -1371,3 +1371,125 @@ fn a_recording_started_on_the_bridge_taps_both_parties_without_moving_the_call()
         assert_eq!(rig.engine.dtls_bridge().session_count(), 2);
     });
 }
+
+#[test]
+fn a_stopped_recording_leaves_the_bridge_and_is_not_handed_back_by_a_re_offer() {
+    on_big_stack(async {
+        use siphon_rtp_proto::{RecordingChannels, RecordingDirection, RecordingEndReason};
+        let directory = tempfile::tempdir().expect("tempdir");
+        let mut rig = rig(Shape::new("dtls-both-stop-record", Twin::Bridge)).await;
+        rig.handshake_caller().await;
+        rig.handshake_callee().await;
+        rig.assert_opus_both_ways().await;
+        let started = rig
+            .engine
+            .handle(
+                CLIENT,
+                Command::StartRecording {
+                    call_id: rig.call_id().into(),
+                    from_tag: "a".into(),
+                    recording_dir: Some(directory.path().to_string_lossy().into_owned()),
+                    format: Some(siphon_rtp_proto::RecordingFormat::OggOpus),
+                    direction: Some(RecordingDirection::Both),
+                    channels: Some(RecordingChannels::Stereo),
+                    max_duration_ms: None,
+                    silence_ms: None,
+                    path: None,
+                    bitrate_bps: None,
+                    additional_sources: Vec::new(),
+                },
+            )
+            .await;
+        let CmdResult::Ok {
+            recording_id: Some(recording_id),
+            ..
+        } = started
+        else {
+            panic!("the recording starts on the bridge: {started:?}");
+        };
+        assert_eq!(rig.kind(), PipelineKind::DtlsBoth, "the call stays bridged");
+        let (near, far) = rig.endpoints();
+        let tapped = |rig: &Rig| {
+            [near, far]
+                .into_iter()
+                .filter(|endpoint| {
+                    rig.engine
+                        .bridge
+                        .plain_tap_tags(*endpoint)
+                        .contains(&recording_id)
+                })
+                .count()
+        };
+        assert_eq!(tapped(&rig), 2, "both parties' plaintext is tapped");
+        rig.assert_opus_both_ways().await;
+
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(5),
+            rig.engine.handle(
+                CLIENT,
+                Command::StopRecording {
+                    call_id: rig.call_id().into(),
+                    from_tag: "a".into(),
+                    recording_id: Some(recording_id.clone()),
+                },
+            ),
+        )
+        .await
+        .expect("stop_recording answers");
+        assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
+        assert_eq!(
+            tapped(&rig),
+            0,
+            "stop_recording takes the taps off the bridge"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut reason = None;
+        while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, rig.events.recv_async()).await {
+            if let Event::RecordingFinished {
+                recording_id: finished,
+                reason: ended,
+                ..
+            } = event
+            {
+                if finished == recording_id {
+                    reason = Some(ended);
+                    break;
+                }
+            }
+        }
+        assert_eq!(reason, Some(RecordingEndReason::Stopped));
+
+        // A re-offer rebuilds both bridge flows from the ones in place: the stopped recording's taps
+        // are not among what they take over.
+        reoffer_from(
+            &rig.engine,
+            rig.call_id(),
+            "a",
+            webrtc_sdp(
+                rig.caller.address,
+                &rig.caller.certificate,
+                "actpass",
+                None,
+                "sendrecv",
+            ),
+            ProfileFlags::default(),
+        )
+        .await;
+        answer_from_b(
+            &rig.engine,
+            rig.call_id(),
+            webrtc_sdp(
+                rig.callee.address,
+                &rig.callee.certificate,
+                rig.shape.callee_setup,
+                None,
+                "sendrecv",
+            ),
+            rig.shape.answer_profile(),
+        )
+        .await;
+        assert_eq!(rig.kind(), PipelineKind::DtlsBoth);
+        assert_eq!(tapped(&rig), 0, "the re-offer hands no stopped tap back");
+        rig.assert_opus_both_ways().await;
+    });
+}
