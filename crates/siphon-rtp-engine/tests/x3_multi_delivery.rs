@@ -173,7 +173,7 @@ impl Mdf {
 struct Rig {
     engine: Engine<Datapath>,
     pki: Pki,
-    events: flume::Receiver<Event>,
+    events: siphon_rtp_engine::engine::ConnectionEvents,
     phone_a: Phone,
     phone_b: Phone,
     toward_b: SocketAddr,

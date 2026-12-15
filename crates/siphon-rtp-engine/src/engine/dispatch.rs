@@ -19,7 +19,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// For a caller that keeps the receiver for its own lifetime. A control connection uses
     /// [`Self::register_client_generation`] instead, because it has to be able to release its own
     /// registration without touching a successor's.
-    pub fn register_client(&self, client: ClientId) -> flume::Receiver<Event> {
+    pub fn register_client(&self, client: ClientId) -> super::ConnectionEvents {
         self.register_client_generation(client).1
     }
 
@@ -34,7 +34,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     pub fn register_client_generation(
         &self,
         client: ClientId,
-    ) -> (ClientGeneration, flume::Receiver<Event>) {
+    ) -> (ClientGeneration, super::ConnectionEvents) {
         let generation = ClientGeneration(
             self.next_client_generation
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),

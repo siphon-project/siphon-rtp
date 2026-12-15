@@ -119,7 +119,7 @@ struct ConnectionIdentity<D: Datapath + Clone + Send + 'static> {
     generation: ClientGeneration,
     /// The stable identity this connection claimed, if it claimed one.
     controller: Option<String>,
-    events: flume::Receiver<Event>,
+    events: crate::engine::ConnectionEvents,
     /// The client's `rtcp_app` queue, drained beside `events` (see [`crate::app_events`]).
     app_events: flume::Receiver<Event>,
     /// The client's data channel queue, drained beside both (see [`crate::data_events`]).
@@ -425,20 +425,20 @@ where
 /// releasing its slot ([`DataEventReceiver::recv_held`]), which the caller releases once the event is
 /// written or abandoned.
 async fn next_event(
-    events: &flume::Receiver<Event>,
+    events: &crate::engine::ConnectionEvents,
     app_events: &flume::Receiver<Event>,
     data_events: &DataEventReceiver,
 ) -> (Event, bool) {
     /// A closed queue never yields again; park it rather than spin the loop on its error.
-    async fn receive(queue: &flume::Receiver<Event>) -> Event {
-        match queue.recv_async().await {
+    async fn receive<E>(next: impl std::future::Future<Output = Result<Event, E>>) -> Event {
+        match next.await {
             Ok(event) => event,
             Err(_) => std::future::pending().await,
         }
     }
     tokio::select! {
-        event = receive(events) => (event, false),
-        event = receive(app_events) => (event, false),
+        event = receive(events.recv_async()) => (event, false),
+        event = receive(app_events.recv_async()) => (event, false),
         event = data_events.recv_held() => (event, true),
     }
 }
@@ -842,6 +842,7 @@ mod tests {
     #[tokio::test]
     async fn the_connection_drains_the_app_queue_beside_the_ordinary_one_in_order() {
         let (ordinary_tx, events) = flume::bounded(8);
+        let events = crate::engine::ConnectionEvents::from_receiver(events);
         let (floor, app_events) = flume::bounded(8);
         let data = DataEventQueue::new(8);
         let data_events = data.receiver();
@@ -866,6 +867,7 @@ mod tests {
     #[tokio::test]
     async fn the_connection_drains_the_data_channel_queue_in_order() {
         let (_ordinary_tx, events) = flume::bounded::<Event>(8);
+        let events = crate::engine::ConnectionEvents::from_receiver(events);
         let (_floor, app_events) = flume::bounded::<Event>(8);
         let data = DataEventQueue::new(8);
         let data_events = data.receiver();
@@ -918,6 +920,7 @@ mod tests {
     ) -> usize {
         let receiver = queue.receiver();
         let (_ordinary, events) = flume::bounded::<Event>(1);
+        let events = crate::engine::ConnectionEvents::from_receiver(events);
         let (_app, app_events) = flume::bounded::<Event>(1);
         let mut parked = 0;
         while !receiver.is_empty() {
@@ -978,6 +981,7 @@ mod tests {
     #[tokio::test]
     async fn a_closed_queue_parks_instead_of_spinning() {
         let (_keep_open, events) = flume::bounded::<Event>(1);
+        let events = crate::engine::ConnectionEvents::from_receiver(events);
         let (floor, app_events) = flume::bounded::<Event>(1);
         drop(floor);
         let data_events = DataEventQueue::new(1).receiver();

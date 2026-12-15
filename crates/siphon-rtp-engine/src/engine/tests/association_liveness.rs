@@ -38,7 +38,7 @@ struct Ended {
     media_timeouts: Vec<String>,
 }
 
-fn ended(events: &flume::Receiver<ControlEvent>) -> Ended {
+fn ended(events: &ConnectionEvents) -> Ended {
     let mut ended = Ended::default();
     while let Ok(event) = events.try_recv() {
         match event {

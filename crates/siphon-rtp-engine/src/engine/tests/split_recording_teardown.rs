@@ -61,7 +61,7 @@ async fn answered_promptly(rig: &Rig, command: Command, what: &str) -> CmdResult
 
 /// The `recording_finished` for `recording_id`: its path, duration and reason.
 async fn recording_finished(
-    events: &flume::Receiver<Event>,
+    events: &ConnectionEvents,
     recording_id: &str,
 ) -> (Option<String>, u64, RecordingEndReason) {
     let deadline = tokio::time::Instant::now() + VERB_DEADLINE;

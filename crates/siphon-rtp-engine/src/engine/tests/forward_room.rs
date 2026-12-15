@@ -128,7 +128,7 @@ async fn hear(phone: &UdpSocket) -> Heard {
     }
 }
 
-fn started_events(events: &flume::Receiver<Event>) -> Vec<String> {
+fn started_events(events: &ConnectionEvents) -> Vec<String> {
     events
         .try_iter()
         .filter_map(|event| match event {

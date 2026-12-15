@@ -133,7 +133,7 @@ pub(super) async fn assert_relayed_verbatim(
 /// Detach the tee and return its `(frames_sent, frames_dropped)`.
 pub(super) async fn detach_and_count(
     engine: &Engine<UdpLoopbackDatapath>,
-    events: &flume::Receiver<Event>,
+    events: &ConnectionEvents,
     call_id: &str,
 ) -> (u64, u64) {
     // Let the actor finish the last packet before the tee comes off.

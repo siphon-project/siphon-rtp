@@ -136,7 +136,7 @@ impl Rig {
 
 /// The first event `events` yields that `pick` accepts, within `limit`.
 async fn event_matching<T>(
-    events: &flume::Receiver<Event>,
+    events: &siphon_rtp_engine::engine::ConnectionEvents,
     limit: Duration,
     pick: impl Fn(Event) -> Option<T>,
 ) -> Option<T> {

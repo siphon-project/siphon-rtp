@@ -245,7 +245,7 @@ async fn settle(carriers: &[&CarrierCall]) {
     }
 }
 
-fn dtmf_events(events: &flume::Receiver<Event>) -> Vec<(String, String, u32)> {
+fn dtmf_events(events: &ConnectionEvents) -> Vec<(String, String, u32)> {
     std::iter::from_fn(|| events.try_recv().ok())
         .filter_map(|event| match event {
             Event::Dtmf {

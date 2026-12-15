@@ -11543,7 +11543,7 @@ async fn voicemail_call(
 
 /// Wait for the `recording_finished` event for `recording_id`, skipping anything else.
 async fn next_recording_finished(
-    events: &flume::Receiver<Event>,
+    events: &ConnectionEvents,
 ) -> Option<(
     String,
     Option<String>,
@@ -11749,7 +11749,7 @@ async fn a_recording_is_finalized_when_the_call_ends_under_it() {
 /// The `recording_finished` event already queued on `events`, skipping anything else. It does not
 /// wait: it is for a verb that promises the recording is finalized before the verb returns.
 fn queued_recording_finished(
-    events: &flume::Receiver<Event>,
+    events: &ConnectionEvents,
 ) -> Option<(
     String,
     Option<String>,
@@ -17213,7 +17213,7 @@ async fn the_reaped_event_names_which_rule_fired() {
 
 /// Drain the owner's event channel for the reaped call's two reasons: the `MediaTimeout` rule and
 /// the CDR's `reason` string, which must agree on which ceiling fired.
-fn reaped_reasons(events: &flume::Receiver<Event>) -> (Option<MediaTimeoutReason>, Option<String>) {
+fn reaped_reasons(events: &ConnectionEvents) -> (Option<MediaTimeoutReason>, Option<String>) {
     let mut reason = None;
     let mut cdr_reason = None;
     while let Ok(event) = events.try_recv() {
@@ -26009,7 +26009,7 @@ async fn expect_bridge_uplink(
 /// want. A helper that drained until it found the tee event the caller was hoping for could not
 /// see an ordering defect at all — which is precisely how the tee's start/end ordering bug
 /// survived from the day it shipped until the takeover bridge inherited the same shape.
-async fn next_ws_tee_event(events: &flume::Receiver<Event>) -> Option<Event> {
+async fn next_ws_tee_event(events: &ConnectionEvents) -> Option<Event> {
     for _ in 0..64 {
         let event = timeout(Duration::from_secs(3), events.recv_async())
             .await
@@ -26023,7 +26023,7 @@ async fn next_ws_tee_event(events: &flume::Receiver<Event>) -> Option<Event> {
 }
 
 /// Drain `events` until the next WS-bridge lifecycle event, or `None` if none arrives.
-async fn next_ws_bridge_event(events: &flume::Receiver<Event>) -> Option<Event> {
+async fn next_ws_bridge_event(events: &ConnectionEvents) -> Option<Event> {
     for _ in 0..64 {
         let event = timeout(Duration::from_secs(3), events.recv_async())
             .await
@@ -26297,7 +26297,7 @@ async fn re_pointing_a_ws_bridge_moves_a_live_call_to_a_second_consumer() {
 /// Record `call_id`'s caller for as long as `speak` takes, and return the finished WAV's samples.
 async fn record_caller_while<F: std::future::Future<Output = ()>>(
     engine: &Engine<UdpLoopbackDatapath>,
-    events: &flume::Receiver<Event>,
+    events: &ConnectionEvents,
     call_id: &str,
     speak: F,
 ) -> Vec<i16> {
@@ -28408,7 +28408,7 @@ async fn start_decoded_recording(
 /// Stop a decoded recording and read back the finished file's samples, rate and channel count.
 async fn stop_and_read_recording(
     engine: &Engine<UdpLoopbackDatapath>,
-    events: &flume::Receiver<Event>,
+    events: &ConnectionEvents,
     call_id: &str,
     recording_id: &str,
 ) -> (Vec<i16>, u32, u16) {
@@ -30477,7 +30477,7 @@ async fn a_takeover_that_fails_after_the_pipeline_stopped_puts_the_call_back() {
 /// daemon's 20 ms ticker does, and return every `MediaStarted` the client received.
 async fn poll_media_started(
     engine: &Engine<UdpLoopbackDatapath>,
-    events: &flume::Receiver<Event>,
+    events: &ConnectionEvents,
     want: usize,
 ) -> Vec<Event> {
     let mut emitted = 0;

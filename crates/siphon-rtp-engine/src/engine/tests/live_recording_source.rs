@@ -47,12 +47,7 @@ impl Party {
 
 /// An engine with the recorded caller (`caller`) and the consult (`consult`), both answered by the
 /// engine on PCMU.
-async fn two_calls() -> (
-    Engine<UdpLoopbackDatapath>,
-    flume::Receiver<Event>,
-    Party,
-    Party,
-) {
+async fn two_calls() -> (Engine<UdpLoopbackDatapath>, ConnectionEvents, Party, Party) {
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let events = engine.register_client(CLIENT);
@@ -174,7 +169,7 @@ fn refusal(result: CmdResult) -> String {
 
 /// The next event matching `pick`, within two seconds.
 async fn next_event<T>(
-    events: &flume::Receiver<Event>,
+    events: &ConnectionEvents,
     mut pick: impl FnMut(Event) -> Option<T>,
 ) -> Option<T> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -187,7 +182,7 @@ async fn next_event<T>(
 }
 
 async fn source_removed(
-    events: &flume::Receiver<Event>,
+    events: &ConnectionEvents,
 ) -> (String, Option<String>, RecordingSourceRemovedReason) {
     next_event(events, |event| match event {
         Event::RecordingSourceRemoved {
@@ -207,7 +202,7 @@ async fn source_removed(
     .expect("recording_source_removed arrives")
 }
 
-async fn finished(events: &flume::Receiver<Event>) -> (String, u64, RecordingEndReason) {
+async fn finished(events: &ConnectionEvents) -> (String, u64, RecordingEndReason) {
     next_event(events, |event| match event {
         Event::RecordingFinished {
             path,

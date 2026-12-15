@@ -80,7 +80,7 @@ async fn talk(
 
 /// Every `recording_finished` within `window`.
 async fn finished_within(
-    events: &flume::Receiver<Event>,
+    events: &ConnectionEvents,
     window: Duration,
 ) -> Vec<(String, Option<String>, u64, RecordingEndReason)> {
     let mut finished = Vec::new();

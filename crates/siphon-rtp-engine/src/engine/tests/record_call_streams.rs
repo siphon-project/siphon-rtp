@@ -10,7 +10,7 @@ use siphon_rtp_proto::RecordingEndReason;
 
 /// Every `recording_finished` that arrives within `window`, by recording id.
 async fn finished_within(
-    events: &flume::Receiver<Event>,
+    events: &ConnectionEvents,
     window: Duration,
 ) -> Vec<(String, Option<String>, u64, RecordingEndReason)> {
     let mut finished = Vec::new();
@@ -36,7 +36,7 @@ async fn recorded_call(
     directory: &std::path::Path,
 ) -> (
     Engine<UdpLoopbackDatapath>,
-    flume::Receiver<Event>,
+    ConnectionEvents,
     (UdpSocket, SocketAddr),
     (UdpSocket, SocketAddr),
 ) {

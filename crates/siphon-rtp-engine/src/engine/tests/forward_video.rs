@@ -993,7 +993,7 @@ async fn avpf_video_phone(
 }
 
 /// The next `forward_keyframe` event: `(from_tag, timed_out)`.
-async fn next_keyframe_event(events: &flume::Receiver<Event>) -> (String, bool) {
+async fn next_keyframe_event(events: &ConnectionEvents) -> (String, bool) {
     let deadline = tokio::time::Instant::now() + SHORT;
     while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, events.recv_async()).await {
         if let Event::ForwardKeyframe {

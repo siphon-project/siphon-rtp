@@ -115,7 +115,7 @@ pub(super) fn session_offer(
 /// A data-only session that is up: answered by the engine, handshaken, a `chat` channel open.
 pub(super) struct Session {
     pub(super) engine: Arc<Engine<UdpLoopbackDatapath>>,
-    pub(super) events: flume::Receiver<ControlEvent>,
+    pub(super) events: ConnectionEvents,
     /// The STUN responses the peer's socket received, for checks sent through it.
     pub(super) stun: flume::Receiver<(SocketAddr, Vec<u8>)>,
     pub(super) inbox: crate::data_events::DataEventReceiver,

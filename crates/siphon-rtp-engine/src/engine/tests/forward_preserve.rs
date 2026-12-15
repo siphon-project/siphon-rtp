@@ -167,7 +167,7 @@ pub(super) async fn expect(phone: &UdpSocket, count: usize) -> Vec<Vec<u8>> {
     heard
 }
 
-fn started(events: &flume::Receiver<Event>) -> Vec<String> {
+fn started(events: &ConnectionEvents) -> Vec<String> {
     events
         .try_iter()
         .filter_map(|event| match event {

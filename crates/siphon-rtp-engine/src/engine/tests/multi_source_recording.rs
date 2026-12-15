@@ -62,11 +62,7 @@ impl Stream {
 /// An engine with `count` sendonly streams answered locally, all under [`SESSION_TAG`].
 pub(super) async fn siprec_streams(
     count: usize,
-) -> (
-    Engine<UdpLoopbackDatapath>,
-    flume::Receiver<Event>,
-    Vec<Stream>,
-) {
+) -> (Engine<UdpLoopbackDatapath>, ConnectionEvents, Vec<Stream>) {
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let events = engine.register_client(CLIENT);
@@ -165,7 +161,7 @@ fn read_wav(path: &str) -> (Vec<i16>, u16) {
 
 /// The next `recording_finished`: `(call_id, path, duration_ms, reason)`.
 pub(super) async fn finished(
-    events: &flume::Receiver<Event>,
+    events: &ConnectionEvents,
 ) -> (String, String, u64, RecordingEndReason) {
     for _ in 0..60 {
         match timeout(Duration::from_millis(200), events.recv_async()).await {
@@ -187,7 +183,7 @@ pub(super) async fn finished(
 }
 
 /// No second `recording_finished` follows within `wait`.
-async fn assert_no_more_finished(events: &flume::Receiver<Event>, wait: Duration) {
+async fn assert_no_more_finished(events: &ConnectionEvents, wait: Duration) {
     let deadline = tokio::time::Instant::now() + wait;
     while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, events.recv_async()).await {
         assert!(

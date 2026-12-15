@@ -33,6 +33,7 @@ mod dispatch;
 mod early_ice;
 mod event_delivery;
 mod event_router;
+pub use event_router::ConnectionEvents;
 mod fax;
 mod floor;
 mod floor_keys;
@@ -248,7 +249,7 @@ pub struct ControllerAttachment {
     /// the connection ends.
     pub generation: ClientGeneration,
     /// The event receiver, re-registered under [`Self::client`].
-    pub events: flume::Receiver<Event>,
+    pub events: ConnectionEvents,
     /// Trips when a newer connection claims the same identity, at which point this one must close.
     pub evicted: crate::shutdown::Shutdown,
 }

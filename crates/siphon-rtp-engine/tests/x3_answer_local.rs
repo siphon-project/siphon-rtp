@@ -52,7 +52,7 @@ struct Rig {
     listener: TcpListener,
     /// A second Mediation Function, for the tests with two deliveries on one call.
     second_listener: TcpListener,
-    events: flume::Receiver<Event>,
+    events: siphon_rtp_engine::engine::ConnectionEvents,
 }
 
 impl Rig {

@@ -100,9 +100,7 @@ async fn both_talk(
 const FINISHED_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Wait for the recording's `recording_finished`, skipping every other event.
-async fn finished(
-    events: &flume::Receiver<Event>,
-) -> (String, Option<String>, u64, RecordingEndReason) {
+async fn finished(events: &ConnectionEvents) -> (String, Option<String>, u64, RecordingEndReason) {
     let wait = async {
         while let Ok(event) = events.recv_async().await {
             if let Event::RecordingFinished {
@@ -428,7 +426,7 @@ async fn recorded_bot_call_that_stalls(
     directory: &std::path::Path,
 ) -> (
     Engine<UdpLoopbackDatapath>,
-    flume::Receiver<Event>,
+    ConnectionEvents,
     String,
     flume::Receiver<siphon_rtp_media::bridge::ws::BridgeControl>,
     flume::Sender<Vec<u8>>,

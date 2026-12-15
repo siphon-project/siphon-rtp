@@ -51,7 +51,7 @@ fn inject_session_as(
     delivery
 }
 
-fn ended(events: &flume::Receiver<Event>) -> Vec<X3EndReason> {
+fn ended(events: &ConnectionEvents) -> Vec<X3EndReason> {
     events
         .try_iter()
         .filter_map(|event| match event {
@@ -142,7 +142,7 @@ fn xid_of(byte: u8) -> Xid {
 }
 
 /// The (xid, reason) of every `x3_ended` so far.
-fn ended_by_xid(events: &flume::Receiver<Event>) -> Vec<(Xid, X3EndReason)> {
+fn ended_by_xid(events: &ConnectionEvents) -> Vec<(Xid, X3EndReason)> {
     let mut ended: Vec<_> = events
         .try_iter()
         .filter_map(|event| match event {

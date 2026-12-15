@@ -1065,9 +1065,7 @@ fn recording_id_of(result: &CmdResult) -> String {
 /// loaded runner, or a sink the room has not yet let go of). The event is therefore not promised
 /// before the reply, only after the file is closed, so wait for it (bounded well past that timeout)
 /// and then give a duplicate a short window to show up.
-async fn recordings_finished_after_stop(
-    events: &flume::Receiver<Event>,
-) -> Vec<RecordingFinishedRow> {
+async fn recordings_finished_after_stop(events: &ConnectionEvents) -> Vec<RecordingFinishedRow> {
     let mut finished = recordings_finished_until_first(events, Duration::from_secs(10)).await;
     finished.extend(recordings_finished(events, Duration::from_millis(300)).await);
     finished
@@ -1084,7 +1082,7 @@ type RecordingFinishedRow = (
 
 /// Every `recording_finished` up to and including the first one, waiting at most `limit` for it.
 async fn recordings_finished_until_first(
-    events: &flume::Receiver<Event>,
+    events: &ConnectionEvents,
     limit: Duration,
 ) -> Vec<RecordingFinishedRow> {
     let deadline = tokio::time::Instant::now() + limit;
@@ -1106,7 +1104,7 @@ async fn recordings_finished_until_first(
 
 /// Every `recording_finished` that arrives on `events` within `window`.
 async fn recordings_finished(
-    events: &flume::Receiver<Event>,
+    events: &ConnectionEvents,
     window: Duration,
 ) -> Vec<(
     String,
@@ -1791,7 +1789,7 @@ fn inject_x3_session(
     delivery
 }
 
-fn x3_end_reasons(events: &flume::Receiver<Event>) -> Vec<(String, siphon_rtp_proto::X3EndReason)> {
+fn x3_end_reasons(events: &ConnectionEvents) -> Vec<(String, siphon_rtp_proto::X3EndReason)> {
     events
         .try_iter()
         .filter_map(|event| match event {

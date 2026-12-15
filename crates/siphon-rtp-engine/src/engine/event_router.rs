@@ -104,10 +104,68 @@ struct State {
     buffer: VecDeque<Queued>,
 }
 
+/// The queue one control connection reads its events from.
+///
+/// Deliberately **not** `Clone`, and not a `Deref` to the flume receiver (which is): the router
+/// pairs each event it queues with its report instance by position, and that is only sound while
+/// one consumer takes from the front. With two clones, a blocked waiter can be handed an event
+/// straight from a sender without it ever sitting in the queue, and the queue and the instances
+/// fall out of step. One owner, one reader.
+#[derive(Debug)]
+pub struct ConnectionEvents(flume::Receiver<Event>);
+
+impl ConnectionEvents {
+    /// A queue over a bare receiver, for tests of the code that drains one.
+    #[cfg(test)]
+    pub(crate) fn from_receiver(receiver: flume::Receiver<Event>) -> Self {
+        Self(receiver)
+    }
+
+    /// The next event, waiting for one. Cancellation-safe.
+    pub fn recv_async(&self) -> flume::r#async::RecvFut<'_, Event> {
+        self.0.recv_async()
+    }
+
+    /// The next event if one is queued.
+    pub fn try_recv(&self) -> Result<Event, flume::TryRecvError> {
+        self.0.try_recv()
+    }
+
+    /// The events queued now, oldest first, without waiting.
+    pub fn try_iter(&self) -> flume::TryIter<'_, Event> {
+        self.0.try_iter()
+    }
+
+    /// The next event, waiting up to `duration` for one.
+    pub fn recv_timeout(
+        &self,
+        duration: std::time::Duration,
+    ) -> Result<Event, flume::RecvTimeoutError> {
+        self.0.recv_timeout(duration)
+    }
+
+    /// The next event, blocking the thread until one arrives.
+    pub fn recv(&self) -> Result<Event, flume::RecvError> {
+        self.0.recv()
+    }
+
+    /// Whether nothing is queued.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// How many events are queued.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
 /// What an attachment gets.
 pub(super) struct Attachment {
     /// The connection's own queue.
-    pub(super) receiver: flume::Receiver<Event>,
+    pub(super) receiver: ConnectionEvents,
     /// The quiet-seat reports that were waiting for it, by `(conference_id, from_tag)`, with the
     /// instance of the newest of each.
     pub(super) handed_reports: HashMap<(String, String), Option<u64>>,
@@ -279,7 +337,7 @@ impl EventRouter {
             instances,
         });
         Attachment {
-            receiver,
+            receiver: ConnectionEvents(receiver),
             handed_reports,
             dropped,
         }
@@ -501,18 +559,25 @@ mod tests {
         // A real second thread reads the connection's queue while the router keeps it full and
         // drops the oldest over and over. Whatever the reader takes between the router's steps,
         // what it read is in order, and every dropped report is named by the instance it was.
-        for round in 0..20u64 {
+        // The test proves it hit the interleaving it is about: it runs rounds until the reader has
+        // read something between two drops, and fails if no round ever did.
+        let mut interleaved = false;
+        for round in 0..200u64 {
             let (router, _inbox) = router();
             let attachment = router.attach(ClientGeneration(1));
-            let receiver = attachment.receiver.clone();
+            let receiver = Arc::new(attachment.receiver);
+            let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let reader = {
-                let done = done.clone();
+                let (receiver, reads, done) = (receiver.clone(), reads.clone(), done.clone());
                 std::thread::spawn(move || {
                     let mut read = Vec::new();
                     loop {
                         match receiver.try_recv() {
-                            Ok(event) => read.push(event),
+                            Ok(event) => {
+                                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                read.push(event);
+                            }
                             Err(_) if done.load(std::sync::atomic::Ordering::SeqCst) => {
                                 read.extend(receiver.try_iter());
                                 return read;
@@ -524,8 +589,16 @@ mod tests {
             };
             let total = 3000u64;
             let mut dropped = Vec::new();
+            let mut reads_at_last_drop = None;
             for index in 0..total {
                 let (_, shed) = router.deliver(inactive(&index.to_string()), Some(index));
+                if !shed.is_empty() {
+                    let now = reads.load(std::sync::atomic::Ordering::SeqCst);
+                    if reads_at_last_drop.is_some_and(|before| before != now) {
+                        interleaved = true;
+                    }
+                    reads_at_last_drop = Some(now);
+                }
                 dropped.extend(shed);
             }
             done.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -562,6 +635,59 @@ mod tests {
                 accounted, everything,
                 "round {round}: read or dropped, once"
             );
+            if interleaved && round >= 20 {
+                return;
+            }
+        }
+        assert!(
+            interleaved,
+            "no round had the reader read between two drops: the test did not exercise the race"
+        );
+    }
+
+    #[test]
+    fn every_event_keeps_its_own_instance_whatever_was_read_before_the_oldest_dropped() {
+        let capacity = EVENT_QUEUE_CAPACITY as u64;
+        for read in 0..=capacity {
+            let (router, _inbox) = router();
+            let first = router.attach(ClientGeneration(1));
+            for index in 0..capacity {
+                router.deliver(inactive(&index.to_string()), Some(index));
+            }
+            // The connection reads `read` events from the front; then enough arrive for exactly
+            // one to be dropped.
+            assert_eq!(
+                first.receiver.try_iter().take(read as usize).count() as u64,
+                read
+            );
+            let mut dropped = Vec::new();
+            for index in capacity..=capacity + read {
+                dropped.extend(router.deliver(inactive(&index.to_string()), Some(index)).1);
+            }
+            assert_eq!(dropped.len(), 1, "read {read}: one dropped");
+            assert_eq!(
+                dropped[0].from_tag,
+                read.to_string(),
+                "read {read}: the oldest unread"
+            );
+            assert_eq!(
+                dropped[0].instance,
+                Some(read),
+                "read {read}: its own instance"
+            );
+            // What survives keeps its instance across the hand-over to the next connection.
+            let second = router.attach(ClientGeneration(2));
+            let carried = tags(second.receiver.try_iter());
+            assert_eq!(carried.len() as u64, capacity, "read {read}: the survivors");
+            for tag in carried {
+                assert_eq!(
+                    second
+                        .handed_reports
+                        .get(&("room".to_string(), tag.clone())),
+                    Some(&Some(tag.parse().unwrap())),
+                    "read {read}: {tag} keeps its instance"
+                );
+            }
         }
     }
 

@@ -295,7 +295,7 @@ pub(super) fn detach_command(rig: &Rig) -> Command {
 }
 
 /// The split events seen so far, in order.
-pub(super) fn split_events(events: &flume::Receiver<Event>) -> Vec<Event> {
+pub(super) fn split_events(events: &ConnectionEvents) -> Vec<Event> {
     events
         .try_iter()
         .filter(|event| matches!(event, Event::WsSplitStarted(_) | Event::WsSplitEnded(_)))

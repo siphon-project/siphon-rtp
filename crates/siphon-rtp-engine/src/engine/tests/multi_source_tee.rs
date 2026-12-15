@@ -62,7 +62,7 @@ fn audio_so_far(frames: &flume::Receiver<Message>) -> Vec<i16> {
 }
 
 /// All `ws_tee_ended` events seen within `wait`, plus the started ones.
-async fn tee_events(events: &flume::Receiver<Event>, wait: Duration) -> (usize, Vec<Event>) {
+async fn tee_events(events: &ConnectionEvents, wait: Duration) -> (usize, Vec<Event>) {
     let deadline = tokio::time::Instant::now() + wait;
     let (mut started, mut ended) = (0, Vec::new());
     while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, events.recv_async()).await {

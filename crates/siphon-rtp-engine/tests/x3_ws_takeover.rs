@@ -105,7 +105,7 @@ struct Rig {
     pki: Pki,
     listener: TcpListener,
     second_listener: TcpListener,
-    events: flume::Receiver<Event>,
+    events: siphon_rtp_engine::engine::ConnectionEvents,
 }
 
 impl Rig {

@@ -35,7 +35,7 @@ struct Rig {
     engine: Engine<Datapath>,
     pki: Pki,
     listener: TcpListener,
-    events: flume::Receiver<Event>,
+    events: siphon_rtp_engine::engine::ConnectionEvents,
     phone_a: UdpSocket,
     phone_b: UdpSocket,
 }
