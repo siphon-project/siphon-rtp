@@ -230,6 +230,10 @@ struct ControllerIdentity {
     /// trigger that closes it when a newer connection claims the same identity. `None` between
     /// connections, which is what lets [`Engine::release_client_call`] reap the row.
     attached: Option<(ClientGeneration, crate::shutdown::ShutdownTrigger)>,
+    /// Connections that were told to close because a newer one claimed the identity and have not
+    /// let go yet. They share the identity's event channel, so what is meant for the connection that
+    /// replaced them waits until each has released it (see [`Engine::detach_controller`]).
+    closing: Vec<ClientGeneration>,
 }
 
 /// What a control connection gets back when it claims a stable controller identity.

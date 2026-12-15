@@ -53,6 +53,7 @@ const LAST_PCMA: usize = 50;
 
 fn config(index: usize, audio_payload_type: u8) -> ForwardSeatConfig {
     ForwardSeatConfig {
+        owner: None,
         tag: format!("seat-{index}"),
         endpoint: EndpointId(index as u64 + 1),
         egress_destination: format!("192.0.2.{}:{}", 1 + index % 250, 4000 + index)

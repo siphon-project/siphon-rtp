@@ -267,6 +267,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 VideoSeat::Open(open) => Some(open.config.clone()),
                 _ => None,
             },
+            owner: Some(client.0),
         };
         if let Err(refusal) = self
             .seat_forward_member(
@@ -557,7 +558,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let joined_tick = self.datapath.now_ticks();
         let events = self.event_sink(client);
         let datapath = self.datapath.clone();
-        let seat_tag = config.tag.clone();
         let outcome = if admission.transcoded {
             forward
                 .join_transcoded(
@@ -588,9 +588,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.free(extra).await;
             return Err(refusal);
         }
-        // The seat belongs to the controller identity that seated it, which is what keeps the
-        // identity (and the channel the seat's events go into) while no connection is attached.
-        forward.set_seat_owner(room_id, &seat_tag, client.0);
         // Seated: aim the room's egress at whatever ICE validates for this seat.
         self.follow_seat_ice(endpoint.id);
         self.endpoint_calls.insert(endpoint.id, room_id.to_string());

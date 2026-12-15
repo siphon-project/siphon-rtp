@@ -126,6 +126,9 @@ pub struct ForwardSeatConfig {
     pub media_srtcp: Vec<FloorMasterKey>,
     /// The seat's video stream (3GPP TS 24.281 §6.2), when its offer carried one the engine took.
     pub video: Option<VideoConfig>,
+    /// The control client identity that seats it, recorded on the member in the same step that puts
+    /// it in the room.
+    pub owner: Option<u64>,
 }
 
 struct Seat {

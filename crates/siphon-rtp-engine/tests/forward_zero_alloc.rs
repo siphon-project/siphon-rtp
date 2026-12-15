@@ -127,6 +127,7 @@ fn build_room_on(
     for index in 0..SEATS {
         room.add_seat(
             ForwardSeatConfig {
+                owner: None,
                 tag: format!("seat-{index}"),
                 endpoint: EndpointId(index as u64 + 1),
                 egress_destination: format!("192.0.2.{}:{}", 1 + index % 250, 4000 + index)
@@ -344,6 +345,7 @@ fn a_room_wide_rtcp_app_send_makes_no_heap_allocation() {
     for index in 0..SEATS {
         room.add_seat(
             ForwardSeatConfig {
+                owner: None,
                 tag: format!("seat-{index}"),
                 endpoint: EndpointId(index as u64 + 1),
                 egress_destination: format!("192.0.2.{}:{}", 1 + index % 250, 4000 + index)
@@ -728,6 +730,7 @@ fn build_browser_room() -> ForwardRoom {
         }
         room.add_seat(
             ForwardSeatConfig {
+                owner: None,
                 tag: format!("seat-{index}"),
                 endpoint,
                 egress_destination: destination,

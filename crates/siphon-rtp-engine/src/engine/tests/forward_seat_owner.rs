@@ -77,27 +77,36 @@ async fn a_controller_holding_only_a_forwarding_seat_keeps_its_identity_across_a
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_inactive_report_raised_while_detached_reaches_the_reconnected_controller() {
+async fn an_inactive_report_raised_while_detached_reaches_the_reconnected_controller_once() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let first = engine
         .attach_controller("sbc-1", ClientId(1))
         .expect("attach");
     let _phone = join(&engine, first.client, "a").await;
 
+    // No connection is attached while the seat goes quiet: the report is queued on the identity's
+    // channel, which the seat holds a sender into.
     disconnect(&engine, &first);
+    engine.datapath().advance_clock(40);
+    assert_eq!(engine.scan_inactive_forward_seats(IDLE_TICKS), 1);
+
     let second = engine
         .attach_controller("sbc-1", ClientId(2))
         .expect("reattach");
-    engine.datapath().advance_clock(40);
-    assert_eq!(engine.scan_inactive_forward_seats(IDLE_TICKS), 1);
     assert!(
         matches!(
             second.events.try_recv(),
             Ok(Event::ForwardSeatInactive { conference_id, from_tag })
                 if conference_id == ROOM && from_tag == "a"
         ),
-        "the seat's event reaches the connection that claimed the identity again"
+        "the report queued while detached reaches the connection that claimed the identity again"
     );
+    assert_eq!(
+        engine.scan_inactive_forward_seats(IDLE_TICKS),
+        0,
+        "the re-attach does not report the same quiet period a second time"
+    );
+    assert!(second.events.try_recv().is_err(), "exactly one report");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -178,4 +187,34 @@ async fn the_identity_is_released_when_an_unanswered_offer_expires() {
         1
     );
     assert!(engine.controllers.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_identity_is_released_when_a_refused_answer_consumes_its_last_offer() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let first = engine
+        .attach_controller("sbc-1", ClientId(1))
+        .expect("attach");
+    offer(&engine, first.client, "d").await;
+    disconnect(&engine, &first);
+    assert!(!engine.controllers.is_empty(), "kept while the offer lives");
+
+    // Another connection answers with something that is not an answer: the offer is consumed.
+    let refused = engine
+        .handle(
+            ClientId(9),
+            Command::ForwardAnswer {
+                conference_id: ROOM.into(),
+                from_tag: "d".into(),
+                sdp: "not sdp".into(),
+                received_from: None,
+            },
+        )
+        .await;
+    assert!(matches!(refused, CmdResult::Error { .. }), "{refused:?}");
+    assert!(!engine.has_pending_forward_seat(ROOM, "d"));
+    assert!(
+        engine.controllers.is_empty(),
+        "the offer is gone, so is the identity that only it held"
+    );
 }

@@ -387,6 +387,23 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         answer: &str,
         received_from: Option<std::net::IpAddr>,
     ) -> CmdResult {
+        let result = self
+            .consume_pending_forward_answer(client, room_id, from_tag, answer, received_from)
+            .await;
+        // The offer is gone on every path (seated, or freed by a refusal), and it may have been the
+        // last thing holding a disconnected controller's identity.
+        self.reap_detached_controllers();
+        result
+    }
+
+    async fn consume_pending_forward_answer(
+        &self,
+        client: ClientId,
+        room_id: &str,
+        from_tag: &str,
+        answer: &str,
+        received_from: Option<std::net::IpAddr>,
+    ) -> CmdResult {
         let Some((_, pending)) = self
             .pending_forward_seats
             .remove(&pending_key(room_id, from_tag))
@@ -481,6 +498,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             app_events: self.app_event_queue(client),
             media_srtcp: negotiated.media_srtcp,
             video: video_config,
+            owner: Some(client.0),
         };
         // From here a refusal frees the endpoints itself.
         if let Err(refusal) = self

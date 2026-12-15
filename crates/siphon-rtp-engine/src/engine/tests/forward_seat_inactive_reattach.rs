@@ -88,3 +88,44 @@ async fn a_seat_reported_quiet_is_reported_again_once_to_the_reconnected_control
         "and only once"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_re_report_waits_until_the_superseded_connection_has_let_go() {
+    // Both connections share one event channel, so a re-report raised while the old connection
+    // still holds its receiver could be taken by it, and written into a socket that is closing.
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let old = engine
+        .attach_controller("sbc-1", ClientId(1))
+        .expect("attach");
+    let _a = join(&engine, old.client, "a").await;
+    engine.datapath().advance_clock(40);
+    assert_eq!(engine.scan_inactive_forward_seats(IDLE_TICKS), 1);
+    assert!(matches!(
+        old.events.try_recv(),
+        Ok(Event::ForwardSeatInactive { .. })
+    ));
+
+    // A newer connection claims the identity while the old one is still open.
+    let new = engine
+        .attach_controller("sbc-1", ClientId(2))
+        .expect("supersede");
+    assert!(
+        old.evicted.is_cancelled(),
+        "the old connection is told to close"
+    );
+    assert_eq!(
+        engine.scan_inactive_forward_seats(IDLE_TICKS),
+        0,
+        "nothing is re-reported while the old connection still holds the receiver"
+    );
+    assert!(old.events.try_recv().is_err() && new.events.try_recv().is_err());
+
+    // The old connection ends: only now is the seat re-armed, and the report reaches the new one.
+    disconnect(&engine, &old);
+    assert_eq!(engine.scan_inactive_forward_seats(IDLE_TICKS), 1);
+    assert!(matches!(
+        new.events.try_recv(),
+        Ok(Event::ForwardSeatInactive { from_tag, .. }) if from_tag == "a"
+    ));
+    assert_eq!(engine.scan_inactive_forward_seats(IDLE_TICKS), 0, "once");
+}

@@ -33,6 +33,7 @@ fn config(index: u64) -> ForwardSeatConfig {
         app_events: None,
         media_srtcp: Vec::new(),
         video: None,
+        owner: None,
     }
 }
 
@@ -56,6 +57,36 @@ async fn join(
             datapath.clone(),
         )
         .await
+}
+
+#[tokio::test]
+async fn a_seat_is_owned_from_the_moment_it_is_in_the_room() {
+    // The owner travels in the seat's config and lands on the member in the same step that inserts
+    // it, so a seat that was removed and seated again under the same tag by another controller is
+    // never re-labelled by the join that created the earlier one.
+    let registry = ForwardRegistry::default();
+    let datapath = UdpLoopbackDatapath::new();
+    let offer = offered("octet-align=1");
+    let (proposed, _) = RoomCodec::from_offer(&offer).unwrap();
+    registry
+        .join(
+            "group",
+            proposed,
+            &offer[0],
+            ForwardSeatConfig {
+                owner: Some(7),
+                ..config(1)
+            },
+            1,
+            None,
+            datapath.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(registry.owns_seat(7));
+    assert!(!registry.owns_seat(8));
+    assert_eq!(registry.leave("group", "seat-1"), vec![EndpointId(1)]);
+    assert!(!registry.owns_seat(7));
 }
 
 #[tokio::test]

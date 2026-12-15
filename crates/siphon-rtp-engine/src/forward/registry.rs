@@ -168,7 +168,7 @@ struct Member {
     joined_tick: u64,
     /// Where this member's [`Event::ForwardSeatInactive`] goes: the client that seated it.
     events: Option<flume::Sender<Event>>,
-    /// The control client identity that seated this member, set once the seat is in its room.
+    /// The control client identity that seated this member, recorded as it is inserted.
     owner: Option<u64>,
     /// The last-activity tick an inactivity event was raised for: the member has not been heard
     /// from since, so it is not reported again. Hearing from it moves its last activity past this,
@@ -288,19 +288,6 @@ impl ForwardRegistry {
         })
     }
 
-    /// Record `owner` as the control client identity that seated `tag` in `room_id`. Returns whether
-    /// the seat exists.
-    pub fn set_seat_owner(&self, room_id: &str, tag: &str, owner: u64) -> bool {
-        let Some(mut room) = self.rooms.get_mut(room_id) else {
-            return false;
-        };
-        let Some(member) = room.members.iter_mut().find(|member| member.tag == tag) else {
-            return false;
-        };
-        member.owner = Some(owner);
-        true
-    }
-
     /// Whether any seat in any room was seated by `owner`: what keeps a controller identity alive
     /// while it has no connection, since the seat's events (`forward_seat_inactive`, `media_timeout`)
     /// still have to reach it when it comes back.
@@ -315,12 +302,23 @@ impl ForwardRegistry {
 
     /// Forget which seats of `owner` were already reported quiet, so the next scan reports the ones
     /// still quiet again. A connection that claims the controller identity again has not seen the
-    /// reports the previous connection got. Returns how many seats were re-armed.
-    pub fn rearm_inactive_reports(&self, owner: u64) -> usize {
+    /// reports the previous connection got. `queued` names the seats whose report is still waiting
+    /// on the identity's channel: that report goes to the new connection as it is, so those seats
+    /// are left marked. Returns how many seats were re-armed.
+    pub fn rearm_inactive_reports(
+        &self,
+        owner: u64,
+        queued: &std::collections::HashSet<(String, String)>,
+    ) -> usize {
         let mut rearmed = 0;
         for mut room in self.rooms.iter_mut() {
+            let room_id = room.key().clone();
             for member in &mut room.members {
-                if member.owner == Some(owner) && member.reported_quiet_since.take().is_some() {
+                // A report still queued for the new connection is that quiet period's one report.
+                if member.owner == Some(owner)
+                    && !queued.contains(&(room_id.clone(), member.tag.clone()))
+                    && member.reported_quiet_since.take().is_some()
+                {
                     rearmed += 1;
                 }
             }
@@ -488,6 +486,7 @@ impl ForwardRegistry {
             .as_ref()
             .filter(|video| !video.bundled)
             .map(|video| video.endpoint);
+        let owner = config.owner;
         let has_video = config.video.is_some();
         let video_format = config.video.as_ref().map(|video| video.format.clone());
         let video_payload_type = config.video.as_ref().map(|video| video.payload_type);
@@ -500,7 +499,7 @@ impl ForwardRegistry {
             has_video,
             joined_tick,
             events,
-            owner: None,
+            owner,
             reported_quiet_since: None,
         };
         if let Admission::Transcoded { room, .. } = &admission {
