@@ -7,6 +7,15 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Changed
+
+- **Quieter default log for browser DTLS handshakes.** A DTLS-1.3-capable browser offers TLS 1.3
+  extensions (`supported_versions`, `psk_key_exchange_modes`, `key_share`) in its DTLS 1.2
+  ClientHello, which a DTLS 1.2 server ignores (RFC 5246 section 7.4.1.4, RFC 8446 section 4.1.2); the
+  DTLS library logged each as a warning, so every browser-to-browser call printed several. The
+  built-in default log filter now caps the two hello-parsing modules at `error`. An explicit
+  `RUST_LOG` or `log_filter` is used verbatim, unchanged.
+
 ### Fixed
 
 - **A NATed ICE party is heard on the decoding kinds of an ice-lite engine.** A party whose checks and

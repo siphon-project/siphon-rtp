@@ -145,7 +145,7 @@ world-readable file:
 | `SIPHON_RTP_TURN_MAX_ALLOCATIONS_PER_CREDENTIAL`, `SIPHON_RTP_TURN_MAX_ALLOCATIONS`, `SIPHON_RTP_TURN_MAX_ALLOCATIONS_PER_CLIENT`, `SIPHON_RTP_TURN_MAX_LIFETIME`, `SIPHON_RTP_TURN_MAX_BYTES_PER_ALLOCATION` | The TURN quotas and lifetime cap, each equivalent to its `--turn-max-*` flag and `turn_max_*` key, which win if given. A value that is not a whole number, or `0`, is a fatal startup error. |
 | `SIPHON_RTP_HEP_COLLECTOR` (+ optional `SIPHON_RTP_HEP_AGENT_ID`) | Export relayed RTCP as HEP3 to a Homer / VoIPmonitor collector, as `host:port`. The host is a DNS name or an IP literal (IPv6 in brackets). Unset or empty leaves export off. A value that is not a usable `host:port`, or an agent id that is not a number, **fails the start**. A well-formed collector that does not resolve or connect yet does not: the engine starts, logs it once at `error`, and retries every 10 s until export begins. The name is resolved once, when the export connects. |
 | `SIPHON_RTP_DATA_CHANNEL_MAX_MESSAGE_SIZE`, `SIPHON_RTP_DATA_CHANNEL_MAX_MESSAGES_PER_SECOND`, `SIPHON_RTP_DATA_CHANNEL_BURST`, `SIPHON_RTP_DATA_CHANNEL_LIVENESS_TIMEOUT_SECS` | The four data channel settings as whole numbers (equivalent to `--data-channel-max-message-size`, `--data-channel-max-messages-per-second`, `--data-channel-burst`, `--data-channel-liveness-timeout-secs` and their config keys, which win if given). A value that is not a number, zero, or out of range is a fatal startup error. |
-| `RUST_LOG` | `tracing` env-filter directive (e.g. `info,siphon_rtp_engine=debug`). Wins over the config file's `log_filter`. |
+| `RUST_LOG` | `tracing` env-filter directive (e.g. `info,siphon_rtp_engine=debug`). Wins over the config file's `log_filter`. Used verbatim: set it and the built-in default below no longer applies. |
 
 ## The config file
 
@@ -574,4 +574,11 @@ and the G.107 MOS pipeline are documented in
 
 Structured `tracing` output to stdout/journald. Filter with `RUST_LOG`
 (e.g. `RUST_LOG=info,siphon_rtp_engine=debug`); the config file's `log_filter` applies only when
-the environment sets nothing.
+the environment sets nothing. With neither set the built-in default is `info` plus
+`rtc_dtls::handshake::handshake_message_client_hello=error` and
+`rtc_dtls::handshake::handshake_message_server_hello=error`: a DTLS-1.3-capable browser offers TLS 1.3
+extensions (`supported_versions`, `psk_key_exchange_modes`, `key_share`) that the DTLS 1.2 handshake
+correctly ignores (RFC 5246 section 7.4.1.4, RFC 8446 section 4.1.2), and the DTLS library logs each as
+a warning. An explicit `RUST_LOG` or `log_filter` replaces that default, so add the same two directives
+to it (for example `info,rtc_dtls::handshake::handshake_message_client_hello=error,rtc_dtls::handshake::handshake_message_server_hello=error`)
+to keep them quiet, or drop them to see the warnings.
