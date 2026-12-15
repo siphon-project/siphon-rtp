@@ -326,6 +326,21 @@ Latch state machine, per direction:
   check-validated path, which only a connectivity check moves (layer 4). The XDP backend has no stale
   state to drop: `install_flow` writes a freshly built kernel action whose latch is empty, and the
   kernel re-learns through the new gate.
+- **The transport a move superseded cannot take the latch back.** The replaced socket often keeps
+  sending its old stream for a while after the move: a B2BUA that re-INVITEs one party and then the
+  other tears its old media down only when the second exchange completes, later still when that one is
+  challenged. On the same address it passes the source gate, and the latch the move emptied would
+  learn it first; the new stream, with its new SSRC, is then refused for the rest of the call and the
+  reply keeps going to the old port. So when the UDP backend drops a peer endpoint's latch for a move,
+  it remembers the dropped source (`Inner::superseded`) and refuses to learn from exactly that
+  transport until the endpoint latches again. A NATed peer still latches its real source on the new
+  port, and until something latches the reply goes to the new signalled destination. The bar is
+  lifted by the next latch, replaced by the next move, and removed with the endpoint. The SRTP
+  bridge builds a moved peer's fresh reply latch the same way (`SymmetricLatch::superseding`). The
+  XDP backend stores the bar in the flow's own latch fields, as a third `latch_valid` state
+  (`latch_state::SUPERSEDED`): the loader writes it when a rule toward the endpoint moves its
+  signalled destination and carries it across the endpoint's own rewrite, and the classifier refuses
+  that transport and learns any other (`stored_latch_decision`, shared with the host tests).
 - **Effect on A1:** even inside the learning window, a hijack must reproduce the victim's live SSRC,
   which the blind attacker does not know.
 

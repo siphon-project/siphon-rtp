@@ -7,6 +7,32 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A NATed ICE party is heard on the decoding kinds of an ice-lite engine.** A party whose checks and
+  media come from its NAT mapping rather than its `c=` (a browser behind NAT signals its srflx
+  candidate) heard nothing and was heard by no one on `Media`, `SrtpMedia`, `SrtpOffererMedia`,
+  `SrtpTranscryptMedia`, `DtlsMedia`, `DtlsOffererMedia`, `DtlsTranscryptMedia`,
+  `DtlsOffererTranscryptMedia` and, on both of its legs, the new `DtlsBothMedia`: the media actor refused its media as an unsignalled source and sent
+  its own to the `c=`. The actor now follows the source the lite responder's nominating check
+  validated (RFC 8445 §7.3.1.5, §12.1.1), holds its egress until there is one, and keeps following a
+  later nomination, also across a re-offer and while a crypto bridge is held in the actor. The bridge
+  kinds and `--ice-full` were not affected. A source no check validated is still dropped.
+- **A relay promoted into the media actor sends to a NATed ICE party.** A relay promoted for a
+  feature that needs userspace (a DTMF block, a recording, echo, a split) aimed its egress at the
+  `c=` of each ICE leg and never latched it, so a call between two NATed ICE parties went silent
+  the moment it was promoted. The promoted actor now follows the selected pair too.
+- **A lite peer of a lite engine is carried again.** Without `--ice-full`, a peer that signals
+  `a=ice-lite` never sends a check, and neither does the engine (RFC 8445 §8.2.2), so the layer-4
+  gate dropped all of its media: it heard the call and nobody heard it. Its leg now runs as a non-ICE
+  leg, on the signalled-source gate and the signalled address.
+- **A media actor rebuilt by a re-answer keeps the full agent's pair.** Under `--ice-full` a re-answer
+  with the same ICE credentials keeps the running agent and the pair it selected, and the selection is
+  reported only when it changes, so the actor the re-answer rebuilt sent to the `c=` again and refused
+  the party's media. The rebuilt actor is now seeded with the selected pair.
+
+## [1.5.0] — 2026-12-14
+
 ### Added
 
 - **DTLS-SRTP on both legs.** A DTLS caller toward a DTLS callee (browser to browser) is terminated
@@ -61,27 +87,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 - **A DTLS caller's answer to the callee's re-offer must multiplex RTCP.** On that reversed exchange
   the `a=rtcp-mux` check read the callee's re-offer, never the caller's answer, so a caller dropping
   `a=rtcp-mux` was accepted with its RTCP unkeyed. It is now refused (`secure-answerer-unsupported`, RFC 5764 §3).
-- **A NATed ICE party is heard on the decoding kinds of an ice-lite engine.** A party whose checks and
-  media come from its NAT mapping rather than its `c=` (a browser behind NAT signals its srflx
-  candidate) heard nothing and was heard by no one on `Media`, `SrtpMedia`, `SrtpOffererMedia`,
-  `SrtpTranscryptMedia`, `DtlsMedia`, `DtlsOffererMedia`, `DtlsTranscryptMedia`,
-  `DtlsOffererTranscryptMedia` and, on both of its legs, the new `DtlsBothMedia`: the media actor refused its media as an unsignalled source and sent
-  its own to the `c=`. The actor now follows the source the lite responder's nominating check
-  validated (RFC 8445 §7.3.1.5, §12.1.1), holds its egress until there is one, and keeps following a
-  later nomination, also across a re-offer and while a crypto bridge is held in the actor. The bridge
-  kinds and `--ice-full` were not affected. A source no check validated is still dropped.
-- **A relay promoted into the media actor sends to a NATed ICE party.** A relay promoted for a
-  feature that needs userspace (a DTMF block, a recording, echo, a split) aimed its egress at the
-  `c=` of each ICE leg and never latched it, so a call between two NATed ICE parties went silent
-  the moment it was promoted. The promoted actor now follows the selected pair too.
-- **A lite peer of a lite engine is carried again.** Without `--ice-full`, a peer that signals
-  `a=ice-lite` never sends a check, and neither does the engine (RFC 8445 §8.2.2), so the layer-4
-  gate dropped all of its media: it heard the call and nobody heard it. Its leg now runs as a non-ICE
-  leg, on the signalled-source gate and the signalled address.
-- **A media actor rebuilt by a re-answer keeps the full agent's pair.** Under `--ice-full` a re-answer
-  with the same ICE credentials keeps the running agent and the pair it selected, and the selection is
-  reported only when it changes, so the actor the re-answer rebuilt sent to the `c=` again and refused
-  the party's media. The rebuilt actor is now seeded with the selected pair.
+- **A renegotiation that moves a passthrough peer to another port no longer loses its media to a
+  straggler from the old port.** The re-answer drops the stale latch, but the replaced socket often
+  keeps sending its old stream for a moment (a B2BUA tears its old media down only when its second
+  re-INVITE completes). On the same address it passed the source gate and latched again, after which
+  the new port's stream was refused as a new source with a new SSRC and the reply went to the old
+  port, so the call went silent both ways for good. The source a move superseded is now refused until
+  the endpoint has latched again, on the UDP datapath, in the SRTP bridge and in the XDP classifier.
+
 
 ## [1.4.1] — 2026-12-11
 

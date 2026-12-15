@@ -50,6 +50,18 @@ pub mod latch {
     pub const SYMMETRIC: u8 = 2;
 }
 
+/// What [`FlowAction::latch_valid`] says the `latched_*` fields hold.
+pub mod latch_state {
+    /// Nothing: the flow learns the first source its gate admits.
+    pub const NONE: u8 = 0;
+    /// A learned source, the latch layer 3 keeps.
+    pub const LATCHED: u8 = 1;
+    /// Nothing latched, and the `latched_*` transport may not be learned: the source a renegotiation
+    /// moved the peer away from, whose socket can keep sending after the move
+    /// (docs/security-and-nat.md §4 layer 3). Lifted by the first source the flow learns.
+    pub const SUPERSEDED: u8 = 2;
+}
+
 /// Key into the `FLOWS` map: the engine-local IPv4 transport a packet is destined to.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -94,7 +106,7 @@ pub struct FlowAction {
     pub latched_ssrc: u32,
     /// Latched peer source port in **host** order (the kernel writes `from_be_bytes` of the wire port).
     pub latched_port: u16,
-    /// Whether the latch fields hold a learned source.
+    /// What the latch fields hold: one of [`latch_state`].
     pub latch_valid: u8,
     /// Non-zero when this endpoint runs ICE (RFC 8445), which changes two things in the kernel:
     /// STUN is **redirected to userspace** instead of being dropped by the layer-1 demux (the agent

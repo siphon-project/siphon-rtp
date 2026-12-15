@@ -18,6 +18,11 @@ use siphon_rtp_datapath::{source_latch_verdict, SourceLatch, SourceLatchVerdict}
 #[derive(Default, Clone)]
 pub struct SymmetricLatch {
     latch: Option<SourceLatch<SocketAddr>>,
+    /// The transport a renegotiation moved the peer away from, which may not be learned while
+    /// nothing is latched: the replaced socket can keep sending its old stream after the move, and on
+    /// the same address it passes the source gate, so it would take the empty latch first and lock
+    /// the new stream out by SSRC (docs/security-and-nat.md §4 layer 3). Lifted by the first latch.
+    superseded: Option<SocketAddr>,
 }
 
 /// What the reply latch decides for one authenticated datagram.
@@ -38,14 +43,27 @@ impl SymmetricLatch {
     /// shares: a source learned from a datagram carrying no SSRC is not stored, so RTCP arriving before
     /// any RTP never aims the reply.
     pub(crate) fn admit(&mut self, source: SocketAddr, ssrc: Option<u32>) -> ReplyLatch {
+        if self.latch.is_none() && self.superseded == Some(source) {
+            return ReplyLatch::Reject;
+        }
         match source_latch_verdict(self.latch, source, ssrc) {
             SourceLatchVerdict::Keep => ReplyLatch::Accept(Some(source)),
             SourceLatchVerdict::Learn(SourceLatch { ssrc: None, .. }) => ReplyLatch::Accept(None),
             SourceLatchVerdict::Learn(latch) => {
                 self.latch = Some(latch);
+                self.superseded = None;
                 ReplyLatch::Accept(Some(source))
             }
             SourceLatchVerdict::Reject => ReplyLatch::Reject,
+        }
+    }
+
+    /// A fresh latch for a peer a renegotiation moved away from `superseded`: it learns like any
+    /// fresh latch, except from exactly that transport.
+    pub(crate) fn superseding(superseded: SocketAddr) -> Self {
+        Self {
+            latch: None,
+            superseded: Some(superseded),
         }
     }
 
@@ -112,6 +130,22 @@ impl OpaqueLatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_superseding_latch_never_learns_the_transport_it_replaced() {
+        let old = address("127.0.0.2:5000");
+        let new = address("127.0.0.2:5004");
+        let mut latch = SymmetricLatch::superseding(old);
+        assert_eq!(latch.admit(old, Some(0x0001_0001)), ReplyLatch::Reject);
+        assert_eq!(latch.admit(old, None), ReplyLatch::Reject);
+        assert_eq!(
+            latch.admit(new, Some(0x0002_0002)),
+            ReplyLatch::Accept(Some(new))
+        );
+        assert_eq!(latch.ssrc(), Some(0x0002_0002));
+        // Once latched, the old transport is just another new source: refused on SSRC, as ever.
+        assert_eq!(latch.admit(old, Some(0x0001_0001)), ReplyLatch::Reject);
+    }
 
     fn address(text: &str) -> SocketAddr {
         text.parse().expect("address")

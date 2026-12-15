@@ -354,10 +354,87 @@ pub fn latch_decision(
     }
 }
 
+/// [`latch_decision`] over a flow's stored latch state, `latch_valid` one of
+/// [`latch_state`](crate::latch_state) with `stored` its `latched_*` fields. A
+/// [`SUPERSEDED`](crate::latch_state::SUPERSEDED) flow has nothing latched and refuses exactly the
+/// stored transport: the socket a renegotiation replaced, which on the same address passes the source
+/// gate and would otherwise take the empty latch before the new stream (docs/security-and-nat.md §4
+/// layer 3). The one definition the kernel runs and the host tests exercise.
+#[inline(always)]
+#[must_use]
+pub fn stored_latch_decision(
+    latch_valid: u8,
+    stored: Latched,
+    source_ipv4: u32,
+    source_port: u16,
+    ssrc: Option<u32>,
+) -> LatchVerdict {
+    match latch_valid {
+        crate::latch_state::LATCHED => latch_decision(Some(stored), source_ipv4, source_port, ssrc),
+        crate::latch_state::SUPERSEDED
+            if stored.ipv4 == source_ipv4 && stored.port == source_port =>
+        {
+            LatchVerdict::Drop
+        }
+        _ => latch_decision(None, source_ipv4, source_port, ssrc),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_superseded_flow_refuses_the_replaced_transport_and_learns_any_other() {
+        let replaced = Latched {
+            ipv4: 0x7F00_0002,
+            port: 5000,
+            ssrc: 0x0001_0001,
+        };
+        let superseded = crate::latch_state::SUPERSEDED;
+        assert_eq!(
+            stored_latch_decision(superseded, replaced, 0x7F00_0002, 5000, Some(0x0001_0001)),
+            LatchVerdict::Drop
+        );
+        assert_eq!(
+            stored_latch_decision(superseded, replaced, 0x7F00_0002, 5000, None),
+            LatchVerdict::Drop
+        );
+        assert_eq!(
+            stored_latch_decision(superseded, replaced, 0x7F00_0002, 5004, Some(0x0002_0002)),
+            LatchVerdict::Learn(Latched {
+                ipv4: 0x7F00_0002,
+                port: 5004,
+                ssrc: 0x0002_0002,
+            })
+        );
+        // The other states are the plain state machine.
+        assert_eq!(
+            stored_latch_decision(
+                crate::latch_state::NONE,
+                replaced,
+                0x7F00_0002,
+                5000,
+                Some(7)
+            ),
+            LatchVerdict::Learn(Latched {
+                ipv4: 0x7F00_0002,
+                port: 5000,
+                ssrc: 7,
+            })
+        );
+        assert_eq!(
+            stored_latch_decision(
+                crate::latch_state::LATCHED,
+                replaced,
+                0x7F00_0002,
+                5004,
+                Some(0x0002_0002)
+            ),
+            LatchVerdict::Drop
+        );
+    }
 
     // --- Independent one's-complement oracle (RFC 1071), mirrored from siphon-rtp-xdp::headers so
     //     the incremental fixup is validated against a from-scratch recompute, not a round-trip. ---
