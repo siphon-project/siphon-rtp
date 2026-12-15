@@ -98,6 +98,8 @@ tikv-jemallocator = { workspace = true }
 tikv-jemalloc-ctl = { workspace = true }
 
 [dev-dependencies]
+# Emit `log` records in tests/log_filter.rs: rtc-dtls logs through `log`, bridged by the subscriber.
+log = "0.4"
 # `start_paused` for the room actor's keyframe timers.
 tokio = { workspace = true, features = ["test-util"] }
 siphon-rtp-proto = { path = "../siphon-rtp-proto", version = "1.5.0" }
