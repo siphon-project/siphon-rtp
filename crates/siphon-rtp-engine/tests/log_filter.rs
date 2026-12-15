@@ -36,10 +36,15 @@ impl<'a> MakeWriter<'a> for Capture {
 
 /// Run `emit` under a subscriber filtered by `build_log_filter(configured)` and return its output.
 fn captured(configured: Option<&str>, emit: impl FnOnce()) -> String {
-    // One process-wide `log` -> tracing bridge, installed the way `init_tracing` installs it.
-    let _ = tracing_subscriber::fmt()
-        .with_writer(std::io::sink)
-        .try_init();
+    // One process-wide `log` -> tracing bridge, installed the way `init_tracing` installs it. Behind a
+    // `Once`: `try_init` sets the global subscriber before the bridge, so a test racing it would
+    // emit records before the bridge exists and lose them.
+    static BRIDGE: std::sync::Once = std::sync::Once::new();
+    BRIDGE.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .try_init();
+    });
     let capture = Capture::default();
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter(build_log_filter(configured))
