@@ -915,17 +915,35 @@ pub fn build_udp_datapath(
     }
 }
 
+/// Built-in default log filter, used only when neither `RUST_LOG` nor the config `log_filter` sets one.
+///
+/// `info`, with the two rtc-dtls hello parsers capped at `error`. A DTLS-1.3-capable browser puts
+/// TLS 1.3 extensions in its DTLS 1.2 ClientHello (`supported_versions` 43, `psk_key_exchange_modes`
+/// 45, `key_share` 51; RFC 8446 §4.2), and rtc-dtls logs each one it does not model as a `warn!`
+/// ("Unsupported Extension Type"). A server MUST ignore extensions it does not recognise
+/// (RFC 5246 §7.4.1.4, RFC 6347 §4.2.1, RFC 8446 §4.1.2), so this is a normal handshake, not a fault;
+/// without the cap every browser-to-browser call prints several WARN lines. The level of that line
+/// is fixed inside the pinned upstream crate, so it is quieted here. Other rtc-dtls modules keep
+/// their normal levels, and an operator's explicit filter is never touched.
+pub const DEFAULT_LOG_FILTER: &str = "info,\
+rtc_dtls::handshake::handshake_message_client_hello=error,\
+rtc_dtls::handshake::handshake_message_server_hello=error";
+
+/// Build the log filter for a configured `log_filter` (`None` = unset). An explicit directive is used
+/// verbatim; an unset or unparsable one yields [`DEFAULT_LOG_FILTER`].
+pub fn build_log_filter(configured: Option<&str>) -> EnvFilter {
+    configured
+        .and_then(|directive| EnvFilter::try_new(directive).ok())
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT_LOG_FILTER))
+}
+
 /// Install the global `tracing` subscriber, applying the log-filter precedence: the process
 /// environment (`RUST_LOG` / the default-env filter) wins; the config file's `log_filter` is the
-/// next fallback; then a built-in `info`. Call once per process, before anything is logged.
+/// next fallback; then the built-in [`DEFAULT_LOG_FILTER`]. Call once per process, before anything
+/// is logged.
 pub fn init_tracing(config: &RunConfig) {
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| match &config.log_filter {
-            Some(directive) => {
-                EnvFilter::try_new(directive).unwrap_or_else(|_| EnvFilter::new("info"))
-            }
-            None => EnvFilter::new("info"),
-        });
+    let env_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| build_log_filter(config.log_filter.as_deref()));
     tracing_subscriber::fmt().with_env_filter(env_filter).init();
 }
 
