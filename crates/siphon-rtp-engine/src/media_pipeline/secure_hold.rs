@@ -169,10 +169,10 @@ impl MediaCall {
         self
     }
 
-    /// Whether both directions take media: no gate and no key still to come.
+    /// Whether each direction, A→B then B→A, still drops what reaches it.
     #[cfg(test)]
-    pub(crate) fn is_open(&self) -> bool {
-        !self.a_to_b.secure_pending && !self.b_to_a.secure_pending
+    pub(crate) fn gated(&self) -> (bool, bool) {
+        (self.a_to_b.secure_pending, self.b_to_a.secure_pending)
     }
 
     /// Take over what the bridge held: continue each egress stream, adopt each party's taps, and,

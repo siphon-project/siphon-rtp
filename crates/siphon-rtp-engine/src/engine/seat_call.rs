@@ -53,6 +53,10 @@ pub(super) struct CallSeat {
     pub(super) accepted_source: SourceFilter,
     /// Where the leg's party receives, kept for the same reason.
     pub(super) remote: SocketAddr,
+    /// What the seat's reply latch had learned when `conference_leave` took the leg out, for a later
+    /// seat of the same leg: the stream it latched, so a second one is refused there too (RFC 3550
+    /// §8, docs/security-and-nat.md §4 layer 3).
+    pub(super) latch: SymmetricLatch,
     /// Whether the leg's endpoint carries a DTLS association, which the bridge keeps across the move.
     pub(super) dtls: bool,
     /// Whether the seated leg is the call's caller. Seating rewrites the call around the seated leg
@@ -370,6 +374,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             dtls: plan.keying.is_dtls(),
             party_is_caller,
             timeout_reported_at: None,
+            // The room holds the live latch while the leg is seated; `conference_leave` keeps it.
+            latch: SymmetricLatch::default(),
         };
         let recorded = self.calls.get_mut(call_id).map(|mut call| {
             record_seat(&mut call, &plan, seat);
@@ -809,7 +815,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 secure,
                 accepted_source: seat.accepted_source,
                 relayed_ssrc: None,
-                latch: SymmetricLatch::default(),
+                latch: seat.latch.clone(),
             });
         }
         let peer_endpoint = plan.peer.map(|peer| peer.rtp.id);
@@ -1060,6 +1066,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Some(released) => {
                 if let Some(leg) = released.secure {
                     call.near_secure_key = Some(NearSecureKey(Arc::new(Mutex::new(leg))));
+                }
+                if let Some(seat) = call.seat.as_mut() {
+                    seat.latch = released.latch;
                 }
                 released.taps
             }

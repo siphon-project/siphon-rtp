@@ -67,6 +67,8 @@ pub struct ReleasedSeat {
     pub secure: Option<SecureLeg>,
     /// Its recording taps, `true` for one on what it hears, so its call can keep the recordings.
     pub taps: Vec<(bool, Box<dyn MediaSink>)>,
+    /// What its reply latch had learned, for a later seat of the same leg (RFC 3550 §8).
+    pub latch: SymmetricLatch,
 }
 
 /// What a participant carries when it is a live call's seated leg: everything a joined seat leaves
@@ -516,6 +518,7 @@ impl Conference {
         Some(ReleasedSeat {
             secure: participant.secure,
             taps,
+            latch: participant.reverse_latch,
         })
     }
 
@@ -690,6 +693,7 @@ impl ConferenceRegistry {
             ReleasedSeat {
                 secure: None,
                 taps: Vec::new(),
+                latch: SymmetricLatch::default(),
             }
         });
         if empty {

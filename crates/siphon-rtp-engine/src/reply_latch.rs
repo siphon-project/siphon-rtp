@@ -15,7 +15,7 @@ use siphon_rtp_datapath::{source_latch_verdict, SourceLatch, SourceLatchVerdict}
 /// datagrams are ever offered here — on a secure leg the caller offers a packet only *after* SRTP
 /// `unprotect` succeeds — so a forged, auth-failing packet can never move the reply direction (the
 /// fix for the pre-auth, no-SSRC-check re-latch).
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub struct SymmetricLatch {
     latch: Option<SourceLatch<SocketAddr>>,
     /// The transport a renegotiation moved the peer away from, which may not be learned while
@@ -83,14 +83,14 @@ impl SymmetricLatch {
         self.latch.map(|latch| latch.source)
     }
 
-    /// The latch a peer that a renegotiation moved to `now` starts from, while its keys are kept: a
-    /// fresh one that refuses exactly the transport this one had latched (or the bar it still
-    /// carried, when nothing had latched since), as the replaced socket can keep sending its old
-    /// stream, which still authenticates and would take the empty latch first
-    /// (docs/security-and-nat.md §4 layer 3, "superseded"). No bar when the peer moved back onto that
-    /// very transport.
-    pub(crate) fn after_move(&self, now: Option<SocketAddr>) -> Self {
-        match self.latch.map(|latch| latch.source).or(self.superseded) {
+    /// The latch a peer that a renegotiation moved from `was` to `now` starts from, while its keys
+    /// are kept: a fresh one that refuses exactly the transport this one had latched, else the bar it
+    /// still carried, else the address the peer signalled before the move when nothing ever latched.
+    /// The replaced socket can keep sending its old stream, which still authenticates and would take
+    /// the empty latch first (docs/security-and-nat.md §4 layer 3, "superseded"). No bar when the
+    /// peer moved back onto that very transport.
+    pub(crate) fn after_move(&self, was: Option<SocketAddr>, now: Option<SocketAddr>) -> Self {
+        match self.source().or(self.superseded).or(was) {
             Some(barred) if Some(barred) != now => Self::superseding(barred),
             _ => Self::default(),
         }
@@ -161,7 +161,7 @@ mod tests {
         let new = address("127.0.0.2:5004");
         let mut latched = SymmetricLatch::default();
         assert_eq!(latched.admit(old, Some(7)), ReplyLatch::Accept(Some(old)));
-        let mut moved = latched.after_move(Some(new));
+        let mut moved = latched.after_move(Some(old), Some(new));
         assert_eq!(moved.superseded(), Some(old));
         assert_eq!(moved.ssrc(), None, "nothing of the old stream is kept");
         assert_eq!(moved.admit(old, Some(7)), ReplyLatch::Reject);
@@ -170,14 +170,23 @@ mod tests {
         let barred = SymmetricLatch::superseding(old);
         assert_eq!(
             barred
-                .after_move(Some(address("127.0.0.2:5008")))
+                .after_move(Some(new), Some(address("127.0.0.2:5008")))
                 .superseded(),
             Some(old)
         );
         // Back onto the transport it left: nothing to bar.
-        assert_eq!(latched.after_move(Some(old)).superseded(), None);
+        assert_eq!(latched.after_move(Some(new), Some(old)).superseded(), None);
+        // Nothing latched before the move: the address the peer signalled is barred.
         assert_eq!(
-            SymmetricLatch::default().after_move(Some(new)).superseded(),
+            SymmetricLatch::default()
+                .after_move(Some(old), Some(new))
+                .superseded(),
+            Some(old)
+        );
+        assert_eq!(
+            SymmetricLatch::default()
+                .after_move(None, Some(new))
+                .superseded(),
             None
         );
     }

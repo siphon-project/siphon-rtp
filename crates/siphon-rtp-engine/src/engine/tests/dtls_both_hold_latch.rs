@@ -93,18 +93,22 @@ async fn a_released_bridge_keeps_refusing_a_second_source_the_actor_had_latched_
     assert_intruder_refused(&mut both, &socket, &heard_b).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_held_party_moved_by_a_reoffer_is_not_captured_by_a_straggler_from_its_old_port() {
-    // A, held in the actor, re-offers from another port on the same address, keeping its
-    // certificate and so its association (RFC 8842 §5.5). The old socket keeps sending its old
-    // stream for a moment; it still authenticates. The rebuilt actor's latch starts barred against
-    // exactly that transport (docs/security-and-nat.md §4 layer 3, "superseded"), so A's stream from
-    // the new port, under a new SSRC, latches and is heard.
-    let mut both = dtls_both("dtls-both-hold-latch-moved", Twin::Bridge).await;
-    both.rig.warm_up().await;
-    both.rig.run(4, LOUD, None).await;
+/// A, held in the actor, re-offers from another port on the same address, keeping its certificate
+/// and so its association (RFC 8842 §5.5). The old socket keeps sending its old stream for a
+/// moment; it still authenticates. The rebuilt actor's latch starts barred against exactly that
+/// transport (docs/security-and-nat.md §4 layer 3, "superseded"): the one it had latched, or the
+/// one A signalled when nothing had latched yet. So A's stream from the new port, under a new SSRC,
+/// latches and is heard.
+async fn a_moved_party_is_not_captured_by_a_straggler(call_id: &'static str, latched: bool) {
+    let mut both = dtls_both(call_id, Twin::Bridge).await;
+    if latched {
+        both.rig.warm_up().await;
+        both.rig.run(4, LOUD, None).await;
+    }
     both.rig.hold().await.expect("held");
-    both.rig.run(4, LOUD, None).await;
+    if latched {
+        both.rig.run(4, LOUD, None).await;
+    }
     let old_socket = both.rig.a.socket.clone();
     let moved = Arc::new(intruder(&both).await);
     both.addr_a = moved.local_addr().expect("moved address");
@@ -171,13 +175,17 @@ async fn a_held_party_moved_by_a_reoffer_is_not_captured_by_a_straggler_from_its
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_seated_party_keeps_the_latch_its_call_had_learned() {
-    // The bridge latched A before the seat. The first thing the room hears on A's leg is a second
-    // stream that authenticates under A's association: the latch the seat carries from the call
-    // refuses it, so the room keeps hearing A and keeps sending to A.
-    let mut both = dtls_both("dtls-both-seat-latch", Twin::Bridge).await;
-    both.rig.warm_up().await;
-    both.rig.run(4, LOUD, None).await;
+async fn a_held_party_moved_by_a_reoffer_is_not_captured_by_a_straggler_from_its_latched_port() {
+    a_moved_party_is_not_captured_by_a_straggler("dtls-both-hold-latch-moved", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_party_held_before_any_media_and_moved_is_not_captured_by_its_signalled_port() {
+    a_moved_party_is_not_captured_by_a_straggler("dtls-both-hold-latch-moved-early", false).await;
+}
+
+/// Seat A in `room`.
+async fn seat_a(both: &DtlsBoth, room: &str) {
     let seated = both
         .rig
         .engine
@@ -186,13 +194,43 @@ async fn a_seated_party_keeps_the_latch_its_call_had_learned() {
             Command::ConferenceSeat {
                 call_id: both.rig.call_id.into(),
                 from_tag: "a".into(),
-                conference_id: "room-latch".into(),
+                conference_id: room.into(),
                 role: siphon_rtp_proto::ConferenceRole::Talker,
                 dtmf: siphon_rtp_proto::ConferenceDtmf::Events,
             },
         )
         .await;
     assert!(matches!(seated, CmdResult::Ok { .. }), "{seated:?}");
+}
+
+/// The bridge latched A before the seat (and, with `reseat`, the room did before A left it and was
+/// seated again). The first thing the room hears on A's leg is a second stream that authenticates
+/// under A's association: the latch the seat carries refuses it, so the room keeps hearing A and
+/// keeps sending to A.
+async fn a_seat_keeps_the_latch(call_id: &'static str, reseat: bool) {
+    let mut both = dtls_both(call_id, Twin::Bridge).await;
+    both.rig.warm_up().await;
+    both.rig.run(4, LOUD, None).await;
+    seat_a(&both, "room-latch").await;
+    if reseat {
+        for _ in 0..5 {
+            both.rig.a.send_frame(LOUD, 0).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let left = both
+            .rig
+            .engine
+            .handle(
+                CLIENT,
+                Command::ConferenceLeave {
+                    conference_id: "room-latch".into(),
+                    from_tag: "a".into(),
+                },
+            )
+            .await;
+        assert!(matches!(left, CmdResult::Ok { .. }), "{left:?}");
+        seat_a(&both, "room-latch").await;
+    }
     let (joiner, joiner_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 4)).await;
     let joined = both
         .rig
@@ -233,4 +271,14 @@ async fn a_seated_party_keeps_the_latch_its_call_had_learned() {
             .is_err(),
         "the room never replies to the intruder"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seated_party_keeps_the_latch_its_call_had_learned() {
+    a_seat_keeps_the_latch("dtls-both-seat-latch", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_party_seated_again_after_leaving_keeps_the_latch_its_seat_had_learned() {
+    a_seat_keeps_the_latch("dtls-both-reseat-latch", true).await;
 }

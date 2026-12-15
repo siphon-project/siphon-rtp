@@ -256,7 +256,8 @@ mod tests {
     #[test]
     fn a_held_call_with_two_dtls_parties_opens_only_once_both_are_keyed() {
         // The controls arrive one by one on the actor's mailbox, media in between: the first key
-        // alone must not open a direction that faces the other, still unkeyed, party (RFC 5764 §4.2).
+        // alone must open neither direction, as each faces the other, still unkeyed, party
+        // (RFC 5764 §4.2).
         let (near_leg, far_leg) = (leg(1), leg(2));
         let mut call = gated_for_held_dtls(
             crate::media_pipeline::test_call(),
@@ -267,11 +268,19 @@ mod tests {
             HeldSide::default(),
             HeldSide::default(),
         ));
-        assert!(!call.is_open(), "the resume alone opens nothing");
+        assert_eq!(call.gated(), (true, true), "the resume alone opens nothing");
         call.attach_caller_secure_leg(near_leg);
-        assert!(!call.is_open(), "A's key alone opens nothing");
+        assert_eq!(
+            call.gated(),
+            (true, true),
+            "A's key alone opens neither direction"
+        );
         call.attach_secure_leg(far_leg);
-        assert!(call.is_open(), "both keys open the call");
+        assert_eq!(
+            call.gated(),
+            (false, false),
+            "both keys open both directions"
+        );
     }
 
     #[test]
@@ -283,8 +292,8 @@ mod tests {
             HeldSide::default(),
             HeldSide::default(),
         ));
-        assert!(!call.is_open());
+        assert_eq!(call.gated(), (true, true));
         call.attach_secure_leg(only);
-        assert!(call.is_open());
+        assert_eq!(call.gated(), (false, false));
     }
 }
