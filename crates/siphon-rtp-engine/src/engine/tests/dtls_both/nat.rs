@@ -92,3 +92,104 @@ fn opus_crosses_both_ways_between_two_natted_browsers() {
 fn opus_crosses_the_bridge_both_ways_between_two_natted_browsers() {
     on_big_stack(natted_browsers(Twin::Bridge));
 }
+
+async fn natted_ice_restart_while_held(twin: Twin) {
+    // Both browsers sit behind NATs, and the call is held in the actor (a split) when A restarts ICE
+    // (RFC 8445 §9: new ufrag and pwd) from the same host candidate. The DTLS associations are not
+    // tied to the ICE session (RFC 8842 §5.5), so both are kept, the hold stays, and the actor follows
+    // the source A's new nominating check validates (§7.3.1.5, §12.1.1). The release hands the bridge
+    // both legs back, still on the sources the checks validated.
+    let mut rig = rig(Shape {
+        ice: true,
+        nat: true,
+        ..Shape::new("dtls-both-nat-held-restart", twin)
+    })
+    .await;
+    rig.handshake_caller().await;
+    rig.handshake_callee().await;
+    rig.assert_opus_both_ways().await;
+    rig.engine
+        .hold_in_userspace(
+            rig.call_id(),
+            PromotionReason::WsSplit,
+            PromoteMode::Processing,
+        )
+        .await
+        .expect("held");
+    rig.assert_opus_both_ways().await;
+
+    let restarted = Ice {
+        ufrag: "DDDD",
+        pwd: "dddddddddddddddddddddddd",
+    };
+    let reoffer = reoffer_from(
+        &rig.engine,
+        rig.call_id(),
+        "a",
+        natted_webrtc_sdp(&rig.caller, CALLER_SIGNALLED, "actpass", Some(restarted)),
+        ProfileFlags {
+            ice: Some("force".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let toward_b = sdp::parse(&ok_sdp_text(&reoffer)).expect("re-offer toward B");
+    let answered = answer_from_b(
+        &rig.engine,
+        rig.call_id(),
+        natted_webrtc_sdp(
+            &rig.callee,
+            CALLEE_SIGNALLED,
+            rig.shape.callee_setup,
+            Some(CALLEE_ICE),
+        ),
+        rig.shape.answer_profile(),
+    )
+    .await;
+    if twin == Twin::Bridge {
+        assert!(
+            rig.engine.is_secure_held(rig.call_id()),
+            "the restart keeps the hold"
+        );
+        assert_eq!(rig.kind(), PipelineKind::DtlsBothMedia);
+    } else {
+        assert_eq!(rig.kind(), rig.expected());
+    }
+    assert_eq!(rig.engine.dtls_bridge().session_count(), 2);
+    nominate(
+        &rig.caller.socket,
+        answered.remote_rtp,
+        &answered,
+        restarted.ufrag,
+        3,
+    )
+    .await;
+    nominate(
+        &rig.callee.socket,
+        toward_b.remote_rtp,
+        &toward_b,
+        CALLEE_ICE.ufrag,
+        4,
+    )
+    .await;
+    rig.answered_to_a = answered;
+    rig.offered_to_b = toward_b;
+    rig.assert_opus_both_ways().await;
+
+    rig.engine
+        .release_userspace_hold(rig.call_id(), PromotionReason::WsSplit)
+        .await;
+    assert_eq!(rig.kind(), rig.expected());
+    assert_eq!(rig.engine.dtls_bridge().session_count(), 2);
+    rig.assert_opus_both_ways().await;
+}
+
+#[test]
+fn a_natted_ice_restart_while_the_bridge_is_held_keeps_both_associations() {
+    on_big_stack(natted_ice_restart_while_held(Twin::Bridge));
+}
+
+#[test]
+fn a_natted_ice_restart_while_the_media_twin_is_split_keeps_both_associations() {
+    on_big_stack(natted_ice_restart_while_held(Twin::Media));
+}
