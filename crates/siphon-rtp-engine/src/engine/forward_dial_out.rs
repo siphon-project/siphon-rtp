@@ -68,6 +68,8 @@ pub(super) struct PendingForwardSeat {
     /// The offer's audio transport is `RTP/SAVP` (a preserve room signalling end-to-end SRTP), so
     /// the answer must keep it (RFC 3264 §6).
     offered_secure: bool,
+    /// The control client identity that made the offer: a pending seat keeps it, like a seated one.
+    owner: ClientId,
     /// The offer was a WebRTC one ([`super::forward_webrtc`]): DTLS-SRTP, ICE and, with floor, a data
     /// channel. What it fixed is kept for the answer.
     webrtc: Option<OfferedWebrtc>,
@@ -156,6 +158,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Offer a new seat in the forwarding room `room_id` ([`siphon_rtp_proto::Command::ForwardOffer`]).
     pub(super) async fn forward_offer(
         &self,
+        client: ClientId,
         room_id: &str,
         from_tag: String,
         profile: ProfileFlags,
@@ -345,6 +348,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             offered_tick: self.datapath.now_ticks(),
             media,
             offered_secure,
+            owner: client,
             webrtc,
         };
         // Inserted only if no concurrent offer took the key while the endpoints were allocated.
@@ -683,6 +687,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         {
             Some((_, pending)) => {
                 self.free_pending_forward_seat(&pending).await;
+                self.reap_detached_controllers();
                 true
             }
             None => false,
@@ -720,7 +725,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 reaped += 1;
             }
         }
+        if reaped > 0 {
+            self.reap_detached_controllers();
+        }
         reaped
+    }
+
+    /// Whether `client` has an offered forwarding seat awaiting its answer.
+    pub(super) fn owns_pending_forward_seat(&self, client: ClientId) -> bool {
+        self.pending_forward_seats
+            .iter()
+            .any(|seat| seat.owner == client)
     }
 
     /// Offered forwarding-room seats awaiting their answer.

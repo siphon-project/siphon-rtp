@@ -69,6 +69,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   bytes are accepted, so a slow reader that keeps draining is left alone) is logged at warn with the
   client and controller identity and ends the connection, so the registration is released and the
   superseded connection goes away.
+- **A controller that holds only forwarding seats keeps its identity across a disconnect.** The
+  keep-alive check counted calls and mixing-room seats but not forwarding-room seats, so a controller
+  with only forwarding seats (answered, or offered and not yet answered) had its identity reaped and
+  its event channel dropped on disconnect. Its old seats kept sending `forward_seat_inactive` into
+  the dropped channel, and the controller that reconnected under the same `controller_id` never saw
+  them. A forwarding seat now records the identity that seated it and holds that identity while it
+  lives; the identity is released when the last seat or offer ends, including by the idle-room and
+  unanswered-offer reapers.
 - **A NATed ICE party is heard on the decoding kinds of an ice-lite engine.** A party whose checks and
   media come from its NAT mapping rather than its `c=` (a browser behind NAT signals its srflx
   candidate) heard nothing and was heard by no one on `Media`, `SrtpMedia`, `SrtpOffererMedia`,

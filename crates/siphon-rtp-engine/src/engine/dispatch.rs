@@ -224,6 +224,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// `ClientId` nothing can present again.
     fn client_owns_joined_seat(&self, client: ClientId) -> bool {
         self.conference.owns_joined_seat(client.0)
+            || self.conference.forward().owns_seat(client.0)
+            || self.owns_pending_forward_seat(client)
             || self
                 .x3_seat_sessions
                 .iter()

@@ -168,6 +168,8 @@ struct Member {
     joined_tick: u64,
     /// Where this member's [`Event::ForwardSeatInactive`] goes: the client that seated it.
     events: Option<flume::Sender<Event>>,
+    /// The control client identity that seated this member, set once the seat is in its room.
+    owner: Option<u64>,
     /// The last-activity tick an inactivity event was raised for: the member has not been heard
     /// from since, so it is not reported again. Hearing from it moves its last activity past this,
     /// which re-arms it, even between two scans.
@@ -283,6 +285,31 @@ impl ForwardRegistry {
                 .iter()
                 .find(|member| member.endpoints().contains(&endpoint))
                 .map(|member| (room.key().clone(), member.tag.clone()))
+        })
+    }
+
+    /// Record `owner` as the control client identity that seated `tag` in `room_id`. Returns whether
+    /// the seat exists.
+    pub fn set_seat_owner(&self, room_id: &str, tag: &str, owner: u64) -> bool {
+        let Some(mut room) = self.rooms.get_mut(room_id) else {
+            return false;
+        };
+        let Some(member) = room.members.iter_mut().find(|member| member.tag == tag) else {
+            return false;
+        };
+        member.owner = Some(owner);
+        true
+    }
+
+    /// Whether any seat in any room was seated by `owner`: what keeps a controller identity alive
+    /// while it has no connection, since the seat's events (`forward_seat_inactive`, `media_timeout`)
+    /// still have to reach it when it comes back.
+    #[must_use]
+    pub fn owns_seat(&self, owner: u64) -> bool {
+        self.rooms.iter().any(|room| {
+            room.members
+                .iter()
+                .any(|member| member.owner == Some(owner))
         })
     }
 
@@ -420,6 +447,7 @@ impl ForwardRegistry {
             has_video,
             joined_tick,
             events,
+            owner: None,
             reported_quiet_since: None,
         };
         if let Admission::Transcoded { room, .. } = &admission {

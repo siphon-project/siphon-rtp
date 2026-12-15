@@ -687,6 +687,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.endpoint_calls.remove(endpoint);
             self.awaiting_media.remove(endpoint);
         }
+        // The rooms' seats may have been the last thing holding a disconnected controller's identity.
+        self.reap_detached_controllers();
         before.saturating_sub(forward.room_count())
     }
 

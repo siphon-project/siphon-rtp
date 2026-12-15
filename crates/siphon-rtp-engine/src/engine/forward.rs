@@ -93,7 +93,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 if let Err(reason) = refuse_forward_security(&profile, media) {
                     return error_result("forward_offer", &reason);
                 }
-                self.forward_offer(&conference_id, from_tag, profile, media)
+                self.forward_offer(client, &conference_id, from_tag, profile, media)
                     .await
             }
             Command::ForwardAnswer {
@@ -556,6 +556,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let joined_tick = self.datapath.now_ticks();
         let events = self.event_sink(client);
         let datapath = self.datapath.clone();
+        let seat_tag = config.tag.clone();
         let outcome = if admission.transcoded {
             forward
                 .join_transcoded(
@@ -586,6 +587,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.free(extra).await;
             return Err(refusal);
         }
+        // The seat belongs to the controller identity that seated it, which is what keeps the
+        // identity (and the channel the seat's events go into) while no connection is attached.
+        forward.set_seat_owner(room_id, &seat_tag, client.0);
         // Seated: aim the room's egress at whatever ICE validates for this seat.
         self.follow_seat_ice(endpoint.id);
         self.endpoint_calls.insert(endpoint.id, room_id.to_string());
@@ -608,6 +612,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.awaiting_media.remove(&endpoint);
             self.release_endpoint(endpoint).await;
         }
+        // The seat may have been the last thing holding a disconnected controller's identity.
+        self.reap_detached_controllers();
         true
     }
 

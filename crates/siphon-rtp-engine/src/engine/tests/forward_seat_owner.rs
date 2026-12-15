@@ -1,0 +1,181 @@
+#![cfg(test)]
+
+//! The owner of a forwarding-room seat, answered or still pending, is the control client's identity.
+//! A controller identity with no connection is kept while it owns one, so the seat's events still
+//! reach the controller that comes back, and is released once the last one has gone.
+
+use super::*;
+use siphon_rtp_proto::ForwardMedia;
+
+const ROOM: &str = "group-1";
+const IDLE_TICKS: u64 = 30;
+
+fn amr_wb_offer(rtp: SocketAddr) -> String {
+    format!(
+        "v=0\r\no=- 1 1 IN IP4 {ip}\r\ns=-\r\nc=IN IP4 {ip}\r\nt=0 0\r\n\
+         m=audio {port} RTP/AVP 96\r\na=rtpmap:96 AMR-WB/16000\r\n\
+         a=fmtp:96 octet-align=1\r\na=rtcp-mux\r\n",
+        ip = rtp.ip(),
+        port = rtp.port()
+    )
+}
+
+async fn join(engine: &Engine<UdpLoopbackDatapath>, client: ClientId, tag: &str) -> UdpSocket {
+    let (phone, address) = phone().await;
+    let result = engine
+        .handle(
+            client,
+            Command::ForwardJoin {
+                media: ForwardMedia::Translate,
+                conference_id: ROOM.into(),
+                from_tag: tag.into(),
+                sdp: amr_wb_offer(address),
+                profile: ProfileFlags::default(),
+            },
+        )
+        .await;
+    assert!(matches!(result, CmdResult::Ok { .. }), "{result:?}");
+    phone
+}
+
+async fn offer(engine: &Engine<UdpLoopbackDatapath>, client: ClientId, tag: &str) {
+    let result = engine
+        .handle(
+            client,
+            Command::ForwardOffer {
+                media: ForwardMedia::Translate,
+                conference_id: ROOM.into(),
+                from_tag: tag.into(),
+                profile: ProfileFlags::default(),
+            },
+        )
+        .await;
+    assert!(matches!(result, CmdResult::Ok { .. }), "{result:?}");
+}
+
+fn disconnect(engine: &Engine<UdpLoopbackDatapath>, attachment: &ControllerAttachment) {
+    engine.deregister_client(attachment.client, attachment.generation);
+    engine.detach_controller("sbc-1", attachment.generation);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_controller_holding_only_a_forwarding_seat_keeps_its_identity_across_a_disconnect() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let first = engine
+        .attach_controller("sbc-1", ClientId(1))
+        .expect("attach");
+    let _phone = join(&engine, first.client, "a").await;
+
+    disconnect(&engine, &first);
+    let second = engine
+        .attach_controller("sbc-1", ClientId(2))
+        .expect("reattach");
+    assert_eq!(
+        second.client, first.client,
+        "the identity was not reaped while it owned a forwarding seat"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_inactive_report_raised_while_detached_reaches_the_reconnected_controller() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let first = engine
+        .attach_controller("sbc-1", ClientId(1))
+        .expect("attach");
+    let _phone = join(&engine, first.client, "a").await;
+
+    disconnect(&engine, &first);
+    let second = engine
+        .attach_controller("sbc-1", ClientId(2))
+        .expect("reattach");
+    engine.datapath().advance_clock(40);
+    assert_eq!(engine.scan_inactive_forward_seats(IDLE_TICKS), 1);
+    assert!(
+        matches!(
+            second.events.try_recv(),
+            Ok(Event::ForwardSeatInactive { conference_id, from_tag })
+                if conference_id == ROOM && from_tag == "a"
+        ),
+        "the seat's event reaches the connection that claimed the identity again"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_controller_holding_only_a_pending_forwarding_seat_keeps_its_identity() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let first = engine
+        .attach_controller("sbc-1", ClientId(1))
+        .expect("attach");
+    offer(&engine, first.client, "d").await;
+
+    disconnect(&engine, &first);
+    assert_eq!(
+        engine
+            .attach_controller("sbc-1", ClientId(2))
+            .expect("reattach")
+            .client,
+        first.client,
+        "an offered seat awaiting its answer holds the identity too"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_identity_is_released_once_its_last_forwarding_seat_has_left() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let first = engine
+        .attach_controller("sbc-1", ClientId(1))
+        .expect("attach");
+    let _phone = join(&engine, first.client, "a").await;
+    offer(&engine, first.client, "d").await;
+    disconnect(&engine, &first);
+    assert!(!engine.controllers.is_empty(), "kept while the seats live");
+
+    assert!(engine.release_forward_seat(ROOM, "a").await);
+    assert!(
+        !engine.controllers.is_empty(),
+        "kept while the pending seat lives"
+    );
+    assert!(engine.drop_pending_forward_seat(ROOM, "d").await);
+    assert!(
+        engine.controllers.is_empty(),
+        "the last seat ended with no connection attached: the identity is released"
+    );
+    assert!(engine.controller_ids.is_empty());
+    assert!(engine.events.is_empty(), "and its channel with it");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_identity_is_released_when_the_idle_reaper_frees_its_room() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let first = engine
+        .attach_controller("sbc-1", ClientId(1))
+        .expect("attach");
+    let _phone = join(&engine, first.client, "a").await;
+    disconnect(&engine, &first);
+
+    engine.datapath().advance_clock(40);
+    assert_eq!(engine.reap_idle_forward_rooms(IDLE_TICKS).await, 1);
+    assert!(
+        engine.controllers.is_empty(),
+        "the room is gone, so is the identity"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_identity_is_released_when_an_unanswered_offer_expires() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let first = engine
+        .attach_controller("sbc-1", ClientId(1))
+        .expect("attach");
+    offer(&engine, first.client, "d").await;
+    disconnect(&engine, &first);
+
+    engine.datapath().advance_clock(40);
+    assert_eq!(
+        engine
+            .reap_pending_forward_seats(engine.datapath().now_ticks(), 30)
+            .await,
+        1
+    );
+    assert!(engine.controllers.is_empty());
+}
