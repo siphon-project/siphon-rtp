@@ -313,6 +313,44 @@ impl ForwardRegistry {
         })
     }
 
+    /// The seated members `owner` seated, per room: each tag with its whole ticks since it last
+    /// received anything. The quantity [`Self::scan_inactive`] measures (`last_activity` over the
+    /// seat's endpoints, floor and video included, from the tick it joined), so a listing and a
+    /// report agree on how quiet a seat is. Sorted by room, then tag.
+    #[must_use]
+    pub fn seats_owned_by(
+        &self,
+        owner: u64,
+        now: u64,
+        last_activity: impl Fn(EndpointId) -> Option<u64>,
+    ) -> Vec<(String, Vec<(String, u64)>)> {
+        let mut rooms: Vec<(String, Vec<(String, u64)>)> = self
+            .rooms
+            .iter()
+            .filter_map(|room| {
+                let mut seats: Vec<(String, u64)> = room
+                    .members
+                    .iter()
+                    .filter(|member| member.owner == Some(owner))
+                    .map(|member| {
+                        let last = member
+                            .endpoints()
+                            .into_iter()
+                            .filter_map(&last_activity)
+                            .max()
+                            .unwrap_or(0)
+                            .max(member.joined_tick);
+                        (member.tag.clone(), now.saturating_sub(last))
+                    })
+                    .collect();
+                seats.sort();
+                (!seats.is_empty()).then(|| (room.key().clone(), seats))
+            })
+            .collect();
+        rooms.sort();
+        rooms
+    }
+
     /// The endpoint seating `tag` in `room_id`.
     #[must_use]
     pub fn seat_endpoint(&self, room_id: &str, tag: &str) -> Option<EndpointId> {

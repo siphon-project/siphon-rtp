@@ -29,7 +29,7 @@
 use super::LegBind;
 use siphon_rtp_codec::factory::CodecSpec;
 use siphon_rtp_datapath::{AddressFamily, Datapath, Endpoint, FlowAction, SourceFilter};
-use siphon_rtp_proto::{CmdResult, ForwardMedia, ProfileFlags};
+use siphon_rtp_proto::{CmdResult, ForwardListRoom, ForwardListSeat, ForwardMedia, ProfileFlags};
 
 use crate::forward::{FloorConfig, ForwardSeatConfig, RoomCodec, VideoConfig};
 use crate::sdp::{self, TelephoneEvent};
@@ -729,6 +729,60 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.reap_detached_controllers();
         }
         reaped
+    }
+
+    /// The forwarding rooms `client` has seats in ([`siphon_rtp_proto::Command::ForwardList`]): its
+    /// answered seats and its offers still awaiting an answer, and no other client's. A seat's
+    /// `idle_secs` is the datapath clock's whole seconds since it last received anything, a pending
+    /// seat's since it was offered.
+    pub(super) fn forward_list(&self, client: ClientId) -> CmdResult {
+        let now = self.datapath.now_ticks();
+        let mut rooms: std::collections::BTreeMap<String, Vec<ForwardListSeat>> = self
+            .conference
+            .forward()
+            .seats_owned_by(client.0, now, |endpoint| {
+                self.datapath.last_activity(endpoint)
+            })
+            .into_iter()
+            .map(|(room, seats)| {
+                let seats = seats
+                    .into_iter()
+                    .map(|(from_tag, idle_secs)| ForwardListSeat {
+                        from_tag,
+                        pending: false,
+                        idle_secs,
+                    })
+                    .collect();
+                (room, seats)
+            })
+            .collect();
+        for pending in self
+            .pending_forward_seats
+            .iter()
+            .filter(|seat| seat.owner == client)
+        {
+            let (room, from_tag) = pending.key();
+            rooms
+                .entry(room.clone())
+                .or_default()
+                .push(ForwardListSeat {
+                    from_tag: from_tag.clone(),
+                    pending: true,
+                    idle_secs: now.saturating_sub(pending.offered_tick),
+                });
+        }
+        CmdResult::ForwardList {
+            rooms: rooms
+                .into_iter()
+                .map(|(conference_id, mut seats)| {
+                    seats.sort_by(|left, right| left.from_tag.cmp(&right.from_tag));
+                    ForwardListRoom {
+                        conference_id,
+                        seats,
+                    }
+                })
+                .collect(),
+        }
     }
 
     /// Whether `client` has an offered forwarding seat awaiting its answer.

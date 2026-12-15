@@ -705,6 +705,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             | Command::ForwardOffer { .. }
             | Command::ForwardAnswer { .. }
             | Command::ForwardLeave { .. }
+            | Command::ForwardList
             | Command::ForwardSetSource { .. }
             | Command::ForwardSetReception { .. }) => self.dispatch_forward(client, command).await,
             command @ (Command::SendRtcpApp { .. }
@@ -1242,6 +1243,7 @@ pub(super) fn command_name(command: &Command) -> &'static str {
         Command::ForwardOffer { .. } => "forward_offer",
         Command::ForwardAnswer { .. } => "forward_answer",
         Command::ForwardLeave { .. } => "forward_leave",
+        Command::ForwardList => "forward_list",
         Command::ForwardSetSource { .. } => "forward_set_source",
         Command::ForwardSetReception { .. } => "forward_set_reception",
         Command::SendRtcpApp { .. } => "send_rtcp_app",
@@ -1329,6 +1331,7 @@ pub(super) fn command_call_id(command: &Command) -> Option<&str> {
         } => Some(conference_id_a),
         Command::Ping
         | Command::List
+        | Command::ForwardList
         | Command::Statistics
         | Command::Load
         | Command::NodeInfo
@@ -1355,6 +1358,7 @@ pub(super) fn is_chatty_command(command: &Command) -> bool {
         command,
         Command::Ping
             | Command::List
+            | Command::ForwardList
             | Command::Statistics
             | Command::Load
             | Command::NodeInfo

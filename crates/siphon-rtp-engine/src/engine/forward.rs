@@ -105,6 +105,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 self.forward_answer(client, &conference_id, &from_tag, &sdp, received_from)
                     .await
             }
+            Command::ForwardList => self.forward_list(client),
             Command::ForwardLeave {
                 conference_id,
                 from_tag,

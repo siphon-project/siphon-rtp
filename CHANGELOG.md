@@ -33,6 +33,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   Hold, release and seat read each party's keying (none, SDES or DTLS) instead of assuming one DTLS
   party per call.
 
+- **`forward_list` lists the calling controller's forwarding seats.** The verb answers the forwarding
+  rooms the calling `controller_id` seated (answered seats and offers awaiting an answer), each seat
+  with `from_tag`, `pending` and `idle_secs`, the quantity `forward_seat_inactive` measures. It is
+  scoped like `list`: a peer controller's seats in the same room are never listed. A controller that
+  restarted can find the seats it left behind and `forward_leave` them. `node_info.features` lists
+  `forward_list`. The proto crate gains `Command::ForwardList`, `CmdResult::ForwardList`,
+  `ForwardListRoom` and `ForwardListSeat`, all additive.
+
 ### Changed
 
 - **The bar on a superseded port now runs out after 2 s.** Since 1.5.0 a peer that a re-answer moved
