@@ -20,6 +20,7 @@ use crate::dtls_session::{spawn_session, DriverPlan, SessionOutcome};
 use crate::egress_track::EgressTrack;
 use crate::ingress::RefusalLog;
 
+use super::latch::{latch_for, IngressLatch};
 use super::{
     Association, Direction, DtlsBridge, DtlsCallPlan, Flow, SecureDestination, SharedPlainLeg,
     SharedSecureLeg, INBOUND_CAPACITY,
@@ -89,6 +90,8 @@ struct LegRuntime {
     destination: SecureDestination,
     /// The association was already running and is kept (RFC 8842 §5.5: no new handshake).
     kept: bool,
+    /// The leg's symmetric reply latch, when it carries one (`latch.rs`).
+    latch: Option<Arc<IngressLatch>>,
 }
 
 impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
@@ -143,9 +146,28 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     }
 
     /// Keep the association running on `plan`'s secure endpoint when it is the one `plan` describes
-    /// and a relaying flow holds its key, or retire whatever is there and start a new one.
+    /// and a relaying flow holds its key, or retire whatever is there and start a new one; and give
+    /// the leg the reply latch this registration of it carries.
     fn keep_or_start(&self, mut plan: DtlsCallPlan) -> LegRuntime {
         plan.plain_rtcp = None;
+        // Decided before the leg is re-pointed, from the latch of the registration this replaces.
+        let previous = self
+            .flows
+            .get(&plan.secure_endpoint)
+            .and_then(|flow| flow.latch.clone());
+        let (latch, kept_reply) = latch_for(&plan, previous.as_deref());
+        let mut leg = self.keep_or_start_association(plan);
+        // The reply stays where the replaced latch steered it, which re-pointing the leg reset to the
+        // signalled address.
+        if let Some(adopted) = kept_reply {
+            leg.destination.send_replace(Some(adopted));
+        }
+        leg.latch = latch;
+        leg
+    }
+
+    /// The association half of [`Self::keep_or_start`].
+    fn keep_or_start_association(&self, plan: DtlsCallPlan) -> LegRuntime {
         let relaying = self.flows.get(&plan.secure_endpoint).and_then(|flow| {
             match &flow.direction {
                 Direction::Decrypt { dtls_in } => Some((flow.secure.clone(), dtls_in.clone())),
@@ -168,6 +190,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                         dtls_in,
                         destination,
                         kept: true,
+                        latch: None,
                     };
                 }
             }
@@ -217,6 +240,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             dtls_in,
             destination,
             kept: false,
+            latch: None,
         }
     }
 
@@ -288,6 +312,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 // §3.3.1), so the flow renumbers a restart past what that context sent (RFC 3550 §7.1).
                 track: track.unwrap_or_else(|| Arc::new(EgressTrack::guarded())),
                 payload_type_map,
+                latch: own.latch.clone(),
             },
         );
     }

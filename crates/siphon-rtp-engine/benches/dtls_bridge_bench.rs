@@ -31,7 +31,9 @@
 //!   call whose both legs are DTLS-SRTP (`PipelineKind::DtlsBoth`): unprotected under the sender's
 //!   association, protected under the receiver's (RFC 3711 under two DTLS keyings). The delta against
 //!   `transcrypt_secure_rtp_to_plain` is what a second DTLS association costs over an SDES one, and
-//!   against `secure_rtp_to_plain` what the second transform costs.
+//!   against `secure_rtp_to_plain` what the second transform costs. The far leg is signalled
+//!   `symmetric`, so `dtls_both_far_rtp_to_near` also pays its symmetric reply latch and the delta
+//!   against `dtls_both_near_rtp_to_far` is what the latch costs.
 //! - `dtls_both_pre_key_drop` — SRTP from a keyed leg while the other association has not keyed. It
 //!   is dropped before any crypto, so it has to stay cheaper than a relayed packet.
 //! - `unkeyed_drop` — SRTP arriving before any handshake has keyed the leg. It has to stay cheaper
@@ -686,13 +688,18 @@ fn dtls_bridge_both(criterion: &mut Criterion) {
                 own_addr: SocketAddr,
                 cert: &DtlsCertificate,
                 other: &siphon_rtp_datapath::Endpoint,
-                other_addr: SocketAddr| DtlsCallPlan {
+                other_addr: SocketAddr,
+                symmetric: bool| DtlsCallPlan {
         tls_ids: siphon_rtp_engine::dtls_bridge::SessionTlsIds::default(),
         plain_endpoint: other.id,
         plain_source: SourceFilter::Exact(other_addr.ip()),
         plain_dst: other_addr,
         secure_endpoint: own.id,
-        secure_source: SourceFilter::Exact(own_addr.ip()),
+        secure_source: if symmetric {
+            SourceFilter::Any
+        } else {
+            SourceFilter::Exact(own_addr.ip())
+        },
         secure_dst: own_addr,
         secure_local: own.local_addr,
         certificate: engine_cert.clone(),
@@ -704,14 +711,16 @@ fn dtls_bridge_both(criterion: &mut Criterion) {
     };
     let addr_dave = address(&dave);
     let bridge = Arc::new(DtlsBridge::new(datapath.clone()));
+    // Bob's leg is signalled `symmetric`: gated on any source, so each of his packets also passes
+    // the reply latch (docs/security-and-nat.md §4 layer 3). Alice's is gated exactly and has none.
     bridge.register_both(
-        plan(&near, addr_alice, &certs[0], &far, addr_bob),
-        plan(&far, addr_bob, &certs[1], &near, addr_alice),
+        plan(&near, addr_alice, &certs[0], &far, addr_bob, false),
+        plan(&far, addr_bob, &certs[1], &near, addr_alice, true),
     );
     // A second call where only Carol's leg keys: Dave never answers his handshake.
     bridge.register_both(
-        plan(&lone, addr_carol, &certs[2], &waiting, addr_dave),
-        plan(&waiting, addr_dave, &certs[3], &lone, addr_carol),
+        plan(&lone, addr_carol, &certs[2], &waiting, addr_dave, false),
+        plan(&waiting, addr_dave, &certs[3], &lone, addr_carol, false),
     );
     let (mut alice_leg, mut bob_leg, mut carol_leg) = runtime.block_on(async {
         let rx = datapath.rx();

@@ -1,12 +1,15 @@
 //! Per-packet handling for the DTLS-SRTP bridge.
 
-use siphon_rtp_datapath::{classify, Datapath, ObservedRtcp, PacketClass, RxPacket};
+use siphon_rtp_datapath::{
+    classify, rtp_media_ssrc, Datapath, ObservedRtcp, PacketClass, RxPacket,
+};
 use siphon_rtp_srtp::leg::{is_rtcp, PacketKind};
 
 use crate::egress_track::{continue_in_place_with, continue_stream};
 use crate::ingress::{Refusal, RefusalContext};
 use crate::srtp_bridge::Scratch;
 
+use super::latch::Admission;
 use super::{Direction, DtlsBridge, PeerLeg, VideoSsrcs};
 
 impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
@@ -25,7 +28,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             rtcp_out,
             refusals,
             (video, rtp_closed),
-            (track, payload_type_map),
+            (track, payload_type_map, latch),
         )) = self.flows.get(&packet.endpoint).map(|flow| {
             (
                 flow.direction.clone(),
@@ -42,7 +45,11 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 flow.rtcp_out,
                 flow.refusals.clone(),
                 (flow.video.clone(), flow.rtp_closed),
-                (flow.track.clone(), flow.payload_type_map.clone()),
+                (
+                    flow.track.clone(),
+                    flow.payload_type_map.clone(),
+                    flow.latch.clone(),
+                ),
             )
         })
         else {
@@ -231,6 +238,22 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 return;
             }
         };
+        // The symmetric latch of a both-DTLS leg, decided only now that the datagram authenticated
+        // under the leg's own association (RFC 3711 §3.3), so a forged packet can move nothing, and
+        // before anything consumes it. A second stream is dropped as the datapath's `Forward` path
+        // drops it; the reply follows the latched source (RFC 3550 §8, RFC 4961;
+        // docs/security-and-nat.md §4 layer 3).
+        if let Some(latch) = &latch {
+            match latch.admit(packet.source, rtp_media_ssrc(out.as_slice())) {
+                Admission::Refused => {
+                    refusals.log(Refusal::NewSource, context);
+                    self.datapath.note_dropped(packet.endpoint);
+                    return;
+                }
+                Admission::Moved(adopted) => self.follow_latch(packet.endpoint, adopted),
+                Admission::Unchanged => {}
+            }
+        }
         // A bundled leg's video is told from its audio now that it is plaintext (RFC 8843 §9.2) and goes
         // out of the video endpoint. A closed direction drops the video RTP, not its RTCP.
         let mut is_video = false;

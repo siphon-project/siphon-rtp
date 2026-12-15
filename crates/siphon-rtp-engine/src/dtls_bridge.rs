@@ -45,6 +45,7 @@ use crate::x3::X3Taps;
 mod both;
 mod handle;
 pub(crate) mod hold;
+mod latch;
 mod pipeline_target;
 
 use both::PeerLeg;
@@ -197,6 +198,9 @@ struct Flow {
     /// The payload types the receiver of what this flow relays expects, where they differ from the
     /// sender's (RFC 3264 §8.3.2). The taps and interception on the flow see the sender's numbering.
     payload_type_map: RetagTable,
+    /// The symmetric reply latch of a both-DTLS leg gated on any source and not managed by ICE
+    /// (`latch.rs`, docs/security-and-nat.md §4 layer 3). `None` on every other flow.
+    latch: Option<Arc<latch::IngressLatch>>,
 }
 
 impl Flow {
@@ -577,6 +581,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             rtcp_out: None,
             track: Arc::default(),
             payload_type_map: RetagTable::default(),
+            latch: None,
         }
     }
 
@@ -847,6 +852,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 rtcp_out: None,
                 track: Arc::new(EgressTrack::guarded()),
                 payload_type_map: carried_plain_map,
+                latch: None,
             },
         );
         // The plain peer's separate RTCP port, when it has one: RTCP only, as SRTCP on the same leg.
@@ -882,6 +888,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 rtcp_out: plan.plain_rtcp.map(|rtcp| (rtcp.endpoint, rtcp.dst)),
                 track: carried_track.unwrap_or_default(),
                 payload_type_map: carried_secure_map,
+                latch: None,
             },
         );
         self.sessions.insert(plan.secure_endpoint, session);
@@ -978,6 +985,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 rtcp_out: None,
                 track: Arc::default(),
                 payload_type_map: RetagTable::default(),
+                latch: None,
             },
         );
         self.sessions.insert(plan.secure_endpoint, session);
@@ -1057,6 +1065,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 rtp_closed: !plan.to_secure,
                 track: Arc::new(EgressTrack::guarded()),
                 payload_type_map: RetagTable::default(),
+                latch: None,
             },
         );
         drop(previous);

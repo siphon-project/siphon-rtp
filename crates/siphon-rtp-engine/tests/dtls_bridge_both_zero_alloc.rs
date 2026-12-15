@@ -136,14 +136,19 @@ async fn peer(datapath: &UdpLoopbackDatapath, octet: u8) -> Peer {
     }
 }
 
-fn plan(own: &Peer, other: &Peer, engine: &DtlsCertificate) -> DtlsCallPlan {
+/// `symmetric`: the secure leg is gated on any source and left to the symmetric reply latch.
+fn plan(own: &Peer, other: &Peer, engine: &DtlsCertificate, symmetric: bool) -> DtlsCallPlan {
     DtlsCallPlan {
         tls_ids: siphon_rtp_engine::dtls_bridge::SessionTlsIds::default(),
         plain_endpoint: other.endpoint.id,
         plain_source: SourceFilter::Exact(other.address.ip()),
         plain_dst: other.address,
         secure_endpoint: own.endpoint.id,
-        secure_source: SourceFilter::Exact(own.address.ip()),
+        secure_source: if symmetric {
+            SourceFilter::Any
+        } else {
+            SourceFilter::Exact(own.address.ip())
+        },
         secure_dst: own.address,
         secure_local: own.endpoint.local_addr,
         certificate: engine.clone(),
@@ -158,7 +163,8 @@ fn plan(own: &Peer, other: &Peer, engine: &DtlsCertificate) -> DtlsCallPlan {
 /// Allocations over `FRAMES` relayed packets from the sender's association, toward a second DTLS
 /// association (`both`) or toward a plain peer, RTCP or RTP. `retag`: the receiver expects another
 /// payload type number for the same codec, so every RTP packet is renumbered (RFC 3264 §8.3.2).
-async fn allocations_over(both: bool, rtcp: bool, retag: bool) -> usize {
+/// `symmetric`: both legs are gated on any source, so every packet passes the reply latch.
+async fn allocations_over(both: bool, rtcp: bool, retag: bool, symmetric: bool) -> usize {
     let datapath = UdpLoopbackDatapath::new();
     let sender = peer(&datapath, 2).await;
     let receiver = peer(&datapath, 3).await;
@@ -166,11 +172,11 @@ async fn allocations_over(both: bool, rtcp: bool, retag: bool) -> usize {
     let bridge = Arc::new(DtlsBridge::new(datapath.clone()));
     if both {
         bridge.register_both(
-            plan(&sender, &receiver, &engine),
-            plan(&receiver, &sender, &engine),
+            plan(&sender, &receiver, &engine, symmetric),
+            plan(&receiver, &sender, &engine, symmetric),
         );
     } else {
-        bridge.register(plan(&sender, &receiver, &engine));
+        bridge.register(plan(&sender, &receiver, &engine, symmetric));
     }
     if retag {
         assert!(bridge.set_payload_type_map(sender.endpoint.id, &[(111, 96)]));
@@ -226,6 +232,13 @@ async fn allocations_over(both: bool, rtcp: bool, retag: bool) -> usize {
         }
     }
     assert!(keyed, "the bridge keyed its legs");
+    if both && symmetric {
+        assert_eq!(
+            bridge.latched_source(sender.endpoint.id),
+            Some(sender.address),
+            "the measured packets pass a latched leg"
+        );
+    }
     let mut measured: Vec<RxPacket> = Vec::with_capacity(FRAMES + 64);
     for sequence in 100..(100 + FRAMES as u16 + 64) {
         let plaintext = if rtcp {
@@ -253,8 +266,8 @@ async fn allocations_over(both: bool, rtcp: bool, retag: bool) -> usize {
 #[tokio::test(flavor = "current_thread")]
 async fn the_second_association_of_a_both_dtls_relay_allocates_no_more_than_a_plain_peers() {
     for (label, rtcp) in [("SRTP", false), ("SRTCP", true)] {
-        let single = allocations_over(false, rtcp, false).await;
-        let double = allocations_over(true, rtcp, false).await;
+        let single = allocations_over(false, rtcp, false, false).await;
+        let double = allocations_over(true, rtcp, false, false).await;
         println!(
             "{label}: {double} allocations over {FRAMES} packets against {single} for a plain peer"
         );
@@ -272,8 +285,8 @@ async fn translating_the_payload_type_allocates_nothing_per_packet() {
     // and interception still see the sender's number. Toward a plain peer and toward a second DTLS
     // association, that adds no allocation over the untranslated relay.
     for (label, both) in [("plain peer", false), ("second association", true)] {
-        let untranslated = allocations_over(both, false, false).await;
-        let translated = allocations_over(both, false, true).await;
+        let untranslated = allocations_over(both, false, false, false).await;
+        let translated = allocations_over(both, false, true, false).await;
         println!(
             "{label}: {translated} allocations over {FRAMES} translated packets against {untranslated}"
         );
@@ -281,6 +294,24 @@ async fn translating_the_payload_type_allocates_nothing_per_packet() {
             translated <= untranslated,
             "{label}: translating the payload type allocates {translated} times over {FRAMES} \
              packets against {untranslated} without it"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_symmetric_latch_of_a_both_dtls_leg_allocates_nothing_per_packet() {
+    // Both legs signalled `symmetric`: every packet is admitted by the reply latch after its own
+    // association opened it (docs/security-and-nat.md §4 layer 3), and that adds no allocation.
+    for (label, rtcp) in [("SRTP", false), ("SRTCP", true)] {
+        let unlatched = allocations_over(true, rtcp, false, false).await;
+        let latched = allocations_over(true, rtcp, false, true).await;
+        println!(
+            "{label}: {latched} allocations over {FRAMES} latched packets against {unlatched}"
+        );
+        assert!(
+            latched <= unlatched,
+            "{label}: the latch allocates {latched} times over {FRAMES} packets against \
+             {unlatched} without it"
         );
     }
 }

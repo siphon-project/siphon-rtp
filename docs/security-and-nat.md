@@ -299,7 +299,8 @@ Latch state machine, per direction:
 - **The `Redirect` consumers drop on reject, as the `Forward` path does.** On the `Forward` path a
   latch rejection is a **drop**: `Inner::update_latch` returns `Reject` and `dispatch` discards the
   packet. The userspace consumers (`SrtpBridge::handle`, `MediaCall::process`, `Conference::ingest`
-  and its text path, `ForwardRoom::ingest`, the text pipeline, and the WebSocket takeover's `WsEgress`) do the same through
+  and its text path, `ForwardRoom::ingest`, the text pipeline, the WebSocket takeover's `WsEgress`,
+  and the both-DTLS relay's `DtlsBridge::handle`) do the same through
   `SymmetricLatch::admit`: they decide the latch after SRTP authentication and **before** the packet
   is teed, intercepted, relayed, decoded, mixed or forwarded, and a rejected packet is dropped without
   counting as media activity. They used to only decline to move the reply address and still consume
@@ -318,7 +319,8 @@ Latch state machine, per direction:
   new rule's source gate (layer 2) no longer admits it, and a peer endpoint's latch goes when the rule
   toward it moved to a **different** signalled destination, which also catches a move to another port
   on the same address that an address-only gate cannot see. The UDP backend applies it in
-  `install_flow` (`Inner::forget_stale_latches`), the SRTP bridge in `SrtpBridge::register`. This is
+  `install_flow` (`Inner::forget_stale_latches`), the SRTP bridge in `SrtpBridge::register`, the
+  both-DTLS relay in `DtlsBridge::register_both` (`dtls_bridge/latch.rs`, `latch_for`). This is
   never a blind re-latch: the new peer latches only through the new rule's gate, so the replaced peer
   and an off-path source carrying the new stream's SSRC both stay out. A reinstall that names the same
   destination (a hold or refresh re-INVITE), or a first destination after an unanswered offer, is not a
@@ -336,7 +338,8 @@ Latch state machine, per direction:
   transport until the endpoint latches again. A NATed peer still latches its real source on the new
   port, and until something latches the reply goes to the new signalled destination. The bar is
   lifted by the next latch, replaced by the next move, and removed with the endpoint. The SRTP
-  bridge builds a moved peer's fresh reply latch the same way (`SymmetricLatch::superseding`). The
+  bridge and the both-DTLS relay build a moved peer's fresh reply latch the same way
+  (`SymmetricLatch::superseding`), whether the move keeps the party's association or re-keys it. The
   XDP backend stores the bar in the flow's own latch fields, as a third `latch_valid` state
   (`latch_state::SUPERSEDED`): the loader writes it when a rule toward the endpoint moves its
   signalled destination and carries it across the endpoint's own rewrite, and the classifier refuses
@@ -851,6 +854,18 @@ is wrong, and encryption defeats A2 eavesdrop.
 > `DtlsBothMedia` against the one `MediaCall` actor (caller as `KeyedParty::Caller`, callee as
 > `KeyedParty::Callee`). Each endpoint re-enforces `bridge_source_filter` and the RFC 7983 demux
 > before any crypto, and feeds its own handshake even while the other leg has no ICE pair yet.
+> On `DtlsBoth` a leg gated on any source (signalled `symmetric`) and not managed by ICE also runs
+> the Layer 3 reply latch (`SymmetricLatch`, `dtls_bridge/latch.rs`), decided after its own
+> association authenticated the datagram (RFC 3711 §3.3) and before the payload-type retag, the
+> re-seal and the taps: the first RTP source is adopted and the reply toward that party (its
+> association's DTLS records included) goes there, a NAT rebind keeping the stream's SSRC is
+> followed (RFC 3550 §8, RFC 4961), and a second transport sending a stream under a new SSRC is
+> dropped (`Refusal::NewSource`) even though it authenticates. Each registration builds a fresh
+> latch, keeping the reply on the adopted source while the gate still admits it and the party was
+> not moved; a re-answer that moves the party, with its association kept or re-keyed, refuses the
+> superseded transport until the new one latches (Layer 3, "superseded"). An ICE-managed leg moves
+> only on an authenticated check (Layer 4) and an exactly gated leg has no address left to choose,
+> so neither carries the latch.
 > The bridge drops media toward an unkeyed leg as pre-key; the actor holds both directions pending
 > until **both** handshakes have
 > delivered keys: one party keyed opens nothing, so no SRTP is ever sent under a half-keyed call and

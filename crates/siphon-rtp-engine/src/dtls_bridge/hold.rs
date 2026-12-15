@@ -284,6 +284,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 rtcp_out: None,
                 track: Arc::new(EgressTrack::awaiting()),
                 payload_type_map: crate::payload_type_retag::RetagTable::default(),
+                latch: None,
             },
         );
         if let Some(flow) = self.flows.get(&plain_endpoint) {
@@ -392,6 +393,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                             track
                         },
                         payload_type_map: crate::payload_type_retag::RetagTable::default(),
+                        latch: None,
                     },
                 );
             }

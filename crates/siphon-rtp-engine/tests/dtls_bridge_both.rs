@@ -91,6 +91,9 @@ struct Party {
     /// The `a=tls-id` values of this party's association (RFC 8842 §4).
     tls_ids: SessionTlsIds,
     endpoint: Endpoint,
+    /// The leg is signalled `symmetric` (behind a NAT, its source unknown): gated on any address and
+    /// left to the symmetric latch (docs/security-and-nat.md §4 layer 3).
+    symmetric: bool,
 }
 
 impl Party {
@@ -110,6 +113,7 @@ impl Party {
             cert: DtlsCertificate::generate().expect("cert"),
             tls_ids: SessionTlsIds::default(),
             endpoint,
+            symmetric: false,
         }
     }
 
@@ -122,7 +126,11 @@ impl Party {
             plain_source: SourceFilter::Exact(other.address.ip()),
             plain_dst: other.address,
             secure_endpoint: self.endpoint.id,
-            secure_source: SourceFilter::Exact(self.address.ip()),
+            secure_source: if self.symmetric {
+                SourceFilter::Any
+            } else {
+                SourceFilter::Exact(self.address.ip())
+            },
             secure_dst: self.address,
             secure_local: self.endpoint.local_addr,
             certificate: engine.clone(),
@@ -158,24 +166,46 @@ impl Party {
 
     /// The next datagram that is not a DTLS record, opened under this party's own association.
     async fn receive(&self, leg: &mut SecureLeg) -> Option<Vec<u8>> {
-        let mut buffer = [0u8; 2048];
-        loop {
-            let (len, _) = tokio::time::timeout(
-                Duration::from_millis(400),
-                self.socket.recv_from(&mut buffer),
-            )
-            .await
-            .ok()?
-            .expect("recv");
-            if (20..=63).contains(&buffer[0]) {
-                continue;
-            }
-            let mut opened = Vec::new();
-            leg.unprotect(&buffer[..len], &mut opened)
-                .expect("the party opens it under its own association");
-            return Some(opened);
-        }
+        receive_on(&self.socket, leg).await
     }
+}
+
+/// The next datagram on `socket` that is not a DTLS record, opened under `leg`.
+async fn receive_on(socket: &UdpSocket, leg: &mut SecureLeg) -> Option<Vec<u8>> {
+    let mut buffer = [0u8; 2048];
+    loop {
+        let (len, _) =
+            tokio::time::timeout(Duration::from_millis(400), socket.recv_from(&mut buffer))
+                .await
+                .ok()?
+                .expect("recv");
+        if (20..=63).contains(&buffer[0]) {
+            continue;
+        }
+        let mut opened = Vec::new();
+        leg.unprotect(&buffer[..len], &mut opened)
+            .expect("the party opens it under its own association");
+        return Some(opened);
+    }
+}
+
+/// Seal `plaintext` under `leg` and send it from `socket` to `endpoint`: a party's own keys used from
+/// a transport the call may not know.
+async fn send_from(socket: &UdpSocket, endpoint: &Endpoint, leg: &mut SecureLeg, plaintext: &[u8]) {
+    let mut sealed = Vec::new();
+    leg.protect(plaintext, &mut sealed).expect("seal");
+    socket
+        .send_to(&sealed, endpoint.local_addr)
+        .await
+        .expect("send");
+}
+
+/// Nothing at all arrives on `socket` for a while.
+async fn silent(socket: &UdpSocket) -> bool {
+    let mut buffer = [0u8; 2048];
+    tokio::time::timeout(Duration::from_millis(300), socket.recv_from(&mut buffer))
+        .await
+        .is_err()
 }
 
 struct Call {
@@ -190,9 +220,20 @@ impl Call {
     /// Alice (the caller, on the near endpoint) and Bob (the callee, on the far one), each on its own
     /// association with the engine; the engine takes `near_role` toward Alice and `far_role` toward Bob.
     async fn new(near_role: DtlsRole, far_role: DtlsRole) -> Self {
+        Self::build(near_role, far_role, false).await
+    }
+
+    /// Both legs signalled `symmetric`: each gated on any source, its reply left to the latch.
+    async fn symmetric(near_role: DtlsRole, far_role: DtlsRole) -> Self {
+        Self::build(near_role, far_role, true).await
+    }
+
+    async fn build(near_role: DtlsRole, far_role: DtlsRole, symmetric: bool) -> Self {
         let datapath = UdpLoopbackDatapath::new();
-        let alice = Party::at(&datapath, 2).await;
-        let bob = Party::at(&datapath, 3).await;
+        let mut alice = Party::at(&datapath, 2).await;
+        let mut bob = Party::at(&datapath, 3).await;
+        alice.symmetric = symmetric;
+        bob.symmetric = symmetric;
         let engine = DtlsCertificate::generate().expect("cert");
         let bridge = Arc::new(DtlsBridge::new(datapath.clone()));
         bridge.register_both(
@@ -846,4 +887,191 @@ async fn one_leg_keys_while_the_other_waits_for_its_ice_pair() {
             .packets_dropped,
         1
     );
+}
+
+const ALICE_SSRC: u32 = 0x0A0A_0A0A;
+const BOB_SSRC: u32 = 0x0B0B_0B0B;
+
+/// Latch both legs of a symmetric call on their parties' first RTP, each way.
+async fn latch_both(
+    call: &Call,
+    alice_leg: &mut SecureLeg,
+    bob_leg: &mut SecureLeg,
+    sequence: u16,
+) {
+    call.alice.send(alice_leg, &rtp(sequence, ALICE_SSRC)).await;
+    assert_eq!(
+        call.bob.receive(bob_leg).await,
+        Some(rtp(sequence, ALICE_SSRC))
+    );
+    call.bob.send(bob_leg, &rtp(sequence, BOB_SSRC)).await;
+    assert_eq!(
+        call.alice.receive(alice_leg).await,
+        Some(rtp(sequence, BOB_SSRC))
+    );
+}
+
+/// From a second transport, a stream under a new SSRC that authenticates under each party's own
+/// association is dropped on both endpoints, and neither reply moves to it (RFC 3550 §8, RFC 4961;
+/// docs/security-and-nat.md §4 layer 3). Returns once both parties were heard again at their own
+/// transports.
+async fn a_second_source_is_dropped_on_both_legs(
+    call: &Call,
+    alice_leg: &mut SecureLeg,
+    bob_leg: &mut SecureLeg,
+    sequence: u16,
+) {
+    let intruder = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 4), 0))
+        .await
+        .expect("bind");
+    let (alice_dropped, bob_dropped) = (call.dropped(&call.alice), call.dropped(&call.bob));
+    send_from(
+        &intruder,
+        &call.alice.endpoint,
+        alice_leg,
+        &rtp(1, 0x0D0D_0001),
+    )
+    .await;
+    send_from(&intruder, &call.bob.endpoint, bob_leg, &rtp(1, 0x0D0D_0002)).await;
+    assert_eq!(call.bob.receive(bob_leg).await, None, "nothing reaches Bob");
+    assert_eq!(call.alice.receive(alice_leg).await, None, "nor Alice");
+    assert_eq!(call.dropped(&call.alice), alice_dropped + 1);
+    assert_eq!(call.dropped(&call.bob), bob_dropped + 1);
+    // Both replies stay with the latched parties.
+    call.bob.send(bob_leg, &rtp(sequence, BOB_SSRC)).await;
+    assert_eq!(
+        call.alice.receive(alice_leg).await,
+        Some(rtp(sequence, BOB_SSRC))
+    );
+    call.alice.send(alice_leg, &rtp(sequence, ALICE_SSRC)).await;
+    assert_eq!(
+        call.bob.receive(bob_leg).await,
+        Some(rtp(sequence, ALICE_SSRC))
+    );
+    assert!(silent(&intruder).await, "the intruder is never replied to");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_symmetric_leg_drops_a_second_authenticated_source_and_keeps_its_reply() {
+    let call = Call::symmetric(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    latch_both(&call, &mut alice_leg, &mut bob_leg, 1).await;
+    assert_eq!(
+        call.bridge.latched_source(call.alice.endpoint.id),
+        Some(call.alice.address)
+    );
+    assert_eq!(
+        call.bridge.latched_source(call.bob.endpoint.id),
+        Some(call.bob.address)
+    );
+    a_second_source_is_dropped_on_both_legs(&call, &mut alice_leg, &mut bob_leg, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_symmetric_leg_follows_its_own_stream_across_a_nat_rebind() {
+    let call = Call::symmetric(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    latch_both(&call, &mut alice_leg, &mut bob_leg, 1).await;
+    // Alice's NAT rebinds: her stream, under its own SSRC and keys, from a new transport.
+    let rebound = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 5), 0))
+        .await
+        .expect("bind");
+    send_from(
+        &rebound,
+        &call.alice.endpoint,
+        &mut alice_leg,
+        &rtp(2, ALICE_SSRC),
+    )
+    .await;
+    assert_eq!(
+        call.bob.receive(&mut bob_leg).await,
+        Some(rtp(2, ALICE_SSRC))
+    );
+    assert_eq!(
+        call.bridge.latched_source(call.alice.endpoint.id),
+        Some(rebound.local_addr().expect("addr"))
+    );
+    // Bob's reply follows her there.
+    call.bob.send(&mut bob_leg, &rtp(2, BOB_SSRC)).await;
+    assert_eq!(
+        receive_on(&rebound, &mut alice_leg).await,
+        Some(rtp(2, BOB_SSRC))
+    );
+    assert!(silent(&call.alice.socket).await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_symmetric_leg_drops_a_second_source_after_the_other_leg_re_keys() {
+    let mut call = Call::symmetric(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    latch_both(&call, &mut alice_leg, &mut bob_leg, 1).await;
+    // Bob re-offers with a new certificate: a new association on his leg (RFC 8842 §3.1).
+    call.bob.cert = DtlsCertificate::generate().expect("cert");
+    call.bridge.register_both(
+        call.alice.plan(&call.bob, &call.engine, DtlsRole::Server),
+        call.bob.plan(&call.alice, &call.engine, DtlsRole::Server),
+    );
+    let mut bob_leg = call.bob.handshake(&call.engine, DtlsRole::Client).await;
+    assert_eq!(
+        call.bridge
+            .wait_for_key(call.bob.endpoint.id, Duration::from_secs(2))
+            .await,
+        KeyWait::Keyed
+    );
+    latch_both(&call, &mut alice_leg, &mut bob_leg, 2).await;
+    a_second_source_is_dropped_on_both_legs(&call, &mut alice_leg, &mut bob_leg, 3).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_moved_party_s_old_transport_cannot_take_the_fresh_latch() {
+    let mut call = Call::symmetric(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    latch_both(&call, &mut alice_leg, &mut bob_leg, 1).await;
+    // A re-answer moves Alice to a new transport; her association is kept (same fingerprint and
+    // roles, RFC 8842 §5.5). Her old socket can keep sending her old stream after the move.
+    let old = call.alice.socket.clone();
+    call.alice.socket = Arc::new(
+        UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 6), 0))
+            .await
+            .expect("bind"),
+    );
+    call.alice.address = call.alice.socket.local_addr().expect("addr");
+    let kept = call.bridge.register_both(
+        call.alice.plan(&call.bob, &call.engine, DtlsRole::Server),
+        call.bob.plan(&call.alice, &call.engine, DtlsRole::Server),
+    );
+    assert_eq!(kept.len(), 2, "both associations are kept");
+    send_from(
+        &old,
+        &call.alice.endpoint,
+        &mut alice_leg,
+        &rtp(2, ALICE_SSRC),
+    )
+    .await;
+    assert_eq!(
+        call.bob.receive(&mut bob_leg).await,
+        None,
+        "the superseded transport does not re-latch"
+    );
+    assert_eq!(call.bridge.latched_source(call.alice.endpoint.id), None);
+    // The new transport latches, and the reply goes there.
+    call.alice.send(&mut alice_leg, &rtp(3, ALICE_SSRC)).await;
+    assert_eq!(
+        call.bob.receive(&mut bob_leg).await,
+        Some(rtp(3, ALICE_SSRC))
+    );
+    call.bob.send(&mut bob_leg, &rtp(2, BOB_SSRC)).await;
+    assert_eq!(
+        call.alice.receive(&mut alice_leg).await,
+        Some(rtp(2, BOB_SSRC))
+    );
+    assert!(silent(&old).await, "nothing goes back to the old transport");
 }
