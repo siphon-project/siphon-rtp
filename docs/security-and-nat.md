@@ -1363,7 +1363,13 @@ Holding moves the two legs' media into an actor that decodes it. What changes ow
   stops the actor and turns both pipeline flows back into relaying ones around the same two legs,
   each opening what its own peer sends and sealing it under the other's association, each stream
   continuing from the actor's last packet toward that party under a guarded track (RFC 3711 §3.3.1,
-  RFC 3550 §7.1). A re-offer answered while held rebuilds the media twin from the carry with both
+  RFC 3550 §7.1). The reply latch of each leg not managed by ICE (`dtls_bridge/latch.rs`) travels
+  with its leg: the hold hands the actor what the bridge's latch learned (`IngressLatch::carry`), so
+  a second stream that authenticates and sends first while held is refused as the bridge would
+  refuse it, and the release gives the bridge's latch what the actor learned
+  (`IngressLatch::resume`), a stream it latched or a rebind it followed (RFC 3550 §8). Only live
+  taps change hands either way: a recording or tee stopped while held is not handed back
+  (`PlainTaps::live`). A re-offer answered while held rebuilds the media twin from the carry with both
   retained legs; a hold is not a renegotiation, so it never trips
   `secure-dtls-both-renegotiation-unsupported`, and a re-offer after the release is answered on the
   bridge again.

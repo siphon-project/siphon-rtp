@@ -153,9 +153,15 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             .ok_or("the DTLS handshake has not completed")?;
         let taps = HeldTaps {
             x3: std::mem::take(&mut flow.x3),
-            plain: std::mem::take(&mut flow.plain_taps),
-            // The DTLS bridge keeps no reply latch; its gate is the datapath's.
-            latch: Default::default(),
+            // Without the taps whose consumer has gone (src/plain_tap.rs).
+            plain: std::mem::take(&mut flow.plain_taps).live(),
+            // What the leg's latch learned goes with it, so the actor refuses a second stream the
+            // bridge would have refused (RFC 3550 §8). The flow keeps its own latch for the release.
+            latch: flow
+                .latch
+                .as_ref()
+                .map(|latch| latch.carry())
+                .unwrap_or_default(),
         };
         flow.direction = Direction::Pipeline {
             dtls_in,
@@ -258,7 +264,13 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         flow.secure = own;
         flow.plain_leg = Some(PeerLeg::Dtls(other));
         flow.x3 = taps.x3;
-        flow.plain_taps = taps.plain;
+        // A recording or tee stopped while the actor held the call is not handed back.
+        flow.plain_taps = taps.plain.live();
+        // What the actor's latch learned comes back with the leg: a stream it latched, or a rebind
+        // it followed, is the one the bridge keeps (RFC 3550 §8).
+        if let Some(latch) = &flow.latch {
+            latch.resume(taps.latch);
+        }
         flow.track = Arc::new(track);
         Ok(())
     }

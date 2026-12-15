@@ -669,4 +669,30 @@ mod tests {
             "new keys: what authenticates is the party, from its old port too"
         );
     }
+
+    #[test]
+    fn what_a_holder_learned_comes_back_and_an_empty_latch_changes_nothing() {
+        let party = address("127.0.0.2:5000");
+        let rebound = address("127.0.0.2:5002");
+        let stranger = address("127.0.0.2:5004");
+        let bridge = IngressLatch::new(SymmetricLatch::default(), party, None);
+        assert_eq!(bridge.admit(party, Some(1)), Admission::Moved(party));
+        // The holder starts from what the bridge learned: a second stream is refused at once.
+        let mut held = bridge.carry();
+        assert_eq!(held.ssrc(), Some(1));
+        assert_eq!(held.admit(stranger, Some(2)), ReplyLatch::Reject);
+        assert_eq!(
+            held.admit(rebound, Some(1)),
+            ReplyLatch::Accept(Some(rebound))
+        );
+        // A holder that learned nothing leaves the bridge's latch as it was.
+        bridge.resume(SymmetricLatch::default());
+        assert_eq!(bridge.admit(party, Some(1)), Admission::Unchanged);
+        // One that followed a rebind hands it back: the reply follows it at once,
+        // and the transport it left is a second stream now.
+        bridge.resume(held);
+        assert_eq!(bridge.adopted(), Some(rebound));
+        assert_eq!(bridge.admit(rebound, Some(1)), Admission::Unchanged);
+        assert_eq!(bridge.admit(party, Some(3)), Admission::Refused);
+    }
 }
