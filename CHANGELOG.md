@@ -22,7 +22,7 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   on the decoding path.
   A leg without ICE latches its reply to the first authenticated source and drops a second stream
   from another transport (another port of the same address included), as the SDES bridge does; a
-  party moved by a re-answer cannot re-latch from its old transport.
+  party moved by a re-answer cannot re-latch from its old transport while it keeps its association.
 
 ### Fixed
 

@@ -163,6 +163,11 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             leg.destination.send_replace(Some(adopted));
         }
         if let Some(latch) = &latch {
+            // A bar on a superseded transport holds only under the association it was set under
+            // (RFC 3711 §3.3, RFC 5764 §4.2: a new association's keys authenticate only its party).
+            if !leg.kept {
+                latch.lift_bar();
+            }
             latch.bind(leg.destination.clone());
         }
         leg.latch = latch;

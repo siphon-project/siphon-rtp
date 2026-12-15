@@ -341,7 +341,9 @@ Latch state machine, per direction:
   bridge and the both-DTLS relay build a moved peer's fresh reply latch the same way
   (`SymmetricLatch::superseding`), whether the move keeps the party's association or re-keys it;
   the both-DTLS relay also carries a bar nothing has lifted yet into the next registration's latch
-  (`SymmetricLatch::superseded`), so a repeated answer before the new transport sends keeps it. The
+  (`SymmetricLatch::superseded`), so a repeated answer before the new transport sends keeps it,
+  and drops it when the leg's association is replaced, whose new keys the old stream cannot
+  authenticate under. The
   XDP backend stores the bar in the flow's own latch fields, as a third `latch_valid` state
   (`latch_state::SUPERSEDED`): the loader writes it when a rule toward the endpoint moves its
   signalled destination and carries it across the endpoint's own rewrite, and the classifier refuses
@@ -867,7 +869,13 @@ is wrong, and encryption defeats A2 eavesdrop.
 > latch, keeping the reply on the adopted source while the gate still admits it and the party was
 > not moved; a re-answer that moves the party, with its association kept or re-keyed, refuses the
 > superseded transport until the new one latches, and a repeated registration before then carries
-> the bar on (Layer 3, "superseded"). A latch belongs to one registration: it publishes its moves
+> the bar on (Layer 3, "superseded"). The bar holds only while the party's association is kept,
+> since only then can the old stream still authenticate: a registration that starts a new
+> association (a new fingerprint, role or `a=tls-id`) drops it, because a datagram that
+> authenticates under the new keys comes from the party that just handshook, from whichever
+> transport it sends on (RFC 5764 §4.2, RFC 3711 §3.3). As everywhere on Layer 3, an SSRC change on
+> the latched source keeps the first SSRC as the rebind key, so a later rebind carrying only the
+> newer SSRC is refused until the next registration's fresh latch. A latch belongs to one registration: it publishes its moves
 > into the destination it was bound to under its own lock, and the next registration retires it
 > under that lock before re-pointing the leg, so a handler still holding the replaced flow cannot
 > steer the destination the new registration set (a kept association reuses the same watch). An

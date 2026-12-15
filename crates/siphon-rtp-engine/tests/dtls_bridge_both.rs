@@ -1177,3 +1177,113 @@ async fn a_repeated_answer_before_the_moved_party_sends_keeps_its_old_transport_
     );
     assert!(silent(&old).await);
 }
+
+/// Move Alice's advertised transport to a new socket at `octet`, returning her old one.
+async fn move_alice(call: &mut Call, octet: u8) -> Arc<UdpSocket> {
+    let old = call.alice.socket.clone();
+    call.alice.socket = Arc::new(
+        UdpSocket::bind((Ipv4Addr::new(127, 0, 0, octet), 0))
+            .await
+            .expect("bind"),
+    );
+    call.alice.address = call.alice.socket.local_addr().expect("addr");
+    old
+}
+
+/// Register the call again as both parties now stand.
+fn re_register(call: &Call) {
+    call.bridge.register_both(
+        call.alice.plan(&call.bob, &call.engine, DtlsRole::Server),
+        call.bob.plan(&call.alice, &call.engine, DtlsRole::Server),
+    );
+}
+
+/// Alice handshakes a new association on her advertised socket and the engine keys it.
+async fn re_key_alice(call: &Call) -> SecureLeg {
+    let leg = call.alice.handshake(&call.engine, DtlsRole::Client).await;
+    assert_eq!(
+        call.bridge
+            .wait_for_key(call.alice.endpoint.id, Duration::from_secs(2))
+            .await,
+        KeyWait::Keyed
+    );
+    leg
+}
+
+/// Media Alice sends from `from` under `alice_leg` reaches Bob, and Bob's reply comes back there.
+async fn alice_is_heard_from(
+    call: &Call,
+    from: &UdpSocket,
+    alice_leg: &mut SecureLeg,
+    bob_leg: &mut SecureLeg,
+    sequence: u16,
+) {
+    send_from(
+        from,
+        &call.alice.endpoint,
+        alice_leg,
+        &rtp(sequence, ALICE_SSRC),
+    )
+    .await;
+    assert_eq!(
+        call.bob.receive(bob_leg).await,
+        Some(rtp(sequence, ALICE_SSRC)),
+        "Alice's new association is heard from the transport she sends on"
+    );
+    assert_eq!(
+        call.bridge.latched_source(call.alice.endpoint.id),
+        Some(from.local_addr().expect("addr"))
+    );
+    call.bob.send(bob_leg, &rtp(sequence, BOB_SSRC)).await;
+    assert_eq!(
+        receive_on(from, alice_leg).await,
+        Some(rtp(sequence, BOB_SSRC)),
+        "and the reply is latched there"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_re_keyed_party_that_moved_its_advertised_address_is_heard_from_its_old_port() {
+    let mut call = Call::symmetric(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    latch_both(&call, &mut alice_leg, &mut bob_leg, 1).await;
+    // A re-answer with a new certificate and a new advertised address: a new association
+    // (RFC 8842 §3.1). Alice keeps sending her media from the old port.
+    let old = move_alice(&mut call, 6).await;
+    call.alice.cert = DtlsCertificate::generate().expect("cert");
+    re_register(&call);
+    let mut alice_leg = re_key_alice(&call).await;
+    alice_is_heard_from(&call, &old, &mut alice_leg, &mut bob_leg, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_re_key_after_a_move_lifts_the_bar_on_the_old_transport() {
+    let mut call = Call::symmetric(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    latch_both(&call, &mut alice_leg, &mut bob_leg, 1).await;
+    // A kept-association move bars the old transport...
+    let old = move_alice(&mut call, 6).await;
+    re_register(&call);
+    send_from(
+        &old,
+        &call.alice.endpoint,
+        &mut alice_leg,
+        &rtp(2, ALICE_SSRC),
+    )
+    .await;
+    assert_eq!(
+        call.bob.receive(&mut bob_leg).await,
+        None,
+        "barred while kept"
+    );
+    // ...until Alice re-keys at the same advertised address, then her NAT rebinds back to the old
+    // transport before anything latched: only she holds the new keys.
+    call.alice.cert = DtlsCertificate::generate().expect("cert");
+    re_register(&call);
+    let mut alice_leg = re_key_alice(&call).await;
+    alice_is_heard_from(&call, &old, &mut alice_leg, &mut bob_leg, 3).await;
+}

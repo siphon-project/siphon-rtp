@@ -107,6 +107,26 @@ impl IngressLatch {
         }
     }
 
+    /// The leg's association was replaced by a new handshake: drop a bar carried from the one before.
+    ///
+    /// The bar keeps the old transport's stragglers out only while they can still authenticate, which
+    /// is while the association, and so its keys, is kept. A new association has new keys (RFC 5764
+    /// §4.2), so the old stream no longer authenticates (RFC 3711 §3.3), and a datagram that does
+    /// comes from the party that just handshook, from whatever transport it sends on. Kept, the bar
+    /// would shut that party out of its own old port for good.
+    pub(super) fn lift_bar(&self) {
+        match self.state.lock() {
+            Ok(mut state) => {
+                if state.latch.superseded().is_some() {
+                    state.latch = SymmetricLatch::default();
+                }
+            }
+            Err(_) => tracing::error!(
+                "DTLS bridge latch mutex poisoned; it refuses every datagram until re-registered"
+            ),
+        }
+    }
+
     /// The source the latch steers the reply to, once one was adopted.
     pub(super) fn adopted(&self) -> Option<SocketAddr> {
         self.state.lock().ok()?.adopted
@@ -142,8 +162,9 @@ impl IngressLatch {
 /// not moved. A re-answer that moves the peer drops it, and the fresh latch refuses exactly that
 /// transport until it latches again: the replaced socket can keep sending its old stream, which the
 /// gate would let take the empty latch. The bar is carried across further registrations until a
-/// source latches, so a repeated answer cannot lift it (docs/security-and-nat.md §4 layer 3,
-/// "superseded").
+/// source latches, so a repeated answer cannot lift it, and holds only while the association is
+/// kept: the caller lifts it ([`IngressLatch::lift_bar`]) when the leg starts a new one
+/// (docs/security-and-nat.md §4 layer 3, "superseded").
 pub(super) fn latch_for(
     plan: &DtlsCallPlan,
     previous: Option<&IngressLatch>,
@@ -332,6 +353,26 @@ mod tests {
             Some(&onward),
         );
         assert_eq!(after.expect("latch").adopted(), Some(new));
+    }
+
+    #[test]
+    fn a_new_association_lifts_the_bar_and_a_kept_one_does_not() {
+        let old = address("198.51.100.7:31000");
+        let (first, _) = latch_for(&plan(SourceFilter::Any, false, "192.0.2.1:4000"), None);
+        let first = first.expect("latch");
+        assert_eq!(first.admit(old, Some(7)), Admission::Moved(old));
+        let moved = plan(SourceFilter::Any, false, "192.0.2.2:4000");
+        let (kept, _) = latch_for(&moved, Some(&first));
+        let kept = kept.expect("latch");
+        let (rekeyed, _) = latch_for(&moved, Some(&kept));
+        let rekeyed = rekeyed.expect("latch");
+        assert_eq!(kept.admit(old, Some(7)), Admission::Refused, "kept: barred");
+        rekeyed.lift_bar();
+        assert_eq!(
+            rekeyed.admit(old, Some(9)),
+            Admission::Moved(old),
+            "a new association's stream is heard from the old transport"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
