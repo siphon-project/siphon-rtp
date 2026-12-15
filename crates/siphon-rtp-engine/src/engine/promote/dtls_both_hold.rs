@@ -21,7 +21,7 @@ use crate::dtls_bridge::{KeyWait, KeyedParty, PipelineTarget};
 use crate::media_pipeline::{HeldTaps, MediaControl};
 
 use super::super::{Engine, Leg, Party, PipelineKind};
-use super::held_parties::{held_resume, HeldSide};
+use super::held_parties::{gated_for_held_dtls, held_resume, HeldSide};
 use super::secure_hold::{HeldDirections, HoldInputs, SecureHold};
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
@@ -57,10 +57,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             near_dst: destination(near_view.destination, &near)?,
             far_dst: destination(far_view.destination, &far)?,
         };
-        let call = self
-            .held_media_call(call_id, inputs, &directions, true)?
-            .with_app_events(self.call_app_queue(call_id))
-            .gated_for_hold();
+        // Both parties are keyed by the controls that follow the resume, one at a time: the call
+        // opens on the second (RFC 5764 §4.2), never on the first.
+        let call = gated_for_held_dtls(
+            self.held_media_call(call_id, inputs, &directions, true)?
+                .with_app_events(self.call_app_queue(call_id)),
+            &[Party::Near, Party::Far],
+        );
         self.media
             .register(call, self.datapath.clone(), self.event_sink(inputs.owner));
         let target = |party: KeyedParty| PipelineTarget::Call {

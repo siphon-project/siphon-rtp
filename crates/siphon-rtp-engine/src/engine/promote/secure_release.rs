@@ -590,13 +590,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return call;
         }
         // A latch is what was learned from a source the peer signalled. A peer that moved to another
-        // address in this re-offer is a new peer to the latch: carrying the old one would refuse it,
-        // and an open one would let a stranger win the first packet, so it starts from the gate the
-        // new SDP draws, as any re-offer does.
+        // address in this re-offer is a new peer to the latch: carrying the old one would refuse it.
+        // An open one would let the old transport, whose stream still authenticates under the kept
+        // keys, win the first packet, so it starts barred against exactly that transport, as the
+        // bridges' re-registrations do (docs/security-and-nat.md §4 layer 3, "superseded").
         let kept = |was: Option<SocketAddr>, now: Option<SocketAddr>, taps: &HeldTaps| {
             let mut taps = taps.clone();
             if was != now {
-                taps.latch = Default::default();
+                taps.latch = taps.latch.after_move(now);
             }
             taps
         };
@@ -743,9 +744,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         Party::Far => call.with_far_secure_leg(leg.clone()),
                     };
                 }
-                let mut call = call
-                    .with_app_events(self.call_app_queue(call_id))
-                    .gated_for_hold();
+                let parties: Vec<Party> = legs.iter().map(|(party, _)| *party).collect();
+                let mut call = super::held_parties::gated_for_held_dtls(
+                    call.with_app_events(self.call_app_queue(call_id)),
+                    &parties,
+                );
                 // A plain or SDES peer's separate RTCP port faces the one association's party.
                 if let (Some((_, _, Some(rtcp))), Some(party)) =
                     (hold.plain, keying.sole_dtls_party())

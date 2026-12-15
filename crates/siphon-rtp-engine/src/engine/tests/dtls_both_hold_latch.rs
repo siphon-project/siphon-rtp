@@ -92,3 +92,145 @@ async fn a_released_bridge_keeps_refusing_a_second_source_the_actor_had_latched_
     let heard_b = both.rig.b.listen(Duration::from_millis(60)).await;
     assert_intruder_refused(&mut both, &socket, &heard_b).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_party_moved_by_a_reoffer_is_not_captured_by_a_straggler_from_its_old_port() {
+    // A, held in the actor, re-offers from another port on the same address, keeping its
+    // certificate and so its association (RFC 8842 §5.5). The old socket keeps sending its old
+    // stream for a moment; it still authenticates. The rebuilt actor's latch starts barred against
+    // exactly that transport (docs/security-and-nat.md §4 layer 3, "superseded"), so A's stream from
+    // the new port, under a new SSRC, latches and is heard.
+    let mut both = dtls_both("dtls-both-hold-latch-moved", Twin::Bridge).await;
+    both.rig.warm_up().await;
+    both.rig.run(4, LOUD, None).await;
+    both.rig.hold().await.expect("held");
+    both.rig.run(4, LOUD, None).await;
+    let old_socket = both.rig.a.socket.clone();
+    let moved = Arc::new(intruder(&both).await);
+    both.addr_a = moved.local_addr().expect("moved address");
+    let reoffered = reoffer_from(
+        &both.rig.engine,
+        both.rig.call_id,
+        "a",
+        both.caller_sdp(&both.caller, "sendrecv"),
+        ProfileFlags::default(),
+    )
+    .await;
+    assert!(matches!(reoffered, CmdResult::Ok { .. }), "{reoffered:?}");
+    let answered = both
+        .rig
+        .engine
+        .handle(
+            CLIENT,
+            Command::Answer {
+                call_id: both.rig.call_id.into(),
+                from_tag: "a".into(),
+                to_tag: "b".into(),
+                sdp: both.callee_sdp(&both.callee, "sendrecv"),
+                profile: both.answer_profile.clone(),
+                association: None,
+            },
+        )
+        .await;
+    assert!(matches!(answered, CmdResult::Ok { .. }), "{answered:?}");
+    assert!(both.rig.engine.is_secure_held(both.rig.call_id));
+    // The straggler: A's old stream, from A's old port, under A's own keys.
+    for _ in 0..3 {
+        both.rig.a.send_frame(LOUD, 0).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let straggled = both.rig.b.listen(Duration::from_millis(60)).await;
+    assert!(
+        straggled.media.is_empty(),
+        "the old port's stragglers are barred: {straggled:?}"
+    );
+    // A now sends from its new port, a new stream.
+    both.rig.a.socket = moved;
+    both.rig.a.ssrc = 0x0A0A_0A0B;
+    let (at_a, at_b) = both.rig.run(10, LOUD, None).await;
+    assert!(!at_b.media.is_empty(), "B hears A's new stream: {at_b:?}");
+    assert!(
+        !at_a.media.is_empty(),
+        "A hears B at its new port: {at_a:?}"
+    );
+    assert_eq!(at_a.rejected + at_b.rejected, 0);
+    let mut buffer = [0u8; 2048];
+    while let Ok(Ok(_)) =
+        tokio::time::timeout(Duration::from_millis(50), old_socket.recv_from(&mut buffer)).await
+    {
+    }
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            old_socket.recv_from(&mut buffer)
+        )
+        .await
+        .is_err(),
+        "nothing is sent to the old port any more"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seated_party_keeps_the_latch_its_call_had_learned() {
+    // The bridge latched A before the seat. The first thing the room hears on A's leg is a second
+    // stream that authenticates under A's association: the latch the seat carries from the call
+    // refuses it, so the room keeps hearing A and keeps sending to A.
+    let mut both = dtls_both("dtls-both-seat-latch", Twin::Bridge).await;
+    both.rig.warm_up().await;
+    both.rig.run(4, LOUD, None).await;
+    let seated = both
+        .rig
+        .engine
+        .handle(
+            CLIENT,
+            Command::ConferenceSeat {
+                call_id: both.rig.call_id.into(),
+                from_tag: "a".into(),
+                conference_id: "room-latch".into(),
+                role: siphon_rtp_proto::ConferenceRole::Talker,
+                dtmf: siphon_rtp_proto::ConferenceDtmf::Events,
+            },
+        )
+        .await;
+    assert!(matches!(seated, CmdResult::Ok { .. }), "{seated:?}");
+    let (joiner, joiner_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 4)).await;
+    let joined = both
+        .rig
+        .engine
+        .handle(
+            CLIENT,
+            Command::ConferenceJoin {
+                conference_id: "room-latch".into(),
+                from_tag: "joiner".into(),
+                sdp: sdp_for(joiner_addr, true),
+                role: siphon_rtp_proto::ConferenceRole::Talker,
+                profile: ProfileFlags::default(),
+                dtmf: siphon_rtp_proto::ConferenceDtmf::Events,
+            },
+        )
+        .await;
+    let engine_joiner = sdp::parse(&ok_sdp_text(&joined))
+        .expect("join answer")
+        .remote_rtp;
+    let mut joiner_phone = Phone::new(Arc::new(joiner), engine_joiner, None, 0x0C0C_0C0C);
+    let socket = intruder(&both).await;
+    intrude(&mut both, &socket, 1, 5).await;
+    let (mut heard_a, mut heard_joiner) = (Heard::default(), Heard::default());
+    for _ in 0..40 {
+        both.rig.a.send_frame(LOUD, 0).await;
+        joiner_phone.send_frame(LOUD, 0).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        heard_a.absorb(both.rig.a.listen(Duration::from_millis(1)).await);
+        heard_joiner.absorb(joiner_phone.listen(Duration::from_millis(1)).await);
+    }
+    assert!(!heard_a.media.is_empty(), "the room keeps sending to A");
+    assert_eq!(heard_a.rejected, 0, "{}", heard_a.describe_rejections());
+    assert!(!heard_joiner.media.is_empty(), "the joiner hears the room");
+    let mut buffer = [0u8; 2048];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), socket.recv_from(&mut buffer))
+            .await
+            .is_err(),
+        "the room never replies to the intruder"
+    );
+}

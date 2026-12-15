@@ -1367,7 +1367,12 @@ Holding moves the two legs' media into an actor that decodes it. What changes ow
   with its leg: the hold hands the actor what the bridge's latch learned (`IngressLatch::carry`), so
   a second stream that authenticates and sends first while held is refused as the bridge would
   refuse it, and the release gives the bridge's latch what the actor learned
-  (`IngressLatch::resume`), a stream it latched or a rebind it followed (RFC 3550 §8). Only live
+  (`IngressLatch::resume`), a stream it latched or a rebind it followed (RFC 3550 §8). A party a
+  re-offer moves while held keeps its keys, so the rebuilt actor's latch starts barred against the
+  transport it left (`SymmetricLatch::after_move`), and a seat takes the party's latch with its leg
+  (`SeatActivation::latch`). The actor opens on the second party's key, never the first: each
+  direction faces both parties, and each key arrives on its own control after the resume
+  (`MediaCall::gated_for_held_keys`, RFC 5764 §4.2). Only live
   taps change hands either way: a recording or tee stopped while held is not handed back
   (`PlainTaps::live`). A re-offer answered while held rebuilds the media twin from the carry with both
   retained legs; a hold is not a renegotiation, so it never trips

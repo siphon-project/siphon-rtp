@@ -82,6 +82,19 @@ impl SymmetricLatch {
     pub(crate) fn source(&self) -> Option<SocketAddr> {
         self.latch.map(|latch| latch.source)
     }
+
+    /// The latch a peer that a renegotiation moved to `now` starts from, while its keys are kept: a
+    /// fresh one that refuses exactly the transport this one had latched (or the bar it still
+    /// carried, when nothing had latched since), as the replaced socket can keep sending its old
+    /// stream, which still authenticates and would take the empty latch first
+    /// (docs/security-and-nat.md §4 layer 3, "superseded"). No bar when the peer moved back onto that
+    /// very transport.
+    pub(crate) fn after_move(&self, now: Option<SocketAddr>) -> Self {
+        match self.latch.map(|latch| latch.source).or(self.superseded) {
+            Some(barred) if Some(barred) != now => Self::superseding(barred),
+            _ => Self::default(),
+        }
+    }
 }
 
 /// The latch for a relayed stream that carries **no SSRC at all** — a T.38 fax over UDPTL.
@@ -141,6 +154,33 @@ impl OpaqueLatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_moved_peer_starts_barred_against_the_transport_it_left() {
+        let old = address("127.0.0.2:5000");
+        let new = address("127.0.0.2:5004");
+        let mut latched = SymmetricLatch::default();
+        assert_eq!(latched.admit(old, Some(7)), ReplyLatch::Accept(Some(old)));
+        let mut moved = latched.after_move(Some(new));
+        assert_eq!(moved.superseded(), Some(old));
+        assert_eq!(moved.ssrc(), None, "nothing of the old stream is kept");
+        assert_eq!(moved.admit(old, Some(7)), ReplyLatch::Reject);
+        assert_eq!(moved.admit(new, Some(8)), ReplyLatch::Accept(Some(new)));
+        // A bar nothing has lifted yet is carried to a further move.
+        let barred = SymmetricLatch::superseding(old);
+        assert_eq!(
+            barred
+                .after_move(Some(address("127.0.0.2:5008")))
+                .superseded(),
+            Some(old)
+        );
+        // Back onto the transport it left: nothing to bar.
+        assert_eq!(latched.after_move(Some(old)).superseded(), None);
+        assert_eq!(
+            SymmetricLatch::default().after_move(Some(new)).superseded(),
+            None
+        );
+    }
 
     #[test]
     fn a_superseding_latch_never_learns_the_transport_it_replaced() {

@@ -14,7 +14,7 @@ use siphon_rtp_datapath::{Datapath, EndpointId};
 use siphon_rtp_srtp::leg::SecureLeg;
 
 use crate::egress_track::LastForwarded;
-use crate::media_pipeline::{HeldEgress, HeldResume, HeldTaps, MediaControl};
+use crate::media_pipeline::{HeldEgress, HeldResume, HeldTaps, MediaCall, MediaControl};
 
 use super::super::{Engine, Party};
 use super::party_keying::{dtls_parties, PartyKeying};
@@ -59,6 +59,15 @@ pub(super) fn held_resume(
         taps_b: far.taps,
         ungate: false,
     }
+}
+
+/// Register `call` inert for a hold whose DTLS `parties` key it once it resumes
+/// ([`MediaCall::gated_for_hold`]).
+pub(super) fn gated_for_held_dtls(call: MediaCall, parties: &[Party]) -> MediaCall {
+    call.gated_for_held_keys(
+        parties.contains(&Party::Near),
+        parties.contains(&Party::Far),
+    )
 }
 
 /// The controls that resume a held actor and then key it, one control per DTLS party, each keying
@@ -242,5 +251,40 @@ mod tests {
             &controls[1],
             MediaControl::AttachCallerSecureLeg { leg } if Arc::ptr_eq(leg, &only)
         ));
+    }
+
+    #[test]
+    fn a_held_call_with_two_dtls_parties_opens_only_once_both_are_keyed() {
+        // The controls arrive one by one on the actor's mailbox, media in between: the first key
+        // alone must not open a direction that faces the other, still unkeyed, party (RFC 5764 §4.2).
+        let (near_leg, far_leg) = (leg(1), leg(2));
+        let mut call = gated_for_held_dtls(
+            crate::media_pipeline::test_call(),
+            &[Party::Near, Party::Far],
+        );
+        call.resume_held(held_resume(
+            &directions(),
+            HeldSide::default(),
+            HeldSide::default(),
+        ));
+        assert!(!call.is_open(), "the resume alone opens nothing");
+        call.attach_caller_secure_leg(near_leg);
+        assert!(!call.is_open(), "A's key alone opens nothing");
+        call.attach_secure_leg(far_leg);
+        assert!(call.is_open(), "both keys open the call");
+    }
+
+    #[test]
+    fn a_held_call_with_one_dtls_party_opens_on_its_key() {
+        let only = leg(3);
+        let mut call = gated_for_held_dtls(crate::media_pipeline::test_call(), &[Party::Far]);
+        call.resume_held(held_resume(
+            &directions(),
+            HeldSide::default(),
+            HeldSide::default(),
+        ));
+        assert!(!call.is_open());
+        call.attach_secure_leg(only);
+        assert!(call.is_open());
     }
 }

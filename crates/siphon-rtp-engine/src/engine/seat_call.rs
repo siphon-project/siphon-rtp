@@ -26,6 +26,7 @@ use siphon_rtp_srtp::leg::SecureLeg;
 
 use crate::conference::{ParticipantConfig, SeatActivation, SeatTelemetry, SeatedCall};
 use crate::dtls_bridge::PipelineTarget;
+use crate::reply_latch::SymmetricLatch;
 use crate::sdp;
 use crate::srtp_bridge::BridgeLeg;
 use siphon_rtp_media::fanout::MediaSink;
@@ -93,6 +94,8 @@ struct TakenOver {
     accepted_source: SourceFilter,
     /// The SSRC of the stream the seated party was receiving, for its RTCP `BYE`.
     relayed_ssrc: Option<u32>,
+    /// The reply latch the party's previous owner had learned, for the seat to go on from.
+    latch: SymmetricLatch,
 }
 
 /// Clears a call's `seating` flag however the move ends, so a refused or failed seat never leaves the
@@ -310,6 +313,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 secure,
                 accepted_source: taken.accepted_source,
                 egress_dst: remote,
+                latch: taken.latch,
             },
         );
         if !activated {
@@ -805,6 +809,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 secure,
                 accepted_source: seat.accepted_source,
                 relayed_ssrc: None,
+                latch: SymmetricLatch::default(),
             });
         }
         let peer_endpoint = plan.peer.map(|peer| peer.rtp.id);
@@ -851,6 +856,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // party's verbatim, so its ingress SSRC is what the party was receiving.
             let relayed_ssrc = toward_party.egress_ssrc.or(toward_party.ssrc);
             let accepted_source = surrendered.gates[gate_index].1;
+            // The party's ingress latch goes with its leg (RFC 3550 §8): a call held off a DTLS
+            // bridge carries the bridge's into the actor first (dtls_bridge/both_hold.rs).
+            let latch = surrendered.held[gate_index].taps.latch.clone();
             if plan.keying.is_dtls() {
                 // The bridge keeps the association and now forwards the leg's media to the room.
                 self.dtls_bridge()
@@ -868,6 +876,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 secure,
                 accepted_source,
                 relayed_ssrc,
+                latch,
             });
         }
         match plan.pipeline {
@@ -892,6 +901,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     secure,
                     accepted_source,
                     relayed_ssrc,
+                    latch: SymmetricLatch::default(),
                 })
             }
             PipelineKind::Dtls
@@ -914,6 +924,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         secure,
                         accepted_source,
                         relayed_ssrc: None,
+                        latch: SymmetricLatch::default(),
                     })
                 } else {
                     // The plain party: the DTLS side is the peer and leaves with its association. A
@@ -937,6 +948,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         secure,
                         accepted_source,
                         relayed_ssrc: None,
+                        latch: SymmetricLatch::default(),
                     })
                 }
             }
@@ -954,6 +966,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     secure: None,
                     accepted_source,
                     relayed_ssrc,
+                    latch: SymmetricLatch::default(),
                 })
             }
         }

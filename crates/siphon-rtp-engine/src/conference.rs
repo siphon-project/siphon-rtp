@@ -6259,6 +6259,7 @@ mod tests {
                 secure: None,
                 accepted_source: SourceFilter::Exact(moved.ip()),
                 egress_dst: moved,
+                latch: SymmetricLatch::default(),
             },
         ));
         assert!(!conference.activate_participant(
@@ -6267,6 +6268,7 @@ mod tests {
                 secure: None,
                 accepted_source: SourceFilter::Any,
                 egress_dst: moved,
+                latch: SymmetricLatch::default(),
             },
         ));
         assert!(
@@ -6455,6 +6457,7 @@ mod tests {
                 secure: None,
                 accepted_source: SourceFilter::Exact("192.0.2.2".parse().expect("ip")),
                 egress_dst: addr("192.0.2.2:4000"),
+                latch: SymmetricLatch::default(),
             },
         ));
         assert!(registry.owns(EndpointId(2)), "activation routes the seat");

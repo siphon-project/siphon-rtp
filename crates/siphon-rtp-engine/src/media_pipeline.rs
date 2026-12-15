@@ -4735,6 +4735,12 @@ pub(crate) fn is_rtcp_datagram(data: &[u8]) -> bool {
     data.len() >= 2 && (64..=95).contains(&(data[1] & 0x7f))
 }
 
+/// A µ-law ↔ A-law transcoding call, for the engine's own unit tests of how a call is built.
+#[cfg(test)]
+pub(crate) fn test_call() -> MediaCall {
+    tests::ulaw_alaw_call()
+}
+
 #[cfg(test)]
 mod tests {
     // Test seam: reaches the private registry, so it lives here rather than above the gate.

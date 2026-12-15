@@ -17,6 +17,7 @@ use super::{
     ROOM_TICK_MS, SEAT_VERDICT_TIMEOUT,
 };
 use crate::media_pipeline::PlayRequest;
+use crate::reply_latch::SymmetricLatch;
 
 /// What a seat carries when it is a leg of a **live call** moved into the room by
 /// `conference_seat`, rather than a participant that joined: the call it still belongs to, where that
@@ -44,6 +45,10 @@ pub struct SeatActivation {
     pub accepted_source: SourceFilter,
     /// Where the leg's party receives: the latched source when one was, else the signalled address.
     pub egress_dst: SocketAddr,
+    /// The reply latch the leg's previous owner had learned (its source and SSRC), so a second
+    /// stream that authenticates and sends first after the move is refused as it was before
+    /// (RFC 3550 §8, docs/security-and-nat.md §4 layer 3). A default one when nothing was learned.
+    pub latch: SymmetricLatch,
 }
 
 /// Prompts played to one seat (`play_media` on a seated call): an overlay bus at the seat's native
@@ -528,6 +533,9 @@ impl Conference {
         }
         participant.accepted_source = activation.accepted_source;
         participant.egress_dst = activation.egress_dst;
+        if activation.latch.ssrc().is_some() || activation.latch.superseded().is_some() {
+            participant.reverse_latch = activation.latch;
+        }
         participant.secure_pending = false;
         true
     }
