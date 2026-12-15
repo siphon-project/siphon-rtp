@@ -350,6 +350,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // including the RFC 4103 text endpoints (`all_endpoint_ids`), so a text stream's ports are
         // released with the call.
         let endpoints: Vec<EndpointId> = call.all_endpoint_ids().collect();
+        self.end_call_attachments(call_id).await;
+        self.release_call_media(call_id, call, endpoints).await;
+    }
+
+    /// End everything attached to a call's media, each with its final event: SIPREC subscriptions,
+    /// tees, the split, decoded recordings and interception.
+    ///
+    /// Runs while the media path is still up, so a recording's sinks are detached rather than
+    /// dropped with the actor, and its file is closed before the call is reported gone. Each wait
+    /// in here on something the media path holds is bounded (a confirmed actor control, a bridged
+    /// tap's decoder, a recording writer, a WS bridge request), so [`Self::release_call_media`]
+    /// never sits behind a recording: a teardown that waited without a bound on a decoder whose tap
+    /// a WS split had moved into the actor never freed the call. A recording whose writer is still
+    /// fed past its bound closes when the media path goes, and reports `recording_finished` with
+    /// `call_ended` itself.
+    async fn end_call_attachments(&self, call_id: &str) {
         self.drop_subscriptions(call_id).await;
         // Any WS tee riding the same fan-out closes with the call, so its controller gets a final
         // `ws_tee_ended` (with the lifetime frame counters) rather than a silently dead stream.
@@ -370,6 +386,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // …and any lawful interception, for the same reason: a final `x3_ended` with the delivery
         // counts, and no delivery task outliving the call it was intercepting.
         self.stop_x3(call_id, X3EndReason::CallEnded).await;
+    }
+
+    /// Tear down a call's media path and free its sockets: the bridge flows, the media actor, the
+    /// relays, the ICE and consent state and every endpoint, then the owner's session.
+    async fn release_call_media(&self, call_id: &str, call: &Call, endpoints: Vec<EndpointId>) {
         self.bridge.deregister(endpoints.iter().copied());
         self.media.deregister(call_id);
         // A phone call hands the association's media back to the data-only call it rode.

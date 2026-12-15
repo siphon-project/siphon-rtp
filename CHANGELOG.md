@@ -39,6 +39,20 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   with the same ICE credentials keeps the running agent and the pair it selected, and the selection is
   reported only when it changes, so the actor the re-answer rebuilt sent to the `c=` again and refused
   the party's media. The rebuilt actor is now seeded with the selected pair.
+- **`delete` frees a split call whose recording or tee started on a crypto bridge.** A decoded
+  recording or a WebSocket tee on an SRTP or DTLS-SRTP bridge decodes a copy of the bridge's
+  plaintext, and a WS split moves that copy's tap from the bridge into the media actor. `delete`
+  and `stop_recording` (and a tee's end) removed the tap from the bridge only, then waited without
+  a bound for a decoder the actor still fed. The command never answered and blocked every later
+  command on its lane; the call's actor, bridge state and sockets stayed in place, no
+  `recording_finished` was sent, and the open recording kept decoding whatever still arrived on
+  the call's ports. The actor now removes the tap too, confirmed before the engine goes on, and
+  the removal stops the tap's decoder outright, so a tap a concurrent hold or release hands back
+  afterwards is dead and is dropped wherever it lands. The wait
+  for each decoder is bounded at 2 s, past which the decoder is aborted with an error log naming
+  the call and the recording. `delete` also tears down the media path and releases every socket
+  even when a recording is slow to close. The recording still ends with `recording_finished` and
+  `call_ended`.
 
 ## [1.5.0] — 2026-12-14
 

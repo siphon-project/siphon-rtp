@@ -629,6 +629,15 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
         self.dtls.remove_plain_tap(endpoint, tag);
     }
 
+    /// The tags of the plaintext taps one bridged endpoint carries, on whichever bridge owns it.
+    #[cfg(test)]
+    pub(crate) fn plain_tap_tags(&self, endpoint: EndpointId) -> Vec<String> {
+        match self.flows.get(&endpoint) {
+            Some(flow) => flow.plain_taps.tags(),
+            None => self.dtls.plain_tap_tags(endpoint),
+        }
+    }
+
     /// Handle one redirected datagram: gate the source, apply the flow's crypto, and forward it.
     /// Anything that fails to gate or transform is dropped (never forwarded into the void).
     pub async fn handle(&self, packet: RxPacket) {
@@ -836,8 +845,14 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
         x3.deliver(packet.source, plaintext);
         // A tee's or a recording's copy, from the same place and for the same reason: the only
         // plaintext. Dropped rather than queued when a consumer falls behind.
-        if !plain_taps.is_empty() && !siphon_rtp_srtp::leg::is_rtcp(plaintext) {
-            plain_taps.offer(plaintext);
+        if !plain_taps.is_empty()
+            && !siphon_rtp_srtp::leg::is_rtcp(plaintext)
+            && plain_taps.offer(plaintext)
+        {
+            // A removed tap's consumer is gone; drop it from the flow (src/plain_tap.rs).
+            if let Some(mut flow) = self.flows.get_mut(&packet.endpoint) {
+                flow.plain_taps.prune_closed();
+            }
         }
 
         // The first-IDR injector (RFC 6184 §8.1, see `crate::video_injector`): past the source gate,

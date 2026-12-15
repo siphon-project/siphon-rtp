@@ -333,7 +333,8 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             flow.plain_leg = give.plain_leg.clone();
             flow.rtcp_out = give.plain_rtcp.map(|rtcp| (rtcp.endpoint, rtcp.dst));
             flow.x3 = give.secure_taps.x3;
-            flow.plain_taps = give.secure_taps.plain;
+            // Without the taps removed while the actor held them (src/plain_tap.rs).
+            flow.plain_taps = give.secure_taps.plain.live();
             flow.track = Arc::new(Self::track_after(
                 give.next_toward_plain,
                 give.positions_lost,
@@ -348,7 +349,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             Some(mut flow) => {
                 flow.accepted_source = give.plain_gate;
                 flow.x3 = give.plain_taps.x3;
-                flow.plain_taps = give.plain_taps.plain;
+                flow.plain_taps = give.plain_taps.plain.live();
                 // Resolved last: from here the plain side forwards, numbered after the actor.
                 flow.track.guard();
                 if give.positions_lost {
@@ -369,7 +370,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                         secure: shared.clone(),
                         plain_leg: give.plain_leg.clone(),
                         x3: give.plain_taps.x3,
-                        plain_taps: give.plain_taps.plain,
+                        plain_taps: give.plain_taps.plain.live(),
                         rtcp_only: false,
                         refusals: Arc::new(crate::ingress::RefusalLog::default()),
                         video: None,

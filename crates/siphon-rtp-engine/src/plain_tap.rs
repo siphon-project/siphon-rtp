@@ -5,6 +5,15 @@
 //! two transforms and decodes it in a task of its own. Several can want it at once (a recorded call
 //! that is also being transcribed), so an endpoint carries a *set* of taps keyed by the consumer's
 //! own tag, and attaching or detaching one never disturbs another.
+//!
+//! A tap moves between owners while its consumer lives: a hold takes a bridge flow's taps into the
+//! media actor and a release hands them back. A removal can therefore reach a set while the tap is
+//! in transit between two of them and miss it, and the hand-over then reinstalls it. Rather than
+//! chase every hand-over with a record of removed tags, a removed tap is made dead at its source:
+//! the consumer stops and drops its receiver, so the sender can never deliver again wherever it
+//! ends up, and a set drops a dead tap whenever it meets one ([`PlainTaps::live`] on every
+//! hand-over, [`PlainTaps::prune_closed`] when [`PlainTaps::offer`] finds one). A removal is then
+//! final however many owners the tap passes through afterwards.
 
 use std::sync::Arc;
 
@@ -33,13 +42,50 @@ impl PlainTaps {
         self.0 = (!taps.is_empty()).then(|| taps.into());
     }
 
-    /// Every tap but the one labelled `tag`.
+    /// Every live tap but the one labelled `tag`.
     fn without(&self, tag: &str) -> Vec<(String, PlainTapSender)> {
         self.0
             .iter()
             .flat_map(|taps| taps.iter())
-            .filter(|(existing, _)| existing != tag)
+            .filter(|(existing, tap)| existing != tag && !tap.is_disconnected())
             .cloned()
+            .collect()
+    }
+
+    /// Drop every tap whose consumer has gone. Cheap when none has.
+    pub fn prune_closed(&mut self) {
+        let any_closed = self
+            .0
+            .iter()
+            .flat_map(|taps| taps.iter())
+            .any(|(_, tap)| tap.is_disconnected());
+        if any_closed {
+            let taps: Vec<_> = self
+                .0
+                .iter()
+                .flat_map(|taps| taps.iter())
+                .filter(|(_, tap)| !tap.is_disconnected())
+                .cloned()
+                .collect();
+            self.0 = (!taps.is_empty()).then(|| taps.into());
+        }
+    }
+
+    /// This set without the taps whose consumer has gone: what an owner takes over at a hand-over.
+    #[must_use]
+    pub fn live(mut self) -> Self {
+        self.prune_closed();
+        self
+    }
+
+    /// The tags of the attached taps.
+    #[cfg(test)]
+    #[must_use]
+    pub fn tags(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .flat_map(|taps| taps.iter())
+            .map(|(tag, _)| tag.clone())
             .collect()
     }
 
@@ -51,15 +97,21 @@ impl PlainTaps {
 
     /// Offer one accepted plaintext RTP datagram to every tap: copied once, shared between them.
     /// A tap that has fallen behind loses the datagram rather than delaying the relay — late audio
-    /// is worthless.
-    pub fn offer(&self, plaintext: &[u8]) {
+    /// is worthless. Returns whether a tap's consumer has gone, for the owner to
+    /// [`Self::prune_closed`] its set.
+    pub fn offer(&self, plaintext: &[u8]) -> bool {
         let Some(taps) = &self.0 else {
-            return;
+            return false;
         };
         let copy = bytes::Bytes::copy_from_slice(plaintext);
+        let mut closed = false;
         for (_, tap) in taps.iter() {
-            let _ = tap.try_send(copy.clone());
+            closed |= matches!(
+                tap.try_send(copy.clone()),
+                Err(flume::TrySendError::Disconnected(_))
+            );
         }
+        closed
     }
 }
 
@@ -139,6 +191,36 @@ mod tests {
         taps.offer(&[0x02]);
         assert_eq!(stalled_received.len(), 1, "bounded: the second was dropped");
         assert_eq!(healthy_received.len(), 2);
+    }
+
+    #[test]
+    fn a_tap_whose_consumer_has_gone_is_reported_and_pruned() {
+        let mut taps = PlainTaps::default();
+        let (dead, dead_received) = flume::bounded(4);
+        let (live, live_received) = flume::bounded(4);
+        taps.add("rec-1", dead);
+        taps.add("tee-1", live);
+        assert!(!taps.offer(&[0x80]), "both consumers are there");
+        drop(dead_received);
+        assert!(taps.offer(&[0x80]), "the stopped consumer is reported");
+        taps.prune_closed();
+        assert_eq!(taps.tags(), vec!["tee-1".to_string()]);
+        assert!(!taps.offer(&[0x80]));
+        assert_eq!(live_received.len(), 3);
+        drop(live_received);
+        assert!(taps.live().is_empty(), "a set of dead taps is empty");
+    }
+
+    #[test]
+    fn a_dead_tap_handed_over_does_not_come_back_and_a_new_add_drops_it() {
+        let mut taps = PlainTaps::default();
+        let (dead, dead_received) = flume::bounded(4);
+        taps.add("rec-1", dead);
+        drop(dead_received);
+        assert!(taps.clone().live().is_empty());
+        let (tee, _tee_received) = flume::bounded(4);
+        taps.add("tee-1", tee);
+        assert_eq!(taps.tags(), vec!["tee-1".to_string()]);
     }
 
     #[test]

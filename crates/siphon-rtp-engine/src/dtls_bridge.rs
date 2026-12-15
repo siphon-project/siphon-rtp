@@ -1446,6 +1446,15 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         }
     }
 
+    /// The tags of the plaintext taps one flow carries.
+    #[cfg(test)]
+    pub(crate) fn plain_tap_tags(&self, endpoint: EndpointId) -> Vec<String> {
+        self.flows
+            .get(&endpoint)
+            .map(|flow| flow.plain_taps.tags())
+            .unwrap_or_default()
+    }
+
     /// Remove the lawful-interception tap from one bridged endpoint. Idempotent.
     pub fn clear_x3_tap(&self, endpoint: EndpointId) {
         if let Some(mut flow) = self.flows.get_mut(&endpoint) {

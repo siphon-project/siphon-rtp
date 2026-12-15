@@ -107,7 +107,8 @@ impl<D: siphon_rtp_datapath::Datapath + Clone + 'static> SrtpBridge<D> {
         }
         if let Some(taps) = finished.taps {
             flow.x3 = taps.x3;
-            flow.plain_taps = taps.plain;
+            // Without the taps removed while the actor held them (src/plain_tap.rs).
+            flow.plain_taps = taps.plain.live();
             // The latch the actor had established, so a stranger who sends first now meets it.
             if let Some(latch) = &flow.latch {
                 if let Ok(mut latch) = latch.lock() {

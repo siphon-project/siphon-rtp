@@ -13,6 +13,10 @@ use super::{
     PromotionReason,
 };
 
+pub(super) mod bridge_tap;
+
+pub(super) use bridge_tap::BridgeTap;
+
 pub(super) struct WsTee {
     /// The tee's stream id — the event correlator, and what the consumer sees in `start`.
     pub(super) stream_id: String,
@@ -45,7 +49,7 @@ pub(super) struct WsTee {
     /// On a crypto-bridged call: each tapped endpoint and the task decoding its plaintext for the
     /// tee (see [`run_bridge_tee_decoder`]). Empty on a pipeline call, whose sinks sit on the actor's
     /// own post-decode fan-out.
-    bridge_taps: Vec<(siphon_rtp_datapath::EndpointId, tokio::task::JoinHandle<()>)>,
+    bridge_taps: Vec<BridgeTap>,
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
@@ -335,19 +339,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             let sink = WsTeeSink::new(channel, mixer.clone(), tap_tag.to_string(), resampler);
             let (packets, received) = flume::bounded(BRIDGE_TAP_QUEUE);
             if !self.bridge.add_plain_tap(endpoint, tap_tag, packets) {
-                for (attached, task) in bridge_taps.drain(..) {
-                    self.bridge.remove_plain_tap(attached, tap_tag);
-                    let _ = task.await;
-                }
+                self.remove_bridge_taps(call_id, tap_tag, bridge_taps).await;
                 return Err("the call's crypto bridge is no longer installed".to_string());
             }
-            let task = tokio::spawn(run_bridge_tap_decoder(
+            bridge_taps.push(BridgeTap::spawn(
+                endpoint,
                 received,
                 decoder,
                 payload_type,
                 sink,
             ));
-            bridge_taps.push((endpoint, task));
             tapped_legs.push(source_a);
         }
         Ok((tapped_legs, bridge_taps))
@@ -383,10 +384,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Off the path the answer replaced. A bridge keeps its plain taps across re-registration,
         // and their decoders were built for the old codec; an actor's sinks are re-added under the
         // same label, so the stale ones come off first (the mailbox keeps the order).
-        for (endpoint, task) in old_bridge_taps {
-            self.bridge.remove_plain_tap(endpoint, &tap_tag);
-            let _ = task.await;
-        }
+        self.remove_bridge_taps(call_id, &tap_tag, old_bridge_taps)
+            .await;
         for source_a in &legs {
             self.media.control(
                 call_id,
@@ -490,10 +489,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         ws_uri: &str,
         shape: TeeShape,
         (socket, plan, stream_id, tap_tag): (TeeSocket, TeeOutput, String, String),
-        (tapped_legs, bridge_taps): (
-            Vec<bool>,
-            Vec<(siphon_rtp_datapath::EndpointId, tokio::task::JoinHandle<()>)>,
-        ),
+        (tapped_legs, bridge_taps): (Vec<bool>, Vec<BridgeTap>),
     ) -> Result<(), String> {
         use siphon_rtp_media::bridge::tee::tee_start_message;
         let TeeShape {
@@ -690,13 +686,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let Some((_, tee)) = self.ws_tees.remove(call_id) else {
             return;
         };
-        // A bridged call's tee: take the taps off the bridge, which drops each decoder's feed, and
-        // wait for the decoders to drain and finish. No hold was taken, so none is released below.
+        // A bridged call's tee: take the taps off the bridge, or the actor holding the call, which
+        // drops each decoder's feed, and wait for the decoders to drain and finish. No hold was
+        // taken, so none is released below.
         let bridged = !tee.bridge_taps.is_empty();
-        for (endpoint, task) in tee.bridge_taps {
-            self.bridge.remove_plain_tap(endpoint, &tee.tap_tag);
-            let _ = task.await;
-        }
+        self.remove_bridge_taps(call_id, &tee.tap_tag, tee.bridge_taps)
+            .await;
         for source_a in &tee.tapped_legs {
             self.media.control(
                 call_id,
@@ -752,9 +747,6 @@ type TapPlan = (
     siphon_rtp_media::bridge::tee::TeeChannel,
     Option<siphon_rtp_dsp::resample::Resampler>,
 );
-
-/// A bridged call's tap: the endpoint whose plaintext it copies and the task decoding it.
-type BridgeTap = (siphon_rtp_datapath::EndpointId, tokio::task::JoinHandle<()>);
 
 /// Everything a tee needs to tap a call, built before anything is attached ([`Engine::tee_taps`]).
 struct TeeTaps {
@@ -824,49 +816,6 @@ impl TeeOutput {
 /// How many plaintext datagrams a bridged call's tap decoder may fall behind by before the bridge
 /// drops them for it: about a second of 20 ms packets. The bridge never waits on a consumer.
 pub(super) const BRIDGE_TAP_QUEUE: usize = 64;
-
-/// Decode a crypto bridge's plaintext RTP for a tee or a decoded recording. The bridge relays without
-/// decoding, so this is the consumer's own decode of the leg and costs the relay nothing. Each packet
-/// is decoded as it arrives, as the pipeline's fan-out does; a lost packet is a gap. Only the leg's
-/// audio payload type is decoded: telephone-events and comfort noise are not audio to tap.
-pub(super) async fn run_bridge_tap_decoder(
-    packets: flume::Receiver<bytes::Bytes>,
-    mut decoder: Box<dyn siphon_rtp_codec::Decoder>,
-    payload_type: u8,
-    mut sink: siphon_rtp_media::bridge::tee::WsTeeSink,
-) {
-    use siphon_rtp_media::fanout::MediaSink;
-    let channels = decoder.params().channels.max(1);
-    // Interleaved 48 kHz × 120 ms stereo — the largest frame any supported decoder produces.
-    let mut decoded = vec![0i16; 48 * 120 * 2];
-    let mut decoded_ssrc: Option<u32> = None;
-    while let Ok(packet) = packets.recv_async().await {
-        let Ok(parsed) = siphon_rtp_media::rtp::RtpPacket::parse(&packet) else {
-            continue;
-        };
-        if parsed.payload_type != payload_type {
-            continue;
-        }
-        // RFC 3550 §8.2: a new SSRC is a new stream; none of its timestamps repeats the old one's.
-        if decoded_ssrc.is_some_and(|ssrc| ssrc != parsed.ssrc) {
-            decoder.restart_repeat_tracking();
-        }
-        decoded_ssrc = Some(parsed.ssrc);
-        match decoder.decode_at(parsed.timestamp, parsed.payload, &mut decoded) {
-            // every frame was already decoded from an earlier payload that carried it again
-            Ok(0) if decoder.last_skipped_ticks() > 0 => {}
-            Ok(samples) => {
-                let mono = siphon_rtp_codec::downmix_to_mono(&mut decoded[..samples], channels);
-                sink.write_pcm(&decoded[..mono]);
-            }
-            Err(error) => {
-                tracing::debug!(%error, "bridged tap dropped an undecodable frame");
-                sink.frame_undecodable();
-            }
-        }
-    }
-    sink.finish();
-}
 
 /// Emit a tee's [`Event::WsTeeEnded`] **exactly once**, whichever of the transport task or a detach
 /// gets there first (`ended` is the shared latch they race on). Carries the mixer's lifetime counters
