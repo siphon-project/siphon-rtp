@@ -77,6 +77,11 @@ impl SymmetricLatch {
     pub(crate) fn ssrc(&self) -> Option<u32> {
         self.latch.and_then(|latch| latch.ssrc)
     }
+
+    /// The source of the stream this latch adopted, once one has been (RFC 3550 §8).
+    pub(crate) fn source(&self) -> Option<SocketAddr> {
+        self.latch.map(|latch| latch.source)
+    }
 }
 
 /// The latch for a relayed stream that carries **no SSRC at all** — a T.38 fax over UDPTL.

@@ -22,7 +22,7 @@ use siphon_rtp_datapath::{signalled_peer_moved, Datapath, EndpointId};
 
 use crate::reply_latch::{ReplyLatch, SymmetricLatch};
 
-use super::{Direction, DtlsBridge, DtlsCallPlan, SecureDestination};
+use super::{DtlsBridge, DtlsCallPlan, SecureDestination};
 
 /// One registration's latch on a both-DTLS leg, and the address that registration signalled.
 pub(super) struct IngressLatch {
@@ -118,13 +118,22 @@ impl IngressLatch {
             .unwrap_or_default()
     }
 
-    /// Take back the state of the actor that held the leg, when it learned a stream.
+    /// Take back the state of the actor that held the leg, when it learned a stream: the latch, the
+    /// source it adopted, and the reply, which follows that source (a rebind learned during the hold
+    /// included) unless a later registration retired this latch.
     pub(super) fn resume(&self, latch: SymmetricLatch) {
-        if latch.ssrc().is_none() {
+        let (Some(source), Some(_)) = (latch.source(), latch.ssrc()) else {
             return;
-        }
-        if let Ok(mut state) = self.state.lock() {
-            state.latch = latch;
+        };
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        state.latch = latch;
+        if state.adopted != Some(source) && !state.retired {
+            state.adopted = Some(source);
+            if let Some(destination) = self.destination.get() {
+                destination.send_replace(Some(source));
+            }
         }
     }
 
@@ -245,9 +254,9 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
 
     /// Re-decide the reply latch of a leg kept across a renegotiation ([`DtlsBridge::renegotiate`]),
     /// from the latch the previous registration carried, and put the reply back where that latch
-    /// steered it: re-pointing the leg reset the destination to the signalled address. A relaying
-    /// flow only; a flow bridged to a second association is decided by `both.rs`, and a held flow
-    /// keeps the latch it will resume.
+    /// steered it: re-pointing the leg reset the destination to the signalled address. A flow
+    /// bridged to a second association is decided by `both.rs`; a held flow gets its latch here too,
+    /// which the release resumes the actor's stream into.
     pub(super) fn relatch(&self, plan: &DtlsCallPlan) {
         let Some(destination) = self
             .destinations
@@ -259,8 +268,9 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         let Some(mut flow) = self.flows.get_mut(&plan.secure_endpoint) else {
             return;
         };
-        let relaying = matches!(flow.direction, Direction::Decrypt { .. });
-        if flow.bridges_dtls() || !(relaying || flow.latch.is_some()) {
+        // A held leg has no latch while ICE manages it, and gets one here when the renegotiation
+        // drops ICE: the release then resumes into it what the actor learned.
+        if flow.bridges_dtls() {
             return;
         }
         let (latch, kept) = latch_for(plan, flow.latch.as_deref());
