@@ -110,8 +110,9 @@ impl IngressLatch {
     }
 
     /// The leg's association was replaced by a new handshake: drop what was carried from the one
-    /// before, the bar on a superseded transport and the stream the replaced latch learned. The reply
-    /// stays where it was until the new association's stream latches.
+    /// before, the bar on a superseded transport, the stream the replaced latch learned and the
+    /// source it adopted. The new association starts at the signalled address, where its handshake
+    /// is answered, until its own stream latches.
     ///
     /// Both hold only while the association, and so its keys, is kept: the bar keeps out the old
     /// transport's stragglers, which can still authenticate, and the stream keeps out a second one.
@@ -121,7 +122,10 @@ impl IngressLatch {
     /// out of its own old port for good, and the stream out of a restarted SSRC.
     pub(super) fn forget_association(&self) {
         match self.state.lock() {
-            Ok(mut state) => state.latch = SymmetricLatch::default(),
+            Ok(mut state) => {
+                state.latch = SymmetricLatch::default();
+                state.adopted = None;
+            }
             Err(_) => tracing::error!(
                 "DTLS bridge latch mutex poisoned; it refuses every datagram until re-registered"
             ),
@@ -168,8 +172,9 @@ impl IngressLatch {
 /// source latches, so a repeated answer cannot lift it (docs/security-and-nat.md §4 layer 3,
 /// "superseded"). Where the reply is kept, so is the stream the replaced latch learned (its source
 /// and SSRC): a fresh latch that kept only the address would adopt whoever sends first after the
-/// registration (RFC 3550 §8). Bar and stream hold only while the association is kept: the caller
-/// drops both ([`IngressLatch::forget_association`]) when the leg starts a new one.
+/// registration (RFC 3550 §8). Bar, stream and kept reply hold only while the association is kept:
+/// when the leg starts a new one the caller drops them ([`IngressLatch::forget_association`]) and
+/// does not apply the returned reply, so the new handshake is answered at the signalled address.
 pub(super) fn latch_for(
     plan: &DtlsCallPlan,
     previous: Option<&IngressLatch>,

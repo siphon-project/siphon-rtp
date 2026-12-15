@@ -876,7 +876,13 @@ is wrong, and encryption defeats A2 eavesdrop.
 > authenticates under the new keys comes from the party that just handshook, from whichever
 > transport it sends on (RFC 5764 §4.2, RFC 3711 §3.3). As everywhere on Layer 3, an SSRC change on
 > the latched source keeps the first SSRC as the rebind key, so a later rebind carrying only the
-> newer SSRC is refused until the next registration's fresh latch. A latch belongs to one registration: it publishes its moves
+> newer SSRC is refused until the next registration's fresh latch. A registration that starts a
+> new association also drops the adopted source: the new handshake is answered at the signalled
+> address, never where the replaced association's media was latched. **Known gap:** without ICE
+> the bridge answers a DTLS handshake only at that address and does not follow the source of a
+> DTLS record, which authenticates nothing, so a NATed party whose handshake comes from elsewhere
+> (its first one, or a re-key from a rebound port) never keys; ICE is what carries a NATed WebRTC
+> party. A latch belongs to one registration: it publishes its moves
 > into the destination it was bound to under its own lock, and the next registration retires it
 > under that lock before re-pointing the leg, so a handler still holding the replaced flow cannot
 > steer the destination the new registration set (a kept association reuses the same watch). An

@@ -49,6 +49,27 @@ async fn peer_handshake(
     fingerprint: &Fingerprint,
     role: DtlsRole,
 ) -> SecureLeg {
+    try_peer_handshake(
+        socket,
+        engine,
+        cert,
+        fingerprint,
+        role,
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("keyed")
+}
+
+/// [`peer_handshake`], giving up after `bound`: `None` when the peer never keyed.
+async fn try_peer_handshake(
+    socket: Arc<UdpSocket>,
+    engine: SocketAddr,
+    cert: &DtlsCertificate,
+    fingerprint: &Fingerprint,
+    role: DtlsRole,
+    bound: Duration,
+) -> Option<SecureLeg> {
     let mut session = DtlsSession::new(cert, role, fingerprint.clone(), Duration::from_millis(200))
         .expect("session");
     session.start(Instant::now()).expect("flight");
@@ -56,7 +77,7 @@ async fn peer_handshake(
         socket.send_to(&record, engine).await.expect("send");
     }
     let mut buffer = [0u8; 2048];
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + bound;
     while Instant::now() < deadline && !session.is_keyed() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let wait = session.poll_timeout().map_or(remaining, |at| {
@@ -77,10 +98,7 @@ async fn peer_handshake(
             socket.send_to(&record, engine).await.expect("send");
         }
     }
-    session
-        .keying()
-        .map(|keying| keying.to_secure_leg())
-        .expect("keyed")
+    session.keying().map(|keying| keying.to_secure_leg())
 }
 
 /// One WebRTC party: its socket, its own certificate, and the engine endpoint facing it.
@@ -1299,4 +1317,68 @@ async fn a_repeated_answer_keeps_the_latched_stream_against_a_second_source_that
     re_register(&call);
     // A second stream under a new SSRC sends before either party does: still the latched streams'.
     a_second_source_is_dropped_on_both_legs(&call, &mut alice_leg, &mut bob_leg, 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_party_re_keying_at_its_advertised_transport_after_a_media_rebind_completes_its_handshake(
+) {
+    let call = Call::symmetric(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    latch_both(&call, &mut alice_leg, &mut bob_leg, 1).await;
+    // Alice's media rebinds to another port, and the reply follows it there.
+    let rebound = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 5), 0))
+        .await
+        .expect("bind");
+    alice_is_heard_from(&call, &rebound, &mut alice_leg, &mut bob_leg, 2).await;
+    // Alice re-keys (a new certificate, RFC 8842 §3.1) at her unchanged advertised transport. The
+    // new association's handshake goes to the signalled address, not to where the replaced
+    // association's media was latched.
+    let mut call = call;
+    call.alice.cert = DtlsCertificate::generate().expect("cert");
+    re_register(&call);
+    assert_eq!(call.bridge.latched_source(call.alice.endpoint.id), None);
+    let mut alice_leg = re_key_alice(&call).await;
+    let advertised = call.alice.socket.clone();
+    alice_is_heard_from(&call, &advertised, &mut alice_leg, &mut bob_leg, 3).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_party_re_keying_from_an_unsignalled_port_is_not_answered() {
+    // Known gap, documented (docs/security-and-nat.md, layer 5): without ICE the bridge answers a
+    // DTLS handshake only at the signalled address. It does not follow the source of an
+    // unauthenticated DTLS record; a NATed WebRTC party is carried by ICE.
+    let mut call = Call::symmetric(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    latch_both(&call, &mut alice_leg, &mut bob_leg, 1).await;
+    let rebound = Arc::new(
+        UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 5), 0))
+            .await
+            .expect("bind"),
+    );
+    alice_is_heard_from(&call, &rebound, &mut alice_leg, &mut bob_leg, 2).await;
+    call.alice.cert = DtlsCertificate::generate().expect("cert");
+    re_register(&call);
+    let keyed = try_peer_handshake(
+        rebound.clone(),
+        call.alice.endpoint.local_addr,
+        &call.alice.cert,
+        &call.engine.fingerprint(),
+        DtlsRole::Client,
+        Duration::from_millis(800),
+    )
+    .await;
+    assert!(
+        keyed.is_none(),
+        "the handshake is answered at the signalled address only"
+    );
+    assert_eq!(
+        call.bridge
+            .wait_for_key(call.alice.endpoint.id, Duration::from_millis(100))
+            .await,
+        KeyWait::TimedOut
+    );
 }

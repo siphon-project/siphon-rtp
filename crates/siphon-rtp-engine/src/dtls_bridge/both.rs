@@ -157,18 +157,21 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             .and_then(|flow| flow.latch.clone());
         let (latch, kept_reply) = latch_for(&plan, previous.as_deref());
         let mut leg = self.keep_or_start_association(plan);
-        // The reply stays where the replaced latch steered it, which re-pointing the leg reset to the
-        // signalled address.
-        if let Some(adopted) = kept_reply {
-            leg.destination.send_replace(Some(adopted));
+        if leg.kept {
+            // The reply stays where the replaced latch steered it, which re-pointing the leg reset to
+            // the signalled address.
+            if let Some(adopted) = kept_reply {
+                leg.destination.send_replace(Some(adopted));
+            }
+        } else if let Some(latch) = &latch {
+            // A new association starts at the signalled address (RFC 5763 §5: its handshake goes
+            // where the SDP says, and no record of it has authenticated anything yet). The bar on a
+            // superseded transport, the stream the replaced latch learned and the source it adopted
+            // all hold only under the association they were learned under (RFC 3711 §3.3, RFC 5764
+            // §4.2: a new association's keys authenticate only its party).
+            latch.forget_association();
         }
         if let Some(latch) = &latch {
-            // A bar on a superseded transport, and the stream the replaced latch learned, hold only
-            // under the association they were learned under (RFC 3711 §3.3, RFC 5764 §4.2: a new
-            // association's keys authenticate only its party).
-            if !leg.kept {
-                latch.forget_association();
-            }
             latch.bind(leg.destination.clone());
         }
         leg.latch = latch;
