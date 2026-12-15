@@ -867,11 +867,12 @@ is wrong, and encryption defeats A2 eavesdrop.
 > followed (RFC 3550 §8, RFC 4961), and a second transport sending a stream under a new SSRC is
 > dropped (`Refusal::NewSource`) even though it authenticates. Each registration builds a fresh
 > latch, keeping the reply on the adopted source while the gate still admits it and the party was
-> not moved; a re-answer that moves the party, with its association kept or re-keyed, refuses the
+> not moved, and with it the stream that source was learned from (its SSRC), so a second stream that
+> sends first after a repeated answer is refused as before rather than adopted; a re-answer that moves the party, with its association kept or re-keyed, refuses the
 > superseded transport until the new one latches, and a repeated registration before then carries
-> the bar on (Layer 3, "superseded"). The bar holds only while the party's association is kept,
-> since only then can the old stream still authenticate: a registration that starts a new
-> association (a new fingerprint, role or `a=tls-id`) drops it, because a datagram that
+> the bar on (Layer 3, "superseded"). The bar and the learned stream hold only while the party's
+> association is kept, since only then can the old stream still authenticate: a registration that
+> starts a new association (a new fingerprint, role or `a=tls-id`) drops both, because a datagram that
 > authenticates under the new keys comes from the party that just handshook, from whichever
 > transport it sends on (RFC 5764 §4.2, RFC 3711 §3.3). As everywhere on Layer 3, an SSRC change on
 > the latched source keeps the first SSRC as the rebind key, so a later rebind carrying only the

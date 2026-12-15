@@ -1287,3 +1287,16 @@ async fn a_re_key_after_a_move_lifts_the_bar_on_the_old_transport() {
     let mut alice_leg = re_key_alice(&call).await;
     alice_is_heard_from(&call, &old, &mut alice_leg, &mut bob_leg, 3).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeated_answer_keeps_the_latched_stream_against_a_second_source_that_sends_first() {
+    let call = Call::symmetric(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    latch_both(&call, &mut alice_leg, &mut bob_leg, 1).await;
+    // The same answer again: both associations and both addresses are kept (RFC 8842 §5.5).
+    re_register(&call);
+    // A second stream under a new SSRC sends before either party does: still the latched streams'.
+    a_second_source_is_dropped_on_both_legs(&call, &mut alice_leg, &mut bob_leg, 2).await;
+}

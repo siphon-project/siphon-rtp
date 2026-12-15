@@ -43,12 +43,14 @@ struct LatchState {
 }
 
 /// What a registration takes over from the latch of the one it replaces.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 struct Handover {
     signalled: SocketAddr,
     adopted: Option<SocketAddr>,
     /// The transport a move barred, while nothing has latched since.
     superseded: Option<SocketAddr>,
+    /// The stream the latch learned (its source and SSRC, RFC 3550 §8), once it learned one.
+    stream: Option<SymmetricLatch>,
 }
 
 /// What the latch made of one authenticated datagram.
@@ -107,20 +109,19 @@ impl IngressLatch {
         }
     }
 
-    /// The leg's association was replaced by a new handshake: drop a bar carried from the one before.
+    /// The leg's association was replaced by a new handshake: drop what was carried from the one
+    /// before, the bar on a superseded transport and the stream the replaced latch learned. The reply
+    /// stays where it was until the new association's stream latches.
     ///
-    /// The bar keeps the old transport's stragglers out only while they can still authenticate, which
-    /// is while the association, and so its keys, is kept. A new association has new keys (RFC 5764
-    /// §4.2), so the old stream no longer authenticates (RFC 3711 §3.3), and a datagram that does
-    /// comes from the party that just handshook, from whatever transport it sends on. Kept, the bar
-    /// would shut that party out of its own old port for good.
-    pub(super) fn lift_bar(&self) {
+    /// Both hold only while the association, and so its keys, is kept: the bar keeps out the old
+    /// transport's stragglers, which can still authenticate, and the stream keeps out a second one.
+    /// A new association has new keys (RFC 5764 §4.2), so the old stream no longer authenticates
+    /// (RFC 3711 §3.3), and a datagram that does comes from the party that just handshook, from
+    /// whatever transport and under whatever SSRC it now sends. Kept, the bar would shut that party
+    /// out of its own old port for good, and the stream out of a restarted SSRC.
+    pub(super) fn forget_association(&self) {
         match self.state.lock() {
-            Ok(mut state) => {
-                if state.latch.superseded().is_some() {
-                    state.latch = SymmetricLatch::default();
-                }
-            }
+            Ok(mut state) => state.latch = SymmetricLatch::default(),
             Err(_) => tracing::error!(
                 "DTLS bridge latch mutex poisoned; it refuses every datagram until re-registered"
             ),
@@ -139,12 +140,14 @@ impl IngressLatch {
             signalled: self.signalled,
             adopted: None,
             superseded: None,
+            stream: None,
         };
         match self.state.lock() {
             Ok(mut state) => {
                 state.retired = true;
                 handover.adopted = state.adopted;
                 handover.superseded = state.latch.superseded();
+                handover.stream = state.latch.ssrc().map(|_| state.latch.clone());
             }
             Err(_) => tracing::error!(
                 "DTLS bridge latch mutex poisoned; the replacing registration starts afresh"
@@ -162,9 +165,11 @@ impl IngressLatch {
 /// not moved. A re-answer that moves the peer drops it, and the fresh latch refuses exactly that
 /// transport until it latches again: the replaced socket can keep sending its old stream, which the
 /// gate would let take the empty latch. The bar is carried across further registrations until a
-/// source latches, so a repeated answer cannot lift it, and holds only while the association is
-/// kept: the caller lifts it ([`IngressLatch::lift_bar`]) when the leg starts a new one
-/// (docs/security-and-nat.md §4 layer 3, "superseded").
+/// source latches, so a repeated answer cannot lift it (docs/security-and-nat.md §4 layer 3,
+/// "superseded"). Where the reply is kept, so is the stream the replaced latch learned (its source
+/// and SSRC): a fresh latch that kept only the address would adopt whoever sends first after the
+/// registration (RFC 3550 §8). Bar and stream hold only while the association is kept: the caller
+/// drops both ([`IngressLatch::forget_association`]) when the leg starts a new one.
 pub(super) fn latch_for(
     plan: &DtlsCallPlan,
     previous: Option<&IngressLatch>,
@@ -194,9 +199,10 @@ pub(super) fn latch_for(
         }) => (bar(superseded), None),
         Some(Handover {
             adopted: Some(adopted),
+            stream,
             ..
         }) if plan.secure_source.accepts(adopted.ip()) => {
-            (SymmetricLatch::default(), Some(adopted))
+            (stream.unwrap_or_default(), Some(adopted))
         }
         _ => (SymmetricLatch::default(), None),
     };
@@ -367,11 +373,38 @@ mod tests {
         let (rekeyed, _) = latch_for(&moved, Some(&kept));
         let rekeyed = rekeyed.expect("latch");
         assert_eq!(kept.admit(old, Some(7)), Admission::Refused, "kept: barred");
-        rekeyed.lift_bar();
+        rekeyed.forget_association();
         assert_eq!(
             rekeyed.admit(old, Some(9)),
             Admission::Moved(old),
             "a new association's stream is heard from the old transport"
+        );
+    }
+
+    #[test]
+    fn a_kept_reply_keeps_the_stream_it_was_learned_from() {
+        let signalled = "192.0.2.1:4000";
+        let behind_nat = address("198.51.100.7:31000");
+        let stranger = address("198.51.100.8:31000");
+        let (first, _) = latch_for(&plan(SourceFilter::Any, false, signalled), None);
+        let first = first.expect("latch");
+        assert_eq!(
+            first.admit(behind_nat, Some(7)),
+            Admission::Moved(behind_nat)
+        );
+        let (again, kept) = latch_for(&plan(SourceFilter::Any, false, signalled), Some(&first));
+        let again = again.expect("latch");
+        assert_eq!(kept, Some(behind_nat));
+        assert_eq!(
+            again.admit(stranger, Some(9)),
+            Admission::Refused,
+            "a repeated registration does not hand the latched leg to whoever sends first"
+        );
+        let rebound = address("198.51.100.7:31002");
+        assert_eq!(
+            again.admit(rebound, Some(7)),
+            Admission::Moved(rebound),
+            "its own stream still rebinds"
         );
     }
 
