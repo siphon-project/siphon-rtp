@@ -360,6 +360,24 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
         // source latches, as `SymmetricLatch` lifts it, and lifted early only by the party moving
         // back to the barred address itself or by a new key (RFC 3550 §8; docs/security-and-nat.md
         // §4 layer 3, "superseded").
+        // The stream a latch learned, carried into the fresh latch of a registration that neither moves
+        // the peer, nor takes its source out of the gate, nor changes the key it authenticates under:
+        // a fresh empty latch would adopt whoever sends first after a repeated answer, a stranger
+        // included (RFC 3550 §8; docs/security-and-nat.md §4 layer 3). A new key opens nothing the
+        // old transport sent, so what authenticates is the party, and it latches afresh.
+        let mut learned = std::collections::HashMap::new();
+        for (endpoint, ingress_leg, _, _) in &resolved {
+            if stale.contains(endpoint) || superseded.contains_key(endpoint) {
+                continue;
+            }
+            let previous = self.flows.get(endpoint).and_then(|previous| {
+                let latch = previous.latch.as_ref()?.lock().ok()?.clone();
+                latch.ssrc().is_some().then_some(latch)
+            });
+            if let Some(latch) = previous.filter(|_| key_kept(*endpoint, ingress_leg)) {
+                learned.insert(*endpoint, latch);
+            }
+        }
         for (endpoint, ingress_leg, _, _) in &resolved {
             if superseded.contains_key(endpoint) {
                 continue;
@@ -431,11 +449,10 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                     latch: flow.latch.then(|| {
                         Arc::new(Mutex::new(match carried {
                             Some(carried) => carried.taps.latch.clone(),
-                            None => superseded
-                                .get(&endpoint)
-                                .map_or_else(SymmetricLatch::default, |old| {
-                                    SymmetricLatch::superseding(*old)
-                                }),
+                            None => superseded.get(&endpoint).map_or_else(
+                                || learned.get(&endpoint).cloned().unwrap_or_default(),
+                                |old| SymmetricLatch::superseding(*old),
+                            ),
                         }))
                     }),
                     out_endpoint: flow.out_endpoint,
@@ -1916,6 +1933,80 @@ mod tests {
                 bridge.latched_source(plain.id),
                 expected,
                 "rekeyed: {rekeyed}: the old port's stream"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repeated_registration_keeps_the_learned_stream_while_the_key_holds() {
+        // The same peer answers again. A stranger that sends first afterwards must meet the latch the
+        // peer taught, not an empty one that adopts it; under a new key the party itself latches afresh.
+        for rekeyed in [false, true] {
+            let datapath = UdpLoopbackDatapath::new();
+            let plain = datapath.alloc_endpoint().await.expect("alloc plain");
+            let secure = datapath.alloc_endpoint().await.expect("alloc secure");
+            let (_peer, addr_peer) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+            let (_other, addr_other) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+            let (_phone_b, addr_b) = phone(Ipv4Addr::new(127, 0, 0, 3)).await;
+            let bridge = SrtpBridge::new(datapath.clone());
+            let toward_peer = key(0xAA);
+            let peer_first = key(0xBB);
+            let peer_second = if rekeyed { key(0xCC) } else { key(0xBB) };
+            let register = |peer_key: &SrtpKeyMaterial| {
+                bridge.register(BridgeCallPlan {
+                    near_leg: Some(SecureLeg::new(&toward_peer, peer_key)),
+                    far_leg: Some(SecureLeg::new(&key(0xDD), &key(0xEE))),
+                    flows: vec![
+                        BridgeFlowPlan {
+                            endpoint: plain.id,
+                            ingress_leg: Some(BridgeLeg::Near),
+                            egress_leg: Some(BridgeLeg::Far),
+                            accepted_source: SourceFilter::Exact(addr_peer.ip()),
+                            latch: true,
+                            out_endpoint: secure.id,
+                            out_dst: addr_b,
+                        },
+                        BridgeFlowPlan {
+                            endpoint: secure.id,
+                            ingress_leg: Some(BridgeLeg::Far),
+                            egress_leg: Some(BridgeLeg::Near),
+                            accepted_source: SourceFilter::Exact(addr_b.ip()),
+                            latch: true,
+                            out_endpoint: plain.id,
+                            out_dst: addr_peer,
+                        },
+                    ],
+                });
+            };
+            let mut sender_first = SecureLeg::new(&peer_first, &toward_peer);
+            let mut sender_second = SecureLeg::new(&peer_second, &toward_peer);
+            let sealed = |leg: &mut SecureLeg, source: SocketAddr, sequence: u16, ssrc: u32| {
+                let mut out = Vec::new();
+                leg.protect(&rtp(sequence, ssrc), &mut out).expect("seal");
+                RxPacket {
+                    endpoint: plain.id,
+                    source,
+                    arrival: 0,
+                    data: bytes::Bytes::from(out),
+                }
+            };
+            register(&peer_first);
+            bridge
+                .handle(sealed(&mut sender_first, addr_peer, 1, 0x01D0_0001))
+                .await;
+            assert_eq!(bridge.latched_source(plain.id), Some(addr_peer));
+
+            register(&peer_second);
+            // A second stream under a new SSRC from another port of the address, sealed under the
+            // key the bridge opens with now.
+            bridge
+                .handle(sealed(&mut sender_second, addr_other, 1, 0x0D0D_0002))
+                .await;
+            let expected = if rekeyed { addr_other } else { addr_peer };
+            assert_eq!(
+                bridge.latched_source(plain.id),
+                Some(expected),
+                "rekeyed: {rekeyed}"
             );
         }
     }

@@ -346,7 +346,10 @@ Latch state machine, per direction:
   key changes. The bar holds only while the key the leg opens under does: under a new key (a new
   `a=crypto` master key, or a replaced DTLS association) nothing the old transport sent authenticates
   (RFC 3711 §3.3), so a packet that does is the party itself, from whatever address, and is latched.
-  The SRTP bridge tells a key change by `SecureLeg::inbound_key_identity`, recorded per flow. The
+  The SRTP bridge tells a key change by `SecureLeg::inbound_key_identity`, recorded per flow. A
+  registration that neither moves the peer nor changes its key also carries the stream the previous
+  latch learned (source and SSRC) into the fresh one, so a repeated answer does not leave an empty
+  latch that adopts whoever sends first; a new key drops it. The
   XDP backend stores the bar in the flow's own latch fields, as a third `latch_valid` state
   (`latch_state::SUPERSEDED`): the loader writes it when a rule toward the endpoint moves its
   signalled destination and carries it across the endpoint's own rewrite, and the classifier refuses

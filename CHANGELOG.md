@@ -87,6 +87,10 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   new stream out by SSRC. The bar now carries until a source latches or the party moves back to the
   barred address, and is dropped when the re-answer changes the peer's SRTP key, which the old
   transport's stragglers cannot authenticate under.
+- **A repeated answer no longer empties the SRTP bridge's latch.** A registration that kept the peer
+  and its key installed a fresh latch that had forgotten the learned stream, so a stranger that sent
+  first afterwards was adopted as the reply destination. The learned source and SSRC now carry into
+  the new latch, and are dropped when the peer's SRTP key changes.
 
 ## [1.5.0] — 2026-12-14
 
