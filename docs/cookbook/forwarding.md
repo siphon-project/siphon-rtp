@@ -584,7 +584,8 @@ talk, and an RTCP keepalive is optional. Liveness is any accepted RTP or RTCP da
 endpoint. When a seat has been quiet past `--media-timeout-secs`, the sweep sends `forward_seat_inactive`
 (`conference_id`, `from_tag`) to the client that seated it, once. The seat stays seated. It is
 reported again only after it has been heard from in between. What to do about it is the controller's
-call: `forward_leave` frees it.
+call: `forward_leave` frees it. A connection that claims the `controller_id` that seated a seat again is
+reported the seats still quiet again, once (`node_info` lists `forward_seat_inactive_reattach`).
 
 A controller that restarts has lost track of the seats it left in the engine. `forward_list` answers the
 rooms and seats its `controller_id` seated, answered or still pending, each with `idle_secs`, so it can

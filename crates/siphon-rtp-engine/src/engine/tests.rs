@@ -84,6 +84,7 @@ mod forward_offer_webrtc;
 mod forward_preserve;
 mod forward_preserve_video;
 mod forward_room;
+mod forward_seat_inactive_reattach;
 mod forward_seat_owner;
 mod forward_stream_identity;
 mod forward_video;

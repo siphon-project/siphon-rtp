@@ -41,6 +41,12 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `forward_list`. The proto crate gains `Command::ForwardList`, `CmdResult::ForwardList`,
   `ForwardListRoom` and `ForwardListSeat`, all additive.
 
+- **A quiet seat is reported again when its controller re-attaches.** A connection that claims a
+  `controller_id` that already owns forwarding seats clears the seats' reported mark, so the seats
+  still quiet get `forward_seat_inactive` on the next scan, once, on the new connection. Before, a
+  seat reported to the previous connection stayed silent until it was heard from. `node_info.features`
+  lists `forward_seat_inactive_reattach`.
+
 ### Changed
 
 - **The bar on a superseded port now runs out after 2 s.** Since 1.5.0 a peer that a re-answer moved

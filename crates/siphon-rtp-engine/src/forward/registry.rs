@@ -313,6 +313,21 @@ impl ForwardRegistry {
         })
     }
 
+    /// Forget which seats of `owner` were already reported quiet, so the next scan reports the ones
+    /// still quiet again. A connection that claims the controller identity again has not seen the
+    /// reports the previous connection got. Returns how many seats were re-armed.
+    pub fn rearm_inactive_reports(&self, owner: u64) -> usize {
+        let mut rearmed = 0;
+        for mut room in self.rooms.iter_mut() {
+            for member in &mut room.members {
+                if member.owner == Some(owner) && member.reported_quiet_since.take().is_some() {
+                    rearmed += 1;
+                }
+            }
+        }
+        rearmed
+    }
+
     /// The seated members `owner` seated, per room: each tag with its whole ticks since it last
     /// received anything. The quantity [`Self::scan_inactive`] measures (`last_activity` over the
     /// seat's endpoints, floor and video included, from the tick it joined), so a listing and a

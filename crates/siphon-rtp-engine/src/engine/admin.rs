@@ -211,6 +211,10 @@ fn build_features() -> Vec<String> {
         // `forward_list`: the calling controller identity's own forwarding seats (answered and
         // pending) with their idle time, so a restarted controller can find and free its leftovers.
         "forward_list".to_string(),
+        // A seat already reported by `forward_seat_inactive` is reported again, once, to a connection
+        // that claims the `controller_id` that seated it. A controller that does not reconcile by
+        // listing gates on this entry.
+        "forward_seat_inactive_reattach".to_string(),
         // `forward_offer` / `forward_answer`: the room dials a member out (a group call's fan-out),
         // on the same terms `conference_offer` / `conference_answer` dial out of a mixing room.
         "forward_dialout".to_string(),

@@ -167,6 +167,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let (generation, events) = self.register_client_generation(client);
         let superseded = row.attached.replace((generation, trigger));
         drop(row);
+        // The connection claiming an identity that already owns seats has not seen what the one
+        // before it was told: a seat that was reported quiet is reported again, once, to this one.
+        let rearmed = self.conference.forward().rearm_inactive_reports(client.0);
+        if rearmed > 0 {
+            tracing::debug!(
+                target: "siphon_rtp::control",
+                controller_id,
+                client = client.0,
+                rearmed,
+                "forwarding seats reported quiet before the re-attach will be reported again"
+            );
+        }
         self.controller_ids.insert(client, key);
 
         if let Some((_, superseded)) = superseded {
