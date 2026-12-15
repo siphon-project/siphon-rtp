@@ -201,6 +201,7 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
         redirect_queue: 0,
         rtcp_to_userspace: 0,
         reserved: [0; 3],
+        superseded_until_ns: 0,
     };
     loader
         .set_flow(key, flow)

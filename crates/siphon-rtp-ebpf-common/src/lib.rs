@@ -58,7 +58,8 @@ pub mod latch_state {
     pub const LATCHED: u8 = 1;
     /// Nothing latched, and the `latched_*` transport may not be learned: the source a renegotiation
     /// moved the peer away from, whose socket can keep sending after the move
-    /// (docs/security-and-nat.md §4 layer 3). Lifted by the first source the flow learns.
+    /// (docs/security-and-nat.md §4 layer 3). Lifted by the first source the flow learns, or once
+    /// the kernel clock reaches [`FlowAction::superseded_until_ns`](crate::FlowAction).
     pub const SUPERSEDED: u8 = 2;
 }
 
@@ -124,6 +125,12 @@ pub struct FlowAction {
     pub rtcp_to_userspace: u8,
     /// Explicit tail padding so the layout is fully initialised, always zero.
     pub reserved: [u8; 3],
+    /// When `latch_valid == latch_state::SUPERSEDED`: the kernel clock reading (`CLOCK_MONOTONIC`
+    /// nanoseconds, what `bpf_ktime_get_ns` returns and the loader's `clock_gettime` reads) from
+    /// which the bar no longer stands and the barred transport may be learned like any source
+    /// (docs/security-and-nat.md §4 layer 3). Zero otherwise. Appended, so every earlier offset is
+    /// unchanged; it makes the value 8-aligned.
+    pub superseded_until_ns: u64,
 }
 
 // --- TURN channel-relay fast path (docs/security-and-nat.md §11, M-T8) -----------------------
@@ -328,8 +335,8 @@ mod tests {
 
     #[test]
     fn flow_action_abi_is_stable() {
-        assert_eq!(size_of::<FlowAction>(), 40);
-        assert_eq!(align_of::<FlowAction>(), 4);
+        assert_eq!(size_of::<FlowAction>(), 48);
+        assert_eq!(align_of::<FlowAction>(), 8);
         assert_eq!(offset_of!(FlowAction, kind), 0);
         assert_eq!(offset_of!(FlowAction, source_ipv4), 4);
         assert_eq!(offset_of!(FlowAction, out_ipv4), 8);
@@ -342,6 +349,7 @@ mod tests {
         assert_eq!(offset_of!(FlowAction, redirect_queue), 32);
         assert_eq!(offset_of!(FlowAction, rtcp_to_userspace), 36);
         assert_eq!(offset_of!(FlowAction, reserved), 37);
+        assert_eq!(offset_of!(FlowAction, superseded_until_ns), 40);
     }
 
     #[test]

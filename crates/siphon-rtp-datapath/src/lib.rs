@@ -570,6 +570,18 @@ pub struct IceDatapathEvent {
     pub datagram: Bytes,
 }
 
+/// How long a superseded transport stays barred, in microseconds: on the datapath's microsecond
+/// clock ([`Datapath::now_micros`], the clock every [`RxPacket::arrival`] is stamped on), and on the
+/// XDP backend's kernel clock (`CLOCK_MONOTONIC`, what `bpf_ktime_get_ns` reads) in nanoseconds.
+///
+/// docs/security-and-nat.md §4 layer 3, "superseded": the bar is there for the stragglers a replaced
+/// socket keeps sending after a renegotiation moved its peer, and those are short-lived, an
+/// in-flight burst or a jitter buffer draining. A party that stays on its old port after re-offering
+/// a new one is still the party and must still be heard, so the bar lifts after this window even when
+/// nothing has latched; from then on the old transport latches like any source. Every bar uses it:
+/// the userspace reply latches, the loopback backend's `Forward` path and the XDP classifier.
+pub const SUPERSEDED_BAR_MICROS: u64 = 2_000_000;
+
 /// A media datapath: allocates endpoints, installs per-endpoint flows, moves packets, reports stats.
 ///
 /// Methods that touch sockets are `async`; the flow-table and stats operations are synchronous

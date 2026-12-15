@@ -849,6 +849,7 @@ fn to_kernel_action(
         redirect_queue,
         rtcp_to_userspace: 0,
         reserved: [0; 3],
+        superseded_until_ns: 0,
     };
     match action {
         DpFlowAction::Drop => kernel,
@@ -1864,6 +1865,7 @@ mod tests {
             redirect_queue: 0,
             rtcp_to_userspace: 0,
             reserved: [0; 3],
+            superseded_until_ns: 0,
         }
     }
 

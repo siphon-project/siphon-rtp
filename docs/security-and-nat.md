@@ -350,23 +350,32 @@ Latch state machine, per direction:
   registration that neither moves the peer nor changes its key also carries the stream the previous
   latch learned (source and SSRC) into the fresh one, so a repeated answer does not leave an empty
   latch that adopts whoever sends first; a new key drops it.
-  In userspace the bar is also time-bounded: `SymmetricLatch` lifts it once
-  `SUPERSEDED_BAR_MICROS` (2 s) have passed since it was set, on the datapath's microsecond clock
-  (`Datapath::now_micros`, the clock each `RxPacket::arrival` is stamped on, so the check reads no
-  clock of its own), even when nothing has latched. After that the old transport latches like any
-  source. The bar exists for stragglers, and those are short-lived (an in-flight burst, a jitter
-  buffer draining), while a party that re-offers a new port and goes on sending from its old one is
-  still the party: barred for good it would be mute for the rest of the call, and so would a party
-  whose signalled destination changed under a latched source that stays where it was. A bar keeps
-  the deadline it was set with wherever it is carried, by a repeated registration, a hold, a seat,
-  a `conference_leave` and a later seat, or a further move
-  (`SymmetricLatch::after_move`), so moving a call between pipelines never extends the window. The
-  datapath's own bar on the `Forward` path (`Inner::superseded`, `latch_state::SUPERSEDED`) is not
-  timed: it still lifts only on the next latch, move or endpoint removal. The
-  XDP backend stores the bar in the flow's own latch fields, as a third `latch_valid` state
-  (`latch_state::SUPERSEDED`): the loader writes it when a rule toward the endpoint moves its
-  signalled destination and carries it across the endpoint's own rewrite, and the classifier refuses
-  that transport and learns any other (`stored_latch_decision`, shared with the host tests).
+  Every bar is also time-bounded, with one window, `SUPERSEDED_BAR_MICROS` (2 s, in
+  `siphon-rtp-datapath`): it lifts once that has passed since it was set, even when nothing has
+  latched, and the old transport then latches like any source. The bar exists for stragglers, and
+  those are short-lived (an in-flight burst, a jitter buffer draining), while a party that re-offers
+  a new port and goes on sending from its old one is still the party: barred for good it would be
+  mute for the rest of the call, and so would a party whose signalled destination changed under a
+  latched source that stays where it was. Each path reads the clock its packets are stamped on, so
+  the deadline and the arrival are always in one unit:
+  - `SymmetricLatch` (the bridges and every userspace pipeline) compares against the datapath's
+    microsecond clock as each `RxPacket::arrival` carries it, so the check reads no clock of its own.
+    A bar keeps the deadline it was set with wherever it is carried, by a repeated registration, a
+    hold, a release (`IngressLatch::resume` takes a carried bar over unless the bridge's own latch
+    is stricter, `SymmetricLatch::stricter`), a seat, a `conference_leave` and a later seat, or a
+    further move (`SymmetricLatch::after_move`), so moving a call between pipelines never extends
+    the window.
+  - The loopback backend's `Forward` path keeps the deadline beside the barred transport
+    (`Inner::superseded`) on the same microsecond clock, read only when a datagram comes from that
+    transport into an empty latch.
+  - The XDP backend stores the bar in the flow's own latch fields, as a third `latch_valid` state
+    (`latch_state::SUPERSEDED`), with its deadline in `FlowAction::superseded_until_ns`
+    (`CLOCK_MONOTONIC` nanoseconds: the loader's `clock_gettime` and the classifier's
+    `bpf_ktime_get_ns` read the same clock). The loader writes it when a rule toward the endpoint
+    moves its signalled destination and carries it, deadline included, across the endpoint's own
+    rewrite; the classifier reads the clock only for a superseded flow, refuses that transport while
+    the clock is before the deadline (a plain comparison, no arithmetic in the kernel), and learns
+    any other (`stored_latch_decision`, shared with the host tests).
 - **Effect on A1:** even inside the learning window, a hijack must reproduce the victim's live SSRC,
   which the blind attacker does not know.
 

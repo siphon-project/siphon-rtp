@@ -358,3 +358,26 @@ async fn a_bar_carried_into_a_hold_keeps_the_deadline_its_move_set() {
     assert_both_heard(&mut both, "once the bar set by the move ran out").await;
     both.rig.release().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bar_set_while_held_survives_a_release_before_any_new_media() {
+    // Held before any RTP, A re-offers a new port keeping its keys: the actor bars the port A
+    // signalled before. Released before A sends again, the bridge takes that bar over with its
+    // deadline, so a straggler from the old port inside the window cannot take the empty latch
+    // and lock A's new stream out (docs/security-and-nat.md §4 layer 3, "superseded").
+    let mut both = dtls_both("dtls-both-hold-latch-bar-release", Twin::Bridge).await;
+    both.rig.hold().await.expect("held");
+    let moved = Arc::new(intruder(&both).await);
+    move_a(&mut both, &moved).await;
+    assert!(both.rig.engine.is_secure_held(both.rig.call_id));
+    both.rig.release().await;
+    assert_eq!(both.rig.kind(), PipelineKind::DtlsBoth);
+    let straggled = a_sends_a_few(&mut both).await;
+    assert!(
+        straggled.media.is_empty(),
+        "the old port is still barred on the bridge: {straggled:?}"
+    );
+    both.rig.a.socket = moved;
+    both.rig.a.ssrc = 0x0A0A_0A0B;
+    assert_both_heard(&mut both, "from A's new port").await;
+}

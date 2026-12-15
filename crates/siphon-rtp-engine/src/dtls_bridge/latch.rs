@@ -125,14 +125,21 @@ impl IngressLatch {
             .unwrap_or_default()
     }
 
-    /// Take back the state of the actor that held the leg, when it learned a stream: the latch, the
+    /// Take back the state of the actor that held the leg: when it learned a stream, the latch, the
     /// source it adopted, and the reply, which follows that source (a rebind learned during the hold
-    /// included) unless a later registration retired this latch.
+    /// included) unless a later registration retired this latch. When it learned none but carries a
+    /// bar on a transport a move left, the bar, with the deadline it was set with, unless this latch
+    /// is stricter ([`SymmetricLatch::stricter`]): the bridge's latch is never made emptier.
     pub(super) fn resume(&self, latch: SymmetricLatch) {
-        let (Some(source), Some(_)) = (latch.source(), latch.ssrc()) else {
+        let learned = latch.ssrc().and(latch.source());
+        if learned.is_none() && latch.superseded().is_none() {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
             return;
         };
-        let Ok(mut state) = self.state.lock() else {
+        let Some(source) = learned else {
+            state.latch = std::mem::take(&mut state.latch).stricter(latch);
             return;
         };
         state.latch = latch;

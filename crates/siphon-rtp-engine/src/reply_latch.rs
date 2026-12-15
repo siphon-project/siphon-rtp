@@ -9,15 +9,9 @@ use std::net::SocketAddr;
 
 use siphon_rtp_datapath::{source_latch_verdict, SourceLatch, SourceLatchVerdict};
 
-/// How long a superseded transport stays barred, in microseconds on the datapath's microsecond clock
-/// (`Datapath::now_micros`, the clock every `RxPacket::arrival` is stamped on).
-///
-/// docs/security-and-nat.md §4 layer 3, "superseded": the bar exists for the stragglers a replaced
-/// socket keeps sending after a renegotiation moved its peer, and those are short-lived, a jitter
-/// buffer or an in-flight burst. A party that stays on its old port after re-offering a new one is
-/// still the party, and must still be heard, so the bar lifts after this window even when nothing has
-/// latched; from then on the old transport latches like any source.
-pub(crate) const SUPERSEDED_BAR_MICROS: u64 = 2_000_000;
+/// How long a superseded transport stays barred: the datapath's window, so every bar, in userspace
+/// or on the `Forward` path, runs out alike (docs/security-and-nat.md §4 layer 3, "superseded").
+pub(crate) use siphon_rtp_datapath::SUPERSEDED_BAR_MICROS;
 
 /// The SSRC-consistent symmetric-RTP latch for a `Redirect`-path leg (RFC 3550 §8, RFC 4961). The
 /// reverse egress destination follows a genuine NAT rebind (a new source that keeps the stream's
@@ -125,6 +119,20 @@ impl SymmetricLatch {
     /// The source of the stream this latch adopted, once one has been (RFC 3550 §8).
     pub(crate) fn source(&self) -> Option<SocketAddr> {
         self.latch.map(|latch| latch.source)
+    }
+
+    /// The stricter of this latch and `other`, for two holders of one leg handing it back: a learned
+    /// stream refuses every source that cannot prove it is that stream, so it beats a bar, and this
+    /// one's stream beats `other`'s; between two bars the one that lifts later is kept, with its own
+    /// deadline, which is never re-armed (docs/security-and-nat.md §4 layer 3, "superseded").
+    pub(crate) fn stricter(self, other: Self) -> Self {
+        match (self.latch, other.latch, self.superseded, other.superseded) {
+            (Some(_), _, _, _) => self,
+            (None, Some(_), _, _) => other,
+            (None, None, Some(mine), Some(theirs)) if theirs.lifts_at > mine.lifts_at => other,
+            (None, None, None, Some(_)) => other,
+            _ => self,
+        }
     }
 
     /// The latch a peer that a renegotiation moved from `was` to `now` at `now_micros` starts from,
@@ -340,6 +348,47 @@ mod tests {
                 ReplyLatch::Accept(Some(old))
             );
         }
+    }
+
+    #[test]
+    fn the_stricter_latch_keeps_a_stream_over_a_bar_and_the_later_of_two_bars() {
+        let old = address("127.0.0.2:5000");
+        let other = address("127.0.0.2:5004");
+        let mut learned = SymmetricLatch::default();
+        assert_eq!(
+            learned.admit(other, Some(7), 0),
+            ReplyLatch::Accept(Some(other))
+        );
+        let barred = SymmetricLatch::superseding(old, 1_000);
+        for kept in [
+            learned.clone().stricter(barred.clone()),
+            barred.clone().stricter(learned.clone()),
+        ] {
+            assert_eq!(
+                kept.ssrc(),
+                Some(7),
+                "a learned stream is never replaced by a bar"
+            );
+        }
+        let empty = SymmetricLatch::default();
+        let mut took = empty.clone().stricter(barred.clone());
+        assert_eq!(
+            took.superseded(),
+            Some(old),
+            "a bar is taken over by an empty latch"
+        );
+        assert_eq!(
+            took.admit(old, Some(9), 1_000 + SUPERSEDED_BAR_MICROS - 1),
+            ReplyLatch::Reject,
+            "with its own deadline"
+        );
+        assert_eq!(barred.clone().stricter(empty).superseded(), Some(old));
+        let later = SymmetricLatch::superseding(other, 5_000);
+        assert_eq!(
+            barred.clone().stricter(later.clone()).superseded(),
+            Some(other)
+        );
+        assert_eq!(later.stricter(barred).superseded(), Some(other));
     }
 
     fn address(text: &str) -> SocketAddr {
