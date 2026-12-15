@@ -297,6 +297,27 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         latch
     }
 
+    /// The latch of a leg registered for the media pipeline, which a held leg that is re-keyed (a new
+    /// fingerprint or `a=tls-id`, RFC 8842 §3.1) comes back as: a fresh one bound to `destination`,
+    /// none on a leg ICE manages. A pipeline flow never admits to it, so it stays empty until the
+    /// release resumes what the actor learned into it ([`IngressLatch::resume`]).
+    pub(super) fn latch_for_pipeline(
+        gate_on_ice: bool,
+        signalled: SocketAddr,
+        destination: &SecureDestination,
+    ) -> Option<Arc<IngressLatch>> {
+        if gate_on_ice {
+            return None;
+        }
+        let latch = Arc::new(IngressLatch::new(
+            SymmetricLatch::default(),
+            signalled,
+            None,
+        ));
+        latch.bind(destination.clone());
+        Some(latch)
+    }
+
     /// The latch of a registration that starts a new association on `plan`'s secure endpoint, from
     /// the one it replaces: the reply stays with the stream the replaced latch learned while the gate
     /// accepts it and the peer was not moved (RFC 3550 §8, RFC 4961), and the bar of a move does not

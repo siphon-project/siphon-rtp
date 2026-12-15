@@ -990,7 +990,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 rtcp_out: None,
                 track: Arc::default(),
                 payload_type_map: RetagTable::default(),
-                latch: None,
+                latch: Self::latch_for_pipeline(plan.gate_on_ice, plan.secure_dst, &destination),
             },
         );
         self.sessions.insert(plan.secure_endpoint, session);
@@ -3255,7 +3255,6 @@ mod tests {
 
     /// Give a held leg back, the actor having learned `learned` while it held it.
     fn give_back(keyed: &KeyedBridge, held: hold::DtlsHeld, learned: SymmetricLatch) {
-        assert!(keyed.bridge.take_retained(keyed.secure.id).is_some());
         let leg = Arc::try_unwrap(held.leg)
             .ok()
             .and_then(|leg| leg.into_inner().ok())
@@ -3290,6 +3289,7 @@ mod tests {
             .bridge
             .hold(keyed.secure.id, keyed.plain.id, call_target())
             .expect("held");
+        assert!(keyed.bridge.take_retained(keyed.secure.id).is_some());
         give_back(keyed, held, learned);
     }
 
@@ -3380,6 +3380,7 @@ mod tests {
         let addr_b = keyed.shape.addr_b;
         let mut learned = SymmetricLatch::default();
         learned.admit(addr_b, Some(0x0B0B_0B0B));
+        assert!(keyed.bridge.take_retained(keyed.secure.id).is_some());
         give_back(&keyed, held, learned);
         assert_eq!(keyed.bridge.latched_source(keyed.secure.id), Some(addr_b));
         let stranger = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 3), 0))
@@ -3425,6 +3426,34 @@ mod tests {
             "the reply follows the latch, which adopted the rebound source"
         );
         assert_eq!(keyed.bridge.latched_source(keyed.secure.id), Some(rebound));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_leg_rekeyed_by_a_new_fingerprint_relays_latched_after_the_release() {
+        let mut keyed = keyed_bridge_gated(true).await;
+        let held = keyed
+            .bridge
+            .hold(keyed.secure.id, keyed.plain.id, call_target())
+            .expect("held");
+        // A new fingerprint is a new association (RFC 8842 §3.1): the actor's leg is registered afresh.
+        let rekeyed = DtlsCertificate::generate().expect("cert");
+        let plan = keyed.shape.plan(&keyed.engine_cert, &rekeyed, None);
+        assert!(!keyed.bridge.renegotiate(&plan));
+        keyed.bridge.register_for_pipeline(plan, call_target());
+        assert!(
+            keyed.bridge.has_latch(keyed.secure.id),
+            "a held leg without ICE carries a latch for the release to resume into"
+        );
+        give_back(&keyed, held, SymmetricLatch::default());
+        let origin = keyed.peer_b.clone();
+        assert!(peer_sends(&mut keyed, &origin, 40, 0x0B0B_0B0B).await);
+        let stranger = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 3), 0))
+            .await
+            .expect("bind");
+        assert!(
+            !peer_sends(&mut keyed, &stranger, 41, 0x0D0D_0003).await,
+            "a second stream from another port of the peer's address is refused"
+        );
     }
 
     /// Never drop a teardown signal: a driver that has ended is found by looking at the drivers, so
