@@ -75,10 +75,15 @@ impl Attached {
     }
 
     /// Take everything the connection has not read off its queue, oldest first, with the instances
-    /// they were queued as. Exact whatever the connection reads meanwhile: it only ever takes from
-    /// the front, so what is left is the last entries of `instances`.
+    /// they were queued as. The drain is atomic and the connection only ever takes from the front,
+    /// so what is drained is always the last entries pushed: the last `events.len()` entries of
+    /// `instances`, whatever the connection read before or meanwhile. (The queue's receiver is the
+    /// connection's own `flume::Receiver<Event>`, so an instance cannot ride inside the queued
+    /// event; it travels beside it, and the router is the only one pushing either.)
     fn take_unread(&mut self) -> Vec<Queued> {
-        let events: Vec<Event> = self.receiver.try_iter().collect();
+        // One step under the channel's lock: a connection reading at the same time cannot take an
+        // event out from between two that this takes.
+        let events: Vec<Event> = self.receiver.drain().collect();
         let unread_from = self.instances.len().saturating_sub(events.len());
         let mut instances = self.instances.split_off(unread_from);
         self.instances.clear();
@@ -489,6 +494,75 @@ mod tests {
         let (_, shed) = router.deliver(inactive("last"), Some(capacity + 3));
         assert_eq!(dropped_tags(&shed), ["3"], "the oldest unread one");
         assert_eq!(shed[0].instance, Some(3));
+    }
+
+    #[test]
+    fn a_connection_reading_while_the_oldest_is_dropped_loses_no_order_and_no_instance() {
+        // A real second thread reads the connection's queue while the router keeps it full and
+        // drops the oldest over and over. Whatever the reader takes between the router's steps,
+        // what it read is in order, and every dropped report is named by the instance it was.
+        for round in 0..20u64 {
+            let (router, _inbox) = router();
+            let attachment = router.attach(ClientGeneration(1));
+            let receiver = attachment.receiver.clone();
+            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reader = {
+                let done = done.clone();
+                std::thread::spawn(move || {
+                    let mut read = Vec::new();
+                    loop {
+                        match receiver.try_recv() {
+                            Ok(event) => read.push(event),
+                            Err(_) if done.load(std::sync::atomic::Ordering::SeqCst) => {
+                                read.extend(receiver.try_iter());
+                                return read;
+                            }
+                            Err(_) => std::thread::yield_now(),
+                        }
+                    }
+                })
+            };
+            let total = 3000u64;
+            let mut dropped = Vec::new();
+            for index in 0..total {
+                let (_, shed) = router.deliver(inactive(&index.to_string()), Some(index));
+                dropped.extend(shed);
+            }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            let read: Vec<u64> = reader
+                .join()
+                .unwrap()
+                .iter()
+                .filter_map(|event| report_key(event).map(|key| key.1.parse().unwrap()))
+                .collect();
+            assert!(
+                read.windows(2).all(|pair| pair[0] < pair[1]),
+                "round {round}: what the connection read is in order"
+            );
+            for report in &dropped {
+                let tag: u64 = report.from_tag.parse().unwrap();
+                assert_eq!(
+                    report.instance,
+                    Some(tag),
+                    "round {round}: a dropped report is named by its own instance"
+                );
+            }
+            let mut accounted: Vec<u64> = read
+                .iter()
+                .copied()
+                .chain(
+                    dropped
+                        .iter()
+                        .map(|report| report.from_tag.parse().unwrap()),
+                )
+                .collect();
+            accounted.sort_unstable();
+            let everything: Vec<u64> = (0..total).collect();
+            assert_eq!(
+                accounted, everything,
+                "round {round}: read or dropped, once"
+            );
+        }
     }
 
     #[test]
