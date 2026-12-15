@@ -1033,7 +1033,10 @@ datapath's Forward-path layer-2 gate.
   the engine runs no full agent and the peer signalled `a=ice-lite`: no responder on its endpoints
   (`arm_answer_ice`), `near_ice`/`far_ice` false, and the leg runs on the signalled-source gate,
   SSRC-consistent latch and signalled destination of layers 2 and 3, exactly like a non-ICE leg. A
-  stranger is dropped there as on any non-ICE leg. RFC 7675 consent is not run on that leg either, and
+  stranger is dropped there as on any non-ICE leg, and a re-offer that moves the peer to another port
+  bars the superseded port from latching again (layer 3, "superseded"). The ICE follower never sees
+  that bar, and needs none: it only reads endpoints with ICE credentials, which the bar exempts
+  because only a check moves their path. RFC 7675 consent is not run on that leg either, and
   that is correct: consent freshness is a check on a selected ICE pair, and between two lite agents
   there is no ICE session and no pair to keep consent on (RFC 8445 §2.5: a lite agent only answers
   checks, it never sends one). Under `--ice-full` the engine's agent runs the checks against a lite

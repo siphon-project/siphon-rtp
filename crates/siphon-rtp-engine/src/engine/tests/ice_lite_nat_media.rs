@@ -496,6 +496,100 @@ async fn a_lite_callee_of_a_lite_engine_is_heard_through_the_relay() {
     assert_stranger_toward_far_dropped(&mut rig, far).await;
 }
 
+/// A lite peer of a lite engine is not an ICE leg, so the superseded-port bar of a renegotiation
+/// covers it like any plain leg (docs/security-and-nat.md §4 layer 3, "superseded"): the lite callee
+/// re-offers on a new port, its old port keeps sending, and that straggler must not take the latch
+/// back. An ICE leg never gets the bar: there only a check moves the path (layer 4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lite_callee_that_moves_port_is_not_relatched_by_its_old_port() {
+    let engine = engine_with_dispatcher();
+    let call_id = "lite-callee-moves";
+    let (phone_a, addr_a) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+    let (phone_b_before, addr_b_before) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+    let (phone_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+    let offered = offer_from_a(
+        &engine,
+        call_id,
+        sdp_for(addr_a, false),
+        forced(Default::default()),
+    )
+    .await;
+    let lite_b = |at: SocketAddr| lite(&sdp_for(at, false), B_UFRAG, B_PWD, at);
+    let answered = answer_from_b(
+        &engine,
+        call_id,
+        lite_b(addr_b_before),
+        forced(Default::default()),
+    )
+    .await;
+    phone_b_before
+        .send_to(&rtp(0x0B0B_0B0B), offered.remote_rtp)
+        .await
+        .expect("send from B's first port");
+    assert_eq!(
+        recv(&phone_a).await.0,
+        rtp(0x0B0B_0B0B),
+        "A hears B before the move"
+    );
+
+    let reoffer = reoffer_from(
+        &engine,
+        call_id,
+        "b",
+        lite_b(addr_b),
+        forced(Default::default()),
+    )
+    .await;
+    assert!(matches!(reoffer, CmdResult::Ok { .. }), "{reoffer:?}");
+    let answer = engine
+        .handle(
+            CLIENT,
+            Command::Answer {
+                call_id: call_id.into(),
+                from_tag: "b".into(),
+                to_tag: "a".into(),
+                sdp: sdp_for(addr_a, false),
+                profile: forced(Default::default()),
+                association: None,
+            },
+        )
+        .await;
+    assert!(matches!(answer, CmdResult::Ok { .. }), "{answer:?}");
+
+    for _ in 0..5 {
+        phone_b_before
+            .send_to(&rtp(0x0B0B_0B0B), offered.remote_rtp)
+            .await
+            .expect("straggler from B's old port");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut scratch = [0u8; 2048];
+    while timeout(Duration::from_millis(50), phone_a.recv_from(&mut scratch))
+        .await
+        .is_ok()
+    {}
+
+    phone_b
+        .send_to(&rtp(0x0C0C_0C0C), offered.remote_rtp)
+        .await
+        .expect("send from B's new port");
+    let heard = timeout(Duration::from_millis(500), phone_a.recv_from(&mut scratch)).await;
+    assert!(
+        matches!(heard, Ok(Ok((len, _))) if scratch[..len] == rtp(0x0C0C_0C0C)[..]),
+        "A hears the new port's stream: {heard:?}"
+    );
+    phone_a
+        .send_to(&rtp(0x0A0A_0A0A), answered.remote_rtp)
+        .await
+        .expect("send from A");
+    let replied = timeout(Duration::from_millis(500), phone_b.recv_from(&mut scratch)).await;
+    assert!(
+        matches!(replied, Ok(Ok((len, _))) if scratch[..len] == rtp(0x0A0A_0A0A)[..]),
+        "A's reply reaches the new port: {replied:?}"
+    );
+    assert_silent(&phone_b_before, "nothing is sent to the old port").await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lite_caller_of_a_lite_engine_is_heard_through_the_media_actor() {
     let engine = engine_with_dispatcher();
