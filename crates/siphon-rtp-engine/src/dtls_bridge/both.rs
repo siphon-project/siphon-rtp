@@ -155,13 +155,16 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             .flows
             .get(&plan.secure_endpoint)
             .and_then(|flow| flow.latch.clone());
-        let (latch, kept_reply) = latch_for(&plan, previous.as_deref());
+        let (latch, _) = latch_for(&plan, previous.as_deref());
         let mut leg = self.keep_or_start_association(plan);
+        if let Some(latch) = &latch {
+            latch.bind(leg.destination.clone());
+        }
         if leg.kept {
             // The reply stays where the replaced latch steered it, which re-pointing the leg reset to
             // the signalled address.
-            if let Some(adopted) = kept_reply {
-                leg.destination.send_replace(Some(adopted));
+            if let Some(latch) = &latch {
+                latch.publish_adopted();
             }
         } else if let Some(latch) = &latch {
             // A new association starts at the signalled address (RFC 5763 §5: its handshake goes
@@ -170,9 +173,6 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             // all hold only under the association they were learned under (RFC 3711 §3.3, RFC 5764
             // §4.2: a new association's keys authenticate only its party).
             latch.forget_association();
-        }
-        if let Some(latch) = &latch {
-            latch.bind(leg.destination.clone());
         }
         leg.latch = latch;
         leg

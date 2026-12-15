@@ -137,6 +137,20 @@ impl IngressLatch {
         }
     }
 
+    /// Publish the source this latch adopted into its destination, under the lock [`Self::admit`]
+    /// publishes under, so a rebind that lands first is never overwritten by the older source the
+    /// registration kept: the adopted source and the published destination cannot disagree.
+    pub(super) fn publish_adopted(&self) {
+        let Ok(state) = self.state.lock() else {
+            return;
+        };
+        if let (Some(adopted), Some(destination), false) =
+            (state.adopted, self.destination.get(), state.retired)
+        {
+            destination.send_replace(Some(adopted));
+        }
+    }
+
     /// The leg's association was replaced by a new handshake: drop what was carried from the one
     /// before, the bar on a superseded transport, the stream the replaced latch learned and the
     /// source it adopted. The new association starts at the signalled address, where its handshake
@@ -258,30 +272,29 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     /// bridged to a second association is decided by `both.rs`; a held flow gets its latch here too,
     /// which the release resumes the actor's stream into.
     pub(super) fn relatch(&self, plan: &DtlsCallPlan) {
-        let Some(destination) = self
+        if let Some(latch) = self.install_latch(plan) {
+            latch.publish_adopted();
+        }
+    }
+
+    /// The installing half of [`Self::relatch`]: the flow holds the new latch when this returns.
+    pub(super) fn install_latch(&self, plan: &DtlsCallPlan) -> Option<Arc<IngressLatch>> {
+        let destination = self
             .destinations
             .get(&plan.secure_endpoint)
-            .map(|entry| entry.value().clone())
-        else {
-            return;
-        };
-        let Some(mut flow) = self.flows.get_mut(&plan.secure_endpoint) else {
-            return;
-        };
+            .map(|entry| entry.value().clone())?;
+        let mut flow = self.flows.get_mut(&plan.secure_endpoint)?;
         // A held leg has no latch while ICE manages it, and gets one here when the renegotiation
         // drops ICE: the release then resumes into it what the actor learned.
         if flow.bridges_dtls() {
-            return;
+            return None;
         }
-        let (latch, kept) = latch_for(plan, flow.latch.as_deref());
+        let (latch, _) = latch_for(plan, flow.latch.as_deref());
         if let Some(latch) = &latch {
-            latch.bind(destination.clone());
+            latch.bind(destination);
         }
-        flow.latch = latch;
-        drop(flow);
-        if let Some(adopted) = kept {
-            destination.send_replace(Some(adopted));
-        }
+        flow.latch = latch.clone();
+        latch
     }
 
     /// The latch of a registration that starts a new association on `plan`'s secure endpoint, from

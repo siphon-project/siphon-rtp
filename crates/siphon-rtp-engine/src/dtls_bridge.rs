@@ -3391,6 +3391,42 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rebind_that_lands_while_a_repeated_answer_publishes_is_not_overwritten() {
+        let mut keyed = keyed_bridge_gated(true).await;
+        let origin = keyed.peer_b.clone();
+        assert!(peer_sends(&mut keyed, &origin, 30, 0x0B0B_0B0B).await);
+        let adopted = origin.local_addr().expect("addr");
+        assert_eq!(keyed.bridge.latched_source(keyed.secure.id), Some(adopted));
+
+        // The repeated answer installs the new latch, which keeps the stream's source...
+        let plan = keyed.shape.plan(&keyed.engine_cert, &keyed.peer_cert, None);
+        let latch = keyed.bridge.install_latch(&plan).expect("relaying leg");
+        assert_eq!(latch.adopted(), Some(adopted));
+        // ...and before it publishes that, the same stream rebinds and the latch follows it.
+        let rebound: SocketAddr = "127.0.0.3:41100".parse().expect("addr");
+        assert_eq!(
+            keyed
+                .bridge
+                .admit_to_latch(keyed.secure.id, &latch, rebound, Some(0x0B0B_0B0B)),
+            latch::Admission::Moved(rebound)
+        );
+        // The publish of the repeated answer must not put the reply back on the old transport.
+        let destination = keyed
+            .bridge
+            .destinations
+            .get(&keyed.secure.id)
+            .map(|entry| entry.value().clone())
+            .expect("registered");
+        latch.publish_adopted();
+        assert_eq!(
+            *destination.borrow(),
+            Some(rebound),
+            "the reply follows the latch, which adopted the rebound source"
+        );
+        assert_eq!(keyed.bridge.latched_source(keyed.secure.id), Some(rebound));
+    }
+
     /// Never drop a teardown signal: a driver that has ended is found by looking at the drivers, so
     /// any number of losses inside one sweep interval is reported, far past what a queue could hold.
     #[tokio::test]
