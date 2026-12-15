@@ -35,6 +35,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Fixed
 
+- **A control connection whose peer stops reading is closed.** Writes of events and responses to a
+  control connection had no deadline: once the peer's receive window and the socket buffers were
+  full, the connection task blocked in the write forever, never returned to the select that watches
+  for eviction, and a connection superseded by a reconnect under the same `controller_id` kept its
+  socket and task. Every control write is now bounded by 5 s; a write past it is logged at warn with
+  the client and controller identity and ends the connection, so the registration is released and
+  the superseded connection goes away.
+
 - **A NATed ICE party is heard on the decoding kinds of an ice-lite engine.** A party whose checks and
   media come from its NAT mapping rather than its `c=` (a browser behind NAT signals its srflx
   candidate) heard nothing and was heard by no one on `Media`, `SrtpMedia`, `SrtpOffererMedia`,
