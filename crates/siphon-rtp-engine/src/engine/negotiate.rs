@@ -872,6 +872,28 @@ pub(super) enum RtcpKeying {
     Pending,
 }
 
+impl super::install::AnswerWiring<'_> {
+    /// The secure RTCP relays of the companion RTCP endpoints, each gated to its peer's effective
+    /// source: A's toward B's signalled RTCP address, B's toward `a_rtcp`.
+    pub(super) fn rtcp_relays(
+        &self,
+        near_rtcp: EndpointId,
+        far_rtcp: EndpointId,
+        a_rtcp: std::net::SocketAddr,
+        keying: &RtcpKeying,
+    ) -> Vec<RtcpRelay> {
+        secure_rtcp_relays(
+            near_rtcp,
+            bridge_source_filter(self.profile, self.near_gate_rtcp.unwrap_or(a_rtcp)),
+            self.info.remote_rtcp,
+            far_rtcp,
+            bridge_source_filter(self.profile, self.far_gate_rtcp),
+            a_rtcp,
+            keying,
+        )
+    }
+}
+
 /// The two companion (non-muxed) RTCP relays of a transcoding call whose far (B) party is secure:
 /// A's RTCP encrypted toward B, B's SRTCP decrypted toward A (RFC 3711; RFC 5761 keeps RTCP on its
 /// own port). The caller redirects both endpoints to the actor.
