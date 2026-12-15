@@ -218,3 +218,50 @@ async fn the_identity_is_released_when_a_refused_answer_consumes_its_last_offer(
         "the offer is gone, so is the identity that only it held"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_identity_with_a_command_in_flight_is_not_reaped_until_the_command_ends() {
+    // `forward_answer` takes its offer off the list before its seat exists. A connection of the
+    // offering controller ending in that window must not release the identity.
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let first = engine
+        .attach_controller("sbc-1", ClientId(1))
+        .expect("attach");
+    let hold = engine.hold_identity(first.client);
+    disconnect(&engine, &first);
+    assert!(
+        !engine.controllers.is_empty(),
+        "held while a command for it is running"
+    );
+    drop(hold);
+    assert!(
+        engine.controllers.is_empty(),
+        "released when the last command ends, nothing else holding it"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reaped_identity_leaves_no_pump_task_behind() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let first = engine
+        .attach_controller("sbc-1", ClientId(1))
+        .expect("attach");
+    let router = std::sync::Arc::downgrade(
+        &engine
+            .events
+            .get(&first.client)
+            .expect("sink")
+            .router
+            .clone(),
+    );
+    disconnect(&engine, &first);
+    assert!(engine.controllers.is_empty());
+    assert!(engine.events.is_empty());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while router.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the pump task ended with the identity");
+}

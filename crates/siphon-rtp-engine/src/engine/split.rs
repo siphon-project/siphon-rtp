@@ -494,6 +494,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             &stream_id,
             reason,
         );
+        self.pump_all_events();
     }
 
     /// A call is being deleted: drop the split with it, **without lifting anything**. The isolation

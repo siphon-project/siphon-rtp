@@ -154,6 +154,42 @@ enum ForwardInput {
     Control(ForwardControl),
 }
 
+/// Where a quiet-seat report went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportTarget {
+    /// Straight to the seat's own event sink, which has no controller identity (a seat seated
+    /// without an owner).
+    Direct,
+    /// Held for the controller identity's next connection.
+    Buffered,
+    /// Queued for the connection attached at this generation.
+    Generation(u64),
+}
+
+/// The report a quiet seat was last given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QuietReport {
+    /// The seat's last-activity tick when it was reported.
+    since: u64,
+    target: ReportTarget,
+}
+
+/// What became of a quiet-seat report handed to a controller identity's event delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportDelivery {
+    /// Queued for the connection attached at this generation.
+    Sent(u64),
+    /// Held for the identity's next connection.
+    Buffered,
+    /// Not delivered (the connection's queue was full): the seat is not marked, so the next scan
+    /// raises it again.
+    Dropped,
+}
+
+/// Delivers a quiet-seat report for `owner`: what became of it, and the `(conference_id, from_tag)`
+/// of every earlier report that was dropped to make room.
+pub type ReportDeliverer<'a> = dyn Fn(u64, Event) -> (ReportDelivery, Vec<(String, String)>) + 'a;
+
 /// A member as the registry tracks it.
 struct Member {
     tag: String,
@@ -170,10 +206,10 @@ struct Member {
     events: Option<flume::Sender<Event>>,
     /// The control client identity that seated this member, recorded as it is inserted.
     owner: Option<u64>,
-    /// The last-activity tick an inactivity event was raised for: the member has not been heard
-    /// from since, so it is not reported again. Hearing from it moves its last activity past this,
-    /// which re-arms it, even between two scans.
-    reported_quiet_since: Option<u64>,
+    /// The last-activity tick an inactivity event was raised for, and where it went: the member has
+    /// not been heard from since, so it is not reported again. Hearing from it moves its last
+    /// activity past this, which re-arms it, even between two scans.
+    reported: Option<QuietReport>,
 }
 
 impl Member {
@@ -300,30 +336,55 @@ impl ForwardRegistry {
         })
     }
 
-    /// Forget which seats of `owner` were already reported quiet, so the next scan reports the ones
-    /// still quiet again. A connection that claims the controller identity again has not seen the
-    /// reports the previous connection got. `queued` names the seats whose report is still waiting
-    /// on the identity's channel: that report goes to the new connection as it is, so those seats
-    /// are left marked. Returns how many seats were re-armed.
-    pub fn rearm_inactive_reports(
+    /// A connection attached for `owner` at `generation`. A seat reported to an earlier connection
+    /// whose report was not handed to this one is reported once more: its mark is cleared. A seat
+    /// in `handed` (its report waited for this connection and is in its queue) stays reported,
+    /// now to this connection. Returns how many seats were re-armed.
+    pub fn rearm_for_attachment(
         &self,
         owner: u64,
-        queued: &std::collections::HashSet<(String, String)>,
+        generation: u64,
+        handed: &std::collections::HashSet<(String, String)>,
     ) -> usize {
         let mut rearmed = 0;
         for mut room in self.rooms.iter_mut() {
             let room_id = room.key().clone();
             for member in &mut room.members {
-                // A report still queued for the new connection is that quiet period's one report.
-                if member.owner == Some(owner)
-                    && !queued.contains(&(room_id.clone(), member.tag.clone()))
-                    && member.reported_quiet_since.take().is_some()
-                {
+                if member.owner != Some(owner) {
+                    continue;
+                }
+                let Some(report) = &mut member.reported else {
+                    continue;
+                };
+                if report.target == ReportTarget::Direct {
+                    continue;
+                }
+                if handed.contains(&(room_id.clone(), member.tag.clone())) {
+                    report.target = ReportTarget::Generation(generation);
+                } else if report.target != ReportTarget::Generation(generation) {
+                    member.reported = None;
                     rearmed += 1;
                 }
             }
         }
         rearmed
+    }
+
+    /// Forget that these seats were reported, because the report was dropped before it reached
+    /// anyone: the next scan raises it again.
+    pub fn clear_report_marks(&self, dropped: impl IntoIterator<Item = (String, String)>) {
+        for (room_id, tag) in dropped {
+            if let Some(mut room) = self.rooms.get_mut(&room_id) {
+                if let Some(member) = room.members.iter_mut().find(|member| member.tag == tag) {
+                    if member
+                        .reported
+                        .is_some_and(|report| report.target != ReportTarget::Direct)
+                    {
+                        member.reported = None;
+                    }
+                }
+            }
+        }
     }
 
     /// The seated members `owner` seated, per room: each tag with its whole ticks since it last
@@ -500,7 +561,7 @@ impl ForwardRegistry {
             joined_tick,
             events,
             owner,
-            reported_quiet_since: None,
+            reported: None,
         };
         if let Admission::Transcoded { room, .. } = &admission {
             match self.rooms.get(room_id) {
@@ -814,10 +875,26 @@ impl ForwardRegistry {
         idle_ticks: u64,
         last_activity: impl Fn(EndpointId) -> Option<u64>,
     ) -> usize {
+        self.scan_inactive_routed(now, idle_ticks, last_activity, None)
+    }
+
+    /// [`Self::scan_inactive`] with the report of a seat that has an owner handed to `deliver`
+    /// (which routes it to whichever connection of that controller identity is attached, or holds
+    /// it for the next) instead of the seat's own sink. A seat is marked reported only when its
+    /// report was delivered or held, with where it went, so a re-attach can tell what the new
+    /// connection has not been told.
+    pub fn scan_inactive_routed(
+        &self,
+        now: u64,
+        idle_ticks: u64,
+        last_activity: impl Fn(EndpointId) -> Option<u64>,
+        deliver: Option<&ReportDeliverer<'_>>,
+    ) -> usize {
         if idle_ticks == 0 {
             return 0;
         }
         let mut raised = 0;
+        let mut dropped_reports: Vec<(String, String)> = Vec::new();
         for mut room in self.rooms.iter_mut() {
             let room_id = room.key().clone();
             for member in &mut room.members {
@@ -830,28 +907,57 @@ impl ForwardRegistry {
                     .unwrap_or(0)
                     .max(member.joined_tick);
                 if now.saturating_sub(last) < idle_ticks
-                    || member.reported_quiet_since == Some(last)
+                    || member.reported.is_some_and(|report| report.since == last)
                 {
                     continue;
                 }
-                member.reported_quiet_since = Some(last);
+                let event = Event::ForwardSeatInactive {
+                    conference_id: room_id.clone(),
+                    from_tag: member.tag.clone(),
+                };
+                let target = match (deliver, member.owner) {
+                    (Some(deliver), Some(owner)) => {
+                        let (delivery, dropped) = deliver(owner, event);
+                        dropped_reports.extend(dropped);
+                        match delivery {
+                            ReportDelivery::Sent(generation) => {
+                                ReportTarget::Generation(generation)
+                            }
+                            ReportDelivery::Buffered => ReportTarget::Buffered,
+                            ReportDelivery::Dropped => {
+                                tracing::debug!(
+                                    "forwarding seat inactivity event dropped (queue full)"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(sink) = &member.events {
+                            if sink.try_send(event).is_err() {
+                                tracing::debug!(
+                                    "forwarding seat inactivity event dropped (sink full)"
+                                );
+                            }
+                        }
+                        ReportTarget::Direct
+                    }
+                };
+                member.reported = Some(QuietReport {
+                    since: last,
+                    target,
+                });
                 raised += 1;
                 tracing::warn!(
                     target: "siphon_rtp::media", room = %room_id, tag = %member.tag,
                     idle_secs = idle_ticks,
                     "forwarding seat has received nothing; reported, not freed"
                 );
-                if let Some(sink) = &member.events {
-                    let event = Event::ForwardSeatInactive {
-                        conference_id: room_id.clone(),
-                        from_tag: member.tag.clone(),
-                    };
-                    if sink.try_send(event).is_err() {
-                        tracing::debug!("forwarding seat inactivity event dropped (sink full)");
-                    }
-                }
             }
         }
+        // A report dropped to make room for this scan's own: its seat is raised again next time.
+        // Done once the rooms are released, since it takes their locks again.
+        self.clear_report_marks(dropped_reports);
         raised
     }
 

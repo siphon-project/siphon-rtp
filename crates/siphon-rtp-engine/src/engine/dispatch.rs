@@ -39,23 +39,50 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.next_client_generation
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         );
-        let mut sink = self.events.entry(client).or_insert_with(|| {
-            let (sender, receiver) = flume::bounded(64);
-            ClientSink {
-                generation,
-                sender,
-                receiver,
-                app: crate::app_events::AppEventQueue::new(
-                    crate::app_events::APP_EVENT_QUEUE_CAPACITY,
-                    self.metrics.clone(),
-                ),
-                data: crate::data_events::DataEventQueue::new(
-                    crate::data_events::DATA_EVENT_QUEUE_CAPACITY,
-                ),
-            }
-        });
-        sink.generation = generation;
-        (generation, sink.receiver.clone())
+        let router = {
+            let sink = self.events.entry(client).or_insert_with(|| {
+                let (sender, inbox) = flume::bounded(super::event_router::EVENT_QUEUE_CAPACITY);
+                let router = Arc::new(super::event_router::EventRouter::new(inbox));
+                let forward = Arc::clone(self.conference.forward());
+                let pump =
+                    super::event_router::EventPump::spawn(Arc::clone(&router), move |dropped| {
+                        forward.clear_report_marks(
+                            dropped.iter().filter_map(super::event_router::report_key),
+                        );
+                    });
+                ClientSink {
+                    generation,
+                    sender,
+                    router,
+                    pump,
+                    app: crate::app_events::AppEventQueue::new(
+                        crate::app_events::APP_EVENT_QUEUE_CAPACITY,
+                        self.metrics.clone(),
+                    ),
+                    data: crate::data_events::DataEventQueue::new(
+                        crate::data_events::DATA_EVENT_QUEUE_CAPACITY,
+                    ),
+                }
+            });
+            Arc::clone(&sink.router)
+        };
+        if let Some(mut sink) = self.events.get_mut(&client) {
+            sink.generation = generation;
+        }
+        // The connection's own queue: what waited for it first, then what comes. The registry lock
+        // is taken only after the router's has been released.
+        let attachment = router.attach(generation);
+        let forward = self.conference.forward();
+        forward.clear_report_marks(
+            attachment
+                .dropped
+                .iter()
+                .filter_map(super::event_router::report_key),
+        );
+        // A seat reported to an earlier connection, and not handed to this one, is reported once
+        // more; one handed to it stays reported.
+        forward.rearm_for_attachment(client.0, generation.0, &attachment.handed_reports);
+        (generation, attachment.receiver)
     }
 
     /// A clone of `client`'s event sender, for a slow-path actor that emits events for the life of
@@ -111,6 +138,19 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// disappearing into a channel nothing drains. The channel goes when the identity itself is
     /// reaped — once no connection is attached and no call is left under it.
     pub fn deregister_client(&self, client: ClientId, generation: ClientGeneration) {
+        // The connection is gone, so nothing is queued for it any more: what it had not read waits
+        // for the next one.
+        let router = self
+            .events
+            .get(&client)
+            .filter(|sink| sink.generation == generation)
+            .map(|sink| Arc::clone(&sink.router));
+        if let Some(router) = router {
+            let dropped = router.detach(generation);
+            self.conference
+                .forward()
+                .clear_report_marks(dropped.iter().filter_map(super::event_router::report_key));
+        }
         if self.controller_ids.contains_key(&client) {
             return;
         }
@@ -162,24 +202,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .or_insert(ControllerIdentity {
                 client: proposed,
                 attached: None,
-                closing: Vec::new(),
             });
         let client = row.client;
         let (generation, events) = self.register_client_generation(client);
         let superseded = row.attached.replace((generation, trigger));
-        if let Some((superseded_generation, _)) = &superseded {
-            row.closing.push(*superseded_generation);
-        }
-        let waits_for_old_connection = !row.closing.is_empty();
         drop(row);
         self.controller_ids.insert(client, key);
-        // The connection claiming an identity that already owns seats has not seen what the one
-        // before it was told: a seat that was reported quiet is reported again, once, to this one.
-        // Not while an older connection still holds the shared receiver, which could take the
-        // report: that waits for it to let go ([`Self::detach_controller`]).
-        if !waits_for_old_connection {
-            self.rearm_forward_seat_reports(client);
-        }
 
         if let Some((_, superseded)) = superseded {
             tracing::warn!(
@@ -216,23 +244,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             let Some(mut row) = self.controllers.get_mut(controller_id) else {
                 return;
             };
-            // A connection that was told to close lets go of the shared event receiver as it ends.
-            // Once none is left, the seats' re-reports may go out: only the connection that
-            // replaced them can receive them.
-            if let Some(position) = row
-                .closing
-                .iter()
-                .position(|closing| *closing == generation)
-            {
-                row.closing.remove(position);
-                let rearm = row.closing.is_empty();
-                let client = row.client;
-                drop(row);
-                if rearm {
-                    self.rearm_forward_seat_reports(client);
-                }
-                return;
-            }
             if row
                 .attached
                 .as_ref()
@@ -244,43 +255,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             row.client
         };
         self.reap_detached_controller(client);
-    }
-
-    /// Re-arm the forwarding seats of `client` that were reported quiet, so the next scan reports the
-    /// ones still quiet to the connection now attached. A report still waiting on the event channel
-    /// (raised while no connection was attached) is that quiet period's report and is delivered as
-    /// it is: re-arming its seat would send the controller a second one.
-    fn rearm_forward_seat_reports(&self, client: ClientId) {
-        let mut queued = std::collections::HashSet::new();
-        if let Some(sink) = self.events.get(&client) {
-            let waiting: Vec<Event> = sink.receiver.try_iter().collect();
-            for event in &waiting {
-                if let Event::ForwardSeatInactive {
-                    conference_id,
-                    from_tag,
-                } = event
-                {
-                    queued.insert((conference_id.clone(), from_tag.clone()));
-                }
-            }
-            for event in waiting {
-                if sink.sender.try_send(event).is_err() {
-                    tracing::debug!(?client, "control event dropped while it was re-queued");
-                }
-            }
-        }
-        let rearmed = self
-            .conference
-            .forward()
-            .rearm_inactive_reports(client.0, &queued);
-        if rearmed > 0 {
-            tracing::debug!(
-                target: "siphon_rtp::control",
-                client = client.0,
-                rearmed,
-                "forwarding seats reported quiet before the re-attach will be reported again"
-            );
-        }
     }
 
     /// Whether `client` still owns a conference seat that joined its room, or an interception on one.
@@ -316,6 +290,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Drop a controller identity once nothing depends on it: no connection attached, and no calls
     /// or joined seats left under its `ClientId`.
     pub(super) fn reap_detached_controller(&self, client: ClientId) {
+        // A command running for the identity may be about to give it a call, a seat or an offer.
+        if self.in_flight.contains_key(&client) {
+            return;
+        }
         if self.client_call_count(client) > 0 || self.client_owns_joined_seat(client) {
             return;
         }
@@ -333,16 +311,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // The channel is kept alive for the identity's sake alone (see
             // [`Self::deregister_client`]), so it goes at the same moment the identity does.
             self.events.remove(&client);
-        }
-    }
-
-    /// Push an asynchronous event to `client`, dropping it if the client is gone or its queue is
-    /// full (late events are worthless — never block the engine on a slow consumer).
-    pub(super) fn push_event(&self, client: ClientId, event: Event) {
-        if let Some(sink) = self.events.get(&client) {
-            if sink.sender.try_send(event).is_err() {
-                tracing::debug!(?client, "control event dropped (queue full or closed)");
-            }
         }
     }
 
@@ -487,6 +455,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // grep reconstructs a call across both processes. `call_id` is captured before `dispatch`
         // consumes `command`; the clone is a control-path (call-setup) allocation, never hot-path.
         // The `scope` field is recorded only when the frame named one.
+        let _hold = self.hold_identity(client);
         let verb = command_name(&command);
         let call_id = command_call_id(&command).map(str::to_owned);
         let call_id_field = call_id.as_deref().unwrap_or("-");
@@ -542,6 +511,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         } else {
             tracing::info!(target: "siphon_rtp::control", verb, call_id = call_id_field, scope, client = client.0, elapsed_us, "control command handled");
         }
+        // What the command made the engine's actors raise reaches the connection before the reply.
+        self.pump_all_events();
         result
     }
 

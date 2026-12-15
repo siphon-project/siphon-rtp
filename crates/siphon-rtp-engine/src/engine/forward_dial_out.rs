@@ -413,6 +413,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 &format!("no forward_offer for from-tag {from_tag} awaits an answer in this room"),
             );
         };
+        // The offer is off the list: until its seat exists the identity that made it is held, so a
+        // connection of it ending now does not release it from under the answer.
+        let _hold = self.hold_identity(pending.owner);
         let negotiated = match self.negotiate_answer(room_id, answer, received_from, &pending) {
             Ok(negotiated) => negotiated,
             Err(reason) => {

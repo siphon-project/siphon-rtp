@@ -45,7 +45,10 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `controller_id` that already owns forwarding seats clears the seats' reported mark, so the seats
   still quiet get `forward_seat_inactive` on the next scan, once, on the new connection. Before, a
   seat reported to the previous connection stayed silent until it was heard from. `node_info.features`
-  lists `forward_seat_inactive_reattach`.
+  lists `forward_seat_inactive_reattach`. Events are delivered per connection: a superseded connection
+  never receives what the replacement is owed, nothing is duplicated or reordered across the switch,
+  and events raised while no connection is attached wait in a bounded buffer (oldest dropped first,
+  a dropped quiet report is raised again by the next scan).
 
 ### Changed
 
@@ -90,7 +93,7 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   the dropped channel, and the controller that reconnected under the same `controller_id` never saw
   them. A forwarding seat now records the identity that seated it and holds that identity while it
   lives; the identity is released when the last seat or offer ends, including by the idle-room and
-  unanswered-offer reapers.
+  unanswered-offer reapers. An identity is also never reaped while a command of it is in flight.
 - **A NATed ICE party is heard on the decoding kinds of an ice-lite engine.** A party whose checks and
   media come from its NAT mapping rather than its `c=` (a browser behind NAT signals its srflx
   candidate) heard nothing and was heard by no one on `Media`, `SrtpMedia`, `SrtpOffererMedia`,
