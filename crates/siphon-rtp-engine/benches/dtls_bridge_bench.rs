@@ -810,11 +810,118 @@ fn dtls_bridge_both(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// A one-association DTLS leg gated on any source: each datagram passes the reply latch after the
+/// peer's association opened it (RFC 3550 §8; docs/security-and-nat.md §4 layer 3), so the delta to
+/// `secure_rtp_to_plain` is the latch's per-packet cost.
+fn dtls_bridge_latched(criterion: &mut Criterion) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _guard = runtime.enter();
+    let datapath = UdpLoopbackDatapath::new();
+    let (plain, secure) = runtime.block_on(async {
+        (
+            datapath.alloc_endpoint().await.expect("plain"),
+            datapath.alloc_endpoint().await.expect("secure"),
+        )
+    });
+    datapath
+        .install_flow(secure.id, FlowAction::Redirect)
+        .expect("redirect secure");
+    let (phone_a, peer_b) = runtime.block_on(async {
+        (
+            UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0))
+                .await
+                .expect("bind a"),
+            Arc::new(
+                UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 3), 0))
+                    .await
+                    .expect("bind b"),
+            ),
+        )
+    });
+    let addr_a = phone_a.local_addr().expect("addr a");
+    let addr_b = peer_b.local_addr().expect("addr b");
+    let engine_cert = DtlsCertificate::generate().expect("engine cert");
+    let peer_cert = DtlsCertificate::generate().expect("peer cert");
+    let bridge = Arc::new(DtlsBridge::new(datapath.clone()));
+    bridge.register(DtlsCallPlan {
+        tls_ids: siphon_rtp_engine::dtls_bridge::SessionTlsIds::default(),
+        plain_endpoint: plain.id,
+        plain_source: SourceFilter::Exact(addr_a.ip()),
+        plain_dst: addr_a,
+        secure_endpoint: secure.id,
+        secure_source: SourceFilter::Any,
+        secure_dst: addr_b,
+        secure_local: secure.local_addr,
+        certificate: engine_cert.clone(),
+        role: DtlsRole::Server,
+        peer_fingerprint: peer_cert.fingerprint(),
+        gate_on_ice: false,
+        ice_validated: None,
+        plain_rtcp: None,
+    });
+    let mut peer_leg = runtime.block_on(async {
+        let rx = datapath.rx();
+        let dispatch = bridge.clone();
+        let dispatcher = tokio::spawn(async move {
+            while let Ok(packet) = rx.recv_async().await {
+                dispatch.handle(packet).await;
+            }
+        });
+        let mut leg = peer_handshake(
+            peer_b.clone(),
+            secure.local_addr,
+            &peer_cert,
+            &engine_cert.fingerprint(),
+        )
+        .await;
+        dispatcher.abort();
+        let mut buffer = [0u8; 2048];
+        for sequence in 0..50u16 {
+            let mut sealed = Vec::new();
+            leg.protect(&rtp_packet(sequence, 0x0B0B_0B0B), &mut sealed)
+                .expect("peer protect");
+            bridge
+                .handle(packet(secure.id, addr_b, Bytes::from(sealed)))
+                .await;
+            if tokio::time::timeout(Duration::from_millis(100), phone_a.recv_from(&mut buffer))
+                .await
+                .is_ok()
+            {
+                return leg;
+            }
+        }
+        panic!("the bridge never keyed its leg");
+    });
+    assert_eq!(bridge.latched_source(secure.id), Some(addr_b));
+
+    let mut group = criterion.benchmark_group("dtls_bridge_handle");
+    let mut sequence = 1_000u16;
+    group.bench_function("latched_secure_rtp_to_plain", |bencher| {
+        bencher.iter_batched(
+            || {
+                sequence = sequence.wrapping_add(1);
+                let mut sealed = Vec::new();
+                peer_leg
+                    .protect(&rtp_packet(sequence, 0x0B0B_0B0B), &mut sealed)
+                    .expect("peer protect rtp");
+                Bytes::from(sealed)
+            },
+            |sealed| runtime.block_on(bridge.handle(black_box(packet(secure.id, addr_b, sealed)))),
+            BatchSize::SmallInput,
+        )
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     dtls_bridge_handle,
     dtls_bridge_transcrypt,
     dtls_bridge_both,
+    dtls_bridge_latched,
     egress_track
 );
 criterion_main!(benches);

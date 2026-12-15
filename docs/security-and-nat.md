@@ -300,7 +300,7 @@ Latch state machine, per direction:
   latch rejection is a **drop**: `Inner::update_latch` returns `Reject` and `dispatch` discards the
   packet. The userspace consumers (`SrtpBridge::handle`, `MediaCall::process`, `Conference::ingest`
   and its text path, `ForwardRoom::ingest`, the text pipeline, the WebSocket takeover's `WsEgress`,
-  and the both-DTLS relay's `DtlsBridge::handle`) do the same through
+  the one- and two-association DTLS relays' `DtlsBridge::handle`) do the same through
   `SymmetricLatch::admit`: they decide the latch after SRTP authentication and **before** the packet
   is teed, intercepted, relayed, decoded, mixed or forwarded, and a rejected packet is dropped without
   counting as media activity. They used to only decline to move the reply address and still consume
@@ -858,6 +858,23 @@ is wrong, and encryption defeats A2 eavesdrop.
 > `DtlsBothMedia` against the one `MediaCall` actor (caller as `KeyedParty::Caller`, callee as
 > `KeyedParty::Callee`). Each endpoint re-enforces `bridge_source_filter` and the RFC 7983 demux
 > before any crypto, and feeds its own handshake even while the other leg has no ICE pair yet.
+> The one-association relays (`Dtls`, `DtlsOfferer`, `DtlsTranscrypt`, `DtlsOffererTranscrypt`) run the
+> same latch on the DTLS peer's secure flow, installed by `DtlsBridge::register` and re-decided by
+> `DtlsBridge::renegotiate` (`relatch`): without it, a second transport whose stream authenticates under
+> the peer's association would be relayed to the plain or SDES peer beside the peer's own, and the
+> reply would stay on the signalled address for a NATed peer (RFC 3550 §8; RFC 3711 §3.3; RFC 5764).
+> The reply, the association's handshake records included, follows the latched source through the
+> leg's destination. Every such leg not managed by ICE carries it, gated exactly (the gate checks the
+> address, not the port) or on any source. A repeated registration keeps the latched stream with the
+> reply (a fresh latch that kept only the address would adopt whoever sends first), and a moved
+> peer's old transport is refused until the new one latches, while the association, and so its keys,
+> is kept. A replaced association drops the bar: nothing the old transport sent authenticates under the
+> new keys (RFC 3711 §3.3), so a packet that does is the party itself, from whatever address. A leg handed to the decoding actor (`hold`) carries its latch
+> state into the actor and takes it back on release. The pipeline kinds (`DtlsMedia`,
+> `DtlsOffererMedia`, the transcrypt `Media` kinds, `DtlsBothMedia`) are latched by the actor's own
+> per-direction latch, decided after the secure ingress unprotect (`Direction::handle`,
+> `admit_to_reply_latch`).
+>
 > On `DtlsBoth` every leg not managed by ICE also runs
 > the Layer 3 reply latch, whether gated on any source (signalled `symmetric`) or exactly (the gate
 > checks the address, not the port) (`SymmetricLatch`, `dtls_bridge/latch.rs`), decided after its own

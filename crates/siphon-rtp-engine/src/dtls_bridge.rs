@@ -198,8 +198,7 @@ struct Flow {
     /// The payload types the receiver of what this flow relays expects, where they differ from the
     /// sender's (RFC 3264 §8.3.2). The taps and interception on the flow see the sender's numbering.
     payload_type_map: RetagTable,
-    /// The symmetric reply latch of a both-DTLS leg gated on any source and not managed by ICE
-    /// (`latch.rs`, docs/security-and-nat.md §4 layer 3). `None` on every other flow.
+    /// The reply latch of a relaying flow not managed by ICE (`latch.rs`); `None` on every other.
     latch: Option<Arc<latch::IngressLatch>>,
 }
 
@@ -693,6 +692,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             plan.ice_validated.clone(),
             destination,
         );
+        self.relatch(plan);
         // A pipeline leg's actor is rebuilt by the renegotiation that got us here, and it starts
         // pending — hand it the key this association already produced.
         if let Some(flow) = self.flows.get(&plan.secure_endpoint) {
@@ -761,7 +761,12 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         let secure: SharedSecureLeg = Arc::new(Mutex::new(None));
         // Undecided until ICE selects a pair on a gated leg; fixed from the start otherwise.
         let initial = (!plan.gate_on_ice).then_some(plan.secure_dst);
+        // The reply latch of this registration, decided from the one it replaces (`latch.rs`).
+        let secure_latch = self.latch_of_new_association(&plan);
         let destination: SecureDestination = Arc::new(tokio::sync::watch::Sender::new(initial));
+        if let Some(latch) = &secure_latch {
+            latch.bind(destination.clone());
+        }
         // Bounded so a stalled association cannot grow an unbounded queue. `handle` drops the newest
         // on a full mailbox, which for a handshake just triggers a DTLS retransmission.
         let (dtls_in, inbound) = flume::bounded(INBOUND_CAPACITY);
@@ -888,7 +893,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 rtcp_out: plan.plain_rtcp.map(|rtcp| (rtcp.endpoint, rtcp.dst)),
                 track: carried_track.unwrap_or_default(),
                 payload_type_map: carried_secure_map,
-                latch: None,
+                latch: secure_latch,
             },
         );
         self.sessions.insert(plan.secure_endpoint, session);
@@ -2828,6 +2833,11 @@ mod tests {
     }
 
     async fn keyed_bridge() -> KeyedBridge {
+        keyed_bridge_gated(false).await
+    }
+
+    /// `symmetric`: the DTLS peer is gated on any source and left to the reply latch.
+    async fn keyed_bridge_gated(symmetric: bool) -> KeyedBridge {
         let datapath = UdpLoopbackDatapath::new();
         let plain = datapath.alloc_endpoint().await.expect("alloc plain");
         let secure = datapath.alloc_endpoint().await.expect("alloc secure");
@@ -2855,7 +2865,11 @@ mod tests {
             plain_source: SourceFilter::Exact(addr_a.ip()),
             plain_dst: addr_a,
             secure_endpoint: secure.id,
-            secure_source: SourceFilter::Exact(addr_b.ip()),
+            secure_source: if symmetric {
+                SourceFilter::Any
+            } else {
+                SourceFilter::Exact(addr_b.ip())
+            },
             secure_dst: addr_b,
             secure_local: secure.local_addr,
             certificate: engine_cert.clone(),
@@ -3109,6 +3123,90 @@ mod tests {
             .unprotect(&buffer[..len], &mut clear)
             .expect("B decrypts under the same association");
         assert_eq!(u16::from_be_bytes([clear[2], clear[3]]), 900);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_leg_hands_its_latch_to_the_actor_and_takes_it_back() {
+        let mut keyed = keyed_bridge_gated(true).await;
+        let mut buffer = [0u8; 2048];
+        let mut sealed = Vec::new();
+        keyed
+            .peer_leg
+            .protect(&rtp(10, 0x0B0B_0B0B), &mut sealed)
+            .expect("protect");
+        keyed
+            .peer_b
+            .send_to(&sealed, keyed.secure.local_addr)
+            .await
+            .expect("send");
+        let _ = timeout(RECV_TIMEOUT, keyed.phone_a.recv_from(&mut buffer))
+            .await
+            .expect("A hears B")
+            .expect("recv");
+        assert_eq!(
+            keyed.bridge.latched_source(keyed.secure.id),
+            Some(keyed.peer_b.local_addr().expect("addr"))
+        );
+
+        let held = keyed
+            .bridge
+            .hold(keyed.secure.id, keyed.plain.id, call_target())
+            .expect("held");
+        assert_eq!(
+            held.secure_taps.latch.ssrc(),
+            Some(0x0B0B_0B0B),
+            "the actor starts with the stream the bridge latched"
+        );
+        assert!(keyed.bridge.take_retained(keyed.secure.id).is_some());
+        let leg = Arc::try_unwrap(held.leg)
+            .ok()
+            .and_then(|leg| leg.into_inner().ok())
+            .expect("one owner");
+        // The actor learned nothing more: the bridge keeps its own latch across the release.
+        keyed
+            .bridge
+            .release(
+                keyed.secure.id,
+                hold::DtlsGiveBack {
+                    leg,
+                    plain_endpoint: keyed.plain.id,
+                    plain_gate: SourceFilter::Exact(keyed.addr_a.ip()),
+                    plain_dst: keyed.addr_a,
+                    plain_rtcp: None,
+                    next_toward_plain: None,
+                    next_toward_secure: None,
+                    positions_lost: true,
+                    secure_taps: crate::media_pipeline::HeldTaps::default(),
+                    plain_taps: crate::media_pipeline::HeldTaps::default(),
+                    plain_leg: None,
+                },
+            )
+            .expect("released");
+        assert_eq!(
+            keyed.bridge.latched_source(keyed.secure.id),
+            Some(keyed.peer_b.local_addr().expect("addr"))
+        );
+        let intruder = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 4), 0))
+            .await
+            .expect("bind");
+        sealed.clear();
+        keyed
+            .peer_leg
+            .protect(&rtp(11, 0x0D0D_0001), &mut sealed)
+            .expect("protect");
+        intruder
+            .send_to(&sealed, keyed.secure.local_addr)
+            .await
+            .expect("send");
+        assert!(
+            timeout(
+                Duration::from_millis(200),
+                keyed.phone_a.recv_from(&mut buffer)
+            )
+            .await
+            .is_err(),
+            "a stranger after the hand-back meets the established latch"
+        );
     }
 
     /// Never drop a teardown signal: a driver that has ended is found by looking at the drivers, so

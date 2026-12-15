@@ -70,6 +70,17 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   the call and the recording. `delete` also tears down the media path and releases every socket
   even when a recording is slow to close. The recording still ends with `recording_finished` and
   `call_ended`.
+- **The DTLS leg of a one-association relay is latched.** A DTLS-SRTP peer on a DTLS-to-plain or
+  DTLS-to-SDES relay (`Dtls`, `DtlsOfferer`, `DtlsTranscrypt`, `DtlsOffererTranscrypt`) not managed
+  by ICE, whether gated on any source (signalled `symmetric`) or on the address alone, had no reply latch: a second transport sending a stream
+  under a new SSRC that authenticated under the peer's association was relayed beside the peer's
+  own, and the reply stayed on the signalled address for a peer behind a NAT. The leg now adopts the
+  first authenticated RTP source, follows a NAT rebind that keeps the stream's SSRC (RFC 3550 §8,
+  RFC 4961), refuses any other source (`NewSource`), and sends the reply, the association's own
+  handshake records included, to the latched source. A renegotiation keeps the latched stream while
+  the peer does not move and refuses the moved peer's old transport while the association is kept
+  (a new association lifts that bar); a leg handed to the decoding
+  actor carries its latch with it and takes it back.
 
 ## [1.5.0] — 2026-12-14
 
