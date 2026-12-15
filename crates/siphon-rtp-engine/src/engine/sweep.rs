@@ -659,7 +659,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// `advance_clock`. Returns how many events were raised.
     pub fn scan_inactive_forward_seats(&self, idle_ticks: u64) -> usize {
         let now = self.datapath.now_ticks();
-        let deliver = |owner: u64, event: siphon_rtp_proto::Event| self.route_report(owner, event);
+        let deliver = |owner: u64, instance: u64, event: siphon_rtp_proto::Event| {
+            self.route_report(owner, instance, event)
+        };
         self.conference.forward().scan_inactive_routed(
             now,
             idle_ticks,

@@ -46,9 +46,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 let forward = Arc::clone(self.conference.forward());
                 let pump =
                     super::event_router::EventPump::spawn(Arc::clone(&router), move |dropped| {
-                        forward.clear_report_marks(
-                            dropped.iter().filter_map(super::event_router::report_key),
-                        );
+                        forward.clear_report_marks(dropped);
                     });
                 ClientSink {
                     generation,
@@ -73,12 +71,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // is taken only after the router's has been released.
         let attachment = router.attach(generation);
         let forward = self.conference.forward();
-        forward.clear_report_marks(
-            attachment
-                .dropped
-                .iter()
-                .filter_map(super::event_router::report_key),
-        );
+        forward.clear_report_marks(attachment.dropped);
         // A seat reported to an earlier connection, and not handed to this one, is reported once
         // more; one handed to it stays reported.
         forward.rearm_for_attachment(client.0, generation.0, &attachment.handed_reports);
@@ -147,9 +140,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .map(|sink| Arc::clone(&sink.router));
         if let Some(router) = router {
             let dropped = router.detach(generation);
-            self.conference
-                .forward()
-                .clear_report_marks(dropped.iter().filter_map(super::event_router::report_key));
+            self.conference.forward().clear_report_marks(dropped);
         }
         if self.controller_ids.contains_key(&client) {
             return;
@@ -291,9 +282,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// or joined seats left under its `ClientId`.
     pub(super) fn reap_detached_controller(&self, client: ClientId) {
         // A command running for the identity may be about to give it a call, a seat or an offer.
-        if self.in_flight.contains_key(&client) {
-            return;
-        }
+        // The entry stays locked for the whole decision, and [`Self::try_hold_identity`] takes the
+        // same one: a hold is either seen here, or finds the identity gone.
+        let _no_hold = match self.in_flight.entry(client) {
+            dashmap::mapref::entry::Entry::Occupied(_) => return,
+            dashmap::mapref::entry::Entry::Vacant(entry) => entry,
+        };
         if self.client_call_count(client) > 0 || self.client_owns_joined_seat(client) {
             return;
         }
@@ -438,6 +432,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         client: ClientId,
         scope: Option<&str>,
+        command: Command,
+    ) -> CmdResult {
+        let _hold = self.hold_identity(client);
+        self.handle_held(client, scope, command).await
+    }
+
+    /// [`Self::handle_scoped`] for a caller that already holds `client`'s identity
+    /// ([`Self::try_hold_identity`]) for the length of the call.
+    pub(crate) async fn handle_held(
+        &self,
+        client: ClientId,
+        scope: Option<&str>,
         mut command: Command,
     ) -> CmdResult {
         match &command {
@@ -455,7 +461,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // grep reconstructs a call across both processes. `call_id` is captured before `dispatch`
         // consumes `command`; the clone is a control-path (call-setup) allocation, never hot-path.
         // The `scope` field is recorded only when the frame named one.
-        let _hold = self.hold_identity(client);
         let verb = command_name(&command);
         let call_id = command_call_id(&command).map(str::to_owned);
         let call_id_field = call_id.as_deref().unwrap_or("-");

@@ -9,15 +9,17 @@
 //!   swaps the new queue in; the previous connection's queue is no longer fed, so it can never
 //!   take an event meant for its successor, and nothing waits for it to close;
 //! - while no connection is attached the events wait in a bounded buffer that the next attachment
-//!   inherits, oldest first. When it is full the **oldest** event is dropped (late events are
-//!   worthless) and handed back to the caller, which must undo whatever it recorded about it
-//!   (a quiet-seat report has its mark cleared, so the next scan raises it again).
+//!   inherits, oldest first. A connection's own queue is bounded the same way. When either is
+//!   full the **oldest** event is dropped (late events are worthless) and handed back to the
+//!   caller, which must undo whatever it recorded about it: a quiet-seat report is handed back
+//!   with the instance it was raised as, and only the mark of that instance is cleared, so the
+//!   next scan raises the seat again without undoing a newer report of it.
 //!
 //! Every move happens under one lock and never across an `.await`: the inbox is popped inside it
 //! (see [`EventRouter::pump`]), so an event can neither be reordered nor lost between being taken
 //! off the inbox and being routed.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -26,6 +28,7 @@ use std::task::Poll;
 use siphon_rtp_proto::Event;
 
 use super::ClientGeneration;
+use crate::forward::DroppedReport;
 
 /// How many events one client's inbox, and one connection's queue, hold (the existing bound).
 pub(super) const EVENT_QUEUE_CAPACITY: usize = 64;
@@ -39,8 +42,15 @@ pub(super) enum Delivery {
     Sent(ClientGeneration),
     /// Held for the next connection to attach.
     Buffered,
-    /// Not delivered: the attached connection's queue was full.
+    /// Not delivered: the client has no queue to put it in.
     Dropped,
+}
+
+/// An event on its way to a connection, with the instance of the quiet-seat report it is, if it
+/// is one the registry marked.
+struct Queued {
+    event: Event,
+    instance: Option<u64>,
 }
 
 /// The connection an event is routed to.
@@ -50,22 +60,54 @@ struct Attached {
     /// The other end of the queue: what the connection has not read yet is taken back when it
     /// is replaced, so the successor inherits it in order.
     receiver: flume::Receiver<Event>,
+    /// The report instance of each event put on the queue, oldest first. The connection reads from
+    /// the front without telling anyone, so the entries it has read are trimmed whenever the
+    /// router looks (`ids.len() >= receiver.len()` always holds, and the unread events are the last
+    /// `receiver.len()` entries).
+    instances: VecDeque<Option<u64>>,
+}
+
+impl Attached {
+    fn trim(&mut self) {
+        while self.instances.len() > self.receiver.len() {
+            self.instances.pop_front();
+        }
+    }
+
+    /// Take everything the connection has not read off its queue, oldest first, with the instances
+    /// they were queued as. Exact whatever the connection reads meanwhile: it only ever takes from
+    /// the front, so what is left is the last entries of `instances`.
+    fn take_unread(&mut self) -> Vec<Queued> {
+        let events: Vec<Event> = self.receiver.try_iter().collect();
+        let unread_from = self.instances.len().saturating_sub(events.len());
+        let mut instances = self.instances.split_off(unread_from);
+        self.instances.clear();
+        while instances.len() < events.len() {
+            instances.push_front(None);
+        }
+        events
+            .into_iter()
+            .zip(instances)
+            .map(|(event, instance)| Queued { event, instance })
+            .collect()
+    }
 }
 
 #[derive(Default)]
 struct State {
     attached: Option<Attached>,
-    buffer: VecDeque<Event>,
+    buffer: VecDeque<Queued>,
 }
 
 /// What an attachment gets.
 pub(super) struct Attachment {
     /// The connection's own queue.
     pub(super) receiver: flume::Receiver<Event>,
-    /// The quiet-seat reports that were waiting for it, as `(conference_id, from_tag)`.
-    pub(super) handed_reports: HashSet<(String, String)>,
-    /// Events dropped to make room, oldest first.
-    pub(super) dropped: Vec<Event>,
+    /// The quiet-seat reports that were waiting for it, by `(conference_id, from_tag)`, with the
+    /// instance of the newest of each.
+    pub(super) handed_reports: HashMap<(String, String), Option<u64>>,
+    /// Quiet-seat reports dropped to make room, oldest first.
+    pub(super) dropped: Vec<DroppedReport>,
 }
 
 /// The `(conference_id, from_tag)` a quiet-seat report names.
@@ -76,6 +118,17 @@ pub(super) fn report_key(event: &Event) -> Option<(String, String)> {
             from_tag,
         } => Some((conference_id.clone(), from_tag.clone())),
         _ => None,
+    }
+}
+
+/// Note a dropped event, when it is a quiet-seat report.
+fn shed(dropped: &mut Vec<DroppedReport>, queued: Queued) {
+    if let Some((conference_id, from_tag)) = report_key(&queued.event) {
+        dropped.push(DroppedReport {
+            conference_id,
+            from_tag,
+            instance: queued.instance,
+        });
     }
 }
 
@@ -98,57 +151,91 @@ impl EventRouter {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Put `event` where it belongs now, dropping the oldest buffered event when the buffer is full.
-    fn route(state: &mut State, event: Event, dropped: &mut Vec<Event>) -> Delivery {
-        if let Some(attached) = &state.attached {
-            return match attached.sender.try_send(event) {
-                Ok(()) => Delivery::Sent(attached.generation),
-                Err(flume::TrySendError::Full(event)) => {
-                    // Late events are worthless: shed this one rather than grow a queue.
-                    dropped.push(event);
-                    Delivery::Dropped
+    /// Put `queued` where it belongs now. A full queue, the connection's or the buffer, drops its
+    /// oldest event to make room.
+    fn route(state: &mut State, queued: Queued, dropped: &mut Vec<DroppedReport>) -> Delivery {
+        let Some(attached) = &mut state.attached else {
+            Self::buffer(state, queued, dropped);
+            return Delivery::Buffered;
+        };
+        attached.trim();
+        if attached.sender.is_full() {
+            // Late events are worthless: the oldest unread one goes, not the newest. Taking the
+            // whole queue back (and putting all but the oldest back) is exact about which event
+            // that was, whatever the connection reads meanwhile.
+            let mut unread = attached.take_unread().into_iter();
+            if let Some(oldest) = unread.next() {
+                shed(dropped, oldest);
+            }
+            for kept in unread {
+                // At most one under the capacity, into a queue this just emptied.
+                if attached.sender.try_send(kept.event).is_ok() {
+                    attached.instances.push_back(kept.instance);
                 }
-                // The receiver cannot be gone: the router holds a clone of it.
-                Err(flume::TrySendError::Disconnected(event)) => {
-                    dropped.push(event);
-                    Delivery::Dropped
-                }
-            };
-        }
-        Self::buffer(state, event, dropped);
-        Delivery::Buffered
-    }
-
-    fn buffer(state: &mut State, event: Event, dropped: &mut Vec<Event>) {
-        if state.buffer.len() >= DETACHED_BUFFER_CAPACITY {
-            if let Some(oldest) = state.buffer.pop_front() {
-                dropped.push(oldest);
             }
         }
-        state.buffer.push_back(event);
+        match attached.sender.try_send(queued.event) {
+            Ok(()) => {
+                attached.instances.push_back(queued.instance);
+                Delivery::Sent(attached.generation)
+            }
+            // The receiver cannot be gone (the router holds a clone of it), and the queue was just
+            // made room in under this lock.
+            Err(flume::TrySendError::Full(event) | flume::TrySendError::Disconnected(event)) => {
+                shed(
+                    dropped,
+                    Queued {
+                        event,
+                        instance: queued.instance,
+                    },
+                );
+                Delivery::Dropped
+            }
+        }
+    }
+
+    fn buffer(state: &mut State, queued: Queued, dropped: &mut Vec<DroppedReport>) {
+        if state.buffer.len() >= DETACHED_BUFFER_CAPACITY {
+            if let Some(oldest) = state.buffer.pop_front() {
+                shed(dropped, oldest);
+            }
+        }
+        state.buffer.push_back(queued);
     }
 
     /// Route everything waiting on the inbox, in order.
-    fn drain_inbox(&self, state: &mut State, dropped: &mut Vec<Event>) {
+    fn drain_inbox(&self, state: &mut State, dropped: &mut Vec<DroppedReport>) {
         while let Ok(event) = self.inbox.try_recv() {
-            Self::route(state, event, dropped);
+            Self::route(
+                state,
+                Queued {
+                    event,
+                    instance: None,
+                },
+                dropped,
+            );
         }
     }
 
-    /// Route what the actors have put on the inbox. Returns the events dropped doing so.
-    pub(super) fn pump_now(&self) -> Vec<Event> {
+    /// Route what the actors have put on the inbox. Returns the reports dropped doing so.
+    pub(super) fn pump_now(&self) -> Vec<DroppedReport> {
         let mut dropped = Vec::new();
         let mut state = self.lock();
         self.drain_inbox(&mut state, &mut dropped);
         dropped
     }
 
-    /// Route `event` after everything already on the inbox, so order is the order of production.
-    pub(super) fn deliver(&self, event: Event) -> (Delivery, Vec<Event>) {
+    /// Route `event`, raised as report `instance` when it is a quiet-seat report, after everything
+    /// already on the inbox, so order is the order of production.
+    pub(super) fn deliver(
+        &self,
+        event: Event,
+        instance: Option<u64>,
+    ) -> (Delivery, Vec<DroppedReport>) {
         let mut dropped = Vec::new();
         let mut state = self.lock();
         self.drain_inbox(&mut state, &mut dropped);
-        let delivery = Self::route(&mut state, event, &mut dropped);
+        let delivery = Self::route(&mut state, Queued { event, instance }, &mut dropped);
         (delivery, dropped)
     }
 
@@ -160,25 +247,31 @@ impl EventRouter {
         let mut dropped = Vec::new();
         let mut state = self.lock();
         self.drain_inbox(&mut state, &mut dropped);
-        let mut carried: VecDeque<Event> = VecDeque::new();
-        if let Some(previous) = state.attached.take() {
-            carried.extend(previous.receiver.try_iter());
+        let mut carried: VecDeque<Queued> = VecDeque::new();
+        if let Some(mut previous) = state.attached.take() {
+            carried.extend(previous.take_unread());
         }
         carried.extend(state.buffer.drain(..));
         while carried.len() > EVENT_QUEUE_CAPACITY {
             if let Some(oldest) = carried.pop_front() {
-                dropped.push(oldest);
+                shed(&mut dropped, oldest);
             }
         }
-        let handed_reports = carried.iter().filter_map(report_key).collect();
-        for event in carried {
+        let mut handed_reports = HashMap::new();
+        let mut instances = VecDeque::new();
+        for queued in carried {
+            if let Some(key) = report_key(&queued.event) {
+                handed_reports.insert(key, queued.instance);
+            }
+            instances.push_back(queued.instance);
             // Cannot fail: at most the queue's capacity, into an empty queue.
-            let _ = sender.try_send(event);
+            let _ = sender.try_send(queued.event);
         }
         state.attached = Some(Attached {
             generation,
             sender,
             receiver: receiver.clone(),
+            instances,
         });
         Attachment {
             receiver,
@@ -188,8 +281,8 @@ impl EventRouter {
     }
 
     /// The connection at `generation` has ended: what it had not read waits for the next one.
-    /// A newer attachment is left alone. Returns the events dropped doing so.
-    pub(super) fn detach(&self, generation: ClientGeneration) -> Vec<Event> {
+    /// A newer attachment is left alone. Returns the reports dropped doing so.
+    pub(super) fn detach(&self, generation: ClientGeneration) -> Vec<DroppedReport> {
         let mut dropped = Vec::new();
         let mut state = self.lock();
         self.drain_inbox(&mut state, &mut dropped);
@@ -198,11 +291,10 @@ impl EventRouter {
             .as_ref()
             .is_some_and(|attached| attached.generation == generation)
         {
-            if let Some(previous) = state.attached.take() {
+            if let Some(mut previous) = state.attached.take() {
                 // Oldest first, ahead of anything buffered since (nothing can have been).
-                let unread: Vec<Event> = previous.receiver.try_iter().collect();
-                for event in unread {
-                    Self::buffer(&mut state, event, &mut dropped);
+                for queued in previous.take_unread() {
+                    Self::buffer(&mut state, queued, &mut dropped);
                 }
             }
         }
@@ -221,8 +313,8 @@ impl EventRouter {
     /// Move events from the inbox to the attached connection until every sender is gone. The pop
     /// and the routing happen in one poll, under the lock, so [`Self::deliver`], [`Self::attach`]
     /// and [`Self::detach`] never see an event that has left the inbox and not yet been routed.
-    /// `on_dropped` receives each batch of dropped events.
-    pub(super) async fn pump(self: Arc<Self>, on_dropped: impl Fn(Vec<Event>) + Send) {
+    /// `on_dropped` receives each batch of dropped reports.
+    pub(super) async fn pump(self: Arc<Self>, on_dropped: impl Fn(Vec<DroppedReport>) + Send) {
         loop {
             let mut receive = Box::pin(self.inbox.recv_async());
             let routed = std::future::poll_fn(|context| {
@@ -230,7 +322,14 @@ impl EventRouter {
                 match Pin::new(&mut receive).poll(context) {
                     Poll::Ready(Ok(event)) => {
                         let mut dropped = Vec::new();
-                        Self::route(&mut state, event, &mut dropped);
+                        Self::route(
+                            &mut state,
+                            Queued {
+                                event,
+                                instance: None,
+                            },
+                            &mut dropped,
+                        );
                         // Whatever else is waiting, in the same hold.
                         self.drain_inbox(&mut state, &mut dropped);
                         Poll::Ready(Some(dropped))
@@ -258,7 +357,7 @@ impl EventPump {
     /// and events move at the synchronous points that call [`EventRouter::pump_now`].
     pub(super) fn spawn(
         router: Arc<EventRouter>,
-        on_dropped: impl Fn(Vec<Event>) + Send + 'static,
+        on_dropped: impl Fn(Vec<DroppedReport>) + Send + 'static,
     ) -> Self {
         let handle = tokio::runtime::Handle::try_current()
             .ok()
@@ -291,6 +390,13 @@ mod tests {
         events
             .into_iter()
             .filter_map(|event| report_key(&event).map(|key| key.1))
+            .collect()
+    }
+
+    fn dropped_tags(dropped: &[DroppedReport]) -> Vec<String> {
+        dropped
+            .iter()
+            .map(|report| report.from_tag.clone())
             .collect()
     }
 
@@ -335,14 +441,78 @@ mod tests {
         let (router, _inbox) = router();
         let mut dropped = Vec::new();
         for index in 0..=DETACHED_BUFFER_CAPACITY {
-            let (_, shed) = router.deliver(inactive(&index.to_string()));
+            let (_, shed) = router.deliver(inactive(&index.to_string()), None);
             dropped.extend(shed);
         }
-        assert_eq!(tags(dropped), ["0"]);
+        assert_eq!(dropped_tags(&dropped), ["0"]);
         let attachment = router.attach(ClientGeneration(1));
         let held = tags(attachment.receiver.try_iter());
         assert_eq!(held.len(), DETACHED_BUFFER_CAPACITY);
         assert_eq!(held.first().map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn a_full_connection_queue_drops_the_oldest_and_keeps_the_newest() {
+        let (router, _inbox) = router();
+        let attachment = router.attach(ClientGeneration(1));
+        let mut dropped = Vec::new();
+        for index in 0..=EVENT_QUEUE_CAPACITY as u64 {
+            let (delivery, shed) = router.deliver(inactive(&index.to_string()), Some(index));
+            assert_eq!(delivery, Delivery::Sent(ClientGeneration(1)));
+            dropped.extend(shed);
+        }
+        // Nothing was reading: the 65th event pushed the first out, not itself.
+        assert_eq!(dropped_tags(&dropped), ["0"]);
+        assert_eq!(dropped[0].instance, Some(0), "named by the instance it was");
+        let held = tags(attachment.receiver.try_iter());
+        let expected: Vec<String> = (1..=EVENT_QUEUE_CAPACITY).map(|i| i.to_string()).collect();
+        assert_eq!(held, expected, "the newest survives, in order");
+    }
+
+    #[test]
+    fn a_dropped_report_is_named_exactly_whatever_the_connection_has_read() {
+        let (router, _inbox) = router();
+        let attachment = router.attach(ClientGeneration(1));
+        for index in 0..EVENT_QUEUE_CAPACITY as u64 {
+            router.deliver(inactive(&index.to_string()), Some(index));
+        }
+        // The connection reads three, then three more arrive, then one more than fits.
+        assert_eq!(
+            tags(attachment.receiver.try_iter().take(3)),
+            ["0", "1", "2"]
+        );
+        let capacity = EVENT_QUEUE_CAPACITY as u64;
+        for index in capacity..capacity + 3 {
+            let (_, shed) = router.deliver(inactive(&index.to_string()), Some(index));
+            assert!(shed.is_empty(), "there was room");
+        }
+        let (_, shed) = router.deliver(inactive("last"), Some(capacity + 3));
+        assert_eq!(dropped_tags(&shed), ["3"], "the oldest unread one");
+        assert_eq!(shed[0].instance, Some(3));
+    }
+
+    #[test]
+    fn the_instance_of_a_waiting_report_follows_it_to_the_connection_that_gets_it() {
+        let (router, _inbox) = router();
+        router.deliver(inactive("a"), Some(11));
+        router.deliver(inactive("a"), Some(12));
+        let first = router.attach(ClientGeneration(1));
+        assert_eq!(
+            first
+                .handed_reports
+                .get(&("room".to_string(), "a".to_string())),
+            Some(&Some(12)),
+            "the newest instance of the seat"
+        );
+        // Unread on the first connection, handed on to the second with its instance.
+        let second = router.attach(ClientGeneration(2));
+        assert_eq!(
+            second
+                .handed_reports
+                .get(&("room".to_string(), "a".to_string())),
+            Some(&Some(12))
+        );
+        assert_eq!(tags(second.receiver.try_iter()), ["a", "a"]);
     }
 
     #[test]

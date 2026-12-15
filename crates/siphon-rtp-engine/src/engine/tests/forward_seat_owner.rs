@@ -265,3 +265,60 @@ async fn a_reaped_identity_leaves_no_pump_task_behind() {
     .await
     .expect("the pump task ended with the identity");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_taken_after_the_identity_was_reaped_is_refused() {
+    // The identity is gone: a command that would run for it has nothing to run under, and says so
+    // rather than creating calls or seats under a `ClientId` nothing can present again.
+    let engine = Arc::new(Engine::new(UdpLoopbackDatapath::new()));
+    let first = engine
+        .attach_controller("sbc-1", ClientId(1))
+        .expect("attach");
+    let held = engine.try_hold_identity(first.client);
+    assert!(held.is_some(), "an identity that exists can be held");
+    drop(held);
+    disconnect(&engine, &first);
+    assert!(engine.controllers.is_empty(), "reaped");
+    assert!(
+        engine.try_hold_identity(first.client).is_none(),
+        "a reaped identity cannot be held"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_racing_the_last_detach_is_either_seen_by_the_reap_or_refused() {
+    // The reap decides under the lock the hold is taken on: whichever comes second finds the
+    // other's result. A hold that was given must still have its identity when the detach is done.
+    for round in 0..400u64 {
+        let engine = Arc::new(Engine::new(UdpLoopbackDatapath::new()));
+        let first = engine
+            .attach_controller("sbc-1", ClientId(round + 1))
+            .expect("attach");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let holder = {
+            let (engine, barrier) = (engine.clone(), barrier.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                engine.try_hold_identity(first.client)
+            })
+        };
+        barrier.wait();
+        engine.deregister_client(first.client, first.generation);
+        engine.detach_controller("sbc-1", first.generation);
+        let hold = holder.join().expect("holder");
+        match hold {
+            Some(hold) => {
+                assert!(
+                    !engine.controllers.is_empty(),
+                    "round {round}: a hold that was given kept its identity"
+                );
+                drop(hold);
+                assert!(
+                    engine.controllers.is_empty(),
+                    "round {round}: and the last release reaps it"
+                );
+            }
+            None => assert!(engine.controllers.is_empty(), "round {round}"),
+        }
+    }
+}

@@ -629,13 +629,19 @@ where
         {
             return Some(self.handle(scope.as_deref(), command).await);
         }
+        // Held here, before the task exists: it can first run after this connection has ended, and
+        // the identity must not be released in between.
+        let Some(hold) = self.engine.try_hold_identity(self.client) else {
+            return Some(CmdResult::Error {
+                reason: "the controller identity this command belongs to has ended".to_string(),
+            });
+        };
         self.held.entry(lane.to_owned()).or_default();
         let (engine, client, done) = (self.engine.clone(), self.client, self.done.clone());
         let lane = lane.to_owned();
         tokio::spawn(async move {
-            let result = engine
-                .handle_scoped(client, scope.as_deref(), command)
-                .await;
+            let result = engine.handle_held(client, scope.as_deref(), command).await;
+            drop(hold);
             // The connection may be gone by now; the command was served all the same.
             let _ = done.send(Finished { id, lane, result });
         });
@@ -1259,6 +1265,79 @@ mod tests {
                     ..Default::default()
                 },
             }
+        }
+
+        #[tokio::test]
+        async fn an_off_loop_command_whose_connection_ends_before_it_runs_keeps_its_identity() {
+            // The command runs as a task of its own, which can first run after the connection that
+            // submitted it has ended. The identity is held when the command is accepted, so the
+            // connection ending in between does not release it, and what the command makes is
+            // still its controller's after the reconnect.
+            let engine = std::sync::Arc::new(Engine::new(UdpLoopbackDatapath::new()));
+            let first = engine
+                .attach_controller("sbc-1", crate::engine::ClientId(1))
+                .expect("attach");
+            let uri = bot().await;
+            let sdp = phone_sdp().await;
+            let mut lanes = super::super::Lanes::new(engine.clone(), first.client);
+            let accepted = lanes
+                .serve(7, None, answer_local("late", sdp, Some(uri)), "late")
+                .await;
+            assert!(accepted.is_none(), "it runs as a task of its own");
+
+            // The connection ends before the task has run.
+            engine.deregister_client(first.client, first.generation);
+            engine.detach_controller("sbc-1", first.generation);
+
+            let finished = timeout(Duration::from_secs(5), lanes.finished.recv_async())
+                .await
+                .expect("the command ran")
+                .expect("and finished");
+            assert!(
+                matches!(finished.result, CmdResult::Ok { .. }),
+                "{:?}",
+                finished.result
+            );
+            let second = engine
+                .attach_controller("sbc-1", crate::engine::ClientId(2))
+                .expect("reattach");
+            assert_eq!(
+                second.client, first.client,
+                "the identity was kept for the command that was in flight"
+            );
+            let listed = engine.handle(second.client, Command::List).await;
+            assert!(
+                format!("{listed:?}").contains("late"),
+                "the call is still its controller's: {listed:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_off_loop_command_for_an_identity_that_is_gone_is_answered_with_an_error() {
+            let engine = std::sync::Arc::new(Engine::new(UdpLoopbackDatapath::new()));
+            let first = engine
+                .attach_controller("sbc-1", crate::engine::ClientId(1))
+                .expect("attach");
+            engine.deregister_client(first.client, first.generation);
+            engine.detach_controller("sbc-1", first.generation);
+            let mut lanes = super::super::Lanes::new(engine.clone(), first.client);
+            let answered = lanes
+                .serve(
+                    7,
+                    None,
+                    answer_local("late", phone_sdp().await, Some(bot().await)),
+                    "late",
+                )
+                .await;
+            assert!(
+                matches!(answered, Some(CmdResult::Error { .. })),
+                "answered at once, not dropped and not run: {answered:?}"
+            );
+            assert_eq!(
+                engine.session_count(),
+                0,
+                "nothing was made under a dead client"
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

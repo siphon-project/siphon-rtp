@@ -172,6 +172,18 @@ struct QuietReport {
     /// The seat's last-activity tick when it was reported.
     since: u64,
     target: ReportTarget,
+    /// Which report this was, among every report the registry has raised.
+    instance: u64,
+}
+
+/// A quiet-seat report that was dropped before reaching anyone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DroppedReport {
+    pub conference_id: String,
+    pub from_tag: String,
+    /// The instance it was raised as; `None` when that is not known, which clears the seat's mark
+    /// whatever instance it holds (the seat may then be reported once more, never lost).
+    pub instance: Option<u64>,
 }
 
 /// What became of a quiet-seat report handed to a controller identity's event delivery.
@@ -186,9 +198,9 @@ pub enum ReportDelivery {
     Dropped,
 }
 
-/// Delivers a quiet-seat report for `owner`: what became of it, and the `(conference_id, from_tag)`
-/// of every earlier report that was dropped to make room.
-pub type ReportDeliverer<'a> = dyn Fn(u64, Event) -> (ReportDelivery, Vec<(String, String)>) + 'a;
+/// Delivers a quiet-seat report for `owner`, raised as `instance`: what became of it, and every
+/// earlier report that was dropped to make room.
+pub type ReportDeliverer<'a> = dyn Fn(u64, u64, Event) -> (ReportDelivery, Vec<DroppedReport>) + 'a;
 
 /// A member as the registry tracks it.
 struct Member {
@@ -243,6 +255,9 @@ pub struct ForwardRegistry {
     /// The SRTCP send-index ledger every room's seats draw from (RFC 7714 §8), shared with the other
     /// registries of the engine so a key never repeats an index across rooms.
     ledger: std::sync::Arc<crate::srtcp_ledger::SrtcpLedger>,
+    /// The instance of the next quiet-seat report: every report a scan raises gets its own, so a
+    /// dropped report only ever clears the mark of its own instance.
+    report_sequence: std::sync::atomic::AtomicU64,
 }
 
 impl ForwardRegistry {
@@ -344,7 +359,7 @@ impl ForwardRegistry {
         &self,
         owner: u64,
         generation: u64,
-        handed: &std::collections::HashSet<(String, String)>,
+        handed: &std::collections::HashMap<(String, String), Option<u64>>,
     ) -> usize {
         let mut rearmed = 0;
         for mut room in self.rooms.iter_mut() {
@@ -359,7 +374,10 @@ impl ForwardRegistry {
                 if report.target == ReportTarget::Direct {
                     continue;
                 }
-                if handed.contains(&(room_id.clone(), member.tag.clone())) {
+                let handed_instance = handed.get(&(room_id.clone(), member.tag.clone()));
+                if handed_instance
+                    .is_some_and(|handed| handed.is_none_or(|instance| instance == report.instance))
+                {
                     report.target = ReportTarget::Generation(generation);
                 } else if report.target != ReportTarget::Generation(generation) {
                     member.reported = None;
@@ -372,14 +390,22 @@ impl ForwardRegistry {
 
     /// Forget that these seats were reported, because the report was dropped before it reached
     /// anyone: the next scan raises it again.
-    pub fn clear_report_marks(&self, dropped: impl IntoIterator<Item = (String, String)>) {
-        for (room_id, tag) in dropped {
-            if let Some(mut room) = self.rooms.get_mut(&room_id) {
-                if let Some(member) = room.members.iter_mut().find(|member| member.tag == tag) {
-                    if member
-                        .reported
-                        .is_some_and(|report| report.target != ReportTarget::Direct)
-                    {
+    pub fn clear_report_marks(&self, dropped: impl IntoIterator<Item = DroppedReport>) {
+        for report in dropped {
+            if let Some(mut room) = self.rooms.get_mut(&report.conference_id) {
+                if let Some(member) = room
+                    .members
+                    .iter_mut()
+                    .find(|member| member.tag == report.from_tag)
+                {
+                    // Only the instance that was dropped: a newer report of the same seat holds the
+                    // mark now, and it was not lost.
+                    if member.reported.is_some_and(|mark| {
+                        mark.target != ReportTarget::Direct
+                            && report
+                                .instance
+                                .is_none_or(|instance| instance == mark.instance)
+                    }) {
                         member.reported = None;
                     }
                 }
@@ -894,7 +920,7 @@ impl ForwardRegistry {
             return 0;
         }
         let mut raised = 0;
-        let mut dropped_reports: Vec<(String, String)> = Vec::new();
+        let mut dropped_reports: Vec<DroppedReport> = Vec::new();
         for mut room in self.rooms.iter_mut() {
             let room_id = room.key().clone();
             for member in &mut room.members {
@@ -915,9 +941,12 @@ impl ForwardRegistry {
                     conference_id: room_id.clone(),
                     from_tag: member.tag.clone(),
                 };
+                let instance = self
+                    .report_sequence
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let target = match (deliver, member.owner) {
                     (Some(deliver), Some(owner)) => {
-                        let (delivery, dropped) = deliver(owner, event);
+                        let (delivery, dropped) = deliver(owner, instance, event);
                         dropped_reports.extend(dropped);
                         match delivery {
                             ReportDelivery::Sent(generation) => {
@@ -946,6 +975,7 @@ impl ForwardRegistry {
                 member.reported = Some(QuietReport {
                     since: last,
                     target,
+                    instance,
                 });
                 raised += 1;
                 tracing::warn!(

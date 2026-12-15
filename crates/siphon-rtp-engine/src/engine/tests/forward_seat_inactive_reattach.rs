@@ -247,3 +247,43 @@ async fn a_full_detached_buffer_drops_the_oldest_report_and_the_seat_is_reported
     assert_eq!(reports, 1, "exactly one report for the quiet period");
     assert!(received.len() <= 64, "the buffer is bounded");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_connection_queue_drops_the_oldest_event_and_the_seat_is_reported_again() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let first = engine
+        .attach_controller("sbc-1", ClientId(1))
+        .expect("attach");
+    let _a = join(&engine, first.client, "a").await;
+    let sink = engine.event_sink(first.client).expect("sink");
+
+    // The report is queued for the connection, which has not read it.
+    engine.datapath().advance_clock(40);
+    assert_eq!(engine.scan_inactive_forward_seats(IDLE_TICKS), 1);
+
+    // Sixty-four more arrive behind it: the queue is full, and the oldest event is the one to go.
+    for index in 0..64 {
+        sink.try_send(marker(&format!("m{index}"))).expect("room");
+    }
+    engine.pump_all_events();
+
+    let received: Vec<Event> = first.events.try_iter().collect();
+    assert!(
+        !received
+            .iter()
+            .any(|event| matches!(event, Event::ForwardSeatInactive { .. })),
+        "the oldest event, the report, was dropped for room"
+    );
+    let markers = names(received);
+    assert_eq!(markers.len(), 64);
+    assert_eq!(
+        markers.last().map(String::as_str),
+        Some("m63"),
+        "the newest event survived"
+    );
+    assert_eq!(
+        engine.scan_inactive_forward_seats(IDLE_TICKS),
+        1,
+        "a report dropped for room is raised again, never lost silently"
+    );
+}

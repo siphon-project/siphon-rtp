@@ -48,7 +48,10 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   lists `forward_seat_inactive_reattach`. Events are delivered per connection: a superseded connection
   never receives what the replacement is owed, nothing is duplicated or reordered across the switch,
   and events raised while no connection is attached wait in a bounded buffer (oldest dropped first,
-  a dropped quiet report is raised again by the next scan).
+  a dropped quiet report is raised again by the next scan, and only the report that was dropped
+  is undone, never a newer one of the same seat). A command that runs as a task of its own holds
+  its controller identity from the moment the connection accepts it, so the connection ending first
+  cannot release the identity; a command whose identity is already gone is answered with an error).
 
 ### Changed
 
