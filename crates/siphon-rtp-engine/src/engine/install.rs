@@ -29,6 +29,7 @@ use super::{boxed_error_result, Engine, Leg, PipelineKind};
 
 mod dtls;
 mod dtls_both;
+pub(super) mod lite_ice;
 
 /// Which of a bridged call's two parties are secure, and the key pair that keys each: the engine's
 /// own key toward that party (what it advertised in the SDP that party received) and that party's
@@ -381,6 +382,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 return self.install_plain_relay(wiring)
             }
         }
+        if pipeline.is_transcode() {
+            self.follow_answer_ice(wiring);
+        }
         Ok(Vec::new())
     }
 
@@ -597,6 +601,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // once the carry that follows the answer puts the taps back (ETSI TS 103 221-2 §5.2).
         let mut call = call;
         self.pretap_relay(wiring.call_id, &mut call);
+        let call = self.await_lite_ice(wiring, call);
         self.media
             .register(call, self.datapath.clone(), owner_events);
         // Registered first: the first redirected datagram must find its actor.
@@ -716,6 +721,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // once the carry that follows the answer puts the taps back (ETSI TS 103 221-2 §5.2).
         let mut call = call;
         self.pretap_relay(wiring.call_id, &mut call);
+        let call = self.await_lite_ice(wiring, call);
         self.media
             .register(call, self.datapath.clone(), owner_events);
         // Registered first: the first redirected datagram must find its actor.
@@ -780,6 +786,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // once the carry that follows the answer puts the taps back (ETSI TS 103 221-2 §5.2).
         let mut call = call;
         self.pretap_relay(wiring.call_id, &mut call);
+        let call = self.await_lite_ice(wiring, call);
         self.media
             .register(call, self.datapath.clone(), owner_events);
         // Redirect the RTP legs to the actor (mux ⇒ RTCP rides these; the actor relays it), registered
@@ -1035,8 +1042,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         } else {
             peer_ice_credentials(info)
         };
-        // B's leg uses ICE only when B's SDP carries it unaltered and `ice: remove` left it on.
-        let far_uses_ice = info.is_ice() && !info.ice_mismatch && !far_ice_removed;
+        // B's leg uses ICE only when B's SDP carries it unaltered, `ice: remove` left it on, and a check
+        // is coming: a lite B of a lite engine runs none (RFC 8445 §8.2.2).
+        let far_uses_ice = info.is_ice()
+            && !info.ice_mismatch
+            && !far_ice_removed
+            && self.checks_run_against(info.ice_lite);
         if !far_uses_ice {
             // B's leg runs without ICE. Gathering at offer time installed the responder on the far
             // endpoints (that is how it received its own Binding responses), and leaving it there
@@ -1049,15 +1060,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         // A's leg uses ICE only when A itself offered it: the engine mints credentials for the call
         // under `ice: force` too, toward B, and A's plain endpoints must not be armed on that account
-        // — the layer-4 gate would drop every packet of a peer that never sends a check.
-        if near_remote_ice.is_none() {
+        // — the layer-4 gate would drop every packet of a peer that never sends a check. A lite A of a
+        // lite engine never sends one either (RFC 8445 §8.2.2).
+        let near_uses_ice = near_remote_ice.is_some() && self.checks_run_against(near_peer_is_lite);
+        if !near_uses_ice {
             for endpoint in near.endpoint_ids() {
                 self.datapath.set_ice(endpoint, None);
             }
         }
         let sides = [
             (
-                if near_remote_ice.is_some() {
+                if near_uses_ice {
                     near.endpoint_ids().collect::<Vec<_>>()
                 } else {
                     Vec::new()

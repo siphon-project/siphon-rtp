@@ -86,6 +86,7 @@ mod forward_video_webrtc;
 mod full_ice_roles;
 mod ice_force_plain_caller;
 mod ice_lite_local;
+mod ice_lite_nat_media;
 mod joined_seat_owner;
 mod live_recording_source;
 mod local_origin;

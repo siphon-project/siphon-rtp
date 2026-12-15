@@ -19,6 +19,7 @@ use siphon_rtp_li::PayloadDirection;
 use std::net::Ipv6Addr;
 
 mod identity;
+mod nat;
 
 const OPUS: u8 = 111;
 const CALLER_SSRC: u32 = 0x0A0A_0A0A;
@@ -152,6 +153,9 @@ struct Shape {
     callee_setup: &'static str,
     /// Both parties run ICE, and the offer asks for ICE (`ice: force`) toward the callee.
     ice: bool,
+    /// Each ICE party sits behind a NAT: its SDP names an address nothing answers on (`c=` and a
+    /// srflx candidate, RFC 5737), while its checks, records and media come from its host candidate.
+    nat: bool,
     answer_profile: ProfileFlags,
 }
 
@@ -163,6 +167,7 @@ impl Shape {
             callee_ip: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3)),
             callee_setup: "active",
             ice: false,
+            nat: false,
             answer_profile: ProfileFlags::default(),
         }
     }
@@ -195,6 +200,21 @@ fn offer_profile(shape: &Shape) -> ProfileFlags {
     }
 }
 
+/// What `party` signals for the call: its own address, or behind a NAT the `signalled` one.
+fn party_sdp(
+    shape: &Shape,
+    party: &Party,
+    signalled: &str,
+    setup: &str,
+    ice: Option<Ice>,
+) -> String {
+    if shape.nat {
+        nat::natted_webrtc_sdp(party, signalled, setup, ice)
+    } else {
+        webrtc_sdp(party.address, &party.certificate, setup, ice, "sendrecv")
+    }
+}
+
 /// Offer and answer the call, without running either handshake.
 async fn rig(shape: Shape) -> Rig {
     let engine = Engine::new(UdpLoopbackDatapath::new());
@@ -212,12 +232,12 @@ async fn rig(shape: Shape) -> Rig {
     let offered_to_b = offer_from_a(
         &engine,
         shape.call_id,
-        webrtc_sdp(
-            caller.address,
-            &caller.certificate,
+        party_sdp(
+            &shape,
+            &caller,
+            nat::CALLER_SIGNALLED,
             "actpass",
             shape.ice.then_some(CALLER_ICE),
-            "sendrecv",
         ),
         offer_profile(&shape),
     )
@@ -225,12 +245,12 @@ async fn rig(shape: Shape) -> Rig {
     let answered_to_a = answer_from_b(
         &engine,
         shape.call_id,
-        webrtc_sdp(
-            callee.address,
-            &callee.certificate,
+        party_sdp(
+            &shape,
+            &callee,
+            nat::CALLEE_SIGNALLED,
             shape.callee_setup,
             shape.ice.then_some(CALLEE_ICE),
-            "sendrecv",
         ),
         shape.answer_profile.clone(),
     )

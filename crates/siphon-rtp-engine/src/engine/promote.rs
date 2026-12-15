@@ -94,6 +94,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 return Err(format!("install relay redirect: {error}"));
             }
         }
+        // Built from the relay's rules, which aim at an ICE party's `c=` and latch nothing on its leg.
+        self.follow_actor_ice(call_id, [layout.near_endpoint, layout.far_endpoint]);
 
         // Record the promotion on the Call so demotion can restore the in-kernel Forward rules.
         if let Some(mut call) = self.calls.get_mut(call_id) {
@@ -382,6 +384,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 self.media.deregister(call_id);
                 return Err(format!("install processing redirect: {error}"));
             }
+        }
+        // A single-leg call's leg already has its follower (`answer_local`); a 2-leg one's gets one here.
+        if offer_only_restore.is_none() {
+            self.follow_actor_ice(call_id, redirect_endpoints.iter().copied());
         }
 
         // Record the promotion on the Call so demotion can restore the pre-promote datapath state: the
