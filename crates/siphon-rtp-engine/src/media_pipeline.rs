@@ -4342,6 +4342,11 @@ pub enum MediaControl {
         endpoint: EndpointId,
         remote: SocketAddr,
     },
+    /// Follow whatever pair the datapath holds as selected for `endpoint` now, read when the actor
+    /// takes this message: the seed of an actor built after a full agent's selection was reported.
+    /// Reading it here rather than carrying it keeps it ordered behind a selection the sweep reported
+    /// meanwhile, which the datapath adopted before reporting (RFC 8445 §8.1.1, §9).
+    IceSeed { endpoint: EndpointId },
     /// The bridge has let go of a held call: continue its egress streams, adopt its taps and, unless a
     /// DTLS key is still to come, start taking media (media_pipeline/secure_hold.rs).
     ResumeHeld(Box<HeldResume>),

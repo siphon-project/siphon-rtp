@@ -209,6 +209,11 @@ pub(super) async fn run_media_call<D>(
                     MediaInput::Control(MediaControl::IceSelected { endpoint, remote }) => {
                         call.ice_selected(endpoint, remote);
                     }
+                    MediaInput::Control(MediaControl::IceSeed { endpoint }) => {
+                        if let Some(remote) = datapath.ice_validated_source(endpoint) {
+                            call.ice_selected(endpoint, remote);
+                        }
+                    }
                     MediaInput::Control(MediaControl::AttachSecureLeg { leg }) => {
                         call.attach_secure_leg(leg);
                         tracing::debug!(target: "siphon_rtp::media", "DTLS-SRTP key installed on the media pipeline");

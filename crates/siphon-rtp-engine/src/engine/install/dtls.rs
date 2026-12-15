@@ -221,6 +221,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
             bridge.retire_unless_kept(plan);
         }
+        let call = self.await_lite_ice(wiring, call);
         self.media
             .register(call, self.datapath.clone(), owner_events);
         #[cfg(test)]

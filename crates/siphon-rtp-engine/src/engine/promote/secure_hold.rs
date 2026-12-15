@@ -594,18 +594,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             );
             return Err("media actor unavailable".to_string());
         }
-        // An ICE leg follows the pair its agent selected (RFC 8445 §8.1.1).
-        if self.datapath.watch_ice_validated(secure.rtp.id).is_some() {
-            if let Some(selected) = view.secure_destination {
-                self.media.control(
-                    call_id,
-                    MediaControl::IceSelected {
-                        endpoint: secure.rtp.id,
-                        remote: selected,
-                    },
-                );
-            }
-        }
+        // An ICE leg follows the pair ICE selected (RFC 8445 §8.1.1), and a later selection.
+        self.follow_actor_ice(call_id, [secure.rtp.id]);
         self.record_hold(
             call_id,
             SecureHold {

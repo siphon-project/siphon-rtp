@@ -996,6 +996,57 @@ datapath's Forward-path layer-2 gate.
   a forged, auth-failing packet from the gated address is dropped before it can move the reply
   direction (it never reaches the latch). Enforced in the actor because `Redirect` skips the datapath
   latch (`MediaCall::process` → `Direction::source_latch`).
+- **An ICE leg follows the validated pair, on every decoding kind** (RFC 8445 §12.1.1, §7.3.1.5). The
+  actor is built from the SDP, so its gate and egress start at the `c=`, which for a NATed ICE party
+  is its srflx candidate (or nothing it signalled, §7.3.1.3) while its checks and media come from the
+  NAT's mapping. Under `--ice-full` the agent's selection reaches the actor through the sweep. On an
+  ice-lite engine the answer arms the same follower the single-leg calls use
+  (`Engine::follow_single_leg_ice` over `Datapath::watch_ice_validated`) for each ICE leg of every
+  `*Media` kind (`install/lite_ice.rs`), and builds the actor with that leg's egress **held**
+  (`with_egress_awaiting_ice`) until the first nominated source arrives. Each source a nominating check
+  validates then narrows the direction's gate to it and re-points the egress (`MediaCall::ice_selected`);
+  a later, better nomination moves both. Nothing here widens what is accepted: the follower delivers
+  only a source a USE-CANDIDATE check authenticated with the engine's credentials, the datapath's
+  layer-4 gate still drops every other source first, and a stranger stays dropped at both layers. The
+  follower replays the current source on start, so an actor a re-offer rebuilds starts on the
+  validated pair, and a crypto bridge held in the actor (Layer 5d-ii) gets one too, so a nomination
+  made while held is followed. It ends with the endpoint (`Engine::release_endpoint`), or once no
+  owner has taken the source for several seconds. A borrowed association endpoint is left to
+  `follow_association_ice`. Under `--ice-full` the sweep reports a selection only when it changes, and
+  a re-answer with the same credentials keeps the running agent and its pair (RFC 8445 §9), so an actor
+  built after the selection is seeded with it, read back from the datapath where the agent adopted it.
+  The actor reads it when it takes the seed (`MediaControl::IceSeed`), not when the seed is sent: the
+  sweep adopts a selection before it reports it, so a newer pair selected in between (an ICE restart
+  nominating, §9) is either what the seed reads or reported after it, and the seed can never put the
+  actor back on the older pair.
+  One helper does both, `Engine::follow_actor_ice` (`install/lite_ice.rs`), for every actor that takes
+  over an ICE leg: the answer's `*Media` install, a crypto bridge held in the actor, and a plain relay
+  promoted into it (`promote_passthrough`, `promote_to_processing`), whose actor is built from the
+  relay's rules, which aim at the `c=` and latch nothing on an ICE leg. Before this, a NATed ICE caller
+  on any decoding kind of a lite engine was refused as `UnsignalledSource` and heard nothing (tests
+  `tests/ice_lite_nat_media.rs`).
+- **A lite peer of a lite engine is not an ICE leg** (RFC 8445 §2.5, §8.2.2). Neither side initiates a
+  check, so no source is ever validated: arming the responder on that leg made the layer-4 gate drop
+  every packet of the peer for the whole call, and holding the actor's egress for a selection would
+  send it nothing. Each agent sends to the other's candidate, which for a lite agent is its host
+  candidate, the address its `c=` names. So `Engine::checks_run_against` takes that leg off ICE when
+  the engine runs no full agent and the peer signalled `a=ice-lite`: no responder on its endpoints
+  (`arm_answer_ice`), `near_ice`/`far_ice` false, and the leg runs on the signalled-source gate,
+  SSRC-consistent latch and signalled destination of layers 2 and 3, exactly like a non-ICE leg. A
+  stranger is dropped there as on any non-ICE leg, and a re-offer that moves the peer to another port
+  bars the superseded port from latching again (layer 3, "superseded"). The ICE follower never sees
+  that bar, and needs none: it only reads endpoints with ICE credentials, which the bar exempts
+  because only a check moves their path. RFC 7675 consent is not run on that leg either, and
+  that is correct: consent freshness is a check on a selected ICE pair, and between two lite agents
+  there is no ICE session and no pair to keep consent on (RFC 8445 §2.5: a lite agent only answers
+  checks, it never sends one). Under `--ice-full` the engine's agent runs the checks against a lite
+  peer, so nothing changes.
+- **Known gap: non-mux RTCP of a secure decoding kind on an ice-lite leg.** Only the RTP endpoint of
+  an ICE leg is followed. Where the actor relays a non-multiplexed companion RTCP port (the SDES
+  `*Media` kinds), that relay stays gated to and aimed at the signalled RTCP address, which a NATed
+  ICE party's RTCP does not come from. Plain `Media` relays RTCP in the datapath, which follows the
+  validated source by itself, and WebRTC always multiplexes (RFC 8834 §4.5), so this only bites an
+  SDES ICE peer without `a=rtcp-mux`.
 - **RTCP & unknown packets** are relayed verbatim (RFC 5761 demux on the payload-type byte); only audio
   RTP is transcoded. On the plaintext `Media` path, companion (non-mux) RTCP stays on the in-datapath
   Forward fast path. On the **secure** transcode (`SrtpMedia`) path it cannot ride the datapath (it is
