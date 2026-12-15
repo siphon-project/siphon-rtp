@@ -3259,6 +3259,11 @@ mod tests {
             .ok()
             .and_then(|leg| leg.into_inner().ok())
             .expect("one owner");
+        give_back_leg(keyed, leg, learned);
+    }
+
+    /// Give back `leg`, the key the actor is to resume with.
+    fn give_back_leg(keyed: &KeyedBridge, leg: SecureLeg, learned: SymmetricLatch) {
         keyed
             .bridge
             .release(
@@ -3444,7 +3449,29 @@ mod tests {
             keyed.bridge.has_latch(keyed.secure.id),
             "a held leg without ICE carries a latch for the release to resume into"
         );
-        give_back(&keyed, held, SymmetricLatch::default());
+        // The replacement association handshakes for real: the peer now holds the new certificate,
+        // and the leg the actor gives back is the one that handshake produced.
+        keyed.peer_leg = peer_handshake(
+            keyed.peer_b.clone(),
+            keyed.secure.local_addr,
+            &rekeyed,
+            &keyed.engine_cert.fingerprint(),
+        )
+        .await;
+        let mut fresh = None;
+        for _ in 0..100 {
+            fresh = keyed.bridge.take_retained(keyed.secure.id);
+            if fresh.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(held);
+        let fresh = Arc::try_unwrap(fresh.expect("the replacement handshake keyed the leg"))
+            .ok()
+            .and_then(|leg| leg.into_inner().ok())
+            .expect("one owner");
+        give_back_leg(&keyed, fresh, SymmetricLatch::default());
         let origin = keyed.peer_b.clone();
         assert!(peer_sends(&mut keyed, &origin, 40, 0x0B0B_0B0B).await);
         let stranger = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 3), 0))
