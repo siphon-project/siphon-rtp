@@ -163,7 +163,8 @@ fn plan(own: &Peer, other: &Peer, engine: &DtlsCertificate, symmetric: bool) -> 
 /// Allocations over `FRAMES` relayed packets from the sender's association, toward a second DTLS
 /// association (`both`) or toward a plain peer, RTCP or RTP. `retag`: the receiver expects another
 /// payload type number for the same codec, so every RTP packet is renumbered (RFC 3264 §8.3.2).
-/// `symmetric`: both legs are gated on any source, so every packet passes the reply latch.
+/// `symmetric`: both legs are gated on any source rather than exactly. A both-DTLS leg passes its reply
+/// latch either way.
 async fn allocations_over(both: bool, rtcp: bool, retag: bool, symmetric: bool) -> usize {
     let datapath = UdpLoopbackDatapath::new();
     let sender = peer(&datapath, 2).await;
@@ -232,7 +233,7 @@ async fn allocations_over(both: bool, rtcp: bool, retag: bool, symmetric: bool) 
         }
     }
     assert!(keyed, "the bridge keyed its legs");
-    if both && symmetric {
+    if both {
         assert_eq!(
             bridge.latched_source(sender.endpoint.id),
             Some(sender.address),
@@ -299,19 +300,24 @@ async fn translating_the_payload_type_allocates_nothing_per_packet() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn the_symmetric_latch_of_a_both_dtls_leg_allocates_nothing_per_packet() {
-    // Both legs signalled `symmetric`: every packet is admitted by the reply latch after its own
-    // association opened it (docs/security-and-nat.md §4 layer 3), and that adds no allocation.
+async fn the_reply_latch_of_a_both_dtls_leg_allocates_nothing_per_packet() {
+    // Every both-DTLS leg without ICE admits each packet through its reply latch after its own
+    // association opened it (docs/security-and-nat.md §4 layer 3), gated exactly or, signalled
+    // `symmetric`, on any source. Neither adds an allocation over the plain peer's relay, which
+    // carries no latch.
     for (label, rtcp) in [("SRTP", false), ("SRTCP", true)] {
-        let unlatched = allocations_over(true, rtcp, false, false).await;
-        let latched = allocations_over(true, rtcp, false, true).await;
-        println!(
-            "{label}: {latched} allocations over {FRAMES} latched packets against {unlatched}"
-        );
-        assert!(
-            latched <= unlatched,
-            "{label}: the latch allocates {latched} times over {FRAMES} packets against \
-             {unlatched} without it"
-        );
+        let plain = allocations_over(false, rtcp, false, false).await;
+        for (gate, symmetric) in [("exact", false), ("symmetric", true)] {
+            let latched = allocations_over(true, rtcp, false, symmetric).await;
+            println!(
+                "{label}, {gate}: {latched} allocations over {FRAMES} latched packets against \
+                 {plain} for a plain peer"
+            );
+            assert!(
+                latched <= plain,
+                "{label}, {gate}: the latched relay allocates {latched} times over {FRAMES} \
+                 packets against {plain} for a plain peer"
+            );
+        }
     }
 }

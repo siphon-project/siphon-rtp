@@ -244,14 +244,13 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         // drops it; the reply follows the latched source (RFC 3550 §8, RFC 4961;
         // docs/security-and-nat.md §4 layer 3).
         if let Some(latch) = &latch {
-            match latch.admit(packet.source, rtp_media_ssrc(out.as_slice())) {
-                Admission::Refused => {
-                    refusals.log(Refusal::NewSource, context);
-                    self.datapath.note_dropped(packet.endpoint);
-                    return;
-                }
-                Admission::Moved(adopted) => self.follow_latch(packet.endpoint, adopted),
-                Admission::Unchanged => {}
+            let ssrc = rtp_media_ssrc(out.as_slice());
+            if self.admit_to_latch(packet.endpoint, latch, packet.source, ssrc)
+                == Admission::Refused
+            {
+                refusals.log(Refusal::NewSource, context);
+                self.datapath.note_dropped(packet.endpoint);
+                return;
             }
         }
         // A bundled leg's video is told from its audio now that it is plaintext (RFC 8843 §9.2) and goes

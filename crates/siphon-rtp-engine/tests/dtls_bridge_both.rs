@@ -1075,3 +1075,105 @@ async fn a_moved_party_s_old_transport_cannot_take_the_fresh_latch() {
     );
     assert!(silent(&old).await, "nothing goes back to the old transport");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exactly_gated_leg_latches_the_port_as_well() {
+    // An exact gate checks the address, not the port (docs/security-and-nat.md §4 layer 2).
+    let call = Call::new(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    latch_both(&call, &mut alice_leg, &mut bob_leg, 1).await;
+    // A second stream from another port of each party's own address authenticates and is dropped.
+    let beside_alice = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0))
+        .await
+        .expect("bind");
+    let beside_bob = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 3), 0))
+        .await
+        .expect("bind");
+    send_from(
+        &beside_alice,
+        &call.alice.endpoint,
+        &mut alice_leg,
+        &rtp(1, 0x0D0D_0001),
+    )
+    .await;
+    send_from(
+        &beside_bob,
+        &call.bob.endpoint,
+        &mut bob_leg,
+        &rtp(1, 0x0D0D_0002),
+    )
+    .await;
+    assert_eq!(call.bob.receive(&mut bob_leg).await, None);
+    assert_eq!(call.alice.receive(&mut alice_leg).await, None);
+    assert_eq!(call.dropped(&call.alice), 1);
+    assert_eq!(call.dropped(&call.bob), 1);
+    // Alice's NAT rebinds to that port, her own stream under its own SSRC: the reply follows.
+    send_from(
+        &beside_alice,
+        &call.alice.endpoint,
+        &mut alice_leg,
+        &rtp(2, ALICE_SSRC),
+    )
+    .await;
+    assert_eq!(
+        call.bob.receive(&mut bob_leg).await,
+        Some(rtp(2, ALICE_SSRC))
+    );
+    call.bob.send(&mut bob_leg, &rtp(2, BOB_SSRC)).await;
+    assert_eq!(
+        receive_on(&beside_alice, &mut alice_leg).await,
+        Some(rtp(2, BOB_SSRC))
+    );
+    assert!(
+        silent(&beside_bob).await,
+        "nothing goes to the second stream"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repeated_answer_before_the_moved_party_sends_keeps_its_old_transport_out() {
+    let mut call = Call::symmetric(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    latch_both(&call, &mut alice_leg, &mut bob_leg, 1).await;
+    let old = call.alice.socket.clone();
+    call.alice.socket = Arc::new(
+        UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 6), 0))
+            .await
+            .expect("bind"),
+    );
+    call.alice.address = call.alice.socket.local_addr().expect("addr");
+    // The re-answer that moves Alice, then the same answer again before she sends from the new one.
+    for _ in 0..2 {
+        call.bridge.register_both(
+            call.alice.plan(&call.bob, &call.engine, DtlsRole::Server),
+            call.bob.plan(&call.alice, &call.engine, DtlsRole::Server),
+        );
+    }
+    send_from(
+        &old,
+        &call.alice.endpoint,
+        &mut alice_leg,
+        &rtp(2, ALICE_SSRC),
+    )
+    .await;
+    assert_eq!(
+        call.bob.receive(&mut bob_leg).await,
+        None,
+        "the superseded transport still cannot latch"
+    );
+    call.alice.send(&mut alice_leg, &rtp(3, ALICE_SSRC)).await;
+    assert_eq!(
+        call.bob.receive(&mut bob_leg).await,
+        Some(rtp(3, ALICE_SSRC))
+    );
+    call.bob.send(&mut bob_leg, &rtp(2, BOB_SSRC)).await;
+    assert_eq!(
+        call.alice.receive(&mut alice_leg).await,
+        Some(rtp(2, BOB_SSRC))
+    );
+    assert!(silent(&old).await);
+}

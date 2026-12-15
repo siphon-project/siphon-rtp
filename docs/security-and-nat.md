@@ -339,7 +339,9 @@ Latch state machine, per direction:
   port, and until something latches the reply goes to the new signalled destination. The bar is
   lifted by the next latch, replaced by the next move, and removed with the endpoint. The SRTP
   bridge and the both-DTLS relay build a moved peer's fresh reply latch the same way
-  (`SymmetricLatch::superseding`), whether the move keeps the party's association or re-keys it. The
+  (`SymmetricLatch::superseding`), whether the move keeps the party's association or re-keys it;
+  the both-DTLS relay also carries a bar nothing has lifted yet into the next registration's latch
+  (`SymmetricLatch::superseded`), so a repeated answer before the new transport sends keeps it. The
   XDP backend stores the bar in the flow's own latch fields, as a third `latch_valid` state
   (`latch_state::SUPERSEDED`): the loader writes it when a rule toward the endpoint moves its
   signalled destination and carries it across the endpoint's own rewrite, and the classifier refuses
@@ -854,8 +856,9 @@ is wrong, and encryption defeats A2 eavesdrop.
 > `DtlsBothMedia` against the one `MediaCall` actor (caller as `KeyedParty::Caller`, callee as
 > `KeyedParty::Callee`). Each endpoint re-enforces `bridge_source_filter` and the RFC 7983 demux
 > before any crypto, and feeds its own handshake even while the other leg has no ICE pair yet.
-> On `DtlsBoth` a leg gated on any source (signalled `symmetric`) and not managed by ICE also runs
-> the Layer 3 reply latch (`SymmetricLatch`, `dtls_bridge/latch.rs`), decided after its own
+> On `DtlsBoth` every leg not managed by ICE also runs
+> the Layer 3 reply latch, whether gated on any source (signalled `symmetric`) or exactly (the gate
+> checks the address, not the port) (`SymmetricLatch`, `dtls_bridge/latch.rs`), decided after its own
 > association authenticated the datagram (RFC 3711 §3.3) and before the payload-type retag, the
 > re-seal and the taps: the first RTP source is adopted and the reply toward that party (its
 > association's DTLS records included) goes there, a NAT rebind keeping the stream's SSRC is
@@ -863,9 +866,12 @@ is wrong, and encryption defeats A2 eavesdrop.
 > dropped (`Refusal::NewSource`) even though it authenticates. Each registration builds a fresh
 > latch, keeping the reply on the adopted source while the gate still admits it and the party was
 > not moved; a re-answer that moves the party, with its association kept or re-keyed, refuses the
-> superseded transport until the new one latches (Layer 3, "superseded"). An ICE-managed leg moves
-> only on an authenticated check (Layer 4) and an exactly gated leg has no address left to choose,
-> so neither carries the latch.
+> superseded transport until the new one latches, and a repeated registration before then carries
+> the bar on (Layer 3, "superseded"). A latch belongs to one registration: it publishes its moves
+> into the destination it was bound to under its own lock, and the next registration retires it
+> under that lock before re-pointing the leg, so a handler still holding the replaced flow cannot
+> steer the destination the new registration set (a kept association reuses the same watch). An
+> ICE-managed leg moves only on an authenticated check (Layer 4), so it carries no latch.
 > The bridge drops media toward an unkeyed leg as pre-key; the actor holds both directions pending
 > until **both** handshakes have
 > delivered keys: one party keyed opens nothing, so no SRTP is ever sent under a half-keyed call and

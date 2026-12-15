@@ -162,6 +162,9 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         if let Some(adopted) = kept_reply {
             leg.destination.send_replace(Some(adopted));
         }
+        if let Some(latch) = &latch {
+            latch.bind(leg.destination.clone());
+        }
         leg.latch = latch;
         leg
     }

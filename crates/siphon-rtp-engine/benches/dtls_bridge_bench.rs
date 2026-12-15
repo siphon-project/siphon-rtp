@@ -31,9 +31,8 @@
 //!   call whose both legs are DTLS-SRTP (`PipelineKind::DtlsBoth`): unprotected under the sender's
 //!   association, protected under the receiver's (RFC 3711 under two DTLS keyings). The delta against
 //!   `transcrypt_secure_rtp_to_plain` is what a second DTLS association costs over an SDES one, and
-//!   against `secure_rtp_to_plain` what the second transform costs. The far leg is signalled
-//!   `symmetric`, so `dtls_both_far_rtp_to_near` also pays its symmetric reply latch and the delta
-//!   against `dtls_both_near_rtp_to_far` is what the latch costs.
+//!   against `secure_rtp_to_plain` what the second transform costs. Both legs pass their reply
+//!   latch; the far leg is signalled `symmetric` (gated on any source), the near one exactly.
 //! - `dtls_both_pre_key_drop` — SRTP from a keyed leg while the other association has not keyed. It
 //!   is dropped before any crypto, so it has to stay cheaper than a relayed packet.
 //! - `unkeyed_drop` — SRTP arriving before any handshake has keyed the leg. It has to stay cheaper
@@ -711,8 +710,8 @@ fn dtls_bridge_both(criterion: &mut Criterion) {
     };
     let addr_dave = address(&dave);
     let bridge = Arc::new(DtlsBridge::new(datapath.clone()));
-    // Bob's leg is signalled `symmetric`: gated on any source, so each of his packets also passes
-    // the reply latch (docs/security-and-nat.md §4 layer 3). Alice's is gated exactly and has none.
+    // Bob's leg is signalled `symmetric`, gated on any source; Alice's is gated exactly. Both pass
+    // the reply latch (docs/security-and-nat.md §4 layer 3).
     bridge.register_both(
         plan(&near, addr_alice, &certs[0], &far, addr_bob, false),
         plan(&far, addr_bob, &certs[1], &near, addr_alice, true),
