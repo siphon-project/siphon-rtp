@@ -130,6 +130,10 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
         ));
     }
 
+    // Let udev finish renaming and addressing the new links before anything reads them (best effort:
+    // absent on a minimal host).
+    let _ = Command::new("udevadm").arg("settle").status();
+
     let engine_mac = read_mac(VETH_ENGINE)?;
     let peer_mac = read_mac(VETH_PEER)?;
 
@@ -203,6 +207,25 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
         .set_flow(key, flow)
         .map_err(|error| format!("set_flow: {error}"))?;
 
+    // Attaching the program (or a network manager on the host) can flush the entry added above: on a
+    // hosted runner it was gone by the time the datagram arrived, the lookup found no neighbour and
+    // the relay fell back to userspace. Check it, and re-add it right before the inject, so the
+    // smoke exercises the resolved path whatever happened in between. A real neighbour comes from
+    // ARP, so this is a test-environment concern only.
+    // Hosts running udev apply a name-derived MAC to a new veth asynchronously, so the addresses
+    // read at creation can be stale. Read them again now, after the attach and the flow install,
+    // which is what the frames below are built from and asserted against.
+    let engine_mac = read_mac(VETH_ENGINE)?;
+    let peer_mac = read_mac(VETH_PEER)?;
+    let neighbour_flushed = !neighbour_present(&peer_mac);
+    add_static_neighbour(&peer_mac).map_err(|error| format!("re-add the neighbour: {error}"))?;
+    if !neighbour_present(&peer_mac) {
+        return Err(format!(
+            "the static neighbour is not present right before the inject\n{}",
+            environment_report()
+        ));
+    }
+
     // Build the datagram the caller sends to the engine (valid checksums via the loader's builder).
     let inbound = FrameAddrs {
         dst_mac: engine_mac,
@@ -217,20 +240,6 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
     let mut inbound_frame = vec![0u8; headers::TOTAL_HDR_LEN + RTP_PAYLOAD.len()];
     let inbound_len = headers::build_udp_frame(&inbound, &RTP_PAYLOAD, &mut inbound_frame)
         .ok_or("build inbound frame")?;
-
-    // Attaching the program (or a network manager on the host) can flush the entry added above: on a
-    // hosted runner it was gone by the time the datagram arrived, the lookup found no neighbour and
-    // the relay fell back to userspace. Check it, and re-add it right before the inject, so the
-    // smoke exercises the resolved path whatever happened in between. A real neighbour comes from
-    // ARP, so this is a test-environment concern only.
-    let neighbour_flushed = !neighbour_present(&peer_mac);
-    add_static_neighbour(&peer_mac).map_err(|error| format!("re-add the neighbour: {error}"))?;
-    if !neighbour_present(&peer_mac) {
-        return Err(format!(
-            "the static neighbour is not present right before the inject\n{}",
-            environment_report()
-        ));
-    }
 
     let peer_ifindex = if_nametoindex(VETH_PEER)?;
     let capture = PacketSocket::open(peer_ifindex)?;
