@@ -246,7 +246,8 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
             // The program loaded and attached, so a missing relayed frame is a regression.
             let stats = loader.flow_stats(key);
             return Err(format!(
-                "no relayed frame observed after the program attached (per-flow stats: {stats:?})"
+                "no relayed frame observed after the program attached (per-flow stats: {stats:?})\n{}",
+                environment_report()
             ));
         }
         let received = match capture.recv(&mut buffer) {
@@ -395,6 +396,54 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
 
         return Ok(SmokeOutcome::Ran);
     }
+}
+
+/// What the kernel's next-hop lookup (`bpf_fib_lookup`) depends on, for a failure message: the
+/// program reports no drop reason, and a CI runner cannot be inspected afterwards.
+fn environment_report() -> String {
+    let mut report = String::from("environment at failure:\n");
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    report.push_str(&format!("kernel {}", kernel.trim()));
+    for scope in ["all", "default", VETH_ENGINE] {
+        for name in ["forwarding", "rp_filter"] {
+            let value = fs::read_to_string(format!("/proc/sys/net/ipv4/conf/{scope}/{name}"))
+                .map_or_else(
+                    |error| format!("unreadable ({error})"),
+                    |v| v.trim().to_string(),
+                );
+            report.push_str(&format!("\nconf.{scope}.{name} = {value}"));
+        }
+    }
+    let ip_forward = fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap_or_default();
+    report.push_str(&format!("\nip_forward = {}", ip_forward.trim()));
+    for args in [
+        vec!["-d", "link", "show", "dev", VETH_ENGINE],
+        vec!["addr", "show", "dev", VETH_ENGINE],
+        vec!["neigh", "show", "dev", VETH_ENGINE],
+        vec!["route", "show", "table", "all"],
+        vec!["rule", "show"],
+        vec![
+            "route",
+            "get",
+            "203.0.113.2",
+            "from",
+            "203.0.113.1",
+            "iif",
+            VETH_ENGINE,
+        ],
+    ] {
+        let output = Command::new("ip").args(&args).output();
+        let text = match output {
+            Ok(output) => format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Err(error) => format!("spawn failed: {error}"),
+        };
+        report.push_str(&format!("\n$ ip {}\n{}", args.join(" "), text.trim_end()));
+    }
+    report
 }
 
 /// Create and close a one-entry array map with a raw `bpf(BPF_MAP_CREATE)`. `Err(errno)` is the
