@@ -491,7 +491,7 @@ async fn floor_to_a_seat_without_a_floor_stream_is_an_error() {
 #[tokio::test]
 async fn floor_traffic_keeps_a_seat_from_going_inactive() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let a = seat(&engine, "a", Some(FLOOR_FMTP)).await;
     let _b = seat(&engine, "b", Some(FLOOR_FMTP)).await;
     engine.datapath().advance_clock(40);

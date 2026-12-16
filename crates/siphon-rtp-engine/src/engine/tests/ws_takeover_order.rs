@@ -97,7 +97,7 @@ async fn a_ws_takeover_bridge_owns_the_leg_before_it_is_redirected() {
 async fn a_refused_redirect_announces_nothing_and_leaves_the_relay_running() {
     let (engine, datapath, (phone_a, near_addr), (phone_b, _)) =
         relay_on_a_recording_datapath("ws-refused").await;
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (ws_uri, _frames, _downlink) = takeover_ws_server().await;
 
     datapath.fail_redirect_installs(true);

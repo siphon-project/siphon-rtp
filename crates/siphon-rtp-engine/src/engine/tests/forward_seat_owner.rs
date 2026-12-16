@@ -90,7 +90,7 @@ async fn an_inactive_report_raised_while_detached_reaches_the_reconnected_contro
     engine.datapath().advance_clock(40);
     assert_eq!(engine.scan_inactive_forward_seats(IDLE_TICKS), 1);
 
-    let second = engine
+    let mut second = engine
         .attach_controller("sbc-1", ClientId(2))
         .expect("reattach");
     assert!(

@@ -855,7 +855,7 @@ async fn an_active_reoffer_that_adds_audio_with_no_phone_call_is_refused_by_name
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deleting_the_data_only_call_ends_the_phone_call_and_closes_every_channel() {
-    let session = connect(plain_engine(), false).await;
+    let mut session = connect(plain_engine(), false).await;
     let (desk, desk_address) = phone().await;
     let (_, engine_far) = session.call_out(PHONE, desk_address).await;
     media_both_ways(&session, &desk, engine_far, 0xA11C).await;
@@ -1505,7 +1505,7 @@ async fn an_answer_that_names_another_association_is_refused_and_leaves_the_call
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_association_from_the_apps_re_offer_ends_the_phone_call_that_rode_the_old_one() {
-    let session = connect(plain_engine(), false).await;
+    let mut session = connect(plain_engine(), false).await;
     let (_desk, desk_address) = phone().await;
     let _ = session.call_out(PHONE, desk_address).await;
 

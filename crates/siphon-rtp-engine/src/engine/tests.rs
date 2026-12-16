@@ -3644,7 +3644,7 @@ async fn a_room_playback_reports_its_end_against_the_conference_not_a_call() {
     // else.
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -3785,7 +3785,7 @@ async fn a_room_recording_captures_the_mix_and_reports_the_finished_file() {
     // recording uses, so both produce the same file and the same completion event.
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -4206,7 +4206,7 @@ async fn beep_detection_promotes_a_same_codec_call_and_reports_the_tone_to_the_c
     // record tone, and the controller receives one `Event::BeepDetected` naming that leg.
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let rx = engine.datapath().rx();
     tokio::spawn(run_redirect_dispatcher(
         rx,
@@ -4935,7 +4935,7 @@ async fn finish_call_emits_a_call_summary_event_for_the_cdr() {
     // owner's event sink. A plain relay (both PCMU) has no media actor, so the summary is
     // counters-only — the common case, and it proves the emit path without needing live media.
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (_phone_a, addr_a) = phone().await;
     let (_phone_b, addr_b) = phone().await;
 
@@ -8060,7 +8060,7 @@ async fn answer_local_terminates_a_dtls_offerer_on_the_local_pipeline() {
     // the caller until then and speaks SRTP after.
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -8133,7 +8133,7 @@ async fn answer_local_terminates_a_dtls_offerer_on_the_local_pipeline() {
     // …and the caller's SRTP is decrypted and decoded on the way in.
     let speaker = Arc::new(Mutex::new(caller_leg));
     let sender = phone_a.clone();
-    let samples = record_caller_while(&engine, &events, "dtls-local", async move {
+    let samples = record_caller_while(&engine, &mut events, "dtls-local", async move {
         for sequence in 20..30u16 {
             let mut sealed = Vec::new();
             speaker
@@ -8162,7 +8162,7 @@ async fn answer_local_runs_ice_on_the_local_pipeline() {
     // which here is deliberately not the signalled `c=`, so following the SDP would be visible.
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new()).with_full_ice();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -8297,7 +8297,7 @@ async fn answer_local_runs_ice_on_the_local_pipeline() {
 
     // …and the caller's media on the selected pair is decoded.
     let sender = phone_a.clone();
-    let samples = record_caller_while(&engine, &events, "ice-local", async move {
+    let samples = record_caller_while(&engine, &mut events, "ice-local", async move {
         for sequence in 0..10u16 {
             sender
                 .send_to(&ulaw_rtp_packet(sequence, 0x0D0D_0D0D, 0x20), engine_media)
@@ -11400,7 +11400,7 @@ async fn play_media_promotes_an_offer_only_call_and_plays_the_prompt() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
     // Register the owner's event channel *before* the play so the promoted actor's PlayFinished
     // has somewhere to land (the actor's event sink is the owning client's channel).
-    let events_rx = engine.register_client(CLIENT);
+    let mut events_rx = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -11543,7 +11543,7 @@ async fn voicemail_call(
 
 /// Wait for the `recording_finished` event for `recording_id`, skipping anything else.
 async fn next_recording_finished(
-    events: &ConnectionEvents,
+    events: &mut ConnectionEvents,
 ) -> Option<(
     String,
     Option<String>,
@@ -11574,7 +11574,7 @@ async fn a_voicemail_records_the_caller_and_reports_the_finished_file() {
     // file is closed. A consumer that acts on the event must never read a half-written file.
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -11638,7 +11638,7 @@ async fn a_voicemail_records_the_caller_and_reports_the_finished_file() {
         "stop accepted: {stopped:?}"
     );
 
-    let (finished_id, path, duration_ms, reason) = next_recording_finished(&events)
+    let (finished_id, path, duration_ms, reason) = next_recording_finished(&mut events)
         .await
         .expect("a recording_finished event arrives");
     assert_eq!(finished_id, recording_id, "the event correlates by id");
@@ -11665,7 +11665,7 @@ async fn a_recording_is_finalized_when_the_call_ends_under_it() {
     // zero samples, which is what aborting the writer task would leave.
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -11730,7 +11730,7 @@ async fn a_recording_is_finalized_when_the_call_ends_under_it() {
         engine.recordings.is_empty(),
         "the call's recording is ended, not left registered"
     );
-    let (_id, path, duration_ms, reason) = queued_recording_finished(&events)
+    let (_id, path, duration_ms, reason) = queued_recording_finished(&mut events)
         .expect("the completion event is queued before delete returns");
     assert_eq!(reason, siphon_rtp_proto::RecordingEndReason::CallEnded);
     assert!(
@@ -11749,7 +11749,7 @@ async fn a_recording_is_finalized_when_the_call_ends_under_it() {
 /// The `recording_finished` event already queued on `events`, skipping anything else. It does not
 /// wait: it is for a verb that promises the recording is finalized before the verb returns.
 fn queued_recording_finished(
-    events: &ConnectionEvents,
+    events: &mut ConnectionEvents,
 ) -> Option<(
     String,
     Option<String>,
@@ -11778,7 +11778,7 @@ async fn a_recording_is_finalized_when_the_media_timeout_reaps_the_call() {
     // `call_ended` completion, and nothing left registered once the reap returns.
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -11836,7 +11836,7 @@ async fn a_recording_is_finalized_when_the_media_timeout_reaps_the_call() {
         engine.recordings.is_empty(),
         "the reaped call's recording is ended, not left registered"
     );
-    let (_id, path, duration_ms, reason) = queued_recording_finished(&events)
+    let (_id, path, duration_ms, reason) = queued_recording_finished(&mut events)
         .expect("the completion event is queued before the reap returns");
     assert_eq!(reason, siphon_rtp_proto::RecordingEndReason::CallEnded);
     assert!(
@@ -12029,7 +12029,7 @@ async fn an_endless_hold_bed_accepts_with_no_duration_and_keeps_playing_until_st
     // would have drained, ending only when the controller stops it.
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events_rx = engine.register_client(CLIENT);
+    let mut events_rx = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -12408,7 +12408,7 @@ async fn overlay_tone_playback_runs_end_to_end_through_the_control_plane() {
     // the code that acts on it — a field parsed and dropped would pass none of these.
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events_rx = engine.register_client(CLIENT);
+    let mut events_rx = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -12686,7 +12686,7 @@ async fn play_media_from_a_url_that_never_answers_ends_with_play_finished_error(
             max_redirects: 1,
             allow_hosts: StdArc::new(Vec::new()),
         });
-    let events_rx = engine.register_client(CLIENT);
+    let mut events_rx = engine.register_client(CLIENT);
     let (_phone, addr_a) = phone().await;
     let _ = engine
         .handle(
@@ -12793,7 +12793,7 @@ async fn stopping_a_url_playback_before_its_fetch_lands_cancels_it() {
             max_redirects: 1,
             allow_hosts: StdArc::new(Vec::new()),
         });
-    let events_rx = engine.register_client(CLIENT);
+    let mut events_rx = engine.register_client(CLIENT);
     let (_phone, addr_a) = phone().await;
     let _ = engine
         .handle(
@@ -17185,7 +17185,7 @@ async fn music_on_hold_refreshes_a_held_calls_own_ceiling() {
 async fn the_reaped_event_names_which_rule_fired() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let client = ClientId(17);
-    let events = engine.register_client(client);
+    let mut events = engine.register_client(client);
     let (_phone_a, addr_a) = phone().await;
     let (_phone_b, addr_b) = phone().await;
     held_call(
@@ -17198,7 +17198,7 @@ async fn the_reaped_event_names_which_rule_fired() {
     engine.datapath().advance_clock(20);
     assert_eq!(engine.reap_idle(5, 10, 5).await, vec!["held".to_string()]);
 
-    let (reason, cdr_reason) = reaped_reasons(&events);
+    let (reason, cdr_reason) = reaped_reasons(&mut events);
     assert_eq!(
         reason,
         Some(MediaTimeoutReason::HeldTooLong),
@@ -17213,7 +17213,7 @@ async fn the_reaped_event_names_which_rule_fired() {
 
 /// Drain the owner's event channel for the reaped call's two reasons: the `MediaTimeout` rule and
 /// the CDR's `reason` string, which must agree on which ceiling fired.
-fn reaped_reasons(events: &ConnectionEvents) -> (Option<MediaTimeoutReason>, Option<String>) {
+fn reaped_reasons(events: &mut ConnectionEvents) -> (Option<MediaTimeoutReason>, Option<String>) {
     let mut reason = None;
     let mut cdr_reason = None;
     while let Ok(event) = events.try_recv() {
@@ -17236,7 +17236,7 @@ async fn a_call_that_is_still_ringing_is_not_reaped_as_a_dead_path() {
     // failure response never ran.
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let client = ClientId(18);
-    let events = engine.register_client(client);
+    let mut events = engine.register_client(client);
     let (_phone, addr) = phone().await;
     engine
         .handle(
@@ -17268,7 +17268,7 @@ async fn a_call_that_is_still_ringing_is_not_reaped_as_a_dead_path() {
     );
     assert_eq!(engine.session_count(), 0);
 
-    let (reason, cdr_reason) = reaped_reasons(&events);
+    let (reason, cdr_reason) = reaped_reasons(&mut events);
     assert_eq!(
         reason,
         Some(MediaTimeoutReason::SetupTimeout),
@@ -17289,7 +17289,7 @@ async fn the_first_packet_moves_a_call_from_the_setup_ceiling_to_the_dead_path_o
     // been. Proven by disabling the setup ceiling outright: only the media one can end this call.
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let client = ClientId(19);
-    let events = engine.register_client(client);
+    let mut events = engine.register_client(client);
     let (phone_a, addr_a) = phone().await;
     let (phone_b, addr_b) = phone().await;
     held_call(
@@ -17317,7 +17317,7 @@ async fn the_first_packet_moves_a_call_from_the_setup_ceiling_to_the_dead_path_o
         "a path that carried media and then stopped is still reaped on the media ceiling"
     );
 
-    let (reason, cdr_reason) = reaped_reasons(&events);
+    let (reason, cdr_reason) = reaped_reasons(&mut events);
     assert_eq!(
         reason,
         Some(MediaTimeoutReason::NoMedia),
@@ -17358,7 +17358,7 @@ async fn a_locally_answered_call_has_no_setup_phase() {
     // ceiling disabled the call is still reaped, which is only possible on the dead-path rule.
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let client = ClientId(21);
-    let events = engine.register_client(client);
+    let mut events = engine.register_client(client);
     let (_phone, addr) = phone().await;
     engine
         .handle(
@@ -17374,7 +17374,7 @@ async fn a_locally_answered_call_has_no_setup_phase() {
 
     engine.datapath().advance_clock(10);
     assert_eq!(engine.reap_idle(5, 0, 0).await, vec!["ivr".to_string()]);
-    let (reason, _) = reaped_reasons(&events);
+    let (reason, _) = reaped_reasons(&mut events);
     assert_eq!(reason, Some(MediaTimeoutReason::NoMedia));
 }
 
@@ -17440,7 +17440,7 @@ async fn a_restored_call_keeps_the_dead_path_ceiling_it_was_checkpointed_under()
 async fn reaping_pushes_a_media_timeout_event_to_the_owner() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let client = ClientId(3);
-    let events = engine.register_client(client);
+    let mut events = engine.register_client(client);
     let (_phone, addr) = phone().await;
 
     engine
@@ -20633,7 +20633,7 @@ async fn a_repeated_offer_replaces_the_call_without_leaking_ports_or_quota() {
     // refused calls.
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let client = ClientId(21);
-    let events = engine.register_client(client);
+    let mut events = engine.register_client(client);
     let (_phone, addr) = phone().await;
 
     let first = engine
@@ -20983,7 +20983,7 @@ async fn a_repeated_answer_local_replaces_the_single_leg_call_without_leaking() 
     // another `answer_local` on the same call-id. That must keep working, and the call it replaces
     // must be torn down fully, not dropped on the floor.
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (_phone_a, addr_a) = phone().await;
 
     let first = answer_local_from(&engine, CLIENT, "one-leg", addr_a).await;
@@ -22877,7 +22877,7 @@ fn engine_ufrag_of(engine: &Engine<UdpLoopbackDatapath>, call_id: &str) -> Strin
 async fn consent_tears_the_call_down_when_the_peer_stops_answering() {
     let engine = Engine::new(UdpLoopbackDatapath::new()).with_consent(test_consent());
     let client = ClientId(11);
-    let events = engine.register_client(client);
+    let mut events = engine.register_client(client);
     let (phone_a, addr_a) = phone().await;
     let (_phone_b, addr_b) = phone().await;
 
@@ -23275,7 +23275,7 @@ async fn relayed_rtcp_reception_report_emits_call_quality_on_the_control_channel
     // an `Event::CallQuality` on the owner's control channel — keyed by `call_id`, carrying the
     // same loss/jitter/MOS the HEP QoS export derives — alongside the unchanged raw-RTCP relay.
     let engine = Arc::new(Engine::new(UdpLoopbackDatapath::new()));
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
 
     // Bring up the RTCP export tap (which also pushes the control-channel quality events).
     let collector = UdpSocket::bind("127.0.0.1:0")
@@ -23459,7 +23459,7 @@ async fn single_leg_cdr_books_the_callers_media_on_the_callers_own_leg() {
         engine.conference(),
         None,
     ));
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (phone_a, addr_a) = phone().await;
 
     let result = engine
@@ -23549,7 +23549,7 @@ async fn single_leg_cdr_collapses_even_when_no_media_ever_flowed() {
     // happen to be — so an unanswered call that never saw a packet also reports one leg, the
     // caller's, rather than a phantom second party with an empty tag.
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (_phone_a, addr_a) = phone().await;
 
     engine
@@ -26009,7 +26009,7 @@ async fn expect_bridge_uplink(
 /// want. A helper that drained until it found the tee event the caller was hoping for could not
 /// see an ordering defect at all — which is precisely how the tee's start/end ordering bug
 /// survived from the day it shipped until the takeover bridge inherited the same shape.
-async fn next_ws_tee_event(events: &ConnectionEvents) -> Option<Event> {
+async fn next_ws_tee_event(events: &mut ConnectionEvents) -> Option<Event> {
     for _ in 0..64 {
         let event = timeout(Duration::from_secs(3), events.recv_async())
             .await
@@ -26023,7 +26023,7 @@ async fn next_ws_tee_event(events: &ConnectionEvents) -> Option<Event> {
 }
 
 /// Drain `events` until the next WS-bridge lifecycle event, or `None` if none arrives.
-async fn next_ws_bridge_event(events: &ConnectionEvents) -> Option<Event> {
+async fn next_ws_bridge_event(events: &mut ConnectionEvents) -> Option<Event> {
     for _ in 0..64 {
         let event = timeout(Duration::from_secs(3), events.recv_async())
             .await
@@ -26055,7 +26055,7 @@ async fn attaching_a_ws_bridge_takes_a_live_relay_over_and_detaching_gives_it_ba
     // and a detach reinstalls the exact `Forward` rules that were displaced, so the two parties
     // go back to hearing each other.
     let (engine, (phone_a, near_addr), (phone_b, far_addr)) = two_party_relay("ws-attach").await;
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
 
     // The relay works before anything is attached — otherwise the "B hears nothing" assertion
     // below would pass for the wrong reason.
@@ -26092,7 +26092,7 @@ async fn attaching_a_ws_bridge_takes_a_live_relay_over_and_detaching_gives_it_ba
         PipelineKind::Ws,
     );
 
-    match next_ws_bridge_event(&events).await {
+    match next_ws_bridge_event(&mut events).await {
         Some(Event::WsBridgeStarted {
             stream_id,
             ws_uri: reported,
@@ -26157,7 +26157,7 @@ async fn attaching_a_ws_bridge_takes_a_live_relay_over_and_detaching_gives_it_ba
         PipelineKind::Passthrough,
         "the call is a plain relay again"
     );
-    match next_ws_bridge_event(&events).await {
+    match next_ws_bridge_event(&mut events).await {
         Some(Event::WsBridgeEnded { reason, .. }) => {
             assert_eq!(reason, WsBridgeEndReason::Detached);
         }
@@ -26196,7 +26196,7 @@ async fn re_pointing_a_ws_bridge_moves_a_live_call_to_a_second_consumer() {
         engine.conference(),
         None,
     ));
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (phone_a, addr_a) = phone().await;
 
     let answered = engine
@@ -26221,7 +26221,7 @@ async fn re_pointing_a_ws_bridge_moves_a_live_call_to_a_second_consumer() {
         expect_bridge_start(&first_frames).await.media.sample_rate,
         16_000
     );
-    match next_ws_bridge_event(&events).await {
+    match next_ws_bridge_event(&mut events).await {
         Some(Event::WsBridgeStarted {
             ws_uri: reported, ..
         }) => assert_eq!(reported, first_uri),
@@ -26245,7 +26245,7 @@ async fn re_pointing_a_ws_bridge_moves_a_live_call_to_a_second_consumer() {
     assert!(engine.ws().is_ws_call("ws-move"), "still bridged");
 
     // Exactly one orderly end and one start, in that order.
-    match next_ws_bridge_event(&events).await {
+    match next_ws_bridge_event(&mut events).await {
         Some(Event::WsBridgeEnded { reason, .. }) => {
             assert_eq!(
                 reason,
@@ -26255,7 +26255,7 @@ async fn re_pointing_a_ws_bridge_moves_a_live_call_to_a_second_consumer() {
         }
         other => panic!("expected ws_bridge_ended, got {other:?}"),
     }
-    match next_ws_bridge_event(&events).await {
+    match next_ws_bridge_event(&mut events).await {
         Some(Event::WsBridgeStarted {
             ws_uri: reported,
             sample_rate,
@@ -26297,7 +26297,7 @@ async fn re_pointing_a_ws_bridge_moves_a_live_call_to_a_second_consumer() {
 /// Record `call_id`'s caller for as long as `speak` takes, and return the finished WAV's samples.
 async fn record_caller_while<F: std::future::Future<Output = ()>>(
     engine: &Engine<UdpLoopbackDatapath>,
-    events: &ConnectionEvents,
+    events: &mut ConnectionEvents,
     call_id: &str,
     speak: F,
 ) -> Vec<i16> {
@@ -26356,7 +26356,7 @@ async fn detaching_a_negotiated_takeover_returns_the_caller_to_the_engine() {
 
     let (ws_uri, frames, _down) = takeover_ws_server().await;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -26408,7 +26408,7 @@ async fn detaching_a_negotiated_takeover_returns_the_caller_to_the_engine() {
     assert_eq!(ended, Some(WsBridgeEndReason::Detached));
 
     // The caller is heard by the engine now…
-    let samples = record_caller_while(&engine, &events, "ws-negotiated", async {
+    let samples = record_caller_while(&engine, &mut events, "ws-negotiated", async {
         for sequence in 0..10u16 {
             phone_a
                 .send_to(&g711_rtp(0, sequence, 0x0A0A_0A0A, 0x20), caller_target)
@@ -26462,7 +26462,7 @@ async fn a_detached_sdes_takeover_keeps_the_callers_srtp_context() {
 
     let (ws_uri, frames, _down) = takeover_ws_server().await;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -26525,7 +26525,7 @@ async fn a_detached_sdes_takeover_keeps_the_callers_srtp_context() {
 
     // The same context, continuing its sequence: the anchor decrypts it.
     let speaking = caller_leg.clone();
-    let samples = record_caller_while(&engine, &events, "sdes-detach", async {
+    let samples = record_caller_while(&engine, &mut events, "sdes-detach", async {
         for sequence in 5..15u16 {
             let clear = ulaw_rtp_packet(sequence, 0x0A0A_0A0A, 0x20);
             let mut sealed = Vec::new();
@@ -26863,7 +26863,7 @@ async fn a_ws_bridge_the_server_drops_reports_itself_in_order_instead_of_going_s
         engine.conference(),
         None,
     ));
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (_phone_a, addr_a) = phone().await;
     let answered = engine
         .handle(
@@ -26882,7 +26882,7 @@ async fn a_ws_bridge_the_server_drops_reports_itself_in_order_instead_of_going_s
     assert!(matches!(answered, CmdResult::Ok { .. }), "{answered:?}");
 
     // FIRST, before anything else on this channel: the start.
-    let started_stream = match next_ws_bridge_event(&events).await {
+    let started_stream = match next_ws_bridge_event(&mut events).await {
         Some(Event::WsBridgeStarted {
             call_id, stream_id, ..
         }) => {
@@ -26895,7 +26895,7 @@ async fn a_ws_bridge_the_server_drops_reports_itself_in_order_instead_of_going_s
         ),
     };
     // ...and only then the end, naming the same stream.
-    match next_ws_bridge_event(&events).await {
+    match next_ws_bridge_event(&mut events).await {
         Some(Event::WsBridgeEnded {
             call_id,
             from_tag,
@@ -26933,7 +26933,7 @@ async fn a_ws_tee_the_server_drops_reports_its_start_before_its_end() {
     // rounds turn a rare window into one this will actually sit on. It can only ever fail when
     // the ordering is genuinely violated, so repetition costs nothing but coverage.
     let (engine, _phone_a, _phone_b) = two_party_relay("tee-order").await;
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let uri = closing_ws_server_repeating().await;
 
     for round in 0..512 {
@@ -26957,7 +26957,7 @@ async fn a_ws_tee_the_server_drops_reports_its_start_before_its_end() {
         );
 
         // FIRST, before anything else on this channel: the start.
-        let started_stream = match next_ws_tee_event(&events).await {
+        let started_stream = match next_ws_tee_event(&mut events).await {
             Some(Event::WsTeeStarted {
                 call_id, stream_id, ..
             }) => {
@@ -26970,7 +26970,7 @@ async fn a_ws_tee_the_server_drops_reports_its_start_before_its_end() {
             ),
         };
         // ...and only then the end, naming the stream the start announced.
-        match next_ws_tee_event(&events).await {
+        match next_ws_tee_event(&mut events).await {
             Some(Event::WsTeeEnded {
                 call_id, stream_id, ..
             }) => {
@@ -27009,7 +27009,7 @@ async fn a_taken_over_call_can_be_detached_back_to_its_relay_after_the_server_di
     // (and its restore plan) outlives the dead bridge task, so a detach still hands the call back
     // to the two parties it took it from.
     let (engine, (phone_a, near_addr), (phone_b, _far_addr)) = two_party_relay("ws-recover").await;
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
 
     let attached = engine
         .handle(
@@ -27024,10 +27024,10 @@ async fn a_taken_over_call_can_be_detached_back_to_its_relay_after_the_server_di
         .await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
     assert!(matches!(
-        next_ws_bridge_event(&events).await,
+        next_ws_bridge_event(&mut events).await,
         Some(Event::WsBridgeStarted { .. })
     ));
-    match next_ws_bridge_event(&events).await {
+    match next_ws_bridge_event(&mut events).await {
         Some(Event::WsBridgeEnded { reason, .. }) => {
             assert_eq!(reason, WsBridgeEndReason::ServerClosed);
         }
@@ -27058,7 +27058,7 @@ async fn a_taken_over_call_can_be_detached_back_to_its_relay_after_the_server_di
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deleting_a_bridged_call_reports_the_bridge_ending_with_it() {
     let (engine, _a, _b) = two_party_relay("ws-delete").await;
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (ws_uri, frames, _down) = takeover_ws_server().await;
     let attached = engine
         .handle(
@@ -27074,7 +27074,7 @@ async fn deleting_a_bridged_call_reports_the_bridge_ending_with_it() {
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
     let _ = expect_bridge_start(&frames).await;
     assert!(matches!(
-        next_ws_bridge_event(&events).await,
+        next_ws_bridge_event(&mut events).await,
         Some(Event::WsBridgeStarted { .. })
     ));
 
@@ -27088,7 +27088,7 @@ async fn deleting_a_bridged_call_reports_the_bridge_ending_with_it() {
             },
         )
         .await;
-    match next_ws_bridge_event(&events).await {
+    match next_ws_bridge_event(&mut events).await {
         Some(Event::WsBridgeEnded { reason, .. }) => {
             assert_eq!(reason, WsBridgeEndReason::CallEnded);
         }
@@ -27311,7 +27311,7 @@ async fn a_call_summary_that_predates_a_reconnect_reaches_the_new_connection() {
 
     // Reconnect, with the *old* connection's teardown running after the new one has registered —
     // the ordering that used to silence the new connection.
-    let second = engine
+    let mut second = engine
         .attach_controller("sbc-1", ClientId(101))
         .expect("reconnect");
     engine.deregister_client(first.client, first.generation);
@@ -27367,7 +27367,7 @@ async fn an_evicted_connection_cannot_release_its_successors_sink() {
     let first = engine
         .attach_controller("sbc-1", ClientId(100))
         .expect("claim");
-    let second = engine
+    let mut second = engine
         .attach_controller("sbc-1", ClientId(101))
         .expect("reconnect");
 
@@ -27439,7 +27439,7 @@ async fn events_emitted_while_no_connection_is_attached_arrive_on_the_reconnect(
         "a live pipeline keeps emitting across the blip"
     );
 
-    let second = engine
+    let mut second = engine
         .attach_controller("sbc-1", ClientId(101))
         .expect("reconnect");
     assert!(
@@ -28408,7 +28408,7 @@ async fn start_decoded_recording(
 /// Stop a decoded recording and read back the finished file's samples, rate and channel count.
 async fn stop_and_read_recording(
     engine: &Engine<UdpLoopbackDatapath>,
-    events: &ConnectionEvents,
+    events: &mut ConnectionEvents,
     call_id: &str,
     recording_id: &str,
 ) -> (Vec<i16>, u32, u16) {
@@ -28496,7 +28496,7 @@ async fn a_stereo_recording_of_a_transcrypt_bridge_holds_each_party_on_its_own_c
     use crate::srtp_bridge::run_redirect_dispatcher;
     use siphon_rtp_srtp::SrtpContext;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -28560,7 +28560,7 @@ async fn a_stereo_recording_of_a_transcrypt_bridge_holds_each_party_on_its_own_c
     tokio::time::sleep(Duration::from_millis(80)).await;
 
     let (samples, rate, channels) =
-        stop_and_read_recording(&engine, &events, "bridge-rec", &recording_id).await;
+        stop_and_read_recording(&engine, &mut events, "bridge-rec", &recording_id).await;
     assert_eq!(rate, 8000, "µ-law decodes to 8 kHz PCM");
     assert_eq!(channels, 2, "caller left, callee right");
     assert!(!samples.is_empty(), "the recording holds audio");
@@ -28585,7 +28585,7 @@ async fn a_mono_recording_of_a_transcrypt_bridge_mixes_the_parties_in_time() {
     use crate::srtp_bridge::run_redirect_dispatcher;
     use siphon_rtp_srtp::SrtpContext;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -28644,7 +28644,7 @@ async fn a_mono_recording_of_a_transcrypt_bridge_mixes_the_parties_in_time() {
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
         takes.push(
-            stop_and_read_recording(&engine, &events, "bridge-rec-mono", &recording_id).await,
+            stop_and_read_recording(&engine, &mut events, "bridge-rec-mono", &recording_id).await,
         );
     }
     let (stereo, _, _) = &takes[0];
@@ -28671,7 +28671,7 @@ async fn a_tee_and_a_recording_share_a_bridged_leg_and_detach_independently() {
     use crate::srtp_bridge::run_redirect_dispatcher;
     use siphon_rtp_srtp::SrtpContext;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -28782,7 +28782,7 @@ async fn a_tee_and_a_recording_share_a_bridged_leg_and_detach_independently() {
     tokio::time::sleep(Duration::from_millis(80)).await;
 
     let (samples, _, channels) =
-        stop_and_read_recording(&engine, &events, "bridge-shared", &recording_id).await;
+        stop_and_read_recording(&engine, &mut events, "bridge-shared", &recording_id).await;
     assert_eq!(channels, 1, "one recorded party is mono whatever was asked");
     assert!(
         samples.len() > 6 * 160,
@@ -28799,7 +28799,7 @@ async fn a_bridged_recording_is_finalized_when_the_call_ends_under_it() {
     use crate::srtp_bridge::run_redirect_dispatcher;
     use siphon_rtp_srtp::SrtpContext;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -28853,7 +28853,7 @@ async fn a_bridged_recording_is_finalized_when_the_call_ends_under_it() {
         )
         .await;
     assert!(matches!(deleted, CmdResult::Ok { .. }), "{deleted:?}");
-    let (finished_id, path, _, reason) = next_recording_finished(&events)
+    let (finished_id, path, _, reason) = next_recording_finished(&mut events)
         .await
         .expect("a recording_finished event arrives");
     assert_eq!(finished_id, recording_id);
@@ -28926,7 +28926,8 @@ async fn a_recording_of_a_plain_two_party_call_mixes_the_parties_in_time() {
     // assembler never read and wrote an empty file.
     use siphon_rtp_proto::{RecordingChannels, RecordingDirection};
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    // One reader at a time: the queue is `&mut`, the closure below hands it out per call.
+    let events = tokio::sync::Mutex::new(engine.register_client(CLIENT));
     let ((phone_a, near_addr), (phone_b, far_addr)) =
         plain_two_party_call(&engine, "plain-rec").await;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -28951,7 +28952,8 @@ async fn a_recording_of_a_plain_two_party_call_mixes_the_parties_in_time() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             tokio::time::sleep(Duration::from_millis(120)).await;
-            stop_and_read_recording(engine, events, "plain-rec", &id).await
+            let mut events = events.lock().await;
+            stop_and_read_recording(engine, &mut events, "plain-rec", &id).await
         }
     };
 
@@ -29011,7 +29013,7 @@ async fn a_recording_keeps_the_party_that_talks_while_the_other_is_silent() {
     // waiting when the recording is stopped.
     use siphon_rtp_proto::{RecordingChannels, RecordingDirection};
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let ((phone_a, near_addr), _callee) = plain_two_party_call(&engine, "one-sided").await;
     let dir = tempfile::tempdir().expect("tempdir");
     let id = start_decoded_recording(
@@ -29030,7 +29032,8 @@ async fn a_recording_keeps_the_party_that_talks_while_the_other_is_silent() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     tokio::time::sleep(Duration::from_millis(120)).await;
-    let (samples, _, channels) = stop_and_read_recording(&engine, &events, "one-sided", &id).await;
+    let (samples, _, channels) =
+        stop_and_read_recording(&engine, &mut events, "one-sided", &id).await;
     assert_eq!(channels, 2);
     let frames = samples.as_chunks::<2>().0;
     assert!(
@@ -29049,7 +29052,7 @@ async fn a_voicemail_recorded_in_both_directions_is_not_doubled() {
     use crate::srtp_bridge::run_redirect_dispatcher;
     use siphon_rtp_proto::{RecordingChannels, RecordingDirection};
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -29077,7 +29080,8 @@ async fn a_voicemail_recorded_in_both_directions_is_not_doubled() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     tokio::time::sleep(Duration::from_millis(120)).await;
-    let (samples, _, channels) = stop_and_read_recording(&engine, &events, "vm-both", &id).await;
+    let (samples, _, channels) =
+        stop_and_read_recording(&engine, &mut events, "vm-both", &id).await;
     // Stereo was asked for and is honoured on a single-leg call too: the caller on the left, what
     // the caller heard (here, nothing but the engine's idle egress) on the right. It has to be,
     // because a recording started before a bot takes the leg cannot change its channel count.
@@ -29238,7 +29242,7 @@ async fn an_anchored_legs_gate_refusals_reach_the_call_summary() {
     // caller. Every refused datagram now reaches the endpoint's counter and the summary.
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -29659,7 +29663,7 @@ async fn a_voicemail_records_an_opus_caller() {
     // caller's audio at the codec's 48 kHz rate, not an empty file.
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -29751,7 +29755,7 @@ async fn a_voicemail_records_an_opus_caller() {
             },
         )
         .await;
-    let (_, path, duration_ms, _) = next_recording_finished(&events)
+    let (_, path, duration_ms, _) = next_recording_finished(&mut events)
         .await
         .expect("a recording_finished event arrives");
     assert!(duration_ms > 0, "the Opus caller's audio was recorded");
@@ -29837,7 +29841,7 @@ async fn a_dtls_takeover_is_handed_to_the_engine_and_back_without_a_new_handshak
     let (first_uri, first_frames, _first_down) = takeover_ws_server().await;
     let (second_uri, second_frames, _second_down) = takeover_ws_server().await;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -29944,7 +29948,7 @@ async fn a_dtls_takeover_is_handed_to_the_engine_and_back_without_a_new_handshak
         "the caller decrypts the pipeline with the key it already has"
     );
     // …and decodes the caller.
-    let samples = record_caller_while(&engine, &events, "dtls-handover", speak(100)).await;
+    let samples = record_caller_while(&engine, &mut events, "dtls-handover", speak(100)).await;
     assert!(
         samples.iter().any(|&sample| sample != 0),
         "the engine hears the caller"
@@ -30136,7 +30140,7 @@ async fn a_bot_can_take_over_a_leg_the_engine_answered_and_hand_it_back() {
     // could only be named at answer time could never join a call already up.
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -30207,7 +30211,7 @@ async fn a_bot_can_take_over_a_leg_the_engine_answered_and_hand_it_back() {
         engine.media().is_media_call("anchor-bot"),
         "back on the pipeline"
     );
-    let samples = record_caller_while(&engine, &events, "anchor-bot", async {
+    let samples = record_caller_while(&engine, &mut events, "anchor-bot", async {
         for sequence in 12..22u16 {
             phone_a
                 .send_to(&g711_rtp(0, sequence, 0x0A0A_0A0A, 0x20), caller_target)
@@ -30477,7 +30481,7 @@ async fn a_takeover_that_fails_after_the_pipeline_stopped_puts_the_call_back() {
 /// daemon's 20 ms ticker does, and return every `MediaStarted` the client received.
 async fn poll_media_started(
     engine: &Engine<UdpLoopbackDatapath>,
-    events: &ConnectionEvents,
+    events: &mut ConnectionEvents,
     want: usize,
 ) -> Vec<Event> {
     let mut emitted = 0;
@@ -30496,7 +30500,7 @@ async fn poll_media_started(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_leg_reports_its_first_packet_once() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (_signalled_a, addr_a) = phone().await;
     // Party A sends from another port than the one its SDP names — what a NAT does to it.
     let (natted_a, natted_addr) = phone().await;
@@ -30537,7 +30541,7 @@ async fn each_leg_reports_its_first_packet_once() {
         .send_to(&g711_rtp(0, 1, 0x0A0A_0A0A, 0xFF), near_addr)
         .await
         .expect("a send");
-    let started = poll_media_started(&engine, &events, 1).await;
+    let started = poll_media_started(&engine, &mut events, 1).await;
     assert_eq!(
         started,
         vec![Event::MediaStarted {
@@ -30556,7 +30560,7 @@ async fn each_leg_reports_its_first_packet_once() {
         .send_to(&g711_rtp(0, 1, 0x0B0B_0B0B, 0xFF), far_addr)
         .await
         .expect("b send");
-    let started = poll_media_started(&engine, &events, 1).await;
+    let started = poll_media_started(&engine, &mut events, 1).await;
     assert!(
         matches!(
             started.as_slice(),
@@ -30601,7 +30605,7 @@ async fn a_refused_source_does_not_start_media() {
     // the leg never carried media — which is what tells an empty recording from a silent caller.
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),

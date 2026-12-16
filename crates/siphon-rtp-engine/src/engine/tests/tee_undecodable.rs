@@ -133,7 +133,7 @@ pub(super) async fn assert_relayed_verbatim(
 /// Detach the tee and return its `(frames_sent, frames_dropped)`.
 pub(super) async fn detach_and_count(
     engine: &Engine<UdpLoopbackDatapath>,
-    events: &ConnectionEvents,
+    events: &mut ConnectionEvents,
     call_id: &str,
 ) -> (u64, u64) {
     // Let the actor finish the last packet before the tee comes off.
@@ -175,7 +175,7 @@ async fn a_teed_relay_forwards_every_packet_byte_for_byte() {
     // receives the near party's own packets, header included, with or without a tee.
     let (engine, (phone_a, near_addr), (phone_b, _far_addr)) =
         two_party_relay("tee-verbatim").await;
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let frames = attach_caller_tee(&engine, "tee-verbatim").await;
 
     let packets: Vec<Vec<u8>> = (0..8u16)
@@ -185,7 +185,7 @@ async fn a_teed_relay_forwards_every_packet_byte_for_byte() {
     let audio = next_tee_audio(&frames).await;
     assert_eq!(audio.len(), 320, "the tee still hears the caller");
 
-    let (sent, dropped) = detach_and_count(&engine, &events, "tee-verbatim").await;
+    let (sent, dropped) = detach_and_count(&engine, &mut events, "tee-verbatim").await;
     assert_eq!(sent, 8, "one tee frame per relayed packet");
     assert_eq!(dropped, 0);
 }
@@ -196,7 +196,7 @@ async fn a_teed_relay_forwards_frames_the_tee_cannot_decode() {
     // cannot decode it, but it is the near party's packet and the far party gets it.
     let gsm = |addr: SocketAddr| sdp_single_codec(addr, 3, "GSM");
     let (engine, (phone_a, near_addr), (phone_b, _far_addr)) = relay_on("tee-gsm", gsm, gsm).await;
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let _frames = attach_caller_tee(&engine, "tee-gsm").await;
 
     let mut good = [0u8; 33];
@@ -213,7 +213,7 @@ async fn a_teed_relay_forwards_frames_the_tee_cannot_decode() {
         .collect();
     assert_relayed_verbatim((&phone_a, near_addr), &phone_b, &packets).await;
 
-    let (sent, dropped) = detach_and_count(&engine, &events, "tee-gsm").await;
+    let (sent, dropped) = detach_and_count(&engine, &mut events, "tee-gsm").await;
     assert_eq!(sent, 5, "every decodable frame reached the tee");
     assert_eq!(
         dropped, 3,
@@ -322,7 +322,7 @@ async fn amr_wb_tee_case(call_id: &str, octet_aligned: bool) {
         amr_wb_media(octet_aligned),
     )
     .await;
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let frames = attach_caller_tee(&engine, call_id).await;
 
     let spurt = volte_talk_spurt(octet_aligned);
@@ -357,7 +357,7 @@ async fn amr_wb_tee_case(call_id: &str, octet_aligned: bool) {
     assert!(heard_speech, "the tee decoded the speech frames");
 
     let decodable = spurt.iter().filter(|(_, decodable)| *decodable).count() as u64;
-    let (sent, dropped) = detach_and_count(&engine, &events, call_id).await;
+    let (sent, dropped) = detach_and_count(&engine, &mut events, call_id).await;
     assert_eq!(
         sent, decodable,
         "speech, SID, NO_DATA and SPEECH_LOST each give the tee 20 ms"

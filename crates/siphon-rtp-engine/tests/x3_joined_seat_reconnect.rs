@@ -136,7 +136,7 @@ impl Rig {
 
 /// The first event `events` yields that `pick` accepts, within `limit`.
 async fn event_matching<T>(
-    events: &siphon_rtp_engine::engine::ConnectionEvents,
+    events: &mut siphon_rtp_engine::engine::ConnectionEvents,
     limit: Duration,
     pick: impl Fn(Event) -> Option<T>,
 ) -> Option<T> {
@@ -172,7 +172,7 @@ async fn a_joined_seat_is_detached_and_ended_on_the_reconnected_controller() {
 
     // The control connection drops with only the joined seat up.
     rig.disconnect(&first);
-    let second = rig.connect(2);
+    let mut second = rig.connect(2);
     assert_eq!(
         second.client, first.client,
         "the same controller identity resolves to the same client"
@@ -195,7 +195,7 @@ async fn a_joined_seat_is_detached_and_ended_on_the_reconnected_controller() {
         matches!(detached, CmdResult::Ok { .. }),
         "the reconnected controller still owns its seat's interception: {detached:?}"
     );
-    let reason = event_matching(&second.events, SHORT, |event| match event {
+    let reason = event_matching(&mut second.events, SHORT, |event| match event {
         Event::X3Ended { reason, .. } => Some(reason),
         _ => None,
     })
@@ -221,7 +221,7 @@ async fn an_x3_loss_on_a_joined_seat_after_a_reconnect_reaches_the_new_connectio
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
 
     rig.disconnect(&first);
-    let second = rig.connect(2);
+    let mut second = rig.connect(2);
 
     for sequence in 1..=40u16 {
         phone
@@ -230,7 +230,7 @@ async fn an_x3_loss_on_a_joined_seat_after_a_reconnect_reaches_the_new_connectio
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let loss = event_matching(
-        &second.events,
+        &mut second.events,
         Duration::from_secs(20),
         |event| match event {
             Event::X3Loss { dropped, .. } => Some(dropped),

@@ -493,7 +493,7 @@ async fn a_reoffer_while_held_keeps_an_sdes_callers_leg_toward_a_dtls_callee() {
 /// A prompt played toward A while the call is held reaches A as one stream: the same SSRC and a
 /// contiguous sequence before, during and after it, every datagram decrypting under A's own context.
 async fn assert_prompt_plays_while_held(mut rig: Rig) {
-    let events = rig.engine.register_client(CLIENT);
+    let mut events = rig.engine.register_client(CLIENT);
     rig.warm_up().await;
     let (mut at_a, mut at_b) = rig.run(6, LOUD, None).await;
     rig.hold().await.expect("held");

@@ -316,12 +316,12 @@ impl Rig {
         }
     }
 
-    fn drained_events(&self) -> Vec<Event> {
+    fn drained_events(&mut self) -> Vec<Event> {
         self.events.try_iter().collect()
     }
 
     /// Every `x3_ended`, as (xid, delivery, correlation id, reason).
-    fn ends(&self) -> Vec<(Xid, String, u64, X3EndReason)> {
+    fn ends(&mut self) -> Vec<(Xid, String, u64, X3EndReason)> {
         self.drained_events()
             .into_iter()
             .filter_map(|event| match event {
@@ -373,7 +373,7 @@ const CID_TWO: u64 = 0x1112_1314_1516_1718;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_warrants_on_one_call_each_get_both_directions_with_their_own_cid_and_sequence() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let mut first = attach_and_accept(&rig, xid_one(), CID_ONE, X3TargetLeg::Caller).await;
     let mut second = attach_and_accept(&rig, xid_two(), CID_TWO, X3TargetLeg::Caller).await;
 
@@ -410,7 +410,7 @@ async fn one_warrant_can_deliver_to_two_mediation_functions() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn detaching_by_xid_ends_only_that_warrant_and_the_other_continues() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let mut first = attach_and_accept(&rig, xid_one(), CID_ONE, X3TargetLeg::Caller).await;
     let mut second = attach_and_accept(&rig, xid_two(), CID_TWO, X3TargetLeg::Caller).await;
     rig.both_talk(1..4).await;
@@ -443,7 +443,7 @@ async fn detaching_by_xid_ends_only_that_warrant_and_the_other_continues() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn detaching_by_xid_and_delivery_ends_exactly_one_of_two_deliveries_of_a_warrant() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let mut first = attach_and_accept(&rig, xid_one(), CID_ONE, X3TargetLeg::Caller).await;
     let mut second = attach_and_accept(&rig, xid_one(), CID_TWO, X3TargetLeg::Caller).await;
     rig.both_talk(1..3).await;
@@ -476,7 +476,7 @@ async fn detaching_by_xid_and_delivery_ends_exactly_one_of_two_deliveries_of_a_w
 /// interception to end: it is refused and both keep delivering.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_detach_naming_only_a_delivery_is_refused_and_ends_nothing() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let mut first = attach_and_accept(&rig, xid_one(), CID_ONE, X3TargetLeg::Caller).await;
     let mut second = attach_and_accept(&rig, xid_two(), CID_TWO, X3TargetLeg::Caller).await;
     rig.both_talk(1..3).await;
@@ -502,7 +502,7 @@ async fn a_detach_naming_only_a_delivery_is_refused_and_ends_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn detaching_with_no_xid_ends_every_delivery_with_one_end_event_each() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let first = attach_and_accept(&rig, xid_one(), CID_ONE, X3TargetLeg::Caller).await;
     let second = attach_and_accept(&rig, xid_two(), CID_TWO, X3TargetLeg::Caller).await;
 
@@ -537,7 +537,7 @@ async fn detaching_with_no_xid_ends_every_delivery_with_one_end_event_each() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_re_attach_of_the_same_xid_and_delivery_replaces_only_that_one() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let mut kept = attach_and_accept(&rig, xid_two(), CID_TWO, X3TargetLeg::Caller).await;
     // The first warrant delivers to its own MDF; re-attaching the same pair replaces it.
     let mut replaced = Mdf::new(CID_ONE).await;
@@ -587,7 +587,7 @@ async fn a_re_attach_of_the_same_xid_and_delivery_replaces_only_that_one() {
 /// (TS 103 221-2 clause 6: the CID ties X3 to the X2 records of its own session).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_warrant_and_delivery_carry_two_sessions_under_their_own_correlation_ids() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let mut first = attach_and_accept(&rig, xid_one(), CID_ONE, X3TargetLeg::Caller).await;
     let mut second = first.second_session(CID_TWO);
     let attached = rig
@@ -607,7 +607,7 @@ async fn one_warrant_and_delivery_carry_two_sessions_under_their_own_correlation
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn detaching_a_full_triple_ends_exactly_that_session_and_names_its_correlation_id() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let mut first = attach_and_accept(&rig, xid_one(), CID_ONE, X3TargetLeg::Caller).await;
     let mut second = first.second_session(CID_TWO);
     assert!(matches!(
@@ -641,7 +641,7 @@ async fn detaching_a_full_triple_ends_exactly_that_session_and_names_its_correla
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn detaching_a_warrant_and_delivery_ends_every_session_at_that_address() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let first = attach_and_accept(&rig, xid_one(), CID_ONE, X3TargetLeg::Caller).await;
     let mut second = first.second_session(CID_TWO);
     assert!(matches!(
@@ -670,7 +670,7 @@ async fn detaching_a_warrant_and_delivery_ends_every_session_at_that_address() {
 /// session to end: refused, and both keep delivering.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_detach_naming_only_a_correlation_id_is_refused_and_ends_nothing() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let mut first = attach_and_accept(&rig, xid_one(), CID_ONE, X3TargetLeg::Caller).await;
     let mut second = attach_and_accept(&rig, xid_two(), CID_TWO, X3TargetLeg::Caller).await;
 
@@ -706,7 +706,7 @@ async fn two_warrants_naming_different_legs_get_mirrored_directions() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_delivery_survives_a_re_offer_with_the_same_cids_and_unbroken_sequences() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let mut first = attach_and_accept(&rig, xid_one(), CID_ONE, X3TargetLeg::Caller).await;
     let mut second = attach_and_accept(&rig, xid_two(), CID_TWO, X3TargetLeg::Callee).await;
     rig.both_talk(1..3).await;
@@ -764,7 +764,7 @@ async fn every_delivery_survives_a_re_offer_with_the_same_cids_and_unbroken_sequ
 async fn every_delivery_survives_a_re_offer_on_an_srtp_bridge() {
     // The taps sit on the crypto bridge's endpoints here, not in a media actor: the whole set has to
     // be carried onto the rebuilt bridge, not just one delivery.
-    let rig = Rig::secure().await;
+    let mut rig = Rig::secure().await;
     let mut first = attach_and_accept(&rig, xid_one(), CID_ONE, X3TargetLeg::Caller).await;
     let mut second = attach_and_accept(&rig, xid_two(), CID_TWO, X3TargetLeg::Callee).await;
     rig.phone_a.send(&rtp_from(A_SSRC, 1), rig.toward_a).await;

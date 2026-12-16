@@ -266,7 +266,7 @@ impl Rig {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interception_attached_at_the_offer_delivers_from_the_answer_on() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let caller = Phone::new().await;
     let toward_engine = offer_local(&rig.engine, "tap", profile()).await;
 
@@ -350,7 +350,7 @@ async fn an_interception_attached_at_the_offer_delivers_from_the_answer_on() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interception_on_an_offer_that_is_deleted_unanswered_ends_with_the_call() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     offer_local(&rig.engine, "gone", profile()).await;
     let attached = rig.attach("gone").await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");

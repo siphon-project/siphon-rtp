@@ -156,7 +156,7 @@ fn assert_no_duplicates(tapped: &[&X3Packet], who: &str) {
 /// The warrant on the target: before the split it sees the target's voice and the other party's; while
 /// split, the target's voice and the bot's, and none of the other party's; after the detach, as before.
 async fn assert_x3_through_the_split_cycle(mut rig: Rig, target_is_caller: bool) {
-    let events = rig.engine.register_client(CLIENT);
+    let mut events = rig.engine.register_client(CLIENT);
     rig.warm_up().await;
     let (own, bot_tone, other) = tones(target_is_caller);
     // A second warrant on the same call, on the other party: its target side is the other wire.
@@ -453,7 +453,7 @@ async fn assert_x3_attached_while_split(mut rig: Rig, target_is_caller: bool) {
     .await;
 
     // The first warrant is withdrawn while split: it ends, the other carries on, the call stays split.
-    let events = rig.engine.register_client(CLIENT);
+    let mut events = rig.engine.register_client(CLIENT);
     let detached = rig
         .engine
         .handle(
@@ -688,7 +688,7 @@ async fn x3_survives_a_reoffer_of_a_split_plain_call() {
 async fn deleting_a_split_intercepted_call_ends_the_delivery_once() {
     for rig in [plain_rig().await, srtp_rig().await, dtls_rig().await] {
         let mut rig = rig;
-        let events = rig.engine.register_client(CLIENT);
+        let mut events = rig.engine.register_client(CLIENT);
         rig.warm_up().await;
         let bot = bot().await;
         let delivery = intercept(&rig, 6, true).await;
@@ -736,7 +736,7 @@ async fn deleting_a_split_intercepted_call_ends_the_delivery_once() {
 async fn a_restored_split_call_is_intercepted_on_what_the_wire_carries() {
     for target_is_caller in [true, false] {
         let mut rig = plain_rig().await;
-        let events = rig.engine.register_client(CLIENT);
+        let mut events = rig.engine.register_client(CLIENT);
         rig.warm_up().await;
         let bot = bot().await;
         let attached = rig

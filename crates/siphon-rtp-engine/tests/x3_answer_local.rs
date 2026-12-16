@@ -198,7 +198,7 @@ impl Rig {
             .is_ok()
     }
 
-    fn drained_events(&self) -> Vec<Event> {
+    fn drained_events(&mut self) -> Vec<Event> {
         self.events.try_iter().collect()
     }
 
@@ -307,7 +307,7 @@ async fn single_leg_both_ways(target_leg: X3TargetLeg) {
         X3TargetLeg::Caller => (from_target(), to_target()),
         X3TargetLeg::Callee => (to_target(), from_target()),
     };
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let caller = Phone::new().await;
     let toward_engine = rig.answer_local("ivr", &caller).await;
 
@@ -456,7 +456,7 @@ async fn grow_keeps_the_directions(target_leg: X3TargetLeg) {
         X3TargetLeg::Caller => (from_target(), to_target()),
         X3TargetLeg::Callee => (to_target(), from_target()),
     };
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let caller = Phone::new().await;
     let callee = Phone::new().await;
     let toward_caller_leg = rig.answer_local("grow", &caller).await;
@@ -563,7 +563,7 @@ async fn offer_far_after_the_attach_keeps_the_delivery_with_the_callee_as_target
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_far_leg_deleted_after_the_attach_puts_the_single_leg_taps_back() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let caller = Phone::new().await;
     let callee = Phone::new().await;
     let toward_caller_leg = rig.answer_local("back", &caller).await;
@@ -619,7 +619,7 @@ async fn a_far_leg_deleted_after_the_attach_puts_the_single_leg_taps_back() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_re_answer_of_the_same_dialog_keeps_the_interception() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let caller = Phone::new().await;
     let first = rig.answer_local("again", &caller).await;
     assert!(matches!(rig.attach("again").await, CmdResult::Ok { .. }));
@@ -669,7 +669,7 @@ async fn a_re_answer_of_the_same_dialog_keeps_the_interception() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_re_answer_that_is_a_different_dialog_ends_the_interception_loudly() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let caller = Phone::new().await;
     rig.answer_local("other", &caller).await;
     assert!(matches!(rig.attach("other").await, CmdResult::Ok { .. }));
@@ -711,7 +711,7 @@ async fn an_echo_call_still_refuses_the_attach() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn echo_on_an_intercepted_single_leg_call_is_refused_not_deaf() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let caller = Phone::new().await;
     let toward_engine = rig.answer_local("guarded", &caller).await;
     assert!(matches!(rig.attach("guarded").await, CmdResult::Ok { .. }));
@@ -967,7 +967,7 @@ async fn a_dtls_answer_local_leg_is_delivered_as_plaintext_never_ciphertext() {
 /// twice to either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn offer_far_keeps_both_deliveries_each_with_its_own_target_leg() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let caller = Phone::new().await;
     let callee = Phone::new().await;
     let toward_caller_leg = rig.answer_local("grow-two", &caller).await;
@@ -1064,7 +1064,7 @@ async fn offer_far_keeps_both_deliveries_each_with_its_own_target_leg() {
 /// sequences continue on the same connections, and the call ending ends each once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_re_answer_of_the_same_dialog_keeps_both_deliveries() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let caller = Phone::new().await;
     let first = rig.answer_local("again-two", &caller).await;
     assert!(matches!(

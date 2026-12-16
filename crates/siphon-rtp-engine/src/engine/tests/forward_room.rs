@@ -128,7 +128,7 @@ async fn hear(phone: &UdpSocket) -> Heard {
     }
 }
 
-fn started_events(events: &ConnectionEvents) -> Vec<String> {
+fn started_events(events: &mut ConnectionEvents) -> Vec<String> {
     events
         .try_iter()
         .filter_map(|event| match event {
@@ -147,7 +147,7 @@ fn started_events(events: &ConnectionEvents) -> Vec<String> {
 #[tokio::test]
 async fn the_source_reaches_every_other_seat_byte_identical_and_never_itself() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (phone_a, port_a) = seat(&engine, "a", 96).await;
     let (phone_b, _) = seat(&engine, "b", 111).await;
     let (phone_c, _) = seat(&engine, "c", 96).await;
@@ -197,13 +197,13 @@ async fn the_source_reaches_every_other_seat_byte_identical_and_never_itself() {
         recv_rtp(&phone_a, NEGATIVE).await.is_none(),
         "the source never hears itself"
     );
-    assert_eq!(started_events(&events), vec!["a".to_string()]);
+    assert_eq!(started_events(&mut events), vec!["a".to_string()]);
 }
 
 #[tokio::test]
 async fn a_source_change_keeps_each_receivers_stream_continuous() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (phone_a, port_a) = seat(&engine, "a", 96).await;
     let (phone_b, port_b) = seat(&engine, "b", 96).await;
     let (phone_c, _) = seat(&engine, "c", 96).await;
@@ -268,7 +268,7 @@ async fn a_source_change_keeps_each_receivers_stream_continuous() {
         [true, false, false, true, false, false]
     );
     assert_eq!(
-        started_events(&events),
+        started_events(&mut events),
         vec!["a".to_string(), "b".to_string(), "a".to_string()],
         "exactly one source-started event per change"
     );
@@ -568,7 +568,7 @@ async fn node_info_advertises_the_forwarding_room() {
 #[tokio::test]
 async fn a_quiet_seat_is_reported_once_and_never_freed() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (phone_a, port_a) = seat(&engine, "a", 96).await;
     let (_phone_b, _) = seat(&engine, "b", 96).await;
     // Both are quiet for 40 ticks of the logical clock, past a 30-tick media timeout.

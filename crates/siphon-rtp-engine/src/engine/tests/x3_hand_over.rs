@@ -51,7 +51,7 @@ fn inject_session_as(
     delivery
 }
 
-fn ended(events: &ConnectionEvents) -> Vec<X3EndReason> {
+fn ended(events: &mut ConnectionEvents) -> Vec<X3EndReason> {
     events
         .try_iter()
         .filter_map(|event| match event {
@@ -74,14 +74,14 @@ fn detach(call_id: &str) -> Command {
 #[tokio::test]
 async fn a_detach_in_the_hand_over_window_ends_the_delivery_at_once() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let _delivery = inject_session(&engine, "handover");
 
     assert!(engine.begin_x3_hand_over(CLIENT, "handover", OWNER_TAG));
     // The old call's teardown must not end what is being handed over.
     engine.stop_x3("handover", X3EndReason::CallEnded).await;
     assert!(engine.x3_sessions.contains_key("handover"));
-    assert!(ended(&events).is_empty());
+    assert!(ended(&mut events).is_empty());
 
     // The warrant is withdrawn in the window: it ends before the reply, once.
     assert!(matches!(
@@ -89,43 +89,50 @@ async fn a_detach_in_the_hand_over_window_ends_the_delivery_at_once() {
         CmdResult::Ok { .. }
     ));
     assert!(!engine.x3_sessions.contains_key("handover"));
-    assert_eq!(ended(&events), vec![X3EndReason::Detached], "exactly one");
+    assert_eq!(
+        ended(&mut events),
+        vec![X3EndReason::Detached],
+        "exactly one"
+    );
 
     engine.settle_x3_hand_over("handover").await;
     assert!(!engine.x3_sessions.contains_key("handover"));
-    assert!(ended(&events).is_empty(), "settling reports nothing again");
+    assert!(
+        ended(&mut events).is_empty(),
+        "settling reports nothing again"
+    );
 }
 
 #[tokio::test]
 async fn a_hand_over_with_no_detach_keeps_the_session_until_the_call_ends() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let _delivery = inject_session(&engine, "kept");
 
     assert!(engine.begin_x3_hand_over(CLIENT, "kept", OWNER_TAG));
     engine.settle_x3_hand_over("kept").await;
     assert!(engine.x3_sessions.contains_key("kept"));
-    assert!(ended(&events).is_empty());
+    assert!(ended(&mut events).is_empty());
 
     engine.stop_x3("kept", X3EndReason::CallEnded).await;
-    assert_eq!(ended(&events), vec![X3EndReason::CallEnded]);
+    assert_eq!(ended(&mut events), vec![X3EndReason::CallEnded]);
 }
 
 #[tokio::test]
 async fn a_failed_re_answer_ends_the_interception_with_the_call() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let _delivery = inject_session(&engine, "failed");
     assert!(engine.begin_x3_hand_over(CLIENT, "failed", OWNER_TAG));
     engine.abandon_x3_hand_over("failed").await;
-    assert_eq!(ended(&events), vec![X3EndReason::CallEnded]);
+    assert_eq!(ended(&mut events), vec![X3EndReason::CallEnded]);
 
     // ... and Detached when the warrant was withdrawn meanwhile.
     let _delivery = inject_session(&engine, "failed-detached");
     assert!(engine.begin_x3_hand_over(CLIENT, "failed-detached", OWNER_TAG));
     engine.handle(CLIENT, detach("failed-detached")).await;
     engine.abandon_x3_hand_over("failed-detached").await;
-    assert_eq!(ended(&events), vec![X3EndReason::Detached]);
+    assert_eq!(ended(&mut events), vec![X3EndReason::Detached]);
 }
 
 #[tokio::test]
@@ -142,7 +149,7 @@ fn xid_of(byte: u8) -> Xid {
 }
 
 /// The (xid, reason) of every `x3_ended` so far.
-fn ended_by_xid(events: &ConnectionEvents) -> Vec<(Xid, X3EndReason)> {
+fn ended_by_xid(events: &mut ConnectionEvents) -> Vec<(Xid, X3EndReason)> {
     let mut ended: Vec<_> = events
         .try_iter()
         .filter_map(|event| match event {
@@ -167,7 +174,7 @@ fn detach_xid(call_id: &str, xid: Xid) -> Command {
 #[tokio::test]
 async fn a_detach_of_one_warrant_in_the_hand_over_window_ends_that_warrant_only() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     // A real call under the sessions: the survivors' taps are installed on it again.
     let (_phone, address) = phone().await;
     let answered = engine
@@ -188,20 +195,20 @@ async fn a_detach_of_one_warrant_in_the_hand_over_window_ends_that_warrant_only(
 
     // The old call's teardown leaves both alone.
     engine.stop_x3("two", X3EndReason::CallEnded).await;
-    assert!(ended_by_xid(&events).is_empty());
+    assert!(ended_by_xid(&mut events).is_empty());
     assert!(matches!(
         engine.handle(CLIENT, detach_xid("two", xid_of(1))).await,
         CmdResult::Ok { .. }
     ));
     assert_eq!(
-        ended_by_xid(&events),
+        ended_by_xid(&mut events),
         vec![(xid_of(1), X3EndReason::Detached)],
         "only the withdrawn warrant ends, once, before the reply"
     );
 
     engine.settle_x3_hand_over("two").await;
     assert!(
-        ended_by_xid(&events).is_empty(),
+        ended_by_xid(&mut events).is_empty(),
         "settling ends nothing more"
     );
     assert_eq!(
@@ -211,7 +218,7 @@ async fn a_detach_of_one_warrant_in_the_hand_over_window_ends_that_warrant_only(
     );
     engine.stop_x3("two", X3EndReason::CallEnded).await;
     assert_eq!(
-        ended_by_xid(&events),
+        ended_by_xid(&mut events),
         vec![(xid_of(2), X3EndReason::CallEnded)]
     );
 }
@@ -219,7 +226,7 @@ async fn a_detach_of_one_warrant_in_the_hand_over_window_ends_that_warrant_only(
 #[tokio::test]
 async fn a_failed_re_answer_ends_each_delivery_with_its_own_reason() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     // A real call under the sessions: the withdrawal re-installs the survivor's taps on it.
     let (_phone, address) = phone().await;
     let answered = engine
@@ -242,7 +249,7 @@ async fn a_failed_re_answer_ends_each_delivery_with_its_own_reason() {
         .await;
     engine.abandon_x3_hand_over("abandon").await;
     assert_eq!(
-        ended_by_xid(&events),
+        ended_by_xid(&mut events),
         vec![
             (xid_of(1), X3EndReason::CallEnded),
             (xid_of(2), X3EndReason::Detached)
@@ -254,13 +261,13 @@ async fn a_failed_re_answer_ends_each_delivery_with_its_own_reason() {
 #[tokio::test]
 async fn ending_a_call_ends_every_delivery_with_one_event_each() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let _one = inject_session_as(&engine, "end", xid_of(1), "mdf-one.example.net:8090");
     let _two = inject_session_as(&engine, "end", xid_of(1), "mdf-two.example.net:8090");
     let _three = inject_session_as(&engine, "end", xid_of(3), "mdf-one.example.net:8090");
     engine.stop_x3("end", X3EndReason::CallEnded).await;
     assert_eq!(
-        ended_by_xid(&events),
+        ended_by_xid(&mut events),
         vec![
             (xid_of(1), X3EndReason::CallEnded),
             (xid_of(1), X3EndReason::CallEnded),
@@ -270,7 +277,7 @@ async fn ending_a_call_ends_every_delivery_with_one_event_each() {
     assert!(!engine.x3_sessions.contains_key("end"));
     // Nothing left: a second stop is silent.
     engine.stop_x3("end", X3EndReason::CallEnded).await;
-    assert!(ended_by_xid(&events).is_empty());
+    assert!(ended_by_xid(&mut events).is_empty());
 }
 
 #[tokio::test]
@@ -278,7 +285,7 @@ async fn survivors_that_cannot_be_re_tapped_end_loudly_instead_of_staying_deaf()
     // No call stands under the sessions, so the survivors' taps cannot be installed again after
     // one delivery ends: they end `transport_error` rather than stay attached and deliver nothing.
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let _one = inject_session_as(&engine, "deaf", xid_of(1), "mdf-one.example.net:8090");
     let _two = inject_session_as(&engine, "deaf", xid_of(2), "mdf-two.example.net:8090");
     engine
@@ -289,7 +296,7 @@ async fn survivors_that_cannot_be_re_tapped_end_loudly_instead_of_staying_deaf()
         )
         .await;
     assert_eq!(
-        ended_by_xid(&events),
+        ended_by_xid(&mut events),
         vec![
             (xid_of(1), X3EndReason::Detached),
             (xid_of(2), X3EndReason::TransportError)
@@ -306,7 +313,7 @@ async fn survivors_that_cannot_be_re_tapped_end_loudly_instead_of_staying_deaf()
 async fn a_detach_in_the_real_gap_ends_only_the_withdrawn_warrant_and_the_other_is_carried_on() {
     const CALL: &str = "gap";
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (_phone, address) = phone().await;
     let answer = || Command::AnswerLocal {
         call_id: CALL.into(),
@@ -326,7 +333,7 @@ async fn a_detach_in_the_real_gap_ends_only_the_withdrawn_warrant_and_the_other_
     let detached = engine.handle(CLIENT, detach_xid(CALL, xid_of(1))).await;
     assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
     assert_eq!(
-        ended_by_xid(&events),
+        ended_by_xid(&mut events),
         vec![(xid_of(1), X3EndReason::Detached)],
         "the withdrawn warrant ends once, the other is not touched"
     );
@@ -341,7 +348,7 @@ async fn a_detach_in_the_real_gap_ends_only_the_withdrawn_warrant_and_the_other_
     engine.finish_call(CALL, &previous, "replaced").await;
     let answered = engine.handle(CLIENT, answer()).await;
     assert!(matches!(answered, CmdResult::Ok { .. }), "{answered:?}");
-    assert!(ended_by_xid(&events).is_empty(), "nothing else ended");
+    assert!(ended_by_xid(&mut events).is_empty(), "nothing else ended");
 
     let near = engine
         .calls
@@ -377,7 +384,7 @@ async fn a_detach_in_the_real_gap_ends_only_the_withdrawn_warrant_and_the_other_
         withdrawn.packets.try_recv().is_err(),
         "the withdrawn warrant is given nothing by the replacement"
     );
-    assert!(ended_by_xid(&events).is_empty(), "no second x3_ended");
+    assert!(ended_by_xid(&mut events).is_empty(), "no second x3_ended");
 }
 
 /// The withdrawn warrant was the only one: the replacement carries nothing, and what a snapshot taken

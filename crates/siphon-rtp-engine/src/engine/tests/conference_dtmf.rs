@@ -245,7 +245,7 @@ async fn settle(carriers: &[&CarrierCall]) {
     }
 }
 
-fn dtmf_events(events: &ConnectionEvents) -> Vec<(String, String, u32)> {
+fn dtmf_events(events: &mut ConnectionEvents) -> Vec<(String, String, u32)> {
     std::iter::from_fn(|| events.try_recv().ok())
         .filter_map(|event| match event {
             Event::Dtmf {
@@ -264,7 +264,7 @@ fn dtmf_events(events: &ConnectionEvents) -> Vec<(String, String, u32)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_owners_digit_reaches_every_carrier_as_events_and_not_as_audio() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let x = carrier_call(&engine, "call-x").await;
     let y = carrier_call(&engine, "call-y").await;
     let (owner, engine_owner) = join_owner(&engine, ConferenceDtmf::Forward).await;
@@ -307,7 +307,7 @@ async fn the_owners_digit_reaches_every_carrier_as_events_and_not_as_audio() {
     }
     assert_ne!(ssrcs[0], ssrcs[1], "each carrier has its own stream");
     assert_ne!(ssrcs[0], OWNER_SSRC);
-    let raised = dtmf_events(&events);
+    let raised = dtmf_events(&mut events);
     assert!(
         raised.contains(&("owner".to_string(), "5".to_string(), 60)),
         "the dtmf event is raised with the owner's 48 kHz duration: {raised:?}"
@@ -319,7 +319,7 @@ async fn the_owners_digit_reaches_every_carrier_as_events_and_not_as_audio() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn without_forwarding_the_carriers_get_no_events() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let x = carrier_call(&engine, "call-x").await;
     let (owner, engine_owner) = join_owner(&engine, ConferenceDtmf::Events).await;
     seat_far_leg(&engine, "call-x").await;
@@ -332,7 +332,7 @@ async fn without_forwarding_the_carriers_get_no_events() {
         "the default is events only"
     );
     assert_eq!(
-        dtmf_events(&events).len(),
+        dtmf_events(&mut events).len(),
         1,
         "the dtmf event still arrives"
     );
@@ -371,7 +371,7 @@ async fn without_forwarding_the_carriers_get_no_events() {
     let received = collect(&x.far_phone, Duration::from_millis(300)).await;
     assert!(events_of(&received).is_empty(), "switched off live");
     assert_eq!(
-        dtmf_events(&events).len(),
+        dtmf_events(&mut events).len(),
         3,
         "every press still raised its dtmf event"
     );

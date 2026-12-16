@@ -87,7 +87,7 @@ async fn recorded_call(
     pcma_bursty: bool,
 ) -> Recorded {
     let (engine, phone, target) = anchored_call_with(call_id, flags.clone(), pcma_bursty).await;
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let directory = tempfile::tempdir().expect("tempdir");
     let (ws_uri, frames, bot) = takeover_ws_server().await;
     let mut id = None;

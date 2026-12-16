@@ -246,7 +246,7 @@ impl Rig {
             .is_ok()
     }
 
-    fn drained_events(&self) -> Vec<Event> {
+    fn drained_events(&mut self) -> Vec<Event> {
         self.events.try_iter().collect()
     }
 
@@ -380,7 +380,7 @@ async fn answer_local_ws_both_ways(target_leg: X3TargetLeg) {
         X3TargetLeg::Caller => (from_target(), to_target()),
         X3TargetLeg::Callee => (to_target(), from_target()),
     };
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let bot = bot(10).await;
     let caller = Phone::new().await;
     let toward_engine = rig.answer_local("bot", &caller, Some(&bot)).await;
@@ -632,7 +632,7 @@ async fn a_dtls_ws_takeover_call_is_delivered_as_plaintext_never_ciphertext() {
 /// stayed attached with no taps and no `x3_ended`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interception_attached_at_the_offer_is_delivered_once_the_answer_names_ws_uri() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let bot = bot(10).await;
     let caller = Phone::new().await;
     let callee = Phone::new().await;
@@ -678,7 +678,7 @@ async fn an_interception_attached_at_the_offer_is_delivered_once_the_answer_name
 /// delivery: same connection, same CID, contiguous sequence (the stub checks each PDU).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_intercepted_relay_taken_over_re_pointed_and_detached_keeps_one_delivery() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let (first, second) = (bot(5).await, bot(5).await);
     let caller = Phone::new().await;
     let callee = Phone::new().await;
@@ -773,7 +773,7 @@ async fn an_intercepted_relay_taken_over_re_pointed_and_detached_keeps_one_deliv
 /// The same for the engine's own anchor: the bot joins an answered call, is re-pointed and leaves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_intercepted_anchor_taken_over_re_pointed_and_detached_keeps_one_delivery() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let (first, second) = (bot(5).await, bot(5).await);
     let caller = Phone::new().await;
     let toward_engine = rig.answer_local("anchor", &caller, None).await;
@@ -819,7 +819,7 @@ async fn an_intercepted_anchor_taken_over_re_pointed_and_detached_keeps_one_deli
 /// A re-answer of the same dialog into a `ws_uri` is the hand-over, not the end of the interception.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_re_answer_into_a_ws_takeover_keeps_the_interception() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let bot = bot(5).await;
     let caller = Phone::new().await;
     let first = rig.answer_local("again", &caller, None).await;
@@ -893,7 +893,7 @@ async fn two_deliveries_on_a_ws_takeover_call_each_get_both_directions() {
 /// The server ending the bridge leaves the call up and the session attached; the delete ends it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bridge_ended_by_the_server_leaves_the_interception_until_the_delete() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let bot = bot(3).await;
     let caller = Phone::new().await;
     let toward_engine = rig.answer_local("ended", &caller, Some(&bot)).await;

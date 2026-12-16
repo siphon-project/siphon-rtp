@@ -295,7 +295,7 @@ pub(super) fn detach_command(rig: &Rig) -> Command {
 }
 
 /// The split events seen so far, in order.
-pub(super) fn split_events(events: &ConnectionEvents) -> Vec<Event> {
+pub(super) fn split_events(events: &mut ConnectionEvents) -> Vec<Event> {
     events
         .try_iter()
         .filter(|event| matches!(event, Event::WsSplitStarted(_) | Event::WsSplitEnded(_)))
@@ -315,7 +315,7 @@ pub(super) async fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
 // ---- the cycle on every call shape ----------------------------------------------------------------
 
 pub(super) async fn assert_split_cycle(mut rig: Rig) {
-    let events = rig.engine.register_client(CLIENT);
+    let mut events = rig.engine.register_client(CLIENT);
     rig.warm_up().await;
     let mut frame = 0usize;
 
@@ -338,7 +338,7 @@ pub(super) async fn assert_split_cycle(mut rig: Rig) {
     );
     assert_eq!(rig.kind(), rig.held, "carried by the decoding actor");
     assert!(rig.engine.media.is_split_marked(rig.call_id));
-    let started = split_events(&events);
+    let started = split_events(&mut events);
     assert!(
         matches!(started.as_slice(), [Event::WsSplitStarted(started)]
             if started.sample_rate == WIRE_RATE && started.stream_id.starts_with("split-")),
@@ -482,7 +482,7 @@ pub(super) async fn assert_split_cycle(mut rig: Rig) {
     assert!(!rig.engine.media.is_split_marked(rig.call_id));
     assert_eq!(rig.engine.ws_split_count(), 0);
     assert!(
-        split_events(&events).is_empty(),
+        split_events(&mut events).is_empty(),
         "the end was reported once, when the bot hung up"
     );
     talk(&mut rig, &mut frame, 12, &mut log).await;
@@ -827,7 +827,7 @@ async fn a_bot_that_cannot_be_dialled_leaves_the_call_exactly_as_it_was() {
 /// The call is re-offered and answered while split: both parties still hear only the bot, nothing of
 /// the other party gets through in between, the keys carry on, and the detach restores the bridge.
 pub(super) async fn assert_reoffer_while_split(mut rig: Rig) {
-    let events = rig.engine.register_client(CLIENT);
+    let mut events = rig.engine.register_client(CLIENT);
     rig.warm_up().await;
     let mut frame = 0usize;
     let mut log = (Heard::default(), Heard::default());
@@ -888,7 +888,7 @@ pub(super) async fn assert_reoffer_while_split(mut rig: Rig) {
         assert!(a_leaked.min(b_leaked) < a_leaked.max(b_leaked) + 1.0);
     }
     assert!(
-        split_events(&events)
+        split_events(&mut events)
             .iter()
             .all(|event| matches!(event, Event::WsSplitStarted(_))),
         "a re-offer is not the end of the split"
@@ -985,7 +985,7 @@ async fn assert_isolated_for(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dtls_rehandshake_while_split_is_refused_and_the_call_stays_isolated() {
     let mut rig = dtls_rig().await;
-    let events = rig.engine.register_client(CLIENT);
+    let mut events = rig.engine.register_client(CLIENT);
     rig.warm_up().await;
     let bot = bot().await;
     let attached = rig
@@ -996,7 +996,7 @@ async fn a_dtls_rehandshake_while_split_is_refused_and_the_call_stays_isolated()
     let mut frame = 0usize;
     let mut log = (Heard::default(), Heard::default());
     talk(&mut rig, &mut frame, 10, &mut log).await;
-    let _ = split_events(&events);
+    let _ = split_events(&mut events);
 
     let other = DtlsCertificate::generate().expect("second certificate");
     let (sdp, profile, far_addr) = {
@@ -1025,7 +1025,10 @@ async fn a_dtls_rehandshake_while_split_is_refused_and_the_call_stays_isolated()
         .await;
     let reason = refusal(answered);
     assert!(reason.contains("ws-split-renegotiation"), "{reason}");
-    assert!(split_events(&events).is_empty(), "the split did not end");
+    assert!(
+        split_events(&mut events).is_empty(),
+        "the split did not end"
+    );
     assert_eq!(rig.engine.ws_split_count(), 1);
     assert!(
         rig.engine.is_secure_held(rig.call_id),
@@ -1063,7 +1066,7 @@ async fn a_dtls_rehandshake_while_split_is_refused_and_the_call_stays_isolated()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_end_the_engine_decides_leaves_the_call_isolated_until_detach() {
     let mut rig = plain_rig().await;
-    let events = rig.engine.register_client(CLIENT);
+    let mut events = rig.engine.register_client(CLIENT);
     rig.warm_up().await;
     let bot = bot().await;
     let attached = rig
@@ -1074,7 +1077,7 @@ async fn an_end_the_engine_decides_leaves_the_call_isolated_until_detach() {
     let mut frame = 0usize;
     let mut log = (Heard::default(), Heard::default());
     talk(&mut rig, &mut frame, 10, &mut log).await;
-    let _ = split_events(&events);
+    let _ = split_events(&mut events);
 
     rig.engine
         .end_ws_split_isolated(rig.call_id, WsSplitEndReason::Renegotiated)
@@ -1082,7 +1085,7 @@ async fn an_end_the_engine_decides_leaves_the_call_isolated_until_detach() {
     rig.engine
         .end_ws_split_isolated(rig.call_id, WsSplitEndReason::Renegotiated)
         .await;
-    let ended: Vec<_> = split_events(&events)
+    let ended: Vec<_> = split_events(&mut events)
         .into_iter()
         .filter_map(|event| match event {
             Event::WsSplitEnded(ended) => Some(ended.reason),
@@ -1108,7 +1111,7 @@ async fn an_end_the_engine_decides_leaves_the_call_isolated_until_detach() {
     let detached = rig.engine.handle(CLIENT, detach_command(&rig)).await;
     assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
     assert!(
-        split_events(&events).is_empty(),
+        split_events(&mut events).is_empty(),
         "the end was already reported"
     );
     let (back_a, back_b) = talk(&mut rig, &mut frame, 30, &mut log).await;
@@ -1132,7 +1135,7 @@ async fn an_end_the_engine_decides_leaves_the_call_isolated_until_detach() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_restored_split_call_stays_isolated_until_detach() {
     let mut rig = plain_rig().await;
-    let events = rig.engine.register_client(CLIENT);
+    let mut events = rig.engine.register_client(CLIENT);
     rig.warm_up().await;
     let bot = bot().await;
     let attached = rig
@@ -1168,13 +1171,13 @@ async fn a_restored_split_call_stays_isolated_until_detach() {
             },
         )
         .await;
-    let _ = split_events(&events);
+    let _ = split_events(&mut events);
     let restored = rig
         .engine
         .handle(CLIENT, Command::Restore { snapshot })
         .await;
     assert!(matches!(restored, CmdResult::Ok { .. }), "{restored:?}");
-    let ended: Vec<_> = split_events(&events)
+    let ended: Vec<_> = split_events(&mut events)
         .into_iter()
         .filter_map(|event| match event {
             Event::WsSplitEnded(ended) => Some(ended.reason),
@@ -1210,7 +1213,7 @@ async fn a_restored_split_call_stays_isolated_until_detach() {
 async fn a_recording_keeps_the_original_voices_and_never_the_bots() {
     for rig in [plain_rig().await, srtp_rig().await, dtls_rig().await] {
         let mut rig = rig;
-        let events = rig.engine.register_client(CLIENT);
+        let mut events = rig.engine.register_client(CLIENT);
         rig.warm_up().await;
         // Named by process as well: the shared temp directory is the whole machine's, and a second
         // run of this suite (another worktree, a CI shard on the same host) removes a directory of
@@ -1315,7 +1318,7 @@ async fn a_recording_keeps_the_original_voices_and_never_the_bots() {
 /// Deleting a call while it is split closes the bot's socket, ends the split once, and leaves no
 /// registry, mark, actor or task behind.
 pub(super) async fn assert_delete_while_split_drains(mut rig: Rig) {
-    let events = rig.engine.register_client(CLIENT);
+    let mut events = rig.engine.register_client(CLIENT);
     rig.warm_up().await;
     let bot = bot().await;
     let attached = rig
@@ -1345,7 +1348,7 @@ pub(super) async fn assert_delete_while_split_drains(mut rig: Rig) {
         !rig.engine.media.is_media_call(rig.call_id),
         "the actor is gone"
     );
-    let ended: Vec<_> = split_events(&events)
+    let ended: Vec<_> = split_events(&mut events)
         .into_iter()
         .filter_map(|event| match event {
             Event::WsSplitEnded(ended) => Some(ended.reason),
@@ -1783,7 +1786,7 @@ async fn no_forward_rule_is_installed_on_a_split_call() {
         engine.conference(),
         None,
     ));
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (_phone_a, addr_a) = phone().await;
     let (_phone_b, addr_b) = phone().await;
     let call_id = "no-forward";

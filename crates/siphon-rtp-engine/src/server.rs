@@ -385,7 +385,7 @@ where
                     }
                 }
             }
-            (event, from_data) = next_event(&identity.events, &identity.app_events, &identity.data_events) => {
+            (event, from_data) = next_event(&mut identity.events, &identity.app_events, &identity.data_events) => {
                 // The engine's actors name a call by its key; the wire names it by `call_id`
                 // with the scope beside it, and an unscoped event is unchanged by this. A held
                 // lane is named by the key too, so it is looked up before the key is taken out.
@@ -425,7 +425,7 @@ where
 /// releasing its slot ([`DataEventReceiver::recv_held`]), which the caller releases once the event is
 /// written or abandoned.
 async fn next_event(
-    events: &crate::engine::ConnectionEvents,
+    events: &mut crate::engine::ConnectionEvents,
     app_events: &flume::Receiver<Event>,
     data_events: &DataEventReceiver,
 ) -> (Event, bool) {
@@ -842,7 +842,7 @@ mod tests {
     #[tokio::test]
     async fn the_connection_drains_the_app_queue_beside_the_ordinary_one_in_order() {
         let (ordinary_tx, events) = flume::bounded(8);
-        let events = crate::engine::ConnectionEvents::from_receiver(events);
+        let mut events = crate::engine::ConnectionEvents::from_receiver(events);
         let (floor, app_events) = flume::bounded(8);
         let data = DataEventQueue::new(8);
         let data_events = data.receiver();
@@ -851,7 +851,7 @@ mod tests {
         ordinary_tx.send(ordinary("call")).unwrap();
         let mut heard = Vec::new();
         for _ in 0..3 {
-            heard.push(next_event(&events, &app_events, &data_events).await.0);
+            heard.push(next_event(&mut events, &app_events, &data_events).await.0);
         }
         let subtypes: Vec<u8> = heard
             .iter()
@@ -867,7 +867,7 @@ mod tests {
     #[tokio::test]
     async fn the_connection_drains_the_data_channel_queue_in_order() {
         let (_ordinary_tx, events) = flume::bounded::<Event>(8);
-        let events = crate::engine::ConnectionEvents::from_receiver(events);
+        let mut events = crate::engine::ConnectionEvents::from_receiver(events);
         let (_floor, app_events) = flume::bounded::<Event>(8);
         let data = DataEventQueue::new(8);
         let data_events = data.receiver();
@@ -884,7 +884,7 @@ mod tests {
         }
         let mut heard = Vec::new();
         for _ in 0..3 {
-            match next_event(&events, &app_events, &data_events).await.0 {
+            match next_event(&mut events, &app_events, &data_events).await.0 {
                 Event::DataChannelMessage { stream_id, .. } => heard.push(stream_id),
                 other => panic!("unexpected {other:?}"),
             }
@@ -920,11 +920,11 @@ mod tests {
     ) -> usize {
         let receiver = queue.receiver();
         let (_ordinary, events) = flume::bounded::<Event>(1);
-        let events = crate::engine::ConnectionEvents::from_receiver(events);
+        let mut events = crate::engine::ConnectionEvents::from_receiver(events);
         let (_app, app_events) = flume::bounded::<Event>(1);
         let mut parked = 0;
         while !receiver.is_empty() {
-            let (event, from_data) = next_event(&events, &app_events, &receiver).await;
+            let (event, from_data) = next_event(&mut events, &app_events, &receiver).await;
             assert!(from_data);
             let lane = lanes.held_lane(&event);
             let channel = ChannelRef::of(&event);
@@ -981,13 +981,13 @@ mod tests {
     #[tokio::test]
     async fn a_closed_queue_parks_instead_of_spinning() {
         let (_keep_open, events) = flume::bounded::<Event>(1);
-        let events = crate::engine::ConnectionEvents::from_receiver(events);
+        let mut events = crate::engine::ConnectionEvents::from_receiver(events);
         let (floor, app_events) = flume::bounded::<Event>(1);
         drop(floor);
         let data_events = DataEventQueue::new(1).receiver();
         let waited = tokio::time::timeout(
             std::time::Duration::from_millis(50),
-            next_event(&events, &app_events, &data_events),
+            next_event(&mut events, &app_events, &data_events),
         )
         .await;
         assert!(

@@ -57,7 +57,7 @@ async fn node_info_advertises_the_reattach_feature() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_seat_reported_quiet_is_reported_again_once_to_the_reconnected_controller() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let first = engine
+    let mut first = engine
         .attach_controller("sbc-1", ClientId(1))
         .expect("attach");
     let _a = join(&engine, first.client, "a").await;
@@ -70,7 +70,7 @@ async fn a_seat_reported_quiet_is_reported_again_once_to_the_reconnected_control
     assert_eq!(engine.scan_inactive_forward_seats(IDLE_TICKS), 0, "once");
 
     disconnect(&engine, &first);
-    let second = engine
+    let mut second = engine
         .attach_controller("sbc-1", ClientId(2))
         .expect("reattach");
     assert_eq!(
@@ -114,7 +114,7 @@ async fn a_stuck_old_connection_does_not_hold_back_the_re_report() {
     // The old connection never reads again and never ends. Its queue is its own, so the report goes
     // to the connection that replaced it at once.
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let old = engine
+    let mut old = engine
         .attach_controller("sbc-1", ClientId(1))
         .expect("attach");
     let _a = join(&engine, old.client, "a").await;
@@ -125,7 +125,7 @@ async fn a_stuck_old_connection_does_not_hold_back_the_re_report() {
         Ok(Event::ForwardSeatInactive { .. })
     ));
 
-    let new = engine
+    let mut new = engine
         .attach_controller("sbc-1", ClientId(2))
         .expect("supersede");
     assert!(
@@ -155,14 +155,14 @@ async fn a_stuck_old_connection_does_not_hold_back_the_re_report() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_report_the_old_connection_had_not_read_is_not_duplicated_for_the_new_one() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let old = engine
+    let mut old = engine
         .attach_controller("sbc-1", ClientId(1))
         .expect("attach");
     let _a = join(&engine, old.client, "a").await;
     engine.datapath().advance_clock(40);
     assert_eq!(engine.scan_inactive_forward_seats(IDLE_TICKS), 1);
     // The report sits unread in the old connection's queue when the replacement attaches.
-    let new = engine
+    let mut new = engine
         .attach_controller("sbc-1", ClientId(2))
         .expect("supersede");
     assert_eq!(
@@ -181,7 +181,7 @@ async fn a_report_the_old_connection_had_not_read_is_not_duplicated_for_the_new_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn events_straddling_a_supersede_arrive_in_order_on_the_new_connection_only() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let old = engine
+    let mut old = engine
         .attach_controller("sbc-1", ClientId(1))
         .expect("attach");
     let sink = engine.event_sink(old.client).expect("sink");
@@ -189,7 +189,7 @@ async fn events_straddling_a_supersede_arrive_in_order_on_the_new_connection_onl
     sink.send(marker("b")).expect("b");
     engine.pump_client_events(old.client);
 
-    let new = engine
+    let mut new = engine
         .attach_controller("sbc-1", ClientId(2))
         .expect("supersede");
     sink.send(marker("c")).expect("c");
@@ -236,7 +236,7 @@ async fn a_full_detached_buffer_drops_the_oldest_report_and_the_seat_is_reported
         1,
         "a report dropped for room is raised again, never lost silently"
     );
-    let second = engine
+    let mut second = engine
         .attach_controller("sbc-1", ClientId(2))
         .expect("reattach");
     let received: Vec<Event> = second.events.try_iter().collect();
@@ -251,7 +251,7 @@ async fn a_full_detached_buffer_drops_the_oldest_report_and_the_seat_is_reported
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_full_connection_queue_drops_the_oldest_event_and_the_seat_is_reported_again() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let first = engine
+    let mut first = engine
         .attach_controller("sbc-1", ClientId(1))
         .expect("attach");
     let _a = join(&engine, first.client, "a").await;
