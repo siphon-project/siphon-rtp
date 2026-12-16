@@ -248,6 +248,13 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
         if parsed.dst_ip != NEXT_HOP_IP {
             continue;
         }
+        // Our own outgoing copy of the injected frame is delivered to this socket too, and generic
+        // XDP rewrites the buffer it shares with that copy in place: caught mid-rewrite it already
+        // carries the next-hop address but still our (peer) source MAC. The relayed frame always
+        // leaves with the engine NIC as its source, so a frame from the peer is not the relay yet.
+        if frame.get(6..12) == Some(&peer_mac[..]) {
+            continue;
+        }
 
         // --- Assertions: the full L2/L3/L4 rewrite is correct. --------------------------------
         assert_eq!(
