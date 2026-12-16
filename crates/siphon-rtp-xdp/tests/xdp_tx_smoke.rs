@@ -11,9 +11,12 @@
 //! kernel stamped `last_seen_ns` for `last_activity`) and the learned latch in the `FLOWS` value
 //! (asserting the kernel wrote the peer's source back — the `symmetric` latch policy, RFC 3550 §8).
 //!
-//! It **self-skips** (logs + returns Ok) when it lacks `CAP_NET_ADMIN` / veth / generic-XDP support
-//! — creating the veth pair or attaching the program fails — so `cargo test` stays green on an
-//! unprivileged box. Run as root on a kernel-capable box, it runs for real.
+//! It **self-skips** (logs + returns Ok) only when the environment lacks the privilege or kernel
+//! support to run it at all: `CAP_NET_ADMIN` / veth creation, `CAP_BPF` for the program load, or
+//! generic-XDP attach. So `cargo test` stays green on an unprivileged box. A program that the kernel
+//! refuses to load for any other reason (a verifier rejection) is a **failure** carrying the
+//! verifier output, and so is a relayed frame that never shows up: a skip there would let a
+//! classifier that cannot load pass CI. Run as root on a kernel-capable box, it runs for real.
 //!
 //! Only RFC 5737 / TEST-NET documentation addresses are used (no real subscriber data).
 
@@ -28,7 +31,7 @@ use std::time::Duration;
 use siphon_rtp_datapath::Dscp;
 use siphon_rtp_ebpf_common::{action, latch, source, FlowAction, FlowKey};
 use siphon_rtp_xdp::headers::{self, FrameAddrs, ETH_HDR_LEN, IPV4_HDR_LEN, UDP_HDR_LEN};
-use siphon_rtp_xdp::{AttachMode, Loader};
+use siphon_rtp_xdp::{AttachMode, Loader, XdpError};
 
 // veth pair + addressing (documentation ranges only).
 const VETH_ENGINE: &str = "sxveth0"; // classifier attaches here (the "engine" NIC)
@@ -36,6 +39,9 @@ const VETH_PEER: &str = "sxveth1"; // we inject on / capture from here
 const ENGINE_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1); // sxveth0 local address + relay src
 const NEXT_HOP_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 2); // rewritten destination (static neigh)
 const CALLER_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10); // the injected datagram's source
+
+/// Set (to anything) to turn every skip into a failure: the privileged CI run must really run.
+const REQUIRE_LIVE_VARIABLE: &str = "SIPHON_RTP_XDP_SMOKE_REQUIRE_LIVE";
 
 const ENGINE_PORT: u16 = 30000; // the FLOWS key port (where the caller's media lands)
 const OUT_DST_PORT: u16 = 7000; // rewritten destination port
@@ -51,6 +57,11 @@ const RTP_PAYLOAD: [u8; 16] = [
 fn xdp_tx_forward_rewrites_and_relays_on_veth() {
     match run_smoke() {
         Ok(SmokeOutcome::Ran) => {} // asserted inside
+        // CI runs this as root and sets the variable, so an environment that cannot run the smoke
+        // fails the job instead of passing it without having loaded anything.
+        Ok(SmokeOutcome::Skipped(reason)) if std::env::var_os(REQUIRE_LIVE_VARIABLE).is_some() => {
+            panic!("veth XDP_TX smoke skipped but {REQUIRE_LIVE_VARIABLE} is set: {reason}");
+        }
         Ok(SmokeOutcome::Skipped(reason)) => {
             eprintln!("skipping veth XDP_TX smoke: {reason}");
         }
@@ -100,6 +111,21 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
         }
     }
 
+    // `bpf_fib_lookup` refuses a lookup on an interface that does not forward
+    // (`BPF_FIB_LKUP_RET_FWD_DISABLED`), and the kernel default is off. The relay is a forwarding
+    // hop, so enable it on the engine veth only (it is deleted with the pair), whatever the host's
+    // global `ip_forward` is. An unwritable /proc/sys is an environment limit, not a failure.
+    if fs::write(
+        format!("/proc/sys/net/ipv4/conf/{VETH_ENGINE}/forwarding"),
+        b"1",
+    )
+    .is_err()
+    {
+        return Ok(SmokeOutcome::Skipped(
+            "cannot enable IPv4 forwarding on the veth".to_string(),
+        ));
+    }
+
     let engine_mac = read_mac(VETH_ENGINE)?;
     let peer_mac = read_mac(VETH_PEER)?;
 
@@ -126,6 +152,15 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
     // Attach the classifier to the engine side in SKB mode. Failure → skip (no generic XDP).
     let mut loader = match Loader::load(VETH_ENGINE, AttachMode::Skb, Dscp::DEFAULT) {
         Ok(loader) => loader,
+        // No privilege to create BPF objects: the environment, not the program.
+        Err(error @ XdpError::Load(_)) if is_permission_denied(&error) => {
+            return Ok(SmokeOutcome::Skipped(format!("cannot load XDP: {error}")));
+        }
+        // Anything else at load (BPF_PROG_LOAD, a verifier rejection) is a real defect.
+        Err(error @ XdpError::Load(_)) => {
+            return Err(format!("the kernel rejected the XDP program: {error}"));
+        }
+        // No generic-XDP support on this interface / kernel.
         Err(error) => {
             return Ok(SmokeOutcome::Skipped(format!("cannot attach XDP: {error}")));
         }
@@ -194,11 +229,10 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         if std::time::Instant::now() >= deadline {
-            // Setup worked but nothing came back: treat as a kernel/veth generic-XDP_TX limitation
-            // (skip) rather than a rewrite regression (which would produce a *wrong* frame, below).
-            return Ok(SmokeOutcome::Skipped(
-                "no relayed frame observed (generic veth XDP_TX unsupported on this kernel?)"
-                    .to_string(),
+            // The program loaded and attached, so a missing relayed frame is a regression.
+            let stats = loader.flow_stats(key);
+            return Err(format!(
+                "no relayed frame observed after the program attached (per-flow stats: {stats:?})"
             ));
         }
         let received = match capture.recv(&mut buffer) {
@@ -340,6 +374,13 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
 
         return Ok(SmokeOutcome::Ran);
     }
+}
+
+/// Whether a load failure is the missing-privilege case (`EPERM`/`EACCES` from `bpf(2)`), which is
+/// an environment limit, as opposed to a rejection of the program itself.
+fn is_permission_denied(error: &XdpError) -> bool {
+    let text = error.to_string();
+    text.contains("Operation not permitted") || text.contains("Permission denied")
 }
 
 /// Deletes the veth pair on drop (deleting one side removes both).
