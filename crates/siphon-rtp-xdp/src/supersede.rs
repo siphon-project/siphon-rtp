@@ -106,7 +106,7 @@ impl Supersede {
     /// `CLOCK_MONOTONIC`: [`SUPERSEDED_BAR_MICROS`](siphon_rtp_datapath::SUPERSEDED_BAR_MICROS)
     /// after the kernel's now, saturating so it never wraps into the past. With no known namespace
     /// offset none is armed (`u64::MAX`): the bar lifts on the flow's next latch, never early.
-    fn bar_deadline(&self, user_now_ns: u64) -> u64 {
+    pub(crate) fn bar_deadline(&self, user_now_ns: u64) -> u64 {
         let window_ns = siphon_rtp_datapath::SUPERSEDED_BAR_MICROS.saturating_mul(1_000);
         match self.monotonic_offset_ns {
             Some(offset_ns) => kernel_now_ns(user_now_ns, offset_ns).saturating_add(window_ns),

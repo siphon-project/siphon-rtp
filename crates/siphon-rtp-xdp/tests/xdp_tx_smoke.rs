@@ -11,6 +11,12 @@
 //! kernel stamped `last_seen_ns` for `last_activity`) and the learned latch in the `FLOWS` value
 //! (asserting the kernel wrote the peer's source back — the `symmetric` latch policy, RFC 3550 §8).
 //!
+//! The **superseded-port bar** is exercised live as well (`xdp_superseded_bar_*`): a flow barring one
+//! source transport, with its deadline from the loader's own computation
+//! (`superseded_bar_deadline_ns`), must drop that transport while the bar stands, relay any other
+//! source, and hear the barred one again once the kernel clock passes the deadline
+//! (docs/security-and-nat.md §4 layer 3).
+//!
 //! It **self-skips** (logs + returns Ok) only when the environment lacks the privilege or kernel
 //! support to run it at all: `CAP_NET_ADMIN` / veth creation, `CAP_BPF` for the program load, or
 //! generic-XDP attach. So `cargo test` stays green on an unprivileged box. A program that the kernel
@@ -26,12 +32,13 @@ use std::mem;
 use std::net::Ipv4Addr;
 use std::os::fd::RawFd;
 use std::process::Command;
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use siphon_rtp_datapath::Dscp;
-use siphon_rtp_ebpf_common::{action, latch, source, FlowAction, FlowKey};
+use siphon_rtp_ebpf_common::{action, latch, latch_state, source, FlowAction, FlowKey};
 use siphon_rtp_xdp::headers::{self, FrameAddrs, ETH_HDR_LEN, IPV4_HDR_LEN, UDP_HDR_LEN};
-use siphon_rtp_xdp::{AttachMode, Loader, XdpError};
+use siphon_rtp_xdp::{superseded_bar_deadline_ns, AttachMode, Loader, XdpError};
 
 // veth pair + addressing (documentation ranges only).
 const VETH_ENGINE: &str = "sxveth0"; // classifier attaches here (the "engine" NIC)
@@ -57,6 +64,9 @@ const RTP_PAYLOAD: [u8; 16] = [
     0x80, 0x00, 0x00, 0x2A, 0x00, 0x00, 0x01, 0x00, 0x11, 0x22, 0x33, 0x44, 0xDE, 0xAD, 0xBE, 0xEF,
 ];
 
+/// Both cases use the one veth pair, so they must not overlap when the harness runs them in parallel.
+static VETH_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn xdp_tx_forward_rewrites_and_relays_on_veth() {
     match run_smoke() {
@@ -78,7 +88,18 @@ enum SmokeOutcome {
     Skipped(String),
 }
 
-fn run_smoke() -> Result<SmokeOutcome, String> {
+/// The veth pair, its attached classifier and the capture socket on the peer side.
+struct Fixture {
+    _guard: VethGuard,
+    engine_mac: [u8; 6],
+    peer_mac: [u8; 6],
+    loader: Loader,
+    capture: PacketSocket,
+}
+
+/// Bring up the pair and attach the classifier. `Ok(Err(reason))` is the skip case (unprivileged, no
+/// veth, no generic XDP); `Err` is a failure that is not an environment limit.
+fn bring_up() -> Result<Result<Fixture, String>, String> {
     // Fresh start: remove any stale pair from a previous aborted run (ignore failure).
     let _ = run_ip(&["link", "del", VETH_ENGINE]);
 
@@ -95,12 +116,12 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
     ])
     .is_err()
     {
-        return Ok(SmokeOutcome::Skipped(
-            "cannot create a veth pair (no CAP_NET_ADMIN?)".to_string(),
+        return Ok(Err(
+            "cannot create a veth pair (no CAP_NET_ADMIN?)".to_string()
         ));
     }
     // Everything from here tears the pair down on the way out.
-    let _guard = VethGuard;
+    let guard = VethGuard;
 
     for args in [
         vec!["link", "set", VETH_ENGINE, "up"],
@@ -108,10 +129,7 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
         vec!["addr", "add", "203.0.113.1/24", "dev", VETH_ENGINE],
     ] {
         if run_ip(&args).is_err() {
-            return Ok(SmokeOutcome::Skipped(format!(
-                "`ip {}` failed",
-                args.join(" ")
-            )));
+            return Ok(Err(format!("`ip {}` failed", args.join(" "))));
         }
     }
 
@@ -125,23 +143,20 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
     )
     .is_err()
     {
-        return Ok(SmokeOutcome::Skipped(
-            "cannot enable IPv4 forwarding on the veth".to_string(),
-        ));
+        return Ok(Err("cannot enable IPv4 forwarding on the veth".to_string()));
     }
 
     // Let udev finish renaming and addressing the new links before anything reads them (best effort:
     // absent on a minimal host).
     let _ = Command::new("udevadm").arg("settle").status();
 
+    let engine_mac = read_mac(VETH_ENGINE)?;
     let peer_mac = read_mac(VETH_PEER)?;
 
     // Static neighbour so the FIB lookup for the rewritten destination resolves to the peer MAC
     // (no ARP needed) → the program takes the resolved XDP_TX path, not the userspace fallback.
     if add_static_neighbour(&peer_mac).is_err() {
-        return Ok(SmokeOutcome::Skipped(
-            "cannot add a static neighbour".to_string(),
-        ));
+        return Ok(Err("cannot add a static neighbour".to_string()));
     }
 
     // `CAP_NET_ADMIN` (veth) does not imply BPF privilege. Probe it directly: the rendered load error
@@ -150,15 +165,15 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
     match probe_bpf_privilege() {
         Ok(()) => {}
         Err(libc::EPERM) => {
-            return Ok(SmokeOutcome::Skipped(
-                "no BPF privilege (bpf(BPF_MAP_CREATE) returned EPERM)".to_string(),
+            return Ok(Err(
+                "no BPF privilege (bpf(BPF_MAP_CREATE) returned EPERM)".to_string()
             ));
         }
         Err(errno) => return Err(format!("bpf(BPF_MAP_CREATE) probe failed: errno {errno}")),
     }
 
     // Attach the classifier to the engine side in SKB mode. Failure → skip (no generic XDP).
-    let mut loader = match Loader::load(VETH_ENGINE, AttachMode::Skb, Dscp::DEFAULT) {
+    let loader = match Loader::load(VETH_ENGINE, AttachMode::Skb, Dscp::DEFAULT) {
         Ok(loader) => loader,
         // With BPF privilege proven above, any load failure (BPF_PROG_LOAD, a verifier rejection)
         // is a real defect.
@@ -167,8 +182,33 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
         }
         // No generic-XDP support on this interface / kernel.
         Err(error) => {
-            return Ok(SmokeOutcome::Skipped(format!("cannot attach XDP: {error}")));
+            return Ok(Err(format!("cannot attach XDP: {error}")));
         }
+    };
+
+    let capture = PacketSocket::open(if_nametoindex(VETH_PEER)?)?;
+    capture.set_recv_timeout(Duration::from_secs(2))?;
+    Ok(Ok(Fixture {
+        _guard: guard,
+        engine_mac,
+        peer_mac,
+        loader,
+        capture,
+    }))
+}
+
+fn run_smoke() -> Result<SmokeOutcome, String> {
+    let _serial = VETH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Fixture {
+        _guard,
+        mut loader,
+        capture,
+        ..
+    } = match bring_up()? {
+        Ok(fixture) => fixture,
+        Err(reason) => return Ok(SmokeOutcome::Skipped(reason)),
     };
 
     // Install the FORWARD flow. The key mirrors what the kernel computes from the packet (the
@@ -240,10 +280,6 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
     let mut inbound_frame = vec![0u8; headers::TOTAL_HDR_LEN + RTP_PAYLOAD.len()];
     let inbound_len = headers::build_udp_frame(&inbound, &RTP_PAYLOAD, &mut inbound_frame)
         .ok_or("build inbound frame")?;
-
-    let peer_ifindex = if_nametoindex(VETH_PEER)?;
-    let capture = PacketSocket::open(peer_ifindex)?;
-    capture.set_recv_timeout(Duration::from_secs(2))?;
 
     // Inject: sending the frame out the peer delivers it to the engine's RX, where XDP runs.
     capture.send(&inbound_frame[..inbound_len], &engine_mac)?;
@@ -509,6 +545,228 @@ fn probe_bpf_privilege() -> Result<(), i32> {
         return Ok(());
     }
     Err(io::Error::last_os_error().raw_os_error().unwrap_or(0))
+}
+
+/// The second source port the legitimate peer sends from after a renegotiation moved it.
+const MOVED_PORT: u16 = 5004;
+/// The engine port of the flow whose barred transport the test watches expire (flow B).
+const ENGINE_PORT_EXPIRING: u16 = 30002;
+/// The rewritten destination port of flow B, to tell its relayed frames from flow A's.
+const OUT_DST_PORT_EXPIRING: u16 = 7002;
+/// Margin past the deadline before the test expects the bar to have lifted.
+const AFTER_DEADLINE_MARGIN: Duration = Duration::from_millis(300);
+
+fn flow_key_for(port: u16) -> FlowKey {
+    FlowKey {
+        local_ipv4: u32::from_ne_bytes(ENGINE_IP.octets()),
+        local_port: u16::from_ne_bytes(port.to_be_bytes()),
+        _pad: 0,
+    }
+}
+
+/// A `FORWARD` flow whose latch is superseded: the transport `CALLER_IP:CALLER_PORT` is barred until
+/// `until_ns`, the kernel clock's deadline, and any other source may learn.
+fn superseded_flow(out_dst_port: u16, until_ns: u64) -> FlowAction {
+    FlowAction {
+        kind: action::FORWARD,
+        latch_policy: latch::SYMMETRIC,
+        source_kind: source::ANY,
+        source_prefix: 0,
+        source_ipv4: 0,
+        out_ipv4: u32::from_be_bytes(NEXT_HOP_IP.octets()),
+        out_local_ipv4: u32::from_be_bytes(ENGINE_IP.octets()),
+        out_port: out_dst_port.to_be(),
+        out_src_port: OUT_SRC_PORT.to_be(),
+        // The barred transport, host order like every learned latch.
+        latched_ipv4: u32::from_be_bytes(CALLER_IP.octets()),
+        latched_ssrc: 0,
+        latched_port: CALLER_PORT,
+        latch_valid: latch_state::SUPERSEDED,
+        ice: 0,
+        redirect_queue: 0,
+        rtcp_to_userspace: 0,
+        reserved: [0; 3],
+        superseded_until_ns: until_ns,
+    }
+}
+
+/// Inject one RTP datagram from `CALLER_IP:src_port` to the engine's `dst_port`.
+fn inject(fixture: &mut Fixture, src_port: u16, dst_port: u16) -> Result<(), String> {
+    // udev may still be rewriting the veth MACs and the attach or a network manager can flush the
+    // static neighbour, so both are re-read and re-added right before every inject.
+    fixture.engine_mac = read_mac(VETH_ENGINE)?;
+    fixture.peer_mac = read_mac(VETH_PEER)?;
+    add_static_neighbour(&fixture.peer_mac)
+        .map_err(|error| format!("re-add the neighbour: {error}"))?;
+    if !neighbour_present(&fixture.peer_mac) {
+        return Err(format!(
+            "the static neighbour is not present right before the inject\n{}",
+            environment_report()
+        ));
+    }
+    let addrs = FrameAddrs {
+        dst_mac: fixture.engine_mac,
+        src_mac: fixture.peer_mac,
+        src_ip: CALLER_IP,
+        dst_ip: ENGINE_IP,
+        src_port,
+        dst_port,
+        tos: 0x00,
+    };
+    let mut frame = vec![0u8; headers::TOTAL_HDR_LEN + RTP_PAYLOAD.len()];
+    let length =
+        headers::build_udp_frame(&addrs, &RTP_PAYLOAD, &mut frame).ok_or("build inbound frame")?;
+    fixture.capture.send(&frame[..length], &fixture.engine_mac)
+}
+
+/// Whether the program relays a frame to the next hop's `dst_port` within `within`.
+fn relayed_within(capture: &PacketSocket, dst_port: u16, within: Duration) -> Result<bool, String> {
+    capture.set_recv_timeout(Duration::from_millis(100))?;
+    let deadline = Instant::now() + within;
+    let mut buffer = [0u8; 2048];
+    while Instant::now() < deadline {
+        let received = match capture.recv(&mut buffer) {
+            Ok(length) => length,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(error) => return Err(format!("recv: {error}")),
+        };
+        // Our own injected copy has the engine as destination; only the rewritten frame goes on.
+        if let Some(parsed) = headers::parse_udp_frame(&buffer[..received]) {
+            if parsed.dst_ip == NEXT_HOP_IP && parsed.dst_port == dst_port {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[test]
+fn xdp_superseded_bar_drops_the_old_port_then_lifts_at_its_deadline_on_veth() {
+    match run_superseded_bar() {
+        Ok(SmokeOutcome::Ran) => {}
+        Ok(SmokeOutcome::Skipped(reason)) if std::env::var_os(REQUIRE_LIVE_VARIABLE).is_some() => {
+            panic!(
+                "veth superseded-bar smoke skipped but {REQUIRE_LIVE_VARIABLE} is set: {reason}"
+            );
+        }
+        Ok(SmokeOutcome::Skipped(reason)) => {
+            eprintln!("skipping veth superseded-bar smoke: {reason}");
+        }
+        Err(error) => panic!("veth superseded-bar smoke failed: {error}"),
+    }
+}
+
+/// docs/security-and-nat.md §4 layer 3, on a real kernel: a flow whose peer moved bars the transport
+/// it moved away from for `SUPERSEDED_BAR_MICROS`, learns any other source in the meantime, and once
+/// the kernel clock passes the deadline hears the old transport like any source.
+fn run_superseded_bar() -> Result<SmokeOutcome, String> {
+    let _serial = VETH_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut fixture = match bring_up()? {
+        Ok(fixture) => fixture,
+        Err(reason) => return Ok(SmokeOutcome::Skipped(reason)),
+    };
+
+    // Two flows barring the same transport with the same deadline: flow A sees the legitimate source
+    // while the bar stands, flow B the barred one both before and after the deadline (a latch on A
+    // would lift its bar, so the barred transport is watched on its own flow).
+    let window = Duration::from_micros(siphon_rtp_datapath::SUPERSEDED_BAR_MICROS);
+    let armed = Instant::now();
+    let until_ns = superseded_bar_deadline_ns();
+    assert_ne!(
+        until_ns,
+        u64::MAX,
+        "no namespace offset: the deadline was not armed"
+    );
+    let key_a = flow_key_for(ENGINE_PORT);
+    let key_b = flow_key_for(ENGINE_PORT_EXPIRING);
+    fixture
+        .loader
+        .set_flow(key_a, superseded_flow(OUT_DST_PORT, until_ns))
+        .map_err(|error| format!("set_flow A: {error}"))?;
+    fixture
+        .loader
+        .set_flow(key_b, superseded_flow(OUT_DST_PORT_EXPIRING, until_ns))
+        .map_err(|error| format!("set_flow B: {error}"))?;
+
+    // (a) The barred transport is dropped while the bar stands: nothing reaches the next hop, the
+    // kernel counts the drop, and the flow still holds the bar (nothing learned).
+    inject(&mut fixture, CALLER_PORT, ENGINE_PORT_EXPIRING)?;
+    assert!(
+        !relayed_within(
+            &fixture.capture,
+            OUT_DST_PORT_EXPIRING,
+            Duration::from_millis(400)
+        )?,
+        "a datagram from the barred transport was relayed while the bar stood\n{}",
+        environment_report(),
+    );
+    let barred_stats = fixture
+        .loader
+        .flow_stats(key_b)
+        .map_err(|error| format!("flow_stats B: {error}"))?
+        .ok_or("no FLOW_STATS entry for the barred flow")?;
+    assert_eq!(
+        barred_stats.packets_dropped, 1,
+        "the barred datagram was counted as dropped"
+    );
+    assert_eq!(barred_stats.packets_out, 0, "nothing was relayed");
+    let held = fixture
+        .loader
+        .flow(key_b)
+        .map_err(|error| format!("flow B: {error}"))?
+        .ok_or("flow B disappeared")?;
+    assert_eq!(
+        held.latch_valid,
+        latch_state::SUPERSEDED,
+        "a dropped barred datagram learns nothing"
+    );
+
+    // (b) Any other source is relayed during the bar, and its latch lifts the bar on that flow.
+    inject(&mut fixture, MOVED_PORT, ENGINE_PORT)?;
+    assert!(
+        relayed_within(&fixture.capture, OUT_DST_PORT, Duration::from_secs(1))?,
+        "a datagram from another source was not relayed while the bar stood\n{}",
+        environment_report(),
+    );
+    let learned = fixture
+        .loader
+        .flow(key_a)
+        .map_err(|error| format!("flow A: {error}"))?
+        .ok_or("flow A disappeared")?;
+    assert_eq!(learned.latch_valid, latch_state::LATCHED);
+    assert_eq!(learned.latched_port, MOVED_PORT, "the other source latched");
+    assert!(
+        armed.elapsed() < window,
+        "the bar's window passed before it was checked ({:?}); the drop in (a) proves nothing",
+        armed.elapsed(),
+    );
+
+    // (c) Once the kernel clock passes the deadline the old transport is heard like any source: it is
+    // relayed and learned.
+    std::thread::sleep((window + AFTER_DEADLINE_MARGIN).saturating_sub(armed.elapsed()));
+    inject(&mut fixture, CALLER_PORT, ENGINE_PORT_EXPIRING)?;
+    assert!(
+        relayed_within(
+            &fixture.capture,
+            OUT_DST_PORT_EXPIRING,
+            Duration::from_secs(1)
+        )?,
+        "the barred transport was still dropped after the bar's deadline\n{}",
+        environment_report(),
+    );
+    let expired = fixture
+        .loader
+        .flow(key_b)
+        .map_err(|error| format!("flow B: {error}"))?
+        .ok_or("flow B disappeared")?;
+    assert_eq!(expired.latch_valid, latch_state::LATCHED);
+    assert_eq!(
+        expired.latched_port, CALLER_PORT,
+        "the old transport latched after the deadline"
+    );
+    Ok(SmokeOutcome::Ran)
 }
 
 /// Deletes the veth pair on drop (deleting one side removes both).
