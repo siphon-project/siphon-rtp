@@ -9,13 +9,24 @@ use std::sync::Arc;
 
 use siphon_rtp_datapath::Datapath;
 use siphon_rtp_proto::{frame, CmdResult, Command, Event, Request, Response, Scoped};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 use crate::data_events::{DataEventQueue, DataEventReceiver};
 use crate::engine::{ClientGeneration, ClientId, ControllerAttachError, Engine};
 use crate::metrics::RateLimiter;
 use crate::shutdown::Shutdown;
+
+/// The longest a write to a control connection may make no progress before the connection is closed.
+///
+/// A controller whose peer stops reading fills the socket buffers, and a write into a full buffer
+/// never completes. The connection task would sit in it forever, never get back to the select that
+/// watches for eviction, and so a connection superseded by a reconnect under the same controller
+/// identity would keep its socket and task alive. This is an inactivity deadline, not a cap on a
+/// whole frame: it restarts whenever some bytes are accepted, so a slow peer that keeps draining a
+/// large frame is left alone. A write that stalls for this long ends the connection and is never
+/// resumed, since the frame on the wire may be half written.
+pub(crate) const CONTROL_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Default per-connection control request cap (requests/second) when none is configured.
 ///
@@ -182,15 +193,16 @@ impl<D: Datapath + Clone + Send + 'static> Drop for ConnectionIdentity<D> {
 /// exceeded" }` and counted in `siphon_rtp_control_rate_limited_total` instead of being processed —
 /// closing the control-plane flood/OOM surface (docs/security-and-nat.md §5). Refill is driven by a
 /// `tokio::time` 1-second interval; the bucket logic itself is the deterministic [`RateLimiter`].
-async fn handle_connection<D>(
+async fn handle_connection<D, S>(
     engine: Arc<Engine<D>>,
     client: ClientId,
     secret: Option<Arc<String>>,
-    stream: TcpStream,
+    stream: S,
     max_control_rps: u64,
 ) -> std::io::Result<()>
 where
     D: Datapath + Clone + Send + 'static,
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let (generation, events) = engine.register_client_generation(client);
     let metrics = engine.metrics();
@@ -215,7 +227,7 @@ where
         evicted,
     };
     // Split so the inbound-read future and the event/response writes borrow disjoint halves.
-    let (mut read_half, mut write_half) = stream.into_split();
+    let (mut read_half, mut write_half) = tokio::io::split(stream);
 
     // With no configured secret the connection starts authenticated; otherwise it must authenticate
     // before any other command is honoured.
@@ -304,7 +316,7 @@ where
                         }
                     };
                     if let Some(result) = result {
-                        write_response(&mut write_half, request.id, result).await?;
+                        write_response(&mut write_half, &identity, request.id, result).await?;
                     }
                 }
                 Ok(None) => break,
@@ -349,12 +361,12 @@ where
                 // behind it on the same call, in the order it arrived.
                 if let Ok(finished) = finished {
                     let lane = finished.lane;
-                    write_response(&mut write_half, finished.id, finished.result).await?;
+                    write_response(&mut write_half, &identity, finished.id, finished.result).await?;
                     // Then the events it raised, which were kept back so that they follow the
                     // response as they do for a command served in line.
                     let mut parked = lanes.take_deferred(&lane).into_iter();
                     while let Some((bytes, channel)) = parked.next() {
-                        let written = write_half.write_all(&bytes).await;
+                        let written = write_bounded(&mut write_half, &identity, &bytes).await;
                         lanes.settle(channel, written.is_ok());
                         if let Err(error) = written {
                             // The rest never leave: their channels are closed, not resumed.
@@ -366,7 +378,7 @@ where
                     }
                     while let Some((id, scope, command)) = lanes.next_waiting(&lane) {
                         if let Some(result) = lanes.serve(id, scope, command, &lane).await {
-                            write_response(&mut write_half, id, result).await?;
+                            write_response(&mut write_half, &identity, id, result).await?;
                         } else {
                             break; // it dials too: the lane stays held until it answers
                         }
@@ -387,7 +399,7 @@ where
                 match frame::encode(&crate::engine::scope::scoped_event(event)) {
                     Ok(bytes) => {
                         if let Some(bytes) = lanes.defer_event(lane, bytes, channel.clone()) {
-                            let written = write_half.write_all(&bytes).await;
+                            let written = write_bounded(&mut write_half, &identity, &bytes).await;
                             lanes.settle(channel, written.is_ok());
                             written?;
                         }
@@ -431,14 +443,58 @@ async fn next_event(
     }
 }
 
+/// Write `bytes` to the connection, giving up once a write makes no progress for
+/// [`CONTROL_WRITE_TIMEOUT`].
+///
+/// The deadline restarts after every write that accepted some bytes. A stalled write returns
+/// [`std::io::ErrorKind::TimedOut`] and the caller ends the connection: the dropped write may have
+/// written part of the frame, so nothing more is written to it.
+async fn write_bounded<W, D>(
+    write_half: &mut W,
+    identity: &ConnectionIdentity<D>,
+    bytes: &[u8],
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+    D: Datapath + Clone + Send + 'static,
+{
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        match tokio::time::timeout(CONTROL_WRITE_TIMEOUT, write_half.write(remaining)).await {
+            Ok(Ok(0)) => return Err(std::io::ErrorKind::WriteZero.into()),
+            Ok(Ok(written)) => remaining = &remaining[written..],
+            Ok(Err(error)) => return Err(error),
+            Err(_) => {
+                tracing::warn!(
+                    target: "siphon_rtp::control",
+                    client = identity.client.0,
+                    controller_id = identity.controller.as_deref().unwrap_or(""),
+                    timeout_seconds = CONTROL_WRITE_TIMEOUT.as_secs(),
+                    "control write made no progress, the peer is not reading; closing connection"
+                );
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "control write timed out",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Write one response frame.
-async fn write_response(
-    write_half: &mut tokio::net::tcp::OwnedWriteHalf,
+async fn write_response<W, D>(
+    write_half: &mut W,
+    identity: &ConnectionIdentity<D>,
     id: u64,
     result: CmdResult,
-) -> std::io::Result<()> {
+) -> std::io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+    D: Datapath + Clone + Send + 'static,
+{
     match frame::encode(&Response { id, result }) {
-        Ok(bytes) => write_half.write_all(&bytes).await,
+        Ok(bytes) => write_bounded(write_half, identity, &bytes).await,
         Err(error) => {
             tracing::error!(%error, "failed to encode control response");
             Ok(())
@@ -930,6 +986,171 @@ mod tests {
         );
     }
 
+    /// A controller whose peer stops reading, over an in-memory stream whose buffer is tiny so a
+    /// handful of responses fills it. Time is paused, so the deadlines are exact and instant.
+    mod stalled_writer {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
+        use siphon_rtp_proto::{frame, Command, Request, Scoped};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+        use tokio::task::JoinHandle;
+
+        use crate::data_events::DataEventQueue;
+        use crate::engine::ClientId;
+        use crate::server::{
+            handle_connection, write_bounded, ConnectionIdentity, CONTROL_WRITE_TIMEOUT,
+        };
+        use crate::Engine;
+
+        type Engines = Arc<Engine<UdpLoopbackDatapath>>;
+
+        fn engine() -> Engines {
+            Arc::new(Engine::new(UdpLoopbackDatapath::new()))
+        }
+
+        fn spawn_connection(
+            engine: &Engines,
+            client: u64,
+            stream: DuplexStream,
+        ) -> JoinHandle<std::io::Result<()>> {
+            tokio::spawn(handle_connection(
+                engine.clone(),
+                ClientId(client),
+                None,
+                stream,
+                0,
+            ))
+        }
+
+        fn request(id: u64, command: Command) -> Vec<u8> {
+            frame::encode(&Scoped::new(None, Request { id, command })).expect("encode request")
+        }
+
+        fn authenticate(id: u64, controller: &str) -> Vec<u8> {
+            request(
+                id,
+                Command::Authenticate {
+                    token: String::new(),
+                    controller_id: Some(controller.to_string()),
+                },
+            )
+        }
+
+        /// Send `frames` on `client` from a task of its own (the pipe is as small as the one the
+        /// server writes into, so the sender would block too), and never read a byte back.
+        fn flood(mut client: DuplexStream, frames: Vec<Vec<u8>>) -> JoinHandle<DuplexStream> {
+            tokio::spawn(async move {
+                for bytes in frames {
+                    if client.write_all(&bytes).await.is_err() {
+                        break;
+                    }
+                }
+                client
+            })
+        }
+
+        fn pings(first_id: u64, count: u64) -> Vec<Vec<u8>> {
+            (first_id..first_id + count)
+                .map(|id| request(id, Command::Ping))
+                .collect()
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_controller_that_stops_reading_is_disconnected_after_the_write_timeout() {
+            let engine = engine();
+            let (client, server) = tokio::io::duplex(64);
+            let connection = spawn_connection(&engine, 1, server);
+            let _stuck_peer = flood(client, pings(1, 40));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(
+                engine.app_event_receiver(ClientId(1)).is_some(),
+                "the connection is registered while it is blocked in a write"
+            );
+            let ended = tokio::time::timeout(CONTROL_WRITE_TIMEOUT * 2, connection)
+                .await
+                .expect("the connection task ends within the write timeout")
+                .expect("the connection task does not panic");
+            let error = ended.expect_err("a timed out write ends the connection with an error");
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            assert!(
+                engine.app_event_receiver(ClientId(1)).is_none(),
+                "the stalled connection released its registration"
+            );
+        }
+
+        /// A frame far larger than the pipe, drained a little at a time: every step is well inside
+        /// the deadline, the total is many times past it.
+        #[tokio::test(start_paused = true)]
+        async fn a_slow_reader_that_makes_progress_is_not_disconnected_mid_frame() {
+            let engine = engine();
+            let (generation, events) = engine.register_client_generation(ClientId(1));
+            let identity = ConnectionIdentity {
+                engine: engine.clone(),
+                client: ClientId(1),
+                generation,
+                controller: Some("controller-a".to_string()),
+                events,
+                app_events: flume::bounded(1).1,
+                data_events: DataEventQueue::new(1).receiver(),
+                evicted: crate::shutdown::channel().1,
+            };
+            let (mut writer, mut reader) = tokio::io::duplex(64);
+            let frame = vec![b'x'; 640];
+            let step = Duration::from_secs(3);
+            let drained = tokio::spawn(async move {
+                let mut received = 0;
+                let mut chunk = [0u8; 16];
+                while received < 640 {
+                    tokio::time::sleep(step).await;
+                    match reader.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => received += read,
+                    }
+                }
+                received
+            });
+            let started = tokio::time::Instant::now();
+            write_bounded(&mut writer, &identity, &frame)
+                .await
+                .expect("a reader that keeps draining is never cut off");
+            assert!(
+                started.elapsed() > CONTROL_WRITE_TIMEOUT * 4,
+                "the frame took far longer than one deadline in total"
+            );
+            assert_eq!(drained.await.expect("reader"), 640);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_superseded_connection_stuck_in_a_write_is_closed_after_the_reconnect() {
+            let engine = engine();
+            let (old_client, old_server) = tokio::io::duplex(64);
+            let old = spawn_connection(&engine, 1, old_server);
+            let mut frames = vec![authenticate(1, "controller-a")];
+            frames.extend(pings(2, 40));
+            let _stuck_peer = flood(old_client, frames);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(!old.is_finished(), "the old connection is stuck, not gone");
+
+            let (mut new_client, new_server) = tokio::io::duplex(4096);
+            let new = spawn_connection(&engine, 2, new_server);
+            new_client
+                .write_all(&authenticate(1, "controller-a"))
+                .await
+                .expect("send reconnect");
+            let mut buffer = [0u8; 256];
+            assert_ne!(new_client.read(&mut buffer).await.expect("read"), 0);
+
+            tokio::time::timeout(CONTROL_WRITE_TIMEOUT * 2, old)
+                .await
+                .expect("the superseded connection is closed after the reconnect")
+                .expect("the connection task does not panic")
+                .expect_err("it ends on the stalled write");
+            assert!(!new.is_finished(), "the connection that replaced it lives");
+        }
+    }
+
     /// A slow teardown on one call, over the real control connection.
     mod stalled_bot {
         use std::net::{Ipv4Addr, SocketAddr};
@@ -1180,7 +1401,7 @@ mod tests {
                 let _ = serve(engine, listener).await;
             });
             let stream = TcpStream::connect(addr).await.expect("connect control");
-            let (mut read_half, mut write_half) = stream.into_split();
+            let (mut read_half, mut write_half) = tokio::io::split(stream);
             // Written from its own task so neither side's socket buffer can fill and stall the
             // other while the answers come back.
             let writer = tokio::spawn(async move {

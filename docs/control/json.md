@@ -22,6 +22,8 @@ Each frame is a big-endian `u32` byte length followed by a JSON body:
 
 - Maximum frame size is 1 MiB. A length prefix beyond that is treated as corruption and
   the connection is closed.
+- A write to a connection that makes no progress for 5 seconds (the peer has stopped reading)
+  closes the connection; it is never resumed.
 - Requests are processed in order per connection; connections are handled concurrently.
   One kind of request is the exception: a command that makes the engine dial a WebSocket server
   (`attach_ws_tee`, `attach_ws_bridge`, and `offer` / `answer` / `answer_local` / `reoffer` with
