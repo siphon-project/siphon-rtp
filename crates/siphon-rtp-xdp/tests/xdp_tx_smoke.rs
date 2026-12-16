@@ -134,7 +134,6 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
     // absent on a minimal host).
     let _ = Command::new("udevadm").arg("settle").status();
 
-    let engine_mac = read_mac(VETH_ENGINE)?;
     let peer_mac = read_mac(VETH_PEER)?;
 
     // Static neighbour so the FIB lookup for the rewritten destination resolves to the peer MAC
