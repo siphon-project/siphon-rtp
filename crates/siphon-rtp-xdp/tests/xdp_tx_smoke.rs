@@ -43,6 +43,10 @@ const CALLER_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10); // the injected dat
 /// Set (to anything) to turn every skip into a failure: the privileged CI run must really run.
 const REQUIRE_LIVE_VARIABLE: &str = "SIPHON_RTP_XDP_SMOKE_REQUIRE_LIVE";
 
+// bpf(2) constants (uapi/linux/bpf.h), absent from libc.
+const BPF_MAP_CREATE: libc::c_long = 0;
+const BPF_MAP_TYPE_ARRAY: u32 = 2;
+
 const ENGINE_PORT: u16 = 30000; // the FLOWS key port (where the caller's media lands)
 const OUT_DST_PORT: u16 = 7000; // rewritten destination port
 const OUT_SRC_PORT: u16 = 40000; // rewritten (engine egress) source port
@@ -149,14 +153,24 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
         ));
     }
 
+    // `CAP_NET_ADMIN` (veth) does not imply BPF privilege. Probe it directly: the rendered load error
+    // carries no errno, and `EACCES` there can equally be a verifier rejection, so it is never
+    // read as "no privilege".
+    match probe_bpf_privilege() {
+        Ok(()) => {}
+        Err(libc::EPERM) => {
+            return Ok(SmokeOutcome::Skipped(
+                "no BPF privilege (bpf(BPF_MAP_CREATE) returned EPERM)".to_string(),
+            ));
+        }
+        Err(errno) => return Err(format!("bpf(BPF_MAP_CREATE) probe failed: errno {errno}")),
+    }
+
     // Attach the classifier to the engine side in SKB mode. Failure → skip (no generic XDP).
     let mut loader = match Loader::load(VETH_ENGINE, AttachMode::Skb, Dscp::DEFAULT) {
         Ok(loader) => loader,
-        // No privilege to create BPF objects: the environment, not the program.
-        Err(error @ XdpError::Load(_)) if is_permission_denied(&error) => {
-            return Ok(SmokeOutcome::Skipped(format!("cannot load XDP: {error}")));
-        }
-        // Anything else at load (BPF_PROG_LOAD, a verifier rejection) is a real defect.
+        // With BPF privilege proven above, any load failure (BPF_PROG_LOAD, a verifier rejection)
+        // is a real defect.
         Err(error @ XdpError::Load(_)) => {
             return Err(format!("the kernel rejected the XDP program: {error}"));
         }
@@ -383,11 +397,27 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
     }
 }
 
-/// Whether a load failure is the missing-privilege case (`EPERM`/`EACCES` from `bpf(2)`), which is
-/// an environment limit, as opposed to a rejection of the program itself.
-fn is_permission_denied(error: &XdpError) -> bool {
-    let text = error.to_string();
-    text.contains("Operation not permitted") || text.contains("Permission denied")
+/// Create and close a one-entry array map with a raw `bpf(BPF_MAP_CREATE)`. `Err(errno)` is the
+/// kernel's errno; the caller treats only `EPERM` as missing privilege.
+fn probe_bpf_privilege() -> Result<(), i32> {
+    // `union bpf_attr`, map-create arm: map_type, key_size, value_size, max_entries (u32 each).
+    let mut attribute = [0u8; 128];
+    for (index, field) in [BPF_MAP_TYPE_ARRAY, 4, 4, 1].into_iter().enumerate() {
+        attribute[index * 4..index * 4 + 4].copy_from_slice(&u32::to_ne_bytes(field));
+    }
+    let descriptor = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_MAP_CREATE,
+            attribute.as_mut_ptr(),
+            attribute.len(),
+        )
+    };
+    if descriptor >= 0 {
+        unsafe { libc::close(descriptor as i32) };
+        return Ok(());
+    }
+    Err(io::Error::last_os_error().raw_os_error().unwrap_or(0))
 }
 
 /// Deletes the veth pair on drop (deleting one side removes both).
