@@ -109,6 +109,48 @@ impl IngressLatch {
         }
     }
 
+    /// The latch's state, handed to the media actor that holds the leg so a stranger who sends
+    /// first after the hand-over meets an established latch (docs/security-and-nat.md §4 layer 3).
+    pub(super) fn carry(&self) -> SymmetricLatch {
+        self.state
+            .lock()
+            .map(|state| state.latch.clone())
+            .unwrap_or_default()
+    }
+
+    /// Take back the state of the actor that held the leg, when it learned a stream: the latch, the
+    /// source it adopted, and the reply, which follows that source (a rebind learned during the hold
+    /// included) unless a later registration retired this latch.
+    pub(super) fn resume(&self, latch: SymmetricLatch) {
+        let (Some(source), Some(_)) = (latch.source(), latch.ssrc()) else {
+            return;
+        };
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        state.latch = latch;
+        if state.adopted != Some(source) && !state.retired {
+            state.adopted = Some(source);
+            if let Some(destination) = self.destination.get() {
+                destination.send_replace(Some(source));
+            }
+        }
+    }
+
+    /// Publish the source this latch adopted into its destination, under the lock [`Self::admit`]
+    /// publishes under, so a rebind that lands first is never overwritten by the older source the
+    /// registration kept: the adopted source and the published destination cannot disagree.
+    pub(super) fn publish_adopted(&self) {
+        let Ok(state) = self.state.lock() else {
+            return;
+        };
+        if let (Some(adopted), Some(destination), false) =
+            (state.adopted, self.destination.get(), state.retired)
+        {
+            destination.send_replace(Some(adopted));
+        }
+    }
+
     /// The leg's association was replaced by a new handshake: drop what was carried from the one
     /// before, the bar on a superseded transport, the stream the replaced latch learned and the
     /// source it adopted. The new association starts at the signalled address, where its handshake
@@ -222,6 +264,86 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     /// `None` before then, and on a leg that carries no latch.
     pub fn latched_source(&self, endpoint: EndpointId) -> Option<SocketAddr> {
         self.flows.get(&endpoint)?.latch.as_ref()?.adopted()
+    }
+
+    /// Re-decide the reply latch of a leg kept across a renegotiation ([`DtlsBridge::renegotiate`]),
+    /// from the latch the previous registration carried, and put the reply back where that latch
+    /// steered it: re-pointing the leg reset the destination to the signalled address. A flow
+    /// bridged to a second association is decided by `both.rs`; a held flow gets its latch here too,
+    /// which the release resumes the actor's stream into.
+    pub(super) fn relatch(&self, plan: &DtlsCallPlan) {
+        if let Some(latch) = self.install_latch(plan) {
+            latch.publish_adopted();
+        }
+    }
+
+    /// The installing half of [`Self::relatch`]: the flow holds the new latch when this returns.
+    pub(super) fn install_latch(&self, plan: &DtlsCallPlan) -> Option<Arc<IngressLatch>> {
+        let destination = self
+            .destinations
+            .get(&plan.secure_endpoint)
+            .map(|entry| entry.value().clone())?;
+        let mut flow = self.flows.get_mut(&plan.secure_endpoint)?;
+        // A held leg has no latch while ICE manages it, and gets one here when the renegotiation
+        // drops ICE: the release then resumes into it what the actor learned.
+        if flow.bridges_dtls() {
+            return None;
+        }
+        let (latch, _) = latch_for(plan, flow.latch.as_deref());
+        if let Some(latch) = &latch {
+            latch.bind(destination);
+        }
+        flow.latch = latch.clone();
+        latch
+    }
+
+    /// The latch of a leg registered for the media pipeline, which a held leg that is re-keyed (a new
+    /// fingerprint or `a=tls-id`, RFC 8842 §3.1) comes back as: a fresh one bound to `destination`,
+    /// none on a leg ICE manages. A pipeline flow never admits to it, so it stays empty until the
+    /// release resumes what the actor learned into it ([`IngressLatch::resume`]).
+    pub(super) fn latch_for_pipeline(
+        gate_on_ice: bool,
+        signalled: SocketAddr,
+        destination: &SecureDestination,
+    ) -> Option<Arc<IngressLatch>> {
+        if gate_on_ice {
+            return None;
+        }
+        let latch = Arc::new(IngressLatch::new(
+            SymmetricLatch::default(),
+            signalled,
+            None,
+        ));
+        latch.bind(destination.clone());
+        Some(latch)
+    }
+
+    /// The latch of a registration that starts a new association on `plan`'s secure endpoint, from
+    /// the one it replaces: the reply stays with the stream the replaced latch learned while the gate
+    /// accepts it and the peer was not moved (RFC 3550 §8, RFC 4961), and the bar of a move does not
+    /// carry, as nothing of the old transport opens under the new keys (`forget_association`).
+    pub(super) fn latch_of_new_association(
+        &self,
+        plan: &DtlsCallPlan,
+    ) -> Option<Arc<IngressLatch>> {
+        let previous = self
+            .flows
+            .get(&plan.secure_endpoint)
+            .and_then(|flow| flow.latch.clone());
+        let (latch, _) = latch_for(plan, previous.as_deref());
+        if let Some(latch) = &latch {
+            latch.forget_association();
+        }
+        // The new association handshakes at the signalled address: no reply is kept for it.
+        latch
+    }
+
+    /// Whether `endpoint`'s flow runs a symmetric latch (`false` on an ICE-gated leg, which moves
+    /// only on an authenticated check).
+    pub fn has_latch(&self, endpoint: EndpointId) -> bool {
+        self.flows
+            .get(&endpoint)
+            .is_some_and(|flow| flow.latch.is_some())
     }
 
     /// Admit one authenticated datagram to `latch`, the latch of the flow the handler read for
@@ -520,6 +642,31 @@ mod tests {
         assert_eq!(
             fresh.admit(address(moved), Some(8)),
             Admission::Moved(address(moved))
+        );
+    }
+
+    #[test]
+    fn the_superseded_bar_outlives_a_kept_association_and_not_a_new_one() {
+        let old = address("198.51.100.7:31000");
+        let (first, _) = latch_for(&plan(SourceFilter::Any, false, "192.0.2.1:4000"), None);
+        let first = first.expect("latch");
+        assert_eq!(first.admit(old, Some(7)), Admission::Moved(old));
+        let moved = plan(SourceFilter::Any, false, "192.0.2.2:4000");
+        let (kept_keys, _) = latch_for(&moved, Some(&first));
+        assert_eq!(
+            kept_keys.expect("latch").admit(old, Some(7)),
+            Admission::Refused,
+            "unchanged keys: the old transport's stragglers are barred"
+        );
+        let (first, _) = latch_for(&plan(SourceFilter::Any, false, "192.0.2.1:4000"), None);
+        let first = first.expect("latch");
+        assert_eq!(first.admit(old, Some(7)), Admission::Moved(old));
+        let (new_keys, _) = latch_for(&moved, Some(&first));
+        new_keys.as_ref().expect("latch").forget_association();
+        assert_eq!(
+            new_keys.expect("latch").admit(old, Some(7)),
+            Admission::Moved(old),
+            "new keys: what authenticates is the party, from its old port too"
         );
     }
 }

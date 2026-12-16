@@ -204,8 +204,14 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             let secure_taps = HeldTaps {
                 x3: std::mem::take(&mut flow.x3),
                 plain: std::mem::take(&mut flow.plain_taps),
-                // The DTLS bridge keeps no reply latch; its gate is the datapath's.
-                latch: Default::default(),
+                // What the leg's latch learned goes with it, so the actor refuses a stranger that
+                // the bridge would have refused (RFC 3550 §8). The flow keeps its own copy for the
+                // release.
+                latch: flow
+                    .latch
+                    .as_ref()
+                    .map(|latch| latch.carry())
+                    .unwrap_or_default(),
             };
             flow.direction = Direction::Pipeline {
                 dtls_in,
@@ -338,6 +344,9 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 .lock()
                 .map_err(|_| "the DTLS leg's key is poisoned")? = Some(give.leg);
             flow.direction = Direction::Decrypt { dtls_in };
+            if let Some(latch) = &flow.latch {
+                latch.resume(give.secure_taps.latch.clone());
+            }
             flow.out_endpoint = give.plain_endpoint;
             flow.out_dst = Some(give.plain_dst);
             flow.secure_dst = None;

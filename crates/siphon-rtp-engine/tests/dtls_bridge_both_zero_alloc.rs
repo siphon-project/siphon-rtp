@@ -233,7 +233,7 @@ async fn allocations_over(both: bool, rtcp: bool, retag: bool, symmetric: bool) 
         }
     }
     assert!(keyed, "the bridge keyed its legs");
-    if both {
+    {
         assert_eq!(
             bridge.latched_source(sender.endpoint.id),
             Some(sender.address),
@@ -304,7 +304,7 @@ async fn the_reply_latch_of_a_both_dtls_leg_allocates_nothing_per_packet() {
     // Every both-DTLS leg without ICE admits each packet through its reply latch after its own
     // association opened it (docs/security-and-nat.md §4 layer 3), gated exactly or, signalled
     // `symmetric`, on any source. Neither adds an allocation over the plain peer's relay, which
-    // carries no latch.
+    // carries a latch too.
     for (label, rtcp) in [("SRTP", false), ("SRTCP", true)] {
         let plain = allocations_over(false, rtcp, false, false).await;
         for (gate, symmetric) in [("exact", false), ("symmetric", true)] {
@@ -317,6 +317,23 @@ async fn the_reply_latch_of_a_both_dtls_leg_allocates_nothing_per_packet() {
                 latched <= plain,
                 "{label}, {gate}: the latched relay allocates {latched} times over {FRAMES} \
                  packets against {plain} for a plain peer"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_latch_of_a_one_association_dtls_leg_allocates_nothing_per_packet() {
+    // A DTLS peer toward a plain peer (`PipelineKind::Dtls`, the offerer and the transcrypt twins)
+    // admits every packet through its reply latch after its association opened it (docs/security-and-
+    // nat.md §4 layer 3), gated exactly or on any source: no allocation at all per packet.
+    for (label, rtcp) in [("SRTP", false), ("SRTCP", true)] {
+        for (gate, symmetric) in [("exact", false), ("symmetric", true)] {
+            let allocations = allocations_over(false, rtcp, false, symmetric).await;
+            println!("{label}, {gate}: {allocations} allocations over {FRAMES} latched packets");
+            assert_eq!(
+                allocations, 0,
+                "{label}, {gate}: the latched one-association relay allocates per packet"
             );
         }
     }

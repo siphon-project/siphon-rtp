@@ -346,6 +346,18 @@ impl SrtpContext {
             && self.session_auth == other.session_auth
     }
 
+    /// A digest of the session keys this context was derived with, equal exactly when
+    /// [`Self::same_key`] holds for the same master key and salt (the MKI is no part of it).
+    #[must_use]
+    pub fn key_identity(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        self.session_key.hash(&mut hasher);
+        self.session_salt.hash(&mut hasher);
+        self.session_auth.hash(&mut hasher);
+        hasher.finish()
+    }
+
     /// The MKI this context emits and expects from now on, with the keystream and send window kept.
     pub fn set_mki(&mut self, mki: Option<Mki>) {
         self.mki = mki;

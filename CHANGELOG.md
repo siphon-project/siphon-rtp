@@ -70,6 +70,27 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   the call and the recording. `delete` also tears down the media path and releases every socket
   even when a recording is slow to close. The recording still ends with `recording_finished` and
   `call_ended`.
+- **The DTLS leg of a one-association relay is latched.** A DTLS-SRTP peer on a DTLS-to-plain or
+  DTLS-to-SDES relay (`Dtls`, `DtlsOfferer`, `DtlsTranscrypt`, `DtlsOffererTranscrypt`) not managed
+  by ICE, whether gated on any source (signalled `symmetric`) or on the address alone, had no reply latch: a second transport sending a stream
+  under a new SSRC that authenticated under the peer's association was relayed beside the peer's
+  own, and the reply stayed on the signalled address for a peer behind a NAT. The leg now adopts the
+  first authenticated RTP source, follows a NAT rebind that keeps the stream's SSRC (RFC 3550 §8,
+  RFC 4961), refuses any other source (`NewSource`), and sends the reply, the association's own
+  handshake records included, to the latched source. A renegotiation keeps the latched stream while
+  the peer does not move and refuses the moved peer's old transport while the association is kept
+  (a new association lifts that bar); a leg handed to the decoding
+  actor carries its latch with it and takes it back.
+- **A repeated answer no longer lifts the SRTP bridge's superseded-port bar.** After a re-answer
+  moved the plain peer to another port of its address, a second registration before the new port
+  sent anything installed an empty latch, and the old socket's stragglers could take it, locking the
+  new stream out by SSRC. The bar now carries until a source latches or the party moves back to the
+  barred address, and is dropped when the re-answer changes the peer's SRTP key, which the old
+  transport's stragglers cannot authenticate under.
+- **A repeated answer no longer empties the SRTP bridge's latch.** A registration that kept the peer
+  and its key installed a fresh latch that had forgotten the learned stream, so a stranger that sent
+  first afterwards was adopted as the reply destination. The learned source and SSRC now carry into
+  the new latch, and are dropped when the peer's SRTP key changes.
 
 ## [1.5.0] — 2026-12-14
 
