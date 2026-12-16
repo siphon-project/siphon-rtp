@@ -123,7 +123,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Push an asynchronous event to `client`, dropping it if the client is gone or its queue is
     /// full (late events are worthless: never block the engine on a slow consumer). Routed at once,
     /// after anything its actors have raised, to the connection attached now or held for the next.
-    pub(super) fn push_event(&self, client: ClientId, event: Event) {
+    pub(crate) fn push_event(&self, client: ClientId, event: Event) {
         let Some(router) = self.router_of(client) else {
             return;
         };

@@ -1159,6 +1159,73 @@ mod tests {
                 .expect_err("it ends on the stalled write");
             assert!(!new.is_finished(), "the connection that replaced it lives");
         }
+
+        /// Quiet-seat reports queued for a connection whose peer never reads, written by the
+        /// connection task itself (the event pump only routes into queues and never writes).
+        fn queue_forward_seat_reports(engine: &Engines, client: u64, count: u64) {
+            for index in 0..count {
+                engine.push_event(
+                    ClientId(client),
+                    siphon_rtp_proto::Event::ForwardSeatInactive {
+                        conference_id: "room".into(),
+                        from_tag: format!("seat-{index}"),
+                    },
+                );
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_reader_that_stops_with_forward_seat_events_queued_is_closed() {
+            let engine = engine();
+            let (mut client, server) = tokio::io::duplex(256);
+            let connection = spawn_connection(&engine, 1, server);
+            client
+                .write_all(&authenticate(1, "controller-a"))
+                .await
+                .expect("authenticate");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            queue_forward_seat_reports(&engine, 1, 60);
+            // The peer never reads a byte.
+            let ended = tokio::time::timeout(CONTROL_WRITE_TIMEOUT * 2, connection)
+                .await
+                .expect("the connection task ends within the write timeout")
+                .expect("the connection task does not panic");
+            let error = ended.expect_err("a stalled event write ends the connection");
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            drop(client);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_superseded_reader_stuck_on_forward_seat_events_goes_away_after_the_reconnect() {
+            let engine = engine();
+            let (mut old_client, old_server) = tokio::io::duplex(256);
+            let old = spawn_connection(&engine, 1, old_server);
+            old_client
+                .write_all(&authenticate(1, "controller-a"))
+                .await
+                .expect("authenticate");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            queue_forward_seat_reports(&engine, 1, 60);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(!old.is_finished(), "the old connection is stuck, not gone");
+
+            let (mut new_client, new_server) = tokio::io::duplex(4096);
+            let new = spawn_connection(&engine, 2, new_server);
+            new_client
+                .write_all(&authenticate(1, "controller-a"))
+                .await
+                .expect("send reconnect");
+            let mut buffer = [0u8; 256];
+            assert_ne!(new_client.read(&mut buffer).await.expect("read"), 0);
+
+            tokio::time::timeout(CONTROL_WRITE_TIMEOUT * 2, old)
+                .await
+                .expect("the superseded connection is closed after the reconnect")
+                .expect("the connection task does not panic")
+                .expect_err("it ends on the stalled write");
+            assert!(!new.is_finished(), "the connection that replaced it lives");
+            drop(old_client);
+        }
     }
 
     /// A slow teardown on one call, over the real control connection.
