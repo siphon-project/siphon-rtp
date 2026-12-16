@@ -135,19 +135,7 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
 
     // Static neighbour so the FIB lookup for the rewritten destination resolves to the peer MAC
     // (no ARP needed) → the program takes the resolved XDP_TX path, not the userspace fallback.
-    if run_ip(&[
-        "neigh",
-        "replace",
-        "203.0.113.2",
-        "lladdr",
-        &mac_to_string(&peer_mac),
-        "dev",
-        VETH_ENGINE,
-        "nud",
-        "permanent",
-    ])
-    .is_err()
-    {
+    if add_static_neighbour(&peer_mac).is_err() {
         return Ok(SmokeOutcome::Skipped(
             "cannot add a static neighbour".to_string(),
         ));
@@ -230,6 +218,20 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
     let inbound_len = headers::build_udp_frame(&inbound, &RTP_PAYLOAD, &mut inbound_frame)
         .ok_or("build inbound frame")?;
 
+    // Attaching the program (or a network manager on the host) can flush the entry added above: on a
+    // hosted runner it was gone by the time the datagram arrived, the lookup found no neighbour and
+    // the relay fell back to userspace. Check it, and re-add it right before the inject, so the
+    // smoke exercises the resolved path whatever happened in between. A real neighbour comes from
+    // ARP, so this is a test-environment concern only.
+    let neighbour_flushed = !neighbour_present(&peer_mac);
+    add_static_neighbour(&peer_mac).map_err(|error| format!("re-add the neighbour: {error}"))?;
+    if !neighbour_present(&peer_mac) {
+        return Err(format!(
+            "the static neighbour is not present right before the inject\n{}",
+            environment_report()
+        ));
+    }
+
     let peer_ifindex = if_nametoindex(VETH_PEER)?;
     let capture = PacketSocket::open(peer_ifindex)?;
     capture.set_recv_timeout(Duration::from_secs(2))?;
@@ -246,7 +248,13 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
             // The program loaded and attached, so a missing relayed frame is a regression.
             let stats = loader.flow_stats(key);
             return Err(format!(
-                "no relayed frame observed after the program attached (per-flow stats: {stats:?})\n{}",
+                "no relayed frame observed after the program attached (per-flow stats: {stats:?}; \
+                 the neighbour added before the attach was {} by the time of the inject)\n{}",
+                if neighbour_flushed {
+                    "GONE"
+                } else {
+                    "still present"
+                },
                 environment_report()
             ));
         }
@@ -396,6 +404,31 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
 
         return Ok(SmokeOutcome::Ran);
     }
+}
+
+/// Install the permanent neighbour entry for the rewritten destination, so the FIB lookup resolves
+/// it to the peer MAC without ARP.
+fn add_static_neighbour(peer_mac: &[u8; 6]) -> Result<(), String> {
+    run_ip(&[
+        "neigh",
+        "replace",
+        "203.0.113.2",
+        "lladdr",
+        &mac_to_string(peer_mac),
+        "dev",
+        VETH_ENGINE,
+        "nud",
+        "permanent",
+    ])
+}
+
+/// Whether the next-hop neighbour entry currently resolves to the peer MAC.
+fn neighbour_present(peer_mac: &[u8; 6]) -> bool {
+    Command::new("ip")
+        .args(["neigh", "show", "203.0.113.2", "dev", VETH_ENGINE])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).contains(&mac_to_string(peer_mac)))
+        .unwrap_or(false)
 }
 
 /// What the kernel's next-hop lookup (`bpf_fib_lookup`) depends on, for a failure message: the
