@@ -264,7 +264,7 @@ pub(super) fn latch_for(
             adopted: None,
             superseded: Some(barred),
             ..
-        }) => match barred.superseded() {
+        }) if barred.pending_bar(now_micros).is_some() => match barred.pending_bar(now_micros) {
             Some(transport) if transport != plan.secure_dst => (barred, None),
             _ => (SymmetricLatch::default(), None),
         },
@@ -281,7 +281,6 @@ pub(super) fn latch_for(
         Some(Handover {
             signalled,
             adopted: None,
-            superseded: None,
             ..
         }) if signalled_peer_moved(Some(signalled), Some(plan.secure_dst)) => {
             (bar(signalled), None)
@@ -530,6 +529,28 @@ mod tests {
         assert_eq!(
             back.expect("latch").admit(before, Some(7), 0),
             Admission::Moved(before)
+        );
+    }
+
+    #[test]
+    fn an_expired_bar_is_not_carried_into_a_further_move() {
+        let a = address("192.0.2.1:4000");
+        let b = address("192.0.2.1:4002");
+        let window = crate::reply_latch::SUPERSEDED_BAR_MICROS;
+        let plan_to = |port: u16| plan(SourceFilter::Any, false, &format!("192.0.2.1:{port}"));
+        let (first, _) = latch_for(&plan_to(4000), None, 0);
+        let first = first.expect("latch");
+        assert_eq!(first.admit(a, Some(7), 0), Admission::Moved(a));
+        let (to_b, _) = latch_for(&plan_to(4002), Some(&first), 0);
+        let to_b = to_b.expect("latch");
+        // B -> C after A's window ran out, nothing latched: B is the replaced socket, barred afresh.
+        let (to_c, _) = latch_for(&plan_to(4004), Some(&to_b), window);
+        let to_c = to_c.expect("latch");
+        assert_eq!(to_c.admit(b, Some(9), window), Admission::Refused);
+        assert_eq!(
+            to_c.admit(b, Some(9), 2 * window),
+            Admission::Moved(b),
+            "the fresh window, not the expired one"
         );
     }
 

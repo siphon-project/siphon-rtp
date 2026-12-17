@@ -1933,6 +1933,63 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_expired_bar_is_not_carried_into_a_further_move() {
+        // A latched, A -> B, the window runs out, then B -> C before anything latched: A's bar is gone and B, the socket just replaced, is barred instead.
+        let datapath = UdpLoopbackDatapath::new();
+        let plain = datapath.alloc_endpoint().await.expect("alloc plain");
+        let secure = datapath.alloc_endpoint().await.expect("alloc secure");
+        let (_port_a, addr_a) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_port_b, addr_b) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_port_c, addr_c) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_phone_far, addr_far) = phone(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let local = key(0xAA);
+        let remote = key(0xBB);
+        let bridge = SrtpBridge::new(datapath.clone());
+        let register = |plain_peer: SocketAddr| {
+            bridge.register(BridgeCallPlan {
+                near_leg: None,
+                far_leg: Some(SecureLeg::new(&local, &remote)),
+                flows: vec![
+                    BridgeFlowPlan {
+                        endpoint: plain.id,
+                        ingress_leg: None,
+                        egress_leg: Some(BridgeLeg::Far),
+                        accepted_source: SourceFilter::Exact(plain_peer.ip()),
+                        latch: true,
+                        out_endpoint: secure.id,
+                        out_dst: addr_far,
+                    },
+                    BridgeFlowPlan {
+                        endpoint: secure.id,
+                        ingress_leg: Some(BridgeLeg::Far),
+                        egress_leg: None,
+                        accepted_source: SourceFilter::Exact(addr_far.ip()),
+                        latch: true,
+                        out_endpoint: plain.id,
+                        out_dst: plain_peer,
+                    },
+                ],
+            });
+        };
+        let from_plain = |source: SocketAddr, sequence: u16, ssrc: u32| RxPacket {
+            endpoint: plain.id,
+            source,
+            arrival: 0,
+            data: bytes::Bytes::from(rtp(sequence, ssrc)),
+        };
+        register(addr_a);
+        bridge.handle(from_plain(addr_a, 1, 0x01D0_0001)).await;
+        assert_eq!(bridge.latched_source(plain.id), Some(addr_a));
+        register(addr_b);
+        datapath.advance_clock(crate::reply_latch::SUPERSEDED_BAR_MICROS / 20_000 + 1);
+        register(addr_c);
+        bridge.handle(from_plain(addr_b, 2, 0x01D0_0002)).await;
+        assert_eq!(bridge.latched_source(plain.id), None, "B is barred");
+        bridge.handle(from_plain(addr_c, 1, 0x0E30_0002)).await;
+        assert_eq!(bridge.latched_source(plain.id), Some(addr_c));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn moving_back_onto_the_barred_port_bars_nothing() {
         // A latched, then A -> B -> A before anything latched: A is the peer again and latches.
         let datapath = UdpLoopbackDatapath::new();
@@ -1940,7 +1997,7 @@ mod tests {
         let secure = datapath.alloc_endpoint().await.expect("alloc secure");
         let (_port_a, addr_a) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
         let (_port_b, addr_b) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
-        let (_port_c, addr_c) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_port_c, _addr_c) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
         let (_phone_far, addr_far) = phone(Ipv4Addr::new(127, 0, 0, 3)).await;
         let local = key(0xAA);
         let remote = key(0xBB);

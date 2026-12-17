@@ -335,18 +335,21 @@ Latch state machine, per direction:
   learn it first; the new stream, with its new SSRC, is then refused for the rest of the call and the
   reply keeps going to the old port. So when the UDP backend drops a peer endpoint's latch for a move,
   it remembers the dropped source (`Inner::superseded`) and refuses to learn from exactly that
-  transport until the endpoint latches again. When nothing had latched yet (a re-offer that moves the
-  peer before its first packet), the bar is the destination signalled before the move, since that
-  is the socket still sending; every backend takes the same decision from
-  `siphon_rtp_datapath::superseded_transport` (the latched source, else the carried or replaced
-  bar, else the previously signalled destination, and nothing when the peer moved back onto it; a
-  further move before anything latched keeps the pending bar with its original deadline, and a move
-  back onto the barred transport clears it),
-  and the XDP backend writes it into the kernel flow as `latch_state::SUPERSEDED` the same way. The
-  SRTP bridge and the both-DTLS relay do the same when their moved peer had nothing latched. A NATed peer still latches its real source on the new
-  port, and until something latches the reply goes to the new signalled destination. The bar is
-  lifted by the next latch, replaced by the next move, and removed with the endpoint. The SRTP
-  bridge and the both-DTLS relay build a moved peer's fresh reply latch the same way
+  transport until the endpoint latches again. One rule picks what a move bars, on every backend:
+  the latched source, else the bar still pending from an earlier move (kept with its original
+  deadline, never restarted), else the destination signalled before the move, since that is the
+  socket still sending when nothing had latched (a re-offer that moves the peer before its first
+  packet). A bar that has run out counts as none (`siphon_rtp_datapath::superseded_bar_pending`),
+  and a move back onto the transport that would be barred clears it and bars nothing. The loopback
+  datapath decides this with `siphon_rtp_datapath::superseded_bar`, the XDP backend with
+  `superseded_transport` and the same expiry on the kernel clock and writes the result into the flow
+  as `latch_state::SUPERSEDED`, and `SymmetricLatch::after_move` (the SRTP bridge and the userspace
+  pipelines) and the both-DTLS relay's `latch_for` (through `SymmetricLatch::pending_bar`) apply the
+  same order. A NATed peer still latches its real
+  source on the new port, and until something latches the reply goes to the new signalled
+  destination. The bar is lifted by the next latch, kept or cleared by the next move as above, and
+  removed with the endpoint. The SRTP bridge and the both-DTLS relay build a moved peer's fresh
+  reply latch the same way
   (`SymmetricLatch::superseding`), whether the move keeps the party's association or re-keys it;
   the SRTP bridge and the DTLS relays also carry a bar nothing has lifted yet into the next
   registration's latch (`SymmetricLatch::superseded`), so a repeated answer before the new transport

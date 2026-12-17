@@ -191,6 +191,15 @@ pub fn superseded_transport<T: Copy + PartialEq>(
         .filter(|barred| Some(*barred) != moved_to)
 }
 
+/// Whether a bar that lifts at `lifts_at` is still pending at `now`, both in one clock's unit
+/// (microseconds on the userspace paths, kernel nanoseconds in the XDP flow). The one expiry rule:
+/// a bar that has lifted is as good as none, so no later move carries it
+/// (docs/security-and-nat.md §4 layer 3, "superseded").
+#[must_use]
+pub fn superseded_bar_pending(lifts_at: u64, now: u64) -> bool {
+    now < lifts_at
+}
+
 /// The bar a move of a signalled peer leaves on its endpoint, with the microsecond time it lifts:
 /// [`superseded_transport`] over the latched source, the `pending` bar (kept with its own deadline
 /// while it has not lifted at `now_micros`, never restarted) and the destination signalled before
@@ -204,7 +213,7 @@ pub fn superseded_bar<T: Copy + PartialEq>(
     moved_to: Option<T>,
     now_micros: u64,
 ) -> Option<(T, u64)> {
-    let pending = pending.filter(|bar| now_micros < bar.1);
+    let pending = pending.filter(|bar| superseded_bar_pending(bar.1, now_micros));
     let barred = superseded_transport(
         latched,
         pending.map(|bar| bar.0),

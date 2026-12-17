@@ -3524,6 +3524,38 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_expired_bar_is_not_carried_into_a_further_move() {
+        // A -> B, the window runs out, B -> C with nothing latched: B is barred afresh.
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let (phone_near, addr_near) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_port_a, addr_a) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        let (port_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        let (port_c, addr_c) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_a);
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_b);
+        datapath.advance_clock(crate::SUPERSEDED_BAR_MICROS / 20_000);
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_c);
+        let mut scratch = [0u8; MAX_DATAGRAM];
+        port_b
+            .send_to(&rtp(0x01D0_0001, 1), far.local_addr)
+            .await
+            .expect("straggler from B");
+        assert!(
+            timeout(NEGATIVE, phone_near.recv_from(&mut scratch))
+                .await
+                .is_err(),
+            "B, the socket just replaced, is barred"
+        );
+        port_c
+            .send_to(&rtp(0x0E30_0002, 1), far.local_addr)
+            .await
+            .expect("send from C");
+        assert_eq!(recv(&phone_near).await.0, rtp(0x0E30_0002, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn moving_back_onto_a_barred_port_bars_nothing() {
         // A -> B -> A before any packet: A is the signalled peer again and is heard at once.
         let datapath = UdpLoopbackDatapath::new();

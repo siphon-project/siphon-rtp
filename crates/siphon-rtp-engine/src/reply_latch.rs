@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 
 use siphon_rtp_datapath::{source_latch_verdict, SourceLatch, SourceLatchVerdict};
 
+use siphon_rtp_datapath::superseded_bar_pending;
 /// How long a superseded transport stays barred: the datapath's window, so every bar, in userspace
 /// or on the `Forward` path, runs out alike (docs/security-and-nat.md §4 layer 3, "superseded").
 pub(crate) use siphon_rtp_datapath::SUPERSEDED_BAR_MICROS;
@@ -111,6 +112,14 @@ impl SymmetricLatch {
         self.superseded.map(|bar| bar.transport)
     }
 
+    /// The transport a renegotiation barred, while that bar is still pending at `now_micros`: one
+    /// that has run out is as good as none and is not carried into a further move.
+    pub(crate) fn pending_bar(&self, now_micros: u64) -> Option<SocketAddr> {
+        self.superseded
+            .filter(|bar| superseded_bar_pending(bar.lifts_at, now_micros))
+            .map(|bar| bar.transport)
+    }
+
     /// The SSRC of the stream this latch adopted, once one has been (RFC 3550 §8).
     pub(crate) fn ssrc(&self) -> Option<u32> {
         self.latch.and_then(|latch| latch.ssrc)
@@ -150,9 +159,12 @@ impl SymmetricLatch {
     ) -> Self {
         let bar = match (self.latch, self.superseded, was) {
             (Some(latch), _, _) => Some(Bar::set(latch.source, now_micros)),
-            (None, Some(carried), _) => Some(carried),
-            (None, None, Some(signalled)) => Some(Bar::set(signalled, now_micros)),
-            (None, None, None) => None,
+            (None, Some(carried), _) if superseded_bar_pending(carried.lifts_at, now_micros) => {
+                Some(carried)
+            }
+            // A bar that ran out is as good as none: fall through to the replaced socket.
+            (None, _, Some(signalled)) => Some(Bar::set(signalled, now_micros)),
+            (None, _, None) => None,
         };
         Self {
             latch: None,
@@ -218,6 +230,28 @@ impl OpaqueLatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_expired_bar_is_not_carried_into_a_further_move() {
+        let (a, b, c) = (
+            address("127.0.0.2:5000"),
+            address("127.0.0.2:5004"),
+            address("127.0.0.2:5008"),
+        );
+        let first = SymmetricLatch::superseding(a, 100);
+        // Still pending: carried, deadline kept.
+        let carried = first.after_move(Some(b), Some(c), 100 + SUPERSEDED_BAR_MICROS - 1);
+        assert_eq!(carried.superseded(), Some(a));
+        // Run out: the socket just replaced is the one to bar, with a fresh window.
+        let mut fresh = first.after_move(Some(b), Some(c), 100 + SUPERSEDED_BAR_MICROS);
+        assert_eq!(fresh.superseded(), Some(b));
+        let now = 100 + SUPERSEDED_BAR_MICROS;
+        assert_eq!(
+            fresh.admit(b, Some(7), now + SUPERSEDED_BAR_MICROS - 1),
+            ReplyLatch::Reject
+        );
+        assert_eq!(fresh.admit(c, Some(8), now), ReplyLatch::Accept(Some(c)));
+    }
 
     #[test]
     fn a_moved_peer_starts_barred_against_the_transport_it_left() {
