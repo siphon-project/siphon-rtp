@@ -341,22 +341,39 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
             {
                 stale.push(*endpoint);
             }
-            if self.flows.get(endpoint).is_some_and(|previous| {
-                previous.out_endpoint == flow.out_endpoint
-                    && signalled_peer_moved(Some(previous.out_dst), Some(flow.out_dst))
-            }) {
+            let signalled_before = self.flows.get(endpoint).and_then(|previous| {
+                (previous.out_endpoint == flow.out_endpoint
+                    && signalled_peer_moved(Some(previous.out_dst), Some(flow.out_dst)))
+                .then_some(previous.out_dst)
+            });
+            if let Some(signalled_before) = signalled_before {
                 stale.push(flow.out_endpoint);
                 let peer_key_kept = resolved
                     .iter()
                     .find(|(candidate, ..)| *candidate == flow.out_endpoint)
                     .is_none_or(|(candidate, ingress, ..)| key_kept(*candidate, ingress));
-                if let Some(old) = self.latched.get(&flow.out_endpoint).map(|old| *old) {
-                    if old != flow.out_dst && peer_key_kept {
-                        superseded.insert(
-                            flow.out_endpoint,
-                            SymmetricLatch::superseding(old, barred_at),
-                        );
-                    }
+                // The latched source, else the bar an earlier move left (deadline kept), else the
+                // destination signalled before: the replaced socket still authenticates under the
+                // kept key and would take the empty latch (docs/security-and-nat.md §4 layer 3,
+                // "superseded"; the rule of `siphon_rtp_datapath::superseded_transport`).
+                let latched = self.latched.get(&flow.out_endpoint).map(|old| *old);
+                let base = match latched {
+                    Some(_) => SymmetricLatch::default(),
+                    None => self
+                        .flows
+                        .get(&flow.out_endpoint)
+                        .and_then(|previous| {
+                            previous.latch.as_ref()?.lock().ok().map(|l| l.clone())
+                        })
+                        .unwrap_or_default(),
+                };
+                let fresh = base.after_move(
+                    latched.or(Some(signalled_before)),
+                    Some(flow.out_dst),
+                    barred_at,
+                );
+                if peer_key_kept && fresh.superseded().is_some() {
+                    superseded.insert(flow.out_endpoint, fresh);
                 }
             }
         }
@@ -1790,6 +1807,240 @@ mod tests {
             Some(addr_new),
             "the new port's stream latches"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_before_the_first_packet_bars_the_previously_signalled_port() {
+        // The plain peer is registered at one port and moved to another before anything latched.
+        // Its old socket keeps sending the old stream: it must not take the empty latch, or the new
+        // port's stream is refused by SSRC for the rest of the call.
+        let datapath = UdpLoopbackDatapath::new();
+        let plain = datapath.alloc_endpoint().await.expect("alloc plain");
+        let secure = datapath.alloc_endpoint().await.expect("alloc secure");
+        let (_old_port, addr_old) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_new_port, addr_new) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_phone_b, addr_b) = phone(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let local = key(0xAA);
+        let remote = key(0xBB);
+        let bridge = SrtpBridge::new(datapath.clone());
+        let register = |plain_peer: SocketAddr| {
+            bridge.register(BridgeCallPlan {
+                near_leg: None,
+                far_leg: Some(SecureLeg::new(&local, &remote)),
+                flows: vec![
+                    BridgeFlowPlan {
+                        endpoint: plain.id,
+                        ingress_leg: None,
+                        egress_leg: Some(BridgeLeg::Far),
+                        accepted_source: SourceFilter::Exact(plain_peer.ip()),
+                        latch: true,
+                        out_endpoint: secure.id,
+                        out_dst: addr_b,
+                    },
+                    BridgeFlowPlan {
+                        endpoint: secure.id,
+                        ingress_leg: Some(BridgeLeg::Far),
+                        egress_leg: None,
+                        accepted_source: SourceFilter::Exact(addr_b.ip()),
+                        latch: true,
+                        out_endpoint: plain.id,
+                        out_dst: plain_peer,
+                    },
+                ],
+            });
+        };
+        let from_plain = |source: SocketAddr, sequence: u16, ssrc: u32| RxPacket {
+            endpoint: plain.id,
+            source,
+            arrival: 0,
+            data: bytes::Bytes::from(rtp(sequence, ssrc)),
+        };
+
+        register(addr_old);
+        register(addr_new);
+        for sequence in 1..4 {
+            bridge
+                .handle(from_plain(addr_old, sequence, 0x01D0_0001))
+                .await;
+        }
+        assert_eq!(
+            bridge.latched_source(plain.id),
+            None,
+            "the previously signalled port's stragglers do not latch"
+        );
+        bridge.handle(from_plain(addr_new, 1, 0x0E30_0002)).await;
+        assert_eq!(
+            bridge.latched_source(plain.id),
+            Some(addr_new),
+            "the new port's stream latches"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn successive_moves_keep_the_first_superseded_bar() {
+        // A latched, then A -> B -> C before anything latched: A's straggler stays barred and C latches.
+        let datapath = UdpLoopbackDatapath::new();
+        let plain = datapath.alloc_endpoint().await.expect("alloc plain");
+        let secure = datapath.alloc_endpoint().await.expect("alloc secure");
+        let (_port_a, addr_a) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_port_b, addr_b) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_port_c, addr_c) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_phone_far, addr_far) = phone(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let local = key(0xAA);
+        let remote = key(0xBB);
+        let bridge = SrtpBridge::new(datapath.clone());
+        let register = |plain_peer: SocketAddr| {
+            bridge.register(BridgeCallPlan {
+                near_leg: None,
+                far_leg: Some(SecureLeg::new(&local, &remote)),
+                flows: vec![
+                    BridgeFlowPlan {
+                        endpoint: plain.id,
+                        ingress_leg: None,
+                        egress_leg: Some(BridgeLeg::Far),
+                        accepted_source: SourceFilter::Exact(plain_peer.ip()),
+                        latch: true,
+                        out_endpoint: secure.id,
+                        out_dst: addr_far,
+                    },
+                    BridgeFlowPlan {
+                        endpoint: secure.id,
+                        ingress_leg: Some(BridgeLeg::Far),
+                        egress_leg: None,
+                        accepted_source: SourceFilter::Exact(addr_far.ip()),
+                        latch: true,
+                        out_endpoint: plain.id,
+                        out_dst: plain_peer,
+                    },
+                ],
+            });
+        };
+        let from_plain = |source: SocketAddr, sequence: u16, ssrc: u32| RxPacket {
+            endpoint: plain.id,
+            source,
+            arrival: 0,
+            data: bytes::Bytes::from(rtp(sequence, ssrc)),
+        };
+        register(addr_a);
+        bridge.handle(from_plain(addr_a, 1, 0x01D0_0001)).await;
+        assert_eq!(bridge.latched_source(plain.id), Some(addr_a));
+        register(addr_b);
+        register(addr_c);
+        bridge.handle(from_plain(addr_a, 2, 0x01D0_0001)).await;
+        assert_eq!(bridge.latched_source(plain.id), None, "A stays barred");
+        bridge.handle(from_plain(addr_c, 1, 0x0E30_0002)).await;
+        assert_eq!(bridge.latched_source(plain.id), Some(addr_c));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_expired_bar_is_not_carried_into_a_further_move() {
+        // A latched, A -> B, the window runs out, then B -> C before anything latched: A's bar is gone and B, the socket just replaced, is barred instead.
+        let datapath = UdpLoopbackDatapath::new();
+        let plain = datapath.alloc_endpoint().await.expect("alloc plain");
+        let secure = datapath.alloc_endpoint().await.expect("alloc secure");
+        let (_port_a, addr_a) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_port_b, addr_b) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_port_c, addr_c) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_phone_far, addr_far) = phone(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let local = key(0xAA);
+        let remote = key(0xBB);
+        let bridge = SrtpBridge::new(datapath.clone());
+        let register = |plain_peer: SocketAddr| {
+            bridge.register(BridgeCallPlan {
+                near_leg: None,
+                far_leg: Some(SecureLeg::new(&local, &remote)),
+                flows: vec![
+                    BridgeFlowPlan {
+                        endpoint: plain.id,
+                        ingress_leg: None,
+                        egress_leg: Some(BridgeLeg::Far),
+                        accepted_source: SourceFilter::Exact(plain_peer.ip()),
+                        latch: true,
+                        out_endpoint: secure.id,
+                        out_dst: addr_far,
+                    },
+                    BridgeFlowPlan {
+                        endpoint: secure.id,
+                        ingress_leg: Some(BridgeLeg::Far),
+                        egress_leg: None,
+                        accepted_source: SourceFilter::Exact(addr_far.ip()),
+                        latch: true,
+                        out_endpoint: plain.id,
+                        out_dst: plain_peer,
+                    },
+                ],
+            });
+        };
+        let from_plain = |source: SocketAddr, sequence: u16, ssrc: u32| RxPacket {
+            endpoint: plain.id,
+            source,
+            arrival: 0,
+            data: bytes::Bytes::from(rtp(sequence, ssrc)),
+        };
+        register(addr_a);
+        bridge.handle(from_plain(addr_a, 1, 0x01D0_0001)).await;
+        assert_eq!(bridge.latched_source(plain.id), Some(addr_a));
+        register(addr_b);
+        datapath.advance_clock(crate::reply_latch::SUPERSEDED_BAR_MICROS / 20_000 + 1);
+        register(addr_c);
+        bridge.handle(from_plain(addr_b, 2, 0x01D0_0002)).await;
+        assert_eq!(bridge.latched_source(plain.id), None, "B is barred");
+        bridge.handle(from_plain(addr_c, 1, 0x0E30_0002)).await;
+        assert_eq!(bridge.latched_source(plain.id), Some(addr_c));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn moving_back_onto_the_barred_port_bars_nothing() {
+        // A latched, then A -> B -> A before anything latched: A is the peer again and latches.
+        let datapath = UdpLoopbackDatapath::new();
+        let plain = datapath.alloc_endpoint().await.expect("alloc plain");
+        let secure = datapath.alloc_endpoint().await.expect("alloc secure");
+        let (_port_a, addr_a) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_port_b, addr_b) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_port_c, _addr_c) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_phone_far, addr_far) = phone(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let local = key(0xAA);
+        let remote = key(0xBB);
+        let bridge = SrtpBridge::new(datapath.clone());
+        let register = |plain_peer: SocketAddr| {
+            bridge.register(BridgeCallPlan {
+                near_leg: None,
+                far_leg: Some(SecureLeg::new(&local, &remote)),
+                flows: vec![
+                    BridgeFlowPlan {
+                        endpoint: plain.id,
+                        ingress_leg: None,
+                        egress_leg: Some(BridgeLeg::Far),
+                        accepted_source: SourceFilter::Exact(plain_peer.ip()),
+                        latch: true,
+                        out_endpoint: secure.id,
+                        out_dst: addr_far,
+                    },
+                    BridgeFlowPlan {
+                        endpoint: secure.id,
+                        ingress_leg: Some(BridgeLeg::Far),
+                        egress_leg: None,
+                        accepted_source: SourceFilter::Exact(addr_far.ip()),
+                        latch: true,
+                        out_endpoint: plain.id,
+                        out_dst: plain_peer,
+                    },
+                ],
+            });
+        };
+        let from_plain = |source: SocketAddr, sequence: u16, ssrc: u32| RxPacket {
+            endpoint: plain.id,
+            source,
+            arrival: 0,
+            data: bytes::Bytes::from(rtp(sequence, ssrc)),
+        };
+        register(addr_a);
+        bridge.handle(from_plain(addr_a, 1, 0x01D0_0001)).await;
+        assert_eq!(bridge.latched_source(plain.id), Some(addr_a));
+        register(addr_b);
+        register(addr_a);
+        bridge.handle(from_plain(addr_a, 2, 0x01D0_0001)).await;
+        assert_eq!(bridge.latched_source(plain.id), Some(addr_a));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

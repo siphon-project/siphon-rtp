@@ -48,6 +48,7 @@ pub use micros::{MicrosSource, MicrosecondClock};
 mod reactor;
 mod route;
 mod socket_close;
+mod supersede;
 
 /// Lock-free per-endpoint counters, mutated from the endpoint's single receive task and snapshotted
 /// by `stats`.
@@ -492,7 +493,7 @@ impl Inner {
     /// toward `rule.out_endpoint` names a new destination. A latch left over from the replaced peer
     /// would reject the new peer's stream (a new source with a new SSRC is exactly what layer 3
     /// refuses) and keep steering the reply to the old transport, so the new peer is let in through
-    /// the gate instead (docs/security-and-nat.md §4 layer 3, "re-answer").
+    /// the gate instead (docs/security-and-nat.md §4 layer 3, "re-answer", "superseded").
     ///
     /// - `endpoint`'s own latch goes when the new gate no longer admits its source: forwarding to a
     ///   source the gate refuses to hear from is never right.
@@ -518,15 +519,7 @@ impl Inner {
                 && signalled_peer_moved(previous.out_dst, rule.out_dst)
                 && !self.ice.contains_key(&rule.out_endpoint)
             {
-                // A move replaces any earlier bar: the peer may come back to a transport it left.
-                self.superseded.remove(&rule.out_endpoint);
-                if let Some((_, stale)) = self.latched.remove(&rule.out_endpoint) {
-                    if Some(stale.source) != rule.out_dst {
-                        let lifts_at = self.micros().saturating_add(crate::SUPERSEDED_BAR_MICROS);
-                        self.superseded
-                            .insert(rule.out_endpoint, (stale.source, lifts_at));
-                    }
-                }
+                self.bar_superseded_peer(rule.out_endpoint, previous.out_dst, rule.out_dst);
             }
         }
     }
@@ -3352,6 +3345,234 @@ mod tests {
             "and replied to"
         );
         assert_eq!(datapath.inner.superseded.len(), 0);
+    }
+
+    /// Install the answer for a far peer at `far_peer` on both directions of a near/far pair.
+    fn answer_far_peer(
+        datapath: &UdpLoopbackDatapath,
+        near: &Endpoint,
+        far: &Endpoint,
+        addr_near: SocketAddr,
+        far_peer: SocketAddr,
+    ) {
+        datapath
+            .install_flow(
+                near.id,
+                FlowAction::Forward(ForwardRule::signalled(
+                    far.id,
+                    Some(far_peer),
+                    addr_near.ip(),
+                )),
+            )
+            .expect("near flow");
+        datapath
+            .install_flow(
+                far.id,
+                FlowAction::Forward(ForwardRule::signalled(
+                    near.id,
+                    Some(addr_near),
+                    far_peer.ip(),
+                )),
+            )
+            .expect("far flow");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_before_the_first_packet_bars_the_previously_signalled_port() {
+        // The far side is answered from one port, then a re-offer moves it to another port on the
+        // same box before anything has latched. The replaced socket is still sending: its first
+        // packet must not take the empty latch (docs/security-and-nat.md §4 layer 3, "superseded").
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let (phone_near, addr_near) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (old_port, addr_old) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        let (new_port, addr_new) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_old);
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_new);
+        let mut scratch = [0u8; MAX_DATAGRAM];
+        for sequence in 1..4 {
+            old_port
+                .send_to(&rtp(0x01D0_0001, sequence), far.local_addr)
+                .await
+                .expect("straggler from the old port");
+        }
+        assert!(
+            timeout(NEGATIVE, phone_near.recv_from(&mut scratch))
+                .await
+                .is_err(),
+            "the previously signalled port's stream is not relayed"
+        );
+
+        new_port
+            .send_to(&rtp(0x0E30_0002, 1), far.local_addr)
+            .await
+            .expect("send from the new port");
+        assert_eq!(recv(&phone_near).await.0, rtp(0x0E30_0002, 1));
+        phone_near
+            .send_to(&rtp(0x0EA2_0003, 1), near.local_addr)
+            .await
+            .expect("send near");
+        assert_eq!(recv(&new_port).await.0, rtp(0x0EA2_0003, 1));
+        assert!(
+            timeout(NEGATIVE, old_port.recv_from(&mut scratch))
+                .await
+                .is_err(),
+            "near media must not go to the port the re-offer replaced"
+        );
+        assert_eq!(datapath.inner.superseded.len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_that_stays_on_its_previously_signalled_port_latches_after_the_bar() {
+        // Same ordering, but the peer never moves: once the window has run out its old port is its
+        // own stream and is heard.
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let (phone_near, addr_near) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (old_port, addr_old) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        let (_new_port, addr_new) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_old);
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_new);
+        let window_ticks = crate::SUPERSEDED_BAR_MICROS / 20_000;
+        datapath.advance_clock(window_ticks - 1);
+        let mut scratch = [0u8; MAX_DATAGRAM];
+        old_port
+            .send_to(&rtp(0x01D0_0001, 1), far.local_addr)
+            .await
+            .expect("straggler");
+        assert!(
+            timeout(NEGATIVE, phone_near.recv_from(&mut scratch))
+                .await
+                .is_err(),
+            "inside the window the previously signalled port is barred"
+        );
+
+        datapath.advance_clock(1);
+        old_port
+            .send_to(&rtp(0x01D0_0001, 2), far.local_addr)
+            .await
+            .expect("the peer, still on its old port");
+        assert_eq!(recv(&phone_near).await.0, rtp(0x01D0_0001, 2));
+        phone_near
+            .send_to(&rtp(0x0EA2_0003, 1), near.local_addr)
+            .await
+            .expect("send near");
+        assert_eq!(recv(&old_port).await.0, rtp(0x0EA2_0003, 1));
+        assert_eq!(datapath.inner.superseded.len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn successive_moves_before_any_packet_keep_the_first_bar_and_its_deadline() {
+        // A -> B -> C with nothing latched in between: the first socket is still the straggler, and
+        // the second move neither drops its bar nor restarts its window.
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let (phone_near, addr_near) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (port_a, addr_a) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        let (_port_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        let (port_c, addr_c) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_a);
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_b);
+        let window_ticks = crate::SUPERSEDED_BAR_MICROS / 20_000;
+        datapath.advance_clock(window_ticks / 2);
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_c);
+        let mut scratch = [0u8; MAX_DATAGRAM];
+        port_a
+            .send_to(&rtp(0x01D0_0001, 1), far.local_addr)
+            .await
+            .expect("straggler from A");
+        assert!(
+            timeout(NEGATIVE, phone_near.recv_from(&mut scratch))
+                .await
+                .is_err(),
+            "the first superseded port stays barred across the second move"
+        );
+        port_c
+            .send_to(&rtp(0x0E30_0002, 1), far.local_addr)
+            .await
+            .expect("send from C");
+        assert_eq!(recv(&phone_near).await.0, rtp(0x0E30_0002, 1));
+        phone_near
+            .send_to(&rtp(0x0EA2_0003, 1), near.local_addr)
+            .await
+            .expect("send near");
+        assert_eq!(recv(&port_c).await.0, rtp(0x0EA2_0003, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_deadline_of_a_carried_bar_is_not_restarted_by_a_later_move() {
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let (_phone_near, addr_near) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_port_a, addr_a) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        let (_port_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        let (_port_c, addr_c) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_a);
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_b);
+        let first = datapath.inner.superseded.get(&far.id).map(|bar| *bar);
+        datapath.advance_clock(5);
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_c);
+        let carried = datapath.inner.superseded.get(&far.id).map(|bar| *bar);
+        assert_eq!(first.map(|bar| bar.0), Some(addr_a));
+        assert_eq!(carried, first, "same transport, same deadline");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_expired_bar_is_not_carried_into_a_further_move() {
+        // A -> B, the window runs out, B -> C with nothing latched: B is barred afresh.
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let (phone_near, addr_near) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_port_a, addr_a) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        let (port_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        let (port_c, addr_c) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_a);
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_b);
+        datapath.advance_clock(crate::SUPERSEDED_BAR_MICROS / 20_000);
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_c);
+        let mut scratch = [0u8; MAX_DATAGRAM];
+        port_b
+            .send_to(&rtp(0x01D0_0001, 1), far.local_addr)
+            .await
+            .expect("straggler from B");
+        assert!(
+            timeout(NEGATIVE, phone_near.recv_from(&mut scratch))
+                .await
+                .is_err(),
+            "B, the socket just replaced, is barred"
+        );
+        port_c
+            .send_to(&rtp(0x0E30_0002, 1), far.local_addr)
+            .await
+            .expect("send from C");
+        assert_eq!(recv(&phone_near).await.0, rtp(0x0E30_0002, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn moving_back_onto_a_barred_port_bars_nothing() {
+        // A -> B -> A before any packet: A is the signalled peer again and is heard at once.
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let (phone_near, addr_near) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (port_a, addr_a) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        let (_port_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_a);
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_b);
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_a);
+        assert_eq!(datapath.inner.superseded.len(), 0);
+        port_a
+            .send_to(&rtp(0x01D0_0001, 1), far.local_addr)
+            .await
+            .expect("send from A");
+        assert_eq!(recv(&phone_near).await.0, rtp(0x01D0_0001, 1));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

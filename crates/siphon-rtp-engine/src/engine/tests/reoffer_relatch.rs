@@ -233,3 +233,77 @@ async fn a_straggler_from_the_superseded_port_cannot_take_the_latch_back() {
     );
     assert_silent(&phone_b_before, "nothing is sent to the old port").await;
 }
+
+/// The far party is re-offered onto a new port before either side has sent a packet, so nothing had
+/// latched when the peer moved. Its old socket keeps sending for a short while, from the same address,
+/// which passes the source gate: it must not take the empty latch, or the new port's stream (another
+/// SSRC) is refused for the rest of the call and replies keep going to the dead port.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_before_the_first_packet_keeps_the_old_port_from_taking_the_latch() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let (phone_a, addr_a) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+    let (phone_b_before, addr_b_before) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+    let (phone_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+    let offered = offer_from_a(
+        &engine,
+        "early-move",
+        sdp_for(addr_a, false),
+        ProfileFlags::default(),
+    )
+    .await;
+    let answered = answer_from_b(
+        &engine,
+        "early-move",
+        sdp_for(addr_b_before, false),
+        ProfileFlags::default(),
+    )
+    .await;
+    let reoffer = reoffer_from(
+        &engine,
+        "early-move",
+        "b",
+        sdp_for(addr_b, false),
+        ProfileFlags::default(),
+    )
+    .await;
+    assert!(matches!(reoffer, CmdResult::Ok { .. }), "{reoffer:?}");
+    let answer = engine
+        .handle(
+            CLIENT,
+            Command::Answer {
+                call_id: "early-move".into(),
+                from_tag: "b".into(),
+                to_tag: "a".into(),
+                sdp: sdp_for(addr_a, false),
+                profile: ProfileFlags::default(),
+                association: None,
+            },
+        )
+        .await;
+    assert!(matches!(answer, CmdResult::Ok { .. }), "{answer:?}");
+
+    // The replaced port is still sending its old stream.
+    for _ in 0..5 {
+        phone_b_before
+            .send_to(&rtp(0x0B0B_0B0B), offered.remote_rtp)
+            .await
+            .expect("straggler from B's old port");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_silent(&phone_a, "the old port's stream is never relayed").await;
+
+    // The new port starts its new stream: A hears it, and A's reply goes to the new port.
+    phone_b
+        .send_to(&rtp(0x0C0C_0C0C), offered.remote_rtp)
+        .await
+        .expect("send from B's new port");
+    let (data, _) = recv(&phone_a).await;
+    assert_eq!(data, rtp(0x0C0C_0C0C), "A hears the new port's stream");
+    phone_a
+        .send_to(&rtp(0x0A0A_0A0A), answered.remote_rtp)
+        .await
+        .expect("send from A");
+    let (data, _) = recv(&phone_b).await;
+    assert_eq!(data, rtp(0x0A0A_0A0A), "A's reply reaches the new port");
+    assert_silent(&phone_b_before, "nothing is sent to the old port").await;
+}
