@@ -141,7 +141,7 @@ impl Supersede {
 
     /// After a `Forward` `rule` was installed: when it names a different signalled destination for
     /// its out endpoint (flow at `key`, `None` when unknown) than the rule before it did, bar the
-    /// transport that endpoint's latch held. An ICE endpoint is left alone; its latch is the
+    /// transport that endpoint's latch held, or the one signalled before when nothing latched. An ICE endpoint is left alone; its latch is the
     /// check-validated path.
     pub(crate) fn after_forward(
         &self,
@@ -173,6 +173,7 @@ impl Supersede {
         if let Some(updated) = superseded_action(
             &existing,
             replaced,
+            previous,
             destination,
             self.bar_deadline(crate::monotonic_ns()),
         ) {
@@ -190,26 +191,38 @@ impl Supersede {
 }
 
 /// `existing` with its latch superseded by a move of its peer to `destination`: the source it had
-/// latched (or, when its own rewrite already emptied the latch, `replaced`) is stored as the one
+/// latched (or, when its own rewrite already emptied the latch, `replaced`, or when nothing ever
+/// latched, `signalled_before`, the destination signalled before the move) is stored as the one
 /// transport it may not learn, until the kernel clock reaches `until_ns`
 /// ([`Supersede::bar_deadline`]). `None` when there is nothing to bar, the latch is already
 /// superseded, or the barred transport would be the new peer itself.
 fn superseded_action(
     existing: &FlowAction,
     replaced: Option<SocketAddrV4>,
+    signalled_before: Option<SocketAddr>,
     destination: SocketAddr,
     until_ns: u64,
 ) -> Option<FlowAction> {
-    let barred = match existing.latch_valid {
-        latch_state::LATCHED => {
-            SocketAddrV4::new(Ipv4Addr::from(existing.latched_ipv4), existing.latched_port)
-        }
-        latch_state::NONE => replaced?,
+    let latched = match existing.latch_valid {
+        latch_state::LATCHED => Some(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::from(existing.latched_ipv4),
+            existing.latched_port,
+        ))),
+        latch_state::NONE => None,
         _ => return None,
     };
-    if SocketAddr::V4(barred) == destination {
+    // The shared rule (docs/security-and-nat.md §4 layer 3, "superseded"): what the flow latched,
+    // else what its own rewrite replaced, else the destination signalled before the move, so a move
+    // that comes before the first packet still bars the replaced socket.
+    let SocketAddr::V4(barred) = siphon_rtp_datapath::superseded_transport(
+        latched,
+        replaced.map(SocketAddr::V4),
+        signalled_before,
+        Some(destination),
+    )?
+    else {
         return None;
-    }
+    };
     let mut updated = *existing;
     updated.latched_ipv4 = u32::from(*barred.ip());
     updated.latched_port = barred.port();
@@ -296,6 +309,7 @@ mod tests {
         let barred = superseded_action(
             &latched_action(latch_state::LATCHED),
             None,
+            None,
             moved,
             NOW + WINDOW_NS,
         )
@@ -346,6 +360,7 @@ mod tests {
         let updated = superseded_action(
             &latched_action(latch_state::LATCHED),
             None,
+            None,
             moved,
             NOW + WINDOW_NS,
         )
@@ -366,6 +381,7 @@ mod tests {
             superseded_action(
                 &latched_action(latch_state::LATCHED),
                 None,
+                None,
                 old,
                 NOW + WINDOW_NS
             ),
@@ -380,16 +396,18 @@ mod tests {
         let updated = superseded_action(
             &latched_action(latch_state::NONE),
             Some(replaced),
+            None,
             moved,
             NOW,
         )
         .expect("the replaced source is barred");
         assert_eq!(updated.latch_valid, latch_state::SUPERSEDED);
         assert_eq!(updated.latched_port, 5000);
-        // Nothing latched and nothing replaced: nothing to bar.
+        // Nothing latched, nothing replaced and nothing signalled before: nothing to bar.
         assert_eq!(
             superseded_action(
                 &latched_action(latch_state::NONE),
+                None,
                 None,
                 moved,
                 NOW + WINDOW_NS
@@ -399,9 +417,65 @@ mod tests {
     }
 
     #[test]
+    fn a_move_before_any_latch_bars_the_previously_signalled_destination() {
+        let before: SocketAddr = "198.51.100.10:5000".parse().expect("address");
+        let moved: SocketAddr = "198.51.100.10:5004".parse().expect("address");
+        let updated = superseded_action(
+            &latched_action(latch_state::NONE),
+            None,
+            Some(before),
+            moved,
+            NOW + WINDOW_NS,
+        )
+        .expect("the previously signalled destination is barred");
+        assert_eq!(updated.latch_valid, latch_state::SUPERSEDED);
+        assert_eq!(
+            updated.latched_ipv4,
+            u32::from(Ipv4Addr::new(198, 51, 100, 10))
+        );
+        assert_eq!(updated.latched_port, 5000);
+        assert_eq!(updated.latched_ssrc, 0);
+        assert_eq!(updated.superseded_until_ns, NOW + WINDOW_NS);
+        // A replaced latch is the more specific answer and wins over the signalled one.
+        let replaced = SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 10), 5008);
+        let updated = superseded_action(
+            &latched_action(latch_state::NONE),
+            Some(replaced),
+            Some(before),
+            moved,
+            NOW,
+        )
+        .expect("barred");
+        assert_eq!(updated.latched_port, 5008);
+        // Moving back onto the previously signalled transport bars nothing.
+        assert_eq!(
+            superseded_action(
+                &latched_action(latch_state::NONE),
+                None,
+                Some(moved),
+                moved,
+                NOW
+            ),
+            None
+        );
+        // An already superseded flow is left as it is.
+        assert_eq!(
+            superseded_action(
+                &latched_action(latch_state::SUPERSEDED),
+                None,
+                Some(before),
+                moved,
+                NOW
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn a_rewrite_keeps_a_superseded_transport_barred_but_never_overwrites_a_latch() {
         let previous = superseded_action(
             &latched_action(latch_state::LATCHED),
+            None,
             None,
             "198.51.100.10:5004".parse().expect("address"),
             NOW + WINDOW_NS,

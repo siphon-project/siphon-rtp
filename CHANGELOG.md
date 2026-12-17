@@ -72,6 +72,12 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Fixed
 
+- **A re-offer that moves a peer before its first packet no longer lets the replaced port latch.**
+  The superseded-transport bar was only set from an existing latch, so when the move came before
+  anything had latched, the old socket (still sending for a short while) took the empty latch and
+  the new port's stream, with another SSRC, was refused for the rest of the call (#654). The loopback and
+  XDP datapaths, the SDES bridge and the both-DTLS relay now bar the previously signalled
+  destination in that case, for the same 2 s window, as the userspace latch already did.
 - **The in-kernel XDP forward path now loads.** The kernel verifier rejected the classifier at
   `BPF_PROG_LOAD` (observed on 6.12 and 7.3: "R1 offset is outside of the packet" on the first
   payload byte), so the XDP datapath could not start at all. It has not loaded since the in-kernel

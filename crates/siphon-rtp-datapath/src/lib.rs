@@ -170,6 +170,27 @@ pub fn signalled_peer_moved(previous: Option<SocketAddr>, next: Option<SocketAdd
     matches!((previous, next), (Some(previous), Some(next)) if previous != next)
 }
 
+/// The transport a move of a signalled peer bars from the empty latch it leaves behind: the source
+/// the endpoint had `latched`, else the bar it still `carried`, else the destination the peer was
+/// `signalled` at before the move, which covers a move that comes before the first packet latched
+/// anything. The replaced socket can keep sending its old stream for a while, and its first packet
+/// would take the empty latch (docs/security-and-nat.md §4 layer 3, "superseded"). `None` when there
+/// is nothing to bar, or when the peer moved back onto that very transport (`moved_to`).
+///
+/// One rule for every backend, the same one the userspace latch applies.
+#[must_use]
+pub fn superseded_transport<T: Copy + PartialEq>(
+    latched: Option<T>,
+    carried: Option<T>,
+    signalled_before: Option<T>,
+    moved_to: Option<T>,
+) -> Option<T> {
+    latched
+        .or(carried)
+        .or(signalled_before)
+        .filter(|barred| Some(*barred) != moved_to)
+}
+
 /// How (and whether) an endpoint learns its peer's real source — the latch lifecycle that follows a
 /// genuine NAT rebind but resists a hijack spray.
 /// See [`docs/security-and-nat.md`](../../../docs/security-and-nat.md) §4 layer 3.
@@ -1040,6 +1061,24 @@ mod tests {
 
     fn ip(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    #[test]
+    fn a_move_bars_the_latched_then_carried_then_previously_signalled_transport() {
+        let (a, b, c, d) = (1u8, 2u8, 3u8, 4u8);
+        assert_eq!(
+            superseded_transport(Some(a), Some(b), Some(c), Some(d)),
+            Some(a)
+        );
+        assert_eq!(
+            superseded_transport(None, Some(b), Some(c), Some(d)),
+            Some(b)
+        );
+        assert_eq!(superseded_transport(None, None, Some(c), Some(d)), Some(c));
+        assert_eq!(superseded_transport(None, None, None, Some(d)), None);
+        // Moving back onto the transport that would be barred bars nothing.
+        assert_eq!(superseded_transport(None, None, Some(c), Some(c)), None);
+        assert_eq!(superseded_transport(Some(a), None, None, Some(a)), None);
     }
 
     #[test]

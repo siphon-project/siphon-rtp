@@ -275,6 +275,17 @@ pub(super) fn latch_for(
         }) if plan.secure_source.accepts(adopted.ip()) => {
             (stream.unwrap_or_default(), Some(adopted))
         }
+        // A move before anything latched: the replaced socket is the destination signalled before
+        // it, and it still authenticates under the kept association (docs/security-and-nat.md §4
+        // layer 3, "superseded").
+        Some(Handover {
+            signalled,
+            adopted: None,
+            superseded: None,
+            ..
+        }) if signalled_peer_moved(Some(signalled), Some(plan.secure_dst)) => {
+            (bar(signalled), None)
+        }
         _ => (SymmetricLatch::default(), None),
     };
     (
@@ -480,6 +491,46 @@ mod tests {
         let (latch, kept) = latch_for(&plan(SourceFilter::Any, false, signalled), None, 0);
         assert!(latch.is_some());
         assert_eq!(kept, None);
+    }
+
+    #[test]
+    fn a_move_before_the_first_packet_bars_the_previously_signalled_transport() {
+        // Nothing latched under the first registration; the re-answer moves the peer to another
+        // port of the same address, whose old socket may still be sending: it must not take the
+        // empty latch (docs/security-and-nat.md §4 layer 3, "superseded").
+        let before = address("192.0.2.1:4000");
+        let (first, _) = latch_for(&plan(SourceFilter::Any, false, "192.0.2.1:4000"), None, 0);
+        let first = first.expect("latch");
+        let (moved, kept) = latch_for(
+            &plan(SourceFilter::Any, false, "192.0.2.1:4002"),
+            Some(&first),
+            0,
+        );
+        assert_eq!(kept, None);
+        let moved = moved.expect("latch");
+        assert_eq!(
+            moved.admit(before, Some(7), 0),
+            Admission::Refused,
+            "the previously signalled transport cannot take the latch"
+        );
+        let new = address("192.0.2.1:4002");
+        assert_eq!(moved.admit(new, Some(8), 0), Admission::Moved(new));
+        // Moving back onto the previously signalled transport bars nothing.
+        let (first, _) = latch_for(&plan(SourceFilter::Any, false, "192.0.2.1:4000"), None, 0);
+        let (back, _) = latch_for(
+            &plan(SourceFilter::Any, false, "192.0.2.1:4002"),
+            first.as_deref(),
+            0,
+        );
+        let (back, _) = latch_for(
+            &plan(SourceFilter::Any, false, "192.0.2.1:4000"),
+            back.as_deref(),
+            0,
+        );
+        assert_eq!(
+            back.expect("latch").admit(before, Some(7), 0),
+            Admission::Moved(before)
+        );
     }
 
     #[test]

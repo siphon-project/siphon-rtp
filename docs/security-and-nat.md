@@ -335,7 +335,13 @@ Latch state machine, per direction:
   learn it first; the new stream, with its new SSRC, is then refused for the rest of the call and the
   reply keeps going to the old port. So when the UDP backend drops a peer endpoint's latch for a move,
   it remembers the dropped source (`Inner::superseded`) and refuses to learn from exactly that
-  transport until the endpoint latches again. A NATed peer still latches its real source on the new
+  transport until the endpoint latches again. When nothing had latched yet (a re-offer that moves the
+  peer before its first packet), the bar is the destination signalled before the move, since that
+  is the socket still sending; every backend takes the same decision from
+  `siphon_rtp_datapath::superseded_transport` (the latched source, else the carried or replaced
+  bar, else the previously signalled destination, and nothing when the peer moved back onto it),
+  and the XDP backend writes it into the kernel flow as `latch_state::SUPERSEDED` the same way. The
+  SRTP bridge and the both-DTLS relay do the same when their moved peer had nothing latched. A NATed peer still latches its real source on the new
   port, and until something latches the reply goes to the new signalled destination. The bar is
   lifted by the next latch, replaced by the next move, and removed with the endpoint. The SRTP
   bridge and the both-DTLS relay build a moved peer's fresh reply latch the same way

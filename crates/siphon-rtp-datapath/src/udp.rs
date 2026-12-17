@@ -21,10 +21,10 @@ use crate::udp_relay::{
     emit, emit_now, is_data_indication, relay_egress, relay_unwrap, RelayEgress, RelayIngress,
 };
 use crate::{
-    classify, rtp_media_ssrc, signalled_peer_moved, source_latch_verdict, AddressFamily, Datapath,
-    DatapathError, Endpoint, EndpointId, EndpointStats, FlowAction, ForwardRule, IceAgentMode,
-    IceConfig, IceDatapathEvent, LatchPolicy, ObservedRtcp, PacketClass, RxPacket, SourceLatch,
-    SourceLatchVerdict,
+    classify, rtp_media_ssrc, signalled_peer_moved, source_latch_verdict, superseded_transport,
+    AddressFamily, Datapath, DatapathError, Endpoint, EndpointId, EndpointStats, FlowAction,
+    ForwardRule, IceAgentMode, IceConfig, IceDatapathEvent, LatchPolicy, ObservedRtcp, PacketClass,
+    RxPacket, SourceLatch, SourceLatchVerdict,
 };
 pub(crate) use reactor::MediaSocket;
 pub use reactor::{DEFAULT_RELAY_BATCH_WINDOW, RELAY_THREAD_PREFIX};
@@ -520,12 +520,18 @@ impl Inner {
             {
                 // A move replaces any earlier bar: the peer may come back to a transport it left.
                 self.superseded.remove(&rule.out_endpoint);
-                if let Some((_, stale)) = self.latched.remove(&rule.out_endpoint) {
-                    if Some(stale.source) != rule.out_dst {
-                        let lifts_at = self.micros().saturating_add(crate::SUPERSEDED_BAR_MICROS);
-                        self.superseded
-                            .insert(rule.out_endpoint, (stale.source, lifts_at));
-                    }
+                let stale = self
+                    .latched
+                    .remove(&rule.out_endpoint)
+                    .map(|(_, stale)| stale.source);
+                // Nothing latched yet: the replaced socket is still the previously signalled
+                // destination (docs/security-and-nat.md §4 layer 3, "superseded").
+                if let Some(barred) =
+                    superseded_transport(stale, None, previous.out_dst, rule.out_dst)
+                {
+                    let lifts_at = self.micros().saturating_add(crate::SUPERSEDED_BAR_MICROS);
+                    self.superseded
+                        .insert(rule.out_endpoint, (barred, lifts_at));
                 }
             }
         }
@@ -3351,6 +3357,124 @@ mod tests {
             rtp(0x0EA2_0003, 1),
             "and replied to"
         );
+        assert_eq!(datapath.inner.superseded.len(), 0);
+    }
+
+    /// Install the answer for a far peer at `far_peer` on both directions of a near/far pair.
+    fn answer_far_peer(
+        datapath: &UdpLoopbackDatapath,
+        near: &Endpoint,
+        far: &Endpoint,
+        addr_near: SocketAddr,
+        far_peer: SocketAddr,
+    ) {
+        datapath
+            .install_flow(
+                near.id,
+                FlowAction::Forward(ForwardRule::signalled(
+                    far.id,
+                    Some(far_peer),
+                    addr_near.ip(),
+                )),
+            )
+            .expect("near flow");
+        datapath
+            .install_flow(
+                far.id,
+                FlowAction::Forward(ForwardRule::signalled(
+                    near.id,
+                    Some(addr_near),
+                    far_peer.ip(),
+                )),
+            )
+            .expect("far flow");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_before_the_first_packet_bars_the_previously_signalled_port() {
+        // The far side is answered from one port, then a re-offer moves it to another port on the
+        // same box before anything has latched. The replaced socket is still sending: its first
+        // packet must not take the empty latch (docs/security-and-nat.md §4 layer 3, "superseded").
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let (phone_near, addr_near) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (old_port, addr_old) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        let (new_port, addr_new) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_old);
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_new);
+        let mut scratch = [0u8; MAX_DATAGRAM];
+        for sequence in 1..4 {
+            old_port
+                .send_to(&rtp(0x01D0_0001, sequence), far.local_addr)
+                .await
+                .expect("straggler from the old port");
+        }
+        assert!(
+            timeout(NEGATIVE, phone_near.recv_from(&mut scratch))
+                .await
+                .is_err(),
+            "the previously signalled port's stream is not relayed"
+        );
+
+        new_port
+            .send_to(&rtp(0x0E30_0002, 1), far.local_addr)
+            .await
+            .expect("send from the new port");
+        assert_eq!(recv(&phone_near).await.0, rtp(0x0E30_0002, 1));
+        phone_near
+            .send_to(&rtp(0x0EA2_0003, 1), near.local_addr)
+            .await
+            .expect("send near");
+        assert_eq!(recv(&new_port).await.0, rtp(0x0EA2_0003, 1));
+        assert!(
+            timeout(NEGATIVE, old_port.recv_from(&mut scratch))
+                .await
+                .is_err(),
+            "near media must not go to the port the re-offer replaced"
+        );
+        assert_eq!(datapath.inner.superseded.len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_that_stays_on_its_previously_signalled_port_latches_after_the_bar() {
+        // Same ordering, but the peer never moves: once the window has run out its old port is its
+        // own stream and is heard.
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("alloc near");
+        let far = datapath.alloc_endpoint().await.expect("alloc far");
+        let (phone_near, addr_near) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (old_port, addr_old) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+        let (_new_port, addr_new) = phone_at(Ipv4Addr::new(127, 0, 0, 8)).await;
+
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_old);
+        answer_far_peer(&datapath, &near, &far, addr_near, addr_new);
+        let window_ticks = crate::SUPERSEDED_BAR_MICROS / 20_000;
+        datapath.advance_clock(window_ticks - 1);
+        let mut scratch = [0u8; MAX_DATAGRAM];
+        old_port
+            .send_to(&rtp(0x01D0_0001, 1), far.local_addr)
+            .await
+            .expect("straggler");
+        assert!(
+            timeout(NEGATIVE, phone_near.recv_from(&mut scratch))
+                .await
+                .is_err(),
+            "inside the window the previously signalled port is barred"
+        );
+
+        datapath.advance_clock(1);
+        old_port
+            .send_to(&rtp(0x01D0_0001, 2), far.local_addr)
+            .await
+            .expect("the peer, still on its old port");
+        assert_eq!(recv(&phone_near).await.0, rtp(0x01D0_0001, 2));
+        phone_near
+            .send_to(&rtp(0x0EA2_0003, 1), near.local_addr)
+            .await
+            .expect("send near");
+        assert_eq!(recv(&old_port).await.0, rtp(0x0EA2_0003, 1));
         assert_eq!(datapath.inner.superseded.len(), 0);
     }
 
