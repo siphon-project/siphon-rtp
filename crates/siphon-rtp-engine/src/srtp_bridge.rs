@@ -320,7 +320,7 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
         let mut stale = Vec::new();
         // The transport each moved peer was latched on: its old socket can keep sending after the
         // move, so the endpoint's fresh latch is built refusing exactly that source until it latches
-        // again (docs/security-and-nat.md §4 layer 3, "superseded").
+        // again or the bar's window has passed (docs/security-and-nat.md §4 layer 3, "superseded").
         let mut superseded = std::collections::HashMap::new();
         // Whether the key `endpoint`'s ingress opens under is the one it was registered with: the
         // transport a move barred authenticated under that key, so under a new key its stragglers
@@ -331,6 +331,8 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                 previous.ingress_key == ingress.as_ref().map(Self::ingress_identity)
             })
         };
+        // The moment those bars are set, from which their window runs (`SUPERSEDED_BAR_MICROS`).
+        let barred_at = self.datapath.now_micros();
         for (endpoint, _, _, flow) in &resolved {
             if self
                 .latched
@@ -350,7 +352,10 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                     .is_none_or(|(candidate, ingress, ..)| key_kept(*candidate, ingress));
                 if let Some(old) = self.latched.get(&flow.out_endpoint).map(|old| *old) {
                     if old != flow.out_dst && peer_key_kept {
-                        superseded.insert(flow.out_endpoint, old);
+                        superseded.insert(
+                            flow.out_endpoint,
+                            SymmetricLatch::superseding(old, barred_at),
+                        );
                     }
                 }
             }
@@ -386,17 +391,17 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                 .iter()
                 .find(|(_, _, _, candidate)| candidate.out_endpoint == *endpoint)
                 .map(|(_, _, _, candidate)| candidate.out_dst);
+            // Carried with the deadline it was set with, so a repeated registration never re-arms
+            // the window (`SymmetricLatch::after_move`).
             let pending = self.flows.get(endpoint).and_then(|previous| {
-                previous
-                    .latch
-                    .as_ref()?
-                    .lock()
-                    .ok()
-                    .and_then(|latch| latch.superseded())
+                let latch = previous.latch.as_ref()?.lock().ok()?;
+                latch
+                    .superseded()
+                    .map(|_| latch.after_move(None, peer_now, barred_at))
             });
-            if let Some(bar) = pending {
-                if peer_now != Some(bar) && key_kept(*endpoint, ingress_leg) {
-                    superseded.insert(*endpoint, bar);
+            if let Some(carried) = pending.filter(|carried| carried.superseded().is_some()) {
+                if key_kept(*endpoint, ingress_leg) {
+                    superseded.insert(*endpoint, carried);
                 }
             }
         }
@@ -451,7 +456,7 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                             Some(carried) => carried.taps.latch.clone(),
                             None => superseded.get(&endpoint).map_or_else(
                                 || learned.get(&endpoint).cloned().unwrap_or_default(),
-                                |old| SymmetricLatch::superseding(*old),
+                                Clone::clone,
                             ),
                         }))
                     }),
@@ -826,7 +831,7 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                     );
                     return;
                 };
-                match latch.admit(packet.source, rtp_media_ssrc(plaintext)) {
+                match latch.admit(packet.source, rtp_media_ssrc(plaintext), packet.arrival) {
                     ReplyLatch::Reject => {
                         refusals.log(Refusal::NewSource, context);
                         self.datapath.note_dropped(packet.endpoint);
@@ -1074,6 +1079,8 @@ mod tests {
     use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
     use siphon_rtp_datapath::FlowAction;
     use siphon_rtp_srtp::sdes::SrtpKeyMaterial;
+
+    use crate::reply_latch::SUPERSEDED_BAR_MICROS;
     use siphon_rtp_srtp::SrtpContext;
     use tokio::net::UdpSocket;
     use tokio::time::timeout;
@@ -2009,6 +2016,80 @@ mod tests {
                 "rekeyed: {rekeyed}"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_that_stays_on_its_superseded_port_latches_once_the_bar_has_run_out() {
+        // The plain peer re-answers from another port on the same address but goes on sending only
+        // from the old one. Inside the bar's window that is a straggler and refused; once the window
+        // has passed it is the peer's own stream, and the old port latches like any source
+        // (docs/security-and-nat.md §4 layer 3, "superseded").
+        let datapath = UdpLoopbackDatapath::new();
+        let plain = datapath.alloc_endpoint().await.expect("alloc plain");
+        let secure = datapath.alloc_endpoint().await.expect("alloc secure");
+        let (_old_port, addr_old) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_new_port, addr_new) = phone(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (_phone_b, addr_b) = phone(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let local = key(0xAA);
+        let remote = key(0xBB);
+        let bridge = SrtpBridge::new(datapath.clone());
+        let register = |plain_peer: SocketAddr| {
+            bridge.register(BridgeCallPlan {
+                near_leg: None,
+                far_leg: Some(SecureLeg::new(&local, &remote)),
+                flows: vec![
+                    BridgeFlowPlan {
+                        endpoint: plain.id,
+                        ingress_leg: None,
+                        egress_leg: Some(BridgeLeg::Far),
+                        accepted_source: SourceFilter::Exact(plain_peer.ip()),
+                        latch: true,
+                        out_endpoint: secure.id,
+                        out_dst: addr_b,
+                    },
+                    BridgeFlowPlan {
+                        endpoint: secure.id,
+                        ingress_leg: Some(BridgeLeg::Far),
+                        egress_leg: None,
+                        accepted_source: SourceFilter::Exact(addr_b.ip()),
+                        latch: true,
+                        out_endpoint: plain.id,
+                        out_dst: plain_peer,
+                    },
+                ],
+            });
+        };
+        let from_plain = |sequence: u16, arrival: u64| RxPacket {
+            endpoint: plain.id,
+            source: addr_old,
+            arrival,
+            data: bytes::Bytes::from(rtp(sequence, 0x01D0_0001)),
+        };
+
+        register(addr_old);
+        bridge.handle(from_plain(1, datapath.now_micros())).await;
+        assert_eq!(bridge.latched_source(plain.id), Some(addr_old));
+
+        let barred_at = datapath.now_micros();
+        register(addr_new);
+        bridge.handle(from_plain(2, barred_at)).await;
+        bridge
+            .handle(from_plain(3, barred_at + SUPERSEDED_BAR_MICROS - 1))
+            .await;
+        assert_eq!(
+            bridge.latched_source(plain.id),
+            None,
+            "inside the window the old port is a straggler"
+        );
+
+        bridge
+            .handle(from_plain(4, barred_at + SUPERSEDED_BAR_MICROS))
+            .await;
+        assert_eq!(
+            bridge.latched_source(plain.id),
+            Some(addr_old),
+            "after it, a peer that stayed on its old port is heard"
+        );
     }
 
     /// The peer's answered key, by value — `SrtpContext::from_key_material` takes a reference and the

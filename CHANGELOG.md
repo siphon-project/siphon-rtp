@@ -18,14 +18,31 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   before its own association opens it. X3, a tee and a recording tap the plaintext between the two
   transforms; a `sendonly` re-offer, an ICE restart and a new certificate on one leg keep the other
   association. A re-answer that would move the call between the bridge and the decoding path is
-  refused (`secure-dtls-both-renegotiation-unsupported`), and split, seat and video are refused as
-  on the decoding path.
+  refused (`secure-dtls-both-renegotiation-unsupported`), and bundled video is declined.
   A leg without ICE latches its reply to the first authenticated source and drops a second stream
   from another transport (another port of the same address included), as the SDES bridge does; a
   party moved by a re-answer cannot re-latch from its old transport while it keeps its association.
+- **Split and seat a call with DTLS on both legs.** 1.5.0 refused both
+  (`secure-dtls-both-split-unsupported`, `secure-dtls-both-seat-unsupported`). `attach_ws_split` now
+  isolates each party with both associations kept, through a `sendonly` re-offer, an ICE restart and
+  a re-offer that keeps both certificates; a re-handshake of either party while split is refused
+  (`ws-split-renegotiation`). `conference_seat` seats either party with its own association intact,
+  and a prompt plays to the party it names alone. A call on the bridge is held in the media actor
+  first: both legs move out whole (keys, rollover counters, replay windows, the latched source) and
+  come back on release, each stream continuing under its SSRC, and neither association restarts.
+  Hold, release and seat read each party's keying (none, SDES or DTLS) instead of assuming one DTLS
+  party per call.
 
 ### Changed
 
+- **The bar on a superseded port now runs out after 2 s.** Since 1.5.0 a peer that a re-answer moved
+  to a new port could not re-latch from the port it left until something else latched: on a plain
+  relayed leg (loopback and XDP), on the SDES bridge and, in this release, on both-DTLS calls and in
+  the media actor. A party that re-offered a new port but went on sending from its old one stayed
+  mute for the rest of the call. Every one of these bars now lifts 2 s after it was set even when
+  nothing has latched, which still covers the old socket's stragglers, and keeps its original
+  deadline when a hold, a release, a seat or a flow rewrite carries it. The XDP flow value grew a
+  deadline field (40 to 48 bytes), so the loader and the eBPF program must come from the same build.
 - **Quieter default log for browser DTLS handshakes.** A DTLS-1.3-capable browser offers TLS 1.3
   extensions (`supported_versions`, `psk_key_exchange_modes`, `key_share`) in its DTLS 1.2
   ClientHello, which a DTLS 1.2 server ignores (RFC 5246 section 7.4.1.4, RFC 8446 section 4.1.2); the
@@ -108,6 +125,11 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   and its key installed a fresh latch that had forgotten the learned stream, so a stranger that sent
   first afterwards was adopted as the reply destination. The learned source and SSRC now carry into
   the new latch, and are dropped when the peer's SRTP key changes.
+- **A held DTLS caller gets its actor back after a failed re-offer.** When a call held for a split
+  was re-offered, the answer moved it onto the decoding DTLS caller twin, and that install failed,
+  the rebuild looked for the retained DTLS leg on the callee's endpoint. It found none there, so the
+  call was left with no media path. The rebuild now reads each party's keying, so it takes the
+  caller's own association and keeps it (RFC 3711 §3.3.1).
 
 ## [1.5.0] — 2026-12-14
 

@@ -997,10 +997,8 @@ impl Conference {
             // this participant's text stream is dropped and not counted as activity, and an accepted
             // stream aims the text reply address at the latched source.
             if text.latch {
-                match text
-                    .reverse_latch
-                    .admit(packet.source, rtp_media_ssrc(plaintext))
-                {
+                let (source, ssrc) = (packet.source, rtp_media_ssrc(plaintext));
+                match text.reverse_latch.admit(source, ssrc, packet.arrival) {
                     ReplyLatch::Reject => {
                         text.refusals.log(Refusal::NewSource, context);
                         return Ingress::Refused;
@@ -6259,6 +6257,7 @@ mod tests {
                 secure: None,
                 accepted_source: SourceFilter::Exact(moved.ip()),
                 egress_dst: moved,
+                latch: SymmetricLatch::default(),
             },
         ));
         assert!(!conference.activate_participant(
@@ -6267,6 +6266,7 @@ mod tests {
                 secure: None,
                 accepted_source: SourceFilter::Any,
                 egress_dst: moved,
+                latch: SymmetricLatch::default(),
             },
         ));
         assert!(
@@ -6455,6 +6455,7 @@ mod tests {
                 secure: None,
                 accepted_source: SourceFilter::Exact("192.0.2.2".parse().expect("ip")),
                 egress_dst: addr("192.0.2.2:4000"),
+                latch: SymmetricLatch::default(),
             },
         ));
         assert!(registry.owns(EndpointId(2)), "activation routes the seat");

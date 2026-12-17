@@ -1134,47 +1134,23 @@ fn a_v6_caller_reaches_a_v4_callee_on_the_media_twin() {
     on_big_stack(cross_family("dtls-both-v6-v4", V6_TO_V4, Twin::Media));
 }
 
-async fn split_and_seat_refused(twin: Twin) {
-    let rig = rig(Shape::new("dtls-both-refusals", twin)).await;
-    let seat = rig
-        .engine
-        .handle(
-            CLIENT,
-            Command::ConferenceSeat {
-                call_id: rig.call_id().into(),
-                from_tag: "a".into(),
-                conference_id: "room".into(),
-                role: siphon_rtp_proto::ConferenceRole::Talker,
-                dtmf: siphon_rtp_proto::ConferenceDtmf::Events,
-            },
-        )
-        .await;
-    match seat {
-        CmdResult::Error { reason } => assert!(
-            reason.contains("secure-dtls-both-seat-unsupported"),
-            "{reason}"
-        ),
-        other => panic!("expected a refusal by name, got {other:?}"),
-    }
-    let refused = rig
-        .engine
-        .ws_split_refusal(rig.call_id())
-        .expect_err("a split is refused");
-    assert!(
-        refused.contains("secure-dtls-both-split-unsupported"),
-        "{refused}"
-    );
-    assert_eq!(rig.kind(), rig.expected(), "the call is untouched");
+async fn admits_a_split(twin: Twin) {
+    // Splitting and seating are carried on both kinds, each party keeping its own association
+    // (tests/dtls_both_hold.rs drives them end to end); the bridge moves its call into the actor
+    // first.
+    let rig = rig(Shape::new("dtls-both-split-admitted", twin)).await;
+    assert_eq!(rig.engine.ws_split_refusal(rig.call_id()), Ok(()));
+    assert_eq!(rig.kind(), rig.expected(), "asking changes nothing");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn split_and_seat_of_a_call_with_dtls_on_both_legs_are_refused_by_name() {
-    split_and_seat_refused(Twin::Bridge).await;
+async fn the_bridge_admits_a_split() {
+    admits_a_split(Twin::Bridge).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn split_and_seat_of_the_media_twin_are_refused_by_name() {
-    split_and_seat_refused(Twin::Media).await;
+async fn the_media_twin_admits_a_split() {
+    admits_a_split(Twin::Media).await;
 }
 
 async fn delete_drains(twin: Twin) {

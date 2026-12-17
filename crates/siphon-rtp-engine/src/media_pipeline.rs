@@ -2280,7 +2280,7 @@ impl Direction {
         // after the decrypt, so only an authenticated packet reaches it, and before the tee, the tap,
         // the relay and the decode below, so a packet it rejects is dropped outright rather than
         // merely kept from moving the reply, exactly as the datapath's `Forward` path drops it.
-        let admitted = self.admit_to_reply_latch(latch, source, data);
+        let admitted = self.admit_to_reply_latch(latch, source, data, arrival_micros);
         if admitted == ReplyLatch::Reject {
             return Ok(admitted);
         }
@@ -2767,11 +2767,18 @@ impl Direction {
     /// Offer one authenticated datagram to this direction's reply latch when the call latches
     /// (docs/security-and-nat.md §4 layer 3); a call that does not latch accepts it and aims nothing.
     /// A rejection is logged by [`MediaCall::process`], which both callers return through.
-    fn admit_to_reply_latch(&mut self, latch: bool, source: SocketAddr, data: &[u8]) -> ReplyLatch {
+    fn admit_to_reply_latch(
+        &mut self,
+        latch: bool,
+        source: SocketAddr,
+        data: &[u8],
+        arrival_micros: u64,
+    ) -> ReplyLatch {
         if !latch {
             return ReplyLatch::Accept(None);
         }
-        self.source_latch.admit(source, rtp_media_ssrc(data))
+        self.source_latch
+            .admit(source, rtp_media_ssrc(data), arrival_micros)
     }
 
     /// Echo this direction's ingress audio straight back to the party that sent it (the classic echo
@@ -2790,6 +2797,7 @@ impl Direction {
         data: &[u8],
         source: SocketAddr,
         latch: bool,
+        arrival_micros: u64,
         leg_meta: LegMeta<'_>,
         out: &mut Vec<Outbound>,
         events: &mut Vec<Event>,
@@ -2797,7 +2805,7 @@ impl Direction {
         if data.len() < 2 {
             return ReplyLatch::Accept(None);
         }
-        let admitted = self.admit_to_reply_latch(latch, source, data);
+        let admitted = self.admit_to_reply_latch(latch, source, data, arrival_micros);
         if admitted == ReplyLatch::Reject {
             return admitted;
         }
@@ -3381,6 +3389,7 @@ impl MediaCall {
                         &packet.data,
                         packet.source,
                         self.latch,
+                        packet.arrival,
                         meta,
                         out,
                         events,
@@ -3463,6 +3472,7 @@ impl MediaCall {
                         &packet.data,
                         packet.source,
                         self.latch,
+                        packet.arrival,
                         meta,
                         out,
                         events,
@@ -4733,6 +4743,12 @@ impl MediaRegistry {
 /// valid RTP payload type at that offset), so the muxed RTP/RTCP flow can tell them apart.
 pub(crate) fn is_rtcp_datagram(data: &[u8]) -> bool {
     data.len() >= 2 && (64..=95).contains(&(data[1] & 0x7f))
+}
+
+/// A µ-law ↔ A-law transcoding call, for the engine's own unit tests of how a call is built.
+#[cfg(test)]
+pub(crate) fn test_call() -> MediaCall {
+    tests::ulaw_alaw_call()
 }
 
 #[cfg(test)]

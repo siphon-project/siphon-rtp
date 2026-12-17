@@ -262,6 +262,8 @@ pub(super) struct Reoffer {
     pub(super) answer: String,
     /// B's address.
     pub(super) far_addr: SocketAddr,
+    /// The profile B answers the re-offer with: what keeps a call on the kind it was answered as.
+    pub(super) answer_profile: ProfileFlags,
 }
 
 impl Rig {
@@ -626,6 +628,7 @@ pub(super) async fn srtp_rig_with(flags: &[&str]) -> Rig {
             },
             answer: savp_answer_sdp(addr_b, &key_b),
             far_addr: addr_b,
+            answer_profile: ProfileFlags::default(),
         }),
     }
 }
@@ -778,6 +781,7 @@ pub(super) async fn dtls_rig() -> Rig {
             },
             answer: dtls_answer_sdp(addr_b, 0, "PCMU", &peer_cert, sdp::Setup::Active),
             far_addr: addr_b,
+            answer_profile: ProfileFlags::default(),
         }),
     }
 }
@@ -959,7 +963,7 @@ impl Rig {
             &self.engine,
             self.call_id,
             reoffer.answer.clone(),
-            ProfileFlags::default(),
+            reoffer.answer_profile.clone(),
         )
         .await;
     }

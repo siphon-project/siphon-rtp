@@ -188,6 +188,7 @@ async fn dtls_offerer_transcrypt(call_id: &'static str, shape: Shape) -> Built {
             &desk_key,
         ),
         far_addr: addr_b,
+        answer_profile: ProfileFlags::default(),
     };
     Built {
         rig: Rig {
@@ -280,6 +281,7 @@ async fn dtls_transcrypt(call_id: &'static str, shape: Shape) -> Built {
         profile: savpf_profile(),
         answer: browser_answer(addr_b, &callee.fingerprint()),
         far_addr: addr_b,
+        answer_profile: ProfileFlags::default(),
     };
     Built {
         rig: Rig {

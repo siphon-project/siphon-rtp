@@ -1,6 +1,8 @@
 //! Holding a crypto-bridged call in the decoding media actor.
 //!
-//! A call on a crypto bridge (`Srtp`, `SrtpOfferer`, `SrtpTranscrypt`, `Dtls`, `DtlsOfferer`) relays
+//! A call on a crypto bridge (`Srtp`, `SrtpOfferer`, `SrtpTranscrypt`, `Dtls`, `DtlsOfferer`, the
+//! transcrypt kinds, and `DtlsBoth`, whose two associations are held together in
+//! [`dtls_both_hold`](super::dtls_both_hold)) relays
 //! SRTP without decoding it, so nothing that needs the audio can attach to it. Holding it moves the
 //! two legs' media into a [`MediaCall`] **without a re-INVITE and without rebuilding any crypto
 //! state**: the actor takes the very `SecureLeg`s the bridge held (master keys, rollover counters,
@@ -24,7 +26,7 @@ use siphon_rtp_datapath::{Datapath, EndpointId, SourceFilter};
 use siphon_rtp_srtp::leg::SecureLeg;
 
 use crate::dtls_bridge::hold::{DtlsGiveBack, DtlsHeld};
-use crate::dtls_bridge::{KeyedParty, PipelineTarget, PlainRtcp};
+use crate::dtls_bridge::{PipelineTarget, PlainRtcp};
 use crate::media_pipeline::{
     EchoProfile, HeldEgress, HeldResume, HeldTaps, MediaCall, MediaControl, RtcpRelay, SecureLegs,
     SecureSide,
@@ -35,7 +37,9 @@ use crate::srtp_bridge::BridgeFlowPlan;
 use super::super::negotiate::{
     build_transcode_pair, secure_rtcp_relays, RtcpKeying, TranscodePair,
 };
-use super::super::{Engine, Leg, PipelineKind, PromotionReason};
+use super::super::{Engine, Leg, Party, PipelineKind, PromotionReason};
+use super::held_parties::{held_resume, HeldSide};
+use super::party_keying::PartyKeying;
 use super::secure_release::HeldCarry;
 use crate::engine::ClientId;
 
@@ -47,12 +51,6 @@ pub(in crate::engine) const ANSWER_LOCAL: &str = "ws-split-answer-local";
 pub(in crate::engine) const ALREADY_BRIDGED: &str = "ws-split-already-bridged";
 /// The refusal token for a call with no far party answered yet.
 pub(in crate::engine) const NOT_ANSWERED: &str = "ws-split-not-answered";
-/// The refusal token for a call with DTLS-SRTP on both legs (`PipelineKind::DtlsBothMedia`, or its
-/// crypto bridge `PipelineKind::DtlsBoth`). Its actor waits for two keys from two associations, its
-/// bridge cannot hand either association's key to an actor while the other relays toward it, and
-/// isolating its parties, holding it and re-keying it under a split are not wired for two
-/// associations yet.
-pub(in crate::engine) const DTLS_BOTH: &str = "secure-dtls-both-split-unsupported";
 
 /// What a call remembers while a crypto bridge is held in the decoding actor.
 #[derive(Clone)]
@@ -97,14 +95,18 @@ impl PipelineKind {
             Self::DtlsOfferer => Self::DtlsOffererMedia,
             Self::DtlsOffererTranscrypt => Self::DtlsOffererTranscryptMedia,
             Self::DtlsTranscrypt => Self::DtlsTranscryptMedia,
+            Self::DtlsBoth => Self::DtlsBothMedia,
             _ => return None,
         })
     }
 
-    /// Whether a DTLS bridge's DTLS-keyed party is the caller (A) rather than the callee (B). The
-    /// transcrypt kinds are the same two shapes with the plain party keyed by SDES.
-    pub(super) fn dtls_party_is_near(self) -> bool {
-        matches!(self, Self::DtlsOfferer | Self::DtlsOffererTranscrypt)
+    /// The one DTLS party of a one-association DTLS bridge (B on a `Dtls` call, A on a `DtlsOfferer`
+    /// one; the transcrypt kinds are the same two shapes with the other party keyed by SDES), read off
+    /// [`PipelineKind::party_keying`]. Refused by name for a kind that has none, or two.
+    pub(super) fn sole_dtls_party(self) -> Result<Party, String> {
+        self.party_keying()
+            .and_then(PartyKeying::sole_dtls_party)
+            .ok_or_else(|| format!("a {self:?} call has no single DTLS party to hold or release"))
     }
 }
 
@@ -155,15 +157,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     ))
                 } else if call.is_single_leg() || call.far_codec.is_none() {
                     Some((NOT_ANSWERED, "the call has no answered far party"))
-                } else if matches!(
-                    call.pipeline,
-                    PipelineKind::DtlsBothMedia | PipelineKind::DtlsBoth
-                ) {
-                    Some((
-                        DTLS_BOTH,
-                        "the call runs a DTLS-SRTP association on each leg, and a split is not \
-                         carried across two associations",
-                    ))
                 } else {
                     None
                 }
@@ -250,11 +243,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             | PipelineKind::DtlsOfferer
             | PipelineKind::DtlsOffererTranscrypt
             | PipelineKind::DtlsTranscrypt => self.hold_dtls_bridge(call_id, inputs).await,
+            PipelineKind::DtlsBoth => self.hold_dtls_both(call_id, inputs).await,
             other => Err(format!("a {other:?} call is not on a crypto bridge")),
         }
     }
 
-    fn record_hold(&self, call_id: &str, hold: SecureHold) {
+    pub(super) fn record_hold(&self, call_id: &str, hold: SecureHold) {
         if let Some(mut call) = self.calls.get_mut(call_id) {
             if let Some(twin) = hold.original.held_twin() {
                 call.pipeline = twin;
@@ -465,7 +459,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let (near, far) = (inputs.near, inputs.far);
         let kind = inputs.pipeline;
         // The DTLS party is B on a `Dtls` call and A on a `DtlsOfferer` one.
-        let secure_is_near = kind.dtls_party_is_near();
+        let dtls_party = kind.sole_dtls_party()?;
+        let secure_is_near = dtls_party == Party::Near;
         let (secure, plain) = if secure_is_near {
             (near, far)
         } else {
@@ -525,11 +520,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.media
             .register(call, self.datapath.clone(), self.event_sink(inputs.owner));
 
-        let party = if secure_is_near {
-            KeyedParty::Caller
-        } else {
-            KeyedParty::Callee
-        };
+        let party = dtls_party.keyed_party();
         let held = match dtls.hold(
             secure.rtp.id,
             plain.rtp.id,
@@ -553,40 +544,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             plain_taps,
             plain_leg,
         } = held;
-        let (toward_a, toward_b, taps_a, taps_b) = if secure_is_near {
-            (toward_secure, toward_plain, secure_taps, plain_taps)
+        let secure_side = HeldSide {
+            last_toward: toward_secure,
+            taps: secure_taps,
+            rtcp: None,
+        };
+        // RTCP toward the plain peer goes to the port it keeps RTCP on.
+        let plain_side = HeldSide {
+            last_toward: toward_plain,
+            taps: plain_taps,
+            rtcp: view.plain_rtcp.map(|rtcp| (rtcp.endpoint, rtcp.dst)),
+        };
+        let resume = if secure_is_near {
+            held_resume(&directions, secure_side, plain_side)
         } else {
-            (toward_plain, toward_secure, plain_taps, secure_taps)
+            held_resume(&directions, plain_side, secure_side)
         };
-        let rtcp_out = view.plain_rtcp.map(|rtcp| (rtcp.endpoint, rtcp.dst));
-        let resume = HeldResume {
-            toward_a: HeldEgress {
-                last: toward_a,
-                destination: Some(directions.near_dst),
-                // RTCP toward the plain peer goes to the port it keeps RTCP on.
-                rtcp: if secure_is_near { None } else { rtcp_out },
-                ..HeldEgress::default()
-            },
-            toward_b: HeldEgress {
-                last: toward_b,
-                destination: Some(directions.far_dst),
-                rtcp: if secure_is_near { rtcp_out } else { None },
-                ..HeldEgress::default()
-            },
-            taps_a,
-            taps_b,
-            // The key follows, and lifts the gate itself.
-            ungate: false,
-        };
-        let attach = if secure_is_near {
-            MediaControl::AttachCallerSecureLeg { leg: leg.clone() }
-        } else {
-            MediaControl::AttachSecureLeg { leg: leg.clone() }
-        };
-        let delivered = self
-            .media
-            .control(call_id, MediaControl::ResumeHeld(Box::new(resume)))
-            && self.media.control(call_id, attach);
+        // The key follows the resume, and lifts the gate itself.
+        let delivered = self.deliver_held_dtls(call_id, resume, &[(dtls_party, leg.clone())]);
         if !delivered {
             // Hand the leg back to the bridge it came from; nothing was sent, so no stream moved.
             self.media.stop(call_id).await;

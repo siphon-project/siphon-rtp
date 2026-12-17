@@ -245,7 +245,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         // docs/security-and-nat.md §4 layer 3).
         if let Some(latch) = &latch {
             let ssrc = rtp_media_ssrc(out.as_slice());
-            if self.admit_to_latch(packet.endpoint, latch, packet.source, ssrc)
+            if self.admit_to_latch(packet.endpoint, latch, packet.source, ssrc, packet.arrival)
                 == Admission::Refused
             {
                 refusals.log(Refusal::NewSource, context);

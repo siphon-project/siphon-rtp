@@ -349,11 +349,38 @@ Latch state machine, per direction:
   The SRTP bridge tells a key change by `SecureLeg::inbound_key_identity`, recorded per flow. A
   registration that neither moves the peer nor changes its key also carries the stream the previous
   latch learned (source and SSRC) into the fresh one, so a repeated answer does not leave an empty
-  latch that adopts whoever sends first; a new key drops it. The
-  XDP backend stores the bar in the flow's own latch fields, as a third `latch_valid` state
-  (`latch_state::SUPERSEDED`): the loader writes it when a rule toward the endpoint moves its
-  signalled destination and carries it across the endpoint's own rewrite, and the classifier refuses
-  that transport and learns any other (`stored_latch_decision`, shared with the host tests).
+  latch that adopts whoever sends first; a new key drops it.
+  Every bar is also time-bounded, with one window, `SUPERSEDED_BAR_MICROS` (2 s, in
+  `siphon-rtp-datapath`): it lifts once that has passed since it was set, even when nothing has
+  latched, and the old transport then latches like any source. The bar exists for stragglers, and
+  those are short-lived (an in-flight burst, a jitter buffer draining), while a party that re-offers
+  a new port and goes on sending from its old one is still the party: barred for good it would be
+  mute for the rest of the call, and so would a party whose signalled destination changed under a
+  latched source that stays where it was. Each path reads the clock its packets are stamped on, so
+  the deadline and the arrival are always in one unit:
+  - `SymmetricLatch` (the bridges and every userspace pipeline) compares against the datapath's
+    microsecond clock as each `RxPacket::arrival` carries it, so the check reads no clock of its own.
+    A bar keeps the deadline it was set with wherever it is carried, by a repeated registration, a
+    hold, a release (`IngressLatch::resume` takes a carried bar over unless the bridge's own latch
+    is stricter, `SymmetricLatch::stricter`), a seat, a `conference_leave` and a later seat, or a
+    further move (`SymmetricLatch::after_move`), so moving a call between pipelines never extends
+    the window.
+  - The loopback backend's `Forward` path keeps the deadline beside the barred transport
+    (`Inner::superseded`) on the same microsecond clock, read only when a datagram comes from that
+    transport into an empty latch.
+  - The XDP backend stores the bar in the flow's own latch fields, as a third `latch_valid` state
+    (`latch_state::SUPERSEDED`), with its deadline in `FlowAction::superseded_until_ns`
+    (`CLOCK_MONOTONIC` nanoseconds: the loader's `clock_gettime` and the classifier's
+    `bpf_ktime_get_ns` read the same clock, except that inside a time namespace, such as a
+    container, the loader's carries the namespace's offset and the kernel's does not
+    (time_namespaces(7)). The loader reads that offset once from `/proc/self/timens_offsets`
+    (none when the file or its `monotonic` line is missing) and takes it off every deadline it
+    writes; a file it cannot parse is logged and arms no deadline, so the bar then lifts only on a
+    latch rather than at a guessed time). The loader writes it when a rule toward the endpoint
+    moves its signalled destination and carries it, deadline included, across the endpoint's own
+    rewrite; the classifier reads the clock only for a superseded flow, refuses that transport while
+    the clock is before the deadline (a plain comparison, no arithmetic in the kernel), and learns
+    any other (`stored_latch_decision`, shared with the host tests).
 - **Effect on A1:** even inside the learning window, a hijack must reproduce the victim's live SSRC,
   which the blind attacker does not know.
 
@@ -927,9 +954,15 @@ is wrong, and encryption defeats A2 eavesdrop.
 > retired before the new actor is built, so a handshake of it still running can never key that actor), and the other association's gate is left as it was. Each leg's
 > ICE candidates are gathered in that leg's own address family, so a v4 caller toward a v6 callee
 > (and the reverse) is carried, and a `sendonly` re-offer or an ICE restart keeps both associations.
-> Refused by name rather than half-carried: a **split** (the Layer 5d-ii userspace hold behind it,
-> `secure-dtls-both-split-unsupported`), a **conference seat** (`secure-dtls-both-seat-unsupported`),
-> **bundled video** (declined, audio only), and a DTLS far leg on a data-only association
+> A **split** (Layer 5d-iii) rides the actor: `DtlsBothMedia` is one already, and `DtlsBoth` is held
+> in one first, both legs moved out of the bridge whole (Layer 5d-ii). Each party stays isolated with
+> both associations kept, and a re-handshake of either party under it is refused
+> (`ws-split-renegotiation`, each party judged against its own association, RFC 8842 §3.1). A
+> **conference seat** takes the seated party's leg into the room with its own association, the very
+> `SecureLeg` the actor held (RFC 3711 §3.3.1), and the released party's association leaves with its
+> leg; a `DtlsBoth` call is moved into the actor first, as for a split.
+> Refused by name rather than half-carried: **bundled video** (declined, audio only), and a DTLS far
+> leg on a data-only association
 > (`secure-offerer-unsupported`); `checkpoint` refuses it like every DTLS kind. This replaces the old
 > default, which relayed a DTLS offerer's packets toward a DTLS callee untouched: that never carried
 > media, because the datapath drops DTLS on a relayed flow (RFC 7983 demux). The resolver maps a
@@ -1329,15 +1362,57 @@ is the same shape SDES secure-transcode (`SrtpMedia`) already had; DTLS now join
 
 > **Status (landed — `PromotionReason::WsSplit`, no control verb yet):** a call on a crypto bridge
 > (`Srtp`, `SrtpOfferer`, `SrtpTranscrypt`, `Dtls`, `DtlsOfferer`, `DtlsOffererTranscrypt`,
-> `DtlsTranscrypt`; not `DtlsBoth` or `DtlsBothMedia`, whose split is refused by name) can be moved at runtime into the
+> `DtlsTranscrypt`, `DtlsBoth`; `DtlsBothMedia` is split where it is) can be moved at runtime into the
 > decoding `MediaCall` actor and moved back, **with no re-INVITE and no rebuilt crypto state**. It is
 > the foundation a split bridge (both legs to one stereo stream) stands on; this change adds no wire
 > verb, only the engine's `hold_in_userspace(WsSplit, Processing)` and `release_userspace_hold`.
-> Code: `engine/promote/secure_hold.rs`, `srtp_bridge/hold.rs`, `dtls_bridge/hold.rs`,
-> `media_pipeline/secure_hold.rs`, `egress_track.rs`.
+> Code: `engine/promote/secure_hold.rs`, `engine/promote/dtls_both_hold.rs`, `srtp_bridge/hold.rs`,
+> `dtls_bridge/hold.rs`, `dtls_bridge/both_hold.rs`, `media_pipeline/secure_hold.rs`,
+> `egress_track.rs`.
 
 A bridge relays ciphertext it never decodes, so nothing that needs the audio can attach to such a call.
 Holding moves the two legs' media into an actor that decodes it. What changes owner, and what must not:
+
+- **Keying is read per party.** The hold, the release, the rebuild after a failed re-offer and a
+  conference seat read how each party is keyed (none, SDES, or a DTLS association on its own leg)
+  from one table (`engine/promote/party_keying.rs`), never from "is the DTLS party A?". Each DTLS
+  party's leg is handed to the actor for that party alone (`KeyedParty::Caller` for A,
+  `KeyedParty::Callee` for B; `engine/promote/held_parties.rs`), a rebuilt actor takes back every
+  party's retained leg rather than a new one, and a re-handshake is judged per party against that
+  party's own association and the certificate its own peer presents (RFC 8842 §3.1). A call keyed by
+  DTLS on both legs (`DtlsBothMedia`) is the actor from the start: a split and a seat take it as it
+  is, and both associations stay on their own endpoints.
+- **Two associations, held together** (`DtlsBoth`, `held_twin` = `DtlsBothMedia`). The hold checks
+  that both legs relay toward each other and both handshakes have keyed, registers the gated actor,
+  then seals both relaying flows (their positions are final) and moves each association's
+  `SecureLeg` out of its slot into the actor for its own party; both flows become pipeline flows and
+  both legs are retained for a renegotiation. Neither association restarts (RFC 8842 §5.5). Release
+  stops the actor and turns both pipeline flows back into relaying ones around the same two legs,
+  each opening what its own peer sends and sealing it under the other's association, each stream
+  continuing from the actor's last packet toward that party under a guarded track (RFC 3711 §3.3.1,
+  RFC 3550 §7.1). The reply latch of each leg not managed by ICE (`dtls_bridge/latch.rs`) travels
+  with its leg: the hold hands the actor what the bridge's latch learned (`IngressLatch::carry`), so
+  a second stream that authenticates and sends first while held is refused as the bridge would
+  refuse it, and the release gives the bridge's latch what the actor learned
+  (`IngressLatch::resume`), a stream it latched or a rebind it followed (RFC 3550 §8), with its
+  source adopted and the reply on it at once, so a repeated answer before the next datagram keeps
+  them. A renegotiation answered while held re-decides the held leg's bridge latch as a relaying
+  leg's would be (`DtlsBridge::relatch`): a leg that drops ICE gets one, and a leg that moved starts
+  barred against the transport it left; a leg whose association the renegotiation replaced is
+  registered with a fresh one (`register_for_pipeline`). So no leg without ICE comes back from a
+  hold unlatched. A party a
+  re-offer moves while held keeps its keys, so the rebuilt actor's latch starts barred against the
+  transport it left (`SymmetricLatch::after_move`: the one it had latched, else the address it had
+  signalled), for the bar's window from the move (layer 3, "superseded"), a bar carried in from the
+  bridge keeping the deadline the bridge set; and a seat takes the party's latch with its leg (`SeatActivation::latch`), kept across
+  a `conference_leave` for a later seat of the same leg (`CallSeat::latch`). The actor opens on the second party's key, never the first: each
+  direction faces both parties, and each key arrives on its own control after the resume
+  (`MediaCall::gated_for_held_keys`, RFC 5764 §4.2). Only live
+  taps change hands either way: a recording or tee stopped while held is not handed back
+  (`PlainTaps::live`). A re-offer answered while held rebuilds the media twin from the carry with both
+  retained legs; a hold is not a renegotiation, so it never trips
+  `secure-dtls-both-renegotiation-unsupported`, and a re-offer after the release is answered on the
+  bridge again.
 
 | What | On hold | On release |
 |---|---|---|
@@ -1472,7 +1547,9 @@ plain peer's separate RTCP port on a DTLS leg is carried while held: its RTCP go
 ### Layer 5d-iii — The split bridge: two parties and a bot, nothing between them
 
 `attach_ws_split` holds a call in the decoding actor (5d-ii) and plays each party a bot instead of
-the other party. What it adds to the media path is an *isolation*, and the rule is that it fails
+the other party. A call already on the actor (a transcode, `DtlsMedia`, or `DtlsBothMedia` with an
+association on each leg) is split where it is; each DTLS association stays on its own leg and keeps
+keying its own party. What it adds to the media path is an *isolation*, and the rule is that it fails
 closed:
 
 - **Isolation is a property of the direction, set before the direction is fed.** An isolated

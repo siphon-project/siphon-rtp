@@ -66,7 +66,7 @@ use siphon_rtp_ebpf_common::{
     rewrite::{
         ice_media_allowed, ipv4_checksum_after_addr_rewrite, ipv4_checksum_after_tos_rewrite,
         is_rtp_or_rtcp, is_stun, rtp_media_ssrc, stored_latch_decision, udp_checksum_after_rewrite,
-        LatchVerdict, Latched,
+        LatchVerdict, Latched, SupersededBar,
     },
     source, FlowAction, FlowKey, FlowStats, RtcpTapRecord, RTCP_TAP_MAX_PAYLOAD,
 };
@@ -623,7 +623,25 @@ fn forward_in_kernel(
             port: rule.latched_port,
             ssrc: rule.latched_ssrc,
         };
-        match stored_latch_decision(rule.latch_valid, stored, src_ip_host, src_port_host, ssrc) {
+        // A bar stands for a window after the move (`superseded_until_ns`, CLOCK_MONOTONIC ns, the
+        // clock bpf_ktime_get_ns reads), after which a peer that stayed on its old port is heard.
+        // The clock is read only for a superseded flow; no arithmetic, a plain comparison.
+        let bar = SupersededBar {
+            until_ns: rule.superseded_until_ns,
+            now_ns: if rule.latch_valid == latch_state::SUPERSEDED {
+                unsafe { bpf_ktime_get_ns() }
+            } else {
+                0
+            },
+        };
+        match stored_latch_decision(
+            rule.latch_valid,
+            stored,
+            bar,
+            src_ip_host,
+            src_port_host,
+            ssrc,
+        ) {
             LatchVerdict::Drop => {
                 // A hijack spray (new source, wrong/absent SSRC) — drop, keep the existing latch.
                 account(stats_entry, |s| s.packets_dropped += 1);

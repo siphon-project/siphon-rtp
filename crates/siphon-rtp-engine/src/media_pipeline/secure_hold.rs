@@ -157,6 +157,24 @@ impl MediaCall {
         self
     }
 
+    /// Register this call inert for a hold that DTLS keys open: [`Self::gated_for_hold`], and each
+    /// named party's leg still to come, so the call opens on the last key and not on the first. Each
+    /// direction faces both parties (RFC 3711: decrypted under one leg, encrypted under the other),
+    /// and a party's key is delivered by its own control after the resume (RFC 5764 §4.2).
+    #[must_use]
+    pub fn gated_for_held_keys(mut self, caller: bool, callee: bool) -> Self {
+        self = self.gated_for_hold();
+        self.awaited_keys.caller = caller;
+        self.awaited_keys.callee = callee;
+        self
+    }
+
+    /// Whether each direction, A→B then B→A, still drops what reaches it.
+    #[cfg(test)]
+    pub(crate) fn gated(&self) -> (bool, bool) {
+        (self.a_to_b.secure_pending, self.b_to_a.secure_pending)
+    }
+
     /// Take over what the bridge held: continue each egress stream, adopt each party's taps, and,
     /// unless a DTLS key is still to come, start taking media.
     pub fn resume_held(&mut self, resume: HeldResume) {

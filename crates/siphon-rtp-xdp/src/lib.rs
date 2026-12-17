@@ -759,6 +759,15 @@ fn monotonic_ns() -> u64 {
         .saturating_add(timespec.tv_nsec as u64)
 }
 
+/// The `FlowAction::superseded_until_ns` a superseded-port bar set right now carries: the kernel
+/// clock's reading now plus `SUPERSEDED_BAR_MICROS`, with this process's time-namespace offset taken
+/// off ([`supersede`]). The one computation `install_flow` runs when a move bars a latch, exposed so
+/// the privileged veth smoke arms its bar exactly as production does.
+#[must_use]
+pub fn superseded_bar_deadline_ns() -> u64 {
+    supersede::Supersede::default().bar_deadline(monotonic_ns())
+}
+
 /// Map an in-kernel `bpf_ktime_get_ns()` stamp (`CLOCK_MONOTONIC` ns since boot) into the datapath's
 /// logical tick domain, relative to the backend's monotonic origin captured at construction. Both the
 /// kernel helper and `start_ktime_ns` read `CLOCK_MONOTONIC` (the same clock `Instant` uses on Linux),
@@ -849,6 +858,7 @@ fn to_kernel_action(
         redirect_queue,
         rtcp_to_userspace: 0,
         reserved: [0; 3],
+        superseded_until_ns: 0,
     };
     match action {
         DpFlowAction::Drop => kernel,
@@ -1864,6 +1874,7 @@ mod tests {
             redirect_queue: 0,
             rtcp_to_userspace: 0,
             reserved: [0; 3],
+            superseded_until_ns: 0,
         }
     }
 
@@ -2634,6 +2645,16 @@ mod tests {
         assert_eq!(action.ice, 1);
         assert_eq!(action.latch_valid, 0);
         assert_eq!(action.latched_ipv4, 0);
+    }
+
+    #[test]
+    fn the_exposed_bar_deadline_lies_a_window_ahead_of_the_kernel_clock() {
+        // Either no namespace offset could be read (no deadline armed, `u64::MAX`) or the deadline is
+        // the kernel's now plus the window; the kernel's now is within a second of ours less the offset,
+        // which is zero outside a time namespace, so the window is a lower bound on the deadline.
+        let window_ns = siphon_rtp_datapath::SUPERSEDED_BAR_MICROS * 1_000;
+        let deadline = superseded_bar_deadline_ns();
+        assert!(deadline == u64::MAX || deadline > window_ns);
     }
 
     #[test]

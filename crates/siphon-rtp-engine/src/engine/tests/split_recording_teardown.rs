@@ -6,6 +6,7 @@
 //! taps where they are now, and nothing that tears a call down may wait on a tap it cannot reach:
 //! `delete` answers, the recording is finalised and reported, and every socket is released.
 
+use super::dtls_both_hold::{dtls_both_rig, Twin};
 use super::secure_hold::*;
 use super::ws_split::{attach_command, bot, detach_command, talk, TO_A_TONE};
 use super::*;
@@ -442,6 +443,13 @@ async fn assert_a_stop_during_a_release_is_not_undone(mut rig: Rig) {
                 .contains(&recording_id),
             "the stopped recording's tap came back on {endpoint:?}"
         );
+        assert!(
+            !rig.engine
+                .dtls_bridge()
+                .plain_tap_tags(endpoint)
+                .contains(&recording_id),
+            "the stopped recording's tap came back on the DTLS bridge on {endpoint:?}"
+        );
     }
     let (_, _, reason) = recording_finished(&events, &recording_id).await;
     assert_eq!(reason, RecordingEndReason::Stopped);
@@ -461,4 +469,38 @@ async fn a_stop_while_an_sdes_hold_is_released_is_not_undone_by_the_release() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_while_a_dtls_hold_is_released_is_not_undone_by_the_release() {
     assert_a_stop_during_a_release_is_not_undone(dtls_offerer_rig().await).await;
+}
+
+// ---- a bridge between two DTLS associations -------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_split_dtls_both_call_ends_its_bridge_recording_and_frees_the_call() {
+    assert_delete_while_split_with_a_bridge_recording(
+        dtls_both_rig("dtls-both-split-record-delete", Twin::Bridge).await,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_a_bridge_recording_on_a_split_dtls_both_call_finalises_it_and_keeps_the_split() {
+    assert_stop_while_split(dtls_both_rig("dtls-both-split-record-stop", Twin::Bridge).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_a_split_dtls_both_call_with_a_bridge_tee_answers() {
+    assert_tee_then_split_then_delete(dtls_both_rig("dtls-both-split-tee", Twin::Bridge).await)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detaching_then_deleting_a_dtls_both_call_ends_its_bridge_recording() {
+    assert_detach_then_delete(dtls_both_rig("dtls-both-split-detach", Twin::Bridge).await).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_while_a_dtls_both_hold_is_released_is_not_undone_by_the_release() {
+    assert_a_stop_during_a_release_is_not_undone(
+        dtls_both_rig("dtls-both-release-stop", Twin::Bridge).await,
+    )
+    .await;
 }

@@ -354,17 +354,41 @@ pub fn latch_decision(
     }
 }
 
+/// A superseded flow's bar against the clock: `until_ns` from
+/// [`FlowAction::superseded_until_ns`](crate::FlowAction), `now_ns` the kernel clock, both
+/// `CLOCK_MONOTONIC` nanoseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SupersededBar {
+    /// When the bar stops standing.
+    pub until_ns: u64,
+    /// The clock now.
+    pub now_ns: u64,
+}
+
+impl SupersededBar {
+    /// Whether the bar still stands: strictly before its deadline, so it never needs arithmetic
+    /// that could overflow, and a deadline of zero never stands.
+    #[inline(always)]
+    #[must_use]
+    pub fn stands(self) -> bool {
+        self.now_ns < self.until_ns
+    }
+}
+
 /// [`latch_decision`] over a flow's stored latch state, `latch_valid` one of
 /// [`latch_state`](crate::latch_state) with `stored` its `latched_*` fields. A
 /// [`SUPERSEDED`](crate::latch_state::SUPERSEDED) flow has nothing latched and refuses exactly the
 /// stored transport: the socket a renegotiation replaced, which on the same address passes the source
 /// gate and would otherwise take the empty latch before the new stream (docs/security-and-nat.md §4
-/// layer 3). The one definition the kernel runs and the host tests exercise.
+/// layer 3). `bar` is the bar's deadline and the kernel clock now, both `CLOCK_MONOTONIC`
+/// nanoseconds; the kernel reads the clock only for a superseded flow. The one definition the kernel
+/// runs and the host tests exercise.
 #[inline(always)]
 #[must_use]
 pub fn stored_latch_decision(
     latch_valid: u8,
     stored: Latched,
+    bar: SupersededBar,
     source_ipv4: u32,
     source_port: u16,
     ssrc: Option<u32>,
@@ -372,7 +396,7 @@ pub fn stored_latch_decision(
     match latch_valid {
         crate::latch_state::LATCHED => latch_decision(Some(stored), source_ipv4, source_port, ssrc),
         crate::latch_state::SUPERSEDED
-            if stored.ipv4 == source_ipv4 && stored.port == source_port =>
+            if stored.ipv4 == source_ipv4 && stored.port == source_port && bar.stands() =>
         {
             LatchVerdict::Drop
         }
@@ -385,6 +409,63 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    /// A bar that still stands: the clock is before its deadline.
+    const STANDING: SupersededBar = SupersededBar {
+        until_ns: 2_000_000_000,
+        now_ns: 0,
+    };
+
+    #[test]
+    fn a_superseded_bar_stands_until_its_deadline_and_then_the_transport_learns() {
+        // docs/security-and-nat.md §4 layer 3: a peer that stays on the port it re-offered away from
+        // is heard once the window has passed.
+        let replaced = Latched {
+            ipv4: 0x7F00_0002,
+            port: 5000,
+            ssrc: 0,
+        };
+        let superseded = crate::latch_state::SUPERSEDED;
+        let until_ns = 5_000_000_000;
+        let at = |now_ns| SupersededBar { until_ns, now_ns };
+        assert_eq!(
+            stored_latch_decision(
+                superseded,
+                replaced,
+                at(until_ns - 1),
+                0x7F00_0002,
+                5000,
+                Some(9)
+            ),
+            LatchVerdict::Drop
+        );
+        assert_eq!(
+            stored_latch_decision(
+                superseded,
+                replaced,
+                at(until_ns),
+                0x7F00_0002,
+                5000,
+                Some(9)
+            ),
+            LatchVerdict::Learn(Latched {
+                ipv4: 0x7F00_0002,
+                port: 5000,
+                ssrc: 9,
+            })
+        );
+        assert!(at(until_ns - 1).stands());
+        assert!(!at(until_ns).stands());
+        assert!(!at(u64::MAX).stands());
+        assert!(
+            !SupersededBar {
+                until_ns: 0,
+                now_ns: 0
+            }
+            .stands(),
+            "a flow that never had a deadline written has no bar"
+        );
+    }
+
     #[test]
     fn a_superseded_flow_refuses_the_replaced_transport_and_learns_any_other() {
         let replaced = Latched {
@@ -394,15 +475,29 @@ mod tests {
         };
         let superseded = crate::latch_state::SUPERSEDED;
         assert_eq!(
-            stored_latch_decision(superseded, replaced, 0x7F00_0002, 5000, Some(0x0001_0001)),
+            stored_latch_decision(
+                superseded,
+                replaced,
+                STANDING,
+                0x7F00_0002,
+                5000,
+                Some(0x0001_0001)
+            ),
             LatchVerdict::Drop
         );
         assert_eq!(
-            stored_latch_decision(superseded, replaced, 0x7F00_0002, 5000, None),
+            stored_latch_decision(superseded, replaced, STANDING, 0x7F00_0002, 5000, None),
             LatchVerdict::Drop
         );
         assert_eq!(
-            stored_latch_decision(superseded, replaced, 0x7F00_0002, 5004, Some(0x0002_0002)),
+            stored_latch_decision(
+                superseded,
+                replaced,
+                STANDING,
+                0x7F00_0002,
+                5004,
+                Some(0x0002_0002)
+            ),
             LatchVerdict::Learn(Latched {
                 ipv4: 0x7F00_0002,
                 port: 5004,
@@ -414,6 +509,7 @@ mod tests {
             stored_latch_decision(
                 crate::latch_state::NONE,
                 replaced,
+                STANDING,
                 0x7F00_0002,
                 5000,
                 Some(7)
@@ -428,6 +524,7 @@ mod tests {
             stored_latch_decision(
                 crate::latch_state::LATCHED,
                 replaced,
+                STANDING,
                 0x7F00_0002,
                 5004,
                 Some(0x0002_0002)

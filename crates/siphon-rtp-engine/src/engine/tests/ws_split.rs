@@ -826,7 +826,7 @@ async fn a_bot_that_cannot_be_dialled_leaves_the_call_exactly_as_it_was() {
 
 /// The call is re-offered and answered while split: both parties still hear only the bot, nothing of
 /// the other party gets through in between, the keys carry on, and the detach restores the bridge.
-async fn assert_reoffer_while_split(mut rig: Rig) {
+pub(super) async fn assert_reoffer_while_split(mut rig: Rig) {
     let events = rig.engine.register_client(CLIENT);
     rig.warm_up().await;
     let mut frame = 0usize;
@@ -923,6 +923,7 @@ async fn a_reoffer_while_a_plain_call_is_split_keeps_the_split() {
         profile: ProfileFlags::default(),
         answer: sdp_for(addr_b, true),
         far_addr: addr_b,
+        answer_profile: ProfileFlags::default(),
     });
     assert_reoffer_while_split(rig).await;
 }
@@ -1741,6 +1742,7 @@ async fn a_plain_call_never_crosses_while_a_reoffer_is_answered() {
         profile: ProfileFlags::default(),
         answer: sdp_for(addr_b, true),
         far_addr: addr_b,
+        answer_profile: ProfileFlags::default(),
     });
     assert_no_crossing_through_reoffer(rig, false).await;
 }
@@ -1755,6 +1757,7 @@ async fn an_ended_split_on_a_plain_call_never_crosses_while_a_reoffer_is_answere
         profile: ProfileFlags::default(),
         answer: sdp_for(addr_b, true),
         far_addr: addr_b,
+        answer_profile: ProfileFlags::default(),
     });
     assert_no_crossing_through_reoffer(rig, true).await;
 }

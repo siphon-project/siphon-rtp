@@ -23,15 +23,16 @@ use siphon_rtp_codec::factory::CodecSpec;
 use siphon_rtp_datapath::{Datapath, EndpointId, FlowAction, SourceFilter};
 use siphon_rtp_proto::{CmdResult, Event, MediaTimeoutReason, RecordingEndReason};
 use siphon_rtp_srtp::leg::SecureLeg;
-use siphon_rtp_srtp::sdes::CryptoAttribute;
 
 use crate::conference::{ParticipantConfig, SeatActivation, SeatTelemetry, SeatedCall};
 use crate::dtls_bridge::PipelineTarget;
+use crate::reply_latch::SymmetricLatch;
 use crate::sdp;
 use crate::srtp_bridge::BridgeLeg;
 use siphon_rtp_media::fanout::MediaSink;
 
 use super::negotiate::random_ssrc;
+use super::promote::party_keying::Keying;
 use super::room::{build_seat_codec, routing_of};
 use super::{
     error_result, ok_empty, unknown_call, CallerMediaLeg, ClientId, Engine, Leg, NearSecureKey,
@@ -52,6 +53,10 @@ pub(super) struct CallSeat {
     pub(super) accepted_source: SourceFilter,
     /// Where the leg's party receives, kept for the same reason.
     pub(super) remote: SocketAddr,
+    /// What the seat's reply latch had learned when `conference_leave` took the leg out, for a later
+    /// seat of the same leg: the stream it latched, so a second one is refused there too (RFC 3550
+    /// §8, docs/security-and-nat.md §4 layer 3).
+    pub(super) latch: SymmetricLatch,
     /// Whether the leg's endpoint carries a DTLS association, which the bridge keeps across the move.
     pub(super) dtls: bool,
     /// Whether the seated leg is the call's caller. Seating rewrites the call around the seated leg
@@ -78,10 +83,9 @@ struct SeatPlan {
     telephone_event: Option<sdp::TelephoneEvent>,
     direction: sdp::MediaDirection,
     sip_call_id: Option<String>,
-    /// The leg's SDES keys `(engine's, party's)`, when the engine terminates its SRTP.
-    sdes: Option<(CryptoAttribute, CryptoAttribute)>,
-    /// The leg's party is keyed by a DTLS handshake the engine terminates.
-    dtls: bool,
+    /// How the engine keys the seated party: not at all, by SDES keys it terminates, or by a DTLS
+    /// handshake it terminates on the leg. Its own, whatever keys the party being released.
+    keying: Keying,
     media_started_at_unix_ms: Option<u64>,
     /// For a leg seated again after `conference_leave`: what its last seat recorded. Its SRTP
     /// contexts, which the room handed back when it left, are taken off the call when the move runs.
@@ -94,6 +98,8 @@ struct TakenOver {
     accepted_source: SourceFilter,
     /// The SSRC of the stream the seated party was receiving, for its RTCP `BYE`.
     relayed_ssrc: Option<u32>,
+    /// The reply latch the party's previous owner had learned, for the seat to go on from.
+    latch: SymmetricLatch,
 }
 
 /// Clears a call's `seating` flag however the move ends, so a refused or failed seat never leaves the
@@ -149,7 +155,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // RFC 5764 §4.2: no SRTP key before the DTLS handshake completes. A seat that arrives while
         // it runs waits for it (bounded) instead of being refused; the call is re-read afterwards,
         // since it can be deleted while this command waits.
-        if plan.dtls
+        if plan.keying.is_dtls()
             && self.await_dtls_key(plan.leg.rtp.id).await != crate::dtls_bridge::KeyWait::Keyed
         {
             if !self.calls.contains_key(call_id) {
@@ -311,6 +317,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 secure,
                 accepted_source: taken.accepted_source,
                 egress_dst: remote,
+                latch: taken.latch,
             },
         );
         if !activated {
@@ -333,7 +340,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // The leg's datagrams now go to the dispatcher, which routes them to the room. A DTLS leg's
         // endpoint already redirects to its bridge, which keeps the association and forwards the
         // media on to the room.
-        if !plan.dtls {
+        if !plan.keying.is_dtls() {
             if let Err(error) = self
                 .datapath
                 .install_flow(plan.leg.rtp.id, FlowAction::Redirect)
@@ -364,9 +371,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             seated: true,
             accepted_source: taken.accepted_source,
             remote,
-            dtls: plan.dtls,
+            dtls: plan.keying.is_dtls(),
             party_is_caller,
             timeout_reported_at: None,
+            // The room holds the live latch while the leg is seated; `conference_leave` keeps it.
+            latch: SymmetricLatch::default(),
         };
         let recorded = self.calls.get_mut(call_id).map(|mut call| {
             record_seat(&mut call, &plan, seat);
@@ -493,8 +502,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 telephone_event: call.near_telephone_event,
                 direction: call.near_direction,
                 sip_call_id: call.near_sip_call_id.clone(),
-                sdes: None,
-                dtls: seat.dtls,
+                keying: Keying::of_leg(false, seat.dtls),
                 media_started_at_unix_ms: call.near_media_started_at_unix_ms,
                 reseat: Some(seat),
             };
@@ -526,14 +534,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 )
             }
             PipelineKind::Seated => return refuse("the call's leg is already seated"),
-            // A seat takes one party's leg into the room and leaves the other with its association;
-            // the hand-over of a leg out of an actor that holds two associations is not wired.
-            PipelineKind::DtlsBothMedia | PipelineKind::DtlsBoth => {
-                return refuse(
-                    "secure-dtls-both-seat-unsupported: the call runs a DTLS-SRTP association on \
-                     each leg, and a seat is not taken out of a call with two associations",
-                )
-            }
             _ => {}
         }
         if call.fax_passthrough {
@@ -561,7 +561,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                  seats audio only",
             );
         }
-        let (leg, peer, codec, telephone_event, direction, sip_call_id, sdes, dtls, started) =
+        let (leg, peer, codec, telephone_event, direction, sip_call_id, keying, started) =
             match party {
                 Party::Near => (
                     call.near,
@@ -570,8 +570,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     call.near_telephone_event,
                     call.near_direction,
                     call.near_sip_call_id.clone(),
-                    call.near_local_crypto.zip(call.near_remote_crypto),
-                    call.near_dtls.is_some(),
+                    Keying::of_leg(
+                        call.near_local_crypto.is_some() && call.near_remote_crypto.is_some(),
+                        call.near_dtls.is_some(),
+                    ),
                     call.near_media_started_at_unix_ms,
                 ),
                 Party::Far => (
@@ -585,8 +587,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         }),
                     call.far_direction,
                     call.far_sip_call_id.clone(),
-                    call.far_local_crypto.zip(call.far_remote_crypto),
-                    call.far_dtls,
+                    Keying::of_leg(
+                        call.far_local_crypto.is_some() && call.far_remote_crypto.is_some(),
+                        call.far_dtls,
+                    ),
                     call.far_media_started_at_unix_ms,
                 ),
             };
@@ -610,8 +614,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             telephone_event,
             direction,
             sip_call_id,
-            sdes,
-            dtls,
+            keying,
             media_started_at_unix_ms: started,
             reseat: None,
         })
@@ -795,7 +798,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // A leg taken back out by `conference_leave` has no owner but its retained key and, for DTLS,
         // the bridge flow still pointed at the room it left.
         if let Some(seat) = plan.reseat.as_ref() {
-            if plan.dtls {
+            if plan.keying.is_dtls() {
                 self.dtls_bridge()
                     .hand_to_conference(endpoint, conference_target())
                     .map_err(str::to_string)?;
@@ -812,6 +815,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 secure,
                 accepted_source: seat.accepted_source,
                 relayed_ssrc: None,
+                latch: seat.latch.clone(),
             });
         }
         let peer_endpoint = plan.peer.map(|peer| peer.rtp.id);
@@ -831,6 +835,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 });
         // A URL prompt still fetching for this call would start playing into a pipeline that is gone.
         self.cancel_pending_fetches_for_call(call_id, siphon_rtp_proto::PlayEndReason::Stopped);
+        // A bridge relaying between two DTLS associations cannot hand one party's leg to the room
+        // while the other relays toward it: the call moves into the decoding actor first, both legs
+        // whole (promote/dtls_both_hold.rs), and the actor hands the seated party's leg over below
+        // as it does for `DtlsBothMedia`. The other party's association leaves with its leg.
+        if plan.pipeline == PipelineKind::DtlsBoth && !self.media.is_media_call(call_id) {
+            self.dtls_both_into_actor(call_id).await?;
+        }
 
         if self.media.is_media_call(call_id) {
             // The userspace pipeline: a transcode, a secure transcode, a DTLS media leg, or a relay
@@ -851,7 +862,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // party's verbatim, so its ingress SSRC is what the party was receiving.
             let relayed_ssrc = toward_party.egress_ssrc.or(toward_party.ssrc);
             let accepted_source = surrendered.gates[gate_index].1;
-            if plan.dtls {
+            // The party's ingress latch goes with its leg (RFC 3550 §8): a call held off a DTLS
+            // bridge carries the bridge's into the actor first (dtls_bridge/both_hold.rs).
+            let latch = surrendered.held[gate_index].taps.latch.clone();
+            if plan.keying.is_dtls() {
                 // The bridge keeps the association and now forwards the leg's media to the room.
                 self.dtls_bridge()
                     .hand_to_conference(endpoint, conference_target())
@@ -868,6 +882,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 secure,
                 accepted_source,
                 relayed_ssrc,
+                latch,
             });
         }
         match plan.pipeline {
@@ -892,6 +907,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     secure,
                     accepted_source,
                     relayed_ssrc,
+                    latch: SymmetricLatch::default(),
                 })
             }
             PipelineKind::Dtls
@@ -902,7 +918,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 let accepted_source = dtls
                     .accepted_source(endpoint)
                     .ok_or_else(|| "the call's DTLS bridge has no flow on the leg".to_string())?;
-                if plan.dtls {
+                if plan.keying.is_dtls() {
                     // The DTLS party: its key moves out of the relaying flow, which becomes the
                     // seat's (the association is untouched), and the plain side goes with the peer.
                     let secure = dtls
@@ -914,6 +930,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         secure,
                         accepted_source,
                         relayed_ssrc: None,
+                        latch: SymmetricLatch::default(),
                     })
                 } else {
                     // The plain party: the DTLS side is the peer and leaves with its association. A
@@ -937,6 +954,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         secure,
                         accepted_source,
                         relayed_ssrc: None,
+                        latch: SymmetricLatch::default(),
                     })
                 }
             }
@@ -954,6 +972,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     secure: None,
                     accepted_source,
                     relayed_ssrc,
+                    latch: SymmetricLatch::default(),
                 })
             }
         }
@@ -1047,6 +1066,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Some(released) => {
                 if let Some(leg) = released.secure {
                     call.near_secure_key = Some(NearSecureKey(Arc::new(Mutex::new(leg))));
+                }
+                if let Some(seat) = call.seat.as_mut() {
+                    seat.latch = released.latch;
                 }
                 released.taps
             }
@@ -1176,7 +1198,7 @@ fn record_seat(call: &mut super::Call, plan: &SeatPlan, seat: CallSeat) {
         call.far_remote_crypto = None;
         call.near_dtls = None;
         call.far_dtls = false;
-        call.near_secure = plan.sdes.is_some() || plan.dtls;
+        call.near_secure = plan.keying.is_secure();
         call.local_answer = None;
         if plan.party == Party::Far {
             call.near_remote_ice = call.far_remote_ice.take();
@@ -1205,7 +1227,7 @@ fn owned_leg(leg: Arc<Mutex<SecureLeg>>) -> Result<SecureLeg, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use siphon_rtp_srtp::sdes::CryptoSuite;
+    use siphon_rtp_srtp::sdes::{CryptoAttribute, CryptoSuite};
 
     fn packet(sequence: u16) -> Vec<u8> {
         let mut packet = vec![0x80, 0x00];

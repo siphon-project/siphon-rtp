@@ -387,10 +387,11 @@ impl TextCall {
         // outright (no forward, no `Event::Text`, no activity), exactly as the datapath's `Forward` path
         // drops it. An accepted stream aims the reverse direction's egress at the latched source.
         if *latch {
-            match direction
-                .source_latch
-                .admit(packet.source, rtp_media_ssrc(plaintext))
-            {
+            match direction.source_latch.admit(
+                packet.source,
+                rtp_media_ssrc(plaintext),
+                packet.arrival,
+            ) {
                 ReplyLatch::Reject => {
                     direction.refusals.log(Refusal::NewSource, context);
                     return Ingress::Refused;

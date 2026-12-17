@@ -9,20 +9,43 @@ use std::net::SocketAddr;
 
 use siphon_rtp_datapath::{source_latch_verdict, SourceLatch, SourceLatchVerdict};
 
+/// How long a superseded transport stays barred: the datapath's window, so every bar, in userspace
+/// or on the `Forward` path, runs out alike (docs/security-and-nat.md §4 layer 3, "superseded").
+pub(crate) use siphon_rtp_datapath::SUPERSEDED_BAR_MICROS;
+
 /// The SSRC-consistent symmetric-RTP latch for a `Redirect`-path leg (RFC 3550 §8, RFC 4961). The
 /// reverse egress destination follows a genuine NAT rebind (a new source that keeps the stream's
 /// SSRC), and a hijack spray (a new source with a different SSRC) is dropped. Only **authenticated**
 /// datagrams are ever offered here — on a secure leg the caller offers a packet only *after* SRTP
 /// `unprotect` succeeds — so a forged, auth-failing packet can never move the reply direction (the
 /// fix for the pre-auth, no-SSRC-check re-latch).
-#[derive(Default, Clone)]
+#[derive(Default, Clone, Debug)]
 pub struct SymmetricLatch {
     latch: Option<SourceLatch<SocketAddr>>,
     /// The transport a renegotiation moved the peer away from, which may not be learned while
     /// nothing is latched: the replaced socket can keep sending its old stream after the move, and on
     /// the same address it passes the source gate, so it would take the empty latch first and lock
-    /// the new stream out by SSRC (docs/security-and-nat.md §4 layer 3). Lifted by the first latch.
-    superseded: Option<SocketAddr>,
+    /// the new stream out by SSRC (docs/security-and-nat.md §4 layer 3). Lifted by the first latch,
+    /// or once [`SUPERSEDED_BAR_MICROS`] have passed since it was set.
+    superseded: Option<Bar>,
+}
+
+/// A barred transport, and the reading of the datapath's microsecond clock from which it is not.
+/// Copied, never re-armed, wherever the latch is carried, so moving a call between pipelines cannot
+/// extend the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Bar {
+    transport: SocketAddr,
+    lifts_at: u64,
+}
+
+impl Bar {
+    fn set(transport: SocketAddr, now_micros: u64) -> Self {
+        Self {
+            transport,
+            lifts_at: now_micros.saturating_add(SUPERSEDED_BAR_MICROS),
+        }
+    }
 }
 
 /// What the reply latch decides for one authenticated datagram.
@@ -39,12 +62,25 @@ pub(crate) enum ReplyLatch {
 impl SymmetricLatch {
     /// Admit one authenticated datagram from `source`, whose
     /// [`rtp_media_ssrc`](siphon_rtp_datapath::rtp_media_ssrc) is `ssrc` (`None` for RTCP and anything
-    /// else that is not RTP media). The state machine decides, with one restriction the kernel adapter
+    /// else that is not RTP media), that arrived at `now_micros` on the datapath's microsecond clock
+    /// (its `RxPacket::arrival`). The state machine decides, with one restriction the kernel adapter
     /// shares: a source learned from a datagram carrying no SSRC is not stored, so RTCP arriving before
-    /// any RTP never aims the reply.
-    pub(crate) fn admit(&mut self, source: SocketAddr, ssrc: Option<u32>) -> ReplyLatch {
-        if self.latch.is_none() && self.superseded == Some(source) {
-            return ReplyLatch::Reject;
+    /// any RTP never aims the reply. A superseded transport is refused while nothing has latched and
+    /// its bar has not run out. The clock is read only when a bar is set, and nothing allocates.
+    pub(crate) fn admit(
+        &mut self,
+        source: SocketAddr,
+        ssrc: Option<u32>,
+        now_micros: u64,
+    ) -> ReplyLatch {
+        if self.latch.is_none() {
+            if let Some(bar) = self.superseded {
+                if now_micros >= bar.lifts_at {
+                    self.superseded = None;
+                } else if bar.transport == source {
+                    return ReplyLatch::Reject;
+                }
+            }
         }
         match source_latch_verdict(self.latch, source, ssrc) {
             SourceLatchVerdict::Keep => ReplyLatch::Accept(Some(source)),
@@ -58,19 +94,21 @@ impl SymmetricLatch {
         }
     }
 
-    /// A fresh latch for a peer a renegotiation moved away from `superseded`: it learns like any
-    /// fresh latch, except from exactly that transport.
-    pub(crate) fn superseding(superseded: SocketAddr) -> Self {
+    /// A fresh latch for a peer a renegotiation moved away from `superseded` at `now_micros`: it
+    /// learns like any fresh latch, except from exactly that transport until the first latch or until
+    /// [`SUPERSEDED_BAR_MICROS`] have passed.
+    pub(crate) fn superseding(superseded: SocketAddr, now_micros: u64) -> Self {
         Self {
             latch: None,
-            superseded: Some(superseded),
+            superseded: Some(Bar::set(superseded, now_micros)),
         }
     }
 
-    /// The transport a renegotiation barred, while nothing has latched since: a registration that
-    /// replaces this latch before then carries the bar on (docs/security-and-nat.md §4 layer 3).
+    /// The transport a renegotiation barred, while nothing has latched since and no datagram has
+    /// found the bar run out. A registration that replaces this latch before then carries the bar on
+    /// by cloning the latch, deadline included (docs/security-and-nat.md §4 layer 3).
     pub(crate) fn superseded(&self) -> Option<SocketAddr> {
-        self.superseded
+        self.superseded.map(|bar| bar.transport)
     }
 
     /// The SSRC of the stream this latch adopted, once one has been (RFC 3550 §8).
@@ -81,6 +119,45 @@ impl SymmetricLatch {
     /// The source of the stream this latch adopted, once one has been (RFC 3550 §8).
     pub(crate) fn source(&self) -> Option<SocketAddr> {
         self.latch.map(|latch| latch.source)
+    }
+
+    /// The stricter of this latch and `other`, for two holders of one leg handing it back: a learned
+    /// stream refuses every source that cannot prove it is that stream, so it beats a bar, and this
+    /// one's stream beats `other`'s; between two bars the one that lifts later is kept, with its own
+    /// deadline, which is never re-armed (docs/security-and-nat.md §4 layer 3, "superseded").
+    pub(crate) fn stricter(self, other: Self) -> Self {
+        match (self.latch, other.latch, self.superseded, other.superseded) {
+            (Some(_), _, _, _) => self,
+            (None, Some(_), _, _) => other,
+            (None, None, Some(mine), Some(theirs)) if theirs.lifts_at > mine.lifts_at => other,
+            (None, None, None, Some(_)) => other,
+            _ => self,
+        }
+    }
+
+    /// The latch a peer that a renegotiation moved from `was` to `now` at `now_micros` starts from,
+    /// while its keys are kept: a fresh one that refuses exactly the transport this one had latched,
+    /// else the bar it still carried, with the deadline it was set with, else the address the peer
+    /// signalled before the move when nothing ever latched. The replaced socket can keep sending its
+    /// old stream, which still authenticates and would take the empty latch first
+    /// (docs/security-and-nat.md §4 layer 3, "superseded"). No bar when the peer moved back onto that
+    /// very transport.
+    pub(crate) fn after_move(
+        &self,
+        was: Option<SocketAddr>,
+        now: Option<SocketAddr>,
+        now_micros: u64,
+    ) -> Self {
+        let bar = match (self.latch, self.superseded, was) {
+            (Some(latch), _, _) => Some(Bar::set(latch.source, now_micros)),
+            (None, Some(carried), _) => Some(carried),
+            (None, None, Some(signalled)) => Some(Bar::set(signalled, now_micros)),
+            (None, None, None) => None,
+        };
+        Self {
+            latch: None,
+            superseded: bar.filter(|bar| Some(bar.transport) != now),
+        }
     }
 }
 
@@ -143,19 +220,175 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_moved_peer_starts_barred_against_the_transport_it_left() {
+        let old = address("127.0.0.2:5000");
+        let new = address("127.0.0.2:5004");
+        let mut latched = SymmetricLatch::default();
+        assert_eq!(
+            latched.admit(old, Some(7), 0),
+            ReplyLatch::Accept(Some(old))
+        );
+        let mut moved = latched.after_move(Some(old), Some(new), 0);
+        assert_eq!(moved.superseded(), Some(old));
+        assert_eq!(moved.ssrc(), None, "nothing of the old stream is kept");
+        assert_eq!(moved.admit(old, Some(7), 0), ReplyLatch::Reject);
+        assert_eq!(moved.admit(new, Some(8), 0), ReplyLatch::Accept(Some(new)));
+        // A bar nothing has lifted yet is carried to a further move.
+        let barred = SymmetricLatch::superseding(old, 0);
+        assert_eq!(
+            barred
+                .after_move(Some(new), Some(address("127.0.0.2:5008")), 0)
+                .superseded(),
+            Some(old)
+        );
+        // Back onto the transport it left: nothing to bar.
+        assert_eq!(
+            latched.after_move(Some(new), Some(old), 0).superseded(),
+            None
+        );
+        // Nothing latched before the move: the address the peer signalled is barred.
+        assert_eq!(
+            SymmetricLatch::default()
+                .after_move(Some(old), Some(new), 0)
+                .superseded(),
+            Some(old)
+        );
+        assert_eq!(
+            SymmetricLatch::default()
+                .after_move(None, Some(new), 0)
+                .superseded(),
+            None
+        );
+    }
+
+    #[test]
     fn a_superseding_latch_never_learns_the_transport_it_replaced() {
         let old = address("127.0.0.2:5000");
         let new = address("127.0.0.2:5004");
-        let mut latch = SymmetricLatch::superseding(old);
-        assert_eq!(latch.admit(old, Some(0x0001_0001)), ReplyLatch::Reject);
-        assert_eq!(latch.admit(old, None), ReplyLatch::Reject);
+        let mut latch = SymmetricLatch::superseding(old, 0);
+        assert_eq!(latch.admit(old, Some(0x0001_0001), 0), ReplyLatch::Reject);
+        assert_eq!(latch.admit(old, None, 0), ReplyLatch::Reject);
         assert_eq!(
-            latch.admit(new, Some(0x0002_0002)),
+            latch.admit(new, Some(0x0002_0002), 0),
             ReplyLatch::Accept(Some(new))
         );
         assert_eq!(latch.ssrc(), Some(0x0002_0002));
         // Once latched, the old transport is just another new source: refused on SSRC, as ever.
-        assert_eq!(latch.admit(old, Some(0x0001_0001)), ReplyLatch::Reject);
+        assert_eq!(latch.admit(old, Some(0x0001_0001), 0), ReplyLatch::Reject);
+    }
+
+    #[test]
+    fn a_bar_lifts_once_its_window_has_passed_even_with_nothing_latched() {
+        // A peer that re-offered a new port but stays on its old one is a straggler only for a
+        // while: after the window its stream latches like any source (docs/security-and-nat.md §4
+        // layer 3, "superseded").
+        let old = address("127.0.0.2:5000");
+        let set = 1_000;
+        let mut latch = SymmetricLatch::superseding(old, set);
+        assert_eq!(latch.admit(old, Some(7), set), ReplyLatch::Reject);
+        assert_eq!(
+            latch.admit(old, Some(7), set + SUPERSEDED_BAR_MICROS - 1),
+            ReplyLatch::Reject
+        );
+        assert_eq!(latch.superseded(), Some(old));
+        assert_eq!(
+            latch.admit(old, Some(7), set + SUPERSEDED_BAR_MICROS),
+            ReplyLatch::Accept(Some(old))
+        );
+        assert_eq!(latch.ssrc(), Some(7));
+        assert_eq!(latch.superseded(), None);
+        // A run-out bar is gone even when what finds it is RTCP, which latches nothing.
+        let mut quiet = SymmetricLatch::superseding(old, set);
+        assert_eq!(
+            quiet.admit(old, None, set + SUPERSEDED_BAR_MICROS),
+            ReplyLatch::Accept(None)
+        );
+        assert_eq!(quiet.superseded(), None);
+    }
+
+    #[test]
+    fn a_carried_bar_keeps_the_deadline_it_was_set_with() {
+        let old = address("127.0.0.2:5000");
+        let new = address("127.0.0.2:5004");
+        let set = 1_000;
+        let lifts_at = set + SUPERSEDED_BAR_MICROS;
+        let barred = SymmetricLatch::superseding(old, set);
+        // Carried by a clone (a hold, a seat, a registration that replaces it) and by a further move,
+        // both made later: neither restarts the window.
+        let later = set + SUPERSEDED_BAR_MICROS / 2;
+        for mut carried in [
+            barred.clone(),
+            barred.after_move(Some(new), Some(address("127.0.0.2:5008")), later),
+        ] {
+            assert_eq!(
+                carried.admit(old, Some(7), lifts_at - 1),
+                ReplyLatch::Reject
+            );
+            assert_eq!(
+                carried.admit(old, Some(7), lifts_at),
+                ReplyLatch::Accept(Some(old))
+            );
+        }
+        // A bar a move sets, from what had latched or from what was signalled, starts at the move.
+        let mut latched = SymmetricLatch::default();
+        assert_eq!(
+            latched.admit(old, Some(7), 0),
+            ReplyLatch::Accept(Some(old))
+        );
+        for mut moved in [
+            latched.after_move(Some(old), Some(new), later),
+            SymmetricLatch::default().after_move(Some(old), Some(new), later),
+        ] {
+            assert_eq!(
+                moved.admit(old, Some(7), later + SUPERSEDED_BAR_MICROS - 1),
+                ReplyLatch::Reject
+            );
+            assert_eq!(
+                moved.admit(old, Some(7), later + SUPERSEDED_BAR_MICROS),
+                ReplyLatch::Accept(Some(old))
+            );
+        }
+    }
+
+    #[test]
+    fn the_stricter_latch_keeps_a_stream_over_a_bar_and_the_later_of_two_bars() {
+        let old = address("127.0.0.2:5000");
+        let other = address("127.0.0.2:5004");
+        let mut learned = SymmetricLatch::default();
+        assert_eq!(
+            learned.admit(other, Some(7), 0),
+            ReplyLatch::Accept(Some(other))
+        );
+        let barred = SymmetricLatch::superseding(old, 1_000);
+        for kept in [
+            learned.clone().stricter(barred.clone()),
+            barred.clone().stricter(learned.clone()),
+        ] {
+            assert_eq!(
+                kept.ssrc(),
+                Some(7),
+                "a learned stream is never replaced by a bar"
+            );
+        }
+        let empty = SymmetricLatch::default();
+        let mut took = empty.clone().stricter(barred.clone());
+        assert_eq!(
+            took.superseded(),
+            Some(old),
+            "a bar is taken over by an empty latch"
+        );
+        assert_eq!(
+            took.admit(old, Some(9), 1_000 + SUPERSEDED_BAR_MICROS - 1),
+            ReplyLatch::Reject,
+            "with its own deadline"
+        );
+        assert_eq!(barred.clone().stricter(empty).superseded(), Some(old));
+        let later = SymmetricLatch::superseding(other, 5_000);
+        assert_eq!(
+            barred.clone().stricter(later.clone()).superseded(),
+            Some(other)
+        );
+        assert_eq!(later.stricter(barred).superseded(), Some(other));
     }
 
     fn address(text: &str) -> SocketAddr {
@@ -171,20 +404,20 @@ mod tests {
         let rebound = address("127.0.0.2:5002");
         let mut latch = SymmetricLatch::default();
         assert_eq!(
-            latch.admit(first, Some(0x1111_1111)),
+            latch.admit(first, Some(0x1111_1111), 0),
             ReplyLatch::Accept(Some(first))
         );
         assert_eq!(
-            latch.admit(first, Some(0x2222_2222)),
+            latch.admit(first, Some(0x2222_2222), 0),
             ReplyLatch::Accept(Some(first))
         );
         assert_eq!(
-            latch.admit(rebound, Some(0x2222_2222)),
+            latch.admit(rebound, Some(0x2222_2222), 0),
             ReplyLatch::Reject,
             "a later SSRC is not the rebind key"
         );
         assert_eq!(
-            latch.admit(rebound, Some(0x1111_1111)),
+            latch.admit(rebound, Some(0x1111_1111), 0),
             ReplyLatch::Accept(Some(rebound)),
             "the first SSRC is"
         );
@@ -196,21 +429,21 @@ mod tests {
         let other = address("127.0.0.9:5000");
         let mut latch = SymmetricLatch::default();
         assert_eq!(
-            latch.admit(other, None),
+            latch.admit(other, None, 0),
             ReplyLatch::Accept(None),
             "RTCP before any RTP aims nothing"
         );
         assert_eq!(
-            latch.admit(first, Some(0x1111_1111)),
+            latch.admit(first, Some(0x1111_1111), 0),
             ReplyLatch::Accept(Some(first)),
             "so the first RTP still latches"
         );
         assert_eq!(
-            latch.admit(other, None),
+            latch.admit(other, None, 0),
             ReplyLatch::Reject,
             "and a datagram with no SSRC cannot come from anywhere else once it has"
         );
-        assert_eq!(latch.admit(first, None), ReplyLatch::Accept(Some(first)));
+        assert_eq!(latch.admit(first, None, 0), ReplyLatch::Accept(Some(first)));
     }
 
     #[test]
@@ -246,9 +479,9 @@ mod tests {
         let first = address("127.0.0.2:5004");
         let other = address("127.0.0.9:5004");
         let mut symmetric = SymmetricLatch::default();
-        assert_eq!(symmetric.admit(first, None), ReplyLatch::Accept(None));
+        assert_eq!(symmetric.admit(first, None, 0), ReplyLatch::Accept(None));
         assert_eq!(
-            symmetric.admit(other, None),
+            symmetric.admit(other, None, 0),
             ReplyLatch::Accept(None),
             "an SSRC-less stream never pins the symmetric latch"
         );
