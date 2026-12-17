@@ -492,7 +492,7 @@ impl Inner {
     /// toward `rule.out_endpoint` names a new destination. A latch left over from the replaced peer
     /// would reject the new peer's stream (a new source with a new SSRC is exactly what layer 3
     /// refuses) and keep steering the reply to the old transport, so the new peer is let in through
-    /// the gate instead (docs/security-and-nat.md §4 layer 3, "re-answer").
+    /// the gate instead (docs/security-and-nat.md §4 layer 3, "re-answer", "superseded").
     ///
     /// - `endpoint`'s own latch goes when the new gate no longer admits its source: forwarding to a
     ///   source the gate refuses to hear from is never right.
@@ -518,17 +518,12 @@ impl Inner {
                 && signalled_peer_moved(previous.out_dst, rule.out_dst)
                 && !self.ice.contains_key(&rule.out_endpoint)
             {
-                // A move replaces any earlier bar: the peer may come back to a transport it left.
+                // A move replaces any earlier bar; with nothing latched, bar the previous destination.
                 self.superseded.remove(&rule.out_endpoint);
-                let stale = self
-                    .latched
-                    .remove(&rule.out_endpoint)
-                    .map(|(_, stale)| stale.source);
-                // Nothing latched yet: the replaced socket is still the previously signalled
-                // destination (docs/security-and-nat.md §4 layer 3, "superseded").
-                if let Some(barred) =
-                    superseded_transport(stale, None, previous.out_dst, rule.out_dst)
-                {
+                let stale = self.latched.remove(&rule.out_endpoint);
+                let stale = stale.map(|(_, latch)| latch.source);
+                let barred = superseded_transport(stale, None, previous.out_dst, rule.out_dst);
+                if let Some(barred) = barred {
                     let lifts_at = self.micros().saturating_add(crate::SUPERSEDED_BAR_MICROS);
                     self.superseded
                         .insert(rule.out_endpoint, (barred, lifts_at));
