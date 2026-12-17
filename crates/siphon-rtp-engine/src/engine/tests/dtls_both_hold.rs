@@ -110,7 +110,7 @@ pub(super) struct DtlsBoth {
     /// A's ICE credentials when A runs ICE: its offer then carries them and its host candidate.
     pub(super) caller_ice: Option<CallerIce>,
     /// The control client's events, registered before the offer as a real client is.
-    pub(super) events: flume::Receiver<Event>,
+    pub(super) events: ConnectionEvents,
     /// What B answers with, every time: what keeps the call on the kind it was answered as.
     pub(super) answer_profile: ProfileFlags,
 }
@@ -599,7 +599,9 @@ async fn an_ice_restart_on_the_callers_leg_while_split_keeps_both_associations(t
 /// each hears one stream (one SSRC, contiguous sequence) before, during and after it.
 async fn assert_prompt_reaches_only(target: &str, call_id: &'static str, twin: Twin) {
     let DtlsBoth {
-        mut rig, events, ..
+        mut rig,
+        mut events,
+        ..
     } = dtls_both(call_id, twin).await;
     rig.warm_up().await;
     let (mut at_a, mut at_b) = rig.run(6, LOUD, None).await;
