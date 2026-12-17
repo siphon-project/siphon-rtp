@@ -1277,6 +1277,7 @@ mod tests {
             packets_out: 3469,
             bytes_out: 596_468,
             packets_dropped: 0,
+            packets_dropped_by_reason: Default::default(),
             ssrc: Some(0x8a8b_25c0),
             packets_lost: Some(1),
             loss_percent: Some(0.04),

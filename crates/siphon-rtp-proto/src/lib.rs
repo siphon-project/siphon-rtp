@@ -2076,6 +2076,12 @@ pub struct LegSummary {
     /// Packets dropped on the engine's side of this leg (source-gate / latch / jitter overflow), not
     /// network loss — see `packets_lost` for the RFC 3550 network-loss estimate.
     pub packets_dropped: u64,
+    /// `packets_dropped` by reason (`source`, `latch`, `auth`, `replay`, `not_srtp`, `unknown_mki`,
+    /// `unkeyed`, `payload_type`, `mailbox_full`, `ice_pending`, `other`), for the legs whose
+    /// consumer counts why it refused a datagram (today the WebSocket takeover). Only reasons that
+    /// occurred are present; empty when none were counted, which does not mean none were dropped.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub packets_dropped_by_reason: std::collections::BTreeMap<String, u64>,
     /// The inbound stream's SSRC (RFC 3550), when measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssrc: Option<u32>,
@@ -3037,6 +3043,7 @@ mod tests {
                     packets_out: 3469,
                     bytes_out: 596_468,
                     packets_dropped: 0,
+                    packets_dropped_by_reason: Default::default(),
                     ssrc: Some(0x8a8b_25c0),
                     packets_lost: Some(1),
                     loss_percent: Some(0.04),
@@ -3063,6 +3070,7 @@ mod tests {
                     packets_out: 32,
                     bytes_out: 5388,
                     packets_dropped: 0,
+                    packets_dropped_by_reason: Default::default(),
                     ssrc: None,
                     packets_lost: None,
                     loss_percent: None,

@@ -47,7 +47,7 @@ use dashmap::DashMap;
 use siphon_rtp_datapath::{rtp_media_ssrc, EndpointId, ObservedRtcp, RxPacket, SourceFilter};
 use siphon_rtp_srtp::leg::{is_rtcp, SecureLeg};
 
-use crate::ingress::{Refusal, RefusalContext, RefusalLog};
+use crate::ingress::{DropReason, DropReasons, Refusal, RefusalContext, RefusalLog};
 use crate::reply_latch::{ReplyLatch, SymmetricLatch};
 
 /// The SRTP (RFC 3711) crypto of one secure WebSocket-takeover leg: the engine's own key material
@@ -130,29 +130,33 @@ impl WsSecureLeg {
         true
     }
 
-    /// Decrypt one inbound datagram for the bridge. `None` means **drop it**: the leg is not keyed,
-    /// the packet is SRTCP (the takeover bridge consumes no RTCP), or it failed SRTP authentication
-    /// — which is exactly the RFC 3711 §3.3 check that stops an injected packet reaching the decoder.
-    pub fn unprotect_ingress(&self, packet: &[u8]) -> Option<Bytes> {
+    /// Decrypt one inbound datagram for the bridge. `Err` means **drop it**, and says why: the leg is
+    /// not keyed, the packet is SRTCP (the takeover bridge consumes no RTCP), or SRTP refused it, by
+    /// failed authentication (RFC 3711 §3.3, which is what stops an injected packet reaching the
+    /// decoder), replay protection, or a malformed header.
+    pub fn unprotect_ingress(&self, packet: &[u8]) -> Result<Bytes, IngressRefusal> {
         // RFC 5761 §4 demux on the clear header byte: SRTCP on a muxed takeover port has no consumer
         // (the bridge speaks PCM to the WS server, not RTCP), so it is dropped before the crypto
         // rather than decrypted and thrown away.
         if is_rtcp(packet) {
-            return None;
+            return Err(IngressRefusal::Rtcp);
         }
         let mut plain = Vec::with_capacity(packet.len());
         {
             let Ok(mut guard) = self.leg.lock() else {
                 tracing::error!("ws secure-leg mutex poisoned; dropping ingress");
-                return None;
+                return Err(IngressRefusal::Poisoned);
             };
-            let leg = guard.as_mut()?; // not keyed yet — drop, never hand ciphertext to the decoder
+            // Not keyed yet: drop, never hand ciphertext to the decoder.
+            let Some(leg) = guard.as_mut() else {
+                return Err(IngressRefusal::Unkeyed);
+            };
             if let Err(error) = leg.unprotect(packet, &mut plain) {
                 tracing::debug!(?error, "ws secure leg failed to decrypt ingress; dropping");
-                return None;
+                return Err(IngressRefusal::Unprotect(error));
             }
         }
-        Some(Bytes::from(plain))
+        Ok(Bytes::from(plain))
     }
 
     /// Encrypt one rendered downlink RTP packet for the offerer. `false` means **do not send it**:
@@ -173,6 +177,19 @@ impl WsSecureLeg {
             }
         }
     }
+}
+
+/// Why [`WsSecureLeg::unprotect_ingress`] did not yield a packet for the bridge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngressRefusal {
+    /// SRTCP: the bridge has no use for it, so it is not a refusal worth counting.
+    Rtcp,
+    /// The leg holds no key yet.
+    Unkeyed,
+    /// The leg's key mutex is poisoned.
+    Poisoned,
+    /// SRTP `unprotect` refused the datagram.
+    Unprotect(siphon_rtp_srtp::SrtpError),
 }
 
 /// Mark a media endpoint as having just received accepted media, so the engine's idle sweep does not
@@ -246,6 +263,9 @@ pub struct WsEgress {
     /// The lawful-interception taps of this leg (ETSI TS 103 221-2 X3): leg A state like the rest of
     /// this struct, so a re-point that carries the egress carries the interception with it.
     taps: crate::ws_x3::WsTaps,
+    /// Why the leg's ingress datagrams were counted in `packets_dropped`, for the end-of-call CDR.
+    /// Leg A state like the rest, so a re-point keeps counting into the same breakdown.
+    drops: DropReasons,
 }
 
 impl WsEgress {
@@ -260,7 +280,14 @@ impl WsEgress {
             latch: Mutex::new(SymmetricLatch::default()),
             ice_managed,
             taps: crate::ws_x3::WsTaps::default(),
+            drops: DropReasons::default(),
         }
+    }
+
+    /// The leg's dropped-datagram breakdown, by reason.
+    #[must_use]
+    pub fn drops(&self) -> &DropReasons {
+        &self.drops
     }
 
     /// Whether the peer receives media (`false` for a `sendonly` or `inactive` party).
@@ -513,6 +540,16 @@ impl WsRegistry {
         );
     }
 
+    /// Why `endpoint`'s ingress datagrams were dropped, by reason, for the end-of-call CDR; empty
+    /// when none were, or when this registry does not route `endpoint`.
+    #[must_use]
+    pub fn drop_reasons(&self, endpoint: EndpointId) -> Vec<(&'static str, u64)> {
+        self.routes
+            .get(&endpoint)
+            .map(|route| route.egress.drops().snapshot())
+            .unwrap_or_default()
+    }
+
     /// Whether this registry routes datagrams for `endpoint` (the dispatcher's predicate).
     #[must_use]
     pub fn owns(&self, endpoint: EndpointId) -> bool {
@@ -598,17 +635,20 @@ impl WsRegistry {
             source: packet.source,
             expected: route.accepted_source,
         };
+        let drops = route.egress.drops();
         if route.ice_pending {
             // RFC 8445 §12: nothing crosses the leg until the agent has chosen a pair.
             tracing::trace!(
                 endpoint = ?packet.endpoint,
                 "ws-bridge dropped media on a leg whose ICE agent has not selected a pair yet"
             );
+            drops.count(DropReason::IcePending);
             route.activity.dropped(packet.endpoint);
             return;
         }
         if !route.accepted_source.accepts(packet.source.ip()) {
             route.refusals.log(Refusal::UnsignalledSource, context);
+            drops.count(DropReason::Source);
             route.activity.dropped(packet.endpoint);
             return;
         }
@@ -617,9 +657,11 @@ impl WsRegistry {
         let payload = match route.secure.as_ref() {
             None => packet.data,
             Some(secure) => match secure.unprotect_ingress(&packet.data) {
-                Some(plain) => plain,
-                None if is_rtcp(&packet.data) => {
-                    // SRTCP has no consumer in the bridge, only in telemetry — authenticated first.
+                Ok(plain) => plain,
+                // SRTCP has no consumer in the bridge, only in telemetry — authenticated first. It
+                // is neither a refusal nor a drop worth counting: a healthy call would otherwise
+                // show one every few seconds.
+                Err(IngressRefusal::Rtcp) => {
                     if let Some((tap, local)) = &route.rtcp_tap {
                         if let Some(plain) = secure.unprotect_rtcp(&packet.data) {
                             ObservedRtcp::offer(
@@ -633,17 +675,26 @@ impl WsRegistry {
                     }
                     return;
                 }
-                None => {
-                    // SRTCP has no consumer on a takeover leg and is dropped by design, so it is
-                    // neither a refusal nor a drop worth counting — a healthy call would otherwise
-                    // show one every few seconds. Anything else was unkeyed (a DTLS leg mid-handshake)
-                    // or failed authentication: not liveness, as before, and counted.
-                    if !is_rtcp(&packet.data) {
-                        if secure.is_keyed() {
-                            route.refusals.log(Refusal::NotAuthenticated, context);
+                // Everything else was dropped from the signalled peer: unkeyed (a DTLS leg
+                // mid-handshake) or refused by SRTP. Not liveness, and counted by reason, each
+                // reason warning once per flow so a refused direction says why.
+                Err(refusal) => {
+                    let reason = match &refusal {
+                        IngressRefusal::Rtcp => DropReason::Other,
+                        IngressRefusal::Unkeyed => {
+                            route.refusals.log(Refusal::Unkeyed, context);
+                            DropReason::Unkeyed
                         }
-                        route.activity.dropped(packet.endpoint);
-                    }
+                        IngressRefusal::Poisoned => DropReason::Other,
+                        IngressRefusal::Unprotect(error) => {
+                            route
+                                .refusals
+                                .log_undecryptable(error, &packet.data, "peer", context);
+                            DropReason::of_unprotect(error)
+                        }
+                    };
+                    drops.count(reason);
+                    route.activity.dropped(packet.endpoint);
                     return;
                 }
             },
@@ -658,19 +709,28 @@ impl WsRegistry {
         {
             // A telephone-event (RFC 4733) is not audio: the negotiated event payload type passes,
             // and is stamped, delivered to the interception and forwarded like any accepted packet.
-            if !is_rtcp(&payload)
-                && payload
+            if !is_rtcp(&payload) {
+                if let Some(got) = payload
                     .get(1)
-                    .is_some_and(|byte| byte & 0x7F != expected && Some(byte & 0x7F) != event)
-            {
-                tracing::debug!(
-                    target: "siphon_rtp::media",
-                    call_id = %route.call_id,
-                    expected,
-                    "ws-bridge refused an RTP packet on a payload type its decoder does not take"
-                );
-                route.activity.dropped(packet.endpoint);
-                return;
+                    .map(|byte| byte & 0x7F)
+                    .filter(|got| *got != expected && Some(*got) != event)
+                {
+                    if route.refusals.first(Refusal::PayloadType) {
+                        tracing::warn!(
+                            target: "siphon_rtp::media",
+                            call_id = %route.call_id,
+                            endpoint = ?packet.endpoint,
+                            source = %packet.source,
+                            expected,
+                            got,
+                            "{} (counted in packets_dropped, logged once per flow)",
+                            Refusal::PayloadType.explanation()
+                        );
+                    }
+                    drops.count(DropReason::PayloadType);
+                    route.activity.dropped(packet.endpoint);
+                    return;
+                }
             }
         }
         // Symmetric-RTP latch (docs/security-and-nat.md §4 layer 3): aim the downlink at the source
@@ -688,6 +748,7 @@ impl WsRegistry {
             .admit_ingress(packet.source, &payload, packet.arrival)
         {
             route.refusals.log(Refusal::NewSource, context);
+            drops.count(DropReason::Latch);
             route.activity.dropped(packet.endpoint);
             return;
         }
@@ -716,9 +777,16 @@ impl WsRegistry {
         // Drop on a full or closed mailbox — late audio is worthless, and a closed channel means the
         // bridge task has already exited.
         if route.rtp_in.try_send(payload).is_err() {
-            tracing::trace!(
-                "ws-bridge rtp-in mailbox full or closed; dropping redirected datagram"
-            );
+            if route.refusals.first(Refusal::MailboxFull) {
+                tracing::warn!(
+                    target: "siphon_rtp::media",
+                    call_id = %route.call_id,
+                    endpoint = ?packet.endpoint,
+                    "{} (counted in packets_dropped, logged once per flow)",
+                    Refusal::MailboxFull.explanation()
+                );
+            }
+            drops.count(DropReason::MailboxFull);
             route.activity.dropped(packet.endpoint);
         }
     }
@@ -1230,6 +1298,99 @@ mod tests {
         assert_eq!(secure.dropped_count(), 1, "RTCP is not counted as a drop");
 
         for call_id in ["gated", "ice", "secure"] {
+            let _ = registry.deregister(call_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn every_refusal_on_a_takeover_leg_is_counted_under_its_own_reason() {
+        let registry = WsRegistry::default();
+
+        // Off-source.
+        let (rtp_in_tx, _rx1) = flume::unbounded::<Bytes>();
+        let (registration, _) = plan_with_activity(
+            "reasons-source",
+            endpoint(1),
+            SourceFilter::Exact(Ipv4Addr::new(127, 0, 0, 2).into()),
+            rtp_in_tx,
+        );
+        registry.register(registration);
+        registry.dispatch(rx(1, "198.51.100.7:41000", &rtp_packet(1, 0x0A0A_0A0A)));
+        assert_eq!(registry.drop_reasons(endpoint(1)), vec![("source", 1)]);
+
+        // Unselected ICE.
+        let (rtp_in_tx, _rx2) = flume::unbounded::<Bytes>();
+        let (mut registration, _) =
+            plan_with_activity("reasons-ice", endpoint(2), SourceFilter::Any, rtp_in_tx);
+        registration.ice_pending = true;
+        registry.register(registration);
+        registry.dispatch(rx(2, "127.0.0.2:41000", &rtp_packet(1, 0x0A0A_0A0A)));
+        assert_eq!(registry.drop_reasons(endpoint(2)), vec![("ice_pending", 1)]);
+
+        // A secure leg: a forged packet fails authentication, a repeated one is a replay, a
+        // keepalive is not SRTP.
+        let (engine_leg, mut peer) = secure_pair();
+        let (rtp_in_tx, _rx3) = flume::unbounded::<Bytes>();
+        let (mut registration, _) =
+            plan_with_activity("reasons-secure", endpoint(3), SourceFilter::Any, rtp_in_tx);
+        registration.secure = Some(Arc::new(WsSecureLeg::keyed(engine_leg)));
+        registry.register(registration);
+        registry.dispatch(rx(3, "127.0.0.3:41000", &rtp_packet(1, 0x0A0A_0A0A)));
+        let mut sealed = Vec::new();
+        peer.protect(&rtp_packet(2, 0x0A0A_0A0B), &mut sealed)
+            .expect("protect");
+        registry.dispatch(rx(3, "127.0.0.3:41000", &sealed));
+        registry.dispatch(rx(3, "127.0.0.3:41000", &sealed));
+        registry.dispatch(rx(3, "127.0.0.3:41000", &[0u8; 4]));
+        assert_eq!(
+            registry.drop_reasons(endpoint(3)),
+            vec![("auth", 1), ("replay", 1), ("not_srtp", 1)]
+        );
+
+        // An unkeyed secure leg (DTLS before its handshake).
+        let (rtp_in_tx, _rx4) = flume::unbounded::<Bytes>();
+        let (mut registration, _) =
+            plan_with_activity("reasons-unkeyed", endpoint(4), SourceFilter::Any, rtp_in_tx);
+        registration.secure = Some(Arc::new(WsSecureLeg::pending()));
+        registry.register(registration);
+        registry.dispatch(rx(4, "127.0.0.3:41000", &rtp_packet(1, 0x0A0A_0A0A)));
+        assert_eq!(registry.drop_reasons(endpoint(4)), vec![("unkeyed", 1)]);
+
+        // A payload type the decoder does not take, and a full mailbox.
+        let (rtp_in_tx, _rx5) = flume::bounded::<Bytes>(1);
+        let (mut registration, _) =
+            plan_with_activity("reasons-pt", endpoint(5), SourceFilter::Any, rtp_in_tx);
+        registration.ingress_payload_type = Some(IngressPayloadTypes {
+            audio: 8,
+            event: None,
+        });
+        registry.register(registration);
+        registry.dispatch(rx(5, "127.0.0.2:41000", &rtp_packet(1, 0x0A0A_0A0A)));
+        assert_eq!(
+            registry.drop_reasons(endpoint(5)),
+            vec![("payload_type", 1)]
+        );
+        let (rtp_in_tx, _rx6) = flume::bounded::<Bytes>(1);
+        let (registration, _) =
+            plan_with_activity("reasons-full", endpoint(6), SourceFilter::Any, rtp_in_tx);
+        registry.register(registration);
+        for sequence in 0..3 {
+            registry.dispatch(rx(6, "127.0.0.2:41000", &rtp_packet(sequence, 0x0A0A_0A0A)));
+        }
+        assert_eq!(
+            registry.drop_reasons(endpoint(6)),
+            vec![("mailbox_full", 2)]
+        );
+        assert!(registry.drop_reasons(endpoint(99)).is_empty());
+
+        for call_id in [
+            "reasons-source",
+            "reasons-ice",
+            "reasons-secure",
+            "reasons-unkeyed",
+            "reasons-pt",
+            "reasons-full",
+        ] {
             let _ = registry.deregister(call_id);
         }
     }

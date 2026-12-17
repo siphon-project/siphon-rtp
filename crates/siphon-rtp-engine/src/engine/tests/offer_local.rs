@@ -808,6 +808,204 @@ async fn an_sdes_offer_is_keyed_by_the_answers_key_both_ways() {
     );
 }
 
+/// What the WS server and the call's CDR saw of one SDES takeover call's uplink.
+struct TakeoverUplink {
+    /// The WS server received audio.
+    heard: bool,
+    /// The near leg's datapath `packets_dropped`.
+    packets_dropped: u64,
+    /// The near leg's CDR `packets_dropped_by_reason`, after the call was deleted.
+    dropped_by_reason: std::collections::BTreeMap<String, u64>,
+}
+
+/// The controller's production shape: the voice-bot flags on both halves and the far end's source
+/// address stamped as `received_from` on the completion.
+async fn sdes_takeover_uplink(
+    voice_bot: bool,
+    received_from: bool,
+    phone_ip: Ipv4Addr,
+) -> TakeoverUplink {
+    sdes_takeover_far_end(voice_bot, received_from, phone_ip, None, 0).await
+}
+
+/// As [`sdes_takeover_uplink`], with the far end's answer codecs (`m=` line payload types, rtpmap
+/// lines) and the RTP payload type it then sends audio on.
+async fn sdes_takeover_far_end(
+    voice_bot: bool,
+    received_from: bool,
+    phone_ip: Ipv4Addr,
+    answer_codecs: Option<(&str, &str)>,
+    send_payload_type: u8,
+) -> TakeoverUplink {
+    let (ws_uri, frames, _downlink) = takeover_ws_server().await;
+    let engine = engine_with_dispatcher();
+    let mut events = engine.register_client(CLIENT);
+    let (caller, caller_addr) = phone_at(phone_ip).await;
+    let apply = |flags: &mut ProfileFlags| {
+        if voice_bot {
+            flags.ws_sample_rate = Some(16000);
+            flags.noise_suppression = true;
+            flags.echo_cancellation = true;
+            flags.ws_vad = true;
+            flags.ws_vad_engine = Some(WsVadEngine::Neural);
+            flags.ws_barge_in = true;
+        }
+    };
+    let mut secure = profile(Some("RTP/SAVP"), &["PCMU", "PCMA"]);
+    secure.ws_uri = Some(ws_uri);
+    apply(&mut secure);
+    let offer = ok_sdp_text(&offer_local(&engine, CALL, secure).await);
+    let info = sdp::parse(&offer).expect("offer");
+    let engine_key = info.crypto[0];
+    let engine_addr = info.remote_rtp;
+    let caller_key = CryptoAttribute::answer_to(&engine_key).expect("caller key");
+    let crypto = format!("a={}\r\n", caller_key.to_attribute_value());
+    let answer = match answer_codecs {
+        None => caller_answer(caller_addr, "RTP/SAVP", 0, "PCMU", &crypto),
+        Some((formats, rtpmaps)) => format!(
+            "v=0\r\no=caller 10 10 IN IP4 {ip}\r\ns=-\r\nc=IN IP4 {ip}\r\nt=0 0\r\n\
+             m=audio {port} RTP/SAVP {formats}\r\n{rtpmaps}a=sendrecv\r\n{crypto}",
+            ip = caller_addr.ip(),
+            port = caller_addr.port(),
+        ),
+    };
+    let mut complete_flags = profile(Some("RTP/SAVP"), &["PCMU", "PCMA"]);
+    apply(&mut complete_flags);
+    if received_from {
+        complete_flags.received_from = Some(caller_addr.ip());
+    }
+    let completed = complete(&engine, CALL, answer, complete_flags).await;
+    assert!(matches!(completed, CmdResult::Ok { .. }), "{completed:?}");
+    let mut caller_leg = SecureLeg::new(&caller_key.key, &engine_key.key);
+    for sequence in 0..30u16 {
+        let mut sealed = Vec::new();
+        let mut clear = ulaw_rtp_packet(sequence, 0x0A0A_0A0A, 0xFF);
+        clear[1] = send_payload_type;
+        caller_leg.protect(&clear, &mut sealed).expect("protect");
+        caller.send_to(&sealed, engine_addr).await.expect("send");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let heard = next_uplink_frame(&frames).await.is_some();
+    let endpoint = engine.calls.get(CALL).map(|call| call.near.rtp.id);
+    let packets_dropped = endpoint
+        .and_then(|endpoint| engine.datapath().stats(endpoint))
+        .map_or(0, |stats| stats.packets_dropped);
+    assert!(matches!(delete(&engine, CALL).await, CmdResult::Ok { .. }));
+    let dropped_by_reason = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            Event::CallSummary { call_id, legs, .. } if call_id == CALL => legs.into_iter().next(),
+            _ => None,
+        })
+        .map(|leg| leg.packets_dropped_by_reason)
+        .unwrap_or_default();
+    TakeoverUplink {
+        heard,
+        packets_dropped,
+        dropped_by_reason,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_sdes_takeover_uplink_survives_received_from_alone() {
+    let uplink = sdes_takeover_uplink(false, true, Ipv4Addr::LOCALHOST).await;
+    assert!(uplink.heard, "uplink reaches the ws server");
+    assert_eq!(uplink.packets_dropped, 0);
+    assert!(uplink.dropped_by_reason.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_sdes_takeover_uplink_survives_the_voice_bot_flags_alone() {
+    let uplink = sdes_takeover_uplink(true, false, Ipv4Addr::LOCALHOST).await;
+    assert!(uplink.heard, "uplink reaches the ws server");
+    assert_eq!(uplink.packets_dropped, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_sdes_takeover_uplink_survives_a_far_end_on_another_loopback_address() {
+    let uplink = sdes_takeover_uplink(true, true, Ipv4Addr::new(127, 0, 0, 4)).await;
+    assert!(uplink.heard, "uplink reaches the ws server");
+    assert_eq!(uplink.packets_dropped, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_sdes_takeover_uplink_survives_the_production_complete_flags() {
+    let uplink = sdes_takeover_uplink(true, true, Ipv4Addr::LOCALHOST).await;
+    assert!(uplink.heard, "uplink reaches the ws server");
+    assert_eq!(uplink.packets_dropped, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_refuses_an_unanswered_payload_type_and_the_cdr_says_so() {
+    // RFC 3264 §6.1: the far end answered PCMU first and PCMA second, and sends PCMA. The takeover
+    // decodes the one format the call settled on (PCMU), so every packet is refused, and the refusal
+    // is counted under its own reason in the CDR instead of reading as an anonymous drop.
+    let uplink = sdes_takeover_far_end(
+        false,
+        true,
+        Ipv4Addr::LOCALHOST,
+        Some((
+            "0 8 101",
+            "a=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\n",
+        )),
+        8,
+    )
+    .await;
+    assert!(!uplink.heard, "no audio is decoded on the other format");
+    assert_eq!(uplink.packets_dropped, 30);
+    assert_eq!(
+        uplink.dropped_by_reason.get("payload_type"),
+        Some(&30),
+        "{:?}",
+        uplink.dropped_by_reason
+    );
+    assert_eq!(uplink.dropped_by_reason.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_sdes_call_on_the_local_pipeline_hears_the_far_end_with_received_from() {
+    // The same completion as the takeover's, without `ws_uri`: the near leg's ingress must
+    // authenticate every packet and count none as dropped.
+    let engine = engine_with_dispatcher();
+    let (caller, caller_addr) = phone().await;
+    let offer =
+        ok_sdp_text(&offer_local(&engine, CALL, profile(Some("RTP/SAVP"), &["PCMU"])).await);
+    let info = sdp::parse(&offer).expect("offer");
+    let engine_key = info.crypto[0];
+    let caller_key = CryptoAttribute::answer_to(&engine_key).expect("caller key");
+    let answer = caller_answer(
+        caller_addr,
+        "RTP/SAVP",
+        0,
+        "PCMU",
+        &format!("a={}\r\n", caller_key.to_attribute_value()),
+    );
+    let mut flags = profile(Some("RTP/SAVP"), &["PCMU"]);
+    flags.received_from = Some(caller_addr.ip());
+    assert!(matches!(
+        complete(&engine, CALL, answer, flags).await,
+        CmdResult::Ok { .. }
+    ));
+    let mut caller_leg = SecureLeg::new(&caller_key.key, &engine_key.key);
+    for sequence in 0..20u16 {
+        let mut sealed = Vec::new();
+        caller_leg
+            .protect(&ulaw_rtp_packet(sequence, 0x0A0A_0A0A, 0xFF), &mut sealed)
+            .expect("protect");
+        caller
+            .send_to(&sealed, info.remote_rtp)
+            .await
+            .expect("send");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let near = engine.calls.get(CALL).map(|call| call.near.rtp.id);
+    let stats = near
+        .and_then(|endpoint| engine.datapath().stats(endpoint))
+        .expect("stats");
+    assert_eq!(stats.packets_in, 20, "{stats:?}");
+    assert_eq!(stats.packets_dropped, 0, "{stats:?}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_sdes_call_on_the_local_pipeline_sends_the_prompt_as_srtp() {
     let engine = engine_with_dispatcher();

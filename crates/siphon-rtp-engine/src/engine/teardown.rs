@@ -153,6 +153,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .as_ref()
             .map(|far| self.leg_counters(call_id, far))
             .unwrap_or_default();
+        let near_drops = self.leg_drop_reasons(&call.near);
+        let far_drops = call
+            .far
+            .as_ref()
+            .map(|far| self.leg_drop_reasons(far))
+            .unwrap_or_default();
         let quality = self.media.final_quality(call_id, CDR_QUALITY_TIMEOUT).await;
         // RFC 4103 content QoS from the userspace text processor, when the text stream was promoted for
         // observability. `None` for an audio-only call, or a text stream left on the in-kernel relay
@@ -229,6 +235,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     call.near.remote_rtp,
                     &near_counters,
                     a_to_b,
+                    &near_drops,
                 );
                 self.log_cdr_leg(
                     call_id,
@@ -238,6 +245,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     far.remote_rtp,
                     &far_counters,
                     b_to_a,
+                    &far_drops,
                 );
                 // The stream the engine sends A is the one B→A carries, and the one it sends B is
                 // A→B's, so each leg's egress SSRC comes from the other direction.
@@ -262,6 +270,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         near_text,
                         near_media,
                         self.video_stats(&call.near),
+                        &near_drops,
                     ),
                     leg_summary(
                         call.to_tag.as_deref().unwrap_or("-"),
@@ -271,6 +280,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         far_text,
                         far_media,
                         self.video_stats(far),
+                        &far_drops,
                     ),
                 ]
             }
@@ -282,6 +292,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 caller_counters.bytes_out += far_counters.bytes_out;
                 caller_counters.packets_dropped += far_counters.packets_dropped;
                 caller_counters.packets_lost += far_counters.packets_lost;
+                // The caller's one record sums both sockets' counters, so it sums their reasons.
+                let caller_drops = merge_drop_reasons(&near_drops, &far_drops);
                 self.log_cdr_leg(
                     call_id,
                     "near",
@@ -290,6 +302,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     call.near.remote_rtp,
                     &caller_counters,
                     a_to_b,
+                    &caller_drops,
                 );
                 // The caller may reach either socket (see [`CallerMediaLeg`]), but its signalled
                 // address is on the near leg, as for the log line above.
@@ -318,6 +331,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     near_text,
                     caller_media,
                     None,
+                    &caller_drops,
                 )]
             }
         };
@@ -457,6 +471,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         total
     }
 
+    /// Why the datagrams a leg dropped were dropped, by reason, from whichever consumer refused
+    /// them. Only the WebSocket takeover counts reasons so far; every other leg reports none, and
+    /// its `packets_dropped` stands alone as it always did.
+    fn leg_drop_reasons(&self, leg: &Leg) -> Vec<(&'static str, u64)> {
+        let mut total = Vec::new();
+        for endpoint in leg.endpoint_ids() {
+            total = merge_drop_reasons(&total, &self.ws.drop_reasons(endpoint));
+        }
+        total
+    }
+
     /// Where a leg's party actually sent from, falling back to the address it signalled.
     ///
     /// Asked of each latch in turn because a leg lives on exactly one of them and none of them can
@@ -498,7 +523,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         remote: Option<std::net::SocketAddr>,
         counters: &siphon_rtp_datapath::EndpointStats,
         quality: Option<&DirectionQuality>,
+        dropped_by_reason: &[(&'static str, u64)],
     ) {
+        let dropped_by_reason = crate::ingress::format_drop_reasons(dropped_by_reason);
         let remote = remote.map_or_else(|| "-".to_string(), |addr| addr.to_string());
         match quality {
             Some(quality) if quality.ssrc.is_some() || quality.packets_received > 0 => {
@@ -532,6 +559,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     packets_out = counters.packets_out,
                     bytes_out = counters.bytes_out,
                     packets_dropped = counters.packets_dropped,
+                    dropped_by_reason = %dropped_by_reason,
                     net_lost = counters.packets_lost,
                     ssrc = %ssrc,
                     sources,
@@ -566,12 +594,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     packets_out = counters.packets_out,
                     bytes_out = counters.bytes_out,
                     packets_dropped = counters.packets_dropped,
+                    dropped_by_reason = %dropped_by_reason,
                     net_lost = counters.packets_lost,
                     "leg"
                 );
             }
         }
     }
+}
+
+/// Add two per-reason breakdowns, keeping the fixed order of the reasons' names.
+fn merge_drop_reasons(
+    left: &[(&'static str, u64)],
+    right: &[(&'static str, u64)],
+) -> Vec<(&'static str, u64)> {
+    let mut merged = std::collections::BTreeMap::<&'static str, u64>::new();
+    for (reason, count) in left.iter().chain(right) {
+        *merged.entry(reason).or_default() += count;
+    }
+    merged.into_iter().collect()
 }
 
 /// The `delete`/reap grace window for the CDR quality query: a slow or already-aborted media actor
@@ -639,6 +680,7 @@ fn leg_summary(
     text: Option<siphon_rtp_proto::TextStreamStats>,
     media: LegMedia,
     video: Option<siphon_rtp_proto::VideoStats>,
+    dropped_by_reason: &[(&'static str, u64)],
 ) -> LegSummary {
     let mut summary = LegSummary {
         tag: tag.to_string(),
@@ -653,6 +695,10 @@ fn leg_summary(
         packets_out: counters.packets_out,
         bytes_out: counters.bytes_out,
         packets_dropped: counters.packets_dropped,
+        packets_dropped_by_reason: dropped_by_reason
+            .iter()
+            .map(|(reason, count)| ((*reason).to_string(), *count))
+            .collect(),
         ssrc: None,
         packets_lost: None,
         loss_percent: None,
