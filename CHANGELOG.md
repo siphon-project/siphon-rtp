@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.6.0] — 2026-12-17
+
 ### Added
 
 - **A crypto bridge between two DTLS associations.** A call with DTLS on both legs that needs no
