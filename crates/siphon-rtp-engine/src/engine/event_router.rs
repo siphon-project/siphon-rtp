@@ -654,41 +654,62 @@ mod tests {
         // A real second thread reads the connection's queue while the router keeps it full and
         // drops the oldest over and over. Whatever the reader takes between the router's steps,
         // what it read is in order, and every dropped report is named by the instance it was.
-        // The test proves it hit the interleaving it is about: it runs rounds until the reader has
-        // read something between two drops, and fails if no round ever did.
-        let mut interleaved = false;
-        for round in 0..200u64 {
+        //
+        // The reader is paced, not free-running: a free reader either keeps up (the queue never
+        // fills, nothing is dropped) or is not scheduled at all (nothing is read between drops),
+        // and which one happens is the scheduler's choice. Here the test grants it one read every
+        // other delivery, so the queue fills and keeps dropping, and before each grant waits
+        // (bounded) until the previous one was used. The granted read still runs on the reader's
+        // own thread, concurrently with the router's trim and drain wherever it lands, and every
+        // round is guaranteed to have reads between drops: the interleaving is asserted per round.
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        for round in 0..20u64 {
             let (router, _inbox) = router();
             let attachment = router.attach(ClientGeneration(1));
             let mut receiver = attachment.receiver;
-            let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
-            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let granted = Arc::new(AtomicU64::new(0));
+            let reads = Arc::new(AtomicU64::new(0));
+            let done = Arc::new(AtomicBool::new(false));
             let reader = {
-                let (reads, done) = (reads.clone(), done.clone());
+                let (granted, reads, done) = (granted.clone(), reads.clone(), done.clone());
                 std::thread::spawn(move || {
                     let mut read = Vec::new();
                     loop {
-                        match receiver.try_recv() {
-                            Ok(event) => {
-                                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if reads.load(Ordering::SeqCst) < granted.load(Ordering::SeqCst) {
+                            if let Ok(event) = receiver.try_recv() {
                                 read.push(event);
+                                reads.fetch_add(1, Ordering::SeqCst);
+                                continue;
                             }
-                            Err(_) if done.load(std::sync::atomic::Ordering::SeqCst) => {
-                                read.extend(receiver.try_iter());
-                                return read;
-                            }
-                            Err(_) => std::thread::yield_now(),
+                        } else if done.load(Ordering::SeqCst) {
+                            read.extend(receiver.try_iter());
+                            return read;
                         }
+                        std::thread::yield_now();
                     }
                 })
             };
             let total = 3000u64;
             let mut dropped = Vec::new();
             let mut reads_at_last_drop = None;
+            let mut interleaved = false;
             for index in 0..total {
+                if index % 2 == 1 {
+                    // The previous grant was used before the next is given, so the reader trails
+                    // the router by at most one read, and that read races the delivery below.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while reads.load(Ordering::SeqCst) < granted.load(Ordering::SeqCst) {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "round {round}: the reader stalled on a granted read"
+                        );
+                        std::thread::yield_now();
+                    }
+                    granted.fetch_add(1, Ordering::SeqCst);
+                }
                 let (_, shed) = router.deliver(inactive(&index.to_string()), Some(index));
                 if !shed.is_empty() {
-                    let now = reads.load(std::sync::atomic::Ordering::SeqCst);
+                    let now = reads.load(Ordering::SeqCst);
                     if reads_at_last_drop.is_some_and(|before| before != now) {
                         interleaved = true;
                     }
@@ -696,7 +717,7 @@ mod tests {
                 }
                 dropped.extend(shed);
             }
-            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            done.store(true, Ordering::SeqCst);
             let read: Vec<u64> = reader
                 .join()
                 .unwrap()
@@ -730,14 +751,15 @@ mod tests {
                 accounted, everything,
                 "round {round}: read or dropped, once"
             );
-            if interleaved && round >= 20 {
-                return;
-            }
+            assert!(
+                !dropped.is_empty(),
+                "round {round}: the paced reader let the queue fill and drop"
+            );
+            assert!(
+                interleaved,
+                "round {round}: the reader read between two drops"
+            );
         }
-        assert!(
-            interleaved,
-            "no round had the reader read between two drops: the test did not exercise the race"
-        );
     }
 
     #[test]
