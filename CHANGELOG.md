@@ -35,6 +35,15 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Fixed
 
+- **The in-kernel XDP forward path now loads.** The kernel verifier rejected the classifier at
+  `BPF_PROG_LOAD` (observed on 6.12 and 7.3: "R1 offset is outside of the packet" on the first
+  payload byte), so the XDP datapath could not start at all. It has not loaded since the in-kernel
+  forward relay was added (v0.2.0). The UDP header address is now derived once (RFC 791 IHL, 20 to 60
+  bytes) with an opaque add so the compiler cannot fold the variable header length into the packet
+  pointer, and every UDP and payload access is a bounds-checked constant offset from it. No
+  behaviour change. The veth smoke test now fails on a program load or verifier failure instead of
+  skipping, and CI runs it as root.
+
 - **A control connection whose peer stops reading is closed.** Writes of events and responses to a
   control connection had no deadline: once the peer's receive window and the socket buffers were
   full, the connection task blocked in the write forever, never returned to the select that watches

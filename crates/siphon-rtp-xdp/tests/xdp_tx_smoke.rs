@@ -11,9 +11,12 @@
 //! kernel stamped `last_seen_ns` for `last_activity`) and the learned latch in the `FLOWS` value
 //! (asserting the kernel wrote the peer's source back — the `symmetric` latch policy, RFC 3550 §8).
 //!
-//! It **self-skips** (logs + returns Ok) when it lacks `CAP_NET_ADMIN` / veth / generic-XDP support
-//! — creating the veth pair or attaching the program fails — so `cargo test` stays green on an
-//! unprivileged box. Run as root on a kernel-capable box, it runs for real.
+//! It **self-skips** (logs + returns Ok) only when the environment lacks the privilege or kernel
+//! support to run it at all: `CAP_NET_ADMIN` / veth creation, `CAP_BPF` for the program load, or
+//! generic-XDP attach. So `cargo test` stays green on an unprivileged box. A program that the kernel
+//! refuses to load for any other reason (a verifier rejection) is a **failure** carrying the
+//! verifier output, and so is a relayed frame that never shows up: a skip there would let a
+//! classifier that cannot load pass CI. Run as root on a kernel-capable box, it runs for real.
 //!
 //! Only RFC 5737 / TEST-NET documentation addresses are used (no real subscriber data).
 
@@ -28,7 +31,7 @@ use std::time::Duration;
 use siphon_rtp_datapath::Dscp;
 use siphon_rtp_ebpf_common::{action, latch, source, FlowAction, FlowKey};
 use siphon_rtp_xdp::headers::{self, FrameAddrs, ETH_HDR_LEN, IPV4_HDR_LEN, UDP_HDR_LEN};
-use siphon_rtp_xdp::{AttachMode, Loader};
+use siphon_rtp_xdp::{AttachMode, Loader, XdpError};
 
 // veth pair + addressing (documentation ranges only).
 const VETH_ENGINE: &str = "sxveth0"; // classifier attaches here (the "engine" NIC)
@@ -36,6 +39,13 @@ const VETH_PEER: &str = "sxveth1"; // we inject on / capture from here
 const ENGINE_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1); // sxveth0 local address + relay src
 const NEXT_HOP_IP: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 2); // rewritten destination (static neigh)
 const CALLER_IP: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10); // the injected datagram's source
+
+/// Set (to anything) to turn every skip into a failure: the privileged CI run must really run.
+const REQUIRE_LIVE_VARIABLE: &str = "SIPHON_RTP_XDP_SMOKE_REQUIRE_LIVE";
+
+// bpf(2) constants (uapi/linux/bpf.h), absent from libc.
+const BPF_MAP_CREATE: libc::c_long = 0;
+const BPF_MAP_TYPE_ARRAY: u32 = 2;
 
 const ENGINE_PORT: u16 = 30000; // the FLOWS key port (where the caller's media lands)
 const OUT_DST_PORT: u16 = 7000; // rewritten destination port
@@ -51,6 +61,11 @@ const RTP_PAYLOAD: [u8; 16] = [
 fn xdp_tx_forward_rewrites_and_relays_on_veth() {
     match run_smoke() {
         Ok(SmokeOutcome::Ran) => {} // asserted inside
+        // CI runs this as root and sets the variable, so an environment that cannot run the smoke
+        // fails the job instead of passing it without having loaded anything.
+        Ok(SmokeOutcome::Skipped(reason)) if std::env::var_os(REQUIRE_LIVE_VARIABLE).is_some() => {
+            panic!("veth XDP_TX smoke skipped but {REQUIRE_LIVE_VARIABLE} is set: {reason}");
+        }
         Ok(SmokeOutcome::Skipped(reason)) => {
             eprintln!("skipping veth XDP_TX smoke: {reason}");
         }
@@ -100,32 +115,57 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
         }
     }
 
-    let engine_mac = read_mac(VETH_ENGINE)?;
+    // `bpf_fib_lookup` refuses a lookup on an interface that does not forward
+    // (`BPF_FIB_LKUP_RET_FWD_DISABLED`), and the kernel default is off. The relay is a forwarding
+    // hop, so enable it on the engine veth only (it is deleted with the pair), whatever the host's
+    // global `ip_forward` is. An unwritable /proc/sys is an environment limit, not a failure.
+    if fs::write(
+        format!("/proc/sys/net/ipv4/conf/{VETH_ENGINE}/forwarding"),
+        b"1",
+    )
+    .is_err()
+    {
+        return Ok(SmokeOutcome::Skipped(
+            "cannot enable IPv4 forwarding on the veth".to_string(),
+        ));
+    }
+
+    // Let udev finish renaming and addressing the new links before anything reads them (best effort:
+    // absent on a minimal host).
+    let _ = Command::new("udevadm").arg("settle").status();
+
     let peer_mac = read_mac(VETH_PEER)?;
 
     // Static neighbour so the FIB lookup for the rewritten destination resolves to the peer MAC
     // (no ARP needed) → the program takes the resolved XDP_TX path, not the userspace fallback.
-    if run_ip(&[
-        "neigh",
-        "replace",
-        "203.0.113.2",
-        "lladdr",
-        &mac_to_string(&peer_mac),
-        "dev",
-        VETH_ENGINE,
-        "nud",
-        "permanent",
-    ])
-    .is_err()
-    {
+    if add_static_neighbour(&peer_mac).is_err() {
         return Ok(SmokeOutcome::Skipped(
             "cannot add a static neighbour".to_string(),
         ));
     }
 
+    // `CAP_NET_ADMIN` (veth) does not imply BPF privilege. Probe it directly: the rendered load error
+    // carries no errno, and `EACCES` there can equally be a verifier rejection, so it is never
+    // read as "no privilege".
+    match probe_bpf_privilege() {
+        Ok(()) => {}
+        Err(libc::EPERM) => {
+            return Ok(SmokeOutcome::Skipped(
+                "no BPF privilege (bpf(BPF_MAP_CREATE) returned EPERM)".to_string(),
+            ));
+        }
+        Err(errno) => return Err(format!("bpf(BPF_MAP_CREATE) probe failed: errno {errno}")),
+    }
+
     // Attach the classifier to the engine side in SKB mode. Failure → skip (no generic XDP).
     let mut loader = match Loader::load(VETH_ENGINE, AttachMode::Skb, Dscp::DEFAULT) {
         Ok(loader) => loader,
+        // With BPF privilege proven above, any load failure (BPF_PROG_LOAD, a verifier rejection)
+        // is a real defect.
+        Err(error @ XdpError::Load(_)) => {
+            return Err(format!("the kernel rejected the XDP program: {error}"));
+        }
+        // No generic-XDP support on this interface / kernel.
         Err(error) => {
             return Ok(SmokeOutcome::Skipped(format!("cannot attach XDP: {error}")));
         }
@@ -166,6 +206,25 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
         .set_flow(key, flow)
         .map_err(|error| format!("set_flow: {error}"))?;
 
+    // Attaching the program (or a network manager on the host) can flush the entry added above: on a
+    // hosted runner it was gone by the time the datagram arrived, the lookup found no neighbour and
+    // the relay fell back to userspace. Check it, and re-add it right before the inject, so the
+    // smoke exercises the resolved path whatever happened in between. A real neighbour comes from
+    // ARP, so this is a test-environment concern only.
+    // Hosts running udev apply a name-derived MAC to a new veth asynchronously, so the addresses
+    // read at creation can be stale. Read them again now, after the attach and the flow install,
+    // which is what the frames below are built from and asserted against.
+    let engine_mac = read_mac(VETH_ENGINE)?;
+    let peer_mac = read_mac(VETH_PEER)?;
+    let neighbour_flushed = !neighbour_present(&peer_mac);
+    add_static_neighbour(&peer_mac).map_err(|error| format!("re-add the neighbour: {error}"))?;
+    if !neighbour_present(&peer_mac) {
+        return Err(format!(
+            "the static neighbour is not present right before the inject\n{}",
+            environment_report()
+        ));
+    }
+
     // Build the datagram the caller sends to the engine (valid checksums via the loader's builder).
     let inbound = FrameAddrs {
         dst_mac: engine_mac,
@@ -194,11 +253,17 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     loop {
         if std::time::Instant::now() >= deadline {
-            // Setup worked but nothing came back: treat as a kernel/veth generic-XDP_TX limitation
-            // (skip) rather than a rewrite regression (which would produce a *wrong* frame, below).
-            return Ok(SmokeOutcome::Skipped(
-                "no relayed frame observed (generic veth XDP_TX unsupported on this kernel?)"
-                    .to_string(),
+            // The program loaded and attached, so a missing relayed frame is a regression.
+            let stats = loader.flow_stats(key);
+            return Err(format!(
+                "no relayed frame observed after the program attached (per-flow stats: {stats:?}; \
+                 the neighbour added before the attach was {} by the time of the inject)\n{}",
+                if neighbour_flushed {
+                    "GONE"
+                } else {
+                    "still present"
+                },
+                environment_report()
             ));
         }
         let received = match capture.recv(&mut buffer) {
@@ -212,6 +277,13 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
         };
         // Only the relayed (rewritten) frame is destined to the next hop.
         if parsed.dst_ip != NEXT_HOP_IP {
+            continue;
+        }
+        // Our own outgoing copy of the injected frame is delivered to this socket too, and generic
+        // XDP rewrites the buffer it shares with that copy in place: caught mid-rewrite it already
+        // carries the next-hop address but still our (peer) source MAC. The relayed frame always
+        // leaves with the engine NIC as its source, so a frame from the peer is not the relay yet.
+        if frame.get(6..12) == Some(&peer_mac[..]) {
             continue;
         }
 
@@ -340,6 +412,102 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
 
         return Ok(SmokeOutcome::Ran);
     }
+}
+
+/// Install the permanent neighbour entry for the rewritten destination, so the FIB lookup resolves
+/// it to the peer MAC without ARP.
+fn add_static_neighbour(peer_mac: &[u8; 6]) -> Result<(), String> {
+    run_ip(&[
+        "neigh",
+        "replace",
+        "203.0.113.2",
+        "lladdr",
+        &mac_to_string(peer_mac),
+        "dev",
+        VETH_ENGINE,
+        "nud",
+        "permanent",
+    ])
+}
+
+/// Whether the next-hop neighbour entry currently resolves to the peer MAC.
+fn neighbour_present(peer_mac: &[u8; 6]) -> bool {
+    Command::new("ip")
+        .args(["neigh", "show", "203.0.113.2", "dev", VETH_ENGINE])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).contains(&mac_to_string(peer_mac)))
+        .unwrap_or(false)
+}
+
+/// What the kernel's next-hop lookup (`bpf_fib_lookup`) depends on, for a failure message: the
+/// program reports no drop reason, and a CI runner cannot be inspected afterwards.
+fn environment_report() -> String {
+    let mut report = String::from("environment at failure:\n");
+    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    report.push_str(&format!("kernel {}", kernel.trim()));
+    for scope in ["all", "default", VETH_ENGINE] {
+        for name in ["forwarding", "rp_filter"] {
+            let value = fs::read_to_string(format!("/proc/sys/net/ipv4/conf/{scope}/{name}"))
+                .map_or_else(
+                    |error| format!("unreadable ({error})"),
+                    |v| v.trim().to_string(),
+                );
+            report.push_str(&format!("\nconf.{scope}.{name} = {value}"));
+        }
+    }
+    let ip_forward = fs::read_to_string("/proc/sys/net/ipv4/ip_forward").unwrap_or_default();
+    report.push_str(&format!("\nip_forward = {}", ip_forward.trim()));
+    for args in [
+        vec!["-d", "link", "show", "dev", VETH_ENGINE],
+        vec!["addr", "show", "dev", VETH_ENGINE],
+        vec!["neigh", "show", "dev", VETH_ENGINE],
+        vec!["route", "show", "table", "all"],
+        vec!["rule", "show"],
+        vec![
+            "route",
+            "get",
+            "203.0.113.2",
+            "from",
+            "203.0.113.1",
+            "iif",
+            VETH_ENGINE,
+        ],
+    ] {
+        let output = Command::new("ip").args(&args).output();
+        let text = match output {
+            Ok(output) => format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+            Err(error) => format!("spawn failed: {error}"),
+        };
+        report.push_str(&format!("\n$ ip {}\n{}", args.join(" "), text.trim_end()));
+    }
+    report
+}
+
+/// Create and close a one-entry array map with a raw `bpf(BPF_MAP_CREATE)`. `Err(errno)` is the
+/// kernel's errno; the caller treats only `EPERM` as missing privilege.
+fn probe_bpf_privilege() -> Result<(), i32> {
+    // `union bpf_attr`, map-create arm: map_type, key_size, value_size, max_entries (u32 each).
+    let mut attribute = [0u8; 128];
+    for (index, field) in [BPF_MAP_TYPE_ARRAY, 4, 4, 1].into_iter().enumerate() {
+        attribute[index * 4..index * 4 + 4].copy_from_slice(&u32::to_ne_bytes(field));
+    }
+    let descriptor = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            BPF_MAP_CREATE,
+            attribute.as_mut_ptr(),
+            attribute.len(),
+        )
+    };
+    if descriptor >= 0 {
+        unsafe { libc::close(descriptor as i32) };
+        return Ok(());
+    }
+    Err(io::Error::last_os_error().raw_os_error().unwrap_or(0))
 }
 
 /// Deletes the veth pair on drop (deleting one side removes both).

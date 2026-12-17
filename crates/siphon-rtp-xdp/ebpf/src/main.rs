@@ -44,8 +44,10 @@
 //! lookups and the 4-byte header adjust remain TURN-specific.
 #![no_std]
 #![no_main]
+// `asm!` on the BPF target is still behind a feature gate; the toolchain is pinned to a nightly.
+#![feature(asm_experimental_arch)]
 
-use core::mem;
+use core::{arch::asm, mem};
 
 use aya_ebpf::{
     bindings::{
@@ -157,6 +159,61 @@ fn load<T: Copy>(ctx: &XdpContext, offset: usize) -> Result<T, ()> {
     Ok(unsafe { *ptr_at::<T>(ctx, offset)? })
 }
 
+/// The address of the UDP header: `data + ETH_HDR_LEN + ihl`, the one place the packet pointer takes
+/// a variable offset (the IPv4 header length, RFC 791 §3.1: IHL x 4 = 20..=60 bytes).
+///
+/// The addition is done in `asm!` so LLVM cannot reassociate it. Left to the compiler, the constant
+/// parts of every later `udp + K` access are folded into the scalar *before* it is added to `data`,
+/// which leaves a packet pointer with a zero fixed offset and a variable part. The verifier
+/// derives a packet range from the fixed offset of the pointer in the bounds compare, so such a check
+/// proves nothing and the access is rejected ("R1 offset is outside of the packet"). With the opaque
+/// add, every access is `udp` plus an immediate, which is the form the verifier tracks on every
+/// kernel. `ihl` must already be bounded to 20..=60 by the caller (the verifier tracks the mask).
+#[inline(always)]
+fn udp_header_address(ctx: &XdpContext, ihl: usize) -> usize {
+    let mut address = ctx.data() + ETH_HDR_LEN;
+    // SAFETY: a register add with no memory access and no stack use.
+    unsafe {
+        asm!(
+            "{address} += {ihl}",
+            address = inout(reg) address,
+            ihl = in(reg) ihl,
+            options(nomem, nostack),
+        );
+    }
+    address
+}
+
+/// A bounds-checked pointer `offset` bytes into the UDP header at `udp` (see [`udp_header_address`]).
+/// The compare is `udp + (offset + size) > data_end` with a constant addend, so the verifier derives
+/// the range for the whole `udp` pointer from it.
+#[inline(always)]
+fn udp_ptr_at<T>(ctx: &XdpContext, udp: usize, offset: usize) -> Result<*mut T, ()> {
+    if udp + (offset + mem::size_of::<T>()) > ctx.data_end() {
+        return Err(());
+    }
+    Ok((udp + offset) as *mut T)
+}
+
+/// Read a `T` at `offset` from the UDP header (bounds-checked).
+#[inline(always)]
+fn load_udp<T: Copy>(ctx: &XdpContext, udp: usize, offset: usize) -> Result<T, ()> {
+    Ok(unsafe { *udp_ptr_at::<T>(ctx, udp, offset)? })
+}
+
+/// Write `value` at `offset` from the UDP header (bounds-checked); byte arrays only, as [`store`].
+#[inline(always)]
+fn store_udp<T>(ctx: &XdpContext, udp: usize, offset: usize, value: T) -> Result<(), ()> {
+    unsafe { *udp_ptr_at::<T>(ctx, udp, offset)? = value };
+    Ok(())
+}
+
+/// Read a network-order 16-bit field at `offset` from the UDP header as a host-order `u16`.
+#[inline(always)]
+fn load_be_u16_udp(ctx: &XdpContext, udp: usize, offset: usize) -> Result<u16, ()> {
+    Ok(u16::from_be_bytes(load_udp::<[u8; 2]>(ctx, udp, offset)?))
+}
+
 /// Store `value` at `offset` in the packet buffer (bounds-checked). Used with `[u8; N]` byte arrays
 /// so the byte order is explicit (`to_be_bytes` at the call site), never host-endian-dependent.
 #[inline(always)]
@@ -265,8 +322,8 @@ fn try_classify(ctx: &XdpContext) -> Result<u32, ()> {
 
     // UDP: destination port keys the flow.
     let ip_offset = ETH_HDR_LEN;
-    let udp_offset = ETH_HDR_LEN + ihl;
-    let dest_port: u16 = load(ctx, udp_offset + 2)?; // network order
+    let udp = udp_header_address(ctx, ihl);
+    let dest_port: u16 = load_udp(ctx, udp, 2)?; // network order
 
     // UDP payload bytes for stats = IP total length (RFC 791) minus the IP header (ihl) and the 8-byte
     // UDP header (RFC 768). This matches the loopback backend's byte accounting (the recv_from /
@@ -310,7 +367,8 @@ fn try_classify(ctx: &XdpContext) -> Result<u32, ()> {
             source_ipv4,
             payload_len,
             ip_offset,
-            udp_offset,
+            udp,
+            ihl,
         )
         .unwrap_or_else(|()| {
             // Truncated/malformed datagram: drop (do not XDP_PASS partial media).
@@ -333,7 +391,7 @@ fn try_classify(ctx: &XdpContext) -> Result<u32, ()> {
                 // a check must reach it — including the peer-reflexive one, which by definition does
                 // not come from the adopted source yet. A datagram too short to classify is treated as
                 // not-STUN and faces the gate.
-                let is_check = match load::<u8>(ctx, udp_offset + 8) {
+                let is_check = match load_udp::<u8>(ctx, udp, 8) {
                     Ok(first_byte) => is_stun(&[first_byte]),
                     Err(()) => false,
                 };
@@ -348,7 +406,7 @@ fn try_classify(ctx: &XdpContext) -> Result<u32, ()> {
                         None
                     };
                     let src_ip_host = load_be_u32(ctx, ip_offset + 12)?;
-                    let src_port_host = load_be_u16(ctx, udp_offset)?;
+                    let src_port_host = load_be_u16_udp(ctx, udp, 0)?;
                     if !ice_media_allowed(adopted, src_ip_host, src_port_host) {
                         account(stats_entry, |s| s.packets_dropped += 1);
                         return Ok(xdp_action::XDP_DROP);
@@ -478,12 +536,16 @@ fn forward_in_kernel(
     source_ipv4: u32,
     payload_len: u64,
     ip_offset: usize,
-    udp_offset: usize,
+    udp: usize,
+    ihl: usize,
 ) -> Result<u32, ()> {
-    let payload_offset = udp_offset + 8;
+    // RFC 768: the payload follows the 8-byte UDP header. Every payload access below is relative to
+    // `udp` (constant offsets); `payload_offset` is the scalar from the frame start, for the helper.
+    const PAYLOAD: usize = 8;
+    let payload_offset = ETH_HDR_LEN + ihl + PAYLOAD;
 
     // --- Layer 1: RFC 7983 first-byte demux (only RTP/RTCP may drive a Forward relay). ----------
-    let first_byte: u8 = match load::<u8>(ctx, payload_offset) {
+    let first_byte: u8 = match load_udp::<u8>(ctx, udp, PAYLOAD) {
         Ok(byte) => byte,
         // No payload at all — not media on a media flow.
         Err(()) => {
@@ -517,7 +579,7 @@ fn forward_in_kernel(
     // The datagram source in host order (used by the gates below and — as old_src — for the
     // checksum fixup further down). Kernel-private latch state uses this representation throughout.
     let src_ip_host = load_be_u32(ctx, ip_offset + 12)?;
-    let src_port_host = load_be_u16(ctx, udp_offset)?;
+    let src_port_host = load_be_u16_udp(ctx, udp, 0)?;
 
     // --- Layer 4: ICE supersedes layers 2 and 3 (RFC 8445 §7; §4 layer 4). ----------------------
     // On an ICE flow the adopted source *is* the gate: `Datapath::adopt_source` writes the latch
@@ -550,7 +612,7 @@ fn forward_in_kernel(
     // ICE flow — layer 4 above already pinned the path to what the agent adopted. ----------------
     if rule.ice == 0 && rule.latch_policy != latch::OFF {
         // The RTP SSRC (bytes 8..12 of the payload), or None for RTCP / a too-short datagram.
-        let ssrc = match load::<[u8; 12]>(ctx, payload_offset) {
+        let ssrc = match load_udp::<[u8; 12]>(ctx, udp, PAYLOAD) {
             Ok(rtp_header) => rtp_media_ssrc(&rtp_header),
             Err(()) => None,
         };
@@ -591,7 +653,7 @@ fn forward_in_kernel(
     // that never touch the forward decision: the RTP forward-gap loss estimate (RTP media only) and
     // the RTCP copy-to-userspace tap further below. A datagram too short for the 12-byte RTP header is
     // treated as non-media (RTCP-class) — it never pins the media path anyway.
-    let is_rtcp = match load::<[u8; 12]>(ctx, payload_offset) {
+    let is_rtcp = match load_udp::<[u8; 12]>(ctx, udp, PAYLOAD) {
         Ok(rtp_header) => {
             let is_media = rtp_media_ssrc(&rtp_header).is_some();
             if is_media {
@@ -654,7 +716,7 @@ fn forward_in_kernel(
         // below, only on a FIB hit. Defensive reads: on the (never-expected) short read, skip the tap.
         if let (Ok(local_ip_host), Ok(local_port_host)) = (
             load_be_u32(ctx, ip_offset + 16),
-            load_be_u16(ctx, udp_offset + 2),
+            load_be_u16_udp(ctx, udp, 2),
         ) {
             tap_rtcp(
                 ctx,
@@ -713,8 +775,8 @@ fn forward_in_kernel(
     // and the userspace loopback backend, which rewrite addresses only).
     let old_dst_ip_host = load_be_u32(ctx, ip_offset + 16)?;
     let old_ip_checksum = load_be_u16(ctx, ip_offset + 10)?;
-    let old_dst_port_host = load_be_u16(ctx, udp_offset + 2)?;
-    let old_udp_checksum = load_be_u16(ctx, udp_offset + 6)?;
+    let old_dst_port_host = load_be_u16_udp(ctx, udp, 2)?;
+    let old_udp_checksum = load_be_u16_udp(ctx, udp, 6)?;
 
     let new_ip_checksum = ipv4_checksum_after_addr_rewrite(
         old_ip_checksum,
@@ -756,9 +818,9 @@ fn forward_in_kernel(
         store::<u8>(ctx, ip_offset + 1, new_tos)?;
     }
     store::<[u8; 2]>(ctx, ip_offset + 10, new_ip_checksum.to_be_bytes())?;
-    store::<[u8; 2]>(ctx, udp_offset, new_src_port_host.to_be_bytes())?;
-    store::<[u8; 2]>(ctx, udp_offset + 2, new_dst_port_host.to_be_bytes())?;
-    store::<[u8; 2]>(ctx, udp_offset + 6, new_udp_checksum.to_be_bytes())?;
+    store_udp::<[u8; 2]>(ctx, udp, 0, new_src_port_host.to_be_bytes())?;
+    store_udp::<[u8; 2]>(ctx, udp, 2, new_dst_port_host.to_be_bytes())?;
+    store_udp::<[u8; 2]>(ctx, udp, 6, new_udp_checksum.to_be_bytes())?;
 
     // L2: the FIB gave us the egress source MAC and the next-hop destination MAC.
     store::<[u8; 6]>(ctx, 0, params.dmac)?;

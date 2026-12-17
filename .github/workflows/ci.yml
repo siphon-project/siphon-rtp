@@ -419,18 +419,18 @@ jobs:
       # test, all NIC-free. The veth smoke is compiled in here too and self-skips, unprivileged.
       - name: Run the loader + daemon tests
         run: cargo test
-      # Live veth XDP_TX relay smoke: attach the classifier in SKB mode, install a FORWARD flow,
-      # inject an RTP/UDP datagram and capture the frame the program relays — asserting the L2/L3/L4
-      # rewrite + both checksums. Self-skips (logs + passes) without CAP_NET_ADMIN / veth / generic
-      # XDP, so it never fails an unprivileged runner; `--nocapture` surfaces the skip/run message.
-      #
-      # Deliberately NOT run under sudo yet, although this runner could. Run as root on a 7.0 kernel
-      # (this nightly, bpf-linker 0.10.3), the verifier rejects the program at load: "R1 offset is
-      # outside of the packet" on the FORWARD path's first payload-byte read. And the smoke counts any
-      # attach failure as a skip, so a root run stays green without loading anything. Run it as root
-      # here once the program loads and an attach failure under root fails the test.
-      - name: veth XDP_TX relay smoke (self-skips without CAP_NET_ADMIN)
-        run: cargo test --test xdp_tx_smoke -- --nocapture
+      # Live veth XDP_TX relay smoke, as root: load the classifier (a verifier rejection fails the
+      # test with the verifier log), attach it in SKB mode, install a FORWARD flow, inject an RTP/UDP
+      # datagram and capture the frame the program relays, asserting the L2/L3/L4 rewrite + both
+      # checksums. Built as the runner user and only the test binary runs under sudo, so the target
+      # directory stays user-owned. The variable turns the smoke's environment skips (no veth, no
+      # generic XDP) into failures: a runner that cannot run it must not pass it.
+      - name: veth XDP_TX relay smoke (root)
+        run: |
+          binary=$(cargo test --test xdp_tx_smoke --no-run --message-format=json \
+            | jq -r 'select(.profile.test == true and .target.name == "xdp_tx_smoke") | .executable')
+          test -x "$binary"
+          sudo env SIPHON_RTP_XDP_SMOKE_REQUIRE_LIVE=1 "$binary" --nocapture
 
   # The MCPTT floor data channel against a real browser: headless Chrome (preinstalled on the hosted
   # runner) joins a forwarding room over ICE, DTLS-SRTP and SCTP; the script needs no npm packages.
@@ -460,5 +460,5 @@ jobs:
 
 # NOTE: the eBPF/XDP loader is an excluded workspace on its own pinned nightly + bpf-linker; the
 # `xdp-integration` job above builds, lints, format-checks and tests it on a hosted runner (every PR
-# and push). Running its veth + SKB-XDP attach smoke as root is a follow-up (see that job). CD
+# and push), including its veth + SKB-XDP attach smoke as root. CD
 # (release / container) is intentionally omitted for now.
