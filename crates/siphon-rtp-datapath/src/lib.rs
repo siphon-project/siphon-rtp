@@ -191,6 +191,32 @@ pub fn superseded_transport<T: Copy + PartialEq>(
         .filter(|barred| Some(*barred) != moved_to)
 }
 
+/// The bar a move of a signalled peer leaves on its endpoint, with the microsecond time it lifts:
+/// [`superseded_transport`] over the latched source, the `pending` bar (kept with its own deadline
+/// while it has not lifted at `now_micros`, never restarted) and the destination signalled before
+/// the move. A bar newly set lifts [`SUPERSEDED_BAR_MICROS`] after `now_micros`
+/// (docs/security-and-nat.md §4 layer 3, "superseded").
+#[must_use]
+pub fn superseded_bar<T: Copy + PartialEq>(
+    latched: Option<T>,
+    pending: Option<(T, u64)>,
+    signalled_before: Option<T>,
+    moved_to: Option<T>,
+    now_micros: u64,
+) -> Option<(T, u64)> {
+    let pending = pending.filter(|bar| now_micros < bar.1);
+    let barred = superseded_transport(
+        latched,
+        pending.map(|bar| bar.0),
+        signalled_before,
+        moved_to,
+    )?;
+    match pending {
+        Some(bar) if latched.is_none() && bar.0 == barred => Some(bar),
+        _ => Some((barred, now_micros.saturating_add(SUPERSEDED_BAR_MICROS))),
+    }
+}
+
 /// How (and whether) an endpoint learns its peer's real source — the latch lifecycle that follows a
 /// genuine NAT rebind but resists a hijack spray.
 /// See [`docs/security-and-nat.md`](../../../docs/security-and-nat.md) §4 layer 3.
@@ -1061,6 +1087,34 @@ mod tests {
 
     fn ip(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    #[test]
+    fn a_pending_bar_survives_a_later_move_with_its_deadline_until_it_lifts() {
+        let (a, b, c) = (1u8, 2u8, 3u8);
+        let window = SUPERSEDED_BAR_MICROS;
+        // A -> B set the bar on A at t=100; B -> C keeps it, deadline included.
+        let first = superseded_bar(None, None, Some(a), Some(b), 100).expect("bar");
+        assert_eq!(first, (a, 100 + window));
+        assert_eq!(
+            superseded_bar(None, Some(first), Some(b), Some(c), 500),
+            Some(first)
+        );
+        // Moving back onto the barred transport bars nothing.
+        assert_eq!(
+            superseded_bar(None, Some(first), Some(b), Some(a), 500),
+            None
+        );
+        // A lifted bar is forgotten: the previous destination is barred afresh.
+        assert_eq!(
+            superseded_bar(None, Some(first), Some(b), Some(c), 100 + window),
+            Some((b, 100 + 2 * window))
+        );
+        // A latched source outranks a pending bar and starts its own window.
+        assert_eq!(
+            superseded_bar(Some(c), Some(first), Some(b), Some(a), 500),
+            Some((c, 500 + window))
+        );
     }
 
     #[test]

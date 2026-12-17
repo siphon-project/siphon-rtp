@@ -534,6 +534,32 @@ mod tests {
     }
 
     #[test]
+    fn successive_moves_keep_the_first_bar_and_a_move_back_lifts_it() {
+        let a = address("192.0.2.1:4000");
+        let plan_to = |port: u16| plan(SourceFilter::Any, false, &format!("192.0.2.1:{port}"));
+        let (first, _) = latch_for(&plan_to(4000), None, 0);
+        let first = first.expect("latch");
+        assert_eq!(first.admit(a, Some(7), 0), Admission::Moved(a));
+        // A -> B -> C before anything latched: A stays barred, with the first move's deadline.
+        let (to_b, _) = latch_for(&plan_to(4002), Some(&first), 0);
+        let to_b = to_b.expect("latch");
+        let (to_c, _) = latch_for(&plan_to(4004), Some(&to_b), 1_000);
+        let to_c = to_c.expect("latch");
+        assert_eq!(to_c.admit(a, Some(7), 1_000), Admission::Refused);
+        assert_eq!(
+            to_c.admit(a, Some(7), crate::reply_latch::SUPERSEDED_BAR_MICROS),
+            Admission::Moved(a),
+            "the window the first move set, not one restarted by the second"
+        );
+        // A -> B -> A: the peer is back on the barred transport, which bars nothing.
+        let (back, _) = latch_for(&plan_to(4000), Some(&to_b), 0);
+        assert_eq!(
+            back.expect("latch").admit(a, Some(7), 0),
+            Admission::Moved(a)
+        );
+    }
+
+    #[test]
     fn a_repeated_registration_before_the_moved_peer_sends_keeps_the_superseded_bar() {
         let old = address("198.51.100.7:31000");
         let (first, _) = latch_for(&plan(SourceFilter::Any, false, "192.0.2.1:4000"), None, 0);

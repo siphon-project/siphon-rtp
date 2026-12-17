@@ -339,7 +339,9 @@ Latch state machine, per direction:
   peer before its first packet), the bar is the destination signalled before the move, since that
   is the socket still sending; every backend takes the same decision from
   `siphon_rtp_datapath::superseded_transport` (the latched source, else the carried or replaced
-  bar, else the previously signalled destination, and nothing when the peer moved back onto it),
+  bar, else the previously signalled destination, and nothing when the peer moved back onto it; a
+  further move before anything latched keeps the pending bar with its original deadline, and a move
+  back onto the barred transport clears it),
   and the XDP backend writes it into the kernel flow as `latch_state::SUPERSEDED` the same way. The
   SRTP bridge and the both-DTLS relay do the same when their moved peer had nothing latched. A NATed peer still latches its real source on the new
   port, and until something latches the reply goes to the new signalled destination. The bar is

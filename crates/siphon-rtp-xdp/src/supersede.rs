@@ -203,25 +203,42 @@ fn superseded_action(
     destination: SocketAddr,
     until_ns: u64,
 ) -> Option<FlowAction> {
-    let latched = match existing.latch_valid {
-        latch_state::LATCHED => Some(SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::from(existing.latched_ipv4),
-            existing.latched_port,
-        ))),
-        latch_state::NONE => None,
+    let held = SocketAddr::V4(SocketAddrV4::new(
+        Ipv4Addr::from(existing.latched_ipv4),
+        existing.latched_port,
+    ));
+    let (latched, carried) = match existing.latch_valid {
+        latch_state::LATCHED => (Some(held), None),
+        latch_state::NONE => (None, None),
+        // A bar an earlier move set and nothing has lifted: it outranks the previously signalled
+        // destination and keeps its own deadline.
+        latch_state::SUPERSEDED => (None, Some(held)),
         _ => return None,
     };
     // The shared rule (docs/security-and-nat.md §4 layer 3, "superseded"): what the flow latched,
-    // else what its own rewrite replaced, else the destination signalled before the move, so a move
-    // that comes before the first packet still bars the replaced socket.
-    let SocketAddr::V4(barred) = siphon_rtp_datapath::superseded_transport(
+    // else the bar it carries or its own rewrite replaced, else the destination signalled before the
+    // move, so a move that comes before the first packet still bars the replaced socket.
+    let barred = siphon_rtp_datapath::superseded_transport(
         latched,
-        replaced.map(SocketAddr::V4),
+        carried.or(replaced.map(SocketAddr::V4)),
         signalled_before,
         Some(destination),
-    )?
-    else {
-        return None;
+    );
+    let barred = match (barred, carried) {
+        // The peer moved back onto the barred transport: it is the peer again, nothing stays barred.
+        (None, Some(_)) => {
+            let mut cleared = *existing;
+            cleared.latched_ipv4 = 0;
+            cleared.latched_port = 0;
+            cleared.latched_ssrc = 0;
+            cleared.latch_valid = latch_state::NONE;
+            cleared.superseded_until_ns = 0;
+            return Some(cleared);
+        }
+        // Still barred: the move does not restart the window.
+        (Some(_), Some(_)) => return None,
+        (Some(SocketAddr::V4(barred)), None) => barred,
+        _ => return None,
     };
     let mut updated = *existing;
     updated.latched_ipv4 = u32::from(*barred.ip());
@@ -469,6 +486,32 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn successive_moves_keep_the_carried_bar_and_a_move_back_clears_it() {
+        let first: SocketAddr = "198.51.100.10:5000".parse().expect("address");
+        let second: SocketAddr = "198.51.100.10:5004".parse().expect("address");
+        let third: SocketAddr = "198.51.100.10:5008".parse().expect("address");
+        // A -> B with nothing latched bars A.
+        let barred = superseded_action(
+            &latched_action(latch_state::NONE),
+            None,
+            Some(first),
+            second,
+            NOW + WINDOW_NS,
+        )
+        .expect("A is barred");
+        // B -> C before anything latched: A stays barred with the deadline the first move set.
+        assert_eq!(
+            superseded_action(&barred, None, Some(second), third, NOW + 5 * WINDOW_NS),
+            None
+        );
+        // B -> A: the peer is back on the barred transport, which is cleared.
+        let cleared = superseded_action(&barred, None, Some(second), first, NOW + 5 * WINDOW_NS)
+            .expect("the bar is cleared");
+        assert_eq!(cleared.latch_valid, latch_state::NONE);
+        assert_eq!(cleared.latched_port, 0);
     }
 
     #[test]
