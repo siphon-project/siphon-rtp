@@ -93,7 +93,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 if let Err(reason) = refuse_forward_security(&profile, media) {
                     return error_result("forward_offer", &reason);
                 }
-                self.forward_offer(&conference_id, from_tag, profile, media)
+                self.forward_offer(client, &conference_id, from_tag, profile, media)
                     .await
             }
             Command::ForwardAnswer {
@@ -105,6 +105,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 self.forward_answer(client, &conference_id, &from_tag, &sdp, received_from)
                     .await
             }
+            Command::ForwardList => self.forward_list(client),
             Command::ForwardLeave {
                 conference_id,
                 from_tag,
@@ -266,6 +267,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 VideoSeat::Open(open) => Some(open.config.clone()),
                 _ => None,
             },
+            owner: Some(client.0),
         };
         if let Err(refusal) = self
             .seat_forward_member(
@@ -608,6 +610,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.awaiting_media.remove(&endpoint);
             self.release_endpoint(endpoint).await;
         }
+        // The seat may have been the last thing holding a disconnected controller's identity.
+        self.reap_detached_controllers();
         true
     }
 

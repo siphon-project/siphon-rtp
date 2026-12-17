@@ -210,7 +210,7 @@ impl Shape {
 struct Rig {
     engine: Engine<UdpLoopbackDatapath>,
     /// The control client's events, registered before the call exists.
-    events: flume::Receiver<Event>,
+    events: ConnectionEvents,
     shape: Shape,
     caller: Party,
     callee: Party,

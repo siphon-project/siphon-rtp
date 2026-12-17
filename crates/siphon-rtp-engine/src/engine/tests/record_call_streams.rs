@@ -10,7 +10,7 @@ use siphon_rtp_proto::RecordingEndReason;
 
 /// Every `recording_finished` that arrives within `window`, by recording id.
 async fn finished_within(
-    events: &flume::Receiver<Event>,
+    events: &mut ConnectionEvents,
     window: Duration,
 ) -> Vec<(String, Option<String>, u64, RecordingEndReason)> {
     let mut finished = Vec::new();
@@ -36,7 +36,7 @@ async fn recorded_call(
     directory: &std::path::Path,
 ) -> (
     Engine<UdpLoopbackDatapath>,
-    flume::Receiver<Event>,
+    ConnectionEvents,
     (UdpSocket, SocketAddr),
     (UdpSocket, SocketAddr),
 ) {
@@ -131,13 +131,13 @@ fn no_partial_files(directory: &std::path::Path) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_recorded_call_reports_one_finished_file_per_party() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let (engine, events, (phone_a, near), (phone_b, far)) =
+    let (engine, mut events, (phone_a, near), (phone_b, far)) =
         recorded_call("rec-both", directory.path()).await;
     talk(&phone_a, near, 0x0A0A_0A0A, 0, 10).await;
     talk(&phone_b, far, 0x0B0B_0B0B, 0, 10).await;
     hang_up(&engine, "rec-both").await;
 
-    let mut finished = finished_within(&events, Duration::from_secs(3)).await;
+    let mut finished = finished_within(&mut events, Duration::from_secs(3)).await;
     finished.sort_by(|left, right| left.0.cmp(&right.0));
     assert_eq!(
         finished.len(),
@@ -172,12 +172,12 @@ async fn a_recorded_call_reports_one_finished_file_per_party() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_party_that_never_spoke_reports_no_audio_and_leaves_no_file() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let (engine, events, (phone_a, near), _callee) =
+    let (engine, mut events, (phone_a, near), _callee) =
         recorded_call("rec-one-way", directory.path()).await;
     talk(&phone_a, near, 0x0A0A_0A0A, 0, 10).await;
     hang_up(&engine, "rec-one-way").await;
 
-    let finished = finished_within(&events, Duration::from_secs(3)).await;
+    let finished = finished_within(&mut events, Duration::from_secs(3)).await;
     let callee = finished
         .iter()
         .find(|(recording_id, ..)| recording_id == "rec-one-way-b")
@@ -207,7 +207,7 @@ async fn a_recorded_call_keeps_one_file_per_party_across_a_renegotiation() {
     // half overwrote. The re-answer does not repeat `record_call` — the recording asked for at answer
     // runs until the call ends.
     let directory = tempfile::tempdir().expect("tempdir");
-    let (engine, events, (phone_a, near), (phone_b, _far)) =
+    let (engine, mut events, (phone_a, near), (phone_b, _far)) =
         recorded_call("rec-reinvite", directory.path()).await;
     let addr_a = phone_a.local_addr().expect("a addr");
     let addr_b = phone_b.local_addr().expect("b addr");
@@ -222,7 +222,7 @@ async fn a_recorded_call_keeps_one_file_per_party_across_a_renegotiation() {
     )
     .await;
     assert!(
-        finished_within(&events, Duration::from_millis(300))
+        finished_within(&mut events, Duration::from_millis(300))
             .await
             .is_empty(),
         "a renegotiation does not end the recording"
@@ -230,7 +230,7 @@ async fn a_recorded_call_keeps_one_file_per_party_across_a_renegotiation() {
     talk(&phone_a, near, 0x0A0A_0A0A, 15, 15).await;
     hang_up(&engine, "rec-reinvite").await;
 
-    let finished = finished_within(&events, Duration::from_secs(3)).await;
+    let finished = finished_within(&mut events, Duration::from_secs(3)).await;
     let caller: Vec<_> = finished
         .iter()
         .filter(|(recording_id, ..)| recording_id == "rec-reinvite-a")
@@ -252,7 +252,7 @@ async fn a_runtime_recording_keeps_recording_across_a_renegotiation() {
     // first re-INVITE with a short file and no stop from anyone.
     let directory = tempfile::tempdir().expect("tempdir");
     let (engine, (phone_a, near), (phone_b, _far)) = two_party_relay("rt-reinvite").await;
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let addr_a = phone_a.local_addr().expect("a addr");
     let addr_b = phone_b.local_addr().expect("b addr");
     let started = engine
@@ -291,7 +291,7 @@ async fn a_runtime_recording_keeps_recording_across_a_renegotiation() {
     )
     .await;
     assert!(
-        finished_within(&events, Duration::from_millis(300))
+        finished_within(&mut events, Duration::from_millis(300))
             .await
             .is_empty(),
         "a renegotiation does not end the recording"
@@ -308,7 +308,7 @@ async fn a_runtime_recording_keeps_recording_across_a_renegotiation() {
         )
         .await;
     assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
-    let finished = finished_within(&events, Duration::from_secs(2)).await;
+    let finished = finished_within(&mut events, Duration::from_secs(2)).await;
     assert_eq!(finished.len(), 1, "one event: {finished:?}");
     assert_eq!(finished[0].0, recording_id);
     assert_eq!(finished[0].3, RecordingEndReason::Stopped);
@@ -326,7 +326,7 @@ async fn stopping_one_recording_leaves_another_on_the_same_call_running() {
     // recordings on one call is ordinary now (`record_call` is two by construction).
     let directory = tempfile::tempdir().expect("tempdir");
     let (engine, (phone_a, near), _callee) = two_party_relay("two-recs").await;
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let start = |name: &str| Command::StartRecording {
         call_id: "two-recs".into(),
         from_tag: "tag-a".into(),
@@ -360,7 +360,7 @@ async fn stopping_one_recording_leaves_another_on_the_same_call_running() {
             },
         )
         .await;
-    let after_first = finished_within(&events, Duration::from_millis(500)).await;
+    let after_first = finished_within(&mut events, Duration::from_millis(500)).await;
     assert_eq!(
         after_first.len(),
         1,
@@ -378,7 +378,7 @@ async fn stopping_one_recording_leaves_another_on_the_same_call_running() {
             },
         )
         .await;
-    let after_second = finished_within(&events, Duration::from_secs(2)).await;
+    let after_second = finished_within(&mut events, Duration::from_secs(2)).await;
     assert_eq!(after_second.len(), 1, "{after_second:?}");
     assert_eq!(after_second[0].0, second);
     assert_eq!(after_second[0].3, RecordingEndReason::Stopped);

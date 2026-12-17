@@ -33,6 +33,26 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   Hold, release and seat read each party's keying (none, SDES or DTLS) instead of assuming one DTLS
   party per call.
 
+- **`forward_list` lists the calling controller's forwarding seats.** The verb answers the forwarding
+  rooms the calling `controller_id` seated (answered seats and offers awaiting an answer), each seat
+  with `from_tag`, `pending` and `idle_secs`, the quantity `forward_seat_inactive` measures. It is
+  scoped like `list`: a peer controller's seats in the same room are never listed. A controller that
+  restarted can find the seats it left behind and `forward_leave` them. `node_info.features` lists
+  `forward_list`. The proto crate gains `Command::ForwardList`, `CmdResult::ForwardList`,
+  `ForwardListRoom` and `ForwardListSeat`, all additive.
+
+- **A quiet seat is reported again when its controller re-attaches.** A connection that claims a
+  `controller_id` that already owns forwarding seats clears the seats' reported mark, so the seats
+  still quiet get `forward_seat_inactive` on the next scan, once, on the new connection. Before, a
+  seat reported to the previous connection stayed silent until it was heard from. `node_info.features`
+  lists `forward_seat_inactive_reattach`. Events are delivered per connection: a superseded connection
+  never receives what the replacement is owed, nothing is duplicated or reordered across the switch,
+  and events raised while no connection is attached wait in a bounded buffer (oldest dropped first,
+  a dropped quiet report is raised again by the next scan, and only the report that was dropped
+  is undone, never a newer one of the same seat). A command that runs as a task of its own holds
+  its controller identity from the moment the connection accepts it, so the connection ending first
+  cannot release the identity; a command whose identity is already gone is answered with an error).
+
 ### Changed
 
 - **The bar on a superseded port now runs out after 2 s.** Since 1.5.0 a peer that a re-answer moved
@@ -69,6 +89,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   bytes are accepted, so a slow reader that keeps draining is left alone) is logged at warn with the
   client and controller identity and ends the connection, so the registration is released and the
   superseded connection goes away.
+- **A controller that holds only forwarding seats keeps its identity across a disconnect.** The
+  keep-alive check counted calls and mixing-room seats but not forwarding-room seats, so a controller
+  with only forwarding seats (answered, or offered and not yet answered) had its identity reaped and
+  its event channel dropped on disconnect. Its old seats kept sending `forward_seat_inactive` into
+  the dropped channel, and the controller that reconnected under the same `controller_id` never saw
+  them. A forwarding seat now records the identity that seated it and holds that identity while it
+  lives; the identity is released when the last seat or offer ends, including by the idle-room and
+  unanswered-offer reapers. An identity is also never reaped while a command of it is in flight.
 - **A NATed ICE party is heard on the decoding kinds of an ice-lite engine.** A party whose checks and
   media come from its NAT mapping rather than its `c=` (a browser behind NAT signals its srflx
   candidate) heard nothing and was heard by no one on `Media`, `SrtpMedia`, `SrtpOffererMedia`,

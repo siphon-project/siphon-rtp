@@ -41,6 +41,7 @@ fn seat_config(index: u8) -> ForwardSeatConfig {
         app_events: None,
         media_srtcp: Vec::new(),
         video: None,
+        owner: None,
     }
 }
 

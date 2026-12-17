@@ -96,6 +96,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             client_calls: DashMap::new(),
             events: DashMap::new(),
             next_client_generation: std::sync::atomic::AtomicU64::new(0),
+            in_flight: DashMap::new(),
             controllers: DashMap::new(),
             controller_ids: DashMap::new(),
             endpoint_calls: DashMap::new(),

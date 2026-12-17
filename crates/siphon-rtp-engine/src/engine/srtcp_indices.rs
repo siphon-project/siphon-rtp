@@ -170,6 +170,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 ),
             }
         }
+        self.pump_all_events();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs());

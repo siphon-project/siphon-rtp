@@ -119,7 +119,7 @@ struct ConnectionIdentity<D: Datapath + Clone + Send + 'static> {
     generation: ClientGeneration,
     /// The stable identity this connection claimed, if it claimed one.
     controller: Option<String>,
-    events: flume::Receiver<Event>,
+    events: crate::engine::ConnectionEvents,
     /// The client's `rtcp_app` queue, drained beside `events` (see [`crate::app_events`]).
     app_events: flume::Receiver<Event>,
     /// The client's data channel queue, drained beside both (see [`crate::data_events`]).
@@ -385,7 +385,7 @@ where
                     }
                 }
             }
-            (event, from_data) = next_event(&identity.events, &identity.app_events, &identity.data_events) => {
+            (event, from_data) = next_event(&mut identity.events, &identity.app_events, &identity.data_events) => {
                 // The engine's actors name a call by its key; the wire names it by `call_id`
                 // with the scope beside it, and an unscoped event is unchanged by this. A held
                 // lane is named by the key too, so it is looked up before the key is taken out.
@@ -425,20 +425,20 @@ where
 /// releasing its slot ([`DataEventReceiver::recv_held`]), which the caller releases once the event is
 /// written or abandoned.
 async fn next_event(
-    events: &flume::Receiver<Event>,
+    events: &mut crate::engine::ConnectionEvents,
     app_events: &flume::Receiver<Event>,
     data_events: &DataEventReceiver,
 ) -> (Event, bool) {
     /// A closed queue never yields again; park it rather than spin the loop on its error.
-    async fn receive(queue: &flume::Receiver<Event>) -> Event {
-        match queue.recv_async().await {
+    async fn receive<E>(next: impl std::future::Future<Output = Result<Event, E>>) -> Event {
+        match next.await {
             Ok(event) => event,
             Err(_) => std::future::pending().await,
         }
     }
     tokio::select! {
-        event = receive(events) => (event, false),
-        event = receive(app_events) => (event, false),
+        event = receive(events.recv_async()) => (event, false),
+        event = receive(app_events.recv_async()) => (event, false),
         event = data_events.recv_held() => (event, true),
     }
 }
@@ -629,13 +629,19 @@ where
         {
             return Some(self.handle(scope.as_deref(), command).await);
         }
+        // Held here, before the task exists: it can first run after this connection has ended, and
+        // the identity must not be released in between.
+        let Some(hold) = self.engine.try_hold_identity(self.client) else {
+            return Some(CmdResult::Error {
+                reason: "the controller identity this command belongs to has ended".to_string(),
+            });
+        };
         self.held.entry(lane.to_owned()).or_default();
         let (engine, client, done) = (self.engine.clone(), self.client, self.done.clone());
         let lane = lane.to_owned();
         tokio::spawn(async move {
-            let result = engine
-                .handle_scoped(client, scope.as_deref(), command)
-                .await;
+            let result = engine.handle_held(client, scope.as_deref(), command).await;
+            drop(hold);
             // The connection may be gone by now; the command was served all the same.
             let _ = done.send(Finished { id, lane, result });
         });
@@ -836,6 +842,7 @@ mod tests {
     #[tokio::test]
     async fn the_connection_drains_the_app_queue_beside_the_ordinary_one_in_order() {
         let (ordinary_tx, events) = flume::bounded(8);
+        let mut events = crate::engine::ConnectionEvents::from_receiver(events);
         let (floor, app_events) = flume::bounded(8);
         let data = DataEventQueue::new(8);
         let data_events = data.receiver();
@@ -844,7 +851,7 @@ mod tests {
         ordinary_tx.send(ordinary("call")).unwrap();
         let mut heard = Vec::new();
         for _ in 0..3 {
-            heard.push(next_event(&events, &app_events, &data_events).await.0);
+            heard.push(next_event(&mut events, &app_events, &data_events).await.0);
         }
         let subtypes: Vec<u8> = heard
             .iter()
@@ -860,6 +867,7 @@ mod tests {
     #[tokio::test]
     async fn the_connection_drains_the_data_channel_queue_in_order() {
         let (_ordinary_tx, events) = flume::bounded::<Event>(8);
+        let mut events = crate::engine::ConnectionEvents::from_receiver(events);
         let (_floor, app_events) = flume::bounded::<Event>(8);
         let data = DataEventQueue::new(8);
         let data_events = data.receiver();
@@ -876,7 +884,7 @@ mod tests {
         }
         let mut heard = Vec::new();
         for _ in 0..3 {
-            match next_event(&events, &app_events, &data_events).await.0 {
+            match next_event(&mut events, &app_events, &data_events).await.0 {
                 Event::DataChannelMessage { stream_id, .. } => heard.push(stream_id),
                 other => panic!("unexpected {other:?}"),
             }
@@ -912,10 +920,11 @@ mod tests {
     ) -> usize {
         let receiver = queue.receiver();
         let (_ordinary, events) = flume::bounded::<Event>(1);
+        let mut events = crate::engine::ConnectionEvents::from_receiver(events);
         let (_app, app_events) = flume::bounded::<Event>(1);
         let mut parked = 0;
         while !receiver.is_empty() {
-            let (event, from_data) = next_event(&events, &app_events, &receiver).await;
+            let (event, from_data) = next_event(&mut events, &app_events, &receiver).await;
             assert!(from_data);
             let lane = lanes.held_lane(&event);
             let channel = ChannelRef::of(&event);
@@ -972,12 +981,13 @@ mod tests {
     #[tokio::test]
     async fn a_closed_queue_parks_instead_of_spinning() {
         let (_keep_open, events) = flume::bounded::<Event>(1);
+        let mut events = crate::engine::ConnectionEvents::from_receiver(events);
         let (floor, app_events) = flume::bounded::<Event>(1);
         drop(floor);
         let data_events = DataEventQueue::new(1).receiver();
         let waited = tokio::time::timeout(
             std::time::Duration::from_millis(50),
-            next_event(&events, &app_events, &data_events),
+            next_event(&mut events, &app_events, &data_events),
         )
         .await;
         assert!(
@@ -1149,6 +1159,73 @@ mod tests {
                 .expect_err("it ends on the stalled write");
             assert!(!new.is_finished(), "the connection that replaced it lives");
         }
+
+        /// Quiet-seat reports queued for a connection whose peer never reads, written by the
+        /// connection task itself (the event pump only routes into queues and never writes).
+        fn queue_forward_seat_reports(engine: &Engines, client: u64, count: u64) {
+            for index in 0..count {
+                engine.push_event(
+                    ClientId(client),
+                    siphon_rtp_proto::Event::ForwardSeatInactive {
+                        conference_id: "room".into(),
+                        from_tag: format!("seat-{index}"),
+                    },
+                );
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_reader_that_stops_with_forward_seat_events_queued_is_closed() {
+            let engine = engine();
+            let (mut client, server) = tokio::io::duplex(256);
+            let connection = spawn_connection(&engine, 1, server);
+            client
+                .write_all(&authenticate(1, "controller-a"))
+                .await
+                .expect("authenticate");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            queue_forward_seat_reports(&engine, 1, 60);
+            // The peer never reads a byte.
+            let ended = tokio::time::timeout(CONTROL_WRITE_TIMEOUT * 2, connection)
+                .await
+                .expect("the connection task ends within the write timeout")
+                .expect("the connection task does not panic");
+            let error = ended.expect_err("a stalled event write ends the connection");
+            assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+            drop(client);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_superseded_reader_stuck_on_forward_seat_events_goes_away_after_the_reconnect() {
+            let engine = engine();
+            let (mut old_client, old_server) = tokio::io::duplex(256);
+            let old = spawn_connection(&engine, 1, old_server);
+            old_client
+                .write_all(&authenticate(1, "controller-a"))
+                .await
+                .expect("authenticate");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            queue_forward_seat_reports(&engine, 1, 60);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(!old.is_finished(), "the old connection is stuck, not gone");
+
+            let (mut new_client, new_server) = tokio::io::duplex(4096);
+            let new = spawn_connection(&engine, 2, new_server);
+            new_client
+                .write_all(&authenticate(1, "controller-a"))
+                .await
+                .expect("send reconnect");
+            let mut buffer = [0u8; 256];
+            assert_ne!(new_client.read(&mut buffer).await.expect("read"), 0);
+
+            tokio::time::timeout(CONTROL_WRITE_TIMEOUT * 2, old)
+                .await
+                .expect("the superseded connection is closed after the reconnect")
+                .expect("the connection task does not panic")
+                .expect_err("it ends on the stalled write");
+            assert!(!new.is_finished(), "the connection that replaced it lives");
+            drop(old_client);
+        }
     }
 
     /// A slow teardown on one call, over the real control connection.
@@ -1259,6 +1336,79 @@ mod tests {
                     ..Default::default()
                 },
             }
+        }
+
+        #[tokio::test]
+        async fn an_off_loop_command_whose_connection_ends_before_it_runs_keeps_its_identity() {
+            // The command runs as a task of its own, which can first run after the connection that
+            // submitted it has ended. The identity is held when the command is accepted, so the
+            // connection ending in between does not release it, and what the command makes is
+            // still its controller's after the reconnect.
+            let engine = std::sync::Arc::new(Engine::new(UdpLoopbackDatapath::new()));
+            let first = engine
+                .attach_controller("sbc-1", crate::engine::ClientId(1))
+                .expect("attach");
+            let uri = bot().await;
+            let sdp = phone_sdp().await;
+            let mut lanes = super::super::Lanes::new(engine.clone(), first.client);
+            let accepted = lanes
+                .serve(7, None, answer_local("late", sdp, Some(uri)), "late")
+                .await;
+            assert!(accepted.is_none(), "it runs as a task of its own");
+
+            // The connection ends before the task has run.
+            engine.deregister_client(first.client, first.generation);
+            engine.detach_controller("sbc-1", first.generation);
+
+            let finished = timeout(Duration::from_secs(5), lanes.finished.recv_async())
+                .await
+                .expect("the command ran")
+                .expect("and finished");
+            assert!(
+                matches!(finished.result, CmdResult::Ok { .. }),
+                "{:?}",
+                finished.result
+            );
+            let second = engine
+                .attach_controller("sbc-1", crate::engine::ClientId(2))
+                .expect("reattach");
+            assert_eq!(
+                second.client, first.client,
+                "the identity was kept for the command that was in flight"
+            );
+            let listed = engine.handle(second.client, Command::List).await;
+            assert!(
+                format!("{listed:?}").contains("late"),
+                "the call is still its controller's: {listed:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_off_loop_command_for_an_identity_that_is_gone_is_answered_with_an_error() {
+            let engine = std::sync::Arc::new(Engine::new(UdpLoopbackDatapath::new()));
+            let first = engine
+                .attach_controller("sbc-1", crate::engine::ClientId(1))
+                .expect("attach");
+            engine.deregister_client(first.client, first.generation);
+            engine.detach_controller("sbc-1", first.generation);
+            let mut lanes = super::super::Lanes::new(engine.clone(), first.client);
+            let answered = lanes
+                .serve(
+                    7,
+                    None,
+                    answer_local("late", phone_sdp().await, Some(bot().await)),
+                    "late",
+                )
+                .await;
+            assert!(
+                matches!(answered, Some(CmdResult::Error { .. })),
+                "answered at once, not dropped and not run: {answered:?}"
+            );
+            assert_eq!(
+                engine.session_count(),
+                0,
+                "nothing was made under a dead client"
+            );
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

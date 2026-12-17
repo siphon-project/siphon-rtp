@@ -233,7 +233,7 @@ async fn a_key_that_was_installed_and_unused_at_the_checkpoint_starts_a_margin_p
 #[tokio::test]
 async fn a_key_at_half_its_lease_raises_checkpoint_due_once_and_at_the_lease_the_seal_is_refused() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     // A small window so the test needs few datagrams; the verb uses the 65536 margin.
     let ledger = engine.conference().srtcp_ledger().clone();
     let _ = ledger.checkpoint(10, Some(CLIENT.0));

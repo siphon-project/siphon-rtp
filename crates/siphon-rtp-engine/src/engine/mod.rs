@@ -31,6 +31,9 @@ mod configure;
 mod dial_out;
 mod dispatch;
 mod early_ice;
+mod event_delivery;
+mod event_router;
+pub use event_router::ConnectionEvents;
 mod fax;
 mod floor;
 mod floor_keys;
@@ -213,8 +216,14 @@ impl LegBind {
 
 struct ClientSink {
     generation: ClientGeneration,
+    /// The client's inbox: the sender every slow-path actor is handed a clone of. Its one consumer
+    /// is [`Self::router`], which moves the events to the connection attached at that moment.
     sender: flume::Sender<Event>,
-    receiver: flume::Receiver<Event>,
+    router: std::sync::Arc<event_router::EventRouter>,
+    /// The task pumping the inbox into the router, owned by the sink: it ends when the sink does
+    /// (the identity is released), so no task outlives the client it serves.
+    #[allow(dead_code, reason = "held for its Drop, which ends the pump task")]
+    pump: event_router::EventPump,
     /// The client's `rtcp_app` events, which are never shed silently (see [`crate::app_events`]).
     app: crate::app_events::AppEventQueue,
     /// The client's data channel events, which are never shed (see [`crate::data_events`]).
@@ -240,7 +249,7 @@ pub struct ControllerAttachment {
     /// the connection ends.
     pub generation: ClientGeneration,
     /// The event receiver, re-registered under [`Self::client`].
-    pub events: flume::Receiver<Event>,
+    pub events: ConnectionEvents,
     /// Trips when a newer connection claims the same identity, at which point this one must close.
     pub evicted: crate::shutdown::Shutdown,
 }
@@ -995,6 +1004,9 @@ pub struct Engine<D: Datapath> {
     /// Stamps each event-sink registration so a superseded connection cannot release its
     /// successor's sink. See [`ClientGeneration`].
     next_client_generation: std::sync::atomic::AtomicU64,
+    /// Commands in flight per client: an identity with a command running is not reaped under it
+    /// (see [`Engine::hold_identity`]).
+    in_flight: DashMap<ClientId, usize>,
     /// Stable control-client identity: the `controller_id` a connection presents at `Authenticate`
     /// → the [`ClientId`] ownership, the quota and event delivery are keyed by. A row outlives the
     /// connection that created it, which is what makes a reconnect re-attach to its own calls.

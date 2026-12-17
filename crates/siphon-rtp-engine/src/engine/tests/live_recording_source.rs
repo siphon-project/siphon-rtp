@@ -47,12 +47,7 @@ impl Party {
 
 /// An engine with the recorded caller (`caller`) and the consult (`consult`), both answered by the
 /// engine on PCMU.
-async fn two_calls() -> (
-    Engine<UdpLoopbackDatapath>,
-    flume::Receiver<Event>,
-    Party,
-    Party,
-) {
+async fn two_calls() -> (Engine<UdpLoopbackDatapath>, ConnectionEvents, Party, Party) {
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let events = engine.register_client(CLIENT);
@@ -174,7 +169,7 @@ fn refusal(result: CmdResult) -> String {
 
 /// The next event matching `pick`, within two seconds.
 async fn next_event<T>(
-    events: &flume::Receiver<Event>,
+    events: &mut ConnectionEvents,
     mut pick: impl FnMut(Event) -> Option<T>,
 ) -> Option<T> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -187,7 +182,7 @@ async fn next_event<T>(
 }
 
 async fn source_removed(
-    events: &flume::Receiver<Event>,
+    events: &mut ConnectionEvents,
 ) -> (String, Option<String>, RecordingSourceRemovedReason) {
     next_event(events, |event| match event {
         Event::RecordingSourceRemoved {
@@ -207,7 +202,7 @@ async fn source_removed(
     .expect("recording_source_removed arrives")
 }
 
-async fn finished(events: &flume::Receiver<Event>) -> (String, u64, RecordingEndReason) {
+async fn finished(events: &mut ConnectionEvents) -> (String, u64, RecordingEndReason) {
     next_event(events, |event| match event {
         Event::RecordingFinished {
             path,
@@ -242,7 +237,7 @@ async fn speak(parties: &[(&Party, u8)], first: u16, frames: u16) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_added_call_is_heard_on_its_channel_until_it_is_removed() {
-    let (engine, events, caller, consult) = two_calls().await;
+    let (engine, mut events, caller, consult) = two_calls().await;
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("call.wav");
     let id = recording_id(
@@ -279,7 +274,7 @@ async fn an_added_call_is_heard_on_its_channel_until_it_is_removed() {
     )
     .await;
     assert_ok(&engine.handle(CLIENT, remove(&id, &consult)).await);
-    let (source, label, reason) = source_removed(&events).await;
+    let (source, label, reason) = source_removed(&mut events).await;
     assert_eq!(source, "consult");
     assert_eq!(label.as_deref(), Some("consult-channel"));
     assert_eq!(reason, RecordingSourceRemovedReason::Requested);
@@ -290,7 +285,7 @@ async fn an_added_call_is_heard_on_its_channel_until_it_is_removed() {
     )
     .await;
     assert_ok(&engine.handle(CLIENT, stop(&id)).await);
-    let (path, _, reason) = finished(&events).await;
+    let (path, _, reason) = finished(&mut events).await;
     assert_eq!(reason, RecordingEndReason::Stopped);
 
     let (samples, channels) = read_wav(&path);
@@ -320,7 +315,7 @@ async fn an_added_call_is_heard_on_its_channel_until_it_is_removed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_source_hanging_up_takes_it_off_and_the_recording_goes_on() {
-    let (engine, events, caller, consult) = two_calls().await;
+    let (engine, mut events, caller, consult) = two_calls().await;
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("call.wav");
     let id = recording_id(
@@ -362,12 +357,12 @@ async fn the_source_hanging_up_takes_it_off_and_the_recording_goes_on() {
             )
             .await,
     );
-    let (source, _, reason) = source_removed(&events).await;
+    let (source, _, reason) = source_removed(&mut events).await;
     assert_eq!(source, "consult");
     assert_eq!(reason, RecordingSourceRemovedReason::SourceEnded);
     speak(&[(&caller, LOUD_NEGATIVE)], 10, 10).await;
     assert_ok(&engine.handle(CLIENT, stop(&id)).await);
-    let (_, _, reason) = finished(&events).await;
+    let (_, _, reason) = finished(&mut events).await;
     assert_eq!(
         reason,
         RecordingEndReason::Stopped,
@@ -379,7 +374,7 @@ async fn the_source_hanging_up_takes_it_off_and_the_recording_goes_on() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_consult_carries_the_file_while_the_recorded_caller_is_quiet() {
     // On hold the caller sends nothing; the file still has to run for as long as the consult does.
-    let (engine, events, caller, consult) = two_calls().await;
+    let (engine, mut events, caller, consult) = two_calls().await;
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("call.wav");
     let id = recording_id(
@@ -406,7 +401,7 @@ async fn the_consult_carries_the_file_while_the_recorded_caller_is_quiet() {
     );
     speak(&[(&consult, QUIET_POSITIVE)], 0, 50).await;
     assert_ok(&engine.handle(CLIENT, stop(&id)).await);
-    let (path, _, _) = finished(&events).await;
+    let (path, _, _) = finished(&mut events).await;
     let (samples, _) = read_wav(&path);
     let consult_samples = samples
         .iter()
@@ -420,7 +415,7 @@ async fn the_consult_carries_the_file_while_the_recorded_caller_is_quiet() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mute_keeps_what_the_caller_is_played_out_of_the_file_while_the_consult_is_on() {
-    let (engine, events, caller, consult) = two_calls().await;
+    let (engine, mut events, caller, consult) = two_calls().await;
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("call.wav");
     let id = recording_id(
@@ -471,10 +466,10 @@ async fn mute_keeps_what_the_caller_is_played_out_of_the_file_while_the_consult_
     )
     .await;
     assert_ok(&engine.handle(CLIENT, remove(&id, &consult)).await);
-    let _ = source_removed(&events).await;
+    let _ = source_removed(&mut events).await;
     speak(&[(&caller, LOUD_NEGATIVE)], 40, 15).await;
     assert_ok(&engine.handle(CLIENT, stop(&id)).await);
-    let (path, _, _) = finished(&events).await;
+    let (path, _, _) = finished(&mut events).await;
     let (samples, _) = read_wav(&path);
     let right = channel(&samples, 1);
     let consult_alone = right
@@ -505,7 +500,7 @@ async fn mute_keeps_what_the_caller_is_played_out_of_the_file_while_the_consult_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_add_that_cannot_be_honoured_is_refused_with_the_recording_untouched() {
-    let (engine, events, _caller, consult) = two_calls().await;
+    let (engine, mut events, _caller, consult) = two_calls().await;
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("call.wav");
     let id = recording_id(
@@ -626,10 +621,10 @@ async fn an_add_that_cannot_be_honoured_is_refused_with_the_recording_untouched(
     }
     assert!(refusal(engine.handle(CLIENT, stranger).await).contains("not a source"));
     assert_ok(&engine.handle(CLIENT, stop(&id)).await);
-    let (_, _, reason) = finished(&events).await;
+    let (_, _, reason) = finished(&mut events).await;
     assert_eq!(reason, RecordingEndReason::Stopped);
     // The recording took its source down with it, silently: no removal event for it.
-    assert!(next_event(&events, |event| matches!(
+    assert!(next_event(&mut events, |event| matches!(
         event,
         Event::RecordingSourceRemoved { .. }
     )
@@ -641,7 +636,7 @@ async fn an_add_that_cannot_be_honoured_is_refused_with_the_recording_untouched(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_source_taken_over_by_a_bot_comes_off_as_released() {
-    let (engine, events, _caller, consult) = two_calls().await;
+    let (engine, mut events, _caller, consult) = two_calls().await;
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("call.wav");
     let id = recording_id(
@@ -679,18 +674,18 @@ async fn a_source_taken_over_by_a_bot_comes_off_as_released() {
         .await;
     assert_ok(&attached);
     let _ = expect_bridge_start(&frames).await;
-    let (source, _, reason) = source_removed(&events).await;
+    let (source, _, reason) = source_removed(&mut events).await;
     assert_eq!(source, "consult");
     assert_eq!(reason, RecordingSourceRemovedReason::SourceReleased);
     assert_ok(&engine.handle(CLIENT, stop(&id)).await);
-    let (_, _, reason) = finished(&events).await;
+    let (_, _, reason) = finished(&mut events).await;
     assert_eq!(reason, RecordingEndReason::Stopped);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bot_bridged_consult_is_added_through_its_bridge() {
     // The case it exists for: the consult is a call a voice bot is already talking on.
-    let (engine, events, caller, consult) = two_calls().await;
+    let (engine, mut events, caller, consult) = two_calls().await;
     let (ws_uri, frames, _downlink) = takeover_ws_server().await;
     let attached = engine
         .handle(
@@ -735,7 +730,7 @@ async fn a_bot_bridged_consult_is_added_through_its_bridge() {
     )
     .await;
     assert_ok(&engine.handle(CLIENT, stop(&id)).await);
-    let (path, _, _) = finished(&events).await;
+    let (path, _, _) = finished(&mut events).await;
     let (samples, _) = read_wav(&path);
     // Summed: the caller's -32124 plus the consult's +1884.
     let summed = samples
@@ -769,7 +764,7 @@ async fn node_info_advertises_live_recording_sources() {
 async fn a_source_that_renegotiates_stays_on_the_recording() {
     // The source is a two-party relay whose answer is repeated (RFC 3264 §8): that replaces its
     // media actor, and the sinks the recording had on it, without the source leaving.
-    let (engine, events, _caller, _consult) = two_calls().await;
+    let (engine, mut events, _caller, _consult) = two_calls().await;
     let (phone_a, addr_a) = phone().await;
     let (_phone_b, addr_b) = phone().await;
     let offer = engine
@@ -831,7 +826,7 @@ async fn a_source_that_renegotiates_stays_on_the_recording() {
     assert_ok(&engine.handle(CLIENT, answer_command()).await);
     speak(&[(&relay, QUIET_POSITIVE)], 20, 40).await;
     assert_ok(&engine.handle(CLIENT, stop(&id)).await);
-    let (path, _, _) = finished(&events).await;
+    let (path, _, _) = finished(&mut events).await;
     let (samples, _) = read_wav(&path);
     let relayed = samples
         .iter()
@@ -855,7 +850,7 @@ async fn a_recording_that_ends_on_its_own_lets_its_sources_go_without_reporting_
     // `max_duration_ms` ends the file while the caller is still up and the consult still added.
     // `recording_finished` says everything: the source is released, never reported after it, and
     // the finished recording takes no new source.
-    let (engine, events, caller, consult) = two_calls().await;
+    let (engine, mut events, caller, consult) = two_calls().await;
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("call.wav");
     let mut command = start(&path, RecordingDirection::Ingress, RecordingChannels::Mono);
@@ -885,7 +880,7 @@ async fn a_recording_that_ends_on_its_own_lets_its_sources_go_without_reporting_
         25,
     )
     .await;
-    let (_, _, reason) = finished(&events).await;
+    let (_, _, reason) = finished(&mut events).await;
     assert_eq!(reason, RecordingEndReason::MaxDuration);
 
     let again = refusal(
@@ -919,7 +914,7 @@ async fn a_recording_that_ends_on_its_own_lets_its_sources_go_without_reporting_
             )
             .await,
     );
-    let late = next_event(&events, |event| match event {
+    let late = next_event(&mut events, |event| match event {
         Event::RecordingSourceRemoved { .. } => Some(event),
         _ => None,
     })
@@ -932,7 +927,7 @@ async fn a_recording_that_ends_on_its_own_lets_its_sources_go_without_reporting_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_idle_sweep_releases_the_sources_of_a_recording_that_ended_on_its_own() {
-    let (engine, events, caller, consult) = two_calls().await;
+    let (engine, mut events, caller, consult) = two_calls().await;
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("call.wav");
     let mut command = start(&path, RecordingDirection::Ingress, RecordingChannels::Mono);
@@ -962,7 +957,7 @@ async fn the_idle_sweep_releases_the_sources_of_a_recording_that_ended_on_its_ow
         25,
     )
     .await;
-    finished(&events).await;
+    finished(&mut events).await;
     assert_eq!(added_on(&engine, &id), 1, "nothing has let it go yet");
     let reaped = engine.reap_idle(u64::MAX, 0, u64::MAX).await;
     assert!(
@@ -1030,7 +1025,7 @@ async fn two_adds_of_one_source_at_once_put_it_on_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_source_hanging_up_during_its_add_leaves_nothing_behind() {
-    let (engine, events, _caller, consult) = two_calls().await;
+    let (engine, mut events, _caller, consult) = two_calls().await;
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("call.wav");
     let id = recording_id(
@@ -1070,7 +1065,7 @@ async fn a_source_hanging_up_during_its_add_leaves_nothing_behind() {
         .expect("the recording runs");
     assert_eq!(overlays_left, 0, "no overlay left behind");
     // An accepted add is reported off once; a refused one never.
-    let reported = next_event(&events, |event| match event {
+    let reported = next_event(&mut events, |event| match event {
         Event::RecordingSourceRemoved { reason, .. } => Some(reason),
         _ => None,
     })
@@ -1085,7 +1080,7 @@ async fn a_source_hanging_up_during_its_add_leaves_nothing_behind() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_source_renegotiated_where_it_cannot_be_tapped_comes_off_as_released() {
-    let (engine, events, _caller, consult) = two_calls().await;
+    let (engine, mut events, _caller, consult) = two_calls().await;
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("call.wav");
     let id = recording_id(
@@ -1114,7 +1109,7 @@ async fn a_source_renegotiated_where_it_cannot_be_tapped_comes_off_as_released()
         call.pipeline = PipelineKind::Seated;
     }
     engine.retap_added_sources("consult").await;
-    let (source, _, reason) = source_removed(&events).await;
+    let (source, _, reason) = source_removed(&mut events).await;
     assert_eq!(source, "consult");
     assert_eq!(reason, RecordingSourceRemovedReason::SourceReleased);
     assert_eq!(added_on(&engine, &id), 0);

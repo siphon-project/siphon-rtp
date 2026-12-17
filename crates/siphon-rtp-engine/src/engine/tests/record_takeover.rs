@@ -101,7 +101,7 @@ const FINISHED_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Wait for the recording's `recording_finished`, skipping every other event.
 async fn finished(
-    events: &flume::Receiver<Event>,
+    events: &mut ConnectionEvents,
 ) -> (String, Option<String>, u64, RecordingEndReason) {
     let wait = async {
         while let Ok(event) = events.recv_async().await {
@@ -139,7 +139,7 @@ fn channel_mean(samples: &[i16], channel: usize) -> i64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_call_handed_to_a_bot_is_recorded_caller_left_and_bot_right() {
     let (engine, phone, caller_target) = anchored_call("bot-rec").await;
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (_frames, downlink) = hand_to_bot(&engine, "bot-rec").await;
     let directory = tempfile::tempdir().expect("tempdir");
     let id = recording_id(
@@ -168,7 +168,7 @@ async fn a_call_handed_to_a_bot_is_recorded_caller_left_and_bot_right() {
         .await;
     assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
 
-    let (finished_id, path, duration_ms, reason) = finished(&events).await;
+    let (finished_id, path, duration_ms, reason) = finished(&mut events).await;
     assert_eq!(finished_id, id);
     assert_eq!(reason, RecordingEndReason::Stopped);
     assert!(duration_ms > 200, "both parties' audio ({duration_ms} ms)");
@@ -193,7 +193,7 @@ async fn a_call_handed_to_a_bot_is_recorded_caller_left_and_bot_right() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_takeover_recording_is_finished_when_the_call_ends_under_it() {
     let (engine, phone, caller_target) = anchored_call("bot-rec-end").await;
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (_frames, downlink) = hand_to_bot(&engine, "bot-rec-end").await;
     let directory = tempfile::tempdir().expect("tempdir");
     let id = recording_id(
@@ -220,7 +220,7 @@ async fn a_takeover_recording_is_finished_when_the_call_ends_under_it() {
             },
         )
         .await;
-    let (finished_id, path, duration_ms, reason) = finished(&events).await;
+    let (finished_id, path, duration_ms, reason) = finished(&mut events).await;
     assert_eq!(finished_id, id);
     assert_eq!(reason, RecordingEndReason::CallEnded);
     assert!(duration_ms > 0);
@@ -284,7 +284,7 @@ async fn an_anchor_recording_of_what_the_caller_heard_holds_the_engines_prompt()
     // that is the engine's own prompt — pinned here because a recording started on the anchor
     // keeps that meaning across a hand-over.
     let (engine, _phone, _caller_target) = anchored_call("anchor-heard").await;
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let directory = tempfile::tempdir().expect("tempdir");
     let id = recording_id(
         engine
@@ -329,7 +329,7 @@ async fn an_anchor_recording_of_what_the_caller_heard_holds_the_engines_prompt()
             },
         )
         .await;
-    let (_, path, _, _) = finished(&events).await;
+    let (_, path, _, _) = finished(&mut events).await;
     let bytes = std::fs::read(path.expect("a file")).expect("read");
     let wav = siphon_rtp_media::player::WavSource::parse(&bytes).expect("valid WAV");
     assert!(
@@ -346,7 +346,7 @@ async fn a_call_answered_straight_into_a_bot_is_recorded_too() {
     // path from the first packet, with no anchor before it.
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -403,7 +403,7 @@ async fn a_call_answered_straight_into_a_bot_is_recorded_too() {
             },
         )
         .await;
-    let (_, path, _, reason) = finished(&events).await;
+    let (_, path, _, reason) = finished(&mut events).await;
     assert_eq!(reason, RecordingEndReason::Stopped);
     let bytes = std::fs::read(path.expect("a file")).expect("read");
     let wav = siphon_rtp_media::player::WavSource::parse(&bytes).expect("valid WAV");
@@ -428,7 +428,7 @@ async fn recorded_bot_call_that_stalls(
     directory: &std::path::Path,
 ) -> (
     Engine<UdpLoopbackDatapath>,
-    flume::Receiver<Event>,
+    ConnectionEvents,
     String,
     flume::Receiver<siphon_rtp_media::bridge::ws::BridgeControl>,
     flume::Sender<Vec<u8>>,
@@ -462,7 +462,7 @@ async fn a_delete_answers_when_the_recorded_bot_bridge_has_stopped_listening() {
     // bridge, blocked on its bot, never reads the request. The delete used to wait for it forever,
     // and with it every command queued behind it on the control connection.
     let directory = tempfile::tempdir().expect("tempdir");
-    let (engine, events, id, _unread, _downlink) =
+    let (engine, mut events, id, _unread, _downlink) =
         recorded_bot_call_that_stalls("stalled-delete", directory.path()).await;
     let deleted = timeout(
         BOUNDED_COMMAND,
@@ -480,7 +480,7 @@ async fn a_delete_answers_when_the_recorded_bot_bridge_has_stopped_listening() {
     assert!(matches!(deleted, CmdResult::Ok { .. }), "{deleted:?}");
 
     // Tearing the bridge down drops the taps it held, so the file is still finalized.
-    let (finished_id, path, duration_ms, reason) = finished(&events).await;
+    let (finished_id, path, duration_ms, reason) = finished(&mut events).await;
     assert_eq!(finished_id, id);
     assert_eq!(reason, RecordingEndReason::CallEnded);
     assert!(duration_ms > 0);
@@ -494,7 +494,7 @@ async fn a_delete_answers_when_the_recorded_bot_bridge_has_stopped_listening() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_recording_answers_when_the_bot_bridge_has_stopped_listening() {
     let directory = tempfile::tempdir().expect("tempdir");
-    let (engine, events, id, _unread, _downlink) =
+    let (engine, mut events, id, _unread, _downlink) =
         recorded_bot_call_that_stalls("stalled-stop", directory.path()).await;
     let stopped = timeout(
         BOUNDED_COMMAND,
@@ -527,7 +527,7 @@ async fn a_stop_recording_answers_when_the_bot_bridge_has_stopped_listening() {
     .await
     .expect("the delete answers");
     assert!(matches!(deleted, CmdResult::Ok { .. }), "{deleted:?}");
-    let (finished_id, path, _, reason) = finished(&events).await;
+    let (finished_id, path, _, reason) = finished(&mut events).await;
     assert_eq!(finished_id, id);
     assert_eq!(
         reason,

@@ -167,7 +167,7 @@ pub(super) async fn expect(phone: &UdpSocket, count: usize) -> Vec<Vec<u8>> {
     heard
 }
 
-fn started(events: &flume::Receiver<Event>) -> Vec<String> {
+fn started(events: &mut ConnectionEvents) -> Vec<String> {
     events
         .try_iter()
         .filter_map(|event| match event {
@@ -180,7 +180,7 @@ fn started(events: &flume::Receiver<Event>) -> Vec<String> {
 #[tokio::test]
 async fn the_talkers_srtp_reaches_the_other_seats_byte_identical_and_a_switch_keeps_each_ssrc() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (phone_a, port_a) = seat(&engine, "a").await;
     let (phone_b, port_b) = seat(&engine, "b").await;
     let (phone_c, _) = seat(&engine, "c").await;
@@ -212,7 +212,7 @@ async fn the_talkers_srtp_reaches_the_other_seats_byte_identical_and_a_switch_ke
         from_b,
         "seat c hears b's own SSRC"
     );
-    assert_eq!(started(&events), vec!["a".to_string(), "b".to_string()]);
+    assert_eq!(started(&mut events), vec!["a".to_string(), "b".to_string()]);
     assert!(
         drain(&phone_b, QUIET).await.is_empty(),
         "the source never hears itself"

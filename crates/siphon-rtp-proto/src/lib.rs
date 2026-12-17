@@ -860,6 +860,13 @@ pub enum Command {
         conference_id: String,
         from_tag: String,
     },
+    /// Enumerate the forwarding-room seats the calling control client seated, answered with
+    /// [`CmdResult::ForwardList`]. Scoped to the calling controller identity exactly like
+    /// [`Command::List`]: a seat a peer controller seated in the same room is not listed, so a
+    /// controller that reconciles this listing against its own state never leaves another's seats.
+    /// Covers answered seats (`forward_join`, `forward_answer`) and offered seats still awaiting
+    /// their answer (`forward_offer`). Advertised as the `forward_list` feature in `node_info`.
+    ForwardList,
     /// Choose whose audio a forwarding room forwards: the seat `from_tag`, or nobody when `None`.
     /// Takes effect on the next packet received; [`Event::ForwardSourceStarted`] reports the first
     /// packet the new source sends. Packets from any other seat are counted and dropped.
@@ -2028,6 +2035,9 @@ pub enum CmdResult {
     /// Answer to [`Command::List`]: the live call-ids the calling client owns. Order is unspecified
     /// (the registry is unordered); an empty list means the client has no live calls.
     List { call_ids: Vec<String> },
+    /// Answer to [`Command::ForwardList`]: the forwarding rooms the calling client has seats in,
+    /// each with only its own seats. Order is unspecified; an empty list means it has none.
+    ForwardList { rooms: Vec<ForwardListRoom> },
     /// Answer to [`Command::Statistics`]: the engine's global process counters.
     Statistics { statistics: EngineStatistics },
     /// Answer to [`Command::Load`]: this engine's live load snapshot for cluster placement.
@@ -2780,6 +2790,7 @@ mod base64;
 mod data_channel;
 mod echo_limits;
 mod floor_key;
+mod forward_list;
 mod receiver_formats;
 mod recording;
 mod stats;
@@ -2798,6 +2809,7 @@ use floor_key::deserialize_floor_keys;
 pub use floor_key::{
     FloorKey, FloorKeyError, FLOOR_KEY_LEN, FLOOR_SALT_LEN, FLOOR_SALT_LEN_LONG, MAX_FLOOR_KEYS,
 };
+pub use forward_list::{ForwardListRoom, ForwardListSeat};
 pub use receiver_formats::{
     validate_receiver_formats, AgreedFormat, ReceiverFormatsError, MAX_RECEIVER_FORMATS,
 };
@@ -4434,6 +4446,58 @@ mod tests {
             r#"{"id":14,"command":"forward_leave","conference_id":"group-1","from_tag":"b19e02"}"#
         );
         roundtrip(&leave);
+    }
+
+    #[test]
+    fn forward_list_wire_shape() {
+        let list = Request {
+            id: 20,
+            command: Command::ForwardList,
+        };
+        assert_eq!(
+            serde_json::to_string(&list).expect("serialize"),
+            r#"{"id":20,"command":"forward_list"}"#
+        );
+        roundtrip(&list);
+        assert_eq!(
+            serde_json::from_str::<Command>(r#"{"command":"forward_list"}"#).expect("forward_list"),
+            Command::ForwardList
+        );
+
+        let answer = Response {
+            id: 20,
+            result: CmdResult::ForwardList {
+                rooms: vec![ForwardListRoom {
+                    conference_id: "group-1".into(),
+                    seats: vec![
+                        ForwardListSeat {
+                            from_tag: "a7c31f".into(),
+                            pending: false,
+                            idle_secs: 412,
+                        },
+                        ForwardListSeat {
+                            from_tag: "b19e02".into(),
+                            pending: true,
+                            idle_secs: 3,
+                        },
+                    ],
+                }],
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&answer).expect("serialize"),
+            r#"{"id":20,"result":"forward_list","rooms":[{"conference_id":"group-1","seats":[{"from_tag":"a7c31f","pending":false,"idle_secs":412},{"from_tag":"b19e02","pending":true,"idle_secs":3}]}]}"#
+        );
+        roundtrip(&answer);
+        roundtrip(&Response {
+            id: 21,
+            result: CmdResult::ForwardList { rooms: Vec::new() },
+        });
+        assert_eq!(
+            serde_json::from_str::<CmdResult>(r#"{"result":"forward_list","rooms":[]}"#)
+                .expect("empty"),
+            CmdResult::ForwardList { rooms: Vec::new() }
+        );
     }
 
     #[test]

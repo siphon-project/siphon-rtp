@@ -56,7 +56,7 @@ struct Rig {
     listener: TcpListener,
     /// A second Mediation Function, for the tests with two deliveries on one call.
     second_listener: TcpListener,
-    events: flume::Receiver<Event>,
+    events: siphon_rtp_engine::engine::ConnectionEvents,
 }
 
 /// A two-party call: `target` is the offerer, `callee` answered.
@@ -267,7 +267,7 @@ impl Rig {
             .is_ok()
     }
 
-    fn drained_events(&self) -> Vec<Event> {
+    fn drained_events(&mut self) -> Vec<Event> {
         self.events.try_iter().collect()
     }
 }
@@ -317,7 +317,7 @@ async fn everybody_talks(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_target_seated_in_a_room_keeps_one_delivery_in_both_directions() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let call = rig.two_party("merge").await;
     assert!(matches!(
         rig.attach(call.id, &call.target_tag()).await,
@@ -639,7 +639,7 @@ async fn an_attach_on_a_call_whose_peer_is_seated_is_relative_to_the_target() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interception_attached_on_a_seated_call_delivers_both_directions() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let call = rig.two_party("seated").await;
     let third = rig.join("room-seated", "third").await;
     let fourth = rig.join("room-seated", "fourth").await;
@@ -703,7 +703,7 @@ async fn an_interception_attached_on_a_seated_call_delivers_both_directions() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_conference_join_seat_is_intercepted_by_naming_the_room_and_the_seat() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let target = rig.join("room-join", "target").await;
     let other = rig.join("room-join", "other").await;
 
@@ -799,7 +799,7 @@ async fn a_conference_join_seat_is_intercepted_by_naming_the_room_and_the_seat()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn detaching_a_joined_seat_ends_it_detached_and_the_room_stopping_ends_it_ended() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let seat = rig.join("room-detach", "only").await;
     assert!(matches!(
         rig.attach("room-detach", "only").await,
@@ -864,7 +864,7 @@ async fn detaching_a_joined_seat_ends_it_detached_and_the_room_stopping_ends_it_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_seated_call_that_leaves_and_is_seated_elsewhere_keeps_its_interception() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let call = rig.two_party("move").await;
     assert!(matches!(
         rig.attach(call.id, &call.target_tag()).await,
@@ -963,7 +963,7 @@ async fn an_attach_on_a_call_that_left_its_room_is_still_refused() {
 async fn an_attach_the_room_cannot_take_is_refused_and_opens_no_delivery() {
     // Accepting an interception the room cannot tap reads as done and delivers nothing, so it is
     // refused: no session, no connection to the Mediation Function, no `x3_started`.
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let call = rig.two_party("gone").await;
     let _third = rig.join("room-gone", "third").await;
     assert!(matches!(
@@ -1138,7 +1138,7 @@ async fn node_info_advertises_conference_seat_interception_only_with_x3() {
 /// one warrant on the seated call leaves the other delivering.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_deliveries_follow_a_call_into_a_room_and_detach_one_leaves_the_other() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let call = rig.two_party("merge-two").await;
     assert!(matches!(
         rig.attach(call.id, &call.target_tag()).await,
@@ -1235,7 +1235,7 @@ async fn two_deliveries_follow_a_call_into_a_room_and_detach_one_leaves_the_othe
 /// ends what is left, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_joined_seat_carries_two_deliveries_and_detaching_one_leaves_the_other() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let target = rig.join("room-multi", "target").await;
     let other = rig.join("room-multi", "other").await;
     assert!(matches!(

@@ -23,6 +23,7 @@ The verbs exist on the native JSON control channel only, and take no `scope`: pu
 | `forward_set_source` | Choose whose audio is forwarded: a `from_tag`, or none |
 | `forward_set_reception` | Switch what one seat is sent, per stream (audio, video) |
 | `forward_leave` | Unseat a member (or drop its unanswered offer); the room ends with its last member |
+| `forward_list` | List the seats the calling controller identity seated (answered and pending) with their idle time |
 
 ```json
 {"id":1,"command":"forward_join","conference_id":"group-1","from_tag":"a7c31f","sdp":"v=0\r\n..."}
@@ -583,7 +584,14 @@ talk, and an RTCP keepalive is optional. Liveness is any accepted RTP or RTCP da
 endpoint. When a seat has been quiet past `--media-timeout-secs`, the sweep sends `forward_seat_inactive`
 (`conference_id`, `from_tag`) to the client that seated it, once. The seat stays seated. It is
 reported again only after it has been heard from in between. What to do about it is the controller's
-call: `forward_leave` frees it.
+call: `forward_leave` frees it. A connection that claims the `controller_id` that seated a seat again is
+reported the seats still quiet again, once (`node_info` lists `forward_seat_inactive_reattach`).
+
+A controller that restarts has lost track of the seats it left in the engine. `forward_list` answers the
+rooms and seats its `controller_id` seated, answered or still pending, each with `idle_secs`, so it can
+`forward_leave` the ones it no longer holds. It never lists a peer controller's seats. A controller
+identity with no connection is kept while it owns a forwarding seat (answered or offered), so the seat's
+`forward_seat_inactive` events reach the connection that claims the `controller_id` again.
 
 ### The room backstop
 

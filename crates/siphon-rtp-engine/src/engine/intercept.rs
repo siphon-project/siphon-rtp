@@ -895,6 +895,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         for (session, reason) in ended {
             self.finish_x3_session(call_id, session, reason).await;
         }
+        self.pump_all_events();
         self.release_x3_hold_if_unused(call_id).await;
     }
 

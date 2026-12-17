@@ -35,7 +35,7 @@ struct Rig {
     engine: Engine<Datapath>,
     pki: Pki,
     listener: TcpListener,
-    events: flume::Receiver<Event>,
+    events: siphon_rtp_engine::engine::ConnectionEvents,
     phone_a: UdpSocket,
     phone_b: UdpSocket,
 }
@@ -181,7 +181,7 @@ impl Rig {
             .expect("mutual TLS handshake")
     }
 
-    fn x3_end_reasons(&self) -> Vec<X3EndReason> {
+    fn x3_end_reasons(&mut self) -> Vec<X3EndReason> {
         self.events
             .try_iter()
             .filter_map(|event| match event {
@@ -271,7 +271,7 @@ async fn an_ng_offer_on_a_live_call_keeps_its_ports_and_media_flows() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn x3_survives_an_ng_re_offer_and_its_answer_with_one_sequence() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let (_, toward_a) = rig.established().await;
     rig.attach().await;
     let mut tls = rig.accept().await;
@@ -291,7 +291,7 @@ async fn x3_survives_an_ng_re_offer_and_its_answer_with_one_sequence() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ng_re_offer_from_b_is_completed_by_the_answer_with_reversed_tags() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let (toward_b, toward_a) = rig.established().await;
     rig.attach().await;
     let mut tls = rig.accept().await;
@@ -320,7 +320,7 @@ async fn an_ng_re_offer_from_b_is_completed_by_the_answer_with_reversed_tags() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_codec_change_ng_re_offer_falls_back_to_replace_and_ends_the_interception() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let (toward_b, _) = rig.established().await;
     rig.attach().await;
     let _tls = rig.accept().await;
@@ -333,7 +333,7 @@ async fn a_codec_change_ng_re_offer_falls_back_to_replace_and_ends_the_intercept
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_ng_offer_with_an_unknown_from_tag_still_replaces_the_call() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let (toward_b, _) = rig.established().await;
     rig.attach().await;
     let _tls = rig.accept().await;
@@ -345,7 +345,7 @@ async fn an_ng_offer_with_an_unknown_from_tag_still_replaces_the_call() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_json_offer_on_a_live_call_still_replaces_it() {
-    let rig = Rig::new().await;
+    let mut rig = Rig::new().await;
     let (toward_b, _) = rig.established().await;
     rig.attach().await;
     let _tls = rig.accept().await;

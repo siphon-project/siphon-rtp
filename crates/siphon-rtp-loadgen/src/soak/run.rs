@@ -195,7 +195,7 @@ fn boot_engine() -> (
         None,
     ));
     let summaries = Arc::new(SummaryLog::default());
-    let events = engine.register_client(CONTROL_CLIENT);
+    let mut events = engine.register_client(CONTROL_CLIENT);
     let log = Arc::clone(&summaries);
     let collector = tokio::spawn(async move {
         while let Ok(event) = events.recv_async().await {

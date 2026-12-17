@@ -29,7 +29,7 @@
 use super::LegBind;
 use siphon_rtp_codec::factory::CodecSpec;
 use siphon_rtp_datapath::{AddressFamily, Datapath, Endpoint, FlowAction, SourceFilter};
-use siphon_rtp_proto::{CmdResult, ForwardMedia, ProfileFlags};
+use siphon_rtp_proto::{CmdResult, ForwardListRoom, ForwardListSeat, ForwardMedia, ProfileFlags};
 
 use crate::forward::{FloorConfig, ForwardSeatConfig, RoomCodec, VideoConfig};
 use crate::sdp::{self, TelephoneEvent};
@@ -68,6 +68,8 @@ pub(super) struct PendingForwardSeat {
     /// The offer's audio transport is `RTP/SAVP` (a preserve room signalling end-to-end SRTP), so
     /// the answer must keep it (RFC 3264 §6).
     offered_secure: bool,
+    /// The control client identity that made the offer: a pending seat keeps it, like a seated one.
+    owner: ClientId,
     /// The offer was a WebRTC one ([`super::forward_webrtc`]): DTLS-SRTP, ICE and, with floor, a data
     /// channel. What it fixed is kept for the answer.
     webrtc: Option<OfferedWebrtc>,
@@ -156,6 +158,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Offer a new seat in the forwarding room `room_id` ([`siphon_rtp_proto::Command::ForwardOffer`]).
     pub(super) async fn forward_offer(
         &self,
+        client: ClientId,
         room_id: &str,
         from_tag: String,
         profile: ProfileFlags,
@@ -345,6 +348,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             offered_tick: self.datapath.now_ticks(),
             media,
             offered_secure,
+            owner: client,
             webrtc,
         };
         // Inserted only if no concurrent offer took the key while the endpoints were allocated.
@@ -383,14 +387,43 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         answer: &str,
         received_from: Option<std::net::IpAddr>,
     ) -> CmdResult {
-        let Some((_, pending)) = self
-            .pending_forward_seats
-            .remove(&pending_key(room_id, from_tag))
-        else {
-            return error_result(
+        let result = self
+            .consume_pending_forward_answer(client, room_id, from_tag, answer, received_from)
+            .await;
+        // The offer is gone on every path (seated, or freed by a refusal), and it may have been the
+        // last thing holding a disconnected controller's identity.
+        self.reap_detached_controllers();
+        result
+    }
+
+    async fn consume_pending_forward_answer(
+        &self,
+        client: ClientId,
+        room_id: &str,
+        from_tag: &str,
+        answer: &str,
+        received_from: Option<std::net::IpAddr>,
+    ) -> CmdResult {
+        let key = pending_key(room_id, from_tag);
+        let no_offer = || {
+            error_result(
                 "forward_answer",
                 &format!("no forward_offer for from-tag {from_tag} awaits an answer in this room"),
-            );
+            )
+        };
+        let Some(owner) = self
+            .pending_forward_seats
+            .get(&key)
+            .map(|offer| offer.owner)
+        else {
+            return no_offer();
+        };
+        // The identity that made the offer is held before the offer leaves the list, and until its
+        // seat exists: the offer is what keeps the identity, so a connection of it ending between
+        // the two must not find neither.
+        let _hold = self.hold_identity(owner);
+        let Some((_, pending)) = self.pending_forward_seats.remove(&key) else {
+            return no_offer();
         };
         let negotiated = match self.negotiate_answer(room_id, answer, received_from, &pending) {
             Ok(negotiated) => negotiated,
@@ -477,6 +510,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             app_events: self.app_event_queue(client),
             media_srtcp: negotiated.media_srtcp,
             video: video_config,
+            owner: Some(client.0),
         };
         // From here a refusal frees the endpoints itself.
         if let Err(refusal) = self
@@ -683,6 +717,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         {
             Some((_, pending)) => {
                 self.free_pending_forward_seat(&pending).await;
+                self.reap_detached_controllers();
                 true
             }
             None => false,
@@ -720,7 +755,71 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 reaped += 1;
             }
         }
+        if reaped > 0 {
+            self.reap_detached_controllers();
+        }
         reaped
+    }
+
+    /// The forwarding rooms `client` has seats in ([`siphon_rtp_proto::Command::ForwardList`]): its
+    /// answered seats and its offers still awaiting an answer, and no other client's. A seat's
+    /// `idle_secs` is the datapath clock's whole seconds since it last received anything, a pending
+    /// seat's since it was offered.
+    pub(super) fn forward_list(&self, client: ClientId) -> CmdResult {
+        let now = self.datapath.now_ticks();
+        let mut rooms: std::collections::BTreeMap<String, Vec<ForwardListSeat>> = self
+            .conference
+            .forward()
+            .seats_owned_by(client.0, now, |endpoint| {
+                self.datapath.last_activity(endpoint)
+            })
+            .into_iter()
+            .map(|(room, seats)| {
+                let seats = seats
+                    .into_iter()
+                    .map(|(from_tag, idle_secs)| ForwardListSeat {
+                        from_tag,
+                        pending: false,
+                        idle_secs,
+                    })
+                    .collect();
+                (room, seats)
+            })
+            .collect();
+        for pending in self
+            .pending_forward_seats
+            .iter()
+            .filter(|seat| seat.owner == client)
+        {
+            let (room, from_tag) = pending.key();
+            rooms
+                .entry(room.clone())
+                .or_default()
+                .push(ForwardListSeat {
+                    from_tag: from_tag.clone(),
+                    pending: true,
+                    idle_secs: now.saturating_sub(pending.offered_tick),
+                });
+        }
+        CmdResult::ForwardList {
+            rooms: rooms
+                .into_iter()
+                .map(|(conference_id, mut seats)| {
+                    seats.sort_by(|left, right| left.from_tag.cmp(&right.from_tag));
+                    ForwardListRoom {
+                        conference_id,
+                        seats,
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// Whether `client` has an offered forwarding seat awaiting its answer.
+    pub(super) fn owns_pending_forward_seat(&self, client: ClientId) -> bool {
+        self.pending_forward_seats
+            .iter()
+            .any(|seat| seat.owner == client)
     }
 
     /// Offered forwarding-room seats awaiting their answer.

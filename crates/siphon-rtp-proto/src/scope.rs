@@ -186,6 +186,7 @@ impl Command {
             | Command::ForwardAnswer { .. }
             | Command::ForwardLeave { .. }
             | Command::ForwardSetSource { .. }
+            | Command::ForwardList
             | Command::ForwardSetReception { .. } => None,
         }
     }

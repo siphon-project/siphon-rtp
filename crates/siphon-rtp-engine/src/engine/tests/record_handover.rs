@@ -80,7 +80,7 @@ async fn talk(
 
 /// Every `recording_finished` within `window`.
 async fn finished_within(
-    events: &flume::Receiver<Event>,
+    events: &mut ConnectionEvents,
     window: Duration,
 ) -> Vec<(String, Option<String>, u64, RecordingEndReason)> {
     let mut finished = Vec::new();
@@ -141,7 +141,7 @@ fn frames_with(samples: &[i16], channel: usize, party: impl Fn(i16) -> bool) -> 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_recording_runs_from_the_anchor_through_the_bot_and_back() {
     let (engine, phone, target) = anchored_call("handover-rec").await;
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let directory = tempfile::tempdir().expect("tempdir");
     let id = recording_id(
         engine
@@ -173,13 +173,13 @@ async fn one_recording_runs_from_the_anchor_through_the_bot_and_back() {
     talk(&phone, target, None, 40, 15).await;
 
     assert!(
-        finished_within(&events, Duration::from_millis(200))
+        finished_within(&mut events, Duration::from_millis(200))
             .await
             .is_empty(),
         "neither hand-over ended the recording"
     );
     stop(&engine, "handover-rec", &id).await;
-    let finished = finished_within(&events, Duration::from_secs(2)).await;
+    let finished = finished_within(&mut events, Duration::from_secs(2)).await;
     assert_eq!(
         finished.len(),
         1,
@@ -214,7 +214,7 @@ async fn a_hand_over_that_does_not_happen_leaves_the_recording_running() {
     // The bot cannot be reached: the attach is refused before the pipeline is touched, and the
     // recording carries on as if nothing had been asked.
     let (engine, phone, target) = anchored_call("handover-refused").await;
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let directory = tempfile::tempdir().expect("tempdir");
     let id = recording_id(
         engine
@@ -240,7 +240,7 @@ async fn a_hand_over_that_does_not_happen_leaves_the_recording_running() {
     assert!(matches!(refused, CmdResult::Error { .. }), "{refused:?}");
     talk(&phone, target, None, 0, 20).await;
     stop(&engine, "handover-refused", &id).await;
-    let finished = finished_within(&events, Duration::from_secs(2)).await;
+    let finished = finished_within(&mut events, Duration::from_secs(2)).await;
     assert_eq!(finished.len(), 1, "{finished:?}");
     let samples = stereo_samples(finished[0].1.clone());
     assert!(frames_with(&samples, 0, |sample| sample < -4000) >= 15);
@@ -249,7 +249,7 @@ async fn a_hand_over_that_does_not_happen_leaves_the_recording_running() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_recording_follows_the_leg_from_one_bot_to_the_next() {
     let (engine, phone, target) = anchored_call("handover-repoint").await;
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let directory = tempfile::tempdir().expect("tempdir");
     let (first_uri, first_frames, first_bot) = takeover_ws_server().await;
     attach(&engine, "handover-repoint", first_uri).await;
@@ -265,7 +265,7 @@ async fn a_recording_follows_the_leg_from_one_bot_to_the_next() {
     let _ = expect_bridge_start(&second_frames).await;
     talk(&phone, target, Some(&second_bot), 15, 15).await;
     stop(&engine, "handover-repoint", &id).await;
-    let finished = finished_within(&events, Duration::from_secs(2)).await;
+    let finished = finished_within(&mut events, Duration::from_secs(2)).await;
     assert_eq!(
         finished.len(),
         1,

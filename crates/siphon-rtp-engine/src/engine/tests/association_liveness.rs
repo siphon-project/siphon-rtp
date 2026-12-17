@@ -38,7 +38,7 @@ struct Ended {
     media_timeouts: Vec<String>,
 }
 
-fn ended(events: &flume::Receiver<ControlEvent>) -> Ended {
+fn ended(events: &mut ConnectionEvents) -> Ended {
     let mut ended = Ended::default();
     while let Ok(event) = events.try_recv() {
         match event {
@@ -112,10 +112,10 @@ async fn consent_checks_keep_an_ice_lite_leg_up_well_past_the_timeout() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silence_for_the_timeout_ends_the_association_its_channels_and_its_phone_call_once() {
-    let (session, _desk) = busy_session(plain_engine()).await;
+    let (mut session, _desk) = busy_session(plain_engine()).await;
     let endpoint = near_endpoint(&session.engine);
     // Drain what the setup raised (the opens, the first call events).
-    let _ = ended(&session.events);
+    let _ = ended(&mut session.events);
     assert!(consent(&session).await);
     let engine = &session.engine;
 
@@ -143,7 +143,7 @@ async fn silence_for_the_timeout_ends_the_association_its_channels_and_its_phone
         ]
     );
     // The phone call ended with association_lost and the controller was told of both calls.
-    let told = ended(&session.events);
+    let told = ended(&mut session.events);
     assert!(
         told.summaries
             .contains(&(PHONE.to_string(), "association_lost".to_string())),
@@ -225,9 +225,9 @@ async fn a_leg_that_never_ran_ice_is_not_judged_by_consent() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peers_close_notify_ends_the_association_and_its_phone_call_without_waiting() {
-    let (session, _desk) = busy_session(plain_engine()).await;
+    let (mut session, _desk) = busy_session(plain_engine()).await;
     let endpoint = near_endpoint(&session.engine);
-    let _ = ended(&session.events);
+    let _ = ended(&mut session.events);
     session.browser.order(Order::CloseDtls);
 
     // The driver sees the alert at once; the next sweep ends the calls, with no clock advanced.
@@ -249,7 +249,7 @@ async fn a_peers_close_notify_ends_the_association_and_its_phone_call_without_wa
             ("files".to_string(), DataChannelCloseReason::AssociationLost),
         ]
     );
-    let told = ended(&session.events);
+    let told = ended(&mut session.events);
     assert!(
         told.summaries
             .contains(&(PHONE.to_string(), "association_lost".to_string())),
@@ -300,10 +300,10 @@ async fn consent_to_the_agent(session: &Session, now_ms: u64, transaction: u8) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_full_agent_ends_the_association_when_its_peers_consent_stops() {
     use super::association::connect_full;
-    let session = connect_full().await;
+    let mut session = connect_full().await;
     let engine = &session.engine;
     let endpoint = near_endpoint(engine);
-    let _ = ended(&session.events);
+    let _ = ended(&mut session.events);
     // The agents run on the ICE driver's millisecond clock. The peer's last consent check lands at
     // 10 s; 30 s later with nothing more from it the association is lost, and not a moment before.
     consent_to_the_agent(&session, 10_000, 3).await;
@@ -318,7 +318,7 @@ async fn the_full_agent_ends_the_association_when_its_peers_consent_stops() {
         channel_closes(&session).await,
         vec![("chat".to_string(), DataChannelCloseReason::AssociationLost)]
     );
-    assert!(ended(&session.events)
+    assert!(ended(&mut session.events)
         .media_timeouts
         .contains(&CALL.to_string()));
     assert_drained(&session, endpoint);
@@ -347,9 +347,9 @@ async fn the_full_agent_stays_up_while_its_peers_consent_checks_arrive() {
 async fn an_ice_failure_on_a_data_only_leg_ends_its_phone_call_too() {
     // The agent reports every pair failed (RFC 8445 §8.1.2): the same loss, through the dead-path
     // reaper the consent and idle paths share, so the phone call riding the association is told.
-    let (session, _desk) = busy_session(plain_engine()).await;
+    let (mut session, _desk) = busy_session(plain_engine()).await;
     let endpoint = near_endpoint(&session.engine);
-    let _ = ended(&session.events);
+    let _ = ended(&mut session.events);
     assert!(
         session
             .engine
@@ -357,7 +357,7 @@ async fn an_ice_failure_on_a_data_only_leg_ends_its_phone_call_too() {
             .await,
         "the call was live"
     );
-    let told = ended(&session.events);
+    let told = ended(&mut session.events);
     assert!(
         told.summaries
             .contains(&(PHONE.to_string(), "association_lost".to_string())),

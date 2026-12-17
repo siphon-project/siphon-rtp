@@ -62,7 +62,7 @@ fn audio_so_far(frames: &flume::Receiver<Message>) -> Vec<i16> {
 }
 
 /// All `ws_tee_ended` events seen within `wait`, plus the started ones.
-async fn tee_events(events: &flume::Receiver<Event>, wait: Duration) -> (usize, Vec<Event>) {
+async fn tee_events(events: &mut ConnectionEvents, wait: Duration) -> (usize, Vec<Event>) {
     let deadline = tokio::time::Instant::now() + wait;
     let (mut started, mut ended) = (0, Vec::new());
     while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, events.recv_async()).await {
@@ -77,7 +77,7 @@ async fn tee_events(events: &flume::Receiver<Event>, wait: Duration) -> (usize, 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_sendonly_calls_stream_as_one_stereo_tee() {
-    let (engine, events, streams) = siprec_streams(2).await;
+    let (engine, mut events, streams) = siprec_streams(2).await;
     let (uri, frames) = tee_server().await;
     let attached = engine
         .handle(
@@ -118,7 +118,7 @@ async fn two_sendonly_calls_stream_as_one_stereo_tee() {
         .await;
     assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
     assert_eq!(engine.ws_tee_count(), 0);
-    let (started, ended) = tee_events(&events, Duration::from_millis(500)).await;
+    let (started, ended) = tee_events(&mut events, Duration::from_millis(500)).await;
     assert_eq!(started, 1, "exactly one ws_tee_started");
     let [Event::WsTeeEnded {
         call_id,
@@ -170,7 +170,7 @@ async fn a_mono_tee_mixes_every_source() {
 }
 
 async fn deleting_a_source_ends_the_tee(deleted: usize) {
-    let (engine, events, streams) = siprec_streams(2).await;
+    let (engine, mut events, streams) = siprec_streams(2).await;
     let (uri, frames) = tee_server().await;
     let attached = engine
         .handle(
@@ -194,7 +194,7 @@ async fn deleting_a_source_ends_the_tee(deleted: usize) {
         .await;
     assert!(matches!(result, CmdResult::Ok { .. }), "{result:?}");
     assert_eq!(engine.ws_tee_count(), 0);
-    let (started, ended) = tee_events(&events, Duration::from_millis(500)).await;
+    let (started, ended) = tee_events(&mut events, Duration::from_millis(500)).await;
     assert_eq!(started, 1);
     let [Event::WsTeeEnded {
         call_id, reason, ..
@@ -217,7 +217,7 @@ async fn deleting_a_source_ends_the_tee(deleted: usize) {
             },
         )
         .await;
-    let (_, again) = tee_events(&events, Duration::from_millis(300)).await;
+    let (_, again) = tee_events(&mut events, Duration::from_millis(300)).await;
     assert!(again.is_empty(), "no second ws_tee_ended: {again:?}");
 }
 

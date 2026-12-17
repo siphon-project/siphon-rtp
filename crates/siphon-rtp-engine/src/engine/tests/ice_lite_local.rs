@@ -303,7 +303,7 @@ async fn a_local_leg_sends_its_prompt_to_the_source_the_browsers_check_validated
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_local_leg_hears_only_the_validated_source() {
     let engine = lite_engine();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let browser = Browser::new().await;
     let answer = answer_local_plain(&engine, "lite-ingress", browser.plain_offer()).await;
     let engine_media = answer.remote_rtp;
@@ -313,7 +313,7 @@ async fn a_local_leg_hears_only_the_validated_source() {
     nominate(&browser.reflexive, &answer, 100, 1).await;
     let (stranger, _) = bound_on(4).await;
     let validated = browser.reflexive.clone();
-    let samples = record_caller_while(&engine, &events, "lite-ingress", async move {
+    let samples = record_caller_while(&engine, &mut events, "lite-ingress", async move {
         for sequence in 0..10u16 {
             stranger
                 .send_to(&ulaw_rtp_packet(sequence, 0x0505_0505, 0x20), engine_media)
@@ -477,7 +477,7 @@ async fn a_takeover_leg_bridges_a_browser_through_the_validated_source() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dtls_srtp_browser_handshakes_toward_the_validated_source_on_a_local_leg() {
     let engine = lite_engine();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let browser = Browser::new().await;
     let certificate = siphon_rtp_dtls::DtlsCertificate::generate().expect("browser certificate");
     // `passive`: the engine is the DTLS client and opens the handshake itself, so where its first
@@ -548,7 +548,7 @@ async fn a_dtls_srtp_browser_handshakes_toward_the_validated_source_on_a_local_l
 
     let speaker = Arc::new(Mutex::new(leg));
     let sender = browser.reflexive.clone();
-    let samples = record_caller_while(&engine, &events, "lite-dtls", async move {
+    let samples = record_caller_while(&engine, &mut events, "lite-dtls", async move {
         for sequence in 20..30u16 {
             let mut sealed = Vec::new();
             speaker

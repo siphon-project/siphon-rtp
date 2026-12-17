@@ -659,11 +659,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// `advance_clock`. Returns how many events were raised.
     pub fn scan_inactive_forward_seats(&self, idle_ticks: u64) -> usize {
         let now = self.datapath.now_ticks();
-        self.conference
-            .forward()
-            .scan_inactive(now, idle_ticks, |endpoint| {
-                self.datapath.last_activity(endpoint)
-            })
+        let deliver = |owner: u64, instance: u64, event: siphon_rtp_proto::Event| {
+            self.route_report(owner, instance, event)
+        };
+        self.conference.forward().scan_inactive_routed(
+            now,
+            idle_ticks,
+            |endpoint| self.datapath.last_activity(endpoint),
+            Some(&deliver),
+        )
     }
 
     /// Free the forwarding rooms in which **every** seat has received nothing at all for
@@ -687,6 +691,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.endpoint_calls.remove(endpoint);
             self.awaiting_media.remove(endpoint);
         }
+        // The rooms' seats may have been the last thing holding a disconnected controller's identity.
+        self.reap_detached_controllers();
+        // The `media_timeout`s the rooms raised go to their controllers now, not at the next wake.
+        self.pump_all_events();
         before.saturating_sub(forward.room_count())
     }
 

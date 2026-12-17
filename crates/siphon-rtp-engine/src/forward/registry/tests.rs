@@ -33,6 +33,7 @@ fn config(index: u64) -> ForwardSeatConfig {
         app_events: None,
         media_srtcp: Vec::new(),
         video: None,
+        owner: None,
     }
 }
 
@@ -56,6 +57,36 @@ async fn join(
             datapath.clone(),
         )
         .await
+}
+
+#[tokio::test]
+async fn a_seat_is_owned_from_the_moment_it_is_in_the_room() {
+    // The owner travels in the seat's config and lands on the member in the same step that inserts
+    // it, so a seat that was removed and seated again under the same tag by another controller is
+    // never re-labelled by the join that created the earlier one.
+    let registry = ForwardRegistry::default();
+    let datapath = UdpLoopbackDatapath::new();
+    let offer = offered("octet-align=1");
+    let (proposed, _) = RoomCodec::from_offer(&offer).unwrap();
+    registry
+        .join(
+            "group",
+            proposed,
+            &offer[0],
+            ForwardSeatConfig {
+                owner: Some(7),
+                ..config(1)
+            },
+            1,
+            None,
+            datapath.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(registry.owns_seat(7));
+    assert!(!registry.owns_seat(8));
+    assert_eq!(registry.leave("group", "seat-1"), vec![EndpointId(1)]);
+    assert!(!registry.owns_seat(7));
 }
 
 #[tokio::test]
@@ -174,6 +205,81 @@ async fn a_quiet_seat_is_reported_once_and_never_freed() {
     assert_eq!(registry.scan_inactive(401, 10, activity), 0);
     assert_eq!(registry.scan_inactive(411, 10, activity), 1);
     assert!(events.try_recv().is_ok());
+}
+
+#[tokio::test]
+async fn a_dropped_report_clears_only_its_own_instance_of_the_mark() {
+    // A report dropped for room long after a newer report of the same seat was raised must not
+    // undo the newer one's mark: the seat would be reported twice for one quiet period.
+    let registry = ForwardRegistry::default();
+    let datapath = UdpLoopbackDatapath::new();
+    let offer = offered("octet-align=1");
+    let (proposed, _) = RoomCodec::from_offer(&offer).unwrap();
+    registry
+        .join(
+            "group",
+            proposed,
+            &offer[0],
+            ForwardSeatConfig {
+                owner: Some(7),
+                ..config(1)
+            },
+            1,
+            None,
+            datapath.clone(),
+        )
+        .await
+        .unwrap();
+    let instances = std::cell::RefCell::new(Vec::new());
+    let deliver = |_owner: u64, instance: u64, _event: Event| {
+        instances.borrow_mut().push(instance);
+        (ReportDelivery::Sent(1), Vec::new())
+    };
+    let last = Cell::new(Some(5u64));
+    let activity = |_endpoint: EndpointId| last.get();
+    let dropped = |instance| DroppedReport {
+        conference_id: "group".to_string(),
+        from_tag: "seat-1".to_string(),
+        instance: Some(instance),
+    };
+
+    assert_eq!(
+        registry.scan_inactive_routed(15, 10, activity, Some(&deliver)),
+        1
+    );
+    // Heard from, then quiet again: a second report of the same seat.
+    last.set(Some(100));
+    assert_eq!(
+        registry.scan_inactive_routed(101, 10, activity, Some(&deliver)),
+        0
+    );
+    assert_eq!(
+        registry.scan_inactive_routed(111, 10, activity, Some(&deliver)),
+        1
+    );
+    let (first, second) = {
+        let instances = instances.borrow();
+        assert_eq!(instances.len(), 2);
+        assert_ne!(
+            instances[0], instances[1],
+            "each report is its own instance"
+        );
+        (instances[0], instances[1])
+    };
+
+    // The first report is dropped for room: the second still stands, so nothing is re-armed.
+    registry.clear_report_marks([dropped(first)]);
+    assert_eq!(
+        registry.scan_inactive_routed(200, 10, activity, Some(&deliver)),
+        0,
+        "the newer report's mark survives the older one being dropped"
+    );
+    // The second is dropped too: now the seat is raised again.
+    registry.clear_report_marks([dropped(second)]);
+    assert_eq!(
+        registry.scan_inactive_routed(201, 10, activity, Some(&deliver)),
+        1
+    );
 }
 
 #[tokio::test]

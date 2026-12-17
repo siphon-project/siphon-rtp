@@ -140,7 +140,7 @@ async fn a_recording_on_a_call_that_answered_a_sendonly_offer_records_it_and_sen
         engine.conference(),
         None,
     ));
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (sender, sender_addr) = phone().await;
     let answered = engine
         .handle(

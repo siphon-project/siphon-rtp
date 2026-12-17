@@ -48,6 +48,7 @@ fn room_of(seats: usize, queue: &AppEventQueue, keys: &[FloorMasterKey]) -> Forw
             .unwrap();
         room.add_seat(
             ForwardSeatConfig {
+                owner: None,
                 tag: format!("seat-{index}"),
                 endpoint: EndpointId(index as u64 + 1),
                 egress_destination: audio,

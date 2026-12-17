@@ -97,7 +97,7 @@ async fn an_ogg_opus_voicemail_names_an_opus_file_once_it_is_closed() {
     // started at runtime, and a completion event that names a closed `.opus` file.
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -150,7 +150,7 @@ async fn an_ogg_opus_voicemail_names_an_opus_file_once_it_is_closed() {
         .await;
     assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
 
-    let (finished_id, path, duration_ms, reason) = next_recording_finished(&events)
+    let (finished_id, path, duration_ms, reason) = next_recording_finished(&mut events)
         .await
         .expect("a recording_finished event arrives");
     assert_eq!(finished_id, recording_id);
@@ -183,7 +183,7 @@ async fn an_ogg_opus_voicemail_names_an_opus_file_once_it_is_closed() {
 /// party's sits on its channel, in dB. `None` when opus-tools is not installed.
 async fn stereo_separation(call_id: &str, bitrate_bps: Option<u32>) -> Option<(f64, f64)> {
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let ((phone_a, near_addr), (phone_b, far_addr)) = plain_two_party_call(&engine, call_id).await;
     let dir = tempfile::tempdir().expect("tempdir");
     let started = engine
@@ -227,7 +227,7 @@ async fn stereo_separation(call_id: &str, bitrate_bps: Option<u32>) -> Option<(f
             },
         )
         .await;
-    let (_, path, duration_ms, _) = next_recording_finished(&events)
+    let (_, path, duration_ms, _) = next_recording_finished(&mut events)
         .await
         .expect("a recording_finished event arrives");
     let (samples, channels) = opusdec(&path.expect("the event names the file"))?;

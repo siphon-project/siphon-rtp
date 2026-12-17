@@ -744,7 +744,7 @@ async fn node_info_advertises_dial_out_and_transcoding() {
 #[tokio::test]
 async fn a_room_nobody_is_left_in_is_freed_with_one_timeout_per_seat() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (_phone_a, _) = seat(&engine, "a", 96).await;
     let (_phone_b, _) = seat(&engine, "b", 96).await;
     engine.datapath().advance_clock(50);
@@ -785,7 +785,7 @@ async fn a_room_nobody_is_left_in_is_freed_with_one_timeout_per_seat() {
 #[tokio::test]
 async fn one_seat_sending_rtcp_keeps_the_whole_room_and_no_seat_is_reaped_alone() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (phone_a, port_a) = seat(&engine, "a", 96).await;
     let (_phone_b, _) = seat(&engine, "b", 96).await;
     engine.datapath().advance_clock(50);

@@ -26,7 +26,10 @@ pub mod room;
 mod transcode;
 
 pub use codec::RoomCodec;
-pub use registry::{media_mismatch, ForwardControl, ForwardRefusal, ForwardRegistry};
+pub use registry::{
+    media_mismatch, DroppedReport, ForwardControl, ForwardRefusal, ForwardRegistry,
+    ReportDeliverer, ReportDelivery,
+};
 pub use room::{
     AppRequest, AppSendError, AppTarget, FloorConfig, FloorKeysError, ForwardError, ForwardRoom,
     ForwardSeatConfig, ForwardSeatStats, VideoConfig, MAX_SEATS,

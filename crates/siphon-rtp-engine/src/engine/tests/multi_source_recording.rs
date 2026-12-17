@@ -62,11 +62,7 @@ impl Stream {
 /// An engine with `count` sendonly streams answered locally, all under [`SESSION_TAG`].
 pub(super) async fn siprec_streams(
     count: usize,
-) -> (
-    Engine<UdpLoopbackDatapath>,
-    flume::Receiver<Event>,
-    Vec<Stream>,
-) {
+) -> (Engine<UdpLoopbackDatapath>, ConnectionEvents, Vec<Stream>) {
     use crate::srtp_bridge::run_redirect_dispatcher;
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let events = engine.register_client(CLIENT);
@@ -165,7 +161,7 @@ fn read_wav(path: &str) -> (Vec<i16>, u16) {
 
 /// The next `recording_finished`: `(call_id, path, duration_ms, reason)`.
 pub(super) async fn finished(
-    events: &flume::Receiver<Event>,
+    events: &mut ConnectionEvents,
 ) -> (String, String, u64, RecordingEndReason) {
     for _ in 0..60 {
         match timeout(Duration::from_millis(200), events.recv_async()).await {
@@ -187,7 +183,7 @@ pub(super) async fn finished(
 }
 
 /// No second `recording_finished` follows within `wait`.
-async fn assert_no_more_finished(events: &flume::Receiver<Event>, wait: Duration) {
+async fn assert_no_more_finished(events: &mut ConnectionEvents, wait: Duration) {
     let deadline = tokio::time::Instant::now() + wait;
     while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, events.recv_async()).await {
         assert!(
@@ -199,7 +195,7 @@ async fn assert_no_more_finished(events: &flume::Receiver<Event>, wait: Duration
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_sendonly_calls_make_one_stereo_file_with_a_channel_each() {
-    let (engine, events, streams) = siprec_streams(2).await;
+    let (engine, mut events, streams) = siprec_streams(2).await;
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("siprec.wav");
     let recording_id = accepted_recording_id(
@@ -229,7 +225,7 @@ async fn two_sendonly_calls_make_one_stereo_file_with_a_channel_each() {
         )
         .await;
     assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
-    let (call_id, file, duration_ms, reason) = finished(&events).await;
+    let (call_id, file, duration_ms, reason) = finished(&mut events).await;
     assert_eq!(call_id, streams[0].call_id, "events name source 0");
     assert_eq!(reason, RecordingEndReason::Stopped);
     assert!(duration_ms >= 500, "{duration_ms} ms recorded");
@@ -252,7 +248,7 @@ async fn two_sendonly_calls_make_one_stereo_file_with_a_channel_each() {
         "no channel carries the other's audio"
     );
     assert_eq!(engine.recording_count(), 0);
-    assert_no_more_finished(&events, Duration::from_millis(300)).await;
+    assert_no_more_finished(&mut events, Duration::from_millis(300)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -260,7 +256,7 @@ async fn a_source_that_starts_late_and_one_that_goes_quiet_stay_on_one_timeline(
     const TICK_MS: u64 = 20;
     // Source 0 speaks from the start, pauses for ticks 15..30, and resumes. Source 1 starts 300 ms
     // in. The sample offsets in the file must show exactly that, whatever the arrival jitter.
-    let (engine, events, streams) = siprec_streams(2).await;
+    let (engine, mut events, streams) = siprec_streams(2).await;
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("aligned.wav");
     let recording_id = accepted_recording_id(
@@ -297,7 +293,7 @@ async fn a_source_that_starts_late_and_one_that_goes_quiet_stay_on_one_timeline(
             },
         )
         .await;
-    let (_, file, _, reason) = finished(&events).await;
+    let (_, file, _, reason) = finished(&mut events).await;
     assert_eq!(reason, RecordingEndReason::Stopped);
     let (samples, _) = read_wav(&file);
 
@@ -343,7 +339,7 @@ async fn a_source_that_starts_late_and_one_that_goes_quiet_stay_on_one_timeline(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_mono_recording_mixes_every_source() {
-    let (engine, events, streams) = siprec_streams(3).await;
+    let (engine, mut events, streams) = siprec_streams(3).await;
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("mixed.wav");
     let recording_id = accepted_recording_id(
@@ -376,7 +372,7 @@ async fn a_mono_recording_mixes_every_source() {
             },
         )
         .await;
-    let (_, file, _, _) = finished(&events).await;
+    let (_, file, _, _) = finished(&mut events).await;
     let (samples, channels) = read_wav(&file);
     assert_eq!(channels, 1);
     let mixed = samples
@@ -388,7 +384,7 @@ async fn a_mono_recording_mixes_every_source() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ogg_opus_stereo_recording_carries_two_channels() {
-    let (engine, events, streams) = siprec_streams(2).await;
+    let (engine, mut events, streams) = siprec_streams(2).await;
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("siprec.opus");
     let recording_id = accepted_recording_id(
@@ -415,7 +411,7 @@ async fn an_ogg_opus_stereo_recording_carries_two_channels() {
             },
         )
         .await;
-    let (_, file, duration_ms, reason) = finished(&events).await;
+    let (_, file, duration_ms, reason) = finished(&mut events).await;
     assert_eq!(reason, RecordingEndReason::Stopped);
     let bytes = std::fs::read(file).expect("the file exists");
     assert!(bytes.starts_with(b"OggS"), "an Ogg stream");
@@ -443,7 +439,7 @@ async fn an_ogg_opus_stereo_recording_carries_two_channels() {
 /// Deleting either source call ends the recording once, with `call_ended`, and the file is
 /// complete by the time the event is seen.
 async fn deleting_a_source_ends_the_recording(deleted: usize) {
-    let (engine, events, streams) = siprec_streams(2).await;
+    let (engine, mut events, streams) = siprec_streams(2).await;
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("ended.wav");
     accepted_recording_id(
@@ -476,7 +472,7 @@ async fn deleting_a_source_ends_the_recording(deleted: usize) {
     );
     // `delete` returns only once the file is closed and the event queued.
     assert_eq!(engine.recording_count(), 0, "the recording is gone with it");
-    let (call_id, file, duration_ms, reason) = finished(&events).await;
+    let (call_id, file, duration_ms, reason) = finished(&mut events).await;
     assert_eq!(call_id, streams[0].call_id);
     assert_eq!(reason, RecordingEndReason::CallEnded);
     assert!(duration_ms >= 300, "{duration_ms} ms");
@@ -486,7 +482,7 @@ async fn deleting_a_source_ends_the_recording(deleted: usize) {
         samples.len() as u64 >= duration_ms * 8 * 2 * 9 / 10,
         "the file holds what the event reports"
     );
-    assert_no_more_finished(&events, Duration::from_millis(300)).await;
+    assert_no_more_finished(&mut events, Duration::from_millis(300)).await;
 
     // The other call is still there and records nothing more: it can be deleted on its own.
     let other = 1 - deleted;
@@ -501,7 +497,7 @@ async fn deleting_a_source_ends_the_recording(deleted: usize) {
         )
         .await;
     assert!(matches!(result, CmdResult::Ok { .. }), "{result:?}");
-    assert_no_more_finished(&events, Duration::from_millis(300)).await;
+    assert_no_more_finished(&mut events, Duration::from_millis(300)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -516,7 +512,7 @@ async fn deleting_the_second_source_call_ends_the_recording_once_as_call_ended()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_recording_by_id_ends_it_and_leaves_both_calls_alive() {
-    let (engine, events, streams) = siprec_streams(2).await;
+    let (engine, mut events, streams) = siprec_streams(2).await;
     let directory = tempfile::tempdir().expect("tempdir");
     let path = directory.path().join("stopped.wav");
     let recording_id = accepted_recording_id(
@@ -545,7 +541,7 @@ async fn stop_recording_by_id_ends_it_and_leaves_both_calls_alive() {
         )
         .await;
     assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
-    let (_, _, _, reason) = finished(&events).await;
+    let (_, _, _, reason) = finished(&mut events).await;
     assert_eq!(reason, RecordingEndReason::Stopped);
     assert_eq!(engine.recording_count(), 0);
     for stream in &streams {
@@ -577,7 +573,7 @@ async fn stop_recording_by_id_ends_it_and_leaves_both_calls_alive() {
         )
         .await;
     assert!(matches!(again, CmdResult::Error { .. }), "{again:?}");
-    assert_no_more_finished(&events, Duration::from_millis(300)).await;
+    assert_no_more_finished(&mut events, Duration::from_millis(300)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -777,7 +773,7 @@ async fn a_source_that_renegotiates_keeps_its_channel_in_the_same_file() {
     // The second source is an ordinary two-party relay whose caller is what gets recorded. Its answer
     // is repeated (RFC 3264 §8), which replaces the call's media actor and the recording sink on it:
     // the file, the mixer and the other source must carry on, and the channel must not go quiet.
-    let (engine, events, mut streams) = siprec_streams(1).await;
+    let (engine, mut events, mut streams) = siprec_streams(1).await;
     let (phone_a, addr_a) = phone().await;
     let (_phone_b, addr_b) = phone().await;
     let offer = engine
@@ -841,7 +837,7 @@ async fn a_source_that_renegotiates_keeps_its_channel_in_the_same_file() {
             },
         )
         .await;
-    let (_, file, _, reason) = finished(&events).await;
+    let (_, file, _, reason) = finished(&mut events).await;
     assert_eq!(reason, RecordingEndReason::Stopped);
     let (samples, _) = read_wav(&file);
     // The last 400 ms, which are after the renegotiation, still carry both channels.

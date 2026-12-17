@@ -1388,7 +1388,7 @@ async fn an_answered_offer_is_checkpointed_exactly_like_an_answer_local_call() {
 #[tokio::test]
 async fn an_offer_that_is_never_answered_is_reaped_by_the_setup_timeout() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     offer_local(&engine, CALL, profile(None, &["PCMU"])).await;
     // Well past the media ceiling, which is not the rule for a call nobody has answered.
     engine.datapath().advance_clock(60);
@@ -1662,7 +1662,7 @@ async fn a_renumbered_dynamic_format_is_received_on_the_offered_number_and_sent_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_renumbered_telephone_event_keeps_dtmf_both_ways() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (caller, caller_addr) = phone().await;
     let offer = ok_sdp_text(&offer_local(&engine, CALL, profile(None, &["G726-32"])).await);
     let info = sdp::parse(&offer).expect("offer");
@@ -1952,7 +1952,7 @@ async fn an_answer_validated_against_a_deleted_offer_cannot_complete_its_replace
 async fn an_answer_just_before_the_setup_deadline_is_not_reaped_and_then_ages_by_the_media_timeout()
 {
     let engine = Engine::new(UdpLoopbackDatapath::new());
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (_phone, addr) = phone().await;
     offer_local(&engine, CALL, profile(None, &["PCMU"])).await;
     engine.datapath().advance_clock(299);

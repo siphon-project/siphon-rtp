@@ -720,7 +720,7 @@ fn near_association() -> Association {
 
 /// Delete the data-only call, then read what the controller was told: every channel closes
 /// `association_lost`, and the phone call ends with the reason `association_lost`.
-async fn delete_data_only_and_expect_the_phone_call_lost(session: &Session) {
+async fn delete_data_only_and_expect_the_phone_call_lost(session: &mut Session) {
     let deleted = session
         .engine
         .handle(
@@ -765,23 +765,23 @@ async fn delete_data_only_and_expect_the_phone_call_lost(session: &Session) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deleting_the_data_only_call_while_the_app_is_rung_ends_the_phone_call_lost() {
-    let session = connect(plain_engine(), false).await;
+    let mut session = connect(plain_engine(), false).await;
     let (_desk, desk_address) = phone().await;
     // Mid-ring: the session offer is out and the app has not answered.
     let offer = ok_sdp_text(&session.ring(PHONE, desk_offer(desk_address)).await);
     assert!(!offer.is_empty());
     assert_eq!(session.engine.associations_in_flight(), 1);
-    delete_data_only_and_expect_the_phone_call_lost(&session).await;
+    delete_data_only_and_expect_the_phone_call_lost(&mut session).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deleting_the_data_only_call_while_the_app_talks_ends_the_phone_call_lost() {
-    let session = connect(plain_engine(), false).await;
+    let mut session = connect(plain_engine(), false).await;
     let (desk, desk_address) = phone().await;
     let (_, _, engine_near) = session.ring_through(PHONE, desk_address).await;
     media_both_ways(&session, &desk, engine_near, 0xA11C).await;
     let endpoint = near_endpoint(&session.engine);
-    delete_data_only_and_expect_the_phone_call_lost(&session).await;
+    delete_data_only_and_expect_the_phone_call_lost(&mut session).await;
     assert!(!session.engine.media().owns(endpoint));
     // Deleting the phone call afterwards names an unknown call, as for any ended call.
     let late = session
@@ -1474,7 +1474,7 @@ async fn a_data_only_call_deleted_while_the_phone_call_is_built_fails_the_ring_a
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_install_leaves_the_ringing_phone_call_reserved_and_reachable() {
-    let session = connect(plain_engine(), false).await;
+    let mut session = connect(plain_engine(), false).await;
     let (_desk, desk_address) = phone().await;
     let offer = ok_sdp_text(&session.ring(PHONE, desk_offer(desk_address)).await);
     let desk_endpoint = session.engine.calls.get(PHONE).expect("call").near.rtp.id;
@@ -1492,12 +1492,12 @@ async fn a_failed_install_leaves_the_ringing_phone_call_reserved_and_reachable()
     let (_second, second_address) = phone().await;
     let busy = session.ring("second", desk_offer(second_address)).await;
     assert!(error_reason(&busy).contains("association-busy"), "{busy:?}");
-    delete_data_only_and_expect_the_phone_call_lost(&session).await;
+    delete_data_only_and_expect_the_phone_call_lost(&mut session).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_install_leaves_the_calling_out_phone_call_reserved_and_reachable() {
-    let session = connect(plain_engine(), false).await;
+    let mut session = connect(plain_engine(), false).await;
     let (_desk, desk_address) = phone().await;
     let offered = session
         .phone_offer_with(PHONE, session.offer("sendrecv"), Some(near_association()))
@@ -1525,7 +1525,7 @@ async fn a_failed_install_leaves_the_calling_out_phone_call_reserved_and_reachab
         )
         .await;
     assert!(error_reason(&busy).contains("association-busy"), "{busy:?}");
-    delete_data_only_and_expect_the_phone_call_lost(&session).await;
+    delete_data_only_and_expect_the_phone_call_lost(&mut session).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

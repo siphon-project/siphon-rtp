@@ -360,7 +360,7 @@ async fn two_live_calls_and_a_joiner_hear_each_other_through_seated_legs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn deleting_a_seated_call_reports_counters_from_both_sides_of_the_move() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let x = plain_call(&engine, "call-x", |addr| sdp_for(addr, true)).await;
     let (_z, _) = join_third_party(&engine, "room-1", "joiner").await;
 
@@ -425,7 +425,7 @@ async fn deleting_a_seated_call_reports_counters_from_both_sides_of_the_move() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_silent_seated_leg_is_reported_against_its_call_and_kept_until_delete() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let x = plain_call(&engine, "call-x", |addr| sdp_for(addr, true)).await;
     assert!(matches!(
         seat(&engine, "call-x", "call-x-far", "room-1").await,
@@ -724,7 +724,7 @@ async fn leaving_returns_the_leg_to_its_call_on_the_same_endpoint() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_seated_legs_events_carry_its_call_and_its_room() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let x = plain_call(&engine, "call-x", |addr| {
         format!(
             "{}a=rtpmap:101 telephone-event/8000\r\n",
@@ -1066,7 +1066,7 @@ fn recording_id_of(result: &CmdResult) -> String {
 /// before the reply, only after the file is closed, so wait for it (bounded well past that timeout)
 /// and then give a duplicate a short window to show up.
 async fn recordings_finished_after_stop(
-    events: &flume::Receiver<Event>,
+    events: &mut ConnectionEvents,
 ) -> Vec<RecordingFinishedRow> {
     let mut finished = recordings_finished_until_first(events, Duration::from_secs(10)).await;
     finished.extend(recordings_finished(events, Duration::from_millis(300)).await);
@@ -1084,7 +1084,7 @@ type RecordingFinishedRow = (
 
 /// Every `recording_finished` up to and including the first one, waiting at most `limit` for it.
 async fn recordings_finished_until_first(
-    events: &flume::Receiver<Event>,
+    events: &mut ConnectionEvents,
     limit: Duration,
 ) -> Vec<RecordingFinishedRow> {
     let deadline = tokio::time::Instant::now() + limit;
@@ -1106,7 +1106,7 @@ async fn recordings_finished_until_first(
 
 /// Every `recording_finished` that arrives on `events` within `window`.
 async fn recordings_finished(
-    events: &flume::Receiver<Event>,
+    events: &mut ConnectionEvents,
     window: Duration,
 ) -> Vec<(
     String,
@@ -1199,7 +1199,7 @@ fn stereo_windows(samples: &[i16]) -> Vec<(i64, i64)> {
 /// `recording_finished` fires once, when the recording is stopped.
 async fn a_recording_carries_over_a_seat(format: RecordingFormat) {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let directory = tempfile::tempdir().expect("tempdir");
     let x = plain_call(&engine, "call-x", |addr| sdp_for(addr, true)).await;
     let recording = recording_id_of(
@@ -1232,7 +1232,7 @@ async fn a_recording_carries_over_a_seat(format: RecordingFormat) {
     assert!(matches!(seated, CmdResult::Ok { .. }), "{seated:?}");
     let (z_phone, engine_z) = join_third_party(&engine, "room-1", "joiner").await;
     assert!(
-        recordings_finished(&events, Duration::from_millis(50))
+        recordings_finished(&mut events, Duration::from_millis(50))
             .await
             .is_empty(),
         "the seat does not end the recording"
@@ -1268,7 +1268,7 @@ async fn a_recording_carries_over_a_seat(format: RecordingFormat) {
         )
         .await;
     assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
-    let finished = recordings_finished_after_stop(&events).await;
+    let finished = recordings_finished_after_stop(&mut events).await;
     assert_eq!(finished.len(), 1, "one recording_finished: {finished:?}");
     let (call_id, recording_id, path, duration_ms, reason) = finished[0].clone();
     assert_eq!(call_id, "call-x");
@@ -1322,7 +1322,7 @@ async fn an_ogg_opus_recording_carries_over_a_seat() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_seated_call_records_and_plays_on_its_seat() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let directory = tempfile::tempdir().expect("tempdir");
     let x = plain_call(&engine, "call-x", |addr| sdp_for(addr, true)).await;
     assert!(matches!(
@@ -1437,7 +1437,7 @@ async fn a_seated_call_records_and_plays_on_its_seat() {
         )
         .await;
     assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
-    let finished = recordings_finished_after_stop(&events).await;
+    let finished = recordings_finished_after_stop(&mut events).await;
     assert_eq!(finished.len(), 1, "{finished:?}");
     assert_eq!(finished[0].1, recording);
     let (channels, samples) = read_wav(finished[0].2.as_deref().expect("path"));
@@ -1453,7 +1453,7 @@ async fn a_seated_call_records_and_plays_on_its_seat() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn leaving_keeps_a_recording_running_until_delete() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let directory = tempfile::tempdir().expect("tempdir");
     let x = plain_call(&engine, "call-x", |addr| sdp_for(addr, true)).await;
     let recording = recording_id_of(
@@ -1487,7 +1487,7 @@ async fn leaving_keeps_a_recording_running_until_delete() {
         .await;
     assert!(matches!(left, CmdResult::Ok { .. }), "{left:?}");
     assert!(
-        recordings_finished(&events, Duration::from_millis(200))
+        recordings_finished(&mut events, Duration::from_millis(200))
             .await
             .is_empty(),
         "leaving does not end the recording"
@@ -1503,7 +1503,7 @@ async fn leaving_keeps_a_recording_running_until_delete() {
         )
         .await;
     assert!(matches!(deleted, CmdResult::Ok { .. }));
-    let finished = recordings_finished_after_stop(&events).await;
+    let finished = recordings_finished_after_stop(&mut events).await;
     assert_eq!(finished.len(), 1, "{finished:?}");
     assert_eq!(finished[0].1, recording);
     assert_eq!(
@@ -1543,7 +1543,7 @@ async fn a_recording_on_a_secure_bridge_carries_over_a_seat() {
     use siphon_rtp_srtp::SrtpContext;
 
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let directory = tempfile::tempdir().expect("tempdir");
     let (near_phone, near_addr) = phone().await;
     let (far_phone, far_addr) = phone().await;
@@ -1616,7 +1616,7 @@ async fn a_recording_on_a_secure_bridge_carries_over_a_seat() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
-        recordings_finished(&events, Duration::from_millis(50))
+        recordings_finished(&mut events, Duration::from_millis(50))
             .await
             .is_empty(),
         "still recording after the seat"
@@ -1632,7 +1632,7 @@ async fn a_recording_on_a_secure_bridge_carries_over_a_seat() {
         )
         .await;
     assert!(matches!(deleted, CmdResult::Ok { .. }));
-    let finished = recordings_finished_after_stop(&events).await;
+    let finished = recordings_finished_after_stop(&mut events).await;
     assert_eq!(finished.len(), 1, "{finished:?}");
     assert_eq!(finished[0].1, recording);
     assert_eq!(
@@ -1667,7 +1667,7 @@ async fn a_recording_on_a_secure_bridge_carries_over_a_seat() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_record_call_stream_follows_its_own_party_across_a_seat() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let directory = tempfile::tempdir().expect("tempdir");
     let (near_phone, near_addr) = phone().await;
     let (far_phone, far_addr) = phone().await;
@@ -1717,7 +1717,7 @@ async fn a_record_call_stream_follows_its_own_party_across_a_seat() {
     .await;
     let seated = seat(&engine, "call-r", "call-r-far", "room-1").await;
     assert!(matches!(seated, CmdResult::Ok { .. }), "{seated:?}");
-    let ended = recordings_finished(&events, Duration::from_millis(500)).await;
+    let ended = recordings_finished(&mut events, Duration::from_millis(500)).await;
     assert_eq!(
         ended.len(),
         1,
@@ -1737,7 +1737,7 @@ async fn a_record_call_stream_follows_its_own_party_across_a_seat() {
         )
         .await;
     assert!(matches!(deleted, CmdResult::Ok { .. }));
-    let finished = recordings_finished(&events, Duration::from_secs(1)).await;
+    let finished = recordings_finished(&mut events, Duration::from_secs(1)).await;
     assert_eq!(finished.len(), 1, "{finished:?}");
     assert_eq!(finished[0].1, "call-r-b");
     assert_eq!(
@@ -1791,7 +1791,7 @@ fn inject_x3_session(
     delivery
 }
 
-fn x3_end_reasons(events: &flume::Receiver<Event>) -> Vec<(String, siphon_rtp_proto::X3EndReason)> {
+fn x3_end_reasons(events: &mut ConnectionEvents) -> Vec<(String, siphon_rtp_proto::X3EndReason)> {
     events
         .try_iter()
         .filter_map(|event| match event {
@@ -1808,7 +1808,7 @@ fn x3_end_reasons(events: &flume::Receiver<Event>) -> Vec<(String, siphon_rtp_pr
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_interception_that_cannot_be_put_back_on_a_seated_call_ends_loudly() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let _call = plain_call(&engine, "x3-gone", |addr| sdp_for(addr, true)).await;
     let (_third, _engine_third) = join_third_party(&engine, "room-gone", "third").await;
     assert!(matches!(
@@ -1825,7 +1825,7 @@ async fn an_interception_that_cannot_be_put_back_on_a_seated_call_ends_loudly() 
         "no session is left attached to a room that cannot be tapped"
     );
     assert_eq!(
-        x3_end_reasons(&events),
+        x3_end_reasons(&mut events),
         vec![(
             "x3-gone-near".to_string(),
             siphon_rtp_proto::X3EndReason::TransportError
@@ -1837,14 +1837,14 @@ async fn an_interception_that_cannot_be_put_back_on_a_seated_call_ends_loudly() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_seat_that_fails_after_the_media_stopped_ends_the_interception_loudly() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let _call = plain_call(&engine, "x3-stopped", |addr| sdp_for(addr, true)).await;
     let _delivery = inject_x3_session(&engine, "x3-stopped", "x3-stopped-near");
 
     engine.end_x3_of_stopped_call("x3-stopped").await;
 
     assert_eq!(
-        x3_end_reasons(&events),
+        x3_end_reasons(&mut events),
         vec![(
             "x3-stopped-near".to_string(),
             siphon_rtp_proto::X3EndReason::TransportError
@@ -1852,7 +1852,7 @@ async fn a_seat_that_fails_after_the_media_stopped_ends_the_interception_loudly(
     );
     // And a call with no interception is left alone.
     engine.end_x3_of_stopped_call("x3-stopped").await;
-    assert!(x3_end_reasons(&events).is_empty());
+    assert!(x3_end_reasons(&mut events).is_empty());
 }
 
 /// A room that cannot take the interception's taps refuses the move, and the call is untouched:

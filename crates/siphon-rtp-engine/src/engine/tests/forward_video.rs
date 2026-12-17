@@ -993,7 +993,7 @@ async fn avpf_video_phone(
 }
 
 /// The next `forward_keyframe` event: `(from_tag, timed_out)`.
-async fn next_keyframe_event(events: &flume::Receiver<Event>) -> (String, bool) {
+async fn next_keyframe_event(events: &mut ConnectionEvents) -> (String, bool) {
     let deadline = tokio::time::Instant::now() + SHORT;
     while let Ok(Ok(event)) = tokio::time::timeout_at(deadline, events.recv_async()).await {
         if let Event::ForwardKeyframe {
@@ -1013,7 +1013,7 @@ async fn next_keyframe_event(events: &flume::Receiver<Event>) -> (String, bool) 
 #[tokio::test]
 async fn a_switch_asks_the_source_for_a_keyframe_and_the_receiver_is_started_on_it() {
     let engine = engine_of(16);
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let talker = avpf_video_phone(&engine, "a", 99).await;
     let listener = avpf_video_phone(&engine, "b", 105).await;
     // The answer accepted what both offered, and says so (RFC 4585 §4.2).
@@ -1093,7 +1093,10 @@ async fn a_switch_asks_the_source_for_a_keyframe_and_the_receiver_is_started_on_
         .map(|(_, payload)| payload.as_slice())
         .collect();
     assert_eq!(payloads, [&sps[..], &pps[..], &idr[..]]);
-    assert_eq!(next_keyframe_event(&events).await, ("a".to_string(), false));
+    assert_eq!(
+        next_keyframe_event(&mut events).await,
+        ("a".to_string(), false)
+    );
     drop((talker.audio, listener.audio));
 }
 

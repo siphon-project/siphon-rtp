@@ -41,7 +41,7 @@ struct Rig {
     engine: Engine<Datapath>,
     pki: Pki,
     listener: TcpListener,
-    events: flume::Receiver<Event>,
+    events: siphon_rtp_engine::engine::ConnectionEvents,
     phone_a: UdpSocket,
     phone_b: UdpSocket,
     call: &'static str,
@@ -168,7 +168,7 @@ impl Rig {
     }
 
     /// Every event the owner has been sent so far.
-    fn drained_events(&self) -> Vec<Event> {
+    fn drained_events(&mut self) -> Vec<Event> {
         self.events.try_iter().collect()
     }
 
@@ -271,7 +271,7 @@ async fn renegotiate(rig: &Rig, direction: &str, answer_direction: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn x3_survives_a_hold_and_a_resume_on_a_plain_relay() {
-    let rig = Rig::new("x3-hold-resume").await;
+    let mut rig = Rig::new("x3-hold-resume").await;
     let toward_b = rig
         .offer(plain_sdp(rig.addr_a(), "sendrecv"), ProfileFlags::default())
         .await;
@@ -331,7 +331,7 @@ async fn x3_survives_a_hold_and_a_resume_on_a_plain_relay() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn x3_survives_a_session_refresh_re_offer_with_unchanged_sdp() {
     // A carrier's session refresh restates the same session; it must not cost the interception.
-    let rig = Rig::new("x3-refresh").await;
+    let mut rig = Rig::new("x3-refresh").await;
     rig.offer(plain_sdp(rig.addr_a(), "sendrecv"), ProfileFlags::default())
         .await;
     let toward_a = rig.answer(plain_sdp(rig.addr_b(), "sendrecv")).await;
@@ -349,7 +349,7 @@ async fn a_second_attach_replaces_the_first_and_delivers_at_once() {
     // The re-attach a controller issues after it saw an interception end must not die on arrival:
     // replacing a live interception stops the old one first, then installs the new taps, never the
     // other way round (which removed the very taps it had just installed).
-    let rig = Rig::new("x3-replace").await;
+    let mut rig = Rig::new("x3-replace").await;
     rig.offer(plain_sdp(rig.addr_a(), "sendrecv"), ProfileFlags::default())
         .await;
     let toward_a = rig.answer(plain_sdp(rig.addr_b(), "sendrecv")).await;
@@ -411,7 +411,7 @@ async fn secure_renegotiate(rig: &Rig, codec_b: (u8, &str), direction: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn x3_survives_a_hold_and_a_resume_on_an_srtp_bridge() {
     // Same codec on both sides: an SDES bridge that relays without decoding, tapped on the bridge.
-    let (rig, toward_a, _) = secure_call("x3-srtp-bridge", (0, "PCMU")).await;
+    let (mut rig, toward_a, _) = secure_call("x3-srtp-bridge", (0, "PCMU")).await;
     assert!(matches!(rig.attach().await, CmdResult::Ok { .. }));
     let mut tls = rig.accept().await;
 
@@ -427,7 +427,7 @@ async fn x3_survives_a_hold_and_a_resume_on_an_srtp_bridge() {
 async fn x3_survives_a_hold_and_a_resume_on_a_secure_transcode() {
     // A different codec on the secure side makes this a transcoding pipeline with SRTP, so the
     // interception sits in the media actor the answer to each re-offer replaces.
-    let (rig, toward_a, _) = secure_call("x3-srtp-media", (8, "PCMA")).await;
+    let (mut rig, toward_a, _) = secure_call("x3-srtp-media", (8, "PCMA")).await;
     assert!(matches!(rig.attach().await, CmdResult::Ok { .. }));
     let mut tls = rig.accept().await;
 
@@ -495,7 +495,7 @@ fn x3_ends(events: Vec<Event>) -> Vec<(X3EndReason, u64)> {
 async fn an_interception_attached_at_the_offer_delivers_from_the_first_answered_packet() {
     // A content warrant can match before the callee answers; the interception is taken at the
     // offer and its taps go onto the media path the first answer installs.
-    let rig = Rig::new("x3-at-offer").await;
+    let mut rig = Rig::new("x3-at-offer").await;
     rig.offer(plain_sdp(rig.addr_a(), "sendrecv"), ProfileFlags::default())
         .await;
     let attached = rig.attach().await;
@@ -513,7 +513,7 @@ async fn an_interception_attached_at_the_offer_delivers_from_the_first_answered_
 async fn early_media_and_the_final_answer_share_one_delivery() {
     // A 183 with SDP is answered first, the 200 OK after it: one connection, one Correlation ID,
     // one unbroken sequence across both.
-    let rig = Rig::new("x3-early-media").await;
+    let mut rig = Rig::new("x3-early-media").await;
     let toward_b = rig
         .offer(plain_sdp(rig.addr_a(), "sendrecv"), ProfileFlags::default())
         .await;
@@ -564,7 +564,7 @@ async fn a_callee_target_attached_before_the_callee_exists_is_tapped_as_the_targ
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_interception_on_a_call_deleted_unanswered_ends_with_the_call() {
-    let rig = Rig::new("x3-unanswered").await;
+    let mut rig = Rig::new("x3-unanswered").await;
     rig.offer(plain_sdp(rig.addr_a(), "sendrecv"), ProfileFlags::default())
         .await;
     assert!(matches!(rig.attach().await, CmdResult::Ok { .. }));

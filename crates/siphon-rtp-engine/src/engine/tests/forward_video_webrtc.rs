@@ -706,7 +706,7 @@ const SLICE: [u8; 3] = [0x41, 0x9A, 0x00];
 #[tokio::test]
 async fn video_goes_between_two_browsers_as_srtp_after_a_pli_and_the_talkers_idr() {
     let engine = engine_with_dispatcher();
-    let events = engine.register_client(CLIENT);
+    let mut events = engine.register_client(CLIENT);
     let (mut talker, _) = joined_browser(&engine, "a").await;
     let (mut listener, _) = joined_browser(&engine, "b").await;
     // The talker has sent some video (the room learns the SSRC it must ask a keyframe of).

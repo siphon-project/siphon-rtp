@@ -215,7 +215,7 @@ fn poll_media_started(session: &Session) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_phone_call_the_app_places_counts_its_media_on_the_borrowing_near_leg() {
-    let session = connect(plain_engine(), false).await;
+    let mut session = connect(plain_engine(), false).await;
     let (desk, desk_address) = phone().await;
     let overhead = srtp_overhead(&session);
     let (_, engine_desk) = session.call_out(PHONE, desk_address).await;
@@ -241,7 +241,7 @@ async fn a_phone_call_the_app_places_counts_its_media_on_the_borrowing_near_leg(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_phone_call_that_rings_the_app_counts_its_media_on_the_borrowing_far_leg() {
-    let session = connect(plain_engine(), false).await;
+    let mut session = connect(plain_engine(), false).await;
     let (desk, desk_address) = phone().await;
     let overhead = srtp_overhead(&session);
     let (_, _, engine_desk) = session.ring_through(PHONE, desk_address).await;
@@ -267,7 +267,7 @@ async fn a_phone_call_that_rings_the_app_counts_its_media_on_the_borrowing_far_l
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_data_only_call_reports_the_whole_transport_phone_media_included() {
-    let session = connect(plain_engine(), false).await;
+    let mut session = connect(plain_engine(), false).await;
     let (desk, desk_address) = phone().await;
     let overhead = srtp_overhead(&session);
     let (_, engine_desk) = session.call_out(PHONE, desk_address).await;
@@ -290,7 +290,7 @@ async fn the_data_only_call_reports_the_whole_transport_phone_media_included() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_phone_call_ended_by_a_lost_association_keeps_the_counts_it_had() {
-    let session = connect(plain_engine(), false).await;
+    let mut session = connect(plain_engine(), false).await;
     let (desk, desk_address) = phone().await;
     let overhead = srtp_overhead(&session);
     let (_, engine_desk) = session.call_out(PHONE, desk_address).await;
@@ -307,7 +307,7 @@ async fn a_phone_call_ended_by_a_lost_association_keeps_the_counts_it_had() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_next_phone_call_on_the_association_starts_from_zero() {
-    let session = connect(plain_engine(), false).await;
+    let mut session = connect(plain_engine(), false).await;
     let (desk, desk_address) = phone().await;
     let overhead = srtp_overhead(&session);
     let (_, engine_desk) = session.call_out(PHONE, desk_address).await;

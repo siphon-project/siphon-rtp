@@ -245,7 +245,7 @@ mod decoding {
     async fn a_ws_tee_hears_an_evs_leg_in_both_payload_formats_and_the_relay_is_untouched() {
         let (engine, (phone_a, near_addr), (phone_b, _far_addr)) =
             relay_on("evs-tee", evs_media("bw=nb-wb"), evs_media("bw=nb-wb")).await;
-        let events = engine.register_client(CLIENT);
+        let mut events = engine.register_client(CLIENT);
         let frames = attach_caller_tee(&engine, "evs-tee").await;
 
         // Six payloads the decoder takes (header-full, compact, AMR-WB IO, a two-frame packet, a
@@ -290,7 +290,7 @@ mod decoding {
         assert_eq!(audio.len(), 640, "one 20 ms frame at 16 kHz");
         assert!(audio.iter().any(|&octet| octet != 0), "the tee hears audio");
 
-        let (sent, dropped) = detach_and_count(&engine, &events, "evs-tee").await;
+        let (sent, dropped) = detach_and_count(&engine, &mut events, "evs-tee").await;
         let decodable = payloads.iter().filter(|(_, decodable)| *decodable).count() as u64;
         assert_eq!(
             sent,
@@ -307,7 +307,7 @@ mod decoding {
     async fn a_decoded_recording_of_an_evs_call_holds_its_audio() {
         let (engine, (phone_a, near_addr), (phone_b, _far_addr)) =
             relay_on("evs-record", evs_media("bw=nb-wb"), evs_media("bw=nb-wb")).await;
-        let events = engine.register_client(CLIENT);
+        let mut events = engine.register_client(CLIENT);
         let directory = tempfile::tempdir().expect("tempdir");
         let started = engine
             .handle(
@@ -359,7 +359,7 @@ mod decoding {
             )
             .await;
         assert!(matches!(stopped, CmdResult::Ok { .. }), "stop: {stopped:?}");
-        let (finished_id, path, duration_ms, reason) = next_recording_finished(&events)
+        let (finished_id, path, duration_ms, reason) = next_recording_finished(&mut events)
             .await
             .expect("a recording_finished event arrives");
         assert_eq!(finished_id, recording_id);
@@ -379,7 +379,7 @@ mod decoding {
     async fn record_call_on_an_evs_call_records_both_parties_off_a_relay() {
         use crate::srtp_bridge::run_redirect_dispatcher;
         let engine = Engine::new(UdpLoopbackDatapath::new());
-        let events = engine.register_client(CLIENT);
+        let mut events = engine.register_client(CLIENT);
         tokio::spawn(run_redirect_dispatcher(
             engine.datapath().rx(),
             engine.bridge(),

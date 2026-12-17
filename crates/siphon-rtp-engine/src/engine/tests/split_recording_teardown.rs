@@ -61,7 +61,7 @@ async fn answered_promptly(rig: &Rig, command: Command, what: &str) -> CmdResult
 
 /// The `recording_finished` for `recording_id`: its path, duration and reason.
 async fn recording_finished(
-    events: &flume::Receiver<Event>,
+    events: &mut ConnectionEvents,
     recording_id: &str,
 ) -> (Option<String>, u64, RecordingEndReason) {
     let deadline = tokio::time::Instant::now() + VERB_DEADLINE;
@@ -157,14 +157,14 @@ async fn recorded_and_split(
 /// left: no actor, no association, no session, no socket. A packet the far party sends afterwards
 /// reaches nothing, so the file does not grow.
 async fn assert_delete_while_split_with_a_bridge_recording(mut rig: Rig) {
-    let events = rig.engine.register_client(CLIENT);
+    let mut events = rig.engine.register_client(CLIENT);
     let directory = tempfile::tempdir().expect("tempdir");
     let (recording_id, _bot) = recorded_and_split(&mut rig, directory.path()).await;
     let addresses = leg_addresses(&rig);
 
     let deleted = answered_promptly(&rig, delete_command(&rig), "delete").await;
     assert!(matches!(deleted, CmdResult::Ok { .. }), "{deleted:?}");
-    let (path, duration_ms, reason) = recording_finished(&events, &recording_id).await;
+    let (path, duration_ms, reason) = recording_finished(&mut events, &recording_id).await;
     assert_eq!(reason, RecordingEndReason::CallEnded);
     let path = path.expect("the event names the file");
     assert_finalised_stereo_ogg(&path, duration_ms, 300);
@@ -209,7 +209,7 @@ async fn deleting_a_split_sdes_call_ends_its_bridge_recording_and_frees_the_call
 /// and reported `stopped`, and the split keeps carrying the bot to the party. A detach afterwards
 /// hands the bridge no tap of the stopped recording back.
 async fn assert_stop_while_split(mut rig: Rig) {
-    let events = rig.engine.register_client(CLIENT);
+    let mut events = rig.engine.register_client(CLIENT);
     let directory = tempfile::tempdir().expect("tempdir");
     let (recording_id, _bot) = recorded_and_split(&mut rig, directory.path()).await;
 
@@ -224,7 +224,7 @@ async fn assert_stop_while_split(mut rig: Rig) {
     )
     .await;
     assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
-    let (path, duration_ms, reason) = recording_finished(&events, &recording_id).await;
+    let (path, duration_ms, reason) = recording_finished(&mut events, &recording_id).await;
     assert_eq!(reason, RecordingEndReason::Stopped);
     let path = path.expect("the event names the file");
     assert_finalised_stereo_ogg(&path, duration_ms, 300);
@@ -263,7 +263,7 @@ async fn stopping_a_bridge_recording_on_a_split_sdes_call_finalises_it_and_keeps
 /// A WS tee attached on the bridge, then a split, then a delete: the delete answers, the tee ends
 /// once, and the call is gone.
 async fn assert_tee_then_split_then_delete(mut rig: Rig) {
-    let events = rig.engine.register_client(CLIENT);
+    let mut events = rig.engine.register_client(CLIENT);
     rig.warm_up().await;
     let tee_server = bot().await;
     let teed = answered(
@@ -315,7 +315,7 @@ async fn deleting_a_split_sdes_call_with_a_bridge_tee_answers() {
 /// Detach the split first, so the taps are back on the bridge, then delete: the recording still
 /// ends `call_ended` and the call is freed.
 async fn assert_detach_then_delete(mut rig: Rig) {
-    let events = rig.engine.register_client(CLIENT);
+    let mut events = rig.engine.register_client(CLIENT);
     let directory = tempfile::tempdir().expect("tempdir");
     let (recording_id, _bot) = recorded_and_split(&mut rig, directory.path()).await;
     let detached = answered(&rig, detach_command(&rig), "detach_ws_split").await;
@@ -326,7 +326,7 @@ async fn assert_detach_then_delete(mut rig: Rig) {
 
     let deleted = answered(&rig, delete_command(&rig), "delete").await;
     assert!(matches!(deleted, CmdResult::Ok { .. }), "{deleted:?}");
-    let (path, duration_ms, reason) = recording_finished(&events, &recording_id).await;
+    let (path, duration_ms, reason) = recording_finished(&mut events, &recording_id).await;
     assert_eq!(reason, RecordingEndReason::CallEnded);
     assert_finalised_stereo_ogg(&path.expect("a file"), duration_ms, 300);
     assert!(!rig.engine.media.is_media_call(rig.call_id));
@@ -350,7 +350,7 @@ async fn detaching_then_deleting_an_sdes_call_ends_its_bridge_recording() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delete_whose_actor_never_confirms_the_tap_removal_still_frees_the_call() {
     let mut rig = dtls_offerer_rig().await;
-    let events = rig.engine.register_client(CLIENT);
+    let mut events = rig.engine.register_client(CLIENT);
     let directory = tempfile::tempdir().expect("tempdir");
     let (recording_id, _bot) = recorded_and_split(&mut rig, directory.path()).await;
     let addresses = leg_addresses(&rig);
@@ -363,7 +363,7 @@ async fn a_delete_whose_actor_never_confirms_the_tap_removal_still_frees_the_cal
     .await
     .expect("delete answers past every bound");
     assert!(matches!(deleted, CmdResult::Ok { .. }), "{deleted:?}");
-    let (path, duration_ms, reason) = recording_finished(&events, &recording_id).await;
+    let (path, duration_ms, reason) = recording_finished(&mut events, &recording_id).await;
     assert_eq!(reason, RecordingEndReason::CallEnded);
     assert_finalised_stereo_ogg(&path.expect("a file"), duration_ms, 300);
     assert!(!rig.engine.media.is_media_call(rig.call_id));
@@ -377,7 +377,7 @@ async fn a_delete_whose_actor_never_confirms_the_tap_removal_still_frees_the_cal
 /// actor's taps back. The interleaving is pinned by holding the surrender message itself, not by
 /// timing: the release is parked on it, the stop runs to completion, then the message is delivered.
 async fn assert_a_stop_during_a_release_is_not_undone(mut rig: Rig) {
-    let events = rig.engine.register_client(CLIENT);
+    let mut events = rig.engine.register_client(CLIENT);
     let directory = tempfile::tempdir().expect("tempdir");
     rig.warm_up().await;
     let started = answered(&rig, start_recording(&rig, directory.path()), "start").await;
@@ -451,7 +451,7 @@ async fn assert_a_stop_during_a_release_is_not_undone(mut rig: Rig) {
             "the stopped recording's tap came back on the DTLS bridge on {endpoint:?}"
         );
     }
-    let (_, _, reason) = recording_finished(&events, &recording_id).await;
+    let (_, _, reason) = recording_finished(&mut events, &recording_id).await;
     assert_eq!(reason, RecordingEndReason::Stopped);
     talk(&mut rig, &mut 100, 5, &mut log).await;
     let again = events
