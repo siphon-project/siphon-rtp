@@ -16,6 +16,7 @@
 
 pub mod app_events;
 pub mod call_floor;
+mod capture;
 pub mod cluster;
 pub mod conference;
 pub mod config;

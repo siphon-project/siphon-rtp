@@ -293,6 +293,7 @@ pub(crate) fn validate_profile(profile: &ProfileFlags) -> Result<(), String> {
     refuse_contradictory_latch_flags(profile)?;
     validate_echo_delay_search_ms(profile)?;
     crate::engine::validate_sip_call_id(profile)?;
+    crate::capture::validate_capture_request(profile)?;
     validate_floor_fmtp(profile)?;
     refuse_floor_security(profile)?;
     crate::floor_srtcp::refuse_media_srtcp_keys(profile)?;
