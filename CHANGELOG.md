@@ -9,13 +9,30 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Added
 
-- **Control contract for per-call pcap spool capture.** `ProfileFlags::capture` asks for a call to
-  be captured from its first packet; `start_capture` and `stop_capture` do the same on a live call;
-  `pcap_finalized` reports a finished file by path, with packet and drop counts. A capture names
-  the controller's key for the call (checked as a safe file-name part, refused otherwise) and a
-  payload policy per media kind: audio `header_only` by default, DTMF and text `full`. An unknown
-  payload mode fails to decode rather than falling back to any mode. This build refuses every
-  capture request with a reason, and allocates nothing for it, until the engine writes the spool.
+- **Per-call media pcap spool capture.** A call flagged with `ProfileFlags::capture`, or a live call
+  given `start_capture`, is written to `<pcap_spool_dir>/<pcap_layout>/<name>.<node_id>.media.pcap`:
+  both directions as the engine sees them decrypted (so SDES, DTLS and bridged calls capture
+  plaintext RTP), with wall-clock timestamps. It is a `.part` until it closes, then fsynced and
+  renamed, and `pcap_finalized` reports the path, the packets written, the packets dropped and why
+  it ended (`stopped`, `call_deleted`, `write_error`). RTCP and text are kept whole, telephone events
+  whole by default, and audio cut to its RTP header (12 bytes plus CSRCs and extension) with the
+  original length, the IP and UDP lengths and the UDP checksum still describing the full packet, so
+  Wireshark shows a truncated RTP packet, not a malformed one. A capture holds the call off the
+  kernel path while it runs (the relay stays in userspace, including a separate-port RTCP) and
+  gives it back when it ends, whether by `stop_capture`, a deleted call or a failed write (the daemon's once-a-second sweep ends a capture whose writer failed, releasing its hold and its RTCP routes; another hold, such as a recording or an X3 tap, keeps the call in userspace). `start_capture` is idempotent for the same name and refused for
+  another. Retention is a sweep on the daemon's one-second loop: files past `pcap_max_age_secs`,
+  then the oldest past `pcap_max_total_bytes`, never a file still being written. New keys
+  (all also `--pcap-*` flags): `pcap_spool_dir`, `pcap_layout`, `pcap_max_age_secs`,
+  `pcap_max_total_bytes`, `pcap_sweep_interval_secs`, `pcap_buffer_packets`, `pcap_audio_max`.
+  Metrics: `siphon_rtp_pcap_captures`, `siphon_rtp_pcap_packets_written_total`,
+  `siphon_rtp_pcap_packets_dropped_total`, `siphon_rtp_pcap_files_finalized_total`.
+  A node with no `pcap_spool_dir` refuses every capture request with that reason and allocates
+  nothing for it. A request for `full` audio on a node whose `pcap_audio_max` is `header_only` is
+  refused, not reduced. Limits: a call on a crypto bridge (SDES or DTLS-SRTP relayed without
+  decoding) captures RTP only, with no RTCP, stamped when the engine copies it; separate-port RTCP
+  is captured on relayed calls only (not on a transcoded call or a floor call); audio the engine
+  generates itself (prompts, mixed conference output) is not captured; a capture is refused on a
+  data-only call, a conference seat and a WebSocket takeover.
 
 ## [1.6.0] — 2026-12-17
 

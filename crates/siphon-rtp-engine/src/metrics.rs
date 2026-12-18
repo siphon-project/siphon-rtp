@@ -61,6 +61,8 @@ pub struct LiveGauges {
     pub srtcp_lease_refused: u64,
     /// New SRTCP keys (and whole restores) refused because the ledger was at its entry cap.
     pub srtcp_ledger_install_refused: u64,
+    /// The per-call pcap capture counters.
+    pub pcap: crate::engine::PcapGauges,
 }
 
 /// Process-wide operational counters and gauges, shared via `Arc`.
@@ -473,6 +475,7 @@ impl Metrics {
             "counter",
             live.srtcp_ledger_install_refused,
         );
+        render_pcap(&mut output, live.pcap);
         metric(
             &mut output,
             "siphon_rtp_jemalloc_allocated_bytes",
@@ -702,6 +705,38 @@ fn labeled_series<const N: usize>(
     for (value, sample) in samples {
         let _ = writeln!(output, "{name}{{{label}=\"{value}\"}} {sample}");
     }
+}
+
+/// The per-call pcap capture series.
+fn render_pcap(output: &mut String, pcap: crate::engine::PcapGauges) {
+    metric(
+        output,
+        "siphon_rtp_pcap_captures",
+        "Per-call pcap captures running now.",
+        "gauge",
+        pcap.active,
+    );
+    metric(
+        output,
+        "siphon_rtp_pcap_packets_written_total",
+        "Packets written to per-call pcap capture files.",
+        "counter",
+        pcap.packets_written,
+    );
+    metric(
+        output,
+        "siphon_rtp_pcap_packets_dropped_total",
+        "Packets a per-call pcap capture lost to a full writer queue.",
+        "counter",
+        pcap.packets_dropped,
+    );
+    metric(
+        output,
+        "siphon_rtp_pcap_files_finalized_total",
+        "Per-call pcap capture files closed and renamed to their final name.",
+        "counter",
+        pcap.files_finalized,
+    );
 }
 
 /// Append one fully-formed metric series (`# HELP`, `# TYPE`, sample) to `output`.
@@ -980,6 +1015,7 @@ mod tests {
             srtcp_ledger_entries: 0,
             srtcp_lease_refused: 0,
             srtcp_ledger_install_refused: 0,
+            pcap: crate::engine::PcapGauges::default(),
         };
         let before = metrics.render(live(), 0);
         for label in [
@@ -1062,6 +1098,12 @@ mod tests {
                 srtcp_ledger_entries: 11,
                 srtcp_lease_refused: 4,
                 srtcp_ledger_install_refused: 6,
+                pcap: crate::engine::PcapGauges {
+                    active: 2,
+                    packets_written: 900,
+                    packets_dropped: 5,
+                    files_finalized: 3,
+                },
             },
             4096,
         );
@@ -1080,6 +1122,18 @@ mod tests {
         ));
         assert!(body.contains(
             "# TYPE siphon_rtp_srtcp_ledger_install_refused_total counter\nsiphon_rtp_srtcp_ledger_install_refused_total 6\n"
+        ));
+        assert!(
+            body.contains("# TYPE siphon_rtp_pcap_captures gauge\nsiphon_rtp_pcap_captures 2\n")
+        );
+        assert!(body.contains(
+            "# TYPE siphon_rtp_pcap_packets_written_total counter\nsiphon_rtp_pcap_packets_written_total 900\n"
+        ));
+        assert!(body.contains(
+            "# TYPE siphon_rtp_pcap_packets_dropped_total counter\nsiphon_rtp_pcap_packets_dropped_total 5\n"
+        ));
+        assert!(body.contains(
+            "# TYPE siphon_rtp_pcap_files_finalized_total counter\nsiphon_rtp_pcap_files_finalized_total 3\n"
         ));
         assert!(body.contains(
             "# TYPE siphon_rtp_ws_tee_frames_dropped_total counter\nsiphon_rtp_ws_tee_frames_dropped_total 7\n"
@@ -1133,10 +1187,10 @@ mod tests {
         }
         assert!(body.contains("# TYPE siphon_rtp_scoped_offers_total counter\n"));
         assert!(body.contains("siphon_rtp_scoped_offers_total 0\n"));
-        // Every series carries a HELP + TYPE line (45 with the CPU sample present: the three data
-        // channel series, then the call-bound allocation counter).
-        assert_eq!(body.matches("# HELP ").count(), 45);
-        assert_eq!(body.matches("# TYPE ").count(), 45);
+        // Every series carries a HELP + TYPE line (49 with the CPU sample present: the three data
+        // channel series, the call-bound allocation counter, then the four pcap capture series).
+        assert_eq!(body.matches("# HELP ").count(), 49);
+        assert_eq!(body.matches("# TYPE ").count(), 49);
     }
 
     #[test]
@@ -1158,8 +1212,8 @@ mod tests {
         );
         assert!(body.contains("siphon_rtp_load_permille 500\n"));
         assert!(body.contains("siphon_rtp_draining 0\n"));
-        // One fewer series than the CPU-present case (44 vs 45).
-        assert_eq!(body.matches("# TYPE ").count(), 44);
+        // One fewer series than the CPU-present case (48 vs 49).
+        assert_eq!(body.matches("# TYPE ").count(), 48);
     }
 
     #[test]

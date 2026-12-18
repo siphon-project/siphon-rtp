@@ -27,12 +27,14 @@ mod call_video_dtls;
 mod call_video_inject;
 mod call_video_local;
 mod call_video_secure;
+mod capture_session;
 mod configure;
 mod dial_out;
 mod dispatch;
 mod early_ice;
 mod event_delivery;
 mod event_router;
+pub use capture_session::PcapGauges;
 pub use event_router::ConnectionEvents;
 mod fax;
 mod floor;
@@ -787,6 +789,9 @@ enum PromotionReason {
     /// whose legs move into the actor with their keys and stream positions
     /// ([`promote::secure_hold`]).
     WsSplit,
+    /// A per-call media pcap capture is running (`start_capture`, or the offer's `capture` flag):
+    /// the taps sit on the media actor's decrypted ingress, so a plain relay is held **relay-only**.
+    Capture,
 }
 
 /// How [`Engine::hold_in_userspace`] promotes a plain passthrough relay into the userspace media
@@ -1199,6 +1204,8 @@ pub struct Engine<D: Datapath> {
     /// its TLS connection and the delivered/dropped counters outlive individual control ops and must
     /// be torn down on `delete`.
     x3_sessions: X3Sessions,
+    /// Per-call media pcap captures into the node's spool ([`capture_session`]).
+    captures: capture_session::Captures,
     /// Live interceptions of conference seats that joined their room (no call behind them), keyed by
     /// `(conference_id, tag)`: [`intercept_seat`].
     x3_seat_sessions: DashMap<(String, String), Vec<X3Session>>,

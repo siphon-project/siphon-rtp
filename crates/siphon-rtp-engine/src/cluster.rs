@@ -56,6 +56,12 @@ impl ClusterState {
         }
     }
 
+    /// This node's id, as set at start.
+    #[must_use]
+    pub fn node_id(&self) -> &str {
+        &self.node_id
+    }
+
     /// Whether this node is draining (refusing new sessions).
     #[must_use]
     pub fn is_draining(&self) -> bool {

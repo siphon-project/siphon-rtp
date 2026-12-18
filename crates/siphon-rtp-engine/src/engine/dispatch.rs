@@ -479,6 +479,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Ok(scope) => match self.turn_tag_gate(&command) {
                 Ok(claim) => {
                     let key = command_call_id(&command).map(str::to_owned);
+                    // A capture the profile asks for waits for the call's media path; noted before
+                    // the verb runs so the answer it completes starts it from the first packet.
+                    let flagged = super::capture_session::flag_of(&command);
+                    if let Some((call_id, from_tag, request)) = flagged.clone() {
+                        self.note_capture_flag(client, &call_id, &from_tag, request);
+                    }
                     // The creation this command acts on: read before a verb on a live call, taken
                     // from the call a creating verb makes (see `turn_tag`).
                     let creates = super::turn_tag::creates_call(&command);
@@ -488,6 +494,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         .and_then(|key| self.calls.get(key).map(|call| call.instance));
                     let (result, created) =
                         self.dispatch_noting_instance(client, scope, command).await;
+                    if let (Some((call_id, _, _)), true) = (&flagged, is_error(&result)) {
+                        self.forget_capture_flag(call_id);
+                    }
                     // Follows the call's TURN tag (RFC 8656 §21): claims it, or re-reads the call's
                     // endpoints, bound to the creation the command acted on.
                     self.settle_turn_tag(
@@ -538,6 +547,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     ///
     /// `scope` is the validated scope of the frame. Every verb that names a call already carries it
     /// in the call's key; it is passed on only for `list`, which names none.
+    #[allow(clippy::too_many_lines)]
     async fn dispatch(&self, client: ClientId, scope: Option<&str>, command: Command) -> CmdResult {
         // Drain gate: a draining node runs its live calls to completion but admits no new session, so
         // it can be taken out of a rolling upgrade cleanly. Reject the session-creating verbs (an
@@ -612,6 +622,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 &candidates,
                 end_of_candidates,
             ),
+            verb @ (Command::StartCapture(_) | Command::StopCapture(_)) => {
+                self.capture_verb(client, verb).await
+            }
             Command::Ping => CmdResult::Pong,
             Command::List => self.list(client, scope),
             Command::Statistics => self.statistics(),

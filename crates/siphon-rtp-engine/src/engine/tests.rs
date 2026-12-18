@@ -104,6 +104,7 @@ mod offer_far;
 mod offer_local;
 mod ogg_opus_recording;
 mod payload_type_relay;
+mod pcap_capture;
 mod receiver_formats;
 mod record_bot_modes;
 mod record_call_streams;

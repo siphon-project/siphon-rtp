@@ -53,8 +53,15 @@ pub struct CapturedPacket {
     pub destination: SocketAddr,
     /// The RTP/RTCP packet bytes, verbatim.
     pub payload: Bytes,
-    /// Arrival time in microseconds (datapath receive clock).
+    /// Arrival time in microseconds. The datapath's receive clock for a relay recording (a relative
+    /// timeline); Unix-epoch microseconds for a spool capture, which anchors the receive clock to the
+    /// wall clock so the file's dates are real.
     pub timestamp_micros: u64,
+    /// How many leading payload bytes the record keeps. Everything the packet carried is still
+    /// described by the headers: IP and UDP lengths, the UDP checksum and the record's original
+    /// length are those of the **full** payload, so a reader sees a truncated capture of the packet
+    /// that crossed the wire, not a shorter packet.
+    kept_len: usize,
 }
 
 impl CapturedPacket {
@@ -67,12 +74,28 @@ impl CapturedPacket {
         payload: Bytes,
         timestamp_micros: u64,
     ) -> Self {
+        let kept_len = payload.len();
         Self {
             source,
             destination,
             payload,
             timestamp_micros,
+            kept_len,
         }
+    }
+
+    /// Keep only the first `kept_len` payload bytes in the record. The headers still describe the
+    /// whole payload (see [`CapturedPacket::kept_len`]). A value past the payload keeps all of it.
+    #[must_use]
+    pub fn keeping(mut self, kept_len: usize) -> Self {
+        self.kept_len = kept_len.min(self.payload.len());
+        self
+    }
+
+    /// How many payload bytes the record keeps.
+    #[must_use]
+    pub fn kept_len(&self) -> usize {
+        self.kept_len.min(self.payload.len())
     }
 }
 
@@ -101,16 +124,94 @@ pub fn global_header() -> [u8; 24] {
 pub fn frame(packet: &CapturedPacket) -> Vec<u8> {
     let timestamp_secs = packet.timestamp_micros / 1_000_000;
     let timestamp_micros = (packet.timestamp_micros % 1_000_000) as u32;
+    // Built over the full payload, so the IP and UDP lengths and the UDP checksum describe the packet
+    // that was on the wire; a truncated record then just stops short (RFC 768 checksum, libpcap
+    // `incl_len` < `orig_len`).
     let ethernet = ethernet_frame(packet);
-    let mut record = Vec::with_capacity(16 + ethernet.len());
+    let dropped = packet.payload.len() - packet.kept_len();
+    let included = ethernet.len() - dropped;
+    let mut record = Vec::with_capacity(16 + included);
     // Record header (file endianness = little-endian): ts_sec, ts_usec, incl_len, orig_len. Seconds
     // are truncated to 32 bits (libpcap's field width) — correct until 2106.
     record.extend_from_slice(&(timestamp_secs as u32).to_le_bytes());
     record.extend_from_slice(&timestamp_micros.to_le_bytes());
+    record.extend_from_slice(&(included as u32).to_le_bytes());
     record.extend_from_slice(&(ethernet.len() as u32).to_le_bytes());
-    record.extend_from_slice(&(ethernet.len() as u32).to_le_bytes());
-    record.extend_from_slice(&ethernet);
+    record.extend_from_slice(&ethernet[..included]);
     record
+}
+
+/// Bytes of an RTP packet's fixed header (RFC 3550 §5.1).
+const RTP_FIXED_HEADER_LEN: usize = 12;
+
+/// How far into `data` an RTP packet's header reaches: the fixed header, the CSRC list and the
+/// header extension, if the packet declares them (RFC 3550 §5.1 and §5.3.1). The payload starts
+/// there.
+///
+/// Never trusts a length it cannot check. A packet shorter than the fixed header is all header (the
+/// whole of it). A CSRC count that overruns the packet falls back to the fixed header alone, and an
+/// extension that overruns it falls back to the end of the CSRC list, so a malformed packet keeps no
+/// more than a well-formed one would, and never more than it has. Anything that is not RTP version 2
+/// is cut at the fixed-header length: what it carries after that is not known to be header.
+#[must_use]
+pub fn rtp_header_end(data: &[u8]) -> usize {
+    if data.len() <= RTP_FIXED_HEADER_LEN || data[0] >> 6 != 2 {
+        return data.len().min(RTP_FIXED_HEADER_LEN);
+    }
+    let csrc_end = RTP_FIXED_HEADER_LEN + 4 * usize::from(data[0] & 0x0f);
+    if csrc_end > data.len() {
+        return RTP_FIXED_HEADER_LEN;
+    }
+    if data[0] & 0x10 == 0 {
+        return csrc_end;
+    }
+    // The extension: 16 bits of profile, 16 bits of length in 32-bit words, then the words.
+    let Some(length_field) = data.get(csrc_end + 2..csrc_end + 4) else {
+        return csrc_end;
+    };
+    let extension_end =
+        csrc_end + 4 + 4 * usize::from(u16::from_be_bytes([length_field[0], length_field[1]]));
+    if extension_end > data.len() {
+        return csrc_end;
+    }
+    extension_end
+}
+
+/// What one captured media datagram is, which decides how much of it a capture keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacketClass {
+    /// RTCP (RFC 3550 §6, told apart from RTP by RFC 5761 §4): control reports, always kept whole.
+    Rtcp,
+    /// An RFC 4733 telephone-event packet, told apart by the leg's negotiated payload type.
+    Dtmf,
+    /// The call's real-time text stream (RFC 4103).
+    Text,
+    /// Everything else a voice stream carries, comfort noise (RFC 3389) included.
+    Audio,
+}
+
+/// Classify one datagram of a media stream. `telephone_event` is the leg's negotiated RFC 4733
+/// payload type; `text_stream` says the stream is the RFC 4103 text one, which carries no audio.
+/// The RTCP test is RFC 5761 §4: payload type 64 to 95 in the second octet cannot be an RTP payload
+/// type there. A datagram too short to carry that octet is classed as the stream's own kind.
+#[must_use]
+pub fn classify(data: &[u8], telephone_event: Option<u8>, text_stream: bool) -> PacketClass {
+    let Some(&second) = data.get(1) else {
+        return if text_stream {
+            PacketClass::Text
+        } else {
+            PacketClass::Audio
+        };
+    };
+    if (64..=95).contains(&(second & 0x7f)) {
+        PacketClass::Rtcp
+    } else if text_stream {
+        PacketClass::Text
+    } else if telephone_event == Some(second & 0x7f) {
+        PacketClass::Dtmf
+    } else {
+        PacketClass::Audio
+    }
 }
 
 /// Build the Ethernet II frame (zeroed MACs) wrapping an IPv4/IPv6 + UDP datagram for `packet`.
@@ -429,5 +530,128 @@ mod tests {
         assert_eq!(internet_checksum(&[0xff, 0xff, 0xff, 0xff]), 0x0000);
         // A single all-zero word complements to all-ones.
         assert_eq!(internet_checksum(&[0x00, 0x00]), 0xffff);
+    }
+
+    fn rtp_packet(first: u8, second: u8, tail: &[u8]) -> Vec<u8> {
+        let mut packet = vec![
+            first, second, 0x12, 0x34, 0, 0, 0, 0xa0, 0xde, 0xad, 0xbe, 0xef,
+        ];
+        packet.extend_from_slice(tail);
+        packet
+    }
+
+    #[test]
+    fn header_end_is_twelve_for_a_plain_rtp_packet() {
+        assert_eq!(rtp_header_end(&rtp_packet(0x80, 0x00, &[0x7f; 160])), 12);
+    }
+
+    #[test]
+    fn header_end_counts_the_csrc_list() {
+        // RFC 3550 §5.1: CC = 2 adds two 32-bit identifiers.
+        let packet = rtp_packet(0x82, 0x00, &[1, 2, 3, 4, 5, 6, 7, 8, 0x7f, 0x7f]);
+        assert_eq!(rtp_header_end(&packet), 12 + 8);
+    }
+
+    #[test]
+    fn header_end_counts_the_extension_after_the_csrc_list() {
+        // RFC 3550 §5.3.1: X = 1, CC = 1: profile 0xbede, length 2 words, then 8 octets of extension.
+        let mut tail = vec![0, 0, 0, 9]; // one CSRC
+        tail.extend_from_slice(&[0xbe, 0xde, 0x00, 0x02]);
+        tail.extend_from_slice(&[0xaa; 8]);
+        tail.extend_from_slice(&[0x55; 20]); // payload
+        let packet = rtp_packet(0x91, 0x00, &tail);
+        assert_eq!(rtp_header_end(&packet), 12 + 4 + 4 + 8);
+    }
+
+    #[test]
+    fn header_end_never_reaches_past_a_malformed_packet() {
+        // Shorter than the fixed header: all of it.
+        assert_eq!(rtp_header_end(&[0x80, 0x00, 0x01]), 3);
+        assert_eq!(rtp_header_end(&[]), 0);
+        // A CSRC count that overruns the packet falls back to the fixed header.
+        assert_eq!(rtp_header_end(&rtp_packet(0x8f, 0x00, &[0; 8])), 12);
+        // An extension that overruns falls back to the end of the CSRC list.
+        let mut tail = vec![0xbe, 0xde, 0xff, 0xff];
+        tail.extend_from_slice(&[0; 8]);
+        assert_eq!(rtp_header_end(&rtp_packet(0x90, 0x00, &tail)), 12);
+        // An extension header cut off before its length field.
+        assert_eq!(rtp_header_end(&rtp_packet(0x90, 0x00, &[0xbe, 0xde])), 12);
+        // Not RTP version 2: cut at the fixed header, whatever the rest claims.
+        assert_eq!(rtp_header_end(&rtp_packet(0x40, 0x00, &[0; 64])), 12);
+    }
+
+    #[test]
+    fn classify_tells_rtcp_dtmf_text_and_audio_apart() {
+        let audio = rtp_packet(0x80, 0x00, &[0; 4]);
+        let comfort_noise = rtp_packet(0x80, 0x0d, &[0; 4]);
+        let event = rtp_packet(0x80, 0x65, &[0; 4]); // PT 101
+        let marked_event = rtp_packet(0x80, 0xe5, &[0; 4]); // marker + PT 101
+        let report = [0x80, 0xc8, 0, 6, 0, 0, 0, 1]; // SR, 200
+        assert_eq!(classify(&audio, Some(101), false), PacketClass::Audio);
+        assert_eq!(
+            classify(&comfort_noise, Some(101), false),
+            PacketClass::Audio
+        );
+        assert_eq!(classify(&event, Some(101), false), PacketClass::Dtmf);
+        assert_eq!(classify(&marked_event, Some(101), false), PacketClass::Dtmf);
+        assert_eq!(classify(&event, None, false), PacketClass::Audio);
+        assert_eq!(classify(&report, Some(101), false), PacketClass::Rtcp);
+        assert_eq!(classify(&report, None, true), PacketClass::Rtcp);
+        assert_eq!(classify(&audio, Some(101), true), PacketClass::Text);
+        assert_eq!(classify(&[0x80], None, false), PacketClass::Audio);
+    }
+
+    #[test]
+    fn a_header_only_record_keeps_the_wire_lengths_and_checksum_of_the_full_packet() {
+        let payload = rtp_packet(0x80, 0x00, &[0x7f; 160]);
+        let source = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)), 40_000);
+        let destination = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)), 7_000);
+        let full = frame(&CapturedPacket::new(
+            source,
+            destination,
+            Bytes::from(payload.clone()),
+            7,
+        ));
+        let truncated = frame(
+            &CapturedPacket::new(source, destination, Bytes::from(payload.clone()), 7)
+                .keeping(rtp_header_end(&payload)),
+        );
+        let wire_len = 14 + 20 + 8 + payload.len();
+        assert_eq!(
+            read_u32_le(&truncated, 8),
+            (14 + 20 + 8 + 12) as u32,
+            "incl_len"
+        );
+        assert_eq!(read_u32_le(&truncated, 12), wire_len as u32, "orig_len");
+        assert_eq!(truncated.len(), 16 + 14 + 20 + 8 + 12);
+        // The record is a prefix of the full one: same IP total length, UDP length and checksum.
+        assert_eq!(&truncated[16..], &full[16..truncated.len()]);
+        let ip = &truncated[16 + 14..];
+        assert_eq!(read_u16_be(ip, 2) as usize, 20 + 8 + payload.len());
+        let udp = &ip[20..];
+        assert_eq!(read_u16_be(udp, 4) as usize, 8 + payload.len());
+        // The checksum validates over the FULL payload (the dropped bytes included).
+        let mut buffer = pseudo_header_ipv4(&[203, 0, 113, 5], &[198, 51, 100, 9], &payload);
+        buffer.extend_from_slice(&udp[..8]);
+        buffer.extend_from_slice(&payload);
+        assert_eq!(
+            internet_checksum(&buffer),
+            0,
+            "UDP checksum over the full payload"
+        );
+    }
+
+    #[test]
+    fn keeping_more_than_the_payload_keeps_all_of_it() {
+        let packet = CapturedPacket::new(
+            "192.0.2.1:1000".parse().expect("addr"),
+            "192.0.2.2:2000".parse().expect("addr"),
+            Bytes::from_static(&[1, 2, 3]),
+            0,
+        )
+        .keeping(100);
+        assert_eq!(packet.kept_len(), 3);
+        let record = frame(&packet);
+        assert_eq!(read_u32_le(&record, 8), read_u32_le(&record, 12));
     }
 }

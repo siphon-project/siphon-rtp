@@ -643,6 +643,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             PromotionReason::WsSplit => Some("a split bridge (ws split)"),
             // An interception follows the leg into the room ([`Engine::conference_seat`]).
             PromotionReason::X3 => None,
+            // The capture's taps sit on the actor the seat takes the leg from; the room has none.
+            PromotionReason::Capture => Some("a pcap capture (start_capture)"),
             PromotionReason::TextEvents | PromotionReason::Secure => {
                 Some("a text stream (text_events)")
             }

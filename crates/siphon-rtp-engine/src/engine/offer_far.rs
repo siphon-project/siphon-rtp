@@ -168,6 +168,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Err(reason) = crate::media_pipeline::validate_profile(profile) {
             return error_result("offer_far", &reason);
         }
+        if profile.capture.is_some() {
+            return error_result(
+                "offer_far",
+                &"capture is asked for on the call's first offer or answer, or with start_capture; \
+                  it does not apply to the far leg's own offer",
+            );
+        }
         if profile.ws_uri.is_some() || profile.fax_passthrough {
             return error_result(
                 "offer_far",

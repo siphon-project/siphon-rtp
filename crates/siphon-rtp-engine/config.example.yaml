@@ -473,6 +473,44 @@ control: "127.0.0.1:8080"
 # Idle seconds before a keepalive PDU is sent on the delivery connection (CLI: --x3-keepalive-secs).
 # x3_keepalive_secs: 30
 
+# --- Per-call media pcap spool -------------------------------------------------------------------
+#
+# A controller marks a call for capture (the `capture` profile flag, or the `start_capture` verb);
+# this node decides where the files go and how long they stay. Each capture is one classic pcap,
+# `<pcap_spool_dir>/<pcap_layout>/<name>.<node_id>.media.pcap`, written as `.part` and renamed (after
+# an fsync) when it closes; a `pcap_finalized` event then carries the path and the packet and drop
+# counts. Both directions are in it as seen decrypted at the engine; RTCP is kept whole, audio is
+# cut to its RTP header unless the request asks for more. Timestamps are wall-clock.
+# Counters: siphon_rtp_pcap_{captures,packets_written_total,packets_dropped_total,files_finalized_total}.
+
+# Root of the spool (CLI: --pcap-spool-dir). Unset, this node does not capture and a capture request
+# is refused with that reason. Any other pcap_* key without it is a startup error.
+# pcap_spool_dir: "/var/spool/siphon-rtp/pcap"
+
+# Folder template under the spool, rendered in UTC (CLI: --pcap-layout). Tokens: %Y %m %d %H %M %S
+# %j %%. Absolute paths and `..` are refused. Default "%Y-%m-%d/%H".
+# pcap_layout: "%Y-%m-%d/%H"
+
+# Finished captures older than this are deleted (CLI: --pcap-max-age-secs). Default 604800 (7 days).
+# pcap_max_age_secs: 604800
+
+# The spool is kept under this many bytes, oldest finished captures first (CLI:
+# --pcap-max-total-bytes). A capture still being written is never deleted. Default 53687091200 (50 GiB).
+# pcap_max_total_bytes: 53687091200
+
+# Seconds between retention sweeps (CLI: --pcap-sweep-interval-secs). Default 300.
+# pcap_sweep_interval_secs: 300
+
+# Packets queued per capture between the media path and its file writer (CLI:
+# --pcap-buffer-packets). A full queue drops the arriving packet (counted, reported in
+# `pcap_finalized`); media is never delayed by a slow disk. Default 8192.
+# pcap_buffer_packets: 8192
+
+# The most audio a capture on this node may keep (CLI: --pcap-audio-max): `header_only` (default) or
+# `full`. A request for more is REFUSED with a reason, not silently reduced. DTMF, text and RTCP
+# are always kept whole.
+# pcap_audio_max: "header_only"
+
 # --- XDP / AF_XDP kernel datapath ---------------------------------------------------------------
 #
 # These two keys are acted on ONLY by the separate `siphon-rtp-xdp-daemon` binary (the kernel fast
