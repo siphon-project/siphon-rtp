@@ -17,6 +17,7 @@ fn attach(
     channels: Option<u8>,
 ) -> Command {
     Command::AttachWsTee {
+        stream_id: None,
         call_id: streams[0].call_id.clone(),
         from_tag: SESSION_TAG.into(),
         ws_uri: ws_uri.to_string(),
@@ -111,6 +112,7 @@ async fn two_sendonly_calls_stream_as_one_stereo_tee() {
         .handle(
             CLIENT,
             Command::DetachWsTee {
+                stream_id: None,
                 call_id: streams[0].call_id.clone(),
                 from_tag: SESSION_TAG.into(),
             },
@@ -297,6 +299,7 @@ async fn a_source_that_already_carries_a_tee_refuses_a_multi_source_tee() {
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: streams[1].call_id.clone(),
                 from_tag: SESSION_TAG.into(),
                 ws_uri: uri_single,
@@ -324,6 +327,7 @@ async fn a_source_that_already_carries_a_tee_refuses_a_multi_source_tee() {
         .handle(
             CLIENT,
             Command::DetachWsTee {
+                stream_id: None,
                 call_id: streams[1].call_id.clone(),
                 from_tag: SESSION_TAG.into(),
             },
@@ -341,6 +345,7 @@ async fn a_source_that_already_carries_a_tee_refuses_a_multi_source_tee() {
             .handle(
                 CLIENT,
                 Command::AttachWsTee {
+                    stream_id: None,
                     call_id: streams[1].call_id.clone(),
                     from_tag: SESSION_TAG.into(),
                     ws_uri: uri_second,

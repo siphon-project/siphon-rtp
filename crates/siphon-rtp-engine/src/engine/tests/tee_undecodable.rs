@@ -96,6 +96,7 @@ pub(super) async fn attach_caller_tee(
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: call_id.into(),
                 from_tag: "tag-a".into(),
                 ws_uri: uri,
@@ -142,6 +143,7 @@ pub(super) async fn detach_and_count(
         .handle(
             CLIENT,
             Command::DetachWsTee {
+                stream_id: None,
                 call_id: call_id.into(),
                 from_tag: "tag-a".into(),
             },

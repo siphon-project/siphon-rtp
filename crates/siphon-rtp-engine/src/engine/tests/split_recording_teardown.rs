@@ -269,6 +269,7 @@ async fn assert_tee_then_split_then_delete(mut rig: Rig) {
     let teed = answered(
         &rig,
         Command::AttachWsTee {
+            stream_id: None,
             call_id: rig.call_id.into(),
             from_tag: "a".into(),
             ws_uri: tee_server.uri.clone(),

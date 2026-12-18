@@ -158,6 +158,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 DTLS_KEY_WAIT.as_millis() as u64
             ),
             next_tee_attach: std::sync::atomic::AtomicU64::new(1),
+            tee_attach_gates: Arc::new(DashMap::new()),
             ws_bridges: DashMap::new(),
             // Lawful interception is unconfigured unless the daemon supplies `x3_*`, and `attach_x3`
             // refuses while it is — never accepted and left delivering nowhere.
@@ -475,10 +476,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.controllers.len()
     }
 
-    /// Live WebSocket tees — one per teed call (the `siphon_rtp_ws_tees` gauge).
+    /// Live WebSocket tees, every named tee of a call counted (the `siphon_rtp_ws_tees` gauge).
     #[must_use]
     pub fn ws_tee_count(&self) -> usize {
-        self.ws_tees.len()
+        self.ws_tees
+            .iter()
+            .map(|tees| tees.iter().filter(|tee| !tee.has_ended()).count())
+            .sum()
     }
 
     /// Live decoded recordings — `start_recording` with a decoded format (on a call, a seated call
@@ -503,7 +507,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     pub fn ws_tee_frames_sent(&self) -> u64 {
         self.ws_tees
             .iter()
-            .filter_map(|tee| tee.counters.snapshot().0)
+            .map(|tees| {
+                tees.iter()
+                    .filter_map(|tee| tee.counters.snapshot().0)
+                    .sum::<u64>()
+            })
             .sum()
     }
 
@@ -513,7 +521,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     pub fn ws_tee_frames_dropped(&self) -> u64 {
         self.ws_tees
             .iter()
-            .filter_map(|tee| tee.counters.snapshot().1)
+            .map(|tees| {
+                tees.iter()
+                    .filter_map(|tee| tee.counters.snapshot().1)
+                    .sum::<u64>()
+            })
             .sum()
     }
 
