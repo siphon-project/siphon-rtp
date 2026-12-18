@@ -448,6 +448,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         plain_rtcp: &PlainRtcp,
         secure_endpoint: EndpointId,
         secure_destination: SocketAddr,
+        secure_is_near: bool,
         sdes: Option<&Arc<Mutex<SecureLeg>>>,
     ) -> RtcpRelay {
         let relay = RtcpRelay::new(
@@ -456,6 +457,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             secure_endpoint,
             secure_destination,
         )
+        // The plain party's reports: the caller's when the DTLS party is the callee.
+        .from_party(!secure_is_near)
         .with_pending_secure(SecureSide::Egress);
         match sdes {
             Some(leg) => relay.with_secure_ingress(leg.clone()),
@@ -522,6 +525,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 rtcp,
                 secure.rtp.id,
                 secure_destination,
+                secure_is_near,
                 view.plain_leg.as_ref(),
             )]);
         }

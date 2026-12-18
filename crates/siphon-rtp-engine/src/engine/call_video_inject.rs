@@ -61,6 +61,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 latch: rule.latch != LatchPolicy::Off,
                 out_endpoint: rule.out_endpoint,
                 out_dst,
+                rtcp_of: None,
             }],
         });
         self.bridge

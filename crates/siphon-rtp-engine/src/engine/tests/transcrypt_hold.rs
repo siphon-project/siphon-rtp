@@ -574,7 +574,7 @@ async fn assert_desk_rtcp_port_keeps_flowing(built: Built, desk_is_b: bool) {
     let report = |ssrc: u32| {
         let mut report = vec![0x80, 200, 0x00, 0x06];
         report.extend_from_slice(&ssrc.to_be_bytes());
-        report.extend_from_slice(&[0u8; 20]);
+        report.extend_from_slice(&sender_info());
         report
     };
     let mut buffer = [0u8; 2048];
@@ -583,6 +583,13 @@ async fn assert_desk_rtcp_port_keeps_flowing(built: Built, desk_is_b: bool) {
             1 => rig.hold().await.expect("held"),
             2 => rig.release().await,
             _ => {}
+        }
+        // Media first after the release: the first packet of each stream fixes how the flow numbers
+        // it, and a report naming a stream whose numbering is not known yet is not relayed (RFC 3550
+        // §7.2: a translator may drop RTCP it cannot translate).
+        if phase == 2 {
+            let (heard_a, heard_b) = rig.run(4, LOUD, None).await;
+            assert_eq!(heard_a.rejected + heard_b.rejected, 0, "after the release");
         }
         let (browser, desk) = if desk_is_b {
             (&mut rig.a, &mut rig.b)

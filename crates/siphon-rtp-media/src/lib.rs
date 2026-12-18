@@ -23,6 +23,7 @@ pub mod playback;
 pub mod player;
 pub mod repacketize;
 pub mod rtcp;
+pub mod rtcp_translate;
 pub mod rtp;
 pub mod ssrc_mix;
 pub mod t140;

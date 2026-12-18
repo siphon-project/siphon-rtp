@@ -68,6 +68,7 @@ fn flow(
                 latch: false,
                 out_endpoint: egress,
                 out_dst: sink.local_addr().unwrap(),
+                rtcp_of: None,
             }],
         });
         if let Some(injector) = injector {

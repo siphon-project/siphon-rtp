@@ -1398,16 +1398,16 @@ is the same shape SDES secure-transcode (`SrtpMedia`) already had; DTLS now join
     context toward the other party has already sent those indices and would refuse them (RFC 3711
     §3.3.1). Each flow's egress track is guarded, and when a leg's association restarts the engine
     knows it, so the track toward the kept party forgets the restarted party's incoming numbering
-    (`EgressTrack::forget_incoming`) and keeps its own outgoing high-water marks: the next packet is
+    (`EgressTrack::forget_incoming`: the next packet of each stream is followed anew) and keeps its own outgoing high-water marks: the next packet is
     placed after what the sealing context sent (RFC 3550 §7.1) wherever the party restarts, a few
     packets behind its old position included, never read as a late packet. It becomes the flow's
     high-water mark only once that context has protected it
     (`a_rekeyed_caller_restarting_within_the_reorder_window_is_still_heard` and its siblings).
-    RTCP on such a flow is relayed untranslated: an SR keeps the sender's own RTP timestamp and
-    report blocks keep the receiver's view of the renumbered stream (RFC 3550 §7.2, §7.3 would
-    have a translator rewrite them). That gap is engine-wide, shared with every path that
-    renumbers RTP (the SDES and DTLS bridges' guarded and hold-continued tracks). Taps, interception and payload-type maps belong to
-    the call and stay on the rebuilt flows.
+    The RTCP of a renumbered stream is translated with it (RFC 3550 §7.1; see "RTCP of a renumbered
+    stream" below), so the kept party's sender reports are on the clock of the RTP it receives and the
+    re-keyed party's report blocks and feedback are in the numbering it sent
+    (`rtcp_follows_the_renumbering_a_rekey_of_one_association_caused`). Taps, interception and
+    payload-type maps belong to the call and stay on the rebuilt flows.
   - **Taps sit at the plaintext point between the two transforms**, after the gate, after the leg is
     keyed and after the sender's association authenticated the packet, as on the transcrypt: X3
     (`set_x3_tap`) and a tee or decoded recording (`add_plain_tap`) never see ciphertext of either
@@ -1415,6 +1415,211 @@ is the same shape SDES secure-transcode (`SrtpMedia`) already had; DTLS now join
   - **What only a plain peer can take is refused by name** on such a leg: an SDES plain leg, bundled
     video, a conference seat handover and a hold in the decoding actor. Each would leave the other
     association relaying toward a key that left.
+
+### RTCP of a renumbered stream (RFC 3550 §7.1)
+
+A bridge that renumbers an RTP stream is a translator (RFC 3550 §7.1), and the RTCP describing the
+stream is renumbered with it, by exactly the numbers the RTP got. Without it the far peer's view is
+inconsistent: a sender report names an SSRC and an RTP timestamp that are not on the stream it
+receives, its report blocks describe a stream the sender never sent, and its NACK names the wrong
+packets. Every renumbering path is covered, because they all read one record, the flow's
+`EgressTrack` (`crates/siphon-rtp-engine/src/egress_track/rtcp.rs`), which keeps **one record per
+stream** (`egress_track/streams.rs`, see "One record per stream" below):
+
+- the offset a hold continuation fixed on the first packet of the stream the decoding actor left, the
+  fresh SSRC mask of a flow that lost the stream's position (`resolve_lost`), and the per-stream epochs a
+  guarded flow moves on at each restart of a peer's numbering, `forget_incoming` after a re-key
+  included, on the SDES bridge, the DTLS bridge toward and from a plain peer, and both flows of a call
+  whose both legs are DTLS;
+- RTCP follows the epoch of the RTP it describes: it is translated by the mapping in force when it is
+  relayed, so a restart that moves the RTP moves the RTCP at the same packet.
+
+The translator (`siphon_rtp_media::rtcp_translate`) runs between the SRTCP unprotect and the protect
+(RFC 3711 §3.4), in place, without allocating, on the muxed port and on a separate RTCP port
+(`rtcp_of` on the flow plan names the RTP endpoint of the same direction). A packet travels from X to
+Y with two mappings: the stream X sends (`forward`, the flow's own track) and the streams Y sent that
+the packet reports on (`reverse`, the track of the flow going the other way; two tracks on a bundled leg, whose audio and
+video flows both are asked, each SSRC being mapped by the flow that relays its stream). Both are
+**copied once per compound** under a single lock of the flow's record (`TrackMap`, fixed size, no
+allocation) and translated from the copy, so a 31-block report never contends with RTP admission once
+per field.
+
+| RTCP field | Rule |
+|---|---|
+| SR sender SSRC, RR reporter SSRC, SDES chunk SSRC/CSRC, BYE sources | the SSRC the receiver sees the stream under (RFC 3550 §6.4.1, §6.5, §6.6) |
+| SR RTP timestamp | plus the stream's timestamp offset; the NTP timestamp is wall-clock time and stays |
+| SR packet and octet counts | as sent, except across a restart of the source's numbering: the highest total already relayed is carried over as a base, so the receiver never sees a cumulative count run backwards (RFC 3550 §6.4.1). Reports are ordered by their **NTP timestamp** in serial-number arithmetic (RFC 3550 §4, wrap-safe): only a report **strictly newer** than the last recorded one tells which epoch it is of, and a decrease in one after a restart signal is the new epoch (a few reports of patience, as a restarted source can still send its old total first). A report with a **zero NTP time** (a sender without a wallclock, RFC 3550 §6.4.1) cannot be ordered by it: it is placed by the same RTP-timestamp check against the stream's current epoch, whether or not the stream restarted, and is the next report by arrival; a stream that never restarted has no epoch to confuse it with. Any other report (delayed, repeated, a step of the source's clock, or a zero one that does not fall in the epoch) withholds the compound (see below), moves no state and spends no patience: its counts raw could run the total backwards, under the base they could run it ahead. After a restart of the stream's numbering, reports of the source are withheld until one falls in the new epoch (its RTP timestamp near where the new epoch's RTP now stands, by the wall clock): an old-epoch report can carry a newer NTP time. The counts are part of the stream's one record: a source the flow has no record of takes a free one, and when none is free, or the flow gave that source up, its report withholds the compound (a report never gives a stream up). A compound with more than eight Sender Reports is more than is decided and is withheld, also on a flow that renumbers nothing. The counts move only when the compound has **left**, after SRTCP protect succeeded: a withheld or refused one, and one the leg cannot seal yet (no key), leaves no trace; a report decided under an epoch that was replaced before it left confirms nothing of the new one, but the totals it showed the receiver are kept as the floor, also when it was the stream's first report. Under a base the totals are the flow's own, so a report in order that would still take one below what was relayed (a zero-NTP report that arrives after a newer one, a source that started its counts again with nothing to say so) withholds the compound and moves no state, by serial-number arithmetic so a total that wrapped is ahead; with no base the counts are the source's own words and go on as sent. The totals **go with the stream** when it changes owner under the same SSRC: a hold hands them to the actor with the party's taps and the release hands them back (`SenderTotals`, named by the SSRC the receiver reads), and a registration under a new key takes them from the flow it replaces. Every stream the flow has a record of is named in the hand-over, counted or not and with whether its reports could be placed, beside the streams it had given up (which stay given up to the next owner until their RTP returns) and the fact that it had lost count of what it gave up: a stream that was unplaceable stays so for the next owner, also in a record that owner made before it adopted the hand-over, and after a lost count a record the hand-over does not name is unplaceable too. The actor that holds the call keeps **the same track** for each party's reports (a guarded `EgressTrack` that adopts the hand-over and sees no RTP), so there is one rule: every RTCP compound it sends for the party, on the muxed path and on the companion relay of a party that keeps RTCP on its own port (renamed there to the continued SSRC first), is translated by that track and withheld when it cannot be placed, and the totals move only once the **datapath has taken the datagram**: what the compound records waits beside the track for the outcome of its send, so a compound the leg could not queue (it awaits its ICE check, the SRTCP seal fails) or the datapath refused has moved nothing. The copy the companion relay renames and translates goes into the buffer the direction keeps, so a compound costs the one allocation of its datagram. A held direction that was handed **no track** (the gate lifted with nothing resumed, the moment after the stream was handed back) cannot say what the receiver has read under the SSRC it sends by, and withholds every compound with a Sender Report (RFC 3550 §6.4.1, §7.2); Receiver Reports and other packets go on. What a previous owner knew of a stream is merged into whatever the next owner already holds of it, a record or a tombstone, whether that owner still carried the stream or had given it up. The NTP order places a report only where there is an epoch to mistake: once the counts carry a base, or a restart may be about to give them one. Until then the counts are the source's own, and a report whose clock stepped back (a corrected wallclock) or that repeats is relayed as sent rather than silencing the source until its clock has caught up. A flow that **adopted totals** records and settles Sender Reports whether or not it is guarded (the flow toward a plain party after a release or a new association), and a base alone does not make a flow one that renumbers: it rewrites the Sender Report that shows the counts, and a compound without such a report passes as it is, with its extended reports and feedback. A compound that does carry a Sender Report whose counts are rewritten is translated whole, so an extended report or an unread feedback format in that same compound is still cut. A report of a stream with no epoch (the stream never restarted, or the flow follows no numbering: one toward a plain party, the track of the actor that holds the call) is placed by arrival whether or not it has an NTP time, so a sender without a wallclock keeps its reports after a hold, a new key or a new association, held to what the receiver read. A malformed compound is refused, not passed, also while a source's counts may be about to restart. A **new DTLS association** (RFC 8842 §3.1) gives its flows new tracks that adopt the totals of the flows they replace, as before a restart, as a new SDES key does. A flow that **forwards nothing** of its stream (sealed, or awaiting its position) relays no RTCP of it either, on the muxed port or on the separate RTCP port whose flow reports on it, so no report can leave ahead of the totals the flow is about to be handed. On the companion relay of a held call, a direction without a track withholds a compound with a Sender Report exactly as on the muxed port. What it hands back is the track's own totals, as before a restart, since the flow that takes the stream back (and the flow of a new key) has not watched the source meanwhile. The flow that takes a stream back has the totals **before it forwards anything** (before an awaiting flow is resolved on the SDES bridge, before the key is in place on the DTLS bridge), so no report can leave as its source's first; one that sends under fresh SSRCs takes none |
+| report block SSRC_n | back to the SSRC the original sender uses |
+| report block extended highest sequence number | minus the **extended** offset (32 bits): a hold continuation that maps 50000 to 1000 is -49000, so the receiver's 1001 returns as 50001 and the cycle count stays right (RFC 3550 §6.4.1, Appendix A.1). A stream position carries its cycle (`StreamPosition::cycles`) through the seal, the hold and the resume, so a receiver that wrapped during a hold (resuming at extended 66536 while the source resumes at 50000) still returns 50001 for its 66537, not 115537; a restart, a re-key and a resync carry on from the sender's own cycle, not cycle 0 |
+| fraction/cumulative lost, jitter, LSR, DLSR | the receiver's own measurements, untouched |
+| NACK media SSRC, packet ids (RFC 4585 §6.2.1) | back to the sender's SSRC and sequence numbers (16 bits, modulo); the bitmask is relative and stays. The FCI is at least one whole 4-octet entry |
+| PLI (RFC 4585 §6.3.1), FIR (RFC 5104 §4.3.1) | sender and media SSRC; FIR's FCI SSRC (the header's media SSRC is 0 and stays). A PLI has no FCI and a FIR at least one whole 8-octet entry (§4.3.1.1) |
+| REMB (draft-alvestrand-rmcat-remb) | the sender SSRC and the SSRC list (the streams it estimates for); the bitrate is not a number of the stream's |
+| APP (RFC 3550 §6.7) | the sender SSRC/CSRC; the name and data are the application's |
+| XR, other feedback formats (TMMBR, transport-wide feedback), unknown types | **cut out whole** from a compound of a flow that renumbers, counted per packet, and the rest goes on translated: a translator may omit what it cannot translate (RFC 3550 §7.2), a packet that is not sent puts no untranslated SSRC or number on the wire, and withholding the whole compound instead would blind a peer that carries an extended report or transport-wide feedback in every compound. The packets that stay keep their order and structure, and their Sender Reports are committed as usual; a compound left with nothing is withheld. A flow that renumbers nothing passes everything unchanged |
+
+Padding is honoured (RFC 3550 §6.4.1): the P bit is allowed on the last packet of a compound only
+(§6.1), its count is at least 1, **a multiple of 4**, and fits the packet, and the padding is never read
+as content, so a report block cannot hide in it.
+
+**Known limits of the Sender Report totals.** Each needs a narrow sequence of events:
+
+- **A new association on a held leg.** A DTLS association registered while the leg is held (RFC 8842
+  §3.1) adopts the totals of the flow it replaces, which were sealed at the hold: it does not see what the
+  decoding actor relayed since. The flow that carried the plain peer's stream toward the DTLS peer is
+  removed at the hold, so that stream adopts nothing; the flow toward the plain party is kept sealed and
+  adopts.
+- **An old report after a restart of the numbering alone.** The NTP order looks at the counts, not at
+  the epoch. On a guarded flow whose stream restarted its sequence numbering but not its counts, a
+  report of the old numbering delayed past the three reports that follow the restart, and past a
+  confirmed report of the new numbering, is sent with the new timestamp offset.
+- **A late report, then a restart.** While no order is enforced (no base, no restart seen), a delayed
+  older report becomes the newest one the record knows. If the source's counts then restart and the new
+  count lands between that report's count and the highest total relayed, it is not read as a decrease
+  and is relayed as sent, below that total.
+- **A sender whose wallclock steps back.** While the order is enforced (the three reports after a
+  restart or an adoption on release, new key, new association or re-attach, and for as long as a base
+  exists; the hand-over from bridge to actor at a hold arms it only when a base exists), a step back in the sender's NTP
+  clock withholds its Sender Reports until the clock passes the newest one relayed (RFC 3550 §7.2). By
+  design: a report cannot be told from a delayed one.
+- **A zero-NTP report placed by arrival.** On a flow with no epoch a report without an NTP timestamp is
+  placed by arrival. Inside the three reports after a restart, a delayed one of the old series with a
+  lower count is read as a second restart, so the totals can run ahead once. They never run backwards.
+
+**A compound the translator cannot be sure of is withheld whole.** After a hold release the flow
+knows the stream will be renumbered but not by how much until the stream's first packet arrives (the
+stream is *pending*), and other streams have a mapping the flow cannot vouch for (below). If any field
+of a compound cannot be translated with certainty, **nothing** of the compound is sent and it is counted
+once (`EgressTrack::rtcp_withheld`, plus `rtcp_conflicts` when two flows disagreed): no report block is
+dropped, no Sender Report is turned into a Receiver Report, no SDES chunk or BYE source is cut out. RFC
+3550 §7.2 lets a translator omit what it cannot translate and §6.2 makes RTCP periodic, so the next
+compound carries what this one would have; a receiver never reads half a compound (a first packet that
+is no report, a report missing the block that made it consistent), and the translator keeps no
+partial-compound logic. The translation runs on the datagram between SRTCP unprotect and protect
+(RFC 3711 §3.4), without allocating, and **the flow's state moves only after the compound has been
+translated and has been sent**: the sender counts and the epoch confirmation of a withheld compound,
+or of one whose send failed, are not committed. A packet the translation cuts out (XR, an unknown type) is
+cut from the datagram itself, never left in the buffer (the withholding of a whole compound is for
+the fields of the packets that are kept), and a stream the flow gave up is given up
+whole, so nothing of it is left to translate by. Counts settled for a restart or a withheld Sender Report
+take the full path, so what is committed is what went out, and an unsettled cycle settles from both
+extended numberings, so a wrap between them cannot add a cycle. A pending stream's fields that are only an SSRC (a BYE, an SDES chunk, a PLI or FIR, a
+report of the other party) need no numbering and are translated as usual; its sender info, a block
+about it and a NACK naming it withhold the compound. Nothing but the SSRC's own first RTP packet ends
+the pending state: it also guards the SRTP index of the stream (RFC 3711 §3.3.1), so it must not lapse
+on a timer.
+
+**Streams a flow cannot vouch for withhold the compound.** A flow that renames the SSRCs it carries
+(a fresh SSRC after a lost stream position) and meets a reference it has no record of (the stream was
+given up for another, or is another flow's) withholds the compound instead of forwarding a name its
+sender never used. A flow keeps a record of eight streams; a ninth gives one up, whole
+(`EgressTrack::evictions`, also logged; see "One record per stream" below). Where
+two flows of a bundled leg both claim an SSRC and disagree (a mapping against a mapping that differs,
+against a flow that carries the stream unrenumbered, or against one that has not fixed it yet) it is a
+conflict: a flow that renumbers nothing is still asked, so its claim is heard.
+
+A guarded flow (one feeding an SRTP leg) records the sender counts of **every** Sender Report it
+relays, renumbering or not, so the totals a source had sent before its first restart are known when the
+restart comes and the receiver of the carried-on SSRC never sees them run backwards.
+
+The translator keeps the structure that arrives and does not require a CNAME or a first report: WebRTC peers negotiate reduced-size RTCP (RFC 5506 §3), and send packets of one feedback message (a NACK or a PLI) on their own (RFC 4585 §3.1), so a compound check beyond the structure it reads (below) would drop traffic that is valid there.
+
+A compound that is not well formed (RFC 3550 §6.1: version, lengths, padding, SDES items, feedback
+FCI lengths) is **dropped** (logged at `debug`) on a flow that renumbers, not relayed: forwarding it as it came would present the sender's
+numbering as the relayed stream's. Flows that renumber nothing never validate or copy; the check is
+two uncontended reads. The telemetry tap, X3 and the plaintext taps see the RTCP as the sender sent it.
+
+What is not translated, and why: the decoding media actor re-originates RTP under its own SSRC,
+sequence and clock (a mixer in RFC 3550 §7.3, not a constant offset), so its relayed reports keep only
+the existing sender-SSRC rewrite; conference and forward rooms generate their own RTCP. A bundled video
+stream is not renumbered toward a plain peer, so only the way back of its RTCP is translated. A
+stream of a flow that never forwarded it before starts in cycle 0 of the sender's own numbering.
+
+**One record per stream.** Everything a flow knows of a stream is **one record**, keyed by the SSRC
+its source sends it under (`egress_track/streams.rs`): the high-water mark of what the flow sent of it,
+the epoch a guarded flow numbers it by (offsets, extended offset, whether its cycle is known), the
+position it resumes from and the offset a hand-over fixed, and the totals its Sender Reports have shown
+the receiver. The records are one fixed table of eight, and a stream is given up **as a unit**: there
+is no second table that could still hold an epoch, a forwarded mark or a count of a stream the first
+gave up, so two views of one stream cannot disagree, and the translation reads either the whole stream
+or nothing. A ninth stream gives up the one whose numbering matters least: never the stream a successor
+continues (the one that advanced last) or the one the flow itself continues from a previous owner, a
+stream relayed as it is before one the flow renumbered, the least recently seen before the others. A
+Sender Report never gives a stream up: a reporting source with no record takes a free one or is
+withheld.
+
+A stream given up while its RTCP depended on the record (it was relayed under another SSRC or other
+numbers, its cycle or its next numbering was not known, or its counts were being carried) leaves a
+**tombstone** in one
+bounded ring of eight, keyed by the same SSRC. Whatever names it afterwards, by identity or by
+reference, withholds the compound, and its Sender Reports are withheld (their totals went with the
+record). The tombstone keeps what the receiver still holds of the stream: the last packet the flow sent
+of it and those totals. When its RTP returns it is followed anew, placed against that last packet (so
+it carries on in the cycle the receiver counts in, or is withheld when it stands too far from it to
+tell), the tombstone is removed and the totals are handed back, read as after a restart, so the
+receiver's counts still never run backwards. A stream
+relayed exactly as its source sent it, with no counts carried, leaves none: nothing that names it needs
+translating, so a flow that renumbers nothing and records no counts (one that does not feed an SRTP
+leg) stays on its fast path however many streams it sees. Everything is fixed arrays under the flow's
+one lock; nothing allocates.
+
+When the ring of tombstones itself overflows (a ninth overwrites an older one, counted in
+`evictions`), a source the flow has no record of may be one it gave up and forgot. From then on, for
+the life of the flow: **every reference** (a report block, a feedback target) to a source it has no
+record of withholds the compound; on a flow that **masks** its SSRCs so does every **identity** (the
+reporter of an RR, an SDES chunk, a BYE source, a feedback sender) it has no record of, since it could
+be the original SSRC of a stream the receiver only knows by its relayed name; and a Sender Report of a
+source it has no record of is withheld, since totals it once relayed for that source may be lost. On a
+flow that does not mask, an identity is its own and passes. Nothing resets this: a new association of
+the peer does not bring back what the flow forgot.
+
+A stream whose RTP arrives after that with **no tombstone** gets a record, and its RTP is relayed, but
+the flow cannot tell it from one it carried and forgot: the receiver may hold it in a cycle, and have
+been shown totals, the flow no longer has. The record is marked, and for the life of the flow whatever
+needs the stream's cycle is withheld and so are its Sender Reports. It does **not** settle after eight
+packets in order: the record it would settle against began at the return, in a cycle that was a guess
+(a stream last sent at extended 65541 that returns five packets on is 65546 to its receiver and 10 to
+the flow, however long it then runs). The claim that overwrites the first tombstone is itself not
+marked: until that moment a stream with no tombstone was provably never given up. Given up again, the
+mark goes into the tombstone and comes back with it.
+
+The mark is read where the flow follows the numbering of what it carries (a guarded flow). A flow that
+is not guarded moves no sequence number, timestamp or count: all it can do is rename, by one mask for
+every stream, so a returning stream has the name it had and its source's own numbers, and what names
+it is translated exactly (a source the flow has **no record** of is still withheld there, above).
+
+**Withhold when unsure.** The translator never forwards a guess and never forwards raw numbers a
+receiver would misread; where it cannot be sure it withholds the whole compound and counts it once.
+Unsure means: a report that cannot be placed in an epoch (not strictly newer by NTP in serial order,
+a clock step, a zero-NTP one that does not fall in the epoch, or of the old epoch after a restart); a
+stream whose **cycle** cannot be told (a resync, a rebuild after `forget_incoming`, or a return after
+a gap of more than a quarter of the sequence space of the flow's record, or with no record: the low 16
+bits are exact but the cycle would be a guess) until the stream has run **eight consecutive packets in
+order** (the receiver's own sequence tracking has re-synchronised by then, RFC 3550 Appendix A.1
+`MIN_SEQUENTIAL`, and the flow's record of what it sent has followed it) and the record pins the cycle, whatever field names it, even a BYE, since the mapping that
+would rename it is not certain either; two flows that disagree on an SSRC; a source that was **given
+up** or may have been (above); a stream that **returned with no tombstone after one was
+overwritten** (below); a compound with more Sender Reports than are decided (each is decided as the
+occurrence it is, in order, never by what an identical report earlier in the compound got); and, on a flow
+that masks, a stream the flow follows but has not sent a packet of yet (the receiver knows no name
+for it, and its own SSRC is not one a masking flow shows).
+
+After `forget_incoming` (the peer's new association) a stream's record keeps the numbering of **what
+was sent**: a receiver's report block, NACK or other reference to it is still translated by it, never
+passed through raw. How the source numbers the stream **from here** is not known until its next packet,
+which is followed anew, so until then its Sender Report is withheld (its RTP timestamp is in a
+numbering no packet has shown, and no report of it can be placed in an epoch); what only names the
+source passes on a flow that renames nothing, and is withheld on one that masks. A compound that is
+not well formed (RFC 3550 §6.1) is dropped while any stream is in that state, since its Sender Reports
+are not read and one could be that stream's.
+
+An epoch counts in the numbering **before** the hand-over offset of the same stream, which is added on
+top of it for the RTP and for the RTCP alike. Wherever an epoch is placed against what was sent (a
+stream followed anew, a resync from the sender's position, a cycle settling), the forwarded record and
+the sender's position are read less that offset, so a continuation and any wrap it crossed are counted
+once (RFC 3550 Appendix A.1). A cycle-only continuation (the previous owner's
+cycle differs, the low 16 bits do not) is a renumbering, and a re-keyed flow keeps the cycle it had
+reached without a rewrite.
 
 ### Layer 5d-ii — Holding a crypto-bridged call in the decoding actor, and releasing it
 
@@ -1536,10 +1741,11 @@ SRTCP index never wraps either: used up (2^31), `protect` refuses (`IndexExhaust
 context. It is the safety net, never the way a stream is meant to behave: **a refusal must not become
 an outage**, so each flow that feeds an SRTP leg also numbers its stream correctly.
 
-- A flow records the **high-water** mark of each of its last eight SSRCs, committed only once the
-  packet was protected (a refused packet leaves no mark, and the stream that advanced least recently is
-  the one given up), keeps the position it was to resume until **its own** SSRC shows up, and after a
-  release refuses any packet of the continued SSRC from before the first it took over.
+- A flow records the **high-water** mark of each of its eight streams in the stream's one record,
+  committed only once the packet was protected (a refused packet leaves no mark; a ninth stream gives
+  up a whole record, the least recently seen of those whose numbering matters least), keeps the position
+  it was to resume until **its own** SSRC shows up, and after a release refuses any packet of the
+  continued SSRC from before the first it took over.
 - A **discontinuity** in what a plain peer sends (its sequence jumps back beyond reordering, or forward
   by half the space or more, which a receiver reads as a jump back: a restart after a re-INVITE to
   another media server, an SSRC reused after a gap) is renumbered: the flow carries on from its own
@@ -1549,9 +1755,9 @@ an outage**, so each flow that feeds an SRTP leg also numbers its stream correct
 - The record and the offset follow the flow across a re-registration for as long as its key is
   unchanged.
 - **The SRTP sender is the authority on where a stream stands.** A stream the flow is not following
-  (its epoch given up, a restart renumbered earlier, a leg restored with its window closed) whose first
+  (its record given up, a restart renumbered earlier, a leg restored with its window closed) whose first
   packet is at or below what the leg has sent under that SSRC is renumbered from the leg's position at
-  once, not from the peer's numbering, so a peer resuming below a restored mark is heard immediately; epochs that renumber are the last to be given up; and a packet
+  once, not from the peer's numbering, so a peer resuming below a restored mark is heard immediately; streams the flow renumbered are the last to be given up; and a packet
   the sender refuses as a reused index or an unplaceable jump, far from where it stands, renumbers the
   stream from the sender's position (a duplicate inside the send window is the window's to refuse).
   The timestamp step is learned only from consecutive packets less than a second apart and may change

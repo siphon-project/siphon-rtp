@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use siphon_rtp_datapath::{Datapath, EndpointId, SourceFilter};
 use siphon_rtp_srtp::leg::SecureLeg;
 
-use crate::egress_track::{EgressTrack, LastForwarded, StreamPosition};
+use crate::egress_track::{EgressTrack, LastForwarded, SenderTotals, StreamPosition};
 use crate::media_pipeline::HeldTaps;
 use crate::x3::X3Taps;
 
@@ -74,14 +74,33 @@ pub(crate) struct DtlsGiveBack {
 }
 
 impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
-    fn track_after(next: Option<StreamPosition>, lost: bool) -> EgressTrack {
+    /// The track of a flow that takes a stream back from the actor: numbered after it, and carrying
+    /// on from the totals its Sender Reports had shown the receiver (RFC 3550 §6.4.1).
+    fn track_after(next: Option<StreamPosition>, lost: bool, totals: &SenderTotals) -> EgressTrack {
         if lost {
             let track = EgressTrack::default();
             track.resolve_lost();
             track
         } else {
-            EgressTrack::continuing(next)
+            let track = EgressTrack::continuing(next);
+            track.adopt_sender_totals(totals);
+            track
         }
+    }
+
+    /// `track`, for the flow a new association puts in place of the one on `endpoint`: the receiver
+    /// reads the stream under the same SSRC through the new association (RFC 8842 §3.1 replaces
+    /// the keys, not the stream), so the totals its Sender Reports had shown go on to the new
+    /// track (RFC 3550 §6.4.1), as before a restart: the peer may start its counts again.
+    pub(super) fn track_replacing(
+        &self,
+        endpoint: EndpointId,
+        track: EgressTrack,
+    ) -> Arc<EgressTrack> {
+        if let Some(previous) = self.flows.get(&endpoint) {
+            track.adopt_sender_totals(&previous.track.sender_totals().before_a_restart());
+        }
+        Arc::new(track)
     }
 
     /// The retained handle of the key a held leg's actor was given, kept for a renegotiation.
@@ -212,6 +231,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                     .as_ref()
                     .map(|latch| latch.carry())
                     .unwrap_or_default(),
+                sender_totals: flow.track.sender_totals(),
             };
             flow.direction = Direction::Pipeline {
                 dtls_in,
@@ -233,6 +253,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                     x3: flow.x3.clone(),
                     plain: flow.plain_taps.clone(),
                     latch: Default::default(),
+                    sender_totals: flow.track.sender_totals(),
                 },
             ),
             None => (None, HeldTaps::default()),
@@ -284,6 +305,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 x3: X3Taps::default(),
                 plain_taps: crate::plain_tap::PlainTaps::default(),
                 rtcp_only: false,
+                rtcp_of: None,
                 refusals: Arc::new(crate::ingress::RefusalLog::default()),
                 video: None,
                 rtp_closed: false,
@@ -301,7 +323,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 rtcp.endpoint,
                 Self::plain_rtcp_flow(
                     rtcp,
-                    secure_endpoint,
+                    (plain_endpoint, secure_endpoint),
                     destination,
                     (shared, plain_leg.map(PeerLeg::Sdes)),
                 ),
@@ -330,6 +352,16 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             .get(&give.plain_endpoint)
             .map(|flow| flow.secure.clone())
             .unwrap_or_else(|| Arc::new(Mutex::new(None)));
+        // RFC 3550 §6.4.1: the totals the plain peer's Sender Reports had shown go on with its
+        // stream. On a flow registered ahead of the release they are in place before the key is:
+        // nothing leaves an unkeyed flow, and a report relayed before them would go out as its
+        // source's first.
+        if !give.positions_lost {
+            if let Some(flow) = self.flows.get(&give.plain_endpoint) {
+                flow.track
+                    .adopt_sender_totals(&give.plain_taps.sender_totals);
+            }
+        }
         {
             let mut flow = self
                 .flows
@@ -359,12 +391,14 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             flow.track = Arc::new(Self::track_after(
                 give.next_toward_plain,
                 give.positions_lost,
+                &give.secure_taps.sender_totals,
             ));
         }
         self.pipeline_keys.remove(&secure_endpoint);
         let track = Arc::new(Self::track_after(
             give.next_toward_secure,
             give.positions_lost,
+            &give.plain_taps.sender_totals,
         ));
         match self.flows.get_mut(&give.plain_endpoint) {
             Some(mut flow) => {
@@ -393,6 +427,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                         x3: give.plain_taps.x3,
                         plain_taps: give.plain_taps.plain.live(),
                         rtcp_only: false,
+                        rtcp_of: None,
                         refusals: Arc::new(crate::ingress::RefusalLog::default()),
                         video: None,
                         rtp_closed: false,
@@ -413,7 +448,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                     rtcp.endpoint,
                     Self::plain_rtcp_flow(
                         rtcp,
-                        secure_endpoint,
+                        (give.plain_endpoint, secure_endpoint),
                         destination,
                         (shared, give.plain_leg.map(PeerLeg::Sdes)),
                     ),

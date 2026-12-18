@@ -911,8 +911,8 @@ pub(super) fn secure_rtcp_relays(
     near_dst: std::net::SocketAddr,
     keying: &RtcpKeying,
 ) -> Vec<RtcpRelay> {
-    let toward_far = RtcpRelay::new(near_rtcp, near_source, far_rtcp, far_dst);
-    let toward_near = RtcpRelay::new(far_rtcp, far_source, near_rtcp, near_dst);
+    let toward_far = RtcpRelay::new(near_rtcp, near_source, far_rtcp, far_dst).from_party(true);
+    let toward_near = RtcpRelay::new(far_rtcp, far_source, near_rtcp, near_dst).from_party(false);
     match keying {
         RtcpKeying::Leg(leg) => vec![
             toward_far.with_secure_egress(leg.clone()),

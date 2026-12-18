@@ -340,10 +340,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     EndpointRole::NearVideo | EndpointRole::NearVideoRtcp => Party::Near,
                     _ => Party::Far,
                 };
+                // A separate RTCP port describes the RTP endpoint of its own party.
+                let rtcp_of = match flow.installed_on {
+                    EndpointRole::NearVideoRtcp => find(EndpointRole::NearVideo),
+                    EndpointRole::FarVideoRtcp => find(EndpointRole::FarVideo),
+                    _ => None,
+                }
+                .map(|media| media.id);
                 bridged.push(VideoFlowRule {
                     endpoint: on.id,
                     ingress,
                     rule,
+                    rtcp_of,
                 });
                 continue;
             }
@@ -927,6 +935,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     endpoint: near.rtp.id,
                     ingress: Party::Near,
                     rule: near_rule,
+                    rtcp_of: None,
                 },
                 near_to_far || (muxed && any),
             ),
@@ -935,6 +944,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     endpoint: far.rtp.id,
                     ingress: Party::Far,
                     rule: far_rule,
+                    rtcp_of: None,
                 },
                 far_to_near || (muxed && any),
             ),
@@ -965,6 +975,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     endpoint: near_rtcp.id,
                     ingress: Party::Near,
                     rule: near_rtcp_rule,
+                    rtcp_of: Some(near.rtp.id),
                 },
                 any,
             ));
@@ -973,6 +984,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     endpoint: far_rtcp.id,
                     ingress: Party::Far,
                     rule: far_rtcp_rule,
+                    rtcp_of: Some(far.rtp.id),
                 },
                 any,
             ));
