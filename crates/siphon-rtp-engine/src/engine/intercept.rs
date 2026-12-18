@@ -705,6 +705,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// the call is ended loudly (`x3_ended` with `transport_error`, the nearest reason there is)
     /// rather than left attached and silent.
     pub(super) async fn carry_x3_across_answer(&self, call_id: &str) {
+        // The media path an answer has just (re)installed also carries a pcap capture.
+        Box::pin(self.carry_capture_across_answer(call_id)).await;
         let _changing = self.x3_sessions.lock.lock().await;
         let (sources, previous) = match self.x3_sessions.get(call_id) {
             Some(sessions) => (

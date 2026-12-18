@@ -2,7 +2,7 @@
 
 use siphon_rtp_codec::factory::{self, CodecSpec};
 use siphon_rtp_datapath::Datapath;
-use siphon_rtp_media::pcap::{self, CapturedPacket};
+use siphon_rtp_media::pcap::CapturedPacket;
 use siphon_rtp_proto::{
     CmdResult, Event, RecordingChannels, RecordingDirection, RecordingEndReason, RecordingFormat,
     RECORDING_OPUS_BITRATE_BPS_MAX, RECORDING_OPUS_BITRATE_BPS_MIN,
@@ -15,7 +15,10 @@ use crate::media_pipeline::{MediaControl, PcapCapture};
 use crate::text_pipeline::TextControl;
 
 mod live_source;
+mod pcap;
 mod seat;
+
+use pcap::{run_pcap_recorder, PCAP_CAPTURE_QUEUE};
 
 pub(super) use live_source::{AddSource, AddedSource};
 
@@ -1420,38 +1423,6 @@ pub(super) fn pcm_rate_of(codec: &CodecSpec) -> Result<u32, String> {
     factory::decoder_for(codec)
         .map(|decoder| decoder.params().sample_rate_hz)
         .map_err(|error| format!("no decoder for {}: {error}", codec.encoding_name))
-}
-
-/// Bounded depth of a recording's capture channel. At telephony rates (~50 packets/s per leg) this
-/// buffers several seconds per leg before the actor drops packets under a stalled disk — a recording
-/// is best-effort and must never backpressure the media path.
-const PCAP_CAPTURE_QUEUE: usize = 1024;
-
-/// Drain task for a runtime pcap recording: write the libpcap global header, then one framed record
-/// per captured datagram, streaming to disk with async I/O (so the actor never blocks). Exits when
-/// the actor drops its capture sink (`stop recording` / teardown closes the channel), then flushes
-/// and closes the file.
-async fn run_pcap_recorder(
-    mut file: tokio::fs::File,
-    receiver: flume::Receiver<CapturedPacket>,
-    path: String,
-) {
-    use tokio::io::AsyncWriteExt;
-    if let Err(error) = file.write_all(&pcap::global_header()).await {
-        tracing::warn!(%error, path, "pcap recorder: failed to write header");
-        return;
-    }
-    while let Ok(packet) = receiver.recv_async().await {
-        if let Err(error) = file.write_all(&pcap::frame(&packet)).await {
-            tracing::warn!(%error, path, "pcap recorder: write failed, stopping");
-            break;
-        }
-    }
-    if let Err(error) = file.flush().await {
-        tracing::warn!(%error, path, "pcap recorder: final flush failed");
-    } else {
-        tracing::info!(path, "pcap recording finalized");
-    }
 }
 
 /// How long the control path waits for a running WS bridge to answer a request about its

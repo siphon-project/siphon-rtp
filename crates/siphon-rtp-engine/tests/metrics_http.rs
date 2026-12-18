@@ -135,6 +135,7 @@ async fn metrics_and_health_endpoint_over_tcp() {
             srtcp_ledger_entries: conference.srtcp_ledger().len() as u64,
             srtcp_lease_refused: conference.srtcp_ledger().lease_refused(),
             srtcp_ledger_install_refused: conference.srtcp_ledger().install_refused(),
+            pcap: gauge_engine.pcap_gauges(),
         }
     };
     tokio::spawn(metrics::serve_metrics(listener, engine.metrics(), live));

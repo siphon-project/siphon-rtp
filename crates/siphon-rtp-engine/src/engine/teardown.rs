@@ -5,8 +5,8 @@ use siphon_rtp_datapath::{Datapath, EndpointId};
 use std::sync::Arc;
 
 use siphon_rtp_proto::{
-    CmdResult, Event, LegSummary, PlayEndReason, RecordingEndReason, RecordingSourceRemovedReason,
-    WsBridgeEndReason, WsTeeEndReason, X3EndReason,
+    CaptureEndReason, CmdResult, Event, LegSummary, PlayEndReason, RecordingEndReason,
+    RecordingSourceRemovedReason, WsBridgeEndReason, WsTeeEndReason, X3EndReason,
 };
 
 use crate::media_pipeline::{DirectionQuality, FinalCallQuality};
@@ -70,6 +70,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // delivered/dropped counts its compliance record needs, rather than a silently dead
             // delivery connection.
             self.stop_x3(call_id, X3EndReason::CallEnded).await;
+            // …and any pcap capture, closing and renaming its file while the media path is still up.
+            self.end_capture(call_id, CaptureEndReason::CallDeleted)
+                .await;
             self.bridge.deregister(endpoints.iter().copied());
             self.media.deregister(call_id);
             // A phone call hands the association's media back to the data-only call it rode.
@@ -402,6 +405,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // …and any lawful interception, for the same reason: a final `x3_ended` with the delivery
         // counts, and no delivery task outliving the call it was intercepting.
         self.stop_x3(call_id, X3EndReason::CallEnded).await;
+        self.end_capture(call_id, CaptureEndReason::CallDeleted)
+            .await;
     }
 
     /// Tear down a call's media path and free its sockets: the bridge flows, the media actor, the

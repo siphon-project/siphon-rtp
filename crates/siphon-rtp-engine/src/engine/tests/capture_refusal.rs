@@ -1,5 +1,5 @@
-//! Spool capture is not served by this build, so asking for it is refused with a reason, before
-//! anything is allocated, on the offer flag and on the live-call verb alike.
+//! A node without a pcap spool refuses a capture request with a reason, before anything is
+//! allocated, on the offer flag and on the live-call verb alike.
 
 use super::*;
 use siphon_rtp_proto::{CapturePayloadPolicy, CaptureRequest, CaptureStart, CaptureStop};
@@ -46,7 +46,7 @@ async fn an_offer_asking_for_a_capture_is_refused_and_allocates_nothing() {
             )
             .await,
     );
-    assert!(refused.contains("does not write a pcap spool"), "{refused}");
+    assert!(refused.contains("no pcap spool"), "{refused}");
     assert!(
         calls(&engine).await.is_empty(),
         "the refused offer left a call behind"
@@ -78,7 +78,7 @@ async fn an_offer_with_an_unsafe_capture_name_is_refused_for_the_name() {
 }
 
 #[tokio::test]
-async fn the_live_call_verbs_are_refused_by_name() {
+async fn the_live_call_verb_is_refused_without_a_spool_and_naming_the_missing_setting() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let start = reason(
         engine
@@ -92,7 +92,12 @@ async fn the_live_call_verbs_are_refused_by_name() {
             )
             .await,
     );
-    assert_eq!(start, "unsupported command: start_capture");
+    assert!(start.contains("pcap_spool_dir"), "{start}");
+}
+
+#[tokio::test]
+async fn stopping_a_capture_on_a_call_that_does_not_exist_is_an_unknown_call() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
     let stop = reason(
         engine
             .handle(
@@ -104,5 +109,5 @@ async fn the_live_call_verbs_are_refused_by_name() {
             )
             .await,
     );
-    assert_eq!(stop, "unsupported command: stop_capture");
+    assert!(stop.starts_with("unknown call"), "{stop}");
 }

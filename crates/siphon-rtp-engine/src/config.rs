@@ -331,6 +331,22 @@ pub struct FileConfig {
     /// Idle seconds before a keepalive PDU is sent on the delivery connection
     /// (`--x3-keepalive-secs`).
     pub x3_keepalive_secs: Option<u64>,
+    /// Root of the per-call media pcap spool (`--pcap-spool-dir`). Unset: this node does not
+    /// capture, and a capture request is refused rather than ignored.
+    pub pcap_spool_dir: Option<PathBuf>,
+    /// Folder template under the spool, rendered in UTC (`--pcap-layout`). Default `%Y-%m-%d/%H`.
+    pub pcap_layout: Option<String>,
+    /// Finished captures older than this many seconds are deleted (`--pcap-max-age-secs`).
+    pub pcap_max_age_secs: Option<u64>,
+    /// The spool is kept under this many bytes, oldest first (`--pcap-max-total-bytes`).
+    pub pcap_max_total_bytes: Option<u64>,
+    /// Seconds between retention sweeps (`--pcap-sweep-interval-secs`).
+    pub pcap_sweep_interval_secs: Option<u64>,
+    /// Packets queued per capture before the writer (`--pcap-buffer-packets`).
+    pub pcap_buffer_packets: Option<usize>,
+    /// The most audio a capture on this node may keep, `header_only` or `full`
+    /// (`--pcap-audio-max`); a request for more is refused.
+    pub pcap_audio_max: Option<String>,
     /// `tracing` env-filter directive used when the process environment does not set one
     /// (`RUST_LOG` / the default-env filter always win over this).
     pub log_filter: Option<String>,
@@ -896,6 +912,39 @@ mod tests {
         );
         assert_eq!(config.x3_buffer_packets, Some(20_000));
         assert_eq!(config.x3_keepalive_secs, Some(30));
+    }
+
+    /// The pcap spool keys parse the same from YAML and from the deprecated TOML.
+    #[test]
+    fn pcap_spool_keys_parse_identically_from_yaml_and_toml() {
+        let yaml = FileConfig::parse_yaml(concat!(
+            "pcap_spool_dir: /var/spool/siphon-rtp\n",
+            "pcap_layout: \"%Y/%j\"\n",
+            "pcap_max_age_secs: 3600\n",
+            "pcap_max_total_bytes: 1048576\n",
+            "pcap_sweep_interval_secs: 60\n",
+            "pcap_buffer_packets: 512\n",
+            "pcap_audio_max: full\n",
+        ))
+        .expect("yaml parses");
+        let toml = FileConfig::parse_toml(concat!(
+            "pcap_spool_dir = \"/var/spool/siphon-rtp\"\n",
+            "pcap_layout = \"%Y/%j\"\n",
+            "pcap_max_age_secs = 3600\n",
+            "pcap_max_total_bytes = 1048576\n",
+            "pcap_sweep_interval_secs = 60\n",
+            "pcap_buffer_packets = 512\n",
+            "pcap_audio_max = \"full\"\n",
+        ))
+        .expect("toml parses");
+        assert_eq!(yaml, toml);
+        assert_eq!(
+            yaml.pcap_spool_dir.as_deref(),
+            Some(Path::new("/var/spool/siphon-rtp"))
+        );
+        assert_eq!(yaml.pcap_layout.as_deref(), Some("%Y/%j"));
+        assert_eq!(yaml.pcap_max_age_secs, Some(3600));
+        assert_eq!(yaml.pcap_audio_max.as_deref(), Some("full"));
     }
 
     /// A real on-disk file is read and parsed by [`FileConfig::load`] (the filesystem path, not just

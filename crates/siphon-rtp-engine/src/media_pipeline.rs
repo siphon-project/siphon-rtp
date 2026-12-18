@@ -50,11 +50,13 @@ use siphon_rtp_proto::{Event, PlayEndReason, ProfileFlags, RtcpAppStream};
 
 use crate::app_events::{surface_app_packets, AppEventQueue, AppScope};
 use crate::ingress::{Ingress, Refusal, RefusalContext, RefusalLog};
+use crate::pcap_spool::CaptureTap;
 use crate::plain_tap::PlainTaps;
 use crate::reply_latch::{ReplyLatch, SymmetricLatch};
 use crate::x3::X3Taps;
 
 mod actor;
+mod capture;
 mod direction_gate;
 mod dtls_keys;
 mod ingress_clock;
@@ -69,6 +71,7 @@ mod x3_split;
 
 pub(crate) use actor::send_all;
 use actor::{run_media_call, ACTOR_TEARDOWN_GRACE};
+pub use capture::ActorCapture;
 use ingress_clock::IngressClock;
 pub use relay_tap::CarriedAttachments;
 use relay_tap::TapDecode;
@@ -793,6 +796,9 @@ pub struct Direction {
     /// Plaintext-RTP taps of a tee or decoded recording moved over from a crypto bridge flow while
     /// the call is held here (media_pipeline/secure_hold.rs). Empty otherwise.
     plain_taps: PlainTaps,
+    /// The spool capture of this direction's ingress, on the decrypted slice like the X3 tap
+    /// (media_pipeline/capture.rs). `None` unless the call is captured.
+    capture: Option<CaptureTap>,
     /// Where RTCP goes when the party it faces keeps it on a port of its own (secure_hold.rs).
     rtcp_out: Option<(EndpointId, SocketAddr)>,
     decoder: Box<dyn Decoder>,
@@ -1331,6 +1337,11 @@ pub struct RtcpRelay {
     refusals: RefusalLog,
     /// The telemetry tap for the RTCP this relay decrypts, as on [`Direction`].
     rtcp_tap: Option<flume::Sender<ObservedRtcp>>,
+    /// The spool capture of the RTCP this relay admits, on the decrypted bytes.
+    capture: Option<CaptureTap>,
+    /// Whether the relay exists only because a capture holds the call, so it goes when the capture
+    /// does and the kernel relays that RTCP again.
+    capture_owned: bool,
 }
 
 /// Which side of a relay an as-yet-undelivered DTLS key will be installed on.
@@ -1361,6 +1372,8 @@ impl RtcpRelay {
             secure_pending: None,
             refusals: RefusalLog::default(),
             rtcp_tap: None,
+            capture: None,
+            capture_owned: false,
         }
     }
 
@@ -1495,6 +1508,9 @@ impl RtcpRelay {
             destination,
             plaintext,
         );
+        if let Some(capture) = &self.capture {
+            capture.offer_now(source, plaintext, None);
+        }
         let encrypted;
         let payload: &[u8] = if let Some(leg) = &self.secure_egress {
             let mut buffer = Vec::new();
@@ -1672,6 +1688,7 @@ impl Direction {
             x3_egress: X3Taps::default(),
             x3_toward: X3Taps::default(),
             plain_taps: PlainTaps::default(),
+            capture: None,
             rtcp_out: None,
             decoder: config.decoder,
             encoder: config.encoder,
@@ -1765,6 +1782,7 @@ impl Direction {
             x3_egress: X3Taps::default(),
             x3_toward: X3Taps::default(),
             plain_taps: PlainTaps::default(),
+            capture: None,
             rtcp_out: None,
             decoder: Box::new(siphon_rtp_codec::g711::G711::ulaw()),
             encoder: Box::new(siphon_rtp_codec::g711::G711::ulaw()),
@@ -2321,6 +2339,10 @@ impl Direction {
             && self.plain_taps.offer(data)
         {
             self.plain_taps.prune_closed();
+        }
+        if let Some(capture) = &self.capture {
+            // The spool capture: decrypted and authenticated like the tap above, RTCP included.
+            capture.offer(source, arrival_micros, data, self.telephone_event_in);
         }
 
         // Telemetry: the party's RTCP, as plaintext, for the HEP export. A leg carried here never
@@ -4352,6 +4374,11 @@ pub enum MediaControl {
     StartRecording { capture: PcapCapture },
     /// Stop the raw-RTP pcap capture (`stop recording`): drop the sink so the drain task finalizes.
     StopRecording,
+    /// Begin a spool capture of the call's decrypted ingress (`start_capture`, or the offer's
+    /// `capture` flag): see [`ActorCapture`].
+    StartCapture(Box<ActorCapture>),
+    /// End the spool capture: the actor's taps go and the relays the capture added go with them.
+    StopCapture,
     /// Snapshot the call's end-of-call quality (per-direction MOS / loss / jitter) and return it over
     /// `reply`, without stopping the actor. The engine sends this at teardown to build the call's CDR
     /// before the task is aborted; the reply is best-effort (dropped if the actor is already gone, in
