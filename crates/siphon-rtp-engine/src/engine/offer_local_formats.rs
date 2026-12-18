@@ -3,6 +3,8 @@
 use siphon_rtp_codec::factory::{self, CodecSpec};
 
 use super::negotiate::same_codec;
+use super::offer_local::LocalOfferState;
+use super::Call;
 use crate::sdp;
 
 /// The offered format an answered one selects, and the payload type the engine receives it on.
@@ -26,37 +28,37 @@ pub(super) fn match_offered_format(
     Some((answered, ingress))
 }
 
-/// The further answered formats a WebSocket bridge also decodes, and their payload types as a bit set.
+/// The further answered formats a WebSocket bridge may decode alongside the one the call runs on
+/// (received on `ingress_payload_type`), each as the answer's spec with the payload type the offer
+/// numbered it, which is what the caller sends it on.
 ///
-/// RFC 3264 §6.1: the caller may send any format its answer lists, so a WebSocket bridge decodes
-/// each one the offer carried and the engine can decode, with the same PCM shape as the one the call
-/// runs on (`chosen`, received on `ingress_payload_type`). The rest stay refused (and counted),
-/// never fed to the wrong decoder. Each entry is the answer's spec with the number the offer gave
-/// it, which is what the caller sends it on.
+/// RFC 3264 §6.1: the caller may send any format its answer lists, so every one the offer carried
+/// and the engine has a decoder for is a candidate. Whether a candidate can share the leg's PCM
+/// shape (rate, channels, frame length, RTP clock) is decided where its decoder is built and
+/// registered on the leg (`MediaLeg::add_ingress_decoder`), and only a registered one is accepted
+/// at the route: a format that cannot is refused and counted, never fed to the wrong decoder.
 pub(super) fn also_decoded_formats(
     info: &sdp::MediaInfo,
     offered: &[CodecSpec],
-    chosen: &CodecSpec,
     ingress_payload_type: u8,
-) -> (Vec<(u8, CodecSpec)>, u128) {
-    let also_decoded: Vec<(u8, CodecSpec)> = info
-        .audio_codecs()
+) -> Vec<(u8, CodecSpec)> {
+    info.audio_codecs()
         .into_iter()
         .filter_map(|answered| match_offered_format(answered, offered))
         .filter(|(spec, offered_payload_type)| {
-            *offered_payload_type != ingress_payload_type
-                && spec.clock_rate_hz == chosen.clock_rate_hz
-                && spec.decode_channels() == chosen.decode_channels()
-                && spec.ptime_ms == chosen.ptime_ms
-                && factory::decoder_for(spec).is_ok()
+            *offered_payload_type != ingress_payload_type && factory::decoder_for(spec).is_ok()
         })
         .map(|(spec, offered_payload_type)| (offered_payload_type, spec))
-        .collect();
-    let mask = also_decoded
-        .iter()
-        .filter(|(payload_type, _)| *payload_type < 128)
-        .fold(0u128, |mask, (payload_type, _)| {
-            mask | (1u128 << payload_type)
-        });
-    (also_decoded, mask)
+        .collect()
+}
+
+impl Call {
+    /// The further answered formats a WebSocket bridge also decodes (see
+    /// `LocalOfferState::Answered`); empty on every other call.
+    pub(super) fn local_also_decoded(&self) -> Vec<(u8, CodecSpec)> {
+        match self.local_offer.as_ref() {
+            Some(LocalOfferState::Answered { also_decoded, .. }) => also_decoded.clone(),
+            _ => Vec::new(),
+        }
+    }
 }

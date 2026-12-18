@@ -908,7 +908,7 @@ async fn sdes_takeover_far_end(
             flags.ws_barge_in = true;
         }
     };
-    let mut secure = profile(Some("RTP/SAVP"), &["PCMU", "PCMA"]);
+    let mut secure = profile(Some("RTP/SAVP"), &["PCMU", "PCMA", "G722"]);
     secure.ws_uri = Some(ws_uri);
     apply(&mut secure);
     let offer = ok_sdp_text(&offer_local(&engine, CALL, secure).await);
@@ -926,7 +926,7 @@ async fn sdes_takeover_far_end(
             port = caller_addr.port(),
         ),
     };
-    let mut complete_flags = profile(Some("RTP/SAVP"), &["PCMU", "PCMA"]);
+    let mut complete_flags = profile(Some("RTP/SAVP"), &["PCMU", "PCMA", "G722"]);
     apply(&mut complete_flags);
     if received_from {
         complete_flags.received_from = Some(caller_addr.ip());
@@ -1084,6 +1084,36 @@ async fn a_takeover_still_refuses_a_payload_type_the_answer_never_settled() {
         uplink.dropped_by_reason
     );
     assert_eq!(uplink.dropped_by_reason.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_refuses_an_answered_format_that_cannot_share_the_pcm_shape() {
+    // G.722 is answered beside PCMU, and its RTP clock is 8 kHz (RFC 3551 §4.5.2) though it decodes
+    // 16 kHz PCM, so it cannot share an 8 kHz leg. It must be refused and counted under its own
+    // reason, never decoded by the PCMU decoder into noise.
+    let uplink = sdes_takeover_far_end(
+        false,
+        true,
+        Ipv4Addr::LOCALHOST,
+        Some((
+            "0 9 101",
+            "a=rtpmap:0 PCMU/8000\r\na=rtpmap:9 G722/8000\r\na=rtpmap:101 telephone-event/8000\r\n",
+        )),
+        |sequence| (9, varied_payload(sequence)),
+    )
+    .await;
+    assert!(
+        !uplink.heard,
+        "nothing is decoded: {:?}",
+        uplink.frames.len()
+    );
+    assert_eq!(uplink.packets_dropped, 30);
+    assert_eq!(
+        uplink.dropped_by_reason.get("payload_type"),
+        Some(&30),
+        "{:?}",
+        uplink.dropped_by_reason
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2220,7 +2250,6 @@ async fn an_answer_validated_against_a_deleted_offer_cannot_complete_its_replace
         event_payload_type: None,
         event_clock_rate_hz: None,
         other_formats_answered: false,
-        also_audio_payload_types: 0,
     };
     offer_local(&engine, CALL, profile(None, &["PCMU"])).await;
     let validated = engine

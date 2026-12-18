@@ -1187,7 +1187,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 endpoint_a,
                 a_rtp: a_media,
                 codec,
-                also_decoded: &[],
                 accepted_source: bridge_source_filter(profile, a_media),
                 // A two-leg takeover is refused on a secure or ICE offerer (see the guard at the
                 // top of `offer`), so this arm is always a plaintext, non-ICE leg.

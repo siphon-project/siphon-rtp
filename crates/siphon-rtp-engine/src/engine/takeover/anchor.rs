@@ -177,7 +177,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 endpoint_a: caller,
                 a_rtp,
                 codec: Some(&codec),
-                also_decoded: &[],
                 accepted_source,
                 // An ICE leg's downlink is the agent's to move, never the latch's; the selection
                 // below releases it.

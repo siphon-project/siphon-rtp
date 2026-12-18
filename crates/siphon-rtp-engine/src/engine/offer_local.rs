@@ -145,9 +145,6 @@ pub(super) struct LocalIngress {
     pub(super) event_clock_rate_hz: Option<u32>,
     /// The answer listed other formats than the one the call runs on.
     pub(super) other_formats_answered: bool,
-    /// The offered payload types of the further answered formats a WebSocket bridge also decodes,
-    /// one bit per number. Zero everywhere else: the media pipeline holds one decoder.
-    pub(super) also_audio_payload_types: u128,
 }
 
 /// Where an `offer_local` call stands.
@@ -160,6 +157,10 @@ pub(super) enum LocalOfferState {
     Answered {
         to_tag: String,
         ingress: LocalIngress,
+        /// The further answered formats a WebSocket bridge also decodes uplink, each with the payload
+        /// type the offer numbered it (RFC 3264 §6.1). Set when the answer engages the call, and
+        /// kept for the life of the call so a bridge stood up again (a re-point) decodes them too.
+        also_decoded: Vec<(u8, CodecSpec)>,
         /// The generation of the offer this answered, so every step that completes it can tell it
         /// is still working on that call and not on a replacement.
         generation: u64,
@@ -457,8 +458,7 @@ fn validate_local_answer(
     let telephone_event =
         sdp::TelephoneEvent::accompanying(&info.telephone_events(), Some(&chosen))
             .filter(|_| offered_event.is_some());
-    let (also_decoded, also_audio_payload_types) =
-        also_decoded_formats(info, &pending.offered, &chosen, ingress_payload_type);
+    let also_decoded = also_decoded_formats(info, &pending.offered, ingress_payload_type);
     Ok(AnsweredOffer {
         chosen,
         telephone_event,
@@ -467,7 +467,6 @@ fn validate_local_answer(
             event_payload_type: offered_event.map(|event| event.payload_type),
             event_clock_rate_hz: offered_event.map(|event| event.clock_rate_hz),
             other_formats_answered: answered_format_count > 1,
-            also_audio_payload_types,
         },
         also_decoded,
         security,
@@ -906,6 +905,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         match call.local_offer.replace(LocalOfferState::Answered {
             to_tag: to_tag.to_string(),
             ingress,
+            also_decoded: Vec::new(),
             generation,
         }) {
             Some(LocalOfferState::Pending(pending)) => Ok(pending),
@@ -985,6 +985,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             call.near_offered_telephone_events = peer.telephone_events;
             call.near_telephone_event = telephone_event;
             call.offer_received_from = profile.received_from;
+            if let Some(LocalOfferState::Answered {
+                also_decoded: recorded,
+                ..
+            }) = call.local_offer.as_mut()
+            {
+                *recorded = also_decoded;
+            }
             call.caller_source_posture = SourcePosture::from_profile(&profile);
             (call.near.rtp, unused_rtcp, call.instance)
         };
@@ -1025,7 +1032,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     call_id,
                     ws_uri,
                     chosen,
-                    also_decoded: &also_decoded,
                     offerer_security: &security,
                     near_local_crypto,
                     ice_config,

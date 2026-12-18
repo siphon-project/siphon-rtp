@@ -68,8 +68,6 @@ pub(super) struct LocalTakeover<'a> {
     pub(super) call_id: &'a str,
     pub(super) ws_uri: String,
     pub(super) chosen: CodecSpec,
-    /// Further answered formats the bridge also decodes (see [`WsBridgeSetup::also_decoded`]).
-    pub(super) also_decoded: &'a [(u8, CodecSpec)],
     pub(super) offerer_security: &'a WsTakeoverSecurity,
     pub(super) near_local_crypto: Option<CryptoAttribute>,
     pub(super) ice_config: Option<IceConfig>,
@@ -267,7 +265,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             call_id,
             ws_uri,
             chosen,
-            also_decoded,
             offerer_security,
             near_local_crypto,
             ice_config,
@@ -355,7 +352,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 endpoint_a: near_rtp.id,
                 a_rtp: a_media,
                 codec: Some(&chosen),
-                also_decoded,
                 accepted_source,
                 ice_pending,
                 secure,
@@ -997,8 +993,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     call_id,
                     ws_uri,
                     chosen,
-                    // An `answer_local` answer names one format, so only that one can arrive.
-                    also_decoded: &[],
                     offerer_security: &offerer_security,
                     near_local_crypto,
                     ice_config,

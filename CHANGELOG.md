@@ -23,8 +23,11 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   per answered format that shares the first one's rate, channels and packetization (G.711 PCMU and
   PCMA, for one) and decodes each packet with the decoder of its payload type, the uplink only; each
   decoder keeps its own state across a switch and a lost packet is concealed by the decoder of the
-  packet before it. A payload type the answer never settled is still refused, counted as
-  `payload_type`. The downlink keeps the first answered format.
+  packet before it. A payload type the answer never settled, or one whose decoder cannot share the
+  leg's PCM shape (G.722 beside PCMU: 16 kHz PCM on an 8 kHz RTP clock), is still refused, counted as
+  `payload_type`, and never decoded by another format's decoder; a new source resets the repeat
+  tracking of every decoder, not only the one that decodes next. The downlink keeps the first
+  answered format.
 - **A takeover leg dropped media without saying so.** A secure takeover leg that held no key, an
   authentic packet on a payload type the decoder does not take (RFC 3264 §6.1 lets the peer send any
   answered format) and a full bridge mailbox were counted in `packets_dropped` and logged at `debug`
