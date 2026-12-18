@@ -395,6 +395,53 @@ Latch state machine, per direction:
 - **Effect on A1:** even inside the learning window, a hijack must reproduce the victim's live SSRC,
   which the blind attacker does not know.
 
+- **`asymmetric`: no latch at all (opt-out, per leg).** The `asymmetric` profile flag (rtpengine's
+  name, with its meaning: do not learn the peer's address from received media, send to the SDP
+  address) gives the leg of the party whose profile carries it `LatchPolicy::Off` on the plain relay (userspace and XDP:
+  the kernel flow carries `latch::OFF`), and no learning latch on the SDES bridge, the DTLS bridges
+  (including both-DTLS), the decoding actor (also when a hold, split, release or promotion rebuilds
+  it), the WebSocket takeover, the fax and floor streams (call floor and forwarding-room floor),
+  conference and forwarding seats (a seat taken from an asymmetric call, a reseat and a dial-out
+  included) and a seat's video. A checkpoint restores the same. A WebSocket split bridge owns no leg:
+  it taps the call's actor, which carries the policy. A subscription (SIPREC, MPTY) is send-only, it
+  installs no ingress rule, source gate or latch, so the flag has nothing to change there. Why it is
+  safe: nothing is ever learned, so there is nothing for a spray to take. Media goes only to the
+  signalled address; a re-offer moves that address at once (no stale latch to forget, no `SSRC` to
+  match); the layer 2 gate (the signalled IP, or its subnet under `subnet-source`) and, on a secure
+  leg, SRTP authentication still decide what is accepted. With no peer address known yet the gate is
+  `SourceFilter::Closed`, which admits no source at all (on XDP the kernel source kind `NONE`, which
+  the kernel program drops as an unknown kind; `Exact(0.0.0.0)` would admit a datagram whose source
+  address is the unspecified one). One rule holds on every backend: an `asymmetric` leg never learns
+  and never moves its reply destination off the signalled address. The source gate is IP-only, so
+  datagrams from the signalled IP on any port are relayed, including stragglers from a port a
+  re-offer superseded; they are never latched and never steer the reply. (No backend keeps a
+  "superseded" bar for such a leg, because the bar belongs to the latch it guards.) The flag is for
+  engine-to-engine hops and peers known to send from a port other than the one they signal. A NATed
+  peer behind an `asymmetric` leg gets no media, because the reply goes to its private signalled
+  address and not where its packets came from (symmetric RTP, RFC 4961; RFC 3550 §8 SSRC identity is
+  not consulted).
+
+  The flag is per leg: only the leg of the party whose profile carries it stops learning, the other
+  leg of the same call keeps its normal latch (a cluster hop leg between two engines is flagged, the
+  NATed caller or trunk leg of the same call is not). Which profile flags which leg: `offer`,
+  `offer_local` and `answer_local` the offerer's (near) leg; `answer` the answerer's (far) leg, or
+  the near leg when the answering party is the original offerer answering a re-offer; `reoffer` the
+  leg of the party that sends it; `offer_far` the far leg. The offerer-side verbs of a conference or
+  forwarding seat flag the seat's own leg. A seat takes its own party's bit, never the other party's.
+  Every rebuild (hold, split, release, promotion, DTLS plan, SDES flows, floor, takeover, restore)
+  carries the per-leg pair. The source gate of a flagged leg is drawn from that leg alone: the other
+  party's `symmetric` profile never opens it to any source (exact IP, or the subnet under
+  `subnet-source`, or `SourceFilter::Closed` with no address), on the SDES bridge, the DTLS bridges,
+  the transcoder, the fax relay, the floor and a seat. `offer_far` flags the far leg when it creates it. A leg is sticky: once Off it stays Off, a later profile of that party
+  that omits the flag is treated as carrying it, and `symmetric` on that party's profile is refused.
+  A leg is flagged at its creation: the offerer's on the first `offer` (or local verb), the
+  answerer's on its first `answer`, the far leg on `offer_far`. Turning an already running learning
+  leg Off is refused with `asymmetric-after-setup`, scoped to that leg (the other party may still
+  flag its own first profile). `asymmetric` with `symmetric` on one profile is refused on every verb
+  (`asymmetric-conflicts-with-symmetric`). The check runs only for a controller the call admits, and
+  it never writes the call: a command that is then rejected leaves the policy as it was. An ICE leg
+  is `Off` already (layer 4), so the flag changes nothing there.
+
 ### Layer 4 — ICE supersedes blind latching where offered
 When SDP carries ICE, **connectivity checks replace latching** as the address-learning mechanism.
 

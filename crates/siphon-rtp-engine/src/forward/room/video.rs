@@ -80,6 +80,9 @@ pub struct VideoConfig {
     /// latch, key or destination of its own. `endpoint` is the seat's own, and what the video leaves
     /// and arrives through is the seat's gate, its latched destination and its `SecureLeg`.
     pub bundled: bool,
+    /// Whether the seat's video learns its source (`false` for an `asymmetric` profile): then the
+    /// video goes to `destination` only and no datagram moves it.
+    pub latch: bool,
 }
 
 /// How many recently sent protected video packets a bundled receiver's stream remembers, for NACK
@@ -171,6 +174,8 @@ pub(super) struct VideoStream {
     pub(super) destination: SocketAddr,
     pub(super) accepted_source: SourceFilter,
     latch: SymmetricLatch,
+    /// See [`VideoConfig::latch`].
+    latch_enabled: bool,
     pub(super) refusals: RefusalLog,
     pub(super) payload_type: u8,
     pub(super) sends: bool,
@@ -202,6 +207,7 @@ impl VideoStream {
             destination: config.destination,
             accepted_source: config.accepted_source,
             latch: SymmetricLatch::default(),
+            latch_enabled: config.latch,
             refusals: RefusalLog::default(),
             payload_type: config.payload_type,
             sends: config.direction.peer_sends(),
@@ -424,7 +430,7 @@ impl ForwardRoom {
                 secure_pending: seat.secure_pending,
                 ice_pending: seat.ice_pending,
                 secure: &mut unkeyed,
-                latch: true,
+                latch: video.latch_enabled,
                 reverse_latch: &mut video.latch,
                 refusals: &video.refusals,
                 egress_destination: &mut video.destination,

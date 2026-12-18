@@ -83,8 +83,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             to_tag,
             a_to_b,
             b_to_a,
-            layout.latch,
-        );
+            layout.latch.0 || layout.latch.1,
+        )
+        .with_leg_latch(layout.latch.0, layout.latch.1);
         let mut call = call.with_app_events(self.call_app_queue(call_id));
         // An intercepted relay is tapped before it can take its first packet.
         self.pretap_relay(call_id, &mut call);
@@ -153,6 +154,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             near_secure,
             caller_source_posture,
             local_ingress,
+            latch_off,
         )) = self.owned_call_internal(call_id, |call| {
             (
                 call.owner,
@@ -181,6 +183,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // What an answered `offer_local` call receives on, in the numbering of its offer
                 // (the answer renumbers what the engine sends).
                 call.local_ingress(),
+                call.latch_off,
             )
         })
         else {
@@ -308,14 +311,23 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     a_to_b,
                     b_to_a,
                     vec![caller_facing_endpoint],
-                    true,
+                    // The caller (party A) is the one leg of a single-leg echo.
+                    (!latch_off.near, !latch_off.near),
                     Some(vec![(caller_facing_endpoint, FlowAction::Drop)]),
                 )
             }
         };
 
         let owner_events = self.event_sink(owner);
-        let call = MediaCall::new(call_id.to_string(), from_tag, to_tag, a_to_b, b_to_a, latch);
+        let call = MediaCall::new(
+            call_id.to_string(),
+            from_tag,
+            to_tag,
+            a_to_b,
+            b_to_a,
+            latch.0 || latch.1,
+        )
+        .with_leg_latch(latch.0, latch.1);
         // Single-leg local answer / IVR (`offer_only_restore.is_some()` is the single-leg discriminator
         // — the 2-leg echo arm leaves it `None`): its idle egress is a continuous comfort-noise stream,
         // never the caller's own audio looped back (self-echo). CN packets on the negotiated PT when
@@ -850,7 +862,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             secure_ingress: None,
             secure_egress: None,
         };
-        let call = TextCall::new(call_id, from_tag, to_tag, a_to_b, b_to_a, layout.latch);
+        let call = TextCall::new(
+            call_id,
+            from_tag,
+            to_tag,
+            a_to_b,
+            b_to_a,
+            layout.latch.0 || layout.latch.1,
+        )
+        .with_leg_latch(layout.latch.0, layout.latch.1);
         let owner_events = self.event_sink(owner);
         self.text
             .register(call, self.datapath.clone(), owner_events);
@@ -917,8 +937,9 @@ struct PassthroughRelayLayout {
     /// Egress destination toward B (`near_rule.out_dst`) and toward A (`far_rule.out_dst`).
     b_dst: std::net::SocketAddr,
     a_dst: std::net::SocketAddr,
-    /// Whether either side's rule latches (the passthrough default is SignalledOnly/Symmetric).
-    latch: bool,
+    /// Whether each side's rule latches, near then far (the passthrough default is
+    /// SignalledOnly/Symmetric; an `asymmetric` leg's rule is Off).
+    latch: (bool, bool),
 }
 
 /// Reconstruct a promoted passthrough relay's [`PassthroughRelayLayout`] from its stored `relay_flows`
@@ -946,8 +967,11 @@ fn relay_layout_from_flows(
     let Some(a_dst) = far_rule.out_dst else {
         return Err("passthrough relay has no destination toward A".to_string());
     };
-    // Latch when either side's policy latches (the passthrough default is SignalledOnly/Symmetric).
-    let latch = near_rule.latch != LatchPolicy::Off || far_rule.latch != LatchPolicy::Off;
+    // Each side latches as its own rule says (the passthrough default is SignalledOnly/Symmetric).
+    let latch = (
+        near_rule.latch != LatchPolicy::Off,
+        far_rule.latch != LatchPolicy::Off,
+    );
     Ok(PassthroughRelayLayout {
         near_endpoint,
         near_rule,

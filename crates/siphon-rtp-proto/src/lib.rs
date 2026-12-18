@@ -1923,7 +1923,27 @@ pub struct ProfileFlags {
     pub receiver_formats: Vec<AgreedFormat>,
 }
 
+/// The `flags` entry that opts a leg out of source learning: no latch, replies and relayed media go
+/// to the signalled address only (rtpengine `asymmetric`; RFC 4961 symmetric RTP is what it turns off).
+pub const ASYMMETRIC_FLAG: &str = "asymmetric";
+
+/// The `flags` entry that opens a leg's source gate to any address and latches the first stream
+/// (rtpengine `symmetric`). Contradicts [`ASYMMETRIC_FLAG`].
+pub const SYMMETRIC_FLAG: &str = "symmetric";
+
 impl ProfileFlags {
+    /// Whether `flags` carries [`ASYMMETRIC_FLAG`]: the leg never learns its peer's source.
+    #[must_use]
+    pub fn asymmetric(&self) -> bool {
+        self.flags.iter().any(|flag| flag == ASYMMETRIC_FLAG)
+    }
+
+    /// Whether `flags` carries [`SYMMETRIC_FLAG`].
+    #[must_use]
+    pub fn symmetric(&self) -> bool {
+        self.flags.iter().any(|flag| flag == SYMMETRIC_FLAG)
+    }
+
     /// The transmission control formats in force: [`ProfileFlags::transmission_control_formats`],
     /// or `[MCPTT]` when it is empty.
     #[must_use]
@@ -3271,6 +3291,25 @@ mod tests {
             }
             other => panic!("expected detach_ws_tee, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_asymmetric_flag_defaults_off_and_round_trips_as_a_flags_entry() {
+        assert!(!ProfileFlags::default().asymmetric());
+        assert!(!ProfileFlags::default().symmetric());
+        let profile: ProfileFlags =
+            serde_json::from_str(r#"{"flags":["trust-address","asymmetric"]}"#).expect("parse");
+        assert!(profile.asymmetric());
+        assert!(!profile.symmetric());
+        let back = serde_json::to_string(&profile).expect("serialize");
+        assert_eq!(back, r#"{"flags":["trust-address","asymmetric"]}"#);
+        let both: ProfileFlags =
+            serde_json::from_str(r#"{"flags":["symmetric","asymmetric"]}"#).expect("parse");
+        assert!(both.asymmetric() && both.symmetric());
+        // A flag name that merely contains the word is not the flag.
+        let other: ProfileFlags =
+            serde_json::from_str(r#"{"flags":["asymmetric-video"]}"#).expect("parse");
+        assert!(!other.asymmetric());
     }
 
     #[test]

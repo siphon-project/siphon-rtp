@@ -916,6 +916,7 @@ fn apply_ice_posture(kernel: &mut FlowAction, is_ice: bool, adopted: Option<Sock
 fn apply_source_filter(kernel: &mut FlowAction, filter: SourceFilter) {
     match filter {
         SourceFilter::Any => kernel.source_kind = source::ANY,
+        SourceFilter::Closed => kernel.source_kind = source::NONE,
         SourceFilter::Exact(IpAddr::V4(ip)) => {
             kernel.source_kind = source::EXACT;
             kernel.source_ipv4 = u32::from_be_bytes(ip.octets());
@@ -1630,6 +1631,46 @@ mod tests {
         assert_eq!(kernel.latch_policy, latch::SIGNALLED);
         assert_eq!(kernel.out_ipv4, u32::from_be_bytes([203, 0, 113, 5]));
         assert_eq!(kernel.out_port, 6000u16.to_be());
+    }
+
+    /// The rule an `asymmetric` leg installs (exact signalled-source gate, `LatchPolicy::Off`): the
+    /// kernel gets `latch::OFF`, so its classifier never reads or writes a learned source for the flow
+    /// (docs/security-and-nat.md §4 layer 3, "asymmetric"), and the destination stays the signalled one.
+    #[test]
+    fn an_asymmetric_legs_rule_reaches_the_kernel_with_the_latch_off() {
+        let expected = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        let dst: SocketAddr = "203.0.113.5:6000".parse().expect("addr");
+        // The builder the engine's `asymmetric` flag installs its rule with, not an Off set by hand.
+        let rule = ForwardRule::asymmetric(EndpointId(1), Some(dst), SourceFilter::Exact(expected));
+        let kernel = to_kernel_action(
+            DpFlowAction::Forward(rule),
+            &empty_endpoints(),
+            Ipv4Addr::new(198, 51, 100, 1),
+            0,
+        );
+        assert_eq!(kernel.kind, action::FORWARD);
+        assert_eq!(kernel.latch_policy, latch::OFF);
+        assert_eq!(kernel.source_kind, source::EXACT);
+        assert_eq!(kernel.source_ipv4, u32::from_be_bytes([198, 51, 100, 7]));
+        assert_eq!(kernel.out_ipv4, u32::from_be_bytes([203, 0, 113, 5]));
+        assert_eq!(kernel.out_port, 6000u16.to_be());
+        assert_eq!(kernel.latch_valid, 0, "nothing is ever learned");
+    }
+
+    #[test]
+    fn a_closed_source_filter_reaches_the_kernel_as_the_none_kind() {
+        // No peer address known: the kernel admits no source (an unspecified-address datagram
+        // included), unlike `Exact(0.0.0.0)`, which it compares literally.
+        let rule = ForwardRule::asymmetric(EndpointId(1), None, SourceFilter::Closed);
+        let kernel = to_kernel_action(
+            DpFlowAction::Forward(rule),
+            &empty_endpoints(),
+            Ipv4Addr::new(198, 51, 100, 1),
+            0,
+        );
+        assert_eq!(kernel.source_kind, source::NONE);
+        assert_ne!(kernel.source_kind, source::ANY);
+        assert_eq!(kernel.latch_policy, latch::OFF);
     }
 
     #[test]

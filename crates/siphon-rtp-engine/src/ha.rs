@@ -113,6 +113,14 @@ pub struct CallSnapshot {
     /// snapshot written before this field restores as unpinned — the behaviour it was written with.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fax_passthrough: bool,
+    /// Whether the near (offerer) leg never learns a source (`asymmetric` on its party's profile,
+    /// sticky for the call). Carried so a restored call keeps that leg's latch off for the rest of its
+    /// life, re-offers included. Defaulted, so a snapshot without it restores as learning.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asymmetric_near: bool,
+    /// The far (answerer) leg's twin of [`Self::asymmetric_near`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asymmetric_far: bool,
     /// Whether a split bridge holds the call: its parties are isolated from each other and must
     /// still be after a restore. The restored call registers its actor isolated and silent, with no
     /// socket, and the restoring engine reports `ws_split_ended` (`restored`).
@@ -612,6 +620,8 @@ pub enum SourceFilterSnapshot {
     Subnet(IpAddr, u8),
     /// Accept any source (opt-in symmetric-NAT posture).
     Any,
+    /// Accept no source (an `asymmetric` leg whose peer address is not known yet).
+    Closed,
 }
 
 /// Mirror of `siphon_rtp_datapath::LatchPolicy`.
@@ -950,6 +960,8 @@ mod tests {
             to_tag: Some("bob-tag".into()),
             pipeline: PipelineSnapshot::Passthrough,
             fax_passthrough: false,
+            asymmetric_near: false,
+            asymmetric_far: false,
             split_isolated: false,
             near_sip_call_id: Some("a84b4c76e66710@pc33.example.com".into()),
             far_sip_call_id: None,

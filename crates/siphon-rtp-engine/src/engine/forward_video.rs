@@ -335,13 +335,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             ));
         }
         let destination = peer_media_address(choice.remote, join.profile.received_from);
-        let config = video_config(
+        let mut config = video_config(
             endpoint,
             &choice,
             destination,
             video_source_filter(join.profile, destination),
             join.cname.to_string(),
         );
+        config.latch = !join.profile.asymmetric();
         Ok(VideoSeat::Open(Box::new(OpenVideo {
             endpoint: Some(endpoint),
             choice,
@@ -557,13 +558,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let destination = peer_media_address(choice.remote, received_from);
         // The offer carried no CNAME for the seat's streams: the room gives them one of its own.
         let cname = sdp::OwnSsrc::with_random_cname(0).cname;
-        Ok(video_config(
-            endpoint,
-            &choice,
-            destination,
-            gate(destination),
-            cname,
-        ))
+        let mut config = video_config(endpoint, &choice, destination, gate(destination), cname);
+        config.latch = !profile.asymmetric();
+        Ok(config)
     }
 }
 
@@ -613,5 +610,6 @@ fn video_config(
         feedback: choice.feedback,
         cname,
         bundled: false,
+        latch: true,
     }
 }

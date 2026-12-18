@@ -1103,6 +1103,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 near_sip_call_id: profile.sip_call_id.clone(),
                 far_sip_call_id: None,
                 caller_source_posture: super::negotiate::SourcePosture::from_profile(profile),
+                latch_off: super::LegLatchOff {
+                    near: profile.asymmetric(),
+                    far: false,
+                },
                 near_secure_key: None,
                 relay_flows: Vec::new(),
                 promotion_reasons: HashSet::new(),
@@ -1188,7 +1192,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 endpoint_a,
                 a_rtp: a_media,
                 codec,
-                accepted_source: bridge_source_filter(profile, a_media),
+                accepted_source: bridge_source_filter(profile, a_media, profile.asymmetric()),
                 // A two-leg takeover is refused on a secure or ICE offerer (see the guard at the
                 // top of `offer`), so this arm is always a plaintext, non-ICE leg.
                 ice_pending: false,

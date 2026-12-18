@@ -496,7 +496,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             endpoint: endpoint.id,
             egress_destination: negotiated.remote_rtp,
             accepted_source: negotiated.accepted_source,
-            latch: true,
+            // An `asymmetric` seat never learns its member's source.
+            latch: !pending.profile.asymmetric(),
             audio_payload_type: negotiated.admission.spec.payload_type,
             telephone_event: negotiated.telephone_event,
             secure: None,
@@ -536,6 +537,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     negotiated.remote_rtp,
                     negotiated.accepted_source,
                     ice_pending,
+                    pending.profile.asymmetric(),
                     offered,
                     answered,
                     floor_label,
@@ -658,6 +660,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     destination,
                     accepted_source: gate(destination),
                     ice_gated: false,
+                    learns: !pending.profile.asymmetric(),
                     keys: floor_keys,
                 }
             });

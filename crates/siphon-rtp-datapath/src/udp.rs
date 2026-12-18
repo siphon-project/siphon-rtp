@@ -3987,6 +3987,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_closed_source_filter_relays_nothing_and_exact_unspecified_admits_that_source() {
+        // An asymmetric leg whose peer address is not known yet admits no source: no datagram is
+        // relayed, whoever sends it. (`Exact(0.0.0.0)` is not that: it admits a datagram whose
+        // source address is the unspecified one, which a loopback socket cannot send.)
+        assert!(!SourceFilter::Closed.accepts(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+        assert!(!SourceFilter::Closed.accepts(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(SourceFilter::Exact(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+            .accepts(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("near");
+        let far = datapath.alloc_endpoint().await.expect("far");
+        let (phone_a, _) = phone_at(Ipv4Addr::new(127, 0, 0, 4)).await;
+        let (phone_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 9)).await;
+        datapath
+            .install_flow(
+                near.id,
+                FlowAction::Forward(ForwardRule::asymmetric(
+                    far.id,
+                    Some(addr_b),
+                    SourceFilter::Closed,
+                )),
+            )
+            .expect("flow");
+        for sequence in 1..4 {
+            phone_a
+                .send_to(&rtp(0x0A0A_0A0A, sequence), near.local_addr)
+                .await
+                .expect("send");
+        }
+        let mut scratch = [0u8; 2048];
+        assert!(
+            timeout(Duration::from_millis(200), phone_b.recv_from(&mut scratch))
+                .await
+                .is_err(),
+            "a closed gate relays nothing"
+        );
+    }
+
+    #[tokio::test]
     async fn alloc_endpoint_on_port_at_rebinds_a_specific_source_ip_and_port() {
         // Interface-aware HA restore: a standby re-binds the exact (source IP, port) the snapshot
         // recorded, so a call pinned to a named interface resumes on the same source IP.

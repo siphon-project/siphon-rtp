@@ -292,6 +292,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             bridge_source_filter(
                 profile,
                 ws_takeover_media_address(info.remote_rtp, profile.received_from),
+                profile.asymmetric(),
             )
         }
     }
@@ -310,6 +311,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             peer: leg.info.remote_rtp,
             accepted_source: Self::data_only_source(leg.info, leg.profile, ice_running),
             gate_on_ice: ice_running,
+            latch_off: leg.profile.asymmetric(),
             peer_fingerprint: leg.peer_fingerprint,
             peer_setup: leg.peer_setup,
         })?;

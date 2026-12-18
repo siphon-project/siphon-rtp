@@ -56,6 +56,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let far_image_remote = self.install_answer_image(
             text.call_id,
             text.profile,
+            text.latch_off,
             text.info,
             &text.near,
             &text.far,

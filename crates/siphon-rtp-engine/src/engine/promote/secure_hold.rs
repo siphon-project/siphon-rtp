@@ -111,7 +111,7 @@ impl PipelineKind {
 }
 
 /// Everything a hold reads off the call record, taken in one pass so the rest runs without the map.
-pub(super) struct HoldInputs {
+pub(in crate::engine) struct HoldInputs {
     pub(super) owner: ClientId,
     pub(super) from_tag: String,
     pub(super) to_tag: String,
@@ -122,15 +122,17 @@ pub(super) struct HoldInputs {
     far_codec: CodecSpec,
     near_telephone_event: Option<u8>,
     far_telephone_event: Option<u8>,
+    /// The legs that are `asymmetric`: whatever rebuilds the actor installs no learning latch there.
+    latch_off: super::super::LegLatchOff,
 }
 
 /// The two parties' media addresses and gates a hold builds the actor's directions from.
-pub(super) struct HeldDirections {
-    pub(super) near_gate: SourceFilter,
-    pub(super) far_gate: SourceFilter,
+pub(in crate::engine) struct HeldDirections {
+    pub(in crate::engine) near_gate: SourceFilter,
+    pub(in crate::engine) far_gate: SourceFilter,
     /// Where each party is now.
-    pub(super) near_dst: SocketAddr,
-    pub(super) far_dst: SocketAddr,
+    pub(in crate::engine) near_dst: SocketAddr,
+    pub(in crate::engine) far_dst: SocketAddr,
 }
 
 /// An SDES bridge's companion RTCP, as `(gate, destination)` of A's relay then B's: A's is gated to
@@ -174,7 +176,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .unwrap_or(false)
     }
 
-    pub(super) fn hold_inputs(&self, call_id: &str) -> Result<HoldInputs, String> {
+    pub(in crate::engine) fn hold_inputs(&self, call_id: &str) -> Result<HoldInputs, String> {
         self.owned_call_internal(call_id, |call| {
             Some(HoldInputs {
                 owner: call.owner,
@@ -187,6 +189,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 far_codec: call.far_codec.clone()?,
                 near_telephone_event: call.near_telephone_event.map(|event| event.payload_type),
                 far_telephone_event: call.far_telephone_event,
+                latch_off: call.latch_off,
             })
         })
         .ok_or_else(|| "call no longer exists".to_string())?
@@ -194,7 +197,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     /// The actor's two directions, each built for the codec its party sends and the other receives.
-    pub(super) fn held_media_call(
+    pub(in crate::engine) fn held_media_call(
         &self,
         call_id: &str,
         inputs: &HoldInputs,
@@ -228,6 +231,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             a_to_b,
             b_to_a,
             latch,
+        )
+        // An `asymmetric` leg never learns, whichever way its actor is rebuilt; the other keeps `latch`.
+        .with_leg_latch(
+            latch && !inputs.latch_off.near,
+            latch && !inputs.latch_off.far,
         ))
     }
 

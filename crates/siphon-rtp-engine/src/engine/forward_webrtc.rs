@@ -295,6 +295,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         seat_remote: SocketAddr,
         accepted_source: SourceFilter,
         ice_pending: bool,
+        latch_off: bool,
         offered: OfferedWebrtc,
         answered: AnsweredWebrtc,
         floor_label: String,
@@ -340,6 +341,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             seat_remote,
             accepted_source,
             ice_pending,
+            latch_off,
             offered.certificate,
             answered.peer_fingerprint,
         );

@@ -814,21 +814,36 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         profile: &ProfileFlags,
         reversed: bool,
     ) -> Result<(), String> {
-        let Some((near, far, near_direction, far_direction, offer_hint, stored_far_hint, keys)) =
-            self.calls.get(call_id).and_then(|call| {
-                Some((
-                    call.near.video?,
-                    call.far.as_ref()?.video?,
-                    call.video.near_direction,
-                    call.video.far_direction,
-                    call.offer_received_from,
-                    call.far_received_from,
-                    call.video.keys,
-                ))
-            })
+        let Some((
+            near,
+            far,
+            near_direction,
+            far_direction,
+            offer_hint,
+            stored_far_hint,
+            keys,
+            recorded_latch_off,
+        )) = self.calls.get(call_id).and_then(|call| {
+            Some((
+                call.near.video?,
+                call.far.as_ref()?.video?,
+                call.video.near_direction,
+                call.video.far_direction,
+                call.offer_received_from,
+                call.far_received_from,
+                call.video.keys,
+                call.latch_off,
+            ))
+        })
         else {
             return Ok(());
         };
+        // Each leg takes its own party's posture: the answering party's profile sets its leg, the
+        // other leg is as the call recorded it.
+        let latch_off = recorded_latch_off.with(
+            if reversed { Party::Near } else { Party::Far },
+            profile.asymmetric(),
+        );
         let (Some(near_rtp), Some(far_rtp)) = (near.remote_rtp, far.remote_rtp) else {
             return Ok(());
         };
@@ -867,6 +882,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return self.install_dtls_video(
                 call_id,
                 profile,
+                latch_off.of(secure_party),
+                latch_off.of(match secure_party {
+                    Party::Near => Party::Far,
+                    Party::Far => Party::Near,
+                }),
                 super::call_video_dtls::DtlsVideoLegs {
                     secure_party,
                     secure: secure.rtp.id,
@@ -883,8 +903,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // A negotiation that replaces the flows cancels the injector of the previous one; a plain
         // relay re-arms it below while the caller still lacks the sets.
         self.disarm_video_injector(call_id);
-        let near_rule = ingress_rule(far.rtp.id, Some(far_gate), near_gate, profile, false);
-        let far_rule = ingress_rule(near.rtp.id, near_gate, Some(far_gate), profile, false);
+        let near_rule = ingress_rule(
+            far.rtp.id,
+            Some(far_gate),
+            near_gate,
+            profile,
+            latch_off.near,
+            false,
+        );
+        let far_rule = ingress_rule(
+            near.rtp.id,
+            near_gate,
+            Some(far_gate),
+            profile,
+            latch_off.far,
+            false,
+        );
         let muxed = near.rtcp.is_none() || far.rtcp.is_none();
         // Every video endpoint with the rule it would forward by, and whether its direction is open.
         let mut planned: Vec<(VideoFlowRule, bool)> = vec![
@@ -910,10 +944,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             let far_rtcp_gate = far
                 .remote_rtcp
                 .map(|addr| peer_media_address(addr, far_hint));
-            let near_rtcp_rule =
-                ingress_rule(far_rtcp.id, far_rtcp_gate, near_rtcp_gate, profile, false);
-            let far_rtcp_rule =
-                ingress_rule(near_rtcp.id, near_rtcp_gate, far_rtcp_gate, profile, false);
+            let near_rtcp_rule = ingress_rule(
+                far_rtcp.id,
+                far_rtcp_gate,
+                near_rtcp_gate,
+                profile,
+                latch_off.near,
+                false,
+            );
+            let far_rtcp_rule = ingress_rule(
+                near_rtcp.id,
+                near_rtcp_gate,
+                far_rtcp_gate,
+                profile,
+                latch_off.far,
+                false,
+            );
             planned.push((
                 VideoFlowRule {
                     endpoint: near_rtcp.id,

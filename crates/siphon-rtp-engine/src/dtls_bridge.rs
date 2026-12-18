@@ -341,6 +341,10 @@ pub struct DtlsCallPlan {
     /// reached, so the handshake would burn its retransmissions and fail a call ICE could have
     /// completed. `false` keeps the non-ICE behaviour: start immediately at `secure_dst`.
     pub gate_on_ice: bool,
+    /// The leg never learns its peer's source (`asymmetric`): no ingress latch is installed, so the
+    /// reply goes to `secure_dst` and a stray from any port cannot move it. The source gate and the
+    /// SRTP authentication still apply (docs/security-and-nat.md §4 layer 3, "asymmetric").
+    pub latch_off: bool,
     /// The secure endpoint's ICE-validated source as the datapath publishes it
     /// ([`siphon_rtp_datapath::Datapath::watch_ice_validated`]), which the bridge follows for the life
     /// of the association: the first source releases a held handshake, and a later one re-points the
@@ -1434,6 +1438,7 @@ mod tests {
             role: DtlsRole::Server,
             peer_fingerprint: DtlsCertificate::generate().expect("cert").fingerprint(),
             gate_on_ice: true,
+            latch_off: false,
             ice_validated: None,
             plain_rtcp: None,
         });
@@ -1499,6 +1504,7 @@ mod tests {
             role: DtlsRole::Server,
             peer_fingerprint: DtlsCertificate::generate().expect("cert").fingerprint(),
             gate_on_ice: true,
+            latch_off: false,
             ice_validated: Some(publisher.subscribe()),
             plain_rtcp: None,
         });
@@ -1570,6 +1576,7 @@ mod tests {
             role: DtlsRole::Server,
             peer_fingerprint: DtlsCertificate::generate().expect("cert").fingerprint(),
             gate_on_ice: true,
+            latch_off: false,
             ice_validated: Some(validated),
             plain_rtcp: None,
         });
@@ -1656,6 +1663,7 @@ mod tests {
             role: DtlsRole::Server,
             peer_fingerprint: DtlsCertificate::generate().expect("cert").fingerprint(),
             gate_on_ice: false,
+            latch_off: false,
             ice_validated: None,
             plain_rtcp: None,
         });
@@ -1702,6 +1710,7 @@ mod tests {
                     role: DtlsRole::Server,
                     peer_fingerprint: DtlsCertificate::generate().expect("cert").fingerprint(),
                     gate_on_ice: false,
+                    latch_off: false,
                     ice_validated: None,
                     plain_rtcp: None,
                 });
@@ -1866,6 +1875,7 @@ mod tests {
             role: DtlsRole::Server,
             peer_fingerprint: peer_cert.fingerprint(),
             gate_on_ice: false,
+            latch_off: false,
             ice_validated: None,
             plain_rtcp: None,
         });
@@ -2124,6 +2134,7 @@ mod tests {
             role: DtlsRole::Server,
             peer_fingerprint: peer_cert.fingerprint(),
             gate_on_ice: false,
+            latch_off: false,
             ice_validated: None,
             plain_rtcp: None,
         });
@@ -2277,6 +2288,7 @@ mod tests {
             role: DtlsRole::Server,
             peer_fingerprint: peer_cert.fingerprint(),
             gate_on_ice: false,
+            latch_off: false,
             ice_validated: None,
             plain_rtcp: None,
         };
@@ -2370,6 +2382,7 @@ mod tests {
             peer_fingerprint: DtlsCertificate::generate().expect("cert").fingerprint(),
             // The non-ICE path: the destination is known at registration.
             gate_on_ice: false,
+            latch_off: false,
             ice_validated: None,
             plain_rtcp: None,
         });
@@ -2427,6 +2440,7 @@ mod tests {
                 role: DtlsRole::Server,
                 peer_fingerprint: DtlsCertificate::generate().expect("cert").fingerprint(),
                 gate_on_ice: false,
+                latch_off: false,
                 ice_validated: None,
                 plain_rtcp: None,
             },
@@ -2479,6 +2493,7 @@ mod tests {
                     caller_fingerprint.bytes.clone(),
                 ),
                 gate_on_ice: false,
+                latch_off: false,
                 ice_validated: None,
                 plain_rtcp: None,
             }
@@ -2561,6 +2576,7 @@ mod tests {
             role: DtlsRole::Server,
             peer_fingerprint: peer_cert.fingerprint(),
             gate_on_ice: false,
+            latch_off: false,
             ice_validated: None,
             plain_rtcp: Some(PlainRtcp {
                 endpoint: plain_rtcp.id,
@@ -2692,6 +2708,7 @@ mod tests {
             role: DtlsRole::Server,
             peer_fingerprint: Fingerprint::new(peer.hash_function.clone(), peer.bytes.clone()),
             gate_on_ice: false,
+            latch_off: false,
             ice_validated: None,
             plain_rtcp: rtcp,
         };
@@ -2777,6 +2794,7 @@ mod tests {
                 role: DtlsRole::Server,
                 peer_fingerprint: peer_cert.fingerprint(),
                 gate_on_ice: ice.is_some(),
+                latch_off: false,
                 ice_validated: ice,
                 plain_rtcp: None,
             }
@@ -2891,6 +2909,7 @@ mod tests {
             role: DtlsRole::Server,
             peer_fingerprint: peer_cert.fingerprint(),
             gate_on_ice: false,
+            latch_off: false,
             ice_validated: None,
             plain_rtcp: None,
         });

@@ -64,6 +64,8 @@ pub(super) struct SeatTransport {
     pub(super) accepted_source: SourceFilter,
     /// A full ICE agent runs and has not selected a pair: hold the seat shut.
     pub(super) ice_pending: bool,
+    /// The seat's profile is `asymmetric`: its DTLS bridge learns no source.
+    pub(super) latch_off: bool,
     ice_credentials: Option<IceCredentials>,
     ice_candidates: Vec<siphon_rtp_ice::Candidate>,
     ice_mismatch: bool,
@@ -90,6 +92,7 @@ impl SeatTransport {
         seat_remote: SocketAddr,
         accepted_source: SourceFilter,
         ice_pending: bool,
+        latch_off: bool,
         certificate: DtlsCertificate,
         peer_fingerprint: sdp::Fingerprint,
     ) -> Self {
@@ -101,6 +104,7 @@ impl SeatTransport {
             seat_remote,
             accepted_source,
             ice_pending,
+            latch_off,
             ice_credentials: None,
             ice_candidates: Vec::new(),
             ice_mismatch: false,
@@ -383,6 +387,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             seat_remote,
             accepted_source,
             ice_pending,
+            latch_off: profile.asymmetric(),
             ice_credentials,
             ice_candidates,
             ice_mismatch,
@@ -441,6 +446,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // `ice_validated`, so the handshake waits for either and its records follow it; a
                 // seat without ICE starts at once, since nothing would release it.
                 gate_on_ice: transport.ice_pending || ice_validated.is_some(),
+                latch_off: transport.latch_off,
                 ice_validated,
                 plain_rtcp: None,
             },

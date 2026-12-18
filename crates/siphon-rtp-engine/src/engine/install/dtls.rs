@@ -35,7 +35,11 @@ impl AnswerWiring<'_> {
                 local: None,
             },
             plain_endpoint: self.near.rtp.id,
-            plain_source: bridge_source_filter(self.profile, self.near_gate_rtp.unwrap_or(a_rtp)),
+            plain_source: bridge_source_filter(
+                self.profile,
+                self.near_gate_rtp.unwrap_or(a_rtp),
+                self.latch_off.near,
+            ),
             plain_dst: self.near_media_dst.unwrap_or(a_rtp),
             secure_endpoint: self.far.rtp.id,
             secure_source: ice_bridge_source(
@@ -56,6 +60,7 @@ impl AnswerWiring<'_> {
             // nothing would ever release the wait.
             gate_on_ice: ice_validated.is_some() || self.agent_endpoints.contains(&self.far.rtp.id),
             ice_validated,
+            latch_off: self.latch_off.far,
             // A's separate RTCP port when A does not multiplex, gated to A's effective RTCP source
             // like the RTP side. B, the DTLS peer, multiplexes (see `PlainRtcp`).
             plain_rtcp: self.near_plain_rtcp(),
@@ -71,7 +76,11 @@ impl AnswerWiring<'_> {
             .zip(self.near.remote_rtcp)
             .map(|(endpoint, a_rtcp)| crate::dtls_bridge::PlainRtcp {
                 endpoint: endpoint.id,
-                source: bridge_source_filter(self.profile, self.near_gate_rtcp.unwrap_or(a_rtcp)),
+                source: bridge_source_filter(
+                    self.profile,
+                    self.near_gate_rtcp.unwrap_or(a_rtcp),
+                    self.latch_off.near,
+                ),
                 dst: self.near_rtcp_dst.unwrap_or(a_rtcp),
             })
     }
@@ -80,7 +89,7 @@ impl AnswerWiring<'_> {
     pub(super) fn far_plain_rtcp(&self) -> Option<crate::dtls_bridge::PlainRtcp> {
         self.far.rtcp.map(|endpoint| crate::dtls_bridge::PlainRtcp {
             endpoint: endpoint.id,
-            source: bridge_source_filter(self.profile, self.far_gate_rtcp),
+            source: bridge_source_filter(self.profile, self.far_gate_rtcp, self.latch_off.far),
             dst: self.far_rtcp_dst,
         })
     }
@@ -105,7 +114,7 @@ impl AnswerWiring<'_> {
                 .map(|(_, _, tls_ids)| tls_ids.clone())
                 .unwrap_or_default(),
             plain_endpoint: self.far.rtp.id,
-            plain_source: bridge_source_filter(self.profile, self.far_gate_rtp),
+            plain_source: bridge_source_filter(self.profile, self.far_gate_rtp, self.latch_off.far),
             plain_dst: self.far_media_dst,
             secure_endpoint: self.near.rtp.id,
             secure_source: ice_bridge_source(
@@ -125,6 +134,7 @@ impl AnswerWiring<'_> {
             gate_on_ice: ice_validated.is_some()
                 || self.agent_endpoints.contains(&self.near.rtp.id),
             ice_validated,
+            latch_off: self.latch_off.near,
             plain_rtcp: self.far_plain_rtcp(),
         }
     }

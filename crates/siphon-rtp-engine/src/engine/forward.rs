@@ -250,7 +250,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             endpoint: endpoint.id,
             egress_destination: transport.seat_remote,
             accepted_source: transport.accepted_source,
-            latch: true,
+            // An `asymmetric` seat never learns its member's source.
+            latch: !transport.latch_off,
             audio_payload_type: spec.payload_type,
             telephone_event,
             secure: transport.secure.take(),
@@ -478,6 +479,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 destination,
                 accepted_source,
                 ice_gated: transport.ice_pending,
+                learns: !profile.asymmetric(),
                 keys,
             },
         )))

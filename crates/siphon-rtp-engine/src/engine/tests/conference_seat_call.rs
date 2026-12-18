@@ -52,6 +52,35 @@ async fn plain_call_with(
     near_sdp: impl FnOnce(SocketAddr) -> String,
     far_sdp: impl FnOnce(SocketAddr) -> String,
 ) -> PlainCall {
+    plain_call_profiled(engine, call_id, ProfileFlags::default(), near_sdp, far_sdp).await
+}
+
+/// [`plain_call_with`] with the profile both commands carry.
+async fn plain_call_profiled(
+    engine: &Engine<UdpLoopbackDatapath>,
+    call_id: &str,
+    profile: ProfileFlags,
+    near_sdp: impl FnOnce(SocketAddr) -> String,
+    far_sdp: impl FnOnce(SocketAddr) -> String,
+) -> PlainCall {
+    plain_call_profiles(
+        engine,
+        call_id,
+        (profile.clone(), profile),
+        near_sdp,
+        far_sdp,
+    )
+    .await
+}
+
+/// [`plain_call_with`] with the offerer's profile and the answerer's own, which set their legs apart.
+async fn plain_call_profiles(
+    engine: &Engine<UdpLoopbackDatapath>,
+    call_id: &str,
+    (offer_profile, profile): (ProfileFlags, ProfileFlags),
+    near_sdp: impl FnOnce(SocketAddr) -> String,
+    far_sdp: impl FnOnce(SocketAddr) -> String,
+) -> PlainCall {
     let (near_phone, near_addr) = phone().await;
     let (far_phone, far_addr) = phone().await;
     let offer = engine
@@ -61,7 +90,7 @@ async fn plain_call_with(
                 call_id: call_id.into(),
                 from_tag: format!("{call_id}-near"),
                 sdp: near_sdp(near_addr),
-                profile: ProfileFlags::default(),
+                profile: offer_profile,
                 association: None,
             },
         )
@@ -77,7 +106,7 @@ async fn plain_call_with(
                 from_tag: format!("{call_id}-near"),
                 to_tag: format!("{call_id}-far"),
                 sdp: far_sdp(far_addr),
-                profile: ProfileFlags::default(),
+                profile,
                 association: None,
             },
         )
@@ -1876,4 +1905,95 @@ async fn a_room_that_cannot_take_the_taps_leaves_the_call_unchanged() {
         .seat_x3_in_room("x3-unwatched", "room-none", "tag", true)
         .await
         .is_ok());
+}
+
+/// Seat the far leg of a call whose far party then sends from a port it did not signal, and say who
+/// hears the room: the signalled port, or the port the media came from.
+async fn seated_leg_hears_the_room_on(profiles: (ProfileFlags, ProfileFlags)) -> (bool, bool) {
+    let engine = engine_with_dispatcher();
+    let call = plain_call_profiles(
+        &engine,
+        "seat-latch",
+        profiles,
+        |addr| sdp_for(addr, true),
+        |addr| sdp_for(addr, true),
+    )
+    .await;
+    let seated = seat(&engine, "seat-latch", "seat-latch-far", "room-latch").await;
+    assert!(matches!(seated, CmdResult::Ok { .. }), "{seated:?}");
+    let (z_phone, engine_z) = join_third_party(&engine, "room-latch", "joiner").await;
+    let (other_port, _) = phone().await;
+    let (mut signalled_heard, mut other_heard) = (false, false);
+    for frame in 0..40u16 {
+        other_port
+            .send_to(&g711_rtp(0, frame, 0x0A0A_0A0A, QUIET), call.engine_far)
+            .await
+            .expect("far send");
+        z_phone
+            .send_to(&g711_rtp(0, frame, 0x0B0B_0B0B, LOUD), engine_z)
+            .await
+            .expect("z send");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        for (socket, heard) in [
+            (&call.far_phone, &mut signalled_heard),
+            (&other_port, &mut other_heard),
+        ] {
+            let mut buffer = [0u8; 2048];
+            while let Ok(Ok((len, source))) =
+                timeout(Duration::from_millis(1), socket.recv_from(&mut buffer)).await
+            {
+                if source == call.engine_far
+                    && !is_rtcp(&buffer[..len])
+                    && ulaw_energy(&buffer[..len]) > 1_000_000
+                {
+                    *heard = true;
+                }
+            }
+        }
+    }
+    (signalled_heard, other_heard)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seated_leg_of_a_default_call_follows_the_port_its_media_came_from() {
+    let (signalled, other) =
+        seated_leg_hears_the_room_on((ProfileFlags::default(), ProfileFlags::default())).await;
+    assert!(other && !signalled, "learning seat: ({signalled}, {other})");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seated_leg_of_an_asymmetric_call_hears_the_room_on_the_signalled_port_only() {
+    let profile = ProfileFlags {
+        flags: vec!["asymmetric".into()],
+        ..Default::default()
+    };
+    let (signalled, other) = seated_leg_hears_the_room_on((profile.clone(), profile)).await;
+    assert!(
+        signalled && !other,
+        "asymmetric seat: ({signalled}, {other})"
+    );
+}
+
+/// The seated party's own leg decides: the far leg is seated, so the answerer's flag counts and the
+/// offerer's does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seat_takes_its_own_partys_flag_not_the_other_partys() {
+    let asymmetric = ProfileFlags {
+        flags: vec!["asymmetric".into()],
+        ..Default::default()
+    };
+    // Only the offerer is asymmetric: the seated far leg still learns.
+    let (signalled, other) =
+        seated_leg_hears_the_room_on((asymmetric.clone(), ProfileFlags::default())).await;
+    assert!(
+        other && !signalled,
+        "far leg learns: ({signalled}, {other})"
+    );
+    // Only the answerer is asymmetric: the seated far leg does not.
+    let (signalled, other) =
+        seated_leg_hears_the_room_on((ProfileFlags::default(), asymmetric)).await;
+    assert!(
+        signalled && !other,
+        "far leg is off: ({signalled}, {other})"
+    );
 }

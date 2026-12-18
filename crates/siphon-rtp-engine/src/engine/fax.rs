@@ -31,6 +31,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         call_id: &str,
         profile: &ProfileFlags,
+        latch_off: super::LegLatchOff,
         info: &sdp::MediaInfo,
         near: &Leg,
         far: &Leg,
@@ -58,24 +59,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .unwrap_or(answered.remote);
         let near_gate = apply_received_from(Some(near_signalled), offer_received_from)
             .unwrap_or(near_signalled);
-        self.udptl.register(
-            UdptlCall::new(
-                call_id.to_string(),
-                UdptlDirectionConfig {
-                    ingress_endpoint: near_image.id,
-                    accepted_source: bridge_source_filter(profile, near_gate),
-                    egress_endpoint: far_image.id,
-                    egress_dst: Some(far_gate),
-                },
-                UdptlDirectionConfig {
-                    ingress_endpoint: far_image.id,
-                    accepted_source: bridge_source_filter(profile, far_gate),
-                    egress_endpoint: near_image.id,
-                    egress_dst: Some(near_gate),
-                },
-            ),
-            self.datapath.clone(),
+        let relay = UdptlCall::new(
+            call_id.to_string(),
+            UdptlDirectionConfig {
+                ingress_endpoint: near_image.id,
+                accepted_source: bridge_source_filter(profile, near_gate, latch_off.near),
+                egress_endpoint: far_image.id,
+                egress_dst: Some(far_gate),
+            },
+            UdptlDirectionConfig {
+                ingress_endpoint: far_image.id,
+                accepted_source: bridge_source_filter(profile, far_gate, latch_off.far),
+                egress_endpoint: near_image.id,
+                egress_dst: Some(near_gate),
+            },
         );
+        // An `asymmetric` leg never learns its peer's source; the other keeps learning.
+        let relay = relay.with_leg_learning(!latch_off.near, !latch_off.far);
+        self.udptl.register(relay, self.datapath.clone());
         // Redirect only once the UDPTL relay is registered, so the first datagram finds it.
         for (endpoint, label) in [(near_image.id, "near"), (far_image.id, "far")] {
             if let Err(error) = self.datapath.install_flow(endpoint, FlowAction::Redirect) {
