@@ -112,6 +112,7 @@ async fn recorded_call(
                         from_tag: "tag-a".into(),
                         ws_uri: ws_uri.clone(),
                         profile: Some(flags.clone()),
+                        metadata: None,
                     },
                 )
                 .await;

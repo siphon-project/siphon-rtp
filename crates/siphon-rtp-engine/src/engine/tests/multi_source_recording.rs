@@ -886,6 +886,7 @@ async fn a_bot_cannot_take_over_a_call_that_is_a_source_of_a_recording() {
                         from_tag: SESSION_TAG.into(),
                         ws_uri: uri.clone(),
                         profile: None,
+                        metadata: None,
                     },
                 )
                 .await,

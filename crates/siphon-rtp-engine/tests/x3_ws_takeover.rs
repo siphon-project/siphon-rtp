@@ -256,6 +256,7 @@ impl Rig {
             from_tag: FROM_TAG.into(),
             ws_uri: bot.uri.clone(),
             profile: None,
+            metadata: None,
         })
         .await
     }

@@ -58,6 +58,7 @@ async fn hand_to_bot(
                     ws_sample_rate: Some(16_000),
                     ..Default::default()
                 }),
+                metadata: None,
             },
         )
         .await;
@@ -248,6 +249,7 @@ async fn a_bot_that_displaced_a_relayed_party_refuses_a_recording() {
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -558,6 +560,7 @@ async fn a_repoint_answers_when_the_old_bot_bridge_has_stopped_listening() {
                     ws_sample_rate: Some(16_000),
                     ..Default::default()
                 }),
+                metadata: None,
             },
         ),
     )

@@ -379,5 +379,9 @@ fn build_features() -> Vec<String> {
         // controller gates sending the option on this entry; an older engine would ignore the field
         // and drop the digits.
         "conference_dtmf".to_string(),
+        // `attach_ws_bridge` takes `metadata`, an opaque JSON object sent in the bot's `start`
+        // frame. A controller gates sending the field on this entry; an older engine would ignore it,
+        // answer ok and send a `start` frame without it.
+        "ws_bridge_metadata".to_string(),
     ]
 }

@@ -2026,6 +2026,7 @@ async fn ws_bridge_attach_repoint_detach(
                         from_tag: "tag-a".into(),
                         ws_uri: uri.to_string(),
                         profile: None,
+                        metadata: None,
                     },
                 )
                 .await,
@@ -2148,6 +2149,7 @@ async fn recording_handover_cycle(
                         from_tag: "tag-a".into(),
                         ws_uri: uri.to_string(),
                         profile: None,
+                        metadata: None,
                     },
                 )
                 .await,
@@ -2561,6 +2563,7 @@ async fn anchor_attach_detach(engine: &Engine<UdpLoopbackDatapath>, uri: &str, i
                     from_tag: "tag-a".into(),
                     ws_uri: uri.to_string(),
                     profile: None,
+                    metadata: None,
                 },
             )
             .await,

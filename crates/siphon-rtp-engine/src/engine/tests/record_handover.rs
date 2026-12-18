@@ -45,6 +45,7 @@ async fn attach(engine: &Engine<UdpLoopbackDatapath>, call_id: &str, ws_uri: Str
                     ws_sample_rate: Some(16_000),
                     ..Default::default()
                 }),
+                metadata: None,
             },
         )
         .await;
@@ -234,6 +235,7 @@ async fn a_hand_over_that_does_not_happen_leaves_the_recording_running() {
                 from_tag: "tag-a".into(),
                 ws_uri: format!("ws://{unreachable}/stream"),
                 profile: None,
+                metadata: None,
             },
         )
         .await;
