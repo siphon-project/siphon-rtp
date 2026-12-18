@@ -812,6 +812,8 @@ async fn an_sdes_offer_is_keyed_by_the_answers_key_both_ways() {
 struct TakeoverUplink {
     /// The WS server received audio.
     heard: bool,
+    /// Every binary frame the WS server received, in order.
+    frames: Vec<Vec<u8>>,
     /// The near leg's datapath `packets_dropped`.
     packets_dropped: u64,
     /// The near leg's CDR `packets_dropped_by_reason`, after the call was deleted.
@@ -825,7 +827,62 @@ async fn sdes_takeover_uplink(
     received_from: bool,
     phone_ip: Ipv4Addr,
 ) -> TakeoverUplink {
-    sdes_takeover_far_end(voice_bot, received_from, phone_ip, None, 0).await
+    sdes_takeover_far_end(voice_bot, received_from, phone_ip, None, |_| {
+        (0, vec![0xFF; 160])
+    })
+    .await
+}
+
+/// The answer `m=` line and rtpmaps of a far end that answers PCMU, PCMA and telephone-event.
+const PCMU_PCMA_ANSWER: (&str, &str) = (
+    "0 8 101",
+    "a=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\n",
+);
+
+/// Every binary frame the WS server receives until it has been quiet for a while.
+async fn collect_uplink(
+    frames: &flume::Receiver<tokio_tungstenite::tungstenite::Message>,
+) -> Vec<Vec<u8>> {
+    use tokio_tungstenite::tungstenite::Message;
+    let mut collected = Vec::new();
+    let mut wait = Duration::from_secs(2);
+    while let Ok(Ok(message)) = timeout(wait, frames.recv_async()).await {
+        if let Message::Binary(bytes) = message {
+            collected.push(bytes.to_vec());
+            wait = Duration::from_millis(400);
+        }
+    }
+    collected
+}
+
+/// ITU-T G.711 §A-law expansion of one octet, written out from the recommendation (the algorithm
+/// of its reference implementation) so a test does not check the decoder against itself.
+fn alaw_reference(octet: u8) -> i16 {
+    let a = octet ^ 0x55;
+    let mut t = i32::from(a & 0x0F) << 4;
+    let segment = (a & 0x70) >> 4;
+    match segment {
+        0 => t += 8,
+        1 => t += 0x108,
+        _ => {
+            t += 0x108;
+            t <<= segment - 1;
+        }
+    }
+    (if a & 0x80 != 0 { t } else { -t }) as i16
+}
+
+/// ITU-T G.711 §µ-law expansion of one octet, as [`alaw_reference`].
+fn ulaw_reference(octet: u8) -> i16 {
+    let u = !octet;
+    let mut t = (i32::from(u & 0x0F) << 3) + 0x84;
+    t <<= (u & 0x70) >> 4;
+    (if u & 0x80 != 0 { 0x84 - t } else { t - 0x84 }) as i16
+}
+
+/// An L16 little-endian frame as the WS server receives it.
+fn l16_frame(reference: impl Iterator<Item = i16>) -> Vec<u8> {
+    reference.flat_map(i16::to_le_bytes).collect()
 }
 
 /// As [`sdes_takeover_uplink`], with the far end's answer codecs (`m=` line payload types, rtpmap
@@ -835,7 +892,7 @@ async fn sdes_takeover_far_end(
     received_from: bool,
     phone_ip: Ipv4Addr,
     answer_codecs: Option<(&str, &str)>,
-    send_payload_type: u8,
+    stream: impl Fn(u16) -> (u8, Vec<u8>),
 ) -> TakeoverUplink {
     let (ws_uri, frames, _downlink) = takeover_ws_server().await;
     let engine = engine_with_dispatcher();
@@ -879,13 +936,16 @@ async fn sdes_takeover_far_end(
     let mut caller_leg = SecureLeg::new(&caller_key.key, &engine_key.key);
     for sequence in 0..30u16 {
         let mut sealed = Vec::new();
+        let (payload_type, payload) = stream(sequence);
         let mut clear = ulaw_rtp_packet(sequence, 0x0A0A_0A0A, 0xFF);
-        clear[1] = send_payload_type;
+        clear[1] = payload_type;
+        clear.truncate(12);
+        clear.extend_from_slice(&payload);
         caller_leg.protect(&clear, &mut sealed).expect("protect");
         caller.send_to(&sealed, engine_addr).await.expect("send");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let heard = next_uplink_frame(&frames).await.is_some();
+    let frames = collect_uplink(&frames).await;
     let endpoint = engine.calls.get(CALL).map(|call| call.near.rtp.id);
     let packets_dropped = endpoint
         .and_then(|endpoint| engine.datapath().stats(endpoint))
@@ -899,7 +959,8 @@ async fn sdes_takeover_far_end(
         .map(|leg| leg.packets_dropped_by_reason)
         .unwrap_or_default();
     TakeoverUplink {
-        heard,
+        heard: !frames.is_empty(),
+        frames,
         packets_dropped,
         dropped_by_reason,
     }
@@ -934,23 +995,87 @@ async fn an_sdes_takeover_uplink_survives_the_production_complete_flags() {
     assert_eq!(uplink.packets_dropped, 0);
 }
 
+/// A 20 ms payload whose octets differ per packet and per position, so a decode is told apart.
+fn varied_payload(sequence: u16) -> Vec<u8> {
+    (0..160u16)
+        .map(|index| (sequence.wrapping_mul(7).wrapping_add(index.wrapping_mul(3)) & 0xFF) as u8)
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_takeover_refuses_an_unanswered_payload_type_and_the_cdr_says_so() {
-    // RFC 3264 §6.1: the far end answered PCMU first and PCMA second, and sends PCMA. The takeover
-    // decodes the one format the call settled on (PCMU), so every packet is refused, and the refusal
-    // is counted under its own reason in the CDR instead of reading as an anonymous drop.
+async fn a_takeover_hears_an_answered_format_the_call_did_not_settle_on() {
+    // RFC 3264 §6.1: the far end answered PCMU first and PCMA second, and sends PCMA. Every packet
+    // reaches the WS server, decoded as A-law, and none is counted as dropped.
     let uplink = sdes_takeover_far_end(
         false,
         true,
         Ipv4Addr::LOCALHOST,
-        Some((
-            "0 8 101",
-            "a=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\n",
-        )),
-        8,
+        Some(PCMU_PCMA_ANSWER),
+        |sequence| (8, varied_payload(sequence)),
     )
     .await;
-    assert!(!uplink.heard, "no audio is decoded on the other format");
+    assert!(uplink.heard, "the answered format is decoded");
+    assert_eq!(uplink.packets_dropped, 0);
+    assert!(uplink.dropped_by_reason.is_empty());
+    assert!(uplink.frames.len() >= 25, "{}", uplink.frames.len());
+    for (sequence, frame) in uplink.frames.iter().enumerate() {
+        let expected = l16_frame(
+            varied_payload(sequence as u16)
+                .into_iter()
+                .map(alaw_reference),
+        );
+        assert_eq!(
+            frame, &expected,
+            "frame {sequence} is the G.711 A-law decode"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_hears_a_stream_that_switches_between_answered_formats() {
+    // PCMU for the first ten packets, PCMA for the next ten, PCMU again: each decoded by its own
+    // decoder, the stream heard throughout, nothing dropped.
+    let format_of = |sequence: u16| {
+        if (10..20).contains(&sequence) {
+            8u8
+        } else {
+            0u8
+        }
+    };
+    let uplink = sdes_takeover_far_end(
+        false,
+        true,
+        Ipv4Addr::LOCALHOST,
+        Some(PCMU_PCMA_ANSWER),
+        |sequence| (format_of(sequence), varied_payload(sequence)),
+    )
+    .await;
+    assert_eq!(uplink.packets_dropped, 0);
+    assert!(uplink.frames.len() >= 25, "{}", uplink.frames.len());
+    for (sequence, frame) in uplink.frames.iter().enumerate() {
+        let payload = varied_payload(sequence as u16);
+        let expected = if format_of(sequence as u16) == 8 {
+            l16_frame(payload.into_iter().map(alaw_reference))
+        } else {
+            l16_frame(payload.into_iter().map(ulaw_reference))
+        };
+        assert_eq!(frame, &expected, "frame {sequence} follows its own format");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_still_refuses_a_payload_type_the_answer_never_settled() {
+    // Payload type 9 (G.722) is in neither the offer nor the answer: refused, and counted under its
+    // own reason in the CDR.
+    let uplink = sdes_takeover_far_end(
+        false,
+        true,
+        Ipv4Addr::LOCALHOST,
+        Some(PCMU_PCMA_ANSWER),
+        |sequence| (9, varied_payload(sequence)),
+    )
+    .await;
+    assert!(!uplink.heard, "no audio is decoded on an unanswered format");
     assert_eq!(uplink.packets_dropped, 30);
     assert_eq!(
         uplink.dropped_by_reason.get("payload_type"),
@@ -2095,6 +2220,7 @@ async fn an_answer_validated_against_a_deleted_offer_cannot_complete_its_replace
         event_payload_type: None,
         event_clock_rate_hz: None,
         other_formats_answered: false,
+        also_audio_payload_types: 0,
     };
     offer_local(&engine, CALL, profile(None, &["PCMU"])).await;
     let validated = engine

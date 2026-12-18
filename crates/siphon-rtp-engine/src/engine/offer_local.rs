@@ -33,9 +33,10 @@ use super::dial_out::{candidate_codecs, offered_events};
 use super::local_origin::LocalOrigin;
 use super::negotiate::{
     dtls_directive, generate_tls_id, ice_directive, offered_dtls_setup, parse_codec_flags,
-    same_codec, DtlsDirective, IceDirective, SourcePosture,
+    DtlsDirective, IceDirective, SourcePosture,
 };
 use super::offer::far_address_family;
+use super::offer_local_formats::{also_decoded_formats, match_offered_format};
 use super::{
     dispatch::{command_call_id, command_name},
     error_result, ok_sdp, unknown_call, Call, ClientId, Engine,
@@ -144,6 +145,9 @@ pub(super) struct LocalIngress {
     pub(super) event_clock_rate_hz: Option<u32>,
     /// The answer listed other formats than the one the call runs on.
     pub(super) other_formats_answered: bool,
+    /// The offered payload types of the further answered formats a WebSocket bridge also decodes,
+    /// one bit per number. Zero everywhere else: the media pipeline holds one decoder.
+    pub(super) also_audio_payload_types: u128,
 }
 
 /// Where an `offer_local` call stands.
@@ -298,27 +302,12 @@ struct AnsweredOffer {
     telephone_event: Option<sdp::TelephoneEvent>,
     /// What the caller sends to, in the offer's numbering.
     ingress: LocalIngress,
+    /// The further answered formats a WebSocket bridge also decodes: the answer's spec of each, with
+    /// the payload type the offer numbered it (RFC 3264 §5.1, §6.1).
+    also_decoded: Vec<(u8, CodecSpec)>,
     security: WsTakeoverSecurity,
     /// The peer's credentials, when the leg runs ICE.
     peer_ice: Option<IceCredentials>,
-}
-
-/// The offered format an answered one selects, and the payload type the engine receives it on.
-///
-/// RFC 3264 §5.1, §6.1: the answer may renumber a dynamic payload type, so a format is matched by
-/// its encoding name, clock rate and channels and never by its number; for AMR the `octet-align`
-/// payload format parameter must agree too (RFC 4867 §8.3.1). The answered spec, with the answer's
-/// number and parameters, is what the engine sends; the offered number is what it receives.
-fn match_offered_format(answered: CodecSpec, offered: &[CodecSpec]) -> Option<(CodecSpec, u8)> {
-    let listed = offered
-        .iter()
-        .find(|listed| same_codec(listed, &answered))?;
-    let octet_aligned = |spec: &CodecSpec| spec.amr.and_then(|amr| amr.octet_align) == Some(true);
-    if answered.is_amr() && octet_aligned(&answered) != octet_aligned(listed) {
-        return None;
-    }
-    let ingress = listed.payload_type;
-    Some((answered, ingress))
 }
 
 /// A refusal of an answer: a stable token a controller can branch on, then the reason.
@@ -468,6 +457,8 @@ fn validate_local_answer(
     let telephone_event =
         sdp::TelephoneEvent::accompanying(&info.telephone_events(), Some(&chosen))
             .filter(|_| offered_event.is_some());
+    let (also_decoded, also_audio_payload_types) =
+        also_decoded_formats(info, &pending.offered, &chosen, ingress_payload_type);
     Ok(AnsweredOffer {
         chosen,
         telephone_event,
@@ -476,7 +467,9 @@ fn validate_local_answer(
             event_payload_type: offered_event.map(|event| event.payload_type),
             event_clock_rate_hz: offered_event.map(|event| event.clock_rate_hz),
             other_formats_answered: answered_format_count > 1,
+            also_audio_payload_types,
         },
+        also_decoded,
         security,
         peer_ice,
     })
@@ -937,6 +930,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             telephone_event,
             security,
             peer_ice,
+            also_decoded,
             ..
         } = answered;
         // The offer's profile, with what only the answer's moment knows: the caller's public
@@ -1031,6 +1025,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     call_id,
                     ws_uri,
                     chosen,
+                    also_decoded: &also_decoded,
                     offerer_security: &security,
                     near_local_crypto,
                     ice_config,

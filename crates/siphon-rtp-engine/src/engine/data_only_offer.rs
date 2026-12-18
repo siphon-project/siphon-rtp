@@ -301,6 +301,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             event_payload_type: None,
             event_clock_rate_hz: None,
             other_formats_answered: false,
+            also_audio_payload_types: 0,
         };
         let pending = match self.consume_pending_offer(
             client,

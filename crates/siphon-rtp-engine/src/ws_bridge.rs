@@ -383,8 +383,8 @@ impl WsEgress {
     }
 }
 
-/// The payload types the bridge's decoder takes, when the peer may legally send others (RFC 3264
-/// §6.1): the one audio payload type, and the telephone-event payload type its events arrive on
+/// The payload types the bridge's decoders take, when the peer may legally send others (RFC 3264
+/// §6.1): the audio payload type the call runs on, any further answered format the leg decodes, and the telephone-event payload type its events arrive on
 /// (RFC 4733), which is not audio and is not refused with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IngressPayloadTypes {
@@ -392,6 +392,19 @@ pub struct IngressPayloadTypes {
     pub audio: u8,
     /// The telephone-event payload type, when one was negotiated.
     pub event: Option<u8>,
+    /// Further audio payload types the leg decodes, one bit per number (bit `n` is payload type
+    /// `n`), for an answer that settled several formats (RFC 3264 §6.1).
+    pub also_audio: u128,
+}
+
+impl IngressPayloadTypes {
+    /// Whether the leg decodes audio on `payload_type`, or carries events on it.
+    #[must_use]
+    pub fn takes(&self, payload_type: u8) -> bool {
+        payload_type == self.audio
+            || Some(payload_type) == self.event
+            || (payload_type < 128 && self.also_audio & (1u128 << payload_type) != 0)
+    }
 }
 
 /// One WS-bridged call's datapath route: the bridge's RTP-in mailbox plus the source gate to apply
@@ -405,8 +418,8 @@ struct WsRoute {
     /// the agent decides — at which point [`WsRegistry::ice_selected`] narrows the gate to the
     /// selected pair and clears this.
     ice_pending: bool,
-    /// The one payload type the bridge's decoder takes. A packet on another one (RFC 3264 §6.1 lets
-    /// the peer send any answered format) is refused, never fed to the wrong decoder. `None`: any.
+    /// The payload types the bridge has a decoder for. A packet on another one is refused, never fed
+    /// to the wrong decoder. `None`: any.
     ingress_payload_type: Option<IngressPayloadTypes>,
     /// Leg A's RTP, forwarded (decrypted, on a secure leg) into the bridge for decode → WS uplink.
     rtp_in: flume::Sender<Bytes>,
@@ -699,21 +712,20 @@ impl WsRegistry {
                 }
             },
         };
-        // The bridge decodes one codec. RFC 3264 §6.1 lets the peer send any format it answered, so a
-        // packet on another payload type is refused here (and counted), never fed to the decoder of
-        // the wrong codec. Before the latch and the liveness stamp: a refused packet moves neither.
-        if let Some(IngressPayloadTypes {
-            audio: expected,
-            event,
-        }) = route.ingress_payload_type
-        {
+        // The bridge has a decoder per answered format. RFC 3264 §6.1 lets the peer send any of them,
+        // so a packet on a payload type it has none for is refused here (and counted), never fed to
+        // the decoder of the wrong codec. Before the latch and the liveness stamp: a refused packet moves neither.
+        if let Some(takes) = route.ingress_payload_type {
+            let expected = takes.audio;
             // A telephone-event (RFC 4733) is not audio: the negotiated event payload type passes,
             // and is stamped, delivered to the interception and forwarded like any accepted packet.
+            // Any other answered format the leg decodes passes too; one the answer never settled is
+            // refused.
             if !is_rtcp(&payload) {
                 if let Some(got) = payload
                     .get(1)
                     .map(|byte| byte & 0x7F)
-                    .filter(|got| *got != expected && Some(*got) != event)
+                    .filter(|got| !takes.takes(*got))
                 {
                     if route.refusals.first(Refusal::PayloadType) {
                         tracing::warn!(
@@ -1363,6 +1375,7 @@ mod tests {
         registration.ingress_payload_type = Some(IngressPayloadTypes {
             audio: 8,
             event: None,
+            also_audio: 0,
         });
         registry.register(registration);
         registry.dispatch(rx(5, "127.0.0.2:41000", &rtp_packet(1, 0x0A0A_0A0A)));

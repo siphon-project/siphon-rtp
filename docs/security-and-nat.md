@@ -2952,9 +2952,9 @@ The WebSocket takeover also counts every dropped datagram under a reason (`ingre
 relaxed atomic per reason, on the leg's egress state so a re-point keeps them): `source`, `latch`,
 `auth`, `replay`, `not_srtp`, `unknown_mki`, `unkeyed`, `payload_type`, `mailbox_full`, `ice_pending`.
 The end-of-call CDR line carries them as `dropped_by_reason` and `Event::CallSummary` as
-`packets_dropped_by_reason`. A leg that decodes one payload type and receives an authentic packet on
-another (RFC 3264 §6.1 lets the peer send any answered format) refuses it as `payload_type`, with its
-own first warning naming the expected and received types; a refused direction can no longer be
+`packets_dropped_by_reason`. A takeover leg decodes every format its answer settled (RFC 3264 §6.1
+lets the peer send any of them) and refuses an authentic packet on any other payload type as
+`payload_type`, with its own first warning naming the expected and received types; a refused direction can no longer be
 silent. No gate changed: the reasons only name the refusals that were already there.
 
 ---

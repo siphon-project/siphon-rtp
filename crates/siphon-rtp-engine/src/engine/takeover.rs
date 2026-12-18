@@ -34,6 +34,11 @@ pub(super) struct WsBridgeSetup<'a> {
     pub(super) a_rtp: SocketAddr,
     /// A's negotiated primary codec — the bridge decodes it uplink and encodes it downlink.
     pub(super) codec: Option<&'a CodecSpec>,
+    /// Further formats the answer settled that the bridge also decodes uplink, each with the payload
+    /// type it arrives on (RFC 3264 §6.1). Empty for every call but an answered `offer_local`: an
+    /// `answer_local` answer names one format, so only that one can arrive. Uplink only; the
+    /// downlink keeps `codec`.
+    pub(super) also_decoded: &'a [(u8, CodecSpec)],
     /// The RTPBleed source gate for A's ingress (docs/security-and-nat.md §4 layer 2).
     pub(super) accepted_source: SourceFilter,
     /// A full RFC 8445 agent runs on this leg and has not selected a pair yet: the gate above is open
@@ -287,6 +292,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             endpoint_a,
             a_rtp,
             codec,
+            also_decoded,
             accepted_source,
             ice_pending,
             secure,
@@ -363,13 +369,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
         // A jitter buffer shallow enough for low-latency voice-AI (target 1, cap 16 — the bridge
         // pops one frame per ptime tick, the consumer's cadence being the sample-tick clock).
-        let leg = MediaLeg::new(
+        let mut leg = MediaLeg::new(
             decoder,
             encoder,
             JitterBuffer::new(1, 16),
             random_ssrc(),
             codec.payload_type,
         );
+        add_also_decoded(&mut leg, call_id, also_decoded);
         // The WS media format advertised in `start`: L16 at the **negotiated wire rate**, mono, LE.
         // This is authoritative — the server frames binary audio against it in both directions, so it
         // must be the rate the session actually converts to, never the leg's codec rate.
@@ -575,6 +582,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .map(|ingress| crate::ws_bridge::IngressPayloadTypes {
                     audio: ingress.audio_payload_type,
                     event: ingress.event_payload_type,
+                    also_audio: ingress.also_audio_payload_types,
                 }),
             bridge_task,
             drain_task,
@@ -845,6 +853,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     endpoint_a: state.endpoint_a,
                     a_rtp,
                     codec: Some(&codec),
+                    also_decoded: &[],
                     accepted_source: state.accepted_source,
                     ice_pending: state.ice_pending,
                     secure: state.secure,
@@ -1012,6 +1021,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 endpoint_a: near.rtp.id,
                 a_rtp,
                 codec: Some(&codec),
+                also_decoded: &[],
                 accepted_source,
                 // Refused above for both shapes that would need them.
                 ice_pending: false,
@@ -1321,6 +1331,33 @@ impl WsVadConfig {
     }
 }
 
+/// RFC 3264 §6.1: the caller may send any format its answer listed. Each further one gets a decoder
+/// of its own, built here once and never per packet, keeping its own state across a switch (see
+/// `MediaLeg::add_ingress_decoder`). One that cannot share the leg's PCM shape is left out and is
+/// refused at the route, counted under `payload_type`.
+///
+/// Out of line and synchronous, so its locals are not part of the bridge setup's future.
+#[inline(never)]
+fn add_also_decoded(leg: &mut MediaLeg, call_id: &str, also_decoded: &[(u8, CodecSpec)]) {
+    for (payload_type, spec) in also_decoded {
+        let added = factory::decoder_for(spec)
+            .map_err(|error| error.to_string())
+            .and_then(|extra| {
+                leg.add_ingress_decoder(*payload_type, extra)
+                    .map_err(|error| error.to_string())
+            });
+        if let Err(reason) = added {
+            tracing::warn!(
+                target: "siphon_rtp::media",
+                %call_id,
+                payload_type,
+                %reason,
+                "ws bridge cannot decode an answered format; packets on it will be refused"
+            );
+        }
+    }
+}
+
 /// Where a WebSocket-takeover leg's media is **aimed**, from the peer's signalled transport address
 /// and the rtpengine `received-from` hint — the same value its ingress gate keys on.
 ///
@@ -1429,6 +1466,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         endpoint_a: near.rtp.id,
                         a_rtp,
                         codec: near_codec,
+                        also_decoded: &[],
                         accepted_source: bridge_source_filter(profile, a_rtp),
                         // Refused above for both shapes that would need them.
                         ice_pending: false,

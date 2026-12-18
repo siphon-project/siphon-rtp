@@ -66,6 +66,7 @@ mod near_dtls;
 mod offer;
 mod offer_far;
 mod offer_local;
+mod offer_local_formats;
 mod payload_type_map;
 mod pipeline_kind;
 mod play;
