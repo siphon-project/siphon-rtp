@@ -94,6 +94,13 @@ impl Default for Captures {
     }
 }
 
+impl Captures {
+    /// The node's audio ceiling when it has a spool; `None` when it captures nothing.
+    pub(super) fn audio_max(&self) -> Option<CapturePayload> {
+        self.spool.as_ref().map(|spool| spool.audio_max)
+    }
+}
+
 /// The node-wide counters `/metrics` renders.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PcapGauges {

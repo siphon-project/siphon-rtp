@@ -28,7 +28,9 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `siphon_rtp_pcap_packets_dropped_total`, `siphon_rtp_pcap_files_finalized_total`.
   A node with no `pcap_spool_dir` refuses every capture request with that reason and allocates
   nothing for it. A request for `full` audio on a node whose `pcap_audio_max` is `header_only` is
-  refused, not reduced. Limits: a call on a crypto bridge (SDES or DTLS-SRTP relayed without
+  refused, not reduced. `node_info` lists `pcap_capture` on a node with a spool and
+  `pcap_capture_audio_full` where its ceiling allows full audio, so a controller can leave a
+  capture out of an offer the node would refuse. Limits: a call on a crypto bridge (SDES or DTLS-SRTP relayed without
   decoding) captures RTP only, with no RTCP, stamped when the engine copies it; separate-port RTCP
   is captured on relayed calls only (not on a transcoded call or a floor call); audio the engine
   generates itself (prompts, mixed conference output) is not captured; a capture is refused on a

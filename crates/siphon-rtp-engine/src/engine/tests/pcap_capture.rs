@@ -1024,3 +1024,36 @@ async fn a_write_error_close_leaves_no_state_behind_in_a_run_of_calls() {
     }
     assert_eq!(engine.pcap_gauges().active, 0);
 }
+
+async fn advertised_features(engine: &Engine<UdpLoopbackDatapath>) -> Vec<String> {
+    let CmdResult::NodeInfo { node } = engine.handle(CLIENT, Command::NodeInfo).await else {
+        panic!("node_info answers a node");
+    };
+    node.features
+}
+
+#[tokio::test]
+async fn node_info_advertises_capture_only_where_a_spool_is_configured() {
+    let without = advertised_features(&Engine::new(UdpLoopbackDatapath::new())).await;
+    assert!(
+        !without.iter().any(|name| name.starts_with("pcap_capture")),
+        "a node without a spool refuses every capture, so it advertises none: {without:?}"
+    );
+
+    let spool = tempfile::tempdir().expect("spool dir");
+    let header_only = advertised_features(&engine_with_spool(spool.path())).await;
+    assert!(header_only.iter().any(|name| name == "pcap_capture"));
+    assert!(
+        !header_only
+            .iter()
+            .any(|name| name == "pcap_capture_audio_full"),
+        "the default ceiling refuses full audio, so it is not advertised"
+    );
+
+    let mut config = SpoolConfig::new(spool.path());
+    config.audio_max = CapturePayload::Full;
+    let full =
+        advertised_features(&Engine::new(UdpLoopbackDatapath::new()).with_pcap_spool(config)).await;
+    assert!(full.iter().any(|name| name == "pcap_capture"));
+    assert!(full.iter().any(|name| name == "pcap_capture_audio_full"));
+}

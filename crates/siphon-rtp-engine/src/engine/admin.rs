@@ -184,6 +184,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // callee, and the interception follows the leg onto a bridge, across a re-point and back.
             features.push("x3_ws_takeover".to_string());
         }
+        // `pcap_capture`: the offer's `capture` flag, `start_capture` and `stop_capture` are served,
+        // because this node has a pcap spool; without one they are refused. A controller leaves the
+        // capture out of an offer to a node that does not advertise it, so the call never fails on
+        // it. `pcap_capture_audio_full`: the node's ceiling (`pcap_audio_max`) also allows full
+        // audio; without it a request for full audio is refused.
+        if let Some(audio_max) = self.captures.audio_max() {
+            features.push("pcap_capture".to_string());
+            if audio_max == siphon_rtp_proto::CapturePayload::Full {
+                features.push("pcap_capture_audio_full".to_string());
+            }
+        }
         features
     }
 }
