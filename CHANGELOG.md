@@ -13,7 +13,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `MAX_WS_METADATA_BYTES`) sent unread as `metadata` in the `start` frame of the bot's socket, so a bot
   handed a caller back can be told why. A re-point sends the new attach's value, an attach without one
   sends none. Refused by name (`ws-metadata-not-an-object`, `ws-metadata-too-large`) before anything is
-  dialled. Absent on the wire when unset, so older controllers and engines are unaffected.
+  dialled. Absent on the wire when unset. An older engine ignores the field silently (verb ok, `start` without
+  it), so check `node_info` `features` for `ws_bridge_metadata` first.
 
 ## [1.7.0] — 2026-12-18
 

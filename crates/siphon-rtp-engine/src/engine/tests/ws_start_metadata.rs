@@ -125,3 +125,60 @@ async fn bad_metadata_is_refused_by_name_before_anything_is_dialled() {
         assert!(engine.media().is_media_call("meta-bad"), "still anchored");
     }
 }
+
+/// A controller on a mixed fleet gates sending the field on the advertised feature: an older engine
+/// accepts the verb, ignores the field and sends a `start` frame without it.
+#[tokio::test]
+async fn node_info_advertises_the_ws_bridge_metadata_feature() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let CmdResult::NodeInfo { node } = engine.handle(CLIENT, Command::NodeInfo).await else {
+        panic!("node_info answers a node");
+    };
+    assert!(
+        node.features
+            .iter()
+            .any(|name| name == "ws_bridge_metadata"),
+        "{:?}",
+        node.features
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bad_metadata_on_a_re_point_is_refused_and_leaves_the_bridge_up() {
+    let (engine, _phone, _target) = anchored_call("meta-repoint-bad").await;
+    let (first_uri, first_frames, _first_down) = takeover_ws_server().await;
+    let first = serde_json::json!({"reason": "first"});
+    let attached = engine
+        .handle(
+            CLIENT,
+            attach("meta-repoint-bad", &first_uri, Some(first.clone())),
+        )
+        .await;
+    assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+    assert_eq!(
+        expect_bridge_start(&first_frames).await.metadata,
+        Some(first)
+    );
+
+    // Nothing listens here: a refusal that reached the dial would say so instead.
+    let refused = engine
+        .handle(
+            CLIENT,
+            attach(
+                "meta-repoint-bad",
+                "ws://127.0.0.1:9/stream",
+                Some(serde_json::json!([1])),
+            ),
+        )
+        .await;
+    match refused {
+        CmdResult::Error { reason } => {
+            assert!(reason.contains("ws-metadata-not-an-object"), "{reason}");
+        }
+        other => panic!("bad metadata must be refused, got {other:?}"),
+    }
+    assert!(
+        engine.ws().is_ws_call("meta-repoint-bad"),
+        "the bridge is untouched"
+    );
+}

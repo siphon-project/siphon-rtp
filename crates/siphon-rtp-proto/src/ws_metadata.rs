@@ -32,14 +32,17 @@ pub enum WsMetadataError {
 }
 
 /// Check a per-attach `metadata` value: a JSON object whose compact serialization is at most
-/// [`MAX_WS_METADATA_BYTES`] bytes.
+/// [`MAX_WS_METADATA_BYTES`] bytes. Returns that serialized length.
+///
+/// The engine relays the object as parsed JSON, not byte for byte: key order and whitespace are
+/// normalised on the way to the bot.
 ///
 /// An absent field is `None` and never reaches this; a JSON `null` on the wire decodes to `None` too.
 ///
 /// # Errors
 /// [`WsMetadataError::NotAnObject`] for any other JSON type, [`WsMetadataError::TooLarge`] past the
 /// bound.
-pub fn validate_ws_metadata(metadata: &serde_json::Value) -> Result<(), WsMetadataError> {
+pub fn validate_ws_metadata(metadata: &serde_json::Value) -> Result<usize, WsMetadataError> {
     if !metadata.is_object() {
         return Err(WsMetadataError::NotAnObject);
     }
@@ -52,5 +55,5 @@ pub fn validate_ws_metadata(metadata: &serde_json::Value) -> Result<(), WsMetada
             maximum: MAX_WS_METADATA_BYTES,
         });
     }
-    Ok(())
+    Ok(length)
 }

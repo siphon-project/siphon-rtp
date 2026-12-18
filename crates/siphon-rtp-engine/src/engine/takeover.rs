@@ -806,13 +806,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Err(reason) => return error_result("attach_ws_bridge", &reason),
         };
         if let Some(value) = metadata.as_ref() {
-            if let Err(error) = siphon_rtp_proto::validate_ws_metadata(value) {
-                return error_result("attach_ws_bridge", &error.to_string());
-            }
+            let bytes = match siphon_rtp_proto::validate_ws_metadata(value) {
+                Ok(bytes) => bytes,
+                Err(error) => return error_result("attach_ws_bridge", &error.to_string()),
+            };
             tracing::debug!(
                 target: "siphon_rtp::media",
                 call_id,
-                bytes = serde_json::to_string(value).map_or(0, |text| text.len()),
+                bytes,
                 keys = value.as_object().map_or(0, serde_json::Map::len),
                 "ws bridge attach carries start metadata"
             );

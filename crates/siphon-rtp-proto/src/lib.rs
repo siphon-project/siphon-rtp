@@ -3825,10 +3825,10 @@ mod tests {
 
     #[test]
     fn ws_metadata_accepts_an_object_within_the_bound() {
-        assert_eq!(validate_ws_metadata(&serde_json::json!({})), Ok(()));
+        assert_eq!(validate_ws_metadata(&serde_json::json!({})), Ok(2));
         assert_eq!(
             validate_ws_metadata(&serde_json::json!({"reason":"breakout","nested":{"a":[1,2]}})),
-            Ok(())
+            Ok(r#"{"nested":{"a":[1,2]},"reason":"breakout"}"#.len())
         );
     }
 
@@ -3857,7 +3857,7 @@ mod tests {
             serde_json::to_string(&fits).expect("serialize").len(),
             MAX_WS_METADATA_BYTES
         );
-        assert_eq!(validate_ws_metadata(&fits), Ok(()));
+        assert_eq!(validate_ws_metadata(&fits), Ok(MAX_WS_METADATA_BYTES));
         let over = serde_json::json!({ "k": "x".repeat(MAX_WS_METADATA_BYTES - 7) });
         assert_eq!(
             validate_ws_metadata(&over),
