@@ -7,6 +7,16 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **Control contract for per-call pcap spool capture.** `ProfileFlags::capture` asks for a call to
+  be captured from its first packet; `start_capture` and `stop_capture` do the same on a live call;
+  `pcap_finalized` reports a finished file by path, with packet and drop counts. A capture names
+  the controller's key for the call (checked as a safe file-name part, refused otherwise) and a
+  payload policy per media kind: audio `header_only` by default, DTMF and text `full`. An unknown
+  payload mode fails to decode rather than falling back to any mode. This build refuses every
+  capture request with a reason, and allocates nothing for it, until the engine writes the spool.
+
 ## [1.6.0] — 2026-12-17
 
 ### Added

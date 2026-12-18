@@ -1074,6 +1074,10 @@ pub enum Command {
     AttachWsSplit(WsSplitAttach),
     /// End a split and put the direct path back, without a re-INVITE ([`ws_split`]).
     DetachWsSplit(WsSplitDetach),
+    /// Begin capturing a live call into the engine's pcap spool ([`capture`]).
+    StartCapture(CaptureStart),
+    /// End a call's capture and finalise its file ([`capture`]).
+    StopCapture(CaptureStop),
     /// Begin **lawful-interception content delivery** (ETSI TS 103 221-2 X3) for a call: the engine
     /// frames every accepted media packet on both legs as an X3 PDU and ships it to the Mediation
     /// Function over its own mutually-authenticated TLS connection.
@@ -1583,6 +1587,9 @@ pub struct ProfileFlags {
     /// Recording output directory/path, when recording.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_path: Option<String>,
+    /// Capture this call into the engine's pcap spool from its first packet ([`capture`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<CaptureRequest>,
     /// Apply single-channel noise suppression to this call's decoded ingress audio before it is
     /// transcoded/relayed toward the peer (and captured by recording/forks). Engaged only where the
     /// leg is transcoded through userspace and the ingress codec's native rate is 8 or 16 kHz (the
@@ -2684,6 +2691,8 @@ pub enum Event {
     WsSplitStarted(WsSplitStarted),
     /// A split ended, once per started one ([`ws_split`]).
     WsSplitEnded(WsSplitEnded),
+    /// A capture file is closed and has its final name ([`capture`]).
+    PcapFinalized(PcapFinalized),
     /// Unknown / future event kind (forward-compat).
     #[serde(other)]
     Unknown,
@@ -2823,6 +2832,12 @@ pub use stats::{EngineStatistics, NodeInfo, NodeLoad, SessionStats};
 pub use turn_tag::{is_valid_turn_tag, MAX_TURN_TAG_LEN};
 pub use video::{VideoProfile, VideoProfileError, VideoRelay, VideoStats};
 pub use xid::{Xid, XidParseError};
+pub mod capture;
+pub use capture::{
+    validate_capture_name, CaptureEndReason, CaptureNameError, CapturePayload,
+    CapturePayloadPolicy, CaptureRequest, CaptureStart, CaptureStop, PcapFinalized,
+    MAX_CAPTURE_NAME_LEN,
+};
 pub mod scope;
 pub mod vq_rtcpxr;
 pub mod ws_split;

@@ -1278,6 +1278,8 @@ pub(super) fn command_name(command: &Command) -> &'static str {
         Command::DetachWsBridge { .. } => "detach_ws_bridge",
         Command::AttachWsSplit(_) => "attach_ws_split",
         Command::DetachWsSplit(_) => "detach_ws_split",
+        Command::StartCapture(_) => "start_capture",
+        Command::StopCapture(_) => "stop_capture",
         Command::AttachX3 { .. } => "attach_x3",
         Command::DetachX3 { .. } => "detach_x3",
         Command::Authenticate { .. } => "authenticate",
