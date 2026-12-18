@@ -53,6 +53,8 @@ mod association;
 mod association_cdr;
 mod association_far;
 mod association_liveness;
+mod asymmetric_latch;
+mod asymmetric_latch_gates;
 mod call_floor;
 mod call_table;
 mod call_video;
@@ -7947,6 +7949,75 @@ async fn answer_local_terminates_an_sdes_offerer_on_the_local_pipeline() {
         engine.media().is_transcoding_call("al-sdes-ivr"),
         "the call is on the userspace media pipeline, which is what now holds the SecureLeg"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_sdes_takeover_with_the_voice_bot_flags_and_received_from_hears_the_caller() {
+    // `answer_local` with the controller's production flags: the caller's SRTP must reach the WS
+    // server whatever the sample rate, VAD, noise and echo settings are, and no packet may be
+    // counted as dropped.
+    use crate::srtp_bridge::run_redirect_dispatcher;
+
+    let (ws_uri, frames, _downlink) = takeover_ws_server().await;
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    tokio::spawn(run_redirect_dispatcher(
+        engine.datapath().rx(),
+        engine.bridge(),
+        engine.media(),
+        engine.ws(),
+        engine.conference(),
+        None,
+    ));
+    let (phone_a, addr_a) = phone().await;
+    let peer_key =
+        CryptoAttribute::generate(1, CryptoSuite::AesCm128HmacSha1_80).expect("peer key");
+    let result = engine
+        .handle(
+            CLIENT,
+            Command::AnswerLocal {
+                call_id: "sdes-voice-bot".into(),
+                from_tag: "tag-a".into(),
+                sdp: sdes_offerer_sdp(addr_a, &peer_key),
+                profile: ProfileFlags {
+                    ws_uri: Some(ws_uri),
+                    received_from: Some(addr_a.ip()),
+                    ws_sample_rate: Some(16000),
+                    noise_suppression: true,
+                    echo_cancellation: true,
+                    ws_vad: true,
+                    ws_vad_engine: Some(WsVadEngine::Neural),
+                    ws_barge_in: true,
+                    ..Default::default()
+                },
+            },
+        )
+        .await;
+    let answer = sdp::parse(&ok_sdp_text(&result)).expect("answer sdp");
+    let engine_key = answer.crypto.first().copied().expect("engine a=crypto");
+    let mut caller_leg = SecureLeg::new(&peer_key.key, &engine_key.key);
+    for sequence in 0..30u16 {
+        let mut sealed = Vec::new();
+        caller_leg
+            .protect(&ulaw_rtp_packet(sequence, 0x0A0A_0A0A, 0xFF), &mut sealed)
+            .expect("caller SRTP");
+        phone_a
+            .send_to(&sealed, answer.remote_rtp)
+            .await
+            .expect("caller send");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        next_uplink_frame(&frames).await.is_some(),
+        "the WS server received the decrypted audio"
+    );
+    let near = engine
+        .calls
+        .get("sdes-voice-bot")
+        .map(|call| call.near.rtp.id);
+    let stats = near
+        .and_then(|endpoint| engine.datapath().stats(endpoint))
+        .expect("stats");
+    assert_eq!(stats.packets_dropped, 0, "{stats:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

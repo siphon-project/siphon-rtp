@@ -53,6 +53,8 @@ const EARLY_SKIPS: usize = 8;
 struct Entry {
     /// The RTP timestamp and SSRC (RFC 3550 §5.1) it arrived with.
     stream: Option<(u32, u32)>,
+    /// The RTP payload type it arrived with, when the caller gave one.
+    payload_type: Option<u8>,
     payload: Bytes,
 }
 
@@ -64,6 +66,8 @@ pub struct JitterBuffer {
     buffer: HashMap<u16, Entry>,
     /// The RTP timestamp and SSRC of the payload the last [`JitterBuffer::pop`] returned as a packet.
     popped_stream: Option<(u32, u32)>,
+    /// The payload type of the payload the last [`JitterBuffer::pop`] returned as a packet.
+    popped_payload_type: Option<u8>,
     /// Sequence numbers consumed by packets that carry no audio (RFC 4733 telephone-events share the
     /// audio stream's sequence space): the playout cursor steps over them instead of reading the gap
     /// as a lost packet.
@@ -92,6 +96,7 @@ impl JitterBuffer {
             max_depth: max_depth.max(target_depth),
             buffer: HashMap::new(),
             popped_stream: None,
+            popped_payload_type: None,
             skipped: std::collections::HashSet::new(),
             early_skips: [0; EARLY_SKIPS],
             early_len: 0,
@@ -116,7 +121,7 @@ impl JitterBuffer {
 
     /// Offer a packet to the buffer.
     pub fn push(&mut self, sequence: u16, payload: Bytes) -> PushResult {
-        self.insert(sequence, None, payload)
+        self.insert(sequence, None, None, payload)
     }
 
     /// [`JitterBuffer::push`] of a packet that carried RTP timestamp `timestamp` and SSRC `ssrc`
@@ -131,7 +136,33 @@ impl JitterBuffer {
         ssrc: u32,
         payload: Bytes,
     ) -> PushResult {
-        self.insert(sequence, Some((timestamp, ssrc)), payload)
+        self.insert(sequence, Some((timestamp, ssrc)), None, payload)
+    }
+
+    /// [`JitterBuffer::push_at`] of a packet that also carried RTP payload type `payload_type`
+    /// (RFC 3550 §5.1), which [`JitterBuffer::popped_payload_type`] gives back when it is played, for
+    /// a leg that decodes more than one of the formats an answer settled (RFC 3264 §6.1).
+    pub fn push_typed(
+        &mut self,
+        sequence: u16,
+        timestamp: u32,
+        ssrc: u32,
+        payload_type: u8,
+        payload: Bytes,
+    ) -> PushResult {
+        self.insert(
+            sequence,
+            Some((timestamp, ssrc)),
+            Some(payload_type),
+            payload,
+        )
+    }
+
+    /// The payload type of the packet the last [`JitterBuffer::pop`] returned, `None` when it was
+    /// pushed without one or the last pop was not a packet.
+    #[must_use]
+    pub fn popped_payload_type(&self) -> Option<u8> {
+        self.popped_payload_type
     }
 
     /// The RTP timestamp of the packet the last [`JitterBuffer::pop`] returned, `None` when it was
@@ -148,8 +179,18 @@ impl JitterBuffer {
         self.popped_stream.map(|(_, ssrc)| ssrc)
     }
 
-    fn insert(&mut self, sequence: u16, stream: Option<(u32, u32)>, payload: Bytes) -> PushResult {
-        let entry = Entry { stream, payload };
+    fn insert(
+        &mut self,
+        sequence: u16,
+        stream: Option<(u32, u32)>,
+        payload_type: Option<u8>,
+        payload: Bytes,
+    ) -> PushResult {
+        let entry = Entry {
+            stream,
+            payload_type,
+            payload,
+        };
         let Some(base) = self.next_out else {
             // First packet seen sets the playout origin.
             self.next_out = Some(sequence);
@@ -253,6 +294,7 @@ impl JitterBuffer {
     /// Emit the next frame for this tick.
     pub fn pop(&mut self) -> JitterOutput {
         self.popped_stream = None;
+        self.popped_payload_type = None;
         let Some(base) = self.next_out else {
             return JitterOutput::Starved;
         };
@@ -267,6 +309,7 @@ impl JitterBuffer {
         if let Some(entry) = self.buffer.remove(&base) {
             self.next_out = Some(base.wrapping_add(1));
             self.popped_stream = entry.stream;
+            self.popped_payload_type = entry.payload_type;
             return JitterOutput::Packet(entry.payload);
         }
 
@@ -285,6 +328,7 @@ impl JitterBuffer {
         if let Some(entry) = self.buffer.remove(&base) {
             self.next_out = Some(base.wrapping_add(1));
             self.popped_stream = entry.stream;
+            self.popped_payload_type = entry.payload_type;
             return JitterOutput::Packet(entry.payload);
         }
         if self.buffer.is_empty() {
@@ -306,6 +350,19 @@ mod tests {
 
     fn payload(byte: u8) -> Bytes {
         Bytes::from(vec![byte; 4])
+    }
+
+    #[test]
+    fn the_payload_type_a_packet_arrived_with_comes_back_when_it_is_played() {
+        let mut buffer = JitterBuffer::new(1, 16);
+        let _ = buffer.push_typed(0, 0, 7, 8, payload(1));
+        let _ = buffer.push_at(1, 160, 7, payload(2));
+        assert!(matches!(buffer.pop(), JitterOutput::Packet(_)));
+        assert_eq!(buffer.popped_payload_type(), Some(8));
+        assert!(matches!(buffer.pop(), JitterOutput::Packet(_)));
+        assert_eq!(buffer.popped_payload_type(), None, "pushed without one");
+        let _ = buffer.pop();
+        assert_eq!(buffer.popped_payload_type(), None, "not a packet");
     }
 
     #[test]

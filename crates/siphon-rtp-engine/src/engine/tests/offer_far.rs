@@ -777,3 +777,55 @@ async fn the_far_offer_is_presented_in_the_numbers_the_far_party_agreed() {
     assert!(text.contains("a=rtpmap:97 telephone-event/8000"), "{text}");
     assert!(!text.contains("a=rtpmap:101 "), "{text}");
 }
+
+/// `offer_far` creates the far leg, so it is the point that may flag it `asymmetric`; the flag then
+/// holds through a default `answer`, and a `symmetric` answer to it is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_asymmetric_offer_far_keeps_the_far_leg_off_through_a_default_answer() {
+    let engine = engine_with_dispatcher();
+    let (_caller, caller_addr) = phone().await;
+    let (_callee, callee_addr) = phone().await;
+    let _ = answer_locally(&engine, "of-asym", caller_addr).await;
+    let far = sdp::parse(&ok_sdp_text(
+        &offer_far(&engine, "of-asym", &["asymmetric"]).await,
+    ))
+    .expect("far offer")
+    .remote_rtp;
+    assert!(engine.calls.get("of-asym").expect("call").latch_off.far);
+    let completed = answer_far(
+        &engine,
+        "of-asym",
+        "tag-b",
+        far_answer(callee_addr, 0, "PCMU"),
+    )
+    .await;
+    assert!(matches!(completed, CmdResult::Ok { .. }), "{completed:?}");
+    let (near_off, far_off) = {
+        let call = engine.calls.get("of-asym").expect("call");
+        (call.latch_off.near, call.latch_off.far)
+    };
+    assert!(
+        far_off && !near_off,
+        "the far leg stays off, the near leg learns"
+    );
+    let symmetric_reanswer = engine
+        .handle(
+            CLIENT,
+            Command::Answer {
+                call_id: "of-asym".into(),
+                from_tag: "tag-a".into(),
+                to_tag: "tag-b".into(),
+                sdp: far_answer(callee_addr, 0, "PCMU"),
+                profile: ProfileFlags {
+                    flags: vec!["symmetric".into()],
+                    ..Default::default()
+                },
+                association: None,
+            },
+        )
+        .await;
+    assert!(
+        is_error_containing(&symmetric_reanswer, "asymmetric-conflicts-with-symmetric"),
+        "{symmetric_reanswer:?} (far {far})"
+    );
+}

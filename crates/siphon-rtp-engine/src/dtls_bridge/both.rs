@@ -383,6 +383,7 @@ mod tests {
             role: DtlsRole::Server,
             peer_fingerprint: DtlsCertificate::generate().expect("cert").fingerprint(),
             gate_on_ice: false,
+            latch_off: false,
             ice_validated: None,
             plain_rtcp: None,
         };
@@ -440,6 +441,7 @@ mod tests {
                     fingerprint.bytes.clone(),
                 ),
                 gate_on_ice: false,
+                latch_off: false,
                 ice_validated: None,
                 plain_rtcp: None,
             }
@@ -491,6 +493,7 @@ mod tests {
                 fingerprint.bytes.clone(),
             ),
             gate_on_ice: false,
+            latch_off: false,
             ice_validated: None,
             plain_rtcp: None,
         };

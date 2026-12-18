@@ -38,6 +38,9 @@ pub mod source {
     pub const EXACT: u8 = 1;
     /// Accept any IP within the prefix.
     pub const SUBNET: u8 = 2;
+    /// Accept no source. The kernel program admits only the kinds above and drops any other value
+    /// (`source_allowed` ends in `_ => false`), so this needs no program of its own.
+    pub const NONE: u8 = 3;
 }
 
 /// Latch-policy discriminants ([`FlowAction::latch_policy`]) — mirrors `LatchPolicy`.

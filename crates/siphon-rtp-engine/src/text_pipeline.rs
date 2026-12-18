@@ -186,8 +186,9 @@ pub struct TextCall {
     a_to_b: TextDirection,
     /// B→A: party B sends (ingress = far text endpoint), forwarded to A's text endpoint.
     b_to_a: TextDirection,
-    /// Whether an accepted, SSRC-consistent packet re-points the reverse egress (symmetric latch).
-    latch: bool,
+    /// Whether an accepted, SSRC-consistent packet re-points the reverse egress (symmetric latch):
+    /// party A's stream, then party B's, apart so one hop can be `asymmetric`.
+    latch: (bool, bool),
     /// Active raw-RTP pcap capture (recording): each accepted text datagram is copied byte-for-byte to
     /// this sink — the *same* mechanism and sink the audio recorder uses (`a_local`/`b_local` are the
     /// text endpoints' engine-local addresses). `None` unless recording.
@@ -197,6 +198,13 @@ pub struct TextCall {
 }
 
 impl TextCall {
+    /// Set each party's learning apart: A's, then B's (an `asymmetric` leg never learns).
+    #[must_use]
+    pub fn with_leg_latch(mut self, near: bool, far: bool) -> Self {
+        self.latch = (near, far);
+        self
+    }
+
     /// Build a text call from its two directions and the call identity. `from_tag` is party A
     /// (offerer), `to_tag` party B (answerer): A→B text is `from`→`to`, B→A is `to`→`from`.
     #[must_use]
@@ -246,7 +254,7 @@ impl TextCall {
                 secure_ingress: b_to_a.secure_ingress,
                 secure_egress: b_to_a.secure_egress,
             },
-            latch,
+            latch: (latch, latch),
             capture: None,
             spool: None,
         }
@@ -318,10 +326,10 @@ impl TextCall {
             capture,
             spool,
         } = self;
-        let (direction, reverse) = if from_a {
-            (a_to_b, b_to_a)
+        let (direction, reverse, latch) = if from_a {
+            (a_to_b, b_to_a, &latch.0)
         } else {
-            (b_to_a, a_to_b)
+            (b_to_a, a_to_b, &latch.1)
         };
         let context = RefusalContext {
             component: "text-pipeline",

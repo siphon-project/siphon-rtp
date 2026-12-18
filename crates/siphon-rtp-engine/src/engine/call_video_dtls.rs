@@ -254,6 +254,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         call_id: &str,
         profile: &ProfileFlags,
+        // The DTLS party's leg is `asymmetric`: its video installs no learning latch.
+        latch_off: bool,
+        // The plain party's leg is `asymmetric`: its video source gate is never opened to any source.
+        plain_latch_off: bool,
         legs: DtlsVideoLegs,
     ) -> Result<(), String> {
         let Some(side) = self
@@ -287,7 +291,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             let attached = bridge.attach_video(&DtlsVideoPlan {
                 secure_endpoint: legs.audio_endpoint,
                 plain_endpoint: plain,
-                plain_source: bridge_source_filter(profile, legs.plain_address),
+                plain_source: bridge_source_filter(profile, legs.plain_address, plain_latch_off),
                 plain_dst: legs.plain_address,
                 payload_types: side.payload_types.clone(),
                 to_secure: legs.to_secure,
@@ -315,10 +319,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             let plan = DtlsCallPlan {
                 tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
                 plain_endpoint: plain,
-                plain_source: bridge_source_filter(profile, legs.plain_address),
+                plain_source: bridge_source_filter(profile, legs.plain_address, plain_latch_off),
                 plain_dst: legs.plain_address,
                 secure_endpoint: secure,
-                secure_source: bridge_source_filter(profile, legs.secure_address),
+                secure_source: bridge_source_filter(profile, legs.secure_address, latch_off),
                 secure_dst: legs.secure_address,
                 secure_local: legs.secure_local,
                 certificate,
@@ -328,6 +332,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     fingerprint.bytes,
                 ),
                 gate_on_ice: false,
+                latch_off,
                 ice_validated: None,
                 plain_rtcp: None,
             };

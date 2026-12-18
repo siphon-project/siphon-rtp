@@ -49,6 +49,9 @@ struct UdptlDirection {
     /// Layer-3 latch. Address-only and learn-once, because a UDPTL stream carries nothing that could
     /// prove a new source is the same stream — see [`OpaqueLatch`].
     source_latch: OpaqueLatch,
+    /// Whether this direction learns its source at all. `false` for an `asymmetric` call: the
+    /// datagram is relayed to the peer's signalled address and no source is ever adopted.
+    learns: bool,
     /// The endpoint this direction transmits from (the peer leg's).
     egress_endpoint: EndpointId,
     /// Where to transmit until the peer's own first accepted datagram moves its latch: the
@@ -80,6 +83,7 @@ impl UdptlDirection {
             ingress_endpoint: config.ingress_endpoint,
             accepted_source: config.accepted_source,
             source_latch: OpaqueLatch::default(),
+            learns: true,
             egress_endpoint: config.egress_endpoint,
             egress_dst: config.egress_dst,
             relayed: 0,
@@ -109,6 +113,16 @@ impl UdptlCall {
             a_to_b: UdptlDirection::new(a_to_b),
             b_to_a: UdptlDirection::new(b_to_a),
         }
+    }
+
+    /// Whether each party's stream moves the destination it is answered at: A's, then B's. A party
+    /// that does not learn (an `asymmetric` leg) is answered at its signalled address and nothing
+    /// moves it; the other keeps learning (docs/security-and-nat.md §4 layer 3, "asymmetric").
+    #[must_use]
+    pub fn with_leg_learning(mut self, near: bool, far: bool) -> Self {
+        self.a_to_b.learns = near;
+        self.b_to_a.learns = far;
+        self
     }
 
     /// The two endpoints this call owns, for the dispatcher's routing table and for teardown.
@@ -149,7 +163,7 @@ impl UdptlCall {
         // Layer 3 — the latch. Drop on reject, exactly as the `Forward` path drops, and before the
         // datagram reaches the peer: declining only to *aim* at it while still relaying it is the
         // shape of the bug §4 layer 3 records as fixed once already for RTP.
-        if direction.source_latch.admit(packet.source) == ReplyLatch::Reject {
+        if direction.learns && direction.source_latch.admit(packet.source) == ReplyLatch::Reject {
             direction.dropped += 1;
             direction.refusals.log(Refusal::NewSource, context);
             return Ingress::Refused;
@@ -157,7 +171,10 @@ impl UdptlCall {
 
         // The reverse direction now replies to where this one's datagrams actually come from
         // (symmetric relaying, RFC 4961 in spirit — UDPTL has no RTP/RTCP pairing of its own).
-        let latched = direction.source_latch.latched();
+        let latched = direction
+            .learns
+            .then(|| direction.source_latch.latched())
+            .flatten();
         let reverse = match peer {
             DirectionLabel::AtoB => &mut self.b_to_a,
             DirectionLabel::BtoA => &mut self.a_to_b,

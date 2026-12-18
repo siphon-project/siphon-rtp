@@ -34,6 +34,7 @@ mod dispatch;
 mod early_ice;
 mod event_delivery;
 mod event_router;
+mod latch_policy;
 pub use capture_session::PcapGauges;
 pub use event_router::ConnectionEvents;
 mod fax;
@@ -68,6 +69,7 @@ mod near_dtls;
 mod offer;
 mod offer_far;
 mod offer_local;
+mod offer_local_formats;
 mod payload_type_map;
 mod pipeline_kind;
 mod play;
@@ -398,7 +400,7 @@ impl Leg {
 /// of the dialog — a re-offer from B does not make B "the offerer" of the call, it is B's SDP recorded
 /// on B's leg.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Party {
+pub(super) enum Party {
     /// A, facing the near leg.
     Near,
     /// B, facing the far leg.
@@ -410,6 +412,39 @@ impl Party {
         match self {
             Party::Near => "near",
             Party::Far => "far",
+        }
+    }
+}
+
+/// Which legs of a call never learn a source: `asymmetric` is per leg (rtpengine's flag, the side whose
+/// profile carries it), so a call can hold one hop between two engines and a NATed caller or trunk on
+/// its other leg. A leg that is `off` stays so for the life of the call, whatever its party's later
+/// profiles carry (docs/security-and-nat.md §4 layer 3, "asymmetric").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LegLatchOff {
+    pub(super) near: bool,
+    pub(super) far: bool,
+}
+
+impl LegLatchOff {
+    pub(super) fn of(self, party: Party) -> bool {
+        match party {
+            Party::Near => self.near,
+            Party::Far => self.far,
+        }
+    }
+
+    /// `self` with `party`'s leg off when `off`; a leg already off stays off.
+    pub(super) fn with(self, party: Party, off: bool) -> Self {
+        match party {
+            Party::Near => Self {
+                near: self.near || off,
+                ..self
+            },
+            Party::Far => Self {
+                far: self.far || off,
+                ..self
+            },
         }
     }
 }
@@ -642,6 +677,12 @@ struct Call {
     /// for the single-leg anchor, which is built later from the call and would otherwise gate on the
     /// exact signalled IP whatever the controller asked for.
     caller_source_posture: negotiate::SourcePosture,
+    /// The legs that never learn a source: the party whose profile carried `asymmetric` (rtpengine's
+    /// "send to the SDP address, do not learn it from media") is off for the rest of the call, so a
+    /// re-offer or re-answer of that party that omits the flag cannot bring a learning latch back
+    /// ([`Engine::settle_latch_policy`] re-adds the flag to that party's later profiles). The other
+    /// leg keeps the posture its own profile gave it.
+    latch_off: LegLatchOff,
     /// The SDES key material behind a single-leg anchor's secure caller, kept so the leg can be
     /// handed to a WebSocket takeover with its SRTP state intact (see `Engine::attach_to_anchor`).
     /// `None` on any other call. Shared with the media actor while it runs; unwrapped only after the
@@ -727,6 +768,13 @@ struct Call {
     /// The engine's own offer of an [`Engine::offer_local`] call that its answer has not yet
     /// completed (see [`offer_local`]); `None` on every other call, and again once the answer lands.
     local_offer: Option<offer_local::LocalOfferState>,
+    /// Why each takeover leg's ingress datagrams were dropped, by reason, kept on the call so the
+    /// breakdown outlives the bridge's route: a detach, and an attach after it, count into the same
+    /// one, and the CDR's breakdown sums to the leg's `packets_dropped`. Empty on every other call.
+    ws_drops: Vec<(
+        siphon_rtp_datapath::EndpointId,
+        Arc<crate::ingress::DropReasons>,
+    )>,
     /// The `o=` session id and version of the last description the engine wrote as the originator
     /// of this single-leg call, so the next one continues it (RFC 3264 §8). `None` on a call whose
     /// descriptions are the parties' own.
@@ -966,6 +1014,8 @@ impl Call {
             to_tag: self.to_tag.clone(),
             pipeline: pipeline_snapshot(self.pipeline),
             fax_passthrough: self.fax_passthrough,
+            asymmetric_near: self.latch_off.near,
+            asymmetric_far: self.latch_off.far,
             split_isolated: self.promotion_reasons.contains(&PromotionReason::WsSplit),
             near_sip_call_id: self.near_sip_call_id.clone(),
             far_sip_call_id: self.far_sip_call_id.clone(),

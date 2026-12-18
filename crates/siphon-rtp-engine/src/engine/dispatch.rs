@@ -535,8 +535,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         client: ClientId,
         scope: Option<&str>,
-        command: Command,
+        mut command: Command,
     ) -> (CmdResult, Option<u64>) {
+        if let Some(refusal) = self.settle_latch_policy(client, &mut command) {
+            return (refusal, None);
+        }
         // Boxed: the dispatch future is large, and moving it by value into the task-local scope would
         // put another copy of it on the stack of every command.
         super::turn_tag::tracking_created_instance(Box::pin(self.dispatch(client, scope, command)))

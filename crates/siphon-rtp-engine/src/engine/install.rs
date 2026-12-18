@@ -51,6 +51,8 @@ pub(super) struct AnswerWiring<'a> {
     pub(super) from_tag: &'a str,
     pub(super) to_tag: &'a str,
     pub(super) profile: &'a ProfileFlags,
+    /// The legs that never learn a source (`asymmetric`), each by its own party's profile.
+    pub(super) latch_off: super::LegLatchOff,
     /// The far party's SDP: B's answer, or B's re-offer when A is answering it.
     pub(super) info: &'a sdp::MediaInfo,
     pub(super) near: Leg,
@@ -168,7 +170,10 @@ impl AnswerWiring<'_> {
             a_to_b,
             b_to_a,
             latch,
-        );
+        )
+        // An `asymmetric` leg never learns its peer's source (docs/security-and-nat.md §4 layer 3);
+        // the other leg keeps `latch`.
+        .with_leg_latch(latch && !self.latch_off.near, latch && !self.latch_off.far);
         // A phone call on an association has its egress gates drawn from the directions this
         // exchange negotiated, before the actor is registered or keyed.
         let (toward_near, toward_far) = self.directions.map_or((true, true), |(near, far)| {
@@ -384,6 +389,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     ) -> Result<(), Box<CmdResult>> {
         let AnswerWiring {
             profile,
+            latch_off,
             near,
             far,
             near_gate_rtp,
@@ -415,8 +421,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // its peer leg's setting: it carries no SSRC, so `SymmetricLatch` never lets it aim a reply
         // on its own, but the rejection half still drops RTCP from a source that is not the latched
         // stream.
-        let near_latch = !wiring.near_ice && !wiring.agent_endpoints.contains(&near.rtp.id);
-        let far_latch = !wiring.far_ice && !wiring.agent_endpoints.contains(&far.rtp.id);
+        // An `asymmetric` leg never learns its peer's source either: it sends to the signalled
+        // address. Each leg takes its own party's posture.
+        let near_latch =
+            !latch_off.near && !wiring.near_ice && !wiring.agent_endpoints.contains(&near.rtp.id);
+        let far_latch =
+            !latch_off.far && !wiring.far_ice && !wiring.agent_endpoints.contains(&far.rtp.id);
         let mut flows = vec![
             // A's ingress → out the far endpoint toward B. Gated to A's effective source (its
             // `received-from` public IP when the offer supplied one).
@@ -424,7 +434,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 endpoint: near.rtp.id,
                 ingress_leg: near_side,
                 egress_leg: far_side,
-                accepted_source: bridge_source_filter(profile, near_gate_rtp.unwrap_or(a_rtp)),
+                accepted_source: bridge_source_filter(
+                    profile,
+                    near_gate_rtp.unwrap_or(a_rtp),
+                    latch_off.near,
+                ),
                 latch: near_latch,
                 out_endpoint: far.rtp.id,
                 out_dst: far_media_dst,
@@ -434,7 +448,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 endpoint: far.rtp.id,
                 ingress_leg: far_side,
                 egress_leg: near_side,
-                accepted_source: bridge_source_filter(profile, far_gate_rtp),
+                accepted_source: bridge_source_filter(profile, far_gate_rtp, latch_off.far),
                 latch: far_latch,
                 out_endpoint: near.rtp.id,
                 out_dst: near_media_dst.unwrap_or(a_rtp),
@@ -445,7 +459,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 endpoint: near_rtcp.id,
                 ingress_leg: near_side,
                 egress_leg: far_side,
-                accepted_source: bridge_source_filter(profile, near_gate_rtcp.unwrap_or(a_rtcp)),
+                accepted_source: bridge_source_filter(
+                    profile,
+                    near_gate_rtcp.unwrap_or(a_rtcp),
+                    latch_off.near,
+                ),
                 latch: near_latch,
                 out_endpoint: far_rtcp.id,
                 out_dst: far_rtcp_dst,
@@ -454,7 +472,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 endpoint: far_rtcp.id,
                 ingress_leg: far_side,
                 egress_leg: near_side,
-                accepted_source: bridge_source_filter(profile, far_gate_rtcp),
+                accepted_source: bridge_source_filter(profile, far_gate_rtcp, latch_off.far),
                 latch: far_latch,
                 out_endpoint: near_rtcp.id,
                 out_dst: near_rtcp_dst.unwrap_or(a_rtcp),
@@ -721,6 +739,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     ) -> Result<(), Box<CmdResult>> {
         let AnswerWiring {
             profile,
+            latch_off,
             info,
             near,
             far,
@@ -747,6 +766,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     Some(info.remote_rtcp),
                     near_gate_rtcp,
                     profile,
+                    latch_off.near,
                     near_ice,
                 )),
             );
@@ -757,6 +777,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     near.remote_rtcp,
                     Some(far_gate_rtcp),
                     profile,
+                    latch_off.far,
                     far_ice,
                 )),
             );
@@ -808,6 +829,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             from_tag,
             to_tag,
             profile,
+            latch_off,
             near,
             far,
             near_gate_rtp,
@@ -842,6 +864,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Some(far_media_dst),
             near_gate_rtp,
             profile,
+            latch_off.near,
             near_ice,
         );
         let near_rule = if muxed {
@@ -859,6 +882,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             near_media_dst,
             Some(far_gate_rtp),
             profile,
+            latch_off.far,
             far_ice,
         );
         let far_rule = if muxed { rtcp_rule(far_rule) } else { far_rule };
@@ -897,6 +921,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 Some(far_rtcp_dst),
                 near_gate_rtcp,
                 profile,
+                latch_off.near,
                 near_ice,
             ));
             let near_rtcp_action = FlowAction::Forward(near_rtcp_rule);
@@ -909,6 +934,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 near_rtcp_dst,
                 Some(far_gate_rtcp),
                 profile,
+                latch_off.far,
                 far_ice,
             ));
             let far_rtcp_action = FlowAction::Forward(far_rtcp_rule);
@@ -1238,6 +1264,8 @@ pub(super) struct AnswerText<'a> {
     pub(super) from_tag: &'a str,
     pub(super) to_tag: &'a str,
     pub(super) profile: &'a ProfileFlags,
+    /// The legs that never learn a source (`asymmetric`), each by its own party's profile.
+    pub(super) latch_off: super::LegLatchOff,
     /// The far party's SDP: B's answer, or B's re-offer when A is answering it.
     pub(super) info: &'a sdp::MediaInfo,
     pub(super) near: Leg,
@@ -1279,6 +1307,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             from_tag,
             to_tag,
             profile,
+            latch_off,
             info,
             near,
             far,
@@ -1322,6 +1351,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     Some(far_text_gate),
                     near_text_gate,
                     profile,
+                    latch_off.near,
                     false,
                 ));
                 if let Err(error) = self.datapath.install_flow(near_text.id, near_text_action) {
@@ -1332,6 +1362,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     near_text_gate,
                     Some(far_text_gate),
                     profile,
+                    latch_off.far,
                     false,
                 ));
                 if let Err(error) = self.datapath.install_flow(far_text.id, far_text_action) {
@@ -1386,6 +1417,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         Some(far_text_gate),
                         near_text_gate,
                         profile,
+                        latch_off.near,
                         false,
                     );
                     let far_rule = ingress_rule(
@@ -1393,10 +1425,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         Some(near_text_gate.unwrap_or(a_text_dst)),
                         Some(far_text_gate),
                         profile,
+                        latch_off.far,
                         false,
                     );
-                    let latch =
-                        near_rule.latch != LatchPolicy::Off || far_rule.latch != LatchPolicy::Off;
+                    let latch = (
+                        near_rule.latch != LatchPolicy::Off,
+                        far_rule.latch != LatchPolicy::Off,
+                    );
                     // One `SecureLeg` per text leg (its own SDES keys), each shared by both directions —
                     // exactly as the audio bridge shares a leg's contexts (single-owner actor ⇒ the
                     // `Mutex` is uncontended).
@@ -1452,8 +1487,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         Some(to_tag.to_string()),
                         a_to_b,
                         b_to_a,
-                        latch,
-                    );
+                        latch.0 || latch.1,
+                    )
+                    .with_leg_latch(latch.0, latch.1);
                     // Event::Text flows only when the controller asked for it (parity with the plaintext
                     // path); the CDR content QoS accrues regardless (read via `final_counters`).
                     self.text

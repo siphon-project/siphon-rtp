@@ -14,7 +14,7 @@
 //! answer unchanged. A `delete` with a `to_tag` drops the far leg and puts the local pipeline back, so
 //! the controller can play another prompt or dial someone else.
 
-use super::LegBind;
+use super::{LegBind, Party};
 use siphon_rtp_codec::factory::CodecSpec;
 use siphon_rtp_datapath::{AddressFamily, Datapath, FlowAction};
 use siphon_rtp_proto::{
@@ -294,6 +294,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let recorded = match self.calls.get_mut(call_id) {
             Some(mut call) if call.from_tag == from_tag && far_offer_refusal(&call).is_none() => {
                 call.far = Some(far);
+                // The far leg is created here, so this is the one point that may flag it `asymmetric`
+                // (and only now that the leg is recorded): a later default `answer` keeps it Off.
+                call.latch_off = call.latch_off.with(Party::Far, profile.asymmetric());
                 // The caller is held on the codec it was answered with, whatever the far party picks:
                 // `answer` adopts the far party's codec only when it is this one, and otherwise
                 // engages the transcoder, as `codec-mask` holds a near codec.

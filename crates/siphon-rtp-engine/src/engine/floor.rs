@@ -330,13 +330,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 tag,
                 endpoint: endpoint.id,
                 destination: gate,
-                accepted_source: bridge_source_filter(profile, gate),
+                accepted_source: bridge_source_filter(profile, gate, profile.asymmetric()),
                 ssrc: random_ssrc(),
                 events: self.app_event_queue(owner),
                 keys,
                 fmtp: profile.floor_fmtp.clone(),
                 format,
                 restore: None,
+                learns: !profile.asymmetric(),
             },
         );
     }
@@ -401,9 +402,21 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 return;
             }
         };
-        for (endpoint, tag, gate, keys) in [
-            (near_endpoint, wiring.from_tag, near_gate, near_keys),
-            (far_endpoint, wiring.to_tag, far_gate, far_keys),
+        for (endpoint, tag, gate, keys, learns) in [
+            (
+                near_endpoint,
+                wiring.from_tag,
+                near_gate,
+                near_keys,
+                !wiring.latch_off.near,
+            ),
+            (
+                far_endpoint,
+                wiring.to_tag,
+                far_gate,
+                far_keys,
+                !wiring.latch_off.far,
+            ),
         ] {
             floors.register(
                 &self.datapath,
@@ -412,13 +425,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     tag: tag.to_string(),
                     endpoint: endpoint.id,
                     destination: gate,
-                    accepted_source: bridge_source_filter(wiring.profile, gate),
+                    accepted_source: bridge_source_filter(wiring.profile, gate, !learns),
                     ssrc: random_ssrc(),
                     events: events.clone(),
                     keys,
                     fmtp: wiring.profile.floor_fmtp.clone(),
                     format: near.floor_format,
                     restore: None,
+                    learns,
                 },
             );
         }

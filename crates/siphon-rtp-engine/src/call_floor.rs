@@ -71,6 +71,9 @@ pub struct CallFloorLeg {
     pub format: ControlFormat,
     /// What a standby resumes from a checkpoint; `None` for a leg that starts fresh.
     pub restore: Option<FloorRestore>,
+    /// Whether the leg learns its party's source. `false` for an `asymmetric` call: floor control
+    /// goes to the signalled address and no datagram can move it (docs/security-and-nat.md §4 layer 3).
+    pub learns: bool,
 }
 
 /// The live state of a floor leg that a standby resumes (HA, [`CallFloors::leg_state`]).
@@ -327,26 +330,28 @@ impl CallFloors {
             return Ingress::Refused;
         }
         // Layer 5h: learn the reply address once, never move it. A keyed leg authenticates first
-        // (TS 33.180 §9.4.1), so only a verified packet can latch.
-        let data = match floor_srtcp::admit(
-            &mut leg.protection,
-            &mut leg.latch,
-            &leg.refusals,
-            context,
-            packet,
-        ) {
-            Ok((data, learned)) => {
-                if let Some(destination) = learned {
-                    leg.config.destination = destination;
-                }
-                data
-            }
-            Err(FloorDrop::Latch) => return Ingress::Refused,
-            Err(FloorDrop::Unauthenticated) => {
-                leg.refused += 1;
-                return Ingress::Refused;
-            }
+        // (TS 33.180 §9.4.1), so only a verified packet can latch. An `asymmetric` leg runs the same
+        // admission against a latch that is thrown away, so nothing it sees is ever remembered.
+        let mut unlearned = OpaqueLatch::default();
+        let latch = if leg.config.learns {
+            &mut leg.latch
+        } else {
+            &mut unlearned
         };
+        let data =
+            match floor_srtcp::admit(&mut leg.protection, latch, &leg.refusals, context, packet) {
+                Ok((data, learned)) => {
+                    if let Some(destination) = learned.filter(|_| leg.config.learns) {
+                        leg.config.destination = destination;
+                    }
+                    data
+                }
+                Err(FloorDrop::Latch) => return Ingress::Refused,
+                Err(FloorDrop::Unauthenticated) => {
+                    leg.refused += 1;
+                    return Ingress::Refused;
+                }
+            };
         surface_app_to_queue(
             AppScope::Call(&leg.config.call_id),
             &leg.config.tag,
@@ -738,6 +743,7 @@ mod tests {
             fmtp: None,
             format: ControlFormat::Mcptt,
             restore: None,
+            learns: true,
         }
     }
 

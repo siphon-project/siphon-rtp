@@ -86,6 +86,7 @@ fn video_of(index: usize) -> VideoConfig {
         feedback: VideoFeedback::SUPPORTED,
         cname: "cname".to_string(),
         bundled: false,
+        latch: true,
     }
 }
 

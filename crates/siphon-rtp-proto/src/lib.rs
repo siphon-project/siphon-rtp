@@ -1930,7 +1930,27 @@ pub struct ProfileFlags {
     pub receiver_formats: Vec<AgreedFormat>,
 }
 
+/// The `flags` entry that opts a leg out of source learning: no latch, replies and relayed media go
+/// to the signalled address only (rtpengine `asymmetric`; RFC 4961 symmetric RTP is what it turns off).
+pub const ASYMMETRIC_FLAG: &str = "asymmetric";
+
+/// The `flags` entry that opens a leg's source gate to any address and latches the first stream
+/// (rtpengine `symmetric`). Contradicts [`ASYMMETRIC_FLAG`].
+pub const SYMMETRIC_FLAG: &str = "symmetric";
+
 impl ProfileFlags {
+    /// Whether `flags` carries [`ASYMMETRIC_FLAG`]: the leg never learns its peer's source.
+    #[must_use]
+    pub fn asymmetric(&self) -> bool {
+        self.flags.iter().any(|flag| flag == ASYMMETRIC_FLAG)
+    }
+
+    /// Whether `flags` carries [`SYMMETRIC_FLAG`].
+    #[must_use]
+    pub fn symmetric(&self) -> bool {
+        self.flags.iter().any(|flag| flag == SYMMETRIC_FLAG)
+    }
+
     /// The transmission control formats in force: [`ProfileFlags::transmission_control_formats`],
     /// or `[MCPTT]` when it is empty.
     #[must_use]
@@ -2083,6 +2103,12 @@ pub struct LegSummary {
     /// Packets dropped on the engine's side of this leg (source-gate / latch / jitter overflow), not
     /// network loss — see `packets_lost` for the RFC 3550 network-loss estimate.
     pub packets_dropped: u64,
+    /// `packets_dropped` by reason (`source`, `latch`, `auth`, `replay`, `not_srtp`, `unknown_mki`,
+    /// `unkeyed`, `payload_type`, `mailbox_full`, `ice_pending`, `other`), for the legs whose
+    /// consumer counts why it refused a datagram (today the WebSocket takeover). Only reasons that
+    /// occurred are present; empty when none were counted, which does not mean none were dropped.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub packets_dropped_by_reason: std::collections::BTreeMap<String, u64>,
     /// The inbound stream's SSRC (RFC 3550), when measured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssrc: Option<u32>,
@@ -3052,6 +3078,7 @@ mod tests {
                     packets_out: 3469,
                     bytes_out: 596_468,
                     packets_dropped: 0,
+                    packets_dropped_by_reason: Default::default(),
                     ssrc: Some(0x8a8b_25c0),
                     packets_lost: Some(1),
                     loss_percent: Some(0.04),
@@ -3078,6 +3105,7 @@ mod tests {
                     packets_out: 32,
                     bytes_out: 5388,
                     packets_dropped: 0,
+                    packets_dropped_by_reason: Default::default(),
                     ssrc: None,
                     packets_lost: None,
                     loss_percent: None,
@@ -3278,6 +3306,25 @@ mod tests {
             }
             other => panic!("expected detach_ws_tee, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_asymmetric_flag_defaults_off_and_round_trips_as_a_flags_entry() {
+        assert!(!ProfileFlags::default().asymmetric());
+        assert!(!ProfileFlags::default().symmetric());
+        let profile: ProfileFlags =
+            serde_json::from_str(r#"{"flags":["trust-address","asymmetric"]}"#).expect("parse");
+        assert!(profile.asymmetric());
+        assert!(!profile.symmetric());
+        let back = serde_json::to_string(&profile).expect("serialize");
+        assert_eq!(back, r#"{"flags":["trust-address","asymmetric"]}"#);
+        let both: ProfileFlags =
+            serde_json::from_str(r#"{"flags":["symmetric","asymmetric"]}"#).expect("parse");
+        assert!(both.asymmetric() && both.symmetric());
+        // A flag name that merely contains the word is not the flag.
+        let other: ProfileFlags =
+            serde_json::from_str(r#"{"flags":["asymmetric-video"]}"#).expect("parse");
+        assert!(!other.asymmetric());
     }
 
     #[test]

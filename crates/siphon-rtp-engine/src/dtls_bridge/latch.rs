@@ -242,7 +242,7 @@ pub(super) fn latch_for(
 ) -> (Option<Arc<IngressLatch>>, Option<SocketAddr>) {
     // Retired whatever this registration becomes, before the caller re-points the leg.
     let handover = previous.map(IngressLatch::retire);
-    if plan.gate_on_ice {
+    if plan.gate_on_ice || plan.latch_off {
         return (None, None);
     }
     let bar = |transport: SocketAddr| {
@@ -336,11 +336,11 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     /// none on a leg ICE manages. A pipeline flow never admits to it, so it stays empty until the
     /// release resumes what the actor learned into it ([`IngressLatch::resume`]).
     pub(super) fn latch_for_pipeline(
-        gate_on_ice: bool,
+        no_latch: bool,
         signalled: SocketAddr,
         destination: &SecureDestination,
     ) -> Option<Arc<IngressLatch>> {
-        if gate_on_ice {
+        if no_latch {
             return None;
         }
         let latch = Arc::new(IngressLatch::new(
@@ -456,6 +456,7 @@ mod tests {
             certificate,
             role: DtlsRole::Server,
             gate_on_ice,
+            latch_off: false,
             ice_validated: None,
             plain_rtcp: None,
         }
@@ -490,6 +491,27 @@ mod tests {
         let (latch, kept) = latch_for(&plan(SourceFilter::Any, false, signalled), None, 0);
         assert!(latch.is_some());
         assert_eq!(kept, None);
+    }
+
+    #[test]
+    fn an_asymmetric_plan_installs_no_latch_even_on_a_leg_ice_does_not_manage() {
+        // `asymmetric`: the leg never learns, so there is no latch to move the reply destination
+        // and nothing for a later re-registration to carry over.
+        let signalled = "192.0.2.1:4000";
+        let exact = SourceFilter::Exact(address(signalled).ip());
+        let mut asymmetric = plan(exact, false, signalled);
+        asymmetric.latch_off = true;
+        let (latch, kept) = latch_for(&asymmetric, None, 0);
+        assert!(latch.is_none());
+        assert_eq!(kept, None);
+        // Moving the peer on a re-answer is no different: still no latch, no bar to carry.
+        asymmetric.secure_dst = address("192.0.2.1:4002");
+        let (latch, kept) = latch_for(&asymmetric, None, 0);
+        assert!(latch.is_none());
+        assert_eq!(kept, None);
+        // The same plan without the flag does latch (the control).
+        let (latch, _) = latch_for(&plan(exact, false, signalled), None, 0);
+        assert!(latch.is_some());
     }
 
     #[test]
@@ -724,6 +746,7 @@ mod tests {
                 fingerprint.bytes.clone(),
             ),
             gate_on_ice: false,
+            latch_off: false,
             ice_validated: None,
             plain_rtcp: None,
         };

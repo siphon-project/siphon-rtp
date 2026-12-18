@@ -75,6 +75,7 @@ mod tests {
             packets_out: 100,
             bytes_out: 0,
             packets_dropped: dropped,
+            packets_dropped_by_reason: Default::default(),
             ssrc: None,
             packets_lost: None,
             loss_percent: None,

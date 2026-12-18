@@ -212,6 +212,7 @@ pub(super) fn source_filter_snapshot(filter: SourceFilter) -> crate::ha::SourceF
         SourceFilter::Exact(ip) => SourceFilterSnapshot::Exact(ip),
         SourceFilter::Subnet(ip, bits) => SourceFilterSnapshot::Subnet(ip, bits),
         SourceFilter::Any => SourceFilterSnapshot::Any,
+        SourceFilter::Closed => SourceFilterSnapshot::Closed,
     }
 }
 
@@ -232,6 +233,7 @@ pub(super) fn restore_source_filter(filter: crate::ha::SourceFilterSnapshot) -> 
         SourceFilterSnapshot::Exact(ip) => SourceFilter::Exact(ip),
         SourceFilterSnapshot::Subnet(ip, bits) => SourceFilter::Subnet(ip, bits),
         SourceFilterSnapshot::Any => SourceFilter::Any,
+        SourceFilterSnapshot::Closed => SourceFilter::Closed,
     }
 }
 
@@ -743,9 +745,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // The leg is registered first: its phone keeps sending to the rebound port, and the first
         // datagram reaches the dispatcher the instant the `Redirect` lands.
         let [near_prepared, far_prepared] = floors;
-        for (prepared, endpoint, tag) in [
-            (near_prepared, near_floor, Some(tags.0)),
-            (far_prepared, far_floor, tags.1),
+        for (prepared, endpoint, tag, learns) in [
+            (
+                near_prepared,
+                near_floor,
+                Some(tags.0),
+                !snapshot.asymmetric_near,
+            ),
+            (far_prepared, far_floor, tags.1, !snapshot.asymmetric_far),
         ] {
             if let (Some(prepared), Some(endpoint), Some(tag)) = (prepared, endpoint, tag) {
                 self.register_restored_floor(
@@ -754,6 +761,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     &tag,
                     endpoint.id,
                     prepared,
+                    learns,
                 );
                 if let Err(error) = self
                     .datapath
@@ -862,6 +870,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 far_telephone_event: None,
                 pipeline: media.pipeline,
                 fax_passthrough: snapshot.fax_passthrough,
+                latch_off: super::LegLatchOff {
+                    near: snapshot.asymmetric_near,
+                    far: snapshot.asymmetric_far,
+                },
                 near_sip_call_id: snapshot.near_sip_call_id.clone(),
                 far_sip_call_id: snapshot.far_sip_call_id.clone(),
                 // Only read by the single-leg anchor, and a single-leg call is never checkpointed.
@@ -898,6 +910,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 seating: false,
                 secure_hold: None,
                 local_offer: None,
+                ws_drops: Vec::new(),
                 local_origin: None,
                 payload_type_map,
                 instance: super::next_call_instance(),
@@ -1014,7 +1027,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // owns the transport (docs/security-and-nat.md §4 layer 4) — the same rule the live
                 // install applies. Defaulting the other way would leave a restored NATed leg
                 // replying to the address in its `c=` for the rest of the call.
-                latch: snapshot.ice.is_none(),
+                // A flow's own ingress party decides: the far party's leg when it is the keyed one
+                // (`Decrypt`), else the near party's.
+                latch: snapshot.ice.is_none()
+                    && !(if ingress_leg.is_some() {
+                        snapshot.asymmetric_far
+                    } else {
+                        snapshot.asymmetric_near
+                    }),
                 out_endpoint: out.id,
                 out_dst: plan.out_dst,
             });
@@ -1147,8 +1167,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             snapshot.to_tag.clone(),
             a_to_b,
             b_to_a,
-            true, // relay latch (the `no-latch` flag is not carried in the snapshot)
-        );
+            // The relay latch (the `no-latch` flag is not carried in the snapshot), off for an
+            // asymmetric leg.
+            !snapshot.asymmetric_near || !snapshot.asymmetric_far,
+        )
+        .with_leg_latch(!snapshot.asymmetric_near, !snapshot.asymmetric_far);
         let (media_call, far_local_crypto, far_remote_crypto) = match secure_parts {
             Some((far_local, far_remote, leg, rtcp_relays)) => (
                 media_call

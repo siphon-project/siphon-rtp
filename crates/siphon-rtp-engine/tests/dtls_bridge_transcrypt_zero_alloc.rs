@@ -167,6 +167,7 @@ async fn allocations_over(shape: Shape, sdes_plain_peer: bool) -> usize {
         role: DtlsRole::Server,
         peer_fingerprint: peer_cert.fingerprint(),
         gate_on_ice: false,
+        latch_off: false,
         ice_validated: None,
         plain_rtcp: Some(PlainRtcp {
             endpoint: plain_rtcp.id,

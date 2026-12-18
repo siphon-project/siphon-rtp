@@ -90,6 +90,8 @@ struct SeatPlan {
     /// For a leg seated again after `conference_leave`: what its last seat recorded. Its SRTP
     /// contexts, which the room handed back when it left, are taken off the call when the move runs.
     reseat: Option<CallSeat>,
+    /// The call is `asymmetric` (first seating and a reseat alike): the seat learns no source.
+    latch_off: bool,
 }
 
 /// What the call's previous media owner left for the seat once it stopped.
@@ -206,7 +208,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             egress_endpoint: plan.leg.rtp.id,
             egress_dst: remote,
             accepted_source: SourceFilter::Exact(remote.ip()),
-            latch: true,
+            latch: !plan.latch_off,
             // The room originates its own stream toward the party: a new SSRC, sequence and timestamp
             // base, which RFC 3550 §8 permits. The first packet carries the marker bit (§5.1).
             egress_ssrc: random_ssrc(),
@@ -493,6 +495,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             };
             let plan = SeatPlan {
                 owner: call.owner,
+                // The remaining leg's own party decides (the seat remembers whose it was).
+                latch_off: if seat.party_is_caller {
+                    call.latch_off.near
+                } else {
+                    call.latch_off.far
+                },
                 leg: call.near,
                 peer: None,
                 party: Party::Near,
@@ -605,6 +613,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         call.seating = true;
         Ok(SeatPlan {
             owner: call.owner,
+            // The seated party's own leg.
+            latch_off: call.latch_off.of(party),
             leg,
             peer: Some(peer),
             party,
@@ -965,9 +975,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // latch knows the stream it relayed. The seat promotes the leg to the decoding path
                 // simply by redirecting its endpoint to the dispatcher once the seat is open.
                 let accepted_source = forward_gate.unwrap_or_else(|| {
-                    plan.leg
-                        .remote_rtp
-                        .map_or(SourceFilter::Any, |remote| SourceFilter::Exact(remote.ip()))
+                    plan.leg.remote_rtp.map_or(
+                        // No peer address yet: an `asymmetric` leg admits nothing (never learns),
+                        // a learning one stays open until its first signalled packet.
+                        if plan.latch_off {
+                            SourceFilter::Closed
+                        } else {
+                            SourceFilter::Any
+                        },
+                        |remote| SourceFilter::Exact(remote.ip()),
+                    )
                 });
                 let relayed_ssrc = peer_endpoint.and_then(|peer| self.datapath.latched_ssrc(peer));
                 Ok(TakenOver {

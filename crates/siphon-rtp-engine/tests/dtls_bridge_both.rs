@@ -155,6 +155,7 @@ impl Party {
             role,
             peer_fingerprint: self.cert.fingerprint(),
             gate_on_ice: false,
+            latch_off: false,
             ice_validated: None,
             plain_rtcp: None,
         }

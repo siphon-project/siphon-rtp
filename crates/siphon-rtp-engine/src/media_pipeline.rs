@@ -293,6 +293,7 @@ pub(crate) fn validate_echo_delay_search_ms(profile: &ProfileFlags) -> Result<()
 /// # Errors
 /// The reason string, ready to return as a `CmdResult::Error`.
 pub(crate) fn validate_profile(profile: &ProfileFlags) -> Result<(), String> {
+    refuse_contradictory_latch_flags(profile)?;
     validate_echo_delay_search_ms(profile)?;
     crate::engine::validate_sip_call_id(profile)?;
     crate::capture::validate_capture_request(profile)?;
@@ -300,6 +301,19 @@ pub(crate) fn validate_profile(profile: &ProfileFlags) -> Result<(), String> {
     refuse_floor_security(profile)?;
     crate::floor_srtcp::refuse_media_srtcp_keys(profile)?;
     validate_fax_passthrough(profile)
+}
+
+/// `symmetric` opens the gate and latches the first stream, `asymmetric` never learns a source: one
+/// leg cannot be both, and picking one silently would change who a reply goes to.
+pub(crate) fn refuse_contradictory_latch_flags(profile: &ProfileFlags) -> Result<(), String> {
+    if profile.asymmetric() && profile.symmetric() {
+        return Err(
+            "asymmetric-conflicts-with-symmetric: a profile cannot carry both `symmetric` (learn the \
+             peer's source) and `asymmetric` (never learn it)"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// The controller's `floor_fmtp` is written into an SDP line verbatim, so a line break in it would
@@ -2981,8 +2995,10 @@ pub struct MediaCall {
     a_to_b: Direction,
     /// Media from party B toward party A.
     b_to_a: Direction,
-    /// Latch each party's observed source so the reverse direction replies symmetrically (RFC 3550).
-    latch: bool,
+    /// Latch each party's observed source so the reverse direction replies symmetrically (RFC 3550):
+    /// party A's (the `a_to_b` ingress) and party B's (the `b_to_a` ingress), apart so one hop of a
+    /// call can be `asymmetric` while the other still learns.
+    latch: (bool, bool),
     /// Echo-test mode: reflect each party's ingress audio straight back to itself instead of
     /// forwarding it to the peer ([`MediaControl::Echo`]). Off for normal calls.
     echo: bool,
@@ -3018,6 +3034,21 @@ pub struct PcapCapture {
 }
 
 impl MediaCall {
+    /// Whether this actor learns each party's source, A's then B's (tests: what a rebuild installed).
+    #[cfg(test)]
+    pub(crate) fn learns_sources(&self) -> (bool, bool) {
+        self.latch
+    }
+
+    /// Set each party's learning apart: A's, then B's. A party that does not learn replies to its
+    /// signalled address only (an `asymmetric` leg), while the other keeps the posture it was built
+    /// with.
+    #[must_use]
+    pub fn with_leg_latch(mut self, near: bool, far: bool) -> Self {
+        self.latch = (near, far);
+        self
+    }
+
     /// Deliver the RTCP APP packets of either party's audio RTCP to `queue`.
     #[must_use]
     pub fn with_app_events(mut self, queue: Option<AppEventQueue>) -> Self {
@@ -3270,7 +3301,7 @@ impl MediaCall {
             observed: None,
             a_to_b: Direction::new(a_to_b),
             b_to_a: Direction::new(b_to_a),
-            latch,
+            latch: (latch, latch),
             echo: false,
             rtcp: Vec::new(),
             capture: None,
@@ -3321,7 +3352,7 @@ impl MediaCall {
             observed: None,
             a_to_b: Direction::new_relay(a_to_b),
             b_to_a: Direction::new_relay(b_to_a),
-            latch,
+            latch: (latch, latch),
             echo: false,
             rtcp: Vec::new(),
             capture: None,
@@ -3411,7 +3442,7 @@ impl MediaCall {
                         &mut self.b_to_a,
                         &packet.data,
                         packet.source,
-                        self.latch,
+                        self.latch.0,
                         packet.arrival,
                         meta,
                         out,
@@ -3425,7 +3456,7 @@ impl MediaCall {
                 let admitted = self.a_to_b.handle(
                     &packet.data,
                     packet.source,
-                    self.latch,
+                    self.latch.0,
                     packet.arrival,
                     meta,
                     self.b_to_a.echo_reference.as_mut(),
@@ -3494,7 +3525,7 @@ impl MediaCall {
                         &mut self.a_to_b,
                         &packet.data,
                         packet.source,
-                        self.latch,
+                        self.latch.1,
                         packet.arrival,
                         meta,
                         out,
@@ -3507,7 +3538,7 @@ impl MediaCall {
                 let admitted = self.b_to_a.handle(
                     &packet.data,
                     packet.source,
-                    self.latch,
+                    self.latch.1,
                     packet.arrival,
                     meta,
                     self.a_to_b.echo_reference.as_mut(),
