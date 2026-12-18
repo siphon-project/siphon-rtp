@@ -743,6 +743,7 @@ async fn attach_ws_bridge_refuses_video_relay_instead_of_ignoring_it() {
         from_tag: "a".into(),
         ws_uri: "ws://192.0.2.1:9/".into(),
         profile: Some(anchor()),
+        metadata: None,
     };
     assert_video_relay_refused("attach_ws_bridge", command).await;
 }

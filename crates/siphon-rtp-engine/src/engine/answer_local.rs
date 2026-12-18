@@ -362,6 +362,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // yet) — so there is nothing for a detach to put back either.
                 egress: None,
                 takeover: None,
+                // Only the runtime `attach_ws_bridge` carries per-attach metadata.
+                metadata: None,
                 socket: Some(socket),
             })
             .await

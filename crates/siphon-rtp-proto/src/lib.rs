@@ -1059,6 +1059,16 @@ pub enum Command {
         /// `None`, and defaulted when absent, so either side may predate it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile: Option<ProfileFlags>,
+        /// Opaque per-attach JSON **object**, sent unread as `metadata` in the `start` frame the bot's
+        /// socket opens with (for instance why a caller is handed back to it). It belongs to this
+        /// attach alone: a re-point sends the new attach's value, and an attach without one sends
+        /// none, never the one it replaces. Must be an object of at most [`MAX_WS_METADATA_BYTES`]
+        /// serialized bytes, else refused (`ws-metadata-not-an-object`, `ws-metadata-too-large`) before
+        /// anything is dialled. Omitted from the wire when `None` (a JSON `null` reads as absent), so
+        /// either side may predate it; a bot that ignores `metadata` is unaffected. Not checkpointed
+        /// (a WebSocket bridge is not restored).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata: Option<serde_json::Value>,
     },
     /// Detach a call's WebSocket **takeover** bridge and put its media path back the way it was.
     ///
@@ -2822,6 +2832,7 @@ mod recording;
 mod stats;
 mod turn_tag;
 mod video;
+mod ws_metadata;
 mod xid;
 pub use data_channel::{
     decode_data_channel_payload, encode_data_channel_payload, Association, AssociationSide,
@@ -2848,6 +2859,7 @@ pub use recording::{
 pub use stats::{EngineStatistics, NodeInfo, NodeLoad, SessionStats};
 pub use turn_tag::{is_valid_turn_tag, MAX_TURN_TAG_LEN};
 pub use video::{VideoProfile, VideoProfileError, VideoRelay, VideoStats};
+pub use ws_metadata::{validate_ws_metadata, WsMetadataError, MAX_WS_METADATA_BYTES};
 pub use xid::{Xid, XidParseError};
 pub mod scope;
 pub mod vq_rtcpxr;
@@ -3759,6 +3771,118 @@ mod tests {
     }
 
     #[test]
+    fn attach_ws_bridge_carries_optional_metadata() {
+        let wire = concat!(
+            r#"{"command":"attach_ws_bridge","call_id":"c","from_tag":"f","ws_uri":"ws://h/s","#,
+            r#""metadata":{"reason":"breakout","attempt":2}}"#,
+        );
+        let decoded = serde_json::from_str::<Command>(wire).expect("decode attach_ws_bridge");
+        let Command::AttachWsBridge {
+            metadata: Some(metadata),
+            ..
+        } = &decoded
+        else {
+            panic!("expected attach_ws_bridge with metadata, got {decoded:?}");
+        };
+        assert_eq!(metadata["reason"], "breakout");
+        assert_eq!(metadata["attempt"], 2);
+        let value = serde_json::to_value(&decoded).expect("serialize");
+        assert_eq!(value["metadata"]["reason"], "breakout");
+        assert_eq!(
+            serde_json::from_value::<Command>(value).expect("roundtrip"),
+            decoded
+        );
+    }
+
+    #[test]
+    fn attach_ws_bridge_without_metadata_decodes_and_omits_the_field() {
+        let wire =
+            r#"{"command":"attach_ws_bridge","call_id":"c","from_tag":"f","ws_uri":"ws://h/s"}"#;
+        let decoded = serde_json::from_str::<Command>(wire).expect("old controller decodes");
+        let Command::AttachWsBridge { metadata, .. } = &decoded else {
+            panic!("expected attach_ws_bridge, got {decoded:?}");
+        };
+        assert_eq!(*metadata, None);
+        let value = serde_json::to_value(&decoded).expect("serialize");
+        assert!(
+            value.get("metadata").is_none(),
+            "no metadata, no field: an engine predating it sees the wire it always did"
+        );
+    }
+
+    #[test]
+    fn attach_ws_bridge_null_metadata_is_the_same_as_absent() {
+        let wire = concat!(
+            r#"{"command":"attach_ws_bridge","call_id":"c","from_tag":"f","ws_uri":"ws://h/s","#,
+            r#""metadata":null}"#,
+        );
+        let decoded = serde_json::from_str::<Command>(wire).expect("decode");
+        let Command::AttachWsBridge { metadata, .. } = decoded else {
+            panic!("expected attach_ws_bridge");
+        };
+        assert_eq!(metadata, None);
+    }
+
+    #[test]
+    fn ws_metadata_accepts_an_object_within_the_bound() {
+        assert_eq!(validate_ws_metadata(&serde_json::json!({})), Ok(()));
+        assert_eq!(
+            validate_ws_metadata(&serde_json::json!({"reason":"breakout","nested":{"a":[1,2]}})),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn ws_metadata_refuses_anything_but_an_object() {
+        for value in [
+            serde_json::json!([1, 2]),
+            serde_json::json!("breakout"),
+            serde_json::json!(7),
+            serde_json::json!(true),
+            serde_json::Value::Null,
+        ] {
+            assert_eq!(
+                validate_ws_metadata(&value),
+                Err(WsMetadataError::NotAnObject),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn ws_metadata_bound_is_on_the_serialized_length() {
+        // `{"k":"` + value + `"}` is eight bytes of framing around the value.
+        let fits = serde_json::json!({ "k": "x".repeat(MAX_WS_METADATA_BYTES - 8) });
+        assert_eq!(
+            serde_json::to_string(&fits).expect("serialize").len(),
+            MAX_WS_METADATA_BYTES
+        );
+        assert_eq!(validate_ws_metadata(&fits), Ok(()));
+        let over = serde_json::json!({ "k": "x".repeat(MAX_WS_METADATA_BYTES - 7) });
+        assert_eq!(
+            validate_ws_metadata(&over),
+            Err(WsMetadataError::TooLarge {
+                length: MAX_WS_METADATA_BYTES + 1,
+                maximum: MAX_WS_METADATA_BYTES,
+            })
+        );
+        assert_eq!(MAX_WS_METADATA_BYTES, 4096);
+    }
+
+    #[test]
+    fn ws_metadata_error_names_its_reason() {
+        assert!(WsMetadataError::NotAnObject
+            .to_string()
+            .starts_with("ws-metadata-not-an-object"));
+        assert!(WsMetadataError::TooLarge {
+            length: 5000,
+            maximum: 4096
+        }
+        .to_string()
+        .starts_with("ws-metadata-too-large"));
+    }
+
+    #[test]
     fn attach_detach_ws_bridge_wire_shape() {
         // The takeover twin of `attach_ws_tee`: same keying triple, and deliberately no direction /
         // channels — a takeover is one leg, duplex, and its wire rate comes from the negotiation.
@@ -3770,6 +3894,7 @@ mod tests {
                 from_tag,
                 ws_uri,
                 profile,
+                ..
             } => {
                 assert_eq!(call_id, "c");
                 assert_eq!(from_tag, "f");
@@ -3786,6 +3911,7 @@ mod tests {
             from_tag: "f".into(),
             ws_uri: "wss://h/s".into(),
             profile: None,
+            metadata: None,
         })
         .expect("serialize");
         assert_eq!(value["command"], "attach_ws_bridge");

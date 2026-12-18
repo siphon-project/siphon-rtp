@@ -669,6 +669,7 @@ async fn a_source_taken_over_by_a_bot_comes_off_as_released() {
                 from_tag: "tag-consult".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -695,6 +696,7 @@ async fn a_bot_bridged_consult_is_added_through_its_bridge() {
                 from_tag: "tag-consult".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;

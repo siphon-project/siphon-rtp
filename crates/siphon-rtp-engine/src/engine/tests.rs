@@ -131,6 +131,7 @@ mod webrtc_data_channels;
 mod webrtc_floor_channel;
 mod webrtc_floor_dcsa;
 mod ws_split;
+mod ws_start_metadata;
 mod ws_takeover_order;
 mod x3_hand_over;
 mod x3_rebuilt_pipeline;
@@ -26146,6 +26147,7 @@ async fn attaching_a_ws_bridge_takes_a_live_relay_over_and_detaching_gives_it_ba
                 from_tag: "tag-a".into(),
                 ws_uri: ws_uri.clone(),
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -26309,6 +26311,7 @@ async fn re_pointing_a_ws_bridge_moves_a_live_call_to_a_second_consumer() {
                 from_tag: "tag-a".into(),
                 ws_uri: second_uri.clone(),
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -26777,6 +26780,7 @@ async fn attaching_a_ws_bridge_is_refused_where_the_media_path_could_not_be_give
                 from_tag: "tag-a".into(),
                 ws_uri: ws_uri.clone(),
                 profile: None,
+                metadata: None,
             },
         )
         .await
@@ -26810,6 +26814,7 @@ async fn attaching_a_ws_bridge_is_refused_where_the_media_path_could_not_be_give
                 from_tag: "tag-a".into(),
                 ws_uri: ws_uri.clone(),
                 profile: None,
+                metadata: None,
             },
         )
         .await
@@ -26845,6 +26850,7 @@ async fn attaching_a_ws_bridge_is_refused_where_the_media_path_could_not_be_give
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await
@@ -26891,6 +26897,7 @@ async fn attaching_a_ws_bridge_is_refused_while_a_tee_holds_the_call() {
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await
@@ -27090,6 +27097,7 @@ async fn a_taken_over_call_can_be_detached_back_to_its_relay_after_the_server_di
                 from_tag: "tag-a".into(),
                 ws_uri: closing_ws_server().await,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -27139,6 +27147,7 @@ async fn deleting_a_bridged_call_reports_the_bridge_ending_with_it() {
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -27187,6 +27196,7 @@ async fn blocking_a_taken_over_call_is_refused_rather_than_undoing_the_takeover(
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -30034,6 +30044,7 @@ async fn a_dtls_takeover_is_handed_to_the_engine_and_back_without_a_new_handshak
                 from_tag: "tag-a".into(),
                 ws_uri: second_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -30187,6 +30198,7 @@ async fn an_ice_takeover_is_handed_to_the_engine_and_back_on_the_selected_pair()
                 from_tag: "tag-a".into(),
                 ws_uri: second_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -30246,6 +30258,7 @@ async fn a_bot_can_take_over_a_leg_the_engine_answered_and_hand_it_back() {
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -30354,6 +30367,7 @@ async fn a_bot_taking_over_a_secure_anchor_continues_its_srtp_context() {
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -30454,6 +30468,7 @@ async fn a_bot_is_refused_while_something_else_runs_on_the_anchor() {
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -30502,6 +30517,7 @@ async fn a_bot_that_cannot_be_reached_leaves_the_anchor_untouched() {
                 from_tag: "tag-a".into(),
                 ws_uri: "ws://127.0.0.1:9/nobody-listens".into(),
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -30950,6 +30966,7 @@ async fn a_runtime_attach_to_the_anchor_reads_its_profile_as_answer_does() {
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: Some(voice_bot_profile()),
+                metadata: None,
             },
         )
         .await;
@@ -30989,6 +31006,7 @@ async fn a_runtime_attach_without_a_profile_keeps_processing_off_at_the_leg_rate
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -31012,6 +31030,7 @@ async fn a_relay_takeover_reads_its_profile_and_a_repoint_keeps_or_replaces_it()
                 from_tag: "tag-a".into(),
                 ws_uri: first_uri,
                 profile: Some(voice_bot_profile()),
+                metadata: None,
             },
         )
         .await;
@@ -31035,6 +31054,7 @@ async fn a_relay_takeover_reads_its_profile_and_a_repoint_keeps_or_replaces_it()
                 from_tag: "tag-a".into(),
                 ws_uri: second_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -31063,6 +31083,7 @@ async fn a_relay_takeover_reads_its_profile_and_a_repoint_keeps_or_replaces_it()
                 from_tag: "tag-a".into(),
                 ws_uri: third_uri,
                 profile: Some(plain.clone()),
+                metadata: None,
             },
         )
         .await;
@@ -31102,6 +31123,7 @@ async fn a_runtime_attach_with_an_unserviceable_profile_leaves_the_anchor_untouc
                     from_tag: "tag-a".into(),
                     ws_uri,
                     profile: Some(profile.clone()),
+                    metadata: None,
                 },
             )
             .await;

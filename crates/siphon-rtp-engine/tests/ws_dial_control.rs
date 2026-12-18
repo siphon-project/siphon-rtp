@@ -416,6 +416,7 @@ async fn a_bridge_attach_and_a_local_answer_are_bounded_too() {
             from_tag: "tag-a".into(),
             ws_uri: format!("ws://{hung}/agent"),
             profile: None,
+            metadata: None,
         })
         .await;
     let ping = control.send(Command::Ping).await;
