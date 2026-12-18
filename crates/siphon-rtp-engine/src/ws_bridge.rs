@@ -265,7 +265,7 @@ pub struct WsEgress {
     taps: crate::ws_x3::WsTaps,
     /// Why the leg's ingress datagrams were counted in `packets_dropped`, for the end-of-call CDR.
     /// Leg A state like the rest, so a re-point keeps counting into the same breakdown.
-    drops: DropReasons,
+    drops: Arc<DropReasons>,
 }
 
 impl WsEgress {
@@ -280,8 +280,16 @@ impl WsEgress {
             latch: Mutex::new(SymmetricLatch::default()),
             ice_managed,
             taps: crate::ws_x3::WsTaps::default(),
-            drops: DropReasons::default(),
+            drops: Arc::new(DropReasons::default()),
         }
+    }
+
+    /// Count into `drops`, a breakdown the call keeps: a bridge detached and attached again builds
+    /// a new egress, and its drops must add to the ones the earlier bridge already counted.
+    #[must_use]
+    pub fn with_drops(mut self, drops: Arc<DropReasons>) -> Self {
+        self.drops = drops;
+        self
     }
 
     /// The leg's dropped-datagram breakdown, by reason.
@@ -553,8 +561,9 @@ impl WsRegistry {
         );
     }
 
-    /// Why `endpoint`'s ingress datagrams were dropped, by reason, for the end-of-call CDR; empty
-    /// when none were, or when this registry does not route `endpoint`.
+    /// Why `endpoint`'s ingress datagrams were dropped, by reason, while this registry routes it;
+    /// the CDR reads the call's own breakdown (`Call::ws_drops`), which outlives the route.
+    #[cfg(test)]
     #[must_use]
     pub fn drop_reasons(&self, endpoint: EndpointId) -> Vec<(&'static str, u64)> {
         self.routes

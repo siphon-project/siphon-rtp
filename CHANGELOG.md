@@ -12,7 +12,7 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 - **Why a leg dropped a datagram.** A WebSocket takeover leg counts each refused datagram under a
   reason (`source`, `latch`, `auth`, `replay`, `not_srtp`, `unknown_mki`, `unkeyed`, `payload_type`,
   `mailbox_full`, `ice_pending`). The end-of-call CDR line gains `dropped_by_reason` and
-  `Event::CallSummary` legs gain `packets_dropped_by_reason` (additive, absent when empty).
+  `Event::CallSummary` legs gain `packets_dropped_by_reason` (additive, absent when empty). The breakdown is kept on the call, so it still sums to `packets_dropped` after a detach and a later attach.
 
 ### Fixed
 

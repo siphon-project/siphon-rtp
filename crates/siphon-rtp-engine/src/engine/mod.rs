@@ -726,6 +726,13 @@ struct Call {
     /// The engine's own offer of an [`Engine::offer_local`] call that its answer has not yet
     /// completed (see [`offer_local`]); `None` on every other call, and again once the answer lands.
     local_offer: Option<offer_local::LocalOfferState>,
+    /// Why each takeover leg's ingress datagrams were dropped, by reason, kept on the call so the
+    /// breakdown outlives the bridge's route: a detach, and an attach after it, count into the same
+    /// one, and the CDR's breakdown sums to the leg's `packets_dropped`. Empty on every other call.
+    ws_drops: Vec<(
+        siphon_rtp_datapath::EndpointId,
+        Arc<crate::ingress::DropReasons>,
+    )>,
     /// The `o=` session id and version of the last description the engine wrote as the originator
     /// of this single-leg call, so the next one continues it (RFC 3264 §8). `None` on a call whose
     /// descriptions are the parties' own.

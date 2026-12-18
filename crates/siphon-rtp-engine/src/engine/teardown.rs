@@ -2,6 +2,8 @@
 
 use siphon_rtp_codec::factory::CodecSpec;
 use siphon_rtp_datapath::{Datapath, EndpointId};
+use std::sync::Arc;
+
 use siphon_rtp_proto::{
     CmdResult, Event, LegSummary, PlayEndReason, RecordingEndReason, RecordingSourceRemovedReason,
     WsBridgeEndReason, WsTeeEndReason, X3EndReason,
@@ -153,11 +155,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .as_ref()
             .map(|far| self.leg_counters(call_id, far))
             .unwrap_or_default();
-        let near_drops = self.leg_drop_reasons(&call.near);
+        let near_drops = Self::leg_drop_reasons(call, &call.near);
         let far_drops = call
             .far
             .as_ref()
-            .map(|far| self.leg_drop_reasons(far))
+            .map(|far| Self::leg_drop_reasons(call, far))
             .unwrap_or_default();
         let quality = self.media.final_quality(call_id, CDR_QUALITY_TIMEOUT).await;
         // RFC 4103 content QoS from the userspace text processor, when the text stream was promoted for
@@ -471,13 +473,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         total
     }
 
-    /// Why the datagrams a leg dropped were dropped, by reason, from whichever consumer refused
-    /// them. Only the WebSocket takeover counts reasons so far; every other leg reports none, and
-    /// its `packets_dropped` stands alone as it always did.
-    fn leg_drop_reasons(&self, leg: &Leg) -> Vec<(&'static str, u64)> {
+    /// Why the datagrams a leg dropped were dropped, by reason, from the breakdown the call keeps
+    /// for its takeover bridge (`Call::ws_drops`). Only the WebSocket takeover counts reasons so
+    /// far; every other leg reports none, and its `packets_dropped` stands alone as it always did.
+    fn leg_drop_reasons(call: &Call, leg: &Leg) -> Vec<(&'static str, u64)> {
         let mut total = Vec::new();
-        for endpoint in leg.endpoint_ids() {
-            total = merge_drop_reasons(&total, &self.ws.drop_reasons(endpoint));
+        for (endpoint, drops) in &call.ws_drops {
+            if leg.endpoint_ids().any(|owned| owned == *endpoint) {
+                total = merge_drop_reasons(&total, &drops.snapshot());
+            }
         }
         total
     }
@@ -600,6 +604,19 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 );
             }
         }
+    }
+}
+
+impl Call {
+    /// The call's drop breakdown for the takeover leg on `endpoint`, made on first use and the same
+    /// one on every later bridge of that leg, so it outlives each bridge's route.
+    pub(super) fn ws_drops_of(&mut self, endpoint: EndpointId) -> Arc<crate::ingress::DropReasons> {
+        if let Some((_, drops)) = self.ws_drops.iter().find(|(owned, _)| *owned == endpoint) {
+            return Arc::clone(drops);
+        }
+        let drops = Arc::<crate::ingress::DropReasons>::default();
+        self.ws_drops.push((endpoint, Arc::clone(&drops)));
+        drops
     }
 }
 

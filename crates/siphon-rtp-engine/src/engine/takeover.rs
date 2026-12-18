@@ -476,8 +476,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Reused verbatim on a re-point (see `WsBridgeSetup::egress`), so a selection or a latch that
         // has already landed keeps steering the downlink; minted at `a_rtp` for a first attach.
         let egress_carried = existing_egress.is_some();
-        let egress = existing_egress
-            .unwrap_or_else(|| Arc::new(crate::ws_bridge::WsEgress::new(a_rtp, ice_pending)));
+        let egress = existing_egress.unwrap_or_else(|| {
+            // The call's own breakdown, so a bridge attached again after a detach adds to the
+            // drops the earlier one counted.
+            let drops = self
+                .calls
+                .get_mut(call_id)
+                .map(|mut call| call.ws_drops_of(endpoint_a))
+                .unwrap_or_default();
+            Arc::new(crate::ws_bridge::WsEgress::new(a_rtp, ice_pending).with_drops(drops))
+        });
         // A bridge stood up on an intercepted call is tapped before either task is spawned, so the
         // first frame in either direction is tapped (the bridge's comfort idle can emit at once and
         // the drain taps what it sends). A re-point carries the leg's egress state, taps

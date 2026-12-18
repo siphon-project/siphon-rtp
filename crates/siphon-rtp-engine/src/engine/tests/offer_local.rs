@@ -894,6 +894,27 @@ async fn sdes_takeover_far_end(
     answer_codecs: Option<(&str, &str)>,
     stream: impl Fn(u16) -> (u8, Vec<u8>),
 ) -> TakeoverUplink {
+    sdes_takeover_far_end_detached(
+        voice_bot,
+        received_from,
+        phone_ip,
+        answer_codecs,
+        stream,
+        None,
+    )
+    .await
+}
+
+/// As [`sdes_takeover_far_end`], and when `detach_after` is set the controller detaches the bridge
+/// once that many packets were sent, sends no more, and deletes the call.
+async fn sdes_takeover_far_end_detached(
+    voice_bot: bool,
+    received_from: bool,
+    phone_ip: Ipv4Addr,
+    answer_codecs: Option<(&str, &str)>,
+    stream: impl Fn(u16) -> (u8, Vec<u8>),
+    detach_after: Option<u16>,
+) -> TakeoverUplink {
     let (ws_uri, frames, _downlink) = takeover_ws_server().await;
     let engine = engine_with_dispatcher();
     let mut events = engine.register_client(CLIENT);
@@ -944,6 +965,19 @@ async fn sdes_takeover_far_end(
         caller_leg.protect(&clear, &mut sealed).expect("protect");
         caller.send_to(&sealed, engine_addr).await.expect("send");
         tokio::time::sleep(Duration::from_millis(20)).await;
+        if detach_after == Some(sequence + 1) {
+            let detached = engine
+                .handle(
+                    CLIENT,
+                    Command::DetachWsBridge {
+                        call_id: CALL.into(),
+                        from_tag: CALLER_TAG.into(),
+                    },
+                )
+                .await;
+            assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
+            break;
+        }
     }
     let frames = collect_uplink(&frames).await;
     let endpoint = engine.calls.get(CALL).map(|call| call.near.rtp.id);
@@ -1114,6 +1148,32 @@ async fn a_takeover_refuses_an_answered_format_that_cannot_share_the_pcm_shape()
         "{:?}",
         uplink.dropped_by_reason
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_drop_breakdown_survives_a_detach_and_sums_to_packets_dropped() {
+    // Refused packets, then the controller detaches the bridge: the route (and its counters) goes,
+    // the datapath's `packets_dropped` stays, and the CDR breakdown must still account for it.
+    let uplink = sdes_takeover_far_end_detached(
+        false,
+        true,
+        Ipv4Addr::LOCALHOST,
+        Some((
+            "0 9 101",
+            "a=rtpmap:0 PCMU/8000\r\na=rtpmap:9 G722/8000\r\na=rtpmap:101 telephone-event/8000\r\n",
+        )),
+        |sequence| (9, varied_payload(sequence)),
+        Some(12),
+    )
+    .await;
+    assert_eq!(uplink.packets_dropped, 12);
+    assert_eq!(
+        uplink.dropped_by_reason.values().sum::<u64>(),
+        uplink.packets_dropped,
+        "{:?}",
+        uplink.dropped_by_reason
+    );
+    assert_eq!(uplink.dropped_by_reason.get("payload_type"), Some(&12));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
