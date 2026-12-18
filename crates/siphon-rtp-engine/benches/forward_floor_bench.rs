@@ -67,6 +67,7 @@ fn room_of(seats: usize, queue: &AppEventQueue, keys: &[FloorMasterKey]) -> Forw
                     destination: floor,
                     accepted_source: SourceFilter::Any,
                     ice_gated: false,
+                    learns: true,
                     keys: keys.to_vec(),
                 }),
                 app_events: Some(queue.clone()),

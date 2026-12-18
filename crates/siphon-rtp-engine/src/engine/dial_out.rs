@@ -407,6 +407,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             secure: None,
             secure_pending: false,
             ice_pending: false,
+            latch: !pending.profile.asymmetric(),
             text: None,
             text_endpoint: None,
             role: pending.placement.role,

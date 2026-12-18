@@ -162,6 +162,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             near_sip_call_id: profile.sip_call_id.clone(),
             far_sip_call_id: None,
             caller_source_posture: super::negotiate::SourcePosture::from_profile(profile),
+            latch_off: super::LegLatchOff {
+                near: profile.asymmetric(),
+                far: false,
+            },
             near_secure_key: None,
             relay_flows: Vec::new(),
             promotion_reasons: HashSet::new(),
@@ -189,6 +193,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             seating: false,
             secure_hold: None,
             local_offer: None,
+            ws_drops: Vec::new(),
             local_origin: origin,
             payload_type_map: super::payload_type_map::PayloadTypeMap::default(),
             instance: super::next_call_instance(),

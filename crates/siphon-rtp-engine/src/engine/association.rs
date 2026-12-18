@@ -213,7 +213,7 @@ impl super::install::AnswerWiring<'_> {
         if self.near.borrowed {
             SourcePosture::Exact.gate(addr)
         } else {
-            bridge_source_filter(self.profile, addr)
+            bridge_source_filter(self.profile, addr, self.latch_off.near)
         }
     }
 
@@ -223,7 +223,7 @@ impl super::install::AnswerWiring<'_> {
         if self.far.borrowed {
             SourcePosture::Exact.gate(addr)
         } else {
-            bridge_source_filter(self.profile, addr)
+            bridge_source_filter(self.profile, addr, self.latch_off.far)
         }
     }
 }

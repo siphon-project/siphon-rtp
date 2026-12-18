@@ -178,6 +178,7 @@ impl Call {
             role: DtlsRole::Server,
             peer_fingerprint: self.peer_cert.fingerprint(),
             gate_on_ice: ice,
+            latch_off: false,
             ice_validated: None,
             plain_rtcp: None,
         }
@@ -581,6 +582,7 @@ async fn an_ice_gated_dtls_leg_carries_no_latch() {
         role: DtlsRole::Server,
         peer_fingerprint: DtlsCertificate::generate().expect("cert").fingerprint(),
         gate_on_ice: true,
+        latch_off: false,
         ice_validated: None,
         plain_rtcp: None,
     });

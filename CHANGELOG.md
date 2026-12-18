@@ -17,6 +17,49 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   payload mode fails to decode rather than falling back to any mode. This build refuses every
   capture request with a reason, and allocates nothing for it, until the engine writes the spool.
 
+## [1.7.0] — 2026-12-18
+
+### Added
+
+- **Why a leg dropped a datagram.** A WebSocket takeover leg counts each refused datagram under a
+  reason (`source`, `latch`, `auth`, `replay`, `not_srtp`, `unknown_mki`, `unkeyed`, `payload_type`,
+  `mailbox_full`, `ice_pending`). The end-of-call CDR line gains `dropped_by_reason` and
+  `Event::CallSummary` legs gain `packets_dropped_by_reason` (additive, absent when empty). The breakdown is kept on the call, so it still sums to `packets_dropped` after a detach and a later attach.
+- **`asymmetric` profile flag: a leg that never learns a source from media.** rtpengine's flag, with
+  its meaning: send to the SDP address only. It is per leg: the leg of the party whose profile carries
+  it installs no latch (`LatchPolicy::Off` on the plain relay, userspace and XDP; none on the SDES and
+  DTLS bridges, the decoding actor and its hold, split and release rebuilds, the WebSocket takeover,
+  the fax and floor streams, conference and forwarding seats and a seat's video), while the other leg
+  of the same call keeps its normal latch (flag only the hop leg between two engines). A stray from
+  any port cannot take the reply direction (it is still relayed when it comes from the signalled IP),
+  and a re-offer moves the destination at once. The source gate and SRTP authentication still apply;
+  with no peer address known the gate admits no source (new `SourceFilter::Closed`, kernel source
+  kind `NONE`). A leg is flagged when it is created (`offer`, `answer`, `offer_far`, local verbs),
+  stays so across re-offers and answers that omit the flag, and survives checkpoint and restore.
+  Turning a running learning leg Off is refused (`asymmetric-after-setup`), and `asymmetric` with
+  `symmetric` is refused on every verb that carries a profile (`asymmetric-conflicts-with-symmetric`).
+
+### Fixed
+
+- **A WebSocket takeover decodes every format its answer settled.** An answered `offer_local` call
+  whose answer listed several formats (`m=audio ... 0 8 101`) decoded only the first, so a far end
+  that sent the second (RFC 3264 §6.1 lets it send any answered format) had every packet refused:
+  `packets_dropped` full, `media started` never, nothing at `warn`. The bridge now builds a decoder
+  per answered format that shares the first one's rate, channels and packetization (G.711 PCMU and
+  PCMA, for one) and decodes each packet with the decoder of its payload type, the uplink only; each
+  decoder keeps its own state across a switch and a lost packet is concealed by the decoder of the
+  packet before it. A payload type the answer never settled, or one whose decoder cannot share the
+  leg's PCM shape (G.722 beside PCMU: 16 kHz PCM on an 8 kHz RTP clock), is still refused, counted as
+  `payload_type`, and never decoded by another format's decoder; a new source resets the repeat
+  tracking of every decoder, not only the one that decodes next. The downlink keeps the first
+  answered format.
+- **A takeover leg dropped media without saying so.** A secure takeover leg that held no key, an
+  authentic packet on a payload type the decoder does not take (RFC 3264 §6.1 lets the peer send any
+  answered format) and a full bridge mailbox were counted in `packets_dropped` and logged at `debug`
+  or `trace` only, so a leg could refuse every packet with nothing at `warn`. Each now warns once per
+  flow naming the reason, and the replay and authentication refusals of a secure takeover leg use the
+  per-reason warning the other SRTP consumers already had.
+
 ## [1.6.0] — 2026-12-17
 
 ### Added

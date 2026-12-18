@@ -173,6 +173,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     pub(super) fn sync_ws_peer_receives(&self, call_id: &str) {
         if let Some(egress) = self.ws.egress_of(call_id) {
             egress.set_peer_receives(self.peer_receives(call_id));
+            if self
+                .calls
+                .get(call_id)
+                .is_some_and(|call| call.latch_off.near)
+            {
+                egress.disable_latch();
+            }
         }
     }
 }
@@ -363,13 +370,23 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
         // A jitter buffer shallow enough for low-latency voice-AI (target 1, cap 16 — the bridge
         // pops one frame per ptime tick, the consumer's cadence being the sample-tick clock).
-        let leg = MediaLeg::new(
+        let mut leg = MediaLeg::new(
             decoder,
             encoder,
             JitterBuffer::new(1, 16),
             random_ssrc(),
             codec.payload_type,
         );
+        let also_decoded = self
+            .owned_call_internal(call_id, |call| call.local_also_decoded())
+            .unwrap_or_default();
+        let ingress_payload_type = self
+            .owned_call_internal(call_id, |call| call.local_ingress())
+            .flatten()
+            .map(|ingress| ingress.audio_payload_type);
+        // The route accepts exactly the payload types a decoder was registered for: one source of
+        // truth, so no packet is admitted that the leg cannot decode.
+        let also_audio = add_also_decoded(&mut leg, call_id, ingress_payload_type, &also_decoded);
         // The WS media format advertised in `start`: L16 at the **negotiated wire rate**, mono, LE.
         // This is authoritative — the server frames binary audio against it in both directions, so it
         // must be the rate the session actually converts to, never the leg's codec rate.
@@ -466,8 +483,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Reused verbatim on a re-point (see `WsBridgeSetup::egress`), so a selection or a latch that
         // has already landed keeps steering the downlink; minted at `a_rtp` for a first attach.
         let egress_carried = existing_egress.is_some();
-        let egress = existing_egress
-            .unwrap_or_else(|| Arc::new(crate::ws_bridge::WsEgress::new(a_rtp, ice_pending)));
+        let egress = existing_egress.unwrap_or_else(|| {
+            // The call's own breakdown, so a bridge attached again after a detach adds to the
+            // drops the earlier one counted.
+            let drops = self
+                .calls
+                .get_mut(call_id)
+                .map(|mut call| call.ws_drops_of(endpoint_a))
+                .unwrap_or_default();
+            Arc::new(crate::ws_bridge::WsEgress::new(a_rtp, ice_pending).with_drops(drops))
+        });
         // A bridge stood up on an intercepted call is tapped before either task is spawned, so the
         // first frame in either direction is tapped (the bridge's comfort idle can emit at once and
         // the drain taps what it sends). A re-point carries the leg's egress state, taps
@@ -480,6 +505,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // first. The direction is the leg's, so a carried egress takes the call's current one too: a
         // re-point must not keep a flag a hold or a resume has made stale.
         egress.set_peer_receives(self.peer_receives(call_id));
+        if self
+            .calls
+            .get(call_id)
+            .is_some_and(|call| call.latch_off.near)
+        {
+            egress.disable_latch();
+        }
         // The bridge: pump A's RTP (rtp_in) ↔ WS, render WS downlink to RTP (rtp_out). Whichever way
         // it ends, say so once — a detach that beat it to the latch has already reported `Detached`.
         let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -575,6 +607,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .map(|ingress| crate::ws_bridge::IngressPayloadTypes {
                     audio: ingress.audio_payload_type,
                     event: ingress.event_payload_type,
+                    also_audio,
                 }),
             bridge_task,
             drain_task,
@@ -1321,6 +1354,49 @@ impl WsVadConfig {
     }
 }
 
+/// RFC 3264 §6.1: the caller may send any format its answer listed. Each further one gets a decoder
+/// of its own, built here once and never per packet, keeping its own state across a switch (see
+/// `MediaLeg::add_ingress_decoder`). One that cannot share the leg's PCM shape is left out, logged,
+/// and refused at the route, counted under `payload_type`.
+///
+/// Returns the payload types registered, one bit per number: the only ones the route may admit.
+/// With any registered, the leg is told its own payload type too, so it takes those and that one
+/// only and never decodes a packet with another format's decoder.
+///
+/// Out of line and synchronous, so its locals are not part of the bridge setup's future.
+#[inline(never)]
+fn add_also_decoded(
+    leg: &mut MediaLeg,
+    call_id: &str,
+    own_payload_type: Option<u8>,
+    also_decoded: &[(u8, CodecSpec)],
+) -> u128 {
+    let mut registered = 0u128;
+    for (payload_type, spec) in also_decoded {
+        let added = factory::decoder_for(spec)
+            .map_err(|error| error.to_string())
+            .and_then(|extra| {
+                leg.add_ingress_decoder(*payload_type, extra)
+                    .map_err(|error| error.to_string())
+            });
+        match added {
+            Ok(()) if *payload_type < 128 => registered |= 1u128 << payload_type,
+            Ok(()) => {}
+            Err(reason) => tracing::warn!(
+                target: "siphon_rtp::media",
+                %call_id,
+                payload_type,
+                %reason,
+                "ws bridge cannot decode an answered format; packets on it will be refused"
+            ),
+        }
+    }
+    if let Some(own_payload_type) = own_payload_type.filter(|_| registered != 0) {
+        leg.set_ingress_payload_type(own_payload_type);
+    }
+    registered
+}
+
 /// Where a WebSocket-takeover leg's media is **aimed**, from the peer's signalled transport address
 /// and the rtpengine `received-from` hint — the same value its ingress gate keys on.
 ///
@@ -1356,6 +1432,9 @@ pub(super) struct AnswerTakeover<'a> {
     pub(super) near_codec: Option<&'a CodecSpec>,
     /// A's offer was a secure (SRTP) profile.
     pub(super) near_secure: bool,
+    /// A's leg never learns a source (`asymmetric`), as the call recorded it: the answering party's
+    /// profile says nothing about A's gate.
+    pub(super) near_latch_off: bool,
     /// This answer presents A's leg with the engine's ICE credentials (A offered ICE, or `ice: force`).
     pub(super) ice_offerer: bool,
     /// The bridge was already stood up at offer.
@@ -1385,6 +1464,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             near_gate_rtp,
             near_codec,
             near_secure,
+            near_latch_off,
             ice_offerer,
             already_ws,
             to_tag,
@@ -1429,7 +1509,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         endpoint_a: near.rtp.id,
                         a_rtp,
                         codec: near_codec,
-                        accepted_source: bridge_source_filter(profile, a_rtp),
+                        accepted_source: bridge_source_filter(profile, a_rtp, near_latch_off),
                         // Refused above for both shapes that would need them.
                         ice_pending: false,
                         secure: None,

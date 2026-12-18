@@ -94,7 +94,11 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 rtcp_out: None,
                 track: Arc::default(),
                 payload_type_map: RetagTable::default(),
-                latch: Self::latch_for_pipeline(plan.gate_on_ice, plan.secure_dst, &destination),
+                latch: Self::latch_for_pipeline(
+                    plan.gate_on_ice || plan.latch_off,
+                    plan.secure_dst,
+                    &destination,
+                ),
             },
         );
         self.sessions.insert(plan.secure_endpoint, session);

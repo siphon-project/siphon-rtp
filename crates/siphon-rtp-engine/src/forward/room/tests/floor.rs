@@ -13,6 +13,7 @@ fn floor_config(index: u8) -> FloorConfig {
         destination: address(&format!("192.0.2.{index}:4100")),
         accepted_source: SourceFilter::Exact(address(&format!("192.0.2.{index}:4100")).ip()),
         ice_gated: false,
+        learns: true,
         keys: Vec::new(),
     }
 }
@@ -127,6 +128,40 @@ fn floor_from_an_unsignalled_source_never_reaches_the_controller() {
     packet.source = address("198.51.100.9:4100");
     assert_eq!(room.ingest(&packet), Ingress::Refused);
     assert!(app_events(&queue).is_empty());
+}
+
+#[test]
+fn an_asymmetric_seats_floor_stream_replies_to_the_signalled_address_only() {
+    let queue = AppEventQueue::new(64, std::sync::Arc::new(crate::metrics::Metrics::new()));
+    let mut room = amr_wb_room();
+    let mut config = seat_config(1);
+    let mut floor = floor_config(1);
+    floor.learns = false;
+    config.floor = Some(floor);
+    config.app_events = Some(queue.clone());
+    room.add_seat(config, 0).unwrap();
+    // The same IP from another port than signalled: reported, as the gate is IP-only, but not learned.
+    let mut other_port = floor_rx(1, FLOOR_REQUEST.to_vec());
+    other_port.source = address("192.0.2.1:5000");
+    assert_eq!(room.ingest(&other_port), Ingress::Accepted);
+    let mut sent = Vec::new();
+    room.send_app(
+        &AppTarget::Seat("seat-1".into()),
+        &AppRequest {
+            stream: RtcpAppStream::Floor,
+            ssrc: None,
+            name: *b"MCPT",
+            subtype: 1,
+            payload: Vec::new(),
+        },
+        |endpoint, destination, _| sent.push((endpoint, destination)),
+    )
+    .unwrap();
+    assert_eq!(
+        sent,
+        vec![(EndpointId(101), address("192.0.2.1:4100"))],
+        "floor control goes to the signalled port"
+    );
 }
 
 #[test]

@@ -155,6 +155,7 @@ fn plan(own: &Peer, other: &Peer, engine: &DtlsCertificate, symmetric: bool) -> 
         role: DtlsRole::Server,
         peer_fingerprint: own.cert.fingerprint(),
         gate_on_ice: false,
+        latch_off: false,
         ice_validated: None,
         plain_rtcp: None,
     }

@@ -43,6 +43,8 @@ pub(super) struct SingleLegDtls<'a> {
     pub(super) peer: std::net::SocketAddr,
     pub(super) accepted_source: SourceFilter,
     pub(super) gate_on_ice: bool,
+    /// The call is asymmetric: the leg's DTLS bridge installs no ingress latch.
+    pub(super) latch_off: bool,
     pub(super) peer_fingerprint: &'a sdp::Fingerprint,
     pub(super) peer_setup: Option<sdp::Setup>,
 }
@@ -325,7 +327,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let accepted_source = if ice_pending {
             SourceFilter::Any
         } else {
-            bridge_source_filter(profile, a_media)
+            bridge_source_filter(profile, a_media, profile.asymmetric())
         };
         // The dial is the one long await of the setup, and the call-id can be deleted and created
         // again meanwhile. Dialled here, ahead of the setup, so that what comes back from it is
@@ -410,6 +412,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 peer: info.remote_rtp,
                 accepted_source,
                 gate_on_ice: ice_pending,
+                latch_off: profile.asymmetric(),
                 peer_fingerprint,
                 peer_setup: *peer_setup,
             };
@@ -546,6 +549,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // RFC 8445 §12: key the pair ICE chose, but only when an agent is actually running —
             // otherwise no selection is coming and the handshake would hang.
             gate_on_ice: dtls.gate_on_ice,
+            latch_off: dtls.latch_off,
             // An ice-lite leg keys the source its check validated (RFC 8445 §12.1.1); a full
             // agent re-points the bridge itself, through `set_ice_selected`.
             ice_validated: self.lite_validated_source(dtls.near_rtp.id, dtls.gate_on_ice),
@@ -603,7 +607,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 } else {
                     let expected =
                         ws_takeover_media_address(leg.info.remote_rtp, leg.profile.received_from);
-                    bridge_source_filter(leg.profile, expected)
+                    bridge_source_filter(leg.profile, expected, leg.profile.asymmetric())
                 };
                 let target = crate::dtls_bridge::PipelineTarget::Call {
                     media: self.media.clone(),
@@ -615,6 +619,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     peer: leg.info.remote_rtp,
                     accepted_source,
                     gate_on_ice: leg.ice_running,
+                    latch_off: leg.profile.asymmetric(),
                     peer_fingerprint,
                     peer_setup: *peer_setup,
                 };

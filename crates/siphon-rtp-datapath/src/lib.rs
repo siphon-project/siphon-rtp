@@ -138,6 +138,11 @@ pub enum SourceFilter {
     /// Accept any source. For symmetric-NAT legs where the signalled address is genuinely unusable;
     /// opt-in per leg, never a silent default.
     Any,
+    /// Accept no source at all: a leg whose signalled address is not known yet and that must not
+    /// guess one (an `asymmetric` leg learns nothing, so it has nowhere to take an address from).
+    /// Unlike `Exact(0.0.0.0)`, a datagram whose source address is the unspecified one is not
+    /// admitted either.
+    Closed,
 }
 
 impl SourceFilter {
@@ -146,6 +151,7 @@ impl SourceFilter {
     pub fn accepts(&self, source: IpAddr) -> bool {
         match *self {
             SourceFilter::Any => true,
+            SourceFilter::Closed => false,
             SourceFilter::Exact(addr) => addr == source,
             SourceFilter::Subnet(network, prefix) => subnet_contains(network, prefix, source),
         }
@@ -297,6 +303,25 @@ impl ForwardRule {
             out_dst,
             accepted_source: SourceFilter::Any,
             latch: LatchPolicy::Symmetric,
+            rtcp_to_userspace: false,
+        }
+    }
+
+    /// An `asymmetric` leg: send to the signalled destination only and never learn a source. Media
+    /// is admitted from `accepted_source` alone; [`SourceFilter::Closed`] admits none, for a peer
+    /// whose address is not known yet. The one builder the engine's `asymmetric` flag and the
+    /// backends' mapping tests share.
+    #[must_use]
+    pub fn asymmetric(
+        out_endpoint: EndpointId,
+        out_dst: Option<SocketAddr>,
+        accepted_source: SourceFilter,
+    ) -> Self {
+        Self {
+            out_endpoint,
+            out_dst,
+            accepted_source,
+            latch: LatchPolicy::Off,
             rtcp_to_userspace: false,
         }
     }
