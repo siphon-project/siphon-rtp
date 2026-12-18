@@ -2948,6 +2948,15 @@ header carries in the clear (RFC 3550 §5.1), which is what tells the causes apa
 SRTCP on a takeover leg is not counted: it has no consumer there and is discarded by design, and
 counting it would give every healthy secure call a drop every few seconds.
 
+The WebSocket takeover also counts every dropped datagram under a reason (`ingress::DropReasons`, one
+relaxed atomic per reason, on the leg's egress state so a re-point keeps them): `source`, `latch`,
+`auth`, `replay`, `not_srtp`, `unknown_mki`, `unkeyed`, `payload_type`, `mailbox_full`, `ice_pending`.
+The end-of-call CDR line carries them as `dropped_by_reason` and `Event::CallSummary` as
+`packets_dropped_by_reason`. A takeover leg decodes every format its answer settled (RFC 3264 §6.1
+lets the peer send any of them) and refuses an authentic packet on any other payload type as
+`payload_type`, with its own first warning naming the expected and received types; a refused direction can no longer be
+silent. No gate changed: the reasons only name the refusals that were already there.
+
 ---
 
 ## 11. Built-in TURN server (RFC 5766) — the open-relay threat model

@@ -1179,9 +1179,13 @@ async fn deleting_the_call_drains_both_associations() {
     delete_drains(Twin::Bridge).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn deleting_a_media_twin_call_drains_both_associations() {
-    delete_drains(Twin::Media).await;
+#[test]
+fn deleting_a_media_twin_call_drains_both_associations() {
+    // The media twin carries Opus, whose debug-build state does not fit a test thread's 2 MiB beside
+    // this rig's futures (as for the other Opus tests of this file): run it on a thread with room.
+    on_big_stack(async {
+        delete_drains(Twin::Media).await;
+    });
 }
 
 #[test]

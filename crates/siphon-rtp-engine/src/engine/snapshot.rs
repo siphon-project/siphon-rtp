@@ -898,6 +898,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 seating: false,
                 secure_hold: None,
                 local_offer: None,
+                ws_drops: Vec::new(),
                 local_origin: None,
                 payload_type_map,
                 instance: super::next_call_instance(),
