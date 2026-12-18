@@ -299,6 +299,11 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 track.forget_incoming();
             }
         }
+        // Guarded: the other peer's association may outlive a re-key of this one, and this peer's
+        // new association may restart its stream's numbering under the same SSRC. The kept context
+        // toward the other peer would refuse those indices as reused (RFC 3711 §3.3.1), so the flow
+        // renumbers a restart past what that context sent (RFC 3550 §7.1).
+        let track = track.unwrap_or_else(|| self.track_replacing(endpoint, EgressTrack::guarded()));
         self.flows.insert(
             endpoint,
             Flow {
@@ -315,16 +320,13 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 x3,
                 plain_taps,
                 rtcp_only: false,
+                rtcp_of: None,
                 refusals: Arc::new(RefusalLog::default()),
                 video: None,
                 rtp_closed,
                 // Both peers multiplex: RTCP goes where RTP goes, as SRTCP.
                 rtcp_out: None,
-                // Guarded: the other peer's association may outlive a re-key of this one, and this
-                // peer's new association may restart its stream's numbering under the same SSRC. The
-                // kept context toward the other peer would refuse those indices as reused (RFC 3711
-                // §3.3.1), so the flow renumbers a restart past what that context sent (RFC 3550 §7.1).
-                track: track.unwrap_or_else(|| Arc::new(EgressTrack::guarded())),
+                track,
                 payload_type_map,
                 latch: own.latch.clone(),
             },
@@ -410,6 +412,78 @@ mod tests {
             .is_err());
         assert!(bridge.owns(near.id) && bridge.owns(far.id));
         assert_eq!(bridge.session_count(), 2);
+    }
+
+    /// Send one packet and one Sender Report of `ssrc` through `track`, as a flow that relays them.
+    fn relay_a_counted_report(track: &crate::egress_track::EgressTrack, ssrc: u32) {
+        let mut packet = vec![0x80, 0, 0, 10, 0, 0, 0x06, 0x40];
+        packet.extend_from_slice(&ssrc.to_be_bytes());
+        packet.extend_from_slice(&[0xFF; 160]);
+        let _ = track.admit(&packet);
+        track.commit();
+        let mut report = [0u8; 28];
+        let length = siphon_rtp_media::rtcp::write_sender_report(
+            ssrc,
+            1 << 40,
+            1_600,
+            100,
+            16_000,
+            &[],
+            &mut report,
+        )
+        .expect("fits");
+        let mut scratch = Vec::new();
+        let (_, commit) = crate::egress_track::translate_report(
+            Some(track),
+            None,
+            &report[..length],
+            &mut scratch,
+        )
+        .expect("relayed");
+        track.commit_report(commit);
+    }
+
+    /// RFC 3550 §6.4.1: the counts of a Sender Report are totals for as long as the SSRC is sent.
+    /// A new association of a peer (RFC 8842 §3.1) gives its leg's flow a new track, and the
+    /// receiver still reads the stream under the same SSRC: the totals go on to the new track.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_association_takes_over_the_sender_totals_of_the_flow_it_replaces() {
+        use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
+        use siphon_rtp_datapath::SourceFilter;
+        use siphon_rtp_dtls::{DtlsCertificate, DtlsRole};
+        let datapath = UdpLoopbackDatapath::new();
+        let near = datapath.alloc_endpoint().await.expect("near");
+        let far = datapath.alloc_endpoint().await.expect("far");
+        let engine = DtlsCertificate::generate().expect("cert");
+        // A new fingerprint each time: every registration is a new association.
+        let plan = |own: &siphon_rtp_datapath::Endpoint, other: &siphon_rtp_datapath::Endpoint| {
+            DtlsCallPlan {
+                tls_ids: super::super::SessionTlsIds::default(),
+                plain_endpoint: other.id,
+                plain_source: SourceFilter::Any,
+                plain_dst: "192.0.2.9:4000".parse().expect("addr"),
+                secure_endpoint: own.id,
+                secure_source: SourceFilter::Any,
+                secure_dst: "192.0.2.1:4000".parse().expect("addr"),
+                secure_local: own.local_addr,
+                certificate: engine.clone(),
+                role: DtlsRole::Server,
+                peer_fingerprint: DtlsCertificate::generate().expect("cert").fingerprint(),
+                gate_on_ice: false,
+                latch_off: false,
+                ice_validated: None,
+                plain_rtcp: None,
+            }
+        };
+        let bridge = DtlsBridge::new(datapath.clone());
+        bridge.register_both(plan(&near, &far), plan(&far, &near));
+        let track_of = |endpoint| bridge.flows.get(&endpoint).expect("flow").track.clone();
+        let replaced = track_of(near.id);
+        relay_a_counted_report(&replaced, 0x0A0A_0A0A);
+        bridge.register_both(plan(&near, &far), plan(&far, &near));
+        let track = track_of(near.id);
+        assert!(!Arc::ptr_eq(&track, &replaced), "a new track");
+        assert_eq!(track.sender_totals().streams_named(), vec![0x0A0A_0A0A]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

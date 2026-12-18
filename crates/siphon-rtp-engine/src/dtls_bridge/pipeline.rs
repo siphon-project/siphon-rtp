@@ -99,6 +99,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                     plan.secure_dst,
                     &destination,
                 ),
+                rtcp_of: None,
             },
         );
         self.sessions.insert(plan.secure_endpoint, session);

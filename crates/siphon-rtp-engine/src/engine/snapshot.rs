@@ -1037,6 +1037,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     }),
                 out_endpoint: out.id,
                 out_dst: plan.out_dst,
+                // A separate RTCP port describes the RTP endpoint of its own party.
+                rtcp_of: match plan.endpoint {
+                    crate::ha::EndpointRole::NearRtcp => {
+                        bound_endpoint(bound, crate::ha::EndpointRole::NearRtp)
+                    }
+                    crate::ha::EndpointRole::FarRtcp => {
+                        bound_endpoint(bound, crate::ha::EndpointRole::FarRtp)
+                    }
+                    _ => None,
+                }
+                .map(|endpoint| endpoint.id),
             });
         }
         let mut leg = SecureLeg::new(&far_local.key, &far_remote.key);

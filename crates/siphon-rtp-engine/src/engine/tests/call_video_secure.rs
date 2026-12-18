@@ -110,6 +110,17 @@ async fn video_phone(mux: bool) -> (UdpSocket, SocketAddr, Option<UdpSocket>) {
 /// `far_secure` (the profile's far transport, as for audio), B answers in kind.
 async fn secure_call(call_id: &str, near_secure: bool, far_secure: bool, mux: bool) -> SecureCall {
     let engine = Engine::new(UdpLoopbackDatapath::new());
+    secure_call_on(engine, call_id, near_secure, far_secure, mux).await
+}
+
+/// The same call on an engine the test built (a port window of its own, for a restore).
+async fn secure_call_on(
+    engine: Engine<UdpLoopbackDatapath>,
+    call_id: &str,
+    near_secure: bool,
+    far_secure: bool,
+    mux: bool,
+) -> SecureCall {
     spawn_dispatcher(&engine);
     let (a_audio, a_audio_addr) = phone().await;
     let (a_video, a_video_addr, a_rtcp) = video_phone(mux).await;
@@ -254,6 +265,138 @@ async fn a_plain_door_station_reaches_an_sdes_phone_with_video_and_srtcp() {
         relay(a, b, &receiver_report(), true).await,
         Some(receiver_report())
     );
+}
+
+/// RTCP on a port of its own describes the RTP of the port beside it (RFC 3550 §11), so it is
+/// translated by what the flow of that RTP does (§7.1): a plain camera that restarts its numbering
+/// is renumbered toward the SDES phone, and its Sender Report, the phone's report block and the
+/// phone's NACK all follow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn video_rtcp_on_its_own_port_follows_a_restart_of_the_plain_senders_numbering() {
+    let mut call = secure_call("video-rtcp-port", false, true, false).await;
+    assert_port_rtcp_follows_a_restart(&mut call.a, &mut call.b).await;
+}
+
+/// A restored call's RTCP ports are tied to their RTP flows again: the standby translates the
+/// reports of a stream it renumbers exactly as the primary did (RFC 3550 §7.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restored_call_translates_video_rtcp_on_its_own_port() {
+    let (min, max) = free_port_window(60);
+    let bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let primary = Engine::new(UdpLoopbackDatapath::with_port_range(bind, min, max));
+    let SecureCall {
+        engine: primary,
+        mut a,
+        mut b,
+        ..
+    } = secure_call_on(primary, "ha-video-rtcp-port", false, true, false).await;
+    let CmdResult::Checkpoint { snapshot } = primary
+        .handle(
+            CLIENT,
+            Command::Checkpoint {
+                call_id: "ha-video-rtcp-port".into(),
+                from_tag: "a".into(),
+            },
+        )
+        .await
+    else {
+        panic!("expected a checkpoint");
+    };
+    primary
+        .handle(
+            CLIENT,
+            Command::Delete {
+                call_id: "ha-video-rtcp-port".into(),
+                from_tag: "a".into(),
+                to_tag: None,
+            },
+        )
+        .await;
+    drop(primary);
+    wait_for_free_ports(min, max).await;
+    let standby = Engine::new(UdpLoopbackDatapath::with_port_range(bind, min, max));
+    spawn_dispatcher(&standby);
+    let restored = standby.handle(CLIENT, Command::Restore { snapshot }).await;
+    assert!(matches!(restored, CmdResult::Ok { .. }), "{restored:?}");
+    assert_port_rtcp_follows_a_restart(&mut a, &mut b).await;
+}
+
+/// A plain camera `a` restarts its numbering toward the SDES phone `b`; the camera's Sender Report
+/// and the phone's report block and NACK, each on the RTCP port, follow the renumbering.
+async fn assert_port_rtcp_follows_a_restart(a: &mut Handset, b: &mut Handset) {
+    use siphon_rtp_media::rtcp::{
+        write_nack, write_receiver_report, write_sender_report, ReceptionReport,
+    };
+    const CAMERA: u32 = 0xDEAD_BEEF;
+    let frame = |sequence: u16, timestamp: u32| {
+        let mut packet = vec![0x80, 96];
+        packet.extend_from_slice(&sequence.to_be_bytes());
+        packet.extend_from_slice(&timestamp.to_be_bytes());
+        packet.extend_from_slice(&CAMERA.to_be_bytes());
+        packet.extend_from_slice(b"h264-nal");
+        packet
+    };
+    let word = |datagram: &[u8], at: usize| {
+        u32::from_be_bytes([
+            datagram[at],
+            datagram[at + 1],
+            datagram[at + 2],
+            datagram[at + 3],
+        ])
+    };
+    for sequence in [100u16, 101] {
+        let sent = frame(sequence, u32::from(sequence) * 3_000);
+        assert_eq!(relay(a, b, &sent, false).await, Some(sent));
+    }
+    // The camera restarts its numbering: the phone's SRTP context has sent-to marks past it, so the
+    // flow carries on from its own position (RFC 3550 §7.1; RFC 3711 §3.3.1).
+    let restarted = relay(a, b, &frame(5, 15_000), false)
+        .await
+        .expect("the restarted stream is relayed");
+    let out_sequence = u16::from_be_bytes([restarted[2], restarted[3]]);
+    let out_timestamp = word(&restarted, 4);
+    assert_eq!(out_sequence, 102, "carried on from what was sent");
+    let timestamp_offset = out_timestamp.wrapping_sub(15_000);
+    assert_ne!(timestamp_offset, 0);
+
+    // The camera's Sender Report, on the RTCP port: its RTP timestamp is on the clock of the RTP
+    // the phone receives.
+    let mut buffer = [0u8; 64];
+    let length = write_sender_report(
+        CAMERA,
+        0xE000_0000_8000_0000,
+        18_000,
+        3,
+        300,
+        &[],
+        &mut buffer,
+    )
+    .expect("fits");
+    let relayed = relay(a, b, &buffer[..length], true)
+        .await
+        .expect("the sender report is relayed");
+    assert_eq!(word(&relayed, 4), CAMERA);
+    assert_eq!(word(&relayed, 16), 18_000u32.wrapping_add(timestamp_offset));
+
+    // The phone's report on what it received, on its RTCP port: back in the camera's numbering.
+    let block = ReceptionReport {
+        ssrc: CAMERA,
+        extended_highest_seq: u32::from(out_sequence),
+        ..ReceptionReport::default()
+    };
+    let length = write_receiver_report(0x0B0B_0B0B, &[block], &mut buffer).expect("fits");
+    let relayed = relay(b, a, &buffer[..length], true)
+        .await
+        .expect("the receiver report is relayed");
+    assert_eq!(word(&relayed, 8), CAMERA);
+    assert_eq!(word(&relayed, 16), 5, "the camera sent that packet as 5");
+
+    // And its NACK names the sequence number the camera sent (RFC 4585 §6.2.1).
+    let length = write_nack(0x0B0B_0B0B, CAMERA, out_sequence, 0, &mut buffer).expect("fits");
+    let relayed = relay(b, a, &buffer[..length], true)
+        .await
+        .expect("the nack is relayed");
+    assert_eq!(u16::from_be_bytes([relayed[12], relayed[13]]), 5);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

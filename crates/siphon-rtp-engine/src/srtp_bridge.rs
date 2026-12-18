@@ -86,6 +86,11 @@ pub struct BridgeFlowPlan {
     /// Where to transmit it: the peer's *negotiated* address, used until its own flow latches and
     /// learns where its media really comes from.
     pub out_dst: SocketAddr,
+    /// For a flow on a separate RTCP port: the RTP endpoint of the same direction, whose stream the
+    /// RTCP describes (RFC 3550 §11). The RTCP is translated by what that flow does to the RTP
+    /// (RFC 3550 §7.1), so the two share one record of it. `None` on an RTP endpoint, and on an
+    /// endpoint that carries both (rtcp-mux, RFC 5761).
+    pub rtcp_of: Option<EndpointId>,
 }
 
 /// A whole call's bridge plan: whichever parties are secure, and its 2 (muxed) or 4 endpoint flows.
@@ -119,6 +124,8 @@ struct Flow {
     latch: Option<Arc<Mutex<SymmetricLatch>>>,
     out_endpoint: EndpointId,
     out_dst: SocketAddr,
+    /// The RTP endpoint this separate-port RTCP flow describes; see [`BridgeFlowPlan::rtcp_of`].
+    rtcp_of: Option<EndpointId>,
     /// Decrypts this endpoint's ingress; `None` when it arrives in the clear.
     ingress_leg: Option<FlowLeg>,
     /// The identity of the key the ingress leg opened under when this flow was registered
@@ -452,11 +459,24 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                 };
                 same_key.then(|| previous.track.clone())
             });
+            // RFC 3550 §6.4.1: the receiver reads one SSRC through a hold and through a new key, so
+            // the totals its Sender Reports had shown go on to the track that starts here.
+            let totals = match carried {
+                Some(carried) => Some(carried.taps.sender_totals.clone()),
+                None if kept_track.is_none() => self
+                    .flows
+                    .get(&endpoint)
+                    .map(|previous| previous.track.sender_totals().before_a_restart()),
+                None => None,
+            };
             let track = match carried {
                 Some(carried) if carried.awaiting => Arc::new(EgressTrack::awaiting()),
                 Some(carried) => Arc::new(EgressTrack::continuing(carried.resume)),
                 None => kept_track.unwrap_or_default(),
             };
+            if let Some(totals) = &totals {
+                track.adopt_sender_totals(totals);
+            }
             // A flow that feeds an SRTP leg renumbers a stream whose sequence restarts or jumps.
             if egress_leg.is_some() {
                 track.guard();
@@ -480,6 +500,7 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                     out_endpoint: flow.out_endpoint,
                     out_dst: flow.out_dst,
                     ingress_key: ingress_leg.as_ref().map(Self::ingress_identity),
+                    rtcp_of: flow.rtcp_of,
                     ingress_leg,
                     egress_leg,
                     x3,
@@ -657,6 +678,7 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                     latch: flow.latch.is_some(),
                     out_endpoint: flow.out_endpoint,
                     out_dst: flow.out_dst,
+                    rtcp_of: flow.rtcp_of,
                 })
             })
             .collect()
@@ -729,6 +751,26 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
         }
     }
 
+    /// The records of what a flow relaying RTCP does to RTP, for translating it (RFC 3550 §7.1): the
+    /// one of the stream the RTCP's sender sends (`track`, or the RTP flow's when the RTCP has a port
+    /// of its own) and the one of the stream going the other way, which it reports on.
+    fn rtcp_tracks(
+        &self,
+        track: &Arc<EgressTrack>,
+        rtcp_of: Option<EndpointId>,
+        out_endpoint: EndpointId,
+    ) -> (Arc<EgressTrack>, Option<Arc<EgressTrack>>) {
+        let (forward, toward) = rtcp_of
+            .and_then(|media| {
+                self.flows
+                    .get(&media)
+                    .map(|flow| (flow.track.clone(), flow.out_endpoint))
+            })
+            .unwrap_or_else(|| (track.clone(), out_endpoint));
+        let reverse = self.flows.get(&toward).map(|flow| flow.track.clone());
+        (forward, reverse)
+    }
+
     /// Handle one redirected datagram: gate the source, apply the flow's crypto, and forward it.
     /// Anything that fails to gate or transform is dropped (never forwarded into the void).
     pub async fn handle(&self, packet: RxPacket) {
@@ -749,7 +791,7 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
             refusals,
             plain_taps,
             injector,
-            (track, payload_type_map),
+            (track, payload_type_map, rtcp_of),
         )) = self.flows.get(&packet.endpoint).map(|flow| {
             (
                 flow.accepted_source,
@@ -762,7 +804,11 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                 flow.refusals.clone(),
                 flow.plain_taps.clone(),
                 flow.injector.clone(),
-                (flow.track.clone(), flow.payload_type_map.clone()),
+                (
+                    flow.track.clone(),
+                    flow.payload_type_map.clone(),
+                    flow.rtcp_of,
+                ),
             )
         })
         else {
@@ -785,7 +831,13 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
         }
         // A flow that forwards nothing yet (a hand-over in progress) learns nothing either: a source
         // that wins the first-packet race must not become the latch of a flow that then carries on.
-        if track.refusing() {
+        // Nor does the flow of a separate RTCP port while the RTP flow it reports on forwards
+        // nothing: a Sender Report relayed then would be the stream's first to its receiver, ahead
+        // of the totals the flow is about to be handed (RFC 3550 §6.4.1).
+        let media_refusing = rtcp_of
+            .and_then(|media| self.flows.get(&media).map(|flow| flow.track.refusing()))
+            .unwrap_or(false);
+        if track.refusing() || media_refusing {
             self.datapath.note_dropped(packet.endpoint);
             return;
         }
@@ -884,9 +936,30 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
             self.datapath.note_dropped(packet.endpoint);
             return;
         };
+        // RTCP describes the stream this flow renumbers, so it is renumbered with it (RFC 3550 §7.1):
+        // between the unprotect above and the protect below (RFC 3711 §3.4), on a copy so the taps
+        // and the interception keep what the sender sent. A compound that cannot be translated is
+        // not forwarded as if it had been.
+        let translated_rtcp = siphon_rtp_srtp::leg::is_rtcp(forwarded);
+        // What the compound's Sender Reports recorded moves only once it has been protected, so a
+        // compound the leg refuses (or cannot seal yet) is not counted as shown to the receiver.
+        let mut report_commit = None;
+        let forwarded: &[u8] = if translated_rtcp {
+            let (forward_track, reverse_track) = self.rtcp_tracks(&track, rtcp_of, out_endpoint);
+            let Some((translated, commit)) = crate::egress_track::translate_report(
+                Some(&forward_track),
+                reverse_track.as_deref(),
+                forwarded,
+                retagged,
+            ) else {
+                self.datapath.note_dropped(packet.endpoint);
+                return;
+            };
+            report_commit = Some((forward_track, commit));
+            translated
         // What the receiver expects its formats numbered (RFC 3264 §8.3.2), on a copy so the taps and
         // the interception above keep the sender's numbering.
-        let forwarded: &[u8] = if payload_type_map.moves(forwarded) {
+        } else if payload_type_map.moves(forwarded) {
             retagged.clear();
             retagged.extend_from_slice(forwarded);
             payload_type_map.apply(retagged);
@@ -1004,8 +1077,14 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                 }
             }
         }
-        if let Err(error) = self.datapath.send(out_endpoint, destination, out).await {
-            tracing::debug!(%error, "bridge forward send failed");
+        match self.datapath.send(out_endpoint, destination, out).await {
+            // Only a compound that was sent counts as shown to the receiver.
+            Ok(_) => {
+                if let Some((forward_track, commit)) = report_commit {
+                    forward_track.commit_report(commit);
+                }
+            }
+            Err(error) => tracing::debug!(%error, "bridge forward send failed"),
         }
     }
 }
@@ -1155,6 +1234,14 @@ mod tests {
 
     /// Build the full live bridge with the two phones wired in, returning everything a test drives.
     async fn live_bridge() -> (Harness, (UdpSocket, SocketAddr), (UdpSocket, SocketAddr)) {
+        live_bridge_toward_b(false).await
+    }
+
+    /// [`live_bridge`], with the secure peer's destination port 0 when `unreachable`, so every
+    /// datagram toward it fails to send.
+    async fn live_bridge_toward_b(
+        unreachable: bool,
+    ) -> (Harness, (UdpSocket, SocketAddr), (UdpSocket, SocketAddr)) {
         let datapath = UdpLoopbackDatapath::new();
         let plain = datapath.alloc_endpoint().await.expect("alloc plain");
         let secure = datapath.alloc_endpoint().await.expect("alloc secure");
@@ -1182,7 +1269,12 @@ mod tests {
                     accepted_source: SourceFilter::Exact(addr_a.ip()),
                     latch: true,
                     out_endpoint: secure.id,
-                    out_dst: addr_b,
+                    out_dst: if unreachable {
+                        SocketAddr::new(addr_b.ip(), 0)
+                    } else {
+                        addr_b
+                    },
+                    rtcp_of: None,
                 },
                 BridgeFlowPlan {
                     endpoint: secure.id,
@@ -1192,6 +1284,7 @@ mod tests {
                     latch: true,
                     out_endpoint: plain.id,
                     out_dst: addr_a,
+                    rtcp_of: None,
                 },
             ],
         });
@@ -1264,6 +1357,7 @@ mod tests {
                     latch: true,
                     out_endpoint: far.id,
                     out_dst: addr_b,
+                    rtcp_of: None,
                 },
                 BridgeFlowPlan {
                     endpoint: far.id,
@@ -1273,6 +1367,7 @@ mod tests {
                     latch: true,
                     out_endpoint: near.id,
                     out_dst: addr_a,
+                    rtcp_of: None,
                 },
             ],
         });
@@ -1432,6 +1527,7 @@ mod tests {
                 latch: true,
                 out_endpoint: endpoint.id,
                 out_dst: endpoint.local_addr,
+                rtcp_of: None,
             }],
         });
         assert!(
@@ -1592,6 +1688,7 @@ mod tests {
                     latch: true,
                     out_endpoint: secure.id,
                     out_dst: addr_b,
+                    rtcp_of: None,
                 },
                 BridgeFlowPlan {
                     endpoint: secure.id,
@@ -1602,6 +1699,7 @@ mod tests {
                     out_endpoint: plain.id,
                     // What the phone signalled — not where it is.
                     out_dst: signalled_a,
+                    rtcp_of: None,
                 },
             ],
         });
@@ -1672,6 +1770,7 @@ mod tests {
                         latch: true,
                         out_endpoint: secure.id,
                         out_dst: addr_b,
+                        rtcp_of: None,
                     },
                     BridgeFlowPlan {
                         endpoint: secure.id,
@@ -1681,6 +1780,7 @@ mod tests {
                         latch: true,
                         out_endpoint: plain.id,
                         out_dst: plain_peer,
+                        rtcp_of: None,
                     },
                 ],
             });
@@ -1765,6 +1865,7 @@ mod tests {
                         latch: true,
                         out_endpoint: secure.id,
                         out_dst: addr_b,
+                        rtcp_of: None,
                     },
                     BridgeFlowPlan {
                         endpoint: secure.id,
@@ -1774,6 +1875,7 @@ mod tests {
                         latch: true,
                         out_endpoint: plain.id,
                         out_dst: plain_peer,
+                        rtcp_of: None,
                     },
                 ],
             });
@@ -1836,6 +1938,7 @@ mod tests {
                         latch: true,
                         out_endpoint: secure.id,
                         out_dst: addr_b,
+                        rtcp_of: None,
                     },
                     BridgeFlowPlan {
                         endpoint: secure.id,
@@ -1845,6 +1948,7 @@ mod tests {
                         latch: true,
                         out_endpoint: plain.id,
                         out_dst: plain_peer,
+                        rtcp_of: None,
                     },
                 ],
             });
@@ -1902,6 +2006,7 @@ mod tests {
                         latch: true,
                         out_endpoint: secure.id,
                         out_dst: addr_far,
+                        rtcp_of: None,
                     },
                     BridgeFlowPlan {
                         endpoint: secure.id,
@@ -1911,6 +2016,7 @@ mod tests {
                         latch: true,
                         out_endpoint: plain.id,
                         out_dst: plain_peer,
+                        rtcp_of: None,
                     },
                 ],
             });
@@ -1958,6 +2064,7 @@ mod tests {
                         latch: true,
                         out_endpoint: secure.id,
                         out_dst: addr_far,
+                        rtcp_of: None,
                     },
                     BridgeFlowPlan {
                         endpoint: secure.id,
@@ -1967,6 +2074,7 @@ mod tests {
                         latch: true,
                         out_endpoint: plain.id,
                         out_dst: plain_peer,
+                        rtcp_of: None,
                     },
                 ],
             });
@@ -2015,6 +2123,7 @@ mod tests {
                         latch: true,
                         out_endpoint: secure.id,
                         out_dst: addr_far,
+                        rtcp_of: None,
                     },
                     BridgeFlowPlan {
                         endpoint: secure.id,
@@ -2024,6 +2133,7 @@ mod tests {
                         latch: true,
                         out_endpoint: plain.id,
                         out_dst: plain_peer,
+                        rtcp_of: None,
                     },
                 ],
             });
@@ -2070,6 +2180,7 @@ mod tests {
                         latch: true,
                         out_endpoint: secure.id,
                         out_dst: addr_b,
+                        rtcp_of: None,
                     },
                     BridgeFlowPlan {
                         endpoint: secure.id,
@@ -2079,6 +2190,7 @@ mod tests {
                         latch: true,
                         out_endpoint: plain.id,
                         out_dst: plain_peer,
+                        rtcp_of: None,
                     },
                 ],
             });
@@ -2147,6 +2259,7 @@ mod tests {
                             latch: true,
                             out_endpoint: secure.id,
                             out_dst: addr_b,
+                            rtcp_of: None,
                         },
                         BridgeFlowPlan {
                             endpoint: secure.id,
@@ -2156,6 +2269,7 @@ mod tests {
                             latch: true,
                             out_endpoint: plain.id,
                             out_dst: plain_peer,
+                            rtcp_of: None,
                         },
                     ],
                 });
@@ -2223,6 +2337,7 @@ mod tests {
                             latch: true,
                             out_endpoint: secure.id,
                             out_dst: addr_b,
+                            rtcp_of: None,
                         },
                         BridgeFlowPlan {
                             endpoint: secure.id,
@@ -2232,6 +2347,7 @@ mod tests {
                             latch: true,
                             out_endpoint: plain.id,
                             out_dst: addr_peer,
+                            rtcp_of: None,
                         },
                     ],
                 });
@@ -2297,6 +2413,7 @@ mod tests {
                         latch: true,
                         out_endpoint: secure.id,
                         out_dst: addr_b,
+                        rtcp_of: None,
                     },
                     BridgeFlowPlan {
                         endpoint: secure.id,
@@ -2306,6 +2423,7 @@ mod tests {
                         latch: true,
                         out_endpoint: plain.id,
                         out_dst: plain_peer,
+                        rtcp_of: None,
                     },
                 ],
             });
@@ -2374,6 +2492,7 @@ mod tests {
                 latch: false,
                 out_endpoint: secure.id,
                 out_dst: addr_b,
+                rtcp_of: None,
             }],
         });
         bridge
@@ -2444,6 +2563,7 @@ mod tests {
                 latch: true,
                 out_endpoint: owned.id,
                 out_dst: owned.local_addr,
+                rtcp_of: None,
             }],
         });
 
@@ -2511,6 +2631,7 @@ mod tests {
                 latch: true,
                 out_endpoint: endpoint.id,
                 out_dst: endpoint.local_addr,
+                rtcp_of: None,
             }],
         });
         assert!(bridge.owns(endpoint.id));
@@ -2774,6 +2895,7 @@ mod tests {
                     latch: true,
                     out_endpoint: harness.secure_endpoint,
                     out_dst: addr_b,
+                    rtcp_of: None,
                 },
                 BridgeFlowPlan {
                     endpoint: harness.secure_endpoint,
@@ -2783,6 +2905,7 @@ mod tests {
                     latch: true,
                     out_endpoint: harness.plain_endpoint,
                     out_dst: addr_a,
+                    rtcp_of: None,
                 },
             ],
         });
@@ -2825,6 +2948,7 @@ mod tests {
                     latch: true,
                     out_endpoint: harness.secure_endpoint,
                     out_dst: addr_b,
+                    rtcp_of: None,
                 },
                 BridgeFlowPlan {
                     endpoint: harness.secure_endpoint,
@@ -2834,6 +2958,7 @@ mod tests {
                     latch: true,
                     out_endpoint: harness.plain_endpoint,
                     out_dst: addr_a,
+                    rtcp_of: None,
                 },
             ],
         });
@@ -2969,6 +3094,7 @@ mod tests {
                         ssrc: 0x1111_1111,
                         sequence: 61,
                         timestamp: 9_760,
+                        cycles: 0,
                     }),
                     taps: flow.taps,
                 })
@@ -3061,6 +3187,7 @@ mod tests {
                         ssrc: 0x1111_1111,
                         sequence: 61,
                         timestamp: 9_760,
+                        cycles: 0,
                     }),
                     taps: flow.taps,
                 })
@@ -3094,4 +3221,7 @@ mod tests {
             "the offset a release left survives a re-registration under the same key"
         );
     }
+
+    /// What RTCP does across a bridge that renumbers its RTP (RFC 3550 §7.1).
+    mod rtcp_tests;
 }
