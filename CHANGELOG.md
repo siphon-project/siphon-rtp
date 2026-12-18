@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.7.0] — 2026-12-18
+
 ### Added
 
 - **Why a leg dropped a datagram.** A WebSocket takeover leg counts each refused datagram under a
