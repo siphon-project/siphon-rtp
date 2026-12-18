@@ -34,6 +34,14 @@ pub enum LegError {
     /// The codec rejected the frame.
     #[error("codec: {0}")]
     Codec(#[from] CodecError),
+    /// A packet on a payload type none of the leg's decoders takes: the leg decodes more than one
+    /// format, so there is no decoder to give it to, and it is refused instead of being decoded by
+    /// another format's decoder.
+    #[error("no decoder for payload type {payload_type}")]
+    UnexpectedPayloadType {
+        /// The payload type the packet arrived on.
+        payload_type: u8,
+    },
     /// An extra ingress decoder does not produce the same PCM shape as the leg's own, so its frames
     /// could not share the leg's playout and rate conversion.
     #[error("ingress decoder for payload type {payload_type} differs from the leg's: {what}")]
@@ -56,16 +64,27 @@ pub enum PcmFrame {
     Starved,
 }
 
+/// The decoders of the further formats a leg accepts beside its own, and the payload type routing
+/// between them.
+#[derive(Default)]
+struct ExtraDecoders {
+    /// One decoder per further payload type.
+    decoders: Vec<(u8, Box<dyn Decoder>)>,
+    /// Which decoder decoded the last packet: an index into `decoders`, `None` for the leg's own.
+    /// Concealment is synthesized by the same decoder, so a loss after a PCMA packet is concealed
+    /// from PCMA's own history.
+    last: Option<usize>,
+    /// The payload type the leg's own decoder takes, once known (see
+    /// [`MediaLeg::set_ingress_payload_type`]).
+    own_payload_type: Option<u8>,
+}
+
 /// A bidirectional media leg: jitter-buffered decode on ingress, packetized encode on egress.
 pub struct MediaLeg {
     decoder: Box<dyn Decoder>,
-    /// Decoders for the other formats the leg's answer settled (RFC 3264 §6.1), keyed by the payload
-    /// type each arrives on. Empty for every leg but one that accepts several formats.
-    alternates: Vec<(u8, Box<dyn Decoder>)>,
-    /// Which decoder decoded the last packet: an index into `alternates`, `None` for `decoder`.
-    /// Concealment is synthesized by the same decoder, so a loss after a PCMA packet is concealed
-    /// from PCMA's own history.
-    last_alternate: Option<usize>,
+    /// The other formats the leg's answer settled (RFC 3264 §6.1). `None` for every leg but one that
+    /// accepts several formats, and boxed so the legs that do not pay one pointer for it.
+    extra: Option<Box<ExtraDecoders>>,
     encoder: Box<dyn Encoder>,
     jitter: JitterBuffer,
     /// The SSRC of the stream the decoder last decoded a payload of.
@@ -135,8 +154,7 @@ impl MediaLeg {
         };
         Self {
             decoder,
-            alternates: Vec::new(),
-            last_alternate: None,
+            extra: None,
             encoder,
             jitter,
             decoded_ssrc: None,
@@ -174,6 +192,30 @@ impl MediaLeg {
         self.decode_channels
     }
 
+    /// Name the payload type the leg's own decoder takes. From then on, a leg that also has
+    /// [`MediaLeg::add_ingress_decoder`] decoders takes packets on those payload types and this one
+    /// only: a packet on any other is refused ([`LegError::UnexpectedPayloadType`]) and never decoded
+    /// by a decoder built for another format. A leg with no extra decoder keeps decoding every packet
+    /// with its one decoder, as before.
+    pub fn set_ingress_payload_type(&mut self, payload_type: u8) {
+        self.extra.get_or_insert_with(Box::default).own_payload_type = Some(payload_type);
+    }
+
+    /// Whether `payload_type` is one the leg has a decoder for: always, until a payload type is named
+    /// and an extra decoder added (see [`MediaLeg::set_ingress_payload_type`]).
+    fn has_decoder_for(&self, payload_type: u8) -> bool {
+        match self.extra.as_deref() {
+            Some(ExtraDecoders {
+                decoders,
+                own_payload_type: Some(own),
+                ..
+            }) if !decoders.is_empty() => {
+                payload_type == *own || decoders.iter().any(|(extra, _)| *extra == payload_type)
+            }
+            _ => true,
+        }
+    }
+
     /// Also decode packets that arrive on `payload_type` with `decoder`, for a leg whose answer
     /// settled several formats (RFC 3264 §6.1 lets the peer send any of them). The decoder is built
     /// once, here, and each keeps its own state: a switch between formats resumes each decoder where
@@ -204,15 +246,23 @@ impl MediaLeg {
         if let Some(what) = what {
             return Err(LegError::IncompatibleDecoder { payload_type, what });
         }
-        self.alternates
+        let extra = self.extra.get_or_insert_with(Box::default);
+        extra
+            .decoders
             .retain(|(existing, _)| *existing != payload_type);
-        self.alternates.push((payload_type, decoder));
+        extra.decoders.push((payload_type, decoder));
+        extra.last = None;
         Ok(())
     }
 
     /// Depacketize an inbound RTP packet and buffer its payload for playout.
     pub fn ingest_rtp(&mut self, packet: &[u8]) -> Result<PushResult, LegError> {
         let parsed = RtpPacket::parse(packet)?;
+        if !self.has_decoder_for(parsed.payload_type) {
+            return Err(LegError::UnexpectedPayloadType {
+                payload_type: parsed.payload_type,
+            });
+        }
         // Fold the packet into the receiver statistics (SSRC latch, extended sequence, received
         // count, and the RTP timestamp `observe_arrival` needs) — RFC 3550 §6.4.1 / Appendix A.
         self.ingress
@@ -390,31 +440,52 @@ impl MediaLeg {
         loop {
             match self.jitter.pop() {
                 JitterOutput::Packet(payload) => {
-                    // RFC 3264 §6.1: the packet's own payload type picks its decoder.
-                    self.last_alternate = self.jitter.popped_payload_type().and_then(|arrived| {
-                        self.alternates
-                            .iter()
-                            .position(|(payload_type, _)| *payload_type == arrived)
-                    });
-                    let decoder = match self.last_alternate {
-                        Some(index) => &mut self.alternates[index].1,
+                    // RFC 3264 §6.1: the packet's own payload type picks its decoder, and a payload
+                    // type with none is passed over, never decoded by another format's decoder.
+                    let arrived = self.jitter.popped_payload_type();
+                    if arrived.is_some_and(|arrived| !self.has_decoder_for(arrived)) {
+                        continue;
+                    }
+                    if let Some(extra) = self.extra.as_deref_mut() {
+                        extra.last = arrived.and_then(|arrived| {
+                            extra
+                                .decoders
+                                .iter()
+                                .position(|(payload_type, _)| *payload_type == arrived)
+                        });
+                    }
+                    let timestamp = self.jitter.popped_timestamp();
+                    if timestamp.is_some() {
+                        // RFC 3550 §8.2: a new SSRC is a new stream, whose timestamps have nothing
+                        // to do with the old one's, so none of it is a repeat. Every decoder's
+                        // history is of the old source, not just the one about to decode: a later
+                        // packet of the new source on another format must not be discarded as a
+                        // repeat of the old source's frames.
+                        let ssrc = self.jitter.popped_ssrc();
+                        if self.decoded_ssrc != ssrc {
+                            if self.decoded_ssrc.is_some() {
+                                self.decoder.restart_repeat_tracking();
+                                if let Some(extra) = self.extra.as_deref_mut() {
+                                    for (_, other) in &mut extra.decoders {
+                                        other.restart_repeat_tracking();
+                                    }
+                                }
+                            }
+                            self.decoded_ssrc = ssrc;
+                        }
+                    }
+                    let decoder = match self
+                        .extra
+                        .as_deref_mut()
+                        .and_then(|extra| extra.last.map(|index| &mut extra.decoders[index].1))
+                    {
+                        Some(decoder) => decoder,
                         None => &mut self.decoder,
                     };
                     // RFC 4867 §4.3.2 / §8.1 `max-red`: a frame may come again in a later packet,
                     // which `decode_at` decodes once (other codecs decode as `decode`).
-                    let written = match self.jitter.popped_timestamp() {
-                        Some(timestamp) => {
-                            // RFC 3550 §8.2: a new SSRC is a new stream, whose timestamps have
-                            // nothing to do with the old one's, so none of it is a repeat.
-                            let ssrc = self.jitter.popped_ssrc();
-                            if self.decoded_ssrc != ssrc {
-                                if self.decoded_ssrc.is_some() {
-                                    decoder.restart_repeat_tracking();
-                                }
-                                self.decoded_ssrc = ssrc;
-                            }
-                            decoder.decode_at(timestamp, &payload, out)?
-                        }
+                    let written = match timestamp {
+                        Some(timestamp) => decoder.decode_at(timestamp, &payload, out)?,
                         None => decoder.decode(&payload, out)?,
                     };
                     // every frame of this packet was played already: it is no tick of audio, so
@@ -425,8 +496,12 @@ impl MediaLeg {
                     return Ok(PcmFrame::Decoded(written));
                 }
                 JitterOutput::Conceal => {
-                    let decoder = match self.last_alternate {
-                        Some(index) => &mut self.alternates[index].1,
+                    let decoder = match self
+                        .extra
+                        .as_deref_mut()
+                        .and_then(|extra| extra.last.map(|index| &mut extra.decoders[index].1))
+                    {
+                        Some(decoder) => decoder,
                         None => &mut self.decoder,
                     };
                     let written = decoder.conceal(out)?;
@@ -1098,6 +1173,9 @@ mod tests {
         fn last_skipped_ticks(&self) -> u32 {
             self.skipped_ticks
         }
+        fn restart_repeat_tracking(&mut self) {
+            self.next_timestamp = None;
+        }
     }
 
     fn repeating_leg() -> MediaLeg {
@@ -1170,5 +1248,78 @@ mod tests {
         let mut pcm = [0i16; 160];
         assert_eq!(leg.next_pcm(&mut pcm).expect("p0"), PcmFrame::Decoded(160));
         assert_eq!(leg.next_pcm(&mut pcm).expect("p1"), PcmFrame::Decoded(160));
+    }
+
+    /// An RTP packet on `payload_type` from `ssrc` carrying `frames`, at `timestamp`.
+    fn frames_packet_from(
+        payload_type: u8,
+        ssrc: u32,
+        sequence: u16,
+        timestamp: u32,
+        frames: &[u8],
+    ) -> Vec<u8> {
+        let header = RtpHeader {
+            marker: false,
+            payload_type,
+            sequence,
+            timestamp,
+            ssrc,
+        };
+        let mut buffer = vec![0u8; 12 + frames.len()];
+        let len = write_packet(&header, frames, &mut buffer).expect("write");
+        buffer.truncate(len);
+        buffer
+    }
+
+    #[test]
+    fn a_new_source_on_another_format_does_not_inherit_the_old_sources_repeat_history() {
+        // PCMU on payload type 0, and a decoder with repeat tracking (as AMR has) on 97, both 8 kHz /
+        // 20 ms. Source A sends frame 1 on 97 at timestamp 1600; source B then sends PCMU and then
+        // its own frame on 97 at the very same timestamp. B's frame is new: it must play, not be
+        // discarded as the repeat of A's.
+        let mut leg = ulaw_leg();
+        leg.add_ingress_decoder(97, Box::new(RepeatingDecoder::new()))
+            .expect("same PCM shape");
+        let mut pcm = [0i16; 320];
+        leg.ingest_rtp(&frames_packet_from(97, 0xAAAA, 0, 1600, &[1]))
+            .expect("A");
+        assert_eq!(leg.next_pcm(&mut pcm).expect("A"), PcmFrame::Decoded(160));
+        assert_eq!(pcm[0], 1);
+        leg.ingest_rtp(&frames_packet_from(0, 0xBBBB, 1, 800, &[0xFF; 160]))
+            .expect("B pcmu");
+        assert_eq!(leg.next_pcm(&mut pcm).expect("B"), PcmFrame::Decoded(160));
+        leg.ingest_rtp(&frames_packet_from(97, 0xBBBB, 2, 1600, &[2]))
+            .expect("B amr");
+        assert_eq!(
+            leg.next_pcm(&mut pcm).expect("B"),
+            PcmFrame::Decoded(160),
+            "B's frame is new"
+        );
+        assert_eq!(pcm[0], 2);
+    }
+
+    #[test]
+    fn a_leg_with_extra_decoders_refuses_a_payload_type_none_of_them_takes() {
+        let mut leg = ulaw_leg();
+        leg.set_ingress_payload_type(0);
+        leg.add_ingress_decoder(8, Box::new(G711::alaw()))
+            .expect("same PCM shape");
+        for payload_type in [0u8, 8] {
+            leg.ingest_rtp(&packet_on(payload_type, u16::from(payload_type), 0x5A))
+                .expect("a payload type the leg decodes");
+        }
+        let error = leg
+            .ingest_rtp(&packet_on(9, 9, 0x5A))
+            .expect_err("no decoder takes payload type 9");
+        assert!(matches!(
+            error,
+            LegError::UnexpectedPayloadType { payload_type: 9 }
+        ));
+        // A leg with no extra decoder still decodes whatever arrives, as before.
+        let mut plain = ulaw_leg();
+        plain.set_ingress_payload_type(0);
+        plain
+            .ingest_rtp(&packet_on(9, 0, 0x5A))
+            .expect("one decoder");
     }
 }
