@@ -13,6 +13,19 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   reason (`source`, `latch`, `auth`, `replay`, `not_srtp`, `unknown_mki`, `unkeyed`, `payload_type`,
   `mailbox_full`, `ice_pending`). The end-of-call CDR line gains `dropped_by_reason` and
   `Event::CallSummary` legs gain `packets_dropped_by_reason` (additive, absent when empty). The breakdown is kept on the call, so it still sums to `packets_dropped` after a detach and a later attach.
+- **`asymmetric` profile flag: a leg that never learns a source from media.** rtpengine's flag, with
+  its meaning: send to the SDP address only. It is per leg: the leg of the party whose profile carries
+  it installs no latch (`LatchPolicy::Off` on the plain relay, userspace and XDP; none on the SDES and
+  DTLS bridges, the decoding actor and its hold, split and release rebuilds, the WebSocket takeover,
+  the fax and floor streams, conference and forwarding seats and a seat's video), while the other leg
+  of the same call keeps its normal latch (flag only the hop leg between two engines). A stray from
+  any port cannot take the reply direction (it is still relayed when it comes from the signalled IP),
+  and a re-offer moves the destination at once. The source gate and SRTP authentication still apply;
+  with no peer address known the gate admits no source (new `SourceFilter::Closed`, kernel source
+  kind `NONE`). A leg is flagged when it is created (`offer`, `answer`, `offer_far`, local verbs),
+  stays so across re-offers and answers that omit the flag, and survives checkpoint and restore.
+  Turning a running learning leg Off is refused (`asymmetric-after-setup`), and `asymmetric` with
+  `symmetric` is refused on every verb that carries a profile (`asymmetric-conflicts-with-symmetric`).
 
 ### Fixed
 

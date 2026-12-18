@@ -884,10 +884,14 @@ impl super::install::AnswerWiring<'_> {
     ) -> Vec<RtcpRelay> {
         secure_rtcp_relays(
             near_rtcp,
-            bridge_source_filter(self.profile, self.near_gate_rtcp.unwrap_or(a_rtcp)),
+            bridge_source_filter(
+                self.profile,
+                self.near_gate_rtcp.unwrap_or(a_rtcp),
+                self.latch_off.near,
+            ),
             self.info.remote_rtcp,
             far_rtcp,
-            bridge_source_filter(self.profile, self.far_gate_rtcp),
+            bridge_source_filter(self.profile, self.far_gate_rtcp, self.latch_off.far),
             a_rtcp,
             keying,
         )
@@ -1033,11 +1037,25 @@ pub(super) fn peer_media_address(
 /// under `subnet-source`, or any source under `symmetric`. The bridge enforces this itself because
 /// the `Redirect` path bypasses the datapath's Forward-path source gate (docs/security-and-nat.md
 /// §4 layer 2).
+///
+/// `asymmetric` is the leg's own bit (`LegLatchOff`): a leg that never learns takes no `symmetric`
+/// posture from the profile of the other party, so it is never opened to any source (RTPbleed
+/// class): it gets the exact IP, or the subnet under `subnet-source`.
 pub(super) fn bridge_source_filter(
     profile: &ProfileFlags,
     addr: std::net::SocketAddr,
+    asymmetric: bool,
 ) -> SourceFilter {
-    SourcePosture::from_profile(profile).gate(addr)
+    let posture = SourcePosture::from_profile(profile);
+    if asymmetric && posture == SourcePosture::Any {
+        let narrowed = if profile.flags.iter().any(|flag| flag == "subnet-source") {
+            SourcePosture::Subnet
+        } else {
+            SourcePosture::Exact
+        };
+        return narrowed.gate(addr);
+    }
+    posture.gate(addr)
 }
 
 /// How a leg's source gate is drawn around its expected address, as the profile's `symmetric` and

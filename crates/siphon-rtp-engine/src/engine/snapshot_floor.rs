@@ -170,6 +170,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         tag: &str,
         endpoint: siphon_rtp_datapath::EndpointId,
         prepared: PreparedFloor,
+        learns: bool,
     ) {
         let PreparedFloor {
             snapshot,
@@ -191,6 +192,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 keys,
                 fmtp: snapshot.fmtp,
                 format: snapshot.format,
+                learns,
                 restore: Some(FloorRestore {
                     latched: snapshot.latched,
                     send_index,

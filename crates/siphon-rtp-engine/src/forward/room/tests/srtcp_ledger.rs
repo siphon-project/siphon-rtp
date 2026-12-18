@@ -144,6 +144,7 @@ fn a_floor_stream_and_a_media_stream_under_one_key_never_repeat_an_index() {
         destination: address("192.0.2.2:4100"),
         accepted_source: SourceFilter::Any,
         ice_gated: false,
+        learns: true,
         keys: vec![media_key(2)],
     });
     room.add_seat(config, 0).unwrap();

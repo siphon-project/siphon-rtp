@@ -173,6 +173,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     pub(super) fn sync_ws_peer_receives(&self, call_id: &str) {
         if let Some(egress) = self.ws.egress_of(call_id) {
             egress.set_peer_receives(self.peer_receives(call_id));
+            if self
+                .calls
+                .get(call_id)
+                .is_some_and(|call| call.latch_off.near)
+            {
+                egress.disable_latch();
+            }
         }
     }
 }
@@ -498,6 +505,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // first. The direction is the leg's, so a carried egress takes the call's current one too: a
         // re-point must not keep a flag a hold or a resume has made stale.
         egress.set_peer_receives(self.peer_receives(call_id));
+        if self
+            .calls
+            .get(call_id)
+            .is_some_and(|call| call.latch_off.near)
+        {
+            egress.disable_latch();
+        }
         // The bridge: pump A's RTP (rtp_in) ↔ WS, render WS downlink to RTP (rtp_out). Whichever way
         // it ends, say so once — a detach that beat it to the latch has already reported `Detached`.
         let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1418,6 +1432,9 @@ pub(super) struct AnswerTakeover<'a> {
     pub(super) near_codec: Option<&'a CodecSpec>,
     /// A's offer was a secure (SRTP) profile.
     pub(super) near_secure: bool,
+    /// A's leg never learns a source (`asymmetric`), as the call recorded it: the answering party's
+    /// profile says nothing about A's gate.
+    pub(super) near_latch_off: bool,
     /// This answer presents A's leg with the engine's ICE credentials (A offered ICE, or `ice: force`).
     pub(super) ice_offerer: bool,
     /// The bridge was already stood up at offer.
@@ -1447,6 +1464,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             near_gate_rtp,
             near_codec,
             near_secure,
+            near_latch_off,
             ice_offerer,
             already_ws,
             to_tag,
@@ -1491,7 +1509,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         endpoint_a: near.rtp.id,
                         a_rtp,
                         codec: near_codec,
-                        accepted_source: bridge_source_filter(profile, a_rtp),
+                        accepted_source: bridge_source_filter(profile, a_rtp, near_latch_off),
                         // Refused above for both shapes that would need them.
                         ice_pending: false,
                         secure: None,

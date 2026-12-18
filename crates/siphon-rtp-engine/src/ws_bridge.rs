@@ -260,6 +260,10 @@ pub struct WsEgress {
     /// `LatchPolicy::Off` on an ICE relay leg. Fixed for the life of the leg, so it is carried across
     /// a re-point rather than re-derived from `ice_pending`, which a landed selection has cleared.
     ice_managed: bool,
+    /// The call is `asymmetric`: media never moves the destination, which stays where the
+    /// negotiation put it (docs/security-and-nat.md §4 layer 3, "asymmetric"). Set once and never
+    /// cleared, so a re-offer that omits the flag cannot bring the latch back.
+    latch_off: std::sync::atomic::AtomicBool,
     /// The lawful-interception taps of this leg (ETSI TS 103 221-2 X3): leg A state like the rest of
     /// this struct, so a re-point that carries the egress carries the interception with it.
     taps: crate::ws_x3::WsTaps,
@@ -279,6 +283,7 @@ impl WsEgress {
             receives: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             latch: Mutex::new(SymmetricLatch::default()),
             ice_managed,
+            latch_off: std::sync::atomic::AtomicBool::new(false),
             taps: crate::ws_x3::WsTaps::default(),
             drops: Arc::new(DropReasons::default()),
         }
@@ -296,6 +301,13 @@ impl WsEgress {
     #[must_use]
     pub fn drops(&self) -> &DropReasons {
         &self.drops
+    }
+
+    /// Stop this leg learning its peer's source for good: from here on ingress admission admits
+    /// what the gate let through without ever re-pointing the downlink. One way, like the call flag.
+    pub fn disable_latch(&self) {
+        self.latch_off
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether the peer receives media (`false` for a `sendonly` or `inactive` party).
@@ -357,7 +369,7 @@ impl WsEgress {
     /// An ICE leg is admitted without consulting the latch: the agent's selection owns its transport
     /// (§4 layer 4).
     fn admit_ingress(&self, source: SocketAddr, data: &[u8], arrival_micros: u64) -> bool {
-        if self.ice_managed {
+        if self.ice_managed || self.latch_off.load(std::sync::atomic::Ordering::Relaxed) {
             return true;
         }
         // Scoped so the latch is released before the watch is touched — the two are never nested.
@@ -1473,6 +1485,37 @@ mod tests {
         );
 
         let _ = registry.deregister("latch");
+    }
+
+    #[tokio::test]
+    async fn an_asymmetric_takeover_leg_never_moves_its_downlink() {
+        // `asymmetric`: media from the signalled address is relayed as ever, but whichever port it
+        // came from, it never re-points the downlink (the control above shows a default leg does).
+        let registry = WsRegistry::default();
+        let (rtp_in_tx, rtp_in_rx) = flume::unbounded::<Bytes>();
+        let registration = plan(
+            "asymmetric",
+            endpoint(1),
+            SourceFilter::Exact(Ipv4Addr::new(127, 0, 0, 2).into()),
+            rtp_in_tx,
+        );
+        registration.egress.disable_latch();
+        registry.register(registration);
+
+        registry.dispatch(rx(1, "127.0.0.2:41000", &rtp_packet(1, 0x0A0A_0A0A)));
+        registry.dispatch(rx(1, "127.0.0.2:41001", &rtp_packet(2, 0x0A0A_0A0A)));
+        registry.dispatch(rx(1, "127.0.0.2:41002", &rtp_packet(3, 0x0B0B_0B0B)));
+        assert_eq!(
+            downlink(&registry, "asymmetric"),
+            address("127.0.0.2:5000"),
+            "the downlink stays on the signalled address"
+        );
+        assert_eq!(
+            rtp_in_rx.drain().count(),
+            3,
+            "the signalled address's datagrams are all relayed"
+        );
+        let _ = registry.deregister("asymmetric");
     }
 
     #[tokio::test]

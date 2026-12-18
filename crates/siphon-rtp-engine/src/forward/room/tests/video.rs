@@ -33,6 +33,7 @@ pub(super) fn video_seat(index: u8, direction: MediaDirection) -> ForwardSeatCon
         feedback: VideoFeedback::default(),
         cname: String::new(),
         bundled: false,
+        latch: true,
     });
     config
 }

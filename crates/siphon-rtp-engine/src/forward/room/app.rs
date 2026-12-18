@@ -39,6 +39,9 @@ pub struct FloorConfig {
     /// The filter is open only because ICE decides the transport; [`ForwardRoom::ice_selected`]
     /// narrows it to the selected pair's address.
     pub ice_gated: bool,
+    /// Whether the learn-once latch may move the destination. An `asymmetric` seat sets this false
+    /// and the stream replies to the signalled address only.
+    pub learns: bool,
     /// The SRTCP master keys of the floor stream (3GPP TS 33.180 §9.4); empty leaves it in the
     /// clear. The last protects what the room sends, the newest two are accepted.
     pub keys: Vec<FloorMasterKey>,
@@ -49,6 +52,7 @@ pub(super) struct FloorStream {
     destination: SocketAddr,
     accepted_source: SourceFilter,
     ice_gated: bool,
+    learns: bool,
     latch: OpaqueLatch,
     refusals: RefusalLog,
     /// `Some` once the stream is keyed: every datagram in and out is AEAD_AES_128_GCM SRTCP.
@@ -62,6 +66,7 @@ impl FloorStream {
             destination: config.destination,
             accepted_source: config.accepted_source,
             ice_gated: config.ice_gated,
+            learns: config.learns,
             latch: OpaqueLatch::default(),
             refusals: RefusalLog::default(),
             protection: FloorProtection::new(&config.keys, ledger),
@@ -229,15 +234,22 @@ impl ForwardRoom {
         }
         // Layer 5h: learn the reply address once, never move it (RFC 3550 §8 has no SSRC to offer). A
         // keyed stream authenticates first (TS 33.180 §9.4.1), so only a verified packet can latch.
+        // An `asymmetric` seat runs the same admission against a latch that is thrown away.
+        let mut unlearned = OpaqueLatch::default();
+        let latch = if floor.learns {
+            &mut floor.latch
+        } else {
+            &mut unlearned
+        };
         let data = match floor_srtcp::admit(
             &mut floor.protection,
-            &mut floor.latch,
+            latch,
             &floor.refusals,
             context,
             packet,
         ) {
             Ok((data, learned)) => {
-                if let Some(destination) = learned {
+                if let Some(destination) = learned.filter(|_| floor.learns) {
                     floor.destination = destination;
                 }
                 data

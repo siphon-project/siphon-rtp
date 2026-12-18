@@ -29,6 +29,7 @@ fn video_config(index: u64, video_format: RoomVideoFormat) -> ForwardSeatConfig 
         feedback: VideoFeedback::default(),
         cname: String::new(),
         bundled: false,
+        latch: true,
     });
     seat
 }

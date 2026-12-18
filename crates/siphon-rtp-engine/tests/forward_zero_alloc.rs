@@ -105,6 +105,7 @@ fn video_of(index: usize) -> VideoConfig {
         feedback: VideoFeedback::SUPPORTED,
         cname: "cname".to_string(),
         bundled: false,
+        latch: true,
     }
 }
 
@@ -368,6 +369,7 @@ fn a_room_wide_rtcp_app_send_makes_no_heap_allocation() {
                         .unwrap(),
                     accepted_source: SourceFilter::Any,
                     ice_gated: false,
+                    learns: true,
                     keys: Vec::new(),
                 }),
                 app_events: None,

@@ -53,6 +53,8 @@ mod association;
 mod association_cdr;
 mod association_far;
 mod association_liveness;
+mod asymmetric_latch;
+mod asymmetric_latch_gates;
 mod call_floor;
 mod call_table;
 mod call_video;

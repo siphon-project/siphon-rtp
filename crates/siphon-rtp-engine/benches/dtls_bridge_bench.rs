@@ -214,6 +214,7 @@ fn dtls_bridge_handle(criterion: &mut Criterion) {
             role: DtlsRole::Server,
             peer_fingerprint: peer_cert.fingerprint(),
             gate_on_ice: false,
+            latch_off: false,
             ice_validated: None,
             plain_rtcp: rtcp,
         }
@@ -528,6 +529,7 @@ fn dtls_bridge_transcrypt(criterion: &mut Criterion) {
         role: DtlsRole::Server,
         peer_fingerprint: peer_cert.fingerprint(),
         gate_on_ice: false,
+        latch_off: false,
         ice_validated: None,
         plain_rtcp: Some(PlainRtcp {
             endpoint: plain_rtcp.id,
@@ -705,6 +707,7 @@ fn dtls_bridge_both(criterion: &mut Criterion) {
         role: DtlsRole::Server,
         peer_fingerprint: cert.fingerprint(),
         gate_on_ice: false,
+        latch_off: false,
         ice_validated: None,
         plain_rtcp: None,
     };
@@ -859,6 +862,7 @@ fn dtls_bridge_latched(criterion: &mut Criterion) {
         role: DtlsRole::Server,
         peer_fingerprint: peer_cert.fingerprint(),
         gate_on_ice: false,
+        latch_off: false,
         ice_validated: None,
         plain_rtcp: None,
     });

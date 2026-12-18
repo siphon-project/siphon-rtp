@@ -573,6 +573,8 @@ struct AnswerState {
     /// The call was answered before, so this answer completes a renegotiation (RFC 3264 §8) and
     /// re-installs a media path its features are attached to.
     answered_before: bool,
+    /// The legs that never learn a source, as the call recorded them before this answer.
+    latch_off: super::LegLatchOff,
     near: Leg,
     far: Leg,
     ice_creds: Option<IceCredentials>,
@@ -642,6 +644,8 @@ impl NearNegotiation {
 /// What an answer records on the call once its media path is installed.
 struct AnswerRecord<'a> {
     to_tag: &'a str,
+    /// The legs that never learn a source once this answer is installed.
+    latch_off: super::LegLatchOff,
     info: &'a sdp::MediaInfo,
     far_text_remote: Option<std::net::SocketAddr>,
     /// B's signalled UDPTL address, when a T.38 stream was relayed. `None` otherwise.
@@ -787,6 +791,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     text_red_payload_type: call.text_red_payload_type,
                     text_events: call.text_events,
                     answered_before: call.to_tag.is_some(),
+                    latch_off: call.latch_off,
                 })
             }
             _ => Err(Box::new(unknown_call(call_id))),
@@ -856,6 +861,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     fn record_answer(&self, call_id: &str, record: AnswerRecord<'_>) {
         let AnswerRecord {
             to_tag,
+            latch_off,
             info,
             far_text_remote,
             far_image_remote,
@@ -877,6 +883,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         } = record;
         if let Some(mut call) = self.calls.get_mut(call_id) {
             call.to_tag = Some(to_tag.to_string());
+            call.latch_off = latch_off;
             match answerer_sip_call_id {
                 Some((Party::Near, id)) => call.near_sip_call_id = Some(id.to_string()),
                 Some((Party::Far, id)) => call.far_sip_call_id = Some(id.to_string()),
@@ -1038,10 +1045,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             text_red_payload_type,
             text_events,
             answered_before,
+            latch_off,
         } = match self.answer_state(client, call_id) {
             Ok(state) => state,
             Err(result) => return *result,
         };
+        // The answering party's leg joins the legs already off when its profile carries `asymmetric`
+        // (its creation, or the flag handed back by `settle_latch_policy` on a later answer): B's leg
+        // for an answer, A's when A answers a re-offer from B. The other leg keeps its own posture.
+        let latch_off = latch_off.with(
+            if reversed.is_some() {
+                Party::Near
+            } else {
+                Party::Far
+            },
+            profile.asymmetric(),
+        );
         let far = self.settle_far_rtcp_fallback(call_id, far, &info).await;
         let near_data_channel = terminated_data_channel(near_dtls.as_ref(), reversed.is_some());
         // The owner's async event sink (DTMF events flow here from the media actor), if registered.
@@ -1204,6 +1223,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         near_gate_rtp: addresses.near_gate_rtp,
                         near_codec: near_codec.as_ref(),
                         near_secure,
+                        near_latch_off: latch_off.near,
                         ice_offerer: ice_creds.is_some(),
                         already_ws,
                         to_tag: &to_tag,
@@ -1253,6 +1273,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             from_tag,
             to_tag: &to_tag,
             profile,
+            latch_off,
             info: &info,
             near,
             far,
@@ -1310,6 +1331,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 from_tag,
                 to_tag: &to_tag,
                 profile,
+                latch_off,
                 info: &info,
                 near,
                 far,
@@ -1332,6 +1354,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             call_id,
             AnswerRecord {
                 to_tag: &to_tag,
+                latch_off,
                 info: &info,
                 far_text_remote,
                 far_image_remote,
@@ -1496,6 +1519,7 @@ pub(super) fn ingress_rule(
     out_dst: Option<std::net::SocketAddr>,
     expected_source: Option<std::net::SocketAddr>,
     profile: &ProfileFlags,
+    asymmetric: bool,
     ice: bool,
 ) -> ForwardRule {
     if ice {
@@ -1512,6 +1536,19 @@ pub(super) fn ingress_rule(
             latch: LatchPolicy::Off,
             rtcp_to_userspace: false,
         };
+    }
+    if asymmetric {
+        // `asymmetric`: the leg never learns a source (docs/security-and-nat.md §4 layer 3,
+        // "asymmetric"). Media goes to the signalled destination only, and is admitted from the
+        // signalled address only (layer 2) — with none known yet, from nowhere, so nothing is guessed.
+        let accepted_source = match expected_source {
+            Some(addr) if profile.flags.iter().any(|flag| flag == "subnet-source") => {
+                SourceFilter::Subnet(addr.ip(), if addr.is_ipv4() { 24 } else { 64 })
+            }
+            Some(addr) => SourceFilter::Exact(addr.ip()),
+            None => SourceFilter::Closed,
+        };
+        return ForwardRule::asymmetric(out_endpoint, out_dst, accepted_source);
     }
     let symmetric = profile.flags.iter().any(|flag| flag == "symmetric");
     let Some(addr) = expected_source.filter(|_| !symmetric) else {
