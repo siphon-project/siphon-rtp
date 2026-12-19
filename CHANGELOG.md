@@ -14,7 +14,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `pcap_finalized` reports a finished file by path, with packet and drop counts. A capture names
   the controller's key for the call (checked as a safe file-name part, refused otherwise) and a
   payload policy per media kind: audio `header_only` by default, DTMF and text `full`. An unknown
-  payload mode fails to decode rather than falling back to any mode. This build refuses every
+  payload mode fails to decode rather than falling back to any mode. A capture covers one party's
+  leg (the default) or the whole call (`"coverage":"call"`). A leg file holds that party's media in
+  both directions, so a B2BUA call, two dialogs, is two files, each named for its own dialog: the
+  `capture` on the offer names the offerer's leg and the one on the answer the answerer's. A proxied
+  call, one dialog, is one whole-call file. `start_capture` names the party by `from_tag`;
+  `stop_capture` ends the capture covering that party, or every capture on the call with
+  `"coverage":"call"`. `pcap_finalized` carries the party's tag and, for a whole-call file,
+  `coverage: "call"`. An unknown coverage fails to decode. This build refuses every
   capture request with a reason, and allocates nothing for it, until the engine writes the spool.
 
 ## [1.8.0] — 2026-12-19

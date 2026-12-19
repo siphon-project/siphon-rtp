@@ -13,6 +13,20 @@
 //! signalling capture, so the two files of one call can be found and merged by name. It becomes part
 //! of a file name, so it is checked ([`validate_capture_name`]) before anything is opened.
 //!
+//! # One file per leg, or one for the call
+//!
+//! A capture covers either **one party's leg** or **the whole call** ([`CaptureCoverage`]). A leg
+//! file holds that party's media in both directions (what the party sent the engine and what the
+//! engine sent the party), so a B2BUA call, which is two SIP dialogs with two Call-IDs, is captured
+//! as two files, each named for its own dialog. A proxied call is one dialog and is captured as one
+//! file for the whole call.
+//!
+//! A [`ProfileFlags`](crate::ProfileFlags) belongs to the party that sends the command: on `offer`
+//! it is the offering party's, on `answer` the answering party's. So a leg capture on the offer
+//! names the caller's file, one on the answer names the callee's file, and neither needs a tag. On
+//! `start_capture` and `stop_capture` the party is the one `from_tag` names. [`CaptureCoverage::Leg`]
+//! is the default, so only a proxy has to say `"coverage":"call"`.
+//!
 //! On the wire the verbs are flat, like every other verb:
 //!
 //! ```json
@@ -78,6 +92,28 @@ impl Default for CapturePayloadPolicy {
     }
 }
 
+/// Which media a capture file holds.
+///
+/// Deliberately **exhaustive**, like [`CapturePayload`]: a coverage this build does not know fails to
+/// decode and the request is refused, rather than capturing more or less than the controller asked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureCoverage {
+    /// One party's leg: what that party sent the engine and what the engine sent that party. The
+    /// party is the one whose command carries the request (the offerer on `offer`, the answerer on
+    /// `answer`), or the one `from_tag` names on `start_capture`.
+    #[default]
+    Leg,
+    /// The whole call, both parties, in one file (a proxied call, one dialog).
+    Call,
+}
+
+impl CaptureCoverage {
+    fn is_leg(&self) -> bool {
+        *self == Self::Leg
+    }
+}
+
 /// A capture request: carried by [`ProfileFlags::capture`](crate::ProfileFlags::capture) and, with
 /// the call it names, by [`CaptureStart`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +123,9 @@ pub struct CaptureRequest {
     /// What the file keeps. Absent ⇒ [`CapturePayloadPolicy::default`].
     #[serde(default, skip_serializing_if = "is_default_policy")]
     pub payload: CapturePayloadPolicy,
+    /// One party's leg (default) or the whole call.
+    #[serde(default, skip_serializing_if = "CaptureCoverage::is_leg")]
+    pub coverage: CaptureCoverage,
 }
 
 fn is_default_policy(policy: &CapturePayloadPolicy) -> bool {
@@ -102,12 +141,18 @@ pub struct CaptureStart {
     pub capture: CaptureRequest,
 }
 
-/// [`Command::StopCapture`](crate::Command::StopCapture): end a call's capture and finalise its file.
+/// [`Command::StopCapture`](crate::Command::StopCapture): end a capture and finalise its file.
 /// Idempotent: a call with no capture is not an error.
+///
+/// With the default [`CaptureCoverage::Leg`] it ends the capture that covers the party `from_tag`
+/// names: that party's leg file, or the whole-call file, which covers both parties. With
+/// [`CaptureCoverage::Call`] it ends every capture on the call.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureStop {
     pub call_id: String,
     pub from_tag: String,
+    #[serde(default, skip_serializing_if = "CaptureCoverage::is_leg")]
+    pub coverage: CaptureCoverage,
 }
 
 /// [`Event::PcapFinalized`](crate::Event::PcapFinalized): a capture file is closed and has its final
@@ -115,7 +160,12 @@ pub struct CaptureStop {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PcapFinalized {
     pub call_id: String,
+    /// The party the file is for: the tag of its leg, or, for a whole-call file, the tag the capture
+    /// was started with.
     pub from_tag: String,
+    /// What the file holds. Absent ⇒ [`CaptureCoverage::Leg`], the party `from_tag`.
+    #[serde(default, skip_serializing_if = "CaptureCoverage::is_leg")]
+    pub coverage: CaptureCoverage,
     /// The [`CaptureRequest::name`] the capture was started with.
     pub name: String,
     /// The finished file, as the engine's host sees it.
@@ -274,6 +324,7 @@ mod tests {
         let finalized = Event::PcapFinalized(PcapFinalized {
             call_id: "c1".into(),
             from_tag: "a".into(),
+            coverage: CaptureCoverage::Leg,
             name: "c1".into(),
             path: "/spool/2026-12-18/09/c1.node-1.media.pcap".into(),
             packets: 1500,
@@ -296,6 +347,7 @@ mod tests {
         let mut command = Command::StopCapture(CaptureStop {
             call_id: "c1".into(),
             from_tag: "a".into(),
+            coverage: CaptureCoverage::Leg,
         });
         assert_eq!(
             command.call_id_mut().map(|id| id.clone()),
@@ -304,6 +356,7 @@ mod tests {
         let mut event = Event::PcapFinalized(PcapFinalized {
             call_id: "c1".into(),
             from_tag: "a".into(),
+            coverage: CaptureCoverage::Leg,
             name: "c1".into(),
             path: "p".into(),
             packets: 0,
@@ -311,6 +364,101 @@ mod tests {
             reason: CaptureEndReason::Stopped,
         });
         assert_eq!(event.call_id_mut().map(|id| id.clone()), Some("c1".into()));
+    }
+
+    #[test]
+    fn coverage_defaults_to_one_leg_and_a_call_wide_one_is_spelled_out() {
+        let leg =
+            r#"{"command":"start_capture","call_id":"c1","from_tag":"a","name":"caller-leg"}"#;
+        let Command::StartCapture(parsed) = serde_json::from_str(leg).expect("parses") else {
+            panic!("a start_capture");
+        };
+        assert_eq!(parsed.capture.coverage, CaptureCoverage::Leg);
+        assert_eq!(
+            serde_json::to_string(&Command::StartCapture(parsed)).expect("serialises"),
+            leg,
+            "the default coverage stays off the wire"
+        );
+
+        let call = r#"{"command":"start_capture","call_id":"c1","from_tag":"a","name":"c1","coverage":"call"}"#;
+        let Command::StartCapture(parsed) = serde_json::from_str(call).expect("parses") else {
+            panic!("a start_capture");
+        };
+        assert_eq!(parsed.capture.coverage, CaptureCoverage::Call);
+        assert_eq!(
+            serde_json::to_string(&Command::StartCapture(parsed)).expect("serialises"),
+            call
+        );
+
+        let stop = r#"{"command":"stop_capture","call_id":"c1","from_tag":"a","coverage":"call"}"#;
+        let Command::StopCapture(parsed) = serde_json::from_str(stop).expect("parses") else {
+            panic!("a stop_capture");
+        };
+        assert_eq!(parsed.coverage, CaptureCoverage::Call);
+        assert_eq!(
+            serde_json::to_string(&Command::StopCapture(parsed)).expect("serialises"),
+            stop
+        );
+    }
+
+    #[test]
+    fn an_unknown_coverage_is_refused_not_guessed() {
+        for text in [
+            r#"{"name":"c1","coverage":"everything"}"#,
+            r#"{"name":"c1","coverage":""}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<CaptureRequest>(text).is_err(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_leg_of_a_b2bua_call_is_named_on_its_own_command() {
+        let flags = |name: &str| ProfileFlags {
+            capture: Some(CaptureRequest {
+                name: name.into(),
+                payload: CapturePayloadPolicy::default(),
+                coverage: CaptureCoverage::Leg,
+            }),
+            ..ProfileFlags::default()
+        };
+        let offer = serde_json::to_string(&flags("caller-dialog")).expect("serialises");
+        let answer = serde_json::to_string(&flags("callee-dialog")).expect("serialises");
+        assert!(
+            offer.contains(r#""capture":{"name":"caller-dialog"}"#),
+            "{offer}"
+        );
+        assert!(
+            answer.contains(r#""capture":{"name":"callee-dialog"}"#),
+            "{answer}"
+        );
+    }
+
+    #[test]
+    fn a_whole_call_file_reports_its_coverage_and_a_leg_file_does_not() {
+        let call = Event::PcapFinalized(PcapFinalized {
+            call_id: "c1".into(),
+            from_tag: "a".into(),
+            coverage: CaptureCoverage::Call,
+            name: "c1".into(),
+            path: "p".into(),
+            packets: 1,
+            dropped: 0,
+            reason: CaptureEndReason::Stopped,
+        });
+        let text = serde_json::to_string(&call).expect("serialises");
+        assert_eq!(
+            text,
+            r#"{"event":"pcap_finalized","call_id":"c1","from_tag":"a","coverage":"call","name":"c1","path":"p","packets":1,"dropped":0,"reason":"stopped"}"#
+        );
+        assert_eq!(serde_json::from_str::<Event>(&text).expect("parses"), call);
+        let older = r#"{"event":"pcap_finalized","call_id":"c1","from_tag":"b","name":"x","path":"p","packets":1,"dropped":0,"reason":"stopped"}"#;
+        let Event::PcapFinalized(parsed) = serde_json::from_str(older).expect("parses") else {
+            panic!("a pcap_finalized");
+        };
+        assert_eq!(parsed.coverage, CaptureCoverage::Leg);
     }
 
     #[test]
@@ -329,6 +477,7 @@ mod tests {
             capture: Some(CaptureRequest {
                 name: "c1".into(),
                 payload: CapturePayloadPolicy::default(),
+                coverage: CaptureCoverage::Leg,
             }),
             ..ProfileFlags::default()
         };

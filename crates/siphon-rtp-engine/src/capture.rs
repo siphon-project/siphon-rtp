@@ -23,13 +23,14 @@ pub(crate) fn validate_capture_request(profile: &ProfileFlags) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use siphon_rtp_proto::{CapturePayloadPolicy, CaptureRequest};
+    use siphon_rtp_proto::{CaptureCoverage, CapturePayloadPolicy, CaptureRequest};
 
     fn with_capture(name: &str) -> ProfileFlags {
         ProfileFlags {
             capture: Some(CaptureRequest {
                 name: name.to_string(),
                 payload: CapturePayloadPolicy::default(),
+                coverage: CaptureCoverage::default(),
             }),
             ..ProfileFlags::default()
         }

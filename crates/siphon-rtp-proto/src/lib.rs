@@ -2898,7 +2898,7 @@ pub use ws_tee::{
 pub use xid::{Xid, XidParseError};
 pub mod capture;
 pub use capture::{
-    validate_capture_name, CaptureEndReason, CaptureNameError, CapturePayload,
+    validate_capture_name, CaptureCoverage, CaptureEndReason, CaptureNameError, CapturePayload,
     CapturePayloadPolicy, CaptureRequest, CaptureStart, CaptureStop, PcapFinalized,
     MAX_CAPTURE_NAME_LEN,
 };
