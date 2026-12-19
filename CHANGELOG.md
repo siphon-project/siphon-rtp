@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.8.1] — 2026-12-19
+
 ### Fixed
 
 - **RTCP follows the RTP a bridge renumbers.** A crypto bridge that moved a stream's sequence
