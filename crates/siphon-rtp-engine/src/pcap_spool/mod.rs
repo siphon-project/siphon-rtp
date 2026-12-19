@@ -3,12 +3,12 @@
 //! A controller decides **which** calls are captured and what each file keeps
 //! ([`siphon_rtp_proto::CaptureRequest`]); this node decides **where** its files go and how long they
 //! stay. Files are `<spool>/<layout>/<name>.<node_id>.media.pcap`, written as `.part` and renamed on
-//! close ([`writer`]), and aged out by [`retention`].
+//! close ([`writer`]), and aged out by `retention`.
 //!
-//! * [`layout`]: the folder template, rendered in UTC.
+//! * `layout`: the folder template, rendered in UTC.
 //! * [`tap`]: the packet-side hook the media actors call; classifies, truncates, queues.
 //! * [`writer`]: the task that drains a capture's queue to its file.
-//! * [`retention`]: the sweep that keeps the spool inside its age and size limits.
+//! * `retention`: the sweep that keeps the spool inside its age and size limits.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ pub mod writer;
 
 pub use tap::{CaptureSink, CaptureTap, PcapTotals};
 
-/// The node's spool settings, resolved from the config and CLI ([`crate::daemon::pcap_resolve`]).
+/// The node's spool settings, resolved from the config and CLI (the daemon's `pcap_resolve`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpoolConfig {
     /// Root of the spool. Created on first use.
