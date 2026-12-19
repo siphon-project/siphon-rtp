@@ -193,6 +193,8 @@ pub(super) async fn run_media_call<D>(
                         call.start_recording(capture);
                     }
                     MediaInput::Control(MediaControl::StopRecording) => call.stop_recording(),
+                    MediaInput::Control(MediaControl::StartCapture(capture)) => call.start_capture(*capture),
+                    MediaInput::Control(MediaControl::StopCapture) => call.stop_capture(),
                     MediaInput::Control(MediaControl::StartX3(taps)) => call.start_x3(*taps),
                     MediaInput::Control(MediaControl::StartX3SingleLeg(taps)) => {
                         call.start_x3_single_leg(*taps);

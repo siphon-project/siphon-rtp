@@ -37,7 +37,7 @@ use crate::egress_track::EgressTrack;
 use crate::floor_channel::FloorChannelPlan;
 use crate::ingress::RefusalLog;
 use crate::payload_type_retag::RetagTable;
-use crate::plain_tap::{PlainTapSender, PlainTaps};
+use crate::plain_tap::{BridgeCaptureSender, PlainTapSender, PlainTaps};
 use crate::seat_gate::rtcp_is_about_video;
 use crate::srtp_bridge::ScratchPool;
 use crate::x3::X3Taps;
@@ -1370,6 +1370,16 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             return false;
         }
         flow.x3 = taps;
+        true
+    }
+
+    /// Feed the pcap capture from one relaying flow (see `SrtpBridge::set_capture`).
+    #[must_use]
+    pub fn set_capture(&self, endpoint: EndpointId, sender: Option<BridgeCaptureSender>) -> bool {
+        let Some(mut flow) = self.flows.get_mut(&endpoint) else {
+            return false;
+        };
+        flow.plain_taps.set_capture(sender);
         true
     }
 

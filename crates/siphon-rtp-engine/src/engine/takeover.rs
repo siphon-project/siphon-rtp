@@ -121,6 +121,12 @@ impl WsBridgeProcessing {
 /// unserviceable `ws_sample_rate` — before anything about the call has changed.
 fn resolve_attach_profile(profile: &ProfileFlags) -> Result<WsBridgeProcessing, String> {
     crate::media_pipeline::validate_profile(profile)?;
+    if profile.capture.is_some() {
+        return Err(
+            "capture does not apply to a WebSocket takeover; use start_capture on the call"
+                .to_string(),
+        );
+    }
     let processing = WsBridgeProcessing::from_profile(profile);
     if let Some(rate) = processing.wire_sample_rate {
         siphon_rtp_media::bridge::wire_rate::validate_wire_sample_rate(rate)

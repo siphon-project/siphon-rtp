@@ -38,7 +38,10 @@ use crate::turn_server::{spawn_turn, turn_startup_settings};
 
 use crate::{cluster, metrics, server, shutdown, ClientId, Engine};
 
+mod pcap_resolve;
 mod x3_resolve;
+use pcap_resolve::apply_pcap_spool;
+pub use pcap_resolve::{PcapArgs, PcapSettings};
 pub(crate) use x3_resolve::resolve_x3;
 
 /// The engine's shared CLI surface, common to every datapath binary. Kept a **flattenable**
@@ -152,6 +155,10 @@ pub struct EngineArgs {
     /// Idle seconds before a keepalive PDU is sent on the delivery connection.
     #[arg(long)]
     pub x3_keepalive_secs: Option<u64>,
+
+    /// The per-call media pcap spool (`--pcap-*`).
+    #[command(flatten)]
+    pub pcap: PcapArgs,
 
     /// Bind relay/media sockets to this IP instead of loopback — the production posture so the relay
     /// is reachable by real peers (docs/security-and-nat.md §11.1). With a `0.0.0.0` bind or a NAT'd
@@ -562,6 +569,8 @@ pub struct RunConfig {
     /// Lawful-interception content delivery (ETSI TS 103 221-2 X3). `None` ⇒ this node is not
     /// provisioned for interception and `attach_x3` is refused.
     pub x3: Option<crate::x3::X3Config>,
+    /// The per-call media pcap spool, as written; checked at startup ([`PcapSettings::spool`]).
+    pub pcap: PcapSettings,
     /// Bounds a `play_media` fetch from an http(s) URL runs under.
     pub media_fetch: MediaFetchLimits,
     /// Bound on a WebSocket dial: connect, TLS and upgrade together.
@@ -594,6 +603,7 @@ impl RunConfig {
         let data_channel =
             crate::data_channel_settings::DataChannelOptions::merge(&args.data_channel, &file);
         let turn_limits = crate::turn_limits::TurnLimits::merged(args.turn_limits, &file);
+        let pcap = PcapSettings::merged(args.pcap.clone(), &file);
 
         Self {
             control: resolve_defaulted(
@@ -766,6 +776,7 @@ impl RunConfig {
             // is treated as "not configured" rather than half-configured: a partially-provisioned
             // node would accept a warrant it cannot deliver on.
             x3,
+            pcap,
             ws_connect_timeout: Duration::from_millis(resolve_defaulted(
                 args.ws_connect_timeout_ms,
                 explicit("ws_connect_timeout_ms"),
@@ -1127,6 +1138,7 @@ where
         );
         engine = engine.with_x3(x3);
     }
+    engine = apply_pcap_spool(engine, &config.pcap)?;
     if !config.stun_servers.is_empty() {
         tracing::info!(
             target: "siphon_rtp::control",
@@ -1319,6 +1331,8 @@ where
                 tracing::warn!(target: "siphon_rtp::media", seats = expired, setup_idle_secs = setup_timeout_ticks, "setup timeout — unanswered conference offers expired");
             }
             let _ = sweeper.sweep_srtcp_ledger();
+            sweeper.reap_failed_captures().await;
+            sweeper.sweep_pcap_spool();
             if let Some(turn) = &turn_sweeper {
                 turn.reap();
             }
@@ -1354,6 +1368,7 @@ where
                 srtcp_ledger_entries: conference.srtcp_ledger().len() as u64,
                 srtcp_lease_refused: conference.srtcp_ledger().lease_refused(),
                 srtcp_ledger_install_refused: conference.srtcp_ledger().install_refused(),
+                pcap: gauge_engine.pcap_gauges(),
             }
         };
         tokio::spawn(metrics::serve_metrics(metrics_listener, metrics, live));
@@ -2620,6 +2635,7 @@ mod tests {
             turn_limits: crate::turn_limits::TurnLimits::default(),
             turn_tag_retention: None,
             x3: None,
+            pcap: crate::daemon::PcapSettings::default(),
             media_fetch: MediaFetchLimits::default(),
             ws_connect_timeout: crate::engine::DEFAULT_WS_CONNECT_TIMEOUT,
             log_filter: None,

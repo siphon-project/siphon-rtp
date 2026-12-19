@@ -26,25 +26,99 @@ pub type PlainTapSender = flume::Sender<bytes::Bytes>;
 /// (or nothing at all on an untapped endpoint) rather than a `Vec` copy. Mutation happens only on
 /// the control path and rebuilds the list.
 #[derive(Clone, Default)]
-pub struct PlainTaps(Option<Arc<[(String, PlainTapSender)]>>);
+pub struct PlainTaps {
+    taps: Option<Arc<[(String, PlainTapSender)]>>,
+    /// The pcap capture's feed of this endpoint (see [`BridgedCopy`]), which rides the same hand-overs.
+    capture: Option<BridgeCaptureSender>,
+}
+
+/// Which hop of a bridged datagram a [`BridgedCopy`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BridgeHop {
+    /// The datagram as the endpoint's peer sent it, after the crypto.
+    Ingress,
+    /// The datagram as the bridge sends it on, before the crypto toward its receiver.
+    Egress,
+}
+
+/// One plaintext datagram of a captured crypto-bridge call, with the facts the capture needs to
+/// write it truthfully: the engine endpoint it passed through, the address on the other end, and the
+/// wall clock when it did. RTP and RTCP alike.
+#[derive(Clone, Debug)]
+pub struct BridgedCopy {
+    /// Whether the peer sent it to the engine or the engine sends it on.
+    pub hop: BridgeHop,
+    /// The engine endpoint that received it (ingress) or sends it (egress).
+    pub endpoint: siphon_rtp_datapath::EndpointId,
+    /// Where an ingress datagram came from, or where an egress datagram actually goes.
+    pub peer: std::net::SocketAddr,
+    /// Microseconds since the Unix epoch when the bridge handled it.
+    pub wall_micros: u64,
+    /// The plaintext packet.
+    pub data: bytes::Bytes,
+}
+
+/// Where a capture's copies go. Bounded: the bridge never waits on the capture.
+pub type BridgeCaptureSender = flume::Sender<BridgedCopy>;
 
 impl PlainTaps {
+    /// Feed the pcap capture from this endpoint, or stop feeding it.
+    pub fn set_capture(&mut self, sender: Option<BridgeCaptureSender>) {
+        self.capture = sender;
+    }
+
+    /// Whether a pcap capture is fed from this endpoint.
+    #[must_use]
+    pub fn capturing(&self) -> bool {
+        self.capture.is_some()
+    }
+
+    /// Offer the capture one datagram, stamped now. Returns whether its consumer has gone, for the
+    /// owner to [`Self::prune_closed`] its set. A full queue loses the copy (late media is
+    /// worthless and the bridge never waits).
+    pub fn offer_capture(
+        &self,
+        hop: BridgeHop,
+        endpoint: siphon_rtp_datapath::EndpointId,
+        peer: std::net::SocketAddr,
+        plaintext: &[u8],
+    ) -> bool {
+        let Some(capture) = &self.capture else {
+            return false;
+        };
+        let wall_micros = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+            });
+        matches!(
+            capture.try_send(BridgedCopy {
+                hop,
+                endpoint,
+                peer,
+                wall_micros,
+                data: bytes::Bytes::copy_from_slice(plaintext),
+            }),
+            Err(flume::TrySendError::Disconnected(_))
+        )
+    }
+
     /// Add the tap labelled `tag`, replacing one already carrying that tag.
     pub fn add(&mut self, tag: &str, tap: PlainTapSender) {
         let mut taps = self.without(tag);
         taps.push((tag.to_string(), tap));
-        self.0 = Some(taps.into());
+        self.taps = Some(taps.into());
     }
 
     /// Remove the tap labelled `tag`, leaving every other one in place. Idempotent.
     pub fn remove(&mut self, tag: &str) {
         let taps = self.without(tag);
-        self.0 = (!taps.is_empty()).then(|| taps.into());
+        self.taps = (!taps.is_empty()).then(|| taps.into());
     }
 
     /// Every live tap but the one labelled `tag`.
     fn without(&self, tag: &str) -> Vec<(String, PlainTapSender)> {
-        self.0
+        self.taps
             .iter()
             .flat_map(|taps| taps.iter())
             .filter(|(existing, tap)| existing != tag && !tap.is_disconnected())
@@ -54,20 +128,27 @@ impl PlainTaps {
 
     /// Drop every tap whose consumer has gone. Cheap when none has.
     pub fn prune_closed(&mut self) {
+        if self
+            .capture
+            .as_ref()
+            .is_some_and(flume::Sender::is_disconnected)
+        {
+            self.capture = None;
+        }
         let any_closed = self
-            .0
+            .taps
             .iter()
             .flat_map(|taps| taps.iter())
             .any(|(_, tap)| tap.is_disconnected());
         if any_closed {
             let taps: Vec<_> = self
-                .0
+                .taps
                 .iter()
                 .flat_map(|taps| taps.iter())
                 .filter(|(_, tap)| !tap.is_disconnected())
                 .cloned()
                 .collect();
-            self.0 = (!taps.is_empty()).then(|| taps.into());
+            self.taps = (!taps.is_empty()).then(|| taps.into());
         }
     }
 
@@ -82,7 +163,7 @@ impl PlainTaps {
     #[cfg(test)]
     #[must_use]
     pub fn tags(&self) -> Vec<String> {
-        self.0
+        self.taps
             .iter()
             .flat_map(|taps| taps.iter())
             .map(|(tag, _)| tag.clone())
@@ -92,7 +173,7 @@ impl PlainTaps {
     /// Whether no consumer is attached.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.0.is_none()
+        self.taps.is_none()
     }
 
     /// Offer one accepted plaintext RTP datagram to every tap: copied once, shared between them.
@@ -100,7 +181,7 @@ impl PlainTaps {
     /// is worthless. Returns whether a tap's consumer has gone, for the owner to
     /// [`Self::prune_closed`] its set.
     pub fn offer(&self, plaintext: &[u8]) -> bool {
-        let Some(taps) = &self.0 else {
+        let Some(taps) = &self.taps else {
             return false;
         };
         let copy = bytes::Bytes::copy_from_slice(plaintext);
@@ -234,5 +315,46 @@ mod tests {
         taps.remove("rec-1");
         snapshot.offer(&[0x80]);
         assert!(received.try_recv().is_ok());
+    }
+
+    #[test]
+    fn a_capture_gets_each_datagram_with_its_hop_endpoint_and_peer() {
+        let mut taps = PlainTaps::default();
+        assert!(!taps.capturing());
+        let (sender, receiver) = flume::bounded(4);
+        taps.set_capture(Some(sender));
+        assert!(taps.capturing());
+        let peer: std::net::SocketAddr = "192.0.2.7:4000".parse().expect("address");
+        assert!(!taps.offer_capture(
+            BridgeHop::Egress,
+            siphon_rtp_datapath::EndpointId(3),
+            peer,
+            &[0x80, 0x00, 0x09]
+        ));
+        let copy = receiver.try_recv().expect("the copy");
+        assert_eq!(copy.hop, BridgeHop::Egress);
+        assert_eq!(copy.endpoint, siphon_rtp_datapath::EndpointId(3));
+        assert_eq!(copy.peer, peer);
+        assert_eq!(copy.data.as_ref(), [0x80, 0x00, 0x09]);
+        assert!(copy.wall_micros > 1_600_000_000_000_000);
+    }
+
+    #[test]
+    fn a_capture_whose_consumer_went_is_reported_and_pruned() {
+        let mut taps = PlainTaps::default();
+        let (sender, receiver) = flume::bounded(1);
+        taps.set_capture(Some(sender));
+        drop(receiver);
+        let peer: std::net::SocketAddr = "192.0.2.7:4000".parse().expect("address");
+        assert!(taps.offer_capture(
+            BridgeHop::Ingress,
+            siphon_rtp_datapath::EndpointId(1),
+            peer,
+            &[0x80]
+        ));
+        taps.prune_closed();
+        assert!(!taps.capturing());
+        // A capture never counts as a tee or recording consumer.
+        assert!(taps.is_empty());
     }
 }

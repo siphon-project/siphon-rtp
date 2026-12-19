@@ -30,7 +30,7 @@ use crate::dtls_bridge::DtlsBridge;
 use crate::egress_track::{continue_stream, EgressTrack};
 use crate::ingress::{Refusal, RefusalContext, RefusalLog};
 use crate::payload_type_retag::RetagTable;
-use crate::plain_tap::{PlainTapSender, PlainTaps};
+use crate::plain_tap::{BridgeCaptureSender, BridgeHop, PlainTapSender, PlainTaps};
 use crate::reply_latch::{ReplyLatch, SymmetricLatch};
 use crate::video_injector::{Verdict, VideoInjector};
 use crate::x3::X3Taps;
@@ -719,6 +719,17 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
         self.dtls.set_payload_type_map(endpoint, entries)
     }
 
+    /// Feed the pcap capture from one bridged endpoint's flow, or stop feeding it: every plaintext
+    /// datagram the endpoint's peer sends (RTP and RTCP) and every one the flow sends on, with the
+    /// address it really went to. Whichever bridge owns the endpoint takes it. Returns whether one did.
+    pub fn set_capture(&self, endpoint: EndpointId, sender: Option<BridgeCaptureSender>) -> bool {
+        if let Some(mut flow) = self.flows.get_mut(&endpoint) {
+            flow.plain_taps.set_capture(sender);
+            return true;
+        }
+        self.dtls.set_capture(endpoint, sender)
+    }
+
     /// Add a tap labelled `tag` on one bridged endpoint: every plaintext RTP datagram the endpoint's
     /// peer sends, after its crypto, is offered to it. Whichever bridge — SDES or DTLS — owns the
     /// endpoint takes it. Returns whether one did.
@@ -1019,6 +1030,20 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
             }
         }
 
+        // The pcap capture's copy of what the peer sent: the same plaintext, RTCP included.
+        if plain_taps.capturing()
+            && plain_taps.offer_capture(
+                BridgeHop::Ingress,
+                packet.endpoint,
+                packet.source,
+                plaintext,
+            )
+        {
+            if let Some(mut flow) = self.flows.get_mut(&packet.endpoint) {
+                flow.plain_taps.prune_closed();
+            }
+        }
+
         // The first-IDR injector (RFC 6184 §8.1, see `crate::video_injector`): past the source gate,
         // the latch and the liveness stamp, so a stranger can drive none of it and the call stays
         // alive while the far party is being held back for its IDR.
@@ -1075,6 +1100,15 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                     self.datapath.note_dropped(packet.endpoint);
                     return;
                 }
+            }
+        }
+        // The pcap capture's copy of what is sent: the plaintext after any renumbering and RTCP
+        // translation, before the receiver's crypto, to the address it really goes to.
+        if plain_taps.capturing()
+            && plain_taps.offer_capture(BridgeHop::Egress, out_endpoint, destination, forwarded)
+        {
+            if let Some(mut flow) = self.flows.get_mut(&packet.endpoint) {
+                flow.plain_taps.prune_closed();
             }
         }
         match self.datapath.send(out_endpoint, destination, out).await {

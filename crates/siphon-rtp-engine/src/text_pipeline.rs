@@ -45,6 +45,7 @@ use siphon_rtp_srtp::leg::{SecureLeg, SecureLegRollover};
 
 use crate::ingress::{Ingress, Refusal, RefusalContext, RefusalLog};
 use crate::media_pipeline::{Outbound, PcapCapture};
+use crate::pcap_spool::CaptureTap;
 use crate::reply_latch::{ReplyLatch, SymmetricLatch};
 
 /// One direction of the text relay: the sending party's ingress text endpoint (+ its RTPBleed gate and
@@ -192,6 +193,9 @@ pub struct TextCall {
     /// this sink — the *same* mechanism and sink the audio recorder uses (`a_local`/`b_local` are the
     /// text endpoints' engine-local addresses). `None` unless recording.
     capture: Option<PcapCapture>,
+    /// The spool capture of each party's leg (A's, B's): what it sends, on the decrypted slice, and
+    /// what the engine sends it, before any SRTP protection. A party that is not captured is `None`.
+    spool: Option<(Option<CaptureTap>, Option<CaptureTap>)>,
 }
 
 impl TextCall {
@@ -253,6 +257,7 @@ impl TextCall {
             },
             latch: (latch, latch),
             capture: None,
+            spool: None,
         }
     }
 
@@ -272,6 +277,11 @@ impl TextCall {
         let near = self.a_to_b.secure_ingress.clone()?;
         let far = self.a_to_b.secure_egress.clone()?;
         Some((near, far))
+    }
+
+    /// Start or end the spool capture of this text stream.
+    fn set_spool(&mut self, spool: Option<(Option<CaptureTap>, Option<CaptureTap>)>) {
+        self.spool = spool;
     }
 
     /// Enable/disable the raw-RTP pcap capture (recording start/stop).
@@ -315,6 +325,7 @@ impl TextCall {
             b_to_a,
             latch,
             capture,
+            spool,
         } = self;
         let (direction, reverse, latch) = if from_a {
             (a_to_b, b_to_a, &latch.0)
@@ -409,6 +420,23 @@ impl TextCall {
             }
         }
 
+        // The spool capture: the accepted, decrypted text datagram, after the latch like the audio
+        // tap so a datagram this stream refuses is never written down as the call's text.
+        if let Some((leg_a, leg_b)) = spool.as_ref() {
+            let (sender, receiver) = if from_a {
+                (leg_a, leg_b)
+            } else {
+                (leg_b, leg_a)
+            };
+            if let Some(tap) = sender {
+                tap.offer(packet.source, packet.arrival, plaintext, None);
+            }
+            // What is sent onward, from the receiving party's endpoint, as the plaintext it was.
+            if let Some(tap) = receiver {
+                tap.offer_sent(direction.egress_dst, plaintext, None);
+            }
+        }
+
         // Egress toward the peer text endpoint: encrypt with the *receiving* leg's own key when that
         // side is secure (a secure↔secure text bridge re-keys per leg), else forward the plaintext
         // verbatim (RFC 4103 transparent relay — observe, don't transform; the 1000 Hz clock passes
@@ -473,6 +501,12 @@ pub enum TextControl {
     StartRecording { capture: PcapCapture },
     /// Stop raw-RTP recording (the text stream keeps relaying + observing if `text_events` holds it).
     StopRecording,
+    /// Begin the spool capture of the text stream: `(leg A's tap, leg B's tap)`.
+    StartCapture {
+        taps: (Option<CaptureTap>, Option<CaptureTap>),
+    },
+    /// End the spool capture.
+    StopCapture,
     /// Read-only snapshot of the per-leg content QoS for the end-of-call CDR; the actor keeps running.
     Report {
         reply: tokio::sync::oneshot::Sender<TextFinalCounters>,
@@ -653,6 +687,8 @@ async fn run_text_call<D>(
                 call.set_capture(Some(capture));
             }
             TextInput::Control(TextControl::StopRecording) => call.set_capture(None),
+            TextInput::Control(TextControl::StartCapture { taps }) => call.set_spool(Some(taps)),
+            TextInput::Control(TextControl::StopCapture) => call.set_spool(None),
             TextInput::Control(TextControl::Report { reply }) => {
                 let _ = reply.send(call.final_counters());
             }

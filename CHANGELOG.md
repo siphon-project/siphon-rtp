@@ -9,20 +9,40 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Added
 
-- **Control contract for per-call pcap spool capture.** `ProfileFlags::capture` asks for a call to
-  be captured from its first packet; `start_capture` and `stop_capture` do the same on a live call;
-  `pcap_finalized` reports a finished file by path, with packet and drop counts. A capture names
-  the controller's key for the call (checked as a safe file-name part, refused otherwise) and a
-  payload policy per media kind: audio `header_only` by default, DTMF and text `full`. An unknown
-  payload mode fails to decode rather than falling back to any mode. A capture covers one party's
-  leg (the default) or the whole call (`"coverage":"call"`). A leg file holds that party's media in
-  both directions, so a B2BUA call, two dialogs, is two files, each named for its own dialog: the
-  `capture` on the offer names the offerer's leg and the one on the answer the answerer's. A proxied
-  call, one dialog, is one whole-call file. `start_capture` names the party by `from_tag`;
-  `stop_capture` ends the capture covering that party, or every capture on the call with
-  `"coverage":"call"`. `pcap_finalized` carries the party's tag and, for a whole-call file,
-  `coverage: "call"`. An unknown coverage fails to decode. This build refuses every
-  capture request with a reason, and allocates nothing for it, until the engine writes the spool.
+- **Per-call media pcap spool capture.** A call flagged with `ProfileFlags::capture`, or a live call
+  given `start_capture`, is written to `<pcap_spool_dir>/<pcap_layout>/<name>.<node_id>.media.pcap`:
+  both hops of every packet, what the engine received and what it sent on (after transcode and
+  RTCP translation, before SRTP protection, so SDES, DTLS and bridged calls capture plaintext RTP),
+  with wall-clock timestamps and each hop's own source and destination; a file is about twice the
+  size of an ingress-only one. `coverage: leg` (default) writes one file per party leg, named by that
+  leg (the offer's flag is the offerer's leg, the answer's the answerer's), holding that party's
+  media both ways; `coverage: call` writes the whole call into one file. `stop_capture` takes a
+  coverage too, and `pcap_finalized` names the party's `from_tag`. It is a `.part` until it closes, then fsynced and
+  renamed, and `pcap_finalized` reports the path, the packets written, the packets dropped and why
+  it ended (`stopped`, `call_deleted`, `write_error`). RTCP and text are kept whole, telephone events
+  whole by default, and audio cut to its RTP header (12 bytes plus CSRCs and extension) with the
+  original length, the IP and UDP lengths and the UDP checksum still describing the full packet, so
+  Wireshark shows a truncated RTP packet, not a malformed one. A capture holds the call off the
+  kernel path while it runs (the relay stays in userspace, including a separate-port RTCP) and
+  gives it back when it ends, whether by `stop_capture`, a deleted call or a failed write (the daemon's once-a-second sweep ends a capture whose writer failed, releasing its hold and its RTCP routes; another hold, such as a recording or an X3 tap, keeps the call in userspace). `start_capture` is idempotent for the same name and refused for
+  another. Retention is a sweep on the daemon's one-second loop: files past `pcap_max_age_secs`,
+  then the oldest past `pcap_max_total_bytes`, never a file still being written. New keys
+  (all also `--pcap-*` flags): `pcap_spool_dir`, `pcap_layout`, `pcap_max_age_secs`,
+  `pcap_max_total_bytes`, `pcap_sweep_interval_secs`, `pcap_buffer_packets`, `pcap_audio_max`.
+  Metrics: `siphon_rtp_pcap_captures`, `siphon_rtp_pcap_packets_written_total`,
+  `siphon_rtp_pcap_packets_dropped_total`, `siphon_rtp_pcap_files_finalized_total`.
+  A node with no `pcap_spool_dir` refuses every capture request with that reason and allocates
+  nothing for it. A request for `full` audio on a node whose `pcap_audio_max` is `header_only` is
+  refused, not reduced. `node_info` lists `pcap_capture` on a node with a spool and
+  `pcap_capture_audio_full` where its ceiling allows full audio, so a controller can leave a
+  capture out of an offer the node would refuse. A call on a crypto bridge (SDES or DTLS-SRTP relayed without
+  decoding) is captured as the plaintext the bridge holds between its transforms, RTP and RTCP
+  (rtcp-mux and a separate port), both hops, each stamped with the address the datagram really came
+  from or went to (a NATed peer's latched address, not its signalled one) and never as ciphertext.
+  Limits: separate-port RTCP of a transcoded call or a floor call is not captured; prompts and
+  comfort noise are captured where they go out through the call's own send path, mixed conference
+  output and the SRS tee are not; a capture is refused on a data-only call (the offer flag by name),
+  a conference seat and a WebSocket takeover.
 
 ### Fixed
 

@@ -234,7 +234,17 @@ pub(super) async fn dtls_both_with(
     twin: Twin,
     caller_ice: Option<CallerIce>,
 ) -> DtlsBoth {
-    let engine = engine_with_dispatcher();
+    dtls_both_on(engine_with_dispatcher(), call_id, twin, caller_ice).await
+}
+
+/// [`dtls_both_with`] on an engine already running the redirect dispatcher
+/// ([`engine_with_dispatcher_of`]).
+pub(super) async fn dtls_both_on(
+    engine: Engine<UdpLoopbackDatapath>,
+    call_id: &'static str,
+    twin: Twin,
+    caller_ice: Option<CallerIce>,
+) -> DtlsBoth {
     let events = engine.register_client(CLIENT);
     let socket_a = Arc::new(
         UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0))

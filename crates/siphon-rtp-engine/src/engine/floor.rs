@@ -120,6 +120,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// The reason the profile or the ledger refused.
     pub(super) fn validate_and_reserve(&self, profile: &ProfileFlags) -> Result<(), String> {
         crate::media_pipeline::validate_profile(profile)?;
+        self.check_capture_request(profile.capture.as_ref())?;
         self.reserve_floor_keys(profile)
             .map_err(|reason| format!("floor_keys: {reason}"))
     }

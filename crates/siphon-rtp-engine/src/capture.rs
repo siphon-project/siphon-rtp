@@ -1,8 +1,9 @@
-//! Per-call pcap capture into the engine's spool ([`siphon_rtp_proto::capture`]).
+//! Per-call pcap capture into the engine's spool ([`siphon_rtp_proto::capture`]): what a request
+//! must satisfy before anything is allocated.
 //!
-//! This build checks a capture request and then refuses it: the spool writer is not in it yet. A
-//! controller that asks for a capture gets an error naming why, never an accepted call whose file
-//! silently never appears.
+//! The node-level checks (the node has a spool, the request fits its audio ceiling) live with the
+//! engine, which holds the node's settings ([`crate::engine`]); what is checked here depends on the
+//! request alone.
 
 use siphon_rtp_proto::ProfileFlags;
 
@@ -16,8 +17,7 @@ pub(crate) fn validate_capture_request(profile: &ProfileFlags) -> Result<(), Str
         return Ok(());
     };
     siphon_rtp_proto::validate_capture_name(&capture.name)
-        .map_err(|error| format!("capture: {error}"))?;
-    Err("capture: this engine build does not write a pcap spool".to_string())
+        .map_err(|error| format!("capture: {error}"))
 }
 
 #[cfg(test)]
@@ -42,9 +42,8 @@ mod tests {
     }
 
     #[test]
-    fn a_capture_request_is_refused_rather_than_ignored() {
-        let reason = validate_capture_request(&with_capture("c1")).expect_err("refused");
-        assert!(reason.contains("does not write a pcap spool"), "{reason}");
+    fn a_profile_with_a_safe_name_passes() {
+        assert_eq!(validate_capture_request(&with_capture("c1")), Ok(()));
     }
 
     #[test]
@@ -59,7 +58,7 @@ mod tests {
     #[test]
     fn the_offer_profile_check_runs_it() {
         let reason =
-            crate::media_pipeline::validate_profile(&with_capture("c1")).expect_err("refused");
+            crate::media_pipeline::validate_profile(&with_capture("a/b")).expect_err("refused");
         assert!(reason.starts_with("capture:"), "{reason}");
     }
 }
