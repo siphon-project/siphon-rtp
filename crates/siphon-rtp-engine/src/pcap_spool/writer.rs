@@ -20,6 +20,7 @@ use siphon_rtp_media::pcap::CapturedPacket;
 pub struct CaptureIdentity {
     pub call_id: String,
     pub from_tag: String,
+    pub coverage: siphon_rtp_proto::CaptureCoverage,
     pub name: String,
 }
 
@@ -123,6 +124,7 @@ pub async fn run_writer(job: WriterJob) -> WriterOutcome {
         let _ = events.try_send(Event::PcapFinalized(siphon_rtp_proto::PcapFinalized {
             call_id: identity.call_id,
             from_tag: identity.from_tag,
+            coverage: identity.coverage,
             name: identity.name,
             path: path.to_string_lossy().into_owned(),
             packets,
@@ -244,6 +246,7 @@ mod tests {
             identity: CaptureIdentity {
                 call_id: "c1".into(),
                 from_tag: "a".into(),
+                coverage: siphon_rtp_proto::CaptureCoverage::Leg,
                 name: "c1".into(),
             },
             events: Some(event_sender),
@@ -350,6 +353,7 @@ mod tests {
             identity: CaptureIdentity {
                 call_id: "c1".into(),
                 from_tag: "a".into(),
+                coverage: siphon_rtp_proto::CaptureCoverage::Leg,
                 name: "c1".into(),
             },
             events: Some(event_sender),

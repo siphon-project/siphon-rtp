@@ -50,7 +50,6 @@ use siphon_rtp_proto::{Event, PlayEndReason, ProfileFlags, RtcpAppStream};
 
 use crate::app_events::{surface_app_packets, AppEventQueue, AppScope};
 use crate::ingress::{Ingress, Refusal, RefusalContext, RefusalLog};
-use crate::pcap_spool::CaptureTap;
 use crate::plain_tap::PlainTaps;
 use crate::reply_latch::{ReplyLatch, SymmetricLatch};
 use crate::x3::X3Taps;
@@ -71,7 +70,7 @@ mod x3_split;
 
 pub(crate) use actor::send_all;
 use actor::{run_media_call, ACTOR_TEARDOWN_GRACE};
-pub use capture::ActorCapture;
+pub use capture::{ActorCapture, Party};
 use ingress_clock::IngressClock;
 pub use relay_tap::CarriedAttachments;
 use relay_tap::TapDecode;
@@ -800,7 +799,7 @@ pub struct Direction {
     plain_taps: PlainTaps,
     /// The spool capture of this direction's ingress, on the decrypted slice like the X3 tap
     /// (media_pipeline/capture.rs). `None` unless the call is captured.
-    capture: Option<CaptureTap>,
+    capture: Option<capture::DirectionCapture>,
     /// Where RTCP goes when the party it faces keeps it on a port of its own (secure_hold.rs).
     rtcp_out: Option<(EndpointId, SocketAddr)>,
     decoder: Box<dyn Decoder>,
@@ -1342,8 +1341,8 @@ pub struct RtcpRelay {
     refusals: RefusalLog,
     /// The telemetry tap for the RTCP this relay decrypts, as on [`Direction`].
     rtcp_tap: Option<flume::Sender<ObservedRtcp>>,
-    /// The spool capture of the RTCP this relay admits, on the decrypted bytes.
-    capture: Option<CaptureTap>,
+    /// The spool capture of the RTCP this relay admits (decrypted) and forwards (before SRTCP).
+    capture: Option<capture::RelayCapture>,
     /// Whether the relay exists only because a capture holds the call, so it goes when the capture
     /// does and the kernel relays that RTCP again.
     capture_owned: bool,
@@ -1530,7 +1529,9 @@ impl RtcpRelay {
             plaintext,
         );
         if let Some(capture) = &self.capture {
-            capture.offer_now(source, plaintext, None);
+            if let Some(tap) = &capture.ingress {
+                tap.offer_now(source, plaintext, None);
+            }
         }
         let plaintext = match reports.as_mut() {
             // Withheld (RFC 3550 §7.2): the source was the signalled one, so nothing is refused.
@@ -1540,6 +1541,14 @@ impl RtcpRelay {
             },
             None => plaintext,
         };
+        // What goes out, after any report rewrite and before SRTCP protection.
+        if let Some(tap) = self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.egress.as_ref())
+        {
+            tap.offer_sent(destination, plaintext, None);
+        }
         let encrypted;
         let payload: &[u8] = if let Some(leg) = &self.secure_egress {
             let mut buffer = Vec::new();
@@ -2375,7 +2384,9 @@ impl Direction {
         }
         if let Some(capture) = &self.capture {
             // The spool capture: decrypted and authenticated like the tap above, RTCP included.
-            capture.offer(source, arrival_micros, data, self.telephone_event_in);
+            if let Some(tap) = &capture.ingress {
+                tap.offer(source, arrival_micros, data, self.telephone_event_in);
+            }
         }
 
         // Telemetry: the party's RTCP, as plaintext, for the HEP export. A leg carried here never
@@ -2438,10 +2449,12 @@ impl Direction {
                 }
             }
             if !self.blocked {
+                let copy = self.relayed_copy(data);
+                self.capture_sent(&copy, self.egress_dst, false);
                 out.push(Outbound {
                     endpoint: self.egress_endpoint,
                     dst: self.egress_dst,
-                    data: self.relayed_copy(data),
+                    data: copy,
                 });
                 // The packet is on its way, exactly as it arrived. Only now is a copy decoded for
                 // the sinks, so nothing the decode does can reach the forward above.
@@ -2766,10 +2779,13 @@ impl Direction {
             self.x3_egress.deliver_egress(self.egress_dst, plaintext);
         }
         self.deliver_x3_toward(plaintext);
-        let (endpoint, dst) = match self.rtcp_out {
-            Some(rtcp) if (64..=95).contains(&(plaintext[1] & 0x7f)) => rtcp,
-            _ => (self.egress_endpoint, self.egress_dst),
+        let (endpoint, dst, on_rtcp_port) = match self.rtcp_out {
+            Some((endpoint, dst)) if (64..=95).contains(&(plaintext[1] & 0x7f)) => {
+                (endpoint, dst, true)
+            }
+            _ => (self.egress_endpoint, self.egress_dst, false),
         };
+        self.capture_sent(plaintext, dst, on_rtcp_port);
         out.push(Outbound {
             endpoint,
             dst,

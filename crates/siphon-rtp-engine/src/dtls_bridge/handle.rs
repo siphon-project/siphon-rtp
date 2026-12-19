@@ -13,6 +13,7 @@ use crate::egress_track::{
 };
 use crate::ingress::{Refusal, RefusalContext, RefusalLog};
 use crate::payload_type_retag::RetagTable;
+use crate::plain_tap::{BridgeHop, PlainTaps};
 use crate::srtp_bridge::Scratch;
 
 use super::latch::Admission;
@@ -163,8 +164,27 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         true
     }
 
+    /// Offer the pcap capture one datagram of the flow `flow_endpoint` carries, and drop the capture
+    /// from the flow when its consumer has gone. `hop_at` is the engine endpoint and the address on
+    /// the other end of the hop.
+    fn offer_capture(
+        &self,
+        (plain_taps, flow_endpoint): (&PlainTaps, EndpointId),
+        hop: BridgeHop,
+        (endpoint, peer): (EndpointId, std::net::SocketAddr),
+        plaintext: &[u8],
+    ) {
+        if plain_taps.capturing() && plain_taps.offer_capture(hop, endpoint, peer, plaintext) {
+            if let Some(mut flow) = self.flows.get_mut(&flow_endpoint) {
+                flow.plain_taps.prune_closed();
+            }
+        }
+    }
+
     /// Handle one redirected datagram: gate the source, then either feed the DTLS handshake or apply
     /// the flow's SRTP crypto and forward it. Anything unkeyed, un-gated, or un-decryptable is dropped.
+    // One datagram's whole path, in the order the crypto, the latch and the taps must run in.
+    #[allow(clippy::too_many_lines)]
     pub async fn handle(&self, packet: RxPacket) {
         let Some((
             direction,
@@ -346,6 +366,11 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         } else {
             &packet.data
         };
+        // What the capture will record as sent when this flow seals it (a copy, only while captured:
+        // the borrow of the scratch ends here).
+        let sealed_plaintext: Option<Vec<u8>> = (plain_taps.capturing()
+            && matches!(direction, Direction::Encrypt))
+        .then(|| toward_peer.to_vec());
         // Toward a second DTLS association that has not keyed yet there is nothing to seal under
         // (RFC 5764 §4.2): dropped as pre-key, not as a stranger, and before this leg's own association
         // opens it, so a packet that cannot be relayed never advances its replay window (RFC 3711
@@ -532,6 +557,13 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                     flow.plain_taps.prune_closed();
                 }
             }
+            // The pcap capture's copy of what the peer sent, RTCP included.
+            self.offer_capture(
+                (&plain_taps, packet.endpoint),
+                BridgeHop::Ingress,
+                (packet.endpoint, packet.source),
+                plaintext,
+            );
         }
         // Telemetry: the plaintext RTCP either party sent, which the datapath's relay tap never sees
         // on a bridged leg.
@@ -550,6 +582,16 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         } else {
             out.as_slice()
         };
+        // The pcap capture's copy of what is sent: the plaintext as relayed (renumbered, RTCP
+        // translated), before the receiver's crypto, to the address it really goes to.
+        if !is_video {
+            self.offer_capture(
+                (&plain_taps, packet.endpoint),
+                BridgeHop::Egress,
+                (out_endpoint, out_dst),
+                sealed_plaintext.as_deref().unwrap_or(out.as_slice()),
+            );
+        }
         match self.datapath.send(out_endpoint, out_dst, wire).await {
             // Only a compound that was sent counts as shown to the receiver.
             Ok(_) => report_commit

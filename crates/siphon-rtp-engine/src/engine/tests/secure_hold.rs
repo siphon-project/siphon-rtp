@@ -21,7 +21,13 @@ pub(super) const LOUD: u8 = 0x00;
 pub(super) const SILENT: u8 = 0xFF;
 
 pub(super) fn engine_with_dispatcher() -> Engine<UdpLoopbackDatapath> {
-    let engine = Engine::new(UdpLoopbackDatapath::new());
+    engine_with_dispatcher_of(Engine::new(UdpLoopbackDatapath::new()))
+}
+
+/// `engine` with the redirect dispatcher running on its datapath.
+pub(super) fn engine_with_dispatcher_of(
+    engine: Engine<UdpLoopbackDatapath>,
+) -> Engine<UdpLoopbackDatapath> {
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
         engine.bridge(),
@@ -573,8 +579,13 @@ pub(super) async fn srtp_rig() -> Rig {
 
 /// [`srtp_rig`] with profile `flags` on the offer and the answer (`symmetric` opens A's gate).
 pub(super) async fn srtp_rig_with(flags: &[&str]) -> Rig {
+    srtp_rig_on(engine_with_dispatcher(), flags).await
+}
+
+/// [`srtp_rig_with`] on an engine of the caller's making (one with a pcap spool, say) that already
+/// runs the redirect dispatcher ([`engine_with_dispatcher_of`]).
+pub(super) async fn srtp_rig_on(engine: Engine<UdpLoopbackDatapath>, flags: &[&str]) -> Rig {
     let flags: Vec<String> = flags.iter().map(|flag| (*flag).to_string()).collect();
-    let engine = engine_with_dispatcher();
     let (phone_a, addr_a) = phone().await;
     let (phone_b, addr_b) = phone().await;
     let offered = engine

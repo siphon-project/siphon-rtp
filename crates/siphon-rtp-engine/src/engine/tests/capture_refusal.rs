@@ -115,3 +115,30 @@ async fn stopping_a_capture_on_a_call_that_does_not_exist_is_an_unknown_call() {
     );
     assert!(stop.starts_with("unknown call"), "{stop}");
 }
+
+#[tokio::test]
+async fn a_data_only_offer_asking_for_a_capture_is_refused_by_name() {
+    let spool = tempfile::tempdir().expect("spool");
+    let engine = super::pcap_capture::engine_with_spool(spool.path());
+    let refused = reason(
+        engine
+            .handle(
+                CLIENT,
+                Command::OfferLocal {
+                    call_id: "data".into(),
+                    from_tag: "a".into(),
+                    profile: ProfileFlags {
+                        transport_protocol: Some("UDP/DTLS/SCTP".into()),
+                        capture: Some(capture("data")),
+                        ..ProfileFlags::default()
+                    },
+                },
+            )
+            .await,
+    );
+    assert!(
+        refused.contains("data-only-no-media") && refused.contains("capture"),
+        "{refused}"
+    );
+    assert!(calls(&engine).await.is_empty(), "nothing was allocated");
+}

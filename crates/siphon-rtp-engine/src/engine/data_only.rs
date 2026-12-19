@@ -47,6 +47,8 @@ pub(super) fn profile_refusal(verb: &str, profile: &ProfileFlags) -> Option<CmdR
         "ws_tee"
     } else if profile.record_call {
         "record_call"
+    } else if profile.capture.is_some() {
+        "capture"
     } else if profile.video_relay == VideoRelay::Anchor {
         "video_relay"
     } else {

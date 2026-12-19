@@ -193,8 +193,9 @@ pub struct TextCall {
     /// this sink — the *same* mechanism and sink the audio recorder uses (`a_local`/`b_local` are the
     /// text endpoints' engine-local addresses). `None` unless recording.
     capture: Option<PcapCapture>,
-    /// The spool capture of each direction's ingress, on the decrypted slice (leg A's, leg B's).
-    spool: Option<(CaptureTap, CaptureTap)>,
+    /// The spool capture of each party's leg (A's, B's): what it sends, on the decrypted slice, and
+    /// what the engine sends it, before any SRTP protection. A party that is not captured is `None`.
+    spool: Option<(Option<CaptureTap>, Option<CaptureTap>)>,
 }
 
 impl TextCall {
@@ -279,7 +280,7 @@ impl TextCall {
     }
 
     /// Start or end the spool capture of this text stream.
-    fn set_spool(&mut self, spool: Option<(CaptureTap, CaptureTap)>) {
+    fn set_spool(&mut self, spool: Option<(Option<CaptureTap>, Option<CaptureTap>)>) {
         self.spool = spool;
     }
 
@@ -422,8 +423,18 @@ impl TextCall {
         // The spool capture: the accepted, decrypted text datagram, after the latch like the audio
         // tap so a datagram this stream refuses is never written down as the call's text.
         if let Some((leg_a, leg_b)) = spool.as_ref() {
-            let tap = if from_a { leg_a } else { leg_b };
-            tap.offer(packet.source, packet.arrival, plaintext, None);
+            let (sender, receiver) = if from_a {
+                (leg_a, leg_b)
+            } else {
+                (leg_b, leg_a)
+            };
+            if let Some(tap) = sender {
+                tap.offer(packet.source, packet.arrival, plaintext, None);
+            }
+            // What is sent onward, from the receiving party's endpoint, as the plaintext it was.
+            if let Some(tap) = receiver {
+                tap.offer_sent(direction.egress_dst, plaintext, None);
+            }
         }
 
         // Egress toward the peer text endpoint: encrypt with the *receiving* leg's own key when that
@@ -491,7 +502,9 @@ pub enum TextControl {
     /// Stop raw-RTP recording (the text stream keeps relaying + observing if `text_events` holds it).
     StopRecording,
     /// Begin the spool capture of the text stream: `(leg A's tap, leg B's tap)`.
-    StartCapture { taps: (CaptureTap, CaptureTap) },
+    StartCapture {
+        taps: (Option<CaptureTap>, Option<CaptureTap>),
+    },
     /// End the spool capture.
     StopCapture,
     /// Read-only snapshot of the per-leg content QoS for the end-of-call CDR; the actor keeps running.

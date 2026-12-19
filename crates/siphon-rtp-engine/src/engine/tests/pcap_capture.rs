@@ -3,14 +3,14 @@
 
 use super::*;
 use siphon_rtp_proto::{
-    CaptureEndReason, CapturePayload, CapturePayloadPolicy, CaptureRequest, CaptureStart,
-    CaptureStop,
+    CaptureCoverage, CaptureEndReason, CapturePayload, CapturePayloadPolicy, CaptureRequest,
+    CaptureStart, CaptureStop,
 };
 
 use crate::pcap_spool::SpoolConfig;
 use std::path::{Path, PathBuf};
 
-const NODE: &str = "node-1";
+pub(super) const NODE: &str = "node-1";
 
 /// A call between a caller and a phone, both on real loopback sockets.
 pub(super) struct Live {
@@ -59,10 +59,20 @@ fn spawn_dispatcher(engine: &Engine<UdpLoopbackDatapath>) {
     ));
 }
 
+/// A capture of the whole call in one file.
 pub(super) fn request(name: &str) -> CaptureRequest {
     CaptureRequest {
         name: name.into(),
         payload: CapturePayloadPolicy::default(),
+        coverage: CaptureCoverage::Call,
+    }
+}
+
+/// A capture of one party's leg.
+pub(super) fn leg_request(name: &str) -> CaptureRequest {
+    CaptureRequest {
+        coverage: CaptureCoverage::Leg,
+        ..request(name)
     }
 }
 
@@ -79,6 +89,18 @@ pub(super) async fn live(
     call_id: &str,
     mux: bool,
     capture: Option<CaptureRequest>,
+) -> Live {
+    live_with(engine, call_id, mux, capture, None).await
+}
+
+/// As `live`, with a capture on the answer too: the offer's belongs to the offerer's leg and the
+/// answer's to the answerer's.
+pub(super) async fn live_with(
+    engine: &Engine<UdpLoopbackDatapath>,
+    call_id: &str,
+    mux: bool,
+    capture: Option<CaptureRequest>,
+    answer_capture: Option<CaptureRequest>,
 ) -> Live {
     spawn_dispatcher(engine);
     let (caller, caller_addr) = phone().await;
@@ -107,7 +129,10 @@ pub(super) async fn live(
                 from_tag: "a".into(),
                 to_tag: "b".into(),
                 sdp: sdp_with_event(phone_addr, mux),
-                profile: ProfileFlags::default(),
+                profile: ProfileFlags {
+                    capture: answer_capture,
+                    ..ProfileFlags::default()
+                },
                 association: None,
             },
         )
@@ -167,6 +192,10 @@ impl Record {
         &self.frame[42..]
     }
 
+    pub(super) fn udp_source_port(&self) -> u16 {
+        u16::from_be_bytes([self.frame[34], self.frame[35]])
+    }
+
     pub(super) fn udp_destination_port(&self) -> u16 {
         u16::from_be_bytes([self.frame[36], self.frame[37]])
     }
@@ -193,7 +222,7 @@ pub(super) fn read_pcap(path: &Path) -> Vec<Record> {
     records
 }
 
-async fn next_finalized(
+pub(super) async fn next_finalized(
     events: &mut crate::engine::event_router::ConnectionEvents,
 ) -> siphon_rtp_proto::PcapFinalized {
     for _ in 0..50 {
@@ -213,7 +242,7 @@ async fn send_all(socket: &UdpSocket, to: SocketAddr, packets: &[Vec<u8>]) {
     }
 }
 
-fn finished_files(spool: &Path) -> Vec<PathBuf> {
+pub(super) fn finished_files(spool: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut stack = vec![spool.to_path_buf()];
     while let Some(folder) = stack.pop() {
@@ -265,6 +294,7 @@ async fn the_offers_flag_captures_both_directions_and_the_file_is_final_only_whe
             Command::StopCapture(CaptureStop {
                 call_id: "c1".into(),
                 from_tag: "a".into(),
+                coverage: CaptureCoverage::Call,
             }),
         )
         .await;
@@ -285,7 +315,8 @@ async fn the_offers_flag_captures_both_directions_and_the_file_is_final_only_whe
 
     let records = read_pcap(Path::new(&report.path));
     assert_eq!(records.len() as u64, report.packets);
-    assert_eq!(records.len(), 5, "{records:?}");
+    // Both hops of every packet: what the engine received and what it sent on.
+    assert_eq!(records.len(), 10, "{records:?}");
     // Header-only audio keeps 12 bytes and the full wire length; telephone events and RTCP are whole.
     let kinds: Vec<(usize, usize)> = records
         .iter()
@@ -302,7 +333,7 @@ async fn the_offers_flag_captures_both_directions_and_the_file_is_final_only_whe
             other => panic!("unexpected record lengths {other:?}"),
         }
     }
-    assert_eq!((audio, event, report_seen), (3, 1, 1));
+    assert_eq!((audio, event, report_seen), (6, 2, 2));
     // Wall-clock dates, not a since-boot clock.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -335,7 +366,7 @@ async fn a_call_deleted_while_captured_closes_the_file_and_says_so() {
     assert!(matches!(deleted, CmdResult::Ok { .. }), "{deleted:?}");
     let report = next_finalized(&mut events).await;
     assert_eq!(report.reason, CaptureEndReason::CallDeleted);
-    assert_eq!(report.packets, 1);
+    assert_eq!(report.packets, 2, "received and sent on");
     assert_eq!(engine.capture_state_count(), 0);
     assert_eq!(engine.media().call_count(), 0);
 }
@@ -362,6 +393,7 @@ async fn a_capture_started_mid_call_covers_the_rest_of_it_and_stop_is_idempotent
                         dtmf: CapturePayload::HeaderOnly,
                         text: CapturePayload::Full,
                     },
+                    coverage: CaptureCoverage::Call,
                 },
             }),
         )
@@ -409,6 +441,7 @@ async fn a_capture_started_mid_call_covers_the_rest_of_it_and_stop_is_idempotent
                 Command::StopCapture(CaptureStop {
                     call_id: "c3".into(),
                     from_tag: "a".into(),
+                    coverage: CaptureCoverage::Call,
                 }),
             )
             .await;
@@ -421,7 +454,7 @@ async fn a_capture_started_mid_call_covers_the_rest_of_it_and_stop_is_idempotent
     assert_eq!(report.name, "late");
     let records = read_pcap(Path::new(&report.path));
     // The packet before the start is not in it; the audio is header-only and the event too.
-    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records.len(), 4, "{records:?}");
     assert!(records.iter().all(|record| record.included - 42 == 12));
     assert!(events.try_recv().is_err(), "exactly one report per capture");
 }
@@ -459,6 +492,7 @@ async fn a_node_without_a_spool_refuses_a_capture_and_a_ceiling_refuses_full_aud
             audio: CapturePayload::Full,
             ..CapturePayloadPolicy::default()
         },
+        coverage: CaptureCoverage::Call,
     };
     let refused = engine
         .handle(
@@ -512,6 +546,7 @@ async fn a_report_on_a_separate_rtcp_port_is_captured_and_still_reaches_the_othe
             Command::StopCapture(CaptureStop {
                 call_id: "c4".into(),
                 from_tag: "a".into(),
+                coverage: CaptureCoverage::Call,
             }),
         )
         .await;
@@ -522,9 +557,18 @@ async fn a_report_on_a_separate_rtcp_port_is_captured_and_still_reaches_the_othe
         .iter()
         .filter(|record| record.payload().get(1) == Some(&200))
         .collect();
-    assert_eq!(reports.len(), 1, "{records:?}");
-    assert_eq!(reports[0].payload(), &report_bytes[..], "kept whole");
-    assert_eq!(reports[0].udp_destination_port(), call.near_rtcp.port());
+    assert_eq!(reports.len(), 2, "received and sent on: {records:?}");
+    assert!(reports
+        .iter()
+        .all(|report| report.payload() == &report_bytes[..]));
+    let mut ports: Vec<u16> = reports.iter().map(|r| r.udp_destination_port()).collect();
+    ports.sort_unstable();
+    let mut expected = vec![call.near_rtcp.port(), call.phone_addr_rtcp().port()];
+    expected.sort_unstable();
+    assert_eq!(
+        ports, expected,
+        "in at the engine's RTCP port, out to the phone's"
+    );
 }
 
 /// Whatever way a capture ends, nothing is left behind: no session, no pending flag, no companion
@@ -546,6 +590,7 @@ async fn completed_stopped_and_deleted_captures_leave_no_state_behind() {
                     Command::StopCapture(CaptureStop {
                         call_id: call_id.clone(),
                         from_tag: "a".into(),
+                        coverage: CaptureCoverage::Call,
                     }),
                 )
                 .await;
@@ -653,6 +698,7 @@ async fn wireshark_reads_the_spool_file_back_field_for_field() {
             Command::StopCapture(CaptureStop {
                 call_id: "w1".into(),
                 from_tag: "a".into(),
+                coverage: CaptureCoverage::Call,
             }),
         )
         .await;
@@ -665,6 +711,10 @@ async fn wireshark_reads_the_spool_file_back_field_for_field() {
             .args(["-d", &format!("udp.port=={},rtp", call.near.port())])
             .args(["-d", &format!("udp.port=={},rtp", call.far.port())])
             .args(["-d", &format!("udp.port=={},rtcp", call.near_rtcp.port())])
+            .args([
+                "-d",
+                &format!("udp.port=={},rtcp", call.phone_addr_rtcp().port()),
+            ])
             .args(extra)
             .output()
             .expect("run tshark");
@@ -706,7 +756,12 @@ async fn wireshark_reads_the_spool_file_back_field_for_field() {
         .map(|line| line.split('\t').collect())
         .collect();
     rows.sort();
-    assert_eq!(rows.len(), 4, "{fields}");
+    // Each packet twice, received and sent on; compare one of each.
+    assert_eq!(rows.len(), 8, "{fields}");
+    for pair in rows.chunks(2) {
+        assert_eq!(pair[0], pair[1], "both hops decode the same");
+    }
+    let rows: Vec<Vec<&str>> = rows.into_iter().step_by(2).collect();
     // seq, ssrc, payload type, event id, UDP length, frame length, captured length
     assert_eq!(rows[0][..3], ["10", "0x11111111", "0"]);
     assert_eq!(
@@ -732,7 +787,11 @@ async fn wireshark_reads_the_spool_file_back_field_for_field() {
         "-e",
         "rtcp.senderssrc",
     ]);
-    assert_eq!(rtcp.trim(), "200\t0x11111111", "the sender report, decoded");
+    assert_eq!(
+        rtcp.trim(),
+        "200\t0x11111111\n200\t0x11111111",
+        "the sender report, received and sent on, decoded"
+    );
 
     let times = tshark(&["-T", "fields", "-e", "frame.time_epoch"]);
     let now = std::time::SystemTime::now()
@@ -843,15 +902,26 @@ async fn the_text_stream_of_a_captured_call_is_in_the_file_and_still_relayed() {
             Command::StopCapture(CaptureStop {
                 call_id: "t1".into(),
                 from_tag: "a".into(),
+                coverage: CaptureCoverage::Call,
             }),
         )
         .await;
     assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
     let report = next_finalized(&mut events).await;
     let records = read_pcap(Path::new(&report.path));
-    assert_eq!(records.len(), 1, "{records:?}");
-    assert_eq!(records[0].payload(), &text[..], "text is kept whole");
-    assert_eq!(records[0].udp_destination_port(), near_text.port());
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert!(
+        records.iter().all(|record| record.payload() == &text[..]),
+        "text is kept whole"
+    );
+    let mut ports: Vec<u16> = records.iter().map(Record::udp_destination_port).collect();
+    ports.sort_unstable();
+    let mut expected = vec![near_text.port(), callee_text_addr.port()];
+    expected.sort_unstable();
+    assert_eq!(
+        ports, expected,
+        "received at the engine, sent to the callee"
+    );
     assert_eq!(engine.capture_state_count(), 0);
 }
 
@@ -870,6 +940,7 @@ async fn stop_capture(engine: &Engine<UdpLoopbackDatapath>, call_id: &str) {
             Command::StopCapture(CaptureStop {
                 call_id: call_id.into(),
                 from_tag: "a".into(),
+                coverage: CaptureCoverage::Call,
             }),
         )
         .await;
@@ -1056,4 +1127,272 @@ async fn node_info_advertises_capture_only_where_a_spool_is_configured() {
         advertised_features(&Engine::new(UdpLoopbackDatapath::new()).with_pcap_spool(config)).await;
     assert!(full.iter().any(|name| name == "pcap_capture"));
     assert!(full.iter().any(|name| name == "pcap_capture_audio_full"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_two_leg_call_gives_two_files_each_with_its_partys_media_both_ways() {
+    let spool = tempfile::tempdir().expect("spool");
+    let engine = engine_with_spool(spool.path());
+    let mut events = engine.register_client(CLIENT);
+    let call = live_with(
+        &engine,
+        "legs",
+        true,
+        Some(leg_request("caller-leg")),
+        Some(leg_request("callee-leg")),
+    )
+    .await;
+    let caller_addr = call.caller.local_addr().expect("caller address");
+
+    let from_caller = audio_packet(1, 0x1111_1111);
+    let from_phone = audio_packet(1, 0x2222_2222);
+    call.caller
+        .send_to(&from_caller, call.near)
+        .await
+        .expect("send");
+    let mut buffer = [0u8; 2048];
+    let (length, phone_saw_source) =
+        timeout(Duration::from_secs(1), call.phone.recv_from(&mut buffer))
+            .await
+            .expect("phone receives")
+            .expect("recv");
+    let phone_received = buffer[..length].to_vec();
+    call.phone
+        .send_to(&from_phone, call.far)
+        .await
+        .expect("send");
+    let (length, caller_saw_source) =
+        timeout(Duration::from_secs(1), call.caller.recv_from(&mut buffer))
+            .await
+            .expect("caller receives")
+            .expect("recv");
+    let caller_received = buffer[..length].to_vec();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let stopped = engine
+        .handle(
+            CLIENT,
+            Command::StopCapture(CaptureStop {
+                call_id: "legs".into(),
+                from_tag: "a".into(),
+                coverage: CaptureCoverage::Call,
+            }),
+        )
+        .await;
+    assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
+    let mut reports = [
+        next_finalized(&mut events).await,
+        next_finalized(&mut events).await,
+    ];
+    reports.sort_by(|left, right| left.name.cmp(&right.name));
+    assert_eq!(reports[0].name, "callee-leg");
+    assert_eq!(reports[0].from_tag, "b");
+    assert_eq!(reports[1].name, "caller-leg");
+    assert_eq!(reports[1].from_tag, "a");
+    assert!(reports.iter().all(|r| r.coverage == CaptureCoverage::Leg));
+    assert_eq!(finished_files(spool.path()).len(), 2);
+
+    // The caller's file: what it sent in, and what the engine sent to it, from where it arrived.
+    let caller_file = read_pcap(Path::new(&reports[1].path));
+    assert_eq!(caller_file.len(), 2, "{caller_file:?}");
+    assert_eq!(caller_file[0].udp_source_port(), caller_addr.port());
+    assert_eq!(caller_file[0].udp_destination_port(), call.near.port());
+    assert_eq!(caller_file[0].payload(), &from_caller[..12]);
+    assert_eq!(caller_file[1].udp_source_port(), caller_saw_source.port());
+    assert_eq!(caller_file[1].udp_destination_port(), caller_addr.port());
+    assert_eq!(caller_file[1].original - 42, caller_received.len());
+    assert_eq!(caller_file[1].payload(), &caller_received[..12]);
+
+    let callee_file = read_pcap(Path::new(&reports[0].path));
+    assert_eq!(callee_file.len(), 2, "{callee_file:?}");
+    // The engine's send to the phone happened before the phone's own packet came in.
+    assert_eq!(callee_file[0].udp_source_port(), phone_saw_source.port());
+    assert_eq!(
+        callee_file[0].udp_destination_port(),
+        call.phone_addr.port()
+    );
+    assert_eq!(callee_file[0].original - 42, phone_received.len());
+    assert_eq!(callee_file[0].payload(), &phone_received[..12]);
+    assert_eq!(callee_file[1].udp_source_port(), call.phone_addr.port());
+    assert_eq!(callee_file[1].udp_destination_port(), call.far.port());
+    assert_eq!(callee_file[1].payload(), &from_phone[..12]);
+}
+
+pub(super) async fn start_leg(
+    engine: &Engine<UdpLoopbackDatapath>,
+    call_id: &str,
+    from_tag: &str,
+    capture: CaptureRequest,
+) -> CmdResult {
+    engine
+        .handle(
+            CLIENT,
+            Command::StartCapture(CaptureStart {
+                call_id: call_id.into(),
+                from_tag: from_tag.into(),
+                capture,
+            }),
+        )
+        .await
+}
+
+pub(super) async fn stop_party(
+    engine: &Engine<UdpLoopbackDatapath>,
+    call_id: &str,
+    from_tag: &str,
+    coverage: CaptureCoverage,
+) -> CmdResult {
+    engine
+        .handle(
+            CLIENT,
+            Command::StopCapture(CaptureStop {
+                call_id: call_id.into(),
+                from_tag: from_tag.into(),
+                coverage,
+            }),
+        )
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legs_start_and_stop_one_party_at_a_time_and_overlaps_are_refused() {
+    let spool = tempfile::tempdir().expect("spool");
+    let engine = engine_with_spool(spool.path());
+    let mut events = engine.register_client(CLIENT);
+    let call = live(&engine, "mid", true, None).await;
+
+    let first = start_leg(&engine, "mid", "a", leg_request("leg-a")).await;
+    assert!(matches!(first, CmdResult::Ok { .. }), "{first:?}");
+    let second = start_leg(&engine, "mid", "b", leg_request("leg-b")).await;
+    assert!(matches!(second, CmdResult::Ok { .. }), "{second:?}");
+    // The same capture again is idempotent; another name on a covered party, and a whole-call
+    // capture over running legs, are refused.
+    let same = start_leg(&engine, "mid", "a", leg_request("leg-a")).await;
+    assert!(matches!(same, CmdResult::Ok { .. }), "{same:?}");
+    let renamed = start_leg(&engine, "mid", "a", leg_request("renamed")).await;
+    assert!(matches!(renamed, CmdResult::Error { .. }), "{renamed:?}");
+    let whole = start_leg(&engine, "mid", "a", request("whole")).await;
+    assert!(matches!(whole, CmdResult::Error { .. }), "{whole:?}");
+    assert!(engine.is_capturing("mid"));
+
+    // Stopping the caller's leg leaves the callee's running and the call in userspace.
+    let stopped = stop_party(&engine, "mid", "a", CaptureCoverage::Leg).await;
+    assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
+    let report = next_finalized(&mut events).await;
+    assert_eq!(
+        (report.name.as_str(), report.from_tag.as_str()),
+        ("leg-a", "a")
+    );
+    assert_eq!(report.coverage, CaptureCoverage::Leg);
+    assert!(
+        engine.is_capturing("mid"),
+        "the other party is still captured"
+    );
+    send_all(&call.phone, call.far, &[audio_packet(1, 0x2222_2222)]).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // A call-wide stop ends what remains.
+    let stopped = stop_party(&engine, "mid", "a", CaptureCoverage::Call).await;
+    assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
+    let report = next_finalized(&mut events).await;
+    assert_eq!(
+        (report.name.as_str(), report.from_tag.as_str()),
+        ("leg-b", "b")
+    );
+    // The phone's packet is in; its onward hop belongs to the caller's leg, which had ended.
+    assert_eq!(read_pcap(Path::new(&report.path)).len(), 1);
+    assert!(!engine.is_capturing("mid"));
+    assert_eq!(engine.capture_state_count(), 0);
+    assert!(events.try_recv().is_err(), "exactly one report per leg");
+}
+
+fn sdp_single_codec(rtp: SocketAddr, payload_type: u8, rtpmap: &str) -> String {
+    format!(
+        "v=0\r\no=- 1 1 IN IP4 {ip}\r\ns=-\r\nc=IN IP4 {ip}\r\nt=0 0\r\n\
+         m=audio {port} RTP/AVP {payload_type}\r\na=rtpmap:{payload_type} {rtpmap}\r\n\
+         a=rtcp-mux\r\n",
+        ip = rtp.ip(),
+        port = rtp.port(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transcoded_call_records_the_packet_in_and_the_different_packet_out() {
+    let spool = tempfile::tempdir().expect("spool");
+    let engine = engine_with_spool(spool.path());
+    let mut events = engine.register_client(CLIENT);
+    spawn_dispatcher(&engine);
+    let (caller, caller_addr) = phone().await;
+    let (callee, callee_addr) = phone().await;
+    let offered = engine
+        .handle(
+            CLIENT,
+            Command::Offer {
+                call_id: "xcode".into(),
+                from_tag: "a".into(),
+                sdp: sdp_single_codec(caller_addr, 0, "PCMU/8000"),
+                profile: ProfileFlags {
+                    capture: Some(request("xcode")),
+                    ..ProfileFlags::default()
+                },
+                association: None,
+            },
+        )
+        .await;
+    sdp::parse(&ok_sdp_text(&offered)).expect("far side");
+    let answered = engine
+        .handle(
+            CLIENT,
+            Command::Answer {
+                call_id: "xcode".into(),
+                from_tag: "a".into(),
+                to_tag: "b".into(),
+                sdp: sdp_single_codec(callee_addr, 8, "PCMA/8000"),
+                profile: ProfileFlags::default(),
+                association: None,
+            },
+        )
+        .await;
+    let near = sdp::parse(&ok_sdp_text(&answered))
+        .expect("near")
+        .remote_rtp;
+
+    let mut sent = audio_packet(1, 0x1111_1111);
+    sent[12..].fill(0xff);
+    for sequence in 1..=3u16 {
+        sent[2..4].copy_from_slice(&sequence.to_be_bytes());
+        caller.send_to(&sent, near).await.expect("send");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut buffer = [0u8; 2048];
+    let (length, engine_source) = timeout(Duration::from_secs(1), callee.recv_from(&mut buffer))
+        .await
+        .expect("callee receives")
+        .expect("recv");
+    let received = buffer[..length].to_vec();
+    assert_eq!(received[1] & 0x7f, 8, "the callee got PCMA");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let stopped = stop_party(&engine, "xcode", "a", CaptureCoverage::Call).await;
+    assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
+    let report = next_finalized(&mut events).await;
+    let records = read_pcap(Path::new(&report.path));
+    let ingress: Vec<&Record> = records
+        .iter()
+        .filter(|r| r.udp_destination_port() == near.port())
+        .collect();
+    let egress: Vec<&Record> = records
+        .iter()
+        .filter(|r| r.udp_destination_port() == callee_addr.port())
+        .collect();
+    assert_eq!(ingress.len(), 3, "{records:?}");
+    assert!(!egress.is_empty(), "{records:?}");
+    assert!(ingress.iter().all(|r| r.payload()[1] & 0x7f == 0));
+    assert!(egress.iter().all(|r| r.payload()[1] & 0x7f == 8));
+    assert!(egress
+        .iter()
+        .all(|r| r.udp_source_port() == engine_source.port()));
+    // What the callee first received is the first egress record, header for header.
+    assert_eq!(egress[0].payload(), &received[..12]);
+    assert_eq!(egress[0].original - 42, received.len());
 }

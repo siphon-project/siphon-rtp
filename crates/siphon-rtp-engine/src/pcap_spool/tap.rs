@@ -98,6 +98,14 @@ impl std::fmt::Debug for CaptureSink {
     }
 }
 
+fn now_micros() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+        })
+}
+
 /// A [`CaptureSink`] for one stream of one call.
 #[derive(Clone, Debug)]
 pub struct CaptureTap {
@@ -139,6 +147,19 @@ impl CaptureTap {
         }
     }
 
+    /// A tap into the same capture and stream kind for a different engine endpoint: the one a
+    /// stream is sent from rather than arrives on.
+    #[must_use]
+    pub fn at(&self, local: SocketAddr) -> Self {
+        Self {
+            inner: Arc::new(TapInner {
+                sink: self.inner.sink.clone(),
+                local,
+                text: self.inner.text,
+            }),
+        }
+    }
+
     /// Whether the capture this tap feeds has ended.
     #[must_use]
     pub fn is_closed(&self) -> bool {
@@ -164,7 +185,24 @@ impl CaptureTap {
             .get_or_init(|| WallClockAnchor::anchored_now(arrival_micros));
         let (seconds, nanoseconds) = anchor.timestamp(arrival_micros);
         let wall_micros = u64::from(seconds) * 1_000_000 + u64::from(nanoseconds) / 1_000;
-        self.queue(source, wall_micros, data, telephone_event);
+        self.queue(source, self.inner.local, wall_micros, data, telephone_event);
+    }
+
+    /// Offer one datagram the engine is sending onward, as it is sent: from this tap's local
+    /// endpoint to `destination`, stamped with the wall clock now. `data` is the plaintext RTP or
+    /// RTCP packet (before any SRTP protection). `telephone_event` is the payload type the
+    /// receiver knows RFC 4733 events by.
+    pub fn offer_sent(&self, destination: SocketAddr, data: &[u8], telephone_event: Option<u8>) {
+        if self.inner.sink.is_closed() {
+            return;
+        }
+        self.queue(
+            self.inner.local,
+            destination,
+            now_micros(),
+            data,
+            telephone_event,
+        );
     }
 
     /// [`Self::offer`] for a datagram that arrives with no receive-clock reading (a copy taken off a
@@ -173,17 +211,35 @@ impl CaptureTap {
         if self.inner.sink.is_closed() {
             return;
         }
-        let wall_micros = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
-            });
-        self.queue(source, wall_micros, data, telephone_event);
+        self.queue(
+            source,
+            self.inner.local,
+            now_micros(),
+            data,
+            telephone_event,
+        );
+    }
+
+    /// Offer one datagram with its whole address pair and the wall clock it was handled at: what a
+    /// crypto bridge saw, which knows both ends of the hop itself.
+    pub fn offer_between(
+        &self,
+        source: SocketAddr,
+        destination: SocketAddr,
+        wall_micros: u64,
+        data: &[u8],
+        telephone_event: Option<u8>,
+    ) {
+        if self.inner.sink.is_closed() {
+            return;
+        }
+        self.queue(source, destination, wall_micros, data, telephone_event);
     }
 
     fn queue(
         &self,
         source: SocketAddr,
+        destination: SocketAddr,
         wall_micros: u64,
         data: &[u8],
         telephone_event: Option<u8>,
@@ -203,7 +259,7 @@ impl CaptureTap {
         self.inner.sink.offer(
             CapturedPacket::new(
                 source,
-                self.inner.local,
+                destination,
                 Bytes::copy_from_slice(data),
                 wall_micros,
             )

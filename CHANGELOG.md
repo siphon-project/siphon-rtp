@@ -11,8 +11,13 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 - **Per-call media pcap spool capture.** A call flagged with `ProfileFlags::capture`, or a live call
   given `start_capture`, is written to `<pcap_spool_dir>/<pcap_layout>/<name>.<node_id>.media.pcap`:
-  both directions as the engine sees them decrypted (so SDES, DTLS and bridged calls capture
-  plaintext RTP), with wall-clock timestamps. It is a `.part` until it closes, then fsynced and
+  both hops of every packet, what the engine received and what it sent on (after transcode and
+  RTCP translation, before SRTP protection, so SDES, DTLS and bridged calls capture plaintext RTP),
+  with wall-clock timestamps and each hop's own source and destination; a file is about twice the
+  size of an ingress-only one. `coverage: leg` (default) writes one file per party leg, named by that
+  leg (the offer's flag is the offerer's leg, the answer's the answerer's), holding that party's
+  media both ways; `coverage: call` writes the whole call into one file. `stop_capture` takes a
+  coverage too, and `pcap_finalized` names the party's `from_tag`. It is a `.part` until it closes, then fsynced and
   renamed, and `pcap_finalized` reports the path, the packets written, the packets dropped and why
   it ended (`stopped`, `call_deleted`, `write_error`). RTCP and text are kept whole, telephone events
   whole by default, and audio cut to its RTP header (12 bytes plus CSRCs and extension) with the
@@ -30,11 +35,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   nothing for it. A request for `full` audio on a node whose `pcap_audio_max` is `header_only` is
   refused, not reduced. `node_info` lists `pcap_capture` on a node with a spool and
   `pcap_capture_audio_full` where its ceiling allows full audio, so a controller can leave a
-  capture out of an offer the node would refuse. Limits: a call on a crypto bridge (SDES or DTLS-SRTP relayed without
-  decoding) captures RTP only, with no RTCP, stamped when the engine copies it; separate-port RTCP
-  is captured on relayed calls only (not on a transcoded call or a floor call); audio the engine
-  generates itself (prompts, mixed conference output) is not captured; a capture is refused on a
-  data-only call, a conference seat and a WebSocket takeover.
+  capture out of an offer the node would refuse. A call on a crypto bridge (SDES or DTLS-SRTP relayed without
+  decoding) is captured as the plaintext the bridge holds between its transforms, RTP and RTCP
+  (rtcp-mux and a separate port), both hops, each stamped with the address the datagram really came
+  from or went to (a NATed peer's latched address, not its signalled one) and never as ciphertext.
+  Limits: separate-port RTCP of a transcoded call or a floor call is not captured; prompts and
+  comfort noise are captured where they go out through the call's own send path, mixed conference
+  output and the SRS tee are not; a capture is refused on a data-only call (the offer flag by name),
+  a conference seat and a WebSocket takeover.
 
 ### Fixed
 
