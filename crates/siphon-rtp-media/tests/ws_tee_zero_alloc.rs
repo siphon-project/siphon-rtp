@@ -93,6 +93,51 @@ fn a_monologue_tee_write_pcm_makes_no_heap_allocation() {
     );
 }
 
+/// Several tees on one call (distinct stream ids) are independent sinks fed from the same decoded
+/// frame: the fan-out adds nothing per frame, so two tees allocate nothing either.
+#[test]
+fn two_tees_on_one_call_make_no_heap_allocation() {
+    const FRAMES: usize = 2_000;
+    let plan_mono = plan_ws_tee(format(8000, 1), false, false);
+    let plan_stereo = plan_ws_tee(format(8000, 2), true, false);
+    let mut mono = WsTeeSink::new(TeeChannel::Caller, plan_mono.mixer.clone(), "tee-a", None);
+    let mut caller = WsTeeSink::new(TeeChannel::Caller, plan_stereo.mixer.clone(), "tee-b", None);
+    let mut callee = WsTeeSink::new(TeeChannel::Callee, plan_stereo.mixer.clone(), "tee-b", None);
+    let near = [1000i16; 160];
+    let far = [-1000i16; 160];
+
+    let mut frame_round = |measure: bool| {
+        mono.write_pcm(&near);
+        caller.write_pcm(&near);
+        callee.write_pcm(&far);
+        for plan in [&plan_mono, &plan_stereo] {
+            let frame = plan.frames.try_recv().expect("drained");
+            if measure {
+                std::hint::black_box(frame.len());
+            }
+            plan.recycle.send(frame).expect("recycle");
+        }
+    };
+    for _ in 0..64 {
+        frame_round(false);
+    }
+
+    ARMED.with(|armed| armed.set(true));
+    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    for _ in 0..FRAMES {
+        frame_round(true);
+    }
+    let after = ALLOCATIONS.load(Ordering::Relaxed);
+    ARMED.with(|armed| armed.set(false));
+
+    assert_eq!(
+        after,
+        before,
+        "two tees allocated {} times across {FRAMES} frames (must be zero)",
+        after - before
+    );
+}
+
 #[test]
 fn a_stereo_tee_write_pcm_makes_no_heap_allocation() {
     const FRAMES: usize = 2_000;

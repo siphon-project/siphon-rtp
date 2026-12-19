@@ -369,6 +369,10 @@ fn build_features() -> Vec<String> {
         "record_multi_source".to_string(),
         "record_live_sources".to_string(),
         "ws_tee_multi_source".to_string(),
+        // `attach_ws_tee` / `detach_ws_tee` take a `stream_id`, so a call carries several tees. An
+        // older engine ignores the field and replaces the call's one tee, silently ending the first
+        // consumer, so a controller gates attaching a second tee on this entry.
+        "ws_tee_streams".to_string(),
         // `attach_ws_split` / `detach_ws_split`: both legs of a live two-party call on one duplex
         // stereo WebSocket, the parties isolated from each other, on a plain relay and on every
         // crypto bridge (docs/control/json.md). A controller gates the verb on this entry.
@@ -379,5 +383,9 @@ fn build_features() -> Vec<String> {
         // controller gates sending the option on this entry; an older engine would ignore the field
         // and drop the digits.
         "conference_dtmf".to_string(),
+        // `attach_ws_bridge` takes `metadata`, an opaque JSON object sent in the bot's `start`
+        // frame. A controller gates sending the field on this entry; an older engine would ignore it,
+        // answer ok and send a `start` frame without it.
+        "ws_bridge_metadata".to_string(),
     ]
 }

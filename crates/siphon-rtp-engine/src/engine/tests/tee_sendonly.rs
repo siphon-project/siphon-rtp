@@ -50,6 +50,7 @@ async fn a_tee_on_a_call_that_answered_a_sendonly_offer_streams_it_and_sends_not
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: "siprec-stream".into(),
                 from_tag: "tag-a".into(),
                 ws_uri: uri,

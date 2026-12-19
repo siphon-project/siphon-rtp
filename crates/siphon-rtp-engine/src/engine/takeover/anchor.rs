@@ -30,6 +30,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// subscription, an interception, a DTMF block, echo — since stopping the pipeline would stop it
     /// silently. A prompt still playing is ended with `play_finished{error}`, as on any teardown.
     ///
+    /// `metadata` is the attach's own opaque value for the bot's `start` frame.
+    ///
     /// `processing` is what the attach's profile resolved to — [`WsBridgeProcessing::default`] when
     /// it named none, which runs the bot at the leg's own rate with every uplink stage off.
     pub(super) async fn attach_to_anchor(
@@ -37,6 +39,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         call_id: &str,
         ws_uri: &str,
         processing: WsBridgeProcessing,
+        metadata: Option<serde_json::Value>,
     ) -> Result<(), String> {
         let Some((codec, caller, signalled, received_from, posture, secure, others)) = self
             .owned_call_internal(call_id, |call| {
@@ -186,6 +189,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 egress: None,
                 // Nothing displaced: a detach returns the leg to the anchor, not to a relay.
                 takeover: None,
+                metadata,
                 socket: Some(socket),
             })
             .await;

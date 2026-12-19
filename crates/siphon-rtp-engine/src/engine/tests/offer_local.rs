@@ -2519,6 +2519,7 @@ async fn an_attached_bridge_follows_the_callers_direction_across_a_resume() {
                 from_tag: CALLER_TAG.into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -3095,6 +3096,7 @@ async fn a_repoint_that_dials_while_the_call_is_replaced_never_takes_the_replace
                         from_tag: CALLER_TAG.into(),
                         ws_uri: second_uri,
                         profile: None,
+                        metadata: None,
                     },
                 )
                 .await

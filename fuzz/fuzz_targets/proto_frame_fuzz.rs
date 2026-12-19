@@ -8,9 +8,18 @@
 //! ([`MAX_FRAME_LEN`](siphon_rtp_proto::MAX_FRAME_LEN)), not used to slice past the buffer.
 
 use libfuzzer_sys::fuzz_target;
-use siphon_rtp_proto::{frame, Request};
+use siphon_rtp_proto::{frame, validate_ws_metadata, Command, Request};
 
 fuzz_target!(|data: &[u8]| {
     // One decode of the front of the buffer (the server loops this over a growing read buffer).
-    let _ = frame::decode::<Request>(data);
+    if let Ok(Some((request, _))) = frame::decode::<Request>(data) {
+        // The attach's metadata is checked on whatever decoded: refuse or accept, never panic.
+        if let Command::AttachWsBridge {
+            metadata: Some(metadata),
+            ..
+        } = &request.command
+        {
+            let _ = validate_ws_metadata(metadata);
+        }
+    }
 });

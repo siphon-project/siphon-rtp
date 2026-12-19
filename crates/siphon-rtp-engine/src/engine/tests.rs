@@ -132,7 +132,9 @@ mod webrtc_data_channels;
 mod webrtc_floor_channel;
 mod webrtc_floor_dcsa;
 mod ws_split;
+mod ws_start_metadata;
 mod ws_takeover_order;
+mod ws_tee_streams;
 mod x3_hand_over;
 mod x3_rebuilt_pipeline;
 mod x3_single_leg_ice;
@@ -8835,6 +8837,7 @@ async fn every_egress_on_a_secure_takeover_leg_is_encrypted() {
                 .handle(
                     CLIENT,
                     Command::AttachWsTee {
+                        stream_id: None,
                         call_id: "egress-audit".into(),
                         from_tag: "tag-a".into(),
                         ws_uri: "ws://127.0.0.1:1/tee".into(),
@@ -15893,6 +15896,7 @@ async fn a_dtls_leg_can_be_ws_teed_on_the_media_path_and_on_the_bridge() {
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: "dtls-teeable".into(),
                 from_tag: "tag-a".into(),
                 ws_uri: uri,
@@ -15920,6 +15924,7 @@ async fn a_dtls_leg_can_be_ws_teed_on_the_media_path_and_on_the_bridge() {
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: "dtls-bridged".into(),
                 from_tag: "tag-a".into(),
                 ws_uri: uri,
@@ -24387,6 +24392,7 @@ async fn ws_tee_streams_both_legs_as_stereo_while_the_relay_keeps_running() {
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: "tee-stereo".into(),
                 from_tag: "tag-a".into(),
                 ws_uri: uri,
@@ -24457,6 +24463,7 @@ async fn ws_tee_streams_both_legs_as_stereo_while_the_relay_keeps_running() {
         .handle(
             CLIENT,
             Command::DetachWsTee {
+                stream_id: None,
                 call_id: "tee-stereo".into(),
                 from_tag: "tag-a".into(),
             },
@@ -24489,6 +24496,7 @@ async fn a_caller_only_ws_tee_streams_the_monologue_as_mono() {
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: "tee-mono".into(),
                 from_tag: "tag-a".into(),
                 ws_uri: uri,
@@ -24566,6 +24574,7 @@ async fn a_ws_tee_and_a_siprec_subscription_coexist_on_the_same_leg() {
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: "tee-siprec".into(),
                 from_tag: "tag-a".into(),
                 ws_uri: uri,
@@ -24602,6 +24611,7 @@ async fn a_ws_tee_and_a_siprec_subscription_coexist_on_the_same_leg() {
         .handle(
             CLIENT,
             Command::DetachWsTee {
+                stream_id: None,
                 call_id: "tee-siprec".into(),
                 from_tag: "tag-a".into(),
             },
@@ -24651,6 +24661,7 @@ async fn a_ws_tee_server_that_never_reads_does_not_stall_the_call() {
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: "tee-stall".into(),
                 from_tag: "tag-a".into(),
                 ws_uri: format!("ws://{stalled_addr}/tee"),
@@ -24739,6 +24750,7 @@ async fn attaching_a_ws_tee_to_a_websocket_takeover_call_is_rejected() {
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: "tee-takeover".into(),
                 from_tag: "tag-a".into(),
                 ws_uri: uri,
@@ -24793,6 +24805,7 @@ async fn a_ws_tee_joins_a_pcap_recording_on_the_same_forward_only_relay() {
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: "tee-vs-pcap".into(),
                 from_tag: "tag-a".into(),
                 ws_uri: uri,
@@ -24921,6 +24934,7 @@ async fn detaching_a_ws_tee_on_a_call_without_one_is_a_noop() {
         .handle(
             CLIENT,
             Command::DetachWsTee {
+                stream_id: None,
                 call_id: "tee-none".into(),
                 from_tag: "tag-a".into(),
             },
@@ -24934,6 +24948,7 @@ async fn detaching_a_ws_tee_on_a_call_without_one_is_a_noop() {
         .handle(
             CLIENT,
             Command::DetachWsTee {
+                stream_id: None,
                 call_id: "nope".into(),
                 from_tag: "tag-a".into(),
             },
@@ -24956,6 +24971,7 @@ async fn repeated_ws_tee_attach_detach_cycles_leave_no_residue() {
             .handle(
                 CLIENT,
                 Command::AttachWsTee {
+                    stream_id: None,
                     call_id: "tee-soak".into(),
                     from_tag: "tag-a".into(),
                     ws_uri: uri,
@@ -24982,6 +24998,7 @@ async fn repeated_ws_tee_attach_detach_cycles_leave_no_residue() {
             .handle(
                 CLIENT,
                 Command::DetachWsTee {
+                    stream_id: None,
                     call_id: "tee-soak".into(),
                     from_tag: "tag-a".into(),
                 },
@@ -25270,6 +25287,7 @@ async fn a_tee_at_a_requested_wire_rate_upsamples_an_8k_call() {
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: "tee-16k".into(),
                 from_tag: "tag-a".into(),
                 ws_uri: uri,
@@ -25313,6 +25331,7 @@ async fn a_stereo_tee_at_a_requested_wire_rate_frames_both_upsampled_legs() {
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: "tee-16k-stereo".into(),
                 from_tag: "tag-a".into(),
                 ws_uri: uri,
@@ -25362,6 +25381,7 @@ async fn an_unserviceable_tee_wire_rate_is_rejected_and_the_call_keeps_relaying(
             .handle(
                 CLIENT,
                 Command::AttachWsTee {
+                    stream_id: None,
                     call_id: "tee-bad-rate".into(),
                     from_tag: "tag-a".into(),
                     ws_uri: uri.clone(),
@@ -26147,6 +26167,7 @@ async fn attaching_a_ws_bridge_takes_a_live_relay_over_and_detaching_gives_it_ba
                 from_tag: "tag-a".into(),
                 ws_uri: ws_uri.clone(),
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -26310,6 +26331,7 @@ async fn re_pointing_a_ws_bridge_moves_a_live_call_to_a_second_consumer() {
                 from_tag: "tag-a".into(),
                 ws_uri: second_uri.clone(),
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -26778,6 +26800,7 @@ async fn attaching_a_ws_bridge_is_refused_where_the_media_path_could_not_be_give
                 from_tag: "tag-a".into(),
                 ws_uri: ws_uri.clone(),
                 profile: None,
+                metadata: None,
             },
         )
         .await
@@ -26811,6 +26834,7 @@ async fn attaching_a_ws_bridge_is_refused_where_the_media_path_could_not_be_give
                 from_tag: "tag-a".into(),
                 ws_uri: ws_uri.clone(),
                 profile: None,
+                metadata: None,
             },
         )
         .await
@@ -26846,6 +26870,7 @@ async fn attaching_a_ws_bridge_is_refused_where_the_media_path_could_not_be_give
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await
@@ -26871,6 +26896,7 @@ async fn attaching_a_ws_bridge_is_refused_while_a_tee_holds_the_call() {
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: "ws-vs-tee".into(),
                 from_tag: "tag-a".into(),
                 ws_uri: tee_uri,
@@ -26892,6 +26918,7 @@ async fn attaching_a_ws_bridge_is_refused_while_a_tee_holds_the_call() {
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await
@@ -27013,6 +27040,7 @@ async fn a_ws_tee_the_server_drops_reports_its_start_before_its_end() {
             .handle(
                 CLIENT,
                 Command::AttachWsTee {
+                    stream_id: None,
                     call_id: "tee-order".into(),
                     from_tag: "tag-a".into(),
                     ws_uri: uri.clone(),
@@ -27061,6 +27089,7 @@ async fn a_ws_tee_the_server_drops_reports_its_start_before_its_end() {
             .handle(
                 CLIENT,
                 Command::DetachWsTee {
+                    stream_id: None,
                     call_id: "tee-order".into(),
                     from_tag: "tag-a".into(),
                 },
@@ -27091,6 +27120,7 @@ async fn a_taken_over_call_can_be_detached_back_to_its_relay_after_the_server_di
                 from_tag: "tag-a".into(),
                 ws_uri: closing_ws_server().await,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -27140,6 +27170,7 @@ async fn deleting_a_bridged_call_reports_the_bridge_ending_with_it() {
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -27188,6 +27219,7 @@ async fn blocking_a_taken_over_call_is_refused_rather_than_undoing_the_takeover(
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -28292,6 +28324,7 @@ async fn a_ws_tee_attached_mid_call_hears_a_bridged_secure_leg() {
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: "bridge-tee".into(),
                 from_tag: "tag-a".into(),
                 ws_uri: uri,
@@ -28335,6 +28368,7 @@ async fn a_ws_tee_attached_mid_call_hears_a_bridged_secure_leg() {
         .handle(
             CLIENT,
             Command::DetachWsTee {
+                stream_id: None,
                 call_id: "bridge-tee".into(),
                 from_tag: "tag-a".into(),
             },
@@ -28408,6 +28442,7 @@ async fn a_ws_tee_attached_mid_call_hears_both_parties_of_a_transcrypt() {
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: "transcrypt-tee".into(),
                 from_tag: "tag-a".into(),
                 ws_uri: uri,
@@ -28805,6 +28840,7 @@ async fn a_tee_and_a_recording_share_a_bridged_leg_and_detach_independently() {
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: "bridge-shared".into(),
                 from_tag: "tag-a".into(),
                 ws_uri: uri,
@@ -28840,6 +28876,7 @@ async fn a_tee_and_a_recording_share_a_bridged_leg_and_detach_independently() {
         .handle(
             CLIENT,
             Command::DetachWsTee {
+                stream_id: None,
                 call_id: "bridge-shared".into(),
                 from_tag: "tag-a".into(),
             },
@@ -29186,6 +29223,7 @@ async fn attach_callee_tee(
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: call_id.into(),
                 from_tag: "tag-a".into(),
                 ws_uri: uri,
@@ -30035,6 +30073,7 @@ async fn a_dtls_takeover_is_handed_to_the_engine_and_back_without_a_new_handshak
                 from_tag: "tag-a".into(),
                 ws_uri: second_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -30188,6 +30227,7 @@ async fn an_ice_takeover_is_handed_to_the_engine_and_back_on_the_selected_pair()
                 from_tag: "tag-a".into(),
                 ws_uri: second_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -30247,6 +30287,7 @@ async fn a_bot_can_take_over_a_leg_the_engine_answered_and_hand_it_back() {
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -30355,6 +30396,7 @@ async fn a_bot_taking_over_a_secure_anchor_continues_its_srtp_context() {
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -30455,6 +30497,7 @@ async fn a_bot_is_refused_while_something_else_runs_on_the_anchor() {
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -30503,6 +30546,7 @@ async fn a_bot_that_cannot_be_reached_leaves_the_anchor_untouched() {
                 from_tag: "tag-a".into(),
                 ws_uri: "ws://127.0.0.1:9/nobody-listens".into(),
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -30951,6 +30995,7 @@ async fn a_runtime_attach_to_the_anchor_reads_its_profile_as_answer_does() {
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: Some(voice_bot_profile()),
+                metadata: None,
             },
         )
         .await;
@@ -30990,6 +31035,7 @@ async fn a_runtime_attach_without_a_profile_keeps_processing_off_at_the_leg_rate
                 from_tag: "tag-a".into(),
                 ws_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -31013,6 +31059,7 @@ async fn a_relay_takeover_reads_its_profile_and_a_repoint_keeps_or_replaces_it()
                 from_tag: "tag-a".into(),
                 ws_uri: first_uri,
                 profile: Some(voice_bot_profile()),
+                metadata: None,
             },
         )
         .await;
@@ -31036,6 +31083,7 @@ async fn a_relay_takeover_reads_its_profile_and_a_repoint_keeps_or_replaces_it()
                 from_tag: "tag-a".into(),
                 ws_uri: second_uri,
                 profile: None,
+                metadata: None,
             },
         )
         .await;
@@ -31064,6 +31112,7 @@ async fn a_relay_takeover_reads_its_profile_and_a_repoint_keeps_or_replaces_it()
                 from_tag: "tag-a".into(),
                 ws_uri: third_uri,
                 profile: Some(plain.clone()),
+                metadata: None,
             },
         )
         .await;
@@ -31103,6 +31152,7 @@ async fn a_runtime_attach_with_an_unserviceable_profile_leaves_the_anchor_untouc
                     from_tag: "tag-a".into(),
                     ws_uri,
                     profile: Some(profile.clone()),
+                    metadata: None,
                 },
             )
             .await;
@@ -31763,6 +31813,7 @@ async fn attach_transcription_tee(
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: call_id.into(),
                 from_tag: "tag-a".into(),
                 ws_uri: uri,
@@ -32144,6 +32195,7 @@ async fn a_ws_tee_on_a_secure_bridge_keeps_hearing_the_callee_after_a_renegotiat
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: "bridge-retee".into(),
                 from_tag: "tag-a".into(),
                 ws_uri: uri,

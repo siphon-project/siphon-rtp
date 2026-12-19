@@ -130,6 +130,14 @@ impl BridgeSession {
         }
     }
 
+    /// Send `metadata` (the controller's opaque per-attach JSON object) as `metadata` in the `start`
+    /// frame. `None` sends none.
+    #[must_use]
+    pub fn with_metadata(mut self, metadata: Option<serde_json::Value>) -> Self {
+        self.core = self.core.with_metadata(metadata);
+        self
+    }
+
     /// Tell the session which payload type carries RFC 4733 telephone-events, and that stream's clock
     /// rate, which times the durations it reports (not necessarily the audio codec's).
     /// Packets on it are demultiplexed before the audio path: an event payload is four bytes of

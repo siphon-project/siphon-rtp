@@ -579,6 +579,7 @@ async fn attach_bridge(engine: &Engine<UdpLoopbackDatapath>, call_id: &str, ws_u
                 from_tag: "tag-a".into(),
                 ws_uri: ws_uri.into(),
                 profile: None,
+                metadata: None,
             },
         )
         .await;

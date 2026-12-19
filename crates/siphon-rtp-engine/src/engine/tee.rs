@@ -2,7 +2,10 @@
 
 use siphon_rtp_datapath::Datapath;
 use siphon_rtp_media::bridge::protocol::MediaFormat;
-use siphon_rtp_proto::{CmdResult, Event, ProfileFlags, WsTeeDirection, WsTeeEndReason};
+use siphon_rtp_proto::{
+    validate_ws_tee_stream_id, CmdResult, Command, Event, ProfileFlags, WsTeeDirection,
+    WsTeeEndReason, MAX_WS_TEES_PER_CALL,
+};
 use std::sync::Arc;
 
 use crate::media_pipeline::{MediaControl, RawTee};
@@ -18,8 +21,12 @@ pub(super) mod bridge_tap;
 pub(super) use bridge_tap::BridgeTap;
 
 pub(super) struct WsTee {
-    /// The tee's stream id — the event correlator, and what the consumer sees in `start`.
+    /// The tee's stream id — the event correlator, and what the consumer sees in `start`. The
+    /// caller's `stream_id` for a named tee, `tee-<call>` for the default one.
     pub(super) stream_id: String,
+    /// Which of the call's tees this is: the caller's `stream_id`, or `None` for the default tee.
+    /// Attach, replace and detach address a tee by it.
+    pub(super) slot: Option<String>,
     /// The label on every sink and bridge tap this tee attached. Unique per attach, unlike the
     /// stream id, which a call's replacement tee reuses: the new tee's taps go on before the old
     /// one's come off, so removing the old tee by a shared label would take the new one's with it.
@@ -42,7 +49,7 @@ pub(super) struct WsTee {
     wire_rate: u32,
     /// The transport task (dial → `start` → drain). Aborted on detach; it emits
     /// [`Event::WsTeeEnded`] itself when the *server* ends the stream first.
-    transport: tokio::task::JoinHandle<()>,
+    pub(super) transport: tokio::task::JoinHandle<()>,
     /// Set once an end event has been emitted for this tee, so the controller sees exactly one
     /// `ws_tee_ended` whether the server or the detach won the race.
     ended: Arc<std::sync::atomic::AtomicBool>,
@@ -52,7 +59,165 @@ pub(super) struct WsTee {
     bridge_taps: Vec<BridgeTap>,
 }
 
+impl WsTee {
+    /// Whether the tee's transport already ended on its own (the server closed, stopped or failed)
+    /// and reported it. Such a tee streams nothing and is only waiting to be reaped
+    /// ([`Engine::reap_ended_ws_tees`]), so the bound, the gauge and the hold ignore it.
+    pub(super) fn has_ended(&self) -> bool {
+        self.ended.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Serialises tee attaches on one call. An attach checks the per-call bound and its slot at the
+/// start, then dials a server (up to seconds) and only then registers the tee, so without this two
+/// concurrent attaches both pass the check and the bound, or one slot, is exceeded. Held for the
+/// whole attach; the map entry is dropped with the last holder or waiter.
+pub(super) struct TeeAttachGate {
+    gates: Arc<dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    call_id: String,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for TeeAttachGate {
+    fn drop(&mut self) {
+        // Release first, so the map holds the only reference left when nobody else is waiting.
+        self.guard.take();
+        self.gates
+            .remove_if(&self.call_id, |_, gate| Arc::strong_count(gate) == 1);
+    }
+}
+
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Take the call's tee-attach gate, reap the call's tees that ended on their own, and check the
+    /// bound and the slot: what every tee attach does first, under one lock so the answer stays true
+    /// until the new tee is registered.
+    ///
+    /// The gate is keyed by the call, so a multi-source tee (registered under its first source) is
+    /// serialised against that call's attaches only, not against its other sources. A gate entry is
+    /// created by an attach on a call that does not exist and removed when that attach ends; it cannot
+    /// outlive its holder.
+    pub(super) async fn begin_tee_attach(
+        &self,
+        call_id: &str,
+        slot: Option<&str>,
+    ) -> Result<TeeAttachGate, String> {
+        let gate = self.tee_gate(call_id);
+        let held = self.gate_held(call_id, gate.lock_owned().await);
+        self.reap_ended_tees_of(call_id).await;
+        self.check_tee_slot(call_id, slot)?;
+        Ok(held)
+    }
+
+    /// The call's gate, created on first use.
+    fn tee_gate(&self, call_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.tee_attach_gates
+            .entry(call_id.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// Wrap a locked gate so it releases (and drops its map entry) when the attach is done.
+    fn gate_held(&self, call_id: &str, guard: tokio::sync::OwnedMutexGuard<()>) -> TeeAttachGate {
+        TeeAttachGate {
+            gates: self.tee_attach_gates.clone(),
+            call_id: call_id.to_string(),
+            guard: Some(guard),
+        }
+    }
+
+    /// Test hook: hold the call's gate the way an attach in flight does.
+    #[cfg(test)]
+    pub(super) async fn hold_tee_attach_for_test(&self, call_id: &str) -> TeeAttachGate {
+        let guard = self.tee_gate(call_id).lock_owned().await;
+        self.gate_held(call_id, guard)
+    }
+
+    /// Remove every tee whose transport ended on its own: take its taps off the call, wait for its
+    /// task, and release the userspace hold when it was the last pipeline tee, exactly as a detach
+    /// does (the end event was already sent by the transport, so none is repeated). Run by the idle
+    /// sweep, so a dead tee never keeps a slot, the hold or a gauge count for long.
+    ///
+    /// A call whose attach is in flight is **skipped** (its gate is taken without waiting): the attach
+    /// is between taking the call's hold and registering its tee, and a reap there could demote the
+    /// call under the tee being added. The next sweep, or that attach itself, reaps it.
+    pub(super) async fn reap_ended_ws_tees(&self) {
+        let calls: Vec<String> = self
+            .ws_tees
+            .iter()
+            .filter(|entry| entry.value().iter().any(WsTee::has_ended))
+            .map(|entry| entry.key().clone())
+            .collect();
+        for call_id in calls {
+            self.reap_ended_tees_if_idle(&call_id).await;
+        }
+    }
+
+    /// [`Self::reap_ended_ws_tees`] for one call, skipped while an attach holds the call's gate.
+    async fn reap_ended_tees_if_idle(&self, call_id: &str) {
+        let Ok(guard) = self.tee_gate(call_id).try_lock_owned() else {
+            // Nothing was taken from the map by this path alone: the holder's drop removes the entry.
+            return;
+        };
+        let _held = self.gate_held(call_id, guard);
+        self.reap_ended_tees_of(call_id).await;
+    }
+
+    /// Reap the call's ended tees. The caller holds the call's gate.
+    async fn reap_ended_tees_of(&self, call_id: &str) {
+        let ended: Vec<Option<String>> = self
+            .ws_tees
+            .get(call_id)
+            .map(|tees| {
+                tees.iter()
+                    .filter(|tee| tee.has_ended())
+                    .map(|tee| tee.slot.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for slot in ended {
+            self.end_ws_tee(call_id, slot.as_deref(), WsTeeEndReason::CallEnded, true)
+                .await;
+        }
+    }
+
+    /// [`Command::AttachWsTee`]: one call's own tee, or one fed by several calls when
+    /// `additional_sources` is given.
+    pub(super) async fn attach_ws_tee_command(
+        &self,
+        client: ClientId,
+        command: Command,
+    ) -> CmdResult {
+        let Command::AttachWsTee {
+            call_id,
+            ws_uri,
+            direction,
+            channels,
+            sample_rate,
+            additional_sources,
+            stream_id,
+            ..
+        } = command
+        else {
+            return error_result("attach_ws_tee", &"not an attach_ws_tee command");
+        };
+        let slot = default_slot_alias(&call_id, stream_id.as_deref());
+        let shape = (direction, channels, sample_rate);
+        if additional_sources.is_empty() {
+            self.attach_ws_tee(client, &call_id, slot, &ws_uri, shape)
+                .await
+        } else {
+            self.attach_multi_source_ws_tee(
+                client,
+                &call_id,
+                slot,
+                &additional_sources,
+                &ws_uri,
+                shape,
+            )
+            .await
+        }
+    }
+
     /// Attach a **WebSocket tee** to an established call ([`Command::AttachWsTee`]): stream the call's
     /// decoded audio to a WS server *while it keeps relaying*.
     ///
@@ -73,16 +238,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         client: ClientId,
         call_id: &str,
+        slot: Option<&str>,
         ws_uri: &str,
-        direction: WsTeeDirection,
-        channels: Option<u8>,
-        sample_rate: Option<u32>,
+        (direction, channels, sample_rate): (WsTeeDirection, Option<u8>, Option<u32>),
     ) -> CmdResult {
         if self.owned_call(client, call_id, |_| ()).is_none() {
             return unknown_call(call_id);
         }
         match self
-            .start_ws_tee(call_id, ws_uri, direction, channels, sample_rate)
+            .start_ws_tee(call_id, slot, ws_uri, direction, channels, sample_rate)
             .await
         {
             Ok(()) => ok_empty(),
@@ -100,6 +264,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     async fn start_ws_tee(
         &self,
         call_id: &str,
+        slot: Option<&str>,
         ws_uri: &str,
         direction: WsTeeDirection,
         channels: Option<u8>,
@@ -108,6 +273,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         use siphon_rtp_media::bridge::protocol::{Encoding, Endianness};
         use siphon_rtp_media::bridge::tee::plan_ws_tee;
         use siphon_rtp_media::bridge::wire_rate::validate_wire_sample_rate;
+
+        // The id and the per-call bound come first: they are cheap, and a refusal here leaves the
+        // call, the relay and the network exactly as they were. The gate keeps them true until this
+        // tee is registered.
+        let _gate = self.begin_tee_attach(call_id, slot).await?;
 
         // A WS-takeover call's media is bridged to its own server and never reaches the pipeline, and a
         // secure (SRTP-bridge) call's Redirect path is crypto-only — neither has a fan-out to tap.
@@ -199,7 +369,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let taps = self.tee_taps(call_id, (tap_caller, tap_callee), wire_rate)?;
 
         let plan = plan_ws_tee(format, stereo_source, !tap_caller);
-        let stream_id = format!("tee-{}", super::scope::external(call_id));
+        let stream_id = tee_stream_id(call_id, slot);
         let tap_tag = format!(
             "{stream_id}#{}",
             self.next_tee_attach
@@ -214,12 +384,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .attach_tee_taps(call_id, &tap_tag, &plan.mixer, taps)
             .await?;
 
-        // Replacing an existing tee: the new one's taps are on, so the old one's come off now, by
-        // their own label. A pipeline tee keeps the call's hold — the new tee took the same one, and
-        // releasing it here would demote the call out from under the tee it now carries.
-        if self.ws_tees.contains_key(call_id) {
-            self.end_ws_tee(call_id, WsTeeEndReason::Detached, !bridge_taps.is_empty())
-                .await;
+        // Replacing the tee in this slot (and only that one): the new one's taps are on, so the old
+        // one's come off now, by their own label. A pipeline tee keeps the call's hold — the new tee
+        // took the same one, and releasing it here would demote the call out from under the tee it
+        // now carries.
+        if self.has_tee_slot(call_id, slot) {
+            self.end_ws_tee(
+                call_id,
+                slot,
+                WsTeeEndReason::Detached,
+                !bridge_taps.is_empty(),
+            )
+            .await;
         }
         self.announce_ws_tee(
             call_id,
@@ -229,7 +405,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 channels: wire_channels,
                 sample_rate: wire_rate,
             },
-            (socket, TeeOutput::single(plan), stream_id, tap_tag),
+            (
+                socket,
+                TeeOutput::single(plan),
+                (stream_id, slot.map(str::to_string)),
+                tap_tag,
+            ),
             (tapped_legs, bridge_taps),
         )
     }
@@ -362,8 +543,26 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// tapped, the tee is ended with [`WsTeeEndReason::CallEnded`] so the controller hears about it
     /// and can re-attach, rather than keeping a stream that will never carry another frame.
     pub(super) async fn retap_ws_tee(&self, call_id: &str) {
+        // A tee that already ended on its own has nothing to follow. (Skipped while an attach holds
+        // the call's gate: this runs inside the attach's own promotion as well.)
+        self.reap_ended_tees_if_idle(call_id).await;
+        // Every tee of the call follows the renegotiation, each by its own slot: ending one that
+        // cannot follow leaves the others on the new path.
+        let slots: Vec<Option<String>> = self
+            .ws_tees
+            .get(call_id)
+            .map(|tees| tees.iter().map(|tee| tee.slot.clone()).collect())
+            .unwrap_or_default();
+        for slot in slots {
+            self.retap_one_ws_tee(call_id, slot.as_deref()).await;
+        }
+    }
+
+    /// [`Self::retap_ws_tee`] for the tee in `slot`.
+    async fn retap_one_ws_tee(&self, call_id: &str, slot: Option<&str>) {
         let Some((tap_tag, wire_rate, mixer, legs, old_bridge_taps)) =
-            self.ws_tees.get_mut(call_id).and_then(|mut tee| {
+            self.ws_tees.get_mut(call_id).and_then(|mut tees| {
+                let tee = tees.iter_mut().find(|tee| tee.slot.as_deref() == slot)?;
                 // A multi-source tee follows a renegotiation in `retap_multi_source`.
                 let TeeCounters::Mixer(mixer) = &tee.counters else {
                     return None;
@@ -403,12 +602,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         match attached {
             Ok((tapped_legs, bridge_taps)) => {
                 let now_bridged = !bridge_taps.is_empty();
-                if let Some(mut tee) = self.ws_tees.get_mut(call_id) {
-                    tee.tapped_legs = tapped_legs;
-                    tee.bridge_taps = bridge_taps;
-                }
+                self.settle_retap(call_id, slot, &tap_tag, tapped_legs, bridge_taps)
+                    .await;
                 // A tee that moved from the media actor onto a bridge needs no decoding pipeline
                 // any more; drop its hold (a bridge is never demoted, so this only clears it).
+                // Every tee of a bridged call moves together, so the hold is no one's now.
                 if now_bridged && !was_bridged {
                     if let Some(mut call) = self.calls.get_mut(call_id) {
                         call.promotion_reasons.remove(&PromotionReason::WsTee);
@@ -428,9 +626,56 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     reason,
                     "ws tee cannot follow the renegotiated media path; ending it"
                 );
-                self.stop_ws_tee(call_id, WsTeeEndReason::CallEnded).await;
+                self.end_ws_tee(call_id, slot, WsTeeEndReason::CallEnded, true)
+                    .await;
             }
         }
+    }
+
+    /// Put a re-tapped tee's new taps back on its registry entry. When the tee is gone by now (the
+    /// reaper or a detach removed it while the re-tap was between taking the old taps off and
+    /// attaching the new ones), nothing owns the new taps: they come off again, and the hold the
+    /// re-tap's promotion may have taken is released unless another tee still needs it.
+    pub(super) async fn settle_retap(
+        &self,
+        call_id: &str,
+        slot: Option<&str>,
+        tap_tag: &str,
+        tapped_legs: Vec<bool>,
+        bridge_taps: Vec<BridgeTap>,
+    ) {
+        let leftover = match self.ws_tees.get_mut(call_id) {
+            Some(mut tees) => match tees.iter_mut().find(|tee| tee.slot.as_deref() == slot) {
+                Some(tee) => {
+                    tee.tapped_legs = tapped_legs;
+                    tee.bridge_taps = bridge_taps;
+                    return;
+                }
+                None => (tapped_legs, bridge_taps),
+            },
+            None => (tapped_legs, bridge_taps),
+        };
+        let (tapped_legs, bridge_taps) = leftover;
+        let bridged = !bridge_taps.is_empty();
+        self.remove_bridge_taps(call_id, tap_tag, bridge_taps).await;
+        for source_a in tapped_legs {
+            self.media.control(
+                call_id,
+                MediaControl::RemoveForkTagged {
+                    source_a,
+                    tag: tap_tag.to_string(),
+                },
+            );
+        }
+        if !bridged && !self.call_still_held_by_a_tee(call_id) {
+            self.release_userspace_hold(call_id, PromotionReason::WsTee)
+                .await;
+        }
+        tracing::debug!(
+            target: "siphon_rtp::media",
+            call_id,
+            "ws tee ended while it was re-tapped; its new taps were removed"
+        );
     }
 
     /// Attach a tee's sinks to the call's media actor, holding the call in userspace for the tee's
@@ -471,8 +716,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         },
                     );
                 }
-                self.release_userspace_hold(call_id, PromotionReason::WsTee)
-                    .await;
+                // Another tee of the call may still need the hold this attach joined.
+                if !self.call_still_held_by_a_tee(call_id) {
+                    self.release_userspace_hold(call_id, PromotionReason::WsTee)
+                        .await;
+                }
                 return Err("media actor unavailable".to_string());
             }
             tapped_legs.push(source_a);
@@ -488,7 +736,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         call_id: &str,
         ws_uri: &str,
         shape: TeeShape,
-        (socket, plan, stream_id, tap_tag): (TeeSocket, TeeOutput, String, String),
+        (socket, plan, (stream_id, slot), tap_tag): (
+            TeeSocket,
+            TeeOutput,
+            (String, Option<String>),
+            String,
+        ),
         (tapped_legs, bridge_taps): (Vec<bool>, Vec<BridgeTap>),
     ) -> Result<(), String> {
         use siphon_rtp_media::bridge::tee::tee_start_message;
@@ -564,10 +817,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             })
         };
 
-        self.ws_tees.insert(
-            call_id.to_string(),
-            WsTee {
+        self.ws_tees
+            .entry(call_id.to_string())
+            .or_default()
+            .push(WsTee {
                 stream_id,
+                slot,
                 tap_tag,
                 from_tag,
                 owner,
@@ -578,8 +833,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 transport,
                 ended,
                 bridge_taps,
-            },
-        );
+            });
         tracing::info!(
             target: "siphon_rtp::media",
             call_id,
@@ -644,6 +898,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         match self
             .start_ws_tee(
                 call_id,
+                None,
                 ws_tee,
                 profile.ws_tee_direction.unwrap_or_default(),
                 profile.ws_tee_channels,
@@ -656,34 +911,125 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
     }
 
-    /// Detach a call's WebSocket tee ([`Command::DetachWsTee`]). Idempotent — detaching a call with no
-    /// tee succeeds, so a controller may call it unconditionally on hangup.
-    pub(super) async fn detach_ws_tee(&self, client: ClientId, call_id: &str) -> CmdResult {
+    /// Detach one of a call's WebSocket tees ([`Command::DetachWsTee`]): the one named `stream_id`,
+    /// or the default tee when none is named. Idempotent — detaching a tee the call does not have (an
+    /// id it never attached, or a call with no tee at all) succeeds, so a controller may call it
+    /// unconditionally on hangup.
+    pub(super) async fn detach_ws_tee(
+        &self,
+        client: ClientId,
+        call_id: &str,
+        stream_id: Option<&str>,
+    ) -> CmdResult {
         if self.owned_call(client, call_id, |_| ()).is_none() {
             return unknown_call(call_id);
         }
-        self.stop_ws_tee(call_id, WsTeeEndReason::Detached).await;
+        // The default tee's own id is checked first, as on attach: a call id outside the stream id
+        // character set (`<id>@<host>`) announces an id that set would refuse.
+        let slot = default_slot_alias(call_id, stream_id);
+        if let Some(id) = slot {
+            if let Err(error) = validate_ws_tee_stream_id(id) {
+                return error_result("detach_ws_tee", &error);
+            }
+        }
+        self.end_ws_tee(call_id, slot, WsTeeEndReason::Detached, true)
+            .await;
         ok_empty()
     }
 
-    /// Tear a call's tee down: remove exactly this tee's sinks (by tag, so a SIPREC subscription on the
+    /// Refuse a tee attach that names a bad `stream_id`, or that would put a new tee past
+    /// [`MAX_WS_TEES_PER_CALL`] on the call. Replacing the tee in an existing slot never counts
+    /// against the bound.
+    ///
+    /// A multi-source tee takes its source calls' holds for itself, so a call carries it **alone**:
+    /// a single-call tee in another slot on the same call is refused rather than sharing a hold the
+    /// two would release out from under each other.
+    pub(super) fn check_tee_slot(&self, call_id: &str, slot: Option<&str>) -> Result<(), String> {
+        if let Some(id) = slot {
+            validate_ws_tee_stream_id(id).map_err(|error| error.to_string())?;
+        }
+        let Some(tees) = self.ws_tees.get(call_id) else {
+            return Ok(());
+        };
+        let replacing = tees.iter().any(|tee| tee.slot.as_deref() == slot);
+        let live = tees.iter().filter(|tee| !tee.has_ended()).count();
+        if !replacing && live >= MAX_WS_TEES_PER_CALL {
+            return Err(format!(
+                "ws-tee-limit: a call carries at most {MAX_WS_TEES_PER_CALL} WebSocket tees; \
+                 detach one, or reuse a stream_id to replace it"
+            ));
+        }
+        if tees
+            .iter()
+            .any(|tee| tee.multi.is_some() && tee.slot.as_deref() != slot)
+        {
+            return Err(
+                "the call is the first source of a multi-source WebSocket tee, which holds it; \
+                 detach that tee first"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether the call has a tee in `slot`.
+    pub(super) fn has_tee_slot(&self, call_id: &str, slot: Option<&str>) -> bool {
+        self.ws_tees
+            .get(call_id)
+            .is_some_and(|tees| tees.iter().any(|tee| tee.slot.as_deref() == slot))
+    }
+
+    /// Take the tee in `slot` out of the registry, dropping the call's entry with its last tee.
+    pub(super) fn take_tee(&self, call_id: &str, slot: Option<&str>) -> Option<WsTee> {
+        let mut tees = self.ws_tees.get_mut(call_id)?;
+        let position = tees.iter().position(|tee| tee.slot.as_deref() == slot)?;
+        let tee = tees.remove(position);
+        let emptied = tees.is_empty();
+        drop(tees);
+        if emptied {
+            self.ws_tees.remove_if(call_id, |_, tees| tees.is_empty());
+        }
+        Some(tee)
+    }
+
+    /// Whether a tee still on the call holds it in userspace: any pipeline tee does (a bridged
+    /// call's tee takes no hold), and a multi-source tee's first source is one.
+    fn call_still_held_by_a_tee(&self, call_id: &str) -> bool {
+        self.ws_tees.get(call_id).is_some_and(|tees| {
+            tees.iter()
+                .any(|tee| tee.bridge_taps.is_empty() && !tee.has_ended())
+        })
+    }
+
+    /// Tear **every** tee of a call down (the call is ending, or a re-offer cannot keep them):
+    /// remove exactly this tee's sinks (by tag, so a SIPREC subscription on the
     /// same leg is untouched), abort the transport, emit [`Event::WsTeeEnded`] if the transport has not
     /// already, and release the userspace hold — demoting a promoted relay back to the kernel fast path
     /// when nothing else holds it. A no-op when the call has no tee.
     pub(super) async fn stop_ws_tee(&self, call_id: &str, reason: WsTeeEndReason) {
-        self.end_ws_tee(call_id, reason, true).await;
+        let slots: Vec<Option<String>> = self
+            .ws_tees
+            .get(call_id)
+            .map(|tees| tees.iter().map(|tee| tee.slot.clone()).collect())
+            .unwrap_or_default();
+        for slot in slots {
+            self.end_ws_tee(call_id, slot.as_deref(), reason, true)
+                .await;
+        }
     }
 
-    /// [`Self::stop_ws_tee`], with the hold release made explicit: a tee being *replaced* by
+    /// End the one tee in `slot`, with the hold release made explicit: a tee being *replaced* by
     /// another pipeline tee passes `false`, because the replacement holds the call for the same
-    /// reason and the hold is one flag, not a count.
+    /// reason and the hold is one flag, not a count. For the same reason the hold is kept, whatever
+    /// is asked, while any other tee of the call is still on the pipeline.
     pub(super) async fn end_ws_tee(
         &self,
         call_id: &str,
+        slot: Option<&str>,
         reason: WsTeeEndReason,
         release_hold: bool,
     ) {
-        let Some((_, tee)) = self.ws_tees.remove(call_id) else {
+        let Some(tee) = self.take_tee(call_id, slot) else {
             return;
         };
         // A bridged call's tee: take the taps off the bridge, or the actor holding the call, which
@@ -727,10 +1073,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             reason,
             &tee.counters,
         );
-        if !bridged && release_hold {
+        if !bridged && release_hold && !self.call_still_held_by_a_tee(call_id) {
             self.release_userspace_hold(call_id, PromotionReason::WsTee)
                 .await;
         }
+    }
+}
+
+/// The slot a caller's `stream_id` addresses. The id the default tee announces (`tee-<call>`) is the
+/// default slot's own name, so a controller that reads it off `ws_tee_started` and passes it back
+/// reaches the default tee, and a second slot can never share its stream id.
+fn default_slot_alias<'a>(call_id: &str, stream_id: Option<&'a str>) -> Option<&'a str> {
+    stream_id.filter(|id| *id != tee_stream_id(call_id, None))
+}
+
+/// The stream id a tee announces: the caller's `stream_id`, or `tee-<call>` for the default tee.
+pub(super) fn tee_stream_id(call_id: &str, slot: Option<&str>) -> String {
+    match slot {
+        Some(id) => id.to_string(),
+        None => format!("tee-{}", super::scope::external(call_id)),
     }
 }
 

@@ -122,6 +122,16 @@ The first frame the server receives is `start`, announcing the leg and the audio
 }
 ```
 
+`metadata` is present only when the controller's `attach_ws_bridge` carried one: the opaque JSON
+object of that attach, passed through unread (for instance why a caller is handed back to the bot).
+It belongs to one attach, so a re-point sends the new attach's value on the new socket and an
+attach without one sends no `metadata` key. A bot that ignores it is unaffected.
+
+```json
+{"type": "start", "data": {"streamId": "...", "callId": "...", "direction": "duplex",
+ "media": {"...": "..."}, "metadata": {"reason": "breakout"}}}
+```
+
 `sampleRate` is **the negotiated wire rate, and it is authoritative** — the rate of every binary
 frame in *both* directions, for the whole life of the stream. Frame it against this number, not
 against whatever codec you believe the call is using.

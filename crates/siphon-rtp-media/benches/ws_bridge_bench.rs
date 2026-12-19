@@ -329,6 +329,26 @@ fn bench_tee(criterion: &mut Criterion) {
         });
     });
 
+    // Two tees on one call (distinct stream ids): the call's fan-out feeds each its own sink, so the
+    // cost is two mono tees, not a shared one. Against `mono_8k` this is the price of the second.
+    group.bench_function("two_tees_mono_8k", |bencher| {
+        let plan_one = plan_ws_tee(format(8000, 1), false, false);
+        let plan_two = plan_ws_tee(format(8000, 1), false, false);
+        let mut sink_one =
+            WsTeeSink::new(TeeChannel::Caller, plan_one.mixer.clone(), "tee-1", None);
+        let mut sink_two =
+            WsTeeSink::new(TeeChannel::Caller, plan_two.mixer.clone(), "tee-2", None);
+        bencher.iter(|| {
+            sink_one.write_pcm(black_box(&frame));
+            sink_two.write_pcm(black_box(&frame));
+            for plan in [&plan_one, &plan_two] {
+                if let Ok(buffer) = plan.frames.try_recv() {
+                    let _ = plan.recycle.send(buffer);
+                }
+            }
+        });
+    });
+
     group.bench_function("stereo_8k", |bencher| {
         let plan = plan_ws_tee(format(8000, 2), true, false);
         let mut caller = WsTeeSink::new(TeeChannel::Caller, plan.mixer.clone(), "tee", None);
