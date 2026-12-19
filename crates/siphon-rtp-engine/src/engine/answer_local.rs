@@ -308,6 +308,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         &"ws-takeover-unkeyable: no engine SDES key was minted (internal)",
                     );
                 };
+                // Kept on the call, so a later re-offer re-presents this key and re-keys the leg.
+                if let Some(mut call) = self
+                    .calls
+                    .get_mut(call_id)
+                    .filter(|call| call.instance == instance)
+                {
+                    call.near_local_crypto = Some(local);
+                    call.near_remote_crypto = Some(*peer_key);
+                }
                 Some(Arc::new(crate::ws_bridge::WsSecureLeg::keyed(
                     SecureLeg::new(&local.key, &peer_key.key),
                 )))
@@ -585,6 +594,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 )));
                 if let Some(mut call) = self.calls.get_mut(call_id) {
                     call.near_secure_key = Some(super::NearSecureKey(leg.clone()));
+                    // Kept so a later re-offer re-presents this key and re-keys the shared leg.
+                    call.near_local_crypto = Some(local);
+                    call.near_remote_crypto = Some(*peer_key);
                 }
                 if !self
                     .media
