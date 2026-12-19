@@ -60,6 +60,7 @@ mod call_table;
 mod call_video;
 mod call_video_dtls;
 mod call_video_secure;
+mod capture_refusal;
 mod conference_dial_out;
 mod conference_dtmf;
 mod conference_received_from;

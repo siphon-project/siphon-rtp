@@ -1,0 +1,112 @@
+//! Spool capture is not served by this build, so asking for it is refused with a reason, before
+//! anything is allocated, on the offer flag and on the live-call verb alike.
+
+use super::*;
+use siphon_rtp_proto::{
+    CaptureCoverage, CapturePayloadPolicy, CaptureRequest, CaptureStart, CaptureStop,
+};
+
+fn reason(result: CmdResult) -> String {
+    match result {
+        CmdResult::Error { reason } => reason,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+fn capture(name: &str) -> CaptureRequest {
+    CaptureRequest {
+        name: name.into(),
+        payload: CapturePayloadPolicy::default(),
+        coverage: CaptureCoverage::default(),
+    }
+}
+
+async fn calls(engine: &Engine<UdpLoopbackDatapath>) -> Vec<String> {
+    match engine.handle(CLIENT, Command::List).await {
+        CmdResult::List { call_ids } => call_ids,
+        other => panic!("expected a list, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_offer_asking_for_a_capture_is_refused_and_allocates_nothing() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let (_phone, audio) = phone().await;
+    let refused = reason(
+        engine
+            .handle(
+                CLIENT,
+                Command::Offer {
+                    call_id: "c1".into(),
+                    from_tag: "a".into(),
+                    sdp: sdp_for(audio, false),
+                    profile: ProfileFlags {
+                        capture: Some(capture("c1")),
+                        ..ProfileFlags::default()
+                    },
+                    association: None,
+                },
+            )
+            .await,
+    );
+    assert!(refused.contains("does not write a pcap spool"), "{refused}");
+    assert!(
+        calls(&engine).await.is_empty(),
+        "the refused offer left a call behind"
+    );
+}
+
+#[tokio::test]
+async fn an_offer_with_an_unsafe_capture_name_is_refused_for_the_name() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let (_phone, audio) = phone().await;
+    let refused = reason(
+        engine
+            .handle(
+                CLIENT,
+                Command::Offer {
+                    call_id: "c1".into(),
+                    from_tag: "a".into(),
+                    sdp: sdp_for(audio, false),
+                    profile: ProfileFlags {
+                        capture: Some(capture("../../etc/c1")),
+                        ..ProfileFlags::default()
+                    },
+                    association: None,
+                },
+            )
+            .await,
+    );
+    assert!(refused.contains("capture name"), "{refused}");
+}
+
+#[tokio::test]
+async fn the_live_call_verbs_are_refused_by_name() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let start = reason(
+        engine
+            .handle(
+                CLIENT,
+                Command::StartCapture(CaptureStart {
+                    call_id: "c1".into(),
+                    from_tag: "a".into(),
+                    capture: capture("c1"),
+                }),
+            )
+            .await,
+    );
+    assert_eq!(start, "unsupported command: start_capture");
+    let stop = reason(
+        engine
+            .handle(
+                CLIENT,
+                Command::StopCapture(CaptureStop {
+                    call_id: "c1".into(),
+                    from_tag: "a".into(),
+                    coverage: CaptureCoverage::default(),
+                }),
+            )
+            .await,
+    );
+    assert_eq!(stop, "unsupported command: stop_capture");
+}
