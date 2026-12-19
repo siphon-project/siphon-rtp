@@ -58,6 +58,21 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   that renumbers anything, and the rest of the compound goes on translated and commits as usual; a
   flow that renumbers nothing passes them.
 
+- **An SDES caller's re-offer re-keys its WebSocket takeover.** A far end that re-offered with a new
+  `a=crypto` after the takeover was attached was answered with its own key echoed back, and the
+  takeover leg kept the old inbound key, so every later packet failed SRTP authentication and was
+  dropped as `auth` (RFC 4568 §6). The call now keeps the engine's and the caller's keys, the
+  re-offer is answered with the engine's key restated under the accepted line's tag (RFC 4568
+  §5.1.3), and the live leg follows the new key in place once the answer is built. A repeated key
+  keeps its rollover counter and send window (RFC 3711 §3.3.1, §9.1); a new key from a caller that
+  moved to another port (same IP, same SSRC) opens a fresh context at ROC 0 (RFC 4568 §7.1.4, §6.4),
+  and one from an unmoved caller carries the rollover over. A caller that moves IP, or takes a new
+  SSRC on a new port, is not followed on the takeover leg (its gate and latch are unchanged). The same holds for an `answer_local` / `offer_local` call
+  on the engine's own pipeline and for a bot attached to it later. A re-offer that drops SDES or its
+  suite is refused by name instead of being answered as plain RTP, and a refused re-offer leaves the
+  old keys in place. The source gate and latch are untouched; the old inbound key stops
+  authenticating at the switch.
+
 ## [1.8.0] — 2026-12-19
 
 ### Added

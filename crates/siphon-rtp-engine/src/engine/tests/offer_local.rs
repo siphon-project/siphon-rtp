@@ -14,8 +14,8 @@ use siphon_rtp_dtls::{DtlsCertificate, DtlsRole, DtlsSession};
 use siphon_rtp_media::bridge::pcm_to_l16_le;
 use std::time::Instant;
 
-const CALL: &str = "offer-local-call";
-const CALLER_TAG: &str = "tag-a";
+pub(super) const CALL: &str = "offer-local-call";
+pub(super) const CALLER_TAG: &str = "tag-a";
 const CONTROLLER_TAG: &str = "tag-b";
 
 fn only(codecs: &[&str]) -> Vec<String> {
@@ -24,7 +24,7 @@ fn only(codecs: &[&str]) -> Vec<String> {
     flags
 }
 
-fn profile(transport: Option<&str>, codecs: &[&str]) -> ProfileFlags {
+pub(super) fn profile(transport: Option<&str>, codecs: &[&str]) -> ProfileFlags {
     ProfileFlags {
         transport_protocol: transport.map(str::to_string),
         flags: only(codecs),
@@ -32,7 +32,7 @@ fn profile(transport: Option<&str>, codecs: &[&str]) -> ProfileFlags {
     }
 }
 
-async fn offer_local(
+pub(super) async fn offer_local(
     engine: &Engine<UdpLoopbackDatapath>,
     call_id: &str,
     profile: ProfileFlags,
@@ -49,7 +49,7 @@ async fn offer_local(
         .await
 }
 
-async fn complete(
+pub(super) async fn complete(
     engine: &Engine<UdpLoopbackDatapath>,
     call_id: &str,
     sdp: String,
@@ -89,7 +89,7 @@ fn is_error_containing(result: &CmdResult, token: &str) -> bool {
 
 /// The caller's answer from `addr` choosing `payload_type` / `name`, with `extra` attribute lines
 /// and `transport` on the `m=` line.
-fn caller_answer(
+pub(super) fn caller_answer(
     addr: SocketAddr,
     transport: &str,
     payload_type: u8,

@@ -836,6 +836,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // peer never received.
                 near_local_crypto: None,
                 near_remote_crypto: None,
+                near_last_real_remote: None,
                 // A terminated DTLS offerer is never checkpointed (its pipeline maps to the refused
                 // DTLS snapshot), so a restored call never carries A's DTLS keying.
                 near_dtls: None,

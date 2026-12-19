@@ -46,6 +46,7 @@ use dashmap::DashMap;
 
 use siphon_rtp_datapath::{rtp_media_ssrc, EndpointId, ObservedRtcp, RxPacket, SourceFilter};
 use siphon_rtp_srtp::leg::{is_rtcp, SecureLeg};
+use siphon_rtp_srtp::sdes::SrtpKeyMaterial;
 
 use crate::ingress::{DropReason, DropReasons, Refusal, RefusalContext, RefusalLog};
 use crate::reply_latch::{ReplyLatch, SymmetricLatch};
@@ -102,6 +103,31 @@ impl WsSecureLeg {
         };
         self.keyed.store(false, Ordering::SeqCst);
         guard.take()
+    }
+
+    /// Follow a renegotiated SDES key onto the live leg: `local` is the key the engine sends under,
+    /// `remote` the key the peer sends under (RFC 4568 §6). A key that is unchanged keeps its
+    /// context, send window included. A changed key is rebuilt carrying the stream's rollover
+    /// counter (RFC 3711 §3.3.1, §9.1) unless `remote_moved` says the peer's media address or port
+    /// moved with this renegotiation: then the inbound side starts a fresh context at ROC 0
+    /// (RFC 4568 §7.1.4, §6.4; see [`SecureLeg::adopt_moved`]). Returns `false` when there is no key
+    /// to follow: the leg is unkeyed (a DTLS leg still handshaking) or its mutex is poisoned, and
+    /// then it keeps dropping.
+    pub fn adopt(
+        &self,
+        local: &SrtpKeyMaterial,
+        remote: &SrtpKeyMaterial,
+        remote_moved: bool,
+    ) -> bool {
+        let Ok(mut guard) = self.leg.lock() else {
+            tracing::error!("ws secure-leg mutex poisoned; the renegotiated key cannot be adopted");
+            return false;
+        };
+        let Some(leg) = guard.as_mut() else {
+            return false;
+        };
+        leg.adopt_moved(Some(local), Some(remote), remote_moved);
+        true
     }
 
     /// Decrypt one inbound SRTCP datagram for the telemetry export (RFC 3711 §3.4). The bridge has
@@ -633,6 +659,27 @@ impl WsRegistry {
             return false; // a plaintext leg has nowhere to put a key
         };
         secure.attach(leg)
+    }
+
+    /// Re-key `call_id`'s SDES takeover leg with what a renegotiation settled (see
+    /// [`WsSecureLeg::adopt`]). `false` when the call has no keyed secure takeover leg.
+    pub fn adopt_secure_keys(
+        &self,
+        call_id: &str,
+        local: &SrtpKeyMaterial,
+        remote: &SrtpKeyMaterial,
+        remote_moved: bool,
+    ) -> bool {
+        let Some(endpoint) = self.calls.get(call_id).map(|handle| handle.endpoint_a) else {
+            return false;
+        };
+        let Some(route) = self.routes.get(&endpoint) else {
+            return false;
+        };
+        route
+            .secure
+            .as_ref()
+            .is_some_and(|secure| secure.adopt(local, remote, remote_moved))
     }
 
     /// Tell a takeover leg which transport address ICE selected (RFC 8445 §8.1.1): re-point the
