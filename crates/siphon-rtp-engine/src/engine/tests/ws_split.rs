@@ -760,6 +760,7 @@ async fn a_source_of_a_multi_source_tee_is_refused_with_its_token() {
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: streams[0].call_id.clone(),
                 from_tag: super::multi_source_recording::SESSION_TAG.into(),
                 ws_uri: tee_uri,
@@ -1902,6 +1903,7 @@ async fn no_forward_rule_is_installed_on_a_split_call() {
         .handle(
             CLIENT,
             Command::AttachWsTee {
+                stream_id: None,
                 call_id: call_id.into(),
                 from_tag: "a".into(),
                 ws_uri: tee_uri,
@@ -1917,6 +1919,7 @@ async fn no_forward_rule_is_installed_on_a_split_call() {
         .handle(
             CLIENT,
             Command::DetachWsTee {
+                stream_id: None,
                 call_id: call_id.into(),
                 from_tag: "a".into(),
             },

@@ -1018,10 +1018,32 @@ pub enum Command {
         /// source call ends.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         additional_sources: Vec<RecordingSource>,
+        /// Names this tee, so a call can carry **several** at once (for example one transcribed and
+        /// one streamed to a second listener), each with its own direction, channels, rate,
+        /// WebSocket and task. Caller-chosen and unique per call: 1 to
+        /// [`MAX_WS_TEE_STREAM_ID_LEN`] bytes of `[A-Za-z0-9._:-]`, refused with the
+        /// `ws-tee-stream-id` token otherwise. It is the `streamId` of the WebSocket `start` frame and
+        /// the `stream_id` of `ws_tee_started` / `ws_tee_ended`.
+        ///
+        /// Attaching an id the call already has **replaces only that tee** (the old one ends with
+        /// `detached`). `None` is the call's own *default tee*, a slot of its own: exactly today's
+        /// behaviour, with the stream id `tee-<call_id>`, and it never replaces or is replaced by a
+        /// named one. A call carries at most [`MAX_WS_TEES_PER_CALL`] tees; attaching a new id past
+        /// that is refused with `ws-tee-limit` (a replacement never counts against it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_id: Option<String>,
     },
-    /// Detach the WebSocket tee from a call, closing its stream. Idempotent: detaching a call with no
-    /// tee is not an error.
-    DetachWsTee { call_id: String, from_tag: String },
+    /// Detach one WebSocket tee from a call, closing its stream. With `stream_id` it detaches the tee
+    /// attached under that id; without one it detaches the call's default tee (the one attached
+    /// without an id) and leaves the named ones running. Idempotent: detaching a tee the call does
+    /// not have (an unknown id, or a call with no tee at all) is not an error.
+    DetachWsTee {
+        call_id: String,
+        from_tag: String,
+        /// The tee to detach, as named on [`Command::AttachWsTee`]. `None` ⇒ the default tee.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_id: Option<String>,
+    },
     /// Attach — or **re-point** — the WebSocket **takeover** bridge on a live call: leg A's audio is
     /// pumped to `ws_uri` in both directions, and the WS server becomes A's far side.
     ///
@@ -2833,6 +2855,7 @@ mod stats;
 mod turn_tag;
 mod video;
 mod ws_metadata;
+mod ws_tee;
 mod xid;
 pub use data_channel::{
     decode_data_channel_payload, encode_data_channel_payload, Association, AssociationSide,
@@ -2860,6 +2883,9 @@ pub use stats::{EngineStatistics, NodeInfo, NodeLoad, SessionStats};
 pub use turn_tag::{is_valid_turn_tag, MAX_TURN_TAG_LEN};
 pub use video::{VideoProfile, VideoProfileError, VideoRelay, VideoStats};
 pub use ws_metadata::{validate_ws_metadata, WsMetadataError, MAX_WS_METADATA_BYTES};
+pub use ws_tee::{
+    validate_ws_tee_stream_id, WsTeeStreamIdError, MAX_WS_TEES_PER_CALL, MAX_WS_TEE_STREAM_ID_LEN,
+};
 pub use xid::{Xid, XidParseError};
 pub mod scope;
 pub mod vq_rtcpxr;
@@ -3268,7 +3294,9 @@ mod tests {
                 channels,
                 sample_rate,
                 additional_sources: _,
+                stream_id,
             } => {
+                assert_eq!(stream_id, None);
                 assert_eq!(call_id, "c");
                 assert_eq!(from_tag, "f");
                 assert_eq!(ws_uri, "ws://h/s");
@@ -3287,6 +3315,7 @@ mod tests {
             channels: Some(1),
             sample_rate: None,
             additional_sources: Vec::new(),
+            stream_id: None,
         };
         let value = serde_json::to_value(&explicit).expect("to_value");
         assert_eq!(value["command"], "attach_ws_tee");
@@ -3298,11 +3327,91 @@ mod tests {
         )
         .expect("deserialize")
         {
-            Command::DetachWsTee { call_id, from_tag } => {
+            Command::DetachWsTee {
+                call_id,
+                from_tag,
+                stream_id,
+            } => {
                 assert_eq!((call_id.as_str(), from_tag.as_str()), ("c", "f"));
+                assert_eq!(stream_id, None);
             }
             other => panic!("expected detach_ws_tee, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn attach_ws_tee_stream_id_round_trips_and_an_old_attach_has_none() {
+        let wire = concat!(
+            r#"{"command":"attach_ws_tee","call_id":"c1","from_tag":"t1","ws_uri":"ws://192.0.2.1/tee","#,
+            r#""direction":"both","stream_id":"transcript-1"}"#
+        );
+        let command: Command = serde_json::from_str(wire).expect("deserialize");
+        let Command::AttachWsTee { stream_id, .. } = &command else {
+            panic!("not an attach_ws_tee: {command:?}");
+        };
+        assert_eq!(stream_id.as_deref(), Some("transcript-1"));
+        assert_eq!(serde_json::to_string(&command).expect("serialize"), wire);
+
+        let old = r#"{"command":"attach_ws_tee","call_id":"c1","from_tag":"t1","ws_uri":"ws://192.0.2.1/tee"}"#;
+        let command: Command = serde_json::from_str(old).expect("deserialize");
+        let Command::AttachWsTee { stream_id, .. } = &command else {
+            panic!("not an attach_ws_tee: {command:?}");
+        };
+        assert_eq!(*stream_id, None);
+        assert!(!serde_json::to_string(&command)
+            .expect("serialize")
+            .contains("stream_id"));
+    }
+
+    #[test]
+    fn detach_ws_tee_stream_id_round_trips_and_an_old_detach_has_none() {
+        let wire =
+            r#"{"command":"detach_ws_tee","call_id":"c1","from_tag":"t1","stream_id":"listener"}"#;
+        let command: Command = serde_json::from_str(wire).expect("deserialize");
+        let Command::DetachWsTee { stream_id, .. } = &command else {
+            panic!("not a detach_ws_tee: {command:?}");
+        };
+        assert_eq!(stream_id.as_deref(), Some("listener"));
+        assert_eq!(serde_json::to_string(&command).expect("serialize"), wire);
+
+        let old = r#"{"command":"detach_ws_tee","call_id":"c1","from_tag":"t1"}"#;
+        let command: Command = serde_json::from_str(old).expect("deserialize");
+        let Command::DetachWsTee { stream_id, .. } = &command else {
+            panic!("not a detach_ws_tee: {command:?}");
+        };
+        assert_eq!(*stream_id, None);
+        assert_eq!(serde_json::to_string(&command).expect("serialize"), old);
+    }
+
+    #[test]
+    fn a_ws_tee_stream_id_is_bounded_and_limited_to_a_safe_set() {
+        for good in [
+            "a",
+            "transcript-1",
+            "A.b_c:d-9",
+            &"x".repeat(MAX_WS_TEE_STREAM_ID_LEN),
+        ] {
+            assert_eq!(validate_ws_tee_stream_id(good), Ok(()), "{good}");
+        }
+        assert_eq!(
+            validate_ws_tee_stream_id(""),
+            Err(WsTeeStreamIdError::Empty)
+        );
+        assert_eq!(
+            validate_ws_tee_stream_id(&"x".repeat(MAX_WS_TEE_STREAM_ID_LEN + 1)),
+            Err(WsTeeStreamIdError::TooLong)
+        );
+        for bad in ["a b", "a/b", "a\n", "caf\u{e9}", "a\"b", "a#b", "a\u{0}"] {
+            assert_eq!(
+                validate_ws_tee_stream_id(bad),
+                Err(WsTeeStreamIdError::BadCharacter),
+                "{bad:?}"
+            );
+        }
+        assert!(WsTeeStreamIdError::Empty
+            .to_string()
+            .starts_with("ws-tee-stream-id:"));
+        assert_eq!(MAX_WS_TEES_PER_CALL, 4);
     }
 
     #[test]
@@ -3366,6 +3475,7 @@ mod tests {
         );
 
         let attach = Command::AttachWsTee {
+            stream_id: None,
             call_id: "c".into(),
             from_tag: "f".into(),
             ws_uri: "ws://h/tee".into(),
@@ -3417,6 +3527,7 @@ mod tests {
     #[test]
     fn a_requested_wire_sample_rate_survives_the_wire() {
         let attach = Command::AttachWsTee {
+            stream_id: None,
             call_id: "c".into(),
             from_tag: "f".into(),
             ws_uri: "ws://h/tee".into(),

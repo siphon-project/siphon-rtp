@@ -766,32 +766,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 self.set_floor_keys(client, call_id, conference_id, &from_tag, &keys, stream)
                     .await
             }
-            Command::AttachWsTee {
-                call_id,
-                ws_uri,
-                direction,
-                channels,
-                sample_rate,
-                additional_sources,
-                ..
-            } => {
-                if additional_sources.is_empty() {
-                    self.attach_ws_tee(client, &call_id, &ws_uri, direction, channels, sample_rate)
-                        .await
-                } else {
-                    self.attach_multi_source_ws_tee(
-                        client,
-                        &call_id,
-                        &additional_sources,
-                        &ws_uri,
-                        direction,
-                        channels,
-                        sample_rate,
-                    )
-                    .await
-                }
+            command @ Command::AttachWsTee { .. } => {
+                self.attach_ws_tee_command(client, command).await
             }
-            Command::DetachWsTee { call_id, .. } => self.detach_ws_tee(client, &call_id).await,
+            Command::DetachWsTee {
+                call_id, stream_id, ..
+            } => {
+                self.detach_ws_tee(client, &call_id, stream_id.as_deref())
+                    .await
+            }
             attach @ Command::AttachWsBridge { .. } => {
                 self.attach_ws_bridge_command(client, attach).await
             }

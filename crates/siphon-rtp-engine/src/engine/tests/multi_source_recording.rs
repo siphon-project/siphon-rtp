@@ -760,7 +760,11 @@ async fn node_info_advertises_multi_source_recording_and_tee() {
     let CmdResult::NodeInfo { node } = engine.handle(CLIENT, Command::NodeInfo).await else {
         panic!("expected node_info result");
     };
-    for feature in ["record_multi_source", "ws_tee_multi_source"] {
+    for feature in [
+        "record_multi_source",
+        "ws_tee_multi_source",
+        "ws_tee_streams",
+    ] {
         assert!(
             node.features.iter().any(|name| name == feature),
             "{feature}"

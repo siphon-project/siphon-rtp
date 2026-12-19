@@ -369,6 +369,10 @@ fn build_features() -> Vec<String> {
         "record_multi_source".to_string(),
         "record_live_sources".to_string(),
         "ws_tee_multi_source".to_string(),
+        // `attach_ws_tee` / `detach_ws_tee` take a `stream_id`, so a call carries several tees. An
+        // older engine ignores the field and replaces the call's one tee, silently ending the first
+        // consumer, so a controller gates attaching a second tee on this entry.
+        "ws_tee_streams".to_string(),
         // `attach_ws_split` / `detach_ws_split`: both legs of a live two-party call on one duplex
         // stereo WebSocket, the parties isolated from each other, on a plain relay and on every
         // crypto bridge (docs/control/json.md). A controller gates the verb on this entry.

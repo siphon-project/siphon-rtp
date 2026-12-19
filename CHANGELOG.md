@@ -16,6 +16,17 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   dialled. Absent on the wire when unset. An older engine ignores the field silently (verb ok, `start` without
   it), so check `node_info` `features` for `ws_bridge_metadata` first.
 
+- **Several WebSocket tees per call.** `attach_ws_tee` and `detach_ws_tee` take an optional
+  `stream_id` (1 to 64 bytes of `[A-Za-z0-9._:-]`, refused with `ws-tee-stream-id`). Tees with
+  distinct ids run side by side, each with its own direction, channels, rate, WebSocket and task, so
+  one call can be transcribed and streamed to a second listener at once. Attaching an id replaces
+  only that tee; without an id the tee is the call's default tee, exactly today's behaviour.
+  `detach_ws_tee` without an id detaches only the default tee. A call carries at most 4 tees
+  (`MAX_WS_TEES_PER_CALL`); a new id past that is refused with `ws-tee-limit`, a replacement never
+  counts. `ws_tee_started` / `ws_tee_ended` carry the stream id (the given one for a named tee). Deleting
+  the call ends every tee. The tee fan-out stays allocation free (zero-alloc test and a two-tee
+  bench), `node_info` `features` gains `ws_tee_streams`, and the `siphon_rtp_ws_tees` gauge counts every tee. Additive on the wire.
+
 ## [1.7.0] — 2026-12-18
 
 ### Added

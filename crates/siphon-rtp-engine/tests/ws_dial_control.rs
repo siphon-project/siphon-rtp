@@ -175,6 +175,7 @@ async fn two_party_call(control: &mut Control, call_id: &str) {
 
 fn attach_tee(call_id: &str, ws_uri: String) -> Command {
     Command::AttachWsTee {
+        stream_id: None,
         call_id: call_id.into(),
         from_tag: "tag-a".into(),
         ws_uri,
@@ -589,6 +590,7 @@ async fn a_server_that_stops_reading_changes_nothing_for_the_call_it_taps() {
     assert_eq!(control.response_to(ping, PROMPT).await, CmdResult::Pong);
     let detached = control
         .send(Command::DetachWsTee {
+            stream_id: None,
             call_id: "tapped".into(),
             from_tag: "tag-a".into(),
         })

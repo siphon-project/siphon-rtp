@@ -440,27 +440,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// Attach a WebSocket tee fed by several calls ([`Command::AttachWsTee`] with
     /// `additional_sources`).
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn attach_multi_source_ws_tee(
         &self,
         client: ClientId,
         call_id: &str,
+        slot: Option<&str>,
         additional: &[RecordingSource],
         ws_uri: &str,
-        direction: WsTeeDirection,
-        channels: Option<u8>,
-        sample_rate: Option<u32>,
+        shape: (WsTeeDirection, Option<u8>, Option<u32>),
     ) -> CmdResult {
         match self
-            .begin_multi_source_ws_tee(
-                client,
-                call_id,
-                additional,
-                ws_uri,
-                direction,
-                channels,
-                sample_rate,
-            )
+            .begin_multi_source_ws_tee(client, call_id, slot, additional, ws_uri, shape)
             .await
         {
             Ok(()) => ok_empty(),
@@ -468,16 +458,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn begin_multi_source_ws_tee(
         &self,
         client: ClientId,
         call_id: &str,
+        slot: Option<&str>,
         additional: &[RecordingSource],
         ws_uri: &str,
-        direction: WsTeeDirection,
-        channels: Option<u8>,
-        sample_rate: Option<u32>,
+        (direction, channels, sample_rate): (WsTeeDirection, Option<u8>, Option<u32>),
     ) -> Result<(), String> {
         if direction == WsTeeDirection::Callee {
             return Err(
@@ -487,6 +475,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             );
         }
         let Prepared { sources } = self.resolve_sources(client, call_id, additional)?;
+        // After the ownership check, so a client that does not own the call learns nothing about
+        // its tees from the refusal.
+        let _gate = self.begin_tee_attach(call_id, slot).await?;
         for source in &sources {
             if self.tee_involves(&source.call_id) {
                 return Err(format!(
@@ -523,7 +514,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             ptime: sources[0].ptime,
         };
         let plan = plan_multi_source(format, sources.len()).map_err(|error| error.to_string())?;
-        let stream_id = format!("tee-{}", super::scope::external(call_id));
+        let stream_id = super::tee::tee_stream_id(call_id, slot);
         let tap_tag = format!(
             "{stream_id}#{}",
             self.next_tee_attach
@@ -569,7 +560,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 channels: wire_channels,
                 sample_rate: wire_rate,
             },
-            (socket, output, stream_id, tap_tag.clone()),
+            (
+                socket,
+                output,
+                (stream_id, slot.map(str::to_string)),
+                tap_tag.clone(),
+            ),
             (vec![true], Vec::new()),
         );
         if let Err(reason) = announced {
@@ -612,18 +608,39 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Whether `call_id` is the first source of a tee, or a source of a multi-source one.
     fn tee_involves(&self, call_id: &str) -> bool {
         self.ws_tees.contains_key(call_id)
-            || self.ws_tees.iter().any(|tee| {
-                tee.value()
-                    .multi
-                    .as_ref()
-                    .is_some_and(|multi| multi.involves(call_id))
+            || self.ws_tees.iter().any(|tees| {
+                tees.value().iter().any(|tee| {
+                    tee.multi
+                        .as_ref()
+                        .is_some_and(|multi| multi.involves(call_id))
+                })
             })
     }
 
-    /// Whether `call_id` is a source of a multi-source tee **other than** its first (which is keyed
-    /// by the call and replaced the way any tee is): a single-call tee there would share its hold.
+    /// Whether `call_id` is a source of a multi-source tee **other than** its first (a multi-source
+    /// tee is registered under its first source's call and slot): a single-call tee there would
+    /// share the hold that tee took on it.
     pub(super) fn is_secondary_tee_source(&self, call_id: &str) -> bool {
         !self.ws_tees.contains_key(call_id) && self.tee_involves(call_id)
+    }
+
+    /// The `(first source's call, slot)` of every multi-source tee `call_id` is a source of.
+    fn multi_source_tee_slots(&self, call_id: &str) -> Vec<(String, Option<String>)> {
+        self.ws_tees
+            .iter()
+            .flat_map(|entry| {
+                entry
+                    .value()
+                    .iter()
+                    .filter(|tee| {
+                        tee.multi
+                            .as_ref()
+                            .is_some_and(|multi| multi.involves(call_id))
+                    })
+                    .map(|tee| (entry.key().clone(), tee.slot.clone()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// End the multi-source tees `call_id` is a source of, because it was deleted: the tee reports
@@ -631,19 +648,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// `detached`, as it always has). The first source's call is the tee's key, so this reaches it
     /// from any source.
     pub(super) async fn end_multi_source_tees_for_call(&self, call_id: &str) {
-        let keys: Vec<String> = self
-            .ws_tees
-            .iter()
-            .filter(|tee| {
-                tee.value()
-                    .multi
-                    .as_ref()
-                    .is_some_and(|multi| multi.involves(call_id))
-            })
-            .map(|tee| tee.key().clone())
-            .collect();
-        for key in keys {
-            self.end_ws_tee(&key, WsTeeEndReason::CallEnded, true).await;
+        let keys = self.multi_source_tee_slots(call_id);
+        for (key, slot) in keys {
+            self.end_ws_tee(&key, slot.as_deref(), WsTeeEndReason::CallEnded, true)
+                .await;
         }
     }
 
@@ -664,7 +672,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         self.ws_tees
             .get(call_id)
-            .filter(|tee| tee.multi.is_some())
+            .filter(|tees| tees.iter().any(|tee| tee.multi.is_some()))
             .map(|_| "a multi-source WebSocket tee (attach_ws_tee additional_sources)")
     }
 
@@ -716,19 +724,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     .await;
             }
         }
-        let tees: Vec<String> = self
-            .ws_tees
-            .iter()
-            .filter(|tee| {
-                tee.value()
-                    .multi
-                    .as_ref()
-                    .is_some_and(|multi| multi.involves(call_id))
-            })
-            .map(|tee| tee.key().clone())
-            .collect();
-        for key in tees {
-            let rebuilt = self.ws_tees.get(&key).and_then(|tee| {
+        for (key, slot) in self.multi_source_tee_slots(call_id) {
+            let rebuilt = self.ws_tees.get(&key).and_then(|tees| {
+                let tee = tees.iter().find(|tee| tee.slot == slot)?;
                 let tag = tee.tap_tag.clone();
                 tee.multi
                     .as_ref()
@@ -747,7 +745,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     reason,
                     "ws tee cannot follow the renegotiated media path; ending it"
                 );
-                self.end_ws_tee(&key, WsTeeEndReason::CallEnded, true).await;
+                self.end_ws_tee(&key, slot.as_deref(), WsTeeEndReason::CallEnded, true)
+                    .await;
             }
         }
     }
