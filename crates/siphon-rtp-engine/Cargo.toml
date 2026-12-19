@@ -329,3 +329,9 @@ systemctl disable siphon-rtp.service 2>/dev/null || true
 post_uninstall_script = """
 systemctl daemon-reload
 """
+
+# Per-RTCP-packet cost of translating a renumbered stream's RTCP (RFC 3550 §7.1): a sender report,
+# and the receiver report and NACK a receiver sends back.
+[[bench]]
+name = "rtcp_translate_bench"
+harness = false

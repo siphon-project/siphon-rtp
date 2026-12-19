@@ -172,7 +172,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     (ingress_leg, egress_leg): (Option<BridgeLeg>, Option<BridgeLeg>),
                     latch: bool,
                     out_endpoint: EndpointId,
-                    (own, other): (Option<SocketAddr>, Option<SocketAddr>)| {
+                    (own, other): (Option<SocketAddr>, Option<SocketAddr>),
+                    rtcp_of: Option<EndpointId>| {
             let known = plan(endpoint);
             Some(BridgeFlowPlan {
                 endpoint,
@@ -184,6 +185,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 latch,
                 out_endpoint,
                 out_dst: known.map(|known| known.out_dst).or(other)?,
+                rtcp_of,
             })
         };
         let missing = || "the held call has no address to give its bridge".to_string();
@@ -194,6 +196,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 hold.latch.0,
                 far.rtp.id,
                 (near.remote_rtp, far.remote_rtp),
+                None,
             )
             .ok_or_else(missing)?,
             flow(
@@ -202,6 +205,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 hold.latch.1,
                 near.rtp.id,
                 (far.remote_rtp, near.remote_rtp),
+                None,
             )
             .ok_or_else(missing)?,
         ];
@@ -214,6 +218,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         hold.latch.0,
                         far_rtcp.id,
                         (near.remote_rtcp, far.remote_rtcp),
+                        Some(near.rtp.id),
                     ),
                     flow(
                         far_rtcp.id,
@@ -221,6 +226,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         hold.latch.1,
                         near_rtcp.id,
                         (far.remote_rtcp, near.remote_rtcp),
+                        Some(far.rtp.id),
                     ),
                 ]
                 .into_iter()
@@ -575,6 +581,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         &rtcp,
                         secure_endpoint,
                         secure_destination,
+                        secure_is_near,
                         None,
                     )]);
                 }
@@ -764,6 +771,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         &rtcp,
                         secure,
                         destination,
+                        matches!(party, Party::Near),
                         sdes.as_ref(),
                     )]);
                 }

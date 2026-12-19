@@ -1,18 +1,168 @@
 //! Per-packet handling for the DTLS-SRTP bridge.
 
+use std::sync::Arc;
+
 use siphon_rtp_datapath::{
-    classify, rtp_media_ssrc, Datapath, ObservedRtcp, PacketClass, RxPacket,
+    classify, rtp_media_ssrc, Datapath, EndpointId, ObservedRtcp, PacketClass, RxPacket,
 };
 use siphon_rtp_srtp::leg::{is_rtcp, PacketKind};
 
-use crate::egress_track::{continue_in_place_with, continue_stream};
-use crate::ingress::{Refusal, RefusalContext};
+use crate::egress_track::{
+    continue_in_place_with, continue_stream, translate_report, translate_report_keeping_original,
+    EgressTrack, ReportCommit,
+};
+use crate::ingress::{Refusal, RefusalContext, RefusalLog};
+use crate::payload_type_retag::RetagTable;
 use crate::srtp_bridge::Scratch;
 
 use super::latch::Admission;
-use super::{Direction, DtlsBridge, PeerLeg, VideoSsrcs};
+use super::{Direction, DtlsBridge, PeerLeg, SharedSecureLeg, VideoRoute, VideoSsrcs};
+
+/// The track that relayed an RTCP compound, with what its Sender Reports recorded (see
+/// [`ReportCommit`]), to be committed once the compound leaves.
+type PendingReport = (Arc<EgressTrack>, Option<ReportCommit>);
 
 impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
+    /// The records of what a flow relaying RTCP does to RTP, for translating it (RFC 3550 §7.1): the
+    /// one of the stream the RTCP's sender sends (`track`, or the RTP flow's when the RTCP has a port
+    /// of its own) and the ones of the streams going the other way, which it reports on: the flow
+    /// relaying into `out_endpoint`, and that of a bundled leg's video relaying into `video_endpoint`.
+    #[allow(clippy::type_complexity)]
+    fn rtcp_tracks(
+        &self,
+        track: &Arc<EgressTrack>,
+        rtcp_of: Option<EndpointId>,
+        out_endpoint: EndpointId,
+        video_endpoint: Option<EndpointId>,
+    ) -> (Arc<EgressTrack>, [Option<Arc<EgressTrack>>; 2]) {
+        let (forward, toward) = rtcp_of
+            .and_then(|media| {
+                self.flows
+                    .get(&media)
+                    .map(|flow| (flow.track.clone(), flow.out_endpoint))
+            })
+            .unwrap_or_else(|| (track.clone(), out_endpoint));
+        let reverse_of =
+            |endpoint: EndpointId| self.flows.get(&endpoint).map(|flow| flow.track.clone());
+        (
+            forward,
+            [reverse_of(toward), video_endpoint.and_then(reverse_of)],
+        )
+    }
+
+    /// What the plain peer sent, as the DTLS peer is to read it: RTCP translated (RFC 3550 §7.1) into
+    /// `scratch` when the flow renumbers, else as it is, with what its Sender Reports recorded left
+    /// in `pending` for when it has been sent; media carried on the DTLS peer's payload types
+    /// (RFC 3264 §8.3.2). `None` when it cannot be translated and must not be relayed.
+    fn toward_peer<'a>(
+        &self,
+        (track, rtcp_of, out_endpoint): (&Arc<EgressTrack>, Option<EndpointId>, EndpointId),
+        datagram: &'a [u8],
+        (scratch, payload_type_map, pending): (
+            &'a mut Vec<u8>,
+            &RetagTable,
+            &mut Option<PendingReport>,
+        ),
+    ) -> Option<&'a [u8]> {
+        if is_rtcp(datagram) {
+            let (forward_track, reverse_tracks) =
+                self.rtcp_tracks(track, rtcp_of, out_endpoint, None);
+            let (translated, commit) = translate_report(
+                Some(&forward_track),
+                reverse_tracks[0].as_deref(),
+                datagram,
+                scratch,
+            )?;
+            *pending = Some((forward_track, commit));
+            Some(translated)
+        } else if payload_type_map.moves(datagram) {
+            scratch.clear();
+            scratch.extend_from_slice(datagram);
+            payload_type_map.apply(scratch);
+            Some(scratch.as_slice())
+        } else {
+            Some(datagram)
+        }
+    }
+
+    /// RTCP the DTLS peer sent, decrypted into `out`, translated in place for the plain peer
+    /// (RFC 3550 §7.1) when the flow renumbers: `Some(true)` with what the DTLS peer sent kept in
+    /// `original` for the taps, `Some(false)` when nothing is renumbered, `None` when it cannot be
+    /// translated and must not be relayed. A compound of a bundled leg may speak of its audio and its
+    /// video at once, so each SSRC in it is mapped by the flow of its own stream: `media_endpoint` is
+    /// the audio's, `video` the bundled video's route, if any.
+    fn translated_decrypted(
+        &self,
+        track: &Arc<EgressTrack>,
+        rtcp_of: Option<EndpointId>,
+        (media_endpoint, video): (EndpointId, Option<&VideoRoute>),
+        out: &mut Vec<u8>,
+        original: &mut Vec<u8>,
+        pending: &mut Option<PendingReport>,
+    ) -> Option<bool> {
+        let (forward_track, reverse_tracks) = self.rtcp_tracks(
+            track,
+            rtcp_of,
+            media_endpoint,
+            video.map(|route| route.out_endpoint),
+        );
+        let (translated, commit) = translate_report_keeping_original(
+            Some(&forward_track),
+            [reverse_tracks[0].as_deref(), reverse_tracks[1].as_deref()],
+            out,
+            original,
+        )?;
+        *pending = Some((forward_track, commit));
+        Some(translated)
+    }
+
+    /// What a plain peer keyed by SDES (RFC 4568) sent, opened under its own key into `opened`.
+    /// `None` when it is to be dropped: the DTLS peer is not keyed yet (checked before any crypto,
+    /// so a packet that could not be relayed never advances the SDES leg's replay window), or the
+    /// packet does not authenticate (RFC 3711 §3.3: never relayed).
+    fn opened_from_plain_peer<'a>(
+        leg: &PeerLeg,
+        secure: &SharedSecureLeg,
+        packet: &RxPacket,
+        opened: &'a mut Vec<u8>,
+        (refusals, context): (&RefusalLog, RefusalContext<'_>),
+    ) -> Option<&'a [u8]> {
+        if !secure.lock().is_ok_and(|guard| guard.is_some()) {
+            return None;
+        }
+        // RFC 3711 §3.3 / RFC 4568: a packet that does not authenticate is never relayed.
+        match leg.with(|leg| leg.unprotect(&packet.data, opened))? {
+            Ok(_) => Some(opened.as_slice()),
+            Err(error) => {
+                refusals.log_undecryptable(&error, &packet.data, "plain", context);
+                None
+            }
+        }
+    }
+
+    /// Seal what the DTLS peer sent for the peer that takes it protected (`leg`: SDES, or a second
+    /// DTLS association) into `resealed`, and commit it to `track` as sent. `false` when that leg
+    /// refuses it (a reused index, RFC 3711 §9.1; no key): the flow is told, and nothing is relayed.
+    fn sealed_for_peer(
+        leg: &PeerLeg,
+        track: &EgressTrack,
+        plaintext: &[u8],
+        resealed: &mut Vec<u8>,
+        peer_sent: impl FnOnce(u32) -> Option<u16>,
+    ) -> bool {
+        let Some(sealed) = leg.with(|leg| (leg.protect(plaintext, resealed), leg.reuse_refusals()))
+        else {
+            return false;
+        };
+        if let (Err(error), refused) = sealed {
+            crate::egress_track::log_protect_failure(&error, "dtls-bridge", refused);
+            track.refused(&error, peer_sent);
+            return false;
+        }
+        track.commit();
+        true
+    }
+
     /// Handle one redirected datagram: gate the source, then either feed the DTLS handshake or apply
     /// the flow's SRTP crypto and forward it. Anything unkeyed, un-gated, or un-decryptable is dropped.
     pub async fn handle(&self, packet: RxPacket) {
@@ -28,7 +178,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             rtcp_out,
             refusals,
             (video, rtp_closed),
-            (track, payload_type_map, latch),
+            (track, payload_type_map, latch, rtcp_of),
         )) = self.flows.get(&packet.endpoint).map(|flow| {
             (
                 flow.direction.clone(),
@@ -49,6 +199,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                     flow.track.clone(),
                     flow.payload_type_map.clone(),
                     flow.latch.clone(),
+                    flow.rtcp_of,
                 ),
             )
         })
@@ -153,45 +304,45 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         // any crypto, so a packet it could not relay never advances the SDES leg's replay window.
         let plaintext_in: &[u8] = match (&plain_leg, &direction) {
             (Some(leg), Direction::Encrypt) => {
-                let keyed = secure.lock().is_ok_and(|guard| guard.is_some());
-                if !keyed {
+                let Some(clear) = Self::opened_from_plain_peer(
+                    leg,
+                    &secure,
+                    &packet,
+                    opened,
+                    (&refusals, context),
+                ) else {
                     self.datapath.note_dropped(packet.endpoint);
                     return;
-                }
-                // RFC 3711 §3.3 / RFC 4568: a packet that does not authenticate is never relayed.
-                match leg.with(|leg| leg.unprotect(&packet.data, opened)) {
-                    Some(Ok(_)) => opened.as_slice(),
-                    Some(Err(error)) => {
-                        refusals.log_undecryptable(&error, &packet.data, "plain", context);
-                        self.datapath.note_dropped(packet.endpoint);
-                        return;
-                    }
-                    None => {
-                        self.datapath.note_dropped(packet.endpoint);
-                        return;
-                    }
-                }
+                };
+                clear
             }
             _ => &packet.data,
         };
         // The stream toward the DTLS peer, continued across a hold in the decoding actor.
         // The sender's own record of a stream, asked only for one the flow is not following.
         let sent = |ssrc| secure.lock().ok()?.as_ref()?.highest_sent(ssrc);
+        // What the RTCP just translated recorded moves only once it leaves, so a compound the leg
+        // cannot seal (no key yet) or refuses is not counted as shown to the receiver.
+        let mut report_commit: Option<PendingReport> = None;
         let toward_peer: &[u8] = if matches!(direction, Direction::Encrypt) {
             let Some(datagram) = continue_stream(&track, plaintext_in, rewritten, sent) else {
                 self.datapath.note_dropped(packet.endpoint);
                 return;
             };
-            // The DTLS peer expects its own numbers for what the plain peer sent (RFC 3264 §8.3.2);
-            // the taps and interception below see the sender's.
-            if payload_type_map.moves(datagram) && !is_rtcp(datagram) {
-                retagged.clear();
-                retagged.extend_from_slice(datagram);
-                payload_type_map.apply(retagged);
-                retagged.as_slice()
-            } else {
-                datagram
-            }
+            // RTCP describes the stream this flow renumbers, so it is renumbered with it (RFC 3550
+            // §7.1), between the SRTCP unprotect above and the protect below (RFC 3711 §3.4); the
+            // interception and telemetry below see what the plain peer sent. A compound that cannot be
+            // translated is not forwarded as if it had been. The DTLS peer expects its own numbers for
+            // what the plain peer sent (RFC 3264 §8.3.2); the taps below see the sender's.
+            let Some(relayed) = self.toward_peer(
+                (&track, rtcp_of, out_endpoint),
+                datagram,
+                (retagged, &payload_type_map, &mut report_commit),
+            ) else {
+                self.datapath.note_dropped(packet.endpoint);
+                return;
+            };
+            relayed
         } else {
             &packet.data
         };
@@ -256,6 +407,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         // A bundled leg's video is told from its audio now that it is plaintext (RFC 8843 §9.2) and goes
         // out of the video endpoint. A closed direction drops the video RTP, not its RTCP.
         let mut is_video = false;
+        let audio_endpoint = out_endpoint;
         let (out_endpoint, out_dst) = match video.as_deref().filter(|route| {
             matches!(direction, Direction::Decrypt { .. }) && route.claims(kind, out.as_slice())
         }) {
@@ -300,11 +452,30 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             _ => (out_endpoint, out_dst),
         };
 
+        let mut sender_numbered = false;
+        // The RTCP of what the DTLS peer sent, renumbered as the RTP of that stream was toward the
+        // plain peer (RFC 3550 §7.1), and what the plain peer sent that the DTLS peer reports on
+        // moved back into the plain peer's numbering. A bundled video stream is not renumbered on
+        // this direction, so only the way back (its report blocks and feedback) is translated. The
+        // taps and interception see what the DTLS peer sent, as they do for RTP.
+        if matches!(direction, Direction::Decrypt { .. }) && kind == PacketKind::Rtcp {
+            let Some(translated) = self.translated_decrypted(
+                &track,
+                rtcp_of,
+                (audio_endpoint, video.as_deref()),
+                out,
+                retagged,
+                &mut report_commit,
+            ) else {
+                self.datapath.note_dropped(packet.endpoint);
+                return;
+            };
+            sender_numbered = translated;
+        }
         // What the DTLS peer sent, carried on the numbers the plain peer expects (RFC 3264 §8.3.2). The
         // taps and interception see the sender's numbering, so they are handed the packet as it was.
         // The copy goes into the flow's scratch (unused on this direction), so a translating call
         // allocates nothing per packet.
-        let mut sender_numbered = false;
         if matches!(direction, Direction::Decrypt { .. })
             && kind == PacketKind::Rtp
             && !is_video
@@ -323,19 +494,10 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         // index, RFC 3711 §9.1) is neither delivered to an interception nor counted as carried.
         let mut sealed_for_plain = false;
         if let (Some(leg), Direction::Decrypt { .. }) = (&plain_leg, &direction) {
-            let Some(sealed) =
-                leg.with(|leg| (leg.protect(out.as_slice(), resealed), leg.reuse_refusals()))
-            else {
-                self.datapath.note_dropped(packet.endpoint);
-                return;
-            };
-            if let (Err(error), refused) = sealed {
-                crate::egress_track::log_protect_failure(&error, "dtls-bridge", refused);
-                track.refused(&error, peer_sent);
+            if !Self::sealed_for_peer(leg, &track, out.as_slice(), resealed, peer_sent) {
                 self.datapath.note_dropped(packet.endpoint);
                 return;
             }
-            track.commit();
             sealed_for_plain = true;
         }
 
@@ -388,8 +550,12 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         } else {
             out.as_slice()
         };
-        if let Err(error) = self.datapath.send(out_endpoint, out_dst, wire).await {
-            tracing::debug!(%error, "DTLS bridge forward send failed");
+        match self.datapath.send(out_endpoint, out_dst, wire).await {
+            // Only a compound that was sent counts as shown to the receiver.
+            Ok(_) => report_commit
+                .into_iter()
+                .for_each(|(track, commit)| track.commit_report(commit)),
+            Err(error) => tracing::debug!(%error, "DTLS bridge forward send failed"),
         }
     }
 }

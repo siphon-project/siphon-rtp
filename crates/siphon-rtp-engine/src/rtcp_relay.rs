@@ -112,7 +112,7 @@ impl RtcpRelayCall {
             .unwrap_or_else(|| leg.relay.egress_dst());
         let verdict = leg
             .relay
-            .relay_gated(destination, packet, &self.call_id, out);
+            .relay_gated(destination, packet, &self.call_id, out, None);
         if verdict == Ingress::Accepted {
             // RFC 3550 §6.7: the APP parts of the compound go to the controller. The compound is
             // relayed as received either way: this reads it, it does not consume it.

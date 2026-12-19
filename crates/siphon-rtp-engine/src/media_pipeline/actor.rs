@@ -83,7 +83,9 @@ pub(super) async fn run_media_call<D>(
                             }
                         }
                         ingress.record(&datapath, packet.endpoint);
-                        send_counted(&datapath, &mut outbound, borrowed.as_ref()).await;
+                        // What a datagram recorded moves only on its send (RFC 3550 §6.4.1).
+                        let outcome = |index, sent| call.datagram_outcome(index, sent);
+                        send_counted(&datapath, &mut outbound, borrowed.as_ref(), outcome).await;
                         emit_events(&mut emitted, &events, &app_events);
                     }
                     MediaInput::Control(MediaControl::Silence(on)) => call.set_silenced(on),
@@ -254,7 +256,7 @@ pub(super) async fn run_media_call<D>(
                     // A prompt that drains this tick appends its `PlayFinished{Completed}`; a
                     // comfort-idle single-leg leg emits its continuous comfort-noise frame.
                     call.tick(&mut outbound, &mut emitted);
-                    send_counted(&datapath, &mut outbound, borrowed.as_ref()).await;
+                    send_counted(&datapath, &mut outbound, borrowed.as_ref(), |_, _| {}).await;
                     emit_events(&mut emitted, &events, &app_events);
                 }
                 // Periodic per-leg quality estimate (jitter/loss/MOS) on the control channel, so SIPhon
@@ -314,21 +316,24 @@ fn emit_events(
 /// Transmit every queued outbound datagram, draining the buffer. Send errors are logged, never
 /// propagated — a transient socket error must not stall the actor.
 pub(crate) async fn send_all<D: Datapath>(datapath: &D, outbound: &mut Vec<Outbound>) {
-    send_counted(datapath, outbound, None).await;
+    send_counted(datapath, outbound, None, |_, _| {}).await;
 }
 
 /// [`send_all`], counting each datagram sent from the borrowed endpoint into its party's traffic: the
-/// endpoint's own datapath counter also holds the association's other datagrams.
-async fn send_counted<D: Datapath>(
+/// endpoint's own datapath counter also holds the association's other datagrams. `outcome` is told
+/// of each datagram, by its place in `outbound`, whether the datapath took it.
+pub(super) async fn send_counted<D: Datapath>(
     datapath: &D,
     outbound: &mut Vec<Outbound>,
     borrowed: Option<&Borrowed>,
+    mut outcome: impl FnMut(usize, bool),
 ) {
-    for datagram in outbound.drain(..) {
-        match datapath
+    for (index, datagram) in outbound.drain(..).enumerate() {
+        let result = datapath
             .send(datagram.endpoint, datagram.dst, &datagram.data)
-            .await
-        {
+            .await;
+        outcome(index, result.is_ok());
+        match result {
             Ok(sent) => {
                 if let Some((_, traffic)) =
                     borrowed.filter(|(endpoint, _)| *endpoint == datagram.endpoint)

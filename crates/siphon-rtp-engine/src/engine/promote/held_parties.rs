@@ -171,6 +171,7 @@ mod tests {
             position: StreamPosition {
                 ssrc: 0x1234_5678,
                 sequence,
+                cycles: 0,
                 timestamp: u32::from(sequence) * 160,
             },
             at: std::time::Instant::now(),

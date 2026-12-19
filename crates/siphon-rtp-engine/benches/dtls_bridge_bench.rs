@@ -450,6 +450,7 @@ fn egress_track(c: &mut Criterion) {
         ssrc: 0x0A0A_0A0A,
         sequence: 5000,
         timestamp: 800_000,
+        cycles: 0,
     }));
     group.bench_function("egress_track_rewrite", |bencher| {
         bencher.iter(|| {

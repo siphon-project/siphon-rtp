@@ -13,9 +13,18 @@
 //! rebuilt flow starts from [`EgressTrack::continuing`] and, on the first packet of the same SSRC,
 //! fixes a constant sequence and timestamp offset for the rest of the call.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+mod rtcp;
+mod streams;
+
+pub use rtcp::{
+    translate_report, translate_report_in_place, translate_report_keeping_original, ReportCommit,
+};
+pub use streams::SenderTotals;
+use streams::{Epoch, Offset, StreamTable};
 
 /// Where one RTP stream stands (RFC 3550 §5.1): its SSRC, sequence number and timestamp. Whether it
 /// names the last packet sent or the next one to send is said by whatever holds it.
@@ -23,7 +32,19 @@ use std::time::{Duration, Instant};
 pub struct StreamPosition {
     pub ssrc: u32,
     pub sequence: u16,
+    /// How many times `sequence` has wrapped since the stream was first counted, so a position is
+    /// the extended sequence number of RFC 3550 §6.4.1 and A.1 (`cycles << 16 | sequence`) and a
+    /// receiver's cycle count is not lost when a stream changes owner.
+    pub cycles: u16,
     pub timestamp: u32,
+}
+
+impl StreamPosition {
+    /// The extended sequence number (RFC 3550 §6.4.1).
+    #[must_use]
+    pub fn extended(&self) -> u32 {
+        u32::from(self.cycles) << 16 | u32::from(self.sequence)
+    }
 }
 
 /// The last packet a flow forwarded, and when.
@@ -51,29 +72,9 @@ pub enum Admission {
     Refuse,
 }
 
-/// A constant shift of one stream's sequence number and timestamp.
-#[derive(Clone, Copy, Debug)]
-struct Offset {
-    ssrc: u32,
-    sequence: u16,
-    timestamp: u32,
-    /// The highest peer sequence number seen, and how far it is past the first one (the base), so a
-    /// packet from before the base is told by its wrap-aware distance (RFC 3550 Appendix A.1 style).
-    peer_high: u16,
-    high: i64,
-}
-
-/// How many SSRCs a flow remembers the high-water mark of. A stream that changes SSRC more often than
-/// this in one call forgets the oldest; [`SecureLeg`](siphon_rtp_srtp::leg::SecureLeg) still refuses
-/// any index it has already sent, whatever this forgot.
-const HIGH_WATER_SLOTS: usize = 8;
-
 /// How far behind its highest sequence number a stream may reorder before it is told apart from a
 /// restart: the width of the send window beneath it, which refuses anything older anyway.
 const REORDER_TOLERANCE: i32 = 64;
-
-/// How many incoming streams a guarded flow follows for discontinuities.
-const EPOCH_SLOTS: usize = 8;
 
 /// The longest arrival spacing between consecutive packets a timestamp step is learned from. Past
 /// it the gap is silence, not a frame (RFC 3551 §4.1: a suppressed silence leaves a hole in the
@@ -84,57 +85,17 @@ const MAX_FRAME_SPACING: Duration = Duration::from_secs(1);
 /// a gap in the clock.
 const MAX_STEP_RATIO: u32 = 8;
 
-/// One incoming stream as a guarded flow numbers it on the way out.
-///
-/// A plain source may restart its sequence number under the same SSRC (legal RTP: a re-INVITE to
-/// another media server behind a B2BUA) or reuse an SSRC after a long gap. Relayed verbatim onto an
-/// SRTP leg that is a stream whose index the leg has already sent, or whose jump no receiver can place
-/// in the right rollover (RFC 3711 §3.3.1), and the leg's send window would refuse it for as long as
-/// the old indices stay in range: a one-way outage. A translator may renumber a source's stream
-/// (RFC 3550 §7.1, §8.2), so on a discontinuity the flow carries on from its own high-water mark.
-#[derive(Clone, Copy)]
-struct Epoch {
-    ssrc: u32,
-    /// The highest sequence number and its timestamp the peer sent, as the peer numbered it.
-    peer_high: u16,
-    peer_timestamp: u32,
-    /// What the flow adds to the peer's numbering, constant until the next discontinuity.
-    sequence_offset: u16,
-    timestamp_offset: u32,
-    /// The highest position sent in the flow's own numbering, and when it advanced.
-    out_sequence: u16,
-    out_timestamp: u32,
-    out_at: Instant,
-    /// The timestamp step of consecutive packets and their arrival spacing, to move a continued
-    /// timestamp on by the quiet there has been in whole frames, as a hold does.
-    step: u32,
-    /// Whether `step` was learned from the stream, not guessed: a guessed one may be replaced by any
-    /// sane measurement, a learned one only by a plausible change of packetisation.
-    step_known: bool,
-    interval: Duration,
-    arrived: Instant,
-    touched: u64,
-}
-
-impl Epoch {
-    /// Whether the flow moves this stream's numbering on from its own position: the flow has
-    /// renumbered it, so the numbering is not the peer's and cannot be dropped and rebuilt.
-    fn renumbering(&self) -> bool {
-        self.sequence_offset != 0 || self.timestamp_offset != 0
-    }
-}
+/// How many consecutive in-order packets of a stream whose cycle is unknown pin it against the flow's
+/// own record of what it sent: the receiver's own sequence tracking has re-synchronised by then
+/// (RFC 3550 Appendix A.1, `MIN_SEQUENTIAL`), and the record, which has followed the stream since, is
+/// within `CYCLE_TRUST` of it.
+const CYCLE_SETTLE_PACKETS: u8 = 8;
 
 #[derive(Default)]
 struct TrackState {
-    /// The high-water mark of the last few SSRCs forwarded: a delayed packet of one stream, arriving
-    /// after another stream's, must not pull that stream's mark back.
-    slots: [Option<LastForwarded>; HIGH_WATER_SLOTS],
-    /// The slot of the SSRC that most recently advanced: the stream a successor continues.
-    current: usize,
-    /// Streams a guarded flow follows for restarts of their numbering.
-    epochs: [Option<Epoch>; EPOCH_SLOTS],
-    /// Counts packets, to give up the least recently used stream.
-    tick: u64,
+    /// Everything the flow knows of each stream it relays, one record per stream, given up whole
+    /// (see [`streams`]): what it forwarded, how it numbers it, and what its reports counted.
+    table: StreamTable,
     /// This flow feeds an SRTP leg, so a discontinuity in what it forwards is renumbered.
     guarded: bool,
     /// The position the packet admitted last goes out with, recorded by [`EgressTrack::commit`] once
@@ -144,13 +105,11 @@ struct TrackState {
     /// Nothing is forwarded until [`EgressTrack::resolve`] says where the stream stands: the flow was
     /// registered while the actor that owned the stream was still running.
     awaiting: bool,
-    /// The position the previous owner's next packet would have had; consumed by the first RTP
-    /// packet **of that SSRC**: a packet of another stream does not spend it.
-    resume: Option<StreamPosition>,
-    offset: Option<Offset>,
     /// Every packet leaves under its own SSRC XOR this, which is never zero: a fresh stream for the
     /// rest of the call.
     fresh_mask: Option<u32>,
+    /// The last generation given to an epoch (see `Epoch::generation`).
+    generations: u32,
 }
 
 /// The record of one flow's forwarded stream. One writer (the flow's own datagram handler) and one
@@ -162,6 +121,10 @@ pub struct EgressTrack {
     /// Mirrors `sealed || awaiting`, so the per-packet "does this flow forward at all" check before the
     /// latch is one relaxed load rather than a second lock.
     refusing: AtomicBool,
+    /// How many RTCP fields translation withheld, and how many of them over a conflict between two
+    /// maps (see `rtcp`).
+    rtcp_withheld: AtomicU64,
+    rtcp_conflicts: AtomicU64,
 }
 
 impl TrackState {
@@ -178,34 +141,52 @@ impl TrackState {
         now: Instant,
         sent: impl FnOnce(u32) -> Option<u16>,
     ) -> (u16, u32, bool) {
-        self.tick += 1;
-        let found = self
-            .epochs
-            .iter()
-            .position(|epoch| epoch.is_some_and(|epoch| epoch.ssrc == ssrc));
-        let index = match found {
+        // A stream whose incoming numbering was forgotten is followed anew, like one never seen.
+        let followed = self.table.index_of(ssrc).filter(|&index| {
+            self.table.streams[index]
+                .as_ref()
+                .is_some_and(|stream| stream.epoch.is_some() && !stream.forgotten)
+        });
+        let index = match followed {
             Some(index) => index,
             None => self.follow(ssrc, sequence, timestamp, now, sent),
         };
-        let Some(mut epoch) = self.epochs[index] else {
+        self.table.touch(index);
+        let Some(mut epoch) = self.table.streams[index]
+            .as_ref()
+            .and_then(|stream| stream.epoch)
+        else {
             return (sequence, timestamp, false);
         };
         let delta = i32::from(i16::from_ne_bytes(
             sequence.wrapping_sub(epoch.peer_high).to_ne_bytes(),
         ));
+        let mut restarted = false;
         if delta < -REORDER_TOLERANCE {
             let quiet = now.saturating_duration_since(epoch.out_at);
             let interval = epoch.interval.max(Duration::from_millis(1));
             let frames = ((quiet.as_nanos() + interval.as_nanos() / 2) / interval.as_nanos())
                 .clamp(1, 1_000_000) as u32;
             epoch.sequence_offset = epoch.out_sequence.wrapping_add(1).wrapping_sub(sequence);
+            // The restarted stream starts again in cycle 0 of the sender's numbering, and carries on
+            // in the flow's own cycle, so a receiver's report returns to the sender's with the
+            // cycle count it would have counted itself.
+            epoch.extended_offset = epoch
+                .out_extended
+                .wrapping_add(1)
+                .wrapping_sub(u32::from(sequence));
             epoch.timestamp_offset = epoch
                 .out_timestamp
                 .wrapping_add(epoch.step.wrapping_mul(frames))
                 .wrapping_sub(timestamp);
             epoch.peer_high = sequence;
+            epoch.peer_extended = u32::from(sequence);
             epoch.peer_timestamp = timestamp;
             epoch.arrived = now;
+            epoch.sr_unconfirmed = true;
+            epoch.settling = 0;
+            epoch.generation = self.next_generation();
+            restarted = true;
             tracing::warn!(
                 target: "siphon_rtp::media",
                 ssrc,
@@ -213,6 +194,12 @@ impl TrackState {
                  own position (RFC 3550 §7.1) so a secure peer's SRTP index never repeats"
             );
         } else if delta > 0 {
+            // A gap breaks the run the cycle is settled by.
+            epoch.settling = if delta == 1 {
+                epoch.settling.saturating_add(1)
+            } else {
+                0
+            };
             if delta == 1 {
                 // Learned only from consecutive packets with sane spacing: a silence suppressed
                 // between two of them (RFC 3551 §4.1, RFC 3389) is a gap in the clock, not a longer
@@ -234,31 +221,61 @@ impl TrackState {
                 }
             }
             epoch.peer_high = sequence;
+            epoch.peer_extended = epoch.peer_extended.wrapping_add(delta.unsigned_abs());
             epoch.peer_timestamp = timestamp;
             epoch.arrived = now;
         }
         let out_sequence = sequence.wrapping_add(epoch.sequence_offset);
         let out_timestamp = timestamp.wrapping_add(epoch.timestamp_offset);
-        if i16::from_ne_bytes(out_sequence.wrapping_sub(epoch.out_sequence).to_ne_bytes()) > 0 {
+        let advance =
+            i16::from_ne_bytes(out_sequence.wrapping_sub(epoch.out_sequence).to_ne_bytes());
+        if advance > 0 {
+            epoch.out_extended = epoch
+                .out_extended
+                .wrapping_add(u32::from(advance.unsigned_abs()));
             epoch.out_sequence = out_sequence;
             epoch.out_timestamp = out_timestamp;
             epoch.out_at = now;
         }
-        epoch.touched = self.tick;
-        self.epochs[index] = Some(epoch);
-        (
-            out_sequence,
-            out_timestamp,
-            epoch.sequence_offset != 0 || epoch.timestamp_offset != 0,
-        )
+        // A stream whose cycle the flow could not tell is pinned once it has run in order for a while:
+        // the flow's own record of what it sent has followed it since and is near enough to trust
+        // (RFC 3550 A.1). The record is read in the epoch's own numbering, as `out_sequence` is.
+        // Not a stream the flow may have carried before and has no record of (`Stream::lost`): the
+        // record it would be pinned by began when it returned, in a cycle that was a guess.
+        let lost = self.table.streams[index].is_some_and(|stream| stream.lost);
+        if !lost && !epoch.cycle_known && epoch.settling >= CYCLE_SETTLE_PACKETS && delta > 0 {
+            let out_ssrc = ssrc ^ self.fresh_mask.unwrap_or(0);
+            let settled = self.table.streams[index]
+                .as_ref()
+                .and_then(|stream| stream.sent_before_shift(out_ssrc))
+                .and_then(|(record, _)| trusted_extend(record, out_sequence));
+            if let Some(extended) = settled {
+                epoch.cycle_known = true;
+                epoch.out_extended = extended;
+                // Extended on both sides: the peer's numbering counted its own wraps since the flow
+                // first saw it, so a wrap the two crossed together is not added again.
+                epoch.extended_offset = extended.wrapping_sub(epoch.peer_extended);
+                epoch.generation = self.next_generation();
+            }
+        }
+        let renumbered = epoch.sequence_offset != 0 || epoch.timestamp_offset != 0;
+        if let Some(stream) = self.table.streams[index].as_mut() {
+            stream.epoch = Some(epoch);
+            if restarted {
+                if let Some(counts) = stream.counts.as_mut() {
+                    counts.note_restart();
+                }
+            }
+        }
+        (out_sequence, out_timestamp, renumbered)
     }
 
-    /// Start following a stream this flow has no epoch for, in the slot of the stream whose numbering
-    /// matters least (one the flow has not renumbered goes first), and return that slot.
+    /// Start following a stream this flow has no numbering for (never seen, given up, or forgotten
+    /// with the peer's association), in its record, and return the record's place.
     ///
     /// The sender's own record is the authority on where the stream stands: an SSRC that was followed
-    /// before and came back (its epoch given up) carries on from what the leg has sent, not from the
-    /// peer's numbering, which has restarted (RFC 3711 §3.3.1, §9.1; RFC 3550 §8.2).
+    /// before and came back carries on from what the leg has sent, not from the peer's numbering,
+    /// which has restarted (RFC 3711 §3.3.1, §9.1; RFC 3550 §8.2).
     fn follow(
         &mut self,
         ssrc: u32,
@@ -267,117 +284,168 @@ impl TrackState {
         now: Instant,
         sent: impl FnOnce(u32) -> Option<u16>,
     ) -> usize {
-        let slot = self
-            .epochs
-            .iter()
-            .position(Option::is_none)
-            .or_else(|| {
-                self.epochs
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, epoch)| {
-                        epoch.map(|epoch| (epoch.renumbering(), epoch.touched))
-                    })
-                    .map(|(index, _)| index)
-            })
-            .unwrap_or(0);
+        let index = self.table.claim(ssrc, self.fresh_mask.is_some());
+        let generation = self.next_generation();
         let mut epoch = Epoch {
-            ssrc,
+            generation,
             peer_high: sequence,
+            peer_extended: u32::from(sequence),
             peer_timestamp: timestamp,
             sequence_offset: 0,
+            extended_offset: 0,
             timestamp_offset: 0,
             out_sequence: sequence,
+            out_extended: u32::from(sequence),
+            cycle_known: true,
+            sr_unconfirmed: false,
+            settling: 0,
             out_timestamp: timestamp,
             out_at: now,
             step: 160,
             step_known: false,
             interval: Duration::from_millis(20),
             arrived: now,
-            touched: self.tick,
+        };
+        let Some(stream) = self.table.streams[index] else {
+            return index;
         };
         let out_ssrc = ssrc ^ self.fresh_mask.unwrap_or(0);
-        if self.guarded {
-            if let Some(highest) = sent(out_ssrc) {
-                let behind = i32::from(i16::from_ne_bytes(
-                    highest.wrapping_sub(sequence).to_ne_bytes(),
-                ));
-                if behind >= 0 {
-                    // The peer's first packet of this stream is at or below what was already sent
-                    // under its SSRC (a restore or rebuild closed everything up to there, or the
-                    // flow gave this stream up): carry on from the sender's own position at once,
-                    // not when the peer has caught up.
-                    let last = self
-                        .slots
-                        .iter()
-                        .flatten()
-                        .find(|last| last.position.ssrc == out_ssrc)
-                        .map(|last| last.position.timestamp);
-                    epoch.sequence_offset = highest.wrapping_add(1).wrapping_sub(sequence);
-                    epoch.out_sequence = highest;
-                    if let Some(last) = last {
-                        epoch.timestamp_offset =
-                            last.wrapping_add(epoch.step).wrapping_sub(timestamp);
-                        epoch.out_timestamp = last;
-                    }
-                    tracing::warn!(
-                        target: "siphon_rtp::media",
-                        ssrc,
-                        "a relayed stream returned with numbering behind what was already sent under                          its SSRC; the flow carries on from the sender's own position (RFC 3550 §8.2)"
-                    );
+        // What the flow sent of this stream, in the numbering the epoch counts in: the forwarded
+        // record is past the hand-over offset, which is added on top of the epoch, so the epoch is
+        // placed against the record less that offset. Placed against the record itself, a
+        // continuation (and the wrap it crossed) would be counted twice (RFC 3550 A.1).
+        let (shift_sequence, _, _) = stream.shift();
+        let record = stream.sent_before_shift(out_ssrc);
+        // A stream this flow forwarded before carries on in the cycle it had reached, even when
+        // no low-16-bit rewrite is needed (RFC 3550 A.1): the receiver's cycle count is the
+        // flow's, not the peer's. The nearest cycle is only trusted within a quarter of the
+        // sequence space of the record (the same check as the sender's own position below); a
+        // return after a longer gap may be in any cycle, and what needs it is withheld. A stream a
+        // hand-over fixed the numbering of is placed by that offset instead.
+        let governed = stream.resume.is_some() || stream.offset.is_some();
+        if let Some((record, _)) = record {
+            epoch.sr_unconfirmed = true;
+            match trusted_extend(record, sequence) {
+                Some(extended) => {
+                    epoch.extended_offset = extended.wrapping_sub(u32::from(sequence));
+                    epoch.out_extended = extended;
+                }
+                None => epoch.cycle_known = governed,
+            }
+        }
+        let mut restarted = false;
+        if let Some(highest) = sent(out_ssrc) {
+            // The sender counts what went out, past the hand-over offset: back into the epoch's.
+            let highest = highest.wrapping_sub(shift_sequence);
+            let behind = i32::from(i16::from_ne_bytes(
+                highest.wrapping_sub(sequence).to_ne_bytes(),
+            ));
+            if behind >= 0 {
+                // The peer's first packet of this stream is at or below what was already sent
+                // under its SSRC (a restore or rebuild closed everything up to there, or the
+                // flow gave this stream up): carry on from the sender's own position at once,
+                // not when the peer has caught up.
+                epoch.sequence_offset = highest.wrapping_add(1).wrapping_sub(sequence);
+                // The sender's own cycle, so a receiver's cycle count is not lost (RFC 3550 A.1):
+                // the cycle this flow recorded for the stream, when the record is near enough.
+                let anchored = record.and_then(|(record, _)| trusted_extend(record, highest));
+                epoch.cycle_known = anchored.is_some() || governed;
+                epoch.sr_unconfirmed = true;
+                let highest_extended = anchored.unwrap_or(u32::from(highest));
+                epoch.extended_offset = highest_extended
+                    .wrapping_add(1)
+                    .wrapping_sub(u32::from(sequence));
+                epoch.out_sequence = highest;
+                epoch.out_extended = highest_extended;
+                restarted = true;
+                if let Some((_, last)) = record {
+                    epoch.timestamp_offset = last.wrapping_add(epoch.step).wrapping_sub(timestamp);
+                    epoch.out_timestamp = last;
+                }
+                tracing::warn!(
+                    target: "siphon_rtp::media",
+                    ssrc,
+                    "a relayed stream returned with numbering behind what was already sent under \
+                     its SSRC; the flow carries on from the sender's own position (RFC 3550 §8.2)"
+                );
+            }
+        }
+        if let Some(stream) = self.table.streams[index].as_mut() {
+            stream.epoch = Some(epoch);
+            stream.forgotten = false;
+            if restarted {
+                if let Some(counts) = stream.counts.as_mut() {
+                    counts.note_restart();
                 }
             }
         }
-        self.epochs[slot] = Some(epoch);
-        slot
+        index
+    }
+
+    /// A generation no epoch of this flow has had (see `Epoch::generation`).
+    fn next_generation(&mut self) -> u32 {
+        self.generations = self.generations.wrapping_add(1);
+        self.generations
     }
 
     /// The most recent advancing stream's high-water mark.
     fn current(&self) -> Option<LastForwarded> {
-        self.slots[self.current]
+        let index = self.table.current?;
+        self.table.streams[index]?.forwarded
     }
 
-    /// Fold a packet sent as `position` into the per-SSRC high-water marks: the mark only moves
+    /// Fold a packet sent as `position` into its stream's high-water mark: the mark only moves
     /// forward, by wrap-aware distance, and the stream that advanced becomes the current one.
-    fn record(&mut self, position: StreamPosition, at: Instant) {
-        let found = self
-            .slots
-            .iter()
-            .position(|slot| slot.is_some_and(|last| last.position.ssrc == position.ssrc));
-        match found {
-            Some(index) => {
-                let advances = self.slots[index].is_none_or(|last| {
-                    i16::from_ne_bytes(
-                        position
-                            .sequence
-                            .wrapping_sub(last.position.sequence)
-                            .to_ne_bytes(),
-                    ) > 0
-                });
-                if advances {
-                    self.slots[index] = Some(LastForwarded { position, at });
-                    self.current = index;
+    fn record(&mut self, mut position: StreamPosition, at: Instant) {
+        let masked = self.fresh_mask.is_some();
+        let source = position.ssrc ^ self.fresh_mask.unwrap_or(0);
+        // The stream's own record: a guarded flow made it when it admitted the packet, any other
+        // flow makes it here, giving another stream up when there is no room.
+        let index = self.table.claim(source, masked);
+        let Some(stream) = self.table.streams[index].as_mut() else {
+            return;
+        };
+        match stream.forwarded {
+            Some(last) if last.position.ssrc == position.ssrc => {
+                let advance = i16::from_ne_bytes(
+                    position
+                        .sequence
+                        .wrapping_sub(last.position.sequence)
+                        .to_ne_bytes(),
+                );
+                if advance <= 0 {
+                    return;
                 }
+                // RFC 3550 A.1: a wrap of the 16-bit number is a new cycle of the extended one.
+                position.cycles =
+                    u16::try_from(extend_near(last.position.extended(), position.sequence) >> 16)
+                        .unwrap_or(0);
             }
-            None => {
-                // A free slot, else the stream that advanced least recently.
-                let index = self
-                    .slots
-                    .iter()
-                    .position(Option::is_none)
-                    .or_else(|| {
-                        self.slots
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|(_, slot)| slot.map(|last| last.at))
-                            .map(|(index, _)| index)
-                    })
-                    .unwrap_or(0);
-                self.slots[index] = Some(LastForwarded { position, at });
-                self.current = index;
-            }
+            // The first packet sent of it (or the first under this SSRC).
+            _ => {}
         }
+        stream.forwarded = Some(LastForwarded { position, at });
+        self.table.current = Some(index);
+        self.table.touch(index);
     }
+}
+
+/// How far the sender may stand from a stream's record for the nearest cycle to be trusted.
+const CYCLE_TRUST: u32 = 1 << 14;
+
+/// The extended sequence number (RFC 3550 §6.4.1, A.1) of `sequence` nearest to `reference`: the
+/// cycle that puts it within half the number space of where the stream was last known to stand.
+fn extend_near(reference: u32, sequence: u16) -> u32 {
+    let low = u16::try_from(reference & 0xFFFF).unwrap_or(0);
+    let delta = i16::from_ne_bytes(sequence.wrapping_sub(low).to_ne_bytes());
+    reference.wrapping_add_signed(i32::from(delta))
+}
+
+/// [`extend_near`], when `sequence` is within a quarter of the sequence space of `reference`: only
+/// then is the nearest cycle the right one, a longer gap could have crossed a whole cycle unseen.
+fn trusted_extend(reference: u32, sequence: u16) -> Option<u32> {
+    let extended = extend_near(reference, sequence);
+    (extended.abs_diff(reference) <= CYCLE_TRUST).then_some(extended)
 }
 
 /// The SSRC, sequence number and timestamp of an RTP packet, or `None` for anything that is not one
@@ -408,12 +476,13 @@ impl EgressTrack {
     /// that owner's next packet would have had. The first RTP packet of that SSRC the flow forwards
     /// is numbered `next`, and every later one keeps the same offset.
     pub fn continuing(next: Option<StreamPosition>) -> Self {
+        let mut state = TrackState::default();
+        state.table.resume(next, false);
         Self {
-            state: Mutex::new(TrackState {
-                resume: next,
-                ..TrackState::default()
-            }),
+            state: Mutex::new(state),
             refusing: AtomicBool::new(false),
+            rtcp_withheld: AtomicU64::new(0),
+            rtcp_conflicts: AtomicU64::new(0),
         }
     }
 
@@ -426,6 +495,8 @@ impl EgressTrack {
                 ..TrackState::default()
             }),
             refusing: AtomicBool::new(true),
+            rtcp_withheld: AtomicU64::new(0),
+            rtcp_conflicts: AtomicU64::new(0),
         }
     }
 
@@ -434,10 +505,14 @@ impl EgressTrack {
     /// stands) and start forwarding.
     pub fn resolve(&self, next: Option<StreamPosition>) {
         if let Ok(mut state) = self.state.lock() {
-            state.resume = next;
+            let masked = state.fresh_mask.is_some();
+            // A flow that sends under fresh SSRCs continues nobody's numbering.
+            state.table.resume(next.filter(|_| !masked), masked);
             state.awaiting = false;
             self.refusing.store(state.sealed, Ordering::Relaxed);
         }
+        #[cfg(test)]
+        test_hooks::opened(self);
     }
 
     /// Start forwarding with **no** knowledge of where the previous owner's stream stood. Its position
@@ -457,7 +532,7 @@ impl EgressTrack {
         if let Ok(mut state) = self.state.lock() {
             // Zero would be the identity, so a failed or unlucky draw falls back to a fixed mask.
             state.fresh_mask = Some(if mask == 0 { 0x5A5A_5A5A } else { mask });
-            state.resume = None;
+            state.table.forget_continuations();
             state.awaiting = false;
             self.refusing.store(state.sealed, Ordering::Relaxed);
         }
@@ -506,6 +581,7 @@ impl EgressTrack {
                     ssrc: out_ssrc,
                     sequence,
                     timestamp,
+                    cycles: 0,
                 },
                 now,
             ));
@@ -518,19 +594,32 @@ impl EgressTrack {
         // RFC 3550 §8.2: a stream that is not the one the previous owner was sending is a new
         // source, and numbers itself. Only the same SSRC continues, and it continues whenever it
         // shows up: another stream arriving first does not spend the position.
-        if state.resume.is_some_and(|next| next.ssrc == ssrc) {
-            if let Some(next) = state.resume.take() {
-                state.offset = Some(Offset {
-                    ssrc,
+        let index = state.table.index_of(ssrc);
+        let resumed = index
+            .and_then(|index| state.table.streams[index].as_ref())
+            .and_then(|stream| stream.resume);
+        if let (Some(index), Some(next)) = (index, resumed) {
+            state.table.fix_offset(
+                index,
+                Offset {
                     sequence: next.sequence.wrapping_sub(sequence),
+                    // The receiver's cycle count carries on from the previous owner's (RFC 3550
+                    // A.1), so a report on the continued stream returns to the source's own
+                    // numbering, which starts again in cycle 0 here.
+                    extended_sequence: next.extended().wrapping_sub(u32::from(sequence)),
+                    start_extended: next.extended(),
                     timestamp: next.timestamp.wrapping_sub(timestamp),
                     peer_high: sequence,
                     high: 0,
-                });
-            }
+                },
+            );
         }
-        let (admission, out_sequence, out_timestamp) = match state.offset.as_mut() {
-            Some(offset) if offset.ssrc == ssrc => {
+        let mut out_cycles = 0;
+        let offset = index
+            .and_then(|index| state.table.streams[index].as_mut())
+            .and_then(|stream| stream.offset.as_mut());
+        let (admission, out_sequence, out_timestamp) = match offset {
+            Some(offset) => {
                 // A packet from before the first one this flow took over would land on an index the
                 // previous owner already used under the same SSRC and key (RFC 3711 §3.3.1, §9.1).
                 let relative = offset.high
@@ -546,6 +635,9 @@ impl EgressTrack {
                 }
                 let out_sequence = sequence.wrapping_add(offset.sequence);
                 let out_timestamp = timestamp.wrapping_add(offset.timestamp);
+                // In-order progress from the first packet, over the cycle the previous owner reached.
+                let extended = i64::from(offset.start_extended).wrapping_add(relative);
+                out_cycles = u16::try_from((extended >> 16) & 0xFFFF).unwrap_or(0);
                 (
                     Admission::Rewrite {
                         sequence: out_sequence,
@@ -575,6 +667,7 @@ impl EgressTrack {
                 ssrc,
                 sequence: out_sequence,
                 timestamp: out_timestamp,
+                cycles: out_cycles,
             },
             now,
         ));
@@ -606,9 +699,20 @@ impl EgressTrack {
     /// numbered its streams and keep what this flow sent, so a guarded flow places the next packet of
     /// each stream after the sender's own position (RFC 3550 §7.1; RFC 3711 §3.3.1 refuses a reused
     /// index) rather than reading a restart inside the reorder tolerance as reordering.
+    ///
+    /// The numbering of what was already sent stays in each stream's record, for the reports that
+    /// come back on it (RFC 3550 §7.1); what the source reports of itself is withheld until its next
+    /// packet is followed anew (§7.2). Only a guarded flow follows a peer's numbering at all.
     pub fn forget_incoming(&self) {
         if let Ok(mut state) = self.state.lock() {
-            state.epochs = [None; EPOCH_SLOTS];
+            let guarded = state.guarded;
+            for stream in state.table.streams.iter_mut().flatten() {
+                stream.forgotten =
+                    guarded && (stream.epoch.is_some() || stream.forwarded.is_some());
+                if let Some(counts) = stream.counts.as_mut() {
+                    counts.note_restart();
+                }
+            }
             state.pending = None;
         }
     }
@@ -657,16 +761,32 @@ impl EgressTrack {
             return;
         }
         let in_ssrc = position.ssrc ^ state.fresh_mask.unwrap_or(0);
-        let Some(epoch) = state
-            .epochs
-            .iter_mut()
-            .flatten()
-            .find(|epoch| epoch.ssrc == in_ssrc)
-        else {
+        let generation = state.next_generation();
+        let Some(stream) = state.table.get_mut(in_ssrc) else {
+            return;
+        };
+        // The sender counts what went out, past the hand-over offset, and the epoch counts before
+        // it: both the sender's position and the flow's record of it are read in the epoch's
+        // numbering, so the offset is not counted twice (RFC 3550 A.1).
+        let (shift_sequence, _, _) = stream.shift();
+        let highest = highest.wrapping_sub(shift_sequence);
+        // In the cycle this flow recorded for the stream, or unknown when it has no record of it
+        // or one too far from where the sender stands.
+        let anchored = stream
+            .sent_before_shift(position.ssrc)
+            .and_then(|(record, _)| trusted_extend(record, highest));
+        let highest_extended = anchored.unwrap_or(u32::from(highest));
+        let Some(epoch) = stream.epoch.as_mut() else {
             return;
         };
         epoch.sequence_offset = highest.wrapping_sub(epoch.peer_high);
+        epoch.extended_offset = highest_extended.wrapping_sub(epoch.peer_extended);
         epoch.out_sequence = highest;
+        epoch.out_extended = highest_extended;
+        epoch.cycle_known = anchored.is_some();
+        epoch.sr_unconfirmed = true;
+        epoch.settling = 0;
+        epoch.generation = generation;
         tracing::warn!(
             target: "siphon_rtp::media",
             ssrc = in_ssrc,
@@ -685,6 +805,12 @@ impl EgressTrack {
         state.current()
     }
 
+    /// How many streams' records this flow gave up for others (see `StreamTable::evictions`).
+    #[must_use]
+    pub fn evictions(&self) -> u64 {
+        self.state.lock().map_or(0, |state| state.table.evictions)
+    }
+
     /// Whether this flow forwards nothing at the moment (sealed, or awaiting its stream's position).
     /// Read before any latch decision, so a packet that cannot be forwarded cannot teach a fresh
     /// latch a source either.
@@ -697,9 +823,11 @@ impl EgressTrack {
     pub(crate) fn position_of(&self, ssrc: u32) -> Option<StreamPosition> {
         let state = self.state.lock().ok()?;
         state
-            .slots
+            .table
+            .streams
             .iter()
             .flatten()
+            .filter_map(|stream| stream.forwarded)
             .find(|last| last.position.ssrc == ssrc)
             .map(|last| last.position)
     }
@@ -813,6 +941,28 @@ pub fn continuation_timestamp(
     last_timestamp.wrapping_add((advance & u128::from(u32::MAX)) as u32)
 }
 
+/// A test's stand-in for another thread's packet handler that holds the same track.
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnMut(&super::EgressTrack)>;
+
+    thread_local! {
+        /// Run at the instant a flow that was awaiting its stream starts forwarding, on the thread
+        /// that opened it: what a handler racing the release would do right then.
+        pub(crate) static ON_OPENED: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn opened(track: &super::EgressTrack) {
+        // Taken out while it runs, so a hook that opens a track itself does not re-enter.
+        if let Some(mut hook) = ON_OPENED.with(|hook| hook.borrow_mut().take()) {
+            hook(track);
+            ON_OPENED.with(|slot| *slot.borrow_mut() = Some(hook));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -857,6 +1007,7 @@ mod tests {
                 ssrc: 0xAABB_CCDD,
                 sequence: 7,
                 timestamp: 1120,
+                cycles: 0,
             }
         );
         assert_eq!(last.at, now);
@@ -893,6 +1044,7 @@ mod tests {
             ssrc: 5,
             sequence: 1001,
             timestamp: 160_160,
+            cycles: 0,
         }));
         // The peer's own numbering is unrelated to what the previous owner sent.
         assert_eq!(
@@ -925,6 +1077,7 @@ mod tests {
             ssrc: 5,
             sequence: 3,
             timestamp: 0,
+            cycles: 0,
         }));
         assert_eq!(
             track.sent(&rtp(65_534, 0, 5)),
@@ -959,6 +1112,7 @@ mod tests {
             ssrc: 5,
             sequence: 1001,
             timestamp: 160_160,
+            cycles: 0,
         }));
         assert_eq!(track.sent(&rtp(50, 8000, 6)), Admission::Forward);
         assert_eq!(
@@ -980,6 +1134,7 @@ mod tests {
             ssrc: 5,
             sequence: 100,
             timestamp: 5000,
+            cycles: 0,
         }));
         let mut scratch = Vec::new();
         let packet = rtp(7, 70, 5);
@@ -1028,6 +1183,7 @@ mod tests {
             ssrc: 5,
             sequence: 1001,
             timestamp: 160_160,
+            cycles: 0,
         }));
         assert!(matches!(
             track.sent(&rtp(50, 8000, 5)),
@@ -1051,6 +1207,7 @@ mod tests {
             ssrc: 5,
             sequence: 10,
             timestamp: 0,
+            cycles: 0,
         }));
         assert!(matches!(
             track.sent(&rtp(65_535, 0, 5)),
@@ -1072,6 +1229,7 @@ mod tests {
             ssrc: 5,
             sequence: 300,
             timestamp: 9_000,
+            cycles: 0,
         }));
         assert!(matches!(
             track.sent(&rtp(8, 80, 5)),
@@ -1144,6 +1302,7 @@ mod tests {
             ssrc: 0xA,
             sequence: 500,
             timestamp: 80_000,
+            cycles: 0,
         }));
         assert_eq!(track.sent(&rtp(7, 70, 0xB)), Admission::Forward);
         assert!(matches!(
