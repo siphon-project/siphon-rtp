@@ -36,6 +36,57 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   generates itself (prompts, mixed conference output) is not captured; a capture is refused on a
   data-only call, a conference seat and a WebSocket takeover.
 
+### Fixed
+
+- **RTCP follows the RTP a bridge renumbers.** A crypto bridge that moved a stream's sequence
+  number, timestamp or SSRC (a hold continuation, a restart of the sender's numbering, a re-key, a
+  fresh SSRC after a lost stream position) relayed its RTCP untouched, so the far peer's sender
+  reports named a timestamp and an SSRC that were not on the stream it received, its report blocks
+  described a stream the sender never sent, and a NACK named the wrong packets. The RTCP is now
+  translated with the RTP (RFC 3550 §7.1), by the same offsets and at the same epoch, between the
+  SRTCP unprotect and protect (RFC 3711 §3.4): sender SSRC and RTP timestamp, report block SSRC and
+  extended highest sequence number, SDES and BYE sources, and the SSRCs and sequence numbers of
+  RFC 4585 NACK, PLI and RFC 5104 FIR. Sender counts stay monotonic across a restart, a hold and a
+  new key. It covers the SDES bridge and the DTLS bridge in every direction, on the muxed port and
+  on a separate RTCP port.
+  A compound that cannot be translated, because it is malformed or wrongly padded (the count is a
+  multiple of 4, RFC 3550 §6.4.1), is dropped (logged at `debug`) rather than relayed untranslated. A report
+  block's cycle count returns with its sequence number, including a receiver that wrapped during a
+  hold, a restart and a resync. Sender counts follow the reports' NTP order, in each stream's record.
+  A bundled leg's mixed audio and video compound is mapped stream by stream. A compound the
+  translator cannot be sure of is withheld whole, never sent partly (no dropped
+  report block, no Sender Report turned into a Receiver Report, no cut SDES chunk): a stream whose
+  numbering is not fixed yet or whose sequence cycle cannot be told, a source whose record was given
+  up (a ring of eight tombstones, then every reference to an unknown source for the life of the flow), two flows
+  disagreeing on an SSRC (a flow that carries it unrenumbered still counts), and a Sender Report that
+  is not strictly newer by NTP while its totals carry a base or in the three reports after a
+  restart, or is of the old epoch after a restart. The flow's counts move only
+  when the compound has been sent (after SRTCP protect and a successful send), so one the leg cannot
+  seal or send moves nothing. A cycle settles from the
+  extended numbering on both sides. Everything a flow knows of a stream (what it sent of it, the
+  epoch and offsets it numbers it by, whether its cycle is known, the totals of its Sender Reports) is
+  one record in one fixed table of eight that gives a stream up whole, so no two views of a stream
+  can disagree; a stream given up while its RTCP depended on the record leaves a tombstone (a ring of
+  eight) and whatever names it is withheld until its RTP returns, when it is placed against the last
+  packet sent of it and its totals are handed back. A
+  Sender Report never gives a stream up: a source with no record and no free one is withheld, and so is
+  a compound with more than eight Sender Reports, also on a flow that renumbers nothing; each Sender
+  Report of a compound is decided as the occurrence it is, so a repeated one is never relayed by what
+  was decided of the report it repeats. A stream that returns after its tombstone was overwritten
+  cannot be placed: what needs its cycle, and its Sender Reports, are withheld for the life of the
+  flow. After a peer's
+  new association a receiver's reports are still translated by the numbering of what was sent, and
+  the source's Sender Report is withheld until its next packet fixes the new one. An epoch rebuilt
+  or resynchronised on a stream continued across a hold counts the continuation, and a wrap it
+  crossed, once. A
+  continuation that only moves the cycle, and a re-key, keep the receiver's cycle, and an unsettled
+  cycle settles after eight packets in order. A sender without a wallclock (zero NTP) keeps its
+  reports, placed by their RTP timestamp on a stream numbered by an epoch and by arrival on a flow
+  with no epoch. REMB targets and the APP sender are translated. XR, an
+  unknown packet type and feedback this code does not read are cut out whole on a flow
+  that renumbers anything, and the rest of the compound goes on translated and commits as usual; a
+  flow that renumbers nothing passes them.
+
 ## [1.8.0] — 2026-12-19
 
 ### Added

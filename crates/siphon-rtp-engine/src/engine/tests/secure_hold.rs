@@ -165,7 +165,7 @@ impl Phone {
     pub(super) async fn send_report(&mut self) {
         let mut report = vec![0x80, 200, 0x00, 0x06];
         report.extend_from_slice(&self.ssrc.to_be_bytes());
-        report.extend_from_slice(&[0u8; 20]);
+        report.extend_from_slice(&sender_info());
         let sealed = self.seal(&report);
         self.socket
             .send_to(&sealed, self.engine)
@@ -1396,7 +1396,7 @@ async fn a_non_muxed_sdes_call_keeps_its_rtcp_flowing_through_a_hold() {
         // B's report reaches A as SRTCP on A's own RTCP port, under A's counting index.
         let mut report = vec![0x80, 200, 0x00, 0x06];
         report.extend_from_slice(&0x0B0B_0B0Bu32.to_be_bytes());
-        report.extend_from_slice(&[0u8; 20]);
+        report.extend_from_slice(&sender_info());
         rtcp_b
             .send_to(&report, engine_far_rtcp)
             .await
@@ -1410,7 +1410,7 @@ async fn a_non_muxed_sdes_call_keeps_its_rtcp_flowing_through_a_hold() {
         let mut sealed = Vec::new();
         let mut report = vec![0x80, 200, 0x00, 0x06];
         report.extend_from_slice(&0x0A0A_0A0Au32.to_be_bytes());
-        report.extend_from_slice(&[0u8; 20]);
+        report.extend_from_slice(&sender_info());
         a.protect(&report, &mut sealed).expect("protect report");
         rtcp_a
             .send_to(&sealed, engine_near_rtcp)
@@ -1550,10 +1550,24 @@ async fn a_dtls_calls_plain_rtcp_port_keeps_flowing_through_a_hold() {
                 .release_userspace_hold("hold-dtls-rtcp", PromotionReason::WsSplit)
                 .await;
         }
+        // The first packet B sends after the release fixes how the flow numbers its stream, and B's
+        // report names that stream (RFC 3550 §6.4.1: an SR's RTP timestamp is the stream's), so it
+        // follows the media: a report ahead of it cannot be translated and is not relayed.
+        if phase == 2 {
+            let mut sealed = Vec::new();
+            leg_b
+                .protect(&g711_rtp(0, 900, 0x0B0B_0B0B, LOUD), &mut sealed)
+                .expect("protect");
+            peer_b.send_to(&sealed, engine_far).await.expect("send");
+            timeout(Duration::from_millis(500), rtp_a.recv_from(&mut buffer))
+                .await
+                .expect("B's media reaches A after the release")
+                .expect("recv");
+        }
         // B's report, protected as SRTCP on the multiplexed port, arrives at A's RTCP port in the clear.
         let mut report = vec![0x80, 200, 0x00, 0x06];
         report.extend_from_slice(&0x0B0B_0B0Bu32.to_be_bytes());
-        report.extend_from_slice(&[0u8; 20]);
+        report.extend_from_slice(&sender_info());
         let mut sealed = Vec::new();
         leg_b.protect(&report, &mut sealed).expect("protect report");
         peer_b.send_to(&sealed, engine_far).await.expect("send");
@@ -1566,7 +1580,7 @@ async fn a_dtls_calls_plain_rtcp_port_keeps_flowing_through_a_hold() {
         // A's report from its RTCP port reaches B as SRTCP under the association's key.
         let mut report = vec![0x80, 200, 0x00, 0x06];
         report.extend_from_slice(&0x0A0A_0A0Au32.to_be_bytes());
-        report.extend_from_slice(&[0u8; 20]);
+        report.extend_from_slice(&sender_info());
         rtcp_a
             .send_to(&report, engine_near_rtcp)
             .await
@@ -1916,7 +1930,7 @@ async fn a_dtls_reoffer_while_held_takes_the_plain_peers_new_rtcp_port() {
     // B's report now reaches A's NEW RTCP port, not the old one.
     let mut report = vec![0x80, 200, 0x00, 0x06];
     report.extend_from_slice(&0x0B0B_0B0Bu32.to_be_bytes());
-    report.extend_from_slice(&[0u8; 20]);
+    report.extend_from_slice(&sender_info());
     let mut sealed = Vec::new();
     leg_b.protect(&report, &mut sealed).expect("protect report");
     peer_b.send_to(&sealed, engine_far).await.expect("send");
@@ -1936,7 +1950,7 @@ async fn a_dtls_reoffer_while_held_takes_the_plain_peers_new_rtcp_port() {
     // A's report from the new port reaches B under the association's key.
     let mut report = vec![0x80, 200, 0x00, 0x06];
     report.extend_from_slice(&0x0A0A_0A0Au32.to_be_bytes());
-    report.extend_from_slice(&[0u8; 20]);
+    report.extend_from_slice(&sender_info());
     moved_rtcp
         .send_to(&report, engine_near_rtcp)
         .await

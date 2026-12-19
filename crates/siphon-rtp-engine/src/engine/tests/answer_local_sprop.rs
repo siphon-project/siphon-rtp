@@ -603,6 +603,7 @@ async fn a_failed_parameter_set_send_holds_the_idr_back_and_the_next_idr_is_serv
             latch: false,
             out_endpoint: egress,
             out_dst: sink_addr,
+            rtcp_of: None,
         }],
     });
     let mut sets = siphon_rtp_media::h264::ParameterSets::new();

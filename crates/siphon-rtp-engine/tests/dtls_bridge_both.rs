@@ -1383,3 +1383,86 @@ async fn a_party_re_keying_from_an_unsignalled_port_is_not_answered() {
         KeyWait::TimedOut
     );
 }
+
+/// RTCP across two associations follows the RTP renumbering the re-key of one of them caused
+/// (RFC 3550 §7.1): the kept party gets sender reports on the clock of the RTP it receives, and the
+/// re-keyed party gets report blocks and feedback in the numbering it sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rtcp_follows_the_renumbering_a_rekey_of_one_association_caused() {
+    use siphon_rtp_media::rtcp::{
+        parse_compound, write_nack, write_receiver_report, write_sender_report, ReceptionReport,
+        RtcpPacket,
+    };
+    const SSRC: u32 = 0x0C0C_0C0C;
+    const BOB_SSRC: u32 = 0x0B0B_0B0B;
+    let mut call = Call::new(DtlsRole::Server, DtlsRole::Server).await;
+    let (mut alice_leg, mut bob_leg) = call
+        .both_handshakes(DtlsRole::Client, DtlsRole::Client)
+        .await;
+    for sequence in 1..=100u16 {
+        call.alice.send(&mut alice_leg, &rtp(sequence, SSRC)).await;
+        assert!(call.bob.receive(&mut bob_leg).await.is_some());
+    }
+    call.alice.tls_ids = SessionTlsIds {
+        peer: Some("0123456789abcdefghij".into()),
+        local: None,
+    };
+    call.bridge.register_both(
+        call.alice.plan(&call.bob, &call.engine, DtlsRole::Server),
+        call.bob.plan(&call.alice, &call.engine, DtlsRole::Server),
+    );
+    let mut alice_leg = call.alice.handshake(&call.engine, DtlsRole::Client).await;
+    assert_eq!(
+        call.bridge
+            .wait_for_key(call.alice.endpoint.id, Duration::from_secs(2))
+            .await,
+        KeyWait::Keyed
+    );
+    // Alice restarts at 1 (timestamp 960); the kept association carries on at 101.
+    call.alice.send(&mut alice_leg, &rtp(1, SSRC)).await;
+    let heard = call.bob.receive(&mut bob_leg).await.expect("heard");
+    assert_eq!(u16::from_be_bytes([heard[2], heard[3]]), 101);
+    let out_timestamp = u32::from_be_bytes([heard[4], heard[5], heard[6], heard[7]]);
+    let timestamp_offset = out_timestamp.wrapping_sub(960);
+
+    // Alice's sender report for her packet 5 (timestamp 4800): Bob's clock for the same instant.
+    let mut buffer = [0u8; 64];
+    let length = write_sender_report(SSRC, 0xE000_0000_8000_0000, 4_800, 5, 400, &[], &mut buffer)
+        .expect("fits");
+    call.alice.send(&mut alice_leg, &buffer[..length]).await;
+    let relayed = call.bob.receive(&mut bob_leg).await.expect("sr");
+    let Ok(packets) = parse_compound(&relayed) else {
+        panic!("a valid compound");
+    };
+    let Some(RtcpPacket::SenderReport(report)) = packets.first() else {
+        panic!("a sender report");
+    };
+    assert_eq!(report.ssrc, SSRC);
+    assert_eq!(
+        report.rtp_timestamp,
+        4_800u32.wrapping_add(timestamp_offset)
+    );
+
+    // Bob reports having received up to 105 and asks for 103 again: Alice sent them as 5 and 3.
+    let block = ReceptionReport {
+        ssrc: SSRC,
+        extended_highest_seq: 105,
+        ..ReceptionReport::default()
+    };
+    let length = write_receiver_report(BOB_SSRC, &[block], &mut buffer).expect("fits");
+    call.bob.send(&mut bob_leg, &buffer[..length]).await;
+    let relayed = call.alice.receive(&mut alice_leg).await.expect("rr");
+    let Ok(packets) = parse_compound(&relayed) else {
+        panic!("a valid compound");
+    };
+    let Some(RtcpPacket::ReceiverReport(report)) = packets.first() else {
+        panic!("a receiver report");
+    };
+    assert_eq!(report.reports[0].ssrc, SSRC);
+    assert_eq!(report.reports[0].highest_sequence, 5);
+    let length = write_nack(BOB_SSRC, SSRC, 103, 0, &mut buffer).expect("fits");
+    call.bob.send(&mut bob_leg, &buffer[..length]).await;
+    let relayed = call.alice.receive(&mut alice_leg).await.expect("nack");
+    assert_eq!(u16::from_be_bytes([relayed[12], relayed[13]]), 3);
+    assert_eq!(relayed[8..12], SSRC.to_be_bytes());
+}

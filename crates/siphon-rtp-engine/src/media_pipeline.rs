@@ -755,6 +755,8 @@ pub struct Direction {
     /// re-pointed to the observed source only when it is SSRC-consistent — a forged/auth-failing or
     /// wrong-SSRC packet never moves the reply direction (docs/security-and-nat.md §4 layer 3).
     source_latch: SymmetricLatch,
+    /// What a held call keeps of this ingress's Sender Reports ([`Direction::place_report`]).
+    reports: secure_hold::HeldReports,
     /// Which refusals of this direction's ingress have already been logged at `warn`.
     refusals: RefusalLog,
     /// The telemetry tap for this direction's received RTCP ([`Datapath::rtcp_tap`]), set when the
@@ -862,6 +864,9 @@ pub struct Direction {
     /// STFT state for the rest of the call. Preallocated ⇒ its per-frame `process` allocates nothing.
     beep_detector: Option<RecordToneDetector>,
     egress_sequence: u16,
+    /// How many times `egress_sequence` has wrapped (RFC 3550 §6.4.1), so a stream handed to a bridge
+    /// and back keeps the receiver's cycle count.
+    egress_cycles: u16,
     egress_timestamp: u32,
     egress_ssrc: u32,
     egress_payload_type: u8,
@@ -1342,6 +1347,8 @@ pub struct RtcpRelay {
     /// Whether the relay exists only because a capture holds the call, so it goes when the capture
     /// does and the kernel relays that RTCP again.
     capture_owned: bool,
+    /// Whose RTCP this relays, the caller's (A) or the callee's: the party whose stream its Sender Reports describe.
+    from_caller: Option<bool>,
 }
 
 /// Which side of a relay an as-yet-undelivered DTLS key will be installed on.
@@ -1374,7 +1381,16 @@ impl RtcpRelay {
             rtcp_tap: None,
             capture: None,
             capture_owned: false,
+            from_caller: None,
         }
+    }
+
+    /// Name the party whose RTCP this relays: on a held call its Sender Reports are held to the
+    /// totals of the direction that carries the same party's RTP (RFC 3550 §6.4.1).
+    #[must_use]
+    pub fn from_party(mut self, caller: bool) -> Self {
+        self.from_caller = Some(caller);
+        self
     }
 
     /// SRTCP-decrypt ingress datagrams against `leg` (the ingress faces the secure peer).
@@ -1419,6 +1435,7 @@ impl RtcpRelay {
         packet: &RxPacket,
         call_id: &str,
         out: &mut Vec<Outbound>,
+        reports: Option<secure_hold::HeldRelay<'_>>,
     ) -> Ingress {
         if !self.accepted_source.accepts(packet.source.ip()) {
             self.refusals.log(
@@ -1433,7 +1450,7 @@ impl RtcpRelay {
             );
             return Ingress::Refused;
         }
-        self.relay_to(destination, &packet.data, packet.source, call_id, out)
+        self.relay_to(destination, packet, call_id, out, reports)
     }
 
     /// The endpoint this relay receives RTCP on.
@@ -1463,14 +1480,18 @@ impl RtcpRelay {
     /// peer's signalled RTCP address, or its latched source for a plain relay that follows its peer
     /// (RFC 4961 symmetric RTP). Drops on any (de)crypt failure — never forward garbage RTCP — and
     /// says so: the source already passed the gate, so a drop here is [`Ingress::DroppedFromPeer`].
+    ///
+    /// `reports` is the direction that carries the same party's RTP on a held call: the Sender
+    /// Reports relayed here are of the stream it sends, and are held to its totals.
     fn relay_to(
         &self,
         destination: SocketAddr,
-        data: &[u8],
-        source: SocketAddr,
+        packet: &RxPacket,
         call_id: &str,
         out: &mut Vec<Outbound>,
+        mut reports: Option<secure_hold::HeldRelay<'_>>,
     ) -> Ingress {
+        let (data, source) = (&packet.data[..], packet.source);
         // Awaiting the DTLS handshake: drop rather than relay SRTCP verbatim (to a peer that cannot
         // read it) or RTCP in the clear (to one that must not receive it unencrypted).
         if self.secure_pending.is_some() {
@@ -1511,6 +1532,14 @@ impl RtcpRelay {
         if let Some(capture) = &self.capture {
             capture.offer_now(source, plaintext, None);
         }
+        let plaintext = match reports.as_mut() {
+            // Withheld (RFC 3550 §7.2): the source was the signalled one, so nothing is refused.
+            Some(held) => match held.place(plaintext) {
+                Some(renamed) => renamed,
+                None => return Ingress::Accepted,
+            },
+            None => plaintext,
+        };
         let encrypted;
         let payload: &[u8] = if let Some(leg) = &self.secure_egress {
             let mut buffer = Vec::new();
@@ -1676,6 +1705,7 @@ impl Direction {
             ingress_endpoint: config.ingress_endpoint,
             accepted_source: config.accepted_source,
             source_latch: SymmetricLatch::default(),
+            reports: Default::default(),
             refusals: RefusalLog::default(),
             rtcp_tap: None,
             egress_endpoint: config.egress_endpoint,
@@ -1710,6 +1740,7 @@ impl Direction {
             echo_reference,
             beep_detector,
             egress_sequence: 0,
+            egress_cycles: 0,
             egress_timestamp: 0,
             egress_ssrc: config.egress_ssrc,
             egress_payload_type: config.egress_payload_type,
@@ -1770,6 +1801,7 @@ impl Direction {
             ingress_endpoint: config.ingress_endpoint,
             accepted_source: config.accepted_source,
             source_latch: SymmetricLatch::default(),
+            reports: Default::default(),
             refusals: RefusalLog::default(),
             rtcp_tap: None,
             egress_endpoint: config.egress_endpoint,
@@ -1804,6 +1836,7 @@ impl Direction {
             echo_reference: None,
             beep_detector: None,
             egress_sequence: 0,
+            egress_cycles: 0,
             egress_timestamp: 0,
             egress_ssrc: 0,
             egress_payload_type: 0,
@@ -1936,7 +1969,7 @@ impl Direction {
                 let mut buffer = [0u8; MAX_RTP];
                 if let Ok(total) = write_packet(&header, &bytes, &mut buffer) {
                     self.push_egress(&buffer[..total], out);
-                    self.egress_sequence = self.egress_sequence.wrapping_add(1);
+                    self.advance_egress_sequence();
                 }
                 None
             }
@@ -2029,7 +2062,7 @@ impl Direction {
         let mut buffer = [0u8; MAX_RTP];
         if let Ok(total) = write_packet(&header, &payload[..payload_len], &mut buffer) {
             self.push_egress(&buffer[..total], out);
-            self.egress_sequence = self.egress_sequence.wrapping_add(1);
+            self.advance_egress_sequence();
             self.egress_timestamp = self
                 .egress_timestamp
                 .wrapping_add(self.egress_timestamp_increment);
@@ -2156,7 +2189,7 @@ impl Direction {
         let mut buffer = [0u8; MAX_RTP];
         if let Ok(total) = write_packet(&header, &[COMFORT_NOISE_LEVEL_DBOV], &mut buffer) {
             self.push_egress(&buffer[..total], out);
-            self.egress_sequence = self.egress_sequence.wrapping_add(1);
+            self.advance_egress_sequence();
             self.egress_timestamp = self
                 .egress_timestamp
                 .wrapping_add(self.egress_timestamp_increment);
@@ -2436,19 +2469,22 @@ impl Direction {
             // that also carries the (rare, ~5 s) RTCP of every call.
             self.rtcp_scratch.clear();
             self.rtcp_scratch.extend_from_slice(data);
-            let rewritten = siphon_rtp_media::rtcp::rewrite_report_sender_ssrc(
+            // Malformed, truncated, or carrying no report to rewrite (SDES/BYE/APP): the rewrite left
+            // it exactly as it arrived rather than risk a half-edited datagram on the wire.
+            siphon_rtp_media::rtcp::rewrite_report_sender_ssrc(
                 &mut self.rtcp_scratch,
                 self.egress_ssrc,
             );
-            if rewritten > 0 {
-                let scratch = std::mem::take(&mut self.rtcp_scratch);
+            let mut scratch = std::mem::take(&mut self.rtcp_scratch);
+            if let Some(commit) = self.place_report(&mut scratch) {
+                let index = out.len();
                 self.push_egress(&scratch, out);
-                self.rtcp_scratch = scratch;
-            } else {
-                // Malformed, truncated, or carrying no report to rewrite (SDES/BYE/APP): relay it
-                // exactly as it arrived rather than risk a half-edited datagram on the wire.
-                self.push_egress(data, out);
+                // RFC 3550 §6.4.1: the totals are of what was sent, so they wait for the send.
+                if out.len() > index {
+                    self.queue_report(index, commit);
+                }
             }
+            self.rtcp_scratch = scratch;
             return Ok(admitted);
         }
 
@@ -2794,7 +2830,7 @@ impl Direction {
         let mut buffer = [0u8; MAX_RTP];
         if let Ok(total) = write_packet(&header, &payload[..payload_len], &mut buffer) {
             self.push_egress(&buffer[..total], out);
-            self.egress_sequence = self.egress_sequence.wrapping_add(1);
+            self.advance_egress_sequence();
             self.egress_timestamp = self
                 .egress_timestamp
                 .wrapping_add(self.egress_timestamp_increment);
@@ -2954,7 +2990,7 @@ impl Direction {
         let mut buffer = [0u8; MAX_RTP];
         if let Ok(total) = write_packet(&header, parsed.payload, &mut buffer) {
             self.push_egress(&buffer[..total], out);
-            self.egress_sequence = self.egress_sequence.wrapping_add(1);
+            self.advance_egress_sequence();
         }
     }
 }
@@ -3582,11 +3618,11 @@ impl MediaCall {
         } else if let Some(relay) = self
             .rtcp
             .iter()
-            .find(|relay| relay.ingress_endpoint == packet.endpoint)
+            .position(|relay| relay.ingress_endpoint == packet.endpoint)
         {
             // Companion (non-muxed) RTCP on a secure-transcode leg: gate the source (RTPBleed) then
             // SRTCP-(de)crypt and relay it untranscoded toward the peer's RTCP port.
-            relay.relay_gated(relay.egress_dst, packet, &self.call_id, out)
+            self.relay_companion(relay, packet, out)
         } else {
             // Not one of this call's endpoints: the dispatcher routed it here by mistake, and it goes
             // nowhere.
@@ -8547,6 +8583,342 @@ mod tests {
         let len = write_packet(&header, &payload, &mut buffer).expect("write");
         buffer.truncate(len);
         buffer
+    }
+
+    const HELD_PARTY: u32 = 0x1111_1111;
+
+    fn held_report(ntp: u64, packets: u32, octets: u32) -> Vec<u8> {
+        let mut out = [0u8; 28];
+        let length = siphon_rtp_media::rtcp::write_sender_report(
+            HELD_PARTY,
+            ntp,
+            0,
+            packets,
+            octets,
+            &[],
+            &mut out,
+        )
+        .expect("fits");
+        out[..length].to_vec()
+    }
+
+    fn held_rtp(ssrc: u32, sequence: u16, timestamp: u32) -> Vec<u8> {
+        let mut packet = vec![0x80, 0];
+        packet.extend_from_slice(&sequence.to_be_bytes());
+        packet.extend_from_slice(&timestamp.to_be_bytes());
+        packet.extend_from_slice(&ssrc.to_be_bytes());
+        packet.extend_from_slice(&[0xFF; 160]);
+        packet
+    }
+
+    fn word(data: &[u8], at: usize) -> u32 {
+        u32::from_be_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]])
+    }
+
+    /// Relay `sent` through a bridge flow after `packet` of its stream, as the bridge does: the
+    /// packet count it went out with, committed once sent, or `None` when it was withheld.
+    fn through_bridge(
+        track: &crate::egress_track::EgressTrack,
+        packet: Option<Vec<u8>>,
+        sent: &[u8],
+    ) -> Option<u32> {
+        if let Some(packet) = packet {
+            let _ = track.admit(&packet);
+            track.commit();
+        }
+        let mut scratch = Vec::new();
+        let (relayed, commit) =
+            crate::egress_track::translate_report(Some(track), None, sent, &mut scratch)?;
+        let packets = word(relayed, 20);
+        track.commit_report(commit);
+        Some(packets)
+    }
+
+    /// A bridge flow whose party reported 1000, restarted its numbering and its counts, and whose 6
+    /// went out as 1006 (RFC 3550 §6.4.1).
+    fn bridge_that_relayed_1006() -> crate::egress_track::EgressTrack {
+        let bridge = crate::egress_track::EgressTrack::guarded();
+        assert_eq!(
+            through_bridge(
+                &bridge,
+                Some(held_rtp(HELD_PARTY, 5_000, 800_000)),
+                &held_report(1 << 40, 1_000, 160_000)
+            ),
+            Some(1_000)
+        );
+        assert_eq!(
+            through_bridge(
+                &bridge,
+                Some(held_rtp(HELD_PARTY, 100, 5_000)),
+                &held_report(2 << 40, 6, 960)
+            ),
+            Some(1_006)
+        );
+        bridge
+    }
+
+    /// The datapath took everything `call` queued in `out`.
+    fn all_sent(call: &mut MediaCall, out: &[Outbound]) {
+        for index in 0..out.len() {
+            call.datagram_outcome(index, true);
+        }
+    }
+
+    /// What the hold of `bridge` hands the actor for A's stream toward B.
+    fn held_toward_b(bridge: &crate::egress_track::EgressTrack) -> HeldResume {
+        let sender_totals = bridge.sender_totals();
+        HeldResume {
+            toward_a: HeldEgress::default(),
+            toward_b: HeldEgress {
+                last: bridge.seal(),
+                ..HeldEgress::default()
+            },
+            taps_a: HeldTaps {
+                sender_totals,
+                ..HeldTaps::default()
+            },
+            taps_b: HeldTaps::default(),
+            ungate: true,
+        }
+    }
+
+    /// RFC 3550 §6.4.1: the counts of a Sender Report are totals for as long as the SSRC is sent,
+    /// and the actor that holds a bridged call relays the party's reports under the SSRC the bridge
+    /// was sending. The bridge had carried the party's counts on from a restart (its 6 went out as
+    /// 1006): what the actor relays is held to the same totals, and what it hands back has moved
+    /// with what it relayed.
+    #[test]
+    fn a_held_partys_sender_reports_carry_on_from_the_totals_the_bridge_relayed() {
+        use crate::egress_track::EgressTrack;
+        let bridge = bridge_that_relayed_1006();
+        let mut call = ulaw_alaw_call().gated_for_hold();
+        call.resume_held(held_toward_b(&bridge));
+        let mut out = Vec::new();
+        let mut events = Vec::new();
+        call.process(
+            &rx(1, A_ADDR, held_report(3 << 40, 7, 1_120)),
+            &mut out,
+            &mut events,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(word(&out[0].data, 4), HELD_PARTY, "the continued SSRC");
+        assert_eq!(
+            (word(&out[0].data, 20), word(&out[0].data, 24)),
+            (1_007, 161_120),
+            "B has read 1006 of this SSRC"
+        );
+        all_sent(&mut call, &out);
+        // A report that would take B's totals back is not relayed (RFC 3550 §7.2).
+        out.clear();
+        call.process(
+            &rx(1, A_ADDR, held_report(4 << 40, 6, 960)),
+            &mut out,
+            &mut events,
+        );
+        assert!(out.is_empty(), "1006 is below the 1007 B has read");
+        // Released: the flow that takes the stream back carries on from what the actor relayed.
+        let [a_side, _] = call.held_back();
+        let released = EgressTrack::continuing(Some(a_side.next));
+        released.guard();
+        released.adopt_sender_totals(&a_side.taps.sender_totals);
+        assert_eq!(
+            through_bridge(
+                &released,
+                Some(held_rtp(HELD_PARTY, 101, 5_160)),
+                &held_report(5 << 40, 8, 1_280)
+            ),
+            Some(1_008)
+        );
+    }
+
+    /// The totals are of what the receiver was sent (RFC 3550 §6.4.1): a compound the datapath
+    /// refused has moved nothing, and the same report is relayed when it can be sent.
+    #[tokio::test]
+    async fn a_held_partys_report_the_datapath_refused_moves_no_totals() {
+        use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
+        let bridge = bridge_that_relayed_1006();
+        let mut call = ulaw_alaw_call().gated_for_hold();
+        call.resume_held(held_toward_b(&bridge));
+        let mut out = Vec::new();
+        let mut events = Vec::new();
+        let report = held_report(3 << 40, 7, 1_120);
+        call.process(&rx(1, A_ADDR, report.clone()), &mut out, &mut events);
+        assert_eq!(out.len(), 1);
+        // The datapath has no such endpoint: the send fails.
+        let datapath = UdpLoopbackDatapath::new();
+        let mut refused = 0;
+        super::actor::send_counted(&datapath, &mut out, None, |index, sent| {
+            refused += usize::from(!sent);
+            call.datagram_outcome(index, sent);
+        })
+        .await;
+        assert_eq!(refused, 1);
+        // Had the first try been recorded, this would be a repeat and withheld.
+        call.process(&rx(1, A_ADDR, report), &mut out, &mut events);
+        assert_eq!(out.len(), 1, "the report is relayed once it can be sent");
+        assert_eq!(word(&out[0].data, 20), 1_007);
+    }
+
+    /// A held direction that was handed no track for its party's reports cannot say what the
+    /// receiver has read under the SSRC it sends them by: no Sender Report is sent under it (RFC
+    /// 3550 §6.4.1, §7.2). A compound without one is not affected.
+    #[test]
+    fn a_held_direction_without_a_report_track_withholds_sender_reports_only() {
+        let mut call = ulaw_alaw_call().gated_for_hold();
+        // The gate is lifted with nothing resumed.
+        call.a_to_b.secure_pending = false;
+        call.b_to_a.secure_pending = false;
+        let mut out = Vec::new();
+        let mut events = Vec::new();
+        call.process(
+            &rx(1, A_ADDR, held_report(3 << 40, 7, 1_120)),
+            &mut out,
+            &mut events,
+        );
+        assert!(out.is_empty(), "a sender report under a rewritten SSRC");
+        let mut receiver_report = [0u8; 8];
+        let length =
+            siphon_rtp_media::rtcp::write_receiver_report(HELD_PARTY, &[], &mut receiver_report)
+                .expect("fits");
+        call.process(
+            &rx(1, A_ADDR, receiver_report[..length].to_vec()),
+            &mut out,
+            &mut events,
+        );
+        assert_eq!(out.len(), 1, "a receiver report goes on");
+    }
+
+    /// The companion relay of a held call is open before the directions are (it has no gate of
+    /// its own on a plain leg): until the hold hands the party's track over, a Sender Report on it
+    /// is withheld as on the muxed port (RFC 3550 §6.4.1, §7.2), and a Receiver Report goes on.
+    #[test]
+    fn a_held_partys_sender_report_on_its_rtcp_port_is_withheld_until_its_track_is_handed_over() {
+        let (a_rtcp, b_rtcp) = ("127.0.0.2:5001", "127.0.0.3:6001");
+        let relay = RtcpRelay::new(
+            endpoint(3),
+            SourceFilter::Exact(addr(a_rtcp).ip()),
+            endpoint(4),
+            addr(b_rtcp),
+        )
+        .from_party(true);
+        let mut call = ulaw_alaw_call()
+            .with_rtcp_relays(vec![relay])
+            .gated_for_hold();
+        let mut out = Vec::new();
+        let mut events = Vec::new();
+        call.process(
+            &rx(3, a_rtcp, held_report(3 << 40, 7, 1_120)),
+            &mut out,
+            &mut events,
+        );
+        assert!(out.is_empty(), "a sender report before the track");
+        assert_eq!(call.a_to_b.rtcp_withheld(), 1, "and it is counted");
+        let mut receiver_report = [0u8; 8];
+        let length =
+            siphon_rtp_media::rtcp::write_receiver_report(HELD_PARTY, &[], &mut receiver_report)
+                .expect("fits");
+        let sent = receiver_report[..length].to_vec();
+        call.process(&rx(3, a_rtcp, sent.clone()), &mut out, &mut events);
+        assert_eq!(out.len(), 1, "a receiver report goes on");
+        assert_eq!(&out[0].data[..], &sent[..], "as it was received");
+    }
+
+    /// A party that keeps RTCP on a port of its own (RFC 5761 §5.1.1) has its reports relayed by
+    /// the companion relay, not by the direction that carries its RTP: the same totals hold there.
+    #[test]
+    fn a_held_partys_sender_reports_on_a_separate_rtcp_port_carry_on_from_the_same_totals() {
+        let bridge = bridge_that_relayed_1006();
+        let (a_rtcp, b_rtcp) = ("127.0.0.2:5001", "127.0.0.3:6001");
+        let relay = RtcpRelay::new(
+            endpoint(3),
+            SourceFilter::Exact(addr(a_rtcp).ip()),
+            endpoint(4),
+            addr(b_rtcp),
+        )
+        .from_party(true);
+        let mut call = ulaw_alaw_call()
+            .with_rtcp_relays(vec![relay])
+            .gated_for_hold();
+        call.resume_held(held_toward_b(&bridge));
+        let mut out = Vec::new();
+        let mut events = Vec::new();
+        call.process(
+            &rx(3, a_rtcp, held_report(3 << 40, 7, 1_120)),
+            &mut out,
+            &mut events,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].endpoint, endpoint(4));
+        assert_eq!(
+            (word(&out[0].data, 20), word(&out[0].data, 24)),
+            (1_007, 161_120),
+            "B has read 1006 of this SSRC"
+        );
+        all_sent(&mut call, &out);
+        // And the direction's own path counts on from what the relay sent, not from 1006 again.
+        out.clear();
+        call.process(
+            &rx(1, A_ADDR, held_report(4 << 40, 8, 1_280)),
+            &mut out,
+            &mut events,
+        );
+        assert_eq!(word(&out[0].data, 20), 1_008);
+    }
+
+    /// A flow that lost count of what it gave up cannot place the reports of a stream that came
+    /// back to it (RFC 3550 §7.2), and withholds them. The actor that holds the call knows no more.
+    #[test]
+    fn a_held_stream_whose_totals_the_bridge_had_lost_stays_unplaceable_in_the_actor() {
+        let bridge = crate::egress_track::EgressTrack::guarded();
+        // Seventeen streams, each restarted: eight are followed, eight remembered, the first is gone.
+        for ssrc in 1u32..=17 {
+            let _ = bridge.admit(&held_rtp(ssrc, 5_000, 800_000));
+            bridge.commit();
+            let _ = bridge.admit(&held_rtp(ssrc, 100, 5_000));
+            bridge.commit();
+        }
+        // It comes back and is the stream the hold continues.
+        let report = |ntp: u64, packets: u32| {
+            let mut sent = held_report(ntp, packets, 800);
+            sent[4..8].copy_from_slice(&1u32.to_be_bytes());
+            sent
+        };
+        assert_eq!(
+            through_bridge(&bridge, Some(held_rtp(1, 200, 9_000)), &report(1 << 40, 5)),
+            None,
+            "the bridge withholds it"
+        );
+        let mut call = ulaw_alaw_call().gated_for_hold();
+        call.resume_held(held_toward_b(&bridge));
+        let mut out = Vec::new();
+        let mut events = Vec::new();
+        call.process(&rx(1, A_ADDR, report(2 << 40, 6)), &mut out, &mut events);
+        assert!(
+            out.is_empty(),
+            "relayed {:?}",
+            out.first().map(|sent| word(&sent.data, 20))
+        );
+    }
+
+    /// The totals move when the report has left (RFC 3550 §6.4.1 counts what was sent): one the
+    /// direction could not send has moved nothing, and the same report is relayed when it can.
+    #[test]
+    fn a_held_partys_report_that_was_not_sent_moves_no_totals() {
+        let bridge = bridge_that_relayed_1006();
+        let mut call = ulaw_alaw_call().gated_for_hold();
+        call.resume_held(held_toward_b(&bridge));
+        let mut out = Vec::new();
+        let mut events = Vec::new();
+        // The leg toward B is waiting for its ICE check: nothing is sent.
+        call.a_to_b.awaiting_ice = true;
+        let report = held_report(3 << 40, 7, 1_120);
+        call.process(&rx(1, A_ADDR, report.clone()), &mut out, &mut events);
+        assert!(out.is_empty());
+        call.a_to_b.awaiting_ice = false;
+        // Had the first try been recorded, this would be a repeat and withheld.
+        call.process(&rx(1, A_ADDR, report), &mut out, &mut events);
+        assert_eq!(out.len(), 1, "the report is relayed once it can be sent");
+        assert_eq!(word(&out[0].data, 20), 1_007);
     }
 
     #[test]

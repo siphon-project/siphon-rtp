@@ -118,6 +118,7 @@ async fn allocations_over(shape: Shape) -> usize {
             latch: false,
             out_endpoint: egress,
             out_dst,
+            rtcp_of: None,
         }],
     });
     if matches!(shape, Shape::SettledInjector) {
