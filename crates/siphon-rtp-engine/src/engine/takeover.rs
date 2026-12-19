@@ -56,6 +56,11 @@ pub(super) struct WsBridgeSetup<'a> {
     /// Set only when this bridge is **taking over a live relay** — the flows to switch off, and the
     /// ones a later detach switches back on. `None` at negotiation time, where there is no relay yet.
     pub(super) takeover: Option<WsRelayTakeover>,
+    /// The controller's opaque per-attach JSON object, already validated, sent as `metadata` in the
+    /// bot's `start` frame. Only a runtime `attach_ws_bridge` sets it; negotiation-time setups send
+    /// none. Deliberately **not** kept on [`WsBridge`]: a re-point takes the new attach's value, and
+    /// a bridge does not reconnect, so nothing ever needs the old one again.
+    pub(super) metadata: Option<serde_json::Value>,
     /// A connection the caller has **already** dialled, used instead of dialling `ws_uri` here.
     ///
     /// Only a re-point supplies one, and it has to: a re-point must stop the outgoing bridge before
@@ -306,6 +311,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             processing,
             egress: existing_egress,
             takeover,
+            metadata,
             socket: dialled,
         } = setup;
         use siphon_rtp_media::bridge::wire_rate::{validate_wire_sample_rate, wire_resampler};
@@ -424,6 +430,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // bot is speaking, which reads to the caller as dead air, lets the NAT pinhole toward them
         // expire, and leaves the egress clock stopped between turns.
         .with_comfort_idle(true)
+        // The controller's per-attach value for the `start` frame, if it sent one.
+        .with_metadata(metadata)
         // RFC 4733 telephone-events are demultiplexed before the audio path, whose decoder would turn
         // a digit into bogus PCM; each press goes to the server as a `dtmf` message. The number the
         // caller sends events on is the offer's, for an `offer_local` call, else the negotiated one.
@@ -753,6 +761,30 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
     }
 
+    /// Run an [`Command::AttachWsBridge`] frame: unpack its fields and hand them to
+    /// [`Self::attach_ws_bridge`]. Any other command is a dispatch bug and is refused by name.
+    pub(super) async fn attach_ws_bridge_command(
+        &self,
+        client: ClientId,
+        command: siphon_rtp_proto::Command,
+    ) -> CmdResult {
+        let siphon_rtp_proto::Command::AttachWsBridge {
+            call_id,
+            ws_uri,
+            profile,
+            metadata,
+            ..
+        } = command
+        else {
+            return error_result(
+                "attach_ws_bridge",
+                &"not an attach_ws_bridge command".to_string(),
+            );
+        };
+        self.attach_ws_bridge(client, &call_id, &ws_uri, profile.as_ref(), metadata)
+            .await
+    }
+
     /// Attach — or re-point — a call's WebSocket **takeover** bridge ([`Command::AttachWsBridge`]).
     ///
     /// The runtime half of what `ProfileFlags::ws_uri` could previously only do at negotiation.
@@ -770,6 +802,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         call_id: &str,
         ws_uri: &str,
         profile: Option<&ProfileFlags>,
+        metadata: Option<serde_json::Value>,
     ) -> CmdResult {
         if self.owned_call(client, call_id, |_| ()).is_none() {
             return unknown_call(call_id);
@@ -778,7 +811,23 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Ok(requested) => requested,
             Err(reason) => return error_result("attach_ws_bridge", &reason),
         };
-        match self.start_ws_bridge(call_id, ws_uri, requested).await {
+        if let Some(value) = metadata.as_ref() {
+            let bytes = match siphon_rtp_proto::validate_ws_metadata(value) {
+                Ok(bytes) => bytes,
+                Err(error) => return error_result("attach_ws_bridge", &error.to_string()),
+            };
+            tracing::debug!(
+                target: "siphon_rtp::media",
+                call_id,
+                bytes,
+                keys = value.as_object().map_or(0, serde_json::Map::len),
+                "ws bridge attach carries start metadata"
+            );
+        }
+        match self
+            .start_ws_bridge(call_id, ws_uri, requested, metadata)
+            .await
+        {
             Ok(()) => ok_empty(),
             Err(reason) => error_result("attach_ws_bridge", &reason),
         }
@@ -823,6 +872,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         call_id: &str,
         ws_uri: &str,
         requested: Option<WsBridgeProcessing>,
+        metadata: Option<serde_json::Value>,
     ) -> Result<(), String> {
         // --- re-point ------------------------------------------------------------------------
         if let Some(state) = self.ws.route_state(call_id) {
@@ -892,6 +942,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     // Carried forward: a re-point moves the far side, it does not change what the
                     // bridge displaced, so a detach after one still restores the original relay.
                     takeover,
+                    // This attach's own value, never the one the replaced bridge sent.
+                    metadata,
                     socket: Some(socket),
                 })
                 .await;
@@ -917,7 +969,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             && self.media.is_media_call(call_id);
         if anchored {
             return self
-                .attach_to_anchor(call_id, ws_uri, requested.unwrap_or_default())
+                .attach_to_anchor(call_id, ws_uri, requested.unwrap_or_default(), metadata)
                 .await;
         }
 
@@ -1063,6 +1115,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 takeover: Some(takeover.clone()),
                 // Nothing has been displaced yet — `setup_ws_bridge` dials before it installs a flow, so
                 // a dial failure here leaves the relay exactly as it was.
+                metadata,
                 socket: None,
             })
             .await;
@@ -1522,6 +1575,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         processing: WsBridgeProcessing::from_profile(profile),
                         egress: None,
                         takeover: None,
+                        // Only the runtime `attach_ws_bridge` carries per-attach metadata.
+                        metadata: None,
                         socket: None,
                     })
                     .await

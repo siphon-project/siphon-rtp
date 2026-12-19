@@ -1211,10 +1211,13 @@ pub struct Engine<D: Datapath> {
     /// checklist may probe.
     ice_relays: Arc<DashMap<EndpointId, TurnAllocation>>,
     /// Live WebSocket **tees**, keyed by call-id — the send-only audio streams riding a relaying call
-    /// (`attach_ws_tee` / `ProfileFlags::ws_tee`). One per call; attaching again replaces the previous
-    /// one. Held here (not in the media actor) because the transport task, the WS socket and the
-    /// dropped/forwarded counters outlive individual control ops and must be torn down on `delete`.
-    ws_tees: DashMap<String, WsTee>,
+    /// (`attach_ws_tee` / `ProfileFlags::ws_tee`). A call carries up to `MAX_WS_TEES_PER_CALL`, one
+    /// per slot: the slot is the caller's `stream_id`, or `None` for the default tee. Attaching a
+    /// slot that exists replaces only that tee. An entry is never left empty, so `contains_key` is
+    /// "this call carries a tee". Held here (not in the media actor) because the transport task, the
+    /// WS socket and the dropped/forwarded counters outlive individual control ops and must be torn
+    /// down on `delete`.
+    ws_tees: DashMap<String, Vec<WsTee>>,
     /// Live split bridges, keyed by call-id: both legs of the call on one duplex stereo WebSocket
     /// (`attach_ws_split`). One per call; held here for the same reason `ws_tees` is.
     ws_splits: DashMap<String, WsSplit>,
@@ -1232,6 +1235,10 @@ pub struct Engine<D: Datapath> {
     /// Numbers each tee attach, so a replacement tee's taps never share a label with the tee it
     /// replaces (see `WsTee::tap_tag`).
     next_tee_attach: std::sync::atomic::AtomicU64,
+    /// One gate per call that is attaching a tee: the attach checks the bound and the slot, dials,
+    /// and only then registers, so two attaches on one call must not interleave (see
+    /// `tee::TeeAttachGate`). An entry lives only while an attach holds or awaits it.
+    tee_attach_gates: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Live WebSocket **takeover** bridges, keyed by call-id — the control-plane half of what the
     /// [`crate::ws_bridge::WsRegistry`] routes. One per call; attaching again re-points it. Held
     /// here for the same reason `ws_tees` is: the `ws_bridge_ended` event is emitted during teardown,

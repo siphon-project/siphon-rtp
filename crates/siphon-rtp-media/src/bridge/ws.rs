@@ -257,6 +257,47 @@ mod tests {
         )
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_start_frame_on_the_socket_carries_the_sessions_metadata() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        let client_ws = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let (_rtp_in_tx, rtp_in_rx) = flume::unbounded::<Bytes>();
+        let (rtp_out_tx, _rtp_out_rx) = flume::unbounded::<Bytes>();
+        let bridge = tokio::spawn(run_bridge(
+            server_ws,
+            session_fixture().with_metadata(Some(serde_json::json!({"reason": "breakout"}))),
+            rtp_in_rx,
+            rtp_out_tx,
+            flume::bounded(1).1,
+            Duration::from_millis(10),
+        ));
+        let (_client_tx, mut client_rx) = client_ws.split();
+        let first = timeout(Duration::from_secs(2), client_rx.next())
+            .await
+            .expect("no timeout")
+            .expect("some")
+            .expect("ok");
+        let Message::Text(text) = first else {
+            panic!("first frame must be text, got {first:?}");
+        };
+        assert!(
+            text.as_str()
+                .contains(r#""metadata":{"reason":"breakout"}"#),
+            "{text}"
+        );
+        match ControlMessage::from_json(text.as_str()).expect("start") {
+            ControlMessage::Start(data) => {
+                assert_eq!(
+                    data.metadata,
+                    Some(serde_json::json!({"reason": "breakout"}))
+                );
+            }
+            other => panic!("expected start, got {other:?}"),
+        }
+        bridge.abort();
+    }
+
     fn ulaw_packet(sequence: u16, byte: u8) -> Vec<u8> {
         let header = RtpHeader {
             marker: false,

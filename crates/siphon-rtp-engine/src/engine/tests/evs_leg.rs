@@ -684,6 +684,7 @@ mod decoding {
                     from_tag: "tag-a".into(),
                     ws_uri,
                     profile: None,
+                    metadata: None,
                 },
             )
             .await;

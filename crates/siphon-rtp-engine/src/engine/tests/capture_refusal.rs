@@ -2,7 +2,9 @@
 //! allocated, on the offer flag and on the live-call verb alike.
 
 use super::*;
-use siphon_rtp_proto::{CapturePayloadPolicy, CaptureRequest, CaptureStart, CaptureStop};
+use siphon_rtp_proto::{
+    CaptureCoverage, CapturePayloadPolicy, CaptureRequest, CaptureStart, CaptureStop,
+};
 
 fn reason(result: CmdResult) -> String {
     match result {
@@ -15,6 +17,7 @@ fn capture(name: &str) -> CaptureRequest {
     CaptureRequest {
         name: name.into(),
         payload: CapturePayloadPolicy::default(),
+        coverage: CaptureCoverage::default(),
     }
 }
 
@@ -105,6 +108,7 @@ async fn stopping_a_capture_on_a_call_that_does_not_exist_is_an_unknown_call() {
                 Command::StopCapture(CaptureStop {
                     call_id: "c1".into(),
                     from_tag: "a".into(),
+                    coverage: CaptureCoverage::default(),
                 }),
             )
             .await,

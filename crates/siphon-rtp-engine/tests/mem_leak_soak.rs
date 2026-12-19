@@ -1898,6 +1898,7 @@ async fn ws_tee_attach_detach(engine: &Engine<UdpLoopbackDatapath>, uri: &str, i
             .handle(
                 CLIENT,
                 Command::AttachWsTee {
+                    stream_id: None,
                     call_id: call_id.clone(),
                     from_tag: "tag-a".into(),
                     ws_uri: uri.to_string(),
@@ -1910,11 +1911,31 @@ async fn ws_tee_attach_detach(engine: &Engine<UdpLoopbackDatapath>, uri: &str, i
             .await,
         "attach_ws_tee",
     );
+    // A second, named tee, left attached: the delete below must end it with the call.
+    assert_ok(
+        &engine
+            .handle(
+                CLIENT,
+                Command::AttachWsTee {
+                    stream_id: Some("listener".into()),
+                    call_id: call_id.clone(),
+                    from_tag: "tag-a".into(),
+                    ws_uri: uri.to_string(),
+                    direction: WsTeeDirection::Caller,
+                    channels: Some(1),
+                    sample_rate: None,
+                    additional_sources: Vec::new(),
+                },
+            )
+            .await,
+        "attach_ws_tee named",
+    );
     assert_ok(
         &engine
             .handle(
                 CLIENT,
                 Command::DetachWsTee {
+                    stream_id: None,
                     call_id: call_id.clone(),
                     from_tag: "tag-a".into(),
                 },
@@ -2026,6 +2047,7 @@ async fn ws_bridge_attach_repoint_detach(
                         from_tag: "tag-a".into(),
                         ws_uri: uri.to_string(),
                         profile: None,
+                        metadata: None,
                     },
                 )
                 .await,
@@ -2148,6 +2170,7 @@ async fn recording_handover_cycle(
                         from_tag: "tag-a".into(),
                         ws_uri: uri.to_string(),
                         profile: None,
+                        metadata: None,
                     },
                 )
                 .await,
@@ -2281,6 +2304,7 @@ async fn bridged_tee_attach_detach(engine: &Engine<UdpLoopbackDatapath>, uri: &s
             .handle(
                 CLIENT,
                 Command::AttachWsTee {
+                    stream_id: None,
                     call_id: call_id.clone(),
                     from_tag: "tag-a".into(),
                     ws_uri: uri.to_string(),
@@ -2298,6 +2322,7 @@ async fn bridged_tee_attach_detach(engine: &Engine<UdpLoopbackDatapath>, uri: &s
             .handle(
                 CLIENT,
                 Command::DetachWsTee {
+                    stream_id: None,
                     call_id: call_id.clone(),
                     from_tag: "tag-a".into(),
                 },
@@ -2561,6 +2586,7 @@ async fn anchor_attach_detach(engine: &Engine<UdpLoopbackDatapath>, uri: &str, i
                     from_tag: "tag-a".into(),
                     ws_uri: uri.to_string(),
                     profile: None,
+                    metadata: None,
                 },
             )
             .await,
@@ -3077,6 +3103,7 @@ async fn multi_source_tee_cycle(engine: &Engine<UdpLoopbackDatapath>, uri: &str,
             .handle(
                 CLIENT,
                 Command::AttachWsTee {
+                    stream_id: None,
                     call_id: ids[0].clone(),
                     from_tag: "siprec-session".into(),
                     ws_uri: uri.to_string(),
@@ -3098,6 +3125,7 @@ async fn multi_source_tee_cycle(engine: &Engine<UdpLoopbackDatapath>, uri: &str,
                 .handle(
                     CLIENT,
                     Command::DetachWsTee {
+                        stream_id: None,
                         call_id: ids[0].clone(),
                         from_tag: "siprec-session".into(),
                     },

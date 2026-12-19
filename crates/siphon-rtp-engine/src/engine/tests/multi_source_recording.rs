@@ -760,7 +760,11 @@ async fn node_info_advertises_multi_source_recording_and_tee() {
     let CmdResult::NodeInfo { node } = engine.handle(CLIENT, Command::NodeInfo).await else {
         panic!("expected node_info result");
     };
-    for feature in ["record_multi_source", "ws_tee_multi_source"] {
+    for feature in [
+        "record_multi_source",
+        "ws_tee_multi_source",
+        "ws_tee_streams",
+    ] {
         assert!(
             node.features.iter().any(|name| name == feature),
             "{feature}"
@@ -886,6 +890,7 @@ async fn a_bot_cannot_take_over_a_call_that_is_a_source_of_a_recording() {
                         from_tag: SESSION_TAG.into(),
                         ws_uri: uri.clone(),
                         profile: None,
+                        metadata: None,
                     },
                 )
                 .await,

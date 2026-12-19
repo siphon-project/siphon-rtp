@@ -66,6 +66,7 @@ fn attach(call_id: &str, ws_uri: &str) -> Command {
         from_tag: "tag-a".into(),
         ws_uri: ws_uri.into(),
         profile: None,
+        metadata: None,
     }
 }
 

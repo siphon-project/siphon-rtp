@@ -223,6 +223,9 @@ pub struct BridgeCore {
     /// Whether `downlink` holds a frame this tick. A barge-in clears it, and a leg that is not
     /// comfort-idle leaves it clear whenever the server sent nothing.
     downlink_ready: bool,
+    /// The controller's opaque per-attach metadata, sent as `metadata` in the `start` frame. Never
+    /// interpreted, and never logged beyond its size.
+    metadata: Option<serde_json::Value>,
 }
 
 impl BridgeCore {
@@ -262,7 +265,16 @@ impl BridgeCore {
             uplink_samples: None,
             downlink: vec![0i16; frame_samples],
             downlink_ready: false,
+            metadata: None,
         }
+    }
+
+    /// Send `metadata` as the opaque `metadata` of the `start` frame (the controller's per-attach
+    /// value; the engine validates it, this only carries it).
+    #[must_use]
+    pub fn with_metadata(mut self, metadata: Option<serde_json::Value>) -> Self {
+        self.metadata = metadata;
+        self
     }
 
     /// Render low-level comfort noise toward the call whenever the server has not supplied a full
@@ -436,7 +448,7 @@ impl BridgeCore {
             direction: self.direction,
             media: self.format,
             tracks: Vec::new(),
-            metadata: None,
+            metadata: self.metadata.clone(),
         })
     }
 
@@ -1022,6 +1034,21 @@ mod tests {
             }
             other => panic!("expected start, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn start_message_carries_the_metadata_it_was_given_and_none_otherwise() {
+        let metadata = serde_json::json!({"reason": "breakout"});
+        match core().with_metadata(Some(metadata.clone())).start_message() {
+            ControlMessage::Start(data) => assert_eq!(data.metadata, Some(metadata)),
+            other => panic!("expected start, got {other:?}"),
+        }
+        match core().start_message() {
+            ControlMessage::Start(data) => assert_eq!(data.metadata, None),
+            other => panic!("expected start, got {other:?}"),
+        }
+        let json = core().start_message().to_json().expect("json");
+        assert!(!json.contains("metadata"), "absent on the wire: {json}");
     }
 
     #[test]
