@@ -179,6 +179,10 @@ struct Flow {
     /// This endpoint is the plain peer's separate RTCP port, so only RTCP is relayed from it
     /// (classified by packet type, RFC 5761 §4).
     rtcp_only: bool,
+    /// For the plain peer's separate RTCP port: the plain RTP endpoint whose stream its RTCP
+    /// describes (RFC 3550 §11), so the RTCP is translated by what that flow does to the RTP
+    /// (RFC 3550 §7.1). `None` on any other flow.
+    rtcp_of: Option<EndpointId>,
     /// Where RTCP decrypted on this flow goes when the plain peer has a separate RTCP port: that
     /// endpoint and the peer's RTCP address. `None` sends RTCP wherever RTP goes.
     rtcp_out: Option<(EndpointId, SocketAddr)>,
@@ -564,7 +568,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
     /// toward the DTLS peer's current address.
     fn plain_rtcp_flow(
         rtcp: PlainRtcp,
-        secure_endpoint: EndpointId,
+        (plain_endpoint, secure_endpoint): (EndpointId, EndpointId),
         destination: SecureDestination,
         (secure, plain_leg): (SharedSecureLeg, Option<PeerLeg>),
     ) -> Flow {
@@ -580,6 +584,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             x3: X3Taps::default(),
             plain_taps: PlainTaps::default(),
             rtcp_only: true,
+            rtcp_of: Some(plain_endpoint),
             refusals: Arc::new(RefusalLog::default()),
             video: None,
             rtp_closed: false,
@@ -619,7 +624,12 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         };
         self.flows.insert(
             rtcp.endpoint,
-            Self::plain_rtcp_flow(rtcp, plan.secure_endpoint, destination, legs),
+            Self::plain_rtcp_flow(
+                rtcp,
+                (plan.plain_endpoint, plan.secure_endpoint),
+                destination,
+                legs,
+            ),
         );
     }
 
@@ -857,11 +867,12 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 x3: plain_side_x3,
                 plain_taps: plain_side_taps,
                 rtcp_only: false,
+                rtcp_of: None,
                 refusals: Arc::new(RefusalLog::default()),
                 video: None,
                 rtp_closed: false,
                 rtcp_out: None,
-                track: Arc::new(EgressTrack::guarded()),
+                track: self.track_replacing(plan.plain_endpoint, EgressTrack::guarded()),
                 payload_type_map: carried_plain_map,
                 latch: None,
             },
@@ -872,7 +883,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 rtcp.endpoint,
                 Self::plain_rtcp_flow(
                     rtcp,
-                    plan.secure_endpoint,
+                    (plan.plain_endpoint, plan.secure_endpoint),
                     destination.clone(),
                     (secure.clone(), carried_leg.clone()),
                 ),
@@ -892,12 +903,15 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 x3: secure_side_x3,
                 plain_taps: secure_side_taps,
                 rtcp_only: false,
+                rtcp_of: None,
                 refusals: Arc::new(RefusalLog::default()),
                 video: None,
                 rtp_closed: false,
                 // Decrypted RTCP goes to the plain peer's own RTCP port when it has one.
                 rtcp_out: plan.plain_rtcp.map(|rtcp| (rtcp.endpoint, rtcp.dst)),
-                track: carried_track.unwrap_or_default(),
+                track: carried_track.unwrap_or_else(|| {
+                    self.track_replacing(plan.secure_endpoint, EgressTrack::default())
+                }),
                 payload_type_map: carried_secure_map,
                 latch: secure_latch,
             },
@@ -958,6 +972,9 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         let secure = secure_flow.secure.clone();
         // Release the guard before touching another entry of the map.
         drop(secure_flow);
+        // The video's receiver reads it under the same SSRC through a re-attach (a new
+        // association, a re-offer): the totals of the flow this one replaces go on with it.
+        let track = self.track_replacing(plan.plain_endpoint, EgressTrack::guarded());
         let previous = self.flows.insert(
             plan.plain_endpoint,
             Flow {
@@ -973,11 +990,12 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 x3: X3Taps::default(),
                 plain_taps: PlainTaps::default(),
                 rtcp_only: false,
+                rtcp_of: None,
                 rtcp_out: None,
                 refusals: Arc::new(RefusalLog::default()),
                 video: Some(route),
                 rtp_closed: !plan.to_secure,
-                track: Arc::new(EgressTrack::guarded()),
+                track,
                 payload_type_map: RetagTable::default(),
                 latch: None,
             },
@@ -1829,6 +1847,7 @@ mod tests {
     /// A bundled DTLS leg: audio on `audio`, video on the same association toward `video_phone`.
     struct BundledCall {
         bridge: Arc<DtlsBridge<UdpLoopbackDatapath>>,
+        plain_audio: Endpoint,
         audio: Endpoint,
         video: Endpoint,
         audio_phone: UdpSocket,
@@ -1907,6 +1926,7 @@ mod tests {
         .await;
         BundledCall {
             bridge,
+            plain_audio,
             audio,
             video,
             audio_phone,
@@ -2248,6 +2268,136 @@ mod tests {
             tee_received.try_recv().is_err(),
             "the removed tap was offered nothing more"
         );
+    }
+
+    /// Send one packet and one Sender Report of `ssrc` through `track`, as a flow that relays them.
+    fn relay_a_counted_report(track: &crate::egress_track::EgressTrack, ssrc: u32) {
+        let mut packet = vec![0x80, 0, 0, 10, 0, 0, 0x06, 0x40];
+        packet.extend_from_slice(&ssrc.to_be_bytes());
+        packet.extend_from_slice(&[0xFF; 160]);
+        let _ = track.admit(&packet);
+        track.commit();
+        let mut report = [0u8; 28];
+        let length = siphon_rtp_media::rtcp::write_sender_report(
+            ssrc,
+            1 << 40,
+            1_600,
+            100,
+            16_000,
+            &[],
+            &mut report,
+        )
+        .expect("fits");
+        let mut scratch = Vec::new();
+        let (_, commit) = crate::egress_track::translate_report(
+            Some(track),
+            None,
+            &report[..length],
+            &mut scratch,
+        )
+        .expect("relayed");
+        track.commit_report(commit);
+    }
+
+    /// RFC 3550 §6.4.1: the counts of a Sender Report are totals for as long as the SSRC is sent.
+    /// A new association (RFC 8842 §3.1) rebuilds the call's flows with new tracks, and each
+    /// receiver still reads its stream under the same SSRC: the totals go on to the new tracks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_association_takes_over_the_sender_totals_of_the_flows_it_replaces() {
+        let datapath = UdpLoopbackDatapath::new();
+        let plain = datapath.alloc_endpoint().await.expect("alloc plain");
+        let secure = datapath.alloc_endpoint().await.expect("alloc secure");
+        let engine_cert = DtlsCertificate::generate().expect("engine cert");
+        let plan = || DtlsCallPlan {
+            tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
+            plain_endpoint: plain.id,
+            plain_source: SourceFilter::Any,
+            plain_dst: "192.0.2.9:4000".parse().expect("addr"),
+            secure_endpoint: secure.id,
+            secure_source: SourceFilter::Any,
+            secure_dst: "192.0.2.1:4000".parse().expect("addr"),
+            secure_local: secure.local_addr,
+            certificate: engine_cert.clone(),
+            role: DtlsRole::Server,
+            peer_fingerprint: DtlsCertificate::generate()
+                .expect("peer cert")
+                .fingerprint(),
+            gate_on_ice: false,
+            latch_off: false,
+            ice_validated: None,
+            plain_rtcp: None,
+        };
+        let bridge = DtlsBridge::new(datapath.clone());
+        bridge.register(plan());
+        let track_of = |endpoint| bridge.flows.get(&endpoint).expect("flow").track.clone();
+        // The plain party's stream toward the DTLS peer, and the DTLS peer's toward the plain
+        // party, which carries on totals it took over at an earlier release.
+        let toward_secure = track_of(plain.id);
+        relay_a_counted_report(&toward_secure, 0x0A0A_0A0A);
+        let earlier = crate::egress_track::EgressTrack::guarded();
+        relay_a_counted_report(&earlier, 0x0B0B_0B0B);
+        let toward_plain = track_of(secure.id);
+        toward_plain.adopt_sender_totals(&earlier.sender_totals());
+        bridge.register(plan());
+        for (endpoint, replaced, ssrc) in [
+            (plain.id, &toward_secure, 0x0A0A_0A0A),
+            (secure.id, &toward_plain, 0x0B0B_0B0B),
+        ] {
+            let track = track_of(endpoint);
+            assert!(!Arc::ptr_eq(&track, replaced), "a new track");
+            assert_eq!(track.sender_totals().streams_named(), vec![ssrc]);
+        }
+    }
+
+    /// The video a leg carries beside its audio is re-attached after a new association (RFC 8843:
+    /// one transport), and its receiver reads it under the same SSRC: the totals of the flow the
+    /// attach replaces go on to the new one (RFC 3550 §6.4.1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reattached_video_flow_takes_over_the_sender_totals_of_the_one_it_replaces() {
+        let datapath = UdpLoopbackDatapath::new();
+        let plain = datapath.alloc_endpoint().await.expect("alloc plain");
+        let secure = datapath.alloc_endpoint().await.expect("alloc secure");
+        let video = datapath.alloc_endpoint().await.expect("alloc video");
+        let engine_cert = DtlsCertificate::generate().expect("engine cert");
+        let plan = || DtlsCallPlan {
+            tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
+            plain_endpoint: plain.id,
+            plain_source: SourceFilter::Any,
+            plain_dst: "192.0.2.9:4000".parse().expect("addr"),
+            secure_endpoint: secure.id,
+            secure_source: SourceFilter::Any,
+            secure_dst: "192.0.2.1:4000".parse().expect("addr"),
+            secure_local: secure.local_addr,
+            certificate: engine_cert.clone(),
+            role: DtlsRole::Server,
+            peer_fingerprint: DtlsCertificate::generate()
+                .expect("peer cert")
+                .fingerprint(),
+            gate_on_ice: false,
+            latch_off: false,
+            ice_validated: None,
+            plain_rtcp: None,
+        };
+        let video_plan = DtlsVideoPlan {
+            secure_endpoint: secure.id,
+            plain_endpoint: video.id,
+            plain_source: SourceFilter::Any,
+            plain_dst: "192.0.2.9:4002".parse().expect("addr"),
+            payload_types: vec![96],
+            to_secure: true,
+            to_plain: true,
+        };
+        let bridge = DtlsBridge::new(datapath.clone());
+        bridge.register(plan());
+        assert!(bridge.attach_video(&video_plan));
+        let track_of = |endpoint| bridge.flows.get(&endpoint).expect("flow").track.clone();
+        let replaced = track_of(video.id);
+        relay_a_counted_report(&replaced, 0x0C0C_0C0C);
+        bridge.register(plan());
+        assert!(bridge.attach_video(&video_plan));
+        let track = track_of(video.id);
+        assert!(!Arc::ptr_eq(&track, &replaced), "a new track");
+        assert_eq!(track.sender_totals().streams_named(), vec![0x0C0C_0C0C]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2801,17 +2951,29 @@ mod tests {
         }
     }
 
-    async fn keyed_bridge() -> KeyedBridge {
-        keyed_bridge_gated(false).await
+    /// A registered bridge whose peer B has not started its handshake: nothing can be sealed toward
+    /// it yet.
+    struct UnkeyedBridge {
+        datapath: UdpLoopbackDatapath,
+        bridge: Arc<DtlsBridge<UdpLoopbackDatapath>>,
+        plain: Endpoint,
+        secure: Endpoint,
+        phone_a: UdpSocket,
+        addr_a: SocketAddr,
+        peer_b: Arc<UdpSocket>,
+        engine_cert: DtlsCertificate,
+        peer_cert: DtlsCertificate,
+        shape: KeyedPlan,
+        publisher: tokio::sync::watch::Sender<Option<SocketAddr>>,
     }
 
-    /// `symmetric`: the DTLS peer is gated on any source and left to the reply latch.
-    async fn keyed_bridge_gated(symmetric: bool) -> KeyedBridge {
-        keyed_bridge_with(symmetric, false).await
+    async fn unkeyed_bridge() -> UnkeyedBridge {
+        unkeyed_bridge_with(false, false).await
     }
 
-    /// `ice`: the DTLS peer's leg is managed by ICE, its pair validated at the peer's address.
-    async fn keyed_bridge_with(symmetric: bool, ice: bool) -> KeyedBridge {
+    /// `symmetric`: the DTLS peer is gated on any source and left to the reply latch. `ice`: the
+    /// DTLS peer's leg is managed by ICE, its pair validated at the peer's address.
+    async fn unkeyed_bridge_with(symmetric: bool, ice: bool) -> UnkeyedBridge {
         let datapath = UdpLoopbackDatapath::new();
         let plain = datapath.alloc_endpoint().await.expect("alloc plain");
         let secure = datapath.alloc_endpoint().await.expect("alloc secure");
@@ -2850,6 +3012,45 @@ mod tests {
                 dispatch.handle(packet).await;
             }
         });
+        UnkeyedBridge {
+            datapath,
+            bridge,
+            plain,
+            secure,
+            phone_a,
+            addr_a,
+            peer_b,
+            engine_cert,
+            peer_cert,
+            shape,
+            publisher,
+        }
+    }
+
+    async fn keyed_bridge() -> KeyedBridge {
+        keyed_bridge_gated(false).await
+    }
+
+    /// `symmetric`: the DTLS peer is gated on any source and left to the reply latch.
+    async fn keyed_bridge_gated(symmetric: bool) -> KeyedBridge {
+        keyed_bridge_with(symmetric, false).await
+    }
+
+    /// `ice`: the DTLS peer's leg is managed by ICE, its pair validated at the peer's address.
+    async fn keyed_bridge_with(symmetric: bool, ice: bool) -> KeyedBridge {
+        let UnkeyedBridge {
+            datapath,
+            bridge,
+            plain,
+            secure,
+            phone_a,
+            addr_a,
+            peer_b,
+            engine_cert,
+            peer_cert,
+            shape,
+            publisher,
+        } = unkeyed_bridge_with(symmetric, ice).await;
         let peer_leg = peer_handshake(
             peer_b.clone(),
             secure.local_addr,
@@ -3049,6 +3250,7 @@ mod tests {
                         ssrc: 0x0B0B_0B0B,
                         sequence: 40,
                         timestamp: 6_400,
+                        cycles: 0,
                     }),
                     next_toward_secure: None,
                     positions_lost: false,
@@ -3466,4 +3668,7 @@ mod tests {
             .iter()
             .for_each(|entry| entry.value().abort());
     }
+
+    /// What RTCP does across a bridge that renumbers its RTP (RFC 3550 §7.1).
+    mod rtcp_tests;
 }

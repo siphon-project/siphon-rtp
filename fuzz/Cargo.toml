@@ -201,3 +201,13 @@ path = "fuzz_targets/srtcp_ledger_blob_fuzz.rs"
 test = false
 doc = false
 bench = false
+
+# RFC 3550 §7.1 — the RTCP translator a renumbering bridge runs on every relayed compound packet (SR,
+# RR report blocks, SDES, BYE, RFC 4585 NACK/PLI, RFC 5104 FIR). The datagram is untrusted network
+# input; a refused one must be left untouched.
+[[bin]]
+name = "rtcp_translate_fuzz"
+path = "fuzz_targets/rtcp_translate_fuzz.rs"
+test = false
+doc = false
+bench = false

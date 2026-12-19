@@ -162,6 +162,7 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 .as_ref()
                 .map(|latch| latch.carry())
                 .unwrap_or_default(),
+            sender_totals: flow.track.sender_totals(),
         };
         flow.direction = Direction::Pipeline {
             dtls_in,
@@ -253,6 +254,8 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         } else {
             EgressTrack::continuing(next)
         };
+        // RFC 3550 §6.4.1: the totals this leg's Sender Reports had shown go on with its stream.
+        track.adopt_sender_totals(&taps.sender_totals);
         // The stream feeds the other association's SRTP leg: a restart of the peer's numbering is
         // renumbered past what that leg already sent (RFC 3711 §3.3.1, RFC 3550 §7.1).
         track.guard();

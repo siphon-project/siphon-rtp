@@ -442,6 +442,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 latch: near_latch,
                 out_endpoint: far.rtp.id,
                 out_dst: far_media_dst,
+                rtcp_of: None,
             },
             // B's ingress → out the near endpoint toward A.
             BridgeFlowPlan {
@@ -452,6 +453,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 latch: far_latch,
                 out_endpoint: near.rtp.id,
                 out_dst: near_media_dst.unwrap_or(a_rtp),
+                rtcp_of: None,
             },
         ];
         if let (Some(near_rtcp), Some(far_rtcp)) = (near.rtcp, far.rtcp) {
@@ -467,6 +469,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 latch: near_latch,
                 out_endpoint: far_rtcp.id,
                 out_dst: far_rtcp_dst,
+                rtcp_of: Some(near.rtp.id),
             });
             flows.push(BridgeFlowPlan {
                 endpoint: far_rtcp.id,
@@ -476,6 +479,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 latch: far_latch,
                 out_endpoint: near_rtcp.id,
                 out_dst: near_rtcp_dst.unwrap_or(a_rtcp),
+                rtcp_of: Some(far.rtp.id),
             });
         }
         // RFC 3711 §3.3.1: the rollover counter belongs to the stream, not to the key — both sides
