@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.9.0] — 2026-12-19
+
 ### Added
 
 - **Per-call media pcap spool capture.** A call flagged with `ProfileFlags::capture`, or a live call
