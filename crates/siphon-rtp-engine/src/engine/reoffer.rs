@@ -39,6 +39,9 @@ struct ReofferState {
     /// The engine's own SDES key toward A, so a re-offer re-presents the key A already holds rather
     /// than minting a new one (RFC 4568 — a re-offer restates the session, it does not re-key it).
     near_local_crypto: Option<CryptoAttribute>,
+    /// A's own SDES key as last settled.
+    near_remote_crypto: Option<CryptoAttribute>,
+    near_last_real_remote: Option<SocketAddr>,
     /// A terminated DTLS-SRTP offerer, re-presented to A with the engine's own fingerprint.
     near_dtls: Option<super::NearDtls>,
     far_dtls: bool,
@@ -66,6 +69,27 @@ impl ReofferState {
         self.text_secure && key.is_none()
     }
 
+    /// The engine's key toward A as this exchange settled it: the answering attribute of a re-offer
+    /// from A (it names the accepted line's tag, RFC 4568 §5.1.3), else the one already held.
+    fn near_answer(
+        &self,
+        settled: Option<(CryptoAttribute, CryptoAttribute)>,
+    ) -> Option<CryptoAttribute> {
+        settled
+            .map(|(answering, _)| answering)
+            .or(self.near_local_crypto)
+    }
+
+    /// Whether the re-offer repeats both of A's keys as recorded: master key, salt **and MKI** (the
+    /// tag does not matter), so a missing leg need not follow it. An MKI-only change is a change: the
+    /// leg emits and expects the MKI (RFC 3711 §3.4), so it has to be told.
+    fn sdes_unchanged(&self, (local, remote): (&CryptoAttribute, &CryptoAttribute)) -> bool {
+        let same = |held: Option<CryptoAttribute>, offered: &CryptoAttribute| {
+            held.is_some_and(|held| held.key == offered.key)
+        };
+        same(self.near_local_crypto, local) && same(self.near_remote_crypto, remote)
+    }
+
     fn capture(call: &Call, party: Party) -> Self {
         let (previous_remote_ice, previous_codec) = match party {
             Party::Near => (call.near_remote_ice.clone(), call.near_codec.clone()),
@@ -83,6 +107,8 @@ impl ReofferState {
             far_ice_removed: call.far_ice_removed,
             far_local_crypto: call.far_local_crypto,
             near_local_crypto: call.near_local_crypto,
+            near_remote_crypto: call.near_remote_crypto,
+            near_last_real_remote: call.near_last_real_remote,
             near_dtls: call.near_dtls.clone(),
             far_dtls: call.far_dtls,
             far_downgraded_to_plain: call.far_downgraded_to_plain,
@@ -123,7 +149,7 @@ fn dropped_codec_refusal(
 /// Why a re-offer from B cannot be taken on a secure far leg, or `None` when it keeps the leg keyed
 /// the way it is keyed. The answer that completes the exchange re-presents the engine's own key or
 /// fingerprint and re-keys the leg from B's SDP, so B must still offer something that answer can
-/// select: an `RTP/SAVP` `a=crypto` in the negotiated suite for SDES (RFC 4568 §5.1.2 — the answer
+/// select: an `RTP/SAVP` `a=crypto` in the negotiated suite for SDES (RFC 4568 §5.1.2: the answer
 /// keeps the chosen line's suite), a fingerprint for DTLS-SRTP (RFC 5763 §5). Anything else would
 /// mean bridging B in the clear or presenting keying the engine does not hold — never silently
 /// (docs/security-and-nat.md Layer 5).
@@ -181,13 +207,13 @@ fn near_reoffer_security_refusal(state: &ReofferState, info: &sdp::MediaInfo) ->
 /// A's SDES keying as a re-offer from A restates it, as `(the engine's key toward A, A's key)`, or
 /// `None` when A's leg is not SDES-keyed here or the re-offer carries no usable line. The first
 /// keyable `a=crypto` is the one accepted; the answer to it echoes that line's tag and suite
-/// (RFC 4568 §5.1.2), and the engine's own key is restated rather than re-minted unless the suite
-/// moved, since a re-offer restates the session (RFC 3264 §8). The key material is what the leg's
+/// (RFC 4568 §5.1.2), and the engine's own key is restated rather than re-minted, since a re-offer
+/// restates the session (RFC 3264 §8); a re-offer that moves the suite is refused. The key material is what the leg's
 /// contexts follow (`SecureLeg::adopt`): the same keys under another tag keep them.
 fn near_sdes_after_reoffer(
     state: &ReofferState,
     info: &sdp::MediaInfo,
-) -> Result<Option<(CryptoAttribute, CryptoAttribute)>, siphon_rtp_srtp::sdes::SdesError> {
+) -> Result<Option<(CryptoAttribute, CryptoAttribute)>, String> {
     let (Party::Near, Some(local), Some(accepted)) = (
         state.party,
         state.near_local_crypto,
@@ -201,12 +227,196 @@ fn near_sdes_after_reoffer(
             ..local
         }
     } else {
-        CryptoAttribute::answer_to(&accepted)?
+        // RFC 4568 §5.1.2: the answer keeps the crypto-suite of the line it accepts, so a suite that
+        // differs from the one the engine's key was minted for would be a new key under a new suite
+        // on a live leg. Only one suite is keyable today (`CryptoAttribute::is_keyable`), so this is
+        // unreachable; it is refused here, as the far leg's re-offer is, so that a second keyable
+        // suite cannot turn into a silent suite change.
+        return Err(
+            "the caller's leg is SDES-SRTP (RFC 4568) and A's re-offer moves the crypto-suite; not \
+             supported on a live call"
+                .to_string(),
+        );
     };
     Ok(Some((answering, accepted)))
 }
 
+impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Commit A's re-keyed SDES once the re-offer has been answered, so a re-offer that is refused
+    /// anywhere before this point leaves the old crypto parameters in place (RFC 4568 §7.1.4).
+    /// `reply` is the answer already built: an error passes through untouched.
+    ///
+    /// On a single-leg call the live SRTP leg is moved onto the keys the exchange settled, since no
+    /// answer will follow to do it; a two-leg call is re-keyed by its answer. The leg is whichever
+    /// owner terminates the caller's SRTP right now: the WebSocket takeover's `WsSecureLeg`, or the
+    /// context shared with the engine's own pipeline. If neither can be found (the leg is between
+    /// owners during an attach or a detach) the re-offer is refused rather than answered while the
+    /// leg keeps the old key.
+    ///
+    /// Only the key that changed is replaced and a repeated key keeps its context
+    /// ([`siphon_rtp_srtp::leg::SecureLeg::adopt_moved`]); the previous inbound key is not kept
+    /// alive, as on every other renegotiation. Neither the source gate nor the latch is touched.
+    fn commit_near_sdes(
+        &self,
+        call_id: &str,
+        (state, info): (&ReofferState, &sdp::MediaInfo),
+        keys: Option<(CryptoAttribute, CryptoAttribute)>,
+        reply: CmdResult,
+    ) -> CmdResult {
+        let committed = self.commit_near_keys(call_id, (state, info), keys, reply);
+        if matches!(committed, CmdResult::Error { .. }) && state.party == Party::Near {
+            // A's address was recorded before the answer was built. A refused re-offer must not leave
+            // it, or the retry from the same address would be judged unmoved (RFC 4568 §7.1.4).
+            if let Some(mut call) = self.calls.get_mut(call_id) {
+                call.near.remote_rtp = state.near.remote_rtp;
+                call.near_last_real_remote = state.near_last_real_remote;
+            }
+        }
+        committed
+    }
+
+    fn commit_near_keys(
+        &self,
+        call_id: &str,
+        (state, info): (&ReofferState, &sdp::MediaInfo),
+        keys: Option<(CryptoAttribute, CryptoAttribute)>,
+        reply: CmdResult,
+    ) -> CmdResult {
+        let Some((local, remote)) = keys.filter(|_| !matches!(reply, CmdResult::Error { .. }))
+        else {
+            return reply;
+        };
+        let moved = peer_moved(state, info);
+        // Always offered to a live leg: `adopt` is a no-op for a truly unchanged key and is the only
+        // place a repeated key's changed MKI is applied. An unchanged key tolerates a missing leg.
+        if state.far.is_none()
+            && !self.rekey_single_leg(call_id, (&local, &remote), moved)
+            && !state.sdes_unchanged((&local, &remote))
+        {
+            return rekey_unavailable(call_id);
+        }
+        if let Some(mut call) = self.calls.get_mut(call_id) {
+            call.record_near_sdes(keys);
+        }
+        reply
+    }
+
+    /// A's SDES keying as this re-offer settles it ([`near_sdes_after_reoffer`]), or the refusal: a
+    /// suite move, or a **new** key with no live leg to follow it ([`Self::rekey_refusal`]).
+    fn settle_near_sdes(
+        &self,
+        call_id: &str,
+        state: &ReofferState,
+        info: &sdp::MediaInfo,
+    ) -> Result<Option<(CryptoAttribute, CryptoAttribute)>, Box<CmdResult>> {
+        let keys = near_sdes_after_reoffer(state, info).map_err(|reason| {
+            Box::new(CmdResult::Error {
+                reason: format!("re-offer: {reason}"),
+            })
+        })?;
+        match self.rekey_refusal(call_id, state, keys) {
+            Some(refusal) => Err(Box::new(refusal)),
+            None => Ok(keys),
+        }
+    }
+
+    /// The refusal of a re-offer that brings a **new** SDES key to a single-leg call whose live SRTP
+    /// leg cannot be found (it is between owners during an attach or a detach), decided before any
+    /// call state is written so a refused re-offer changes nothing (RFC 4568 §7.1.4). A refresh that
+    /// repeats both keys needs no leg and is not refused.
+    fn rekey_refusal(
+        &self,
+        call_id: &str,
+        state: &ReofferState,
+        keys: Option<(CryptoAttribute, CryptoAttribute)>,
+    ) -> Option<CmdResult> {
+        let (local, remote) = keys.filter(|_| state.far.is_none())?;
+        let owned = self.ws.secure_state(call_id) == Some(true)
+            || self
+                .calls
+                .get(call_id)
+                .is_some_and(|call| call.near_secure_key.is_some());
+        (!owned && !state.sdes_unchanged((&local, &remote))).then(|| rekey_unavailable(call_id))
+    }
+
+    /// Whether a live leg took the new keys.
+    fn rekey_single_leg(
+        &self,
+        call_id: &str,
+        (local, remote): (&CryptoAttribute, &CryptoAttribute),
+        peer_moved: bool,
+    ) -> bool {
+        if self
+            .ws
+            .adopt_secure_keys(call_id, &local.key, &remote.key, peer_moved)
+        {
+            return true;
+        }
+        let shared = self
+            .calls
+            .get(call_id)
+            .and_then(|call| call.near_secure_key.clone());
+        let Some(super::NearSecureKey(leg)) = shared else {
+            return false;
+        };
+        leg.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .adopt_moved(Some(&local.key), Some(&remote.key), peer_moved);
+        true
+    }
+}
+
+fn rekey_unavailable(call_id: &str) -> CmdResult {
+    tracing::error!(
+        target: "siphon_rtp::media",
+        %call_id,
+        "re-offer refused: no live SRTP leg to re-key (the leg is between owners)"
+    );
+    error_result(
+        "re-offer",
+        &"sdes-rekey-unavailable: the caller's SRTP leg is being handed between owners and cannot \
+          be re-keyed now",
+    )
+}
+
+/// Whether the re-offer moved the re-offering party's media address or port: with a new key, that
+/// restarts the stream's crypto context (RFC 4568 §7.1.4).
+fn peer_moved(state: &ReofferState, info: &sdp::MediaInfo) -> bool {
+    let previous = match state.party {
+        // A's current address when it names a place, else the last one that did.
+        Party::Near => state
+            .near
+            .remote_rtp
+            .filter(is_real_address)
+            .or(state.near_last_real_remote),
+        Party::Far => state.far.and_then(|far| far.remote_rtp),
+    };
+    moved_between(previous, info.remote_rtp)
+}
+
+/// Whether `new` is another media address than `previous`. An address that names no place (`0.0.0.0`,
+/// the old-style hold of RFC 3264 §8.4, or port 0) is not a move in either direction: a hold and its
+/// unhold carry no sender address to compare.
+fn moved_between(previous: Option<SocketAddr>, new: SocketAddr) -> bool {
+    previous.is_some_and(|previous| {
+        is_real_address(&previous) && is_real_address(&new) && previous != new
+    })
+}
+
+fn is_real_address(address: &SocketAddr) -> bool {
+    !address.ip().is_unspecified() && address.port() != 0
+}
+
 impl Call {
+    /// Move A's media address to the one a re-offer signals, keeping the current one as the last real
+    /// one when it names a place (see [`Call::near_last_real_remote`]).
+    fn set_near_remote_rtp(&mut self, address: SocketAddr) {
+        if let Some(real) = self.near.remote_rtp.filter(is_real_address) {
+            self.near_last_real_remote = Some(real);
+        }
+        self.near.remote_rtp = Some(address);
+    }
+
     /// Record A's keying as [`near_sdes_after_reoffer`] settled it.
     fn record_near_sdes(&mut self, keys: Option<(CryptoAttribute, CryptoAttribute)>) {
         if let Some((local, remote)) = keys {
@@ -489,9 +699,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             };
         }
 
-        let near_sdes = match near_sdes_after_reoffer(&state, &info) {
+        let near_sdes = match self.settle_near_sdes(call_id, &state, &info) {
             Ok(keys) => keys,
-            Err(error) => return error_result("generate SDES key", &error),
+            Err(refusal) => return *refusal,
         };
         // B's leg carries no ICE once `ice: remove` took it off: at offer, and kept so a re-offer
         // presents B's leg as B last saw it, or by this re-offer toward B restating the directive. A's
@@ -610,7 +820,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(mut call) = self.calls.get_mut(call_id) {
             match party {
                 Party::Near => {
-                    call.near.remote_rtp = Some(info.remote_rtp);
+                    call.set_near_remote_rtp(info.remote_rtp);
                     call.near.remote_rtcp = Some(info.remote_rtcp);
                     move_text_address(&mut call.near, &info);
                     // A re-offer restates A's codec list, so an `answer` still to come negotiates
@@ -621,7 +831,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         call.near_offered_codecs = reoffered_codecs;
                         call.near_offered_telephone_events = info.telephone_events();
                     }
-                    call.record_near_sdes(near_sdes);
                     call.near_remote_ice = new_remote_ice;
                     call.near_remote_candidates = info.candidates.clone();
                     call.near_peer_is_lite = info.ice_lite;
@@ -777,8 +986,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     image: presented_leg.image_rewrite(info.image.is_some()),
                     floor: presented_leg.floor_rewrite(floor_fmtp),
                     ice: self.answer_ice_presentation(ice_creds.as_ref(), &presented_candidates),
+                    // The key this exchange settled: the answer names the accepted line's tag
+                    // (RFC 4568 §5.1.3), which the pre-re-offer record does not carry.
                     security: near_security(
-                        state.near_local_crypto,
+                        state.near_answer(near_sdes),
                         // A terminated DTLS offerer is offered the engine's own fingerprint again
                         // with `actpass` and the `a=tls-id` already assigned to it, which is how a
                         // subsequent offer keeps the association (RFC 8842 §5.5).
@@ -818,7 +1029,53 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             ice_restart,
             "re-offer"
         );
-        self.reoffer_video_reply(call_id, party, sdp, profile, presentation)
-            .await
+        let reply = self
+            .reoffer_video_reply(call_id, party, sdp, profile, presentation)
+            .await;
+        self.commit_near_sdes(call_id, (&state, &info), near_sdes, reply)
+    }
+}
+
+#[cfg(test)]
+mod peer_move_tests {
+    use super::moved_between;
+    use std::net::SocketAddr;
+
+    fn address(text: &str) -> SocketAddr {
+        text.parse().expect("address")
+    }
+
+    #[test]
+    fn another_ip_or_port_is_a_move() {
+        assert!(moved_between(
+            Some(address("192.0.2.1:4000")),
+            address("192.0.2.1:4002")
+        ));
+        assert!(moved_between(
+            Some(address("192.0.2.1:4000")),
+            address("192.0.2.9:4000")
+        ));
+        assert!(!moved_between(
+            Some(address("192.0.2.1:4000")),
+            address("192.0.2.1:4000")
+        ));
+    }
+
+    #[test]
+    fn an_old_style_hold_and_its_unhold_are_not_moves() {
+        // RFC 3264 §8.4: `c=0.0.0.0` names no sender address, in either direction.
+        assert!(!moved_between(
+            Some(address("192.0.2.1:4000")),
+            address("0.0.0.0:4000")
+        ));
+        assert!(!moved_between(
+            Some(address("0.0.0.0:4000")),
+            address("192.0.2.1:4002")
+        ));
+        assert!(!moved_between(
+            Some(address("192.0.2.1:4000")),
+            address("192.0.2.1:0")
+        ));
+        assert!(!moved_between(None, address("192.0.2.1:4000")));
     }
 }

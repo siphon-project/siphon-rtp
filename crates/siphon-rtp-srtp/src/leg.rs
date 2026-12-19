@@ -132,6 +132,24 @@ impl SecureLeg {
     /// The key is its master key and salt: a side whose MKI alone changed keeps its context, send
     /// window included, and only the MKI it emits or expects is replaced (RFC 3711 §3.4).
     pub fn adopt(&mut self, local: Option<&SrtpKeyMaterial>, remote: Option<&SrtpKeyMaterial>) {
+        self.adopt_moved(local, remote, false);
+    }
+
+    /// [`Self::adopt`] for a renegotiation that may have moved the peer's media address or port
+    /// (`remote_moved`).
+    ///
+    /// RFC 4568 §7.1.4: an offerer that changes the IP address and/or port it sends from MUST bring a
+    /// new master key, and that creates a new crypto context whose ROC is zero; RFC 4568 §6.4: the
+    /// ROC is zero when an SSRC starts sending. So a **changed** remote key from a **moved** peer opens
+    /// a fresh inbound context (no seeded ROC, sequence or replay state), and a changed key from an
+    /// unmoved peer carries the stream's inbound state over as [`Self::rekey`] does, since §7.1.4 is
+    /// silent about it and the stream did not restart. A repeated key keeps its context either way.
+    pub fn adopt_moved(
+        &mut self,
+        local: Option<&SrtpKeyMaterial>,
+        remote: Option<&SrtpKeyMaterial>,
+        remote_moved: bool,
+    ) {
         if let Some(material) = local.filter(|material| self.outbound_rtp.same_key(material)) {
             self.outbound_rtp.set_mki(material.mki);
             self.outbound_rtcp.set_mki(material.mki);
@@ -142,7 +160,15 @@ impl SecureLeg {
         }
         let local = local.filter(|material| !self.outbound_rtp.same_key(material));
         let remote = remote.filter(|material| !self.inbound_rtp.same_key(material));
-        self.rekey(local, remote);
+        self.rekey(local, None);
+        if let Some(remote) = remote {
+            if remote_moved {
+                self.inbound_rtp = SrtpContext::from_key_material(remote);
+                self.inbound_rtcp = SrtcpContext::from_key_material(remote);
+            } else {
+                self.rekey(None, Some(remote));
+            }
+        }
     }
 
     /// Decrypt a packet arriving **from** the secure peer (SRTP or SRTCP, auto-demuxed) into `out`,
@@ -242,6 +268,60 @@ mod tests {
             Err(SrtpError::IndexReused)
         );
         leg.protect(&rtp(101, 7), &mut out).expect("next");
+    }
+
+    /// The engine's leg after the peer (key 2) sent 65520..=65535 then 0..5, so its inbound ROC is 1.
+    fn leg_after_a_wrap() -> (SecureLeg, SecureLeg) {
+        let mut engine = SecureLeg::new(&key(1), &key(2));
+        let mut peer = SecureLeg::new(&key(2), &key(1));
+        let (mut sealed, mut clear) = (Vec::new(), Vec::new());
+        for sequence in (65_520..=65_535u16).chain(0..5) {
+            peer.protect(&rtp(sequence, 7), &mut sealed).expect("sent");
+            engine.unprotect(&sealed, &mut clear).expect("opened");
+        }
+        (engine, peer)
+    }
+
+    #[test]
+    fn a_new_remote_key_from_an_unmoved_peer_carries_the_inbound_rollover() {
+        let (mut engine, mut peer) = leg_after_a_wrap();
+        engine.adopt_moved(None, Some(&key(9)), false);
+        peer.rekey(Some(&key(9)), None);
+        let (mut sealed, mut clear) = (Vec::new(), Vec::new());
+        peer.protect(&rtp(5, 7), &mut sealed).expect("sent");
+        engine
+            .unprotect(&sealed, &mut clear)
+            .expect("ROC 1 carries on under the new key");
+    }
+
+    #[test]
+    fn a_new_remote_key_from_a_moved_peer_opens_a_context_at_roc_zero() {
+        let (mut engine, _) = leg_after_a_wrap();
+        // RFC 4568 §7.1.4: the moved peer restarts under a new key with ROC 0.
+        let mut restarted = SecureLeg::new(&key(9), &key(1));
+        let (mut sealed, mut clear) = (Vec::new(), Vec::new());
+        restarted.protect(&rtp(100, 7), &mut sealed).expect("sent");
+        let mut carried = leg_after_a_wrap().0;
+        carried.adopt_moved(None, Some(&key(9)), false);
+        assert!(
+            carried.unprotect(&sealed, &mut clear).is_err(),
+            "carried state would read ROC 1 and fail"
+        );
+        engine.adopt_moved(None, Some(&key(9)), true);
+        engine
+            .unprotect(&sealed, &mut clear)
+            .expect("fresh context");
+    }
+
+    #[test]
+    fn a_moved_peer_repeating_its_key_keeps_the_inbound_context() {
+        let (mut engine, mut peer) = leg_after_a_wrap();
+        engine.adopt_moved(None, Some(&key(2)), true);
+        let (mut sealed, mut clear) = (Vec::new(), Vec::new());
+        peer.protect(&rtp(5, 7), &mut sealed).expect("sent");
+        engine
+            .unprotect(&sealed, &mut clear)
+            .expect("same key, same stream");
     }
 
     #[test]

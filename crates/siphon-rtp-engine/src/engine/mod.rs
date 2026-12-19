@@ -596,6 +596,12 @@ struct Call {
     /// A's own SDES key, from its offer — what decrypts A's ingress. The near twin of
     /// `far_remote_crypto`.
     near_remote_crypto: Option<CryptoAttribute>,
+    /// The last **real** media address A signalled before a re-offer replaced it with one that names
+    /// no place (`c=0.0.0.0`, the old-style hold of RFC 3264 §8.4, or port 0). A's unhold is judged
+    /// against it, because RFC 4568 §7.1.4 starts a fresh crypto context when the sender moved. Only
+    /// read while `near.remote_rtp` is not real. Not checkpointed: a restored call re-learns it from
+    /// its next re-offer, and a one-legged ws takeover call is not restorable at all.
+    near_last_real_remote: Option<std::net::SocketAddr>,
     /// A DTLS-SRTP offerer the engine terminates: `Some` means the engine is A's DTLS peer and answers
     /// A with its own fingerprint, the DTLS twin of `near_local_crypto`. `None` for any other offerer,
     /// including a DTLS one whose keying is passed through to B untouched.

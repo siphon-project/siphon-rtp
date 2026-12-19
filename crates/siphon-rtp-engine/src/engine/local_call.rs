@@ -141,6 +141,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // A single-leg call's keying lives on the takeover leg, not on the two-party pair.
             near_local_crypto: None,
             near_remote_crypto: None,
+            near_last_real_remote: None,
             near_dtls: None,
             near_codec: None,
             // A single-leg local answer never reaches `answer`, so the offered set is unused.

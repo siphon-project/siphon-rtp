@@ -2793,6 +2793,45 @@ old path.
 
   The class of bug being closed is "accepted silently", not "DTLS specifically": every one of these
   used to return `ok` on a call whose media went nowhere.
+- **Renegotiated SDES keys follow the takeover leg (RFC 4568 §6, §7.1.4).** A single-leg SDES call
+  keeps the engine's key and the caller's key on the call, so a `reoffer` from the caller that
+  carries a new `a=crypto` is answered with the engine's own key restated under the **tag of the
+  line it accepted** (RFC 4568 §5.1.3; the caller's line is never echoed back) and re-keys the live
+  `WsSecureLeg` before the answer is returned (`WsSecureLeg::adopt`, over `SecureLeg::adopt_moved`).
+  The caller's new key opens ingress from then on and a repeated key keeps its context (rollover
+  counter and send window, RFC 3711 §3.3.1, §9.1). A changed key from a caller whose address and
+  port are unchanged carries the stream's inbound rollover over (RFC 4568 §7.1.4 is silent on it and
+  the stream did not restart); a changed key from a caller whose **port** moved (same IP, same SSRC)
+  opens a fresh inbound context at ROC 0 with no seeded sequence or replay state (RFC 4568 §7.1.4: a
+  moved sender MUST bring a new key and a new context; §6.4: ROC is zero when an SSRC starts). That
+  is all the ws route follows: a caller that moves to another **IP**, or to a new port with a **new
+  SSRC**, is not followed (the gate and latch of the takeover leg are unchanged by a re-offer and the
+  route has no superseded-port bar), so its media is dropped by them as before. The rule
+  lives in `SecureLeg::adopt_moved`; on the single-leg path the re-offer computes the move from the
+  call's last **real** remote address (`0.0.0.0` and port 0, the old-style hold of RFC 3264 §8.4,
+  are never a move, in either direction, so a hold and its unhold are judged against the address
+  before the hold; the value is not checkpointed and is learned again at the next re-offer), the two-leg SDES install paths still call `SecureLeg::adopt` and
+  so always carry state. The call record and the leg change only once the answer is built: a
+  re-offer refused anywhere earlier leaves the old crypto parameters in place (§7.1.4). A re-offer
+  with a **new** key that finds no live leg to re-key (it is between owners during an attach or
+  detach) is refused as `sdes-rekey-unavailable` before the call record is written, instead of
+  being answered while the leg keeps its old key; a refusal that comes after A's address was recorded (a late rewrite error, or the
+  re-key finding no leg after all) puts A's recorded address and its last real value back, so the
+  retry is still judged against where A really was. A refresh that repeats both keys (master key,
+  salt and MKI) is answered as
+  before, while an MKI-only change is applied to the live leg or refused like a new key. A re-offer that moves the crypto-suite is refused rather than re-minted. **Limitation:** a
+  new key brought on a `c=0.0.0.0` hold itself is judged unmoved (the hold names no sender), so a
+  peer that moves and then opens that key at ROC 0 after a sequence wrap fails authentication; the
+  key brought on the unhold is judged correctly. The previous
+  inbound key is **not** kept alive: a packet sealed under it after the switch fails authentication
+  and is counted as `auth`, so the re-key never widens what authenticates, and the source gate and
+  the latch are untouched. A re-offer that no longer carries a usable `a=crypto` on a keyable suite
+  is refused (`the caller's leg is SDES-SRTP (RFC 4568) and A's re-offer carries no usable a=crypto;
+  not supported on a live call`) and the leg keeps its keys, where it used to be answered as plain
+  RTP. The anchored path (`attach_ws_bridge` on an `answer_local` call) moves the very leg the
+  pipeline holds, so a re-offer on either side of the attach lands on the same keys. A two-leg call
+  has no SDES takeover to re-key: `offer`/`answer` refuse it (`ws-takeover-secure-offerer`, above),
+  and so does a runtime takeover of a live relay with a secure offerer.
 - **HA.** A takeover call is not restorable — the external WebSocket session is not replicable state —
   so `checkpoint` refuses a single-leg call outright and `restore` rejects a `Ws` snapshot. Securing
   the leg does not change that; it is refused for the same reason it was before.
