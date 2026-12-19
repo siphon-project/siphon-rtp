@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.8.0] — 2026-12-19
+
 ### Added
 
 - **Per-attach `metadata` on `attach_ws_bridge`.** An optional opaque JSON object (at most 4096 bytes,
