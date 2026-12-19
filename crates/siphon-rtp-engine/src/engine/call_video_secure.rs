@@ -188,6 +188,10 @@ pub(super) struct VideoFlowRule {
     pub(super) endpoint: EndpointId,
     pub(super) ingress: Party,
     pub(super) rule: ForwardRule,
+    /// For an endpoint that is the party's separate RTCP port: its RTP endpoint, whose stream the
+    /// RTCP describes (RFC 3550 §11), so the bridge translates the RTCP by what that flow does to
+    /// the RTP (§7.1; [`BridgeFlowPlan::rtcp_of`]). `None` on an RTP endpoint, rtcp-mux included.
+    pub(super) rtcp_of: Option<EndpointId>,
 }
 
 /// The video legs a bridge already holds, one per party that had keys.
@@ -243,6 +247,7 @@ fn bridge_plan(
                 latch: flow.rule.latch != LatchPolicy::Off,
                 out_endpoint: flow.rule.out_endpoint,
                 out_dst: flow.rule.out_dst?,
+                rtcp_of: flow.rtcp_of,
             })
         })
         .collect();
@@ -373,6 +378,44 @@ impl VideoKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_separate_rtcp_endpoint_is_planned_with_the_rtp_endpoint_it_describes() {
+        let rule = |out: u64| ForwardRule {
+            out_endpoint: EndpointId(out),
+            out_dst: Some("192.0.2.1:4000".parse().expect("address")),
+            accepted_source: siphon_rtp_datapath::SourceFilter::Any,
+            latch: LatchPolicy::Off,
+            rtcp_to_userspace: false,
+        };
+        let flow = |endpoint: u64, ingress, out: u64, rtcp_of: Option<u64>| VideoFlowRule {
+            endpoint: EndpointId(endpoint),
+            ingress,
+            rule: rule(out),
+            rtcp_of: rtcp_of.map(EndpointId),
+        };
+        let rules = [
+            flow(1, Party::Near, 2, None),
+            flow(2, Party::Far, 1, None),
+            flow(3, Party::Near, 4, Some(1)),
+            flow(4, Party::Far, 3, Some(2)),
+        ];
+        let plan = bridge_plan(&VideoKeys::default(), &rules, (None, None), (None, None));
+        let linked: Vec<(EndpointId, Option<EndpointId>)> = plan
+            .flows
+            .iter()
+            .map(|flow| (flow.endpoint, flow.rtcp_of))
+            .collect();
+        assert_eq!(
+            linked,
+            [
+                (EndpointId(1), None),
+                (EndpointId(2), None),
+                (EndpointId(3), Some(EndpointId(1))),
+                (EndpointId(4), Some(EndpointId(2))),
+            ]
+        );
+    }
 
     fn stream(transport: &str, crypto: Vec<CryptoAttribute>) -> VideoStream {
         VideoStream {

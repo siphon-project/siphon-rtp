@@ -8,16 +8,94 @@
 //! over the taps a bridge flow carried, and reporting the same on the way back.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use siphon_rtp_datapath::{EndpointId, SourceFilter};
 
-use crate::egress_track::{continuation_timestamp, LastForwarded, StreamPosition};
+use crate::egress_track::{
+    continuation_timestamp, translate_report_in_place, EgressTrack, LastForwarded, ReportCommit,
+    SenderTotals, StreamPosition,
+};
+
 use crate::plain_tap::PlainTaps;
 use crate::reply_latch::SymmetricLatch;
 use crate::x3::X3Taps;
 
-use super::{Direction, MediaCall};
+use super::{Direction, Ingress, MediaCall, Outbound};
+use siphon_rtp_datapath::RxPacket;
+
+/// What a direction of a held call keeps of its party's reports ([`Direction::place_report`]).
+#[derive(Default)]
+pub(super) enum HeldReports {
+    /// The call is not held: the direction sends what it always did.
+    #[default]
+    NotHeld,
+    /// Held, and no track has been handed over: what the receiver has read under the SSRC the
+    /// direction sends by is not known here. Counts the compounds it withheld for that.
+    Untracked(AtomicU64),
+    /// Held, with the track the party's reports go through.
+    Tracked(Box<TrackedReports>),
+}
+
+pub(super) struct TrackedReports {
+    track: EgressTrack,
+    /// What the Sender Reports of the compound queued last record once the datapath has taken
+    /// it, and its place in what [`MediaCall::process`] queued.
+    queued: Option<(usize, ReportCommit)>,
+}
+
+/// The direction a held call relays a compound beside, for a party that keeps RTCP on a port of
+/// its own (RFC 5761 §5.1.1): where the compound is renamed and placed ([`Self::place`]).
+pub(crate) struct HeldRelay<'a> {
+    direction: &'a Direction,
+    renamed: &'a mut Vec<u8>,
+    commit: &'a mut Option<ReportCommit>,
+}
+
+impl HeldRelay<'_> {
+    /// `compound` under the SSRC the receiver reads the party's stream by, which is the stream the
+    /// totals are of (RFC 3550 §6.4.1), placed as [`Direction::place_report`] does: `None` when
+    /// it is to be withheld. The copy goes into the buffer the direction keeps.
+    ///
+    /// Before the hold has handed the party's track over, the direction can place no Sender
+    /// Report, here as on the muxed port: a compound with one is withheld (§6.4.1, §7.2), and any
+    /// other goes on as it was received.
+    pub(super) fn place<'b>(&'b mut self, compound: &'b [u8]) -> Option<&'b [u8]> {
+        if let HeldReports::Untracked(withheld) = &self.direction.reports {
+            if has_sender_report(compound) {
+                withheld.fetch_add(1, Ordering::Relaxed);
+                tracing::debug!(
+                    target: "siphon_rtp::media",
+                    "withheld an RTCP compound of a held party whose sender report cannot be \
+                     placed before its track is handed over"
+                );
+                return None;
+            }
+            return Some(compound);
+        }
+        self.renamed.clear();
+        self.renamed.extend_from_slice(compound);
+        siphon_rtp_media::rtcp::rewrite_report_sender_ssrc(
+            self.renamed,
+            self.direction.egress_ssrc,
+        );
+        *self.commit = self.direction.place_report(self.renamed)?;
+        Some(self.renamed)
+    }
+}
+
+/// Whether `compound` has a Sender Report (RFC 3550 §6.4.1), read as far as its lengths allow.
+fn has_sender_report(compound: &[u8]) -> bool {
+    let mut offset = 0;
+    while let Some(header) = compound.get(offset..offset + 4) {
+        if header[1] == siphon_rtp_media::rtcp::packet_type::SENDER_REPORT {
+            return true;
+        }
+        offset += (usize::from(u16::from_be_bytes([header[2], header[3]])) + 1) * 4;
+    }
+    false
+}
 
 /// What a party's egress continues from: the last packet the bridge flow forwarded toward it and the
 /// address its flow was sending to when it did.
@@ -47,6 +125,9 @@ pub struct HeldTaps {
     /// hand-over meets an established latch and is refused, not adopted as the reply destination
     /// (RTPBleed, docs/security-and-nat.md §4 layer 3).
     pub latch: SymmetricLatch,
+    /// The totals the party's Sender Reports had shown the other party (RFC 3550 §6.4.1), which the
+    /// flow that takes the party's stream back carries on from.
+    pub sender_totals: SenderTotals,
 }
 
 /// Everything [`MediaControl::ResumeHeld`](super::MediaControl::ResumeHeld) hands the actor once the
@@ -80,6 +161,13 @@ pub struct HeldBack {
 }
 
 impl Direction {
+    /// Move to the next egress sequence number, counting a wrap as a new cycle (RFC 3550 A.1).
+    pub(super) fn advance_egress_sequence(&mut self) {
+        let (next, wrapped) = self.egress_sequence.overflowing_add(1);
+        self.egress_sequence = next;
+        self.egress_cycles = self.egress_cycles.wrapping_add(u16::from(wrapped));
+    }
+
     /// The RTP clock of the egress stream and the timestamp step of one packet, in RTP ticks.
     /// Derived rather than stored: the clock is not the sample rate for every codec (G.722 samples
     /// at 16 kHz and clocks RTP at 8 kHz, RFC 3551 §4.5.2), but the step and the frame size say it.
@@ -100,11 +188,17 @@ impl Direction {
         if let Some(next) = held.next {
             self.egress_ssrc = next.ssrc;
             self.egress_sequence = next.sequence;
+            self.egress_cycles = next.cycles;
             self.egress_timestamp = next.timestamp;
         } else if let Some(last) = held.last {
             let (per_second, frame_ticks) = self.egress_ticks();
             self.egress_ssrc = last.position.ssrc;
-            self.egress_sequence = last.position.sequence.wrapping_add(1);
+            (self.egress_sequence, self.egress_cycles) = (
+                last.position.sequence.wrapping_add(1),
+                last.position
+                    .cycles
+                    .wrapping_add(u16::from(last.position.sequence == u16::MAX)),
+            );
             self.egress_timestamp = continuation_timestamp(
                 last.position.timestamp,
                 now.saturating_duration_since(last.at),
@@ -120,11 +214,86 @@ impl Direction {
         }
     }
 
+    /// Place the RTCP compound of this direction's party, which leaves under the SSRC the bridge
+    /// was sending, as the bridge flow did: on a held call its Sender Reports are held to the
+    /// totals that flow had relayed, by the same track and so the same rule (RFC 3550 §6.4.1).
+    /// `None` when the compound is to be withheld (§7.2): a report that would take the receiver's
+    /// totals back, or that cannot be placed. Otherwise what its Sender Reports record, which
+    /// moves nothing until the compound was sent ([`Self::queue_report`]).
+    ///
+    /// A held direction that was handed no track cannot place a Sender Report at all: the totals
+    /// the receiver has read under this SSRC are with the bridge flow, so every compound with one
+    /// is withheld (§6.4.1, §7.2) until a release hands the stream to a flow that has a track.
+    /// Receiver Reports and every other packet are not affected.
+    pub(super) fn place_report(&self, compound: &mut Vec<u8>) -> Option<Option<ReportCommit>> {
+        let track = match &self.reports {
+            HeldReports::NotHeld => return Some(None),
+            HeldReports::Untracked(_) if !has_sender_report(compound) => return Some(None),
+            HeldReports::Untracked(withheld) => {
+                withheld.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+            HeldReports::Tracked(tracked) => Some(&tracked.track),
+        };
+        let placed = track.and_then(|track| translate_report_in_place(Some(track), None, compound));
+        if placed.is_none() {
+            tracing::debug!(
+                target: "siphon_rtp::media",
+                ssrc = self.egress_ssrc,
+                tracked = track.is_some(),
+                "withheld an RTCP compound of a held party whose sender report cannot be placed \
+                 after the totals its receiver has read"
+            );
+        }
+        placed
+    }
+
+    /// The compound [`Self::place_report`] placed was queued at `index` of what the call sends:
+    /// what it records waits for the datapath to take it ([`MediaCall::datagram_outcome`]).
+    pub(super) fn queue_report(&mut self, index: usize, commit: Option<ReportCommit>) {
+        if let HeldReports::Tracked(tracked) = &mut self.reports {
+            tracked.queued = commit.map(|commit| (index, commit));
+        }
+    }
+
+    /// RFC 3550 §6.4.1: the totals are of what was sent, so they move when the datapath took the
+    /// compound, and a compound it refused has moved nothing.
+    fn report_outcome(&mut self, index: usize, sent: bool) {
+        let HeldReports::Tracked(tracked) = &mut self.reports else {
+            return;
+        };
+        if let Some((_, commit)) = tracked.queued.take_if(|(queued, _)| *queued == index) {
+            if sent {
+                tracked.track.commit_report(Some(commit));
+            }
+        }
+    }
+
+    /// How many RTCP compounds this held direction withheld before it had a track.
+    #[cfg(test)]
+    pub(super) fn rtcp_withheld(&self) -> u64 {
+        match &self.reports {
+            HeldReports::NotHeld => 0,
+            HeldReports::Untracked(withheld) => withheld.load(Ordering::Relaxed),
+            HeldReports::Tracked(tracked) => tracked.track.rtcp_withheld(),
+        }
+    }
+
     fn adopt_taps(&mut self, taps: HeldTaps) {
         self.x3 = taps.x3;
         // Without the taps removed while they were in transit (src/plain_tap.rs).
         self.plain_taps = taps.plain.live();
         self.source_latch = taps.latch;
+        // The reports of a held party go through a track of their own from here, whatever the
+        // bridge had to hand on: what is relayed during the hold is handed back with the stream.
+        let track = EgressTrack::guarded();
+        track.adopt_sender_totals(&taps.sender_totals);
+        // What was withheld while there was no track is counted with what the track withholds.
+        if let HeldReports::Untracked(withheld) = &self.reports {
+            track.count_rtcp_withheld(withheld.load(Ordering::Relaxed));
+        }
+        let queued = None;
+        self.reports = HeldReports::Tracked(Box::new(TrackedReports { track, queued }));
     }
 
     fn held_back(&mut self) -> HeldBack {
@@ -133,6 +302,7 @@ impl Direction {
                 ssrc: self.egress_ssrc,
                 sequence: self.egress_sequence,
                 timestamp: self.egress_timestamp,
+                cycles: self.egress_cycles,
             },
             destination: self.egress_dst,
             ingress: (self.ingress_endpoint, self.accepted_source),
@@ -140,6 +310,16 @@ impl Direction {
                 x3: std::mem::take(&mut self.x3),
                 plain: std::mem::take(&mut self.plain_taps),
                 latch: std::mem::take(&mut self.source_latch),
+                // Still held, and without a track from here.
+                sender_totals: match std::mem::replace(
+                    &mut self.reports,
+                    HeldReports::Untracked(AtomicU64::new(0)),
+                ) {
+                    HeldReports::Tracked(tracked) => {
+                        tracked.track.sender_totals().before_a_restart()
+                    }
+                    _ => SenderTotals::default(),
+                },
             },
         }
     }
@@ -154,6 +334,8 @@ impl MediaCall {
     pub fn gated_for_hold(mut self) -> Self {
         self.a_to_b.secure_pending = true;
         self.b_to_a.secure_pending = true;
+        self.a_to_b.reports = HeldReports::Untracked(AtomicU64::new(0));
+        self.b_to_a.reports = HeldReports::Untracked(AtomicU64::new(0));
         self
     }
 
@@ -173,6 +355,51 @@ impl MediaCall {
     #[cfg(test)]
     pub(crate) fn gated(&self) -> (bool, bool) {
         (self.a_to_b.secure_pending, self.b_to_a.secure_pending)
+    }
+
+    /// The datapath took (`sent`) or refused the datagram at `index` of what the last
+    /// [`MediaCall::process`] queued: what a relayed compound records moves only now.
+    pub fn datagram_outcome(&mut self, index: usize, sent: bool) {
+        self.a_to_b.report_outcome(index, sent);
+        self.b_to_a.report_outcome(index, sent);
+    }
+
+    /// Relay a datagram that arrived on the companion RTCP endpoint of relay `relay`: gated,
+    /// (de)crypted and sent toward the peer's RTCP port. On a held call the compound of a party
+    /// goes through the track of the direction that carries the same party's RTP, as the reports
+    /// on the muxed port do ([`Direction::place_report`]).
+    pub(super) fn relay_companion(
+        &mut self,
+        relay: usize,
+        packet: &RxPacket,
+        out: &mut Vec<Outbound>,
+    ) -> Ingress {
+        let Some(relay) = self.rtcp.get(relay) else {
+            return Ingress::Refused;
+        };
+        let direction = match relay.from_caller {
+            Some(true) => Some(&mut self.a_to_b),
+            Some(false) => Some(&mut self.b_to_a),
+            None => None,
+        };
+        let held = |direction: &&mut Direction| !matches!(direction.reports, HeldReports::NotHeld);
+        let Some(direction) = direction.filter(held) else {
+            return relay.relay_gated(relay.egress_dst, packet, &self.call_id, out, None);
+        };
+        let mut renamed = std::mem::take(&mut direction.rtcp_scratch);
+        let mut commit = None;
+        let index = out.len();
+        let held = HeldRelay {
+            direction: &*direction,
+            renamed: &mut renamed,
+            commit: &mut commit,
+        };
+        let verdict = relay.relay_gated(relay.egress_dst, packet, &self.call_id, out, Some(held));
+        direction.rtcp_scratch = renamed;
+        if out.len() > index {
+            direction.queue_report(index, commit);
+        }
+        verdict
     }
 
     /// Take over what the bridge held: continue each egress stream, adopt each party's taps, and,
@@ -259,6 +486,7 @@ mod tests {
                         ssrc: 0x1111_1111,
                         sequence: 65_535,
                         timestamp: 4_000_000_000,
+                        cycles: 0,
                     },
                     at,
                 }),
@@ -272,6 +500,7 @@ mod tests {
         });
         assert_eq!(call.b_to_a.egress_ssrc, 0x1111_1111);
         assert_eq!(call.b_to_a.egress_sequence, 0, "65535 + 1 wraps");
+        assert_eq!(call.b_to_a.egress_cycles, 1, "the wrap is a new cycle");
         assert_eq!(
             call.b_to_a.egress_timestamp,
             4_000_000_000u32.wrapping_add(call.b_to_a.egress_timestamp_increment),
@@ -286,6 +515,67 @@ mod tests {
             call.a_to_b.secure_pending,
             "the gate stays until a key lands"
         );
+    }
+
+    /// RFC 3550 §6.4.1: the totals a bridge flow's Sender Reports had shown go back to the bridge
+    /// with the party they belong to, whatever the actor did in between.
+    #[test]
+    fn the_sender_totals_of_a_held_party_are_handed_back_with_it() {
+        use crate::egress_track::EgressTrack;
+        let report = |ssrc: u32, packets: u32| {
+            let mut out = [0u8; 28];
+            let length = siphon_rtp_media::rtcp::write_sender_report(
+                ssrc,
+                1 << 40,
+                0,
+                packets,
+                0,
+                &[],
+                &mut out,
+            )
+            .expect("fits");
+            out[..length].to_vec()
+        };
+        // Two guarded bridge flows, each having relayed one Sender Report of its party.
+        let totals_of = |ssrc: u32| {
+            let track = EgressTrack::guarded();
+            let mut packet = vec![0x80, 0, 0, 1, 0, 0, 0, 160];
+            packet.extend_from_slice(&ssrc.to_be_bytes());
+            packet.extend_from_slice(&[0xFF; 160]);
+            let _ = track.admit(&packet);
+            track.commit();
+            let mut scratch = Vec::new();
+            let sent = report(ssrc, 100);
+            let (_, commit) =
+                crate::egress_track::translate_report(Some(&track), None, &sent, &mut scratch)
+                    .expect("relayed");
+            // The compound has left: its counts are recorded.
+            track.commit_report(commit);
+            assert_eq!(track.sender_totals().streams_named(), vec![ssrc]);
+            track.sender_totals()
+        };
+        let mut call = super::super::tests::ulaw_alaw_call().gated_for_hold();
+        call.resume_held(HeldResume {
+            toward_a: HeldEgress::default(),
+            toward_b: HeldEgress::default(),
+            taps_a: HeldTaps {
+                sender_totals: totals_of(0xA),
+                ..HeldTaps::default()
+            },
+            taps_b: HeldTaps {
+                sender_totals: totals_of(0xB),
+                ..HeldTaps::default()
+            },
+            ungate: true,
+        });
+        let [a_side, b_side] = call.held_back();
+        // Each side's totals come back on its own side: a flow that adopts them holds a report
+        // that restarts the counts to what the receiver read.
+        for (back, ssrc) in [(a_side, 0xAu32), (b_side, 0xB)] {
+            let track = EgressTrack::guarded();
+            track.adopt_sender_totals(&back.taps.sender_totals);
+            assert_eq!(track.sender_totals().streams_named(), vec![ssrc]);
+        }
     }
 
     #[test]

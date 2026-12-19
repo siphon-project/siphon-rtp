@@ -115,6 +115,19 @@ mod redirect_after_register;
 mod reoffer_relatch;
 mod sdes_dtls_transcrypt;
 mod sdes_rekey;
+/// The sender information of a Sender Report a test sends (RFC 3550 §6.4.1): the NTP timestamp is
+/// wall-clock time, so every one is later than the last, and not zero.
+pub(super) fn sender_info() -> [u8; 20] {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let mut info = [0u8; 20];
+    info[..4].copy_from_slice(
+        &NEXT
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_be_bytes(),
+    );
+    info
+}
+
 mod secure_hold;
 mod siprec_per_leg;
 mod split_recording_teardown;

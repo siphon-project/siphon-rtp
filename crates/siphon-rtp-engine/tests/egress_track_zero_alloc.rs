@@ -100,6 +100,7 @@ fn renumbering_a_released_stream_allocates_nothing_in_the_steady_state() {
             ssrc: 0x0A0A_0A0A,
             sequence: 5_000,
             timestamp: 800_000,
+            cycles: 0,
         }))
     };
     assert_eq!(allocations_over(&continuing(), false), 0);

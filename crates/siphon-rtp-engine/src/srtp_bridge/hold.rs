@@ -105,6 +105,10 @@ impl<D: siphon_rtp_datapath::Datapath + Clone + 'static> SrtpBridge<D> {
         if let Some(destination) = finished.destination {
             flow.out_dst = destination;
         }
+        let totals = finished
+            .taps
+            .as_ref()
+            .map(|taps| taps.sender_totals.clone());
         if let Some(taps) = finished.taps {
             flow.x3 = taps.x3;
             // Without the taps removed while the actor held them (src/plain_tap.rs).
@@ -119,6 +123,12 @@ impl<D: siphon_rtp_datapath::Datapath + Clone + 'static> SrtpBridge<D> {
         if finished.lost {
             flow.track.resolve_lost();
         } else {
+            // RFC 3550 §6.4.1: the stream goes on under its SSRC, and so do the totals of its
+            // reports. In place before the flow opens: until then it refuses everything, and a
+            // report relayed between the two would go out as its source's first.
+            if let Some(totals) = &totals {
+                flow.track.adopt_sender_totals(totals);
+            }
             flow.track.resolve(finished.next);
         }
         true
@@ -145,6 +155,7 @@ impl<D: siphon_rtp_datapath::Datapath + Clone + 'static> SrtpBridge<D> {
                             .as_ref()
                             .and_then(|latch| latch.lock().ok().map(|latch| latch.clone()))
                             .unwrap_or_default(),
+                        sender_totals: flow.track.sender_totals(),
                     },
                 })
             })
