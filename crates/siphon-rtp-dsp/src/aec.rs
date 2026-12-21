@@ -574,6 +574,25 @@ impl FarEndReference {
     }
 }
 
+/// How far ahead of the located correlation peak the filter's first tap is placed, in microseconds.
+///
+/// GCC-PHAT reports the *tallest* lag of the echo path, a point estimate of a distributed response.
+/// A path that is not a pure delay (a linear-phase resampler pair, a band-limiting or room filter)
+/// carries energy before that peak as well as after it, and a filter whose first tap is exactly the
+/// peak models only the part at or after it: the leading energy is never cancelled and caps ERLE at a
+/// few dB (a symmetric 4-tap path: 72 dB -> 2.4 dB). So the filter starts ahead of the located delay
+/// and is that much longer, which keeps the configured reach past the peak (clamped where the filter
+/// is already at [`MAX_TAIL_SAMPLES`]: the guard then only takes what fits). This is our own
+/// reasoning from the measurements, not a cited standard. 2 ms covers the combined pre-peak spread
+/// of two 32-tap-per-phase polyphase resamplers (about 1.3 ms) with margin; it is a duration, not a
+/// sample count, so it scales with the rate.
+const PRE_PEAK_GUARD_MICROS: u32 = 2_000;
+
+/// [`PRE_PEAK_GUARD_MICROS`] at `sample_rate_hz`, in samples.
+fn pre_peak_guard_samples(sample_rate_hz: u32) -> usize {
+    (u64::from(sample_rate_hz) * u64::from(PRE_PEAK_GUARD_MICROS) / 1_000_000) as usize
+}
+
 /// The GCC-PHAT block size for a search range: the smallest power of two that is at least twice the
 /// range (so the circular cross-correlation approximates the linear one across the whole search
 /// span), clamped to `[DELAY_BLOCK_MIN, DELAY_BLOCK_MAX]`.
@@ -1196,6 +1215,10 @@ struct MdfFilter {
     last_correlation: Option<f32>,
     /// Whether the most recent block was frozen for (NCC) double-talk.
     doubletalk_active: bool,
+    /// Samples the reference alignment sits ahead of the located delay (see
+    /// [`PRE_PEAK_GUARD_MICROS`]); 0 until a delay is applied. `reference.bulk_delay + guard` is the
+    /// located delay.
+    guard: usize,
     /// Remaining blocks the two-path adaptation stays frozen after the last NCC trigger.
     dt_hold_blocks: usize,
     /// Two-path bootstrap guard: until the NCC has confirmed echo-only (`ρ ≥ NCC_COPY_THRESHOLD`) at
@@ -1275,15 +1298,17 @@ impl MdfFilter {
             dtd: MdfDtd::Geigel,
             last_correlation: None,
             doubletalk_active: false,
+            guard: 0,
             dt_hold_blocks: 0,
             converged_once: false,
         })
     }
 
-    /// The bulk delay currently applied to the reference alignment.
+    /// The located bulk delay this filter is aligned to (the reference alignment plus its
+    /// [`PRE_PEAK_GUARD_MICROS`] guard), i.e. what the estimator reported.
     #[inline]
     fn bulk_delay(&self) -> usize {
-        self.reference.bulk_delay
+        self.reference.bulk_delay + self.guard
     }
 
     /// Turn on frame-synchronous echo-estimate capture (paid only when a residual-echo suppressor is
@@ -1304,8 +1329,12 @@ impl MdfFilter {
     /// state is reset too: the zeroed filter is unconverged again, so the NCC must re-bootstrap
     /// (otherwise a stale `converged_once` would freeze the just-reset filter into a permanent
     /// double-talk deadlock on the poor early echo estimate).
-    fn set_bulk_delay(&mut self, bulk_delay: usize) {
-        self.reference.set_bulk_delay(bulk_delay);
+    fn set_bulk_delay(&mut self, located_delay: usize, guard: usize) {
+        // The filter's first tap sits `guard` samples ahead of the located peak, so a path that
+        // spreads energy before its strongest tap is still inside the modelled span.
+        let guard = guard.min(located_delay);
+        self.reference.set_bulk_delay(located_delay - guard);
+        self.guard = guard;
         self.weights
             .iter_mut()
             .for_each(|w| *w = Complex::default());
@@ -1558,6 +1587,7 @@ impl MdfFilter {
         self.out_len = self.block_size;
         self.reference.reset();
         self.reference.set_bulk_delay(0);
+        self.guard = 0;
         self.last_correlation = None;
         self.doubletalk_active = false;
         self.dt_hold_blocks = 0;
@@ -1645,6 +1675,16 @@ pub struct EchoCanceller {
     /// the linear residual byte-for-byte, so every existing constructor is unaffected. See
     /// [`EchoCanceller::with_residual_suppression`].
     res: Option<ResidualEchoSuppressor>,
+    /// Filter taps beyond the reported tail, there to start the filter ahead of the located delay (the
+    /// pre-peak guard, see [`PRE_PEAK_GUARD_MICROS`], rounded up to whole partitions for the MDF); 0
+    /// for a fixed-delay canceller. `tail_samples` is the whole filter, so the reach past the located
+    /// delay is at least the configured tail, `tail_samples - guard_taps`.
+    guard_taps: usize,
+    /// Samples the filter starts ahead of the located delay: the pre-peak guard, clamped to what fits
+    /// under [`MAX_TAIL_SAMPLES`] (0 for a fixed-delay canceller).
+    guard_samples: usize,
+    /// Guard samples the time-domain ring is currently aligned ahead of the located delay.
+    guard_applied: usize,
     /// Preallocated snapshot of the near-end frame (normalized) taken **before** the time-domain
     /// backend overwrites it, so the residual-echo suppressor can form `y_echo = near − residual`
     /// (the MDF backend captures its own frame-aligned echo estimate instead). Length `frame_samples`.
@@ -1728,6 +1768,9 @@ impl EchoCanceller {
             delay_estimator: None,
             mdf: None,
             res: None,
+            guard_taps: 0,
+            guard_samples: 0,
+            guard_applied: 0,
             res_near_snapshot: vec![0.0; frame_samples],
             res_echo_frame: vec![0.0; frame_samples],
         })
@@ -1761,6 +1804,10 @@ impl EchoCanceller {
         // the (larger) alignment ring.
         let delay_estimator = DelayEstimator::new(search_range_samples)?;
         let frame_samples = (sample_rate_hz / 50) as usize;
+        // The filter starts `guard` samples ahead of the located delay, so it is `guard` taps longer
+        // to keep the configured reach past it.
+        let guard = pre_peak_guard_samples(sample_rate_hz).min(MAX_TAIL_SAMPLES - tail_samples);
+        let tail_samples = tail_samples + guard;
         Ok(Self {
             sample_rate_hz,
             frame_samples,
@@ -1786,6 +1833,9 @@ impl EchoCanceller {
             delay_estimator: Some(delay_estimator),
             mdf: None,
             res: None,
+            guard_taps: guard,
+            guard_samples: guard,
+            guard_applied: 0,
             res_near_snapshot: vec![0.0; frame_samples],
             res_echo_frame: vec![0.0; frame_samples],
         })
@@ -1822,8 +1872,8 @@ impl EchoCanceller {
     /// **That cost is not small.** The MDF runs the gradient constraint's
     /// IFFT/FFT pair *inside* the per-partition loop, so an adapting block costs `2K + 3` transforms
     /// for `K = ceil(tail / block_size)` partitions, not one transform plus `O(K)` multiply-
-    /// accumulates. Measured against the 64 ms tail (`K = 4`) the estimating build uses once the bulk
-    /// delay is removed, a 512 ms tail (`K = 32`) is roughly **6×** the per-frame work and a 1 s one
+    /// accumulates. Measured against a 64 ms tail (`K = 4`; the estimating build now adds one partition
+    /// for its pre-peak guard, `K = 5`, about 15% more) a 512 ms tail (`K = 32`) is roughly **6×** the per-frame work and a 1 s one
     /// (`K = 63`) roughly **11.5×** — 40.6 µs → 242 µs → 463 µs per 20 ms frame at 16 kHz, and
     /// 18.0 µs → 110 µs → 207 µs at 8 kHz. State grows with it: a wideband leg's canceller measures
     /// 238 KiB at a 512 ms tail and 424 KiB at 1 s, which is affine rather than proportional
@@ -1881,8 +1931,27 @@ impl EchoCanceller {
             return Err(AecError::InvalidSampleRate(sample_rate_hz));
         }
         let frame_samples = (sample_rate_hz / 50) as usize;
-        let mdf = MdfFilter::new(frame_samples, tail_samples, max_bulk_delay)?;
+        if tail_samples == 0 || tail_samples > MAX_TAIL_SAMPLES {
+            return Err(AecError::InvalidTail {
+                got: tail_samples,
+                max: MAX_TAIL_SAMPLES,
+            });
+        }
+        // An estimating canceller starts the filter `guard` samples ahead of the located delay, so
+        // the span grows by the guard and the reach past the located delay stays the configured tail.
+        // Clamped where the filter is already at the cap, so a tail the cap accepts is still accepted
+        // (the reach past the located delay is then the cap minus whatever guard does not fit).
+        let guard = if delay_estimator.is_some() {
+            let cap = MAX_TAIL_SAMPLES.min(MDF_MAX_PARTITIONS * floor_power_of_two(frame_samples));
+            pre_peak_guard_samples(sample_rate_hz).min(cap.saturating_sub(tail_samples))
+        } else {
+            0
+        };
+        let mdf = MdfFilter::new(frame_samples, tail_samples + guard, max_bulk_delay)?;
         let tail = mdf.tail;
+        // The reported tail stays the configured one rounded up to whole partitions, as before the
+        // guard: the extra partition(s) are the guard's.
+        let reported_tail = tail_samples.div_ceil(mdf.block_size) * mdf.block_size;
         Ok(Self {
             sample_rate_hz,
             frame_samples,
@@ -1903,6 +1972,9 @@ impl EchoCanceller {
             delay_estimator,
             mdf: Some(mdf),
             res: None,
+            guard_taps: tail - reported_tail,
+            guard_samples: guard,
+            guard_applied: 0,
             res_near_snapshot: vec![0.0; frame_samples],
             res_echo_frame: vec![0.0; frame_samples],
         })
@@ -2054,17 +2126,17 @@ impl EchoCanceller {
     /// The adaptive filter tail length in samples.
     #[must_use]
     pub fn tail_samples(&self) -> usize {
-        self.tail_samples
+        self.tail_samples - self.guard_taps
     }
 
-    /// The bulk delay currently applied to the far-end alignment ring, in samples. For a fixed-delay
-    /// canceller this is the configured value; with automatic estimation it is the current estimate
-    /// (0 until the first lock).
+    /// The bulk delay the canceller is aligned to, in samples. For a fixed-delay canceller this is
+    /// the configured value; with automatic estimation it is the located delay (0 until the first
+    /// lock), not the ring offset: the filter itself starts 2 ms earlier.
     #[must_use]
     pub fn bulk_delay_samples(&self) -> usize {
         match self.mdf.as_ref() {
             Some(mdf) => mdf.bulk_delay(),
-            None => self.reference.bulk_delay,
+            None => self.reference.bulk_delay + self.guard_applied,
         }
     }
 
@@ -2313,7 +2385,7 @@ impl EchoCanceller {
         if let Some(new_delay) = realign {
             if let Some(mdf) = self.mdf.as_mut() {
                 if new_delay != mdf.bulk_delay() {
-                    mdf.set_bulk_delay(new_delay);
+                    mdf.set_bulk_delay(new_delay, self.guard_samples);
                 }
             }
         }
@@ -2337,6 +2409,14 @@ impl EchoCanceller {
         }
     }
 
+    /// Align the time-domain ring [`PRE_PEAK_GUARD_MICROS`] ahead of the located delay (never below
+    /// zero), so the filter also covers a path's energy before its strongest tap.
+    fn set_time_domain_delay(&mut self, located_delay: usize) {
+        let guard = self.guard_samples.min(located_delay);
+        self.reference.set_bulk_delay(located_delay - guard);
+        self.guard_applied = guard;
+    }
+
     /// A frame left untouched because no delay has been located yet: report no double-talk and no
     /// correlation, so nothing downstream reads a verdict the canceller never formed.
     fn pass_through(&mut self) {
@@ -2344,9 +2424,9 @@ impl EchoCanceller {
         self.last_correlation = None;
     }
 
-    /// The single-filter, Geigel-gated cancel path (the default). Kept byte-for-byte identical to the
-    /// pre-two-path implementation so the committed golden residual and the delay-estimation tests do
-    /// not move.
+    /// The single-filter, Geigel-gated cancel path (the default). Without a delay estimator it is
+    /// byte-for-byte the pre-two-path implementation, so the committed golden residual does not move.
+    /// An estimating build differs from it by the pre-peak guard.
     fn cancel_geigel(
         &mut self,
         n: usize,
@@ -2373,8 +2453,8 @@ impl EchoCanceller {
             .as_mut()
             .and_then(|estimator| estimator.observe(&near_end[..n], &reference[..n], adapt));
         if let Some(new_delay) = realign {
-            if new_delay != self.reference.bulk_delay {
-                self.reference.set_bulk_delay(new_delay);
+            if new_delay != self.reference.bulk_delay + self.guard_applied {
+                self.set_time_domain_delay(new_delay);
                 self.weights.iter_mut().for_each(|weight| *weight = 0.0);
             }
         }
@@ -2456,8 +2536,8 @@ impl EchoCanceller {
             estimator.observe(&near_end[..n], &reference[..n], background_adapt)
         });
         if let Some(new_delay) = realign {
-            if new_delay != self.reference.bulk_delay {
-                self.reference.set_bulk_delay(new_delay);
+            if new_delay != self.reference.bulk_delay + self.guard_applied {
+                self.set_time_domain_delay(new_delay);
                 self.weights.iter_mut().for_each(|weight| *weight = 0.0);
                 self.foreground.iter_mut().for_each(|weight| *weight = 0.0);
                 // The re-aligned filters are unconverged again — reset the two-path bootstrap/DTD state
@@ -2587,6 +2667,7 @@ impl EchoCanceller {
                 estimator.reset();
             }
             self.reference.set_bulk_delay(0);
+            self.guard_applied = 0;
         }
         if let Some(mdf) = self.mdf.as_mut() {
             mdf.reset();
@@ -5676,5 +5757,284 @@ mod tests {
             moved = moved.or(estimator.decide(700, 80.0));
         }
         assert_eq!(moved, Some(700));
+    }
+
+    // ---- echo paths that smear energy ahead of their strongest tap ----
+
+    /// The production shape of the canceller for a stream at `rate_hz`: 64 ms tail, a 256 ms search
+    /// window (capped at the estimator's sample limit), MDF + GCC-PHAT + two-path.
+    fn production_canceller(rate_hz: u32) -> EchoCanceller {
+        let tail = (rate_hz * 64 / 1000) as usize;
+        let search = ((rate_hz * 256 / 1000) as usize).min(EchoCanceller::MAX_DELAY_SEARCH_SAMPLES);
+        EchoCanceller::with_mdf_delay_estimation(rate_hz, tail, search)
+            .expect("build")
+            .with_two_path_dtd()
+    }
+
+    /// `seconds` of far-end noise at `rate_hz`; `coloured` runs it through a one-pole low-pass so the
+    /// spectrum is speech-like rather than flat.
+    fn smear_far_end(
+        prng: &mut SplitMix64,
+        rate_hz: u32,
+        seconds: usize,
+        coloured: bool,
+    ) -> Vec<i16> {
+        let mut state = 0.0f32;
+        (0..rate_hz as usize * seconds)
+            .map(|_| {
+                let white = prng.next_noise(0.3);
+                if coloured {
+                    state = 0.3 * white + 0.7 * state;
+                    super::denormalize(state * 1.5)
+                } else {
+                    super::denormalize(white)
+                }
+            })
+            .collect()
+    }
+
+    /// Seeds every multi-seed case below runs and asserts, so a pass is not one lucky noise draw.
+    const SEEDS: std::ops::Range<u64> = 0..20;
+
+    /// ERLE of `canceller` against an echo of `taps` (sample offsets from a base delay, with gains)
+    /// of a far end of `seconds` at one rate. Logical sample clock only.
+    fn fir_path_erle_with(
+        mut canceller: EchoCanceller,
+        base_delay: usize,
+        taps: &[(usize, f32)],
+        coloured: bool,
+        seed: u64,
+        seconds: usize,
+    ) -> f64 {
+        let rate_hz = canceller.sample_rate_hz();
+        let frame = (rate_hz / 50) as usize;
+        let mut prng = SplitMix64::new(0x5EA2_0001 ^ (seed << 16));
+        let far = smear_far_end(&mut prng, rate_hz, seconds, coloured);
+        let normalized = normalize(&far);
+        let mut rir = vec![0.0f32; taps.iter().map(|&(offset, _)| offset).max().unwrap_or(0) + 1];
+        for &(offset, gain) in taps {
+            rir[offset] = gain;
+        }
+        let echo = synthesize_echo(&normalized, &rir, base_delay);
+        run_echo_only_erle(&mut canceller, &far, &echo, frame, 100)
+    }
+
+    fn fir_path_erle(
+        rate_hz: u32,
+        base_delay: usize,
+        taps: &[(usize, f32)],
+        coloured: bool,
+        seed: u64,
+    ) -> f64 {
+        fir_path_erle_with(
+            production_canceller(rate_hz),
+            base_delay,
+            taps,
+            coloured,
+            seed,
+            12,
+        )
+    }
+
+    /// Every seed in [`SEEDS`] of a case, as `(seed, erle)` pairs that missed `bar_db`. `open` names
+    /// seeds that are not asserted because a defect outside this fix's scope decides them (traced,
+    /// not tuned away): either the NCC double-talk detector freezes adaptation on echo-only audio
+    /// (ERLE stuck at 1 to 2 dB, 450 of 600 frames flagged double-talk), or the estimator is starved
+    /// by the per-frame Geigel gate and locks too late to converge inside the run. Both are open and
+    /// pending a design decision.
+    fn seeds_below(
+        bar_db: f64,
+        open: &[u64],
+        mut erle_of_seed: impl FnMut(u64) -> f64,
+    ) -> Vec<(u64, f64)> {
+        SEEDS
+            .filter(|seed| !open.contains(seed))
+            .map(|seed| (seed, erle_of_seed(seed)))
+            .filter(|&(_, erle)| erle < bar_db)
+            .collect()
+    }
+
+    /// An echo through a 4-tap symmetric FIR (taps at delay 640..=643 at 16 kHz): the strongest
+    /// samples are the middle two, with energy on both sides, as a linear-phase filter leaves it. The
+    /// canceller located the peak and modelled only taps from there on, so the leading tap stayed.
+    #[test]
+    fn a_symmetric_fir_echo_path_is_cancelled_to_the_equal_rate_bar() {
+        let taps = [(0, 0.05), (1, 0.15), (2, 0.15), (3, 0.05)];
+        for (rate_hz, delay) in [(16_000u32, 640usize), (8_000, 320)] {
+            for coloured in [false, true] {
+                // 16 kHz coloured seed 1: NCC freeze.
+                let open: &[u64] = if rate_hz == 16_000 && coloured {
+                    &[1]
+                } else {
+                    &[]
+                };
+                let missed = seeds_below(20.0, open, |seed| {
+                    fir_path_erle(rate_hz, delay, &taps, coloured, seed)
+                });
+                assert!(
+                    missed.is_empty(),
+                    "{rate_hz} Hz coloured={coloured}: symmetric FIR echo path, (seed, ERLE dB) under 20: {missed:?}"
+                );
+            }
+        }
+    }
+
+    /// A reflection at the very last tap of the configured tail (`tail - 1` samples past the located
+    /// peak: 511 at 8 kHz, 1023 at 16 kHz). Moving the filter ahead of the peak must not shorten how
+    /// far past it the filter reaches.
+    #[test]
+    fn a_reflection_at_the_end_of_the_tail_is_still_cancelled() {
+        for (rate_hz, delay) in [(8_000u32, 480usize), (16_000, 960)] {
+            let last = (rate_hz * 64 / 1000) as usize - 1;
+            let taps = [(0, 0.3), (last, 0.1)];
+            let missed = seeds_below(20.0, &[], |seed| {
+                fir_path_erle(rate_hz, delay, &taps, false, seed)
+            });
+            assert!(
+                missed.is_empty(),
+                "{rate_hz} Hz: reflection at offset {last}, (seed, ERLE dB) under 20: {missed:?}"
+            );
+        }
+    }
+
+    /// The time-domain delay-estimating backends (the public `with_delay_estimation`, alone and with
+    /// the two-path detector) align their filter on the same located peak, so they need the same
+    /// head-room ahead of it.
+    #[test]
+    fn the_time_domain_estimating_backends_cancel_a_symmetric_fir_path() {
+        let taps = [(0, 0.05), (1, 0.15), (2, 0.15), (3, 0.05)];
+        for two_path in [false, true] {
+            let missed = seeds_below(20.0, &[], |seed| {
+                let canceller =
+                    EchoCanceller::with_delay_estimation(8_000, 256, 1_024).expect("build");
+                let canceller = if two_path {
+                    canceller.with_two_path_dtd()
+                } else {
+                    canceller
+                };
+                fir_path_erle_with(canceller, 320, &taps, false, seed, 12)
+            });
+            assert!(
+                missed.is_empty(),
+                "time-domain two_path={two_path}: (seed, ERLE dB) under 20: {missed:?}"
+            );
+        }
+    }
+
+    const ECHO_GAIN: f32 = 0.4;
+
+    /// The wire rate differs from the party rate: the far end the canceller sees is at the wire
+    /// rate, the echo went wire -> party -> (60 ms, gain 0.4) -> wire through two linear-phase
+    /// resamplers. `(party_hz, wire_hz)`; returns the ERLE at the wire rate and the located delay.
+    fn resampled_path_erle(
+        party_hz: u32,
+        wire_hz: u32,
+        coloured: bool,
+        seed: u64,
+    ) -> (f64, Option<usize>) {
+        use crate::resample::Resampler;
+        let frame = (wire_hz / 50) as usize;
+        let mut prng = SplitMix64::new(0x5EA2_0002 ^ (seed << 16));
+        let far = smear_far_end(&mut prng, wire_hz, 12, coloured);
+        let mut party_far = Vec::new();
+        Resampler::new(wire_hz, party_hz)
+            .expect("down")
+            .process(&far, &mut party_far);
+        let delay = (party_hz * 60 / 1000) as usize;
+        let party_echo: Vec<i16> = (0..party_far.len())
+            .map(|n| match n.checked_sub(delay) {
+                Some(source) => {
+                    super::denormalize(ECHO_GAIN * f32::from(party_far[source]) / SAMPLE_SCALE)
+                }
+                None => 0,
+            })
+            .collect();
+        let mut echo = Vec::new();
+        Resampler::new(party_hz, wire_hz)
+            .expect("up")
+            .process(&party_echo, &mut echo);
+        let frames = far.len().min(echo.len()) / frame;
+        let far = &far[..frames * frame];
+        let echo = &echo[..frames * frame];
+        let mut canceller = production_canceller(wire_hz);
+        let erle = run_echo_only_erle(&mut canceller, far, echo, frame, 100);
+        (erle, canceller.estimated_bulk_delay())
+    }
+
+    /// The echo of a party at a different rate than the wire is the far end through two
+    /// linear-phase resamplers, which spread the path both sides of its peak. Equal rates is the
+    /// cleanest instance (a 63-tap linear-phase path, no rate change, so a linear canceller can
+    /// remove all of it); an 8 kHz party on a 16 or 24 kHz wire is the converting case.
+    ///
+    /// Not asserted here, each limited by something other than the pre-peak span (see the CHANGELOG
+    /// entry): full-band noise through a 2:1 down/up pair aliases near the party Nyquist, which no
+    /// linear canceller removes (white 8k/16k reaches 19.5 dB); a 16 kHz party on an 8 kHz wire, and
+    /// some seeds of the shapes below, are starved by the estimator's per-frame Geigel gate or frozen
+    /// by the NCC double-talk detector, both open.
+    #[test]
+    fn a_resampled_round_trip_echo_is_cancelled_to_the_equal_rate_bar() {
+        for (party_hz, wire_hz, coloured) in [
+            (16_000u32, 16_000u32, false),
+            (16_000, 16_000, true),
+            (8_000, 16_000, true),
+            (8_000, 24_000, true),
+        ] {
+            // 16k/16k white seed 9: estimator starved (first lock at frame 511 of 600). 16k/16k
+            // coloured seed 14: late lock plus a partial NCC freeze. 8k/16k coloured seed 14: NCC
+            // freeze.
+            let open: &[u64] = match (party_hz, wire_hz, coloured) {
+                (16_000, 16_000, false) => &[9],
+                (16_000, 16_000, true) | (8_000, 16_000, true) => &[14],
+                _ => &[],
+            };
+            let missed = seeds_below(20.0, open, |seed| {
+                resampled_path_erle(party_hz, wire_hz, coloured, seed).0
+            });
+            assert!(
+                missed.is_empty(),
+                "party {party_hz} / wire {wire_hz} coloured={coloured}: (seed, ERLE dB) under 20: {missed:?}"
+            );
+        }
+    }
+
+    /// The time-domain estimating build keeps the configured reach past the located peak: a
+    /// reflection at the last tap of the tail is cancelled, and `tail_samples()` is the configured
+    /// tail, not the longer filter the guard makes.
+    #[test]
+    fn the_time_domain_estimating_build_keeps_its_reach_past_the_peak() {
+        let tail = 256;
+        let taps = [(0, 0.3), (tail - 1, 0.1)];
+        let missed = seeds_below(20.0, &[], |seed| {
+            let canceller =
+                EchoCanceller::with_delay_estimation(8_000, tail, 1_024).expect("build");
+            assert_eq!(canceller.tail_samples(), tail);
+            fir_path_erle_with(canceller, 320, &taps, false, seed, 12)
+        });
+        assert!(
+            missed.is_empty(),
+            "reflection at offset {}, (seed, ERLE dB) under 20: {missed:?}",
+            tail - 1
+        );
+    }
+
+    /// A tail at the cap is still accepted by the estimating builds (the guard takes only what fits),
+    /// and one past it is refused naming the caller's own tail.
+    #[test]
+    fn a_tail_at_the_cap_is_accepted_and_one_past_it_names_the_callers_tail() {
+        let cap = EchoCanceller::MAX_TAIL_SAMPLES_SUPPORTED;
+        let mdf = EchoCanceller::with_mdf_delay_estimation(8_000, cap, 512).expect("mdf at cap");
+        assert_eq!(mdf.tail_samples(), cap);
+        let time_domain =
+            EchoCanceller::with_delay_estimation(8_000, cap, 512).expect("time-domain at cap");
+        assert_eq!(time_domain.tail_samples(), cap);
+        for result in [
+            EchoCanceller::with_mdf_delay_estimation(8_000, cap + 1, 512).map(drop),
+            EchoCanceller::with_delay_estimation(8_000, cap + 1, 512).map(drop),
+        ] {
+            assert!(
+                matches!(result, Err(AecError::InvalidTail { got, .. }) if got == cap + 1),
+                "{result:?}"
+            );
+        }
     }
 }

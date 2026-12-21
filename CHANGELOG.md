@@ -7,6 +7,28 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Echo canceller now covers the part of the echo path that precedes its strongest tap.** The
+  delay-estimating canceller aligned its first filter tap exactly on the located correlation peak, so
+  any energy a path carries before that peak was never modelled and capped the echo return loss
+  enhancement at a few dB. A linear-phase resampler pair does exactly that, which is what a leg gets
+  whenever the WebSocket wire rate differs from the codec rate (G.711 caller, 16 kHz bot): the bot
+  heard itself and the barge-in echo veto (10 dB) never fired. The filter now starts 2 ms ahead of
+  the located delay (a duration, scaled with the rate) and is 2 ms longer, so the reach past the
+  located delay is still the configured tail; the MDF gains one partition at the engine's 64 ms
+  tail, which costs about 15% per frame on the estimating build (about +3.6 µs at 8 kHz, +7.6 µs
+  at 16 kHz per 20 ms frame; the long-tail build is unchanged, the time-domain estimating build
+  costs 4 to 7% more). Applies to the MDF and the
+  time-domain delay-estimating builds. A symmetric 4-tap path goes from 2.4 dB to 72 dB, an 8 kHz party on a 16 kHz wire from 9 dB to 27 dB. The reported delay
+  (`estimated_bulk_delay`, `bulk_delay_samples`) is still the located one, and `tail_samples()` the
+  configured one. Not fixed here: full-band noise through a 2:1 down/up resampler pair aliases near
+  the party Nyquist and tops out near 20 dB for any linear canceller; the NCC double-talk detector
+  can freeze adaptation on echo-only audio; and the delay estimator can starve, because one frame
+  whose peak is within about 6 dB of the far frame's peak trips the per-frame Geigel screen and
+  discards the whole correlation block. The starvation affects equal rates and modulated
+  (speech-like) far ends with a loud echo as much as converting rates.
+
 ## [1.9.0] — 2026-12-19
 
 ### Added
