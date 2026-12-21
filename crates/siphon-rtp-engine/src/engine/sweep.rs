@@ -592,7 +592,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             let call = &mut *call;
             // A call a split holds keeps its endpoints on the actor: its stored `Forward` rules are
             // for the detach to install, not for a latch refresh to.
-            if call.promotion_reasons.contains(&PromotionReason::WsSplit) {
+            if call.promotion_reasons.contains(&PromotionReason::WsSplit)
+                || call
+                    .promotion_reasons
+                    .contains(&PromotionReason::WsTakeover)
+            {
                 continue;
             }
             let flows = call

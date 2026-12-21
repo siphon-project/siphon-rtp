@@ -21,7 +21,7 @@ use crate::srtp_bridge::{BridgeCallPlan, BridgeFlowPlan, BridgeLeg};
 use super::negotiate::{build_transcode_pair, secure_rtcp_relays, RtcpKeying, TranscodePair};
 use super::{
     boxed_error_result, error_result, ok_empty, unknown_call, Call, CallerMediaLeg, ClientId,
-    Engine, Leg, PipelineKind,
+    Engine, Leg, PipelineKind, PromotionReason,
 };
 
 /// Map a [`Leg`] to its portable snapshot (local media ports + the peer's remote addresses). The
@@ -361,7 +361,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         Some((call.to_tag.clone()?, endpoint.local_addr, far.floor_remote))
                     }),
                 ];
-                let refusal = call.pipeline.checkpoint_refusal();
+                let refusal = call.pipeline.checkpoint_refusal().or_else(|| {
+                    // A takeover bot has no snapshot record and a standby would hand the isolated
+                    // parties to each other: refused here, while the operator can still act.
+                    (self.ws_actor_takeovers.contains_key(call_id)
+                        || call
+                            .promotion_reasons
+                            .contains(&PromotionReason::WsTakeover))
+                    .then_some(
+                        "a WebSocket takeover of one party holds the call isolated and its bot \
+                         connection is not replicable, so a standby would reconnect the parties",
+                    )
+                });
                 let secure_ctx = call
                     .far_remote_crypto
                     .as_ref()

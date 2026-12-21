@@ -843,6 +843,10 @@ enum PromotionReason {
     /// whose legs move into the actor with their keys and stream positions
     /// ([`promote::secure_hold`]).
     WsSplit,
+    /// A WebSocket bot has taken one party of this call from inside the media actor
+    /// (`attach_ws_bridge` on a call whose media runs there): the other party is parked, isolated and
+    /// played silence. Holds the call exactly as [`Self::WsSplit`] does, crypto bridges included.
+    WsTakeover,
     /// A per-call media pcap capture is running (`start_capture`, or the offer's `capture` flag):
     /// the taps sit on the media actor's decrypted ingress, so a plain relay is held **relay-only**.
     Capture,
@@ -1227,6 +1231,10 @@ pub struct Engine<D: Datapath> {
     /// Live split bridges, keyed by call-id: both legs of the call on one duplex stereo WebSocket
     /// (`attach_ws_split`). One per call; held here for the same reason `ws_tees` is.
     ws_splits: DashMap<String, WsSplit>,
+    /// Live takeovers of one party of an actor-hosted call, keyed by call-id (`attach_ws_bridge` on a
+    /// call whose media runs in the media actor). One per call; held here for the same reason
+    /// `ws_splits` is: the transport task outlives control ops and is torn down on `delete`.
+    ws_actor_takeovers: DashMap<String, takeover::actor::ActorTakeover>,
     /// Decoded host-file prompts, so a bed played to many callers is decoded once
     /// ([`crate::prompt_cache`]).
     prompts: Arc<crate::prompt_cache::PromptCache>,
