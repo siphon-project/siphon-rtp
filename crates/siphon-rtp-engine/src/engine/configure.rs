@@ -331,22 +331,27 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// runs on the **ring** crypto provider — the project's pure-Rust, zero-C TLS stack (never
     /// aws-lc-rs, whose default provider bundles C/asm). RFC 8446 / RFC 5246 over the RFC 6455 `wss`
     /// upgrade. Cached in a `OnceLock`, so it is built at most once and shared across every leg.
-    pub(super) fn ws_tls_client_config(&self) -> Arc<rustls::ClientConfig> {
-        self.ws_tls_config
-            .get_or_init(|| {
-                // Install the ring provider as the process default (idempotent — reuses the same
-                // sanctioned path the TURN TLS listener uses). rustls is built with
-                // `default-features = false, features = ["ring"]`, so aws-lc-rs is not compiled: ring
-                // is the only backend, and the config below is explicitly built on it.
-                siphon_rtp_turn::tls::install_crypto_provider();
-                let mut roots = rustls::RootCertStore::empty();
-                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                let config = rustls::ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
-                Arc::new(config)
-            })
-            .clone()
+    ///
+    /// # Errors
+    ///
+    /// A message if the ring provider is unavailable or rejects the protocol versions.
+    pub(super) fn ws_tls_client_config(&self) -> Result<Arc<rustls::ClientConfig>, String> {
+        if let Some(config) = self.ws_tls_config.get() {
+            return Ok(config.clone());
+        }
+        // Install the ring provider as the process default (idempotent, the same sanctioned path the
+        // TURN TLS listener uses). rustls is built with `default-features = false, features =
+        // ["ring"]`, so aws-lc-rs is not compiled: ring is the only backend.
+        let provider =
+            siphon_rtp_turn::tls::installed_crypto_provider().map_err(|error| error.to_string())?;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|error| error.to_string())?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(self.ws_tls_config.get_or_init(|| Arc::new(config)).clone())
     }
 
     /// Replace the default cluster identity/capacity with operator-configured state (`main.rs`

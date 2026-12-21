@@ -170,10 +170,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     ) -> Option<siphon_rtp_ice::Candidate> {
         let started = tokio::time::Instant::now();
         let elapsed_ms = |start: tokio::time::Instant| start.elapsed().as_millis() as u64;
-        let tls = turn
-            .tls
-            .clone()
-            .unwrap_or_else(|| self.ws_tls_client_config());
+        let tls = match turn.tls.clone() {
+            Some(tls) => tls,
+            None => match self.ws_tls_client_config() {
+                Ok(tls) => tls,
+                Err(reason) => {
+                    tracing::warn!(target: "siphon_rtp::turn", %reason, "no TLS client configuration for the TURN gather");
+                    return None;
+                }
+            },
+        };
         // A fresh username per allocation: it cannot change during one (RFC 8656 §7.2), so the
         // credential lifetime only has to cover this allocation.
         let mut contenders: Vec<Contender> = turn

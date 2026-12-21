@@ -94,15 +94,23 @@ fn tls_pair() -> (TlsAcceptor, Arc<rustls::ClientConfig>) {
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         certified.signing_key.serialize_der(),
     ));
-    let server = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![certificate.clone()], key)
-        .expect("server config");
+    let server = rustls::ServerConfig::builder_with_provider(
+        siphon_rtp_turn::tls::installed_crypto_provider().expect("crypto provider"),
+    )
+    .with_safe_default_protocol_versions()
+    .expect("protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(vec![certificate.clone()], key)
+    .expect("server config");
     let mut roots = rustls::RootCertStore::empty();
     roots.add(certificate).expect("root");
-    let client = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client = rustls::ClientConfig::builder_with_provider(
+        siphon_rtp_turn::tls::installed_crypto_provider().expect("crypto provider"),
+    )
+    .with_safe_default_protocol_versions()
+    .expect("protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     (TlsAcceptor::from(Arc::new(server)), Arc::new(client))
 }
 
@@ -569,13 +577,17 @@ fn private_ca_acceptor() -> (TlsAcceptor, String) {
         .expect("leaf params")
         .signed_by(&leaf_key, &issuer)
         .expect("leaf certificate");
-    let server = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![CertificateDer::from(leaf.der().to_vec())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
-        )
-        .expect("server config");
+    let server = rustls::ServerConfig::builder_with_provider(
+        siphon_rtp_turn::tls::installed_crypto_provider().expect("crypto provider"),
+    )
+    .with_safe_default_protocol_versions()
+    .expect("protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(leaf.der().to_vec())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+    )
+    .expect("server config");
     (TlsAcceptor::from(Arc::new(server)), ca_pem)
 }
 
