@@ -9,6 +9,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Fixed
 
+- **A pcap spool capture's file goes forward in time.** Several media actors feed one capture
+  (each party's ingress, the egress toward each, a crypto bridge's copies), each stamping its packet
+  before queuing it, so a packet stamped earlier could be written after a later one: the file
+  stepped back by up to about 2 ms, and a reader merging by timestamp misplaced it. The writer now
+  holds records for 100 ms and writes them in timestamp order, releasing one once a record that
+  much newer has arrived or the clock is that far past it, so a quiet call's last packets and a
+  failing disk are still on disk or noticed within the window. A record later than the window is
+  still written, next, and counted as `late` in the `pcap capture finalized` log line.
 - **Echo canceller now covers the part of the echo path that precedes its strongest tap.** The
   delay-estimating canceller aligned its first filter tap exactly on the located correlation peak, so
   any energy a path carries before that peak was never modelled and capped the echo return loss

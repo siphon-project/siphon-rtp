@@ -3,7 +3,9 @@
 //! The file is written under a `.part` name, flushed and synced when the capture ends, and only then
 //! renamed to its final name: a reader that waits for the final name, or for
 //! [`Event::PcapFinalized`], never opens a half-written file. Writing is async and the queue in front
-//! of it is bounded, so a slow disk costs packets (counted) and never stalls a call.
+//! of it is bounded, so a slow disk costs packets (counted) and never stalls a call. Records pass
+//! through a [`ReorderBuffer`] on the way, so the file goes forward in time although several media
+//! actors feed the one queue.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -13,6 +15,7 @@ use siphon_rtp_media::pcap;
 use siphon_rtp_proto::{CaptureEndReason, Event};
 use tokio::io::AsyncWriteExt;
 
+use super::reorder::ReorderBuffer;
 use super::tap::{CaptureSink, PcapTotals};
 use siphon_rtp_media::pcap::CapturedPacket;
 
@@ -61,6 +64,13 @@ pub async fn run_writer(job: WriterJob) -> WriterOutcome {
     } = job;
     let mut packets = 0u64;
     let mut failed = false;
+    let mut reorder = ReorderBuffer::default();
+    // Releases what a quiet call holds (see `ReorderBuffer`): twice a window, so a record waits at
+    // most a window and a half for the clock.
+    let mut tick = tokio::time::interval(std::time::Duration::from_micros(
+        super::reorder::REORDER_WINDOW_MICROS / 2,
+    ));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     if let Err(error) = file.write_all(&pcap::global_header()).await {
         tracing::warn!(target: "siphon_rtp::media", %error, path = %part_path.display(), "pcap capture: could not write the file header");
         failed = true;
@@ -79,15 +89,22 @@ pub async fn run_writer(job: WriterJob) -> WriterOutcome {
             }
             record = receiver.recv_async() => {
                 let Ok(record) = record else { break };
-                failed = write_record(&mut file, &record, &part_path, &mut packets, &totals).await;
+                reorder.push(record);
+                failed = write_ready(&mut reorder, &mut file, &part_path, &mut packets, &totals).await;
+            }
+            _ = tick.tick() => {
+                failed = write_ready(&mut reorder, &mut file, &part_path, &mut packets, &totals).await;
             }
         }
     }
     // Nothing more is queued from here on, whichever way the loop ended; what is already in the
     // queue is the last of the call and is written before the file closes.
     sink.close();
+    while let Ok(record) = receiver.try_recv() {
+        reorder.push(record);
+    }
     while !failed {
-        let Ok(record) = receiver.try_recv() else {
+        let Some(record) = reorder.pop() else {
             break;
         };
         failed = write_record(&mut file, &record, &part_path, &mut packets, &totals).await;
@@ -116,6 +133,7 @@ pub async fn run_writer(job: WriterJob) -> WriterOutcome {
         path = %path.display(),
         packets,
         dropped,
+        late = reorder.late(),
         ?reason,
         "pcap capture finalized"
     );
@@ -137,6 +155,27 @@ pub async fn run_writer(job: WriterJob) -> WriterOutcome {
         reason,
         path,
     }
+}
+
+/// Write every record the buffer is ready to let go of; `true` when a write failed.
+async fn write_ready(
+    reorder: &mut ReorderBuffer,
+    file: &mut tokio::fs::File,
+    path: &Path,
+    packets: &mut u64,
+    totals: &PcapTotals,
+) -> bool {
+    let now_micros = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_micros()).unwrap_or(u64::MAX)
+        });
+    while let Some(record) = reorder.pop_ready(now_micros) {
+        if write_record(file, &record, path, packets, totals).await {
+            return true;
+        }
+    }
+    false
 }
 
 /// Write one record; `true` when the write failed.
@@ -315,6 +354,142 @@ mod tests {
         let outcome = rig.task.await.expect("writer");
         assert_eq!(outcome.packets, 20);
         assert_eq!(outcome.reason, CaptureEndReason::CallDeleted);
+    }
+
+    fn stamped(sequence: u16, timestamp_micros: u64) -> CapturedPacket {
+        let base = record(sequence);
+        CapturedPacket::new(
+            base.source,
+            base.destination,
+            base.payload.clone(),
+            timestamp_micros,
+        )
+    }
+
+    fn now_micros() -> u64 {
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("after the epoch")
+                .as_micros(),
+        )
+        .expect("fits")
+    }
+
+    /// The (timestamp, RTP sequence) of every record in a finished file, in file order.
+    fn file_records(path: &Path) -> Vec<(u64, u16)> {
+        let bytes = std::fs::read(path).expect("final file");
+        let mut offset = 24;
+        let mut out = Vec::new();
+        while offset + 16 <= bytes.len() {
+            let word =
+                |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+            let micros = u64::from(word(offset)) * 1_000_000 + u64::from(word(offset + 4));
+            let included = word(offset + 8) as usize;
+            let frame = &bytes[offset + 16..offset + 16 + included];
+            // Ethernet 14 + IPv4 20 + UDP 8, then the RTP sequence number at RTP offset 2
+            let sequence = u16::from_be_bytes([frame[44], frame[45]]);
+            out.push((micros, sequence));
+            offset += 16 + included;
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn records_queued_out_of_timestamp_order_are_written_in_timestamp_order() {
+        // Two media actors feed one capture: one stamps a packet a couple of milliseconds before the
+        // other but gets it into the queue after it. The file must still go forward in time.
+        let rig = rig().await;
+        // stamps ten seconds ahead of the clock: only newer records can release them here
+        let base = now_micros() + 10_000_000;
+        let arrivals = [
+            (1, base + 2_000),
+            (0, base),
+            (3, base + 21_900),
+            (2, base + 20_000),
+            (4, base + 40_000),
+        ];
+        for (sequence, timestamp) in arrivals {
+            rig.sender
+                .send_async(stamped(sequence, timestamp))
+                .await
+                .expect("queued");
+        }
+        rig.stop
+            .send(Some(CaptureEndReason::Stopped))
+            .expect("stop");
+        let outcome = rig.task.await.expect("writer");
+        assert_eq!(outcome.packets, 5);
+        let written = file_records(&outcome.path);
+        assert_eq!(
+            written
+                .iter()
+                .map(|(_, sequence)| *sequence)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4],
+            "file order is timestamp order: {written:?}"
+        );
+        assert!(written.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+    }
+
+    #[tokio::test]
+    async fn a_record_is_written_once_a_record_a_window_newer_has_arrived() {
+        // The buffer holds only what may still be overtaken: a long call's .part keeps growing.
+        let rig = rig().await;
+        // stamps ten seconds ahead of the clock: only newer records can release them here
+        let base = now_micros() + 10_000_000;
+        let window = super::super::reorder::REORDER_WINDOW_MICROS;
+        rig.sender
+            .send_async(stamped(0, base))
+            .await
+            .expect("queued");
+        rig.sender
+            .send_async(stamped(1, base + window))
+            .await
+            .expect("queued");
+        let part = rig.directory.path().join("c1.node-1.media.pcap.part");
+        let header_and_one = 24 + 16 + 14 + 20 + 8 + 172;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0) < header_and_one as u64 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the older record was never written"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            std::fs::metadata(&part).expect("part").len(),
+            header_and_one as u64,
+            "only the record a full window older than the newest is out; the newest is held"
+        );
+        rig.stop
+            .send(Some(CaptureEndReason::Stopped))
+            .expect("stop");
+        assert_eq!(rig.task.await.expect("writer").packets, 2);
+    }
+
+    #[tokio::test]
+    async fn a_quiet_call_has_its_last_record_on_disk_without_anything_newer() {
+        // On hold or one-way, nothing newer comes to release the last packet: the clock does.
+        let rig = rig().await;
+        rig.sender
+            .send_async(stamped(0, now_micros()))
+            .await
+            .expect("queued");
+        let part = rig.directory.path().join("c1.node-1.media.pcap.part");
+        let header_and_one = (24 + 16 + 14 + 20 + 8 + 172) as u64;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0) < header_and_one {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the record of a quiet call was never written while the call was up"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        rig.stop
+            .send(Some(CaptureEndReason::Stopped))
+            .expect("stop");
+        assert_eq!(rig.task.await.expect("writer").packets, 1);
     }
 
     #[tokio::test]

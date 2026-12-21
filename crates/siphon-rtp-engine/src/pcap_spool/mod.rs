@@ -8,6 +8,7 @@
 //! * `layout`: the folder template, rendered in UTC.
 //! * [`tap`]: the packet-side hook the media actors call; classifies, truncates, queues.
 //! * [`writer`]: the task that drains a capture's queue to its file.
+//! * [`reorder`]: puts the queue's records back in timestamp order on the way to the file.
 //! * `retention`: the sweep that keeps the spool inside its age and size limits.
 
 use std::collections::HashSet;
@@ -18,6 +19,7 @@ use std::time::{Duration, SystemTime};
 use siphon_rtp_proto::CapturePayload;
 
 pub(crate) mod layout;
+pub mod reorder;
 pub(crate) mod retention;
 pub mod tap;
 pub mod writer;
