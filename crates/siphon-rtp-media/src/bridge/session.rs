@@ -2069,6 +2069,88 @@ mod tests {
         );
     }
 
+    /// The standalone ws bridge for a G.711 caller with a 16 kHz bot and `echo_cancellation` on: the
+    /// canceller runs at the 16 kHz wire rate on the reference the bot sent, but the phone's echo is
+    /// that audio through the wire -> 8 kHz -> (60 ms, gain 0.4) -> 8 kHz -> wire resampling.
+    /// Returns the mean energy of the last two seconds of uplink, so a canceller-less session gives
+    /// the echo and the difference is the ERLE.
+    fn wire_rate_uplink_energy(session: &mut BridgeSession) -> f64 {
+        const FRAMES: usize = 600;
+        const WIRE_FRAME: usize = 320; // 20 ms @ 16 kHz
+        const PARTY_FRAME: usize = 160; // 20 ms @ 8 kHz
+        const ECHO_DELAY: usize = 480; // 60 ms @ 8 kHz, three ticks
+        const MEASURED_FRAMES: usize = 100;
+        let mut rng = Lcg(0x0EC0_B00C);
+        // Coloured noise (one-pole low-pass), peak well under full scale so the resamplers never clip.
+        let mut state = 0.0f32;
+        let far: Vec<i16> = (0..FRAMES * WIRE_FRAME)
+            .map(|_| {
+                state = 0.3 * 0.3 * rng.next_bipolar() + 0.7 * state;
+                (state * 1.5 * 32_768.0) as i16
+            })
+            .collect();
+        let mut party_far = Vec::new();
+        Resampler::new(16_000, 8_000)
+            .expect("downlink conversion")
+            .process(&far, &mut party_far);
+        let echo: Vec<i16> = (0..party_far.len())
+            .map(|index| {
+                index
+                    .checked_sub(ECHO_DELAY)
+                    .map_or(0, |source| (0.4 * f32::from(party_far[source])) as i16)
+            })
+            .collect();
+
+        let mut uplink = [0u8; 4096];
+        let mut downlink = [0u8; 4096];
+        let mut wire_bytes = [0u8; 2 * WIRE_FRAME];
+        let (mut energy, mut samples) = (0.0f64, 0u64);
+        for frame in 0..FRAMES {
+            let wire_len = pcm_to_l16_le(
+                &far[frame * WIRE_FRAME..(frame + 1) * WIRE_FRAME],
+                &mut wire_bytes,
+            );
+            session.on_ws_binary(&wire_bytes[..wire_len]);
+            session.on_rtp(&ulaw_packet_pcm(
+                frame as u16,
+                &echo[frame * PARTY_FRAME..(frame + 1) * PARTY_FRAME],
+            ));
+            let result = session.tick(&mut uplink, &mut downlink);
+            if frame < FRAMES - MEASURED_FRAMES {
+                continue;
+            }
+            for chunk in uplink[..result.uplink_bytes].as_chunks::<2>().0 {
+                let value = f64::from(i16::from_le_bytes([chunk[0], chunk[1]]));
+                energy += value * value;
+                samples += 1;
+            }
+        }
+        energy / samples.max(1) as f64
+    }
+
+    /// The echo-cancellation bar the equal-rate tests use (20 dB), at a wire rate that differs from the
+    /// leg's codec rate. The reference and the near end are both at the wire rate, but the echo went
+    /// through two linear-phase resamplers that spread the path ahead of its peak. A canceller aligned
+    /// exactly to the located peak models none of that, so it removed only a few dB and the barge-in
+    /// echo veto (which needs 10 dB) never fired.
+    #[test]
+    fn echo_cancellation_holds_the_equal_rate_bar_at_a_wire_rate_above_the_leg_rate() {
+        let plain = wire_rate_uplink_energy(&mut ulaw_session_at(16_000));
+        let mut cancelled_session = ulaw_session_at(16_000).with_echo_canceller(Some(
+            EchoCanceller::with_mdf_delay_estimation(16_000, 1_024, 4_096)
+                .expect("build 16k aec")
+                .with_two_path_dtd(),
+        ));
+        let cancelled = wire_rate_uplink_energy(&mut cancelled_session);
+
+        assert!(plain > 0.0, "the plain uplink must carry the echo");
+        let removed_db = 10.0 * (plain / cancelled.max(1.0e-9)).log10();
+        assert!(
+            removed_db >= 20.0,
+            "echo removed only {removed_db:.1} dB at party 8 kHz / wire 16 kHz"
+        );
+    }
+
     /// A recording sink that keeps every frame it is handed, one `Vec` per frame.
     struct FrameProbe(std::sync::Arc<std::sync::Mutex<Vec<Vec<i16>>>>);
 

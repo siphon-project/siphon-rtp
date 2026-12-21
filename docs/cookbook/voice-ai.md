@@ -439,12 +439,12 @@ per 20 ms frame:
 
 | tail | 8 kHz | 16 kHz |
 |---|---|---|
-| 64 ms (what the estimating build uses) | 18.0 µs | 40.6 µs |
+| 64 ms (`K = 4`; the estimating build adds one partition, about +15%) | 18.0 µs | 40.6 µs |
 | 256 ms | 57.3 µs | 126.5 µs |
 | 512 ms | 110.1 µs | 242.4 µs |
 | 1000 ms | 206.8 µs | 462.7 µs |
 
-So a 512 ms tail is about **6×** the estimating build's filter cost and a 1 s one about **11.5×**,
+So a 512 ms tail is about **6×** a `K = 4` filter and a 1 s one about **11.5×** (against the estimating build's `K = 5`, about 5× and 10×),
 with per-leg state going 238 KiB → 424 KiB over the same span. At the worst corner — the 1 s ceiling
 at 16 kHz — that is ~2.3 % of a core per call, so a hundred concurrent wideband long-tail legs is
 better than two cores of pure echo cancellation. Budget for it on the routes that need it rather than
