@@ -1009,7 +1009,6 @@ async fn assert_rehandshake_releases_the_hold(
             &other,
             &engine_fingerprint,
             siphon_rtp_dtls::DtlsRole::Server,
-            false,
         )
         .await
     } else {
@@ -1019,7 +1018,6 @@ async fn assert_rehandshake_releases_the_hold(
             &other,
             &engine_fingerprint,
             siphon_rtp_dtls::DtlsRole::Client,
-            false,
         )
         .await
     };
@@ -1290,7 +1288,6 @@ async fn a_rehandshake_after_a_prompt_continues_the_sdes_peers_stream() {
         &other,
         &engine_fingerprint,
         siphon_rtp_dtls::DtlsRole::Server,
-        false,
     )
     .await;
     rig.a.leg = Some(fresh);

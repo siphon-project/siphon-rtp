@@ -854,7 +854,6 @@ pub(super) async fn dtls_ice_rig() -> Rig {
         &peer_cert,
         &engine_fingerprint,
         siphon_rtp_dtls::DtlsRole::Client,
-        true,
     )
     .await;
     Rig {
@@ -1137,7 +1136,6 @@ async fn a_dtls_rehandshake_while_held_releases_the_hold_before_the_new_associat
         &other,
         &engine_fingerprint,
         siphon_rtp_dtls::DtlsRole::Client,
-        false,
     )
     .await;
     rig.b.leg = Some(fresh);

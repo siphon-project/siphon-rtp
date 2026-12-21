@@ -559,7 +559,6 @@ async fn reoffer_without_a_setup(twin: Twin) {
         &rig.callee.certificate,
         &engine_fingerprint,
         DtlsRole::Client,
-        true,
     )
     .await;
     rig.callee.leg = Some(leg);

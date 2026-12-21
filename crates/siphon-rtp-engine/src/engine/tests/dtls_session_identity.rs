@@ -228,7 +228,6 @@ async fn a_dtls_callee_answer_without_a_setup_makes_the_engine_the_client() {
         &callee,
         &engine_fingerprint,
         siphon_rtp_dtls::DtlsRole::Server,
-        false,
     )
     .await;
     let media = rtp(0x0B0B_0B01);
@@ -375,7 +374,6 @@ async fn a_failed_reanswer_toward_a_dtls_callee_keeps_the_plain_callers_flow() {
         &callee,
         &offered.fingerprint.clone().expect("engine fingerprint"),
         siphon_rtp_dtls::DtlsRole::Client,
-        false,
     )
     .await;
     let plain = (&phone_a, answered.remote_rtp);
