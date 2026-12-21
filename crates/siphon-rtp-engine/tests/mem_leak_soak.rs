@@ -3394,3 +3394,129 @@ async fn ws_split_attach_detach_does_not_leak() {
     }
     gate.assert_no_leak();
 }
+
+/// One actor-takeover churn cycle on a transcoding call (PCMU offerer, PCMA answerer, so the media
+/// runs in the call's actor from the start): attach the takeover (dialling the bot, forking the
+/// offerer's ingress, isolating both parties) -> detach (or, on odd cycles, delete the call under it).
+async fn ws_takeover_actor_cycle(engine: &Engine<UdpLoopbackDatapath>, uri: &str, index: usize) {
+    let call_id = format!("takeover-actor-soak-{index}");
+    let sdp = |host: &str, port: u16, payload_type: u8, name: &str| {
+        format!(
+            "v=0\r\no=- 1 1 IN IP4 {host}\r\ns=-\r\nc=IN IP4 {host}\r\nt=0 0\r\n\
+             m=audio {port} RTP/AVP {payload_type}\r\na=rtpmap:{payload_type} {name}/8000\r\n"
+        )
+    };
+    // Every other pair of cycles is an SDES bridge (the crypto hold and its release), the rest a
+    // transcoding call.
+    if index % 4 >= 2 {
+        secure_bridge_call(engine, &call_id).await;
+    } else {
+        assert_ok(
+            &engine
+                .handle(
+                    CLIENT,
+                    Command::Offer {
+                        call_id: call_id.clone(),
+                        from_tag: "tag-a".into(),
+                        sdp: sdp("198.51.100.1", 40_000, 0, "PCMU"),
+                        profile: Default::default(),
+                        association: None,
+                    },
+                )
+                .await,
+            "offer",
+        );
+        assert_ok(
+            &engine
+                .handle(
+                    CLIENT,
+                    Command::Answer {
+                        call_id: call_id.clone(),
+                        from_tag: "tag-a".into(),
+                        to_tag: "tag-b".into(),
+                        sdp: sdp("203.0.113.1", 41_000, 8, "PCMA"),
+                        profile: Default::default(),
+                        association: None,
+                    },
+                )
+                .await,
+            "answer",
+        );
+    }
+    assert_ok(
+        &engine
+            .handle(
+                CLIENT,
+                Command::AttachWsBridge {
+                    call_id: call_id.clone(),
+                    from_tag: "tag-a".into(),
+                    ws_uri: uri.to_string(),
+                    profile: None,
+                    metadata: None,
+                },
+            )
+            .await,
+        "attach_ws_bridge",
+    );
+    if index.is_multiple_of(2) {
+        assert_ok(
+            &engine
+                .handle(
+                    CLIENT,
+                    Command::DetachWsBridge {
+                        call_id: call_id.clone(),
+                        from_tag: "tag-a".into(),
+                    },
+                )
+                .await,
+            "detach_ws_bridge",
+        );
+    }
+    assert_ok(
+        &engine
+            .handle(
+                CLIENT,
+                Command::Delete {
+                    call_id,
+                    from_tag: "tag-a".into(),
+                    to_tag: None,
+                },
+            )
+            .await,
+        "delete",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_takeover_actor_attach_detach_does_not_leak() {
+    let _serialized = SOAK.lock().await;
+    let (uri, live) = tee_sink_server().await;
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+
+    let mut gate = LeakGate::new("ws takeover actor", 100, 40).await;
+    let mut index = 0;
+    while gate.needs_more_churn() {
+        for _ in 0..gate.cycles_per_segment() {
+            ws_takeover_actor_cycle(&engine, &uri, index).await;
+            index += 1;
+        }
+        drain_tee_server(&live).await;
+        assert_eq!(
+            engine.session_count(),
+            0,
+            "registry drained after every segment"
+        );
+        assert_eq!(
+            engine.ws_actor_takeover_count(),
+            0,
+            "every takeover went with its call"
+        );
+        assert_eq!(
+            engine.media().split_marked_count(),
+            0,
+            "no call stays marked for a takeover"
+        );
+        gate.sample().await;
+    }
+    gate.assert_no_leak();
+}

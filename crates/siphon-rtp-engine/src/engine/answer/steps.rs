@@ -188,11 +188,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             )
             .await;
         if matches!(held, HeldAnswer::SplitRefusesRekey(_)) {
+            // RFC 5764 / RFC 8842 §3.1: the new association would key a leg the actor does not have.
+            let reason = if self.has_actor_takeover(call_id) {
+                "answer: ws-takeover-renegotiation: a DTLS re-handshake cannot be followed while a \
+                 WebSocket takeover holds the call (the parties stay isolated); send \
+                 detach_ws_bridge first"
+            } else {
+                "answer: ws-split-renegotiation: a DTLS re-handshake cannot be followed \
+                 while a split holds the call (the parties stay isolated); send \
+                 detach_ws_split first"
+            };
             return Err(Box::new(CmdResult::Error {
-                reason: "answer: ws-split-renegotiation: a DTLS re-handshake cannot be followed \
-                         while a split holds the call (the parties stay isolated); send \
-                         detach_ws_split first"
-                    .to_string(),
+                reason: reason.to_string(),
             }));
         }
         if matches!(held, HeldAnswer::SwitchRefused(_)) {

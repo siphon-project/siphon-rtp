@@ -458,8 +458,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let (pipeline, fax_passthrough) = self
             .owned_call_internal(call_id, |call| (call.pipeline, call.fax_passthrough))
             .ok_or_else(|| "call no longer exists".to_string())?;
-        if reason == PromotionReason::WsSplit {
-            self.ws_split_refusal(call_id)?;
+        match reason {
+            PromotionReason::WsSplit => self.ws_split_refusal(call_id)?,
+            PromotionReason::WsTakeover => self.ws_takeover_refusal(call_id)?,
+            _ => {}
         }
         // A call pinned to opaque relay (`fax_passthrough`) cannot host a feature that decodes it.
         // The offer/answer refused the profile-driven ones; this is the mid-call half of the same
@@ -484,7 +486,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         // Mirror `subscribe_request`'s guard: promote only a plain relay not already in the pipeline.
         // After promotion the call's pipeline is `Media`, so a second hold skips this and just records.
-        if reason == PromotionReason::WsSplit && pipeline.is_crypto_bridge() {
+        if matches!(
+            reason,
+            PromotionReason::WsSplit | PromotionReason::WsTakeover
+        ) && pipeline.is_crypto_bridge()
+        {
             // A crypto bridge relays ciphertext it cannot decode: its legs move into the actor, keys and
             // stream positions with them (promote/secure_hold.rs). Other reasons keep their refusals.
             self.hold_secure(call_id).await?;
@@ -662,7 +668,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 let processing = reasons.iter().any(|reason| {
                     matches!(
                         reason,
-                        PromotionReason::Echo | PromotionReason::MediaOp | PromotionReason::WsSplit
+                        PromotionReason::Echo
+                            | PromotionReason::MediaOp
+                            | PromotionReason::WsSplit
+                            | PromotionReason::WsTakeover
                     )
                 });
                 let promoted = if processing {
@@ -690,6 +699,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // …and the split bridge, onto the actor the answer registered (already isolated).
         if self.ws_splits.contains_key(call_id) {
             self.retap_ws_split(call_id).await;
+        }
+        // …and a takeover bot, the same way: its sink and its queue move, the party keeps its bot.
+        if self.ws_actor_takeovers.contains_key(call_id) {
+            self.retap_actor_takeover(call_id).await;
         }
         // Decoded recordings, the same way: their sinks lived on the actor the answer replaced.
         // `answer` pinned their assemblers before it installed, so the files are still open here.

@@ -651,6 +651,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             PromotionReason::WsTee => Some("a WebSocket tee (attach_ws_tee)"),
             // A split holds both legs in the actor, which a room cannot take from it.
             PromotionReason::WsSplit => Some("a split bridge (ws split)"),
+            PromotionReason::WsTakeover => Some("a WebSocket takeover of one party"),
             // An interception follows the leg into the room ([`Engine::conference_seat`]).
             PromotionReason::X3 => None,
             // The capture's taps sit on the actor the seat takes the leg from; the room has none.

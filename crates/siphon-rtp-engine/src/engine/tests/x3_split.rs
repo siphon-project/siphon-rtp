@@ -23,7 +23,7 @@ const OWNER_TAG: &str = "a";
 
 /// One more warrant on the call, as `attach_x3` leaves it, and the taps put where the call's media
 /// is now (what a re-answer's carry does).
-async fn intercept(rig: &Rig, xid_byte: u8, target_is_caller: bool) -> X3Delivery {
+pub(super) async fn intercept(rig: &Rig, xid_byte: u8, target_is_caller: bool) -> X3Delivery {
     let (factory, delivery) = crate::x3::x3_channel(8_192);
     let counters = factory.counters().clone();
     rig.engine

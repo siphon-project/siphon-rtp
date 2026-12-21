@@ -1861,6 +1861,58 @@ closed:
   does not have, and releasing the hold would put it on a bridge that relays one party to the
   other (RFC 8842 §3.1), so the answer fails and the call keeps its association and isolation.
 
+### Layer 5d-iv — A takeover of one party inside the actor
+
+`attach_ws_bridge` on a call whose media runs (or can be held) in the decoding actor, an SDES or DTLS
+crypto bridge, an ICE leg or a transcode, takes over the **offerer** only, with no leg moving. The
+rules are the split's (5d-iii) with one party and one bot:
+
+- **Same isolation, same fail-closed rule.** The takeover marks the call (`mark_split`), so a
+  replacement actor registered by a re-offer, a promotion or a rebuild starts isolated and silent
+  before it takes a packet. The taken party's ingress still passes every check (source gate, reply
+  latch, SRTP authentication, replay window, RFC 3711 §3.3.2) and is decoded into the bot's uplink,
+  and nothing of it is encoded toward the other party.
+- **The parked party keeps its stream.** On a call already on a decoding actor or a crypto bridge,
+  each tick it is sent digital silence on its own SSRC with contiguous sequence numbers and
+  timestamps (RFC 3550 §5.1), sealed under its own SRTP context, so the rollover counter and the
+  replay window carry on (RFC 3711 §3.3.1, §9.1) and a detach resumes the same stream with no
+  discontinuity. A plain-RTP relay behind ICE has no stream of its own to continue: promoting it
+  into the actor starts the engine's own stream toward each party (a new SSRC, RFC 3550 §8.2), and the
+  detach hands the relay back. Its source gate, latch and keys are untouched, so a stranger
+  that raced the real sender is still dropped (no RTPbleed).
+- **The bot gets what the taken party's ingress decoded, and nothing else.** Nothing of the parked
+  party's audio is in the uplink; the taken party hears the bot and never the parked party.
+- **No new keying.** A DTLS leg keeps its association (RFC 8842 §5.5, RFC 5764 §4.2) and is waited for
+  up to five seconds if its handshake has not completed (`ws-takeover-dtls-pending`); an ICE leg keeps
+  its selected pair and consent (RFC 8445 §7.3, §9.1.1). A DTLS re-handshake while taken over is
+  refused (`ws-takeover-renegotiation`) rather than followed, because following it would have to
+  release the hold and reconnect the parties.
+- **The bot ending leaves the isolation in place.** A bot that hangs up gives a `ws_bridge_ended`
+  and both parties hear silence until the controller detaches; the engine never reconnects them on
+  its own. A re-offer that changes the taken party's rate also ends the stream and keeps the
+  isolation, reported as `transport_error`: `detached` is the orderly end that says the direct
+  path is back, and here it is not.
+- **No text, no fax, no video.** A call with an RFC 4103 text stream, a T.38 stream or video is
+  refused (`ws-takeover-text`, `ws-takeover-fax-passthrough`, `ws-takeover-bundled-video`): those
+  streams are relayed between the parties by their own flows, which a takeover of the audio does not
+  touch, so the parties would still reach each other.
+- **A re-point is a detach and an attach.** `attach_ws_bridge` on a takeover of the actor is refused
+  (`ws-takeover-already-bridged`); to move the call to another bot, detach and attach again, and the
+  parties are reconnected between the two.
+- **Refused, with nothing changed:** seated, already bridged or split, unanswered, bundled or
+  separate video, and any call something else holds (`ws-takeover-call-is-held`) until the taps and
+  recordings follow it. A call a takeover holds is not checkpointed: a standby would reconnect the
+  parties.
+- **A plain-RTP ICE relay an interception holds stays in the actor.** Such a relay is promoted for
+  the takeover and, after the detach, stays on the processing actor, on the engine's own stream toward
+  each party (a new SSRC), exactly as after a split: the interception still needs the decode. The
+  relay-only actor it replaces cannot be isolated and is not asked to be; the replacement registers
+  already isolated. A non-ICE relay held only by an interception takes the registry path instead and
+  returns to relay-only after the detach.
+- **Teardown.** `detach_ws_bridge` confirms the isolation is gone on the actor (epoch-checked) before it
+  unmarks the call and releases the hold, and `delete` drops the takeover with the call. An attach that a
+  delete overtakes drops the bot's side and leaves no entry, shell or mark behind.
+
 ### Layer 5c — The conference (MCU) Redirect path
 The N-party conference mixer (`engine/src/conference.rs`) is another `FlowAction::Redirect` consumer,
 so it carries the **same** RTPBleed posture as Layers 5a/5b — and, unlike the send-only SIPREC tee,
@@ -2830,8 +2882,9 @@ old path.
   not supported on a live call`) and the leg keeps its keys, where it used to be answered as plain
   RTP. The anchored path (`attach_ws_bridge` on an `answer_local` call) moves the very leg the
   pipeline holds, so a re-offer on either side of the attach lands on the same keys. A two-leg call
-  has no SDES takeover to re-key: `offer`/`answer` refuse it (`ws-takeover-secure-offerer`, above),
-  and so does a runtime takeover of a live relay with a secure offerer.
+  has no SDES takeover to re-key on the bridge: `offer`/`answer` refuse it
+  (`ws-takeover-secure-offerer`, above), and a runtime takeover of a secure call is taken from the
+  media actor instead, which keeps the leg's own keys (Layer 5d-iv).
 - **HA.** A takeover call is not restorable — the external WebSocket session is not replicable state —
   so `checkpoint` refuses a single-leg call outright and `restore` rejects a `Ws` snapshot. Securing
   the leg does not change that; it is refused for the same reason it was before.
@@ -2856,12 +2909,14 @@ old path.
     break precisely the calls the latch exists for. That read is for **continuity only**: it reports the
     media path as it stands and makes no claim that a connectivity check authenticated it, which is why
     it is a separate method from `ice_validated_source` and never feeds a trust decision.
-  - **The two negotiation-time refusals now also run at runtime.** A runtime attach that would *create*
-    a takeover on a secure or ICE leg is refused with the same `ws-takeover-secure-offerer` /
-    `ws-takeover-ice-offerer` tokens, for the identical structural reasons: on a two-leg call the engine
-    is not A's cryptographic far side, and no agent is armed to re-point a takeover leg's egress.
-    Re-pointing an *existing* bridge is unaffected — that leg was keyed and armed when it was
-    negotiated, and the state is carried, not rebuilt.
+  - **A runtime attach on a secure or ICE leg is taken over inside the media actor, not refused.** The
+    two negotiation-time refusals (`ws-takeover-secure-offerer`, `ws-takeover-ice-offerer`) stay on
+    `offer` and `answer` with `ws_uri`, where the bridge would own the leg. A runtime
+    `attach_ws_bridge` on a secure (SDES, DTLS) or ICE call does not move the leg at all: the actor
+    keeps the keys, the association and the selected pair, and takes the offerer from there
+    (Layer 5d-iv). What this registry path still takes is a plain relay, with or without an
+    interception; re-pointing an *existing* bridge is unaffected, that leg was keyed and armed when
+    it was negotiated and the state is carried, not rebuilt.
   - **A bot can take over the engine's own leg.** On a single-leg call running on the engine's pipeline
     the attach stops the pipeline and **awaits** its exit before the bridge is installed, so the two
     never send on one endpoint together (RFC 3550 §5.1) and never share one SDES context (RFC 3711

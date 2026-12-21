@@ -7,6 +7,34 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **`attach_ws_bridge` takes over the offerer of a secure, ICE or transcoding call inside the media
+  actor.** The legs never move: the actor feeds the bot what the offerer says, plays the offerer what
+  the bot says, and parks the other party on digital silence on its own stream (keys, latch and
+  egress untouched, no re-INVITE, no new DTLS handshake; a plain-RTP ICE relay is promoted into the
+  actor first and so gets the engine's own SSRC). `detach_ws_bridge` restores the
+  direct path on the same streams. New refusals: `ws-takeover-seated`, `-already-bridged`,
+  `-dtls-pending`, `-bundled-video`, `-renegotiation`; `checkpoint` refuses a call a takeover holds.
+  A re-offer that changes the taken party's rate ends the stream (`ws_bridge_ended`,
+  `transport_error`) and keeps both parties isolated until detach. A call with text, T.38 or video is
+  refused (`ws-takeover-text`, `-fax-passthrough`, `-bundled-video`), and so is a re-point of an actor
+  takeover (`-already-bridged`: detach, then attach). A leg the bridge cannot decode is refused
+  `ws-takeover-undecodable`, and a call that is a source of a multi-source tee
+  `ws-takeover-secondary-source`, with or without an interception.
+- The media actor now delivers detected DTMF presses to its fork sinks.
+
+### Changed
+
+- **`attach_ws_bridge` refusals.** An unanswered secure or ICE offer is now
+  `ws-takeover-not-answered` (it was `ws-takeover-secure-offerer` / `ws-takeover-ice-offerer`); a
+  transcoding or already-promoted call is taken over instead of refused
+  `ws-takeover-not-a-plain-relay`; a call the engine answered itself and that has since gained a far
+  party is refused `ws-takeover-answer-local`; a `ws_sample_rate` the bridge cannot serve is refused
+  `ws-takeover-sample-rate` (it had no token). The runtime `-secure-offerer`, `-ice-offerer` and
+  `-not-a-plain-relay` refusals are gone; `offer` and `answer` with `ws_uri` still make the first two.
+  `node_info` lists `ws_takeover_actor` on an engine that takes such calls over.
+
 ### Fixed
 
 - **A pcap spool capture's file goes forward in time.** Several media actors feed one capture

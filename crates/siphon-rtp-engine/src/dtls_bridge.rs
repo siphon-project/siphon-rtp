@@ -1102,6 +1102,15 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         self.flows.contains_key(&endpoint)
     }
 
+    /// Whether `endpoint` is a DTLS leg that gets its key from a handshake: not the plain, encrypting
+    /// side of a bridge, which never has one (RFC 5764 §4.2).
+    #[must_use]
+    pub fn awaits_handshake(&self, endpoint: EndpointId) -> bool {
+        self.flows
+            .get(&endpoint)
+            .is_some_and(|flow| !matches!(flow.direction, Direction::Encrypt))
+    }
+
     /// Whether `endpoint` is a pipeline flow whose handshake has keyed its owner.
     #[must_use]
     pub fn is_keyed(&self, endpoint: EndpointId) -> bool {

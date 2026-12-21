@@ -118,6 +118,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             || matches!(
                 command,
                 Command::Delete { .. }
+                    // A takeover's detach waits for the actor's confirmation and for the shell to
+                    // close its socket politely, seconds in the worst case.
+                    | Command::DetachWsBridge { .. }
                     | Command::StopRecording { .. }
                     | Command::RemoveRecordingSource { .. }
             )

@@ -1393,6 +1393,31 @@ async fn a_hold_is_refused_when_the_handshake_never_completes() {
     );
 }
 
+/// A takeover waits for the DTLS key too and refuses with its own token when it never comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_takeover_is_refused_when_the_handshake_never_completes() {
+    let rig = rig(Shape::same_codec("dtls-takeover-never")).await;
+    rig.engine.set_dtls_key_wait(Duration::from_millis(200));
+    let attached = rig
+        .engine
+        .handle(
+            CLIENT,
+            Command::AttachWsBridge {
+                call_id: rig.call_id.into(),
+                from_tag: "a".into(),
+                ws_uri: "ws://127.0.0.1:9/never".into(),
+                profile: None,
+                metadata: None,
+            },
+        )
+        .await;
+    match attached {
+        CmdResult::Error { reason } => assert!(reason.contains("ws-takeover-dtls-pending")),
+        other => panic!("expected the refusal after the bound, got {other:?}"),
+    }
+    assert_eq!(rig.engine.ws_actor_takeover_count(), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_seat_is_refused_when_the_handshake_never_completes() {
     let rig = rig(Shape::transcoded("dtls-seat-never")).await;

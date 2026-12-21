@@ -42,6 +42,13 @@
 //! Each tapped point hands the delivered buffers back to the taps, as the delivery task does after
 //! framing, so the bench measures the steady state and not the allocator.
 //!
+//! `ws_takeover_actor_tick` is the other half, for a takeover hosted in the media actor (a secure,
+//! ICE or transcoding call): one iteration is one 20 ms ptime of the whole call. `transcode` decodes
+//! both parties and re-encodes each toward the other (the baseline); `takeover` decodes both, feeds
+//! the taken party's audio to the hosted uplink (8 kHz up to the bot's 16 kHz), pushes the bot's
+//! frame into the party-rate queue and plays the taken party a chunk and the parked party digital
+//! silence.
+//!
 //! `cargo bench -p siphon-rtp --bench ws_takeover_bench`.
 
 #![allow(
@@ -55,14 +62,22 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
+use siphon_rtp_codec::g711::G711;
+use siphon_rtp_codec::Encoder;
 use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
 use siphon_rtp_datapath::{Datapath, EndpointId, RxPacket, SourceFilter};
+use siphon_rtp_engine::media_pipeline::{DirectionConfig, MediaCall, SplitAttach};
 use siphon_rtp_engine::ws_bridge::{WsCallPlan, WsEgress, WsRegistry, WsSecureLeg};
 use siphon_rtp_engine::ws_x3::{downlink_datagram, WsTapSet};
 use siphon_rtp_engine::x3::{x3_channel, X3Delivery, X3Taps};
 use siphon_rtp_li::PayloadDirection;
+use siphon_rtp_media::bridge::hosted::{hosted_uplink, HostedUplinkSink};
+use siphon_rtp_media::bridge::split::playout_mono;
+use siphon_rtp_media::fanout::MediaSink;
+use siphon_rtp_media::rtp::{write_packet, RtpHeader};
 use siphon_rtp_srtp::leg::SecureLeg;
 use siphon_rtp_srtp::sdes::SrtpKeyMaterial;
+use std::sync::Mutex;
 
 const PEER: &str = "127.0.0.2:41000";
 const OFF_SOURCE: &str = "198.51.100.7:41000";
@@ -331,5 +346,127 @@ fn ws_takeover_dispatch(criterion: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, ws_takeover_dispatch);
+const A_ADDR: &str = "127.0.0.2:5000";
+const B_ADDR: &str = "127.0.0.3:6000";
+
+struct SharedUplink(Arc<Mutex<HostedUplinkSink>>);
+
+impl MediaSink for SharedUplink {
+    fn write_pcm(&mut self, pcm: &[i16]) {
+        if let Ok(mut sink) = self.0.lock() {
+            sink.write_pcm(pcm);
+        }
+    }
+    fn tag(&self) -> Option<&str> {
+        Some("takeover")
+    }
+}
+
+fn ulaw_call() -> MediaCall {
+    let make =
+        |ingress: u64, source: &str, egress: u64, destination: &str, ssrc: u32| DirectionConfig {
+            ingress_endpoint: EndpointId(ingress),
+            accepted_source: SourceFilter::Exact(addr(source).ip()),
+            egress_endpoint: EndpointId(egress),
+            egress_dst: addr(destination),
+            decoder: Box::new(G711::ulaw()),
+            encoder: Box::new(G711::ulaw()),
+            egress_ssrc: ssrc,
+            egress_payload_type: 0,
+            telephone_event_in: None,
+            telephone_event_out: None,
+            ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+            ingress_codec: None,
+            noise_suppression: false,
+            echo: siphon_rtp_engine::media_pipeline::EchoProfile::default(),
+            beep_detection: false,
+            beep_cadence_guard_ms: None,
+            produce_echo_reference: false,
+        };
+    MediaCall::new(
+        "takeover-bench",
+        "tag-a",
+        Some("tag-b".to_string()),
+        make(1, A_ADDR, 2, B_ADDR, 0xB000_0001),
+        make(2, B_ADDR, 1, A_ADDR, 0xA000_0001),
+        true,
+    )
+}
+
+fn ulaw_packet(endpoint: u64, source: &str, sequence: u16, ssrc: u32) -> RxPacket {
+    let mut pcm = [0i16; 160];
+    for (index, sample) in pcm.iter_mut().enumerate() {
+        *sample = ((index as i32 * 97 + i32::from(sequence) * 13) % 6000 - 3000) as i16;
+    }
+    let mut payload = [0u8; 160];
+    G711::ulaw().encode(&pcm, &mut payload).expect("encode");
+    let header = RtpHeader {
+        marker: false,
+        payload_type: 0,
+        sequence,
+        timestamp: u32::from(sequence) * 160,
+        ssrc,
+    };
+    let mut buffer = vec![0u8; 12 + payload.len()];
+    let len = write_packet(&header, &payload, &mut buffer).expect("write");
+    buffer.truncate(len);
+    RxPacket {
+        endpoint: EndpointId(endpoint),
+        source: addr(source),
+        arrival: u64::from(sequence) * 20_000,
+        data: Bytes::from(buffer),
+    }
+}
+
+fn ws_takeover_actor_tick(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("ws_takeover_actor_tick");
+    let packets: Vec<(RxPacket, RxPacket)> = (0..2_000u16)
+        .map(|sequence| {
+            (
+                ulaw_packet(1, A_ADDR, sequence, 0xA111_0001),
+                ulaw_packet(2, B_ADDR, sequence, 0xB222_0001),
+            )
+        })
+        .collect();
+    for takeover in [false, true] {
+        let mut call = ulaw_call();
+        let mut writer = None;
+        if takeover {
+            let (sink, _uplink, _reader) =
+                hosted_uplink(8_000, 16_000, 20, "takeover").expect("uplink");
+            call.add_fork(true, Box::new(SharedUplink(Arc::new(Mutex::new(sink)))));
+            let (queue_writer, reader) = playout_mono(8_000, 12);
+            call.attach_split(SplitAttach::takeover(
+                true,
+                reader,
+                8_000,
+                Default::default(),
+            ));
+            writer = Some(queue_writer);
+        }
+        let frame: Vec<i16> = (0..160)
+            .map(|index| ((index * 31) % 4000) as i16 - 2000)
+            .collect();
+        let (mut out, mut events) = (Vec::new(), Vec::new());
+        let mut index = 0usize;
+        group.bench_function(if takeover { "takeover" } else { "transcode" }, |bencher| {
+            bencher.iter(|| {
+                let (a, b) = &packets[index % packets.len()];
+                index += 1;
+                out.clear();
+                events.clear();
+                if let Some(writer) = writer.as_mut() {
+                    writer.push_pcm(&frame);
+                }
+                call.process(a, &mut out, &mut events);
+                call.process(b, &mut out, &mut events);
+                call.tick(&mut out, &mut events);
+                black_box(out.len())
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, ws_takeover_dispatch, ws_takeover_actor_tick);
 criterion_main!(benches);
