@@ -16,6 +16,7 @@
 //! (see the spec gotchas). Conversions write into caller-owned buffers (no per-frame heap alloc).
 
 pub mod audio;
+pub mod hosted;
 pub mod multi_source;
 pub mod protocol;
 pub mod session;
@@ -26,11 +27,20 @@ pub mod wire_rate;
 pub mod ws;
 
 pub use audio::BridgeCore;
+pub use hosted::{
+    hosted_playout_chunks, hosted_uplink, run_hosted_bridge, HostedBridge, HostedControl,
+    HostedEndReason, HostedError, HostedRunError, HostedTick, HostedUplink, HostedUplinkSink,
+    HostedUplinkStats, HOSTED_CONTROL_QUEUE, HOSTED_DTMF_QUEUE, HOSTED_PLAYOUT_CHUNKS,
+    HOSTED_UPLINK_BOUND_MS, HOSTED_UPLINK_MESSAGES,
+};
 pub use protocol::{
     ControlMessage, Direction, Encoding, Endianness, MediaFormat, PlaySource, StartData,
 };
 pub use session::{BridgeSession, TickResult};
-pub use split::{playout, run_ws_split, PlayoutReader, PlayoutWriter, SplitEndReason};
+pub use split::{
+    playout, playout_mono, run_ws_split, MonoPlayoutReader, MonoPlayoutStats, MonoPlayoutWriter,
+    PlayoutReader, PlayoutWriter, SplitEndReason,
+};
 pub use tee::{
     plan_ws_tee, run_ws_tee, start_message, TeeChannel, TeeEndReason, WsTeePlan, WsTeeSink,
 };

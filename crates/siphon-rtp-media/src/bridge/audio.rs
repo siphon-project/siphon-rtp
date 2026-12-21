@@ -185,6 +185,9 @@ pub struct BridgeCore {
     barge_in: bool,
     /// Latched VAD state, so `tick` emits a turn signal only on an edge (silence↔speech transition).
     speaking: bool,
+    /// Set when a local barge-in dropped the queued downlink, cleared by [`BridgeCore::take_barged_in`].
+    /// A shell that holds downlink audio of its own (the hosted bridge's playout queue) flushes it too.
+    barged_in: bool,
     /// Whether the current *run* of detected speech has been identified by the echo canceller as the
     /// far end's own audio returning, rather than a near-end talker. Latched across the run because
     /// the detector and the canceller stop at different moments — see the veto in [`BridgeCore::tick`].
@@ -257,6 +260,7 @@ impl BridgeCore {
             speech_gate: SpeechRunGate::new(1),
             barge_in: false,
             speaking: false,
+            barged_in: false,
             echo_run: false,
             pending_control: Vec::new(),
             echo_canceller: None,
@@ -727,6 +731,7 @@ impl BridgeCore {
                     // Silence → speech: local barge-in (flush queued playout, no round-trip) + notify.
                     if self.barge_in {
                         self.playout.clear();
+                        self.barged_in = true;
                         // Also drop the frame already drained this tick, so no bot audio plays on
                         // barge-in. A comfort-idle leg re-fills it with noise rather than going
                         // silent: the queued bot audio is what barge-in drops, not the egress clock.
@@ -793,6 +798,12 @@ impl BridgeCore {
             comfort.fill(COMFORT_NOISE_LEVEL_DBOV, &mut self.downlink[available..]);
         }
         true
+    }
+
+    /// Whether a local barge-in dropped the queued downlink since the last call (and clear it). A shell
+    /// that holds audio beyond this core's own queue flushes it on a barge-in, so the bot stops at once.
+    pub fn take_barged_in(&mut self) -> bool {
+        std::mem::take(&mut self.barged_in)
     }
 
     /// Take the downlink PCM frame [`BridgeCore::tick`] dequeued for this tick, or `None` when the
@@ -1199,6 +1210,30 @@ mod tests {
             reason: "call_ended".into(),
         }));
         assert!(core.is_stopped());
+    }
+
+    #[test]
+    fn a_barge_in_is_reported_once_to_a_shell_that_holds_audio_of_its_own() {
+        let mut core = core().with_vad(1_000_000, 3, true);
+        let mut uplink = [0u8; 1024];
+        assert!(!core.take_barged_in(), "nothing yet");
+        core.on_pcm_uplink(&[0i16; 160]);
+        core.tick(&mut uplink);
+        assert!(!core.take_barged_in(), "silence is no barge-in");
+        core.on_pcm_uplink(&[4000i16; 160]);
+        core.tick(&mut uplink);
+        assert!(core.take_barged_in(), "the speech edge flushed the playout");
+        assert!(!core.take_barged_in(), "reported once");
+
+        // Without the flag the same edge flushes nothing, so nothing is reported.
+        let mut quiet = core_without_barge_in();
+        quiet.on_pcm_uplink(&[4000i16; 160]);
+        quiet.tick(&mut uplink);
+        assert!(!quiet.take_barged_in());
+    }
+
+    fn core_without_barge_in() -> BridgeCore {
+        core().with_vad(1_000_000, 3, false)
     }
 
     #[test]

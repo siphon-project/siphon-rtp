@@ -142,7 +142,7 @@ where
 
 /// Bound on the closing frame's send: a peer that stopped reading must not keep a bridge that is
 /// already ending alive.
-const CLOSE_SEND_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const CLOSE_SEND_TIMEOUT: Duration = Duration::from_secs(1);
 
 async fn drive_bridge<S>(
     socket: WebSocketStream<S>,

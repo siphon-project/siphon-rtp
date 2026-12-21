@@ -15,6 +15,9 @@
 //! worth less than current audio. The chunk buffers are recycled through a return queue, so a
 //! steady-state tick allocates nothing.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
 use bytes::Bytes;
 use futures_util::StreamExt;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -81,7 +84,9 @@ impl PlayoutReader {
     /// aborted) leaves up to [`PLAYOUT_BOUND_MS`] of the bot's audio here to play out unless the
     /// engine clears it.
     pub fn flush(&self) {
-        while self.chunks.try_recv().is_ok() {}
+        while let Ok(buffer) = self.chunks.try_recv() {
+            self.recycle(buffer);
+        }
     }
 }
 
@@ -91,16 +96,27 @@ struct PlayoutQueue {
     /// A second receiver on `chunks`, used only to drop the oldest chunk when the queue is full.
     oldest: flume::Receiver<Vec<i16>>,
     spare: flume::Receiver<Vec<i16>>,
+    /// Where buffers dropped or flushed out of the queue go back to, so the pool stays whole.
+    spare_return: flume::Sender<Vec<i16>>,
     /// Samples of the party waiting to fill a chunk.
     pending: Vec<i16>,
     dropped: u64,
 }
 
 impl PlayoutQueue {
-    fn new(chunk_samples: usize) -> (Self, PlayoutReader) {
-        let (chunks, reader_chunks) = flume::bounded(PLAYOUT_CHUNKS);
-        let (spare_tx, spare) = flume::bounded(PLAYOUT_CHUNKS + 2);
+    /// `prefill` stocks the spare pool at construction, so even the first chunks allocate nothing
+    /// (the mono queue's contract). The stereo queue fills its pool lazily, as it always has.
+    fn new(chunk_samples: usize, bound_chunks: usize, prefill: bool) -> (Self, PlayoutReader) {
+        let (chunks, reader_chunks) = flume::bounded(bound_chunks);
+        let (spare_tx, spare) = flume::bounded(bound_chunks + 2);
+        if prefill {
+            for _ in 0..bound_chunks + 2 {
+                // A full pool is not an error: the bound is the channel's.
+                let _ = spare_tx.try_send(Vec::with_capacity(chunk_samples));
+            }
+        }
         let queue = Self {
+            spare_return: spare_tx.clone(),
             oldest: reader_chunks.clone(),
             chunks,
             spare,
@@ -123,24 +139,30 @@ impl PlayoutQueue {
         buffer.clear();
         buffer.extend_from_slice(&self.pending[..chunk_samples]);
         self.pending.drain(..chunk_samples);
-        match self.chunks.try_send(buffer) {
-            Ok(()) => {}
-            Err(flume::TrySendError::Full(buffer)) => {
-                if self.oldest.try_recv().is_ok() {
-                    self.dropped += 1;
-                }
-                if self.chunks.try_send(buffer).is_err() {
-                    self.dropped += 1;
-                }
+        // `oldest` is a receiver on this very channel, so it never reads as disconnected: a send that
+        // fails is a full queue, and the answer is always to drop the oldest chunk.
+        if let Err(flume::TrySendError::Full(buffer) | flume::TrySendError::Disconnected(buffer)) =
+            self.chunks.try_send(buffer)
+        {
+            if let Ok(oldest) = self.oldest.try_recv() {
+                self.dropped += 1;
+                let _ = self.spare_return.try_send(oldest);
             }
-            // The reader is gone: nobody is playing this party any more.
-            Err(flume::TrySendError::Disconnected(_)) => {}
+            if let Err(
+                flume::TrySendError::Full(buffer) | flume::TrySendError::Disconnected(buffer),
+            ) = self.chunks.try_send(buffer)
+            {
+                self.dropped += 1;
+                let _ = self.spare_return.try_send(buffer);
+            }
         }
     }
 
     fn flush(&mut self) {
         self.pending.clear();
-        while self.oldest.try_recv().is_ok() {}
+        while let Ok(buffer) = self.oldest.try_recv() {
+            let _ = self.spare_return.try_send(buffer);
+        }
     }
 }
 
@@ -159,8 +181,8 @@ pub struct PlayoutWriter {
 #[must_use]
 pub fn playout(sample_rate_hz: u32) -> (PlayoutWriter, [PlayoutReader; 2]) {
     let chunk_samples = playout_chunk_samples(sample_rate_hz).max(1);
-    let (first, first_reader) = PlayoutQueue::new(chunk_samples);
-    let (second, second_reader) = PlayoutQueue::new(chunk_samples);
+    let (first, first_reader) = PlayoutQueue::new(chunk_samples, PLAYOUT_CHUNKS, false);
+    let (second, second_reader) = PlayoutQueue::new(chunk_samples, PLAYOUT_CHUNKS, false);
     (
         PlayoutWriter {
             queues: [first, second],
@@ -221,6 +243,161 @@ impl PlayoutWriter {
     #[must_use]
     pub fn dropped(&self) -> u64 {
         self.queues[0].dropped + self.queues[1].dropped
+    }
+}
+
+/// Counters of a mono playout queue, shared by its writer and its reader so the media actor (the
+/// reader) can report what the bot's audio did without asking the transport task.
+#[derive(Debug, Default)]
+pub struct MonoPlayoutStats {
+    underruns: AtomicU64,
+    overruns: AtomicU64,
+    truncations: AtomicU64,
+}
+
+impl MonoPlayoutStats {
+    /// Pops that found the queue empty and so played silence. An idle bot (nothing queued because
+    /// nothing was said) counts here too, once per tick: read it as a rate while the bot is talking.
+    #[must_use]
+    pub fn underruns(&self) -> u64 {
+        self.underruns.load(Ordering::Relaxed)
+    }
+
+    /// Chunks dropped because the queue was full: the bot's audio ran ahead of playout and the
+    /// oldest was discarded (late audio is worth less than current audio).
+    #[must_use]
+    pub fn overruns(&self) -> u64 {
+        self.overruns.load(Ordering::Relaxed)
+    }
+
+    /// Chunks cut short because the reader's buffer was smaller than the chunk: the tick and the
+    /// queue disagree on a ptime, and audio was lost.
+    #[must_use]
+    pub fn truncations(&self) -> u64 {
+        self.truncations.load(Ordering::Relaxed)
+    }
+}
+
+/// The media actor's end of a [`playout_mono`] queue: one party, one chunk per tick.
+#[derive(Clone)]
+pub struct MonoPlayoutReader {
+    reader: PlayoutReader,
+    stats: Arc<MonoPlayoutStats>,
+    /// Held by every clone of the reader; the writer watches it ([`MonoPlayoutWriter::reader_gone`]).
+    _alive: Arc<()>,
+}
+
+impl MonoPlayoutReader {
+    /// Fill `out` with the oldest queued chunk, or with silence when the queue is empty (counted as
+    /// an underrun). Returns whether real audio was written. A chunk shorter than `out` is padded
+    /// with silence, a longer one is cut: the caller's tick is the clock, never the queue's.
+    /// Caller-owned buffer and a recycled chunk, so a steady-state tick allocates nothing.
+    pub fn pop_into(&self, out: &mut [i16]) -> bool {
+        match self.reader.pop() {
+            Some(chunk) => {
+                let count = chunk.len().min(out.len());
+                if chunk.len() > out.len() {
+                    self.stats.truncations.fetch_add(1, Ordering::Relaxed);
+                }
+                out[..count].copy_from_slice(&chunk[..count]);
+                out[count..].fill(0);
+                self.reader.recycle(chunk);
+                true
+            }
+            None => {
+                out.fill(0);
+                self.stats.underruns.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Chunks waiting.
+    #[must_use]
+    pub fn queued(&self) -> usize {
+        self.reader.queued()
+    }
+
+    /// Drop everything queued, so a bot that is gone does not play on.
+    pub fn flush(&self) {
+        self.reader.flush();
+    }
+
+    /// The queue's counters.
+    #[must_use]
+    pub fn stats(&self) -> &Arc<MonoPlayoutStats> {
+        &self.stats
+    }
+}
+
+/// The transport side of a [`playout_mono`] queue: PCM in at the wire rate, whole chunks out.
+pub struct MonoPlayoutWriter {
+    queue: PlayoutQueue,
+    chunk_samples: usize,
+    stats: Arc<MonoPlayoutStats>,
+    reader_alive: std::sync::Weak<()>,
+}
+
+/// A bounded mono playout queue at `sample_rate_hz`: one [`PLAYOUT_CHUNK_MS`] chunk per actor tick,
+/// at most `bound_chunks` queued. Past that the oldest chunk is dropped and counted; an empty queue
+/// reads as silence and is counted too ([`MonoPlayoutStats`]).
+#[must_use]
+pub fn playout_mono(
+    sample_rate_hz: u32,
+    bound_chunks: usize,
+) -> (MonoPlayoutWriter, MonoPlayoutReader) {
+    let chunk_samples = playout_chunk_samples(sample_rate_hz).max(1);
+    let (queue, reader) = PlayoutQueue::new(chunk_samples, bound_chunks.max(1), true);
+    let alive = Arc::new(());
+    let stats = Arc::new(MonoPlayoutStats::default());
+    (
+        MonoPlayoutWriter {
+            queue,
+            chunk_samples,
+            stats: Arc::clone(&stats),
+            reader_alive: Arc::downgrade(&alive),
+        },
+        MonoPlayoutReader {
+            reader,
+            stats,
+            _alive: alive,
+        },
+    )
+}
+
+impl MonoPlayoutWriter {
+    /// Take PCM of any length; every full chunk is queued and the remainder waits for the next call.
+    pub fn push_pcm(&mut self, pcm: &[i16]) {
+        if self.reader_gone() {
+            return;
+        }
+        self.queue.pending.extend_from_slice(pcm);
+        while self.queue.pending.len() >= self.chunk_samples {
+            let before = self.queue.dropped;
+            self.queue.emit(self.chunk_samples);
+            let dropped = self.queue.dropped - before;
+            if dropped > 0 {
+                self.stats.overruns.fetch_add(dropped, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Drop everything queued and half-assembled (a barge-in, a `clear`, the end of the stream).
+    pub fn flush(&mut self) {
+        self.queue.flush();
+    }
+
+    /// Whether every [`MonoPlayoutReader`] (and its clones) is gone: nobody is playing this queue, so
+    /// pushing is pointless and the owner should wind down rather than churn every tick.
+    #[must_use]
+    pub fn reader_gone(&self) -> bool {
+        self.reader_alive.strong_count() == 0
+    }
+
+    /// The queue's counters.
+    #[must_use]
+    pub fn stats(&self) -> &Arc<MonoPlayoutStats> {
+        &self.stats
     }
 }
 
@@ -419,6 +596,151 @@ mod tests {
         drop(second);
         for _ in 0..(PLAYOUT_CHUNKS * 2) {
             writer.push_wire(&interleave(&[1i16; 160], &[1i16; 160]));
+        }
+    }
+
+    fn mono_drain(reader: &MonoPlayoutReader, chunk: usize) -> Vec<i16> {
+        let mut samples = Vec::new();
+        let mut out = vec![0i16; chunk];
+        while reader.queued() > 0 {
+            assert!(reader.pop_into(&mut out));
+            samples.extend_from_slice(&out);
+        }
+        samples
+    }
+
+    #[test]
+    fn a_mono_writer_releases_whole_chunks_and_holds_the_remainder() {
+        let (mut writer, reader) = playout_mono(8_000, 5);
+        writer.push_pcm(&[1i16; 100]);
+        assert_eq!(reader.queued(), 0, "less than 20 ms is not a chunk yet");
+        writer.push_pcm(&[2i16; 70]);
+        assert_eq!(reader.queued(), 1);
+        let drained = mono_drain(&reader, 160);
+        assert_eq!(&drained[..100], &[1i16; 100][..]);
+        assert_eq!(&drained[100..], &[2i16; 60][..]);
+        writer.push_pcm(&[3i16; 150]);
+        assert_eq!(
+            reader.queued(),
+            1,
+            "the 10 samples left over complete the next chunk"
+        );
+    }
+
+    #[test]
+    fn a_mono_underrun_plays_silence_and_is_counted() {
+        let (_writer, reader) = playout_mono(8_000, 5);
+        let mut out = [7i16; 160];
+        assert!(!reader.pop_into(&mut out));
+        assert_eq!(out, [0i16; 160], "silence, not stale audio");
+        assert!(!reader.pop_into(&mut out));
+        assert_eq!(reader.stats().underruns(), 2);
+    }
+
+    #[test]
+    fn a_mono_overrun_drops_the_oldest_chunk_and_counts_it() {
+        let (mut writer, reader) = playout_mono(8_000, 5);
+        for index in 0..8i16 {
+            writer.push_pcm(&[index; 160]);
+        }
+        assert_eq!(reader.queued(), 5, "bounded");
+        assert_eq!(writer.stats().overruns(), 3);
+        assert_eq!(reader.stats().overruns(), 3, "one counter for both ends");
+        let mut out = [0i16; 160];
+        assert!(reader.pop_into(&mut out));
+        assert_eq!(out[0], 3, "the newest audio is kept");
+    }
+
+    #[test]
+    fn a_mono_chunk_is_cut_or_padded_to_the_callers_buffer() {
+        let (mut writer, reader) = playout_mono(8_000, 5);
+        writer.push_pcm(&[4i16; 320]);
+        let mut short = [0i16; 100];
+        assert!(reader.pop_into(&mut short));
+        assert_eq!(short, [4i16; 100]);
+        let mut long = [9i16; 200];
+        assert!(reader.pop_into(&mut long));
+        assert_eq!(&long[..160], &[4i16; 160][..]);
+        assert_eq!(&long[160..], &[0i16; 40][..], "padded with silence");
+    }
+
+    #[test]
+    fn a_mono_flush_drops_queued_and_half_assembled_audio() {
+        let (mut writer, reader) = playout_mono(8_000, 5);
+        writer.push_pcm(&[5i16; 200]);
+        assert_eq!(reader.queued(), 1);
+        writer.flush();
+        assert_eq!(reader.queued(), 0);
+        writer.push_pcm(&[6i16; 160]);
+        assert_eq!(
+            mono_drain(&reader, 160),
+            vec![6i16; 160],
+            "the 40 left over are gone"
+        );
+    }
+
+    #[test]
+    fn a_mono_reader_can_flush_what_the_writer_left_behind() {
+        let (mut writer, reader) = playout_mono(8_000, 5);
+        writer.push_pcm(&[1i16; 480]);
+        drop(writer);
+        assert_eq!(reader.queued(), 3);
+        reader.flush();
+        assert_eq!(reader.queued(), 0);
+    }
+
+    #[test]
+    fn a_mono_recycled_buffer_is_the_one_the_writer_fills_next() {
+        let (mut writer, reader) = playout_mono(8_000, 5);
+        writer.push_pcm(&[1i16; 160]);
+        let mut out = [0i16; 160];
+        assert!(reader.pop_into(&mut out));
+        writer.push_pcm(&[2i16; 160]);
+        assert!(reader.pop_into(&mut out));
+        assert_eq!(out[0], 2);
+        assert_eq!(writer.stats().overruns() + reader.stats().underruns(), 0);
+    }
+
+    #[test]
+    fn a_mono_writer_sees_that_its_reader_is_gone_and_stops_queueing() {
+        let (mut writer, reader) = playout_mono(8_000, 5);
+        let copy = reader.clone();
+        assert!(!writer.reader_gone());
+        drop(reader);
+        assert!(!writer.reader_gone(), "a clone still reads");
+        drop(copy);
+        assert!(writer.reader_gone());
+        writer.push_pcm(&[1i16; 160 * 20]);
+        assert_eq!(
+            writer.stats().overruns(),
+            0,
+            "nothing is churned for a reader that is gone"
+        );
+    }
+
+    #[test]
+    fn a_chunk_cut_to_a_shorter_buffer_is_counted() {
+        let (mut writer, reader) = playout_mono(8_000, 5);
+        writer.push_pcm(&[4i16; 320]);
+        let mut short = [0i16; 100];
+        assert!(reader.pop_into(&mut short));
+        assert_eq!(reader.stats().truncations(), 1);
+        let mut exact = [0i16; 160];
+        writer.push_pcm(&[4i16; 160]);
+        assert!(reader.pop_into(&mut exact));
+        assert_eq!(
+            reader.stats().truncations(),
+            1,
+            "an exact fit loses nothing"
+        );
+    }
+
+    #[test]
+    fn a_mono_writer_survives_a_reader_that_is_gone() {
+        let (mut writer, reader) = playout_mono(8_000, 5);
+        drop(reader);
+        for _ in 0..20 {
+            writer.push_pcm(&[1i16; 160]);
         }
     }
 
