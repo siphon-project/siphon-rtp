@@ -129,6 +129,12 @@ rustls-pki-types = { workspace = true }
 name = "evs_transcode_bench"
 harness = false
 
+# The per-packet cost a pcap spool capture's writer adds to put several media actors' records back in
+# timestamp order (`pcap_spool::reorder`): one heap push and one release per record, in steady state.
+[[bench]]
+name = "pcap_reorder_bench"
+harness = false
+
 # The per-packet cost a *secure* media-pipeline leg pays — the SRTP (de)crypt the pipeline adds on
 # top of a plaintext transcode, and the cost of the DTLS pending-key gate before a leg is keyed.
 [[bench]]
