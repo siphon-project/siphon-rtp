@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.9.1] — 2026-12-21
+
 ### Fixed
 
 - **A pcap spool capture's file goes forward in time.** Several media actors feed one capture
