@@ -210,13 +210,32 @@ fn locked_canceller(mut canceller: EchoCanceller) -> LockedCanceller {
         .collect();
     let far: Vec<Vec<i16>> = far_stream.chunks(frame).map(<[i16]>::to_vec).collect();
     let near: Vec<Vec<i16>> = near_stream.chunks(frame).map(<[i16]>::to_vec).collect();
-    for (far_frame, near_frame) in far.iter().zip(&near) {
-        let mut mic = near_frame.clone();
-        canceller.cancel(&mut mic, far_frame);
+    // Warm up until the lock has landed *and* the filter has had whole passes over the stream to
+    // converge, so every window is measured in the same state (locked and adapting). A wide window
+    // locks late (it needs three whole blocks of audio). Before the pre-peak guard the 512 ms windows
+    // never left the frozen double-talk state on this fixture however long they ran, so they timed
+    // the cheap frozen path (about 9 µs); with the guard they converge and time the adapting path
+    // (about 28 µs, like the narrower windows). That is a state change, not a cost regression.
+    let mut passes_after_lock = 0;
+    for _ in 0..20 {
+        for (far_frame, near_frame) in far.iter().zip(&near) {
+            let mut mic = near_frame.clone();
+            canceller.cancel(&mut mic, far_frame);
+        }
+        if canceller.estimated_bulk_delay().is_some() {
+            passes_after_lock += 1;
+            if passes_after_lock == 3 {
+                break;
+            }
+        }
     }
     assert!(
         canceller.estimated_bulk_delay().is_some(),
         "the bench fixture must reach a confident lock"
+    );
+    assert!(
+        !canceller.double_talk_active(),
+        "the bench fixture must end adapting, not frozen on a double-talk verdict"
     );
     LockedCanceller {
         canceller,
@@ -387,8 +406,8 @@ fn bench_aec(criterion: &mut Criterion) {
     // Cost is linear in the partition count `K = tail / block_size` with an **FFT** constant, not a
     // multiply-accumulate one: `process_block` runs the gradient constraint's IFFT/FFT pair inside
     // the per-partition loop, so an adapting block is `2K + 3` transforms. The sweep starts at the
-    // engine's own 64 ms residual tail (`K = 4`, what the estimating build uses once the estimator
-    // has removed the bulk delay) so the ratio to a path-length tail is read straight off, at both
+    // engine's own 64 ms residual tail (`K = 4`; the estimating build adds one partition for its
+    // pre-peak guard, `K = 5`, about +15%) so the ratio to a path-length tail is read straight off, at both
     // media rates because the same milliseconds are twice the taps at 16 kHz. It ends at the 1 s
     // ceiling the engine accepts, which is the worst corner an operator sizing concurrency has to
     // budget for.
