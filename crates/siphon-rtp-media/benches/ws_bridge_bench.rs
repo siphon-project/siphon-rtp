@@ -22,7 +22,10 @@ use siphon_rtp_codec::l16::L16;
 use siphon_rtp_codec::Encoder as _;
 use siphon_rtp_dsp::{EchoCanceller, VoiceDetector};
 use siphon_rtp_media::bridge::protocol::{Direction, Encoding, Endianness, MediaFormat};
-use siphon_rtp_media::bridge::BridgeSession;
+use siphon_rtp_media::bridge::{
+    hosted_uplink, playout_mono, BridgeCore, BridgeSession, HostedBridge,
+};
+use siphon_rtp_media::fanout::MediaSink;
 use siphon_rtp_media::jitter::JitterBuffer;
 use siphon_rtp_media::leg::MediaLeg;
 use siphon_rtp_media::rtp::{write_packet, RtpHeader, FIXED_HEADER_LEN};
@@ -522,8 +525,103 @@ fn bench_recording_taps(criterion: &mut Criterion) {
     group.finish();
 }
 
+/// The hosted bridge shell (`bridge::hosted`), per 20 ms frame at 8 kHz: the actor's `write_pcm` into
+/// the uplink sink (a full queue, so push plus drop-oldest, the worst case), the actor's playout pop,
+/// and the whole hosted tick with NS, AEC and VAD on: uplink push, core tick, bot audio in, playout pop.
+fn bench_hosted(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("hosted");
+    let party = [4000i16; FRAME_SAMPLES];
+    let bot: Vec<u8> = [1500i16; FRAME_SAMPLES]
+        .iter()
+        .flat_map(|sample| sample.to_le_bytes())
+        .collect();
+
+    group.bench_function("uplink_push", |bencher| {
+        let (mut sink, _uplink, _reader) = hosted_uplink(8_000, 8_000, 20, "bench").expect("rates");
+        for _ in 0..64 {
+            sink.write_pcm(&party);
+        }
+        bencher.iter(|| sink.write_pcm(black_box(&party)));
+    });
+
+    // The sink converting: an 8 kHz party into a 16 kHz wire, and a 48 kHz party into an 8 kHz wire
+    // (the decimating case). Each iteration pushes one 20 ms party frame, so the packet queue is
+    // drained by a tick every iteration to keep the measurement on the converting path, not on the
+    // queue-full path.
+    for (label, party_rate, wire_rate) in [
+        ("uplink_push_and_tick_8k_to_16k", 8_000u32, 16_000u32),
+        ("uplink_push_and_tick_48k_to_8k", 48_000, 8_000),
+    ] {
+        group.bench_function(label, |bencher| {
+            let (mut sink, uplink, _reader) =
+                hosted_uplink(party_rate, wire_rate, 20, "bench").expect("rates");
+            let core = BridgeCore::new(
+                MediaFormat {
+                    encoding: Encoding::L16,
+                    sample_rate: wire_rate,
+                    channels: 1,
+                    bit_depth: 16,
+                    endianness: Endianness::Little,
+                    ptime: 20,
+                },
+                "hosted_1",
+                "call_1",
+                Direction::Duplex,
+                8,
+            );
+            let mut bridge = HostedBridge::new(core, uplink).expect("rates match");
+            let frame = vec![4000i16; party_rate as usize / 50];
+            let mut uplink_out = [0u8; 4096];
+            bencher.iter(|| {
+                sink.write_pcm(black_box(&frame));
+                black_box(bridge.tick(&mut uplink_out));
+            });
+        });
+    }
+
+    group.bench_function("downlink_pop", |bencher| {
+        let (mut writer, reader) = playout_mono(8_000, 5);
+        let mut played = [0i16; FRAME_SAMPLES];
+        bencher.iter(|| {
+            writer.push_pcm(black_box(&party));
+            black_box(reader.pop_into(&mut played));
+        });
+    });
+
+    group.bench_function("tick_ns_aec_vad", |bencher| {
+        let core = BridgeCore::new(
+            MediaFormat::telephony_default(),
+            "hosted_1",
+            "call_1",
+            Direction::Duplex,
+            8,
+        )
+        .with_noise_suppression(true)
+        .with_vad(1_000_000, 5, true)
+        .with_echo_canceller(Some(
+            EchoCanceller::with_mdf_delay_estimation(8_000, 512, 1_024)
+                .expect("build aec")
+                .with_two_path_dtd(),
+        ));
+        let (mut sink, uplink, reader) =
+            hosted_uplink(8_000, 8_000, 20, "hosted_1").expect("rates");
+        let mut bridge = HostedBridge::new(core, uplink).expect("rates match");
+        let mut uplink_out = [0u8; 1024];
+        let mut played = [0i16; FRAME_SAMPLES];
+        bencher.iter(|| {
+            sink.write_pcm(black_box(&party));
+            bridge.on_ws_binary(black_box(&bot));
+            black_box(bridge.tick(&mut uplink_out));
+            black_box(reader.pop_into(&mut played));
+            while bridge.next_control().is_some() {}
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    bench_hosted,
     bench_recording_taps,
     bench_tick,
     bench_tick_with_echo_canceller,

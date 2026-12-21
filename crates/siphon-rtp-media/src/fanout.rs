@@ -13,6 +13,12 @@ pub trait MediaSink: Send {
     /// it; a sink that reports what it missed (a WS tee's `frames_dropped`) counts it here.
     fn frame_undecodable(&mut self) {}
 
+    /// A telephone-event press (RFC 4733 §2.3) seen on the stream this sink taps: `digit` is the event
+    /// rendered as a character (`0`-`9`, `*`, `#`, `A`-`D`) and `duration_ms` its length (RFC 4733
+    /// §2.3.5, converted from the event's own clock). The default ignores it; a sink that forwards
+    /// DTMF to a controller (the hosted WS bridge) overrides it.
+    fn on_dtmf(&mut self, _digit: char, _duration_ms: u32) {}
+
     /// Flush/finalize the sink at end of stream (close a file, send a final WS frame, …).
     fn finish(&mut self) {}
 
@@ -61,6 +67,13 @@ impl FanOut {
         }
     }
 
+    /// Tell every sink a telephone-event press was seen on the stream (RFC 4733).
+    pub fn on_dtmf(&mut self, digit: char, duration_ms: u32) {
+        for sink in &mut self.sinks {
+            sink.on_dtmf(digit, duration_ms);
+        }
+    }
+
     /// Finalize every sink.
     pub fn finish(&mut self) {
         for sink in &mut self.sinks {
@@ -88,6 +101,41 @@ mod tests {
         fn finish(&mut self) {
             *self.finished.lock().expect("lock") = true;
         }
+    }
+
+    /// A sink that overrides `on_dtmf`, next to one that keeps the default.
+    #[derive(Clone, Default)]
+    struct DtmfSink {
+        presses: Arc<Mutex<Vec<(char, u32)>>>,
+    }
+
+    impl MediaSink for DtmfSink {
+        fn write_pcm(&mut self, _pcm: &[i16]) {}
+        fn on_dtmf(&mut self, digit: char, duration_ms: u32) {
+            self.presses
+                .lock()
+                .expect("lock")
+                .push((digit, duration_ms));
+        }
+    }
+
+    #[test]
+    fn dtmf_reaches_sinks_that_ask_for_it_and_is_ignored_by_the_rest() {
+        let listening = DtmfSink::default();
+        let plain = CapturingSink::default();
+        let mut fanout = FanOut::new();
+        fanout.add(Box::new(plain.clone()));
+        fanout.add(Box::new(listening.clone()));
+        fanout.on_dtmf('5', 120);
+        fanout.on_dtmf('#', 80);
+        assert_eq!(
+            *listening.presses.lock().expect("lock"),
+            vec![('5', 120), ('#', 80)]
+        );
+        assert!(
+            plain.frames.lock().expect("lock").is_empty(),
+            "no audio from a press"
+        );
     }
 
     #[test]
