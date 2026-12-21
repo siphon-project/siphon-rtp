@@ -276,7 +276,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let pending_key = self.pending_fetches.clone();
 
         let task = tokio::spawn(async move {
-            let outcome = fetch_and_start(&media, &conference, &limits, tls, &request).await;
+            let outcome = match tls {
+                Ok(tls) => fetch_and_start(&media, &conference, &limits, tls, &request).await,
+                Err(reason) => Err(reason),
+            };
             // The entry is consumed either way: a completed fetch is no longer cancellable, and a
             // failed one has just reported. Removing it here is what keeps the map bounded.
             pending_key.remove(&play_id);

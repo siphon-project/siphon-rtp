@@ -27,6 +27,20 @@ pub fn install_crypto_provider() {
     let _ = provider.install_default();
 }
 
+/// The process-default crypto provider (ring), installing it first if nothing has yet. Every rustls
+/// config in the workspace is built from this via `builder_with_provider`, because rustls 0.23.49
+/// deprecates the `builder()` shortcuts; the provider and the protocol versions are unchanged.
+///
+/// # Errors
+///
+/// [`TurnError::Tls`] if no default provider is installed after the install attempt.
+pub fn installed_crypto_provider() -> Result<Arc<rustls::crypto::CryptoProvider>, TurnError> {
+    install_crypto_provider();
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .ok_or_else(|| TurnError::Tls("no default rustls crypto provider installed".to_string()))
+}
+
 /// Build a [`TlsAcceptor`] from a PEM certificate-chain file and a PEM private-key file. The crypto
 /// provider must already be installed ([`install_crypto_provider`]).
 pub fn acceptor_from_pem(cert_path: &Path, key_path: &Path) -> Result<TlsAcceptor, TurnError> {
@@ -38,7 +52,9 @@ pub fn acceptor_from_pem(cert_path: &Path, key_path: &Path) -> Result<TlsAccepto
         )));
     }
     let key = load_key(key_path)?;
-    let config = rustls::ServerConfig::builder()
+    let config = rustls::ServerConfig::builder_with_provider(installed_crypto_provider()?)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| TurnError::Tls(error.to_string()))?
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|error| TurnError::Tls(error.to_string()))?;

@@ -404,15 +404,23 @@ fn tls_pair() -> (TlsAcceptor, TlsConnector) {
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         certified.signing_key.serialize_der(),
     ));
-    let server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der.clone()], key_der)
-        .expect("server config");
+    let server_config = rustls::ServerConfig::builder_with_provider(
+        siphon_rtp_turn::tls::installed_crypto_provider().expect("crypto provider"),
+    )
+    .with_safe_default_protocol_versions()
+    .expect("protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der.clone()], key_der)
+    .expect("server config");
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert_der).expect("add root");
-    let client_config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = rustls::ClientConfig::builder_with_provider(
+        siphon_rtp_turn::tls::installed_crypto_provider().expect("crypto provider"),
+    )
+    .with_safe_default_protocol_versions()
+    .expect("protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     (
         TlsAcceptor::from(Arc::new(server_config)),
         TlsConnector::from(Arc::new(client_config)),

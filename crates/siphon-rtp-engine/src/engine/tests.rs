@@ -9098,10 +9098,14 @@ async fn offer_attaches_leg_a_to_a_secure_websocket_server_over_wss() {
     let key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(
         rustls_pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()),
     );
-    let server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der.clone()], key_der)
-        .expect("server tls config");
+    let server_config = rustls::ServerConfig::builder_with_provider(
+        siphon_rtp_turn::tls::installed_crypto_provider().expect("crypto provider"),
+    )
+    .with_safe_default_protocol_versions()
+    .expect("protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der.clone()], key_der)
+    .expect("server tls config");
     let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_config));
 
     // A TLS WebSocket server: TLS-accept the connection, run the WS handshake over the tunnel, and
@@ -9135,9 +9139,13 @@ async fn offer_attaches_leg_a_to_a_secure_websocket_server_over_wss() {
     // the dial validates it (production seeds from the webpki-roots Mozilla CA bundle instead).
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert_der).expect("add test root");
-    let client_config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config = rustls::ClientConfig::builder_with_provider(
+        siphon_rtp_turn::tls::installed_crypto_provider().expect("crypto provider"),
+    )
+    .with_safe_default_protocol_versions()
+    .expect("protocol versions")
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     engine
         .ws_tls_config
         .set(std::sync::Arc::new(client_config))

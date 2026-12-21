@@ -113,11 +113,16 @@ pub fn pki() -> Pki {
 
 /// A TLS acceptor that **requires** a client certificate signed by the test CA.
 pub fn acceptor(pki: &Pki) -> tokio_rustls::TlsAcceptor {
-    let verifier =
-        rustls::server::WebPkiClientVerifier::builder(Arc::new(pki.client_roots.clone()))
-            .build()
-            .expect("client verifier");
-    let config = rustls::ServerConfig::builder()
+    let provider = siphon_rtp_turn::tls::installed_crypto_provider().expect("crypto provider");
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(pki.client_roots.clone()),
+        provider.clone(),
+    )
+    .build()
+    .expect("client verifier");
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
         .with_client_cert_verifier(verifier)
         .with_single_cert(pki.server_certs.clone(), pki.server_key.clone_key())
         .expect("server tls config");

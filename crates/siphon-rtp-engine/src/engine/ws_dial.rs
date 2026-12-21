@@ -59,7 +59,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         call_id: &str,
         ws_uri: &str,
     ) -> Result<WsClientSocket, String> {
-        let connector = tokio_tungstenite::Connector::Rustls(self.ws_tls_client_config());
+        let connector = tokio_tungstenite::Connector::Rustls(self.ws_tls_client_config()?);
         let bound = self.ws_connect_timeout;
         let started = Instant::now();
         let dial =

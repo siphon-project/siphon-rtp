@@ -221,7 +221,8 @@ pub fn build_ca_client_config(
         path: path.display().to_string(),
         reason,
     };
-    siphon_rtp_turn::tls::install_crypto_provider();
+    let provider = siphon_rtp_turn::tls::installed_crypto_provider()
+        .map_err(|error| bad(error.to_string()))?;
     let bytes = std::fs::read(path).map_err(|error| bad(error.to_string()))?;
     let mut roots = rustls::RootCertStore::empty();
     let mut count = 0usize;
@@ -235,12 +236,11 @@ pub fn build_ca_client_config(
     if count == 0 {
         return Err(bad("no PEM certificate found".to_string()));
     }
-    let config = rustls::ClientConfig::builder_with_protocol_versions(&[
-        &rustls::version::TLS13,
-        &rustls::version::TLS12,
-    ])
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|error| bad(error.to_string()))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
     Ok(Arc::new(config))
 }
 

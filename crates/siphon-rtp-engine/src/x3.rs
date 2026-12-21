@@ -518,7 +518,8 @@ pub fn ingress_directions(target_is_caller: bool) -> (PayloadDirection, PayloadD
 /// [`X3Error::Pem`] if a file is unreadable or empty of the object it should hold;
 /// [`X3Error::Tls`] if rustls rejects the assembled configuration.
 pub fn build_tls_client_config(config: &X3Config) -> Result<Arc<rustls::ClientConfig>, X3Error> {
-    siphon_rtp_turn::tls::install_crypto_provider();
+    let provider = siphon_rtp_turn::tls::installed_crypto_provider()
+        .map_err(|error| X3Error::Tls(error.to_string()))?;
 
     let mut roots = rustls::RootCertStore::empty();
     let ca_certs = load_certs(&config.ca)?;
@@ -544,13 +545,12 @@ pub fn build_tls_client_config(config: &X3Config) -> Result<Arc<rustls::ClientCo
     }
     let key = load_key(&config.client_key)?;
 
-    let client_config = rustls::ClientConfig::builder_with_protocol_versions(&[
-        &rustls::version::TLS13,
-        &rustls::version::TLS12,
-    ])
-    .with_root_certificates(roots)
-    .with_client_auth_cert(client_certs, key)
-    .map_err(|error| X3Error::Tls(error.to_string()))?;
+    let client_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|error| X3Error::Tls(error.to_string()))?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(client_certs, key)
+        .map_err(|error| X3Error::Tls(error.to_string()))?;
     Ok(Arc::new(client_config))
 }
 
