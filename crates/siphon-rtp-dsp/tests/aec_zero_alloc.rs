@@ -323,6 +323,65 @@ fn cancel_mdf_with_delay_estimation_makes_no_heap_allocation() {
     );
 }
 
+/// The production build (MDF, GCC-PHAT, two-path) with its **background filter** doing all of its
+/// work inside the measured window: a converged echo, then the echo path flipped in sign (so the
+/// foreground freezes and the background has to re-converge and be copied over it), then a loud
+/// talker (so the background diverges and is reset to the foreground). The copy, the reset, the
+/// second set of transforms and the smoothing state all run on preallocated buffers.
+#[test]
+fn cancel_production_two_path_background_makes_no_heap_allocation() {
+    const FRAME: usize = 160;
+    const DELAY: usize = 80;
+    let mut canceller = EchoCanceller::with_mdf_delay_estimation(8_000, 512, 1_024)
+        .expect("build")
+        .with_two_path_dtd();
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let mut noise = |scale: i32| -> i16 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (((state >> 48) as i16) as i32 / scale) as i16
+    };
+    let frames = 1_400usize;
+    let far: Vec<i16> = (0..frames * FRAME).map(|_| noise(3)).collect();
+    let talker: Vec<i16> = (0..frames * FRAME).map(|_| noise(2)).collect();
+    let mut near = vec![0i16; FRAME];
+    let mut run_frame = |canceller: &mut EchoCanceller, index: usize| {
+        for (offset, sample) in near.iter_mut().enumerate() {
+            let at = index * FRAME + offset;
+            let echo = at.checked_sub(DELAY).map_or(0, |source| far[source] / 4);
+            // Frames 500..: the path flips sign. Frames 900..1000: a talker on top.
+            let echo = if index >= 500 { -echo } else { echo };
+            let caller = if (900..1_000).contains(&index) {
+                talker[at]
+            } else {
+                0
+            };
+            *sample = echo.saturating_add(caller);
+        }
+        canceller.cancel(&mut near, &far[index * FRAME..(index + 1) * FRAME]);
+        std::hint::black_box(near[0]);
+    };
+    // Past the lock and the first convergence before sampling.
+    for index in 0..300 {
+        run_frame(&mut canceller, index);
+    }
+    ARMED.with(|armed| armed.set(true));
+    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    for index in 300..frames {
+        run_frame(&mut canceller, index);
+    }
+    let after = ALLOCATIONS.load(Ordering::Relaxed);
+    ARMED.with(|armed| armed.set(false));
+    assert_eq!(
+        after,
+        before,
+        "two-path MDF with a background filter allocated {} times across {} frames (must be zero)",
+        after - before,
+        frames - 300
+    );
+}
+
 /// The chained residual-echo suppressor is zero per-frame heap too: both WOLA rings, the FFT scratch,
 /// the per-bin leakage / smoothing / gain state, the per-hop echo-power queue, and the near-snapshot /
 /// echo-estimate scratch on the canceller are all preallocated in `with_residual_suppression` /
@@ -408,28 +467,29 @@ fn long_tail_construction_footprint_matches_the_published_figure() {
         );
     }
 
-    // ~424 KiB at the 1 s ceiling: two `partitions × bins` complex arrays dominate, plus the far-end
-    // ring and the time-domain vectors the MDF path still allocates. A band, not an exact figure —
-    // the point is to catch a doubling, not a byte.
+    // ~552 KiB at the 1 s ceiling: three `partitions × bins` complex arrays dominate (the foreground
+    // weights, the background weights the two-path detector adds, and the far-end spectra), plus the
+    // far-end ring and the time-domain vectors the MDF path still allocates. A band, not an exact
+    // figure — the point is to catch a doubling, not a byte.
     assert!(
-        (380 * 1024..470 * 1024).contains(&new_ceiling),
+        (510 * 1024..600 * 1024).contains(&new_ceiling),
         "long-tail leg footprint {new_ceiling} bytes is outside the published band; if this is a \
          deliberate change, update the figure in docs/control/json.md, docs/cookbook/voice-ai.md \
          and the ProfileFlags docs in the same commit"
     );
     // Footprint is **affine** in the partition count, not proportional: a fixed part (the bin- and
     // block-sized scratch, which depends only on the rate) plus a marginal part per partition. That
-    // distinction is why doubling the tail is less than double the state — 238 KiB → 424 KiB here,
-    // 1.78× for 1.97× the partitions — and it is what lets an operator scale the published figure to
+    // distinction is why doubling the tail is less than double the state — 303 KiB → 552 KiB here,
+    // 1.82× for 1.97× the partitions — and it is what lets an operator scale the published figure to
     // whatever tail they configure instead of measuring each one.
     //
-    // The marginal cost is exact and derivable: per partition the MDF holds one `weights` and one
-    // `x_spectra` complex bin array (2 × 257 × 8 B at this rate) and the tail grows the two
-    // time-domain vectors by a block each (2 × 256 × 4 B) — 6160 B. Asserting the margin rather than
-    // the ratio keeps this meaningful if the fixed part ever changes.
+    // The marginal cost is exact and derivable: per partition the MDF holds one `weights`, one
+    // background `weights` and one `x_spectra` complex bin array (3 × 257 × 8 B at this rate) and the
+    // tail grows the two time-domain vectors by a block each (2 × 256 × 4 B) — 8216 B. Asserting the
+    // margin rather than the ratio keeps this meaningful if the fixed part ever changes.
     let marginal = (new_ceiling - old_ceiling) / (new_partitions - old_partitions);
     assert_eq!(
-        marginal, 6_160,
+        marginal, 8_216,
         "per-partition state changed: {old_partitions}→{new_partitions} partitions took \
          {old_ceiling}→{new_ceiling} bytes, i.e. {marginal} B per partition"
     );

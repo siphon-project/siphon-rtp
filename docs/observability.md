@@ -43,9 +43,9 @@ per connection, never blocking the engine. Routes: `GET /metrics`, `GET /healthz
 | `siphon_rtp_ws_dial_handshake_failures_total` | counter | WebSocket dials answered with something other than an upgrade |
 | `siphon_rtp_ws_bridges` | gauge | live WebSocket **takeover** bridges (the WS server is one party's far side) |
 | `siphon_rtp_aec_delay_locks_total` | counter | echo-canceller bulk delays committed by GCC-PHAT (first locks and re-aligns); only a located echo commits |
-| `siphon_rtp_aec_delay_weak_locks_total` | counter | echo cancellers that searched ~10 s and found only peaks too flat to be an echo, so committed nothing and passed the leg through uncancelled |
-| `siphon_rtp_aec_delay_never_locked_total` | counter | echo cancellers that consumed ~10 s of audio without ever having enough usable audio to evaluate a peak |
-| `siphon_rtp_aec_delay_rewidens_total` | counter | narrowed delay scans that widened back because the echo left the re-lock margin |
+| `siphon_rtp_aec_delay_weak_locks_total` | counter | echo cancellers that searched ~10 s and judged peaks but accepted none (too flat to be an echo, or never confirmed at one lag over three blocks), so committed nothing and passed the leg through uncancelled |
+| `siphon_rtp_aec_delay_never_locked_total` | counter | echo cancellers that consumed ~10 s of audio without a far end that played enough (more than silence) for any block to be correlated |
+| `siphon_rtp_aec_delay_rewidens_total` | counter | narrowed delay scans that widened back because the peak inside the re-lock margin stayed flat: the echo left the margin, or a caller talked over the far end for a few seconds |
 | `siphon_rtp_jemalloc_allocated_bytes` | gauge | live heap (jemalloc `stats.allocated`) |
 | `siphon_rtp_turn_allocations{transport}` | gauge | live built-in TURN allocations by the transport the client reached the server over (`udp`, `tcp`, `tls`); back to 0 when they are deleted or expire |
 | `siphon_rtp_turn_allocations_total{binding}` | counter | built-in TURN allocations created since start, by binding: `call` (the credential's REST id named a live call, so the allocation reaches that call's media only, RFC 8656 §21) or `node` (it named none: node-wide own-media) |
@@ -86,8 +86,9 @@ voice) means the echo path is longer than the configured search window, so raise
 `echo_delay_search_ms` on those legs (see the [control reference](control/json.md) and the
 [voice-AI cookbook](cookbook/voice-ai.md)). A high ratio on legs without audible echo is just those
 legs. `siphon_rtp_aec_delay_never_locked_total` is the different case where nothing could be judged
-at all: a far end that never played enough audio to correlate against, or a leg whose every block
-was unusable.
+at all: a far end that never played a full block of audio to correlate against, or only silence. A
+caller talking over the far end does not land here: the estimator takes every block, whatever the
+caller is doing, and a talker that is not the echo only flattens the correlation surface.
 
 Once a leg's echo is located confidently the estimator narrows its peak search to a margin around
 that delay, so lags the echo demonstrably does not occupy stop competing for the pick. It widens back
@@ -98,9 +99,11 @@ rate(siphon_rtp_aec_delay_rewidens_total[15m]) / rate(siphon_rtp_aec_delay_locks
 ```
 
 A trickle is normal — a re-INVITE onto a different carrier route moves the path, and the estimator
-follows it. A ratio that climbs says the routes this node carries are unstable, or that the margin
-(a fixed fraction of `echo_delay_search_ms`) is too tight for them, in which case a wider window
-widens the margin with it.
+follows it. So is a caller who talks over the far end for a few seconds: every block of it flattens
+the correlation surface, so the count is not only paths that moved. A ratio that climbs says the
+routes this node carries are unstable, that callers are talking over the far end a lot, or that the
+margin (a fixed fraction of `echo_delay_search_ms`) is too tight for the paths, in which case a wider
+window widens the margin with it.
 
 Per-leg detail is on the `siphon_rtp::media` tracing target rather than in a metric label — a
 canceller is owned by a single per-call actor and is not reachable from a scrape. At `debug` each

@@ -545,8 +545,10 @@ impl Metrics {
         metric(
             &mut output,
             "siphon_rtp_aec_delay_weak_locks_total",
-            "Committed bulk delays whose correlation peak was too flat to be an echo — the search \
-             window is probably shorter than the echo path, and those legs are uncancelled.",
+            "Echo cancellers that judged correlation peaks for ~10 s and accepted none (too flat to be \
+             an echo, or never repeated at one lag): those legs are uncancelled. Expected on lines \
+             with no echo; on legs that carry echo the search window is probably shorter than the \
+             path.",
             "counter",
             delay_estimation.weak_locks_total,
         );
@@ -560,8 +562,9 @@ impl Metrics {
         metric(
             &mut output,
             "siphon_rtp_aec_delay_rewidens_total",
-            "Narrowed delay scans that widened back to the full search range because the echo left \
-             the re-lock margin — a path that genuinely moved, or a margin too tight for it.",
+            "Narrowed delay scans that widened back to the full search range because the peak inside \
+             the re-lock margin stayed flat: the echo left the margin, or a caller talked over the \
+             far end for a few seconds.",
             "counter",
             delay_estimation.rewidens_total,
         );

@@ -1699,8 +1699,9 @@ pub struct ProfileFlags {
     /// Not free, and deliberately opt-in: the MDF runs its gradient constraint's transform pair
     /// *inside* the per-partition loop, so per-frame cost scales with the tail. Going from the 64 ms
     /// default to a 512 ms long tail is roughly **6×** the canceller's per-frame work, and to the
-    /// 1 s ceiling roughly **11.5×** — at a 16 kHz rate that is ~463 µs per 20 ms frame, about 2.3 %
-    /// of a core per call, with per-leg state going from 238 KiB to 424 KiB. Inside a 20 ms budget
+    /// 1 s ceiling roughly **11.5×** (1.7× that on average with a caller one second in eight over
+    /// the far end, 1.8× while both filters adapt): ~1.2 ms per 20 ms frame at 16 kHz on average, ~1.3 ms
+    /// (about 6.5 % of a core) sustained, per call, with per-leg state from 303 KiB to 552 KiB. Inside a 20 ms budget
     /// throughout, and not something to pay on every call.
     ///
     /// Accepted range as a tail is [`ECHO_LONG_TAIL_MS_MIN`]–[`ECHO_LONG_TAIL_MS_MAX`], and that

@@ -39,6 +39,16 @@
 //! yet still dominates the (echo-return-loss-attenuated) echo. The exact statistic, thresholds, and
 //! hangover are documented on [`EchoCanceller::cancel`] and the `NCC_*` constants.
 //!
+//! The MDF backend runs the same two filters with the same rules (a copy margin,
+//! `DIVERGE_RESIDUAL_MARGIN`, smoothed energies over a few blocks, see `MdfFilter::background_step`):
+//! the background adapts on every far-end-active block, double talk or not, and is copied over the
+//! foreground when it is clearly better, so a foreground that latched at a poor state (a caller
+//! learned during bootstrap, an echo path that moved in place) is repaired rather than held. A
+//! third rule restarts the background from zero when its residual stays above the microphone for 32
+//! consecutive far-end-active blocks (a caller over the bootstrap blows both filters up, and the
+//! foreground is held by its freeze); the foreground is never touched by it. Only the two-path MDF
+//! has the background; the Geigel-gated MDF stays a single filter.
+//!
 //! ## Determinism & allocation
 //! No wall clock, no randomness: identical input frames yield identical output, so it golden-tests
 //! without audio hardware on a purely logical sample-clock. Every buffer (the filter weights and the
@@ -73,6 +83,18 @@ use crate::fft::{Complex, RealFft};
 use crate::res::ResidualEchoSuppressor;
 use crate::DspError;
 use siphon_rtp_simd::fir_dot_f32;
+
+mod delay_estimator;
+mod mdf_background;
+
+#[cfg(test)]
+use self::delay_estimator::{
+    choose_block_size, DELAY_BLOCK_MAX, DELAY_BLOCK_MIN, FIRST_LOCK_CONFIRMATIONS,
+    REALIGN_HANGOVER_BLOCKS, REALIGN_TOLERANCE_SAMPLES, RELOCK_MARGIN_DIVISOR, RELOCK_WIDEN_BLOCKS,
+    UNLOCKED_REPORT_FRAMES,
+};
+use self::delay_estimator::{DelayEstimator, DELAY_FAR_ENERGY_FLOOR, MAX_SEARCH_RANGE_SAMPLES};
+use self::mdf_background::{BlockSums, MdfBackground};
 
 /// i16 full-scale. Samples are processed in normalized `f32` in `[-1, 1)` so the NLMS step size,
 /// regularization, and Geigel threshold are all scale-independent pure ratios.
@@ -134,6 +156,22 @@ const NCC_DOUBLETALK_THRESHOLD: f32 = 0.85;
 /// background→foreground copy (with the residual-margin gate below). Kept above
 /// [`NCC_DOUBLETALK_THRESHOLD`] so the `[0.85, 0.90)` band is a no-copy / no-freeze hysteresis zone.
 const NCC_COPY_THRESHOLD: f32 = 0.90;
+/// Consecutive blocks that must clear [`NCC_CONVERGED_ERLE_RATIO`] (and [`NCC_COPY_THRESHOLD`]) before
+/// the MDF trusts the NCC freeze, see `MdfFilter::converged_once`.
+const NCC_CONVERGED_BLOCKS: usize = 3;
+/// A block counts toward the MDF's convergence latch only when it removes at least this factor of the
+/// microphone energy (10 dB), well past the 7 dB at which `ρ` first reads 0.90.
+const NCC_CONVERGED_ERLE_RATIO: f64 = 10.0;
+/// Far-end blocks (~3 s at a 16 ms block) the filter may bootstrap for before the latch relaxes to a
+/// single echo-only block (`ρ ≥` [`NCC_COPY_THRESHOLD`], the criterion before the strong one). The
+/// strong latch needs a block to remove [`NCC_CONVERGED_ERLE_RATIO`], which microphone noise can put
+/// out of reach for good: with the echo less than ~10 dB over the noise floor no block ever removes
+/// 10 dB, the latch never fires, and the filter adapts on every far-end block for the whole call,
+/// including the ones a caller is talking over, which it then learns (the open-ended form of the
+/// bootstrap that `converged_once` exists to end). A clean line reaches the strong latch within a
+/// second or two, so one that has not after this long is noise limited rather than mid-convergence,
+/// and its best remaining protection is the freeze.
+const NCC_RELAXED_LATCH_AFTER_BLOCKS: usize = 190;
 /// A background→foreground copy also requires the background residual energy to be at most this
 /// fraction of the foreground's — i.e. the background is at least ~0.46 dB better. This both
 /// bootstraps the first copy (foreground starts at zero, so its residual is the full echo) and stops
@@ -150,78 +188,6 @@ const DIVERGE_RESIDUAL_MARGIN: f64 = 2.0;
 const NCC_ENERGY_FLOOR: f64 = 1.0e-7;
 
 // --- GCC-PHAT delay estimation ---
-/// Largest bulk delay (and therefore search range) automatic estimation supports, in samples —
-/// **1 s @ 8 kHz / 0.5 s @ 16 kHz**, and it bounds the estimation FFT to [`DELAY_BLOCK_MAX`].
-///
-/// This is a *sample* count, so it is only a duration once a rate is fixed, and it halves as the
-/// rate doubles. That mattered: at 4096 (the previous value) a 16 kHz canceller — the rate every
-/// speech model wants, and the one a voice-AI bridge is told to negotiate — could reach only 256 ms,
-/// half of what an 8 kHz one got, on exactly the deployment most likely to need more. 8192 gives
-/// 16 kHz the 512 ms that 8 kHz already had.
-///
-/// It is a *cap*, not a target: the FFT is sized at [`choose_block_size`] ≥ 2× the range, so asking
-/// for the maximum at 16 kHz buys a 16384-point transform (~0.7 MB of estimator state per leg) and
-/// pushes the first lock out to `MIN_BLOCKS_BEFORE_LOCK` × 1024 ms of far-end-active audio. That
-/// cost is why the engine's default sits well below this and the range is configurable per leg
-/// rather than simply being pinned here — see `AEC_DELAY_SEARCH_MILLIS` in the engine.
-///
-/// Distinct from [`MAX_TAIL_SAMPLES`], which the two shared until the tail had to reach further.
-/// This one bounds an estimation FFT; that one bounds a filter.
-const MAX_SEARCH_RANGE_SAMPLES: usize = 8_192;
-/// Smallest GCC-PHAT block (a power of two). The block must be several times the search range so the
-/// circular cross-correlation approximates the linear one over the whole search span.
-const DELAY_BLOCK_MIN: usize = 512;
-/// Largest GCC-PHAT block (a power of two) — the FFT size at the maximum search range, i.e.
-/// 2 × [`MAX_SEARCH_RANGE_SAMPLES`]. The two move together: a block that is not at least twice the
-/// range leaves the longest lags dominated by circular wrap-around instead of the linear
-/// correlation, so raising the range without raising this would silently degrade the estimate at
-/// exactly the delays the wider range was bought for.
-const DELAY_BLOCK_MAX: usize = 16_384;
-/// The two above move together or the estimate silently degrades at the longest lags — enforced at
-/// compile time rather than in a test, because the failure it guards against is a *quiet* one and
-/// would otherwise depend on someone running the right test after changing the right constant.
-const _: () = assert!(DELAY_BLOCK_MAX >= 2 * MAX_SEARCH_RANGE_SAMPLES);
-/// Phase-transform regularization: each cross-power bin is divided by `magnitude + ε`, so a
-/// near-silent bin contributes ~0 phase instead of blowing up (RFC-free classical GCC-PHAT).
-const PHAT_EPSILON: f32 = 1.0e-6;
-/// Leaky-integrator weight for the smoothed cross-correlation surface (`acc = λ·acc + gcc`), giving
-/// an effective memory of ~1/(1−λ) ≈ 3 blocks. Smoothing averages out the finite-block noise floor so
-/// the peak pick is stable, while still tracking a genuinely changed delay within a few blocks.
-const GCC_SMOOTHING: f32 = 0.7;
-/// Blocks that must be accumulated before the first delay lock, so the initial estimate rests on a
-/// smoothed surface rather than a single noisy block.
-const MIN_BLOCKS_BEFORE_LOCK: usize = 3;
-/// A new peak this many samples or less from the committed delay is treated as the *same* delay (no
-/// re-align) — it absorbs the ±1-sample GCC jitter a stable path shows block to block.
-const REALIGN_TOLERANCE_SAMPLES: usize = 8;
-/// A genuinely different peak must persist for this many consecutive decision blocks before the
-/// alignment is moved — the hangover that stops a transient from thrashing the ring/weights.
-const REALIGN_HANGOVER_BLOCKS: usize = 5;
-/// Once a delay is located confidently, the peak search narrows to `committed ± search_range/this`,
-/// so lags the echo demonstrably does not occupy stop competing for the pick.
-///
-/// A **fraction of the search range** rather than a sample count, deliberately. The estimator works
-/// purely in samples and is never told the sample rate, so any fixed sample margin would be two
-/// different durations at 8 and 16 kHz — the trap that produced the defect this whole path exists to
-/// fix. A fraction is rate-free, and it scales the right way besides: a leg configured with a wide
-/// window is one whose path length is uncertain, and it earns a proportionally wider re-lock margin,
-/// while a LAN leg on a narrow window gets a tight one. At the 256 ms default this is 32 ms at
-/// either rate.
-const RELOCK_MARGIN_DIVISOR: usize = 8;
-/// Floor for the narrowed margin, so a very short search range cannot collapse the scan onto a band
-/// narrower than the ±1-sample jitter [`REALIGN_TOLERANCE_SAMPLES`] already absorbs.
-const RELOCK_MARGIN_FLOOR_SAMPLES: usize = REALIGN_TOLERANCE_SAMPLES * 2;
-/// Consecutive usable blocks whose narrowed peak fails [`WEAK_DELAY_LOCK_CONFIDENCE`] before the
-/// scan widens back to the full range.
-///
-/// Longer than [`REALIGN_HANGOVER_BLOCKS`] on purpose: a path that moved *within* the margin should
-/// be followed by the ordinary re-align, and only a path that left the margin entirely — a re-INVITE
-/// onto a different carrier route — should cost a widen. Without this the narrowing would be a trap:
-/// once locked, the estimator could never again see a delay outside its own margin.
-const RELOCK_WIDEN_BLOCKS: usize = 6;
-/// Mean per-sample far-end block energy (normalized) below which a block carries no usable echo, so
-/// it is skipped for estimation (a silent far-end produces only a noise correlation).
-const DELAY_FAR_ENERGY_FLOOR: f32 = 1.0e-6;
 /// Peak prominence ([`DelayLock::confidence`]) a correlation peak must reach to be taken as a located
 /// echo. Below it the peak is the tallest sample of a surface with no echo in it, and the estimator
 /// commits nothing: the leg stays uncancelled ([`DelayReport::NoEchoFound`]) rather than being
@@ -235,20 +201,18 @@ const DELAY_FAR_ENERGY_FLOOR: f32 = 1.0e-6;
 /// end, and a real line (a shallower peak than a synthetic one) has room to fall well short of the
 /// synthetic figure and still read as located.
 pub const WEAK_DELAY_LOCK_CONFIDENCE: f32 = 12.0;
-/// Frames the estimator may consume without committing anything before it reports itself stuck
-/// ([`DelayReport::NeverLocked`]). 500 frames is ~10 s at the 20 ms media tick — long enough that a
-/// leg whose far end simply has not spoken yet is not accused, short enough that a leg which never
-/// gets a clean look at its echo says so inside the first turn of a conversation.
-const UNLOCKED_REPORT_FRAMES: usize = 500;
 
 /// Process-wide count of bulk delays committed by any [`EchoCanceller`]'s GCC-PHAT estimator.
 static DELAY_LOCKS_TOTAL: AtomicU64 = AtomicU64::new(0);
-/// The subset of [`DELAY_LOCKS_TOTAL`] whose prominence was below [`WEAK_DELAY_LOCK_CONFIDENCE`].
+/// Process-wide count of estimators that judged peaks for [`UNLOCKED_REPORT_FRAMES`] frames and
+/// accepted none ([`DelayReport::NoEchoFound`]): below [`WEAK_DELAY_LOCK_CONFIDENCE`], or confident
+/// but never repeated at one lag.
 static WEAK_DELAY_LOCKS_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// Process-wide count of estimators that ran [`UNLOCKED_REPORT_FRAMES`] frames without committing.
 static UNLOCKED_ESTIMATORS_TOTAL: AtomicU64 = AtomicU64::new(0);
-/// Process-wide count of narrowed scans that widened back to the full search range because the echo
-/// left the re-lock margin — see [`RELOCK_WIDEN_BLOCKS`].
+/// Process-wide count of narrowed scans that widened back to the full search range because the peak
+/// inside the re-lock margin stayed flat (the echo left the margin, or a caller talked over the far
+/// end for a few seconds) — see [`RELOCK_WIDEN_BLOCKS`].
 static DELAY_REWIDENS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// A snapshot of the process-wide GCC-PHAT delay-estimation counters, for `/metrics`.
@@ -264,18 +228,21 @@ pub struct DelayEstimationCounters {
     /// Bulk delays committed (first locks and re-aligns) since process start. Only a located echo
     /// commits, so every one of these is a leg being cancelled.
     pub locks_total: u64,
-    /// Estimators that searched for 500 frames (~10 s at the 20 ms media tick) and rejected every
-    /// peak as below [`WEAK_DELAY_LOCK_CONFIDENCE`] ([`DelayReport::NoEchoFound`]), leaving their leg
+    /// Estimators that searched for 500 frames (~10 s at the 20 ms media tick) and accepted no peak:
+    /// each was below [`WEAK_DELAY_LOCK_CONFIDENCE`] or never confirmed at one lag
+    /// ([`DelayReport::NoEchoFound`]), leaving their leg
     /// uncancelled. Expected on lines that return no echo; on legs that audibly carry echo it says
     /// the search range is too short for the paths this node is carrying.
     pub weak_locks_total: u64,
-    /// Estimators that consumed 500 frames (~10 s at the 20 ms media tick) without ever having enough
-    /// usable audio to judge a peak. Different from the above: nothing was decided at all.
+    /// Estimators that consumed 500 frames (~10 s at the 20 ms media tick) without a far end that
+    /// played more than silence for a full block, so there was never a peak to judge. Different from
+    /// the above: nothing was decided at all.
     pub never_locked_total: u64,
-    /// Narrowed peak scans that widened back to the full search range because the echo left the
-    /// re-lock margin. A handful over a call's life is a path that genuinely moved (a re-INVITE onto
-    /// another route); a rate that climbs with call volume says the paths this node carries are
-    /// unstable, or that the margin is too tight for them.
+    /// Narrowed peak scans that widened back to the full search range because the peak inside the
+    /// re-lock margin stayed flat for several blocks. That is the echo leaving the margin (a
+    /// re-INVITE onto another route; a rate that climbs with call volume says the paths this node
+    /// carries are unstable, or that the margin is too tight for them), or a caller talking over the
+    /// far end long enough to flatten the surface.
     pub rewidens_total: u64,
 }
 
@@ -346,32 +313,34 @@ pub enum DelayReport {
     /// A bulk delay was committed — an initial lock, or a hangover-confirmed re-align.
     Locked(DelayLock),
     /// The estimator has searched for 500 frames (~10 s at the 20 ms media tick) and every peak it
-    /// found was too flat to be an echo ([`WEAK_DELAY_LOCK_CONFIDENCE`]), so it committed none and the
-    /// near end is passed through **uncancelled**. Raised **once** per estimator (re-armed by
+    /// found was too flat to be an echo ([`WEAK_DELAY_LOCK_CONFIDENCE`]) or was never confirmed at one
+    /// lag over three consecutive blocks, so it committed none and the near end is passed
+    /// through **uncancelled**. Raised **once** per estimator (re-armed by
     /// [`EchoCanceller::reset`]), and it is the healthy outcome on a line that returns no echo.
     ///
     /// It is also what an echo from beyond the search window looks like — there is no way to tell
     /// the two apart from inside the window — so a leg that audibly does carry echo and reports this
     /// wants a wider `echo_delay_search_ms`.
     NoEchoFound {
-        /// The lag of the most recent (rejected) peak, in samples.
+        /// The lag of the most recent peak that was judged and not accepted, in samples.
         best_delay_samples: usize,
-        /// That peak's prominence ([`DelayLock::confidence`]), below the threshold.
+        /// That peak's prominence ([`DelayLock::confidence`]).
         confidence: f32,
         /// The search range the estimator was configured with, in samples.
         search_range_samples: usize,
         /// The canceller's sample rate, so the samples can be rendered as durations.
         sample_rate_hz: u32,
     },
-    /// The estimator has consumed 500 frames (~10 s at the 20 ms media tick) without ever having
-    /// enough usable audio to evaluate a peak, so it committed nothing. Raised **once** per estimator
+    /// The estimator has consumed 500 frames (~10 s at the 20 ms media tick) without a far end that
+    /// played more than silence for a full block, so it had no peak to evaluate and committed
+    /// nothing. Raised **once** per estimator
     /// (re-armed by [`EchoCanceller::reset`]).
     NeverLocked {
         /// Frames fed to the estimator while unlocked.
         frames_observed: usize,
-        /// Blocks assembled and then discarded — a silent far end, or one the double-talk gate
-        /// marked unusable. `blocks_dropped == 0` alongside this means the far end has simply not
-        /// produced a full block yet; a large count means it did and none of it was usable.
+        /// Blocks assembled and then discarded because the far end was silent. `blocks_dropped == 0`
+        /// alongside this means the far end has simply not produced a full block yet; a large count
+        /// means it did and it was all silence.
         blocks_dropped: usize,
         /// The canceller's sample rate, so `frames_observed` can be rendered as a duration.
         sample_rate_hz: u32,
@@ -593,475 +562,6 @@ fn pre_peak_guard_samples(sample_rate_hz: u32) -> usize {
     (u64::from(sample_rate_hz) * u64::from(PRE_PEAK_GUARD_MICROS) / 1_000_000) as usize
 }
 
-/// The GCC-PHAT block size for a search range: the smallest power of two that is at least twice the
-/// range (so the circular cross-correlation approximates the linear one across the whole search
-/// span), clamped to `[DELAY_BLOCK_MIN, DELAY_BLOCK_MAX]`.
-fn choose_block_size(search_range: usize) -> usize {
-    (2 * search_range)
-        .next_power_of_two()
-        .clamp(DELAY_BLOCK_MIN, DELAY_BLOCK_MAX)
-}
-
-/// A **GCC-PHAT** bulk-delay estimator (Knapp & Carter 1976).
-///
-/// It buffers time-contiguous near-end and far-end samples into a preallocated power-of-two block,
-/// and on each full block computes the phase-transformed cross-correlation:
-///
-/// ```text
-///   Near = FFT(near_block),  Far = FFT(far_block)          (real FFT, N/2+1 bins)
-///   G[k] = Near[k]·conj(Far[k])                            (cross-power spectrum)
-///   G_phat[k] = G[k] / (|G[k]| + ε)                        (phase transform: keep only phase)
-///   gcc[τ] = IFFT(G_phat)[τ] = Σ_n near[n]·far[n − τ]      (generalized cross-correlation, real)
-/// ```
-///
-/// The peak lag `τ*` over `0 ..= search_range` is the delay by which the near-end echo lags the
-/// reference (`near[n] ≈ Σ_k h[k]·far[n − τ]` puts the correlation peak at `τ = delay`). Because both
-/// blocks are real, `G` and `G_phat` are Hermitian, so the correlation is real and the whole thing
-/// runs on the `N/2+1`-bin half-spectrum through [`RealFft`].
-///
-/// The phase transform whitens both spectra, so `G_phat = H/|H|` (the echo path's phase-only impulse
-/// response) — its peak sits at the path's dominant tap, i.e. the bulk delay, independent of the
-/// reference spectrum's colour. That is what makes GCC-PHAT sharp and speech-robust.
-///
-/// ## Smoothing & hangover (no thrash)
-/// The correlation surface is accumulated with a leaky integrator ([`GCC_SMOOTHING`]) across blocks,
-/// so the peak pick rests on several blocks of evidence rather than one noisy block. A committed
-/// delay only moves when a *different* peak (more than [`REALIGN_TOLERANCE_SAMPLES`] away) persists
-/// for [`REALIGN_HANGOVER_BLOCKS`] consecutive decisions; a stable path therefore locks once and
-/// holds. Silent far-end blocks (no echo) and, optionally, double-talk blocks are skipped.
-///
-/// ## Allocation
-/// Every buffer (block assembly, spectra, cross-power, correlation, accumulator) is sized once in
-/// [`DelayEstimator::new`]; [`DelayEstimator::observe`] is allocation-free.
-#[derive(Clone, Debug)]
-struct DelayEstimator {
-    /// GCC-PHAT block length `N` (a power of two).
-    block_size: usize,
-    /// Largest lag searched (`τ ∈ 0..=search_range`).
-    search_range: usize,
-    /// The real FFT/IFFT for `block_size`.
-    fft: RealFft,
-    /// Assembled near-end block (normalized `f32`), `block_size` samples.
-    near_block: Vec<f32>,
-    /// Assembled far-end block (normalized `f32`), `block_size` samples.
-    far_block: Vec<f32>,
-    /// `Near` spectrum, `N/2+1` bins.
-    near_spectrum: Vec<Complex>,
-    /// `Far` spectrum, `N/2+1` bins.
-    far_spectrum: Vec<Complex>,
-    /// Phase-transformed cross-power `G_phat`, `N/2+1` bins.
-    cross: Vec<Complex>,
-    /// Generalized cross-correlation `gcc`, `block_size` real samples.
-    gcc: Vec<f32>,
-    /// Leaky-integrated correlation surface over `0..=search_range`.
-    accumulator: Vec<f32>,
-    /// Samples currently buffered in the block-assembly buffers.
-    fill: usize,
-    /// Whether every frame contributing to the current block was usable (no double-talk); a block
-    /// with any unusable frame is dropped from accumulation.
-    block_usable: bool,
-    /// Accumulated blocks toward a decision (gates the first lock).
-    blocks_seen: usize,
-    /// Whether a delay has been locked at least once.
-    locked: bool,
-    /// The currently committed delay estimate (valid once `locked`).
-    committed_delay: usize,
-    /// A pending different-delay candidate awaiting hangover confirmation.
-    candidate_delay: usize,
-    /// Consecutive decisions the candidate has held.
-    candidate_count: usize,
-    /// The latest commit awaiting collection by [`EchoCanceller::take_delay_report`]. Written only
-    /// when a delay is actually committed (a first lock or a hangover-confirmed re-align), so the
-    /// per-frame path never touches it once a stable path has locked.
-    pending_lock: Option<PendingLock>,
-    /// Frames fed to [`DelayEstimator::observe`] while still unlocked. Stops counting at the first
-    /// lock, so it is the age of the estimator's *failure*, not of the call.
-    frames_unlocked: usize,
-    /// Blocks assembled but discarded before accumulation while still unlocked — a silent far end
-    /// (nothing to correlate) or a frame the double-talk gate marked unusable. It is what separates
-    /// "there is no echo to find" from "the estimator never got a clean look at one".
-    blocks_dropped: usize,
-    /// Whether the one-shot never-locked report has already been raised, so a leg that genuinely has
-    /// no far-end audio reports once rather than every frame for the life of the call.
-    unlocked_reported: bool,
-    /// The most recent peak rejected as too flat to be an echo while unlocked, as `(lag, confidence)`.
-    /// `Some` means the estimator *has* judged the surface and found nothing, which is what turns the
-    /// one-shot unlocked report into [`DelayReport::NoEchoFound`] rather than
-    /// [`DelayReport::NeverLocked`].
-    rejected_peak: Option<(usize, f32)>,
-    /// Whether the peak search is currently restricted to the re-lock margin around
-    /// [`Self::committed_delay`] — set by every commit, and every commit is a located echo.
-    narrowed: bool,
-    /// Consecutive usable blocks whose narrowed peak failed [`WEAK_DELAY_LOCK_CONFIDENCE`]. At
-    /// [`RELOCK_WIDEN_BLOCKS`] the scan widens back — the escape hatch that keeps the narrowing from
-    /// blinding the estimator to a path that genuinely moved.
-    low_confidence_blocks: usize,
-}
-
-/// A commit latched by [`DelayEstimator::decide`] for the canceller to hand out. Rate-free — the
-/// estimator works purely in samples; [`EchoCanceller::take_delay_report`] stamps the rate on.
-#[derive(Clone, Copy, Debug)]
-struct PendingLock {
-    delay_samples: usize,
-    confidence: f32,
-    first_lock: bool,
-}
-
-impl DelayEstimator {
-    fn new(search_range: usize) -> Result<Self, AecError> {
-        if search_range == 0 || search_range > MAX_SEARCH_RANGE_SAMPLES {
-            return Err(AecError::InvalidSearchRange {
-                got: search_range,
-                max: MAX_SEARCH_RANGE_SAMPLES,
-            });
-        }
-        let block_size = choose_block_size(search_range);
-        // `block_size` is a power of two in `[DELAY_BLOCK_MIN, DELAY_BLOCK_MAX]` by construction, so
-        // this cannot fail; map any future contract change to the search-range error rather than
-        // panicking.
-        let fft = RealFft::new(block_size).map_err(|_| AecError::InvalidSearchRange {
-            got: search_range,
-            max: MAX_SEARCH_RANGE_SAMPLES,
-        })?;
-        let bins = fft.bins();
-        Ok(Self {
-            block_size,
-            search_range,
-            fft,
-            near_block: vec![0.0; block_size],
-            far_block: vec![0.0; block_size],
-            near_spectrum: vec![Complex::default(); bins],
-            far_spectrum: vec![Complex::default(); bins],
-            cross: vec![Complex::default(); bins],
-            gcc: vec![0.0; block_size],
-            accumulator: vec![0.0; search_range + 1],
-            fill: 0,
-            block_usable: true,
-            blocks_seen: 0,
-            locked: false,
-            committed_delay: 0,
-            candidate_delay: 0,
-            candidate_count: 0,
-            pending_lock: None,
-            frames_unlocked: 0,
-            blocks_dropped: 0,
-            unlocked_reported: false,
-            rejected_peak: None,
-            narrowed: false,
-            low_confidence_blocks: 0,
-        })
-    }
-
-    /// The committed delay estimate once locked, else `None`.
-    #[inline]
-    fn locked_delay(&self) -> Option<usize> {
-        self.locked.then_some(self.committed_delay)
-    }
-
-    /// Buffer one time-contiguous frame of raw near-end and far-end samples. `usable` is false for a
-    /// double-talk frame (its block is dropped from accumulation). Returns `Some(delay)` when a new
-    /// alignment is committed (an initial lock or a hangover-confirmed re-align), else `None`.
-    fn observe(&mut self, near: &[i16], far: &[i16], usable: bool) -> Option<usize> {
-        let count = near.len().min(far.len());
-        // Age the *failure*, not the call: this stops the moment a delay is committed, so a leg that
-        // locks normally pays one predictable-branch increment for its first second and nothing after.
-        if !self.locked {
-            self.frames_unlocked += 1;
-        }
-        let mut decision = None;
-        let mut offset = 0;
-        while offset < count {
-            let take = (self.block_size - self.fill).min(count - offset);
-            for step in 0..take {
-                self.near_block[self.fill + step] = f32::from(near[offset + step]) / SAMPLE_SCALE;
-                self.far_block[self.fill + step] = f32::from(far[offset + step]) / SAMPLE_SCALE;
-            }
-            self.block_usable &= usable;
-            self.fill += take;
-            offset += take;
-            if self.fill == self.block_size {
-                if let Some(delay) = self.process_block() {
-                    decision = Some(delay);
-                }
-                self.fill = 0;
-                self.block_usable = true;
-            }
-        }
-        decision
-    }
-
-    /// Run GCC-PHAT over the just-assembled block, fold it into the smoothed surface, and decide
-    /// whether to (re-)commit a delay.
-    fn process_block(&mut self) -> Option<usize> {
-        if !self.block_usable {
-            self.blocks_dropped += 1;
-            return None;
-        }
-        // Skip a silent far-end block — no echo to correlate, only a noise surface.
-        let far_energy: f32 =
-            self.far_block.iter().map(|&s| s * s).sum::<f32>() / self.block_size as f32;
-        if far_energy < DELAY_FAR_ENERGY_FLOOR {
-            self.blocks_dropped += 1;
-            return None;
-        }
-
-        self.fft.forward(&self.near_block, &mut self.near_spectrum);
-        self.fft.forward(&self.far_block, &mut self.far_spectrum);
-
-        // Cross-power `Near·conj(Far)`, phase-transformed to unit magnitude per bin.
-        for ((slot, &near), &far) in self
-            .cross
-            .iter_mut()
-            .zip(self.near_spectrum.iter())
-            .zip(self.far_spectrum.iter())
-        {
-            let real = near.re * far.re + near.im * far.im;
-            let imag = near.im * far.re - near.re * far.im;
-            let inverse_magnitude = 1.0 / ((real * real + imag * imag).sqrt() + PHAT_EPSILON);
-            *slot = Complex::new(real * inverse_magnitude, imag * inverse_magnitude);
-        }
-
-        self.fft.inverse(&self.cross, &mut self.gcc);
-
-        for (slot, &value) in self
-            .accumulator
-            .iter_mut()
-            .zip(self.gcc.iter().take(self.search_range + 1))
-        {
-            *slot = GCC_SMOOTHING * *slot + value;
-        }
-
-        self.blocks_seen += 1;
-        if self.blocks_seen < MIN_BLOCKS_BEFORE_LOCK {
-            return None;
-        }
-        let (peak, confidence) = self.peak_lag();
-        self.decide(peak, confidence)
-    }
-
-    /// Half-width of the narrowed peak scan, in samples — see [`RELOCK_MARGIN_DIVISOR`].
-    fn relock_margin(&self) -> usize {
-        (self.search_range / RELOCK_MARGIN_DIVISOR).max(RELOCK_MARGIN_FLOOR_SAMPLES)
-    }
-
-    /// Inclusive lag bounds the peak pick may choose from: the whole range while unlocked or widened,
-    /// and `committed ± relock_margin` (clamped) once a confident lock has narrowed it.
-    ///
-    /// Only the *scan* narrows. The accumulator keeps its full `search_range + 1` length and every
-    /// lag keeps being integrated, so widening back costs nothing and needs no reallocation — which
-    /// is what keeps this inside the zero-per-frame-allocation gate.
-    fn scan_bounds(&self) -> (usize, usize) {
-        if !self.narrowed {
-            return (0, self.search_range);
-        }
-        let margin = self.relock_margin();
-        (
-            self.committed_delay.saturating_sub(margin),
-            self.committed_delay
-                .saturating_add(margin)
-                .min(self.search_range),
-        )
-    }
-
-    /// Index of the largest accumulated correlation over `0 ..= search_range`, together with that
-    /// peak's **prominence** over the rest of the surface: `peak / mean|surface|`.
-    ///
-    /// The prominence is the only thing that distinguishes a delay the estimator *found* from one it
-    /// merely *picked*: a surface with no echo in it still has a tallest sample, and `decide` must
-    /// not commit it. A phase
-    /// transform whitens both spectra, so a genuine path leaves `G_phat = H/|H|`, whose inverse
-    /// transform is concentrated on the dominant tap and stands far above the floor; a surface with
-    /// no echo in it is the maximum of `search_range + 1` noise samples, which sits at a small
-    /// multiple of their mean. Scale-free by construction (a ratio of the same accumulator), so it
-    /// means the same thing at any level, rate, or number of smoothed blocks.
-    ///
-    /// One pass, folded into the peak scan that already runs each block, so it costs an `abs` and an
-    /// add per lag and never touches the per-frame path.
-    fn peak_lag(&self) -> (usize, f32) {
-        // The prominence denominator stays the **whole** surface even when the pick is narrowed.
-        // Confidence means "how far this peak stands above the correlation floor", and the floor is a
-        // property of the surface, not of the slice being searched. Narrowing the denominator too
-        // would shrink it (a band around a real peak is mostly peak), deflating confidence on exactly
-        // the good locks and pushing them under `WEAK_DELAY_LOCK_CONFIDENCE` — the calibration in
-        // that constant is against a full-surface mean and has to stay comparable across a narrow and
-        // a wide scan, or a narrowed leg would start reporting itself broken.
-        let mut absolute_total = 0.0f64;
-        for &value in &self.accumulator {
-            absolute_total += f64::from(value.abs());
-        }
-        let (low, high) = self.scan_bounds();
-        let mut best_lag = low;
-        let mut best_value = self.accumulator[low];
-        for (offset, &value) in self.accumulator[low..=high].iter().enumerate() {
-            if value > best_value {
-                best_value = value;
-                best_lag = low + offset;
-            }
-        }
-        let mean_absolute = absolute_total / self.accumulator.len() as f64;
-        // A flat-zero surface cannot happen here (a block only reaches this point past the far-end
-        // energy floor), but division by it would yield a NaN that compares false against every
-        // threshold and would therefore read as *confident*. Report no confidence instead.
-        let confidence = if mean_absolute > 0.0 {
-            (f64::from(best_value) / mean_absolute) as f32
-        } else {
-            0.0
-        };
-        (best_lag, confidence.max(0.0))
-    }
-
-    /// Lock/hangover decision for a freshly picked peak. `confidence` is the peak's prominence from
-    /// [`DelayEstimator::peak_lag`].
-    ///
-    /// Only a peak that clears [`WEAK_DELAY_LOCK_CONFIDENCE`] is evidence of a delay, so only such a
-    /// peak can commit a first lock or count toward a re-align. A flatter one is the tallest sample of
-    /// a surface with no echo in it, and committing it is worse than committing nothing: the filter
-    /// then fits whatever the near end carries against a reference that does not predict it, and
-    /// projects the far end into the near end's output (#402). A flat peak therefore leaves the
-    /// estimator exactly where it was: unlocked (and the leg uncancelled), or on the delay it last
-    /// located.
-    fn decide(&mut self, peak: usize, confidence: f32) -> Option<usize> {
-        // Scan-width bookkeeping first, so the widen decision is made on this block's evidence rather
-        // than a block late. While narrowed, a run of blocks whose best in-margin lag is
-        // indistinguishable from noise means the echo is no longer in the margin — the path moved —
-        // and the only way to find it again is to look everywhere. A confident block resets the run,
-        // so ordinary double-talk or a quiet stretch never widens anything.
-        if self.narrowed {
-            if confidence >= WEAK_DELAY_LOCK_CONFIDENCE {
-                self.low_confidence_blocks = 0;
-            } else {
-                self.low_confidence_blocks += 1;
-                if self.low_confidence_blocks >= RELOCK_WIDEN_BLOCKS {
-                    self.narrowed = false;
-                    self.low_confidence_blocks = 0;
-                    DELAY_REWIDENS_TOTAL.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        if confidence < WEAK_DELAY_LOCK_CONFIDENCE {
-            if !self.locked {
-                self.rejected_peak = Some((peak, confidence));
-            }
-            // A re-align candidate has to persist through consecutive *located* peaks; a flat block
-            // in between is a gap in that evidence, not part of it.
-            self.candidate_delay = self.committed_delay;
-            self.candidate_count = 0;
-            return None;
-        }
-        if !self.locked {
-            self.locked = true;
-            self.committed_delay = peak;
-            self.candidate_delay = peak;
-            self.candidate_count = 0;
-            self.narrow();
-            self.commit_report(peak, confidence, true);
-            return Some(peak);
-        }
-        if peak.abs_diff(self.committed_delay) <= REALIGN_TOLERANCE_SAMPLES {
-            // Still the committed delay (within the stable band): clear any pending candidate.
-            self.candidate_delay = self.committed_delay;
-            self.candidate_count = 0;
-            return None;
-        }
-        if peak.abs_diff(self.candidate_delay) <= REALIGN_TOLERANCE_SAMPLES {
-            self.candidate_count += 1;
-            if self.candidate_count >= REALIGN_HANGOVER_BLOCKS {
-                self.committed_delay = self.candidate_delay;
-                self.candidate_count = 0;
-                // A confirmed re-align re-centres the margin on the new delay — a path that moved and
-                // was found again is just as worth protecting from noise as the first lock was.
-                self.narrow();
-                self.commit_report(self.committed_delay, confidence, false);
-                return Some(self.committed_delay);
-            }
-            None
-        } else {
-            self.candidate_delay = peak;
-            self.candidate_count = 1;
-            None
-        }
-    }
-
-    /// Narrow the peak scan around the freshly committed delay. Only a located echo commits (see
-    /// [`DelayEstimator::decide`]), so every commit is one worth protecting from noise; a surface
-    /// that has produced nothing but flat peaks is never narrowed, and keeps looking everywhere.
-    fn narrow(&mut self) {
-        self.low_confidence_blocks = 0;
-        self.narrowed = true;
-    }
-
-    /// Latch a commit for collection and record it in the process-wide counters. Called only from
-    /// [`DelayEstimator::decide`] on an actual commit, so a stable path pays this once per call.
-    fn commit_report(&mut self, delay_samples: usize, confidence: f32, first_lock: bool) {
-        self.pending_lock = Some(PendingLock {
-            delay_samples,
-            confidence,
-            first_lock,
-        });
-        DELAY_LOCKS_TOTAL.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// Drain the latched commit, if any, and otherwise raise the one-shot unlocked report once the
-    /// estimator has been fed [`UNLOCKED_REPORT_FRAMES`] frames without committing anything:
-    /// [`DelayReport::NoEchoFound`] if it judged peaks and rejected them all, else
-    /// [`DelayReport::NeverLocked`].
-    fn take_report(&mut self, sample_rate_hz: u32) -> Option<DelayReport> {
-        if let Some(lock) = self.pending_lock.take() {
-            return Some(DelayReport::Locked(DelayLock {
-                delay_samples: lock.delay_samples,
-                search_range_samples: self.search_range,
-                sample_rate_hz,
-                confidence: lock.confidence,
-                first_lock: lock.first_lock,
-            }));
-        }
-        if self.locked || self.unlocked_reported || self.frames_unlocked < UNLOCKED_REPORT_FRAMES {
-            return None;
-        }
-        self.unlocked_reported = true;
-        if let Some((best_delay_samples, confidence)) = self.rejected_peak {
-            WEAK_DELAY_LOCKS_TOTAL.fetch_add(1, Ordering::Relaxed);
-            return Some(DelayReport::NoEchoFound {
-                best_delay_samples,
-                confidence,
-                search_range_samples: self.search_range,
-                sample_rate_hz,
-            });
-        }
-        UNLOCKED_ESTIMATORS_TOTAL.fetch_add(1, Ordering::Relaxed);
-        Some(DelayReport::NeverLocked {
-            frames_observed: self.frames_unlocked,
-            blocks_dropped: self.blocks_dropped,
-            sample_rate_hz,
-        })
-    }
-
-    fn reset(&mut self) {
-        self.near_block.iter_mut().for_each(|sample| *sample = 0.0);
-        self.far_block.iter_mut().for_each(|sample| *sample = 0.0);
-        self.accumulator.iter_mut().for_each(|slot| *slot = 0.0);
-        self.fill = 0;
-        self.block_usable = true;
-        self.blocks_seen = 0;
-        self.locked = false;
-        self.committed_delay = 0;
-        self.candidate_delay = 0;
-        self.candidate_count = 0;
-        self.pending_lock = None;
-        self.frames_unlocked = 0;
-        self.blocks_dropped = 0;
-        // Deliberately re-armed: a reset re-runs the whole estimation from an unaligned ring, so if
-        // *that* run never locks either it is a fresh fact about the leg and worth a fresh report.
-        self.unlocked_reported = false;
-        self.rejected_peak = None;
-        // Back to searching everywhere. A margin is only ever justified by a lock, and this reset has
-        // just discarded the lock that justified it — keeping it would search a band around a delay
-        // the estimator no longer claims.
-        self.narrowed = false;
-        self.low_confidence_blocks = 0;
-    }
-}
-
 /// The largest power of two `<= n` (the MDF block size for a 20 ms frame: 160 → 128, 320 → 256), so
 /// the overlap-save FFT length `N = 2·block` stays a power of two the [`RealFft`] supports.
 fn floor_power_of_two(n: usize) -> usize {
@@ -1221,11 +721,26 @@ struct MdfFilter {
     guard: usize,
     /// Remaining blocks the two-path adaptation stays frozen after the last NCC trigger.
     dt_hold_blocks: usize,
-    /// Two-path bootstrap guard: until the NCC has confirmed echo-only (`ρ ≥ NCC_COPY_THRESHOLD`) at
-    /// least once, adaptation ignores the NCC freeze — otherwise a mid-convergence `ρ` sitting in the
+    /// Two-path bootstrap guard: until the NCC has confirmed echo-only (`ρ ≥ NCC_COPY_THRESHOLD`, with
+    /// the block removing 10 dB, for [`NCC_CONVERGED_BLOCKS`] blocks running), adaptation ignores the
+    /// NCC freeze — otherwise a mid-convergence `ρ` sitting in the
     /// double-talk band would freeze the filter before it ever converged (the copies-`> 0` bootstrap the
     /// time-domain two-path uses, adapted to the single-filter MDF).
+    ///
+    /// Once set it is never cleared (short of [`MdfFilter::reset`]), and a latched foreground that
+    /// goes wrong (an in-place change of the echo path, one bad adapt block during double talk) is
+    /// stuck behind its own freeze, because every later block that reads under
+    /// [`NCC_DOUBLETALK_THRESHOLD`] re-arms it. What gets it out is the [`MdfBackground`]: it adapts
+    /// regardless and is copied over the foreground when it is clearly better.
     converged_once: bool,
+    /// Consecutive blocks that met the strong-convergence criterion (see [`NCC_CONVERGED_BLOCKS`]).
+    converged_streak: usize,
+    /// Far-end-active blocks spent bootstrapping (not yet `converged_once`), see
+    /// [`NCC_RELAXED_LATCH_AFTER_BLOCKS`].
+    bootstrap_blocks: usize,
+    /// The always-adapting background filter, present in [`MdfDtd::TwoPath`] only (the Geigel mode
+    /// stays a single filter, see [`MdfFilter::enable_background`]).
+    background: Option<MdfBackground>,
 }
 
 impl MdfFilter {
@@ -1301,7 +816,19 @@ impl MdfFilter {
             guard: 0,
             dt_hold_blocks: 0,
             converged_once: false,
+            converged_streak: 0,
+            bootstrap_blocks: 0,
+            background: None,
         })
+    }
+
+    /// Switch to the two-path posture and allocate the background filter (idempotent). Called once
+    /// from [`EchoCanceller::with_two_path_dtd`], never on the frame path.
+    fn enable_background(&mut self) {
+        self.dtd = MdfDtd::TwoPath;
+        if self.background.is_none() {
+            self.background = Some(MdfBackground::new(self.weights.len(), self.block_size));
+        }
     }
 
     /// The located bulk delay this filter is aligned to (the reference alignment plus its
@@ -1338,7 +865,12 @@ impl MdfFilter {
         self.weights
             .iter_mut()
             .for_each(|w| *w = Complex::default());
+        if let Some(background) = self.background.as_mut() {
+            background.clear();
+        }
         self.converged_once = false;
+        self.converged_streak = 0;
+        self.bootstrap_blocks = 0;
         self.dt_hold_blocks = 0;
         self.doubletalk_active = false;
         self.last_correlation = None;
@@ -1515,8 +1047,29 @@ impl MdfFilter {
                     None
                 };
                 self.last_correlation = correlation;
-                if correlation.is_some_and(|rho| rho >= NCC_COPY_THRESHOLD) {
-                    self.converged_once = true;
+                // Latch only on sustained, genuine convergence. A single block at `ρ ≥ 0.90` is reached
+                // at about 7 dB of block ERLE, and latching there froze a still-poor filter: every
+                // later block under 0.85 (ordinary for a modulated far end) re-armed the hold, so the
+                // filter sat at 1 to 4 dB for tens of seconds. `ρ` alone is not enough, so the block
+                // must also remove `NCC_CONVERGED_ERLE_RATIO`, and for `NCC_CONVERGED_BLOCKS` in a row.
+                let strong = correlation.is_some_and(|rho| rho >= NCC_COPY_THRESHOLD)
+                    && sum_residual_sq * NCC_CONVERGED_ERLE_RATIO <= sum_mic_sq;
+                if strong {
+                    self.converged_streak += 1;
+                    if self.converged_streak >= NCC_CONVERGED_BLOCKS && !self.converged_once {
+                        self.converged_once = true;
+                    }
+                } else {
+                    self.converged_streak = 0;
+                }
+                // Relaxed latch, see `NCC_RELAXED_LATCH_AFTER_BLOCKS`.
+                if far_active && !self.converged_once {
+                    self.bootstrap_blocks += 1;
+                    if self.bootstrap_blocks >= NCC_RELAXED_LATCH_AFTER_BLOCKS
+                        && correlation.is_some_and(|rho| rho >= NCC_COPY_THRESHOLD)
+                    {
+                        self.converged_once = true;
+                    }
                 }
                 let double_talk = correlation.is_some_and(|rho| rho < NCC_DOUBLETALK_THRESHOLD);
                 self.doubletalk_active = double_talk;
@@ -1531,40 +1084,62 @@ impl MdfFilter {
             }
         };
 
-        // --- adapt each partition: G_k = μ·conj(X_{m-k})⊙E/(P+δ), constrain, W_k += Ĝ_k ---
+        // --- adapt each partition (the foreground, under the freeze above) ---
         if adapt {
-            // Error frame E = FFT( [ 0…0 (B) | e ] ).
             self.frame_time[..block].iter_mut().for_each(|s| *s = 0.0);
             self.frame_time[block..fft_size].copy_from_slice(&self.block_error);
-            self.fft.forward(&self.frame_time, &mut self.error_spectrum);
-
-            for k in 0..self.partitions {
-                let x_base = self.partition_slot(k) * bins;
-                for bin in 0..bins {
-                    let x = self.x_spectra[x_base + bin];
-                    let e = self.error_spectrum[bin];
-                    // conj(X)·E = (xr − i·xi)(er + i·ei).
-                    let real = x.re * e.re + x.im * e.im;
-                    let imag = x.re * e.im - x.im * e.re;
-                    let scale = self.step_size / (self.delay_power[bin] + self.regularization);
-                    self.grad_spectrum[bin] = Complex::new(real * scale, imag * scale);
-                }
-                // Gradient constraint: g = IFFT(G); zero the wrap-around half; Ĝ = FFT(g).
-                self.fft.inverse(&self.grad_spectrum, &mut self.frame_time);
-                self.frame_time[block..fft_size]
-                    .iter_mut()
-                    .for_each(|s| *s = 0.0);
-                self.fft.forward(&self.frame_time, &mut self.grad_spectrum);
-                let weight_base = k * bins;
-                for bin in 0..bins {
-                    self.weights[weight_base + bin].re += self.grad_spectrum[bin].re;
-                    self.weights[weight_base + bin].im += self.grad_spectrum[bin].im;
-                }
-            }
+            let mut weights = std::mem::take(&mut self.weights);
+            self.adapt_weights(&mut weights);
+            self.weights = weights;
         }
+
+        // --- the background filter: adapts regardless of double talk, copied over a worse foreground ---
+        self.background_step(
+            BlockSums {
+                mic_sq: sum_mic_sq,
+                echo_sq: sum_echo_sq,
+                mic_echo: sum_mic_echo,
+                residual_sq: sum_residual_sq,
+            },
+            far_active,
+            adapt,
+        );
 
         // Current block's reference becomes the next block's overlap carry.
         self.overlap_ref.copy_from_slice(&self.in_ref[..block]);
+    }
+
+    /// One NLMS-in-frequency update of `weights` from the error frame already in
+    /// `frame_time[..fft_size]` (`[0…0 (B) | e]`): `G_k = μ·conj(X_{m-k})⊙E/(P+δ)`, the gradient
+    /// constraint (zero the wrap-around half), `W_k += Ĝ_k`.
+    fn adapt_weights(&mut self, weights: &mut [Complex]) {
+        let block = self.block_size;
+        let fft_size = self.fft_size;
+        let bins = self.bins;
+        self.fft.forward(&self.frame_time, &mut self.error_spectrum);
+        for k in 0..self.partitions {
+            let x_base = self.partition_slot(k) * bins;
+            for bin in 0..bins {
+                let x = self.x_spectra[x_base + bin];
+                let e = self.error_spectrum[bin];
+                // conj(X)·E = (xr − i·xi)(er + i·ei).
+                let real = x.re * e.re + x.im * e.im;
+                let imag = x.re * e.im - x.im * e.re;
+                let scale = self.step_size / (self.delay_power[bin] + self.regularization);
+                self.grad_spectrum[bin] = Complex::new(real * scale, imag * scale);
+            }
+            // Gradient constraint: g = IFFT(G); zero the wrap-around half; Ĝ = FFT(g).
+            self.fft.inverse(&self.grad_spectrum, &mut self.frame_time);
+            self.frame_time[block..fft_size]
+                .iter_mut()
+                .for_each(|s| *s = 0.0);
+            self.fft.forward(&self.frame_time, &mut self.grad_spectrum);
+            let weight_base = k * bins;
+            for bin in 0..bins {
+                weights[weight_base + bin].re += self.grad_spectrum[bin].re;
+                weights[weight_base + bin].im += self.grad_spectrum[bin].im;
+            }
+        }
     }
 
     /// Reset all adaptive state (weights, spectrum delay line, PSD, block/output rings, DTD) and the
@@ -1573,6 +1148,9 @@ impl MdfFilter {
         self.weights
             .iter_mut()
             .for_each(|w| *w = Complex::default());
+        if let Some(background) = self.background.as_mut() {
+            background.clear();
+        }
         self.x_spectra
             .iter_mut()
             .for_each(|x| *x = Complex::default());
@@ -1592,6 +1170,8 @@ impl MdfFilter {
         self.doubletalk_active = false;
         self.dt_hold_blocks = 0;
         self.converged_once = false;
+        self.converged_streak = 0;
+        self.bootstrap_blocks = 0;
     }
 
     /// Total energy of the weight spectra (a convergence probe for tests).
@@ -1872,12 +1452,29 @@ impl EchoCanceller {
     /// **That cost is not small.** The MDF runs the gradient constraint's
     /// IFFT/FFT pair *inside* the per-partition loop, so an adapting block costs `2K + 3` transforms
     /// for `K = ceil(tail / block_size)` partitions, not one transform plus `O(K)` multiply-
-    /// accumulates. Measured against a 64 ms tail (`K = 4`; the estimating build now adds one partition
-    /// for its pre-peak guard, `K = 5`, about 15% more) a 512 ms tail (`K = 32`) is roughly **6×** the per-frame work and a 1 s one
-    /// (`K = 63`) roughly **11.5×** — 40.6 µs → 242 µs → 463 µs per 20 ms frame at 16 kHz, and
-    /// 18.0 µs → 110 µs → 207 µs at 8 kHz. State grows with it: a wideband leg's canceller measures
-    /// 238 KiB at a 512 ms tail and 424 KiB at 1 s, which is affine rather than proportional
-    /// (~45 KiB of rate-fixed scratch plus ~6.0 KiB per partition). All of it stays inside a 20 ms
+    /// accumulates. Measured on one pinned core of a laptop host (criterion `aec_long_tail`, two-path,
+    /// white-noise far end and clean echo) against a 64 ms tail (`K = 4`; the estimating build now adds
+    /// one partition for its pre-peak guard, `K = 5`, about 15% more) a 512 ms tail (`K = 32`) is
+    /// roughly **6×** the per-frame work and a 1 s one (`K = 63`) roughly **11.5×** — 62 µs → 373 µs →
+    /// 720 µs per 20 ms frame at 16 kHz, and 28 µs → 168 µs → 322 µs at 8 kHz.
+    ///
+    /// **That is the best case, not the figure to size by.** There the foreground adapts with a
+    /// background that is bit-identical to it and is not run (see `MdfBackground`), so the point times
+    /// one filter. On speech the foreground freezes within seconds of a caller speaking over the far
+    /// end, the background then runs as a second filter that adapts on every far-end-active block, and
+    /// the two stay parted until a copy or a reset joins them. Each block then pays both filters:
+    /// criterion `aec_parted_state` (speech-shaped far end, a caller over one second of each 8 s
+    /// cycle, line noise, both filters adapting on about four frames in five) measures **1.7×** the
+    /// single filter at every tail and rate as the mean over a call with a caller one second in
+    /// eight (about 1.8× while both filters adapt) — 47 µs and 105 µs at the 64 ms tail, 541 µs and
+    /// 1.2 ms at 1 s (8 and 16 kHz), which at 16 kHz is about 6% of a core for one leg on average
+    /// against 3.6% for the single filter; size by the sustained both-adapting ceiling, ~1.3 ms or
+    /// ~6.5% of a core. The default estimating build (64 ms filter, 256 ms search) in the same state
+    /// costs 61 µs and 137 µs per frame (`aec_parted_state` `production`, about 29% above the 64 ms
+    /// long-tail row); the 42 and 93 µs of `aec_double_talk` is its cheap frozen state. State grows with the tail: a wideband leg's canceller measures
+    /// 303 KiB at a 512 ms tail and 552 KiB at 1 s (with the two-path background filter, 238 KiB and
+    /// 424 KiB without it), which is affine rather than proportional (~46 KiB of rate-fixed scratch
+    /// plus ~8.0 KiB per partition, 6.0 KiB of it without the background). All of it stays inside a 20 ms
     /// budget and none of it is free — which is why the engine exposes this per leg rather than
     /// defaulting to it.
     ///
@@ -1986,14 +1583,18 @@ impl EchoCanceller {
     /// A background filter keeps adapting through single-talk while a protected foreground filter — the
     /// one that produces the emitted residual — is advanced only by copying the background in under the
     /// normalized-cross-correlation copy criterion (see [`EchoCanceller::cancel`]). Both filters and
-    /// all NCC scratch are already preallocated, so this only flips a mode flag: no allocation, and the
-    /// hot path stays zero-per-frame-heap. The default (without this call) is the single-filter Geigel
-    /// screen, kept for byte-for-byte backward compatibility with the delay-estimation PR.
+    /// all NCC scratch are already preallocated for the time-domain backends, so there this only flips a
+    /// mode flag. On the MDF backend it allocates the second (background) filter once, here, at build
+    /// time: one more weight array per partition (about 2 KiB per partition at 16 kHz, 1 KiB at 8 kHz),
+    /// see [`EchoCanceller::with_mdf_long_tail`] for the totals. The hot path stays zero-per-frame-heap.
+    /// The default (without this call) is the single-filter Geigel screen, kept for byte-for-byte
+    /// backward compatibility with the delay-estimation PR, and the MDF in that mode has no
+    /// background: a talker it learns is not undone by anything but the Geigel gate in front of it.
     #[must_use]
     pub fn with_two_path_dtd(mut self) -> Self {
         self.dtd_mode = DtdMode::TwoPath;
         if let Some(mdf) = self.mdf.as_mut() {
-            mdf.dtd = MdfDtd::TwoPath;
+            mdf.enable_background();
         }
         self
     }
@@ -2101,6 +1702,20 @@ impl EchoCanceller {
     pub fn near_end_is_echo(&self) -> bool {
         self.double_talk_correlation()
             .is_some_and(|rho| rho >= NCC_DOUBLETALK_THRESHOLD)
+    }
+
+    /// Whether the two-path MDF's background filter is running as a filter of its own, and not as a
+    /// shadow of the foreground it is bit-identical to (`false` without a two-path MDF). It is the
+    /// state that costs a second filter per block (see [`EchoCanceller::with_mdf_long_tail`]): the
+    /// two part when the foreground freezes on a far-end-active block and rejoin on a copy or a
+    /// reset. Exposed so the cost benches can prove the state they time.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn background_is_running(&self) -> bool {
+        self.mdf
+            .as_ref()
+            .and_then(|mdf| mdf.background.as_ref())
+            .is_some_and(|background| !background.shadowing)
     }
 
     /// Number of background→foreground copies since construction or the last [`EchoCanceller::reset`]
@@ -2381,7 +1996,7 @@ impl EchoCanceller {
         let realign = self
             .delay_estimator
             .as_mut()
-            .and_then(|estimator| estimator.observe(&near_end[..n], &reference[..n], base_adapt));
+            .and_then(|estimator| estimator.observe(&near_end[..n], &reference[..n]));
         if let Some(new_delay) = realign {
             if let Some(mdf) = self.mdf.as_mut() {
                 if new_delay != mdf.bulk_delay() {
@@ -2444,14 +2059,14 @@ impl EchoCanceller {
         }
 
         // --- GCC-PHAT bulk-delay estimation on the *raw* near-end (before it is overwritten) ---
-        // Feed the time-contiguous raw pair to the estimator; a double-talk frame is marked unusable
-        // so it does not corrupt the correlation. On a newly committed (re-)alignment, retune the ring
+        // Feed the time-contiguous raw pair to the estimator (every frame: see
+        // `DelayEstimator::observe`). On a newly committed (re-)alignment, retune the ring
         // and reset the weights — they were tuned to the previous alignment and are meaningless now;
         // the filter re-converges over the following frames.
         let realign = self
             .delay_estimator
             .as_mut()
-            .and_then(|estimator| estimator.observe(&near_end[..n], &reference[..n], adapt));
+            .and_then(|estimator| estimator.observe(&near_end[..n], &reference[..n]));
         if let Some(new_delay) = realign {
             if new_delay != self.reference.bulk_delay + self.guard_applied {
                 self.set_time_domain_delay(new_delay);
@@ -2532,9 +2147,10 @@ impl EchoCanceller {
         // --- GCC-PHAT bulk-delay estimation on the *raw* near-end (before it is overwritten) ---
         // A newly committed alignment invalidates *both* filters (they were tuned to the old offset),
         // so reset them and the copy/DTD state; the filters re-converge over the following frames.
-        let realign = self.delay_estimator.as_mut().and_then(|estimator| {
-            estimator.observe(&near_end[..n], &reference[..n], background_adapt)
-        });
+        let realign = self
+            .delay_estimator
+            .as_mut()
+            .and_then(|estimator| estimator.observe(&near_end[..n], &reference[..n]));
         if let Some(new_delay) = realign {
             if new_delay != self.reference.bulk_delay + self.guard_applied {
                 self.set_time_domain_delay(new_delay);
@@ -3631,7 +3247,7 @@ mod tests {
     /// What a wider search window actually costs, measured rather than reasoned about — because the
     /// per-frame CPU figure does *not* show it. The estimation FFT grows with the window but the
     /// blocks get proportionally rarer, so the amortized µs/frame is nearly flat; the real price is
-    /// paid at call setup, where a lock needs [`MIN_BLOCKS_BEFORE_LOCK`] *whole* blocks and a block
+    /// paid at call setup, where a lock needs [`FIRST_LOCK_CONFIRMATIONS`] *whole* blocks and a block
     /// is `choose_block_size(range)` samples however long that takes to arrive.
     ///
     /// That matters because it is the same failure with a timer on it: until the first lock the ring
@@ -3679,13 +3295,13 @@ mod tests {
         // boundary the block ends on (24576 samples is 76.8 frames, so frame 77).
         assert_eq!(
             default_window,
-            (MIN_BLOCKS_BEFORE_LOCK * 8_192).div_ceil(320),
-            "the default window must lock after {MIN_BLOCKS_BEFORE_LOCK} 8192-sample blocks"
+            (FIRST_LOCK_CONFIRMATIONS * 8_192).div_ceil(320),
+            "the default window must lock after {FIRST_LOCK_CONFIRMATIONS} 8192-sample blocks"
         );
         assert_eq!(
             widest,
-            (MIN_BLOCKS_BEFORE_LOCK * 16_384).div_ceil(320),
-            "the widest window must lock after {MIN_BLOCKS_BEFORE_LOCK} 16384-sample blocks"
+            (FIRST_LOCK_CONFIRMATIONS * 16_384).div_ceil(320),
+            "the widest window must lock after {FIRST_LOCK_CONFIRMATIONS} 16384-sample blocks"
         );
         assert_eq!(
             widest,
@@ -3743,13 +3359,13 @@ mod tests {
     }
 
     /// The genuine no-lock case, which the confidence signal cannot cover: the estimator is fed
-    /// plenty of audio but never gets a usable block out of it, so it commits nothing at all and
+    /// plenty of audio but never gets a non-silent block out of it, so it commits nothing at all and
     /// every accessor stays at its construction value. It must say so — once, not once per frame.
     #[test]
     fn an_estimator_that_never_locks_reports_itself_exactly_once() {
         let mut canceller = EchoCanceller::with_delay_estimation(8_000, 160, 512).expect("build");
         // A silent far end: no echo to correlate, so every assembled block is dropped at the energy
-        // floor and `blocks_seen` never reaches the lock minimum.
+        // floor and nothing is ever confirmed.
         let silence = vec![0i16; 160];
         let mut reports = Vec::new();
         for _ in 0..(UNLOCKED_REPORT_FRAMES + 200) {
@@ -3777,7 +3393,7 @@ mod tests {
         assert_eq!(sample_rate_hz, 8_000);
         assert_eq!(frames_observed, UNLOCKED_REPORT_FRAMES);
         // A silent far end drops its blocks at the energy floor rather than never assembling one,
-        // which is what tells an operator "nothing was playing" apart from "nothing was usable".
+        // which is what tells an operator "no full block played" apart from "only silence played".
         assert!(
             blocks_dropped > 0,
             "a silent far end must show up as dropped blocks, not as an absence of them"
@@ -4334,11 +3950,6 @@ mod tests {
     /// With the reset the bootstrap re-opens and it re-converges. Uses a 3× RIR (ERL ≈ 8 dB) so the
     /// single-talk echo peak (~0.8× the far peak) trips Geigel every frame — the exact deadlock trigger.
     #[test]
-    #[ignore = "pre-existing: a converged time-domain two-path canceller never re-aligns. Its \
-                estimator only accepts blocks its NCC gate calls usable, and a moved path reads as \
-                double-talk, so every block is dropped. This test used to be armed by cancelling \
-                before the first lock, which #402 removed. The MDF two-path build the engine ships \
-                is covered by mdf_two_path_reconverges_after_a_path_move."]
     fn two_path_reconverges_after_delay_relock() {
         let frame = 160;
         let tail = 192;
@@ -5112,6 +4723,615 @@ mod tests {
         );
     }
 
+    /// A converged two-path MDF (1024-tap tail, 8 kHz, a 128-tap path) with its echo/far streams, for
+    /// the background-filter tests: `(canceller, far, echo, frame)`.
+    fn converged_two_path_mdf(frames: usize) -> (EchoCanceller, Vec<i16>, Vec<i16>, usize) {
+        let frame = 160;
+        let rir = build_rir(128);
+        let mut prng = SplitMix64::new(0x0DDB_A11F);
+        let mut canceller = EchoCanceller::with_mdf(8_000, 1024)
+            .expect("build")
+            .with_two_path_dtd();
+        let far = far_stream(&mut prng, 0.6, (frames + 400) * frame);
+        let echo = synthesize_echo(&normalize(&far), &rir, 0);
+        for index in 0..frames {
+            let range = index * frame..(index + 1) * frame;
+            let mut mic = echo[range.clone()].to_vec();
+            canceller.cancel(&mut mic, &far[range]);
+        }
+        (canceller, far, echo, frame)
+    }
+
+    fn background_of(canceller: &EchoCanceller) -> &MdfBackground {
+        canceller
+            .mdf
+            .as_ref()
+            .and_then(|mdf| mdf.background.as_ref())
+            .expect("a two-path MDF has a background filter")
+    }
+
+    /// Make the background run as a filter of its own, as it does once the foreground has frozen,
+    /// before a test sets the two apart.
+    fn part_background(canceller: &mut EchoCanceller) {
+        if let Some(mdf) = canceller.mdf.as_mut() {
+            if let Some(background) = mdf.background.as_mut() {
+                background.weights.copy_from_slice(&mdf.weights);
+                background.shadowing = false;
+            }
+        }
+    }
+
+    fn weight_distance(a: &[Complex], b: &[Complex]) -> f64 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| f64::from((x.re - y.re).powi(2) + (x.im - y.im).powi(2)))
+            .sum()
+    }
+
+    /// The Geigel MDF has no background (documented), the two-path one has.
+    #[test]
+    fn only_the_two_path_mdf_carries_a_background_filter() {
+        let geigel = EchoCanceller::with_mdf(8_000, 1024).expect("build");
+        assert!(geigel
+            .mdf
+            .as_ref()
+            .is_some_and(|mdf| mdf.background.is_none()));
+        let two_path = geigel.with_two_path_dtd();
+        assert!(two_path
+            .mdf
+            .as_ref()
+            .is_some_and(|mdf| mdf.background.is_some()));
+    }
+
+    /// A foreground that was left at a poor state (what a caller learned during bootstrap, or an echo
+    /// path that moved) is replaced by the background once the background is clearly better. Without
+    /// the copy the NCC freeze keeps the wrecked foreground for the rest of the call.
+    #[test]
+    fn a_background_that_beats_a_wrecked_foreground_is_copied_over_it() {
+        let (mut canceller, far, echo, frame) = converged_two_path_mdf(140);
+        let copies_before = background_of(&canceller).copies;
+        // Wreck the foreground only: a stale path. The latch is set, so the NCC freeze guards it.
+        part_background(&mut canceller);
+        if let Some(mdf) = canceller.mdf.as_mut() {
+            assert!(mdf.converged_once, "the filter latched converged first");
+            mdf.weights
+                .iter_mut()
+                .for_each(|w| *w = Complex::new(-w.re, -w.im));
+        }
+        let mut residual = vec![0i16; 150 * frame];
+        for offset in 0..150 {
+            let index = 140 + offset;
+            let range = index * frame..(index + 1) * frame;
+            let mut mic = echo[range.clone()].to_vec();
+            canceller.cancel(&mut mic, &far[range]);
+            residual[offset * frame..(offset + 1) * frame].copy_from_slice(&mic);
+        }
+        assert!(
+            background_of(&canceller).copies > copies_before,
+            "the background was never copied over the wrecked foreground"
+        );
+        let skip = 60 * frame;
+        let erle = erle_db(
+            &echo[(140 * frame) + skip..(290 * frame)],
+            &residual[skip..],
+        );
+        assert!(erle >= 20.0, "ERLE {erle:.1} dB after the copy");
+    }
+
+    /// A background that diverged (it learned a talker the foreground was protected from) is reset to
+    /// the foreground, and the foreground is untouched by it, bit for bit.
+    #[test]
+    fn a_diverged_background_is_reset_to_the_untouched_foreground() {
+        let (mut canceller, far, echo, frame) = converged_two_path_mdf(140);
+        let foreground = canceller.mdf_weights_snapshot().expect("mdf");
+        let resets_before = background_of(&canceller).resets;
+        part_background(&mut canceller);
+        // A junk background, as a talker the foreground froze out would leave it.
+        if let Some(mdf) = canceller.mdf.as_mut() {
+            if let Some(background) = mdf.background.as_mut() {
+                let mut prng = SplitMix64::new(7);
+                for weight in background.weights.iter_mut() {
+                    *weight = Complex::new(prng.next_noise(1.0), prng.next_noise(1.0));
+                }
+            }
+        }
+        for offset in 0..40 {
+            let index = 140 + offset;
+            let range = index * frame..(index + 1) * frame;
+            let mut mic = echo[range.clone()].to_vec();
+            canceller.cancel(&mut mic, &far[range]);
+        }
+        assert!(
+            background_of(&canceller).resets > resets_before,
+            "a background far worse than the foreground was never reset"
+        );
+        assert!(
+            background_of(&canceller).shadowing,
+            "the reset background and the foreground are one filter again"
+        );
+        let after = canceller.mdf_weights_snapshot().expect("mdf");
+        assert!(
+            weight_distance(&foreground, &after)
+                < 0.02 * weight_distance(&foreground, &vec![Complex::default(); foreground.len()]),
+            "the foreground moved while the background was being reset"
+        );
+    }
+
+    /// A talker over a healthy converged filter: the foreground is frozen bit for bit (the existing
+    /// double-talk guarantee), nothing is copied over it, and when the talker stops the echo is still
+    /// cancelled. The background is free to learn the talker, and does.
+    #[test]
+    fn a_talker_over_a_healthy_filter_degrades_the_background_and_never_the_foreground() {
+        let (mut canceller, far, echo, frame) = converged_two_path_mdf(140);
+        let copies_before = background_of(&canceller).copies;
+        let talk_frames = 60;
+        let settle = 4;
+        let mut frozen: Option<Vec<Complex>> = None;
+        for offset in 0..talk_frames {
+            let index = 140 + offset;
+            let range = index * frame..(index + 1) * frame;
+            let mut mic: Vec<i16> = echo[range.clone()]
+                .iter()
+                .enumerate()
+                .map(|(t, &echo_sample)| {
+                    let phase = (index * frame + t) as f32;
+                    let talk = super::denormalize(
+                        0.5 * (2.0 * std::f32::consts::PI * 400.0 * phase / 8_000.0).sin(),
+                    );
+                    echo_sample.saturating_add(talk)
+                })
+                .collect();
+            canceller.cancel(&mut mic, &far[range]);
+            if offset == settle {
+                frozen = canceller.mdf_weights_snapshot();
+            }
+            if offset > settle {
+                assert_eq!(
+                    frozen.as_deref(),
+                    canceller.mdf_weights_snapshot().as_deref(),
+                    "foreground weights moved during the talk (frame offset {offset})"
+                );
+            }
+        }
+        assert_eq!(
+            background_of(&canceller).copies,
+            copies_before,
+            "a background that learned a talker was copied over the foreground"
+        );
+        let foreground = canceller.mdf_weights_snapshot().expect("mdf");
+        let diverged = weight_distance(&foreground, &background_of(&canceller).weights);
+        assert!(
+            diverged > 0.0,
+            "the background adapted through the talk, so it must differ from the frozen foreground"
+        );
+        // The talker stops: the foreground is intact, so the echo is cancelled straight away.
+        let mut residual = vec![0i16; 40 * frame];
+        for offset in 0..40 {
+            let index = 140 + talk_frames + offset;
+            let range = index * frame..(index + 1) * frame;
+            let mut mic = echo[range.clone()].to_vec();
+            canceller.cancel(&mut mic, &far[range]);
+            residual[offset * frame..(offset + 1) * frame].copy_from_slice(&mic);
+        }
+        let start = (140 + talk_frames + 10) * frame;
+        let erle = erle_db(&echo[start..start + 30 * frame], &residual[10 * frame..]);
+        assert!(
+            erle >= 20.0,
+            "ERLE {erle:.1} dB right after the talker stopped"
+        );
+    }
+
+    /// The copy is a repair of the foreground, so in the block that performs it the foreground's
+    /// double-talk hold is released (it was held by the wrecked filter just replaced) and its smoothed
+    /// residual is taken from the background (the next blocks are ranked against the filter now in
+    /// place). Neither may be skipped, and the copy must not repeat on a repaired foreground.
+    #[test]
+    fn a_copy_releases_the_hold_syncs_the_residual_and_does_not_repeat() {
+        let (mut canceller, far, echo, frame) = converged_two_path_mdf(140);
+        part_background(&mut canceller);
+        if let Some(mdf) = canceller.mdf.as_mut() {
+            mdf.weights
+                .iter_mut()
+                .for_each(|w| *w = Complex::new(-w.re, -w.im));
+        }
+        let mut copied_at = None;
+        for offset in 0..300 {
+            let index = 140 + offset;
+            let range = index * frame..(index + 1) * frame;
+            let mut mic = echo[range.clone()].to_vec();
+            let before = background_of(&canceller).copies;
+            canceller.cancel(&mut mic, &far[range]);
+            let after = background_of(&canceller).copies;
+            if copied_at.is_none() && after > before {
+                copied_at = Some(offset);
+                let background = background_of(&canceller);
+                // A frame is 1.25 blocks, so a second block may have moved both by one smoothing step;
+                // a residual not taken over would still be the wrecked filter's, orders above.
+                assert!(
+                    background.foreground_residual_sq < 2.0 * background.residual_sq,
+                    "the foreground's residual was not taken from the background at the copy"
+                );
+                assert_eq!(
+                    canceller.mdf.as_ref().map(|mdf| mdf.dt_hold_blocks),
+                    Some(0),
+                    "the double-talk hold survived the copy"
+                );
+                assert!(
+                    background.shadowing,
+                    "the copied background and the foreground are one filter again"
+                );
+            }
+        }
+        assert!(
+            copied_at.is_some(),
+            "the wrecked foreground was never repaired"
+        );
+        assert_eq!(
+            background_of(&canceller).copies,
+            1,
+            "a repaired foreground was copied over again"
+        );
+    }
+
+    /// A background that is only a little better than the foreground, as one is on a path that creeps
+    /// a little each second or an echo that is gated now and then, must not replace it: the copy asks
+    /// for a margin of 6 dB over a run of 32 blocks. A foreground half a percent off its background
+    /// is ranked against it for 300 frames and never replaced (a margin of 0.9, or a run of 4 blocks,
+    /// copies it within 25 frames), and a wrecked one is replaced only after the run, about 32 blocks
+    /// (25 frames) from the part, not at once.
+    #[test]
+    fn a_foreground_a_little_off_its_background_is_not_replaced_and_a_wrecked_one_waits_the_run() {
+        for scale in [0.995f32, 1.005] {
+            let (mut canceller, far, echo, frame) = converged_two_path_mdf(140);
+            part_background(&mut canceller);
+            if let Some(mdf) = canceller.mdf.as_mut() {
+                mdf.weights
+                    .iter_mut()
+                    .for_each(|w| *w = Complex::new(w.re * scale, w.im * scale));
+            }
+            for offset in 0..300 {
+                let range = (140 + offset) * frame..(141 + offset) * frame;
+                let mut mic = echo[range.clone()].to_vec();
+                canceller.cancel(&mut mic, &far[range]);
+            }
+            assert_eq!(
+                background_of(&canceller).copies,
+                0,
+                "a foreground {scale} times its background was replaced by it"
+            );
+        }
+        let (mut canceller, far, echo, frame) = converged_two_path_mdf(140);
+        part_background(&mut canceller);
+        if let Some(mdf) = canceller.mdf.as_mut() {
+            mdf.weights.iter_mut().for_each(|w| *w = Complex::default());
+        }
+        let mut copied_at = None;
+        for offset in 0..120 {
+            let range = (140 + offset) * frame..(141 + offset) * frame;
+            let mut mic = echo[range.clone()].to_vec();
+            canceller.cancel(&mut mic, &far[range]);
+            if copied_at.is_none() && background_of(&canceller).copies > 0 {
+                copied_at = Some(offset);
+            }
+        }
+        let copied_at = copied_at.expect("the wrecked foreground was never repaired");
+        assert!(
+            (24..=30).contains(&copied_at),
+            "copied after {copied_at} frames, expected the run of 32 blocks (about 25 frames)"
+        );
+    }
+
+    /// Re-aligning the reference (`set_bulk_delay`) and `reset` both forget the background: its
+    /// weights, statistics, runs and counters. A background kept across either would be copied over
+    /// the zeroed foreground as a filter for a path that is no longer the one at that alignment.
+    #[test]
+    fn realigning_and_resetting_forget_the_background() {
+        let assert_forgotten = |canceller: &EchoCanceller| {
+            let background = background_of(canceller);
+            assert!(
+                background.shadowing,
+                "a cleared background shadows the zeroed foreground"
+            );
+            assert!(background
+                .weights
+                .iter()
+                .all(|w| w.re == 0.0 && w.im == 0.0));
+            assert_eq!(
+                (
+                    background.mic_sq,
+                    background.residual_sq,
+                    background.foreground_residual_sq,
+                    background.echo_sq,
+                    background.mic_echo,
+                ),
+                (0.0, 0.0, 0.0, 0.0, 0.0)
+            );
+            assert_eq!(
+                (
+                    background.copy_streak,
+                    background.reset_streak,
+                    background.louder_streak,
+                    background.copies,
+                    background.resets,
+                    background.restarts,
+                ),
+                (0, 0, 0, 0, 0, 0)
+            );
+        };
+        for realign in [true, false] {
+            let (mut canceller, ..) = converged_two_path_mdf(140);
+            part_background(&mut canceller);
+            if let Some(mdf) = canceller.mdf.as_mut() {
+                if let Some(background) = mdf.background.as_mut() {
+                    assert!(background.weights.iter().any(|w| w.re != 0.0));
+                    background.copy_streak = 3;
+                    background.reset_streak = 2;
+                    background.louder_streak = 5;
+                    background.copies = 4;
+                    background.resets = 3;
+                    background.restarts = 2;
+                }
+                assert!(
+                    mdf.background
+                        .as_ref()
+                        .is_some_and(|background| background.mic_sq > 0.0),
+                    "the converged filter has compared energies"
+                );
+                if realign {
+                    mdf.set_bulk_delay(0, 0);
+                } else {
+                    mdf.reset();
+                }
+            }
+            assert_forgotten(&canceller);
+        }
+    }
+
+    /// Both filters wrecked by a caller (what a hello over a greeting at a low echo gain leaves), the
+    /// foreground held by its double-talk freeze: the background that is louder than the microphone
+    /// for 32 far-end blocks is restarted from zero, its correlation statistics too (so it cannot be
+    /// copied before it has earned it again), and the foreground is not touched by it.
+    #[test]
+    fn a_background_louder_than_the_microphone_is_restarted_and_the_foreground_left_alone() {
+        let (mut canceller, far, echo, frame) = converged_two_path_mdf(140);
+        let mut prng = SplitMix64::new(0x5EED_0001);
+        part_background(&mut canceller);
+        if let Some(mdf) = canceller.mdf.as_mut() {
+            let junk: Vec<Complex> = (0..mdf.weights.len())
+                .map(|_| Complex::new(prng.next_noise(2.0), prng.next_noise(2.0)))
+                .collect();
+            mdf.weights.copy_from_slice(&junk);
+            if let Some(background) = mdf.background.as_mut() {
+                background.weights.copy_from_slice(&junk);
+            }
+        }
+        let mut frozen: Option<Vec<Complex>> = None;
+        let mut restarted_after = None;
+        for offset in 0..120 {
+            let index = 140 + offset;
+            let range = index * frame..(index + 1) * frame;
+            let mut mic: Vec<i16> = echo[range.clone()]
+                .iter()
+                .enumerate()
+                .map(|(t, &echo_sample)| {
+                    let phase = (index * frame + t) as f32;
+                    let talk = super::denormalize(
+                        0.5 * (2.0 * std::f32::consts::PI * 400.0 * phase / 8_000.0).sin(),
+                    );
+                    echo_sample.saturating_add(talk)
+                })
+                .collect();
+            let before = background_of(&canceller).restarts;
+            canceller.cancel(&mut mic, &far[range]);
+            if offset == 2 {
+                frozen = canceller.mdf_weights_snapshot();
+            }
+            if offset > 2 {
+                assert_eq!(
+                    frozen.as_deref(),
+                    canceller.mdf_weights_snapshot().as_deref(),
+                    "the foreground moved (frame offset {offset})"
+                );
+            }
+            let background = background_of(&canceller);
+            if restarted_after.is_none() && background.restarts > before {
+                restarted_after = Some(offset);
+                assert_eq!(
+                    (
+                        background.echo_sq,
+                        background.mic_echo,
+                        background.copy_streak
+                    ),
+                    (0.0, 0.0, 0),
+                    "a restarted background kept its correlation statistics"
+                );
+                assert!(background.correlation().is_none());
+            }
+        }
+        let restarted_after = restarted_after.expect("the louder background was never restarted");
+        assert!(
+            (20..=40).contains(&restarted_after),
+            "restarted after {restarted_after} frames, expected 32 blocks (25 frames of 1.25 blocks)"
+        );
+    }
+
+    /// The restart counts far-end-active blocks only. With the run part of the way to 32 and the far
+    /// end gone silent, the blocks that follow rank nothing (the background is not run and its
+    /// smoothed energies do not move), so they neither complete the run nor end it.
+    #[test]
+    fn a_silent_far_end_neither_completes_nor_ends_the_restart_run() {
+        let (mut canceller, far, echo, frame) = converged_two_path_mdf(140);
+        let mut prng = SplitMix64::new(0x5EED_0002);
+        part_background(&mut canceller);
+        if let Some(mdf) = canceller.mdf.as_mut() {
+            let junk: Vec<Complex> = (0..mdf.weights.len())
+                .map(|_| Complex::new(prng.next_noise(2.0), prng.next_noise(2.0)))
+                .collect();
+            mdf.weights.copy_from_slice(&junk);
+            if let Some(background) = mdf.background.as_mut() {
+                background.weights.copy_from_slice(&junk);
+            }
+        }
+        let talker = |index: usize, range: std::ops::Range<usize>| -> Vec<i16> {
+            echo[range]
+                .iter()
+                .enumerate()
+                .map(|(t, &echo_sample)| {
+                    let phase = (index * frame + t) as f32;
+                    let talk = super::denormalize(
+                        0.5 * (2.0 * std::f32::consts::PI * 400.0 * phase / 8_000.0).sin(),
+                    );
+                    echo_sample.saturating_add(talk)
+                })
+                .collect()
+        };
+        let mut index = 140;
+        while background_of(&canceller).louder_streak < 20 {
+            let range = index * frame..(index + 1) * frame;
+            let mut mic = talker(index, range.clone());
+            canceller.cancel(&mut mic, &far[range]);
+            index += 1;
+            assert!(index < 140 + 40, "the run never got part of the way");
+        }
+        let (restarts, streak) = {
+            let background = background_of(&canceller);
+            (background.restarts, background.louder_streak)
+        };
+        assert!(
+            streak < 32 && restarts == 0,
+            "the run must be in progress ({streak}, {restarts} restarts)"
+        );
+        let silence = vec![0i16; frame];
+        for step in 0..120 {
+            let mut mic = talker(
+                index + step,
+                (index + step) * frame..(index + step + 1) * frame,
+            );
+            canceller.cancel(&mut mic, &silence);
+        }
+        let background = background_of(&canceller);
+        assert_eq!(
+            background.restarts, restarts,
+            "blocks without far-end excitation completed the restart run"
+        );
+        assert!(
+            background.louder_streak >= streak,
+            "blocks without far-end excitation ended the restart run"
+        );
+    }
+
+    /// While the foreground has not yet frozen, the background is bit-identical to it and is not run
+    /// (its energies come from the foreground's). That is an optimization, so it must change
+    /// nothing: the same input through a canceller whose background always runs gives the same
+    /// output, the same foreground, the same background once the two part, the same counters.
+    #[test]
+    fn a_background_that_shadows_the_foreground_changes_nothing() {
+        let frame = 160;
+        let frames = 760;
+        let rir = build_rir(128);
+        let mut prng = SplitMix64::new(0x5AD0_0001);
+        let far = far_stream(&mut prng, 0.6, (frames + 10) * frame);
+        let echo = synthesize_echo(&normalize(&far), &rir, 0);
+        let build = || {
+            EchoCanceller::with_mdf(8_000, 1024)
+                .expect("build")
+                .with_two_path_dtd()
+        };
+        let mut shadowed = build();
+        let mut always_run = build();
+        if let Some(background) = always_run
+            .mdf
+            .as_mut()
+            .and_then(|mdf| mdf.background.as_mut())
+        {
+            background.shadowing = false;
+            background.never_shadow = true;
+        }
+        assert!(background_of(&shadowed).shadowing);
+        let mut ran_as_shadow = 0;
+        let mut ran_apart = 0;
+        let mut parted_before_reset = false;
+        let mut rejoined_by_reset = false;
+        let mut parted_again = false;
+        for index in 0..frames {
+            // A caller over frames 0..60 (bootstrap on a caller, then the latch and a freeze), echo
+            // alone until frame 300, a caller again until the reset at frame 400 (the filters are
+            // zero again and one filter again), a caller over the bootstrap that follows it, echo
+            // alone, and a caller once more after frame 640: the two part a second time.
+            if index == 400 {
+                shadowed.reset();
+                always_run.reset();
+                assert!(
+                    background_of(&shadowed).shadowing,
+                    "a reset background shadows the zeroed foreground"
+                );
+                if parted_before_reset {
+                    rejoined_by_reset = true;
+                }
+            }
+            let caller = !(60..300).contains(&index) && !(460..640).contains(&index);
+            let range = index * frame..(index + 1) * frame;
+            let mic: Vec<i16> = echo[range.clone()]
+                .iter()
+                .enumerate()
+                .map(|(t, &echo_sample)| {
+                    let phase = (index * frame + t) as f32;
+                    let talk = if caller {
+                        super::denormalize(
+                            0.4 * (2.0 * std::f32::consts::PI * 330.0 * phase / 8_000.0).sin(),
+                        )
+                    } else {
+                        0
+                    };
+                    echo_sample.saturating_add(talk)
+                })
+                .collect();
+            let (mut a, mut b) = (mic.clone(), mic);
+            shadowed.cancel(&mut a, &far[range.clone()]);
+            always_run.cancel(&mut b, &far[range]);
+            assert_eq!(a, b, "output differs at frame {index}");
+            assert_eq!(
+                shadowed.mdf_weights_snapshot(),
+                always_run.mdf_weights_snapshot(),
+                "foreground differs at frame {index}"
+            );
+            let (one, two) = (background_of(&shadowed), background_of(&always_run));
+            assert_eq!(
+                (one.copies, one.resets, one.restarts),
+                (two.copies, two.resets, two.restarts),
+                "decisions differ at frame {index}"
+            );
+            assert_eq!(
+                (one.mic_sq, one.residual_sq, one.echo_sq, one.mic_echo),
+                (two.mic_sq, two.residual_sq, two.echo_sq, two.mic_echo),
+                "energies differ at frame {index}"
+            );
+            if index == 399 {
+                parted_before_reset = !one.shadowing;
+            }
+            if index > 400 && !one.shadowing {
+                parted_again = true;
+            }
+            if one.shadowing {
+                ran_as_shadow += 1;
+            } else {
+                ran_apart += 1;
+                assert_eq!(
+                    one.weights, two.weights,
+                    "background differs at frame {index}"
+                );
+            }
+        }
+        assert!(
+            ran_as_shadow > 5 && ran_apart > 5,
+            "the scenario must shadow and part ({ran_as_shadow} shadow, {ran_apart} apart frames)"
+        );
+        assert!(
+            rejoined_by_reset && parted_again,
+            "the scenario must part, rejoin on the reset and part again"
+        );
+    }
+
     /// Composition — **all three together**: MDF long-tail backend + GCC-PHAT (unknown delay) +
     /// two-path NCC. The delay is recovered, the ERLE target met, and the near-end preserved through a
     /// scripted double-talk (the weights survive it), proving the three pieces compose.
@@ -5737,11 +5957,11 @@ mod tests {
     #[test]
     fn a_weak_peak_never_moves_a_confident_lock() {
         let mut estimator = DelayEstimator::new(1_024).expect("build");
-        assert_eq!(
-            estimator.decide(200, 80.0),
-            Some(200),
-            "a located echo locks"
-        );
+        let mut locked = None;
+        for _ in 0..FIRST_LOCK_CONFIRMATIONS {
+            locked = estimator.decide(200, 80.0);
+        }
+        assert_eq!(locked, Some(200), "a located echo locks");
         assert!(estimator.narrowed);
         for block in 0..(RELOCK_WIDEN_BLOCKS + 4 * REALIGN_HANGOVER_BLOCKS) {
             assert_eq!(
@@ -5836,19 +6056,9 @@ mod tests {
         )
     }
 
-    /// Every seed in [`SEEDS`] of a case, as `(seed, erle)` pairs that missed `bar_db`. `open` names
-    /// seeds that are not asserted because a defect outside this fix's scope decides them (traced,
-    /// not tuned away): either the NCC double-talk detector freezes adaptation on echo-only audio
-    /// (ERLE stuck at 1 to 2 dB, 450 of 600 frames flagged double-talk), or the estimator is starved
-    /// by the per-frame Geigel gate and locks too late to converge inside the run. Both are open and
-    /// pending a design decision.
-    fn seeds_below(
-        bar_db: f64,
-        open: &[u64],
-        mut erle_of_seed: impl FnMut(u64) -> f64,
-    ) -> Vec<(u64, f64)> {
+    /// Every seed in [`SEEDS`] of a case, as `(seed, erle)` pairs that missed `bar_db`.
+    fn seeds_below(bar_db: f64, mut erle_of_seed: impl FnMut(u64) -> f64) -> Vec<(u64, f64)> {
         SEEDS
-            .filter(|seed| !open.contains(seed))
             .map(|seed| (seed, erle_of_seed(seed)))
             .filter(|&(_, erle)| erle < bar_db)
             .collect()
@@ -5862,13 +6072,7 @@ mod tests {
         let taps = [(0, 0.05), (1, 0.15), (2, 0.15), (3, 0.05)];
         for (rate_hz, delay) in [(16_000u32, 640usize), (8_000, 320)] {
             for coloured in [false, true] {
-                // 16 kHz coloured seed 1: NCC freeze.
-                let open: &[u64] = if rate_hz == 16_000 && coloured {
-                    &[1]
-                } else {
-                    &[]
-                };
-                let missed = seeds_below(20.0, open, |seed| {
+                let missed = seeds_below(20.0, |seed| {
                     fir_path_erle(rate_hz, delay, &taps, coloured, seed)
                 });
                 assert!(
@@ -5887,7 +6091,7 @@ mod tests {
         for (rate_hz, delay) in [(8_000u32, 480usize), (16_000, 960)] {
             let last = (rate_hz * 64 / 1000) as usize - 1;
             let taps = [(0, 0.3), (last, 0.1)];
-            let missed = seeds_below(20.0, &[], |seed| {
+            let missed = seeds_below(20.0, |seed| {
                 fir_path_erle(rate_hz, delay, &taps, false, seed)
             });
             assert!(
@@ -5904,7 +6108,7 @@ mod tests {
     fn the_time_domain_estimating_backends_cancel_a_symmetric_fir_path() {
         let taps = [(0, 0.05), (1, 0.15), (2, 0.15), (3, 0.05)];
         for two_path in [false, true] {
-            let missed = seeds_below(20.0, &[], |seed| {
+            let missed = seeds_below(20.0, |seed| {
                 let canceller =
                     EchoCanceller::with_delay_estimation(8_000, 256, 1_024).expect("build");
                 let canceller = if two_path {
@@ -5966,11 +6170,10 @@ mod tests {
     /// cleanest instance (a 63-tap linear-phase path, no rate change, so a linear canceller can
     /// remove all of it); an 8 kHz party on a 16 or 24 kHz wire is the converting case.
     ///
-    /// Not asserted here, each limited by something other than the pre-peak span (see the CHANGELOG
+    /// Not asserted here, limited by something other than the pre-peak span (see the CHANGELOG
     /// entry): full-band noise through a 2:1 down/up pair aliases near the party Nyquist, which no
-    /// linear canceller removes (white 8k/16k reaches 19.5 dB); a 16 kHz party on an 8 kHz wire, and
-    /// some seeds of the shapes below, are starved by the estimator's per-frame Geigel gate or frozen
-    /// by the NCC double-talk detector, both open.
+    /// linear canceller removes (white 8k/16k reaches 19.5 dB). A 16 kHz party on an 8 kHz wire is not
+    /// one of the cases below.
     #[test]
     fn a_resampled_round_trip_echo_is_cancelled_to_the_equal_rate_bar() {
         for (party_hz, wire_hz, coloured) in [
@@ -5979,15 +6182,7 @@ mod tests {
             (8_000, 16_000, true),
             (8_000, 24_000, true),
         ] {
-            // 16k/16k white seed 9: estimator starved (first lock at frame 511 of 600). 16k/16k
-            // coloured seed 14: late lock plus a partial NCC freeze. 8k/16k coloured seed 14: NCC
-            // freeze.
-            let open: &[u64] = match (party_hz, wire_hz, coloured) {
-                (16_000, 16_000, false) => &[9],
-                (16_000, 16_000, true) | (8_000, 16_000, true) => &[14],
-                _ => &[],
-            };
-            let missed = seeds_below(20.0, open, |seed| {
+            let missed = seeds_below(20.0, |seed| {
                 resampled_path_erle(party_hz, wire_hz, coloured, seed).0
             });
             assert!(
@@ -6004,7 +6199,7 @@ mod tests {
     fn the_time_domain_estimating_build_keeps_its_reach_past_the_peak() {
         let tail = 256;
         let taps = [(0, 0.3), (tail - 1, 0.1)];
-        let missed = seeds_below(20.0, &[], |seed| {
+        let missed = seeds_below(20.0, |seed| {
             let canceller =
                 EchoCanceller::with_delay_estimation(8_000, tail, 1_024).expect("build");
             assert_eq!(canceller.tail_samples(), tail);
@@ -6036,5 +6231,147 @@ mod tests {
                 "{result:?}"
             );
         }
+    }
+
+    // ---- speech-shaped far ends ----
+
+    /// A speech-like far end: a 4 Hz syllabic envelope that never reaches silence over coloured noise.
+    fn speech_far_end(prng: &mut SplitMix64, rate_hz: u32, seconds: usize) -> Vec<i16> {
+        let phase = prng.next_noise(1.0) * std::f32::consts::PI;
+        let mut state = 0.0f32;
+        (0..rate_hz as usize * seconds)
+            .map(|n| {
+                let t = n as f32 / rate_hz as f32;
+                let envelope = 0.5 + 0.5 * (2.0 * std::f32::consts::PI * 4.0 * t + phase).sin();
+                let envelope = 0.08 + 0.92 * envelope * envelope;
+                state = 0.35 * prng.next_noise(1.0) + 0.65 * state;
+                super::denormalize(state * envelope * 0.9)
+            })
+            .collect()
+    }
+
+    /// `(first lock frame, ERLE over the last 2 s)` of the production canceller against a speech-shaped
+    /// far end through a 4-tap symmetric path at `gain` after 60 ms; `wire_hz != party_hz` sends the
+    /// echo through the wire -> party -> wire resamplers instead.
+    fn speech_case(party_hz: u32, wire_hz: u32, gain: f32, seed: u64) -> (Option<usize>, f64) {
+        use crate::resample::Resampler;
+        let frame = (wire_hz / 50) as usize;
+        let mut prng = SplitMix64::new(0x5EEC_0001 ^ (seed << 16));
+        let far = speech_far_end(&mut prng, wire_hz, 20);
+        let echo: Vec<i16> = if party_hz == wire_hz {
+            let rir = [0.125 * gain, 0.375 * gain, 0.375 * gain, 0.125 * gain];
+            synthesize_echo(&normalize(&far), &rir, (wire_hz * 60 / 1000) as usize)
+        } else {
+            let mut party_far = Vec::new();
+            Resampler::new(wire_hz, party_hz)
+                .expect("down")
+                .process(&far, &mut party_far);
+            let delay = (party_hz * 60 / 1000) as usize;
+            let party_echo: Vec<i16> = (0..party_far.len())
+                .map(|n| {
+                    n.checked_sub(delay).map_or(0, |s| {
+                        super::denormalize(gain * f32::from(party_far[s]) / SAMPLE_SCALE)
+                    })
+                })
+                .collect();
+            let mut echo = Vec::new();
+            Resampler::new(party_hz, wire_hz)
+                .expect("up")
+                .process(&party_echo, &mut echo);
+            echo
+        };
+        let frames = far.len().min(echo.len()) / frame;
+        let mut canceller = production_canceller(wire_hz);
+        let mut residual = vec![0i16; frames * frame];
+        let mut first_lock = None;
+        for index in 0..frames {
+            let range = index * frame..(index + 1) * frame;
+            let mut mic = echo[range.clone()].to_vec();
+            canceller.cancel(&mut mic, &far[range.clone()]);
+            residual[range].copy_from_slice(&mic);
+            if first_lock.is_none() && canceller.estimated_bulk_delay().is_some() {
+                first_lock = Some(index);
+            }
+        }
+        (
+            first_lock,
+            steady_erle(&echo[..frames * frame], &residual, frame, 100),
+        )
+    }
+
+    /// Speech-shaped far end at realistic echo gains: located inside 8 s and cancelled to the equal-rate
+    /// bar. The Geigel screen used to throw away every correlation block of such a far end (the echo of
+    /// a loud syllable lands on a quieter frame and trips it), so at gain 0.2 and 0.4 the estimator
+    /// never located anything in 20 s, at equal rates as much as converting ones.
+    #[test]
+    fn a_speech_shaped_far_end_is_located_and_cancelled_at_realistic_gains() {
+        for (party_hz, wire_hz) in [(8_000u32, 8_000u32), (8_000, 16_000)] {
+            for gain in [0.4f32, 0.2, 0.05] {
+                let mut missed = Vec::new();
+                for seed in SEEDS {
+                    let (lock, erle) = speech_case(party_hz, wire_hz, gain, seed);
+                    if lock.is_none_or(|frame| frame > 400) || erle < 20.0 {
+                        missed.push((seed, lock, (erle * 10.0).round() / 10.0));
+                    }
+                }
+                assert!(
+                    missed.is_empty(),
+                    "party {party_hz} / wire {wire_hz} gain {gain}: (seed, first lock frame, ERLE dB) \
+                     late or under 20: {missed:?}"
+                );
+            }
+        }
+    }
+
+    /// The MDF's two-path NCC latch (`converged_once`) was set by one block at `rho >= 0.90`, reached
+    /// at about 7 dB of block ERLE, and every later block under 0.85 re-armed the freeze, so the filter
+    /// sat at 1 to 4 dB for tens of seconds. These are runs where it happened (the speech-shaped far end
+    /// at equal rates, and the 16 kHz coloured FIR path that the pre-peak PR had to exclude).
+    #[test]
+    fn a_filter_that_latched_early_is_not_left_frozen_at_a_poor_state() {
+        let (lock, erle) = speech_case(8_000, 8_000, 0.4, 19);
+        assert!(
+            lock.is_some() && erle >= 20.0,
+            "speech seed 19: lock {lock:?}, ERLE {erle:.1} dB"
+        );
+        let taps = [(0, 0.05), (1, 0.15), (2, 0.15), (3, 0.05)];
+        let erle = fir_path_erle(16_000, 640, &taps, true, 1);
+        assert!(
+            erle >= 20.0,
+            "16 kHz coloured FIR seed 1: ERLE {erle:.1} dB"
+        );
+    }
+
+    /// A caller talking over a speech-shaped far end with **no echo at all**: nothing may be located
+    /// and the uplink must go through untouched, so feeding every frame to the estimator (including the
+    /// ones the double-talk screen flags) cannot make the canceller amplify or rewrite it (#402).
+    #[test]
+    fn a_caller_talking_over_the_far_end_with_no_echo_is_passed_through() {
+        let rate_hz = 16_000u32;
+        let frame = (rate_hz / 50) as usize;
+        let mut far_prng = SplitMix64::new(0x4020_1001);
+        let mut near_prng = SplitMix64::new(0x4020_1002);
+        let far = speech_far_end(&mut far_prng, rate_hz, 40);
+        let near = speech_far_end(&mut near_prng, rate_hz, 40);
+        let mut canceller = production_canceller(rate_hz);
+        let mut altered = 0;
+        for index in 0..far.len() / frame {
+            let range = index * frame..(index + 1) * frame;
+            let mut mic = near[range.clone()].to_vec();
+            let arrived = mic.clone();
+            canceller.cancel(&mut mic, &far[range]);
+            if mic != arrived {
+                altered += 1;
+            }
+        }
+        assert_eq!(
+            altered, 0,
+            "frames the canceller rewrote with no echo present"
+        );
+        assert_eq!(
+            canceller.estimated_bulk_delay(),
+            None,
+            "nothing to lock onto"
+        );
     }
 }
