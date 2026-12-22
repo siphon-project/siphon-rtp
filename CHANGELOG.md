@@ -17,46 +17,6 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   leg is still not supported and is refused as `secure-offerer-unsupported` with that reason. Side
   `far` is unchanged.
 
-## [1.10.0] — 2026-12-22
-
-### Added
-
-- **`attach_ws_bridge` takes over the offerer of a secure, ICE or transcoding call inside the media
-  actor.** The legs never move: the actor feeds the bot what the offerer says, plays the offerer what
-  the bot says, and parks the other party on digital silence on its own stream (keys, latch and
-  egress untouched, no re-INVITE, no new DTLS handshake; a plain-RTP ICE relay is promoted into the
-  actor first and so gets the engine's own SSRC). `detach_ws_bridge` restores the
-  direct path on the same streams. New refusals: `ws-takeover-seated`, `-already-bridged`,
-  `-dtls-pending`, `-bundled-video`, `-renegotiation`; `checkpoint` refuses a call a takeover holds.
-  A re-offer that changes the taken party's rate ends the stream (`ws_bridge_ended`,
-  `transport_error`) and keeps both parties isolated until detach. A call with text, T.38 or video is
-  refused (`ws-takeover-text`, `-fax-passthrough`, `-bundled-video`), and so is a re-point of an actor
-  takeover (`-already-bridged`: detach, then attach). A leg the bridge cannot decode is refused
-  `ws-takeover-undecodable`, and a call that is a source of a multi-source tee
-  `ws-takeover-secondary-source`, with or without an interception.
-- The media actor now delivers detected DTMF presses to its fork sinks.
-
-### Changed
-
-- **`attach_ws_bridge` refusals.** An unanswered secure or ICE offer is now
-  `ws-takeover-not-answered` (it was `ws-takeover-secure-offerer` / `ws-takeover-ice-offerer`); a
-  transcoding or already-promoted call is taken over instead of refused
-  `ws-takeover-not-a-plain-relay`; a call the engine answered itself and that has since gained a far
-  party is refused `ws-takeover-answer-local`; a `ws_sample_rate` the bridge cannot serve is refused
-  `ws-takeover-sample-rate` (it had no token). The runtime `-secure-offerer`, `-ice-offerer` and
-  `-not-a-plain-relay` refusals are gone; `offer` and `answer` with `ws_uri` still make the first two.
-  `node_info` lists `ws_takeover_actor` on an engine that takes such calls over.
-
-### Fixed
-
-- **A pcap spool capture's file goes forward in time.** Several media actors feed one capture
-  (each party's ingress, the egress toward each, a crypto bridge's copies), each stamping its packet
-  before queuing it, so a packet stamped earlier could be written after a later one: the file
-  stepped back by up to about 2 ms, and a reader merging by timestamp misplaced it. The writer now
-  holds records for 100 ms and writes them in timestamp order, releasing one once a record that
-  much newer has arrived or the clock is that far past it, so a quiet call's last packets and a
-  failing disk are still on disk or noticed within the window. A record later than the window is
-  still written, next, and counted as `late` in the `pcap capture finalized` log line.
 - **The echo canceller locates the echo of speech and latches convergence on noisy lines.** The
   delay estimator discarded a whole correlation block (about 25 frames, 4096 samples) whenever one
   frame tripped the per-frame Geigel screen, and that trips whenever the echo of a loud syllable
@@ -108,6 +68,49 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   by the same legs at upgrade: `never_locked` now means no far-end block was ever correlated.
   `siphon_rtp_aec_delay_rewidens_total` no longer counts moved paths alone: a few seconds of
   talk-over flattens the surface and widens the scan too.
+  These two entries fix the NCC double-talk freeze on echo-only audio and the delay estimator
+  starvation listed as not fixed in the 1.10.0 pre-peak entry.
+
+## [1.10.0] — 2026-12-22
+
+### Added
+
+- **`attach_ws_bridge` takes over the offerer of a secure, ICE or transcoding call inside the media
+  actor.** The legs never move: the actor feeds the bot what the offerer says, plays the offerer what
+  the bot says, and parks the other party on digital silence on its own stream (keys, latch and
+  egress untouched, no re-INVITE, no new DTLS handshake; a plain-RTP ICE relay is promoted into the
+  actor first and so gets the engine's own SSRC). `detach_ws_bridge` restores the
+  direct path on the same streams. New refusals: `ws-takeover-seated`, `-already-bridged`,
+  `-dtls-pending`, `-bundled-video`, `-renegotiation`; `checkpoint` refuses a call a takeover holds.
+  A re-offer that changes the taken party's rate ends the stream (`ws_bridge_ended`,
+  `transport_error`) and keeps both parties isolated until detach. A call with text, T.38 or video is
+  refused (`ws-takeover-text`, `-fax-passthrough`, `-bundled-video`), and so is a re-point of an actor
+  takeover (`-already-bridged`: detach, then attach). A leg the bridge cannot decode is refused
+  `ws-takeover-undecodable`, and a call that is a source of a multi-source tee
+  `ws-takeover-secondary-source`, with or without an interception.
+- The media actor now delivers detected DTMF presses to its fork sinks.
+
+### Changed
+
+- **`attach_ws_bridge` refusals.** An unanswered secure or ICE offer is now
+  `ws-takeover-not-answered` (it was `ws-takeover-secure-offerer` / `ws-takeover-ice-offerer`); a
+  transcoding or already-promoted call is taken over instead of refused
+  `ws-takeover-not-a-plain-relay`; a call the engine answered itself and that has since gained a far
+  party is refused `ws-takeover-answer-local`; a `ws_sample_rate` the bridge cannot serve is refused
+  `ws-takeover-sample-rate` (it had no token). The runtime `-secure-offerer`, `-ice-offerer` and
+  `-not-a-plain-relay` refusals are gone; `offer` and `answer` with `ws_uri` still make the first two.
+  `node_info` lists `ws_takeover_actor` on an engine that takes such calls over.
+
+### Fixed
+
+- **A pcap spool capture's file goes forward in time.** Several media actors feed one capture
+  (each party's ingress, the egress toward each, a crypto bridge's copies), each stamping its packet
+  before queuing it, so a packet stamped earlier could be written after a later one: the file
+  stepped back by up to about 2 ms, and a reader merging by timestamp misplaced it. The writer now
+  holds records for 100 ms and writes them in timestamp order, releasing one once a record that
+  much newer has arrived or the clock is that far past it, so a quiet call's last packets and a
+  failing disk are still on disk or noticed within the window. A record later than the window is
+  still written, next, and counted as `late` in the `pcap capture finalized` log line.
 - **Echo canceller now covers the part of the echo path that precedes its strongest tap.** The
   delay-estimating canceller aligned its first filter tap exactly on the located correlation peak, so
   any energy a path carries before that peak was never modelled and capped the echo return loss
@@ -122,9 +125,11 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   time-domain delay-estimating builds. A symmetric 4-tap path goes from 2.4 dB to 72 dB, an 8 kHz party on a 16 kHz wire from 9 dB to 27 dB. The reported delay
   (`estimated_bulk_delay`, `bulk_delay_samples`) is still the located one, and `tail_samples()` the
   configured one. Not fixed here: full-band noise through a 2:1 down/up resampler pair aliases near
-  the party Nyquist and tops out near 20 dB for any linear canceller. The NCC double-talk
-  detector freezing adaptation on echo-only audio and the delay estimator starvation that were also
-  listed here are fixed by the two entries above.
+  the party Nyquist and tops out near 20 dB for any linear canceller; the NCC double-talk detector
+  can freeze adaptation on echo-only audio; and the delay estimator can starve, because one frame
+  whose peak is within about 6 dB of the far frame's peak trips the per-frame Geigel screen and
+  discards the whole correlation block. The starvation affects equal rates and modulated
+  (speech-like) far ends with a loud echo as much as converting rates.
 
 ## [1.9.0] — 2026-12-19
 
