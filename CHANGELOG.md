@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.10.1] — 2026-12-22
+
 ### Fixed
 
 - **The far party of an app's phone call is never shown the association's ICE credentials.** On `offer`
