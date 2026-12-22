@@ -1340,7 +1340,6 @@ async fn dtls_both_ways(answer_setup: &str, caller_role: DtlsRole) {
         &caller_certificate,
         &engine_fingerprint,
         caller_role,
-        false,
     )
     .await;
     for _ in 0..100 {

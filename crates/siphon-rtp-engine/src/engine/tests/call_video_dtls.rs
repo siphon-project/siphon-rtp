@@ -575,7 +575,6 @@ async fn a_dtls_callee_is_offered_video_on_an_association_of_its_own() {
         &callee,
         &engine_fingerprint,
         siphon_rtp_dtls::DtlsRole::Client,
-        false,
     )
     .await;
     let mut video_leg = drive_peer_dtls(
@@ -584,7 +583,6 @@ async fn a_dtls_callee_is_offered_video_on_an_association_of_its_own() {
         &callee,
         &engine_fingerprint,
         siphon_rtp_dtls::DtlsRole::Client,
-        false,
     )
     .await;
     // A's plain video arrives at B as SRTP under the video association.

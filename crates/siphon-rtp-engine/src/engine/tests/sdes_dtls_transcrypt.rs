@@ -1265,7 +1265,6 @@ async fn an_sdes_caller_is_bridged_to_a_dtls_callee_behind_ice_lite() {
         &certificate,
         &fingerprint,
         siphon_rtp_dtls::DtlsRole::Client,
-        true,
     )
     .await;
     // A's media, once A's own source is validated when the engine gave it ICE as well.

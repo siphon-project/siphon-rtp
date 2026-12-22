@@ -1059,12 +1059,26 @@ async fn a_source_hanging_up_during_its_add_leaves_nothing_behind() {
     assert_ok(&deleted);
     // Whichever way the race went, the source is off the recording and nothing still mutes it.
     assert_eq!(added_on(&engine, &id), 0, "add answered {added:?}");
-    let overlays_left = engine
-        .recordings
-        .get(&id)
-        .and_then(|recording| recording.taps.as_ref()?.mixer.upgrade())
-        .map(|mixer| mixer.lock().expect("lock").overlays())
-        .expect("the recording runs");
+    // A sink is taken off the mixer by its `Drop`, and an add hands it to the source call's media
+    // actor without waiting for the actor. `delete` retires that actor asynchronously
+    // (`MediaRegistry::deregister`): the reply does not wait for the actor to exit, so an add that
+    // won the race leaves its sink with the dying actor for a few milliseconds. Nothing the engine
+    // promises depends on it (the actor has been told to stop and mixes nothing more, the reserved
+    // source, the mute and the event are all settled synchronously), so wait for the documented
+    // eventual state against a deadline rather than reading it on the instant of the reply.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let overlays_left = loop {
+        let left = engine
+            .recordings
+            .get(&id)
+            .and_then(|recording| recording.taps.as_ref()?.mixer.upgrade())
+            .map(|mixer| mixer.lock().expect("lock").overlays())
+            .expect("the recording runs");
+        if left == 0 || tokio::time::Instant::now() >= deadline {
+            break left;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    };
     assert_eq!(overlays_left, 0, "no overlay left behind");
     // An accepted add is reported off once; a refused one never.
     let reported = next_event(&mut events, |event| match event {

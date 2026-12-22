@@ -475,7 +475,6 @@ impl Rig {
             &self.caller.certificate,
             &engine_fingerprint,
             DtlsRole::Server,
-            true,
         )
         .await;
         self.caller.leg = Some(leg);
@@ -511,7 +510,6 @@ impl Rig {
             &self.callee.certificate,
             &engine_fingerprint,
             role,
-            true,
         )
         .await;
         self.callee.leg = Some(leg);

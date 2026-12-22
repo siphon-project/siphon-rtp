@@ -388,7 +388,6 @@ async fn a_natted_dtls_callee_is_heard_through_the_media_actor() {
         &peer_cert,
         &engine_fingerprint,
         siphon_rtp_dtls::DtlsRole::Client,
-        true,
     )
     .await;
     let mut rig = Rig {

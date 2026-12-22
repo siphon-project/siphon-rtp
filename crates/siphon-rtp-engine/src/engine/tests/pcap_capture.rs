@@ -16,6 +16,9 @@ pub(super) const NODE: &str = "node-1";
 pub(super) struct Live {
     pub(super) caller: UdpSocket,
     pub(super) phone: UdpSocket,
+    /// The phone's RTCP socket, the port after its RTP one (RFC 3550 §11), bound with it so the
+    /// pair is ours: the engine sends the phone's reports there.
+    pub(super) phone_rtcp: UdpSocket,
     /// Where the caller sends (the engine's A-facing RTP endpoint).
     pub(super) near: SocketAddr,
     /// Where the phone sends (the engine's B-facing RTP endpoint).
@@ -104,7 +107,7 @@ pub(super) async fn live_with(
 ) -> Live {
     spawn_dispatcher(engine);
     let (caller, caller_addr) = phone().await;
-    let (phone, phone_addr) = phone().await;
+    let (phone, phone_addr, phone_rtcp) = super::call_video::phone_with_rtcp().await;
     let offered = engine
         .handle(
             CLIENT,
@@ -141,6 +144,7 @@ pub(super) async fn live_with(
     Live {
         caller,
         phone,
+        phone_rtcp,
         near: near_media.remote_rtp,
         far: far_media.remote_rtp,
         near_rtcp: near_media.remote_rtcp,
@@ -522,9 +526,7 @@ async fn a_report_on_a_separate_rtcp_port_is_captured_and_still_reaches_the_othe
     let mut events = engine.register_client(CLIENT);
     let call = live(&engine, "c4", false, Some(request("c4"))).await;
     assert_ne!(call.near_rtcp, call.near, "the call has its own RTCP port");
-    let phone_rtcp = UdpSocket::bind(call.phone_addr_rtcp())
-        .await
-        .expect("the phone's RTCP port");
+    let phone_rtcp = &call.phone_rtcp;
 
     send_all(&call.caller, call.near, &[audio_packet(1, 0x1111_1111)]).await;
     let report_bytes = sender_report(0x1111_1111);

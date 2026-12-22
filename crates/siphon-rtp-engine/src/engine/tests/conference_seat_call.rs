@@ -977,7 +977,6 @@ async fn a_dtls_srtp_leg_is_seated_with_its_association_intact() {
         &peer_cert,
         &engine_fingerprint,
         siphon_rtp_dtls::DtlsRole::Client,
-        false,
     )
     .await;
     // Relayed to the plain subscriber before the seat (retrying across the keying window).

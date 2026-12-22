@@ -143,7 +143,6 @@ async fn a_rekeyed_party_restarting_at_one_is_heard_as_one_stream(
         certificate,
         &fingerprint,
         role,
-        false,
     )
     .await;
     phone.leg = Some(fresh);
@@ -315,7 +314,6 @@ async fn both_parties_rekeying_while_held_relay_latched_after_the_release() {
             certificate,
             &fingerprint,
             role,
-            false,
         )
         .await;
         phone.leg = Some(fresh);

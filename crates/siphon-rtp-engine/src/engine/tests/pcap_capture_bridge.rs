@@ -201,10 +201,13 @@ async fn an_sdes_bridged_call_is_captured_as_plaintext_both_hops_behind_a_nat() 
     let natted_port = natted.local_addr().expect("natted").port();
     rig.a.socket = natted;
     // Latch the NAT binding before the capture starts, as a call in progress would have.
+    // In this order, not both sends first: B hearing A's frame proves the engine has latched A's
+    // binding, and only then is B's frame sent. Sent together, B's frame can be handled before the
+    // latch and go to the address A signalled (RFC 4961 §4), which this socket never reads.
     rig.a.send_frame(LOUD, 0).await;
+    let _ = receive(&mut rig.b).await;
     rig.b.send_frame(LOUD, 0).await;
     let _ = receive(&mut rig.a).await;
-    let _ = receive(&mut rig.b).await;
     assert_both_hops_true(rig, events, spool.path(), natted_port, (false, true)).await;
 }
 

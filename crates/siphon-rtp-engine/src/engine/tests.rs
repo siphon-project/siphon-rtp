@@ -13812,7 +13812,6 @@ async fn dtls_srtp_offer_answer_bridges_media_end_to_end() {
         &peer_cert,
         &engine_fingerprint,
         siphon_rtp_dtls::DtlsRole::Client,
-        false,
     )
     .await;
 
@@ -15564,7 +15563,6 @@ async fn peer_dtls_handshake(
         peer_cert,
         engine_fingerprint,
         siphon_rtp_dtls::DtlsRole::Client,
-        false,
     )
     .await
 }
@@ -15572,15 +15570,20 @@ async fn peer_dtls_handshake(
 /// Drive one side of a DTLS handshake over `socket` until it keys, and return its [`SecureLeg`].
 ///
 /// Sans-I/O, so this is one loop rather than a transport plus two pump tasks: read a datagram, feed
-/// it in, send back whatever the session queued. `dtls_only` applies the RFC 7983 §7 demux, which an
-/// ICE leg needs because the same socket also carries the engine's STUN.
+/// it in, send back whatever the session queued.
+///
+/// Only a datagram from `engine_far` that RFC 7983 §7 classes as DTLS (first byte 20..=63) is fed to
+/// the session. The source filter matters because a test peer binds an ephemeral port on a shared
+/// loopback address, and a port a concurrent test just released can still be sent to by that
+/// test's engine (RTP, RTCP, STUN): a foreign datagram fed to the session aborts it with
+/// `ErrInvalidPacketLength`. The demux matters because the engine's own socket also carries its
+/// STUN (an ICE leg) and media next to the DTLS.
 async fn drive_peer_dtls(
     socket: Arc<UdpSocket>,
     engine_far: SocketAddr,
     peer_cert: &siphon_rtp_dtls::DtlsCertificate,
     engine_fingerprint: &sdp::Fingerprint,
     role: siphon_rtp_dtls::DtlsRole,
-    dtls_only: bool,
 ) -> siphon_rtp_srtp::leg::SecureLeg {
     use std::time::{Duration, Instant};
     use tokio::time::timeout;
@@ -15611,8 +15614,8 @@ async fn drive_peer_dtls(
             at.saturating_duration_since(Instant::now()).min(remaining)
         });
         match timeout(wait, socket.recv_from(&mut buffer)).await {
-            Ok(Ok((len, _))) => {
-                if !dtls_only || (20..=63).contains(&buffer[0]) {
+            Ok(Ok((len, from))) => {
+                if from == engine_far && len > 0 && (20..=63).contains(&buffer[0]) {
                     session
                         .handle_datagram(Instant::now(), &buffer[..len])
                         .expect("peer accepts the record");
@@ -15666,9 +15669,79 @@ async fn peer_dtls_handshake_server(
         peer_cert,
         engine_fingerprint,
         siphon_rtp_dtls::DtlsRole::Server,
-        true,
     )
     .await
+}
+
+/// A test peer's port is an ephemeral one on a shared loopback address, so a concurrent test's
+/// traffic can land on it mid-handshake. Neither a datagram from a socket that is not the engine
+/// nor a non-DTLS one from the engine itself (RFC 7983 §7: its RTP/RTCP/STUN shares the socket) may
+/// reach the DTLS session, which would abort with `ErrInvalidPacketLength`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_handshake_ignores_datagrams_that_are_not_dtls_from_the_engine() {
+    use siphon_rtp_dtls::{DtlsCertificate, DtlsRole};
+
+    let client_socket = Arc::new(
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind client"),
+    );
+    let server_socket = Arc::new(
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind server"),
+    );
+    let stranger = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind stranger");
+    let client_addr = client_socket.local_addr().expect("client addr");
+    let server_addr = server_socket.local_addr().expect("server addr");
+    let client_cert = DtlsCertificate::generate().expect("client cert");
+    let server_cert = DtlsCertificate::generate().expect("server cert");
+    let fingerprint_of = |certificate: &DtlsCertificate| {
+        let fingerprint = certificate.fingerprint();
+        sdp::Fingerprint {
+            hash_function: fingerprint.hash_function,
+            bytes: fingerprint.bytes,
+        }
+    };
+    let (client_fingerprint, server_fingerprint) =
+        (fingerprint_of(&client_cert), fingerprint_of(&server_cert));
+
+    // Queued ahead of the handshake on both sockets: a stranger's RTP-shaped datagram, a stranger's
+    // DTLS-shaped one with a record length that does not match, and the far end's own RTP.
+    let rtp_shaped = [0x80u8, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, 0xff];
+    let bad_record = [0x16u8, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x7f, 0x00];
+    for victim in [client_addr, server_addr] {
+        stranger.send_to(&rtp_shaped, victim).await.expect("stray");
+        stranger.send_to(&bad_record, victim).await.expect("stray");
+    }
+    client_socket
+        .send_to(&rtp_shaped, server_addr)
+        .await
+        .expect("engine rtp");
+    server_socket
+        .send_to(&rtp_shaped, client_addr)
+        .await
+        .expect("engine rtp");
+
+    let (client_leg, server_leg) = tokio::join!(
+        drive_peer_dtls(
+            client_socket,
+            server_addr,
+            &client_cert,
+            &server_fingerprint,
+            DtlsRole::Client,
+        ),
+        drive_peer_dtls(
+            server_socket,
+            client_addr,
+            &server_cert,
+            &client_fingerprint,
+            DtlsRole::Server,
+        ),
+    );
+    drop((client_leg, server_leg));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
