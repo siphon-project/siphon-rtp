@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.10.0] — 2026-12-22
+
 ### Added
 
 - **`attach_ws_bridge` takes over the offerer of a secure, ICE or transcoding call inside the media

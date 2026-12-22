@@ -2063,9 +2063,9 @@ dependencies = [
 
 [[package]]
 name = "rtc-datachannel"
-version = "0.21.3"
+version = "0.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "636fc44588e6e361a3290560040d5e98f8387665327fed8a38b982c957975bcc"
+checksum = "8126a989e8fae8c2e1fd001ed189f6fd49b0ce3deab602eb460be95e0f0116c9"
 dependencies = [
  "bytes",
  "log",
@@ -2096,9 +2096,9 @@ dependencies = [
 
 [[package]]
 name = "rtc-sctp"
-version = "0.21.3"
+version = "0.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10aa64252834d924ccdc9525da35680d57131310f4a39886882f1a512df8e447"
+checksum = "b1ac97dad05d6d65a5004eb49f29af0c56c9936c4e2a6d1fc2b7cc92bd041964"
 dependencies = [
  "bytes",
  "crc32c",
@@ -2112,9 +2112,9 @@ dependencies = [
 
 [[package]]
 name = "rtc-shared"
-version = "0.21.3"
+version = "0.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5ac632fd876e212601befb5bf94e2d0384e703360168527f81d7fff1e6b8d9d"
+checksum = "2eae9f91b1d59a3242caa1ff297364bd19c52ef411160cda04a37d8a254a0fb9"
 dependencies = [
  "bitflags 1.3.2",
  "bytes",
@@ -2373,7 +2373,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "siphon-rtp"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "bytes",
  "clap",
@@ -2417,7 +2417,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-codec"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "siphon-rtp-simd",
  "thiserror 2.0.18",
@@ -2425,7 +2425,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-datapath"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "bytes",
  "dashmap",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-dsp"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "siphon-rtp-simd",
  "thiserror 2.0.18",
@@ -2449,7 +2449,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-dtls"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "bytes",
  "rtc-datachannel",
@@ -2472,18 +2472,18 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-ebpf-common"
-version = "1.9.0"
+version = "1.10.0"
 
 [[package]]
 name = "siphon-rtp-hep"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "siphon-rtp-ice"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "siphon-rtp-stun",
  "thiserror 2.0.18",
@@ -2491,11 +2491,11 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-li"
-version = "1.9.0"
+version = "1.10.0"
 
 [[package]]
 name = "siphon-rtp-media"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "bytes",
  "flume",
@@ -2512,7 +2512,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-ngcompat"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "siphon-rtp-proto",
  "thiserror 2.0.18",
@@ -2522,7 +2522,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-proto"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2532,11 +2532,11 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-simd"
-version = "1.9.0"
+version = "1.10.0"
 
 [[package]]
 name = "siphon-rtp-srtp"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-stun"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "getrandom 0.3.4",
  "thiserror 2.0.18",
@@ -2560,7 +2560,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-rtp-turn"
-version = "1.9.0"
+version = "1.10.0"
 dependencies = [
  "bytes",
  "flume",
