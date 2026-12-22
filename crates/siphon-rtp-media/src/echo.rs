@@ -33,8 +33,8 @@ use siphon_rtp_dsp::{DelayReport, WEAK_DELAY_LOCK_CONFIDENCE};
 /// * `debug` for a search that found no echo ([`DelayReport::NoEchoFound`]). That is the healthy
 ///   outcome on a line that returns none, so it must not warn on every such call; it still names
 ///   the window, which is the remedy when the leg does audibly carry echo.
-/// * `warn` for an estimator that never had enough usable audio to judge anything, distinguishing
-///   a far end that never spoke from one whose audio was never usable.
+/// * `warn` for an estimator that never had enough audio to judge anything, distinguishing a far
+///   end that never played a full block from one that played only silence.
 ///
 /// A re-align that stays confident is `debug` like any other lock; a path that genuinely moves
 /// (a re-INVITE onto a different carrier route) is normal operation, not a fault.
@@ -83,11 +83,12 @@ pub fn log_delay_report(report: &DelayReport, call_id: &str, leg: &str) {
                 leg,
                 search_range_ms = *search_range_samples as u64 * 1000 / rate,
                 best_delay_ms = *best_delay_samples as u64 * 1000 / rate,
-                confidence,
-                threshold = WEAK_DELAY_LOCK_CONFIDENCE,
-                "echo canceller found no echo within its search window, so this leg passes through \
-                 uncancelled. Expected on a line that returns no echo; if this leg audibly does carry \
-                 echo, its path is longer than the window and echo_delay_search_ms needs raising"
+                best_peak_confidence = confidence,
+                confirmed_lock_confidence = WEAK_DELAY_LOCK_CONFIDENCE,
+                "echo canceller accepted no echo within its search window (its best peak was either \
+                 below the confirmed-lock confidence or never repeated at one lag), so this leg passes \
+                 through uncancelled. Expected on a line that returns no echo; if this leg audibly does \
+                 carry echo, its path is longer than the window and echo_delay_search_ms needs raising"
             );
         }
         DelayReport::NeverLocked {
@@ -105,11 +106,11 @@ pub fn log_delay_report(report: &DelayReport, call_id: &str, leg: &str) {
                 frames_observed,
                 blocks_dropped,
                 sample_rate_hz,
-                "echo canceller never located a delay: it has been fed audio this long without \
-                 committing an estimate, so nothing on this leg is being cancelled. blocks_dropped \
-                 near zero means the far end never played enough to correlate against (no echo to \
-                 cancel); a large count means it did and none of it was usable — a permanently \
-                 double-talking leg, or a reference that is not what the party actually hears"
+                "echo canceller never located a delay: it was fed audio this long but no far-end \
+                 block was ever correlated, so nothing on this leg is being cancelled. \
+                 blocks_dropped near zero means the far end never played a full block (nothing to \
+                 cancel yet); a large count means it played full blocks and every one was silence, \
+                 so the reference is not what the party actually hears"
             );
         }
     }

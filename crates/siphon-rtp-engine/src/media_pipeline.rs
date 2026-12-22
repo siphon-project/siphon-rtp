@@ -136,8 +136,8 @@ const AEC_TAIL_MILLIS: u32 = 64;
 /// **Why the default stops here rather than at the 512 ms cap.** [`choose_block_size`] sizes the
 /// estimation FFT at ≥ 2× the range and rounds to a power of two, so at 16 kHz the choice is not
 /// continuous: 256 ms buys an 8192-point block and 512 ms buys a 16384-point one, with nothing in
-/// between. That doubles the estimator's per-leg state (~0.7 MB) and — because a lock needs
-/// `MIN_BLOCKS_BEFORE_LOCK` whole blocks — pushes the first lock from ~1.5 s of far-end-active audio
+/// between. That doubles the estimator's per-leg state (~0.76 MB, 64 KiB of it the Hann taper) and — because a lock needs
+/// `FIRST_LOCK_CONFIRMATIONS` whole blocks — pushes the first lock from ~1.5 s of far-end-active audio
 /// to ~3 s. Three seconds of uncancelled echo at the start of a call is the reported symptom again,
 /// just time-boxed, so the wider window is a per-deployment decision rather than a default: a leg
 /// that needs it asks with `ProfileFlags::echo_delay_search_ms`, and a weak-lock warning tells the
@@ -203,7 +203,7 @@ pub struct EchoProfile {
     pub delay_search_ms: Option<u32>,
     /// Span the echo path with the filter instead of estimating a bulk delay first — no estimator, so
     /// no lock to get wrong, at roughly 6× the per-frame cost at a 512 ms tail and 11.5× at the 1 s
-    /// ceiling.
+    /// ceiling (about 1.7× more once a caller freezes the foreground).
     pub long_tail: bool,
     /// Chain the residual-echo WOLA post-filter after the linear canceller. Adds ~32 ms of latency,
     /// so it is opt-in on a turn-taking bridge.
@@ -563,9 +563,10 @@ pub(crate) fn build_echo_canceller(
 /// found and the leg passes through uncancelled. This build makes no alignment decision, so it reaches
 /// whatever the tail covers; it simply pays for the taps, at roughly 6× the per-frame cost at 512 ms and 11.5× at
 /// the 1 s ceiling, because the MDF runs its gradient constraint's transform pair inside the
-/// per-partition loop. At the worst corner — 1 s at a 16 kHz rate — that is ~463 µs per 20 ms frame,
-/// about 2.3 % of a core per call, so a box sizing concurrency for long-tail legs should measure
-/// rather than assume the ceiling it had before.
+/// per-partition loop. At the worst corner — 1 s at a 16 kHz rate, with a caller over the far end so
+/// the second filter runs too (about 1.7× more as the mean over a call with a caller one second in
+/// eight, about 1.8× while both filters adapt) — that is ~1.2 ms per 20 ms frame on average and ~1.3 ms
+/// (about 6.5 % of a core) sustained, per call, so a box sizing concurrency for long-tail legs should measure rather than assume.
 ///
 /// The mode is named on the build line on purpose. With no estimator there is no delay report, so a
 /// long-tail leg emits none of the lock/weak-lock/never-locked lines a reader uses to tell a working

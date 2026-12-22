@@ -435,19 +435,31 @@ guess than tune it, `echo_long_tail` spans the whole path with the filter itself
 There is no estimator in this mode, so there is no lock to get wrong — `echo_delay_search_ms` becomes
 the **tail length** rather than a search window (16–1000 ms). What it costs instead is honest and
 gradual, because the filter is doing with taps what the estimator was doing with one number. Measured
-per 20 ms frame:
+per 20 ms frame on one pinned core of a laptop host, two figures per tail. The first is the best case
+(criterion `aec_long_tail`: a white-noise far end and a clean echo, where the foreground adapts with a
+background that is the same filter and is not run, so one filter's cost). The second is the one to
+size by (criterion `aec_parted_state`: speech-shaped far end, a caller over one second of each 8 s
+cycle, line noise). A caller speaking over the far end freezes the foreground within seconds, the
+two-path detector's background filter then runs as a second filter that adapts on every far-end block,
+and the two stay parted until a copy or a reset joins them, so each block pays both:
 
-| tail | 8 kHz | 16 kHz |
-|---|---|---|
-| 64 ms (`K = 4`; the estimating build adds one partition, about +15%) | 18.0 µs | 40.6 µs |
-| 256 ms | 57.3 µs | 126.5 µs |
-| 512 ms | 110.1 µs | 242.4 µs |
-| 1000 ms | 206.8 µs | 462.7 µs |
+| tail | 8 kHz, one filter | 8 kHz, parted | 16 kHz, one filter | 16 kHz, parted |
+|---|---|---|---|---|
+| 64 ms (`K = 4`; the estimating build adds one partition: about +15% on one filter, about +29% parted, 61 µs and 137 µs) | 28 µs | 47 µs | 62 µs | 105 µs |
+| 256 ms | 88 µs | 148 µs | 195 µs | 331 µs |
+| 512 ms | 168 µs | 286 µs | 373 µs | 638 µs |
+| 1000 ms | 322 µs | 541 µs | 720 µs | 1.2 ms |
+
+The parted state costs about **1.7×** the single filter at every tail and rate, as the mean over a
+call with a caller one second in eight (a host-neutral ratio; the microseconds scale with the host).
+While both filters adapt, which is about four frames in five of that call, it is about **1.8×**: a
+1 s tail at 16 kHz sustains ~1.3 ms per frame, about 6.5 % of a core, and that is the figure to size by.
 
 So a 512 ms tail is about **6×** a `K = 4` filter and a 1 s one about **11.5×** (against the estimating build's `K = 5`, about 5× and 10×),
-with per-leg state going 238 KiB → 424 KiB over the same span. At the worst corner — the 1 s ceiling
-at 16 kHz — that is ~2.3 % of a core per call, so a hundred concurrent wideband long-tail legs is
-better than two cores of pure echo cancellation. Budget for it on the routes that need it rather than
+with per-leg state going 303 KiB → 552 KiB over the same span. At the worst corner — the 1 s ceiling
+at 16 kHz — that is ~1.2 ms per frame once the filters part, about 6 % of a core per call (3.6 % for
+one filter), so a hundred concurrent wideband long-tail legs is better than six cores of pure echo
+cancellation. Budget for it on the routes that need it rather than
 enabling it fleet-wide, and re-measure the box's concurrency ceiling if you raise an existing
 deployment's tail: the worst corner doubled when the ceiling moved from 512 ms to 1 s.
 

@@ -45,6 +45,57 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   much newer has arrived or the clock is that far past it, so a quiet call's last packets and a
   failing disk are still on disk or noticed within the window. A record later than the window is
   still written, next, and counted as `late` in the `pcap capture finalized` log line.
+- **The echo canceller locates the echo of speech and latches convergence on noisy lines.** The
+  delay estimator discarded a whole correlation block (about 25 frames, 4096 samples) whenever one
+  frame tripped the per-frame Geigel screen, and that trips whenever the echo of a loud syllable
+  lands on a quieter far frame, so with a speech-like far end it often never located anything and
+  the leg was passed through uncancelled. Every frame now feeds the correlation, the blocks are
+  Hann-tapered (without it two unrelated talkers read as an echo off the block edges), and the
+  first lock needs three consecutive confident peaks at one lag, so false locks on a line with a
+  talker and no echo fall below what they were, and an echo of speech now locks within three
+  seconds instead of late or never. The MDF two-path detector also latched on a single
+  block at about 7 dB of ERLE, and on a noisy line never latched at all (an echo less than about
+  10 dB over the noise never removes 10 dB), so the filter learned the caller. It now needs three
+  blocks that remove 10 dB, or, after about 3 s of far-end audio, one echo-only block.
+- **The two-path MDF echo canceller repairs a filter that learned the caller or lost the path.**
+  Locking early means the filter now bootstraps while a caller is still talking (hello over a
+  greeting), and a filter that had latched converged then stayed frozen at that poor state for the
+  rest of the call, as it also did after an in-place echo path change. The MDF now runs the usual
+  second filter (the foreground/background scheme of Valin, IEEE TASLP 2007): a background filter
+  that adapts on every far-end block whatever the double-talk detector says, copied over the
+  protected foreground once its smoothed residual is at most a quarter of the foreground's while it
+  reads as echo-only, over a run of 32 blocks (about half a second when every block qualifies; a
+  block that does not takes one off the run, so it completes after 62 blocks when three in four
+  qualify and never when only half do), reset to the foreground
+  when it diverges so a caller it learned does not linger, and restarted from zero when its
+  residual stays above the microphone for 32 consecutive far-end blocks (a caller over the start of
+  the call at a low echo gain blows both filters up, the foreground is held by its freeze, and the
+  background alone could only bleed the damage off over tens of seconds). The foreground still
+  produces the output and keeps its double-talk freeze, and nothing releases it. Limit: on a line
+  whose noise caps the cancellation under about 10 dB the background rarely reads as echo-only for
+  long enough, so a foreground wrecked there is repaired late and often only partly. Cost: one
+  more weight array per partition, so a wideband long-tail leg's state goes 238 KiB to 303 KiB at a
+  512 ms tail and 424 KiB to 552 KiB at 1 s (about 8.0 KiB per partition instead of 6.0). Until the
+  foreground first freezes, and again after each copy or reset, the background is the same filter
+  as the foreground and is not run, and that is the only state the existing white-noise cost points
+  time (`aec_long_tail`, one filter). On speech the foreground freezes within seconds of a caller
+  speaking over the far end and the two stay parted, each block then paying both filters: about
+  1.7x the single filter at every tail and rate, as the mean over a call with a caller one second in
+  eight, and about 1.8x while both filters adapt (`aec_parted_state`, speech-shaped far end, line
+  noise; on one pinned laptop core 47 and 105 µs per 20 ms frame at the 64 ms tail, 541 µs and 1.2 ms
+  at 1 s, 8 and 16 kHz, so a 1 s tail at 16 kHz is about 6% of a core per leg on average, not 3.6%,
+  and ~1.3 ms, ~6.5% of a core, sustained with both filters adapting: size by that ceiling). The
+  default estimating build (64 ms filter, 256 ms search) in the same state costs 61 and 137 µs per
+  frame at 8 and 16 kHz (`aec_parted_state` `production`), about 29% above the 64 ms long-tail row;
+  the 42 and 93 µs of `aec_double_talk` is its cheap frozen state. These AEC benches are
+  compile-checked in CI, not regression-gated. The
+  Geigel-gated MDF (`with_mdf` without `with_two_path_dtd`) has no background and is unchanged.
+- **Delay reports and metrics after the estimator change.** A leg whose peaks were confident but
+  never confirmed at one lag now reports `NoEchoFound` instead of never locked, so
+  `siphon_rtp_aec_delay_never_locked_total` falls and `siphon_rtp_aec_delay_weak_locks_total` rises
+  by the same legs at upgrade: `never_locked` now means no far-end block was ever correlated.
+  `siphon_rtp_aec_delay_rewidens_total` no longer counts moved paths alone: a few seconds of
+  talk-over flattens the surface and widens the scan too.
 - **Echo canceller now covers the part of the echo path that precedes its strongest tap.** The
   delay-estimating canceller aligned its first filter tap exactly on the located correlation peak, so
   any energy a path carries before that peak was never modelled and capped the echo return loss
@@ -59,11 +110,9 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   time-domain delay-estimating builds. A symmetric 4-tap path goes from 2.4 dB to 72 dB, an 8 kHz party on a 16 kHz wire from 9 dB to 27 dB. The reported delay
   (`estimated_bulk_delay`, `bulk_delay_samples`) is still the located one, and `tail_samples()` the
   configured one. Not fixed here: full-band noise through a 2:1 down/up resampler pair aliases near
-  the party Nyquist and tops out near 20 dB for any linear canceller; the NCC double-talk detector
-  can freeze adaptation on echo-only audio; and the delay estimator can starve, because one frame
-  whose peak is within about 6 dB of the far frame's peak trips the per-frame Geigel screen and
-  discards the whole correlation block. The starvation affects equal rates and modulated
-  (speech-like) far ends with a loud echo as much as converting rates.
+  the party Nyquist and tops out near 20 dB for any linear canceller. The NCC double-talk
+  detector freezing adaptation on echo-only audio and the delay estimator starvation that were also
+  listed here are fixed by the two entries above.
 
 ## [1.9.0] — 2026-12-19
 

@@ -259,6 +259,239 @@ fn bench_locked(bencher: &mut criterion::Bencher<'_>, locked: &mut LockedCancell
     });
 }
 
+/// Deterministic white noise frames (xorshift64), `frames` of `frame` samples, at `amplitude` of i16
+/// full scale.
+fn noise_frames(seed: u64, frames: usize, frame: usize, amplitude: f32) -> Vec<Vec<i16>> {
+    let mut state = seed | 1;
+    (0..frames)
+        .map(|_| {
+            (0..frame)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (((state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0)
+                        * amplitude
+                        * 32_767.0) as i16
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The production build at `rate`: 64 ms MDF tail, 256 ms search window, GCC-PHAT, two-path DTD.
+fn production_canceller(rate: u32) -> EchoCanceller {
+    EchoCanceller::with_mdf_delay_estimation(
+        rate,
+        (rate * 64 / 1000) as usize,
+        (rate * 256 / 1000) as usize,
+    )
+    .expect("build")
+    .with_two_path_dtd()
+}
+
+/// A leg that **never locks**: the far end and the microphone are independent loud noise, so the
+/// estimator has nothing to find and runs its whole correlation (taper, two forward FFTs, the
+/// phase-transformed cross-power, an inverse FFT, a full-surface peak scan) on every block for the
+/// life of the call. This is what every line with no echo pays, so it is the cost a fleet mostly
+/// carries, and it was unmeasured while the estimator only ever saw the frames the double-talk
+/// screens let through.
+fn bench_unlocked_leg(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("aec_never_locked");
+    for rate in [8_000u32, 16_000] {
+        let frame = (rate / 50) as usize;
+        let far = noise_frames(0x1111, 400, frame, 0.3);
+        let near = noise_frames(0x2222, 400, frame, 0.3);
+        let mut canceller = production_canceller(rate);
+        let mut mic = near[0].clone();
+        // Past the first whole blocks, so the estimator is in its steady cost.
+        for _ in 0..2 {
+            for (far_frame, near_frame) in far.iter().zip(&near) {
+                mic.copy_from_slice(near_frame);
+                canceller.cancel(&mut mic, far_frame);
+            }
+        }
+        assert!(
+            canceller.estimated_bulk_delay().is_none(),
+            "the bench fixture must stay unlocked"
+        );
+        let mut index = 0;
+        group.bench_function(format!("{}k_20ms", rate / 1000), |bencher| {
+            bencher.iter(|| {
+                mic.copy_from_slice(&near[index]);
+                canceller.cancel(black_box(&mut mic), black_box(&far[index]));
+                index = (index + 1) % far.len();
+                black_box(mic[0])
+            });
+        });
+    }
+    group.finish();
+}
+
+/// A **locked** leg with a caller talking over the echo all the time: the estimator keeps taking every
+/// block (its peak is flat, so it widens and scans the whole surface), the MDF holds its frozen
+/// double-talk state and still pays the filter, the NCC and the divergence test, and the near end is
+/// louder than the echo. The state a barge-in call lives in.
+fn bench_double_talk_leg(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("aec_double_talk");
+    for rate in [8_000u32, 16_000] {
+        let mut locked = locked_canceller(production_canceller(rate));
+        let frame = locked.canceller.frame_samples();
+        let talker = noise_frames(0x3333, locked.near.len(), frame, 0.4);
+        for (near_frame, talk) in locked.near.iter_mut().zip(&talker) {
+            for (sample, &extra) in near_frame.iter_mut().zip(talk) {
+                *sample = sample.saturating_add(extra);
+            }
+        }
+        // Let the verdict settle on the talker.
+        for _ in 0..3 {
+            for (far_frame, near_frame) in locked.far.iter().zip(&locked.near) {
+                let mut mic = near_frame.clone();
+                locked.canceller.cancel(&mut mic, far_frame);
+            }
+        }
+        assert!(
+            locked.canceller.double_talk_active(),
+            "the bench fixture must end in the double-talk state"
+        );
+        group.bench_function(format!("{}k_20ms", rate / 1000), |bencher| {
+            bench_locked(bencher, &mut locked);
+        });
+    }
+    group.finish();
+}
+
+/// Speech-shaped frames: coloured noise (one-pole low-pass) under a syllabic envelope (about 4 Hz,
+/// never closing, so every block of the far end stays excited), deterministic.
+fn syllable_frames(seed: u64, frames: usize, frame: usize, amplitude: f32) -> Vec<Vec<i16>> {
+    let mut state = seed | 1;
+    let mut low_passed = 0.0f32;
+    let mut sample_index = 0usize;
+    (0..frames)
+        .map(|_| {
+            (0..frame)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    let white = (state >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
+                    low_passed = 0.7 * low_passed + 0.3 * white;
+                    let phase = sample_index as f32 * 4.0 / frame as f32 / 50.0;
+                    sample_index += 1;
+                    let envelope = 0.55 + 0.45 * (2.0 * std::f32::consts::PI * phase).sin();
+                    (low_passed * envelope * amplitude * 32_767.0) as i16
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The **parted, both-filters-adapting** state of the two-path MDF at the engine's long-tail
+/// posture: the background runs as a filter of its own and adapts on every far-end-active block while
+/// the foreground adapts too, so each block pays two filters (two outputs, two error transforms, two
+/// sets of per-partition gradient constraints). `aec_long_tail` times the state before that (white
+/// noise far end, clean echo, the foreground adapting with a shadowing background, one filter's
+/// cost): the best case. (CI only compiles the criterion benches, `--no-run`; the 10% regression gate is
+/// the iai-callgrind set, so none of the AEC benches is gated.) On speech the foreground
+/// freezes within seconds of a caller speaking over the far end, the two part, and they stay parted
+/// until a copy or a reset joins them, which a line with a little noise on it rarely provokes, so
+/// this is the state a call spends most of its time in and the figure to size by.
+///
+/// The fixture is one 8 s pass of speech-shaped far end (coloured noise under a syllabic envelope),
+/// a 3 ms echo path at a quarter of its level, line noise at -54 dBFS peak, and a caller of the far
+/// end's level over one second of it (a hello over a greeting). It is cycled, so the number is the
+/// mean over the cycle: the second of caller (parted, foreground frozen, background adapting) and the
+/// seven after it (parted, both adapting). The setup asserts that the background runs and the
+/// foreground is not held for at least 70% of the frames.
+fn bench_parted_state(criterion: &mut Criterion) {
+    let mut group = criterion.benchmark_group("aec_parted_state");
+    // `millis == 0` is the production estimating build (64 ms filter, 256 ms search window), the
+    // others are the long-tail posture at that tail.
+    for &(rate, millis) in &[
+        (8_000u32, 64u32),
+        (8_000, 256),
+        (8_000, 512),
+        (8_000, 1_000),
+        (8_000, 0),
+        (16_000, 64),
+        (16_000, 256),
+        (16_000, 512),
+        (16_000, 1_000),
+        (16_000, 0),
+    ] {
+        let frame = (rate / 50) as usize;
+        let path = (rate * 3 / 1000) as usize;
+        let frames = 400;
+        let far = syllable_frames(0x5EED_0001, frames, frame, 0.3);
+        let far_stream: Vec<i16> = far.iter().flatten().copied().collect();
+        let echo_stream: Vec<i16> = (0..far_stream.len())
+            .map(|n| {
+                n.checked_sub(path)
+                    .map_or(0, |source| far_stream[source] / 4)
+            })
+            .collect();
+        let echo: Vec<Vec<i16>> = echo_stream.chunks(frame).map(<[i16]>::to_vec).collect();
+        let caller = syllable_frames(0x5EED_0002, frames, frame, 0.3);
+        let line_noise = noise_frames(0x5EED_0003, frames, frame, 0.002);
+        // The caller speaks over frames 20..70 (one second, a hello over a greeting) of each pass.
+        let talking: Vec<Vec<i16>> = (0..frames)
+            .map(|index| {
+                (0..frame)
+                    .map(|n| {
+                        let talk = if (20..70).contains(&index) {
+                            caller[index][n]
+                        } else {
+                            0
+                        };
+                        echo[index][n]
+                            .saturating_add(talk)
+                            .saturating_add(line_noise[index][n])
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut canceller = if millis == 0 {
+            production_canceller(rate)
+        } else {
+            EchoCanceller::with_mdf_long_tail(rate, (rate * millis / 1000) as usize)
+                .expect("build")
+                .with_two_path_dtd()
+        };
+        let mut mic = echo[0].clone();
+        let mut states = vec![(false, false); frames];
+        for pass in 0..12 {
+            for (index, (far_frame, talking_frame)) in far.iter().zip(&talking).enumerate() {
+                mic.copy_from_slice(talking_frame);
+                canceller.cancel(&mut mic, far_frame);
+                if pass == 11 {
+                    let parted = canceller.background_is_running();
+                    states[index] = (parted, canceller.double_talk_active());
+                }
+            }
+        }
+        let both = states.iter().filter(|state| state.0 && !state.1).count();
+        assert!(
+            both * 10 >= frames * 7,
+            "the bench fixture must spend its cycle with both filters adapting ({both} of {frames} frames)"
+        );
+        let mut index = 0;
+        let name = if millis == 0 {
+            format!("{}k_production", rate / 1000)
+        } else {
+            format!("{}k_{millis}ms", rate / 1000)
+        };
+        group.bench_function(name, |bencher| {
+            bencher.iter(|| {
+                mic.copy_from_slice(&talking[index]);
+                canceller.cancel(black_box(&mut mic), black_box(&far[index]));
+                index = (index + 1) % frames;
+                black_box(mic[0])
+            });
+        });
+    }
+    group.finish();
+}
+
 fn bench_aec(criterion: &mut Criterion) {
     const TAIL: usize = 256;
 
@@ -326,7 +559,7 @@ fn bench_aec(criterion: &mut Criterion) {
     // *rarer* (a block is `block_size` samples however long that is) — the two effects nearly cancel
     // in the amortized per-frame figure, which is exactly why the window's real prices are the two
     // this bench cannot show: the estimator's per-leg memory, and the audio needed before the first
-    // lock (`MIN_BLOCKS_BEFORE_LOCK` whole blocks). Both scale with the block, so a wider window is
+    // lock (`FIRST_LOCK_CONFIRMATIONS` whole blocks). Both scale with the block, so a wider window is
     // cheap per frame and expensive at call setup. Swept at both media rates because the underlying
     // cap is a sample count: the same milliseconds buy a different block at 8 and 16 kHz.
     //
@@ -407,7 +640,7 @@ fn bench_aec(criterion: &mut Criterion) {
     // multiply-accumulate one: `process_block` runs the gradient constraint's IFFT/FFT pair inside
     // the per-partition loop, so an adapting block is `2K + 3` transforms. The sweep starts at the
     // engine's own 64 ms residual tail (`K = 4`; the estimating build adds one partition for its
-    // pre-peak guard, `K = 5`, about +15%) so the ratio to a path-length tail is read straight off, at both
+    // pre-peak guard, `K = 5`, about +15% on the one-filter state, ~29% in the parted state) so the ratio to a path-length tail is read straight off, at both
     // media rates because the same milliseconds are twice the taps at 16 kHz. It ends at the 1 s
     // ceiling the engine accepts, which is the worst corner an operator sizing concurrency has to
     // budget for.
@@ -470,6 +703,9 @@ criterion_group!(
     bench_neural_vad,
     bench_noise_suppression,
     bench_record_tone_detection,
-    bench_aec
+    bench_aec,
+    bench_unlocked_leg,
+    bench_double_talk_leg,
+    bench_parted_state
 );
 criterion_main!(benches);
