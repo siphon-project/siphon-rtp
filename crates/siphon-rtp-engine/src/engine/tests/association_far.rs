@@ -51,7 +51,12 @@ impl Session {
         self.ring_with(call_id, desk_sdp, desk_profile_far()).await
     }
 
-    async fn ring_with(&self, call_id: &str, desk_sdp: String, profile: ProfileFlags) -> CmdResult {
+    pub(super) async fn ring_with(
+        &self,
+        call_id: &str,
+        desk_sdp: String,
+        profile: ProfileFlags,
+    ) -> CmdResult {
         self.engine
             .handle(
                 CLIENT,
@@ -170,7 +175,7 @@ fn origin_id(description: &str) -> String {
 }
 
 /// A desk offer: G.711 mu-law and a-law on a plain port, multiplexing RTCP.
-fn desk_offer(desk: SocketAddr) -> String {
+pub(super) fn desk_offer(desk: SocketAddr) -> String {
     sdp_for(desk, true)
 }
 

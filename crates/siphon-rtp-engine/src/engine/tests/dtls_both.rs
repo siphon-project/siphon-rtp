@@ -25,17 +25,17 @@ use std::net::Ipv6Addr;
 mod identity;
 mod nat;
 
-const OPUS: u8 = 111;
+pub(super) const OPUS: u8 = 111;
 const CALLER_SSRC: u32 = 0x0A0A_0A0A;
 const CALLEE_SSRC: u32 = 0x0B0B_0B0B;
 
-fn opus() -> CodecSpec {
+pub(super) fn opus() -> CodecSpec {
     CodecSpec::new(OPUS, "opus", 48_000, 2, 20)
 }
 
 /// A party's ICE credentials, when it runs ICE.
 #[derive(Clone, Copy)]
-struct Ice {
+pub(super) struct Ice {
     ufrag: &'static str,
     pwd: &'static str,
 }
@@ -52,7 +52,7 @@ const CALLEE_ICE: Ice = Ice {
 /// What a libwebrtc endpoint offers or answers for an audio-only call: one Opus m-line in a BUNDLE
 /// group, multiplexed RTCP, its own certificate fingerprint and `a=setup`, and its ICE credentials
 /// and host candidate when it runs ICE.
-fn webrtc_sdp(
+pub(super) fn webrtc_sdp(
     address: SocketAddr,
     certificate: &DtlsCertificate,
     setup: &str,
@@ -350,7 +350,7 @@ async fn receive_media(socket: &UdpSocket, wait: Duration) -> Option<Vec<u8>> {
 }
 
 /// An Opus RTP packet: one 20 ms frame of a 440 Hz tone, sequence `sequence`, sender `ssrc`.
-fn opus_packet(
+pub(super) fn opus_packet(
     encoder: &mut Box<dyn siphon_rtp_codec::Encoder>,
     sequence: u16,
     ssrc: u32,

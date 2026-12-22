@@ -52,6 +52,7 @@ mod answer_local_video;
 mod association;
 mod association_cdr;
 mod association_far;
+mod association_far_mux;
 mod association_liveness;
 mod asymmetric_latch;
 mod asymmetric_latch_gates;

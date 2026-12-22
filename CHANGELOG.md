@@ -7,6 +7,16 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Fixed
+
+- **An app's phone call refused a far party that needs `rtcp_mux`.** On `offer` with an
+  `association` of `side: near` the profile describes the far party, but an `rtcp-mux` directive was
+  refused as `association-profile`. Only `ws_uri` and `fax_passthrough` are refused now; the far half
+  honours `rtcp-mux`, SDES, plain RTP and codec flags like any call, and the app's half keeps the
+  association's multiplexed port whatever the directive says. A DTLS-SRTP far party on the borrowed
+  leg is still not supported and is refused as `secure-offerer-unsupported` with that reason. Side
+  `far` is unchanged.
+
 ## [1.10.0] — 2026-12-22
 
 ### Added
