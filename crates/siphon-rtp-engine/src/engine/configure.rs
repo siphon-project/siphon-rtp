@@ -149,6 +149,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             ice_relays: Arc::new(DashMap::new()),
             ws_tees: DashMap::new(),
             ws_splits: DashMap::new(),
+            ws_actor_takeovers: DashMap::new(),
             prompts: Arc::new(crate::prompt_cache::PromptCache::new(
                 DEFAULT_PROMPT_CACHE_BYTES,
             )),

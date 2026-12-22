@@ -75,7 +75,9 @@ use ingress_clock::IngressClock;
 pub use relay_tap::CarriedAttachments;
 use relay_tap::TapDecode;
 pub use secure_hold::{HeldBack, HeldEgress, HeldResume, HeldTaps};
-pub use split::{ConfirmError, DetachOutcome, SplitAttach, CONTROL_CONFIRM_TIMEOUT};
+pub use split::{
+    ConfirmError, DetachOutcome, IsolationTaps, PlayoutSource, SplitAttach, CONTROL_CONFIRM_TIMEOUT,
+};
 pub use surrender::{SecureLegs, SurrenderedCall};
 
 /// The playout-clock tick driving injected media (PlayMedia / PlayDtmf): one egress packet per
@@ -2519,6 +2521,12 @@ impl Direction {
         if Some(parsed.payload_type) == self.telephone_event_in {
             if let Ok(presses) = self.dtmf.on_packet(parsed.timestamp, parsed.payload) {
                 for event in presses {
+                    // The sinks on this stream that forward a press (the hosted WebSocket bridge of
+                    // a takeover) hear it too, in the event's own clock converted to milliseconds.
+                    let duration_ms = u32::from(event.duration) / 8;
+                    for sink in &mut self.forks {
+                        sink.on_dtmf(event.digit, duration_ms);
+                    }
                     events.push(Event::Dtmf {
                         call_id: leg_meta.call_id.to_string(),
                         from_tag: leg_meta.from_tag.to_string(),
@@ -2526,7 +2534,7 @@ impl Direction {
                         conference_id: None,
                         digit: event.digit.to_string(),
                         // RTP timestamp units are samples at the 8 kHz telephone-event clock (RFC 4733).
-                        duration_ms: u32::from(event.duration) / 8,
+                        duration_ms,
                         volume: -i32::from(event.volume),
                         source: None,
                     });
@@ -8974,6 +8982,40 @@ mod tests {
         let packet = RtpPacket::parse(&out[0].data).expect("parse");
         // A-law encoding of all-zero PCM is a constant byte; assert it is uniform (comfort silence).
         assert!(packet.payload.iter().all(|&byte| byte == packet.payload[0]));
+    }
+
+    /// A sink that records the presses the actor hands it, standing in for the hosted bridge.
+    struct PressLog(std::sync::Arc<std::sync::Mutex<Vec<(char, u32)>>>);
+
+    impl MediaSink for PressLog {
+        fn write_pcm(&mut self, _pcm: &[i16]) {}
+        fn on_dtmf(&mut self, digit: char, duration_ms: u32) {
+            if let Ok(mut presses) = self.0.lock() {
+                presses.push((digit, duration_ms));
+            }
+        }
+    }
+
+    #[test]
+    fn a_detected_dtmf_press_reaches_the_fork_sinks_of_that_stream_only() {
+        let mut call = ulaw_alaw_call();
+        let (from_a, from_b) = (Default::default(), Default::default());
+        call.add_fork(true, Box::new(PressLog(std::sync::Arc::clone(&from_a))));
+        call.add_fork(false, Box::new(PressLog(std::sync::Arc::clone(&from_b))));
+        let event_payload = [5u8, 0x80 | 10, 0x03, 0x20];
+        let header = RtpHeader {
+            marker: true,
+            payload_type: 101,
+            sequence: 1,
+            timestamp: 16000,
+            ssrc: 0x1111_2222,
+        };
+        let mut buffer = vec![0u8; 16];
+        let len = write_packet(&header, &event_payload, &mut buffer).expect("write");
+        buffer.truncate(len);
+        call.process(&rx(1, A_ADDR, buffer), &mut Vec::new(), &mut Vec::new());
+        assert_eq!(*from_a.lock().expect("log"), vec![('5', 100)]);
+        assert!(from_b.lock().expect("log").is_empty(), "B pressed nothing");
     }
 
     #[test]

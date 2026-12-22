@@ -43,12 +43,6 @@ use super::party_keying::PartyKeying;
 use super::secure_release::HeldCarry;
 use crate::engine::ClientId;
 
-/// The refusal token for a call whose leg is seated in a conference room.
-pub(in crate::engine) const SEATED: &str = "ws-split-seated";
-/// The refusal token for a call the engine answered itself (`answer_local`).
-pub(in crate::engine) const ANSWER_LOCAL: &str = "ws-split-answer-local";
-/// The refusal token for a call that already has a WebSocket takeover or a split on it.
-pub(in crate::engine) const ALREADY_BRIDGED: &str = "ws-split-already-bridged";
 /// The refusal token for a call with no far party answered yet.
 pub(in crate::engine) const NOT_ANSWERED: &str = "ws-split-not-answered";
 
@@ -144,28 +138,41 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// has one of the things a split would collide with. Each carries its token first so a controller
     /// can match on it.
     pub(in crate::engine) fn ws_split_refusal(&self, call_id: &str) -> Result<(), String> {
+        self.bridge_hold_refusal(call_id, "ws-split")
+    }
+
+    /// The same refusals for a takeover of one party from the media actor, under the takeover's own
+    /// tokens (`ws-takeover-seated`, `ws-takeover-already-bridged`, `ws-takeover-not-answered`).
+    pub(in crate::engine) fn ws_takeover_refusal(&self, call_id: &str) -> Result<(), String> {
+        self.bridge_hold_refusal(call_id, "ws-takeover")
+    }
+
+    fn bridge_hold_refusal(&self, call_id: &str, family: &str) -> Result<(), String> {
         let refused = self
             .owned_call_internal(call_id, |call| {
                 if call.pipeline == PipelineKind::Seated || call.seat.is_some() || call.seating {
-                    Some((SEATED, "the call's leg is seated in a conference room"))
+                    Some(("seated", "the call's leg is seated in a conference room"))
                 } else if call.local_answer.is_some() {
-                    Some((ANSWER_LOCAL, "the engine answered this call itself"))
+                    Some(("answer-local", "the engine answered this call itself"))
                 } else if call.pipeline == PipelineKind::Ws
                     || call.promotion_reasons.contains(&PromotionReason::WsSplit)
+                    || call
+                        .promotion_reasons
+                        .contains(&PromotionReason::WsTakeover)
                 {
                     Some((
-                        ALREADY_BRIDGED,
+                        "already-bridged",
                         "the call already has a WebSocket takeover or a split",
                     ))
                 } else if call.is_single_leg() || call.far_codec.is_none() {
-                    Some((NOT_ANSWERED, "the call has no answered far party"))
+                    Some(("not-answered", "the call has no answered far party"))
                 } else {
                     None
                 }
             })
             .ok_or_else(|| "call no longer exists".to_string())?;
         match refused {
-            Some((token, reason)) => Err(format!("{token}: {reason}")),
+            Some((token, reason)) => Err(format!("{family}-{token}: {reason}")),
             None => Ok(()),
         }
     }

@@ -113,13 +113,12 @@ mod tests {
 
     fn split(call: &mut MediaCall) -> siphon_rtp_media::bridge::PlayoutWriter {
         let (writer, [first, second]) = playout(8_000);
-        call.attach_split(SplitAttach {
-            toward_a: first,
-            toward_b: second,
-            wire_rate_hz: 8_000,
-            noise_suppression: [false, false],
-            epoch: epoch(),
-        });
+        call.attach_split(SplitAttach::stereo(
+            (first, second),
+            8_000,
+            [false, false],
+            epoch(),
+        ));
         writer
     }
 

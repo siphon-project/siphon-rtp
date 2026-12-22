@@ -56,6 +56,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // …and a split bridge's transport and registry entry, leaving the isolation where it is:
             // the actor keeps its parties apart until it stops, however long the rest takes.
             self.drop_ws_split_for_delete(call_id).await;
+            self.drop_actor_takeover_for_delete(call_id).await;
             // …and any decoded recording on it, **before** the media actor is deregistered. This is
             // what turns a hangup into a finished, playable file rather than a valid WAV declaring
             // zero samples: it detaches the sinks, waits for the writer to finalize the header, and
@@ -393,6 +394,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // …and a split bridge's transport and entry, never its isolation: nothing is lifted on a
         // call that is going away, so no audio crosses while recordings and interception finish.
         self.drop_ws_split_for_delete(call_id).await;
+        self.drop_actor_takeover_for_delete(call_id).await;
         // …and any decoded recording, while the media actor still holds its sinks. Detaching them is
         // what makes the writer finalize the header and emit `recording_finished` naming `call_ended`,
         // and awaiting it is what keeps the call from being reported gone while its file is still

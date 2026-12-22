@@ -361,6 +361,7 @@ is unkeyed, awaiting ICE or not receiving.
 | WebSocket takeover (`ws_uri`, `attach_ws_bridge`) | Delivered (ingress in the bridge's dispatch, egress in its drain), see [WebSocket takeover calls](#websocket-takeover-calls) |
 | Echo test | **Refused** — no second party, and the echo path bypasses the tap |
 | Conference seat (`conference_seat`, or joined with `conference_join`) | Delivered (room tap), see [Conference rooms](#conference-rooms) |
+| Actor takeover (`attach_ws_bridge` on an SDES, DTLS, ICE or transcoding call) | Delivered: the interception follows the taken leg onto the bridge, see [WebSocket takeover calls](#websocket-takeover-calls) |
 | Split call (`attach_ws_split`) | Delivered: `to_target` is what the target's leg is sent while split, see [Split calls](#split-calls) |
 | Engine-answered call (`answer_local`), also while `offer_far` grows it | Delivered (ingress and egress taps, the caller is the target), see [Engine-answered calls](#engine-answered-calls) |
 

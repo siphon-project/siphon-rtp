@@ -149,6 +149,8 @@ mod webrtc_floor_dcsa;
 mod ws_sdes_rekey;
 mod ws_split;
 mod ws_start_metadata;
+mod ws_takeover_actor;
+mod ws_takeover_edges;
 mod ws_takeover_order;
 mod ws_tee_streams;
 mod x3_hand_over;
@@ -26772,13 +26774,12 @@ async fn detaching_a_call_with_no_ws_bridge_is_a_no_op() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn attaching_a_ws_bridge_is_refused_where_the_media_path_could_not_be_given_back() {
+async fn attaching_a_ws_bridge_is_refused_where_there_is_no_answered_call_to_take_over() {
     // Every refusal names its own token, because each is a different thing for a controller to
-    // do about it. The common thread: a takeover is only offered where a detach can restore
-    // exactly what it displaced.
+    // do about it. A transcoding call is no longer one of them: its actor takes the party over.
     use crate::srtp_bridge::run_redirect_dispatcher;
 
-    // 1. A transcoding call — its actor is built from the negotiation, not reconstructible here.
+    // 1. A transcoding call — its own actor hosts the takeover, so the attach is accepted.
     let engine = Engine::new(UdpLoopbackDatapath::new());
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
@@ -26829,13 +26830,25 @@ async fn attaching_a_ws_bridge_is_refused_where_the_media_path_could_not_be_give
         )
         .await
     {
-        CmdResult::Error { reason } => assert!(
-            reason.contains("ws-takeover-not-a-plain-relay"),
-            "got: {reason}"
-        ),
-        other => panic!("a transcoding call must be refused, got {other:?}"),
+        CmdResult::Ok { .. } => {}
+        other => panic!("a transcoding call is taken over by its actor, got {other:?}"),
     }
-    assert!(!engine.ws().is_ws_call("ws-transcode"), "nothing attached");
+    assert_eq!(
+        engine.ws_actor_takeover_count(),
+        1,
+        "taken over in the actor"
+    );
+    let detached = engine
+        .handle(
+            CLIENT,
+            Command::DetachWsBridge {
+                call_id: "ws-transcode".into(),
+                from_tag: "tag-a".into(),
+            },
+        )
+        .await;
+    assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
+    assert_eq!(engine.ws_actor_takeover_count(), 0);
 
     // 2. An unanswered offer — there is no second party a detach could hand it back to.
     engine
@@ -26869,9 +26882,8 @@ async fn attaching_a_ws_bridge_is_refused_where_the_media_path_could_not_be_give
         other => panic!("an unanswered call must be refused, got {other:?}"),
     }
 
-    // 3. A secure offerer — the engine is not that leg's cryptographic far side on a two-leg
-    //    call, so the bridge would be handed ciphertext and would answer in the clear. Same
-    //    reason token `offer` and `answer` already use.
+    // 3. A secure offerer that was never answered has no far party: not-answered, as for a plain
+    //    one. (An answered secure call is taken over in the actor.)
     let peer_key =
         CryptoAttribute::generate(1, CryptoSuite::AesCm128HmacSha1_80).expect("peer key");
     engine
@@ -26899,12 +26911,10 @@ async fn attaching_a_ws_bridge_is_refused_where_the_media_path_could_not_be_give
         )
         .await
     {
-        CmdResult::Error { reason } => assert!(
-            reason.contains("ws-takeover-secure-offerer"),
-            "the runtime attach must make the same refusal the negotiation path does, got: \
-                 {reason}"
-        ),
-        other => panic!("a secure offerer must be refused, got {other:?}"),
+        CmdResult::Error { reason } => {
+            assert!(reason.contains("ws-takeover-not-answered"), "got: {reason}")
+        }
+        other => panic!("an unanswered secure offerer must be refused, got {other:?}"),
     }
     assert!(!engine.ws().is_ws_call("ws-secure"));
 }

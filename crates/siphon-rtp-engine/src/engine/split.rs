@@ -173,6 +173,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     .abandon_attach(
                         call_id,
                         &tap_tag,
+                        PromotionReason::WsSplit,
                         format!("the call could not be isolated: {error}"),
                     )
                     .await);
@@ -182,7 +183,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .hold_in_userspace(call_id, PromotionReason::WsSplit, PromoteMode::Processing)
             .await
         {
-            return Err(self.abandon_attach(call_id, &tap_tag, reason).await);
+            return Err(self
+                .abandon_attach(call_id, &tap_tag, PromotionReason::WsSplit, reason)
+                .await);
         }
         if let Err(reason) = self
             .attach_split_media(
@@ -194,7 +197,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             )
             .await
         {
-            if let Err(undo) = self.undo_split(call_id, &tap_tag).await {
+            if let Err(undo) = self
+                .undo_split(call_id, &tap_tag, PromotionReason::WsSplit)
+                .await
+            {
                 // The actor did not confirm the undo, so the call is left as it is: isolated and
                 // silent, which is the safe side. A detach finishes the job.
                 return Err(format!(
@@ -337,13 +343,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             });
         }
         let [toward_a, toward_b] = readers.clone();
-        controls.push(MediaControl::SplitAttach(Box::new(SplitAttach {
-            toward_a,
-            toward_b,
-            wire_rate_hz: wire_rate,
+        controls.push(MediaControl::SplitAttach(Box::new(SplitAttach::stereo(
+            (toward_a, toward_b),
+            wire_rate,
             noise_suppression,
             epoch,
-        })));
+        ))));
         self.media
             .control_confirmed(call_id, controls)
             .await
@@ -358,7 +363,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// The generation moves on before this returns, so a control the actor still has queued cannot
     /// take effect after the caller has been told it failed. The state is then reconciled by asking
     /// again, not assumed: the actor answers [`DetachOutcome::AlreadyOpen`] if it did apply the first.
-    async fn remove_split_from_actor(&self, call_id: &str, tap_tag: &str) -> Result<(), String> {
+    pub(super) async fn remove_split_from_actor(
+        &self,
+        call_id: &str,
+        tap_tag: &str,
+    ) -> Result<(), String> {
         match self.media.split_detach(call_id, tap_tag).await {
             Ok(DetachOutcome::Lifted | DetachOutcome::AlreadyOpen) => Ok(()),
             Ok(DetachOutcome::Stale) => {
@@ -376,15 +385,26 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// already had. If the actor does not confirm that, the call is left marked and held for the
     /// split with no registry entry, isolated and silent, which a `detach_ws_split` cleans up (it
     /// finds the hold and removes by the stream's own label). Returns the error text for the caller.
-    async fn abandon_attach(&self, call_id: &str, tap_tag: &str, reason: String) -> String {
+    pub(super) async fn abandon_attach(
+        &self,
+        call_id: &str,
+        tap_tag: &str,
+        hold: PromotionReason,
+        reason: String,
+    ) -> String {
         if self.media.is_media_call(call_id) {
             if let Err(error) = self.remove_split_from_actor(call_id, tap_tag).await {
                 if let Some(mut call) = self.calls.get_mut(call_id) {
-                    call.promotion_reasons.insert(PromotionReason::WsSplit);
+                    call.promotion_reasons.insert(hold);
                 }
+                let verb = if hold == PromotionReason::WsTakeover {
+                    "detach_ws_bridge"
+                } else {
+                    "detach_ws_split"
+                };
                 return format!(
                     "{reason}; the actor did not confirm the undo ({error}), the call is left \
-                     isolated and silent: send detach_ws_split"
+                     isolated and silent: send {verb}"
                 );
             }
         }
@@ -394,13 +414,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// Take a split that did not get as far as being registered off the call again. `Err` means the
     /// actor did not confirm, and nothing was released: the call is as isolated as it was.
-    async fn undo_split(&self, call_id: &str, tap_tag: &str) -> Result<(), String> {
+    pub(super) async fn undo_split(
+        &self,
+        call_id: &str,
+        tap_tag: &str,
+        hold: PromotionReason,
+    ) -> Result<(), String> {
         if self.media.is_media_call(call_id) {
             self.remove_split_from_actor(call_id, tap_tag).await?;
         }
         self.media.unmark_split(call_id);
-        self.release_userspace_hold(call_id, PromotionReason::WsSplit)
-            .await;
+        self.release_userspace_hold(call_id, hold).await;
         Ok(())
     }
 

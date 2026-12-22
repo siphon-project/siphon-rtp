@@ -1055,13 +1055,17 @@ pub enum Command {
     ///   connection is closed and a new one is dialled to `ws_uri`, keeping the leg's negotiated
     ///   codec, wire rate, source gate, SRTP keying and ICE-selected egress. This is how a live
     ///   call's audio is moved to a different consumer without a re-INVITE.
-    /// * On a call that has **no** bridge this is a **takeover of a live relay**: the A-to-B relay is
-    ///   unwired and A's media is redirected into the bridge. Only a plain two-party relay can be
-    ///   taken over, and only one with nothing else attached — a secure or ICE leg is refused with
-    ///   the same `ws-takeover-*` reasons `offer`/`answer` use, because the engine is not that leg's
-    ///   cryptographic far side and has no agent to follow its selected pair. **Leg B hears nothing
-    ///   for as long as the takeover lasts**; that is what a takeover *is*, and
-    ///   [`Command::DetachWsBridge`] puts the relay back.
+    /// * On a call that has **no** bridge this is a **takeover** of the offerer of an answered
+    ///   two-party call. On a plain relay the A-to-B relay is unwired and A's media is redirected
+    ///   into the bridge. On a call whose media runs in the engine's decoding actor (SDES or DTLS
+    ///   crypto bridge, ICE, transcoding) the legs never move: the actor feeds the bot what the
+    ///   offerer says, plays the offerer what the bot says, and **parks** the other party, which
+    ///   hears digital silence on its own stream (keys and latch untouched) for as long as the
+    ///   takeover lasts. A call something else holds (recording, SIPREC, WS tee, DTMF block) is
+    ///   refused `ws-takeover-call-is-held`; so are seated, already-bridged, unanswered,
+    ///   video, text, fax and DTLS-pending calls, each with its own token. **The other party hears
+    ///   nothing real for as long as the takeover lasts**; that is what a takeover *is*, and
+    ///   [`Command::DetachWsBridge`] puts the call back.
     ///
     /// The bridge's uplink processing and wire rate come from `profile`, read exactly as
     /// `answer_local` / `answer` read the profile that carried `ws_uri`: `ws_sample_rate`,

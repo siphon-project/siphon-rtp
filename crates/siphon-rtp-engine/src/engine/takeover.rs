@@ -17,6 +17,7 @@ use crate::sdp;
 use super::negotiate::{apply_received_from, bridge_source_filter, random_ssrc};
 use super::{error_result, ok_empty, unknown_call, ClientId, Engine, Leg, PipelineKind};
 
+pub(super) mod actor;
 mod anchor;
 mod x3;
 
@@ -130,7 +131,7 @@ fn resolve_attach_profile(profile: &ProfileFlags) -> Result<WsBridgeProcessing, 
     let processing = WsBridgeProcessing::from_profile(profile);
     if let Some(rate) = processing.wire_sample_rate {
         siphon_rtp_media::bridge::wire_rate::validate_wire_sample_rate(rate)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("ws-takeover-sample-rate: {error}"))?;
     }
     Ok(processing)
 }
@@ -847,17 +848,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// be able to give that path back verbatim on detach. Everything else is refused rather than
     /// half-served:
     ///
-    /// * A **secure offerer** (SDES-SRTP RFC 4568 / DTLS-SRTP RFC 5764) and an **ICE** leg get the
-    ///   same `ws-takeover-secure-offerer` / `ws-takeover-ice-offerer` refusals `offer` and `answer`
-    ///   already make, for the same reasons: on a two-leg call the engine is not A's cryptographic
-    ///   far side, so the bridge would receive ciphertext and answer in the clear; and no agent is
-    ///   armed to re-point a takeover leg's egress at the selected pair. Those guards previously ran
-    ///   only on the negotiation path — a runtime attach reaches the identical code, so it makes the
-    ///   identical checks.
-    /// * A **transcoding, secure-bridge or promoted** call, and one held in userspace by a
-    ///   recording, a SIPREC subscription, a WS tee or an X3 interception. Each of those owns per-
-    ///   packet state built on the media path the takeover would remove; silently stopping an
-    ///   interception or a recording is worse than refusing to start.
+    /// * A **secure, ICE or transcoding** call (or one already in the decoding actor) is not refused:
+    ///   it is taken over inside the actor ([`Self::attach_actor_takeover`]), the legs never move and
+    ///   the other party is parked on silence. Only a plain unheld relay takes the path below.
+    /// * A call held in userspace by a recording, a SIPREC subscription, a WS tee or a DTMF block.
+    ///   Each of those owns per-packet state built on the media path the takeover would change;
+    ///   silently stopping an interception or a recording is worse than refusing to start. (An X3
+    ///   interception follows the wires and is carried onto the bridge.)
     /// * A **single-leg** call that is not on the engine's own pipeline (an offer nobody answered
     ///   and nothing promoted). There is no relay to displace and no anchor to return to.
     ///
@@ -973,6 +970,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .await;
         }
 
+        // --- takeover from inside the media actor ----------------------------------------------
+        // A call the registry path could not hand back verbatim: secure, behind ICE, transcoding, on
+        // a crypto bridge. Its legs stay where they are (see `actor`); only the offerer is taken.
+        if self.takes_actor_path(call_id) {
+            return self
+                .attach_actor_takeover(call_id, ws_uri, requested, metadata)
+                .await;
+        }
+
         // --- takeover of a live relay ----------------------------------------------------------
         let Some((pipeline, near, near_codec, relay_flows, near_secure, has_ice, received_from)) =
             self.owned_call_internal(call_id, |call| {
@@ -990,50 +996,34 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return Err("call no longer exists".to_string());
         };
 
-        // The same two refusals `offer` and `answer` make for `ws_uri`, checked first because they
-        // are about the leg itself rather than about what is attached to it.
-        if near_secure {
-            return Err(
-                "ws-takeover-secure-offerer: a WebSocket takeover on a secure (SRTP) offerer is not \
-                 supported on a two-leg call — the engine is not that leg's cryptographic far side, \
-                 so the bridge would receive ciphertext and answer in the clear; negotiate the \
-                 takeover with answer_local instead"
-                    .to_string(),
-            );
-        }
-        if has_ice {
-            return Err(
-                "ws-takeover-ice-offerer: a WebSocket takeover on an ICE leg is not supported here — \
-                 no ICE agent is armed for a takeover leg on a two-leg call, so its downlink would \
-                 never follow the selected pair; negotiate the takeover with answer_local, or name \
-                 ws_uri on the offer together with ICE=remove to drop ICE"
-                    .to_string(),
-            );
-        }
         // Checked before the pipeline kind, because each of these *promotes* a plain relay into the
         // media pipeline: reporting the promotion ("this call is Media") would name the symptom,
-        // where naming the feature tells the controller what to stop.
+        // where naming the feature tells the controller what to stop. The order and the reasons are
+        // the actor path's (`actor::plan_actor_takeover`), so a warrant never changes which refusal a
+        // controller gets.
         // A lawful interception is no reason to refuse: a refusal the target could notice, and the
         // interception is carried onto the bridge instead.
-        if self.held_beyond_x3(call_id) {
-            return Err(
-                "ws-takeover-call-is-held: a recording, SIPREC subscription, WebSocket tee or DTMF \
-                 block is attached to this call and taps the media path a takeover removes; stop it \
-                 first"
-                    .to_string(),
-            );
+        if self.is_secondary_tee_source(call_id) {
+            return Err(actor::SECONDARY_SOURCE_REASON.to_string());
         }
-        // A relay that only the interception moved into the userspace pipeline is still a plain relay
-        // underneath, and is what a detach gives back.
+        if self.held_beyond_x3(call_id) {
+            return Err(actor::CALL_IS_HELD_REASON.to_string());
+        }
+        // Only a plain relay reaches here: `takes_actor_path` sent every secure, ICE, transcoding and
+        // promoted call to the actor, so a secure offerer, an ICE leg and a non-plain pipeline cannot
+        // occur (the old `ws-takeover-secure-offerer`, `-ice-offerer` and `-not-a-plain-relay` runtime
+        // refusals went with the cases they covered; `offer` and `answer` still make the first two for
+        // `ws_uri`). The call is read again here, though, and another thread may have promoted it
+        // since: it is then taken over from the actor like any other.
         let relay_held_for_x3 = self.is_relay_held_for_x3(call_id);
-        if !relay_held_for_x3
-            && (pipeline != PipelineKind::Passthrough || self.media.is_media_call(call_id))
+        if near_secure
+            || has_ice
+            || (!relay_held_for_x3
+                && (pipeline != PipelineKind::Passthrough || self.media.is_media_call(call_id)))
         {
-            return Err(format!(
-                "ws-takeover-not-a-plain-relay: only a plain two-party relay can be taken over at \
-                 runtime, and this call is {pipeline:?} — a transcoding, secure-bridge or promoted \
-                 call's media path cannot be handed back verbatim on detach"
-            ));
+            return self
+                .attach_actor_takeover(call_id, ws_uri, requested, metadata)
+                .await;
         }
         if relay_flows.is_empty() {
             return Err(
@@ -1104,7 +1094,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 a_rtp,
                 codec: Some(&codec),
                 accepted_source,
-                // Refused above for both shapes that would need them.
+                // A plain relay has neither: a secure or ICE leg took the actor path above.
                 ice_pending: false,
                 secure: None,
                 // The attach's own profile, or — without one — the leg's own rate with every uplink
@@ -1163,6 +1153,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     pub(super) async fn detach_ws_bridge(&self, client: ClientId, call_id: &str) -> CmdResult {
         if self.owned_call(client, call_id, |_| ()).is_none() {
             return unknown_call(call_id);
+        }
+        // A takeover from inside the media actor has no bridge record: its own detach.
+        if self.has_actor_takeover(call_id) {
+            return self.detach_actor_takeover(call_id).await;
         }
         let Some(takeover) = self
             .ws_bridges
@@ -1569,7 +1563,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         a_rtp,
                         codec: near_codec,
                         accepted_source: bridge_source_filter(profile, a_rtp, near_latch_off),
-                        // Refused above for both shapes that would need them.
+                        // A plain relay has neither: a secure or ICE leg took the actor path above.
                         ice_pending: false,
                         secure: None,
                         processing: WsBridgeProcessing::from_profile(profile),

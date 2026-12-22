@@ -576,18 +576,33 @@ connection is closed and *awaited* before the new one is registered, so the two 
 leg. You get one `ws_bridge_ended` (`reason: "detached"`) and one `ws_bridge_started` for the new
 URI, both carrying the call's `stream_id`.
 
-**Taking over a live relay** points leg A at the WS server and unwires A↔B — so **leg B hears
-nothing** until you detach. That is what a takeover is; put B on hold at the SIP layer if it should
-not simply hear silence. Only a plain, answered, two-party relay with nothing else attached can be
-taken over, and every refusal carries its own token:
+**Taking over a live call** points the offerer at the WS server and **parks** the other party: on the
+actor path it hears digital silence on its own stream until you detach (a plain-RTP ICE relay is
+promoted into the actor first, so its parties get the engine's own stream, with a new SSRC); on a plain
+relay it is sent nothing. That is what a takeover is; put the other
+party on hold at the SIP layer if it should not simply hear silence. A plain relay is taken over by
+unwiring A↔B. A secure (SDES or DTLS), ICE or transcoding call is taken over inside the media
+actor: no re-INVITE, no new handshake, the keys and the selected pair stay. Only an answered
+two-party call with nothing else attached can be taken over, and every refusal carries its own token:
 
 | Shape | Reason token |
 |---|---|
-| Secure (SDES / DTLS) offerer | `ws-takeover-secure-offerer` |
-| ICE leg | `ws-takeover-ice-offerer` |
 | Recording, SIPREC subscription, WS tee or DTMF block attached (an X3 interception is carried onto the bridge) | `ws-takeover-call-is-held` |
-| Transcoding, secure-bridge or already-promoted call | `ws-takeover-not-a-plain-relay` |
+| Seated in a conference room | `ws-takeover-seated` |
+| Answered by the engine itself (`answer_local`) and since given a far party | `ws-takeover-answer-local` |
+| Already bridged or split (a re-point of an actor takeover too: detach, then attach) | `ws-takeover-already-bridged` |
+| DTLS handshake not complete within five seconds | `ws-takeover-dtls-pending` |
+| Bundled or separate video | `ws-takeover-bundled-video` |
+| RFC 4103 text stream | `ws-takeover-text` |
+| T.38 fax stream, or a `fax_passthrough` call | `ws-takeover-fax-passthrough` |
+| Source of a multi-source tee (an X3 interception does not change this) | `ws-takeover-secondary-source` |
+| Codec the bridge cannot decode | `ws-takeover-undecodable` |
+| `ws_sample_rate` the bridge cannot serve | `ws-takeover-sample-rate` |
+| DTLS re-handshake while taken over | `ws-takeover-renegotiation` |
 | Unanswered offer | `ws-takeover-not-answered` |
+
+An engine takes a secure, ICE or transcoding call over only if `node_info` `features` lists
+`ws_takeover_actor`; one without it refuses such a call.
 
 **Joining a call the engine answered.** A call answered with `answer_local` (and no `ws_uri`) runs
 on the engine's own pipeline, and `attach_ws_bridge` hands that leg to the bot: the pipeline is

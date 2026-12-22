@@ -192,13 +192,12 @@ fn split_ticks(deliveries: usize) -> (usize, usize, usize) {
     );
     // Downlink: the bot's 16 kHz stereo into two playout queues, played at the legs' 8 kHz.
     let (mut downlink, [toward_a, toward_b]) = playout(16_000);
-    call.attach_split(SplitAttach {
-        toward_a,
-        toward_b,
-        wire_rate_hz: 16_000,
-        noise_suppression: [false, false],
-        epoch: Default::default(),
-    });
+    call.attach_split(SplitAttach::stereo(
+        (toward_a, toward_b),
+        16_000,
+        [false, false],
+        Default::default(),
+    ));
 
     let frame = stereo_frame(320);
     let packets: Vec<(RxPacket, RxPacket)> = (0..600u16)

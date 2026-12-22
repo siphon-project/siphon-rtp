@@ -398,5 +398,10 @@ fn build_features() -> Vec<String> {
         // frame. A controller gates sending the field on this entry; an older engine would ignore it,
         // answer ok and send a `start` frame without it.
         "ws_bridge_metadata".to_string(),
+        // `attach_ws_bridge` takes over the offerer of a secure (SDES, DTLS), ICE or transcoding call
+        // from inside the media actor, instead of refusing it (`ws-takeover-secure-offerer`,
+        // `-ice-offerer`, `-not-a-plain-relay`), and parks the other party. A controller gates
+        // sending the verb for such a call on this entry; an older engine refuses it.
+        "ws_takeover_actor".to_string(),
     ]
 }

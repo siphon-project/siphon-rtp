@@ -129,13 +129,12 @@ fn split_call() -> (MediaCall, WsTeePlan, PlayoutWriter) {
         )),
     );
     let (downlink, [toward_a, toward_b]) = playout(16_000);
-    call.attach_split(SplitAttach {
-        toward_a,
-        toward_b,
-        wire_rate_hz: 16_000,
-        noise_suppression: [false, false],
-        epoch: Default::default(),
-    });
+    call.attach_split(SplitAttach::stereo(
+        (toward_a, toward_b),
+        16_000,
+        [false, false],
+        Default::default(),
+    ));
     (call, uplink, downlink)
 }
 

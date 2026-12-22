@@ -17,33 +17,119 @@
 
 use siphon_rtp_dsp::resample::Resampler;
 use siphon_rtp_dsp::NoiseSuppressor;
-use siphon_rtp_media::bridge::split::PlayoutReader;
+use siphon_rtp_media::bridge::split::{MonoPlayoutReader, PlayoutReader};
 use siphon_rtp_media::bridge::wire_resampler;
 
 use super::{
     Direction, MediaCall, MediaControl, MediaInput, MediaRegistry, Outbound, MAX_FRAME_SAMPLES,
 };
 
-/// What a [`MediaControl::SplitAttach`](super::MediaControl::SplitAttach) hands the actor: the playout
-/// queue of each party and the wire rate their chunks are at.
+/// What plays to one party while the call is isolated.
+pub enum PlayoutSource {
+    /// A split's stereo queue: chunks at the wire rate, converted to the party's rate by the actor.
+    Wire(PlayoutReader),
+    /// A takeover's mono queue, already at the party's own rate (the bridge shell converted it), so
+    /// the actor resamples nothing. `rate_hz` is the rate the shell built it for, checked against the
+    /// rate the direction encodes at.
+    Party {
+        /// The bot's audio for this party, one chunk per tick.
+        reader: MonoPlayoutReader,
+        /// The party rate the queue was built at.
+        rate_hz: u32,
+    },
+}
+
+/// What the egress taps of an isolated direction are fed (see `Direction::feed_split_taps`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IsolationTaps {
+    /// What the other party said, converted as the direct path would have: the recording of a split
+    /// keeps the parties' own voices and never the bot's.
+    #[default]
+    OtherPartyVoice,
+    /// What is played to the party, the bot's audio or the silence of a parked party: a takeover has
+    /// no other party's voice for the party to have heard, so an egress tap means what the wire carries.
+    WhatIsPlayed,
+}
+
+/// What a [`MediaControl::SplitAttach`](super::MediaControl::SplitAttach) hands the actor: what plays
+/// to each party and how the isolation treats the egress taps. A split plays both parties; a takeover
+/// plays the taken party only, and the other one is parked (digital silence on its own stream).
 pub struct SplitAttach {
-    /// The queue played to the offerer (leg A): what the bot sends on channel 0.
-    pub toward_a: PlayoutReader,
-    /// The queue played to the answerer (leg B): what the bot sends on channel 1.
-    pub toward_b: PlayoutReader,
-    /// The L16 rate of the queued chunks, in Hz.
+    /// What is played to the offerer (leg A).
+    pub toward_a: Option<PlayoutSource>,
+    /// What is played to the answerer (leg B).
+    pub toward_b: Option<PlayoutSource>,
+    /// The L16 rate of the queued chunks of a [`PlayoutSource::Wire`], in Hz.
     pub wire_rate_hz: u32,
     /// Whether to suppress noise on the offerer's uplink, and on the answerer's.
     pub noise_suppression: [bool; 2],
     /// The split's generation: shared with the engine, read before any control lifts the isolation.
     pub epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// What the egress taps of both directions are fed.
+    pub taps: IsolationTaps,
+    /// Set by the actor when it could not play a source (the queue's rate is not the rate the leg
+    /// encodes, or no conversion to it exists): the party then hears silence, and whoever attached
+    /// reads this once the attach is confirmed, to refuse instead of reporting a bridge that plays
+    /// nothing.
+    pub rejected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SplitAttach {
+    /// A split: each party plays its own channel of the bot's stereo stream.
+    #[must_use]
+    pub fn stereo(
+        (toward_a, toward_b): (PlayoutReader, PlayoutReader),
+        wire_rate_hz: u32,
+        noise_suppression: [bool; 2],
+        epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        Self {
+            toward_a: Some(PlayoutSource::Wire(toward_a)),
+            toward_b: Some(PlayoutSource::Wire(toward_b)),
+            wire_rate_hz,
+            noise_suppression,
+            epoch,
+            taps: IsolationTaps::OtherPartyVoice,
+            rejected: Default::default(),
+        }
+    }
+
+    /// A takeover of one party: `toward_taken` (at `party_rate_hz`) plays to the party the bot took,
+    /// and the other party is isolated and played digital silence.
+    #[must_use]
+    pub fn takeover(
+        taken_is_offerer: bool,
+        toward_taken: MonoPlayoutReader,
+        party_rate_hz: u32,
+        epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        let taken = Some(PlayoutSource::Party {
+            reader: toward_taken,
+            rate_hz: party_rate_hz,
+        });
+        let (toward_a, toward_b) = if taken_is_offerer {
+            (taken, None)
+        } else {
+            (None, taken)
+        };
+        Self {
+            toward_a,
+            toward_b,
+            wire_rate_hz: party_rate_hz,
+            noise_suppression: [false, false],
+            epoch,
+            taps: IsolationTaps::WhatIsPlayed,
+            rejected: Default::default(),
+        }
+    }
 }
 
 /// One direction's split state. Present means the direction is isolated.
 pub(super) struct SplitEgress {
-    /// The party's playout queue; `None` until [`SplitAttach`] arrives, when it plays silence.
-    reader: Option<PlayoutReader>,
-    /// Wire rate to egress rate; `None` when they are equal.
+    /// What plays to the party; `None` until [`SplitAttach`] arrives, or for a parked party, when it
+    /// plays silence.
+    reader: Option<PlayoutSource>,
+    /// Wire rate to egress rate, for a [`PlayoutSource::Wire`]; `None` when they are equal.
     resampler: Option<Resampler>,
     /// Scratch the tick renders into: one chunk at the egress rate. Allocated once.
     pcm: Vec<i16>,
@@ -53,6 +139,8 @@ pub(super) struct SplitEgress {
     epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Scratch for converting what the direction decoded into the rate its egress taps expect.
     tap_pcm: Vec<i16>,
+    /// What the direction's egress taps are fed.
+    taps: IsolationTaps,
 }
 
 impl SplitEgress {
@@ -64,6 +152,7 @@ impl SplitEgress {
             pcm: Vec::with_capacity(MAX_FRAME_SAMPLES),
             added_noise_suppressor: false,
             tap_pcm: Vec::with_capacity(MAX_FRAME_SAMPLES),
+            taps: IsolationTaps::OtherPartyVoice,
         }
     }
 }
@@ -273,32 +362,49 @@ impl Direction {
         self.pending_marker = false;
     }
 
-    /// Play `reader`'s chunks (at `wire_rate_hz`) to the party this direction's egress faces.
+    /// Play `source` to the party this direction's egress faces (`None` parks it: silence), isolating
+    /// the direction and setting what its egress taps are fed.
     fn attach_playout(
         &mut self,
-        reader: PlayoutReader,
+        source: Option<PlayoutSource>,
         wire_rate_hz: u32,
         epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
-    ) {
+        taps: IsolationTaps,
+    ) -> bool {
         self.isolate(epoch);
         let egress_rate = self.egress_sample_rate;
-        let resampler = match wire_resampler(wire_rate_hz, egress_rate) {
-            Ok(resampler) => resampler,
-            Err(error) => {
+        let resampler = match &source {
+            Some(PlayoutSource::Wire(_)) => match wire_resampler(wire_rate_hz, egress_rate) {
+                Ok(resampler) => resampler,
+                Err(error) => {
+                    tracing::error!(
+                        target: "siphon_rtp::media",
+                        %error,
+                        wire_rate_hz,
+                        egress_rate,
+                        "split playout cannot be converted to the leg's rate; the party hears silence"
+                    );
+                    return false;
+                }
+            },
+            // The bridge shell converted it already: the actor never resamples a takeover's audio.
+            Some(PlayoutSource::Party { rate_hz, .. }) if *rate_hz != egress_rate => {
                 tracing::error!(
                     target: "siphon_rtp::media",
-                    %error,
-                    wire_rate_hz,
+                    party_rate_hz = *rate_hz,
                     egress_rate,
-                    "split playout cannot be converted to the leg's rate; the party hears silence"
+                    "takeover playout is not at the rate the leg encodes; the party hears silence"
                 );
-                return;
+                return false;
             }
+            Some(PlayoutSource::Party { .. }) | None => None,
         };
         if let Some(split) = self.split.as_mut() {
-            split.reader = Some(reader);
+            split.reader = source;
             split.resampler = resampler;
+            split.taps = taps;
         }
+        true
     }
 
     /// Suppress noise on this direction's decoded ingress, which is the uplink the bot receives.
@@ -350,6 +456,11 @@ impl Direction {
         let Some(mut split) = self.split.take() else {
             return;
         };
+        if split.taps == IsolationTaps::WhatIsPlayed {
+            // The tap is fed what is played, on the playout tick.
+            self.split = Some(split);
+            return;
+        }
         let mut converted = std::mem::take(&mut split.tap_pcm);
         converted.clear();
         let frame: &[i16] = match self.resampler.as_mut() {
@@ -378,16 +489,29 @@ impl Direction {
         };
         let mut pcm = std::mem::take(&mut split.pcm);
         pcm.clear();
-        if let Some(reader) = split.reader.as_ref() {
-            if let Some(chunk) = reader.pop() {
-                if !self.silenced {
-                    match split.resampler.as_mut() {
-                        Some(resampler) => resampler.process(&chunk, &mut pcm),
-                        None => pcm.extend_from_slice(&chunk),
+        match split.reader.as_ref() {
+            Some(PlayoutSource::Wire(reader)) => {
+                if let Some(chunk) = reader.pop() {
+                    if !self.silenced {
+                        match split.resampler.as_mut() {
+                            Some(resampler) => resampler.process(&chunk, &mut pcm),
+                            None => pcm.extend_from_slice(&chunk),
+                        }
                     }
+                    reader.recycle(chunk);
                 }
-                reader.recycle(chunk);
             }
+            Some(PlayoutSource::Party { reader, .. }) => {
+                let chunk = (self.egress_sample_rate as usize / 1000 * 20).min(MAX_FRAME_SAMPLES);
+                pcm.resize(chunk, 0);
+                // An empty queue is silence (counted by the queue); `silence_media` plays silence
+                // whatever is queued, and the queue is drained either way so it never backs up.
+                let played = reader.pop_into(&mut pcm);
+                if self.silenced || !played {
+                    pcm.fill(0);
+                }
+            }
+            None => {}
         }
         if pcm.is_empty() {
             // Nothing queued for this party: a 20 ms frame of digital silence keeps its stream going.
@@ -398,10 +522,21 @@ impl Direction {
         // the call is split: that is what delivers the frame to an interception as what the party
         // hears (media_pipeline/x3_split.rs).
         self.split = Some(split);
-        // What the bot sends is not what an egress tap records (see `feed_split_taps`).
-        let taps = std::mem::take(&mut self.egress_taps);
+        // What the bot sends is not what an egress tap records for a split (see `feed_split_taps`);
+        // for a takeover it is exactly what the tap means.
+        let taps = if self
+            .split
+            .as_ref()
+            .is_some_and(|split| split.taps == IsolationTaps::OtherPartyVoice)
+        {
+            std::mem::take(&mut self.egress_taps)
+        } else {
+            Vec::new()
+        };
         self.repacketize(&pcm, false, out);
-        self.egress_taps = taps;
+        if !taps.is_empty() {
+            self.egress_taps = taps;
+        }
         if let Some(split) = self.split.as_mut() {
             split.pcm = pcm;
         }
@@ -409,8 +544,8 @@ impl Direction {
 }
 
 impl MediaCall {
-    /// Attach a split's playout queues ([`MediaControl::SplitAttach`](super::MediaControl)): isolate
-    /// both directions and play each party its own queue. `toward_a` is the direction whose egress
+    /// Attach a split's or a takeover's playout ([`MediaControl::SplitAttach`](super::MediaControl)):
+    /// isolate both directions and play each party its source, or silence where it has none. `toward_a` is the direction whose egress
     /// faces A (`b_to_a`); an uplink option applies to the direction that decodes the party.
     pub fn attach_split(&mut self, attach: SplitAttach) {
         let SplitAttach {
@@ -419,10 +554,18 @@ impl MediaCall {
             wire_rate_hz,
             noise_suppression,
             epoch,
+            taps,
+            rejected,
         } = attach;
-        self.b_to_a
-            .attach_playout(toward_a, wire_rate_hz, epoch.clone());
-        self.a_to_b.attach_playout(toward_b, wire_rate_hz, epoch);
+        let toward_a_played =
+            self.b_to_a
+                .attach_playout(toward_a, wire_rate_hz, epoch.clone(), taps);
+        let toward_b_played = self
+            .a_to_b
+            .attach_playout(toward_b, wire_rate_hz, epoch, taps);
+        if !(toward_a_played && toward_b_played) {
+            rejected.store(true, std::sync::atomic::Ordering::Release);
+        }
         if noise_suppression[0] {
             self.a_to_b.enable_uplink_noise_suppression();
         }
@@ -497,13 +640,12 @@ mod tests {
 
     fn attach(call: &mut MediaCall, rate: u32) -> siphon_rtp_media::bridge::PlayoutWriter {
         let (writer, [first, second]) = playout(rate);
-        call.attach_split(SplitAttach {
-            toward_a: first,
-            toward_b: second,
-            wire_rate_hz: rate,
-            noise_suppression: [false, false],
-            epoch: epoch(),
-        });
+        call.attach_split(SplitAttach::stereo(
+            (first, second),
+            rate,
+            [false, false],
+            epoch(),
+        ));
         writer
     }
 
@@ -623,17 +765,177 @@ mod tests {
     fn uplink_noise_suppression_is_added_for_the_split_and_removed_with_it() {
         let mut call = ulaw_alaw_call();
         let (_writer, [first, second]) = playout(8_000);
-        call.attach_split(SplitAttach {
-            toward_a: first,
-            toward_b: second,
-            wire_rate_hz: 8_000,
-            noise_suppression: [true, false],
-            epoch: epoch(),
-        });
+        call.attach_split(SplitAttach::stereo(
+            (first, second),
+            8_000,
+            [true, false],
+            epoch(),
+        ));
         assert!(call.a_to_b.noise_suppressor.is_some());
         assert!(call.b_to_a.noise_suppressor.is_none());
         call.end_split(0, "split");
         assert!(call.a_to_b.noise_suppressor.is_none());
+    }
+
+    /// A mono queue at `rate`, with `samples` of `level` already queued, and the takeover attached to
+    /// `call` for the offerer.
+    fn take_over(
+        call: &mut MediaCall,
+        rate: u32,
+        reader_rate: u32,
+        level: i16,
+    ) -> siphon_rtp_media::bridge::split::MonoPlayoutWriter {
+        let (mut writer, reader) = siphon_rtp_media::bridge::split::playout_mono(reader_rate, 5);
+        writer.push_pcm(&vec![level; reader_rate as usize / 1000 * 20 * 3]);
+        call.attach_split(SplitAttach::takeover(true, reader, rate, epoch()));
+        writer
+    }
+
+    fn sequence_of(packet: &Outbound) -> u16 {
+        u16::from_be_bytes([packet.data[2], packet.data[3]])
+    }
+
+    #[test]
+    fn a_takeover_plays_the_bot_to_the_taken_party_and_parks_the_other_on_its_own_stream() {
+        let mut call = ulaw_alaw_call();
+        let _writer = take_over(&mut call, 8_000, 8_000, 9_000);
+        assert!(call.is_split());
+        let (mut toward_a, mut toward_b) = (Vec::new(), Vec::new());
+        for _ in 0..3 {
+            call.b_to_a.tick_split(&mut toward_a);
+            call.a_to_b.tick_split(&mut toward_b);
+        }
+        assert_eq!(
+            (toward_a.len(), toward_b.len()),
+            (3, 3),
+            "a frame per tick each"
+        );
+        // µ-law: a positive sample has the top bit set. The bot's audio is positive.
+        assert!(
+            toward_a.iter().all(|packet| packet.data[12] & 0x80 != 0),
+            "the taken party hears the bot"
+        );
+        // The parked party hears digital silence, on the SSRC and the numbering it already had.
+        assert!(
+            toward_b.iter().all(|packet| packet.data[12..]
+                .iter()
+                .all(|byte| *byte == toward_b[0].data[12])),
+            "flat A-law silence"
+        );
+        assert!(toward_b
+            .iter()
+            .all(|packet| packet.data[8..12] == 0xB000_0001u32.to_be_bytes()));
+        assert_eq!(
+            sequence_of(&toward_b[1]),
+            sequence_of(&toward_b[0]).wrapping_add(1)
+        );
+        assert_eq!(
+            sequence_of(&toward_b[2]),
+            sequence_of(&toward_b[1]).wrapping_add(1)
+        );
+        assert_ne!(toward_a[0].endpoint, toward_b[0].endpoint);
+    }
+
+    #[test]
+    fn a_takeover_queue_that_runs_dry_is_silence_and_the_stream_keeps_numbering() {
+        let mut call = ulaw_alaw_call();
+        let _writer = take_over(&mut call, 8_000, 8_000, 9_000);
+        let mut out = Vec::new();
+        for _ in 0..5 {
+            call.b_to_a.tick_split(&mut out);
+        }
+        assert_eq!(out.len(), 5, "the tick is the clock");
+        assert!(out[0].data[12] & 0x80 != 0, "queued audio first");
+        assert!(
+            out[4].data[12..]
+                .iter()
+                .all(|byte| *byte == out[4].data[12]),
+            "then flat silence"
+        );
+        assert_eq!(sequence_of(&out[4]), sequence_of(&out[3]).wrapping_add(1));
+    }
+
+    #[test]
+    fn a_takeover_queue_at_another_rate_than_the_leg_is_never_played() {
+        let mut call = ulaw_alaw_call();
+        // The shell built the queue for 16 kHz; the leg encodes 8 kHz: the actor does not resample it.
+        let _writer = take_over(&mut call, 16_000, 16_000, 9_000);
+        let mut out = Vec::new();
+        call.b_to_a.tick_split(&mut out);
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].data[12..]
+                .iter()
+                .all(|byte| *byte == out[0].data[12]),
+            "silence, with the isolation kept"
+        );
+        assert!(call.is_split());
+    }
+
+    #[test]
+    fn silence_media_silences_a_takeover_party_whatever_is_queued() {
+        let mut call = ulaw_alaw_call();
+        let _writer = take_over(&mut call, 8_000, 8_000, 9_000);
+        call.b_to_a.silenced = true;
+        let mut out = Vec::new();
+        call.b_to_a.tick_split(&mut out);
+        assert!(out[0].data[12..]
+            .iter()
+            .all(|byte| *byte == out[0].data[12]));
+        assert_eq!(
+            siphon_rtp_media::bridge::split::playout_chunk_samples(8_000),
+            160
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct Tap(std::sync::Arc<std::sync::Mutex<Vec<i16>>>);
+
+    impl siphon_rtp_media::fanout::MediaSink for Tap {
+        fn write_pcm(&mut self, pcm: &[i16]) {
+            if let Ok(mut heard) = self.0.lock() {
+                heard.extend_from_slice(pcm);
+            }
+        }
+    }
+
+    #[test]
+    fn a_takeover_egress_tap_records_what_is_played_and_a_split_one_the_parties_voice() {
+        // Takeover: the tap on the taken party's egress carries the bot's audio.
+        let mut call = ulaw_alaw_call();
+        let tap = Tap::default();
+        call.add_egress_fork(true, Box::new(tap.clone()));
+        let _writer = take_over(&mut call, 8_000, 8_000, 9_000);
+        let mut out = Vec::new();
+        call.b_to_a.tick_split(&mut out);
+        let heard = tap.0.lock().expect("tap").clone();
+        assert_eq!(heard.len(), 160, "one played frame");
+        assert!(
+            heard.iter().all(|sample| *sample > 8_000),
+            "the bot's level: {heard:?}"
+        );
+
+        // Split: the tick feeds the tap nothing (the party's own voice goes in on ingress).
+        let mut call = ulaw_alaw_call();
+        let tap = Tap::default();
+        call.add_egress_fork(true, Box::new(tap.clone()));
+        let mut writer = attach(&mut call, 8_000);
+        writer.push_wire(&interleaved(9_000, 9_000, 160));
+        call.b_to_a.tick_split(&mut out);
+        assert!(tap.0.lock().expect("tap").is_empty());
+    }
+
+    #[test]
+    fn a_takeover_ends_with_the_same_detach_as_a_split_and_the_forks_come_off_by_tag() {
+        let mut call = ulaw_alaw_call();
+        let _writer = take_over(&mut call, 8_000, 8_000, 9_000);
+        let generation = call.b_to_a.split.as_ref().expect("isolated").epoch.clone();
+        let issued = generation.load(std::sync::atomic::Ordering::Acquire);
+        assert_eq!(call.end_split(issued, "takeover"), DetachOutcome::Lifted);
+        assert!(!call.is_split());
+        let mut out = Vec::new();
+        call.b_to_a.tick_split(&mut out);
+        assert!(out.is_empty());
     }
 
     fn registry_with_mailbox(capacity: usize) -> (MediaRegistry, flume::Receiver<MediaInput>) {
