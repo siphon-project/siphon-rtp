@@ -1039,6 +1039,11 @@ exactly as the data-only call answers it (same port, ICE credentials, fingerprin
 audio on the same port and mid. The audio carries the codec the far party answered when the app offered
 it (RFC 3264 section 6.1).
 
+The far party's leg runs **without ICE**, whatever the profile's `ice` says: the association's ICE
+password keys every check toward the app's transport, so it is never shown to another party (RFC 8445
+section 7.2.2), and the offer and every re-offer toward the far party carry no ICE lines. The app's half
+keeps the association's own session.
+
 ```
 v=0
 o=- <the data-only call's session id> <next version> IN IP4 <address>

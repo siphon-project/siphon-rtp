@@ -2703,6 +2703,16 @@ accepts:
   credentials other than the ones the app offered with (RFC 8445 §9: its edge restarted ICE) are they
   adopted as the association's peer credentials; the engine's own never change, and a stranger's
   checks, which cannot be signed with the engine's password, still validate nothing.
+- **Each party sees only its own leg's ICE credentials.** The password of the association's ICE
+  session is the MESSAGE-INTEGRITY key of every check toward its transport (RFC 8445 §7.2.2, RFC 5389
+  §15.4), and a party holding it could sign checks that move the pair ICE validated. The call holds one
+  set of credentials for both legs, and on the app's own call (`side: near`) it is the association's, so
+  the far party's leg runs without ICE (as `ice: remove`, whatever the profile says): its offer and every
+  re-offer toward it strip ICE, nothing is gathered or armed on its endpoints, and a far answer that
+  carries ICE is not run. The app's half keeps the association's session. On a ringing call (`side: far`)
+  the app is offered the association's credentials only, and the desk only the call's own. Per-leg
+  credentials, which would let the far party run ICE of its own, need a set per leg in the call's state
+  (answer, re-offer, snapshot) and are not done. Enforcement: `offer_borrowing`'s `far_ice_removed`.
 - **One association at a time, one offer at a time.** The registry reserves the association atomically
   (`association-busy`) and an offer is outstanding until its answer (`association-offer-pending`, RFC
   3264 §4), so two controllers' commands cannot both take the transport.
