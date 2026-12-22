@@ -308,12 +308,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // owner (`super::association`); a second association on the other leg of such a call is
             // not wired, so it is refused rather than answered with a leg nothing keys.
             if far_dtls && (terminate_dtls || far_borrowed) {
-                return Err(Box::new(error_result(
-                    "offer",
-                    &"secure-offerer-unsupported: a DTLS-SRTP offerer toward a DTLS-SRTP far leg on \
-                      a data-only call's association needs a second association there; a DTLS \
-                      caller toward an SDES (RTP/SAVP) or a plain callee is supported",
-                )));
+                // Side near: the far party is DTLS-SRTP. Side far: the caller is, and the app is the
+                // far leg. Either way a second association beside the data-only call's is needed.
+                let reason = if far_borrowed {
+                    "secure-offerer-unsupported: a DTLS-SRTP caller ringing an app on its borrowed \
+                     leg is not yet supported (it needs a second association beside the data-only \
+                     call's); an SDES (RTP/SAVP) or a plain caller is supported"
+                } else {
+                    "secure-offerer-unsupported: a DTLS-SRTP far party on an app's borrowed leg is \
+                     not yet supported (it needs a second association beside the data-only \
+                     call's); an SDES (RTP/SAVP) or a plain far party is supported"
+                };
+                return Err(Box::new(error_result("offer", &reason)));
             }
             let plain_far =
                 dtls_off || (!far_transport.is_empty() && !far_transport.contains("SAVP"));
@@ -780,6 +786,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // per side (force mux, demux, or reject). This drives the per-leg port count *and* the far
         // SDP's `a=rtcp-mux` presentation — resolved once here so allocation and rewrite agree.
         let (near_mux, far_mux) = resolve_rtcp_mux(info.rtcp_mux, &profile.rtcp_mux);
+        // The app's half is the association's one port, which multiplexes RTCP (RFC 8843 §7.3): the
+        // directives shape the far party's half only.
+        let near_mux = near_borrow.map_or(near_mux, |_| info.rtcp_mux);
         // Settled before any port is bound: whether the engine terminates the offerer's keying decides
         // whether B's leg needs a fallback RTCP port, and a refusal then has nothing to free.
         let OfferSecurity {

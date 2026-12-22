@@ -215,7 +215,7 @@ impl Session {
             .await
     }
 
-    async fn phone_offer_profiled(
+    pub(super) async fn phone_offer_profiled(
         &self,
         call_id: &str,
         sdp: String,

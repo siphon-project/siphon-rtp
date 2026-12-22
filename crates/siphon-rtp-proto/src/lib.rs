@@ -138,9 +138,9 @@ pub enum Command {
     /// SDP offer (A→B). Allocates media ports, rewrites SDP, returns the rewritten SDP.
     ///
     /// With an `association` the named side of the call is a WebRTC app whose data-only call
-    /// already runs: that side rides the data-only call's ICE session and DTLS association, and its
-    /// SDP is the app's session re-offer (side `near`) or the session re-offer the engine returns
-    /// for the app (side `far`). See [`Association`].
+    /// already runs and whose half rides its ICE session and DTLS association (see [`Association`]).
+    /// Profile flags are read per half: on side `near` they describe the far party (a DTLS far party
+    /// is not supported yet), on side `far` the offer faces the app and `rtcp-mux` is refused.
     Offer {
         call_id: String,
         from_tag: String,

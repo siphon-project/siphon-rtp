@@ -394,7 +394,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .offer_ringing(client, (call_id, from_tag), sdp, profile, association)
                 .await;
         }
-        if let Some(reason) = unsupported_profile(profile) {
+        if let Some(reason) = unsupported_near_profile(profile) {
             return refusal(VERB, "association-profile", reason);
         }
         let data_only = match self.data_only_call_of(VERB, client, association) {
@@ -1328,7 +1328,22 @@ pub(super) fn data_only_origin<D: Datapath + Clone + Send + 'static>(
     engine.calls.get(call_id).and_then(|call| call.local_origin)
 }
 
-/// The profile flags an association cannot honour: each acts on a media path of its own, which the
+/// The profile flags a phone call the app places (`side: near`) cannot honour. The profile of that
+/// offer describes the far party, whose half follows the rules of any other call (`rtcp_mux`, SDES and
+/// transcoding included); the app's half takes its transport from the association
+/// (RFC 8843 §7.3), whatever `rtcp_mux` says. What is refused is what acts on both halves at once.
+pub(super) fn unsupported_near_profile(profile: &ProfileFlags) -> Option<&'static str> {
+    if profile.ws_uri.is_some() {
+        Some("a WebSocket takeover needs a media endpoint of its own")
+    } else if profile.fax_passthrough {
+        Some("fax passthrough relays a payload the associated leg decrypts and decodes")
+    } else {
+        None
+    }
+}
+
+/// The profile flags a phone call that rings the app (`side: far`) cannot honour: its offer faces
+/// the app, whose half is the association's, and each acts on a media path of its own, which the
 /// associated leg does not have.
 pub(super) fn unsupported_profile(profile: &ProfileFlags) -> Option<&'static str> {
     if profile.ws_uri.is_some() {
