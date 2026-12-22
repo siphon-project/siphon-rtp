@@ -53,6 +53,7 @@ mod association;
 mod association_cdr;
 mod association_far;
 mod association_far_mux;
+mod association_ice_isolation;
 mod association_liveness;
 mod asymmetric_latch;
 mod asymmetric_latch_gates;

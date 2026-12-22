@@ -772,7 +772,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // The app's ICE session is the data-only call's too: this call neither gathers for it nor
         // arms it, and presents none of its own on that leg (the session offer takes the data-only
         // call's transport, RFC 8843 §7.3).
-        let far_ice_removed = far_ice_removed || far_borrow.is_some();
+        // The same goes for the far party of the app's own call (`near_borrow`): the call holds one
+        // set of ICE credentials for both legs, and on a near borrow it is the association's. Its
+        // password is the MESSAGE-INTEGRITY key of every check toward the app's transport (RFC 8445
+        // §7.2.2, RFC 5389 §15.4), so presenting it to the far party would hand that party the key
+        // that steers the association's validated source (docs/security-and-nat.md §4 layer 4). A
+        // party only ever sees its own leg's credentials, so that leg runs without ICE, whatever the
+        // profile's `ice` says, until a call can hold a set per leg.
+        let far_ice_removed = far_ice_removed || far_borrow.is_some() || near_borrow.is_some();
 
         // One RTP endpoint per leg, plus a companion RTCP endpoint unless the stream is muxed. The
         // *near* leg binds the family of the offer's signalled `c=` line (RFC 4566 §5.7). The *far*

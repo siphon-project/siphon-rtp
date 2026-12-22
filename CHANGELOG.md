@@ -9,6 +9,11 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Fixed
 
+- **The far party of an app's phone call is never shown the association's ICE credentials.** On `offer`
+  with an `association` of `side: near` the far party's offer carried the ICE credentials of the app's
+  own session, which key the connectivity checks toward the app's transport. That leg now runs without
+  ICE, as with `ice: remove`, whatever the profile's `ice` says; the app's half is unchanged. ICE toward
+  such a far party needs credentials per leg and is not available yet.
 - **An app's phone call refused a far party that needs `rtcp_mux`.** On `offer` with an
   `association` of `side: near` the profile describes the far party, but an `rtcp-mux` directive was
   refused as `association-profile`. Only `ws_uri` and `fax_passthrough` are refused now; the far half
