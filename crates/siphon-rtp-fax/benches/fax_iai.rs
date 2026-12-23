@@ -1,0 +1,119 @@
+//! Deterministic instruction-count gate (valgrind/callgrind) for the T.38 per-datagram hot path.
+//!
+//! The wall-clock numbers live in `udptl_codec.rs`; this counts instructions (stable on CI) to fail on
+//! a `>10%` regression. Measured is what the fax terminal does per UDPTL datagram: on receive, the
+//! UDPTL decode, in-order delivery and IFP decode with a walk of its fields; on send, the IFP encode
+//! and the UDPTL encode with redundancy. The datagram is an ECM page frame (a 256-octet HDLC frame)
+//! with two secondaries. Building the input runs in the `setup` fn and is not counted. See the CI
+//! `perf-gate` job.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "bench harness: a panic reports failure"
+)]
+
+use iai_callgrind::{
+    library_benchmark, library_benchmark_group, main, Callgrind, EventKind, LibraryBenchmarkConfig,
+};
+use std::hint::black_box;
+
+use siphon_rtp_fax::{
+    DataField, DataRate, FieldType, IfpPacket, MessageType, Syntax, UdptlPacket, UdptlReceiver,
+    UdptlSender,
+};
+
+const FRAME: [u8; 256] = [0x5a; 256];
+
+fn page_frame_fields() -> [DataField<'static>; 2] {
+    [
+        DataField {
+            field_type: FieldType::HdlcData,
+            data: Some(&FRAME),
+        },
+        DataField {
+            field_type: FieldType::HdlcFcsOk,
+            data: None,
+        },
+    ]
+}
+
+fn page_frame_ifp() -> Vec<u8> {
+    let mut ifp = Vec::new();
+    IfpPacket::encode(
+        MessageType::Data(DataRate::V17At14400),
+        &page_frame_fields(),
+        Syntax::Syntax2002,
+        &mut ifp,
+    )
+    .expect("encodes");
+    ifp
+}
+
+/// A sender that has already sent two datagrams, so the measured one carries two secondaries, and
+/// buffers sized so the measured encode does not allocate.
+fn send_setup() -> (UdptlSender, Vec<u8>, Vec<u8>) {
+    let ifp = page_frame_ifp();
+    let mut sender = UdptlSender::new(2, 1400);
+    let mut scratch = Vec::new();
+    for _ in 0..2 {
+        scratch.clear();
+        sender.encode(&ifp, &mut scratch).expect("encodes");
+    }
+    (sender, Vec::with_capacity(512), Vec::with_capacity(1500))
+}
+
+/// The third datagram of a stream and a receiver that has delivered the first two.
+fn receive_setup() -> (UdptlReceiver, Vec<u8>) {
+    let ifp = page_frame_ifp();
+    let mut sender = UdptlSender::new(2, 1400);
+    let mut receiver = UdptlReceiver::new();
+    let mut datagram = Vec::new();
+    for _ in 0..2 {
+        datagram.clear();
+        sender.encode(&ifp, &mut datagram).expect("encodes");
+        let packet = UdptlPacket::decode(&datagram).expect("decodes");
+        receiver.receive(&packet, |_, _| {});
+    }
+    datagram.clear();
+    sender.encode(&ifp, &mut datagram).expect("encodes");
+    (receiver, datagram)
+}
+
+#[library_benchmark]
+#[bench::page_frame(setup = receive_setup)]
+fn udptl_receive(input: (UdptlReceiver, Vec<u8>)) {
+    let (mut receiver, datagram) = input;
+    let packet = UdptlPacket::decode(black_box(&datagram)).expect("decodes");
+    let mut octets = 0usize;
+    receiver.receive(&packet, |_, primary| {
+        let decoded = IfpPacket::decode(primary, Syntax::Syntax2002).expect("decodes");
+        for field in decoded.fields() {
+            octets += field.data.map_or(0, <[u8]>::len);
+        }
+    });
+    black_box(octets);
+}
+
+#[library_benchmark]
+#[bench::page_frame(setup = send_setup)]
+fn udptl_send(input: (UdptlSender, Vec<u8>, Vec<u8>)) {
+    let (mut sender, mut ifp, mut out) = input;
+    IfpPacket::encode(
+        MessageType::Data(DataRate::V17At14400),
+        black_box(&page_frame_fields()),
+        Syntax::Syntax2002,
+        &mut ifp,
+    )
+    .expect("encodes");
+    sender.encode(&ifp, &mut out).expect("encodes");
+    black_box(out.len());
+}
+
+library_benchmark_group!(name = fax; benchmarks = udptl_receive, udptl_send);
+
+main!(
+    config = LibraryBenchmarkConfig::default()
+        .tool(Callgrind::default().soft_limits([(EventKind::Ir, 10.0)]));
+    library_benchmark_groups = fax
+);

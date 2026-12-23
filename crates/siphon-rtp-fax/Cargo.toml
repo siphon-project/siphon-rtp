@@ -1,0 +1,35 @@
+# siphon-rtp-fax — pure-Rust Group 3 fax over IP: the ITU-T T.38 IFP codec and its UDPTL transport.
+# Dependency-light (thiserror only): the engine's fax terminal decodes and encodes every datagram of a
+# fax call through it, and the parsers here eat untrusted bytes straight off the network.
+[package]
+name = "siphon-rtp-fax"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "siphon-rtp fax over IP: ITU-T T.38 IFP codec and UDPTL transport, pure Rust, zero C"
+readme = "README.md"
+keywords = ["t38", "fax", "udptl", "voip"]
+categories = ["network-programming", "encoding"]
+
+[dependencies]
+thiserror = { workspace = true }
+
+[dev-dependencies]
+criterion = { workspace = true }
+iai-callgrind = { workspace = true }
+proptest = { workspace = true }
+
+[[bench]]
+name = "udptl_codec"
+harness = false
+
+# Deterministic instruction-count gate (valgrind/callgrind) for the CI perf-regression gate.
+[[bench]]
+name = "fax_iai"
+harness = false
+
+[lints]
+workspace = true
