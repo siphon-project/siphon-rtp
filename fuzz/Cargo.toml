@@ -28,6 +28,8 @@ siphon-rtp-codec = { path = "../crates/siphon-rtp-codec", features = ["amr", "ev
 siphon-rtp-li = { path = "../crates/siphon-rtp-li" }
 # The MCPTT floor data channel target drives a peer SCTP host against the engine channel driver.
 siphon-rtp-dtls = { path = "../crates/siphon-rtp-dtls" }
+# T.38 fax: the IFP and UDPTL decoders eat every datagram of a fax call.
+siphon-rtp-fax = { path = "../crates/siphon-rtp-fax" }
 bytes = "1"
 
 # RFC 3550/3551/5761 — RTP header, compound RTCP, rtcp-mux classifier.
@@ -208,6 +210,24 @@ bench = false
 [[bin]]
 name = "rtcp_translate_fuzz"
 path = "fuzz_targets/rtcp_translate_fuzz.rs"
+test = false
+doc = false
+bench = false
+
+# ITU-T T.38 Annex A — the IFP packet decoder under both the 1998 and the 2002 ASN.1 syntax (ALIGNED
+# PER). Every T.38 fax datagram's payload goes through it.
+[[bin]]
+name = "t38_ifp_fuzz"
+path = "fuzz_targets/t38_ifp_fuzz.rs"
+test = false
+doc = false
+bench = false
+
+# ITU-T T.38 §9.1 / Annex A — UDPTL datagram decode and the in-order receiver's redundancy recovery
+# over a hostile datagram stream, feeding every delivered IFP packet to the IFP decoder.
+[[bin]]
+name = "udptl_fuzz"
+path = "fuzz_targets/udptl_fuzz.rs"
 test = false
 doc = false
 bench = false

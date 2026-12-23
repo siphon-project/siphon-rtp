@@ -18,6 +18,7 @@ members = [
     "crates/siphon-rtp-hep",
     "crates/siphon-rtp-li",
     "crates/siphon-rtp-ngcompat",
+    "crates/siphon-rtp-fax",
     "crates/siphon-rtp-engine",
     # Development-only capacity harness (unpublished, never in the runtime image).
     "crates/siphon-rtp-loadgen",
