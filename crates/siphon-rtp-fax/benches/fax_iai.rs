@@ -85,13 +85,18 @@ fn receive_setup() -> (UdptlReceiver, Vec<u8>) {
 fn udptl_receive(input: (UdptlReceiver, Vec<u8>)) {
     let (mut receiver, datagram) = input;
     let packet = UdptlPacket::decode(black_box(&datagram)).expect("decodes");
+    // The delivered IFP is decoded after `receive` returns, not inside its callback: decoding in the
+    // callback let the count depend on how the binary happened to be laid out (adding an unrelated
+    // bench to this binary moved it from 636 to 1647 instructions with the same code), because the
+    // callback's work could land outside the function callgrind collects in.
+    let mut delivered: Option<&[u8]> = None;
+    receiver.receive(&packet, |_, primary| delivered = Some(primary));
+    let decoded = IfpPacket::decode(black_box(delivered.expect("delivered")), Syntax::Syntax2002)
+        .expect("decodes");
     let mut octets = 0usize;
-    receiver.receive(&packet, |_, primary| {
-        let decoded = IfpPacket::decode(primary, Syntax::Syntax2002).expect("decodes");
-        for field in decoded.fields() {
-            octets += field.data.map_or(0, <[u8]>::len);
-        }
-    });
+    for field in decoded.fields() {
+        octets += field.data.map_or(0, <[u8]>::len);
+    }
     black_box(octets);
 }
 
