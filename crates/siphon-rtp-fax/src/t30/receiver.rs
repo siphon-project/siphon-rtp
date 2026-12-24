@@ -1,20 +1,28 @@
-//! The called terminal's T.30 procedure, without error correction mode: answer, identify, accept the
-//! transmitter's DCS and training, take each page and confirm it (T.30 §5, Figures 5-2b and 5-2c).
+//! The called terminal's T.30 procedure: answer, identify, accept the transmitter's DCS and training,
+//! take each page and confirm it (T.30 §5, Figures 5-2b and 5-2c), with or without error correction
+//! mode (T.30 Annex A).
 //!
 //! Sans-I/O. The caller feeds in what arrives (frames, image data, the end of image data) with the
 //! time on the session's logical clock, calls [`Receiver::tick`] at [`Receiver::next_deadline`], and
 //! drains [`Receiver::poll`] for frames to send and events to report. Nothing here reads a clock,
 //! sleeps or touches a socket, so the same core runs over T.38 and, later, over audio modems.
 //!
-//! Page quality is the caller's to judge: it decodes the page data this receiver hands back as
-//! [`ImageData::Page`], and reports the verdict with [`Receiver::page_complete`]. The post-message
-//! response (MCF, RTP or RTN) waits for that verdict if the command arrives first.
+//! Without ECM, page quality is the caller's to judge: it decodes the page data this receiver hands
+//! back as [`ImageData::Page`], and reports the verdict with [`Receiver::page_complete`]. The
+//! post-message response (MCF, RTP or RTN) waits for that verdict if the command arrives first.
+//!
+//! With ECM the page arrives as FCD frames, which this receiver collects block by block, asking for
+//! missing frames again with PPR until the block is whole. Each finished block is reported as
+//! [`ReceiverEvent::BlockReceived`] and its data read with [`Receiver::block_data`]; the caller
+//! does not judge quality, because a whole block is error-free by construction.
 
 use std::collections::VecDeque;
 
+use super::block::EcmBlock;
 use super::capabilities::{
     bits, Capabilities, CapabilitiesBuilder, ModemCapability, SignallingRate,
 };
+use super::ecm::{self, FcdFrame, PartialPageSignal, PostMessage as BlockEnd, MAX_FCD_DATA};
 use super::frame::{Fcf, Frame};
 use super::ident;
 use super::T30Error;
@@ -62,6 +70,17 @@ pub enum ImageData {
     Ignored,
 }
 
+/// How the pages are coded (T.4 §4, T.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coding {
+    /// Modified Huffman, one-dimensional (T.4 §4.1).
+    Mh,
+    /// Modified READ, two-dimensional (T.4 §4.2): DCS bit 16.
+    Mr,
+    /// Modified Modified READ (T.6): DCS bit 31, only with ECM.
+    Mmr,
+}
+
 /// What the transmitter's DCS settled on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Negotiated {
@@ -69,8 +88,10 @@ pub struct Negotiated {
     pub rate: SignallingRate,
     /// R8 x 7.7 lines/mm (fine) rather than 3.85 lines/mm.
     pub fine: bool,
-    /// MR (two-dimensional) coding rather than MH.
-    pub two_dimensional: bool,
+    /// The page coding.
+    pub coding: Coding,
+    /// The ECM frame size, 256 or 64 octets (DCS bit 28); `None` without ECM.
+    pub ecm_frame_size: Option<u16>,
     /// DCS recording length bits 19 and 20, raw (`00` A4, `01` unlimited, `10` B4).
     pub recording_length: u8,
     /// The transmitter's TSI, if it sent one.
@@ -88,7 +109,8 @@ pub enum FailReason {
     RemoteDisconnect,
     /// The transmitter selected something this receiver did not offer.
     Incompatible(&'static str),
-    /// A command this receiver cannot act on in this session (polling, ECM signals without ECM).
+    /// A command this receiver cannot act on in this session (polling, ECM signals in a session
+    /// without ECM).
     Unexpected(Fcf),
 }
 
@@ -105,9 +127,25 @@ pub enum ReceiverEvent {
     PageResponse {
         /// The page it was for.
         page: u32,
-        /// The caller's verdict, which picked the response.
+        /// Without ECM, the caller's verdict, which picked the response. With ECM, `Good` when every
+        /// block of the page arrived whole and `Bad` when the transmitter gave up on one (EOR).
         quality: PageQuality,
     },
+    /// An ECM block is final: its data is ready in [`Receiver::block_data`] until the next frame
+    /// is fed in. Confirmed with MCF when whole, or with ERR when the transmitter gave up on it.
+    BlockReceived {
+        /// The page it belongs to, from 1.
+        page: u32,
+        /// The block counter within the page, from 0 (the PPS counter).
+        block: u8,
+        /// Frames in the block.
+        frames: u16,
+        /// Frames that never arrived and are left out of the data (only after EOR).
+        missing: u16,
+    },
+    /// The transmitter will carry on correcting the block at this rate after four PPRs (CTC, T.30
+    /// A.4.1); CTR went out.
+    ContinueToCorrect(SignallingRate),
     /// The document arrived: every page was confirmed and the transmitter disconnected.
     Completed {
         /// Pages confirmed with MCF or RTP.
@@ -146,6 +184,10 @@ pub struct ReceiverConfig {
     pub fine: bool,
     /// Offer MR coding (DIS bit 16).
     pub two_dimensional: bool,
+    /// Offer error correction mode (DIS bit 27, T.30 Annex A).
+    pub ecm: bool,
+    /// Offer T.6 (MMR) coding (DIS bit 31). Only offered together with ECM, which T.6 needs.
+    pub t6: bool,
     /// Set DIS bit 3, real-time Internet fax: the session runs over T.38.
     pub t38: bool,
     /// Answer with CED before the first DIS.
@@ -159,6 +201,8 @@ impl Default for ReceiverConfig {
             modems: ModemCapability::V27terV29AndV17,
             fine: true,
             two_dimensional: true,
+            ecm: true,
+            t6: true,
             t38: true,
             send_ced: true,
         }
@@ -223,9 +267,12 @@ enum State {
     /// DCS accepted, training check expected.
     AwaitTraining(SignallingRate),
     ReceivingTraining(SignallingRate, ZeroRun),
-    /// CFR or MCF sent, page data expected.
+    /// CFR or MCF sent, page data expected; with ECM also after PPR or CTR, for the frames asked
+    /// for again.
     AwaitPage,
     ReceivingPage,
+    /// ECM: the block's frames ended (RCP); its PPS, EOR or CTC is expected.
+    AwaitBlockCommand,
     /// Page data ended; the post-message command and the caller's verdict are both needed.
     AwaitPostMessage {
         quality: Option<PageQuality>,
@@ -255,7 +302,37 @@ pub struct Receiver {
     page: u32,
     /// Pages confirmed with MCF or RTP.
     confirmed: u32,
+    /// Present when ECM is offered.
+    ecm: Option<EcmReceive>,
     outputs: VecDeque<Output>,
+}
+
+/// The receiver's error correction mode state (T.30 Annex A).
+#[derive(Debug)]
+struct EcmReceive {
+    block: EcmBlock,
+    /// The frame size of the session's DCS; `None` while the session runs without ECM.
+    frame_size: Option<usize>,
+    /// A block has frames (or its PPS) and is not final yet.
+    block_open: bool,
+    /// A page has started and not ended.
+    page_open: bool,
+    /// The open page has a block the transmitter gave up on.
+    page_damaged: bool,
+    /// The latest PPS of the open block, with the frame count of the first: the block's size.
+    pps: Option<PartialPageSignal>,
+    /// The block made final last: its page and block counters and the response it got (MCF or
+    /// ERR), to answer its command again when that response was lost. Kept apart from the frames
+    /// sent last, because after EOM a DIS follows the response. Forgotten at the next DCS, where the
+    /// counters may start over.
+    last_final: Option<LastFinal>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LastFinal {
+    page: u8,
+    block: u8,
+    response: Fcf,
 }
 
 fn frame_octets(final_frame: bool, fcf: Fcf, fif: &[u8]) -> Vec<u8> {
@@ -304,6 +381,9 @@ impl Receiver {
         let _ = dis.set(bits::RECEIVER, true);
         let _ = dis.set(bits::FINE, config.fine);
         let _ = dis.set(bits::TWO_DIMENSIONAL, config.two_dimensional);
+        let _ = dis.set(bits::ECM, config.ecm);
+        // T.30 Table 2: T.6 coding only with ECM.
+        let _ = dis.set(bits::T6, config.t6 && config.ecm);
         // Width 215 mm only (bits 17-18 = 00), unlimited length (01), and a 0 ms minimum scan line
         // time (111): pages land in memory, not on a print head.
         let _ = dis.set_field(bits::RECORDING_LENGTH, 2, 0b01);
@@ -311,6 +391,17 @@ impl Receiver {
         let mut fif = Vec::new();
         dis.encode(&mut fif);
         identification.push(frame_octets(true, Fcf::Dis, &fif));
+        // The block store is the receiver's one large allocation (64 KiB), made up front so no frame
+        // ever allocates.
+        let ecm = config.ecm.then(|| EcmReceive {
+            block: EcmBlock::new(),
+            frame_size: None,
+            block_open: false,
+            page_open: false,
+            page_damaged: false,
+            pps: None,
+            last_final: None,
+        });
         Ok(Self {
             config,
             identification,
@@ -322,6 +413,7 @@ impl Receiver {
             last_answered: None,
             page: 0,
             confirmed: 0,
+            ecm,
             outputs: VecDeque::new(),
         })
     }
@@ -397,6 +489,7 @@ impl Receiver {
             | State::AwaitPostMessage { .. }
             | State::AwaitDisconnect
             | State::AwaitPage
+            | State::AwaitBlockCommand
             | State::AwaitTraining(_) => self.deadline = Some(now + T2),
             _ => {}
         }
@@ -424,6 +517,9 @@ impl Receiver {
             }
             Fcf::Dcs => self.dcs(frame.fif, now),
             Fcf::Dtc => self.fail(FailReason::Unexpected(Fcf::Dtc), true),
+            Fcf::Pps | Fcf::Eor | Fcf::Rr | Fcf::Ctc | Fcf::Fcd | Fcf::Rcp if self.ecm_active() => {
+                self.ecm_frame(frame, now);
+            }
             Fcf::Pps | Fcf::Eor | Fcf::Rr | Fcf::Ctc | Fcf::Fcd | Fcf::Rcp => {
                 self.fail(FailReason::Unexpected(frame.fcf), true);
             }
@@ -439,6 +535,10 @@ impl Receiver {
 
     /// Image data arrived at the negotiated rate (non-ECM phase C data or TCF).
     pub fn image_data(&mut self, data: &[u8], now: Millis) -> ImageData {
+        if self.ecm_active() && matches!(self.state, State::AwaitPage | State::ReceivingPage) {
+            // ECM pages come as FCD frames; non-ECM data now is not part of the page.
+            return ImageData::Ignored;
+        }
         match &mut self.state {
             State::AwaitTraining(rate) => {
                 let mut run = ZeroRun::default();
@@ -484,7 +584,7 @@ impl Receiver {
                 }
                 self.deadline = Some(now + T2);
             }
-            State::ReceivingPage => {
+            State::ReceivingPage if !self.ecm_active() => {
                 self.state = State::AwaitPostMessage {
                     quality: None,
                     command: None,
@@ -510,6 +610,14 @@ impl Receiver {
         }
     }
 
+    /// The data of the ECM block [`ReceiverEvent::BlockReceived`] reported last: its frames in
+    /// order, without the ones that never arrived. Valid until the next frame is fed in; empty
+    /// without ECM.
+    #[must_use]
+    pub fn block_data(&self) -> &[u8] {
+        self.ecm.as_ref().map_or(&[], |ecm| ecm.block.assembled())
+    }
+
     fn send_identification(&mut self, now: Millis) {
         self.send(self.identification.clone());
         self.state = State::AwaitDcs { repeat_dis: true };
@@ -532,6 +640,12 @@ impl Receiver {
         match self.check_dcs(fif) {
             Ok(negotiated) => {
                 self.t1_end = None;
+                if let Some(ecm) = &mut self.ecm {
+                    ecm.frame_size = negotiated.ecm_frame_size.map(usize::from);
+                    ecm.block_open = false;
+                    ecm.page_open = false;
+                    ecm.last_final = None;
+                }
                 self.state = State::AwaitTraining(negotiated.rate);
                 self.deadline = Some(now + T2);
                 self.outputs
@@ -551,16 +665,27 @@ impl Receiver {
             return Err("DCS rate was not offered");
         }
         let set = |bit| dcs.bit(bit).unwrap_or(false);
-        if set(bits::ECM) {
+        let ecm = set(bits::ECM);
+        if ecm && !self.config.ecm {
             return Err("error correction mode was not offered");
         }
-        if set(bits::T6) {
-            return Err("T.6 coding was not offered");
-        }
-        let two_dimensional = set(bits::TWO_DIMENSIONAL);
-        if two_dimensional && !self.config.two_dimensional {
-            return Err("two-dimensional coding was not offered");
-        }
+        let coding = if set(bits::T6) {
+            if !(self.config.t6 && self.config.ecm) {
+                return Err("T.6 coding was not offered");
+            }
+            // T.30 Table 2: T.6 coding only with ECM.
+            if !ecm {
+                return Err("T.6 coding without error correction mode");
+            }
+            Coding::Mmr
+        } else if set(bits::TWO_DIMENSIONAL) {
+            if !self.config.two_dimensional {
+                return Err("two-dimensional coding was not offered");
+            }
+            Coding::Mr
+        } else {
+            Coding::Mh
+        };
         let fine = set(bits::FINE);
         if fine && !self.config.fine {
             return Err("fine resolution was not offered");
@@ -576,10 +701,19 @@ impl Receiver {
         if recording_length == 0b11 {
             return Err("DCS recording length is invalid");
         }
+        // T.30 A.3.2 and Table 2 bit 28: 256 octets, or 64 with the bit set.
+        let ecm_frame_size = ecm.then(|| {
+            if set(bits::FRAME_SIZE_64) {
+                64
+            } else {
+                MAX_FCD_DATA as u16
+            }
+        });
         Ok(Negotiated {
             rate,
             fine,
-            two_dimensional,
+            coding,
+            ecm_frame_size,
             recording_length,
             remote_ident: self.remote_ident.clone(),
         })
@@ -641,6 +775,236 @@ impl Receiver {
         }
     }
 
+    /// Whether the session's DCS selected ECM.
+    fn ecm_active(&self) -> bool {
+        self.ecm
+            .as_ref()
+            .is_some_and(|ecm| ecm.frame_size.is_some())
+    }
+
+    /// An ECM frame in an ECM session (T.30 Annex A, T.4 Annex A). Malformed commands get no
+    /// response (T.30 §5.4.1): the transmitter repeats them or gives up.
+    fn ecm_frame(&mut self, frame: Frame<'_>, now: Millis) {
+        match frame.fcf {
+            Fcf::Fcd => {
+                if !matches!(self.state, State::AwaitPage | State::ReceivingPage) {
+                    return;
+                }
+                let Ok(fcd) = FcdFrame::parse(frame.fif) else {
+                    return;
+                };
+                self.open_block();
+                if let Some(ecm) = &mut self.ecm {
+                    ecm.block.store(fcd);
+                }
+                self.state = State::ReceivingPage;
+                self.deadline = Some(now + T2);
+            }
+            // Return to control: the block's frames are over (T.4 A.3.6.3), the command follows.
+            Fcf::Rcp => {
+                if self.state == State::ReceivingPage {
+                    self.state = State::AwaitBlockCommand;
+                    self.deadline = Some(now + T2);
+                }
+            }
+            Fcf::Pps => {
+                if let Ok(pps) = PartialPageSignal::parse(frame.fif) {
+                    self.partial_page_signal(pps, now);
+                }
+            }
+            Fcf::Eor => {
+                if let Ok(end) = ecm::parse_end_of_retransmission(frame.fif) {
+                    self.end_of_retransmission(end, now);
+                }
+            }
+            Fcf::Ctc => {
+                if let Ok(rate) = ecm::parse_continue_to_correct(frame.fif) {
+                    self.continue_to_correct(rate, now);
+                }
+            }
+            // A.5.4: the transmitter asks whether we are ready. This receiver is never busy, so the
+            // answer is the response the last block got (MCF or ERR) again.
+            Fcf::Rr => {
+                self.repeat_block_response(|_| true, now);
+            }
+            _ => {}
+        }
+    }
+
+    /// Frames for a block are coming: start the block, and the page, if they are not open yet.
+    fn open_block(&mut self) {
+        let Some(ecm) = &mut self.ecm else {
+            return;
+        };
+        if ecm.block_open {
+            return;
+        }
+        ecm.block.start(ecm.frame_size.unwrap_or(MAX_FCD_DATA));
+        ecm.block_open = true;
+        ecm.pps = None;
+        if !ecm.page_open {
+            ecm.page_open = true;
+            ecm.page_damaged = false;
+            self.page += 1;
+            self.outputs
+                .push_back(Output::Event(ReceiverEvent::PageStarted(self.page)));
+        }
+    }
+
+    /// PPS: MCF when every frame of the block is held, otherwise PPR for the rest (T.30 A.4.4).
+    fn partial_page_signal(&mut self, pps: PartialPageSignal, now: Millis) {
+        let Some(ecm) = &self.ecm else {
+            return;
+        };
+        // Our MCF was lost and the transmitter repeated its PPS (T.30 §5.4.2): answer it again,
+        // without taking the block twice.
+        if !ecm.block_open
+            && self
+                .repeat_block_response(|last| last.page == pps.page && last.block == pps.block, now)
+        {
+            return;
+        }
+        if !matches!(
+            self.state,
+            State::AwaitPage | State::ReceivingPage | State::AwaitBlockCommand
+        ) {
+            return;
+        }
+        // A block whose frames were all lost still opens here.
+        self.open_block();
+        let Some(ecm) = &mut self.ecm else {
+            return;
+        };
+        // A PPS ends a partial page: the block, or the frames sent again after a PPR (A.2.3). Its
+        // frame counter counts that partial page, so the block's size is the first PPS's count.
+        let frames = ecm.pps.map_or(pps.frames, |first| first.frames);
+        ecm.pps = Some(PartialPageSignal { frames, ..pps });
+        if ecm.block.missing_count(frames) == 0 {
+            self.finish_block(Fcf::Mcf, now);
+        } else {
+            let request = ecm.block.missing(frames);
+            self.send(vec![frame_octets(true, Fcf::Ppr, request.octets())]);
+            self.state = State::AwaitPage;
+            self.deadline = Some(now + T2);
+        }
+    }
+
+    /// EOR after the fourth PPR: the transmitter gives up on the missing frames. ERR, and the block
+    /// goes to the caller without them (T.30 A.4.3, A.4.4).
+    fn end_of_retransmission(&mut self, end: BlockEnd, now: Millis) {
+        let Some(ecm) = &mut self.ecm else {
+            return;
+        };
+        if !ecm.block_open {
+            // Our ERR was lost and the EOR repeated.
+            self.repeat_block_response(|last| last.response == Fcf::Err, now);
+            return;
+        }
+        // The frame count comes from the block's PPS; an EOR before any PPS refers to nothing.
+        let Some(pps) = &mut ecm.pps else {
+            return;
+        };
+        pps.post_message = end;
+        ecm.page_damaged = true;
+        self.finish_block(Fcf::Err, now);
+    }
+
+    /// CTC after the fourth PPR: the transmitter keeps correcting, possibly at a lower rate. CTR,
+    /// and the frames asked for come again (T.30 A.4.1, A.4.2).
+    fn continue_to_correct(&mut self, rate: SignallingRate, now: Millis) {
+        if !self.ecm.as_ref().is_some_and(|ecm| ecm.block_open) {
+            return;
+        }
+        let repeated = self.last_sent_is(Fcf::Ctr);
+        self.send(vec![frame_octets(true, Fcf::Ctr, &[])]);
+        if !repeated {
+            self.outputs
+                .push_back(Output::Event(ReceiverEvent::ContinueToCorrect(rate)));
+        }
+        self.state = State::AwaitPage;
+        self.deadline = Some(now + T2);
+    }
+
+    /// Make the open block final, confirm it with `response` (MCF or ERR), and go where the block's
+    /// post-message command says (T.30 Figure A.1/A.2 FCF2; Figure 5-2c for MPS, EOP and EOM).
+    fn finish_block(&mut self, response: Fcf, now: Millis) {
+        let Some(ecm) = &mut self.ecm else {
+            return;
+        };
+        let Some(pps) = ecm.pps else {
+            return;
+        };
+        let missing = ecm.block.missing_count(pps.frames);
+        ecm.block.assemble(pps.frames);
+        ecm.block_open = false;
+        ecm.last_final = Some(LastFinal {
+            page: pps.page,
+            block: pps.block,
+            response,
+        });
+        let page_ends = pps.post_message != BlockEnd::PartialPage;
+        let quality = if ecm.page_damaged {
+            PageQuality::Bad
+        } else {
+            PageQuality::Good
+        };
+        if page_ends {
+            ecm.page_open = false;
+        }
+        self.outputs
+            .push_back(Output::Event(ReceiverEvent::BlockReceived {
+                page: self.page,
+                block: pps.block,
+                frames: pps.frames,
+                missing,
+            }));
+        self.send(vec![frame_octets(true, response, &[])]);
+        self.deadline = Some(now + T2);
+        if page_ends {
+            // A page with a block given up on is not confirmed, but it is not sent again either:
+            // after ERR the transmitter goes on (A.4.3).
+            if quality == PageQuality::Good {
+                self.confirmed += 1;
+            }
+            self.outputs
+                .push_back(Output::Event(ReceiverEvent::PageResponse {
+                    page: self.page,
+                    quality,
+                }));
+        }
+        match pps.post_message {
+            BlockEnd::PartialPage | BlockEnd::Mps | BlockEnd::PriMps => {
+                self.state = State::AwaitPage;
+            }
+            BlockEnd::Eop | BlockEnd::PriEop => self.state = State::AwaitDisconnect,
+            BlockEnd::Eom | BlockEnd::PriEom => self.send_identification(now),
+        }
+    }
+
+    /// Send the last block's response again if no block is open and `applies` to it. Returns
+    /// whether it was sent.
+    fn repeat_block_response(&mut self, applies: impl Fn(&LastFinal) -> bool, now: Millis) -> bool {
+        let Some(last) = self
+            .ecm
+            .as_ref()
+            .filter(|ecm| !ecm.block_open)
+            .and_then(|ecm| ecm.last_final)
+            .filter(|last| applies(last))
+        else {
+            return false;
+        };
+        self.send(vec![frame_octets(true, last.response, &[])]);
+        self.deadline = Some(now + T2);
+        true
+    }
+
+    fn last_sent_is(&self, fcf: Fcf) -> bool {
+        self.last_sent
+            .last()
+            .and_then(|octets| Frame::parse(octets).ok())
+            .is_some_and(|frame| frame.fcf == fcf)
+    }
+
     fn send(&mut self, frames: Vec<Vec<u8>>) {
         self.last_sent.clone_from(&frames);
         self.outputs.push_back(Output::SendFrames(frames));
@@ -677,6 +1041,9 @@ mod tests {
     const FIXTURE_DCS: [u8; 3] = [0x00, 0x47, 0x1E];
     /// TCF for 1.5 s at 14 400 bit/s.
     const TCF_OCTETS: usize = 14_400 * 3 / 2 / 8;
+    /// The DCS FIF spandsp's sender sent in the v2-ecm fixture: V.17 14400, fine, ECM with 256-octet
+    /// frames, T.6.
+    const ECM_DCS: [u8; 4] = [0x00, 0x46, 0x1F, 0x22];
 
     struct Harness {
         receiver: Receiver,
@@ -782,6 +1149,393 @@ mod tests {
             assert_eq!(self.image(&[0x56]), ImageData::Page);
             self.image_end();
         }
+
+        /// An answered receiver given `dcs` (an ECM DCS) and a good TCF, ending in CFR.
+        fn ecm_trained(dcs: &[u8]) -> Self {
+            let mut harness = Self::answered();
+            harness.frame(Fcf::Dcs, true, dcs);
+            harness.image(&[0; TCF_OCTETS]);
+            harness.image_end();
+            assert_eq!(harness.last_fcfs(), [Fcf::Cfr]);
+            harness
+        }
+
+        /// FCD frame `number`, each data octet the frame number, `length` octets.
+        fn fcd(&mut self, number: u8, length: usize) {
+            let mut fif = Vec::new();
+            FcdFrame {
+                number,
+                data: &vec![number; length],
+            }
+            .encode(&mut fif)
+            .unwrap();
+            self.frame(Fcf::Fcd, false, &fif);
+        }
+
+        fn pps(&mut self, post_message: BlockEnd, page: u8, block: u8, frames: u16) {
+            let mut fif = Vec::new();
+            PartialPageSignal {
+                post_message,
+                page,
+                block,
+                frames,
+            }
+            .encode(&mut fif)
+            .unwrap();
+            self.frame(Fcf::Pps, true, &fif);
+        }
+
+        /// The FIF of the last frame sent.
+        fn last_fif(&self) -> Vec<u8> {
+            let octets = self.sent.last().unwrap().last().unwrap();
+            Frame::parse(octets).unwrap().fif.to_vec()
+        }
+
+        fn count(&self, matches: impl Fn(&ReceiverEvent) -> bool) -> usize {
+            self.events.iter().filter(|event| matches(event)).count()
+        }
+    }
+
+    /// Frame `number`'s data as [`Harness::fcd`] sends it.
+    fn frame_data(number: u8, length: usize) -> Vec<u8> {
+        vec![number; length]
+    }
+
+    #[test]
+    fn receives_an_ecm_page_in_two_blocks() {
+        let mut harness = Harness::ecm_trained(&ECM_DCS);
+        assert!(harness.events.iter().any(|event| matches!(
+            event,
+            ReceiverEvent::Negotiated(Negotiated {
+                coding: Coding::Mmr,
+                ecm_frame_size: Some(256),
+                ..
+            })
+        )));
+        for number in 0..=u8::MAX {
+            harness.fcd(number, 256);
+        }
+        harness.frame(Fcf::Rcp, false, &[]);
+        harness.pps(BlockEnd::PartialPage, 0, 0, 256);
+        assert_eq!(harness.last_fcfs(), [Fcf::Mcf]);
+        assert_eq!(
+            harness.events.last(),
+            Some(&ReceiverEvent::BlockReceived {
+                page: 1,
+                block: 0,
+                frames: 256,
+                missing: 0
+            })
+        );
+        let data = harness.receiver.block_data();
+        assert_eq!(data.len(), 65_536);
+        assert_eq!(&data[256 * 7..256 * 8], &frame_data(7, 256)[..]);
+
+        // The page's short block, its last frame short (T.4 A.3.4).
+        harness.fcd(0, 256);
+        harness.fcd(1, 256);
+        harness.fcd(2, 10);
+        harness.frame(Fcf::Rcp, false, &[]);
+        harness.pps(BlockEnd::Eop, 0, 1, 3);
+        assert_eq!(harness.last_fcfs(), [Fcf::Mcf]);
+        assert_eq!(harness.receiver.block_data().len(), 522);
+        harness.frame(Fcf::Dcn, true, &[]);
+
+        assert_eq!(
+            harness.events[1..],
+            [
+                ReceiverEvent::PageStarted(1),
+                ReceiverEvent::BlockReceived {
+                    page: 1,
+                    block: 0,
+                    frames: 256,
+                    missing: 0
+                },
+                ReceiverEvent::BlockReceived {
+                    page: 1,
+                    block: 1,
+                    frames: 3,
+                    missing: 0
+                },
+                ReceiverEvent::PageResponse {
+                    page: 1,
+                    quality: PageQuality::Good
+                },
+                ReceiverEvent::Completed { pages: 1 },
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_frames_are_asked_for_with_ppr_until_the_block_is_whole() {
+        let mut harness = Harness::ecm_trained(&ECM_DCS);
+        harness.fcd(0, 256);
+        harness.fcd(2, 256);
+        harness.frame(Fcf::Rcp, false, &[]);
+        harness.pps(BlockEnd::Mps, 0, 0, 4);
+        assert_eq!(harness.last_fcfs(), [Fcf::Ppr]);
+        // Frames 1 and 3 (0x40, 0x10), and 4 to 255, which do not exist (A.4.4 note 1).
+        let mut expected = [0xFF; 32];
+        expected[0] = 0x40 | 0x10 | 0x0F;
+        assert_eq!(harness.last_fif(), expected);
+
+        // The PPS after a retransmission counts the frames of that partial page, not of the block
+        // (A.2.3; spandsp's sender in the v2-ecm-ppr fixture does the same).
+        harness.fcd(1, 256);
+        harness.frame(Fcf::Rcp, false, &[]);
+        harness.pps(BlockEnd::Mps, 0, 0, 1);
+        expected[0] = 0x10 | 0x0F;
+        assert_eq!(
+            harness.last_fif(),
+            expected,
+            "frame 1 arrived, frame 3 still missing"
+        );
+
+        harness.fcd(3, 256);
+        harness.frame(Fcf::Rcp, false, &[]);
+        harness.pps(BlockEnd::Mps, 0, 0, 1);
+        assert_eq!(harness.last_fcfs(), [Fcf::Mcf]);
+        assert_eq!(harness.receiver.block_data().len(), 1024, "the whole block");
+        let data = harness.receiver.block_data();
+        assert!((0..4)
+            .all(|number| data[number * 256..(number + 1) * 256]
+                == frame_data(number as u8, 256)[..]));
+        assert_eq!(
+            harness.count(|event| matches!(event, ReceiverEvent::PageStarted(_))),
+            1
+        );
+
+        // MPS: the next page follows without a new DCS.
+        harness.fcd(0, 100);
+        harness.pps(BlockEnd::Eop, 1, 0, 1);
+        assert_eq!(harness.last_fcfs(), [Fcf::Mcf]);
+        harness.frame(Fcf::Dcn, true, &[]);
+        assert!(harness.events.contains(&ReceiverEvent::PageStarted(2)));
+        assert_eq!(
+            harness.events.last(),
+            Some(&ReceiverEvent::Completed { pages: 2 })
+        );
+    }
+
+    #[test]
+    fn a_block_whose_frames_all_got_lost_is_asked_for_whole() {
+        let mut harness = Harness::ecm_trained(&ECM_DCS);
+        harness.pps(BlockEnd::Eop, 0, 0, 2);
+        assert_eq!(harness.last_fcfs(), [Fcf::Ppr]);
+        assert_eq!(harness.last_fif(), [0xFF; 32]);
+        assert!(harness.events.contains(&ReceiverEvent::PageStarted(1)));
+        harness.fcd(0, 256);
+        harness.fcd(1, 256);
+        harness.pps(BlockEnd::Eop, 0, 0, 2);
+        assert_eq!(harness.last_fcfs(), [Fcf::Mcf]);
+        assert_eq!(
+            harness.count(|event| matches!(event, ReceiverEvent::PageStarted(_))),
+            1
+        );
+    }
+
+    #[test]
+    fn ctc_gets_ctr_and_the_correction_carries_on() {
+        let mut harness = Harness::ecm_trained(&ECM_DCS);
+        harness.fcd(0, 256);
+        harness.pps(BlockEnd::Eop, 0, 0, 2);
+        assert_eq!(harness.last_fcfs(), [Fcf::Ppr]);
+        // Bits 1 to 16 of a DCS; bits 11 to 14 = 0101, V.17 12000.
+        harness.frame(Fcf::Ctc, true, &[0x00, 0x14]);
+        assert_eq!(harness.last_fcfs(), [Fcf::Ctr]);
+        // Our CTR was lost: the same CTC again gets CTR again, reported once.
+        harness.frame(Fcf::Ctc, true, &[0x00, 0x14]);
+        assert_eq!(harness.last_fcfs(), [Fcf::Ctr]);
+        assert_eq!(
+            harness.count(
+                |event| *event == ReceiverEvent::ContinueToCorrect(SignallingRate::V17At12000)
+            ),
+            1
+        );
+        harness.fcd(1, 256);
+        harness.pps(BlockEnd::Eop, 0, 0, 1);
+        assert_eq!(harness.last_fcfs(), [Fcf::Mcf]);
+        assert_eq!(harness.receiver.block_data().len(), 512);
+    }
+
+    #[test]
+    fn eor_gets_err_and_the_block_goes_on_without_its_missing_frames() {
+        let mut harness = Harness::ecm_trained(&ECM_DCS);
+        harness.fcd(0, 256);
+        harness.fcd(2, 256);
+        harness.pps(BlockEnd::Eop, 0, 0, 3);
+        assert_eq!(harness.last_fcfs(), [Fcf::Ppr]);
+        harness.frame(Fcf::Eor, true, &[BlockEnd::Eop.code()]);
+        assert_eq!(harness.last_fcfs(), [Fcf::Err]);
+        let data = harness.receiver.block_data();
+        assert_eq!(data.len(), 512);
+        assert_eq!(&data[256..], &frame_data(2, 256)[..]);
+        // Our ERR was lost.
+        harness.frame(Fcf::Eor, true, &[BlockEnd::Eop.code()]);
+        assert_eq!(harness.last_fcfs(), [Fcf::Err]);
+        harness.frame(Fcf::Dcn, true, &[]);
+        assert_eq!(
+            harness.events[2..],
+            [
+                ReceiverEvent::BlockReceived {
+                    page: 1,
+                    block: 0,
+                    frames: 3,
+                    missing: 1
+                },
+                ReceiverEvent::PageResponse {
+                    page: 1,
+                    quality: PageQuality::Bad
+                },
+                ReceiverEvent::Completed { pages: 0 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_repeated_pps_after_mcf_is_answered_without_taking_the_block_twice() {
+        let mut harness = Harness::ecm_trained(&ECM_DCS);
+        harness.fcd(0, 256);
+        harness.pps(BlockEnd::Mps, 0, 0, 1);
+        harness.pps(BlockEnd::Mps, 0, 0, 1);
+        assert_eq!(harness.last_fcfs(), [Fcf::Mcf]);
+        assert_eq!(harness.sent.len(), 4, "DIS, CFR, MCF, MCF again");
+        assert_eq!(
+            harness.count(|event| matches!(event, ReceiverEvent::BlockReceived { .. })),
+            1
+        );
+        // Receive ready? The last response again.
+        harness.frame(Fcf::Rr, true, &[]);
+        assert_eq!(harness.last_fcfs(), [Fcf::Mcf]);
+        harness.fcd(0, 256);
+        assert!(harness.events.contains(&ReceiverEvent::PageStarted(2)));
+    }
+
+    #[test]
+    fn sixty_four_octet_frames_are_honoured() {
+        // DCS bit 28: 64-octet frames.
+        let mut harness = Harness::ecm_trained(&[0x00, 0x46, 0x1F, 0x32]);
+        assert!(harness.events.iter().any(|event| matches!(
+            event,
+            ReceiverEvent::Negotiated(Negotiated {
+                ecm_frame_size: Some(64),
+                ..
+            })
+        )));
+        harness.fcd(0, 64);
+        // Longer than the frame size: not a frame of this block.
+        harness.fcd(1, 256);
+        harness.pps(BlockEnd::Eop, 0, 0, 2);
+        assert_eq!(harness.last_fcfs(), [Fcf::Ppr]);
+        harness.fcd(1, 64);
+        harness.pps(BlockEnd::Eop, 0, 0, 1);
+        assert_eq!(harness.last_fcfs(), [Fcf::Mcf]);
+        assert_eq!(harness.receiver.block_data().len(), 128);
+    }
+
+    #[test]
+    fn eom_in_ecm_returns_to_phase_b() {
+        let mut harness = Harness::ecm_trained(&ECM_DCS);
+        harness.fcd(0, 256);
+        harness.pps(BlockEnd::PriEom, 0, 0, 1);
+        assert_eq!(harness.sent[harness.sent.len() - 2].len(), 1, "MCF");
+        assert_eq!(harness.last_fcfs(), [Fcf::Dis]);
+        // The next DCS may drop ECM.
+        harness.train();
+        harness.page();
+        harness.quality(PageQuality::Good);
+        harness.frame(Fcf::Eop, true, &[]);
+        harness.frame(Fcf::Dcn, true, &[]);
+        assert_eq!(
+            harness.events.last(),
+            Some(&ReceiverEvent::Completed { pages: 2 })
+        );
+    }
+
+    #[test]
+    fn a_repeated_pps_eom_is_answered_with_mcf_not_the_dis_that_followed() {
+        let mut harness = Harness::ecm_trained(&ECM_DCS);
+        harness.fcd(0, 256);
+        harness.pps(BlockEnd::Eom, 0, 0, 1);
+        assert_eq!(harness.last_fcfs(), [Fcf::Dis]);
+        // Our MCF was lost: the transmitter repeats its PPS-EOM.
+        harness.pps(BlockEnd::Eom, 0, 0, 1);
+        assert_eq!(harness.last_fcfs(), [Fcf::Mcf]);
+        harness.frame(Fcf::Rr, true, &[]);
+        assert_eq!(harness.last_fcfs(), [Fcf::Mcf]);
+        assert_eq!(
+            harness.count(|event| matches!(event, ReceiverEvent::BlockReceived { .. })),
+            1
+        );
+    }
+
+    #[test]
+    fn a_repeated_eor_eom_is_answered_with_err() {
+        let mut harness = Harness::ecm_trained(&ECM_DCS);
+        harness.fcd(0, 256);
+        harness.pps(BlockEnd::Eom, 0, 0, 2);
+        harness.frame(Fcf::Eor, true, &[BlockEnd::Eom.code()]);
+        assert_eq!(harness.last_fcfs(), [Fcf::Dis]);
+        harness.frame(Fcf::Eor, true, &[BlockEnd::Eom.code()]);
+        assert_eq!(harness.last_fcfs(), [Fcf::Err]);
+    }
+
+    #[test]
+    fn after_a_new_dcs_the_same_counters_are_a_new_block() {
+        let mut harness = Harness::ecm_trained(&ECM_DCS);
+        harness.fcd(0, 256);
+        harness.pps(BlockEnd::Eom, 0, 0, 1);
+        // Phase B again; the next document's counters start over, and its first block lost every
+        // frame: that PPS asks for the block, it is not the old one repeated.
+        harness.frame(Fcf::Dcs, true, &ECM_DCS);
+        harness.image(&[0; TCF_OCTETS]);
+        harness.image_end();
+        harness.pps(BlockEnd::Eop, 0, 0, 1);
+        assert_eq!(harness.last_fcfs(), [Fcf::Ppr]);
+    }
+
+    #[test]
+    fn non_ecm_data_in_an_ecm_session_is_not_page_data() {
+        let mut harness = Harness::ecm_trained(&ECM_DCS);
+        assert_eq!(harness.image(&[0x12]), ImageData::Ignored);
+        harness.image_end();
+        assert_eq!(harness.sent.len(), 2);
+        assert!(!harness
+            .events
+            .iter()
+            .any(|event| matches!(event, ReceiverEvent::PageStarted(_))));
+    }
+
+    #[test]
+    fn malformed_ecm_commands_get_no_response() {
+        let mut harness = Harness::ecm_trained(&ECM_DCS);
+        harness.fcd(0, 256);
+        harness.frame(Fcf::Pps, true, &[0x00, 0x00]);
+        harness.frame(Fcf::Pps, true, &[0x13, 0x00, 0x00, 0x00]);
+        harness.frame(Fcf::Ctc, true, &[0x00]);
+        harness.frame(Fcf::Eor, true, &[]);
+        harness.frame(Fcf::Fcd, false, &[0x00]);
+        assert_eq!(harness.sent.len(), 2, "DIS and CFR only");
+        harness.pps(BlockEnd::Eop, 0, 0, 1);
+        assert_eq!(harness.last_fcfs(), [Fcf::Mcf]);
+    }
+
+    #[test]
+    fn no_command_within_t2_after_ecm_frames_disconnects() {
+        let mut harness = Harness::ecm_trained(&ECM_DCS);
+        harness.fcd(0, 256);
+        harness.frame(Fcf::Rcp, false, &[]);
+        let ended = harness.now;
+        harness.receiver.carrier(ended);
+        harness.advance(ended + T2);
+        assert_eq!(harness.last_fcfs(), [Fcf::Dcn]);
+        assert!(matches!(
+            harness.events.last(),
+            Some(ReceiverEvent::Failed {
+                reason: FailReason::Timeout,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -823,7 +1577,24 @@ mod tests {
         assert_eq!(caps.recording_width(), Some(0));
         assert_eq!(caps.recording_length(), Some(1));
         assert_eq!(caps.minimum_scan_line_time(), Some(7));
-        assert_eq!(caps.ecm(), None, "no ECM offered: the DIS stops at bit 24");
+        assert_eq!(caps.ecm(), Some(true));
+        assert_eq!(caps.bit(bits::T6), Some(true));
+        assert_eq!(caps.bit(bits::FRAME_SIZE_64), Some(false));
+    }
+
+    #[test]
+    fn without_ecm_the_dis_offers_neither_ecm_nor_t6() {
+        let receiver = Receiver::new(ReceiverConfig {
+            ecm: false,
+            ..ReceiverConfig::default()
+        })
+        .unwrap();
+        let dis = Frame::parse(receiver.identification.last().unwrap()).unwrap();
+        let caps = Capabilities::parse(dis.fif).unwrap();
+        assert_eq!(caps.ecm(), None, "the DIS stops at bit 24");
+        assert_eq!(caps.bit(bits::T6), None);
+        assert!(receiver.ecm.is_none(), "no block store without ECM");
+        assert!(receiver.block_data().is_empty());
     }
 
     #[test]
@@ -841,7 +1612,8 @@ mod tests {
             ReceiverEvent::Negotiated(Negotiated {
                 rate: SignallingRate::V17At14400,
                 fine: true,
-                two_dimensional: true,
+                coding: Coding::Mr,
+                ecm_frame_size: None,
                 recording_length: 1,
                 remote_ident: Some("0001".into()),
             })
@@ -1145,9 +1917,26 @@ mod tests {
         let ecm = [0x00, 0x47, 0x1F, 0x20];
         for (config, fif, reason) in [
             (
-                ReceiverConfig::default(),
+                ReceiverConfig {
+                    ecm: false,
+                    ..ReceiverConfig::default()
+                },
                 &ecm[..],
                 "error correction mode was not offered",
+            ),
+            (
+                ReceiverConfig {
+                    t6: false,
+                    ..ReceiverConfig::default()
+                },
+                &ECM_DCS[..],
+                "T.6 coding was not offered",
+            ),
+            (
+                ReceiverConfig::default(),
+                // Bit 31 without bit 27.
+                &[0x00, 0x46, 0x1F, 0x02][..],
+                "T.6 coding without error correction mode",
             ),
             (
                 ReceiverConfig {

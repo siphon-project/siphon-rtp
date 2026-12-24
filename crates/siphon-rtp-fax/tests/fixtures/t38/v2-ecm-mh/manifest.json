@@ -13,6 +13,7 @@
     "receiver_compressions": "0x02",
     "modems": "V.17, V.29, V.27ter",
     "udptl_redundancy_depth": 2,
+    "lost_on_the_way": [],
     "caller": {
       "role": "sender",
       "ident": "0001",
@@ -27,6 +28,7 @@
   },
   "session": {
     "duration_samples": 1087200,
+    "lost_packets": 0,
     "caller_sender": {
       "completed": true,
       "completion_code": 0,
@@ -65,7 +67,7 @@
   "received_matches_source": true,
   "files": {
     "ifp.log": "3563a5c634c157c5ad0309c802e1eff7e7e830bce9ee95af82e5409eea07e246",
-    "received.tif": "9835958f6dc2d38c710335683c4d4cb24384bd8f7e1c3b60b0ddc2de6e7e9ef3",
+    "received.tif": "c4d90409c1f7f3bf037bd763f94602958a5ee295d08f4e93050639795ef8de08",
     "t30-frames.tsv": "2e7c0ba12c646967ba62d5a9b06ec5bce69a2474cdc3f03ccd3b2f72ba8dc675"
   }
 }

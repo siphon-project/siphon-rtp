@@ -47,6 +47,8 @@ pub struct HdlcAssembler {
     delivered: bool,
     /// The frame in progress outgrew [`MAX_FRAME_OCTETS`].
     overflow: bool,
+    /// IFP packets went missing while this frame was in progress: it cannot be whole.
+    lost: bool,
 }
 
 impl Default for HdlcAssembler {
@@ -63,6 +65,7 @@ impl HdlcAssembler {
             buffer: Vec::with_capacity(MAX_FRAME_OCTETS),
             delivered: false,
             overflow: false,
+            lost: false,
         }
     }
 
@@ -77,9 +80,7 @@ impl HdlcAssembler {
     /// ends rather than dropped.
     pub fn push(&mut self, field: DataField<'_>) -> Option<HdlcEvent<'_>> {
         if self.delivered {
-            self.buffer.clear();
-            self.delivered = false;
-            self.overflow = false;
+            self.start_frame();
         }
         let (fcs_ok, signal_end) = match field.field_type {
             FieldType::HdlcData => {
@@ -91,7 +92,7 @@ impl HdlcAssembler {
             FieldType::HdlcFcsOkSignalEnd => (true, true),
             FieldType::HdlcFcsBadSignalEnd => (false, true),
             FieldType::HdlcSignalEnd => {
-                let discarded = !self.buffer.is_empty() || self.overflow;
+                let discarded = !self.buffer.is_empty() || self.overflow || self.lost;
                 self.delivered = true;
                 return Some(HdlcEvent::SignalEnd { discarded });
             }
@@ -99,7 +100,7 @@ impl HdlcAssembler {
         };
         self.append(field.data.unwrap_or_default());
         self.delivered = true;
-        if fcs_ok && !self.overflow && !self.buffer.is_empty() {
+        if fcs_ok && !self.overflow && !self.lost && !self.buffer.is_empty() {
             Some(HdlcEvent::Frame {
                 octets: &self.buffer,
                 signal_end,
@@ -112,13 +113,32 @@ impl HdlcAssembler {
     /// Drop any frame in progress, for when the signal changes under it (a new indicator, the call
     /// moving to another phase).
     pub fn reset(&mut self) {
+        self.start_frame();
+    }
+
+    /// IFP packets of this direction went missing (UDPTL reported a gap it could not recover).
+    /// The frame in progress lost octets, so it ends as [`HdlcEvent::BadFrame`] whatever its FCS
+    /// field says, and so does a frame whose start was in the lost packets. Data until that frame's
+    /// FCS field is discarded. When the gap fell exactly between two frames, the next whole frame is
+    /// discarded with it: the receiver asks for it again, which costs less than taking a frame that
+    /// is missing its start.
+    pub fn lost(&mut self) {
+        if self.delivered {
+            self.start_frame();
+        }
+        self.buffer.clear();
+        self.lost = true;
+    }
+
+    fn start_frame(&mut self) {
         self.buffer.clear();
         self.delivered = false;
         self.overflow = false;
+        self.lost = false;
     }
 
     fn append(&mut self, data: &[u8]) {
-        if self.overflow {
+        if self.overflow || self.lost {
             return;
         }
         if self.buffer.len() + data.len() > MAX_FRAME_OCTETS {
@@ -308,6 +328,58 @@ mod tests {
             assembler.push(end(FieldType::HdlcFcsOk)),
             Some(HdlcEvent::Frame { octets, .. }) if octets.len() == MAX_FRAME_OCTETS
         ));
+    }
+
+    #[test]
+    fn a_loss_mid_frame_makes_it_bad_and_the_next_frame_starts_clean() {
+        let mut assembler = HdlcAssembler::new();
+        assembler.push(data(&[0xFF, 0xC0, 0x60, 0x00]));
+        assembler.lost();
+        // The rest of the frame arrives, and its FCS says OK: octets are still missing.
+        assert_eq!(assembler.push(data(&[0x11; 100])), None);
+        assert_eq!(
+            assembler.push(end(FieldType::HdlcFcsOk)),
+            Some(HdlcEvent::BadFrame { signal_end: false })
+        );
+        assembler.push(data(&[0xFF, 0xC0, 0x60, 0x80]));
+        assert_eq!(
+            assembler.push(end(FieldType::HdlcFcsOk)),
+            Some(HdlcEvent::Frame {
+                octets: &[0xFF, 0xC0, 0x60, 0x80],
+                signal_end: false
+            })
+        );
+    }
+
+    #[test]
+    fn a_loss_that_took_a_frame_start_discards_its_tail() {
+        let mut assembler = HdlcAssembler::new();
+        assembler.push(data(&[0xFF, 0xC8, 0x21]));
+        assert!(matches!(
+            assembler.push(end(FieldType::HdlcFcsOk)),
+            Some(HdlcEvent::Frame { .. })
+        ));
+        // The packet with the next frame's address, control and FCF is gone.
+        assembler.lost();
+        assembler.push(data(&[0x5A; 50]));
+        assert_eq!(
+            assembler.push(end(FieldType::HdlcFcsOkSignalEnd)),
+            Some(HdlcEvent::BadFrame { signal_end: true })
+        );
+    }
+
+    #[test]
+    fn signal_end_after_a_loss_reports_a_discarded_frame() {
+        let mut assembler = HdlcAssembler::new();
+        assembler.lost();
+        assert_eq!(
+            assembler.push(end(FieldType::HdlcSignalEnd)),
+            Some(HdlcEvent::SignalEnd { discarded: true })
+        );
+        assert_eq!(
+            assembler.push(end(FieldType::HdlcSignalEnd)),
+            Some(HdlcEvent::SignalEnd { discarded: false })
+        );
     }
 
     #[test]

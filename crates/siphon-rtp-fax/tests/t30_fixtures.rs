@@ -17,7 +17,15 @@ use siphon_rtp_fax::t30::{
 };
 use siphon_rtp_fax::{HdlcAssembler, HdlcEvent, IfpPacket, Syntax};
 
-const CASES: [&str; 5] = ["v0-ecm", "v0-no-ecm", "v2-ecm", "v2-no-ecm", "v2-ecm-mh"];
+const CASES: [&str; 7] = [
+    "v0-ecm",
+    "v0-no-ecm",
+    "v2-ecm",
+    "v2-no-ecm",
+    "v2-ecm-mh",
+    "v2-ecm-ppr",
+    "v2-ecm-ctc",
+];
 
 fn case_dir(case: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -58,7 +66,15 @@ fn frames_from_log(case: &str, syntax: Syntax) -> Vec<ParsedFrame> {
     for line in log.lines() {
         let mut columns = line.split(' ');
         let _samples = columns.next().unwrap();
-        let side = columns.next().unwrap().chars().next().unwrap();
+        // `a` is a packet A sent that was lost before B. Wireshark read a capture next to each
+        // sender, which holds it, so here it counts as A's.
+        let side = columns
+            .next()
+            .unwrap()
+            .chars()
+            .next()
+            .unwrap()
+            .to_ascii_uppercase();
         let sequence: u16 = columns.next().unwrap().parse().unwrap();
         let hex = columns.next().unwrap();
         let ifp: Vec<u8> = (0..hex.len())
@@ -229,6 +245,42 @@ fn v2_no_ecm_frames_match_wireshark() {
 #[test]
 fn v2_ecm_mh_frames_match_wireshark() {
     check_case(CASES[4]);
+}
+
+#[test]
+fn v2_ecm_ppr_frames_match_wireshark() {
+    check_case(CASES[5]);
+}
+
+#[test]
+fn v2_ecm_ctc_frames_match_wireshark() {
+    check_case(CASES[6]);
+}
+
+#[test]
+fn a_pps_after_a_retransmission_counts_the_frames_sent_again() {
+    // T.30 A.2.3: a partial page is a block or the frames sent again after a PPR, and a PPS ends a
+    // partial page. In v2-ecm-ppr frames 0, 5 and 255 of the first block were lost: spandsp's
+    // receiver asked for exactly those, and the sender's PPS after sending them counts 3, not 256.
+    let frames = frames_from_log("v2-ecm-ppr", Syntax::Syntax2002);
+    let first_ppr = frames
+        .iter()
+        .filter(|parsed| parsed.side == 'B')
+        .map(|parsed| Frame::parse(&parsed.octets).unwrap())
+        .find(|frame| frame.fcf == Fcf::Ppr)
+        .unwrap();
+    let request = PartialPageRequest::parse(first_ppr.fif).unwrap();
+    let requested: Vec<u8> = (0..=u8::MAX).filter(|&n| request.requested(n)).collect();
+    assert_eq!(requested, [0, 5, 255]);
+    let counts: Vec<u16> = frames
+        .iter()
+        .filter(|parsed| parsed.side == 'A')
+        .map(|parsed| Frame::parse(&parsed.octets).unwrap())
+        .filter(|frame| frame.fcf == Fcf::Pps)
+        .map(|frame| PartialPageSignal::parse(frame.fif).unwrap().frames)
+        .take(2)
+        .collect();
+    assert_eq!(counts, [256, 3]);
 }
 
 #[test]

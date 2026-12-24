@@ -37,6 +37,18 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   off the caller's clock. Replayed against the sending half of the reference sessions, it answers
   frame for frame as spandsp's receiver did. Identifications now go on the wire with the number's
   last digit first and the padding after it, as spandsp and Wireshark expect.
+- **`siphon-rtp-fax`: error correction mode on the receiving side.** The receiver offers ECM and
+  T.6 in its DIS and takes a page as blocks of FCD frames, asking for missing frames again with PPR
+  until each block is whole, answering CTC with CTR and EOR with ERR, and handing every finished
+  block to its caller (T.30 Annex A). Blocks land in one buffer allocated per session, so receiving
+  a frame never allocates. A PPS after a retransmission counts the frames sent again, not the block
+  (A.2.3), so the block's size is taken from its first PPS. `Negotiated` now says which coding the
+  DCS chose (MH, MR or MMR) and the ECM frame size. The fixture generator can lose chosen ECM frames
+  on the way to the receiver, and two new spandsp sessions (one PPR; four PPRs then CTC) are
+  replayed against the receiver, which answers each with spandsp's PPR maps octet for octet and
+  ends with the same document as the clean session. The HDLC assembler marks a frame bad when
+  packets went missing under it, and the fixture clock is now frozen so regenerated TIFFs are
+  byte-identical.
 
 ## [1.10.1] — 2026-12-22
 

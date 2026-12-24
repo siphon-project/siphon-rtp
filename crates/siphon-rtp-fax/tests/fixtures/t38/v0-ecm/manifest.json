@@ -13,6 +13,7 @@
     "receiver_compressions": "0x0e",
     "modems": "V.17, V.29, V.27ter",
     "udptl_redundancy_depth": 2,
+    "lost_on_the_way": [],
     "caller": {
       "role": "sender",
       "ident": "0001",
@@ -27,6 +28,7 @@
   },
   "session": {
     "duration_samples": 1161280,
+    "lost_packets": 0,
     "caller_sender": {
       "completed": true,
       "completion_code": 0,

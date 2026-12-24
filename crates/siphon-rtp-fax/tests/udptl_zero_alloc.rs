@@ -189,3 +189,52 @@ fn receiving_page_data_makes_no_heap_allocation() {
         "page data allocated {allocations} times across 3000 packets"
     );
 }
+
+#[test]
+fn receiving_ecm_frames_makes_no_heap_allocation() {
+    let mut receiver = Receiver::new(ReceiverConfig {
+        send_ced: false,
+        ..ReceiverConfig::default()
+    })
+    .unwrap();
+    receiver.start(0);
+    // The v2-ecm fixture's DCS: V.17 14400, fine, ECM with 256-octet frames, T.6.
+    receiver.frame(
+        Frame {
+            final_frame: true,
+            fcf: Fcf::Dcs,
+            x: true,
+            fif: &[0x00, 0x46, 0x1F, 0x22],
+        },
+        100,
+    );
+    receiver.image_data(&[0; 2700], 200);
+    receiver.image_end(1_700);
+    let mut fif = [0x5au8; 257];
+    fn fcd(fif: &[u8]) -> Frame<'_> {
+        Frame {
+            final_frame: false,
+            fcf: Fcf::Fcd,
+            x: false,
+            fif,
+        }
+    }
+    // The first frame opens the page (an event queued once per page, not per frame).
+    fif[0] = 0;
+    receiver.frame(fcd(&fif), 1_800);
+    while receiver.poll().is_some() {}
+
+    let allocations = allocations_in(|| {
+        for round in 0..12u64 {
+            for number in 0..=u8::MAX {
+                // Frame numbers go bit-reversed on T.38 (T.4 A.3.6.1).
+                fif[0] = number.reverse_bits();
+                receiver.frame(fcd(&fif), 1_800 + round * 100);
+            }
+        }
+    });
+    assert_eq!(
+        allocations, 0,
+        "FCD frames allocated {allocations} times across 3072 frames"
+    );
+}
