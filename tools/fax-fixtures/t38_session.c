@@ -15,6 +15,12 @@
  * A packet spandsp asks to send `count` times is logged as `count` identical lines with the same
  * sequence number. That is how spandsp's own tests carry repeats (one tx_seq_no per call of the
  * transmit handler), and its receiver drops a copy with the sequence number it just had as a repeat.
+ *
+ * --lose-fcd FRAME:TIMES[,FRAME:TIMES...] loses packets on the way from A to B: the packet that
+ * carries the start of ECM frame FRAME (its address, control, FCD and frame number octets) is not
+ * delivered, the first TIMES times A sends such a packet. B sees the sequence gap and marks the frame
+ * in progress corrupt, so it has to ask for the frame again (PPR, and CTC after four). A lost packet
+ * is logged with a lowercase side letter, "a", and every copy of it is lost.
  */
 #include <inttypes.h>
 #include <stdio.h>
@@ -28,6 +34,7 @@
 #define MAX_SAMPLES (8000 * 60 * 10)
 #define QUEUE_CAPACITY 65536
 #define MAX_IFP 4096
+#define BLOCK_FRAMES 256
 
 typedef struct {
     int from_side; /* 0 = A, 1 = B */
@@ -55,6 +62,33 @@ static side_t sides[2];
 static int64_t now_samples = 0;
 static FILE *log_file = NULL;
 static int overflow = 0;
+/* Per ECM frame number: how many more times the packet starting that frame is lost. */
+static int losses_left[BLOCK_FRAMES];
+static int lost_packets = 0;
+
+static uint8_t reverse_bits(uint8_t octet) {
+    uint8_t out = 0;
+    for (int bit = 0; bit < 8; bit++) {
+        out = (uint8_t) ((out << 1) | ((octet >> bit) & 1));
+    }
+    return out;
+}
+
+/* Whether A's packet carries the start of an ECM frame that is to be lost this time. T.38 puts the
+ * first transmitted bit of each octet in its most significant bit, so the frame number, sent least
+ * significant bit first, appears bit-reversed after address 0xFF, control 0xC0 and FCD 0x60. */
+static int lose_packet(const uint8_t *buf, int len) {
+    for (int i = 0; i + 4 <= len; i++) {
+        if (buf[i] == 0xFF && buf[i + 1] == 0xC0 && buf[i + 2] == 0x60) {
+            int frame = reverse_bits(buf[i + 3]);
+            if (losses_left[frame] > 0) {
+                losses_left[frame]--;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
 
 static int tx_packet_handler(t38_core_state_t *core, void *user_data, const uint8_t *buf, int len,
                              int count) {
@@ -66,7 +100,17 @@ static int tx_packet_handler(t38_core_state_t *core, void *user_data, const uint
         return -1;
     }
     uint16_t sequence = side->next_sequence++;
+    int lost = side->index == 0 && lose_packet(buf, len);
+    lost_packets += lost;
     for (int repeat = 0; repeat < count; repeat++) {
+        if (lost) {
+            fprintf(log_file, "%" PRId64 " a %u ", now_samples, sequence);
+            for (int i = 0; i < len; i++) {
+                fprintf(log_file, "%02x", buf[i]);
+            }
+            fputc('\n', log_file);
+            continue;
+        }
         int next_tail = (queue_tail + 1) % QUEUE_CAPACITY;
         if (next_tail == queue_head) {
             overflow = 1;
@@ -127,7 +171,8 @@ static void write_side_json(FILE *out, const side_t *side, const char *role) {
 static void usage(const char *program) {
     fprintf(stderr,
             "usage: %s --version N --ecm 0|1 --rx-compressions MASK --modems MASK\n"
-            "          --tx-file source.tif --rx-file received.tif --log ifp.log --stats stats.json\n",
+            "          --tx-file source.tif --rx-file received.tif --log ifp.log --stats stats.json\n"
+            "          [--lose-fcd FRAME:TIMES[,FRAME:TIMES...]]\n",
             program);
 }
 
@@ -143,7 +188,20 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--rx-file") == 0) rx_file = argv[i + 1];
         else if (strcmp(argv[i], "--log") == 0) log_path = argv[i + 1];
         else if (strcmp(argv[i], "--stats") == 0) stats_path = argv[i + 1];
-        else {
+        else if (strcmp(argv[i], "--lose-fcd") == 0) {
+            const char *spec = argv[i + 1];
+            while (*spec) {
+                int frame, times, used;
+                if (sscanf(spec, "%d:%d%n", &frame, &times, &used) != 2 || frame < 0 ||
+                    frame >= BLOCK_FRAMES || times < 0) {
+                    usage(argv[0]);
+                    return 2;
+                }
+                losses_left[frame] = times;
+                spec += used;
+                if (*spec == ',') spec++;
+            }
+        } else {
             usage(argv[0]);
             return 2;
         }
@@ -204,14 +262,22 @@ int main(int argc, char **argv) {
         perror(stats_path);
         return 1;
     }
-    fprintf(stats, "{\n  \"duration_samples\": %" PRId64 ",\n", now_samples);
+    fprintf(stats, "{\n  \"duration_samples\": %" PRId64 ",\n  \"lost_packets\": %d,\n",
+            now_samples, lost_packets);
     write_side_json(stats, &sides[0], "caller_sender");
     fputs(",\n", stats);
     write_side_json(stats, &sides[1], "answerer_receiver");
     fputs("\n}\n", stats);
     fclose(stats);
 
-    int ok = !overflow && sides[0].completed && sides[1].completed &&
+    int unspent = 0;
+    for (int frame = 0; frame < BLOCK_FRAMES; frame++) {
+        if (losses_left[frame] > 0) {
+            fprintf(stderr, "frame %d: %d losses never happened\n", frame, losses_left[frame]);
+            unspent = 1;
+        }
+    }
+    int ok = !overflow && !unspent && sides[0].completed && sides[1].completed &&
              sides[0].completion_code == T30_ERR_OK && sides[1].completion_code == T30_ERR_OK;
     if (!ok) {
         fprintf(stderr, "session did not complete cleanly: A %s, B %s%s\n",

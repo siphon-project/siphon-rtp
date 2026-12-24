@@ -17,8 +17,8 @@ change moved anything.
 
 | File | Content |
 | --- | --- |
-| `ifp.log` | One line per IFP packet: `<time in 8 kHz samples> <A\|B> <sequence> <hex>`. A is the caller (sender), B the answerer (receiver). |
-| `session.pcap` | The same packets in UDPTL datagrams with redundancy depth 2, Ethernet/IPv4/UDP, RFC 5737 addresses. |
+| `ifp.log` | One line per IFP packet: `<time in 8 kHz samples> <A\|B\|a> <sequence> <hex>`. A is the caller (sender), B the answerer (receiver); `a` is a packet A sent that was lost before B. |
+| `t30-frames.tsv` | Wireshark's reading of every T.30 frame in the session, one row per frame. |
 | `received.tif` | The TIFF the spandsp receiver wrote. |
 | `manifest.json` | Generator image and package versions, case parameters, both sides' T.30 result and statistics, SHA-256 of each file. |
 
@@ -27,8 +27,11 @@ change moved anything.
 
 ## Checks on every run
 
-- Both T.30 sides finish with `T30_ERR_OK`, or the run fails.
-- tshark decodes every datagram of `session.pcap` as T.38 with nothing malformed and no expert
+The packets are also wrapped in UDPTL datagrams (redundancy depth 2, Ethernet/IPv4/UDP, RFC 5737
+addresses) as a pcap of what each side sent. The pcap is checked and then discarded.
+
+- Both T.30 sides finish with `T30_ERR_OK`, and every loss a case asks for happened, or the run fails.
+- tshark decodes every datagram of the pcap as T.38 with nothing malformed and no expert
   warning, with the sequence numbers of the log, using the ASN.1 variant of the case's
   `T38FaxVersion`.
 - `tiffinfo` accepts `received.tif`, and each received page matches the source raster pixel for
@@ -43,5 +46,7 @@ change moved anything.
 | `v2-ecm` | 2 | on | MH, MR, MMR |
 | `v2-no-ecm` | 2 | off | MH, MR |
 | `v2-ecm-mh` | 2 | on | MH only (sender re-encodes) |
+| `v2-ecm-ppr` | 2 | on | MH, MR, MMR; ECM frames 0, 5 and 255 of the first block lost once (PPR) |
+| `v2-ecm-ctc` | 2 | on | MH, MR, MMR; ECM frame 3 lost five times (four PPRs, then CTC) |
 
 All cases use transferred TCF (T.38 Annex D) and offer V.17, V.29 and V.27ter.
