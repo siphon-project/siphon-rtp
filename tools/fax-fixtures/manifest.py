@@ -2,9 +2,10 @@
 
     python3 -I manifest.py same-raster EXPECTED.pbm ACTUAL.pbm
         Exit non-zero unless the two PBM images have the same size and pixels.
-    python3 -I manifest.py write CASE_DIRECTORY STATS_JSON NAME VERSION ECM COMPRESSIONS DEPTH
-        Write CASE_DIRECTORY/manifest.json: generator versions, case parameters, the T.30 result of
-        both sides, and the SHA-256 of every file in the case.
+    python3 -I manifest.py write CASE_DIRECTORY STATS_JSON NAME VERSION ECM COMPRESSIONS DEPTH LOSSES
+        Write CASE_DIRECTORY/manifest.json: generator versions, case parameters (LOSSES is the
+        --lose-fcd list, or - for none), the T.30 result of both sides, and the SHA-256 of every
+        file in the case.
 """
 
 import hashlib
@@ -48,7 +49,7 @@ def package_version(name):
     ).stdout
 
 
-def write(directory, stats_path, name, version, ecm, compressions, depth):
+def write(directory, stats_path, name, version, ecm, compressions, depth, losses):
     with open(stats_path) as stats:
         session = json.load(stats)
     files = {}
@@ -73,6 +74,10 @@ def write(directory, stats_path, name, version, ecm, compressions, depth):
             "receiver_compressions": compressions,
             "modems": "V.17, V.29, V.27ter",
             "udptl_redundancy_depth": int(depth),
+            "lost_on_the_way": [] if losses == "-" else [
+                {"ecm_frame": int(frame), "times": int(times)}
+                for frame, times in (entry.split(":") for entry in losses.split(","))
+            ],
             "caller": {"role": "sender", "ident": "0001", "address": "192.0.2.10:40000"},
             "answerer": {"role": "receiver", "ident": "0002", "address": "198.51.100.20:40002"},
             "tick_samples": 160,
@@ -90,7 +95,7 @@ def main():
     if sys.argv[1] == "same-raster":
         same_raster(sys.argv[2], sys.argv[3])
     elif sys.argv[1] == "write":
-        write(*sys.argv[2:9])
+        write(*sys.argv[2:10])
     else:
         sys.exit(__doc__)
 

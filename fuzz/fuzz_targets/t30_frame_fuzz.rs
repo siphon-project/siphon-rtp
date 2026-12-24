@@ -58,6 +58,7 @@ const FIELD_TYPES: [FieldType; 8] = [
 
 // The whole input as one frame and as every FIF; then the same bytes as a stream of data fields
 // (a type octet and a length octet before each chunk) through the assembler, parsing what it yields.
+// A type octet of 0xFF stands for packets lost in between.
 fuzz_target!(|data: &[u8]| {
     if let Ok(frame) = Frame::parse(data) {
         parse_fif(Some(frame.fcf), frame.fif);
@@ -70,6 +71,10 @@ fuzz_target!(|data: &[u8]| {
         let take = usize::from(*length).min(tail.len());
         let (chunk, next) = tail.split_at(take);
         rest = next;
+        if *kind == 0xFF {
+            assembler.lost();
+            continue;
+        }
         let field = DataField {
             field_type: FIELD_TYPES[usize::from(*kind) % FIELD_TYPES.len()],
             data: (!chunk.is_empty()).then_some(chunk),

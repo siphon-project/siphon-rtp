@@ -240,3 +240,11 @@ path = "fuzz_targets/t30_frame_fuzz.rs"
 test = false
 doc = false
 bench = false
+
+# T.30 receiver state machine against a hostile transmitter
+[[bin]]
+name = "t30_receiver_fuzz"
+path = "fuzz_targets/t30_receiver_fuzz.rs"
+test = false
+doc = false
+bench = false

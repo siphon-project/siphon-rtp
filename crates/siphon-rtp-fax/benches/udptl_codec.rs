@@ -8,7 +8,9 @@
 #![allow(clippy::expect_used)]
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use siphon_rtp_fax::t30::{FcdFrame, Fcf, Frame, ImageData, Receiver, ReceiverConfig};
+use siphon_rtp_fax::t30::{
+    FcdFrame, Fcf, Frame, ImageData, PartialPageSignal, PostMessage, Receiver, ReceiverConfig,
+};
 use siphon_rtp_fax::{
     DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, MessageType, Syntax,
     UdptlPacket, UdptlReceiver, UdptlSender,
@@ -164,5 +166,82 @@ fn receiver_benchmarks(criterion: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, benchmarks, t30_benchmarks, receiver_benchmarks);
+/// A receiver that accepted the v2-ecm fixture's DCS (ECM, 256-octet frames) and its training.
+fn ecm_receiver() -> Receiver {
+    let mut receiver = Receiver::new(ReceiverConfig {
+        send_ced: false,
+        ..ReceiverConfig::default()
+    })
+    .expect("valid config");
+    receiver.start(0);
+    receiver.frame(
+        Frame {
+            final_frame: true,
+            fcf: Fcf::Dcs,
+            x: true,
+            fif: &[0x00, 0x46, 0x1F, 0x22],
+        },
+        100,
+    );
+    receiver.image_data(&[0; 2700], 200);
+    receiver.image_end(1_700);
+    while receiver.poll().is_some() {}
+    receiver
+}
+
+fn ecm_benchmarks(criterion: &mut Criterion) {
+    // One full ECM block: 256 FCD frames of 256 octets, its PPS, MCF, and the block's 64 KiB handed
+    // to the caller. Divide by 256 for the cost of a frame.
+    criterion.bench_function("t30_receiver_ecm_block", |bencher| {
+        let mut receiver = ecm_receiver();
+        let mut fif = [0x5au8; 257];
+        let mut pps = Vec::with_capacity(PartialPageSignal::OCTETS);
+        let mut block = 0u8;
+        bencher.iter(|| {
+            for number in 0..=u8::MAX {
+                fif[0] = number.reverse_bits();
+                receiver.frame(
+                    Frame {
+                        final_frame: false,
+                        fcf: Fcf::Fcd,
+                        x: false,
+                        fif: black_box(&fif),
+                    },
+                    2_000,
+                );
+            }
+            pps.clear();
+            PartialPageSignal {
+                post_message: PostMessage::PartialPage,
+                page: 0,
+                block,
+                frames: 256,
+            }
+            .encode(&mut pps)
+            .expect("256 frames");
+            block = block.wrapping_add(1);
+            receiver.frame(
+                Frame {
+                    final_frame: true,
+                    fcf: Fcf::Pps,
+                    x: false,
+                    fif: &pps,
+                },
+                2_000,
+            );
+            while let Some(output) = receiver.poll() {
+                black_box(output);
+            }
+            black_box(receiver.block_data().len())
+        });
+    });
+}
+
+criterion_group!(
+    benches,
+    benchmarks,
+    t30_benchmarks,
+    receiver_benchmarks,
+    ecm_benchmarks
+);
 criterion_main!(benches);
