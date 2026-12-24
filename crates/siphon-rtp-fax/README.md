@@ -2,7 +2,9 @@
 
 Pure-Rust Group 3 facsimile over IP for [siphon-rtp](https://github.com/siphon-project/siphon-rtp):
 the ITU-T T.38 Internet Facsimile Protocol (IFP) packet codec, for both the 1998 and the 2002 ASN.1
-syntax, and the UDPTL transport of T.38 Annex A with redundancy recovery.
+syntax, the UDPTL transport of T.38 Annex A with redundancy recovery, and the ITU-T T.30 frames
+T.38 carries: HDLC reassembly, signals, the DIS/DTC/DCS capability field, identifications and the
+error correction mode frames.
 
 Encoded with BASIC-ALIGNED PER (ITU-T X.691), as T.38 clause 7.1 specifies. Decoding borrows from
 the datagram and allocates nothing. Dependency-light (only `thiserror`). Zero C.

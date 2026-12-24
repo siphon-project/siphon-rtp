@@ -20,6 +20,16 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   sessions run on redundancy. Decoding borrows from the datagram and never allocates; both decoders
   are fuzzed and their vectors were checked with Wireshark's T.38 dissector. Nothing in the engine
   uses the crate yet.
+- **`siphon-rtp-fax`: T.30 frames, and reference fax sessions to test against.** HDLC frames are
+  reassembled from the IFP data fields that carry them (T.38 Table 5), and parsed into the T.30
+  signal, the DIS/DTC/DCS capability field of Table 2 (with a builder for our own), the 20-digit
+  identifications and the error correction mode frames (FCD, PPS, EOR, PPR, CTC). Bit order is the
+  trap here: T.38 puts the first transmitted bit in the most significant bit of an octet, so signals
+  and capability bits read as T.30 writes them while numbers and characters, sent least significant
+  bit first, arrive bit-reversed. `tools/fax-fixtures` generates complete fax calls between two
+  spandsp T.38 terminals in a container (spandsp is never linked or depended on); the committed
+  sessions cover T.38 versions 0 and 2 with and without ECM, and every one of their T.30 frames
+  parses here exactly as Wireshark's T.30 dissector reads it.
 
 ## [1.10.1] — 2026-12-22
 
