@@ -25,18 +25,10 @@ use super::capabilities::{
 use super::ecm::{self, FcdFrame, PartialPageSignal, PostMessage as BlockEnd, MAX_FCD_DATA};
 use super::frame::{Fcf, Frame};
 use super::ident;
+use super::session::{dcs_scan_line_ms, frame_octets, offers};
+pub use super::session::{Coding, FailReason, Millis, Negotiated, T1, T2, T4};
 use super::T30Error;
 
-/// Milliseconds on the session's logical clock.
-pub type Millis = u64;
-
-/// T1: how long the terminals keep trying to identify each other (T.30 §5.4.3.1, 35 ± 5 s).
-pub const T1: Millis = 35_000;
-/// T2: how long to wait for a command (T.30 §5.4.3.1, 6 ± 1 s).
-pub const T2: Millis = 6_000;
-/// T4: how long to wait for a response before repeating DIS (T.30 Figure 5-2, 3 s ± 15% for an
-/// automatic unit).
-pub const T4: Millis = 3_000;
 /// Silence after answering before CED: at least 0.2 s (T.30 §4.1.1).
 pub const ANSWER_SILENCE: Millis = 200;
 /// CED, the called terminal's answer tone: 2.6 to 4.0 s (T.30 §4.1.1).
@@ -68,50 +60,6 @@ pub enum ImageData {
     Page,
     /// Nothing was expecting image data now: dropped.
     Ignored,
-}
-
-/// How the pages are coded (T.4 §4, T.6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Coding {
-    /// Modified Huffman, one-dimensional (T.4 §4.1).
-    Mh,
-    /// Modified READ, two-dimensional (T.4 §4.2): DCS bit 16.
-    Mr,
-    /// Modified Modified READ (T.6): DCS bit 31, only with ECM.
-    Mmr,
-}
-
-/// What the transmitter's DCS settled on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Negotiated {
-    /// Modem and rate of the pages.
-    pub rate: SignallingRate,
-    /// R8 x 7.7 lines/mm (fine) rather than 3.85 lines/mm.
-    pub fine: bool,
-    /// The page coding.
-    pub coding: Coding,
-    /// The ECM frame size, 256 or 64 octets (DCS bit 28); `None` without ECM.
-    pub ecm_frame_size: Option<u16>,
-    /// DCS recording length bits 19 and 20, raw (`00` A4, `01` unlimited, `10` B4).
-    pub recording_length: u8,
-    /// The transmitter's TSI, if it sent one.
-    pub remote_ident: Option<String>,
-}
-
-/// Why the session ended without receiving the document.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FailReason {
-    /// No transmitter identified itself within T1.
-    T1Expired,
-    /// An expected command did not come within T2.
-    Timeout,
-    /// The transmitter sent DCN before the document was complete.
-    RemoteDisconnect,
-    /// The transmitter selected something this receiver did not offer.
-    Incompatible(&'static str),
-    /// A command this receiver cannot act on in this session (polling, ECM signals in a session
-    /// without ECM).
-    Unexpected(Fcf),
 }
 
 /// What the caller is told about the session.
@@ -338,33 +286,6 @@ struct LastFinal {
     page: u8,
     block: u8,
     response: Fcf,
-}
-
-fn frame_octets(final_frame: bool, fcf: Fcf, fif: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(3 + fif.len());
-    Frame {
-        final_frame,
-        fcf,
-        x: false,
-        fif,
-    }
-    .encode(&mut out);
-    out
-}
-
-/// Whether a DIS offering `modems` allows the DCS rate `rate` (T.30 Table 2, bits 11 to 14).
-fn offers(modems: ModemCapability, rate: SignallingRate) -> bool {
-    use SignallingRate as Rate;
-    let v27ter = matches!(rate, Rate::V27terAt2400 | Rate::V27terAt4800);
-    let v29 = matches!(rate, Rate::V29At7200 | Rate::V29At9600);
-    match modems {
-        ModemCapability::V27terFallback => rate == Rate::V27terAt2400,
-        ModemCapability::V27ter => v27ter,
-        ModemCapability::V29 => v29,
-        ModemCapability::V27terAndV29 => v27ter || v29,
-        ModemCapability::V27terV29AndV17 => true,
-        ModemCapability::Other(_) => false,
-    }
 }
 
 impl Receiver {
@@ -728,6 +649,10 @@ impl Receiver {
         if recording_length == 0b11 {
             return Err("DCS recording length is invalid");
         }
+        let minimum_scan_line_ms = dcs
+            .minimum_scan_line_time()
+            .and_then(dcs_scan_line_ms)
+            .ok_or("DCS minimum scan line time is invalid")?;
         // T.30 A.3.2 and Table 2 bit 28: 256 octets, or 64 with the bit set.
         let ecm_frame_size = ecm.then(|| {
             if set(bits::FRAME_SIZE_64) {
@@ -742,6 +667,7 @@ impl Receiver {
             coding,
             ecm_frame_size,
             recording_length,
+            minimum_scan_line_ms,
             remote_ident: self.remote_ident.clone(),
         })
     }
@@ -1643,6 +1569,7 @@ mod tests {
                 coding: Coding::Mr,
                 ecm_frame_size: None,
                 recording_length: 1,
+                minimum_scan_line_ms: 0,
                 remote_ident: Some("0001".into()),
             })
         );
@@ -2021,6 +1948,12 @@ mod tests {
                 },
                 &FIXTURE_DCS[..],
                 "fine resolution was not offered",
+            ),
+            (
+                ReceiverConfig::default(),
+                // Bits 21 to 23 = 011: a DIS-only code, blank in Table 2's DCS column.
+                &[0x00, 0x47, 0x16][..],
+                "DCS minimum scan line time is invalid",
             ),
             (
                 ReceiverConfig {
