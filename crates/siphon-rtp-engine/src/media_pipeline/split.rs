@@ -349,6 +349,7 @@ impl MediaRegistry {
         &self,
         call_id: &str,
         tag: &str,
+        stop_plays: bool,
     ) -> Result<DetachOutcome, ConfirmError> {
         let mailbox = self
             .calls
@@ -362,6 +363,7 @@ impl MediaRegistry {
         let control = MediaControl::SplitDetach {
             epoch,
             tag: tag.to_string(),
+            stop_plays,
             reply: Some(reply),
         };
         let delivery = async {
@@ -535,6 +537,14 @@ impl Direction {
         }
     }
 
+    /// Whether this direction's ingress is dropped undecoded because a prompt or burst plays toward
+    /// its party. An isolated direction (a split or a takeover) transcodes nothing toward its party
+    /// anyway, but its decode still has to run: it feeds the bot, the forks and the recordings with
+    /// what the other party says, and a prompt played to the parked party must not cut that off.
+    pub(super) fn ingress_yields_to_injection(&self) -> bool {
+        self.injection.is_some() && self.split.is_none()
+    }
+
     /// Whether this direction is isolated under generation `issued`.
     fn split_is_current(&self, issued: u64) -> bool {
         self.split
@@ -625,7 +635,11 @@ impl Direction {
     /// tap is fed what this direction decoded, converted to the egress rate as the direct path would
     /// have done. A recording thereby keeps the parties' own voices, never the bot's.
     pub(super) fn feed_split_taps(&mut self, decoded: &[i16]) {
-        if self.egress_taps.is_empty() {
+        // A prompt playing toward this party feeds the tap itself (`emit_encoded`); feeding the other
+        // party's voice as well would put two frames per tick into the ring, which drops the oldest.
+        // A DTMF burst writes no PCM to the tap, so it does not cut the voice from it.
+        if self.egress_taps.is_empty() || matches!(self.injection, Some(super::Injection::Audio(_)))
+        {
             return;
         }
         let Some(mut split) = self.split.take() else {
@@ -860,6 +874,30 @@ impl MediaCall {
         self.a_to_b.end_split();
         self.b_to_a.end_split();
         DetachOutcome::Lifted
+    }
+
+    /// [`Self::end_split`], first ending every prompt, tone, DTMF burst and overlay that is playing
+    /// when the isolation is a takeover's, the generation `issued` names: a `PlayFinished{Stopped}`
+    /// is pushed on `events` for each prompt. What plays to the parked party of a takeover is the
+    /// controller's, not the call's, and must not carry over into the two parties' own conversation
+    /// (RFC 3550 §5.1: their streams go on, with their own audio). A detach that is stale, or of a
+    /// call that is not isolated, or of a split rather than a takeover, stops nothing.
+    pub fn end_split_ending_plays(
+        &mut self,
+        issued: u64,
+        tag: &str,
+        stop_plays: bool,
+        events: &mut Vec<siphon_rtp_proto::Event>,
+    ) -> DetachOutcome {
+        // The flag is explicit (a takeover's own detach sets it), and the plays end only when the
+        // isolation this detach names is still in force.
+        let in_force = [&self.a_to_b, &self.b_to_a]
+            .into_iter()
+            .any(|direction| direction.split_is_current(issued));
+        if stop_plays && in_force {
+            self.stop_play(events);
+        }
+        self.end_split(issued, tag)
     }
 
     /// Whether either direction is isolated for a split.
@@ -1220,6 +1258,7 @@ mod tests {
                 MediaControl::SplitDetach {
                     epoch: 0,
                     tag: String::new(),
+                    stop_plays: false,
                     reply: None,
                 }
             ),
@@ -1231,6 +1270,7 @@ mod tests {
                 vec![MediaControl::SplitDetach {
                     epoch: 0,
                     tag: String::new(),
+                    stop_plays: false,
                     reply: None,
                 }],
             )
@@ -1265,6 +1305,7 @@ mod tests {
                 vec![MediaControl::SplitDetach {
                     epoch: 0,
                     tag: String::new(),
+                    stop_plays: false,
                     reply: None,
                 }],
             )
@@ -1289,6 +1330,7 @@ mod tests {
                     vec![MediaControl::SplitDetach {
                         epoch: 0,
                         tag: String::new(),
+                        stop_plays: false,
                         reply: None,
                     }]
                 )

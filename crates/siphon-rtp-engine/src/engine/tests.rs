@@ -156,6 +156,7 @@ mod ws_takeover_edges;
 mod ws_takeover_held;
 mod ws_takeover_order;
 mod ws_takeover_party;
+mod ws_takeover_play;
 mod ws_tee_streams;
 mod x3_hand_over;
 mod x3_rebuilt_pipeline;

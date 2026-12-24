@@ -154,9 +154,12 @@ impl siphon_rtp_media::fanout::MediaSink for Tap {
     }
 }
 
+/// `prompt`: an endless tone plays to the parked party all the while (an injection ticks ahead of
+/// the isolation's silence, on the party's own stream).
+///
 /// `held`: the call also carries a tee (both parties' ingress forked, the parked party's fork muted) whose callee channel is the
 /// bot (a heard sink on the playout tick).
-fn takeover_ticks(held: bool, offerer: bool) -> Measured {
+fn takeover_ticks(held: bool, offerer: bool, prompt: bool) -> Measured {
     let _turn = MEASURING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -176,6 +179,21 @@ fn takeover_ticks(held: bool, offerer: bool) -> Measured {
         )]);
     }
     call.attach_split(attach);
+    if prompt {
+        let mut started = Vec::new();
+        // The parked party: B when the offerer is taken, A when the answerer is.
+        call.start_play_audio(
+            !offerer,
+            siphon_rtp_engine::media_pipeline::PlayRequest::Tone(
+                siphon_rtp_media::tone::ToneSpec::resolve("1700/1000*inf").expect("tone"),
+            ),
+            siphon_rtp_media::playback::Gain::from_decibels(0),
+            None,
+            1,
+            &mut started,
+        )
+        .expect("the prompt starts toward the parked party");
+    }
     let core = BridgeCore::new(
         MediaFormat {
             encoding: Encoding::L16,
@@ -242,26 +260,44 @@ fn takeover_ticks(held: bool, offerer: bool) -> Measured {
 
 #[test]
 fn a_takeover_tick_allocates_only_the_datagrams_it_sends() {
-    assert_tick_allocates_only_datagrams(false, true);
+    assert_tick_allocates_only_datagrams(false, true, false);
+}
+
+/// A prompt toward the parked party: the same bound, one datagram per packet sent and nothing else.
+#[test]
+fn a_takeover_tick_with_a_prompt_toward_the_parked_party_allocates_only_the_datagrams_it_sends() {
+    assert_tick_allocates_only_datagrams(false, true, true);
+}
+
+#[test]
+fn a_held_takeover_tick_with_a_prompt_toward_the_parked_party_allocates_only_the_datagrams_it_sends(
+) {
+    assert_tick_allocates_only_datagrams(true, true, true);
 }
 
 #[test]
 fn a_held_takeover_tick_with_a_tee_allocates_only_the_datagrams_it_sends() {
-    assert_tick_allocates_only_datagrams(true, true);
+    assert_tick_allocates_only_datagrams(true, true, false);
 }
 
 #[test]
 fn an_answerer_takeover_tick_allocates_only_the_datagrams_it_sends() {
-    assert_tick_allocates_only_datagrams(false, false);
+    assert_tick_allocates_only_datagrams(false, false, false);
+}
+
+#[test]
+fn an_answerer_takeover_tick_with_a_prompt_toward_the_parked_offerer_allocates_only_the_datagrams_it_sends(
+) {
+    assert_tick_allocates_only_datagrams(false, false, true);
 }
 
 #[test]
 fn a_held_answerer_takeover_tick_with_a_tee_allocates_only_the_datagrams_it_sends() {
-    assert_tick_allocates_only_datagrams(true, false);
+    assert_tick_allocates_only_datagrams(true, false, false);
 }
 
-fn assert_tick_allocates_only_datagrams(held: bool, offerer: bool) {
-    let measured = takeover_ticks(held, offerer);
+fn assert_tick_allocates_only_datagrams(held: bool, offerer: bool, prompt: bool) {
+    let measured = takeover_ticks(held, offerer, prompt);
     assert!(
         measured.sent >= 700,
         "the tick sends to both parties: {}",

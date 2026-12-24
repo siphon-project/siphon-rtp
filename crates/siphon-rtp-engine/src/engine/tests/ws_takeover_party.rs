@@ -52,7 +52,7 @@ fn attach_party(rig: &Rig, bot: &MonoBot, party: Option<TakeoverParty>) -> Comma
     })
 }
 
-fn answerer(rig: &Rig, bot: &MonoBot) -> Command {
+pub(super) fn answerer(rig: &Rig, bot: &MonoBot) -> Command {
     attach_party(rig, bot, Some(TakeoverParty::Answerer))
 }
 

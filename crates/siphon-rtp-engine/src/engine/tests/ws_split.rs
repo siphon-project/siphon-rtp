@@ -2327,21 +2327,24 @@ async fn a_detach_the_actor_applied_but_never_answered_is_reconciled_by_the_retr
         let real = real.clone();
         async move {
             // The actor applies the detach, and its answer is lost on the way back.
-            let queued =
-                loop {
-                    if let Ok(crate::media_pipeline::MediaInput::Control(
-                        MediaControl::SplitDetach { epoch, tag, reply },
-                    )) = unread.try_recv()
-                    {
-                        break (epoch, tag, reply);
-                    }
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                };
+            let queued = loop {
+                if let Ok(crate::media_pipeline::MediaInput::Control(MediaControl::SplitDetach {
+                    epoch,
+                    tag,
+                    reply,
+                    ..
+                })) = unread.try_recv()
+                {
+                    break (epoch, tag, reply);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
             let (epoch, tag, reply) = queued;
             let _ = real.send(crate::media_pipeline::MediaInput::Control(
                 MediaControl::SplitDetach {
                     epoch,
                     tag,
+                    stop_plays: false,
                     reply: None,
                 },
             ));

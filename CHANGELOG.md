@@ -18,6 +18,12 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `ws-takeover-party-mismatch`; `node_info` lists `ws_takeover_party`. An engine without it ignores
   the field and takes the offerer, so gate sending `answerer` on that feature. The proto crate gains
   `TakeoverParty` and the `party` field of the attach and the two bridge events (see the proto entry under Changed).
+- **Play to the parked party of a takeover.** During a WebSocket takeover on the actor path,
+  `play_media` (and `play_dtmf`, `stop_media`) naming the parked party plays to it on its own stream,
+  contiguous with the silence around it, without the taken party or the bot hearing it. A play naming
+  the taken party is refused `play-media-party-taken-over` (`play-dtmf-party-taken-over` for DTMF).
+  `detach_ws_bridge` stops every prompt toward the parked party before the parties are reconnected, each
+  reporting `play_finished` `stopped`, so none started on the controlling connection leaks into the direct call.
 
 ### Changed
 
@@ -52,6 +58,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 - A decoded recording that starts while the answerer is being taken gets the bot on its first channel
   from its first frame, and a failed start no longer releases a recording hold another recording still
   needs.
+- A prompt playing toward one party of an isolated call (a takeover, or a split) no longer cuts off the
+  other party's audio to the bot, the forks and the recordings: the decode ran only when nothing was
+  playing. On a split the egress tap of a direction a prompt plays toward is fed by the prompt only
+  (the other party's voice is not written into it as well).
+- A DTMF burst (`play_dtmf`) now moves the egress RTP timestamp on by the ticks it occupied, so the
+  audio after it continues at the stream's clock (RFC 4733 §2.5.1.2, RFC 3550 §5.1).
+- A URL fetch that finishes while a takeover is detached can no longer start playing into the
+  reconnected call: the cancel is carried to the actor, which refuses a start whose fetch was cancelled.
 
 ### Changed (proto, source-breaking)
 

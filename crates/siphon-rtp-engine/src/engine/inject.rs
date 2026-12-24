@@ -264,6 +264,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let Some(call_to) = self.owned_call(client, call_id, |call| call.to_tag.clone()) else {
             return unknown_call(call_id);
         };
+        // A burst toward the party a bot has taken over would replace the bot's audio: refused.
+        if self.names_taken_party(
+            call_id,
+            resolve_toward_a(from_tag, call_to.as_deref(), to_tag),
+        ) {
+            return CmdResult::Error {
+                reason: super::takeover::actor::PLAY_DTMF_TAKEN_REASON.to_string(),
+            };
+        }
         if !self.media.is_transcoding_call(call_id) {
             return error_result("play_dtmf", &"requires a media-processing call");
         }

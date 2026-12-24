@@ -600,7 +600,18 @@ a pcap capture, a DTMF block, an X3 interception) is taken over **with them runn
 no second `start`, one recording file. The "what the caller hears" channel of the recording and of every tee records
 the bot, the caller's own channel stays the caller, and the other party's voice is on no channel while the caller is taken; pcap and
 X3 record the wire (the bot toward the caller, silence toward the parked party); SIPREC keeps each
-party's ingress; the caller's DTMF goes to the bot. Every refusal carries its own token:
+party's ingress; the caller's DTMF goes to the bot.
+
+**Playing to the parked party.** On the actor path, `play_media` (and `play_dtmf`, `stop_media`)
+naming the *other* party's tag plays to it while the bot has the caller: a hold prompt or a tone, on
+the stream that party already had, contiguous with the silence either side of it. The caller and the
+bot never hear it, and the bot keeps hearing the caller. `play_finished` arrives as usual. A play
+naming the *caller* is refused `play-media-party-taken-over` (and a DTMF burst
+`play-dtmf-party-taken-over`): the caller hears the bot. `detach_ws_bridge` stops whatever is still
+playing to the parked party first (`play_finished` with `stopped`), so no prompt carries into the
+reconnected call. An unheld plain relay takes the registry path, which has no pipeline to play into;
+hold it with a tap, or use a secure, ICE or transcoding call, if you need prompts to the parked party.
+Every refusal carries its own token:
 
 | Shape | Reason token |
 |---|---|
@@ -615,6 +626,7 @@ party's ingress; the caller's DTMF goes to the bot. Every refusal carries its ow
 | Source of a multi-source tee (an X3 interception does not change this) | `ws-takeover-secondary-source`, or `ws-takeover-multi-source-tee` for its first source |
 | Source of a multi-source recording | `ws-takeover-multi-source-recording` |
 | A prompt, overlay or fetch in flight | `ws-takeover-prompt-playing` |
+| `play_media` naming the taken party, during the takeover | `play-media-party-taken-over` (`play-dtmf-party-taken-over` for `play_dtmf`) |
 | Parties number a format differently | `ws-takeover-payload-type-map` |
 | Codec the bridge cannot decode | `ws-takeover-undecodable` |
 | `ws_sample_rate` the bridge cannot serve | `ws-takeover-sample-rate` |

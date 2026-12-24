@@ -4,9 +4,12 @@
 use std::sync::Arc;
 
 use siphon_rtp_datapath::{Datapath, EndpointId};
-use siphon_rtp_proto::Event;
+use siphon_rtp_proto::{Event, PlayEndReason};
 
-use super::{MediaCall, MediaControl, MediaInput, Outbound, INJECT_TICK, QUALITY_INTERVAL_TICKS};
+use super::{
+    FinishedPlay, MediaCall, MediaControl, MediaInput, Outbound, INJECT_TICK,
+    QUALITY_INTERVAL_TICKS,
+};
 use crate::app_events::AppEventQueue;
 use crate::leg_traffic::LegTraffic;
 
@@ -108,47 +111,68 @@ pub(super) async fn run_media_call<D>(
                         duration_cap_ms,
                         play_id,
                         reply,
+                        fetch,
                     }) => {
-                        // Starting a superseding prompt displaces any prior one on the direction,
-                        // which emits a `PlayFinished{Superseded}` for the old play_id. An overlay
-                        // displaces nothing; it is rejected instead when every slot is taken.
-                        emitted.clear();
-                        let started = if overlay {
-                            call.start_play_overlay(
-                                toward_a,
-                                *request,
-                                gain,
-                                duration_cap_ms,
+                        // A fetch cancelled after it was handed over (a takeover's detach got there
+                        // first) never starts: it is reported stopped here, once, since the canceller
+                        // could no longer tell whether it had begun.
+                        if fetch.as_ref().is_some_and(|state| {
+                            state.load(std::sync::atomic::Ordering::Acquire) == crate::media_pipeline::FETCH_CANCELLED
+                        }) {
+                            emitted.clear();
+                            emitted.push(call.play_finished_event(FinishedPlay {
                                 play_id,
-                            )
+                                reason: PlayEndReason::Stopped,
+                                played_ms: 0,
+                            }));
+                            if let Some(reply) = reply {
+                                let _ = reply.send(Ok(()));
+                            }
+                            emit_events(&mut emitted, &events, &app_events);
                         } else {
-                            call.start_play_audio(
-                                toward_a,
-                                *request,
-                                gain,
-                                duration_cap_ms,
-                                play_id,
-                                &mut emitted,
-                            )
-                        };
-                        if let Err(error) = &started {
-                            tracing::warn!(
-                                target: "siphon_rtp::media",
-                                %error,
-                                play_id,
-                                overlay,
-                                "play_media rejected by the media pipeline"
-                            );
+                            // Starting a superseding prompt displaces any prior one on the direction,
+                            // which emits a `PlayFinished{Superseded}` for the old play_id. An overlay
+                            // displaces nothing; it is rejected instead when every slot is taken.
+                            emitted.clear();
+                            let started = if overlay {
+                                call.start_play_overlay(
+                                    toward_a,
+                                    *request,
+                                    gain,
+                                    duration_cap_ms,
+                                    play_id,
+                                )
+                            } else {
+                                call.start_play_audio(
+                                    toward_a,
+                                    *request,
+                                    gain,
+                                    duration_cap_ms,
+                                    play_id,
+                                    &mut emitted,
+                                )
+                            };
+                            if let Err(error) = &started {
+                                tracing::warn!(
+                                    target: "siphon_rtp::media",
+                                    %error,
+                                    play_id,
+                                    overlay,
+                                    "play_media rejected by the media pipeline"
+                                );
+                            }
+                            // Best-effort: the control task may already have given up on the reply.
+                            if let Some(reply) = reply {
+                                let _ = reply.send(started);
+                            }
+                            emit_events(&mut emitted, &events, &app_events);
                         }
-                        // Best-effort: the control task may already have given up on the reply.
-                        if let Some(reply) = reply {
-                            let _ = reply.send(started);
-                        }
-                        emit_events(&mut emitted, &events, &app_events);
                     }
                     MediaInput::Control(MediaControl::PlayDtmf { toward_a, digits, duration_ms, volume, pause_ms, reply }) => {
-                        let outcome = call.start_play_dtmf(toward_a, &digits, duration_ms, volume, pause_ms);
+                        emitted.clear();
+                        let outcome = call.start_play_dtmf(toward_a, &digits, duration_ms, volume, pause_ms, &mut emitted);
                         let _ = reply.send(outcome);
+                        emit_events(&mut emitted, &events, &app_events);
                     }
                     MediaInput::Control(MediaControl::StopPlay) => {
                         // An explicit stop ends every prompt and overlay with `PlayFinished{Stopped}`.
@@ -240,8 +264,12 @@ pub(super) async fn run_media_call<D>(
                             adopted.store(true, std::sync::atomic::Ordering::Release);
                         }
                     }
-                    MediaInput::Control(MediaControl::SplitDetach { epoch, tag, reply }) => {
-                        let outcome = call.end_split(epoch, &tag);
+                    MediaInput::Control(MediaControl::SplitDetach { epoch, tag, stop_plays, reply }) => {
+                        // A takeover's detach ends every prompt toward the parked party in the same
+                        // step, before the parties are reconnected: none leaks into the direct path.
+                        emitted.clear();
+                        let outcome = call.end_split_ending_plays(epoch, &tag, stop_plays, &mut emitted);
+                        emit_events(&mut emitted, &events, &app_events);
                         if let Some(reply) = reply {
                             let _ = reply.send(outcome);
                         }
