@@ -4,7 +4,8 @@
 //! a `>10%` regression. Measured is what the fax terminal does per UDPTL datagram: on receive, the
 //! UDPTL decode, in-order delivery and IFP decode with a walk of its fields; on send, the IFP encode
 //! and the UDPTL encode with redundancy. The datagram is an ECM page frame (a 256-octet HDLC frame)
-//! with two secondaries. Building the input runs in the `setup` fn and is not counted. See the CI
+//! with two secondaries. After receive, the T.30 step: HDLC reassembly of the page frame's fields and
+//! the FCD frame parse. Building the input runs in the `setup` fn and is not counted. See the CI
 //! `perf-gate` job.
 
 #![allow(
@@ -18,9 +19,10 @@ use iai_callgrind::{
 };
 use std::hint::black_box;
 
+use siphon_rtp_fax::t30::{FcdFrame, Frame};
 use siphon_rtp_fax::{
-    DataField, DataRate, FieldType, IfpPacket, MessageType, Syntax, UdptlPacket, UdptlReceiver,
-    UdptlSender,
+    DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, MessageType, Syntax,
+    UdptlPacket, UdptlReceiver, UdptlSender,
 };
 
 const FRAME: [u8; 256] = [0x5a; 256];
@@ -115,7 +117,44 @@ fn udptl_send(input: (UdptlSender, Vec<u8>, Vec<u8>)) {
     black_box(out.len());
 }
 
-library_benchmark_group!(name = fax; benchmarks = udptl_receive, udptl_send);
+/// An ECM FCD frame: address, control, FCF, frame number 0, then 252 octets of T.4 data.
+const FCD_FRAME: [u8; 256] = {
+    let mut frame = [0x5a; 256];
+    frame[0] = 0xFF;
+    frame[1] = 0xC0;
+    frame[2] = 0x60;
+    frame[3] = 0x00;
+    frame
+};
+
+fn t30_setup() -> HdlcAssembler {
+    HdlcAssembler::new()
+}
+
+#[library_benchmark]
+#[bench::fcd_frame(setup = t30_setup)]
+fn t30_receive(mut assembler: HdlcAssembler) {
+    let fields = [
+        DataField {
+            field_type: FieldType::HdlcData,
+            data: Some(&FCD_FRAME),
+        },
+        DataField {
+            field_type: FieldType::HdlcFcsOk,
+            data: None,
+        },
+    ];
+    let mut octets = 0usize;
+    for field in black_box(fields) {
+        if let Some(HdlcEvent::Frame { octets: frame, .. }) = assembler.push(field) {
+            let frame = Frame::parse(frame).expect("parses");
+            octets += FcdFrame::parse(frame.fif).expect("parses").data.len();
+        }
+    }
+    black_box(octets);
+}
+
+library_benchmark_group!(name = fax; benchmarks = udptl_receive, udptl_send, t30_receive);
 
 main!(
     config = LibraryBenchmarkConfig::default()

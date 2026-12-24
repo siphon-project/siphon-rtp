@@ -231,3 +231,12 @@ path = "fuzz_targets/udptl_fuzz.rs"
 test = false
 doc = false
 bench = false
+
+# ITU-T T.30 §5.3 / Annex A, T.4 Annex A, T.38 Table 5 — HDLC reassembly from IFP fields and every
+# T.30 frame and information field parser
+[[bin]]
+name = "t30_frame_fuzz"
+path = "fuzz_targets/t30_frame_fuzz.rs"
+test = false
+doc = false
+bench = false
