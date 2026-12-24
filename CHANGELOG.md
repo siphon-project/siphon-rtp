@@ -7,6 +7,20 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **`siphon-rtp-fax`: a T.38 IFP and UDPTL codec, the first piece of fax termination.** A new
+  workspace crate with the ITU-T T.38 Annex A IFP packet codec, for both the 1998 syntax (versions 0
+  and 1) and the 2002 syntax (versions 2 and later), which differ in one extension bit on every data
+  field and so misdecode each other silently. Encoding is BASIC-ALIGNED PER as T.38 clause 7.1
+  specifies. The UDPTL transport delivers IFP packets in sequence order and recovers lost ones from
+  redundant secondaries; its sender repeats recent primaries within the peer's `T38FaxMaxDatagram`.
+  Parity FEC datagrams are decoded but not used for recovery: Annex C contradicts itself on the FEC
+  length and span, and an answerer that lacks a mode it is offered answers a different one, so
+  sessions run on redundancy. Decoding borrows from the datagram and never allocates; both decoders
+  are fuzzed and their vectors were checked with Wireshark's T.38 dissector. Nothing in the engine
+  uses the crate yet.
+
 ## [1.10.1] — 2026-12-22
 
 ### Fixed

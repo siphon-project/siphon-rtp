@@ -1,0 +1,100 @@
+//! Per-datagram cost of the T.38 receive and send paths: the work the fax terminal does for every
+//! UDPTL datagram of a call.
+//!
+//! The datagram is the heaviest common shape: an ECM page frame (T.30 §A: a 256-octet HDLC frame
+//! carried as `hdlc-data` + `hdlc-fcs-OK`) at V.17 14400, with two redundant secondaries of the same
+//! size, the depth a typical gateway sends.
+
+#![allow(clippy::expect_used)]
+
+use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use siphon_rtp_fax::{
+    DataField, DataRate, FieldType, IfpPacket, MessageType, Syntax, UdptlPacket, UdptlReceiver,
+    UdptlSender,
+};
+
+fn page_frame_ifp() -> Vec<u8> {
+    let frame = [0x5au8; 256];
+    let fields = [
+        DataField {
+            field_type: FieldType::HdlcData,
+            data: Some(&frame),
+        },
+        DataField {
+            field_type: FieldType::HdlcFcsOk,
+            data: None,
+        },
+    ];
+    let mut out = Vec::new();
+    IfpPacket::encode(
+        MessageType::Data(DataRate::V17At14400),
+        &fields,
+        Syntax::Syntax2002,
+        &mut out,
+    )
+    .expect("encodes");
+    out
+}
+
+fn benchmarks(criterion: &mut Criterion) {
+    let ifp = page_frame_ifp();
+    let mut sender = UdptlSender::new(2, 1400);
+    let mut datagram = Vec::new();
+    for _ in 0..3 {
+        datagram.clear();
+        sender.encode(&ifp, &mut datagram).expect("encodes");
+    }
+
+    criterion.bench_function("udptl_receive_decode_page_frame", |bencher| {
+        let mut receiver = UdptlReceiver::new();
+        let mut sequence = 0u16;
+        bencher.iter(|| {
+            // Re-stamp the sequence so every iteration is a fresh in-order datagram.
+            datagram[..2].copy_from_slice(&sequence.to_be_bytes());
+            sequence = sequence.wrapping_add(1);
+            let packet = UdptlPacket::decode(black_box(&datagram)).expect("decodes");
+            let mut octets = 0usize;
+            receiver.receive(&packet, |_, primary| {
+                if let Ok(ifp) = IfpPacket::decode(primary, Syntax::Syntax2002) {
+                    for field in ifp.fields() {
+                        octets += field.data.map_or(0, <[u8]>::len);
+                    }
+                }
+            });
+            black_box(octets)
+        });
+    });
+
+    criterion.bench_function("udptl_send_encode_page_frame", |bencher| {
+        let frame = [0x5au8; 256];
+        let fields = [
+            DataField {
+                field_type: FieldType::HdlcData,
+                data: Some(&frame),
+            },
+            DataField {
+                field_type: FieldType::HdlcFcsOk,
+                data: None,
+            },
+        ];
+        let mut sender = UdptlSender::new(2, 1400);
+        let mut ifp = Vec::with_capacity(512);
+        let mut out = Vec::with_capacity(1500);
+        bencher.iter(|| {
+            ifp.clear();
+            out.clear();
+            IfpPacket::encode(
+                MessageType::Data(DataRate::V17At14400),
+                black_box(&fields),
+                Syntax::Syntax2002,
+                &mut ifp,
+            )
+            .expect("encodes");
+            sender.encode(&ifp, &mut out).expect("encodes");
+            black_box(out.len())
+        });
+    });
+}
+
+criterion_group!(benches, benchmarks);
+criterion_main!(benches);

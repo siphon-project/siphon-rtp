@@ -2377,6 +2377,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "siphon-rtp-fax"
+version = "1.10.1"
+dependencies = [
+ "criterion",
+ "iai-callgrind",
+ "proptest",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "siphon-rtp-hep"
 version = "1.10.1"
 dependencies = [

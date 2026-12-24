@@ -290,7 +290,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          BENCHES="--bench codec_iai --bench media_iai --bench srtp_iai"
+          BENCHES="--bench codec_iai --bench media_iai --bench srtp_iai --bench fax_iai"
           # The runner must be exactly the iai-callgrind version in the checkout's Cargo.lock, and a
           # PR that bumps it has a different one on base and head: install the matching runner
           # before each side instead of pinning one here.

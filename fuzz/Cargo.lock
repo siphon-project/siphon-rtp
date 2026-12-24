@@ -1948,6 +1948,13 @@ name = "siphon-rtp-ebpf-common"
 version = "1.10.1"
 
 [[package]]
+name = "siphon-rtp-fax"
+version = "1.10.1"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "siphon-rtp-fuzz"
 version = "0.0.0"
 dependencies = [
@@ -1956,6 +1963,7 @@ dependencies = [
  "siphon-rtp",
  "siphon-rtp-codec",
  "siphon-rtp-dtls",
+ "siphon-rtp-fax",
  "siphon-rtp-ice",
  "siphon-rtp-li",
  "siphon-rtp-media",
