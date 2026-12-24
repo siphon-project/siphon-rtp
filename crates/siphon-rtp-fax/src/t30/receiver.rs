@@ -296,6 +296,11 @@ pub struct Receiver {
     remote_ident: Option<String>,
     /// The frames sent last, for a CRP and for a repeated command.
     last_sent: Vec<Vec<u8>>,
+    /// When those frames were handed out, until [`Receiver::transmitted`] says they went.
+    emitted_at: Option<Millis>,
+    /// The caller's time at the latest call that can send frames (`carrier` and `image_data` never
+    /// do, and stay off this per-packet store).
+    clock: Millis,
     /// The post-message command answered last, to answer its repetition the same way.
     last_answered: Option<PostMessage>,
     /// The page being received or answered, from 1.
@@ -410,6 +415,8 @@ impl Receiver {
             t1_end: None,
             remote_ident: None,
             last_sent: Vec::new(),
+            emitted_at: None,
+            clock: 0,
             last_answered: None,
             page: 0,
             confirmed: 0,
@@ -438,6 +445,7 @@ impl Receiver {
     /// Answer the call: silence, CED, then CSI and DIS (T.30 §4.1.1, §5.2). Without CED the
     /// identification goes out at once.
     pub fn start(&mut self, now: Millis) {
+        self.clock = now;
         if self.state != State::Idle {
             return;
         }
@@ -451,6 +459,7 @@ impl Receiver {
 
     /// The time is `now`: run any timer that has expired.
     pub fn tick(&mut self, now: Millis) {
+        self.clock = now;
         let Some(deadline) = self.deadline else {
             return;
         };
@@ -480,6 +489,21 @@ impl Receiver {
         }
     }
 
+    /// The frames of the last [`Output::SendFrames`] finished going out at `now`. A timer started
+    /// when they were handed out runs from here instead: T.30 counts T2 and T4 from the end of our
+    /// signal (§5.4.3.1, Figure 5-2), and a V.21 burst takes a second or two on the wire. Without
+    /// this call the timers run from the hand-out, which suits a caller that sends at once.
+    pub fn transmitted(&mut self, now: Millis) {
+        let Some(emitted_at) = self.emitted_at.take() else {
+            return;
+        };
+        if let Some(deadline) = &mut self.deadline {
+            if *deadline > emitted_at {
+                *deadline += now.saturating_sub(emitted_at);
+            }
+        }
+    }
+
     /// V.21 signal from the transmitter is arriving (a preamble, frame octets): a response is on its
     /// way, so the timers that would repeat or give up wait (T.30 §5.4.3.1: T2 is reset by flags).
     pub fn carrier(&mut self, now: Millis) {
@@ -497,6 +521,7 @@ impl Receiver {
 
     /// A frame with a good FCS arrived.
     pub fn frame(&mut self, frame: Frame<'_>, now: Millis) {
+        self.clock = now;
         if matches!(self.state, State::Idle | State::Done) {
             return;
         }
@@ -570,6 +595,7 @@ impl Receiver {
 
     /// The image data signal ended (T.38 `t4-non-ecm-sig-end`, or the carrier dropping).
     pub fn image_end(&mut self, now: Millis) {
+        self.clock = now;
         match self.state {
             State::ReceivingTraining(rate, run) => {
                 let needed = u64::from(rate.bit_rate()) * TCF_ZERO_RUN / 1_000;
@@ -597,6 +623,7 @@ impl Receiver {
 
     /// The caller's verdict on the page that just ended.
     pub fn page_complete(&mut self, quality: PageQuality, now: Millis) {
+        self.clock = now;
         if let State::AwaitPostMessage { command, .. } = self.state {
             match command {
                 Some(command) => self.answer(command, quality, now),
@@ -1006,6 +1033,7 @@ impl Receiver {
     }
 
     fn send(&mut self, frames: Vec<Vec<u8>>) {
+        self.emitted_at = Some(self.clock);
         self.last_sent.clone_from(&frames);
         self.outputs.push_back(Output::SendFrames(frames));
     }
@@ -1733,6 +1761,46 @@ mod tests {
         );
         // DIS at 0, 3, ..., 33 s; at 36 s T1 has run out.
         assert_eq!(harness.sent.len(), 13);
+    }
+
+    #[test]
+    fn t4_runs_from_the_end_of_our_dis_once_it_is_known() {
+        let mut harness = Harness::answered();
+        // The DIS took 1.6 s on the wire.
+        harness.receiver.transmitted(1_600);
+        harness.advance(T4 + 1_599);
+        assert_eq!(harness.sent.len(), 1);
+        harness.advance(T4 + 1_600);
+        assert_eq!(
+            harness.sent.len(),
+            2,
+            "DIS again, T4 after the first one ended"
+        );
+        // The repeat went out at 4.6 s and took 1.6 s too.
+        let repeated = T4 + 1_600;
+        harness.receiver.transmitted(repeated + 1_600);
+        assert_eq!(
+            harness.receiver.next_deadline(),
+            Some(repeated + 1_600 + T4)
+        );
+        // A second report for the same frames changes nothing.
+        harness.receiver.transmitted(repeated + 5_000);
+        assert_eq!(
+            harness.receiver.next_deadline(),
+            Some(repeated + 1_600 + T4)
+        );
+    }
+
+    #[test]
+    fn t2_after_cfr_runs_from_the_end_of_the_cfr() {
+        let mut harness = Harness::answered();
+        harness.train();
+        let handed_out = harness.now;
+        harness.receiver.transmitted(handed_out + 1_200);
+        assert_eq!(
+            harness.receiver.next_deadline(),
+            Some(handed_out + 1_200 + T2)
+        );
     }
 
     #[test]

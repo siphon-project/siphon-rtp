@@ -6,7 +6,8 @@
 //! and the UDPTL encode with redundancy. The datagram is an ECM page frame (a 256-octet HDLC frame)
 //! with two secondaries. After receive, the T.30 step: HDLC reassembly of the page frame's fields and
 //! the FCD frame parse; the receiver taking one packet of non-ECM page data; and the receiver storing
-//! one ECM frame. Building the input runs in the `setup` fn and is not counted. See the CI
+//! one ECM frame. Last, the receiving terminal taking one such datagram end to end (UDPTL, IFP,
+//! HDLC, the ECM block store). Building the input runs in the `setup` fn and is not counted. See the CI
 //! `perf-gate` job.
 
 #![allow(
@@ -21,9 +22,10 @@ use iai_callgrind::{
 use std::hint::black_box;
 
 use siphon_rtp_fax::t30::{FcdFrame, Fcf, Frame, ImageData, Receiver, ReceiverConfig};
+use siphon_rtp_fax::terminal::{LinkConfig, ReceivingConfig, ReceivingTerminal};
 use siphon_rtp_fax::{
-    DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, MessageType, Syntax,
-    UdptlPacket, UdptlReceiver, UdptlSender,
+    DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, Indicator, MessageType,
+    Syntax, UdptlPacket, UdptlReceiver, UdptlSender,
 };
 
 const FRAME: [u8; 256] = [0x5a; 256];
@@ -242,13 +244,156 @@ fn t30_receiver_ecm_frame(input: (Receiver, [u8; 257])) -> Receiver {
     receiver
 }
 
+/// The far end's datagram for one IFP packet: 2002 syntax, redundancy 2.
+fn peer_datagram(
+    peer: &mut UdptlSender,
+    message: MessageType,
+    fields: &[DataField<'_>],
+) -> Vec<u8> {
+    let mut ifp = Vec::new();
+    IfpPacket::encode(message, fields, Syntax::Syntax2002, &mut ifp).expect("encodes");
+    let mut datagram = Vec::new();
+    peer.encode(&ifp, &mut datagram).expect("fits");
+    datagram
+}
+
+/// A whole HDLC frame and its FCS-OK in one datagram, the way a gateway packs an ECM frame.
+fn frame_datagram(peer: &mut UdptlSender, rate: DataRate, frame: &Frame<'_>) -> Vec<u8> {
+    let mut octets = Vec::new();
+    frame.encode(&mut octets);
+    peer_datagram(
+        peer,
+        MessageType::Data(rate),
+        &[
+            DataField {
+                field_type: FieldType::HdlcData,
+                data: Some(&octets),
+            },
+            DataField {
+                field_type: FieldType::HdlcFcsOk,
+                data: None,
+            },
+        ],
+    )
+}
+
+fn fcd_frame(fif: &[u8]) -> Frame<'_> {
+    Frame {
+        final_frame: false,
+        fcf: Fcf::Fcd,
+        x: false,
+        fif,
+    }
+}
+
+/// A receiving terminal that took the v2-ecm fixture's DCS (ECM, 256-octet frames), its training
+/// and frame 0 of the first block, all as datagrams; and the far end that sent them.
+fn ecm_terminal() -> (ReceivingTerminal, UdptlSender) {
+    let mut terminal = ReceivingTerminal::new(ReceivingConfig {
+        link: LinkConfig {
+            version: 2,
+            redundancy: 2,
+            max_datagram: 1_400,
+        },
+        receiver: ReceiverConfig {
+            send_ced: false,
+            ..ReceiverConfig::default()
+        },
+    })
+    .expect("valid config");
+    let mut peer = UdptlSender::new(2, 1_400);
+    let zeros = [0u8; 270];
+    let mut datagrams = vec![
+        peer_datagram(
+            &mut peer,
+            MessageType::Indicator(Indicator::V21Preamble),
+            &[],
+        ),
+        frame_datagram(
+            &mut peer,
+            DataRate::V21,
+            &Frame {
+                final_frame: true,
+                fcf: Fcf::Dcs,
+                x: true,
+                fif: &[0x00, 0x46, 0x1F, 0x22],
+            },
+        ),
+        peer_datagram(
+            &mut peer,
+            MessageType::Indicator(Indicator::V17LongTraining14400),
+            &[],
+        ),
+    ];
+    for _ in 0..10 {
+        datagrams.push(peer_datagram(
+            &mut peer,
+            MessageType::Data(DataRate::V17At14400),
+            &[DataField {
+                field_type: FieldType::T4NonEcmData,
+                data: Some(&zeros),
+            }],
+        ));
+    }
+    datagrams.push(peer_datagram(
+        &mut peer,
+        MessageType::Data(DataRate::V17At14400),
+        &[DataField {
+            field_type: FieldType::T4NonEcmSignalEnd,
+            data: None,
+        }],
+    ));
+    let mut fif = [0x5au8; 257];
+    fif[0] = 0;
+    datagrams.push(frame_datagram(
+        &mut peer,
+        DataRate::V17At14400,
+        &fcd_frame(&fif),
+    ));
+    terminal.start(0);
+    for (index, datagram) in (1u64..).zip(&datagrams) {
+        terminal
+            .receive(datagram, index * 20, |_| {})
+            .expect("udptl");
+    }
+    while terminal.poll_event().is_some() {}
+    let mut out = Vec::new();
+    while terminal.poll_transmit(1_000, &mut out).expect("fits") {
+        out.clear();
+    }
+    (terminal, peer)
+}
+
+/// The ECM terminal and the datagram carrying frame 1 of the block.
+fn terminal_setup() -> (ReceivingTerminal, Vec<u8>) {
+    let (terminal, mut peer) = ecm_terminal();
+    let mut fif = [0x5au8; 257];
+    fif[0] = 1u8.reverse_bits();
+    let datagram = frame_datagram(&mut peer, DataRate::V17At14400, &fcd_frame(&fif));
+    (terminal, datagram)
+}
+
+#[library_benchmark]
+#[bench::fcd_datagram(setup = terminal_setup)]
+fn terminal_receive(input: (ReceivingTerminal, Vec<u8>)) -> ReceivingTerminal {
+    let (mut terminal, datagram) = input;
+    terminal
+        .receive(black_box(&datagram), 2_000, |data| {
+            black_box(data);
+        })
+        .expect("udptl");
+    // Returned, so its drop runs outside the measurement.
+    terminal
+}
+
 library_benchmark_group!(
     name = fax;
     benchmarks = udptl_receive,
         udptl_send,
         t30_receive,
         t30_receiver_page_data,
-        t30_receiver_ecm_frame
+        t30_receiver_ecm_frame,
+        terminal_receive
 );
 
 main!(

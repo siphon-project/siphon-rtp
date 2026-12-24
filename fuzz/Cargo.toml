@@ -248,3 +248,11 @@ path = "fuzz_targets/t30_receiver_fuzz.rs"
 test = false
 doc = false
 bench = false
+
+# Receiving fax terminal against a hostile T.38 peer
+[[bin]]
+name = "t38_terminal_fuzz"
+path = "fuzz_targets/t38_terminal_fuzz.rs"
+test = false
+doc = false
+bench = false
