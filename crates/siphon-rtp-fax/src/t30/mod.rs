@@ -3,9 +3,10 @@
 //! - [`frame`]: the HDLC frame (address, control, FCF, FIF) and every facsimile control field;
 //! - [`capabilities`]: the DIS, DTC and DCS bit field of Table 2;
 //! - [`ident`]: CSI, TSI and the other 20-digit identifications;
-//! - [`ecm`]: the error correction mode frames of Annex A and T.4 Annex A.
+//! - [`ecm`]: the error correction mode frames of Annex A and T.4 Annex A;
+//! - [`receiver`]: the called terminal's procedure, as a sans-I/O state machine.
 //!
-//! All of these parse frames off the network: they never panic and borrow from the frame.
+//! The parsers take frames off the network: they never panic and borrow from the frame.
 //!
 //! Bit order is the one thing to keep straight. T.38 carries the first bit T.30 transmits in the
 //! most significant bit of an octet (T.38 §7.1.2). FCFs and the Table 2 bit field are defined in
@@ -16,12 +17,16 @@ pub mod capabilities;
 pub mod ecm;
 pub mod frame;
 pub mod ident;
+pub mod receiver;
 
 use thiserror::Error;
 
 pub use capabilities::{Capabilities, CapabilitiesBuilder, ModemCapability, SignallingRate};
 pub use ecm::{FcdFrame, PartialPageRequest, PartialPageSignal, PostMessage};
 pub use frame::{Fcf, Frame};
+pub use receiver::{
+    FailReason, ImageData, Negotiated, Output, PageQuality, Receiver, ReceiverConfig, ReceiverEvent,
+};
 
 /// Why a T.30 frame or one of its information fields is malformed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]

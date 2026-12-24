@@ -4,8 +4,9 @@
 //! significant bit of the least significant digit shall be the first bit transmitted". The least
 //! significant digit is the last character of the number as written, so the characters go out last
 //! first, each one LSB first. T.38 puts the first transmitted bit in the most significant bit of an
-//! octet (T.38 §7.1.2), which makes each octet the character bit-reversed. The number is left-aligned
-//! and padded with spaces, so a short number starts with its padding on the wire.
+//! octet (T.38 §7.1.2), which makes each octet the character bit-reversed. A short number sits at the
+//! least significant end of the 20 digits, with spaces filling the most significant positions, so on
+//! the wire its last digit comes first and the padding last (as spandsp sends it).
 
 use super::T30Error;
 
@@ -65,8 +66,8 @@ pub fn encode(number: &str, out: &mut Vec<u8>) -> Result<(), T30Error> {
         return Err(T30Error::IdentCharacter(bad));
     }
     let padding = IDENT_OCTETS - bytes.len();
-    out.extend(std::iter::repeat_n(b' '.reverse_bits(), padding));
     out.extend(bytes.iter().rev().map(|character| character.reverse_bits()));
+    out.extend(std::iter::repeat_n(b' '.reverse_bits(), padding));
     Ok(())
 }
 
@@ -74,10 +75,11 @@ pub fn encode(number: &str, out: &mut Vec<u8>) -> Result<(), T30Error> {
 mod tests {
     use super::*;
 
-    /// The CSI FIF spandsp sent in the fixtures for the number "0002" (Wireshark: Number:0002).
+    /// The CSI FIF spandsp sent in the fixtures for the number "0002" (Wireshark: Number:0002):
+    /// '2', '0', '0', '0' bit-reversed, then 16 spaces.
     const FIXTURE_CSI: [u8; 20] = [
-        0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
-        0x04, 0x4C, 0x0C, 0x0C, 0x0C,
+        0x4C, 0x0C, 0x0C, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+        0x04, 0x04, 0x04, 0x04, 0x04,
     ];
 
     #[test]
@@ -130,7 +132,7 @@ mod tests {
         assert_eq!(encode("abc", &mut out), Err(T30Error::IdentCharacter(b'a')));
         assert!(out.is_empty());
         let mut fif = FIXTURE_CSI;
-        fif[0] = b'*'.reverse_bits();
+        fif[19] = b'*'.reverse_bits();
         let mut number = String::new();
         assert_eq!(
             decode(&fif, &mut number),
