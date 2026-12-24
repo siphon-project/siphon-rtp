@@ -4,8 +4,10 @@
 //! - [`capabilities`]: the DIS, DTC and DCS bit field of Table 2;
 //! - [`ident`]: CSI, TSI and the other 20-digit identifications;
 //! - [`ecm`]: the error correction mode frames of Annex A and T.4 Annex A;
+//! - [`session`]: what both roles share: the clock and timers, the negotiated session, failures;
 //! - [`receiver`]: the called terminal's procedure, with and without error correction mode, as a
-//!   sans-I/O state machine.
+//!   sans-I/O state machine;
+//! - [`transmitter`]: the calling terminal's procedure for sending, without error correction mode.
 //!
 //! The parsers take frames off the network: they never panic and borrow from the frame.
 //!
@@ -20,6 +22,8 @@ pub mod ecm;
 pub mod frame;
 pub mod ident;
 pub mod receiver;
+pub mod session;
+pub mod transmitter;
 
 use thiserror::Error;
 
@@ -30,6 +34,7 @@ pub use receiver::{
     Coding, FailReason, ImageData, Negotiated, Output, PageQuality, Receiver, ReceiverConfig,
     ReceiverEvent,
 };
+pub use transmitter::{Transmitter, TransmitterConfig, TransmitterEvent, TransmitterOutput};
 
 /// Why a T.30 frame or one of its information fields is malformed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
