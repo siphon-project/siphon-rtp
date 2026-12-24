@@ -595,11 +595,16 @@ relay it is sent nothing. That is what a takeover is; put the other
 party on hold at the SIP layer if it should not simply hear silence. A plain relay is taken over by
 unwiring A↔B. A secure (SDES or DTLS), ICE or transcoding call is taken over inside the media
 actor: no re-INVITE, no new handshake, the keys and the selected pair stay. Only an answered
-two-party call with nothing else attached can be taken over, and every refusal carries its own token:
+two-party call can be taken over. A call that carries taps (WS tees, a decoded recording, SIPREC,
+a pcap capture, a DTMF block, an X3 interception) is taken over **with them running**: no restart,
+no second `start`, one recording file. The "what the caller hears" channel of the recording and of every tee records
+the bot, the caller's own channel stays the caller, and the other party's voice is on no channel while the caller is taken; pcap and
+X3 record the wire (the bot toward the caller, silence toward the parked party); SIPREC keeps each
+party's ingress; the caller's DTMF goes to the bot. Every refusal carries its own token:
 
 | Shape | Reason token |
 |---|---|
-| Recording, SIPREC subscription, WS tee or DTMF block attached (an X3 interception is carried onto the bridge) | `ws-takeover-call-is-held` |
+| Echo-test mode on (echo reflects each party to itself) | `ws-takeover-echo` |
 | Seated in a conference room | `ws-takeover-seated` |
 | Answered by the engine itself (`answer_local`) and since given a far party | `ws-takeover-answer-local` |
 | Already bridged or split (a re-point of an actor takeover too: detach, then attach) | `ws-takeover-already-bridged` |
@@ -607,7 +612,10 @@ two-party call with nothing else attached can be taken over, and every refusal c
 | Bundled or separate video | `ws-takeover-bundled-video` |
 | RFC 4103 text stream | `ws-takeover-text` |
 | T.38 fax stream, or a `fax_passthrough` call | `ws-takeover-fax-passthrough` |
-| Source of a multi-source tee (an X3 interception does not change this) | `ws-takeover-secondary-source` |
+| Source of a multi-source tee (an X3 interception does not change this) | `ws-takeover-secondary-source`, or `ws-takeover-multi-source-tee` for its first source |
+| Source of a multi-source recording | `ws-takeover-multi-source-recording` |
+| A prompt, overlay or fetch in flight | `ws-takeover-prompt-playing` |
+| Parties number a format differently | `ws-takeover-payload-type-map` |
 | Codec the bridge cannot decode | `ws-takeover-undecodable` |
 | `ws_sample_rate` the bridge cannot serve | `ws-takeover-sample-rate` |
 | DTLS re-handshake while taken over | `ws-takeover-renegotiation` |

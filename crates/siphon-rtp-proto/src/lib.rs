@@ -1061,8 +1061,10 @@ pub enum Command {
     ///   crypto bridge, ICE, transcoding) the legs never move: the actor feeds the bot what the
     ///   offerer says, plays the offerer what the bot says, and **parks** the other party, which
     ///   hears digital silence on its own stream (keys and latch untouched) for as long as the
-    ///   takeover lasts. A call something else holds (recording, SIPREC, WS tee, DTMF block) is
-    ///   refused `ws-takeover-call-is-held`; so are seated, already-bridged, unanswered,
+    ///   takeover lasts. A call something else holds (recording, SIPREC, WS tee, pcap capture,
+    ///   DTMF block, interception) is taken over and its taps keep running (what each carries
+    ///   while the party is taken is in the control docs); a call in echo-test mode is refused
+    ///   `ws-takeover-echo`, so are seated, already-bridged, unanswered,
     ///   video, text, fax and DTLS-pending calls, each with its own token. **The other party hears
     ///   nothing real for as long as the takeover lasts**; that is what a takeover *is*, and
     ///   [`Command::DetachWsBridge`] puts the call back.

@@ -153,6 +153,7 @@ mod ws_split;
 mod ws_start_metadata;
 mod ws_takeover_actor;
 mod ws_takeover_edges;
+mod ws_takeover_held;
 mod ws_takeover_order;
 mod ws_tee_streams;
 mod x3_hand_over;
@@ -26995,10 +26996,9 @@ async fn attaching_a_ws_bridge_is_refused_where_there_is_no_answered_call_to_tak
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn attaching_a_ws_bridge_is_refused_while_a_tee_holds_the_call() {
-    // A tee taps the post-decode fan-out of the very media path a takeover removes. Refusing is
-    // the same posture `attach_ws_tee` already takes in the other direction (a takeover call
-    // cannot be teed) — neither side silently turns the other off.
+async fn attaching_a_ws_bridge_takes_over_a_call_a_tee_holds_and_leaves_the_tee_running() {
+    // A tee is a fork of the decode the takeover leaves running: the call is taken over inside the
+    // actor, and the tee goes on, neither side silently turning the other off.
     let (engine, _a, _b) = two_party_relay("ws-vs-tee").await;
     let (tee_uri, _tee_frames) = tee_server().await;
     let teed = engine
@@ -27019,7 +27019,7 @@ async fn attaching_a_ws_bridge_is_refused_while_a_tee_holds_the_call() {
     assert!(matches!(teed, CmdResult::Ok { .. }), "{teed:?}");
 
     let (ws_uri, _frames, _down) = takeover_ws_server().await;
-    match engine
+    let attached = engine
         .handle(
             CLIENT,
             Command::AttachWsBridge {
@@ -27030,19 +27030,14 @@ async fn attaching_a_ws_bridge_is_refused_while_a_tee_holds_the_call() {
                 metadata: None,
             },
         )
-        .await
-    {
-        CmdResult::Error { reason } => {
-            assert!(reason.contains("ws-takeover-call-is-held"), "got: {reason}");
-        }
-        other => panic!("a teed call must be refused, got {other:?}"),
-    }
-    assert!(!engine.ws().is_ws_call("ws-vs-tee"), "nothing attached");
+        .await;
+    assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
     assert_eq!(
-        engine.ws_tee_count(),
+        engine.ws_actor_takeover_count(),
         1,
-        "the tee is untouched by the refusal"
+        "taken over in the actor"
     );
+    assert_eq!(engine.ws_tee_count(), 1, "the tee is untouched");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

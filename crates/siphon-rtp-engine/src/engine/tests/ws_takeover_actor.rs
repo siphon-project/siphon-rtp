@@ -196,7 +196,7 @@ pub(super) fn refusal(result: CmdResult) -> String {
 
 /// One SSRC, and a sequence number that rises by one on every packet it heard.
 #[track_caller]
-fn assert_stream_continuity(heard: &Heard, ssrc: u32, who: &str) {
+pub(super) fn assert_stream_continuity(heard: &Heard, ssrc: u32, who: &str) {
     assert!(
         heard.media.len() > 100,
         "{who}: heard {} packets",
@@ -644,16 +644,23 @@ async fn a_call_that_cannot_be_taken_over_is_refused_with_its_token_before_the_b
     assert!(reason.contains("ws-takeover-bundled-video"), "{reason}");
     assert_untouched(&rig);
 
-    // A call something else holds (here an audio recording's promotion): PR-1b refuses it.
-    let rig = srtp_rig().await;
-    rig.engine
-        .calls
-        .get_mut(rig.call_id)
-        .expect("call")
-        .promotion_reasons
-        .insert(PromotionReason::AudioRecording);
+    // A call in echo-test mode: it reflects each party to itself, which no takeover view can give.
+    let rig = plain_rig().await;
+    let echoing = rig
+        .engine
+        .handle(
+            CLIENT,
+            Command::Echo {
+                call_id: rig.call_id.into(),
+                from_tag: "a".into(),
+                to_tag: None,
+                enabled: true,
+            },
+        )
+        .await;
+    assert!(matches!(echoing, CmdResult::Ok { .. }), "{echoing:?}");
     let reason = refusal(rig.engine.handle(CLIENT, attach_command(&rig, &bot)).await);
-    assert!(reason.contains("ws-takeover-call-is-held"), "{reason}");
+    assert!(reason.contains("ws-takeover-echo"), "{reason}");
 
     // The same call twice: the second attach finds it bridged.
     let rig = srtp_rig().await;

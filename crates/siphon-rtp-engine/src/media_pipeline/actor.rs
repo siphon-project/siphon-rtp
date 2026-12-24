@@ -227,6 +227,17 @@ pub(super) async fn run_media_call<D>(
                         call.remove_plain_tap(&tag);
                     }
                     MediaInput::Control(MediaControl::SplitAttach(attach)) => call.attach_split(*attach),
+                    MediaInput::Control(MediaControl::PromptState { reply }) => {
+                        let _ = reply.send(call.has_injection() || call.has_overlay());
+                    }
+                    MediaInput::Control(MediaControl::AddHeard { issued, heard, adopted }) => {
+                        if call.add_heard(issued, heard) {
+                            adopted.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                    MediaInput::Control(MediaControl::HeardLabels(labels)) => {
+                        call.add_heard_labels(labels);
+                    }
                     MediaInput::Control(MediaControl::SplitDetach { epoch, tag, reply }) => {
                         let outcome = call.end_split(epoch, &tag);
                         if let Some(reply) = reply {

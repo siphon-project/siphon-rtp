@@ -181,12 +181,23 @@ impl PlainTaps {
     /// is worthless. Returns whether a tap's consumer has gone, for the owner to
     /// [`Self::prune_closed`] its set.
     pub fn offer(&self, plaintext: &[u8]) -> bool {
+        self.offer_except(plaintext, &[])
+    }
+
+    /// [`Self::offer`], skipping the taps labelled in `skip`: the taps a takeover has replaced
+    /// (a recording's "what the taken party hears" channel, which carries the bot while one has
+    /// the party). The skipped taps stay attached, so they carry on from the same set when the
+    /// takeover ends. No allocation: `skip` is a handful of labels and is empty in the common case.
+    pub fn offer_except(&self, plaintext: &[u8], skip: &[String]) -> bool {
         let Some(taps) = &self.taps else {
             return false;
         };
         let copy = bytes::Bytes::copy_from_slice(plaintext);
         let mut closed = false;
-        for (_, tap) in taps.iter() {
+        for (tag, tap) in taps.iter() {
+            if skip.iter().any(|skipped| skipped == tag) {
+                continue;
+            }
             closed |= matches!(
                 tap.try_send(copy.clone()),
                 Err(flume::TrySendError::Disconnected(_))
@@ -226,6 +237,24 @@ mod tests {
                 .as_ref(),
             [0x80, 0x00, 0x01]
         );
+    }
+
+    #[test]
+    fn a_skipped_tap_stays_attached_and_hears_again_once_it_is_not_skipped() {
+        let mut taps = PlainTaps::default();
+        let (tee, tee_received) = flume::bounded(4);
+        let (recording, recording_received) = flume::bounded(4);
+        taps.add("tee-1", tee);
+        taps.add("rec-1", recording);
+        taps.offer_except(&[0x80, 0x01], &["rec-1".to_string()]);
+        assert!(tee_received.try_recv().is_ok(), "the other tap is offered");
+        assert!(
+            recording_received.try_recv().is_err(),
+            "the skipped tap is not"
+        );
+        taps.offer_except(&[0x80, 0x02], &[]);
+        assert!(recording_received.try_recv().is_ok(), "no longer skipped");
+        assert_eq!(taps.tags().len(), 2, "skipping never detaches");
     }
 
     #[test]

@@ -3443,6 +3443,53 @@ async fn ws_takeover_actor_cycle(engine: &Engine<UdpLoopbackDatapath>, uri: &str
             "answer",
         );
     }
+    // A held variant: every other group of four cycles carries a tee and a decoded recording the
+    // takeover has to keep running (and a delete under it has to drain).
+    let held = index % 8 >= 4;
+    let recordings =
+        std::env::temp_dir().join(format!("takeover-held-soak-{}-{index}", std::process::id()));
+    if held {
+        std::fs::create_dir_all(&recordings).expect("recordings directory");
+        assert_ok(
+            &engine
+                .handle(
+                    CLIENT,
+                    Command::AttachWsTee {
+                        stream_id: None,
+                        call_id: call_id.clone(),
+                        from_tag: "tag-a".into(),
+                        ws_uri: uri.to_string(),
+                        direction: WsTeeDirection::Both,
+                        channels: Some(2),
+                        sample_rate: None,
+                        additional_sources: Vec::new(),
+                    },
+                )
+                .await,
+            "attach_ws_tee",
+        );
+        assert_ok(
+            &engine
+                .handle(
+                    CLIENT,
+                    Command::StartRecording {
+                        call_id: call_id.clone(),
+                        from_tag: "tag-a".into(),
+                        recording_dir: Some(recordings.to_string_lossy().into_owned()),
+                        format: Some(siphon_rtp_proto::RecordingFormat::Wav),
+                        direction: Some(siphon_rtp_proto::RecordingDirection::Both),
+                        channels: Some(siphon_rtp_proto::RecordingChannels::Stereo),
+                        max_duration_ms: None,
+                        silence_ms: None,
+                        path: None,
+                        bitrate_bps: None,
+                        additional_sources: Vec::new(),
+                    },
+                )
+                .await,
+            "start_recording",
+        );
+    }
     assert_ok(
         &engine
             .handle(
@@ -3485,6 +3532,9 @@ async fn ws_takeover_actor_cycle(engine: &Engine<UdpLoopbackDatapath>, uri: &str
             .await,
         "delete",
     );
+    if held {
+        let _ = std::fs::remove_dir_all(&recordings);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3511,6 +3561,12 @@ async fn ws_takeover_actor_attach_detach_does_not_leak() {
             0,
             "every takeover went with its call"
         );
+        assert_eq!(
+            engine.recording_count(),
+            0,
+            "every recorder closed with its call"
+        );
+        assert_eq!(engine.ws_tee_count(), 0, "every tee ended with its call");
         assert_eq!(
             engine.media().split_marked_count(),
             0,

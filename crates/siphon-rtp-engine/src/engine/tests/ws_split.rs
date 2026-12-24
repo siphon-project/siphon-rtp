@@ -170,7 +170,7 @@ fn tone_frame(frequency: f32, frame: usize) -> Vec<i16> {
 }
 
 /// One G.711 µ-law frame of `frequency` from `phone`, sealed under its own context.
-async fn send_tone(phone: &mut Phone, frequency: f32, frame: usize) {
+pub(super) async fn send_tone(phone: &mut Phone, frequency: f32, frame: usize) {
     let mut payload = [0u8; 160];
     siphon_rtp_codec::g711::G711::ulaw()
         .encode(&tone_frame(frequency, frame), &mut payload)

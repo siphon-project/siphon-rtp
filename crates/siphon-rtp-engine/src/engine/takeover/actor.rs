@@ -69,11 +69,33 @@ pub(in crate::engine) const SECONDARY_SOURCE_REASON: &str =
     "ws-takeover-secondary-source: the call is a source of a multi-source WebSocket tee, which \
      holds it; detach that tee first";
 
-/// Why a call something else holds is refused, on both takeover paths (a lawful interception is no
-/// reason: it follows the wires).
-pub(in crate::engine) const CALL_IS_HELD_REASON: &str =
-    "ws-takeover-call-is-held: a recording, SIPREC subscription, WebSocket tee, DTMF block or media \
-     operation is attached to this call and taps the media path a takeover isolates; stop it first";
+/// Why the first source of a multi-source WebSocket tee is refused, on the actor path.
+pub(in crate::engine) const PRIMARY_SOURCE_REASON: &str =
+    "ws-takeover-multi-source-tee: the call is the first source of a multi-source WebSocket tee, \
+     which carries what each source call received; detach that tee first";
+
+/// Why a source of a multi-source recording is refused, on the actor path.
+pub(in crate::engine) const RECORDING_SOURCE_REASON: &str =
+    "ws-takeover-multi-source-recording: the call is a source of a multi-source recording, whose \
+     mix carries what each source call received; stop that recording first";
+
+/// Why a call that is playing a prompt is refused: a prompt toward the taken party and the bot would
+/// both be the audio it is played.
+pub(in crate::engine) const PROMPT_REASON: &str =
+    "ws-takeover-prompt-playing: a prompt or overlay is playing or being fetched on this call; \
+     stop_media first, or wait for play_finished";
+
+/// Why a call whose parties number a format differently is refused: its relay retags packets, and
+/// the takeover's hand-back has no relay-only actor to give it back to.
+pub(in crate::engine) const PAYLOAD_TYPE_MAP_REASON: &str =
+    "ws-takeover-payload-type-map: the call's parties number a payload type differently \
+     (receiver_formats), which the relay it would go back to has to retag";
+
+/// Why a call in echo-test mode is refused, on both takeover paths: echo reflects each party's own
+/// audio back to it, which is the opposite of what a bot standing in for the far side is for.
+pub(in crate::engine) const ECHO_REASON: &str =
+    "ws-takeover-echo: echo-test mode is on for this call, which reflects each party to itself; \
+     turn it off first";
 
 /// Longest a detach waits for the shell to close its socket politely before it aborts it.
 const SHELL_CLOSE_WAIT: Duration = Duration::from_secs(2);
@@ -178,6 +200,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// bridge, anything already in the actor). A plain relay, including one only an interception
     /// holds, keeps the registry path.
     ///
+    /// A relay held by anything else (a tee, a recording, a SIPREC fork, a pcap capture, a DTMF block)
+    /// takes it too: those taps live on the actor, which the registry path would have to rebuild.
+    ///
     /// An interception must never change the outcome (it follows the wires either way), so the
     /// interception-only exception is applied last: a secure or ICE leg takes the actor path with or
     /// without X3, and only a relay that is otherwise plain is excused by it.
@@ -186,6 +211,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .owned_call_internal(call_id, |call| call.near_secure || call.ice.is_some())
             .unwrap_or(false);
         if secure_or_ice {
+            return true;
+        }
+        if self.held_beyond_x3(call_id) {
             return true;
         }
         if self.is_relay_held_for_x3(call_id) {
@@ -208,6 +236,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         metadata: Option<serde_json::Value>,
     ) -> Result<(), String> {
         let plan = self.plan_actor_takeover(call_id, requested.unwrap_or_default())?;
+        self.refuse_while_a_prompt_plays(call_id).await?;
         self.await_takeover_keys(call_id, plan.endpoints).await?;
         let stream_id = format!("ws-{}", super::super::scope::external(call_id));
         let tap_tag = format!("takeover-{}", super::super::scope::external(call_id));
@@ -224,6 +253,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // From here the call changes, and every failure puts it back. An actor the call already has
         // is isolated first of all (RFC 3550 §5.1: the parked party's stream goes on, with silence);
         // one the hold is about to build starts isolated.
+        // Checked again here: the keys wait and the dial are long awaits a prompt can start in.
+        self.refuse_while_a_prompt_plays(call_id).await?;
         let epoch = self.media.mark_split(call_id);
         // A relay-only actor (a plain relay an interception holds in the userspace pipeline) cannot be
         // isolated: it forwards verbatim, and says so loudly when asked. It is replaced by the hold
@@ -251,6 +282,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     .await);
             }
         }
+        let was_relay_only = self.media.is_relay_call(call_id);
         if let Err(reason) = self
             .hold_in_userspace(
                 call_id,
@@ -262,6 +294,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return Err(self
                 .abandon_attach(call_id, &tap_tag, PromotionReason::WsTakeover, reason)
                 .await);
+        }
+        if was_relay_only {
+            // The relay-only actor a pcap capture tapped was replaced by the processing one, which
+            // starts without it: the same capture, and the same files, go onto the new actor.
+            self.carry_capture_onto_replaced_actor(call_id).await;
         }
         let BotSide {
             core,
@@ -395,11 +432,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if self.is_secondary_tee_source(call_id) {
             return Err(SECONDARY_SOURCE_REASON.to_string());
         }
-        // Each of these owns per-packet state on the path the takeover isolates; stopping a
-        // recording, a tee or a SIPREC fork silently would be worse than refusing. A lawful
-        // interception is no reason to refuse: it follows the wires.
-        if self.held_beyond_x3(call_id) {
-            return Err(CALL_IS_HELD_REASON.to_string());
+        if self.is_primary_multi_source_tee(call_id) {
+            return Err(PRIMARY_SOURCE_REASON.to_string());
+        }
+        if self.is_multi_source_recording_source(call_id) {
+            return Err(RECORDING_SOURCE_REASON.to_string());
+        }
+        if self.call_has_payload_type_map(call_id) {
+            return Err(PAYLOAD_TYPE_MAP_REASON.to_string());
+        }
+        // A held call (tees, recordings, SIPREC, pcap, a DTMF block, an interception) is taken over
+        // like any other: every tap stays on the actor and keeps running (see the module docs).
+        // Echo is the one hold that contradicts a takeover, whose isolation it would reflect around.
+        if self.call_is_in_echo(call_id) {
+            return Err(ECHO_REASON.to_string());
         }
         let facts = self
             .owned_call_internal(call_id, |call| {
@@ -516,6 +562,37 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         Ok(())
     }
 
+    /// A prompt or an overlay that is playing (or being fetched) on the call is refused a takeover:
+    /// what the taken party hears would be the prompt on some ticks and the bot on others, which no
+    /// view of the taps can describe. A prompt that starts after this check is not defined by the
+    /// takeover (the actor ticks a prompt before the bot).
+    async fn refuse_while_a_prompt_plays(&self, call_id: &str) -> Result<(), String> {
+        let fetching = self.has_pending_fetch(call_id);
+        // Fails closed: an actor that does not say whether a prompt plays is not assumed silent.
+        let playing = match self.media.prompt_playing(call_id).await {
+            Some(playing) => playing,
+            None => self.media.is_media_call(call_id),
+        };
+        if fetching || playing {
+            return Err(PROMPT_REASON.to_string());
+        }
+        Ok(())
+    }
+
+    /// Test hook: park the takeover right after it marked the call, until the test lets it go.
+    #[cfg(test)]
+    async fn takeover_marked_pause(&self) {
+        let gate = self
+            .takeover_marked_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((reached, proceed)) = gate {
+            reached.notify_one();
+            proceed.notified().await;
+        }
+    }
+
     /// Put a takeover on the actor: the fork of the taken party's ingress, then the playout toward it.
     /// Confirmed: this returns `Ok` only once the actor has applied both, because the isolation is
     /// not allowed to be lost to a full mailbox.
@@ -531,7 +608,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .media
             .split_epoch(call_id)
             .ok_or_else(|| "the call is not marked for a takeover".to_string())?;
-        let attach = SplitAttach::takeover(true, reader.clone(), party_rate, epoch);
+        // The call's mark says it is a takeover **before** the tees are read, and a tee writes its
+        // pending record before it looks at the mark: one of the two sees the other, so no tee is
+        // missed by both (`start_ws_tee`). Nothing here waits for a tee's attach, which may be
+        // dialling its server.
+        self.media.ensure_takeover_view(call_id);
+        #[cfg(test)]
+        self.takeover_marked_pause().await;
+        let pending_at_read = self.pending_tee_tags(call_id);
+        // A recording started on a crypto bridge taps the other party's plaintext for the channel that
+        // is what the taken party hears, and so does a tee's callee channel; for the takeover that
+        // channel is the bot. The labels are on the call's mark too, so an actor registered
+        // from now on (a re-offer's answer) starts with the same view.
+        let heard = self.takeover_heard_sinks(call_id, party_rate)?;
+        for (tag, _) in &heard {
+            self.media.add_takeover_view_tag(call_id, tag);
+        }
+        let attach =
+            SplitAttach::takeover(true, reader.clone(), party_rate, epoch).with_heard(heard);
         let rejected = attach.rejected.clone();
         let controls = vec![
             // The offerer is the taken party: its ingress is the A direction's.
@@ -545,10 +639,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             },
             MediaControl::SplitAttach(Box::new(attach)),
         ];
-        self.media
-            .control_confirmed(call_id, controls)
-            .await
-            .map_err(|error| format!("the takeover could not be put on the call: {error}"))?;
+        if let Err(error) = self.media.control_confirmed(call_id, controls).await {
+            // Whether the actor applied the attach is not known: a new generation makes a late one a
+            // no-op, so it cannot isolate a call whose controller was told it is not.
+            self.media.bump_split_epoch(call_id);
+            return Err(format!(
+                "the takeover could not be put on the call: {error}"
+            ));
+        }
+        // A tee that was pending at the read and has failed since left its sink and label behind.
+        for tag in pending_at_read {
+            if !self.tee_is_pending_or_registered(call_id, &tag) {
+                self.tee_leaves_takeover_view(call_id, &tag).await;
+            }
+        }
         // Applied is not the same as playing: an actor that cannot play the queue (its rate is not the
         // rate the leg encodes) leaves the party on silence and says so only here.
         if rejected.load(std::sync::atomic::Ordering::Acquire) {
@@ -599,6 +703,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 ));
             }
         }
+        // The actor put every recording channel it had moved onto the bot back on the other party.
+        self.takeover_heard_ended(call_id);
         if let Some((_, takeover)) = self.ws_actor_takeovers.remove(call_id) {
             self.finish_shell(call_id, takeover, WsBridgeEndReason::Detached)
                 .await;
@@ -749,6 +855,194 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // path is back, and both parties are sitting in silence.
                 self.end_actor_takeover_isolated(call_id, WsBridgeEndReason::TransportError)
                     .await;
+            }
+        }
+    }
+
+    /// The sinks that carry the bot into the recordings of `call_id` that were started on a crypto
+    /// bridge and record what the taken party hears: such a recording took that channel off the other
+    /// party's plaintext, which a takeover replaces (the taken party hears the bot, and the other
+    /// party's voice never reaches it). One per recording, labelled with the recording's id and
+    /// feeding the recording's own frame assembler, so the file goes on: one file, one writer, the
+    /// channel changing from the other party to the bot and back.
+    ///
+    /// Each is recorded as an egress tap the recording owns, so a stop during the takeover removes it
+    /// with the rest ([`Engine::detach_recording_sinks`]).
+    fn takeover_heard_sinks(
+        &self,
+        call_id: &str,
+        party_rate: u32,
+    ) -> Result<crate::media_pipeline::HeardSinks, String> {
+        use siphon_rtp_media::bridge::tee::{TeeChannel, WsTeeSink};
+        let ids: Vec<String> = self
+            .recordings
+            .iter()
+            .filter(|entry| {
+                let recording = entry.value();
+                recording.call_id == call_id
+                    && !recording.bridge_taps.is_empty()
+                    && recording
+                        .taps
+                        .as_ref()
+                        .is_some_and(|taps| taps.heard_on_bridge)
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+        let mut heard: crate::media_pipeline::HeardSinks = Vec::with_capacity(ids.len());
+        for recording_id in ids {
+            let Some(mut recording) = self.recordings.get_mut(&recording_id) else {
+                continue;
+            };
+            let Some((mixer, rate)) = recording
+                .taps
+                .as_ref()
+                .and_then(|taps| taps.mixer.upgrade().map(|mixer| (mixer, taps.rate)))
+            else {
+                // The recording is finishing: nothing is left to carry.
+                continue;
+            };
+            let resampler = siphon_rtp_media::bridge::wire_resampler(party_rate, rate)
+                .map_err(|error| format!("the recording cannot take the bot's audio: {error}"))?;
+            let sink = WsTeeSink::new(TeeChannel::Callee, mixer, recording_id.clone(), resampler);
+            if !recording.egress_legs.contains(&true) {
+                recording.egress_legs.push(true);
+            }
+            heard.push((recording_id, Box::new(sink)));
+        }
+        // …and every tee of the call (each one, however many): its callee channel is what the taken
+        // party hears too.
+        heard.extend(self.tee_heard_sinks(call_id, party_rate, None)?);
+        Ok(heard)
+    }
+
+    /// Give a tee that attaches while the party is taken the takeover's view (the bot on its callee
+    /// channel), **before** its taps go on, so the other party's voice never reaches it. `Ok` when the
+    /// call is not taken or the actor adopted the sink (what a failed attach takes off,
+    /// [`Engine::tee_leaves_takeover_view_if_taken`]). **Fails
+    /// closed:** a view that cannot be built or confirmed is an `Err` and the tee is refused, never
+    /// left on the parked party. The tee has written its pending record
+    /// ([`Engine::tee_heard_sinks`] reads it) before it asks, and the takeover marks the call before
+    /// it reads, so a tee is seen by at least one of the two; the actor replaces a sink by label, so
+    /// being seen by both does not double it.
+    pub(in crate::engine) async fn tee_joins_takeover_view(
+        &self,
+        call_id: &str,
+        tap_tag: &str,
+        mixer: &super::super::tee::TeeMixerHandle,
+        wire_rate: u32,
+    ) -> Result<(), String> {
+        use siphon_rtp_media::bridge::tee::{TeeChannel, WsTeeSink};
+        if !self.media.has_takeover_view(call_id) {
+            return Ok(());
+        }
+        let refusal = |why: String| {
+            format!(
+                "the call is taken over by a bot and the tee cannot be given its view ({why}); \
+                 attach again"
+            )
+        };
+        let party_rate = self
+            .owned_call_internal(call_id, |call| call.near_codec.clone())
+            .flatten()
+            .and_then(|codec| pcm_rate_of(&codec).ok())
+            .ok_or_else(|| refusal("the taken party has no codec".to_string()))?;
+        let resampler = siphon_rtp_media::bridge::wire_resampler(party_rate, wire_rate)
+            .map_err(|error| refusal(error.to_string()))?;
+        let sink = WsTeeSink::new(
+            TeeChannel::Callee,
+            mixer.clone(),
+            tap_tag.to_string(),
+            resampler,
+        );
+        let epoch = self
+            .media
+            .split_epoch(call_id)
+            .ok_or_else(|| refusal("the takeover is ending".to_string()))?;
+        self.media.add_takeover_view_tag(call_id, tap_tag);
+        let issued = epoch.load(std::sync::atomic::Ordering::Acquire);
+        let adopted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = self
+            .media
+            .control_confirmed(
+                call_id,
+                vec![MediaControl::AddHeard {
+                    issued,
+                    heard: vec![(tap_tag.to_string(), Box::new(sink))],
+                    adopted: adopted.clone(),
+                }],
+            )
+            .await;
+        if let Err(error) = sent {
+            tracing::error!(
+                target: "siphon_rtp::media",
+                call_id,
+                %error,
+                "a tee attached while the party is taken could not be given the takeover's view; refused"
+            );
+            self.media.drop_takeover_view_tag(call_id, tap_tag);
+            return Err(refusal(error.to_string()));
+        }
+        // Confirmed is not adopted: a stale generation, or an actor that is not isolated, drops the
+        // sink and leaves the tee's fork on the other party's voice. Refused while the call is taken.
+        if !adopted.load(std::sync::atomic::Ordering::Acquire)
+            && self.media.has_takeover_view(call_id)
+        {
+            self.media.drop_takeover_view_tag(call_id, tap_tag);
+            return Err(refusal("the takeover is not current".to_string()));
+        }
+        Ok(())
+    }
+
+    /// [`Self::tee_leaves_takeover_view`] for a tee whose attach failed, whether it joined the view
+    /// itself or only the takeover's own read saw it: whenever the call is taken.
+    pub(in crate::engine) async fn tee_leaves_takeover_view_if_taken(
+        &self,
+        call_id: &str,
+        tap_tag: &str,
+    ) {
+        if self.media.has_takeover_view(call_id) {
+            self.tee_leaves_takeover_view(call_id, tap_tag).await;
+        }
+    }
+
+    /// Take a tee off the takeover's view: its egress sink on the actor and its label on the call's
+    /// mark. A no-op for a tee that never joined it.
+    ///
+    /// The removal is confirmed by the actor, like the swap it undoes: a lost one would leave a
+    /// finished tee's sink on the playout tick until the detach. An actor that is gone has nothing
+    /// to remove.
+    pub(in crate::engine) async fn tee_leaves_takeover_view(&self, call_id: &str, tap_tag: &str) {
+        self.media.drop_takeover_view_tag(call_id, tap_tag);
+        let removed = self
+            .media
+            .control_confirmed(
+                call_id,
+                vec![MediaControl::RemoveEgressForkTagged {
+                    toward_a: true,
+                    tag: tap_tag.to_string(),
+                }],
+            )
+            .await;
+        if let Err(error) = removed {
+            if error != crate::media_pipeline::ConfirmError::NoActor {
+                tracing::warn!(
+                    target: "siphon_rtp::media",
+                    call_id,
+                    %error,
+                    "a finished tee's sink could not be taken off the takeover; it goes with the detach"
+                );
+            }
+        }
+    }
+
+    /// The takeover ended: the recordings that took the bot into their "what the taken party hears"
+    /// channel have it back on the other party (the actor did that in the step that lifted the
+    /// isolation), so they no longer carry a sink of their own on the actor.
+    fn takeover_heard_ended(&self, call_id: &str) {
+        for mut entry in self.recordings.iter_mut() {
+            let recording = entry.value_mut();
+            if recording.call_id == call_id && !recording.bridge_taps.is_empty() {
+                recording.egress_legs.clear();
             }
         }
     }

@@ -106,6 +106,22 @@ impl Direction {
         destination: SocketAddr,
         on_rtcp_port: bool,
     ) {
+        // The pcap capture a crypto bridge fed before it was held here: its feed moved into this
+        // direction with the party's other taps, and goes on being fed what is sent (the plaintext,
+        // before the receiver's crypto, to where it really goes), so one capture runs across the hold.
+        if self.plain_taps.capturing() {
+            let endpoint = match self.rtcp_out {
+                Some((endpoint, _)) if on_rtcp_port => endpoint,
+                _ => self.egress_endpoint,
+            };
+            // A consumer that has gone is pruned from the set when the next ingress datagram finds it.
+            self.plain_taps.offer_capture(
+                crate::plain_tap::BridgeHop::Egress,
+                endpoint,
+                destination,
+                plaintext,
+            );
+        }
         let Some(capture) = &self.capture else {
             return;
         };

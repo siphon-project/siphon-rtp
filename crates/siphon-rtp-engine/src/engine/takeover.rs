@@ -1006,8 +1006,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if self.is_secondary_tee_source(call_id) {
             return Err(actor::SECONDARY_SOURCE_REASON.to_string());
         }
-        if self.held_beyond_x3(call_id) {
-            return Err(actor::CALL_IS_HELD_REASON.to_string());
+        // A prompt still being fetched would start playing into the call once it is taken over.
+        if self.has_pending_fetch(call_id) {
+            return Err(actor::PROMPT_REASON.to_string());
         }
         // Only a plain relay reaches here: `takes_actor_path` sent every secure, ICE, transcoding and
         // promoted call to the actor, so a secure offerer, an ICE leg and a non-plain pipeline cannot
@@ -1018,6 +1019,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let relay_held_for_x3 = self.is_relay_held_for_x3(call_id);
         if near_secure
             || has_ice
+            || self.held_beyond_x3(call_id)
             || (!relay_held_for_x3
                 && (pipeline != PipelineKind::Passthrough || self.media.is_media_call(call_id)))
         {

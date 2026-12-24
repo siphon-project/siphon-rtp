@@ -18,8 +18,11 @@ impl Direction {
             tap,
             forks,
             egress_taps,
+            split,
             ..
         } = self;
+        // A sink standing in for the other party's voice (a takeover's heard label) is not offered it.
+        let muted: &[String] = split.as_ref().map_or(&[], |split| split.heard_tags());
         let mix = match (source_mix.as_mut(), tap.as_mut()) {
             (Some(mix), _) => mix,
             (None, Some(tap)) => &mut tap.mix,
@@ -27,6 +30,9 @@ impl Direction {
         };
         let wants = |sink: &dyn siphon_rtp_media::fanout::MediaSink| {
             tag.is_none_or(|tag| sink.tag() == Some(tag))
+                && sink
+                    .tag()
+                    .is_none_or(|own| !muted.iter().any(|heard| heard == own))
         };
         while let Some(pcm) = mix.flush() {
             for sink in forks.iter_mut().chain(egress_taps.iter_mut()) {
@@ -187,9 +193,7 @@ impl Direction {
         // pre-resample) so a fork captures what
         // the leg actually said, independent of hold/mute state on the A↔B path (RFC 7866 §6). A full
         // or disconnected subscriber drops the frame inside the sink — it never stalls the transcode.
-        for fork in &mut self.forks {
-            fork.write_pcm(decoded);
-        }
+        self.write_forks(decoded);
 
         // Single-leg local-answer / IVR leg (RFC 3264 §6.1 single m-line): both directions face the
         // caller, so re-encoding the decoded ingress back out this egress would loop the caller's own

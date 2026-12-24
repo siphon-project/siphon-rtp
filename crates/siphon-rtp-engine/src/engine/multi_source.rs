@@ -130,6 +130,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
             if pipeline == PipelineKind::Ws
                 || self.ws.is_ws_call(id)
+                || self.has_actor_takeover(id)
                 || self.bridge_recording_target(id).is_some()
             {
                 return Err(format!(
@@ -622,6 +623,27 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// share the hold that tee took on it.
     pub(super) fn is_secondary_tee_source(&self, call_id: &str) -> bool {
         !self.ws_tees.contains_key(call_id) && self.tee_involves(call_id)
+    }
+
+    /// Whether `call_id` is the first source of a multi-source tee. Such a tee carries each source
+    /// call's own received audio, one channel per call, which a takeover of the call would turn into
+    /// the other party's voice or the bot's depending on the channel mapping, so it is refused.
+    pub(super) fn is_primary_multi_source_tee(&self, call_id: &str) -> bool {
+        self.ws_tees
+            .get(call_id)
+            .is_some_and(|tees| tees.iter().any(|tee| tee.multi.is_some()))
+    }
+
+    /// Whether `call_id` is a source of a multi-source recording: one channel of a mix that a
+    /// takeover of the call would turn into the bot's, with the other sources none the wiser.
+    pub(super) fn is_multi_source_recording_source(&self, call_id: &str) -> bool {
+        self.recordings.iter().any(|entry| {
+            entry
+                .value()
+                .multi
+                .as_ref()
+                .is_some_and(|multi| multi.involves(call_id))
+        })
     }
 
     /// The `(first source's call, slot)` of every multi-source tee `call_id` is a source of.

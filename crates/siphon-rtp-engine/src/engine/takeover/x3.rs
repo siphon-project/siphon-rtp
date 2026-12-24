@@ -145,8 +145,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     /// Whether anything besides a lawful interception holds `call_id` in the userspace pipeline: a
-    /// WebSocket tee, a SIPREC subscription, a recording, a DTMF block or echo. Those taps would be
-    /// stopped silently by a takeover; an interception is carried onto the bridge instead.
+    /// WebSocket tee, a SIPREC subscription, a recording, a pcap capture, a DTMF block or echo. Such a
+    /// call is taken over from inside the media actor, where those taps stay running; an interception
+    /// follows the wires there too.
     pub(super) fn held_beyond_x3(&self, call_id: &str) -> bool {
         self.ws_tees.contains_key(call_id)
             || self
@@ -158,6 +159,21 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     .iter()
                     .any(|reason| *reason != PromotionReason::X3)
             })
+    }
+
+    /// Whether the parties of `call_id` number a format differently, which holds the relay.
+    pub(super) fn call_has_payload_type_map(&self, call_id: &str) -> bool {
+        self.calls.get(call_id).is_some_and(|call| {
+            call.promotion_reasons
+                .contains(&PromotionReason::PayloadTypeMap)
+        })
+    }
+
+    /// Whether echo-test mode holds `call_id`.
+    pub(super) fn call_is_in_echo(&self, call_id: &str) -> bool {
+        self.calls
+            .get(call_id)
+            .is_some_and(|call| call.promotion_reasons.contains(&PromotionReason::Echo))
     }
 
     /// Whether `call_id` is a plain two-party relay that an interception alone moved into the

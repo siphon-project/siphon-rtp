@@ -522,8 +522,12 @@ impl MediaSink for WsTeeSink {
         if frame.is_empty() {
             return;
         }
-        // Uncontended by construction (one actor owns both of a call's directions), and the critical
-        // section is a copy plus a `try_send` — never an `.await`, never a blocking call.
+        // Shared, and briefly contended at most: on a pipeline call the one actor that owns both
+        // directions pushes every channel, but on a crypto bridge a tap's decoder task pushes the
+        // channel it decodes while the actor, holding the call, pushes the channel that is the bot
+        // (a takeover's "what the taken party hears"), so two threads can meet here. The critical
+        // section is a copy plus a `try_send` — never an `.await`, never a blocking call — so
+        // neither waits for more than that.
         if let Ok(mut mixer) = self.mixer.lock() {
             mixer.push(self.channel, frame);
         }
