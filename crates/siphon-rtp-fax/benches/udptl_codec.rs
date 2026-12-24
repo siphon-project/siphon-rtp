@@ -1,5 +1,5 @@
 //! Per-datagram cost of the T.38 receive and send paths: the work the fax terminal does for every
-//! UDPTL datagram of a call.
+//! UDPTL datagram of a call, and the T.30 step after it (HDLC reassembly and frame parsing).
 //!
 //! The datagram is the heaviest common shape: an ECM page frame (T.30 §A: a 256-octet HDLC frame
 //! carried as `hdlc-data` + `hdlc-fcs-OK`) at V.17 14400, with two redundant secondaries of the same
@@ -8,9 +8,10 @@
 #![allow(clippy::expect_used)]
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use siphon_rtp_fax::t30::{FcdFrame, Frame};
 use siphon_rtp_fax::{
-    DataField, DataRate, FieldType, IfpPacket, MessageType, Syntax, UdptlPacket, UdptlReceiver,
-    UdptlSender,
+    DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, MessageType, Syntax,
+    UdptlPacket, UdptlReceiver, UdptlSender,
 };
 
 fn page_frame_ifp() -> Vec<u8> {
@@ -96,5 +97,34 @@ fn benchmarks(criterion: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, benchmarks);
+fn t30_benchmarks(criterion: &mut Criterion) {
+    // An ECM FCD frame as it arrives: address, control, FCF, frame number, 252 octets of T.4 data.
+    let mut frame = [0x5au8; 256];
+    frame[..4].copy_from_slice(&[0xFF, 0xC0, 0x60, 0x00]);
+    let fields = [
+        DataField {
+            field_type: FieldType::HdlcData,
+            data: Some(&frame),
+        },
+        DataField {
+            field_type: FieldType::HdlcFcsOk,
+            data: None,
+        },
+    ];
+    criterion.bench_function("t30_assemble_parse_fcd_frame", |bencher| {
+        let mut assembler = HdlcAssembler::new();
+        bencher.iter(|| {
+            let mut octets = 0usize;
+            for field in black_box(&fields) {
+                if let Some(HdlcEvent::Frame { octets: frame, .. }) = assembler.push(*field) {
+                    let frame = Frame::parse(frame).expect("parses");
+                    octets += FcdFrame::parse(frame.fif).expect("parses").data.len();
+                }
+            }
+            black_box(octets)
+        });
+    });
+}
+
+criterion_group!(benches, benchmarks, t30_benchmarks);
 criterion_main!(benches);

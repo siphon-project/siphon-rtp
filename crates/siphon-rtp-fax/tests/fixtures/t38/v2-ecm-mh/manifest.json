@@ -1,0 +1,71 @@
+{
+  "case": "v2-ecm-mh",
+  "generator": {
+    "image": "debian:trixie@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c",
+    "libspandsp-dev": "0.0.6+dfsg-2.2",
+    "libtiff-tools": "4.7.0-3+deb13u3",
+    "tshark": "4.4.19-0+deb13u1"
+  },
+  "parameters": {
+    "t38_fax_version": 2,
+    "rate_management": "transferredTCF",
+    "ecm": true,
+    "receiver_compressions": "0x02",
+    "modems": "V.17, V.29, V.27ter",
+    "udptl_redundancy_depth": 2,
+    "caller": {
+      "role": "sender",
+      "ident": "0001",
+      "address": "192.0.2.10:40000"
+    },
+    "answerer": {
+      "role": "receiver",
+      "ident": "0002",
+      "address": "198.51.100.20:40002"
+    },
+    "tick_samples": 160
+  },
+  "session": {
+    "duration_samples": 1087200,
+    "caller_sender": {
+      "completed": true,
+      "completion_code": 0,
+      "completion": "OK",
+      "remote_ident": "0002",
+      "bit_rate": 14400,
+      "ecm": true,
+      "pages_tx": 2,
+      "pages_rx": 0,
+      "width": 1728,
+      "length": 2200,
+      "x_resolution_ppm": 8031,
+      "y_resolution_ppm": 7700,
+      "encoding": 1,
+      "bad_rows": 0,
+      "ecm_retries": 0
+    },
+    "answerer_receiver": {
+      "completed": true,
+      "completion_code": 0,
+      "completion": "OK",
+      "remote_ident": "0001",
+      "bit_rate": 14400,
+      "ecm": true,
+      "pages_tx": 0,
+      "pages_rx": 2,
+      "width": 1728,
+      "length": 0,
+      "x_resolution_ppm": 8031,
+      "y_resolution_ppm": 7700,
+      "encoding": 1,
+      "bad_rows": 0,
+      "ecm_retries": 0
+    }
+  },
+  "received_matches_source": true,
+  "files": {
+    "ifp.log": "3563a5c634c157c5ad0309c802e1eff7e7e830bce9ee95af82e5409eea07e246",
+    "received.tif": "9835958f6dc2d38c710335683c4d4cb24384bd8f7e1c3b60b0ddc2de6e7e9ef3",
+    "t30-frames.tsv": "2e7c0ba12c646967ba62d5a9b06ec5bce69a2474cdc3f03ccd3b2f72ba8dc675"
+  }
+}
