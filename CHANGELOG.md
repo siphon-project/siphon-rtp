@@ -30,6 +30,13 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   spandsp T.38 terminals in a container (spandsp is never linked or depended on); the committed
   sessions cover T.38 versions 0 and 2 with and without ECM, and every one of their T.30 frames
   parses here exactly as Wireshark's T.30 dissector reads it.
+- **`siphon-rtp-fax`: the T.30 receiver, without ECM.** A sans-I/O state machine for the called
+  terminal: it answers with CED, offers its capabilities in DIS (repeated every T4 until T1), checks
+  the DCS against them, judges the training check, takes page data and answers each post-message
+  command with MCF, RTP or RTN from the page quality its caller reports, and ends on DCN. Timers run
+  off the caller's clock. Replayed against the sending half of the reference sessions, it answers
+  frame for frame as spandsp's receiver did. Identifications now go on the wire with the number's
+  last digit first and the padding after it, as spandsp and Wireshark expect.
 
 ## [1.10.1] — 2026-12-22
 

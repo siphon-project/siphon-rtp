@@ -13,9 +13,8 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use siphon_rtp_fax::t30::{FcdFrame, Fcf, Frame};
+use siphon_rtp_fax::t30::{FcdFrame, Fcf, Frame, ImageData, Output, Receiver, ReceiverConfig};
 use siphon_rtp_fax::{
     DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, MessageType, Syntax,
     UdptlPacket, UdptlReceiver, UdptlSender,
@@ -24,20 +23,29 @@ use siphon_rtp_fax::{
 /// A pass-through allocator that counts allocations, so a test can assert a hot loop made none.
 struct CountingAllocator;
 
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-
 thread_local! {
-    // Only the measuring thread arms counting, so the libtest harness's own background allocations
-    // never land in the window. `const`-initialised so reading it in `alloc` never allocates.
+    // Only the measuring thread arms counting, and counts its own allocations, so neither the libtest
+    // harness nor another test running in parallel lands in the window. `const`-initialised so
+    // touching them in `alloc` never allocates.
     static ARMED: Cell<bool> = const { Cell::new(false) };
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
 }
 
-// SAFETY: every call delegates straight to the system allocator; we only bump a relaxed counter, and
-// only when the current thread has armed counting.
+/// Allocations the current thread makes while running `body`.
+fn allocations_in(body: impl FnOnce()) -> usize {
+    let before = ALLOCATIONS.with(Cell::get);
+    ARMED.with(|armed| armed.set(true));
+    body();
+    ARMED.with(|armed| armed.set(false));
+    ALLOCATIONS.with(Cell::get) - before
+}
+
+// SAFETY: every call delegates straight to the system allocator; we only bump a thread-local
+// counter, and only when the current thread has armed counting.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if ARMED.with(Cell::get) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+            ALLOCATIONS.with(|count| count.set(count.get() + 1));
         }
         System.alloc(layout)
     }
@@ -118,26 +126,66 @@ fn receive_and_send_paths_make_no_heap_allocation() {
         );
     }
 
-    ARMED.with(|armed| armed.set(true));
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
-    for index in 0..3000 {
-        octets += round(
-            &mut sender,
-            &mut receiver,
-            &mut assembler,
-            &mut ifp,
-            &mut datagram,
-            index % 3 == 2,
-        );
-    }
-    let after = ALLOCATIONS.load(Ordering::Relaxed);
-    ARMED.with(|armed| armed.set(false));
+    let allocations = allocations_in(|| {
+        for index in 0..3000 {
+            octets += round(
+                &mut sender,
+                &mut receiver,
+                &mut assembler,
+                &mut ifp,
+                &mut datagram,
+                index % 3 == 2,
+            );
+        }
+    });
 
     assert!(octets > 0, "the loop delivered data");
     assert_eq!(
-        after,
-        before,
-        "the T.38 and T.30 receive paths allocated {} times across 3000 datagrams (must be zero)",
-        after - before
+        allocations, 0,
+        "the T.38 and T.30 receive paths allocated {allocations} times across 3000 datagrams"
+    );
+}
+
+#[test]
+fn receiving_page_data_makes_no_heap_allocation() {
+    let mut receiver = Receiver::new(ReceiverConfig {
+        send_ced: false,
+        ..ReceiverConfig::default()
+    })
+    .unwrap();
+    receiver.start(0);
+    // V.17 14400, fine, MR: the DCS of the fixture sessions. Then 1.5 s of TCF.
+    receiver.frame(
+        Frame {
+            final_frame: true,
+            fcf: Fcf::Dcs,
+            x: true,
+            fif: &[0x00, 0x47, 0x1E],
+        },
+        100,
+    );
+    receiver.image_data(&[0; 2700], 200);
+    receiver.image_end(1_700);
+    assert_eq!(receiver.image_data(&[0x5a; 300], 1_800), ImageData::Page);
+    while let Some(output) = receiver.poll() {
+        assert!(!matches!(
+            output,
+            Output::Event(siphon_rtp_fax::t30::ReceiverEvent::Failed { .. })
+        ));
+    }
+
+    let chunk = [0x5au8; 300];
+    let mut pages = 0usize;
+    let allocations = allocations_in(|| {
+        for index in 0..3000u64 {
+            if receiver.image_data(&chunk, 1_800 + index * 20) == ImageData::Page {
+                pages += 1;
+            }
+        }
+    });
+    assert_eq!(pages, 3000);
+    assert_eq!(
+        allocations, 0,
+        "page data allocated {allocations} times across 3000 packets"
     );
 }

@@ -8,7 +8,7 @@
 #![allow(clippy::expect_used)]
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use siphon_rtp_fax::t30::{FcdFrame, Frame};
+use siphon_rtp_fax::t30::{FcdFrame, Fcf, Frame, ImageData, Receiver, ReceiverConfig};
 use siphon_rtp_fax::{
     DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, MessageType, Syntax,
     UdptlPacket, UdptlReceiver, UdptlSender,
@@ -126,5 +126,43 @@ fn t30_benchmarks(criterion: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, benchmarks, t30_benchmarks);
+/// A receiver that has accepted the fixture sessions' DCS (V.17 14400) at `now`, ready for TCF.
+fn trained_receiver() -> Receiver {
+    let mut receiver = Receiver::new(ReceiverConfig {
+        send_ced: false,
+        ..ReceiverConfig::default()
+    })
+    .expect("valid config");
+    receiver.start(0);
+    receiver.frame(
+        Frame {
+            final_frame: true,
+            fcf: Fcf::Dcs,
+            x: true,
+            fif: &[0x00, 0x47, 0x1E],
+        },
+        100,
+    );
+    receiver
+}
+
+fn receiver_benchmarks(criterion: &mut Criterion) {
+    // One packet of page data as spandsp paces it at 14 400 bit/s: 53 octets per 30 ms.
+    let chunk = [0x5au8; 53];
+    criterion.bench_function("t30_receiver_page_data", |bencher| {
+        let mut receiver = trained_receiver();
+        receiver.image_data(&[0; 2700], 200);
+        receiver.image_end(1_700);
+        assert_eq!(receiver.image_data(&chunk, 1_800), ImageData::Page);
+        bencher.iter(|| black_box(receiver.image_data(black_box(&chunk), 1_900)));
+    });
+    criterion.bench_function("t30_receiver_training_data", |bencher| {
+        let mut receiver = trained_receiver();
+        let zeros = [0u8; 53];
+        receiver.image_data(&zeros, 200);
+        bencher.iter(|| black_box(receiver.image_data(black_box(&zeros), 300)));
+    });
+}
+
+criterion_group!(benches, benchmarks, t30_benchmarks, receiver_benchmarks);
 criterion_main!(benches);
