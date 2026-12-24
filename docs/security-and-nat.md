@@ -1864,8 +1864,16 @@ closed:
 ### Layer 5d-iv — A takeover of one party inside the actor
 
 `attach_ws_bridge` on a call whose media runs (or can be held) in the decoding actor, an SDES or DTLS
-crypto bridge, an ICE leg or a transcode, takes over the **offerer** only, with no leg moving. The
-rules are the split's (5d-iii) with one party and one bot:
+crypto bridge, an ICE leg or a transcode, takes over **one party**, the offerer by default or the answerer (`party`), with no leg moving. The
+rules are the split's (5d-iii) with one party and one bot, and they hold with the parties swapped:
+every statement below about "the taken party" and "the parked party" is about whichever the request
+named. Naming the answerer takes the actor path on every call (the registry relay path moves leg A
+only), so no request that names a party is ever served by taking the other one; a request naming
+the other party than a running takeover is `ws-takeover-party-mismatch`, and the answerer of a call
+with none is `ws-takeover-no-answerer`. The taken party's own ingress fork and playout are on its
+direction, the parked party's direction is isolated and clocked with its own SSRC, sequence and
+SRTP context, and a tee's or recording's channel that carried the other party's voice carries the
+bot (the second channel for the offerer, the first for the answerer):
 
 - **Same isolation, same fail-closed rule.** The takeover marks the call (`mark_split`), so a
   replacement actor registered by a re-offer, a promotion or a rebuild starts isolated and silent
@@ -1921,7 +1929,7 @@ rules are the split's (5d-iii) with one party and one bot:
   - **The "what the taken party hears" channel of a recording and of every tee** (a recording's
     `direction: both` second channel, a tee's callee channel, and the mono mix of either) carries the
     **bot**, what is played, instead of the parked party; the taken party's own channel stays its
-    ingress. The parked party's voice is on no tee or recording channel while the party is taken.
+    ingress. The parked party's voice is not on the channel that carries the bot while the party is taken; a recording with `direction: ingress` and the per-party files of `record_call` are each party's own ingress and carry it, and an egress-only recording under an answerer takeover records the taken answerer's voice toward the parked offerer (which is sent silence).
     On a plain relay or an actor a recording's egress tap is fed from the playout tick under the
     takeover's view, and a tee's callee fork is muted for the takeover and replaced by a sink on the
     same tick; on a crypto bridge the channel is a decoder fed from the bridge's plaintext copy,
@@ -1973,12 +1981,17 @@ rules are the split's (5d-iii) with one party and one bot:
   - **The attach is epoch-checked** like the detach: an attach the engine gave up on (it started a
     new generation) and the actor applies late is ignored, so it cannot isolate a call whose
     controller was told it is not.
-  - **After the detach**, a call a tap still holds stays on the decoding actor, on the engine's own
-    stream toward each party (the new SSRC the takeover started), until the last tap goes; it is
-    then given back to the kernel relay. It stays on the decoding actor meanwhile because the
-    tap needs decoded audio and the call is already on the engine's stream: tandem coding on a
-    transcoded pair, regenerated DTMF, and RTCP no longer end to end until the last tap goes (the
-    SSRC changes again at that point). A tee on a call nobody took over still relays verbatim.
+  - **After the detach**, a plain relay that only relay-only holds still hold (an interception, a
+    recording, a tee, a pcap capture, a SIPREC fork, a DTMF block) is rebuilt as a relay-only actor:
+    verbatim forward, the peer's own SSRC, RTCP end to end, the taps carried across. An
+    interception never changes what a party receives, so the call is what it would be without the
+    warrant (ETSI TS 103 221-2 §5.2); it goes back to the kernel relay when the last hold goes. A
+    call that was a transcoding call stays on the decoding actor, which is what it was. A
+    **crypto-bridged** call (SDES, DTLS) goes back to its bridge: an interception or a pcap
+    capture on it is carried by the bridge itself, so those holds do not keep it on the decoding
+    actor, and their taps are re-installed on the bridge's endpoints. The bridge relays each peer's
+    own stream, so the warrant changes nothing a party receives. Any other hold (a recording a
+    takeover started on the actor, say) keeps the call on the actor until it ends.
   - **The last tap going** during a takeover leaves the call on the actor until the detach, which
     releases the holds once. A `delete` drains the tees, closes and finalises the recorder and
     drops the actor.

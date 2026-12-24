@@ -568,7 +568,14 @@ pub(super) async fn plain_rig() -> Rig {
         b: Phone::new(Arc::new(phone_b), offered.remote_rtp, None, 0x0B0B_0B0B),
         original: PipelineKind::Passthrough,
         held: PipelineKind::Media,
-        reoffer: None,
+        // A new session version (RFC 3264 §8) at the same addresses: what a refresh sends.
+        reoffer: Some(Reoffer {
+            sdp: sdp_for(addr_a, true).replacen("o=- 1 1 ", "o=- 1 2 ", 1),
+            profile: ProfileFlags::default(),
+            answer: sdp_for(addr_b, true).replacen("o=- 1 1 ", "o=- 1 2 ", 1),
+            far_addr: addr_b,
+            answer_profile: ProfileFlags::default(),
+        }),
     }
 }
 

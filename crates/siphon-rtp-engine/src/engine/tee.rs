@@ -87,10 +87,12 @@ impl Drop for TeeAttachGate {
     }
 }
 
-/// A tee that has dialled and is about to tap the callee channel of a call: enough for a takeover
-/// that marks the call meanwhile to put the bot on that channel from the tee's first frame.
+/// A tee that has dialled and is about to tap a call: enough for a takeover that marks the call
+/// meanwhile to put the bot on the channel it replaces from the tee's first frame.
 pub(super) struct PendingTee {
     pub(super) tap_tag: String,
+    /// Which channels the tee taps: (caller, callee).
+    pub(super) taps: (bool, bool),
     pub(super) mixer: TeeMixerHandle,
     pub(super) wire_rate: u32,
 }
@@ -113,20 +115,22 @@ impl Drop for PendingTeeGuard {
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
-    /// Record a tee that is about to tap the callee channel, synchronously, so a takeover that reads
-    /// the pending tees after marking the call sees it. Removed when the guard drops.
+    /// Record a tee that is about to tap the call, synchronously, so a takeover that reads the pending
+    /// tees after marking the call sees it. Removed when the guard drops.
     fn register_pending_tee(
         &self,
         call_id: &str,
         tap_tag: &str,
         mixer: &TeeMixerHandle,
         wire_rate: u32,
+        taps: (bool, bool),
     ) -> PendingTeeGuard {
         self.pending_tees
             .entry(call_id.to_string())
             .or_default()
             .push(PendingTee {
                 tap_tag: tap_tag.to_string(),
+                taps,
                 mixer: mixer.clone(),
                 wire_rate,
             });
@@ -208,10 +212,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     pub(super) fn tee_heard_sinks(
         &self,
         call_id: &str,
+        party: siphon_rtp_proto::TakeoverParty,
         party_rate: u32,
         only: Option<&str>,
     ) -> Result<crate::media_pipeline::HeardSinks, String> {
         use siphon_rtp_media::bridge::tee::{TeeChannel, WsTeeSink};
+        // The channel the bot replaces, and the leg a tee taps it from: the other party's.
+        let replaced = super::takeover::actor::replaced_channel(party);
+        let replaced_leg_is_a = replaced == TeeChannel::Caller;
         let mut heard: crate::media_pipeline::HeardSinks = Vec::new();
         // Tees that dialled and are not registered yet count too: a takeover marks the call and then
         // reads here, and a tee writes its record before it looks at the mark, so none is missed.
@@ -219,13 +227,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             for tee in pending
                 .iter()
                 .filter(|tee| only.is_none_or(|tag| tag == tee.tap_tag))
+                .filter(|tee| match replaced {
+                    TeeChannel::Caller => tee.taps.0,
+                    TeeChannel::Callee => tee.taps.1,
+                })
             {
                 let resampler = siphon_rtp_media::bridge::wire_resampler(party_rate, tee.wire_rate)
                     .map_err(|error| format!("a tee cannot take the bot's audio: {error}"))?;
                 heard.push((
                     tee.tap_tag.clone(),
                     Box::new(WsTeeSink::new(
-                        TeeChannel::Callee,
+                        replaced,
                         tee.mixer.clone(),
                         tee.tap_tag.clone(),
                         resampler,
@@ -244,7 +256,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 continue;
             };
             if tee.has_ended()
-                || !tee.tapped_legs.contains(&false)
+                || !tee.tapped_legs.contains(&replaced_leg_is_a)
                 || only.is_some_and(|tag| tag != tee.tap_tag)
             {
                 continue;
@@ -254,7 +266,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             heard.push((
                 tee.tap_tag.clone(),
                 Box::new(WsTeeSink::new(
-                    TeeChannel::Callee,
+                    replaced,
                     mixer.clone(),
                     tee.tap_tag.clone(),
                     resampler,
@@ -517,11 +529,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // records and the registered tees. Each side writes before it reads, so at least one sees the
         // other, and a tee only the takeover saw is muted by label when its fork is added. If the
         // view cannot be confirmed the tee is refused: it would carry the parked party's voice.
-        let _pending = tap_callee
-            .then(|| self.register_pending_tee(call_id, &tap_tag, &plan.mixer, wire_rate));
-        if tap_callee {
+        let _pending = (tap_caller || tap_callee).then(|| {
+            self.register_pending_tee(
+                call_id,
+                &tap_tag,
+                &plan.mixer,
+                wire_rate,
+                (tap_caller, tap_callee),
+            )
+        });
+        if tap_caller || tap_callee {
             if let Err(reason) = self
-                .tee_joins_takeover_view(call_id, &tap_tag, &plan.mixer, wire_rate)
+                .tee_joins_takeover_view(
+                    call_id,
+                    &tap_tag,
+                    &plan.mixer,
+                    wire_rate,
+                    (tap_caller, tap_callee),
+                )
                 .await
             {
                 self.tee_leaves_takeover_view_if_taken(call_id, &tap_tag)
@@ -1210,7 +1235,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             );
         }
         // A tee that ends while the party is taken takes the bot's sink and its label off too.
-        if tee.tapped_legs.contains(&false) && self.media.has_takeover_view(call_id) {
+        // The leg the bot replaces on a tee is the parked party's: B's for a taken offerer, A's for a
+        // taken answerer.
+        let replaced_leg_is_a = self.media.takeover_is_of_offerer(call_id) == Some(false);
+        if tee.tapped_legs.contains(&replaced_leg_is_a) && self.media.has_takeover_view(call_id) {
             self.tee_leaves_takeover_view(call_id, &tee.tap_tag).await;
         }
         // Abort **and wait**. `abort()` only schedules cancellation, so returning here would leave the

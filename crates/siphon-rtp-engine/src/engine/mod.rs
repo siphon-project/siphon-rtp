@@ -1260,6 +1260,8 @@ pub struct Engine<D: Datapath> {
     tee_attach_gates: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Tees about to tap a call's callee channel, by call-id, for a takeover to read (`tee::PendingTeeGuard`).
     pending_tees: Arc<DashMap<String, Vec<tee::PendingTee>>>,
+    /// Recordings about to tap a call, for a takeover to read: `pending_tees`' twin.
+    pending_recordings: Arc<DashMap<String, Vec<record::pending::PendingRecording>>>,
     /// Live WebSocket **takeover** bridges, keyed by call-id — the control-plane half of what the
     /// [`crate::ws_bridge::WsRegistry`] routes. One per call; attaching again re-points it. Held
     /// here for the same reason `ws_tees` is: the `ws_bridge_ended` event is emitted during teardown,

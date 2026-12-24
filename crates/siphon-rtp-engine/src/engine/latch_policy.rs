@@ -49,10 +49,10 @@ fn profile_of(command: &mut Command) -> Option<(Option<&str>, &mut ProfileFlags)
         | Command::ConferenceOffer { profile, .. }
         | Command::ForwardJoin { profile, .. }
         | Command::ForwardOffer { profile, .. } => Some((None, profile)),
-        Command::AttachWsBridge {
+        Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach {
             profile: Some(profile),
             ..
-        } => Some((None, profile)),
+        }) => Some((None, profile)),
         _ => None,
     }
 }

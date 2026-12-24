@@ -155,6 +155,7 @@ mod ws_takeover_actor;
 mod ws_takeover_edges;
 mod ws_takeover_held;
 mod ws_takeover_order;
+mod ws_takeover_party;
 mod ws_tee_streams;
 mod x3_hand_over;
 mod x3_rebuilt_pipeline;
@@ -26264,13 +26265,11 @@ async fn attaching_a_ws_bridge_takes_a_live_relay_over_and_detaching_gives_it_ba
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "ws-attach".into(),
-                from_tag: "tag-a".into(),
-                ws_uri: ws_uri.clone(),
-                profile: None,
-                metadata: None,
-            },
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "ws-attach".into(),
+                "tag-a".into(),
+                ws_uri.clone(),
+            )),
         )
         .await;
     assert!(
@@ -26428,13 +26427,11 @@ async fn re_pointing_a_ws_bridge_moves_a_live_call_to_a_second_consumer() {
     let moved = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "ws-move".into(),
-                from_tag: "tag-a".into(),
-                ws_uri: second_uri.clone(),
-                profile: None,
-                metadata: None,
-            },
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "ws-move".into(),
+                "tag-a".into(),
+                second_uri.clone(),
+            )),
         )
         .await;
     assert!(matches!(moved, CmdResult::Ok { .. }), "re-point: {moved:?}");
@@ -26896,13 +26893,11 @@ async fn attaching_a_ws_bridge_is_refused_where_there_is_no_answered_call_to_tak
     match engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "ws-transcode".into(),
-                from_tag: "tag-a".into(),
-                ws_uri: ws_uri.clone(),
-                profile: None,
-                metadata: None,
-            },
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "ws-transcode".into(),
+                "tag-a".into(),
+                ws_uri.clone(),
+            )),
         )
         .await
     {
@@ -26942,13 +26937,11 @@ async fn attaching_a_ws_bridge_is_refused_where_there_is_no_answered_call_to_tak
     match engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "ws-unanswered".into(),
-                from_tag: "tag-a".into(),
-                ws_uri: ws_uri.clone(),
-                profile: None,
-                metadata: None,
-            },
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "ws-unanswered".into(),
+                "tag-a".into(),
+                ws_uri.clone(),
+            )),
         )
         .await
     {
@@ -26977,13 +26970,11 @@ async fn attaching_a_ws_bridge_is_refused_where_there_is_no_answered_call_to_tak
     match engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "ws-secure".into(),
-                from_tag: "tag-a".into(),
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "ws-secure".into(),
+                "tag-a".into(),
                 ws_uri,
-                profile: None,
-                metadata: None,
-            },
+            )),
         )
         .await
     {
@@ -27022,13 +27013,11 @@ async fn attaching_a_ws_bridge_takes_over_a_call_a_tee_holds_and_leaves_the_tee_
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "ws-vs-tee".into(),
-                from_tag: "tag-a".into(),
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "ws-vs-tee".into(),
+                "tag-a".into(),
                 ws_uri,
-                profile: None,
-                metadata: None,
-            },
+            )),
         )
         .await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
@@ -27104,7 +27093,14 @@ async fn a_ws_bridge_the_server_drops_reports_itself_in_order_instead_of_going_s
             from_tag,
             stream_id,
             reason,
+            party,
+            ..
         }) => {
+            assert_eq!(
+                party,
+                Some(siphon_rtp_proto::TakeoverParty::Offerer),
+                "a registry-path takeover is of the offerer and says so"
+            );
             assert_eq!(call_id, "ws-dies");
             assert_eq!(from_tag, "tag-a");
             assert_eq!(
@@ -27219,13 +27215,11 @@ async fn a_taken_over_call_can_be_detached_back_to_its_relay_after_the_server_di
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "ws-recover".into(),
-                from_tag: "tag-a".into(),
-                ws_uri: closing_ws_server().await,
-                profile: None,
-                metadata: None,
-            },
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "ws-recover".into(),
+                "tag-a".into(),
+                closing_ws_server().await,
+            )),
         )
         .await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
@@ -27269,13 +27263,11 @@ async fn deleting_a_bridged_call_reports_the_bridge_ending_with_it() {
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "ws-delete".into(),
-                from_tag: "tag-a".into(),
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "ws-delete".into(),
+                "tag-a".into(),
                 ws_uri,
-                profile: None,
-                metadata: None,
-            },
+            )),
         )
         .await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
@@ -27318,13 +27310,11 @@ async fn blocking_a_taken_over_call_is_refused_rather_than_undoing_the_takeover(
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "ws-block".into(),
-                from_tag: "tag-a".into(),
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "ws-block".into(),
+                "tag-a".into(),
                 ws_uri,
-                profile: None,
-                metadata: None,
-            },
+            )),
         )
         .await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
@@ -30172,13 +30162,11 @@ async fn a_dtls_takeover_is_handed_to_the_engine_and_back_without_a_new_handshak
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "dtls-handover".into(),
-                from_tag: "tag-a".into(),
-                ws_uri: second_uri,
-                profile: None,
-                metadata: None,
-            },
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "dtls-handover".into(),
+                "tag-a".into(),
+                second_uri,
+            )),
         )
         .await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
@@ -30326,13 +30314,11 @@ async fn an_ice_takeover_is_handed_to_the_engine_and_back_on_the_selected_pair()
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "ice-handover".into(),
-                from_tag: "tag-a".into(),
-                ws_uri: second_uri,
-                profile: None,
-                metadata: None,
-            },
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "ice-handover".into(),
+                "tag-a".into(),
+                second_uri,
+            )),
         )
         .await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
@@ -30386,13 +30372,11 @@ async fn a_bot_can_take_over_a_leg_the_engine_answered_and_hand_it_back() {
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "anchor-bot".into(),
-                from_tag: "tag-a".into(),
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "anchor-bot".into(),
+                "tag-a".into(),
                 ws_uri,
-                profile: None,
-                metadata: None,
-            },
+            )),
         )
         .await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
@@ -30495,13 +30479,11 @@ async fn a_bot_taking_over_a_secure_anchor_continues_its_srtp_context() {
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "secure-anchor-bot".into(),
-                from_tag: "tag-a".into(),
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "secure-anchor-bot".into(),
+                "tag-a".into(),
                 ws_uri,
-                profile: None,
-                metadata: None,
-            },
+            )),
         )
         .await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
@@ -30596,13 +30578,11 @@ async fn a_bot_is_refused_while_something_else_runs_on_the_anchor() {
     let refused = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "busy-anchor".into(),
-                from_tag: "tag-a".into(),
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "busy-anchor".into(),
+                "tag-a".into(),
                 ws_uri,
-                profile: None,
-                metadata: None,
-            },
+            )),
         )
         .await;
     match refused {
@@ -30645,13 +30625,11 @@ async fn a_bot_that_cannot_be_reached_leaves_the_anchor_untouched() {
     let refused = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "unreachable-bot".into(),
-                from_tag: "tag-a".into(),
-                ws_uri: "ws://127.0.0.1:9/nobody-listens".into(),
-                profile: None,
-                metadata: None,
-            },
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "unreachable-bot".into(),
+                "tag-a".into(),
+                "ws://127.0.0.1:9/nobody-listens".into(),
+            )),
         )
         .await;
     assert!(matches!(refused, CmdResult::Error { .. }), "{refused:?}");
@@ -31094,13 +31072,14 @@ async fn a_runtime_attach_to_the_anchor_reads_its_profile_as_answer_does() {
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "anchor-profile".into(),
-                from_tag: "tag-a".into(),
-                ws_uri,
-                profile: Some(voice_bot_profile()),
-                metadata: None,
-            },
+            Command::AttachWsBridge(
+                siphon_rtp_proto::WsBridgeAttach::new(
+                    "anchor-profile".into(),
+                    "tag-a".into(),
+                    ws_uri,
+                )
+                .with_profile(voice_bot_profile()),
+            ),
         )
         .await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
@@ -31134,13 +31113,11 @@ async fn a_runtime_attach_without_a_profile_keeps_processing_off_at_the_leg_rate
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "anchor-plain".into(),
-                from_tag: "tag-a".into(),
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "anchor-plain".into(),
+                "tag-a".into(),
                 ws_uri,
-                profile: None,
-                metadata: None,
-            },
+            )),
         )
         .await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
@@ -31158,13 +31135,14 @@ async fn a_relay_takeover_reads_its_profile_and_a_repoint_keeps_or_replaces_it()
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "relay-profile".into(),
-                from_tag: "tag-a".into(),
-                ws_uri: first_uri,
-                profile: Some(voice_bot_profile()),
-                metadata: None,
-            },
+            Command::AttachWsBridge(
+                siphon_rtp_proto::WsBridgeAttach::new(
+                    "relay-profile".into(),
+                    "tag-a".into(),
+                    first_uri,
+                )
+                .with_profile(voice_bot_profile()),
+            ),
         )
         .await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
@@ -31182,13 +31160,11 @@ async fn a_relay_takeover_reads_its_profile_and_a_repoint_keeps_or_replaces_it()
     let repointed = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "relay-profile".into(),
-                from_tag: "tag-a".into(),
-                ws_uri: second_uri,
-                profile: None,
-                metadata: None,
-            },
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "relay-profile".into(),
+                "tag-a".into(),
+                second_uri,
+            )),
         )
         .await;
     assert!(matches!(repointed, CmdResult::Ok { .. }), "{repointed:?}");
@@ -31211,13 +31187,14 @@ async fn a_relay_takeover_reads_its_profile_and_a_repoint_keeps_or_replaces_it()
     let replaced = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "relay-profile".into(),
-                from_tag: "tag-a".into(),
-                ws_uri: third_uri,
-                profile: Some(plain.clone()),
-                metadata: None,
-            },
+            Command::AttachWsBridge(
+                siphon_rtp_proto::WsBridgeAttach::new(
+                    "relay-profile".into(),
+                    "tag-a".into(),
+                    third_uri,
+                )
+                .with_profile(plain.clone()),
+            ),
         )
         .await;
     assert!(matches!(replaced, CmdResult::Ok { .. }), "{replaced:?}");
@@ -31251,13 +31228,14 @@ async fn a_runtime_attach_with_an_unserviceable_profile_leaves_the_anchor_untouc
         let attached = engine
             .handle(
                 CLIENT,
-                Command::AttachWsBridge {
-                    call_id: "anchor-bad".into(),
-                    from_tag: "tag-a".into(),
-                    ws_uri,
-                    profile: Some(profile.clone()),
-                    metadata: None,
-                },
+                Command::AttachWsBridge(
+                    siphon_rtp_proto::WsBridgeAttach::new(
+                        "anchor-bad".into(),
+                        "tag-a".into(),
+                        ws_uri,
+                    )
+                    .with_profile(profile.clone()),
+                ),
             )
             .await;
         assert!(

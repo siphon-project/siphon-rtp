@@ -48,13 +48,14 @@ use siphon_rtp_media::bridge::protocol::{
     Direction as WsDirection, Encoding, Endianness, MediaFormat,
 };
 use siphon_rtp_media::bridge::split::MonoPlayoutReader;
+use siphon_rtp_media::bridge::tee::TeeChannel;
 use siphon_rtp_media::bridge::wire_rate::validate_wire_sample_rate;
 use siphon_rtp_media::bridge::{
     hosted_uplink, run_hosted_bridge, BridgeCore, HostedControl, HostedEndReason, HostedUplink,
     HostedUplinkSink,
 };
 use siphon_rtp_media::fanout::MediaSink;
-use siphon_rtp_proto::{CmdResult, Event, WsBridgeEndReason};
+use siphon_rtp_proto::{CmdResult, Event, TakeoverParty, WsBridgeEndReason};
 
 use crate::media_pipeline::{MediaControl, SplitAttach};
 
@@ -109,6 +110,8 @@ pub(in crate::engine) struct ActorTakeover {
     /// The call's offerer tag and owner, copied here: teardown runs after the call record is gone.
     from_tag: String,
     owner: ClientId,
+    /// The party the bot took: the other one is parked.
+    party: TakeoverParty,
     /// The taken party's own rate, which the bot's stream and queue were built for; a re-offer that
     /// changes it ends the stream.
     party_rate: u32,
@@ -176,12 +179,15 @@ impl MediaSink for SharedUplink {
 struct TakeoverPlan {
     from_tag: String,
     owner: ClientId,
+    /// The party taken: its decoded ingress goes to the bot and the bot is played to it.
+    party: TakeoverParty,
     instance: u64,
     party_rate: u32,
     wire_rate: u32,
     ptime_ms: u8,
     processing: WsBridgeProcessing,
-    /// The offerer's endpoints, one per leg, whose DTLS keys the takeover waits for.
+    /// Both parties' endpoints, one per leg, whose DTLS keys the takeover waits for (the parked
+    /// party's egress needs its key as much as the taken party's does).
     endpoints: [siphon_rtp_datapath::EndpointId; 2],
 }
 
@@ -226,16 +232,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         .unwrap_or(false)
     }
 
-    /// Attach a takeover of the offerer from inside the media actor. The caller has validated
-    /// ownership and the profile; `requested` is the processing the attach's profile resolved to.
+    /// Attach a takeover of `party` from inside the media actor. The caller has validated ownership
+    /// and the profile; `requested` is the processing the attach's profile resolved to.
     pub(in crate::engine) async fn attach_actor_takeover(
         &self,
         call_id: &str,
         ws_uri: &str,
         requested: Option<WsBridgeProcessing>,
         metadata: Option<serde_json::Value>,
+        party: TakeoverParty,
     ) -> Result<(), String> {
-        let plan = self.plan_actor_takeover(call_id, requested.unwrap_or_default())?;
+        let plan = self.plan_actor_takeover(call_id, requested.unwrap_or_default(), party)?;
         self.refuse_while_a_prompt_plays(call_id).await?;
         self.await_takeover_keys(call_id, plan.endpoints).await?;
         let stream_id = format!("ws-{}", super::super::scope::external(call_id));
@@ -308,7 +315,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         } = bot;
         let uplink_sink = Arc::new(Mutex::new(sink));
         if let Err(reason) = self
-            .attach_takeover_media(call_id, &tap_tag, &uplink_sink, &reader, plan.party_rate)
+            .attach_takeover_media(
+                call_id,
+                &tap_tag,
+                &uplink_sink,
+                &reader,
+                (plan.party, plan.party_rate),
+            )
             .await
         {
             if let Err(undo) = self
@@ -336,23 +349,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // stream never announced is not something a controller can act on.
         self.push_event(
             plan.owner,
-            Event::WsBridgeStarted {
-                call_id: call_id.to_string(),
-                from_tag: plan.from_tag.clone(),
-                stream_id: stream_id.clone(),
-                ws_uri: ws_uri.to_string(),
-                sample_rate: plan.wire_rate,
-            },
+            Event::ws_bridge_started(
+                call_id.to_string(),
+                plan.from_tag.clone(),
+                stream_id.clone(),
+                ws_uri.to_string(),
+                plan.wire_rate,
+                Some(plan.party),
+            ),
         );
         let ended = Arc::new(AtomicBool::new(false));
         let (control, control_rx) =
             flume::bounded(siphon_rtp_media::bridge::hosted::HOSTED_CONTROL_QUEUE);
         let shell = {
             let events = self.event_sink(plan.owner);
-            let (call_id, from_tag, stream_id) = (
+            let (call_id, from_tag, stream_id, party) = (
                 call_id.to_string(),
                 plan.from_tag.clone(),
                 stream_id.clone(),
+                plan.party,
             );
             let ended = ended.clone();
             tokio::spawn(async move {
@@ -373,6 +388,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     &from_tag,
                     &stream_id,
                     reason,
+                    party,
                 );
             })
         };
@@ -383,6 +399,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 tap_tag,
                 from_tag: plan.from_tag,
                 owner: plan.owner,
+                party: plan.party,
                 party_rate: plan.party_rate,
                 uplink: uplink_sink,
                 reader,
@@ -403,6 +420,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             target: "siphon_rtp::media",
             call_id,
             ws_uri,
+            party = ?plan.party,
             party_sample_rate = plan.party_rate,
             wire_sample_rate = plan.wire_rate,
             "ws takeover attached on the media actor"
@@ -425,7 +443,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         call_id: &str,
         processing: WsBridgeProcessing,
+        party: TakeoverParty,
     ) -> Result<TakeoverPlan, String> {
+        // A different party than the one already taken is a different refusal than a second attach
+        // of the same one.
+        self.refuse_party_mismatch(call_id, party)?;
         // Seated, already bridged, not answered: the same questions a split asks.
         self.ws_takeover_refusal(call_id)?;
         // A multi-source tee takes its sources from any call, two-leg ones included, and holds them.
@@ -453,7 +475,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     call.from_tag.clone(),
                     call.owner,
                     call.instance,
-                    call.near_codec.clone(),
+                    // The taken party's own codec: its decoded rate is the rate the bot's queue and
+                    // the actor's playout toward it are built for.
+                    match party {
+                        TakeoverParty::Offerer => call.near_codec.clone(),
+                        TakeoverParty::Answerer => call.far_codec.clone(),
+                    },
                     call.fax_passthrough,
                     call.near.text.is_some() || call.far.is_some_and(|far| far.text.is_some()),
                     call.near.image.is_some() || call.far.is_some_and(|far| far.image.is_some()),
@@ -496,9 +523,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     .to_string(),
             );
         }
+        let party_name = party_name(party);
         let codec = codec.ok_or_else(|| {
-            "ws-takeover-undecodable: the call has no negotiated codec on the offerer's leg"
-                .to_string()
+            format!("ws-takeover-undecodable: the call has no negotiated codec on the {party_name}'s leg")
         })?;
         let party_rate =
             pcm_rate_of(&codec).map_err(|reason| format!("ws-takeover-undecodable: {reason}"))?;
@@ -513,6 +540,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         Ok(TakeoverPlan {
             from_tag,
             owner,
+            party,
             instance,
             party_rate,
             wire_rate,
@@ -602,8 +630,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         tap_tag: &str,
         uplink: &Arc<Mutex<HostedUplinkSink>>,
         reader: &MonoPlayoutReader,
-        party_rate: u32,
+        (party, party_rate): (TakeoverParty, u32),
     ) -> Result<(), String> {
+        let taken_is_offerer = party == TakeoverParty::Offerer;
         let epoch = self
             .media
             .split_epoch(call_id)
@@ -612,7 +641,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // pending record before it looks at the mark: one of the two sees the other, so no tee is
         // missed by both (`start_ws_tee`). Nothing here waits for a tee's attach, which may be
         // dialling its server.
-        self.media.ensure_takeover_view(call_id);
+        self.media.ensure_takeover_view(call_id, taken_is_offerer);
         #[cfg(test)]
         self.takeover_marked_pause().await;
         let pending_at_read = self.pending_tee_tags(call_id);
@@ -620,17 +649,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // is what the taken party hears, and so does a tee's callee channel; for the takeover that
         // channel is the bot. The labels are on the call's mark too, so an actor registered
         // from now on (a re-offer's answer) starts with the same view.
-        let heard = self.takeover_heard_sinks(call_id, party_rate)?;
+        let heard = self.takeover_heard_sinks(call_id, party, party_rate)?;
         for (tag, _) in &heard {
             self.media.add_takeover_view_tag(call_id, tag);
         }
-        let attach =
-            SplitAttach::takeover(true, reader.clone(), party_rate, epoch).with_heard(heard);
+        let attach = SplitAttach::takeover(taken_is_offerer, reader.clone(), party_rate, epoch)
+            .with_heard(heard);
         let rejected = attach.rejected.clone();
         let controls = vec![
-            // The offerer is the taken party: its ingress is the A direction's.
+            // The taken party's ingress: A's for the offerer, B's for the answerer.
             MediaControl::AddFork {
-                source_a: true,
+                source_a: taken_is_offerer,
                 sink: Box::new(SharedUplink {
                     inner: uplink.clone(),
                     tag: tap_tag.to_string(),
@@ -676,6 +705,32 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
     }
 
+    /// The party the call's running takeover took, if it has one on the media actor.
+    pub(in crate::engine) fn actor_takeover_party(&self, call_id: &str) -> Option<TakeoverParty> {
+        self.ws_actor_takeovers
+            .get(call_id)
+            .map(|entry| entry.party)
+    }
+
+    /// `ws-takeover-party-mismatch` when the call already has a takeover of the other party: a
+    /// request naming a different party cannot re-point or replace it. The same party falls through
+    /// to the `ws-takeover-already-bridged` refusal.
+    pub(in crate::engine) fn refuse_party_mismatch(
+        &self,
+        call_id: &str,
+        party: TakeoverParty,
+    ) -> Result<(), String> {
+        match self.actor_takeover_party(call_id) {
+            Some(running) if running != party => Err(format!(
+                "ws-takeover-party-mismatch: the call's takeover is of the {}, not the {}; detach \
+                 it first",
+                party_name(running),
+                party_name(party)
+            )),
+            _ => Ok(()),
+        }
+    }
+
     /// Whether `call_id` carries a takeover of the media actor: registered, or left held by an attach
     /// that could not undo itself.
     pub(in crate::engine) fn has_actor_takeover(&self, call_id: &str) -> bool {
@@ -704,7 +759,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
         }
         // The actor put every recording channel it had moved onto the bot back on the other party.
-        self.takeover_heard_ended(call_id);
+        // The call's mark says which party was taken, and is read before `unmark_split` below clears it.
+        let party = match self.media.takeover_is_of_offerer(call_id) {
+            Some(true) => TakeoverParty::Offerer,
+            Some(false) => TakeoverParty::Answerer,
+            None => self
+                .actor_takeover_party(call_id)
+                .unwrap_or(TakeoverParty::Offerer),
+        };
+        self.takeover_heard_ended(call_id, party);
         if let Some((_, takeover)) = self.ws_actor_takeovers.remove(call_id) {
             self.finish_shell(call_id, takeover, WsBridgeEndReason::Detached)
                 .await;
@@ -739,6 +802,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             &takeover.from_tag,
             &takeover.stream_id,
             reason,
+            takeover.party,
         );
         self.pump_all_events();
     }
@@ -753,12 +817,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         let shell = entry.shell.take();
         let control = entry.control.clone();
-        let (reader, events, ended, from_tag, stream_id) = (
+        let (reader, events, ended, from_tag, stream_id, party) = (
             entry.reader.clone(),
             self.event_sink(entry.owner),
             entry.ended.clone(),
             entry.from_tag.clone(),
             entry.stream_id.clone(),
+            entry.party,
         );
         drop(entry);
         // Reported first: the shell answers the detach it is sent below with an end of its own
@@ -771,6 +836,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             &from_tag,
             &stream_id,
             reason,
+            party,
         );
         stop_shell_handle(&control, shell).await;
         // The queue outlives the shell that filled it: what the bot had sent and the actor had not
@@ -798,6 +864,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             &takeover.from_tag,
             &takeover.stream_id,
             WsBridgeEndReason::CallEnded,
+            takeover.party,
         );
     }
 
@@ -810,10 +877,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// `detached`, which says the direct path is back) and the parties stay isolated until the
     /// controller detaches.
     pub(in crate::engine) async fn retap_actor_takeover(&self, call_id: &str) {
-        let Some((tap_tag, party_rate, uplink, reader)) =
+        let Some((tap_tag, party, party_rate, uplink, reader)) =
             self.ws_actor_takeovers.get(call_id).map(|takeover| {
                 (
                     takeover.tap_tag.clone(),
+                    takeover.party,
                     takeover.party_rate,
                     takeover.uplink.clone(),
                     takeover.reader.clone(),
@@ -823,14 +891,23 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return;
         };
         let current = self
-            .owned_call_internal(call_id, |call| call.near_codec.clone())
+            .owned_call_internal(call_id, |call| match party {
+                TakeoverParty::Offerer => call.near_codec.clone(),
+                TakeoverParty::Answerer => call.far_codec.clone(),
+            })
             .flatten()
-            .ok_or_else(|| "the offerer has no negotiated codec".to_string())
+            .ok_or_else(|| format!("the {} has no negotiated codec", party_name(party)))
             .and_then(|codec| pcm_rate_of(&codec));
         let attached = match current {
             Ok(rate) if rate == party_rate => {
-                self.attach_takeover_media(call_id, &tap_tag, &uplink, &reader, party_rate)
-                    .await
+                self.attach_takeover_media(
+                    call_id,
+                    &tap_tag,
+                    &uplink,
+                    &reader,
+                    (party, party_rate),
+                )
+                .await
             }
             Ok(rate) => Err(format!(
                 "the taken party now runs at {rate} Hz and the bot's stream was built for {party_rate} Hz"
@@ -871,20 +948,29 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     fn takeover_heard_sinks(
         &self,
         call_id: &str,
+        party: TakeoverParty,
         party_rate: u32,
     ) -> Result<crate::media_pipeline::HeardSinks, String> {
-        use siphon_rtp_media::bridge::tee::{TeeChannel, WsTeeSink};
+        use siphon_rtp_media::bridge::tee::WsTeeSink;
+        let taken_is_offerer = party == TakeoverParty::Offerer;
+        // The channels stay on the leg they are taken from (caller = A, callee = B). The one that
+        // carried the parked party's voice, which is what the taken party would have heard, carries
+        // the bot instead: the callee channel for the offerer, the caller channel for the answerer.
+        let replaced = replaced_channel(party);
         let ids: Vec<String> = self
             .recordings
             .iter()
             .filter(|entry| {
                 let recording = entry.value();
                 recording.call_id == call_id
-                    && !recording.bridge_taps.is_empty()
-                    && recording
-                        .taps
-                        .as_ref()
-                        .is_some_and(|taps| taps.heard_on_bridge)
+                    && recording.taps.as_ref().is_some_and(|taps| {
+                        if recording.bridge_taps.is_empty() {
+                            recording_carries_heard_on_actor(&taps.layout, party)
+                        } else {
+                            taps.heard_on_bridge
+                                && taps.layout.iter().any(|(_, channel)| *channel == replaced)
+                        }
+                    })
             })
             .map(|entry| entry.key().clone())
             .collect();
@@ -903,15 +989,46 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             };
             let resampler = siphon_rtp_media::bridge::wire_resampler(party_rate, rate)
                 .map_err(|error| format!("the recording cannot take the bot's audio: {error}"))?;
-            let sink = WsTeeSink::new(TeeChannel::Callee, mixer, recording_id.clone(), resampler);
-            if !recording.egress_legs.contains(&true) {
-                recording.egress_legs.push(true);
+            let sink = WsTeeSink::new(replaced, mixer, recording_id.clone(), resampler);
+            // The egress tap goes on the direction facing the taken party: toward A for the offerer.
+            if !recording.egress_legs.contains(&taken_is_offerer) {
+                recording.egress_legs.push(taken_is_offerer);
             }
             heard.push((recording_id, Box::new(sink)));
         }
-        // …and every tee of the call (each one, however many): its callee channel is what the taken
-        // party hears too.
-        heard.extend(self.tee_heard_sinks(call_id, party_rate, None)?);
+        // …and a recording still being stood up (it wrote its pending record before it looked at the
+        // call's mark): given the bot from its first frame, whichever side saw the other.
+        let pending: Vec<_> = self
+            .pending_recordings
+            .get(call_id)
+            .map(|recordings| {
+                recordings
+                    .iter()
+                    .filter(|pending| recording_carries_heard_on_actor(&pending.layout, party))
+                    .map(|pending| {
+                        (
+                            pending.recording_id.clone(),
+                            pending.mixer.clone(),
+                            pending.rate,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (recording_id, mixer, rate) in pending {
+            if heard.iter().any(|(tag, _)| *tag == recording_id) {
+                continue;
+            }
+            let resampler = siphon_rtp_media::bridge::wire_resampler(party_rate, rate)
+                .map_err(|error| format!("the recording cannot take the bot's audio: {error}"))?;
+            heard.push((
+                recording_id.clone(),
+                Box::new(WsTeeSink::new(replaced, mixer, recording_id, resampler)),
+            ));
+        }
+        // …and every tee of the call (each one, however many): its channel for the other party is
+        // what the taken party hears too.
+        heard.extend(self.tee_heard_sinks(call_id, party, party_rate, None)?);
         Ok(heard)
     }
 
@@ -930,9 +1047,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         tap_tag: &str,
         mixer: &super::super::tee::TeeMixerHandle,
         wire_rate: u32,
+        (taps_caller, taps_callee): (bool, bool),
     ) -> Result<(), String> {
-        use siphon_rtp_media::bridge::tee::{TeeChannel, WsTeeSink};
-        if !self.media.has_takeover_view(call_id) {
+        use siphon_rtp_media::bridge::tee::WsTeeSink;
+        let Some(taken_is_offerer) = self.media.takeover_is_of_offerer(call_id) else {
+            return Ok(());
+        };
+        let party = if taken_is_offerer {
+            TakeoverParty::Offerer
+        } else {
+            TakeoverParty::Answerer
+        };
+        // A tee that does not tap the channel the bot replaces has nothing to be given.
+        let replaced = replaced_channel(party);
+        let taps_replaced = match replaced {
+            TeeChannel::Caller => taps_caller,
+            TeeChannel::Callee => taps_callee,
+        };
+        if !taps_replaced {
             return Ok(());
         }
         let refusal = |why: String| {
@@ -942,18 +1074,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             )
         };
         let party_rate = self
-            .owned_call_internal(call_id, |call| call.near_codec.clone())
+            .owned_call_internal(call_id, |call| match party {
+                TakeoverParty::Offerer => call.near_codec.clone(),
+                TakeoverParty::Answerer => call.far_codec.clone(),
+            })
             .flatten()
             .and_then(|codec| pcm_rate_of(&codec).ok())
             .ok_or_else(|| refusal("the taken party has no codec".to_string()))?;
         let resampler = siphon_rtp_media::bridge::wire_resampler(party_rate, wire_rate)
             .map_err(|error| refusal(error.to_string()))?;
-        let sink = WsTeeSink::new(
-            TeeChannel::Callee,
-            mixer.clone(),
-            tap_tag.to_string(),
-            resampler,
-        );
+        let sink = WsTeeSink::new(replaced, mixer.clone(), tap_tag.to_string(), resampler);
         let epoch = self
             .media
             .split_epoch(call_id)
@@ -967,6 +1097,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 call_id,
                 vec![MediaControl::AddHeard {
                     issued,
+                    toward_a: taken_is_offerer,
                     heard: vec![(tap_tag.to_string(), Box::new(sink))],
                     adopted: adopted.clone(),
                 }],
@@ -1012,13 +1143,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// finished tee's sink on the playout tick until the detach. An actor that is gone has nothing
     /// to remove.
     pub(in crate::engine) async fn tee_leaves_takeover_view(&self, call_id: &str, tap_tag: &str) {
+        // The egress tap is on the direction facing the taken party.
+        let toward_a = self.media.takeover_is_of_offerer(call_id).unwrap_or(true);
         self.media.drop_takeover_view_tag(call_id, tap_tag);
         let removed = self
             .media
             .control_confirmed(
                 call_id,
                 vec![MediaControl::RemoveEgressForkTagged {
-                    toward_a: true,
+                    toward_a,
                     tag: tap_tag.to_string(),
                 }],
             )
@@ -1038,13 +1171,95 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// The takeover ended: the recordings that took the bot into their "what the taken party hears"
     /// channel have it back on the other party (the actor did that in the step that lifted the
     /// isolation), so they no longer carry a sink of their own on the actor.
-    fn takeover_heard_ended(&self, call_id: &str) {
+    fn takeover_heard_ended(&self, call_id: &str, party: TakeoverParty) {
         for mut entry in self.recordings.iter_mut() {
             let recording = entry.value_mut();
-            if recording.call_id == call_id && !recording.bridge_taps.is_empty() {
+            if recording.call_id != call_id {
+                continue;
+            }
+            if !recording.bridge_taps.is_empty() {
                 recording.egress_legs.clear();
+            } else if party == TakeoverParty::Answerer {
+                // An actor recording's own egress tap is toward A; the one the takeover added for the
+                // bot is toward B and went with the isolation.
+                recording.egress_legs.retain(|toward_a| *toward_a);
             }
         }
+    }
+
+    /// Give a recording that starts while the answerer is taken the takeover's view: the bot on the
+    /// channel that carried the offerer's voice, before the offerer's ingress fork reaches it. A no-op
+    /// unless the takeover is of the answerer and the recording is the kind that needs it (the
+    /// offerer's takeover finds the bot on the recording's egress tap already). Fails closed: a view
+    /// that cannot be confirmed is an `Err` and the recording is refused.
+    pub(in crate::engine) async fn recording_joins_takeover_view(
+        &self,
+        call_id: &str,
+        recording_id: &str,
+        (mixer, rate, layout): (
+            &super::super::tee::TeeMixerHandle,
+            u32,
+            &[(crate::engine::record::TapSource, TeeChannel)],
+        ),
+    ) -> Result<bool, String> {
+        use siphon_rtp_media::bridge::tee::WsTeeSink;
+        if self.media.takeover_is_of_offerer(call_id) != Some(false)
+            || !recording_carries_heard_on_actor(layout, TakeoverParty::Answerer)
+        {
+            return Ok(false);
+        }
+        let refusal = |why: String| {
+            format!(
+                "the call is taken over by a bot and the recording cannot be given its view ({why})"
+            )
+        };
+        let party_rate = self
+            .owned_call_internal(call_id, |call| call.far_codec.clone())
+            .flatten()
+            .and_then(|codec| pcm_rate_of(&codec).ok())
+            .ok_or_else(|| refusal("the taken party has no codec".to_string()))?;
+        let resampler = siphon_rtp_media::bridge::wire_resampler(party_rate, rate)
+            .map_err(|error| refusal(error.to_string()))?;
+        let sink = WsTeeSink::new(
+            replaced_channel(TakeoverParty::Answerer),
+            mixer.clone(),
+            recording_id.to_string(),
+            resampler,
+        );
+        let epoch = self
+            .media
+            .split_epoch(call_id)
+            .ok_or_else(|| refusal("the takeover is ending".to_string()))?;
+        self.media.add_takeover_view_tag(call_id, recording_id);
+        let issued = epoch.load(std::sync::atomic::Ordering::Acquire);
+        let adopted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sent = self
+            .media
+            .control_confirmed(
+                call_id,
+                vec![MediaControl::AddHeard {
+                    issued,
+                    toward_a: false,
+                    heard: vec![(recording_id.to_string(), Box::new(sink))],
+                    adopted: adopted.clone(),
+                }],
+            )
+            .await;
+        if let Err(error) = sent {
+            self.media.drop_takeover_view_tag(call_id, recording_id);
+            return Err(refusal(error.to_string()));
+        }
+        // Confirmed is not adopted (a stale generation or an actor that is not isolated drops the
+        // sink): the recording would stay on the offerer's voice.
+        if !adopted.load(std::sync::atomic::Ordering::Acquire) {
+            self.media.drop_takeover_view_tag(call_id, recording_id);
+            // A takeover that ended meanwhile is no refusal: the call is not taken any more.
+            if !self.media.has_takeover_view(call_id) {
+                return Ok(false);
+            }
+            return Err(refusal("the takeover is not current".to_string()));
+        }
+        Ok(true)
     }
 
     /// Takeovers of the media actor currently registered (live, or ended and waiting for a detach).
@@ -1059,6 +1274,41 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.ws_actor_takeovers
             .get(call_id)
             .map(|takeover| takeover.reader.queued())
+    }
+}
+
+/// The tee channel that carries the other party's voice, and so the bot while `party` is taken: a
+/// takeover of the offerer replaces the callee channel, one of the answerer the caller channel.
+pub(in crate::engine) fn replaced_channel(party: TakeoverParty) -> TeeChannel {
+    match party {
+        TakeoverParty::Offerer => TeeChannel::Callee,
+        TakeoverParty::Answerer => TeeChannel::Caller,
+    }
+}
+
+/// Whether an actor recording's first channel (the offerer's voice, which the answerer would have
+/// heard) is replaced by the bot while the answerer is taken: a recording of what the parties were
+/// sent (it has an egress tap toward A), not one of their own voices. The offerer's takeover needs
+/// nothing here: the egress tap toward A is what the bot is played to.
+fn recording_carries_heard_on_actor(
+    layout: &[(crate::engine::record::TapSource, TeeChannel)],
+    party: TakeoverParty,
+) -> bool {
+    use crate::engine::record::TapSource;
+    party == TakeoverParty::Answerer
+        && layout.iter().any(|(source, channel)| {
+            *source == TapSource::Egress { toward_a: true } && *channel == TeeChannel::Callee
+        })
+        && layout.iter().any(|(source, channel)| {
+            *source == TapSource::Ingress { source_a: true } && *channel == TeeChannel::Caller
+        })
+}
+
+/// How the refusal texts name a party.
+fn party_name(party: TakeoverParty) -> &'static str {
+    match party {
+        TakeoverParty::Offerer => "offerer",
+        TakeoverParty::Answerer => "answerer",
     }
 }
 

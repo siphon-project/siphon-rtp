@@ -4506,14 +4506,13 @@ pub enum MediaControl {
     /// on already and still at generation `issued` (media_pipeline/split.rs).
     AddHeard {
         issued: u64,
+        /// Whether the taken party is the offerer (its egress is toward A).
+        toward_a: bool,
         heard: split::HeardSinks,
         /// Set by the actor when the sinks were adopted (the takeover is current), so the sender can
         /// refuse a tap that would stay on the other party's voice.
         adopted: Arc<std::sync::atomic::AtomicBool>,
     },
-    /// Mute these labels on the takeover's heard direction, without sinks: what a registry that
-    /// started an actor with an older view sends once the view has grown.
-    HeardLabels(Vec<String>),
     /// Take a split's forks (labelled `tag`) off and end the isolation, **if** the split is still the
     /// one `epoch` was issued under; a stale one, applied late after its sender gave up, is ignored
     /// (media_pipeline/split.rs).
@@ -4564,12 +4563,19 @@ pub struct MediaRegistry {
     /// Calls with a split bridge on them: an actor registered for one starts isolated.
     split_calls: DashMap<String, Arc<std::sync::atomic::AtomicU64>>,
     /// The calls whose split is a takeover, with the labels of the taps that stand for the other
-    /// party's voice in it (see [`MediaRegistry::set_takeover_view`]).
-    takeover_views: DashMap<String, Vec<String>>,
+    /// party's voice in it (see [`MediaRegistry::ensure_takeover_view`]).
+    takeover_views: DashMap<String, TakeoverView>,
     /// Test probe: whether each call's actor was registered with its egress already withheld, which is
     /// the state it takes its first playout tick in.
     #[cfg(test)]
     started_withholding: DashMap<String, bool>,
+}
+
+/// A takeover's view of a call: which party the bot took and the labels of the taps that stand for
+/// the other party's voice in it.
+struct TakeoverView {
+    taken_is_offerer: bool,
+    heard: Vec<String>,
 }
 
 /// A handle to a running media-call actor.
@@ -4670,21 +4676,6 @@ impl MediaRegistry {
         let mut call = call;
         call.set_rtcp_tap(datapath.rtcp_tap());
         let call_id = call.call_id.clone();
-        let mut seen_view: Option<Vec<String>> = None;
-        if let Some(epoch) = self.split_calls.get(&call_id) {
-            match self.takeover_views.get(&call_id) {
-                Some(heard) => {
-                    seen_view = Some(heard.clone());
-                    call.begin_takeover(epoch.clone(), heard.clone());
-                }
-                None => call.begin_split(epoch.clone()),
-            }
-        }
-        #[cfg(test)]
-        self.started_withholding.insert(
-            call_id.clone(),
-            !call.a_to_b.peer_receives && !call.b_to_a.peer_receives,
-        );
         let endpoints = call.endpoints();
         let rtcp_endpoints = call.rtcp_endpoints();
         let relay_only = call.is_relay_only();
@@ -4699,6 +4690,21 @@ impl MediaRegistry {
         // still holding its codec state, jitter buffers and fork sinks. Stop it and drop its routes before the new ones go in, so an overlapping endpoint is
         // re-pointed rather than orphaned.
         self.deregister(&call_id);
+        // The takeover's view is read once, here, after the displaced actor is gone: a label added from
+        // now on is sent to a call with no actor (and refused) or to the new one, whose own add mutes it.
+        if let Some(epoch) = self.split_calls.get(&call_id) {
+            match self.takeover_views.get(&call_id) {
+                Some(view) => {
+                    call.begin_takeover(epoch.clone(), view.taken_is_offerer, view.heard.clone());
+                }
+                None => call.begin_split(epoch.clone()),
+            }
+        }
+        #[cfg(test)]
+        self.started_withholding.insert(
+            call_id.clone(),
+            !call.a_to_b.peer_receives && !call.b_to_a.peer_receives,
+        );
         let (mailbox, inbox) = flume::bounded(1024);
         for endpoint in endpoints
             .iter()
@@ -4709,9 +4715,8 @@ impl MediaRegistry {
         }
         let call = call.observing(self.observed.clone());
         let task = tokio::spawn(run_media_call(call, inbox, datapath, events));
-        let announced = mailbox.clone();
         self.calls.insert(
-            call_id.clone(),
+            call_id,
             CallHandle {
                 mailbox,
                 endpoints,
@@ -4722,23 +4727,6 @@ impl MediaRegistry {
                 near_secure_leg,
             },
         );
-        // A label added to the takeover's view while this actor was being built missed its start: the
-        // view is read again under the new handle, and what grew is muted on it.
-        if let Some(seen) = seen_view {
-            let grown: Vec<String> = self
-                .takeover_views
-                .get(&call_id)
-                .map(|now| {
-                    now.iter()
-                        .filter(|label| !seen.contains(label))
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !grown.is_empty() {
-                let _ = announced.try_send(MediaInput::Control(MediaControl::HeardLabels(grown)));
-            }
-        }
     }
 
     /// Send a control op to a call's actor, returning `false` if there is no such media call.

@@ -664,13 +664,11 @@ async fn a_source_taken_over_by_a_bot_comes_off_as_released() {
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "consult".into(),
-                from_tag: "tag-consult".into(),
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "consult".into(),
+                "tag-consult".into(),
                 ws_uri,
-                profile: None,
-                metadata: None,
-            },
+            )),
         )
         .await;
     assert_ok(&attached);
@@ -691,13 +689,11 @@ async fn a_bot_bridged_consult_is_added_through_its_bridge() {
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "consult".into(),
-                from_tag: "tag-consult".into(),
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "consult".into(),
+                "tag-consult".into(),
                 ws_uri,
-                profile: None,
-                metadata: None,
-            },
+            )),
         )
         .await;
     assert_ok(&attached);

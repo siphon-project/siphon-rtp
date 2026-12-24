@@ -155,16 +155,13 @@ pub(super) async fn mono_bot() -> MonoBot {
 }
 
 pub(super) fn attach_command(rig: &Rig, bot: &MonoBot) -> Command {
-    Command::AttachWsBridge {
-        call_id: rig.call_id.into(),
-        from_tag: "a".into(),
-        ws_uri: bot.uri.clone(),
-        profile: Some(ProfileFlags {
-            ws_sample_rate: Some(BOT_RATE),
-            ..Default::default()
-        }),
-        metadata: None,
-    }
+    Command::AttachWsBridge(
+        siphon_rtp_proto::WsBridgeAttach::new(rig.call_id.into(), "a".into(), bot.uri.clone())
+            .with_profile(ProfileFlags {
+                ws_sample_rate: Some(BOT_RATE),
+                ..Default::default()
+            }),
+    )
 }
 
 pub(super) fn detach_command(rig: &Rig) -> Command {
@@ -490,16 +487,17 @@ async fn a_transcoding_call_is_taken_over_on_the_decoding_actor() {
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "takeover-transcode".into(),
-                from_tag: "a".into(),
-                ws_uri: bot.uri.clone(),
-                profile: Some(ProfileFlags {
+            Command::AttachWsBridge(
+                siphon_rtp_proto::WsBridgeAttach::new(
+                    "takeover-transcode".into(),
+                    "a".into(),
+                    bot.uri.clone(),
+                )
+                .with_profile(ProfileFlags {
                     ws_sample_rate: Some(BOT_RATE),
                     ..Default::default()
                 }),
-                metadata: None,
-            },
+            ),
         )
         .await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
@@ -699,13 +697,11 @@ async fn an_unanswered_secure_offer_is_refused_as_not_answered() {
         engine
             .handle(
                 CLIENT,
-                Command::AttachWsBridge {
-                    call_id: "takeover-unanswered".into(),
-                    from_tag: "a".into(),
-                    ws_uri: bot.uri.clone(),
-                    profile: None,
-                    metadata: None,
-                },
+                Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                    "takeover-unanswered".into(),
+                    "a".into(),
+                    bot.uri.clone(),
+                )),
             )
             .await,
     );

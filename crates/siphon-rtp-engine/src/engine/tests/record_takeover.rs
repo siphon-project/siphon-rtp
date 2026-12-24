@@ -50,16 +50,13 @@ async fn hand_to_bot(
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: call_id.into(),
-                from_tag: "tag-a".into(),
-                ws_uri,
-                profile: Some(ProfileFlags {
-                    ws_sample_rate: Some(16_000),
-                    ..Default::default()
-                }),
-                metadata: None,
-            },
+            Command::AttachWsBridge(
+                siphon_rtp_proto::WsBridgeAttach::new(call_id.into(), "tag-a".into(), ws_uri)
+                    .with_profile(ProfileFlags {
+                        ws_sample_rate: Some(16_000),
+                        ..Default::default()
+                    }),
+            ),
         )
         .await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
@@ -244,13 +241,11 @@ async fn a_bot_that_displaced_a_relayed_party_refuses_a_recording() {
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "relay-bot-rec".into(),
-                from_tag: "tag-a".into(),
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "relay-bot-rec".into(),
+                "tag-a".into(),
                 ws_uri,
-                profile: None,
-                metadata: None,
-            },
+            )),
         )
         .await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
@@ -552,16 +547,17 @@ async fn a_repoint_answers_when_the_old_bot_bridge_has_stopped_listening() {
         BOUNDED_COMMAND,
         engine.handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "stalled-repoint".into(),
-                from_tag: "tag-a".into(),
-                ws_uri,
-                profile: Some(ProfileFlags {
+            Command::AttachWsBridge(
+                siphon_rtp_proto::WsBridgeAttach::new(
+                    "stalled-repoint".into(),
+                    "tag-a".into(),
+                    ws_uri,
+                )
+                .with_profile(ProfileFlags {
                     ws_sample_rate: Some(16_000),
                     ..Default::default()
                 }),
-                metadata: None,
-            },
+            ),
         ),
     )
     .await

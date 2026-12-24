@@ -230,13 +230,15 @@ pub(super) async fn run_media_call<D>(
                     MediaInput::Control(MediaControl::PromptState { reply }) => {
                         let _ = reply.send(call.has_injection() || call.has_overlay());
                     }
-                    MediaInput::Control(MediaControl::AddHeard { issued, heard, adopted }) => {
-                        if call.add_heard(issued, heard) {
+                    MediaInput::Control(MediaControl::AddHeard {
+                        issued,
+                        toward_a,
+                        heard,
+                        adopted,
+                    }) => {
+                        if call.add_heard(issued, toward_a, heard) {
                             adopted.store(true, std::sync::atomic::Ordering::Release);
                         }
-                    }
-                    MediaInput::Control(MediaControl::HeardLabels(labels)) => {
-                        call.add_heard_labels(labels);
                     }
                     MediaInput::Control(MediaControl::SplitDetach { epoch, tag, reply }) => {
                         let outcome = call.end_split(epoch, &tag);

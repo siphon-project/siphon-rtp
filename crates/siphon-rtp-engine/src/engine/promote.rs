@@ -14,6 +14,10 @@ pub(in crate::engine) mod party_keying;
 pub(in crate::engine) mod secure_hold;
 pub(in crate::engine) mod secure_release;
 
+/// The holds a crypto bridge serves itself (its own taps), so they never keep a held call on the
+/// decoding actor once the takeover or split that held it is gone.
+const BRIDGE_CARRIED_HOLDS: [PromotionReason; 2] = [PromotionReason::X3, PromotionReason::Capture];
+
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Promote a plain passthrough relay (the in-kernel `FlowAction::Forward` fast path) to a
     /// userspace **relay-only** [`MediaCall`], so a SIPREC raw tee has an actor to attach to. The
@@ -417,6 +421,23 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         Ok(())
     }
 
+    /// Whether every hold a call has left is one a crypto bridge carries natively
+    /// ([`BRIDGE_CARRIED_HOLDS`]), with no SIPREC subscription behind it, and at least one is there.
+    fn only_bridge_carried_holds(&self, call_id: &str) -> bool {
+        let no_subscription = self
+            .subscriptions
+            .get(call_id)
+            .is_none_or(|list| list.is_empty());
+        no_subscription
+            && self.calls.get(call_id).is_some_and(|call| {
+                !call.promotion_reasons.is_empty()
+                    && call
+                        .promotion_reasons
+                        .iter()
+                        .all(|reason| BRIDGE_CARRIED_HOLDS.contains(reason))
+            })
+    }
+
     /// Demote a *promoted passthrough* relay back to the in-kernel `FlowAction::Forward` fast path once
     /// nothing holds it in userspace: deregister the [`MediaCall`] actor (relay-only or processing) and
     /// reinstall the stored `Forward` rules (the same ones promotion redirected away from). Best-effort
@@ -513,6 +534,73 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             call.promotion_reasons.insert(reason);
         }
         Ok(())
+    }
+
+    /// Rebuild a promoted passthrough relay that runs on a **processing** actor as a relay-only one,
+    /// carrying everything attached, when none of the holds left needs a decode and re-encode
+    /// (`Echo`, `MediaOp`, `WsSplit`, `WsTakeover` do). The inverse of
+    /// [`Self::upgrade_relay_to_processing`]; on a failure to rebuild, the processing actor is put
+    /// back so the call is left as it was.
+    async fn downgrade_to_relay_if_only_relay_holds(&self, call_id: &str) {
+        // Holds that need the decode and re-encode: with any of them left, nothing is downgraded.
+        let needs_processing = |engine: &Self| {
+            engine.calls.get(call_id).is_none_or(|call| {
+                call.promotion_reasons.iter().any(|reason| {
+                    matches!(
+                        reason,
+                        PromotionReason::Echo
+                            | PromotionReason::MediaOp
+                            | PromotionReason::WsSplit
+                            | PromotionReason::WsTakeover
+                    )
+                })
+            })
+        };
+        // A two-leg relay promoted from passthrough: a single-leg call (an offer-only echo call
+        // stores a drop rule in its flows) has no relay to go back to.
+        let promoted_two_leg_relay = self
+            .owned_call_internal(call_id, |call| {
+                !call.relay_flows.is_empty() && !call.is_single_leg()
+            })
+            .unwrap_or(false);
+        if needs_processing(self)
+            || !promoted_two_leg_relay
+            || self.media.is_split_marked(call_id)
+            || !self.media.is_media_call(call_id)
+            || self.media.is_relay_call(call_id)
+            || self.is_secure_held(call_id)
+        {
+            return;
+        }
+        let (reply, carried) = tokio::sync::oneshot::channel();
+        if !self
+            .media
+            .control(call_id, MediaControl::TakeAttachments { reply })
+        {
+            tracing::error!(target: "siphon_rtp::media", call_id, "the processing actor's mailbox is gone; the call stays on it");
+            return;
+        }
+        let Ok(attachments) = crate::mailbox::actor_reply(carried).await else {
+            tracing::error!(target: "siphon_rtp::media", call_id, "the processing actor did not hand over its attachments; the call stays on it");
+            return;
+        };
+        // The await above let the call change: a hold that needs the processing actor, or a split,
+        // arrived. The actor is still registered, so what it handed over goes straight back.
+        if needs_processing(self) || self.media.is_split_marked(call_id) {
+            self.restore_attachments(call_id, attachments);
+            return;
+        }
+        self.media.deregister(call_id);
+        if let Err(reason) = self.promote_passthrough(call_id).await {
+            tracing::error!(target: "siphon_rtp::media", call_id, reason, "relay-only actor could not be rebuilt after the processing hold ended");
+            if let Err(restore) = self.promote_to_processing(call_id, false).await {
+                tracing::error!(target: "siphon_rtp::media", call_id, restore, "processing actor could not be put back either");
+            }
+        }
+        self.restore_attachments(call_id, attachments);
+        self.reattach_subscription_raw_tees(call_id);
+        // A running pcap capture follows the call onto the actor that replaced the one it tapped.
+        self.carry_capture_onto_replaced_actor(call_id).await;
     }
 
     /// Rebuild a **relay-only** promoted call as a **processing** one (decode → re-encode), for echo
@@ -743,7 +831,30 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// transcoding/secure `Media` call, which must never be demoted) — not by `is_relay_call`, because
     /// echo promotes to a **processing** (non-relay-only) actor that must still demote when it clears.
     pub(super) async fn demote_if_idle(&self, call_id: &str) {
+        // A crypto-bridged call a takeover held on the actor: an interception or a pcap capture
+        // attached to it is carried by the bridge itself, so once nothing else needs the decoded
+        // audio the call goes back to its bridge and they follow it (ETSI TS 103 221-2 §5.2: an
+        // interception never changes what a party receives, and the bridge relays the peer's own
+        // stream). Their reasons are dropped here and their taps re-installed on the bridge.
+        if self.is_secure_held(call_id) && self.only_bridge_carried_holds(call_id) {
+            if let Some(mut call) = self.calls.get_mut(call_id) {
+                call.promotion_reasons
+                    .retain(|reason| !BRIDGE_CARRIED_HOLDS.contains(reason));
+            }
+            // Boxed: the release re-taps the call's tees, whose own teardown can release a hold.
+            if let Err(reason) = Box::pin(self.release_secure_hold(call_id)).await {
+                tracing::error!(target: "siphon_rtp::media", call_id, reason, "held call could not go back to its bridge");
+                return;
+            }
+            Box::pin(self.carry_x3_across_answer(call_id)).await;
+            return;
+        }
         if self.call_has_userspace_hold(call_id) {
+            // What is left may need only a verbatim relay (an interception, a recording, a tee, a
+            // capture, a SIPREC fork): the call must then behave as the same call without them, on
+            // a relay-only actor, not stay on the processing one a takeover or a prompt built
+            // (docs/security-and-nat.md: an interception never changes what a party receives).
+            Box::pin(self.downgrade_to_relay_if_only_relay_holds(call_id)).await;
             return;
         }
         if self.is_secure_held(call_id) {

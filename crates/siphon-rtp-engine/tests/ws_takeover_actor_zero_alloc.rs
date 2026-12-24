@@ -156,7 +156,7 @@ impl siphon_rtp_media::fanout::MediaSink for Tap {
 
 /// `held`: the call also carries a tee (both parties' ingress forked, the parked party's fork muted) whose callee channel is the
 /// bot (a heard sink on the playout tick).
-fn takeover_ticks(held: bool) -> Measured {
+fn takeover_ticks(held: bool, offerer: bool) -> Measured {
     let _turn = MEASURING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -164,8 +164,8 @@ fn takeover_ticks(held: bool) -> Measured {
     // The taken party runs at 8 kHz; the bot at 16 kHz.
     let (sink, uplink, reader) = hosted_uplink(8_000, 16_000, 20, "takeover").expect("uplink");
     let stats = sink.stats().clone();
-    call.add_fork(true, Box::new(Shared(Arc::new(Mutex::new(sink)))));
-    let mut attach = SplitAttach::takeover(true, reader, 8_000, Default::default());
+    call.add_fork(offerer, Box::new(Shared(Arc::new(Mutex::new(sink)))));
+    let mut attach = SplitAttach::takeover(offerer, reader, 8_000, Default::default());
     if held {
         // The tee's callee fork is muted for the takeover, and its label carries the bot instead.
         call.add_fork(true, Box::new(Tap(0, "tee")));
@@ -242,16 +242,26 @@ fn takeover_ticks(held: bool) -> Measured {
 
 #[test]
 fn a_takeover_tick_allocates_only_the_datagrams_it_sends() {
-    assert_tick_allocates_only_datagrams(false);
+    assert_tick_allocates_only_datagrams(false, true);
 }
 
 #[test]
 fn a_held_takeover_tick_with_a_tee_allocates_only_the_datagrams_it_sends() {
-    assert_tick_allocates_only_datagrams(true);
+    assert_tick_allocates_only_datagrams(true, true);
 }
 
-fn assert_tick_allocates_only_datagrams(held: bool) {
-    let measured = takeover_ticks(held);
+#[test]
+fn an_answerer_takeover_tick_allocates_only_the_datagrams_it_sends() {
+    assert_tick_allocates_only_datagrams(false, false);
+}
+
+#[test]
+fn a_held_answerer_takeover_tick_with_a_tee_allocates_only_the_datagrams_it_sends() {
+    assert_tick_allocates_only_datagrams(true, false);
+}
+
+fn assert_tick_allocates_only_datagrams(held: bool, offerer: bool) {
+    let measured = takeover_ticks(held, offerer);
     assert!(
         measured.sent >= 700,
         "the tick sends to both parties: {}",

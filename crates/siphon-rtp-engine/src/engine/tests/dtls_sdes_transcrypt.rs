@@ -1402,13 +1402,11 @@ async fn a_takeover_is_refused_when_the_handshake_never_completes() {
         .engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: rig.call_id.into(),
-                from_tag: "a".into(),
-                ws_uri: "ws://127.0.0.1:9/never".into(),
-                profile: None,
-                metadata: None,
-            },
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                rig.call_id.into(),
+                "a".into(),
+                "ws://127.0.0.1:9/never".into(),
+            )),
         )
         .await;
     match attached {

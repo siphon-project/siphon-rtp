@@ -2042,13 +2042,11 @@ async fn ws_bridge_attach_repoint_detach(
             &engine
                 .handle(
                     CLIENT,
-                    Command::AttachWsBridge {
-                        call_id: call_id.clone(),
-                        from_tag: "tag-a".into(),
-                        ws_uri: uri.to_string(),
-                        profile: None,
-                        metadata: None,
-                    },
+                    Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                        call_id.clone(),
+                        "tag-a".into(),
+                        uri.to_string(),
+                    )),
                 )
                 .await,
             what,
@@ -2165,13 +2163,11 @@ async fn recording_handover_cycle(
             &engine
                 .handle(
                     CLIENT,
-                    Command::AttachWsBridge {
-                        call_id: call_id.clone(),
-                        from_tag: "tag-a".into(),
-                        ws_uri: uri.to_string(),
-                        profile: None,
-                        metadata: None,
-                    },
+                    Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                        call_id.clone(),
+                        "tag-a".into(),
+                        uri.to_string(),
+                    )),
                 )
                 .await,
             what,
@@ -2581,13 +2577,11 @@ async fn anchor_attach_detach(engine: &Engine<UdpLoopbackDatapath>, uri: &str, i
         &engine
             .handle(
                 CLIENT,
-                Command::AttachWsBridge {
-                    call_id: call_id.clone(),
-                    from_tag: "tag-a".into(),
-                    ws_uri: uri.to_string(),
-                    profile: None,
-                    metadata: None,
-                },
+                Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                    call_id.clone(),
+                    "tag-a".into(),
+                    uri.to_string(),
+                )),
             )
             .await,
         "attach a bot to the anchor",
@@ -3494,13 +3488,16 @@ async fn ws_takeover_actor_cycle(engine: &Engine<UdpLoopbackDatapath>, uri: &str
         &engine
             .handle(
                 CLIENT,
-                Command::AttachWsBridge {
-                    call_id: call_id.clone(),
-                    from_tag: "tag-a".into(),
-                    ws_uri: uri.to_string(),
-                    profile: None,
-                    metadata: None,
-                },
+                Command::AttachWsBridge({
+                    let mut attach = siphon_rtp_proto::WsBridgeAttach::new(
+                        call_id.clone(),
+                        "tag-a".into(),
+                        uri.to_string(),
+                    );
+                    attach.party =
+                        (index % 2 == 1).then_some(siphon_rtp_proto::TakeoverParty::Answerer);
+                    attach
+                }),
             )
             .await,
         "attach_ws_bridge",

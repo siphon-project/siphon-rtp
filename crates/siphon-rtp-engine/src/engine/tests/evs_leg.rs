@@ -679,13 +679,11 @@ mod decoding {
         let attached = engine
             .handle(
                 CLIENT,
-                Command::AttachWsBridge {
-                    call_id: "evs-takeover".into(),
-                    from_tag: "tag-a".into(),
+                Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                    "evs-takeover".into(),
+                    "tag-a".into(),
                     ws_uri,
-                    profile: None,
-                    metadata: None,
-                },
+                )),
             )
             .await;
         assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");

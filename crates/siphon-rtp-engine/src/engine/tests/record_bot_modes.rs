@@ -107,13 +107,14 @@ async fn recorded_call(
             let attached = engine
                 .handle(
                     CLIENT,
-                    Command::AttachWsBridge {
-                        call_id: call_id.into(),
-                        from_tag: "tag-a".into(),
-                        ws_uri: ws_uri.clone(),
-                        profile: Some(flags.clone()),
-                        metadata: None,
-                    },
+                    Command::AttachWsBridge(
+                        siphon_rtp_proto::WsBridgeAttach::new(
+                            call_id.into(),
+                            "tag-a".into(),
+                            ws_uri.clone(),
+                        )
+                        .with_profile(flags.clone()),
+                    ),
                 )
                 .await;
             assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");

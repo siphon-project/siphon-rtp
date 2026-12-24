@@ -738,13 +738,14 @@ async fn subscribe_answer_refuses_video_relay_instead_of_ignoring_it() {
 
 #[tokio::test]
 async fn attach_ws_bridge_refuses_video_relay_instead_of_ignoring_it() {
-    let command = Command::AttachWsBridge {
-        call_id: "no-video".into(),
-        from_tag: "a".into(),
-        ws_uri: "ws://192.0.2.1:9/".into(),
-        profile: Some(anchor()),
-        metadata: None,
-    };
+    let command = Command::AttachWsBridge(
+        siphon_rtp_proto::WsBridgeAttach::new(
+            "no-video".into(),
+            "a".into(),
+            "ws://192.0.2.1:9/".into(),
+        )
+        .with_profile(anchor()),
+    );
     assert_video_relay_refused("attach_ws_bridge", command).await;
 }
 

@@ -251,13 +251,9 @@ impl Rig {
     }
 
     async fn attach_bridge(&self, call: &str, bot: &Bot) -> CmdResult {
-        self.send(Command::AttachWsBridge {
-            call_id: call.into(),
-            from_tag: FROM_TAG.into(),
-            ws_uri: bot.uri.clone(),
-            profile: None,
-            metadata: None,
-        })
+        self.send(Command::AttachWsBridge(
+            siphon_rtp_proto::WsBridgeAttach::new(call.into(), FROM_TAG.into(), bot.uri.clone()),
+        ))
         .await
     }
 

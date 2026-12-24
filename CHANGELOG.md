@@ -7,6 +7,18 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **`attach_ws_bridge` takes `party`: `offerer` (default) or `answerer`.** A takeover of the
+  answerer puts the bot on the `to_tag` leg and parks the offerer, on the media actor on every call
+  (a plain relay included), with the same isolation, keys, association and selected pair as the
+  offerer's. `ws_bridge_started` and `ws_bridge_ended` carry `party`. The channel of a tee or
+  decoded recording that carried the other party's voice carries the bot: the first channel for
+  the answerer (the second for the offerer). New refusals `ws-takeover-no-answerer` and
+  `ws-takeover-party-mismatch`; `node_info` lists `ws_takeover_party`. An engine without it ignores
+  the field and takes the offerer, so gate sending `answerer` on that feature. The proto crate gains
+  `TakeoverParty` and the `party` field of the attach and the two bridge events (see the proto entry under Changed).
+
 ### Changed
 
 - **A held call can be taken over, and its taps follow.** `attach_ws_bridge` no longer refuses a call
@@ -14,18 +26,42 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   (`ws-takeover-call-is-held` is gone; echo-test mode is refused `ws-takeover-echo`). The taps keep
   running through attach and detach: no restart, no second tee `start`, one recording file, one
   capture. The "what the taken party hears" channel of a recording and of every tee (the callee
-  channel) carries the bot, the taken party's own voice stays its ingress, and the parked party is on
-  no tee or recording channel while the party is taken, across a re-offer too; pcap and X3 record the
+  channel) carries the bot, the taken party's own voice stays its ingress, and the parked party is not on
+  the channel that carries the bot while the party is taken, across a re-offer too (an ingress-only
+  recording carries each party's own voice); pcap and X3 record the
   wire, SIPREC keeps each party's ingress, and the taken party's DTMF goes to the bot. Taps started
   during a takeover get the takeover view. A held plain relay takes the actor path and, after the
-  detach, stays on the decoding actor until its last tap goes (tandem coding, regenerated DTMF, RTCP
-  not end to end, and the SSRC changes again when the last tap goes). A pcap capture survives a
+  detach, goes back to a relay-only actor (verbatim forward, the peer's own SSRC, RTCP end to end),
+  and to the kernel relay when its last tap goes; an interception never changes what a party receives. A pcap capture survives a
   hold, except the RTCP of a bridge with a separate RTCP port (no rtcp-mux), which is not recorded
   from the first hold on. The first source of a multi-source tee is refused `ws-takeover-multi-source-tee`, a source
   of a multi-source recording `ws-takeover-multi-source-recording`, a call with a prompt in flight
   `ws-takeover-prompt-playing`, and one whose parties number a format differently
   `ws-takeover-payload-type-map`; a taken-over call is refused as a source in turn. An
   attach the actor applies after the engine gave up on it is ignored.
+
+### Fixed
+
+- A crypto-bridged (SDES, DTLS) call with an interception or a pcap capture on it goes back to its
+  bridge when a takeover or split is detached, as one without them does. It used to stay on the
+  decoding actor, because those holds counted as a reason to keep it there; the bridge carries both
+  itself, and their taps are re-installed on it. The parties receive the bridge relay, each the
+  peer's own stream.
+- A relay-only rebuild after a takeover is refused on a single-leg call and while a split is
+  marked, and puts the attachments back if a hold arrives meanwhile.
+- A decoded recording that starts while the answerer is being taken gets the bot on its first channel
+  from its first frame, and a failed start no longer releases a recording hold another recording still
+  needs.
+
+### Changed (proto, source-breaking)
+
+- `Command::AttachWsBridge` is now a newtype variant, `AttachWsBridge(WsBridgeAttach)`, and
+  `Event::WsBridgeStarted` / `Event::WsBridgeEnded` are `#[non_exhaustive]`. A consumer that builds an
+  `AttachWsBridge` or matches either event exhaustively must update: build the attach with
+  `WsBridgeAttach::new(..)` and its `with_profile` / `with_metadata` / `with_party` setters, build the
+  events with `Event::ws_bridge_started` / `Event::ws_bridge_ended`, and add `..` to the event
+  patterns. The JSON wire is byte-identical. `WsBridgeAttach` is `#[non_exhaustive]`, so a field added
+  later does not break a consumer again.
 
 ## [1.10.1] — 2026-12-22
 

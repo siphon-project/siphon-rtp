@@ -163,6 +163,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             next_tee_attach: std::sync::atomic::AtomicU64::new(1),
             tee_attach_gates: Arc::new(DashMap::new()),
             pending_tees: Arc::new(DashMap::new()),
+            pending_recordings: Arc::new(DashMap::new()),
             ws_bridges: DashMap::new(),
             // Lawful interception is unconfigured unless the daemon supplies `x3_*`, and `attach_x3`
             // refuses while it is — never accepted and left delivering nowhere.

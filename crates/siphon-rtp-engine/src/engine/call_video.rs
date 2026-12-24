@@ -204,10 +204,10 @@ pub(super) fn video_relay_refusal(
         Command::ForwardOffer { profile, .. } => ("forward_offer", profile),
         Command::SubscribeRequest { profile, .. } => ("subscribe_request", profile),
         Command::SubscribeAnswer { profile, .. } => ("subscribe_answer", profile),
-        Command::AttachWsBridge {
+        Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach {
             profile: Some(profile),
             ..
-        } => ("attach_ws_bridge", profile),
+        }) => ("attach_ws_bridge", profile),
         _ => return None,
     };
     (profile.video_relay != VideoRelay::Passthrough).then(|| {

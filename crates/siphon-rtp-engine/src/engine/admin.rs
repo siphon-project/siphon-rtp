@@ -403,5 +403,10 @@ fn build_features() -> Vec<String> {
         // `-ice-offerer`, `-not-a-plain-relay`), and parks the other party. A controller gates
         // sending the verb for such a call on this entry; an older engine refuses it.
         "ws_takeover_actor".to_string(),
+        // `attach_ws_bridge` takes `party: "answerer"` (the call's `to_tag` leg) and parks the
+        // offerer, and `ws_bridge_started` / `ws_bridge_ended` carry the `party` they are about. A
+        // controller gates sending the field on this entry; an older engine would ignore it and take
+        // the offerer, which is the wrong party of a live call.
+        "ws_takeover_party".to_string(),
     ]
 }
