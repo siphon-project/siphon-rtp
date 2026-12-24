@@ -61,6 +61,18 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   replayed as UDPTL datagrams get spandsp's answers octet for octet, each burst within 150 ms of
   spandsp's, including a mid-frame loss that must end in a PPR for that frame alone, and
   Wireshark's T.38 dissector reads every datagram we send.
+- **`siphon-rtp-fax`: the T.30 transmitter, without ECM.** The sending side of the procedure as a
+  sans-I/O state machine: CNG until the receiver's DIS, then TSI and a DCS that picks the fastest
+  rate both terminals have, fine resolution and MR coding only where the receiver has them, and a
+  minimum scan line time resolved against the chosen resolution (Table 2's "half that at fine"
+  codes have no DCS equivalent). It trains, sends each page, and acts on the verdict: MCF moves on,
+  RTP trains again first, RTN trains one rate slower and sends the page again, PIP and PIN go back
+  to phase B as T.30 says to without an operator, FTT falls back one rate at a time. A command goes
+  out three times without a response before DCN. The response timer starts when the caller
+  reports the command gone, because DCS with its training check outlasts T4 on the wire. Every
+  frame carries the X bit, set by the terminal that received the DIS. Replayed against the
+  receiving half of the reference sessions, it sends what spandsp's sender sent, octet for octet.
+  A received DCS whose minimum scan line time uses one of those DIS-only codes is now refused.
 
 ## [1.10.1] — 2026-12-22
 
