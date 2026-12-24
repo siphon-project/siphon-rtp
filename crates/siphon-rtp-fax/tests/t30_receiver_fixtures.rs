@@ -10,52 +10,16 @@
 //! UDPTL, and the receiver has to ask for the frames again exactly as spandsp did.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::fs;
-use std::path::PathBuf;
+mod common;
 
+use common::{check_responses, fcfs, read_log, sent_fcd_data, spandsp_bursts, Packet};
 use siphon_rtp_fax::t30::{
-    Coding, FcdFrame, Fcf, Frame, ImageData, Negotiated, Output, PageQuality, Receiver,
-    ReceiverConfig, ReceiverEvent,
+    Coding, Fcf, Frame, ImageData, Negotiated, Output, PageQuality, Receiver, ReceiverConfig,
+    ReceiverEvent,
 };
 use siphon_rtp_fax::{
     FieldType, HdlcAssembler, HdlcEvent, IfpPacket, Indicator, MessageType, Syntax,
 };
-
-struct Packet {
-    millis: u64,
-    side: char,
-    ifp: Vec<u8>,
-}
-
-fn read_log(case: &str) -> Vec<Packet> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/t38")
-        .join(case)
-        .join("ifp.log");
-    let mut packets: Vec<Packet> = Vec::new();
-    let mut last: Option<(char, u16)> = None;
-    for line in fs::read_to_string(path).unwrap().lines() {
-        let fields: Vec<&str> = line.split(' ').collect();
-        let side = fields[1].chars().next().unwrap();
-        let sequence: u16 = fields[2].parse().unwrap();
-        // Repeats share their packet's sequence number; UDPTL delivers one copy.
-        if last == Some((side, sequence)) {
-            continue;
-        }
-        last = Some((side, sequence));
-        let hex = fields[3];
-        packets.push(Packet {
-            // 8 kHz sample clock to milliseconds.
-            millis: fields[0].parse::<u64>().unwrap() / 8,
-            side,
-            ifp: (0..hex.len())
-                .step_by(2)
-                .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap())
-                .collect(),
-        });
-    }
-    packets
-}
 
 #[derive(Default)]
 struct Outcome {
@@ -159,49 +123,6 @@ fn replay(case: &str, syntax: Syntax) -> (Outcome, Vec<Packet>) {
     (outcome, packets)
 }
 
-/// The frames spandsp's receiver (side B) sent, grouped into bursts the way it sent them.
-fn spandsp_bursts(packets: &[Packet], syntax: Syntax) -> Vec<Vec<Vec<u8>>> {
-    let mut assembler = HdlcAssembler::new();
-    let mut bursts = Vec::new();
-    let mut burst = Vec::new();
-    for packet in packets.iter().filter(|packet| packet.side == 'B') {
-        let decoded = IfpPacket::decode(&packet.ifp, syntax).unwrap();
-        for field in decoded.fields() {
-            if let Some(HdlcEvent::Frame { octets, signal_end }) = assembler.push(field) {
-                burst.push(octets.to_vec());
-                if signal_end {
-                    bursts.push(std::mem::take(&mut burst));
-                }
-            }
-        }
-    }
-    bursts
-}
-
-fn fcfs(bursts: &[Vec<Vec<u8>>]) -> Vec<Vec<Fcf>> {
-    bursts
-        .iter()
-        .map(|burst| {
-            burst
-                .iter()
-                .map(|octets| Frame::parse(octets).unwrap().fcf)
-                .collect()
-        })
-        .collect()
-}
-
-/// Our responses against spandsp's receiver's: the same FCFs burst for burst, the same CSI, and
-/// every burst after the identification octet for octet (X clear, final bit set, the same PPR maps).
-fn check_responses(case: &str, ours: &[Vec<Vec<u8>>], theirs: &[Vec<Vec<u8>>]) {
-    assert_eq!(
-        fcfs(ours),
-        fcfs(theirs),
-        "{case}: our responses vs spandsp's receiver"
-    );
-    assert_eq!(ours[0][0], theirs[0][0], "{case}: CSI");
-    assert_eq!(ours[1..], theirs[1..], "{case}: every response after DIS");
-}
-
 fn check(case: &str, syntax: Syntax) {
     let (outcome, packets) = replay(case, syntax);
     let ours = outcome.bursts;
@@ -249,25 +170,6 @@ fn check(case: &str, syntax: Syntax) {
         sent - pages >= training * 9 / 10 && sent - pages <= training * 11 / 10,
         "{case}: everything but the 1.5 s TCF is page data ({sent} sent, {pages} in pages)"
     );
-}
-
-/// The T.4 data of every FCD frame the sender sent, in order: the document of a session in which
-/// no frame was sent twice.
-fn sent_fcd_data(packets: &[Packet], syntax: Syntax) -> Vec<u8> {
-    let mut assembler = HdlcAssembler::new();
-    let mut document = Vec::new();
-    for packet in packets.iter().filter(|packet| packet.side == 'A') {
-        let decoded = IfpPacket::decode(&packet.ifp, syntax).unwrap();
-        for field in decoded.fields() {
-            if let Some(HdlcEvent::Frame { octets, .. }) = assembler.push(field) {
-                let frame = Frame::parse(octets).unwrap();
-                if frame.fcf == Fcf::Fcd {
-                    document.extend_from_slice(FcdFrame::parse(frame.fif).unwrap().data);
-                }
-            }
-        }
-    }
-    document
 }
 
 /// An ECM session: the responses match spandsp's receiver, every block arrives whole, and the

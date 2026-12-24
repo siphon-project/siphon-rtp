@@ -49,6 +49,18 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   ends with the same document as the clean session. The HDLC assembler marks a frame bad when
   packets went missing under it, and the fixture clock is now frozen so regenerated TIFFs are
   byte-identical.
+- **`siphon-rtp-fax`: the receiving terminal over T.38.** `ReceivingTerminal` binds the T.30
+  receiver to a UDPTL stream, sans-I/O: datagrams in, page data out through one callback (non-ECM
+  data as it arrives, ECM blocks once confirmed), and its own datagrams written into a caller-owned
+  buffer when they are due. What it sends is paced as a modem would put it on the line, because
+  the far end is usually a gateway turning packets back into V.21 at 300 bit/s: one second of
+  preamble, then one HDLC octet per packet, every indicator and signal end sent three times under
+  one sequence number. A sequence gap UDPTL redundancy could not fill marks the frame in progress
+  bad. T.30 timers that run from the end of our signal (T2, T4) now start when its last packet
+  goes out, not when it was queued, or a 1.6 s DIS would eat half of T4. The reference sessions
+  replayed as UDPTL datagrams get spandsp's answers octet for octet, each burst within 150 ms of
+  spandsp's, including a mid-frame loss that must end in a PPR for that frame alone, and
+  Wireshark's T.38 dissector reads every datagram we send.
 
 ## [1.10.1] — 2026-12-22
 

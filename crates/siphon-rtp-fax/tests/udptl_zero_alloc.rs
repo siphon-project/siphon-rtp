@@ -14,10 +14,13 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-use siphon_rtp_fax::t30::{FcdFrame, Fcf, Frame, ImageData, Output, Receiver, ReceiverConfig};
+use siphon_rtp_fax::t30::{
+    FcdFrame, Fcf, Frame, ImageData, Output, Receiver, ReceiverConfig, ReceiverEvent,
+};
+use siphon_rtp_fax::terminal::{LinkConfig, PageData, ReceivingConfig, ReceivingTerminal};
 use siphon_rtp_fax::{
-    DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, MessageType, Syntax,
-    UdptlPacket, UdptlReceiver, UdptlSender,
+    DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, Indicator, MessageType,
+    Syntax, UdptlPacket, UdptlReceiver, UdptlSender,
 };
 
 /// A pass-through allocator that counts allocations, so a test can assert a hot loop made none.
@@ -237,4 +240,160 @@ fn receiving_ecm_frames_makes_no_heap_allocation() {
         allocations, 0,
         "FCD frames allocated {allocations} times across 3072 frames"
     );
+}
+
+/// The far end of a T.38 session, encoding IFP packets into UDPTL datagrams.
+struct Peer(UdptlSender);
+
+impl Peer {
+    fn datagram(&mut self, message: MessageType, fields: &[DataField<'_>]) -> Vec<u8> {
+        let mut ifp = Vec::new();
+        IfpPacket::encode(message, fields, Syntax::Syntax2002, &mut ifp).unwrap();
+        let mut datagram = Vec::new();
+        self.0.encode(&ifp, &mut datagram).unwrap();
+        datagram
+    }
+
+    /// One HDLC frame at `rate`, `chunk` octets per packet, then its FCS-OK.
+    fn frame(&mut self, rate: DataRate, frame: &Frame<'_>, chunk: usize) -> Vec<Vec<u8>> {
+        let mut octets = Vec::new();
+        frame.encode(&mut octets);
+        let mut datagrams: Vec<Vec<u8>> = octets
+            .chunks(chunk)
+            .map(|piece| {
+                self.datagram(
+                    MessageType::Data(rate),
+                    &[DataField {
+                        field_type: FieldType::HdlcData,
+                        data: Some(piece),
+                    }],
+                )
+            })
+            .collect();
+        datagrams.push(self.datagram(
+            MessageType::Data(rate),
+            &[DataField {
+                field_type: FieldType::HdlcFcsOk,
+                data: None,
+            }],
+        ));
+        datagrams
+    }
+}
+
+#[test]
+fn the_receiving_terminal_takes_ecm_datagrams_without_heap_allocation() {
+    let mut terminal = ReceivingTerminal::new(ReceivingConfig {
+        link: LinkConfig {
+            version: 2,
+            redundancy: 2,
+            max_datagram: 400,
+        },
+        receiver: ReceiverConfig {
+            send_ced: false,
+            ..ReceiverConfig::default()
+        },
+    })
+    .unwrap();
+    // Redundancy 2: every datagram also carries the two before it, as in a real session.
+    let mut peer = Peer(UdptlSender::new(2, 400));
+    let mut setup = vec![peer.datagram(MessageType::Indicator(Indicator::V21Preamble), &[])];
+    // The v2-ecm fixture's DCS: V.17 14400, fine, ECM with 256-octet frames, T.6.
+    setup.extend(peer.frame(
+        DataRate::V21,
+        &Frame {
+            final_frame: true,
+            fcf: Fcf::Dcs,
+            x: true,
+            fif: &[0x00, 0x46, 0x1F, 0x22],
+        },
+        1,
+    ));
+    setup.push(peer.datagram(MessageType::Indicator(Indicator::V17LongTraining14400), &[]));
+    let zeros = [0u8; 270];
+    for _ in 0..10 {
+        setup.push(peer.datagram(
+            MessageType::Data(DataRate::V17At14400),
+            &[DataField {
+                field_type: FieldType::T4NonEcmData,
+                data: Some(&zeros),
+            }],
+        ));
+    }
+    setup.push(peer.datagram(
+        MessageType::Data(DataRate::V17At14400),
+        &[DataField {
+            field_type: FieldType::T4NonEcmSignalEnd,
+            data: None,
+        }],
+    ));
+    setup.push(peer.datagram(MessageType::Indicator(Indicator::V17LongTraining14400), &[]));
+    // FCD frames as spandsp sends them at 14400: 53 octets per packet. The first one opens the
+    // page (an event queued once per page, not per frame), so it is part of the warm-up.
+    let mut fif = [0x5au8; 257];
+    fn fcd(fif: &[u8]) -> Frame<'_> {
+        Frame {
+            final_frame: false,
+            fcf: Fcf::Fcd,
+            x: false,
+            fif,
+        }
+    }
+    fif[0] = 0;
+    setup.extend(peer.frame(DataRate::V17At14400, &fcd(&fif), 53));
+    let mut measured = Vec::new();
+    for _ in 0..4 {
+        for number in 0..=u8::MAX {
+            // Frame numbers go bit-reversed on T.38 (T.4 A.3.6.1).
+            fif[0] = number.reverse_bits();
+            measured.extend(peer.frame(DataRate::V17At14400, &fcd(&fif), 53));
+        }
+    }
+
+    let mut now = 0;
+    let mut page_octets = 0usize;
+    terminal.start(now);
+    for datagram in &setup {
+        now += 20;
+        terminal.receive(datagram, now, |_| {}).unwrap();
+    }
+    let mut events = Vec::new();
+    while let Some(event) = terminal.poll_event() {
+        events.push(event);
+    }
+    // In ECM page reception, so the measured frames go into the block.
+    assert!(
+        matches!(events.as_slice(), [ReceiverEvent::Negotiated(negotiated), ReceiverEvent::PageStarted(1)] if negotiated.ecm_frame_size == Some(256)),
+        "{events:?}"
+    );
+    let mut out = Vec::with_capacity(400);
+    while terminal.poll_transmit(now, &mut out).unwrap() {
+        out.clear();
+    }
+
+    let allocations = allocations_in(|| {
+        for datagram in &measured {
+            now += 20;
+            terminal
+                .receive(datagram, now, |data| {
+                    if let PageData::Data(octets) = data {
+                        page_octets += octets.len();
+                    }
+                })
+                .unwrap();
+        }
+    });
+    assert_eq!(
+        allocations,
+        0,
+        "{} datagrams allocated {allocations} times",
+        measured.len()
+    );
+    assert_eq!(terminal.invalid_frames(), 0);
+    assert_eq!(terminal.malformed_packets(), 0);
+    assert!(
+        terminal.poll_event().is_none(),
+        "no block is final without a PPS"
+    );
+    assert_eq!(page_octets, 0);
 }
