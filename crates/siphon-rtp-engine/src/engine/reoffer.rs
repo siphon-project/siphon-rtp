@@ -417,6 +417,12 @@ impl Call {
         self.near.remote_rtp = Some(address);
     }
 
+    /// Record the telephone-event and comfort-noise payload types A declared.
+    fn record_near_offered_events(&mut self, info: &sdp::MediaInfo) {
+        self.near_offered_telephone_events = info.telephone_events();
+        self.near_offered_comfort_noise = info.comfort_noise_payload_types();
+    }
+
     /// Record A's keying as [`near_sdes_after_reoffer`] settled it.
     fn record_near_sdes(&mut self, keys: Option<(CryptoAttribute, CryptoAttribute)>) {
         if let Some((local, remote)) = keys {
@@ -823,13 +829,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     call.set_near_remote_rtp(info.remote_rtp);
                     call.near.remote_rtcp = Some(info.remote_rtcp);
                     move_text_address(&mut call.near, &info);
-                    // A re-offer restates A's codec list, so an `answer` still to come negotiates
-                    // against what A last offered rather than what it opened the dialog with (the
-                    // guard above already refused a list that drops the negotiated codec). A re-offer
-                    // that resolves no codec at all leaves the stored set alone — it tells us nothing.
+                    // A re-offer restates A's codec list, so a later `answer` negotiates against it
+                    // (the guard above refused a list that drops the negotiated codec); one that
+                    // resolves no codec leaves the stored set alone.
                     if !reoffered_codecs.is_empty() {
                         call.near_offered_codecs = reoffered_codecs;
-                        call.near_offered_telephone_events = info.telephone_events();
+                        call.record_near_offered_events(&info);
                     }
                     call.near_remote_ice = new_remote_ice;
                     call.near_remote_candidates = info.candidates.clone();

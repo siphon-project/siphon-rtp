@@ -72,6 +72,8 @@ pub(super) struct AnswerWiring<'a> {
     /// A's codec, with the `ptime=<N>` override applied.
     pub(super) near_codec: Option<&'a CodecSpec>,
     pub(super) near_telephone_event: Option<u8>,
+    /// A's negotiated RFC 3389 comfort-noise payload type, if any.
+    pub(super) near_comfort_noise: Option<u8>,
     pub(super) ptime_override: Option<u8>,
     /// The engine's DTLS role on a DTLS-SRTP far leg.
     pub(super) dtls_role: DtlsRole,
@@ -153,6 +155,10 @@ impl AnswerWiring<'_> {
                 .info
                 .primary_telephone_event()
                 .map(|event| event.payload_type),
+            near_comfort_noise: self.near_comfort_noise,
+            far_comfort_noise: self
+                .info
+                .comfort_noise_payload_type(inputs.far_codec.clock_rate_hz),
             noise_suppression: self.profile.noise_suppression,
             echo: EchoProfile::from_profile(self.profile),
             beep_detection: self.profile.beep_detection,

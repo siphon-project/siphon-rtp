@@ -487,6 +487,19 @@ impl MediaInfo {
         None
     }
 
+    /// Every RFC 3389 comfort-noise payload type this stream offers, with the RTP clock rate it runs
+    /// at (see [`Self::comfort_noise_payload_type`]), for the clock rates the engine's codecs use.
+    #[must_use]
+    pub fn comfort_noise_payload_types(&self) -> Vec<(u32, u8)> {
+        [8_000, 16_000, 32_000, 48_000]
+            .into_iter()
+            .filter_map(|clock_rate_hz| {
+                self.comfort_noise_payload_type(clock_rate_hz)
+                    .map(|payload_type| (clock_rate_hz, payload_type))
+            })
+            .collect()
+    }
+
     /// The egress packetization for this stream: the negotiated `a=ptime`, capped by `a=maxptime`
     /// when the peer set one (RFC 4566 §6 — `maxptime` is "the maximum amount of media that can be
     /// encapsulated in each packet", so sending a longer packet is sending one the peer said it

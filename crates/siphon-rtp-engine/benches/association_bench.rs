@@ -105,6 +105,7 @@ fn direction(
         egress_ssrc,
         egress_payload_type: 0,
         telephone_event_in: None,
+        comfort_noise_in: None,
         telephone_event_out: None,
         noise_suppression: false,
         echo: EchoProfile::default(),

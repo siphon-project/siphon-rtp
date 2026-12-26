@@ -155,6 +155,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // Settled with the codec below, like `near_codec`.
             near_telephone_event: None,
             near_offered_telephone_events: peer.telephone_events,
+            near_offered_comfort_noise: Vec::new(),
             far_telephone_event: None,
             pipeline: PipelineKind::Passthrough,
             // Refused above: a locally answered call synthesizes its own audio, so it can never

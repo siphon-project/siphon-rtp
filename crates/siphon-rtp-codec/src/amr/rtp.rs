@@ -77,6 +77,16 @@ impl Variant {
         }
     }
 
+    /// The frame type of a SID frame: 8 for AMR (3GPP TS 26.101 Table 1a), 9 for AMR-WB (TS 26.201
+    /// Table 1a).
+    #[must_use]
+    pub const fn sid_frame_type(self) -> u8 {
+        match self {
+            Self::Narrowband => 8,
+            Self::Wideband => 9,
+        }
+    }
+
     /// Bits of a frame of `frame_type`, `None` for a type the payload format does not carry.
     #[must_use]
     pub fn frame_bits(self, frame_type: u8) -> Option<u16> {

@@ -274,6 +274,13 @@ pub(super) async fn run_media_call<D>(
                             let _ = reply.send(outcome);
                         }
                     }
+                    MediaInput::Control(MediaControl::JoinAttach(attach)) => call.attach_join(*attach),
+                    MediaInput::Control(MediaControl::JoinDetach { epoch, reply }) => {
+                        let outcome = call.end_join(epoch);
+                        if let Some(reply) = reply {
+                            let _ = reply.send(outcome);
+                        }
+                    }
                     MediaInput::Control(MediaControl::SplitIsolate { epoch }) => {
                         call.begin_split(epoch);
                     }

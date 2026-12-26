@@ -73,6 +73,11 @@ impl Decoder for G729 {
         self.params
     }
 
+    /// A two-octet payload is the Annex B silence descriptor (RFC 3551 §4.5.6).
+    fn is_silence_payload(&self, payload: &[u8]) -> bool {
+        payload.len() == SILENCE_BYTES
+    }
+
     fn frame_samples(&self) -> usize {
         self.nominal_samples()
     }
@@ -196,6 +201,17 @@ impl Encoder for G729 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RFC 3551 §4.5.6 / G.729 Annex B: a two-octet payload is a silence descriptor, ten octets a
+    /// speech frame.
+    #[test]
+    fn a_two_octet_g729_payload_is_a_silence_payload() {
+        let codec = G729::new(20);
+        assert!(Decoder::is_silence_payload(&codec, &[0x12, 0x34]));
+        assert!(!Decoder::is_silence_payload(&codec, &[0u8; 10]));
+        assert!(!Decoder::is_silence_payload(&codec, &[0u8; 20]));
+        assert!(!Decoder::is_silence_payload(&codec, &[]));
+    }
 
     #[test]
     fn the_packet_time_decides_how_many_frames_a_packet_carries() {

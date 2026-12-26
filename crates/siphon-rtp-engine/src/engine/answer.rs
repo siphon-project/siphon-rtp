@@ -182,6 +182,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     call.near_telephone_event = Some(telephone_event);
                     call.near_offered_telephone_events = answered.telephone_events();
                 }
+                // Comfort noise is refreshed on every answer, telephone-event or not.
+                call.near_offered_comfort_noise = answered.comfort_noise_payload_types();
                 // A's answer states A's own direction — this is how A accepts (or declines) a hold B
                 // asked for. `far_direction` needs nothing here: `info` below is B's re-offer, i.e. B's
                 // own SDP, so the single write at the end of `answer` is right whichever way round the
@@ -612,6 +614,8 @@ struct NearNegotiation {
     codec_withheld: bool,
     telephone_event: Option<sdp::TelephoneEvent>,
     offered_telephone_events: Vec<sdp::TelephoneEvent>,
+    /// The RFC 3389 comfort-noise payload types A declared, by clock rate.
+    offered_comfort_noise: Vec<(u32, u8)>,
 }
 
 impl NearNegotiation {
@@ -781,6 +785,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         codec_withheld: call.near_codec_withheld,
                         telephone_event: call.near_telephone_event,
                         offered_telephone_events: call.near_offered_telephone_events.clone(),
+                        offered_comfort_noise: call.near_offered_comfort_noise.clone(),
                     },
                     offer_pipeline: call.pipeline,
                     offer_received_from: call.offer_received_from,
@@ -1077,11 +1082,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // call is a plain relay. Adopt it as A's codec here, before anything reads `near_codec`: the
         // pipeline decision, the WebSocket bridge, the answer-side codec presentation and the CDR all
         // then name the codec A is really sending, instead of whichever one A happened to list first.
+        let near_offered_comfort_noise = near_negotiation.offered_comfort_noise.clone();
         let (near_codec, near_telephone_event) =
             match near_negotiation.settle(info.primary_codec().as_ref()) {
                 Ok(settled) => settled,
                 Err(result) => return *result,
             };
+        // RFC 3389 §2: a comfort-noise payload type is of one clock rate, the one of the audio it
+        // accompanies, so of those A declared the one at its codec's rate is the negotiated one.
+        let near_comfort_noise = near_codec.as_ref().and_then(|codec| {
+            near_offered_comfort_noise
+                .iter()
+                .find(|(clock_rate_hz, _)| *clock_rate_hz == codec.clock_rate_hz)
+                .map(|(_, payload_type)| *payload_type)
+        });
 
         // rtpengine `received-from`: the real post-NAT source the SIP proxy saw each request come
         // from. A's hint (stored on the call: from its offer, refreshed by its re-offer or by its
@@ -1289,6 +1303,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             far_ice,
             near_codec: near_codec.as_ref(),
             near_telephone_event: near_telephone_event.map(|event| event.payload_type),
+            near_comfort_noise,
             ptime_override,
             dtls_role,
             near_dtls: near_dtls_settled.as_ref().map(NearDtlsAnswer::wiring),
@@ -1376,7 +1391,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             },
         );
 
-        self.finish_answer(
+        // Boxed: the wiring built above (each party's negotiated payload types included) is live across
+        // the awaits that precede this, and the finish carries the pipeline too; unboxed the answer's
+        // future outgrows a test thread's stack.
+        Box::pin(self.finish_answer(
             AnswerFinish {
                 call_id,
                 to_tag: &to_tag,
@@ -1390,7 +1408,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 pinned,
             },
             (rewritten, answer_to_tag),
-        )
+        ))
         .await
     }
 }

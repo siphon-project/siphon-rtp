@@ -168,6 +168,16 @@ pub trait Decoder: Send {
         None
     }
 
+    /// Whether `payload` carries no speech: only comfort-noise information or nothing at all, which
+    /// a sender in discontinuous transmission (DTX) puts on the wire in the pauses of its speech. It
+    /// tells a party that is silent by design from one whose stream has stalled, by what the packet
+    /// says and not by when it came. AMR and AMR-WB: only SID and NO_DATA frames (RFC 4867 §4.3.2,
+    /// 3GPP TS 26.101 / TS 26.201 Table 1a); G.729: the two-octet Annex B descriptor; Opus: the one
+    /// or two octet DTX packet (libopus convention); EVS: only SID and NO_DATA frames (3GPP TS 26.445 Annex A.2). Default `false`: a codec with no such packets.
+    fn is_silence_payload(&self, _payload: &[u8]) -> bool {
+        false
+    }
+
     /// [`Decoder::decode`] of a payload that carried RTP timestamp `rtp_timestamp` (RFC 3550 §5.1,
     /// the time of its first frame, in [`Decoder::rtp_clock_rate_hz`] units), for a codec whose peer
     /// may send a frame again in a later packet. Such a codec decodes each frame once, and returns

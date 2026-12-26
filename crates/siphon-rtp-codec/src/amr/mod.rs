@@ -421,6 +421,9 @@ impl Decoder for AmrNb {
     fn params(&self) -> CodecParams {
         self.params
     }
+    fn is_silence_payload(&self, payload: &[u8]) -> bool {
+        stream::is_silence_payload(&self.stream, payload)
+    }
     fn frame_samples(&self) -> usize {
         self.params.frame_samples()
     }
@@ -704,6 +707,9 @@ impl Decoder for AmrWb {
     fn params(&self) -> CodecParams {
         self.params
     }
+    fn is_silence_payload(&self, payload: &[u8]) -> bool {
+        stream::is_silence_payload(&self.stream, payload)
+    }
     fn frame_samples(&self) -> usize {
         self.params.frame_samples()
     }
@@ -790,6 +796,54 @@ impl Encoder for AmrWb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A silence payload is one of SID or NO_DATA frames only (RFC 4867 §4.3.2; 3GPP TS 26.101 and
+    /// TS 26.201 Table 1a), in either payload format; speech, a mix with speech, and garbage are not.
+    #[test]
+    fn amr_silence_payloads_are_told_from_speech_by_frame_type() {
+        let nb = AmrNb::new();
+        let wb = AmrWb::new();
+        let mut nb_sid = vec![0xF0, 0x44];
+        nb_sid.extend_from_slice(&[0u8; 5]);
+        let mut wb_sid = vec![0xF0, 0x4C];
+        wb_sid.extend_from_slice(&[0u8; 5]);
+        let no_data = [0xF0, 0x7C];
+        let mut nb_speech = vec![0xF0, 0x3C];
+        nb_speech.extend_from_slice(&[0u8; 31]);
+        let mut wb_speech = vec![0xF0, 0x44];
+        wb_speech.extend_from_slice(&[0u8; 60]);
+        assert!(Decoder::is_silence_payload(&nb, &nb_sid), "AMR-NB SID");
+        assert!(Decoder::is_silence_payload(&wb, &wb_sid), "AMR-WB SID");
+        assert!(Decoder::is_silence_payload(&nb, &no_data), "AMR-NB NO_DATA");
+        assert!(Decoder::is_silence_payload(&wb, &no_data), "AMR-WB NO_DATA");
+        assert!(
+            !Decoder::is_silence_payload(&nb, &nb_speech),
+            "AMR-NB speech"
+        );
+        assert!(
+            !Decoder::is_silence_payload(&wb, &wb_speech),
+            "AMR-WB speech"
+        );
+        // The same ToC byte is a SID for one codec and a speech frame for the other.
+        assert!(
+            !Decoder::is_silence_payload(&wb, &nb_sid),
+            "FT 8 is AMR-WB speech"
+        );
+        // A SID packed with a speech frame is not a silence payload: the speech is heard.
+        let mixed = [0xF0, 0xC4, 0x3C];
+        assert!(!Decoder::is_silence_payload(&nb, &mixed));
+        assert!(!Decoder::is_silence_payload(&nb, &[]));
+        assert!(
+            !Decoder::is_silence_payload(&nb, &[0xF0, 0x44]),
+            "a truncated SID"
+        );
+        // Bandwidth-efficient: CMR 15, F 0, FT 8, Q 1, then the 39 SID bits (RFC 4867 §4.4).
+        let bandwidth_efficient = AmrNb::negotiated(&RtpConfig::default()).expect("codec");
+        assert!(Decoder::is_silence_payload(
+            &bandwidth_efficient,
+            &[0xF4, 0x40, 0, 0, 0, 0, 0]
+        ));
+    }
 
     #[test]
     fn amrnb_mode_sizes() {

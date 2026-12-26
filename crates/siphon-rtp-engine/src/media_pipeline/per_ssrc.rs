@@ -18,11 +18,11 @@ impl Direction {
             tap,
             forks,
             egress_taps,
-            split,
+            heard,
             ..
         } = self;
         // A sink standing in for the other party's voice (a takeover's heard label) is not offered it.
-        let muted: &[String] = split.as_ref().map_or(&[], |split| split.heard_tags());
+        let muted: &[String] = heard.tags();
         let mix = match (source_mix.as_mut(), tap.as_mut()) {
             (Some(mix), _) => mix,
             (None, Some(tap)) => &mut tap.mix,
@@ -77,7 +77,7 @@ impl Direction {
                     scratch[..samples].copy_from_slice(&chunk[..samples]);
                     self.transcode_decoded(
                         scratch,
-                        (samples, 0),
+                        (samples, None),
                         std::mem::take(&mut marker),
                         echo_reference.as_deref_mut(),
                         leg_meta,
@@ -133,13 +133,14 @@ impl Direction {
 
     /// The noise-suppress → echo-cancel → record-tone → fork → resample → repacketize tail of
     /// [`Direction::handle`], run on `decoded[..samples]` (mono, at the ingress codec's rate).
-    /// `carried_gap` is the egress clock the sender left unfilled before this frame, `marker` the
+    /// `carried_gap` is the egress clock the sender left unfilled before this frame (`None` where the
+    /// ingress clock could not measure it), `marker` the
     /// RTP marker to carry to the first egress packet.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn transcode_decoded(
         &mut self,
         decoded: &mut [i16],
-        (samples, carried_gap): (usize, u32),
+        (samples, carried_gap): (usize, Option<u32>),
         marker: bool,
         echo_reference: Option<&mut EchoReference>,
         leg_meta: LegMeta<'_>,
@@ -239,6 +240,9 @@ impl Direction {
         // stamped where its audio belongs. With an egress ptime other than the ingress one a partial
         // egress frame may be waiting in the repacketizer; it rides the moved clock, off by at most
         // that partial frame for one packet.
+        // The tick already put its own frames on that stretch (a bot-only frame, an overlay), so only
+        // what it did not cover is left to carry.
+        let carried_gap = self.net_carried_gap(carried_gap);
         self.egress_timestamp = self.egress_timestamp.wrapping_add(carried_gap);
         self.repacketize(egress_pcm, marker, out);
     }
@@ -278,6 +282,7 @@ mod tests {
             egress_ssrc: 0xE0E0_0001,
             egress_payload_type: 0,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),

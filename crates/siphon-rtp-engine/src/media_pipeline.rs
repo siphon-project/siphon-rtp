@@ -58,7 +58,9 @@ mod actor;
 mod capture;
 mod direction_gate;
 mod dtls_keys;
+mod heard;
 mod ingress_clock;
+mod join;
 mod payload_type_relay;
 mod per_ssrc;
 mod relay_tap;
@@ -72,6 +74,7 @@ pub(crate) use actor::send_all;
 use actor::{run_media_call, ACTOR_TEARDOWN_GRACE};
 pub use capture::{ActorCapture, Party};
 use ingress_clock::IngressClock;
+pub use join::JoinAttach;
 pub use relay_tap::CarriedAttachments;
 use relay_tap::TapDecode;
 pub use secure_hold::{HeldBack, HeldEgress, HeldResume, HeldTaps};
@@ -892,6 +895,8 @@ pub struct Direction {
     pending_marker: bool,
     /// Ingress RFC 4733 telephone-event payload type, if negotiated.
     telephone_event_in: Option<u8>,
+    /// The negotiated RFC 3389 comfort-noise payload type of the ingress, if any.
+    comfort_noise_in: Option<u8>,
     /// Egress RFC 4733 telephone-event payload type (what the receiving party expects).
     telephone_event_out: Option<u8>,
     /// The one audio payload type this direction's decoder takes, when the peer may legally send
@@ -1006,6 +1011,10 @@ pub struct Direction {
     /// Isolated for a split bridge (media_pipeline/split.rs): nothing decoded here is re-encoded toward
     /// the other party, and this party's egress plays the bot's audio on the playout tick instead.
     split: Option<Box<split::SplitEgress>>,
+    /// Which sinks stand in for the party this direction faces (media_pipeline/heard.rs).
+    heard: heard::HeardView,
+    /// The bot a join or whisper mixes into what this party hears (media_pipeline/join.rs).
+    join: join::JoinState,
 }
 
 /// One periodic quality reading for a direction: an ITU-T G.107 MOS and the RFC 3550 loss/jitter it
@@ -1285,6 +1294,10 @@ pub struct DirectionConfig {
     pub egress_ssrc: u32,
     pub egress_payload_type: u8,
     pub telephone_event_in: Option<u8>,
+    /// The RFC 3389 comfort-noise payload type the call negotiated for this direction's ingress, if
+    /// any: the only payload type a pause of a party in DTX is told by besides the codec's own
+    /// descriptors (media_pipeline/join.rs).
+    pub comfort_noise_in: Option<u8>,
     pub telephone_event_out: Option<u8>,
     /// Request noise suppression on this direction's decoded ingress audio. Built and rate-gated (to
     /// 8/16 kHz) in `Direction::new`; inert on an unsupported ingress rate.
@@ -1787,6 +1800,7 @@ impl Direction {
             // egress packet carries the marker only if the ingress stream flagged one.
             pending_marker: false,
             telephone_event_in: config.telephone_event_in,
+            comfort_noise_in: config.comfort_noise_in,
             telephone_event_out: config.telephone_event_out,
             ingress_audio_payload_type: None,
             ingress_payload_refused: 0,
@@ -1820,6 +1834,8 @@ impl Direction {
             source_mix: config.ingress_codec.map(SourceMix::new),
             quality: QualityAggregate::default(),
             split: None,
+            heard: heard::HeardView::default(),
+            join: Default::default(),
         }
     }
 
@@ -1882,6 +1898,7 @@ impl Direction {
             // though this direction never transcodes. `telephone_event_out` stays `None` — a relay-only
             // leg never repacketizes; it drops or forwards the packet whole.
             telephone_event_in: config.telephone_event,
+            comfort_noise_in: None,
             telephone_event_out: None,
             ingress_audio_payload_type: None,
             ingress_payload_refused: 0,
@@ -1918,6 +1935,8 @@ impl Direction {
             // A relay-only direction never samples quality (see above), so the aggregate stays empty.
             quality: QualityAggregate::default(),
             split: None,
+            heard: heard::HeardView::default(),
+            join: Default::default(),
         }
     }
 
@@ -1991,7 +2010,11 @@ impl Direction {
 
         let finished = match step {
             InjectStep::Audio(written) => {
+                // Clocked by the tick like the overlay-only frame: the party's clock must not count
+                // these ticks again when it resumes (media_pipeline/join.rs).
+                let before = self.egress_timestamp;
                 self.emit_encoded(&scratch[..written], out);
+                self.note_spent_ticks(before);
                 None
             }
             InjectStep::Dtmf {
@@ -2054,7 +2077,8 @@ impl Direction {
         pcm: &'frame [i16],
         scratch: &'frame mut [i16],
     ) -> &'frame [i16] {
-        if !self.overlay.is_active() || pcm.is_empty() {
+        let bot = self.join_has_audio();
+        if !(self.overlay.is_active() || bot) || pcm.is_empty() {
             return pcm;
         }
         let length = pcm.len().min(scratch.len());
@@ -2062,8 +2086,11 @@ impl Direction {
             return pcm;
         }
         scratch[..length].copy_from_slice(&pcm[..length]);
-        self.overlay
-            .mix_into(&mut scratch[..length], &mut self.overlay_finished);
+        if self.overlay.is_active() {
+            self.overlay
+                .mix_into(&mut scratch[..length], &mut self.overlay_finished);
+        }
+        self.mix_join(&mut scratch[..length]);
         &scratch[..length]
     }
 
@@ -2074,7 +2101,11 @@ impl Direction {
         // swap) so `blend_overlays` can borrow `self` mutably, and put back before returning.
         let mut scratch = std::mem::take(&mut self.overlay_scratch);
         let mixed = self.blend_overlays(pcm, &mut scratch);
-        // After the blend, before the encode: exactly what this party hears.
+        // After the blend, before the encode: exactly what this party hears, so the far-end reference
+        // of the other direction's echo canceller sees it too, a bot-only frame included.
+        if let Some(reference) = self.echo_reference.as_mut() {
+            reference.push(mixed);
+        }
         for tap in &mut self.egress_taps {
             tap.write_pcm(mixed);
         }
@@ -2146,6 +2177,7 @@ impl Direction {
         // Read and reset the packet-driven emit counter every tick, whether or not it is used, so a
         // direction that starts an overlay later does not inherit a stale count.
         let transcode_frames = std::mem::take(&mut self.transcode_frames_since_tick);
+        self.tick_join(out);
         if self.secure_pending || self.awaiting_ice {
             return None;
         }
@@ -2168,6 +2200,8 @@ impl Direction {
         // (`emit_pcm` blends), so emitting here too would put two frames on one SSRC in one ptime.
         if transcode_frames == 0 && !self.blocked && self.overlay.is_active() {
             self.emit_overlay_only(out);
+        } else if !self.blocked {
+            self.emit_join_frames(out);
         }
         None
     }
@@ -2187,7 +2221,11 @@ impl Direction {
             silence.resize(frame, 0);
         }
         silence[..frame].fill(0);
+        // Clocked by the tick, not by a packet of the party: its egress ticks are taken off the gap
+        // the party's own clock carries when it resumes (media_pipeline/join.rs).
+        let before = self.egress_timestamp;
         self.emit_encoded(&silence[..frame], out);
+        self.note_spent_ticks(before);
         self.inject_scratch = silence;
     }
 
@@ -2410,6 +2448,7 @@ impl Direction {
         // It is also before the `relay_only` early return below, so an intercepted plain relay is
         // covered without being forced into a transcode. RTCP is filtered inside the tap (a PDU
         // declares payload format 8, "RTP packet").
+        self.settle_join_boundary();
         self.deliver_x3_ingress(source, data);
         // A tee's or a recording's copy, taken off the bridge while this call is held (RTCP is not audio).
         if !self.plain_taps.is_empty()
@@ -2562,6 +2601,11 @@ impl Direction {
         self.ingress
             .on_rtp(parsed.ssrc, parsed.sequence, parsed.timestamp);
         self.ingress.observe_arrival(arrival_micros);
+        // Audio or a telephone-event, the party is sending: a bot-only regime ends. A pause of a
+        // party in DTX is not, and while the bot alone is sent it has no frame of its own (join.rs).
+        if self.note_party_ingress(&parsed) {
+            return Ok(admitted);
+        }
 
         // RFC 4733 telephone-event: extract a DTMF event and repacketize onto the egress stream.
         if Some(parsed.payload_type) == self.telephone_event_in {
@@ -4345,6 +4389,8 @@ impl MediaCall {
         self.has_injection()
             || self.has_overlay()
             || self.is_split()
+            || self.a_to_b.join_pending()
+            || self.b_to_a.join_pending()
             || (!self.echo && self.a_to_b.comfort.is_some())
     }
 
@@ -4581,6 +4627,14 @@ pub enum MediaControl {
     /// Reply once every control sent before this one has been applied (media_pipeline/split.rs).
     Barrier {
         reply: tokio::sync::oneshot::Sender<()>,
+    },
+    /// Mix a bot into what the parties hear, on top of the relay (media_pipeline/join.rs).
+    JoinAttach(Box<join::JoinAttach>),
+    /// Take a join's bot off, **if** the join is still the one `epoch` was issued under; a stale
+    /// one, applied late after its sender gave up, is ignored (media_pipeline/join.rs).
+    JoinDetach {
+        epoch: u64,
+        reply: Option<tokio::sync::oneshot::Sender<split::DetachOutcome>>,
     },
     /// Tear the call down: flush recordings and exit the actor loop.
     Stop,
@@ -5023,7 +5077,7 @@ mod tests {
     impl MediaCall {
         /// Test shorthand for the historical `play_media`: a superseding recorded prompt at unity
         /// gain with no duration cap — the shape every pre-overlay test used.
-        fn start_prompt(
+        pub(crate) fn start_prompt(
             &mut self,
             toward_a: bool,
             player: PcmPlayer,
@@ -5060,6 +5114,7 @@ mod tests {
             egress_ssrc: 0xB000_0001,
             egress_payload_type: 8,
             telephone_event_in: Some(101),
+            comfort_noise_in: None,
             telephone_event_out: Some(101),
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -5079,6 +5134,7 @@ mod tests {
             egress_ssrc: 0xA000_0001,
             egress_payload_type: 0,
             telephone_event_in: Some(101),
+            comfort_noise_in: None,
             telephone_event_out: Some(101),
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -5521,6 +5577,7 @@ mod tests {
             egress_ssrc: 0xB000_0001,
             egress_payload_type: 111,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -5540,6 +5597,7 @@ mod tests {
             egress_ssrc: 0xA000_0001,
             egress_payload_type: 111,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -5897,6 +5955,7 @@ mod tests {
                 egress_ssrc: ssrc,
                 egress_payload_type: 0,
                 telephone_event_in: None,
+                comfort_noise_in: None,
                 telephone_event_out: None,
                 noise_suppression: false,
                 echo: EchoProfile::default(),
@@ -6447,7 +6506,7 @@ mod tests {
 
     /// Build a µ-law(A) → A-law(B) transcoding call whose **A→B egress** encoder packetizes at
     /// `egress_ptime_ms`, so the repacketizer must re-frame A's 20 ms ingress to that egress ptime.
-    fn ulaw_to_alaw_egress_ptime(egress_ptime_ms: u8) -> MediaCall {
+    pub(crate) fn ulaw_to_alaw_egress_ptime(egress_ptime_ms: u8) -> MediaCall {
         use siphon_rtp_codec::g711::Variant;
         let a_to_b = DirectionConfig {
             ingress_endpoint: endpoint(1),
@@ -6459,6 +6518,7 @@ mod tests {
             egress_ssrc: 0xB000_0001,
             egress_payload_type: 8,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -6478,6 +6538,7 @@ mod tests {
             egress_ssrc: 0xA000_0001,
             egress_payload_type: 0,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -6640,6 +6701,7 @@ mod tests {
             egress_ssrc: 0xB000_0009,
             egress_payload_type: 9,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -6659,6 +6721,7 @@ mod tests {
             egress_ssrc: 0xA000_0009,
             egress_payload_type: 9,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -6836,6 +6899,7 @@ mod tests {
             egress_ssrc: 0xB000_0008,
             egress_payload_type: 8,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -6856,6 +6920,7 @@ mod tests {
             egress_ssrc: 0xA000_0060,
             egress_payload_type: 96,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -6929,6 +6994,7 @@ mod tests {
                 egress_ssrc: 0xB000_0000 + to as u32,
                 egress_payload_type: encoder.payload_type,
                 telephone_event_in: None,
+                comfort_noise_in: None,
                 telephone_event_out: None,
                 noise_suppression: false,
                 echo: EchoProfile::default(),
@@ -7179,6 +7245,7 @@ mod tests {
             egress_ssrc: 0xB000_0012,
             egress_payload_type: 18,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -7198,6 +7265,7 @@ mod tests {
             egress_ssrc: 0xA000_0000,
             egress_payload_type: 0,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -7339,6 +7407,7 @@ mod tests {
                 egress_ssrc: ssrc,
                 egress_payload_type: 96,
                 telephone_event_in: None,
+                comfort_noise_in: None,
                 telephone_event_out: None,
                 noise_suppression: false,
                 echo: EchoProfile::default(),
@@ -7456,6 +7525,7 @@ mod tests {
                 egress_ssrc: ssrc,
                 egress_payload_type: 96,
                 telephone_event_in: None,
+                comfort_noise_in: None,
                 telephone_event_out: None,
                 noise_suppression: false,
                 echo: EchoProfile::default(),
@@ -7599,6 +7669,7 @@ mod tests {
             egress_ssrc: 0xB000_0111,
             egress_payload_type: 8,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -7621,6 +7692,7 @@ mod tests {
             egress_ssrc: 0xA000_0111,
             egress_payload_type: OPUS_PT,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -7990,6 +8062,7 @@ mod tests {
             egress_ssrc: 0xB000_0111,
             egress_payload_type: OPUS_PT,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -8011,6 +8084,7 @@ mod tests {
             egress_ssrc: 0xA000_0060,
             egress_payload_type: 96,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -8091,6 +8165,7 @@ mod tests {
             egress_ssrc: 0x1111_1111,
             egress_payload_type: 0,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -8189,6 +8264,7 @@ mod tests {
             egress_ssrc: 0x1111_1111,
             egress_payload_type: 0,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -8258,6 +8334,7 @@ mod tests {
                 egress_ssrc: ssrc,
                 egress_payload_type: 0,
                 telephone_event_in: Some(101),
+                comfort_noise_in: None,
                 telephone_event_out: Some(101),
                 noise_suppression: false,
                 echo: EchoProfile::default(),
@@ -8329,6 +8406,7 @@ mod tests {
                 egress_ssrc: 0xB000_0BEE,
                 egress_payload_type: 0,
                 telephone_event_in: None,
+                comfort_noise_in: None,
                 telephone_event_out: None,
                 noise_suppression: false,
                 echo: EchoProfile::default(),
@@ -8625,6 +8703,7 @@ mod tests {
             egress_ssrc: 0xB000_0009,
             egress_payload_type: 9,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -8644,6 +8723,7 @@ mod tests {
             egress_ssrc: 0xA000_0009,
             egress_payload_type: 9,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -9272,6 +9352,7 @@ mod tests {
             egress_ssrc: 0xA000_0001,
             egress_payload_type: 0,
             telephone_event_in: Some(101),
+            comfort_noise_in: None,
             telephone_event_out: Some(101),
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -9872,6 +9953,7 @@ mod tests {
             egress_ssrc: 1,
             egress_payload_type: 0,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -9891,6 +9973,7 @@ mod tests {
             egress_ssrc: 2,
             egress_payload_type: 0,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -10234,7 +10317,7 @@ mod tests {
     }
 
     /// A relay-only call (a promoted passthrough leg): both directions forward verbatim, no codecs.
-    fn relay_call() -> MediaCall {
+    pub(crate) fn relay_call() -> MediaCall {
         relay_call_on(CodecSpec::new(0, "PCMU", 8000, 1, 20))
     }
 
@@ -10625,6 +10708,7 @@ mod tests {
             egress_ssrc: 0xB000_0002,
             egress_payload_type: 11,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression,
             echo: EchoProfile::default(),
@@ -10644,6 +10728,7 @@ mod tests {
             egress_ssrc: 0xA000_0002,
             egress_payload_type: 11,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile::default(),
@@ -10764,6 +10849,7 @@ mod tests {
             egress_ssrc: ssrc,
             egress_payload_type: 11,
             telephone_event_in: None,
+            comfort_noise_in: None,
             telephone_event_out: None,
             noise_suppression: false,
             echo: EchoProfile {

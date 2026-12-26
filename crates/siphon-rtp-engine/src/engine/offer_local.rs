@@ -983,6 +983,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             call.near_secure = peer.secure;
             call.near_direction = peer.direction;
             call.near_offered_telephone_events = peer.telephone_events;
+            call.near_offered_comfort_noise = Vec::new();
             call.near_telephone_event = telephone_event;
             call.offer_received_from = profile.received_from;
             if let Some(LocalOfferState::Answered {
