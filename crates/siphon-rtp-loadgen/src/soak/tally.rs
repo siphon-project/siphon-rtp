@@ -62,7 +62,8 @@ impl Totals {
     /// Fraction of expected packets that were lost, or `None` when no stream was measured.
     #[must_use]
     pub fn loss_ratio(&self) -> Option<f64> {
-        (self.packets_expected > 0).then(|| self.packets_lost as f64 / self.packets_expected as f64)
+        (self.packets_expected > 0)
+            .then_some(self.packets_lost as f64 / self.packets_expected as f64)
     }
 
     /// Add another snapshot into this one.

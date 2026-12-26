@@ -290,6 +290,127 @@ impl RefusalLog {
     }
 }
 
+/// Why a datagram was counted in a leg's `packets_dropped`, for the end-of-call breakdown.
+///
+/// The datapath's `packets_dropped` is one number; on a leg that refuses for several reasons it says
+/// the media is being refused and nothing about why. Each variant is one place a consumer refuses, so
+/// the CDR can say which.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropReason {
+    /// The source is not the one the SDP signalled (the source gate).
+    Source,
+    /// A new source that could not prove it is the latched stream.
+    Latch,
+    /// SRTP authentication failed (RFC 3711 §3.3).
+    Auth,
+    /// SRTP replay protection refused a duplicate or too-old index (RFC 3711 §3.3.2).
+    Replay,
+    /// Not SRTP at all: too short for a header and tag, or not RTP version 2.
+    NotSrtp,
+    /// The MKI is not one the peer's `a=crypto` signalled.
+    UnknownMki,
+    /// The secure leg holds no key yet.
+    Unkeyed,
+    /// An authentic packet on a payload type the decoder does not take.
+    PayloadType,
+    /// The consumer's mailbox was full or closed.
+    MailboxFull,
+    /// An RFC 8445 agent has not selected a pair yet.
+    IcePending,
+    /// Any other refusal.
+    Other,
+}
+
+impl DropReason {
+    const ALL: [Self; 11] = [
+        Self::Source,
+        Self::Latch,
+        Self::Auth,
+        Self::Replay,
+        Self::NotSrtp,
+        Self::UnknownMki,
+        Self::Unkeyed,
+        Self::PayloadType,
+        Self::MailboxFull,
+        Self::IcePending,
+        Self::Other,
+    ];
+
+    /// The stable name the CDR carries.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Latch => "latch",
+            Self::Auth => "auth",
+            Self::Replay => "replay",
+            Self::NotSrtp => "not_srtp",
+            Self::UnknownMki => "unknown_mki",
+            Self::Unkeyed => "unkeyed",
+            Self::PayloadType => "payload_type",
+            Self::MailboxFull => "mailbox_full",
+            Self::IcePending => "ice_pending",
+            Self::Other => "other",
+        }
+    }
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The reason an SRTP `unprotect` failure is counted under.
+    #[must_use]
+    pub const fn of_unprotect(error: &siphon_rtp_srtp::SrtpError) -> Self {
+        use siphon_rtp_srtp::SrtpError;
+        match error {
+            SrtpError::Replayed | SrtpError::ReplayTableFull => Self::Replay,
+            SrtpError::TooShort | SrtpError::BadVersion => Self::NotSrtp,
+            SrtpError::UnknownMki => Self::UnknownMki,
+            SrtpError::AuthFailed => Self::Auth,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Per-reason counts of the datagrams one leg dropped: one relaxed atomic per reason, so counting
+/// costs an increment on the refusal path and nothing on the accepting one, and never allocates.
+#[derive(Debug, Default)]
+pub struct DropReasons {
+    counts: [std::sync::atomic::AtomicU64; DropReason::ALL.len()],
+}
+
+impl DropReasons {
+    /// Count one dropped datagram under `reason`.
+    pub fn count(&self, reason: DropReason) {
+        self.counts[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The non-zero counts, in a fixed order. Called once at the end of a call, so it may allocate.
+    #[must_use]
+    pub fn snapshot(&self) -> Vec<(&'static str, u64)> {
+        DropReason::ALL
+            .iter()
+            .filter_map(|reason| {
+                let count = self.counts[reason.index()].load(Ordering::Relaxed);
+                (count > 0).then_some((reason.name(), count))
+            })
+            .collect()
+    }
+}
+
+/// The CDR rendering of a breakdown: `auth=3,payload_type=98`, or `-` when nothing was dropped.
+#[must_use]
+pub fn format_drop_reasons(reasons: &[(&'static str, u64)]) -> String {
+    if reasons.is_empty() {
+        return "-".to_string();
+    }
+    reasons
+        .iter()
+        .map(|(name, count)| format!("{name}={count}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,125 +614,4 @@ mod tests {
         Ingress::Accepted.record(&datapath, endpoint.id);
         assert_eq!(dropped(&datapath), 2, "an accepted datagram is not a drop");
     }
-}
-
-/// Why a datagram was counted in a leg's `packets_dropped`, for the end-of-call breakdown.
-///
-/// The datapath's `packets_dropped` is one number; on a leg that refuses for several reasons it says
-/// the media is being refused and nothing about why. Each variant is one place a consumer refuses, so
-/// the CDR can say which.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DropReason {
-    /// The source is not the one the SDP signalled (the source gate).
-    Source,
-    /// A new source that could not prove it is the latched stream.
-    Latch,
-    /// SRTP authentication failed (RFC 3711 §3.3).
-    Auth,
-    /// SRTP replay protection refused a duplicate or too-old index (RFC 3711 §3.3.2).
-    Replay,
-    /// Not SRTP at all: too short for a header and tag, or not RTP version 2.
-    NotSrtp,
-    /// The MKI is not one the peer's `a=crypto` signalled.
-    UnknownMki,
-    /// The secure leg holds no key yet.
-    Unkeyed,
-    /// An authentic packet on a payload type the decoder does not take.
-    PayloadType,
-    /// The consumer's mailbox was full or closed.
-    MailboxFull,
-    /// An RFC 8445 agent has not selected a pair yet.
-    IcePending,
-    /// Any other refusal.
-    Other,
-}
-
-impl DropReason {
-    const ALL: [Self; 11] = [
-        Self::Source,
-        Self::Latch,
-        Self::Auth,
-        Self::Replay,
-        Self::NotSrtp,
-        Self::UnknownMki,
-        Self::Unkeyed,
-        Self::PayloadType,
-        Self::MailboxFull,
-        Self::IcePending,
-        Self::Other,
-    ];
-
-    /// The stable name the CDR carries.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Source => "source",
-            Self::Latch => "latch",
-            Self::Auth => "auth",
-            Self::Replay => "replay",
-            Self::NotSrtp => "not_srtp",
-            Self::UnknownMki => "unknown_mki",
-            Self::Unkeyed => "unkeyed",
-            Self::PayloadType => "payload_type",
-            Self::MailboxFull => "mailbox_full",
-            Self::IcePending => "ice_pending",
-            Self::Other => "other",
-        }
-    }
-
-    const fn index(self) -> usize {
-        self as usize
-    }
-
-    /// The reason an SRTP `unprotect` failure is counted under.
-    #[must_use]
-    pub const fn of_unprotect(error: &siphon_rtp_srtp::SrtpError) -> Self {
-        use siphon_rtp_srtp::SrtpError;
-        match error {
-            SrtpError::Replayed | SrtpError::ReplayTableFull => Self::Replay,
-            SrtpError::TooShort | SrtpError::BadVersion => Self::NotSrtp,
-            SrtpError::UnknownMki => Self::UnknownMki,
-            SrtpError::AuthFailed => Self::Auth,
-            _ => Self::Other,
-        }
-    }
-}
-
-/// Per-reason counts of the datagrams one leg dropped: one relaxed atomic per reason, so counting
-/// costs an increment on the refusal path and nothing on the accepting one, and never allocates.
-#[derive(Debug, Default)]
-pub struct DropReasons {
-    counts: [std::sync::atomic::AtomicU64; DropReason::ALL.len()],
-}
-
-impl DropReasons {
-    /// Count one dropped datagram under `reason`.
-    pub fn count(&self, reason: DropReason) {
-        self.counts[reason.index()].fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The non-zero counts, in a fixed order. Called once at the end of a call, so it may allocate.
-    #[must_use]
-    pub fn snapshot(&self) -> Vec<(&'static str, u64)> {
-        DropReason::ALL
-            .iter()
-            .filter_map(|reason| {
-                let count = self.counts[reason.index()].load(Ordering::Relaxed);
-                (count > 0).then_some((reason.name(), count))
-            })
-            .collect()
-    }
-}
-
-/// The CDR rendering of a breakdown: `auth=3,payload_type=98`, or `-` when nothing was dropped.
-#[must_use]
-pub fn format_drop_reasons(reasons: &[(&'static str, u64)]) -> String {
-    if reasons.is_empty() {
-        return "-".to_string();
-    }
-    reasons
-        .iter()
-        .map(|(name, count)| format!("{name}={count}"))
-        .collect::<Vec<_>>()
-        .join(",")
 }

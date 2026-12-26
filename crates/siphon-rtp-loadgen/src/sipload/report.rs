@@ -69,7 +69,7 @@ impl Summary {
             received: result.delivery.received,
             lost,
             loss_percent: (result.delivery.sent > 0)
-                .then(|| lost as f64 * 100.0 / result.delivery.sent as f64),
+                .then_some(lost as f64 * 100.0 / result.delivery.sent as f64),
             reordered: result.delivery.out_of_order,
             foreign: result.delivery.foreign,
             skipped_at_send: result.skipped,
