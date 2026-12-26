@@ -4,10 +4,10 @@ Pure-Rust Group 3 facsimile over IP for [siphon-rtp](https://github.com/siphon-p
 the ITU-T T.38 Internet Facsimile Protocol (IFP) packet codec, for both the 1998 and the 2002 ASN.1
 syntax, the UDPTL transport of T.38 Annex A with redundancy recovery, and the ITU-T T.30 frames
 T.38 carries: HDLC reassembly, signals, the DIS/DTC/DCS capability field, identifications and the
-error correction mode frames. On top of them, the called terminal's T.30 procedure as a sans-I/O
-state machine, with and without error correction mode, and the calling terminal's procedure for
-sending. The called terminal is also bound to a UDPTL stream: datagrams in, page data out, its
-answers paced onto the wire at the rate a modem would send them.
+error correction mode frames. On top of them, the T.30 procedures of both terminals as sans-I/O
+state machines, with and without error correction mode: the called terminal's for receiving and the
+calling terminal's for sending. The called terminal is also bound to a UDPTL stream: datagrams in,
+page data out, its answers paced onto the wire at the rate a modem would send them.
 
 Encoded with BASIC-ALIGNED PER (ITU-T X.691), as T.38 clause 7.1 specifies. Decoding borrows from
 the datagram and allocates nothing. Dependency-light (only `thiserror`). Zero C.

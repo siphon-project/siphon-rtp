@@ -7,8 +7,9 @@
 //! with two secondaries. After receive, the T.30 step: HDLC reassembly of the page frame's fields and
 //! the FCD frame parse; the receiver taking one packet of non-ECM page data; and the receiver storing
 //! one ECM frame. Last, the receiving terminal taking one such datagram end to end (UDPTL, IFP,
-//! HDLC, the ECM block store). Building the input runs in the `setup` fn and is not counted. See the CI
-//! `perf-gate` job.
+//! HDLC, the ECM block store). On the sending side, the transmitter cutting one full ECM block into
+//! its 256 FCD frames and handing them out. Building the input runs in the `setup` fn and is not
+//! counted. See the CI `perf-gate` job.
 
 #![allow(
     clippy::unwrap_used,
@@ -21,7 +22,10 @@ use iai_callgrind::{
 };
 use std::hint::black_box;
 
-use siphon_rtp_fax::t30::{FcdFrame, Fcf, Frame, ImageData, Receiver, ReceiverConfig};
+use siphon_rtp_fax::t30::{
+    FcdFrame, Fcf, Frame, ImageData, Receiver, ReceiverConfig, Transmitter, TransmitterConfig,
+    TransmitterOutput,
+};
 use siphon_rtp_fax::terminal::{LinkConfig, ReceivingConfig, ReceivingTerminal};
 use siphon_rtp_fax::{
     DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, Indicator, MessageType,
@@ -386,6 +390,43 @@ fn terminal_receive(input: (ReceivingTerminal, Vec<u8>)) -> ReceivingTerminal {
     terminal
 }
 
+/// A transmitter that negotiated ECM with the v2-ecm fixture receiver's DIS and was asked for its
+/// first block, and a page longer than a block.
+fn transmitter_setup() -> (Transmitter, Vec<u8>) {
+    let response = |fcf, fif| Frame {
+        final_frame: true,
+        fcf,
+        x: false,
+        fif,
+    };
+    let mut transmitter = Transmitter::new(TransmitterConfig::default()).expect("valid config");
+    transmitter.start(0);
+    transmitter.frame(
+        response(
+            Fcf::Dis,
+            &[0x20, 0x77, 0x1F, 0x23, 0x01, 0x89, 0x01, 0x01, 0x01, 0x18],
+        ),
+        100,
+    );
+    transmitter.frame(response(Fcf::Cfr, &[]), 4_000);
+    let mut asked = false;
+    while let Some(output) = transmitter.poll() {
+        asked |= matches!(output, TransmitterOutput::LoadBlock { .. });
+    }
+    assert!(asked, "a block asked for");
+    (transmitter, vec![0x5a; 256 * 256 + 1])
+}
+
+#[library_benchmark]
+#[bench::full_block(setup = transmitter_setup)]
+fn t30_transmitter_ecm_block(input: (Transmitter, Vec<u8>)) -> (Transmitter, Vec<u8>) {
+    let (mut transmitter, page) = input;
+    black_box(transmitter.load_block(black_box(&page), 5_000));
+    black_box(transmitter.block_frames().map(<[u8]>::len).sum::<usize>());
+    // Returned, so their drop runs outside the measurement.
+    (transmitter, page)
+}
+
 library_benchmark_group!(
     name = fax;
     benchmarks = udptl_receive,
@@ -393,6 +434,7 @@ library_benchmark_group!(
         t30_receive,
         t30_receiver_page_data,
         t30_receiver_ecm_frame,
+        t30_transmitter_ecm_block,
         terminal_receive
 );
 
