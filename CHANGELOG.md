@@ -7,6 +7,29 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Fixed
+
+- Ending the last interception of a call held on the decoding actor, with a capture hold still on it,
+  no longer waits forever on the node-wide interception lock (and with it every interception attach
+  and detach on the node): the release that hands the call back to its bridge takes that lock only
+  when the call still has an interception to carry. The interception and capture holds stay recorded
+  when that release fails, and the carry runs whenever the call is back on its bridge. Two releases
+  of one held call no longer overlap (a `detach_ws_bridge` racing a `detach_x3`).
+- A relay-only rebuild after a takeover leaves a call alone whose last hold ended while it waited
+  for the actor's attachments, instead of promoting a call that holds nothing.
+- A recording that fails after a takeover read it leaves no sink and no view tag on the takeover, and
+  one that moves from pending to registered during the read is no longer missed.
+- A capture stop no longer holds the capture lock while it waits for the interception lock, so a
+  stop and an interception detach on two calls cannot wedge both; a DTLS re-handshake answered
+  while a held call is being handed back to its bridge is refused (`secure-release-in-progress`)
+  instead of installed over it (any answer while one is under way is refused the same way, and a
+  re-handshake whose release fails and leaves the call held is refused `secure-release-failed`), and
+  a dropped release no longer leaves the hold marked. A capture given up under the capture lock no
+  longer strips a capture begun meanwhile, and a failed release puts back only the interception and
+  capture holds that still run.
+- `stop_media` with a `play_id` whose URL fetch was already handed to the actor and cancelled
+  answers `ok`, not "no playback is running".
+
 ## [1.11.0] — 2026-12-26
 
 ### Added

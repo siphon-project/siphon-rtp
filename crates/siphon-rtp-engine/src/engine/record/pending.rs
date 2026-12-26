@@ -42,7 +42,7 @@ impl Drop for PendingRecordingGuard {
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Record a recording that is about to tap `call_id`, synchronously.
-    pub(super) fn register_pending_recording(
+    pub(in crate::engine) fn register_pending_recording(
         &self,
         call_id: &str,
         recording_id: &str,
@@ -63,6 +63,43 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             pending: self.pending_recordings.clone(),
             call_id: call_id.to_string(),
             recording_id: recording_id.to_string(),
+        }
+    }
+
+    /// Whether a recording is still being stood up on `call_id` or is registered.
+    ///
+    /// The pending records are read **first**: a recording moves from pending to registered, so the
+    /// other order can see it in neither (registered after the first read, pending gone before the
+    /// second). Seen in both is harmless.
+    pub(in crate::engine) fn recording_is_pending_or_registered(
+        &self,
+        call_id: &str,
+        recording_id: &str,
+    ) -> bool {
+        let pending = self
+            .pending_recordings
+            .get(call_id)
+            .is_some_and(|recordings| {
+                recordings
+                    .iter()
+                    .any(|pending| pending.recording_id == recording_id)
+            });
+        #[cfg(test)]
+        self.between_recording_reads_run();
+        pending || self.recordings.contains_key(recording_id)
+    }
+
+    /// Test hook: run the hook set between the two reads of a recording's state, once.
+    #[cfg(test)]
+    fn between_recording_reads_run(&self) {
+        let hook = self
+            .takeover_hooks
+            .between_recording_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook(&self.recordings);
         }
     }
 

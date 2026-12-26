@@ -59,9 +59,12 @@ pub(in crate::engine) struct SecureHold {
     pub(super) plans: Vec<BridgeFlowPlan>,
     /// A DTLS bridge's plain side as it was: its gate, where decrypted media went, and its separate
     /// RTCP port when it has one.
-    pub(super) plain: Option<(SourceFilter, SocketAddr, Option<PlainRtcp>)>,
+    pub(in crate::engine) plain: Option<(SourceFilter, SocketAddr, Option<PlainRtcp>)>,
     /// The state of an actor stopped for a re-offer's answer, until the replacement has taken it.
     pub(super) carry: Option<Box<HeldCarry>>,
+    /// A release of this hold is under way (it awaits the actor's surrender), so a second entry
+    /// is a no-op rather than a second release of the same bridge.
+    pub(in crate::engine) releasing: bool,
     /// The addresses the two parties signalled (A's, B's) when the actor last took over the call. A
     /// latch learned from a source is only carried while the address it was signalled from stays.
     pub(super) signalled: (Option<SocketAddr>, Option<SocketAddr>),
@@ -437,6 +440,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 plans: view.plans,
                 plain: None,
                 carry: None,
+                releasing: false,
                 signalled: (near.remote_rtp, far.remote_rtp),
             },
         );
@@ -603,6 +607,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 plans: Vec::new(),
                 plain: Some((view.plain_gate, view.plain_dst, view.plain_rtcp)),
                 carry: None,
+                releasing: false,
                 signalled: (near.remote_rtp, far.remote_rtp),
             },
         );

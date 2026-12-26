@@ -490,7 +490,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Same window, targeted: the id may name a fetch that has not produced audio yet.
         // A fetch already handed to the actor is not answered here: it may be playing, so the stop
         // goes on to the actor (which refuses a cancelled start itself).
-        if self.cancel_pending_fetch(play_id, PlayEndReason::Stopped) == FetchCancel::Pending {
+        let cancelled = self.cancel_pending_fetch(play_id, PlayEndReason::Stopped);
+        if cancelled == FetchCancel::Pending {
             return ok_empty();
         }
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -505,6 +506,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         match crate::mailbox::actor_reply(receiver).await {
             Ok(true) => ok_empty(),
+            // The fetch was handed to the actor and is cancelled now: the actor refused its start
+            // and has nothing to stop, which is the stop the controller asked for, not an error.
+            Ok(false) if cancelled == FetchCancel::Handed => ok_empty(),
             Ok(false) => error_result(
                 "stop_media",
                 &format!("no playback {play_id} is running on this call"),

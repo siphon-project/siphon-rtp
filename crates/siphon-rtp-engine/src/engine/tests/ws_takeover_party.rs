@@ -1502,9 +1502,14 @@ async fn intercepted_bridge_returns_after_the_detach(
             && after_b.media.iter().all(|packet| packet.ssrc == rig.a.ssrc),
         "the bridge carries each peer's own SSRC"
     );
+    // 12 + 30 frames each way went through the bridge since the drain: each reaches the delivery
+    // once, a packet per direction. A double delivery (the held actor's tap and the bridge's both
+    // live) would double the count.
+    let sent = 12 + 30;
+    let delivered = delivery.packets.try_iter().count();
     assert!(
-        delivery.packets.try_iter().count() > 20,
-        "the interception still delivers from the bridge"
+        (sent..=2 * sent + 4).contains(&delivered),
+        "the interception delivers each packet once from the bridge: {delivered} for {sent} frames each way"
     );
 }
 

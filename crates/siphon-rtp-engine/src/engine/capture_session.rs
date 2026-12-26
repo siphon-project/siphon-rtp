@@ -117,6 +117,12 @@ struct Installed {
     audio_held: bool,
 }
 
+tokio::task_local! {
+    /// The demotions asked for under `captures.change` by the running [`Engine::changing_captures`]:
+    /// `(call, audio, text)`.
+    static DEFERRED_DEMOTIONS: std::cell::RefCell<Vec<(String, bool, bool)>>;
+}
+
 /// The node's capture state, a field of the engine.
 pub(super) struct Captures {
     spool: Option<Arc<SpoolConfig>>,
@@ -125,7 +131,12 @@ pub(super) struct Captures {
     pending: dashmap::DashMap<String, Vec<PendingCapture>>,
     pacer: Arc<pcap_spool::SweepPacer>,
     /// Serialises starting, carrying and ending captures, so a carry never races a stop.
-    change: tokio::sync::Mutex<()>,
+    ///
+    /// **Lock order: `x3_sessions.lock` before this, never the reverse.** Code that holds this lock
+    /// never takes the interception lock: releasing a hold can carry the interceptions onto the
+    /// bridge (which takes it), so the demotion a release asked for while this lock is held is parked
+    /// and run by [`Engine::changing_captures`] once the lock is dropped.
+    pub(super) change: tokio::sync::Mutex<()>,
 }
 
 impl Default for Captures {
@@ -231,6 +242,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .files_finalized
                 .load(std::sync::atomic::Ordering::Relaxed),
         }
+    }
+
+    /// Test hook: forget the capture sessions of `call_id`, as a capture that stopped.
+    #[cfg(test)]
+    pub(super) fn forget_captures_for_test(&self, call_id: &str) {
+        self.captures.sessions.remove(call_id);
     }
 
     /// Whether `call_id` has a capture running (test and observability helper).
@@ -377,13 +394,83 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 &"the call has no media path to capture yet (it is not answered)",
             );
         }
-        let _changing = self.captures.change.lock().await;
-        match self
-            .begin_capture(client, &call_id, &from_tag, capture)
-            .await
-        {
-            Ok(()) => ok_empty(),
-            Err(reason) => error_result("start_capture", &reason),
+        self.changing_captures(async {
+            match self
+                .begin_capture(client, &call_id, &from_tag, capture)
+                .await
+            {
+                Ok(()) => ok_empty(),
+                Err(reason) => error_result("start_capture", &reason),
+            }
+        })
+        .await
+    }
+
+    /// Run `body` holding `captures.change`, then the demotions it asked for, with the lock dropped
+    /// (the lock order is on [`Captures::change`]). The queue of demotions belongs to this one
+    /// invocation, so it never runs another call's entry.
+    pub(super) async fn changing_captures<T>(
+        &self,
+        body: impl std::future::Future<Output = T>,
+    ) -> T {
+        let (result, deferred) = DEFERRED_DEMOTIONS
+            .scope(std::cell::RefCell::new(Vec::new()), async {
+                let result = {
+                    let _changing = self.captures.change.lock().await;
+                    // Boxed: callers sit inside large futures (the answer's).
+                    Box::pin(body).await
+                };
+                let deferred =
+                    DEFERRED_DEMOTIONS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+                (result, deferred)
+            })
+            .await;
+        for (call_id, audio, text) in deferred {
+            // Each demotion looks at the call's reasons as they are now: a capture begun since
+            // keeps the call held.
+            if audio {
+                self.demote_if_idle(&call_id).await;
+            }
+            if text {
+                self.demote_text_if_idle(&call_id).await;
+            }
+        }
+        result
+    }
+
+    /// Give up the capture's holds on `call_id`: the reasons go now, under `captures.change`, and the
+    /// demotion that may follow (which can carry the interceptions, and so take the interception
+    /// lock) runs once the lock is dropped, and only if nothing else holds the call by then. Only
+    /// called under `changing_captures`.
+    async fn drop_capture_holds(&self, call_id: &str, audio: bool, text: bool) {
+        if let Some(mut call) = self.calls.get_mut(call_id) {
+            if audio {
+                call.promotion_reasons.remove(&PromotionReason::Capture);
+            }
+            if text {
+                call.text_promotion_reasons
+                    .remove(&PromotionReason::Capture);
+            }
+        }
+        let queued = DEFERRED_DEMOTIONS
+            .try_with(|queue| {
+                queue.borrow_mut().push((call_id.to_string(), audio, text));
+            })
+            .is_ok();
+        if !queued {
+            // Every caller holds `captures.change` and so runs inside `changing_captures`; one that
+            // does not would demote (and maybe take the interception lock) with the lock held.
+            debug_assert!(
+                false,
+                "a capture hold was given up outside a capture change"
+            );
+            tracing::error!(target: "siphon_rtp::media", call_id, "a capture hold was given up outside a capture change; demoting at once");
+            if audio {
+                self.demote_if_idle(call_id).await;
+            }
+            if text {
+                self.demote_text_if_idle(call_id).await;
+            }
         }
     }
 
@@ -400,32 +487,34 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if self.owned_call(client, &stop.call_id, |_| ()).is_none() {
             return unknown_call(&stop.call_id);
         }
-        let _changing = self.captures.change.lock().await;
-        match stop.coverage {
-            CaptureCoverage::Call => {
-                self.captures.pending.remove(&stop.call_id);
-                self.finish_legs(&stop.call_id, |_| true, CaptureEndReason::Stopped)
-                    .await;
-            }
-            CaptureCoverage::Leg => {
-                let Ok(party) = self.party_of(&stop.call_id, &stop.from_tag) else {
-                    return error_result(
-                        "stop_capture",
-                        &format!("capture: {:?} is not a party of the call", stop.from_tag),
-                    );
-                };
-                if let Some(mut pending) = self.captures.pending.get_mut(&stop.call_id) {
-                    pending.retain(|capture| capture.tag != stop.from_tag);
+        self.changing_captures(async {
+            match stop.coverage {
+                CaptureCoverage::Call => {
+                    self.captures.pending.remove(&stop.call_id);
+                    self.finish_legs(&stop.call_id, |_| true, CaptureEndReason::Stopped)
+                        .await;
                 }
-                self.finish_legs(
-                    &stop.call_id,
-                    |leg| leg.covers(party),
-                    CaptureEndReason::Stopped,
-                )
-                .await;
+                CaptureCoverage::Leg => {
+                    let Ok(party) = self.party_of(&stop.call_id, &stop.from_tag) else {
+                        return error_result(
+                            "stop_capture",
+                            &format!("capture: {:?} is not a party of the call", stop.from_tag),
+                        );
+                    };
+                    if let Some(mut pending) = self.captures.pending.get_mut(&stop.call_id) {
+                        pending.retain(|capture| capture.tag != stop.from_tag);
+                    }
+                    self.finish_legs(
+                        &stop.call_id,
+                        |leg| leg.covers(party),
+                        CaptureEndReason::Stopped,
+                    )
+                    .await;
+                }
             }
-        }
-        ok_empty()
+            ok_empty()
+        })
+        .await
     }
 
     /// Start the captures the call's profiles asked for, now that its media path exists; and carry
@@ -436,7 +525,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if !running && !self.captures.pending.contains_key(call_id) {
             return;
         }
-        let _changing = self.captures.change.lock().await;
+        self.changing_captures(self.carry_capture_locked(call_id))
+            .await;
+    }
+
+    /// [`Self::carry_capture_across_answer`] with `captures.change` held.
+    async fn carry_capture_locked(&self, call_id: &str) {
         let ready = self
             .owned_call_internal(call_id, media_path_ready)
             .unwrap_or(false);
@@ -472,7 +566,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// Open the file, install the taps, and only then start the writer. Holds `captures.change`.
     #[allow(clippy::too_many_lines)]
-    async fn begin_capture(
+    pub(super) async fn begin_capture(
         &self,
         owner: ClientId,
         call_id: &str,
@@ -613,8 +707,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if !self.captures.sessions.contains_key(call_id) {
             return;
         }
-        let _changing = self.captures.change.lock().await;
-        self.reinstall_capture(call_id).await;
+        self.changing_captures(self.reinstall_capture(call_id))
+            .await;
     }
 
     /// Put a running capture's taps on the call's current media path, replacing what it put on the
@@ -658,11 +752,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     /// Give the call back to the kernel relay if nothing else holds it in userspace.
-    async fn release_capture_holds(&self, call_id: &str) {
-        self.release_userspace_hold(call_id, PromotionReason::Capture)
-            .await;
-        self.release_text_hold(call_id, PromotionReason::Capture)
-            .await;
+    pub(super) async fn release_capture_holds(&self, call_id: &str) {
+        self.drop_capture_holds(call_id, true, true).await;
     }
 
     /// End every capture of `call_id`, closing their files. Idempotent.
@@ -672,11 +763,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return;
         }
         // Boxed: this sits inside the delete path's future, and the close below is large.
-        Box::pin(async {
-            let _changing = self.captures.change.lock().await;
-            self.finish_legs(call_id, |_| true, reason).await;
-        })
-        .await;
+        Box::pin(self.changing_captures(self.finish_legs(call_id, |_| true, reason))).await;
     }
 
     /// End the captures of `call_id` that `select` picks: take their taps out of the media path (all
@@ -764,14 +851,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             task.abort();
         }
         if release_holds {
-            if audio_held {
-                self.release_userspace_hold(call_id, PromotionReason::Capture)
-                    .await;
-            }
-            if text {
-                self.release_text_hold(call_id, PromotionReason::Capture)
-                    .await;
-            }
+            self.drop_capture_holds(call_id, audio_held, text).await;
         }
     }
 
@@ -877,8 +957,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     {
                         installed.text = true;
                     } else {
-                        self.release_text_hold(call_id, PromotionReason::Capture)
-                            .await;
+                        // Under `captures.change` (the caller holds it): the demotion is deferred.
+                        self.drop_capture_holds(call_id, false, true).await;
                         tracing::warn!(target: "siphon_rtp::text", call_id, "text actor unavailable; the capture holds no text");
                     }
                 }
@@ -992,12 +1072,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .map(|call| call.key().clone())
             .collect();
         for call_id in failed {
-            let _changing = self.captures.change.lock().await;
-            self.finish_legs(
+            self.changing_captures(self.finish_legs(
                 &call_id,
                 |leg| leg.writer.is_finished(),
                 CaptureEndReason::WriteError,
-            )
+            ))
             .await;
         }
     }

@@ -622,7 +622,37 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     #[cfg(test)]
     async fn takeover_marked_pause(&self) {
         let gate = self
-            .takeover_marked_gate
+            .takeover_hooks
+            .marked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((reached, proceed)) = gate {
+            reached.notify_one();
+            proceed.notified().await;
+        }
+    }
+
+    /// Test hook: run the hook set for the read of the recordings, once.
+    #[cfg(test)]
+    fn heard_scan_hook_run(&self) {
+        let hook = self
+            .takeover_hooks
+            .heard_scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Test hook: park the takeover right after the actor applied its attach, until the test lets it go.
+    #[cfg(test)]
+    async fn takeover_applied_pause(&self) {
+        let gate = self
+            .takeover_hooks
+            .applied
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
@@ -661,7 +691,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // channel is the bot. The labels are on the call's mark too, so an actor registered
         // from now on (a re-offer's answer) starts with the same view.
         let heard = self.takeover_heard_sinks(call_id, party, party_rate)?;
-        for (tag, _) in &heard {
+        let heard_tags: Vec<String> = heard.iter().map(|(tag, _)| tag.clone()).collect();
+        for tag in &heard_tags {
             self.media.add_takeover_view_tag(call_id, tag);
         }
         let attach = SplitAttach::takeover(taken_is_offerer, reader.clone(), party_rate, epoch)
@@ -687,9 +718,23 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 "the takeover could not be put on the call: {error}"
             ));
         }
+        #[cfg(test)]
+        self.takeover_applied_pause().await;
         // A tee that was pending at the read and has failed since left its sink and label behind.
+        let tees_judged = pending_at_read.clone();
         for tag in pending_at_read {
             if !self.tee_is_pending_or_registered(call_id, &tag) {
+                self.tee_leaves_takeover_view(call_id, &tag).await;
+            }
+        }
+        // …and so did a recording that was still being stood up when it was read and has failed
+        // since: its sink and label go, unless it registered after all (a stop removes those). The
+        // tees were judged above.
+        for tag in heard_tags.iter().filter(|tag| !tees_judged.contains(*tag)) {
+            let tag = tag.clone();
+            if !self.tee_is_pending_or_registered(call_id, &tag)
+                && !self.recording_is_pending_or_registered(call_id, &tag)
+            {
                 self.tee_leaves_takeover_view(call_id, &tag).await;
             }
         }
@@ -984,7 +1029,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     ///
     /// Each is recorded as an egress tap the recording owns, so a stop during the takeover removes it
     /// with the rest ([`Engine::detach_recording_sinks`]).
-    fn takeover_heard_sinks(
+    pub(in crate::engine) fn takeover_heard_sinks(
         &self,
         call_id: &str,
         party: TakeoverParty,
@@ -996,6 +1041,28 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // carried the parked party's voice, which is what the taken party would have heard, carries
         // the bot instead: the callee channel for the offerer, the caller channel for the answerer.
         let replaced = replaced_channel(party);
+        // The pending recordings are read **before** the registered ones: a recording moves from
+        // pending to registered, so reading in that order sees it in at least one of the two (the
+        // tag dedupe below covers seeing it in both), where the other order can miss it.
+        let pending: Vec<_> = self
+            .pending_recordings
+            .get(call_id)
+            .map(|recordings| {
+                recordings
+                    .iter()
+                    .filter(|pending| recording_carries_heard_on_actor(&pending.layout, party))
+                    .map(|pending| {
+                        (
+                            pending.recording_id.clone(),
+                            pending.mixer.clone(),
+                            pending.rate,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        #[cfg(test)]
+        self.heard_scan_hook_run();
         let ids: Vec<String> = self
             .recordings
             .iter()
@@ -1037,23 +1104,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         // …and a recording still being stood up (it wrote its pending record before it looked at the
         // call's mark): given the bot from its first frame, whichever side saw the other.
-        let pending: Vec<_> = self
-            .pending_recordings
-            .get(call_id)
-            .map(|recordings| {
-                recordings
-                    .iter()
-                    .filter(|pending| recording_carries_heard_on_actor(&pending.layout, party))
-                    .map(|pending| {
-                        (
-                            pending.recording_id.clone(),
-                            pending.mixer.clone(),
-                            pending.rate,
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
         for (recording_id, mixer, rate) in pending {
             if heard.iter().any(|(tag, _)| *tag == recording_id) {
                 continue;

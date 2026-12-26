@@ -108,7 +108,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             #[cfg(test)]
             dtls_actor_registered: std::sync::Mutex::new(None),
             #[cfg(test)]
-            takeover_marked_gate: std::sync::Mutex::new(None),
+            takeover_hooks: Default::default(),
             #[cfg(test)]
             reservation_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
