@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.11.1] — 2026-12-26
+
 ### Fixed
 
 - Ending the last interception of a call held on the decoding actor, with a capture hold still on it,
