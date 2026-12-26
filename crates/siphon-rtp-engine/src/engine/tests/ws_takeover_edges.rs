@@ -138,13 +138,11 @@ async fn a_rate_changing_reoffer_ends_the_stream_as_a_transport_error_and_keeps_
     .await;
     let mut events = engine.register_client(CLIENT);
     let bot = mono_bot().await;
-    let attach = Command::AttachWsBridge {
-        call_id: call_id.into(),
-        from_tag: "a".into(),
-        ws_uri: bot.uri.clone(),
-        profile: None,
-        metadata: None,
-    };
+    let attach = Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+        call_id.into(),
+        "a".into(),
+        bot.uri.clone(),
+    ));
     assert!(matches!(
         engine.handle(CLIENT, attach).await,
         CmdResult::Ok { .. }
@@ -271,13 +269,11 @@ async fn a_delete_racing_the_attach_leaves_nothing_behind() {
                 engine
                     .handle(
                         CLIENT,
-                        Command::AttachWsBridge {
+                        Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
                             call_id,
-                            from_tag: "a".into(),
-                            ws_uri: uri,
-                            profile: None,
-                            metadata: None,
-                        },
+                            "a".into(),
+                            uri,
+                        )),
                     )
                     .await
             })
@@ -382,16 +378,17 @@ async fn text_fax_undecodable_and_unsupported_rate_calls_are_refused_with_their_
         rig.engine
             .handle(
                 CLIENT,
-                Command::AttachWsBridge {
-                    call_id: rig.call_id.into(),
-                    from_tag: "a".into(),
-                    ws_uri: bot.uri.clone(),
-                    profile: Some(ProfileFlags {
+                Command::AttachWsBridge(
+                    siphon_rtp_proto::WsBridgeAttach::new(
+                        rig.call_id.into(),
+                        "a".into(),
+                        bot.uri.clone(),
+                    )
+                    .with_profile(ProfileFlags {
                         ws_sample_rate: Some(12_345),
                         ..Default::default()
                     }),
-                    metadata: None,
-                },
+                ),
             )
             .await,
     );
@@ -481,13 +478,11 @@ async fn a_key_press_of_the_taken_party_reaches_the_bot_as_a_dtmf_frame() {
         engine
             .handle(
                 CLIENT,
-                Command::AttachWsBridge {
-                    call_id: call_id.into(),
-                    from_tag: "a".into(),
-                    ws_uri: bot.uri.clone(),
-                    profile: None,
-                    metadata: None,
-                },
+                Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                    call_id.into(),
+                    "a".into(),
+                    bot.uri.clone()
+                )),
             )
             .await,
         CmdResult::Ok { .. }
@@ -538,9 +533,10 @@ async fn a_key_press_of_the_taken_party_reaches_the_bot_as_a_dtmf_frame() {
 }
 
 /// A controller on a mixed fleet gates taking over a secure or ICE call on the advertised feature:
-/// an older engine refuses it. (`ws_takeover_party` is not advertised: it is not implemented.)
+/// an older engine refuses it, and one that names the answerer on `ws_takeover_party`: an engine
+/// without it would take the offerer instead.
 #[tokio::test]
-async fn node_info_advertises_the_ws_takeover_actor_feature_and_not_the_party_one() {
+async fn node_info_advertises_the_ws_takeover_actor_and_party_features() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let CmdResult::NodeInfo { node } = engine.handle(CLIENT, Command::NodeInfo).await else {
         panic!("node_info answers a node");
@@ -551,7 +547,7 @@ async fn node_info_advertises_the_ws_takeover_actor_feature_and_not_the_party_on
         node.features
     );
     assert!(
-        !node.features.iter().any(|name| name == "ws_takeover_party"),
+        node.features.iter().any(|name| name == "ws_takeover_party"),
         "{:?}",
         node.features
     );
@@ -585,13 +581,11 @@ async fn a_source_of_a_multi_source_tee_is_refused_by_the_anchor_path() {
         engine
             .handle(
                 CLIENT,
-                Command::AttachWsBridge {
-                    call_id: streams[1].call_id.clone(),
-                    from_tag: super::multi_source_recording::SESSION_TAG.into(),
-                    ws_uri: bot.uri.clone(),
-                    profile: None,
-                    metadata: None,
-                },
+                Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                    streams[1].call_id.clone(),
+                    super::multi_source_recording::SESSION_TAG.into(),
+                    bot.uri.clone(),
+                )),
             )
             .await,
     );

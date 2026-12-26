@@ -94,7 +94,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     pub fn command_dials(command: &Command) -> bool {
         match command {
             Command::AttachWsTee { .. }
-            | Command::AttachWsBridge { .. }
+            | Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach { .. })
             | Command::AttachWsSplit(_) => true,
             Command::Offer { profile, .. }
             | Command::Reoffer { profile, .. }

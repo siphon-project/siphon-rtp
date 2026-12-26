@@ -620,9 +620,21 @@ party's ingress; the caller's DTMF goes to the bot. Every refusal carries its ow
 | `ws_sample_rate` the bridge cannot serve | `ws-takeover-sample-rate` |
 | DTLS re-handshake while taken over | `ws-takeover-renegotiation` |
 | Unanswered offer | `ws-takeover-not-answered` |
+| `party: answerer` on an unanswered or single-leg call | `ws-takeover-no-answerer` |
+| A request naming the other party than the running takeover | `ws-takeover-party-mismatch` |
 
 An engine takes a secure, ICE or transcoding call over only if `node_info` `features` lists
 `ws_takeover_actor`; one without it refuses such a call.
+
+**Taking over the answerer.** `attach_ws_bridge` with `party: "answerer"` puts the bot where the
+`to_tag` leg is and parks the offerer instead: the bot hears the answerer and is played to it, the
+offerer hears digital silence on the stream it had, and a detach reconnects them. It always runs on
+the media actor (a plain unheld relay included), keeps the answerer's keys, association and selected
+pair, and is refused `ws-takeover-no-answerer` on a call with no answerer. A tee or recording keeps
+each channel on its leg (first = the offerer, second = the answerer), and the first channel, which
+would have been what the answerer hears, records the bot. `ws_bridge_started` and `ws_bridge_ended`
+carry `party`. Gate it on `node_info` `features` listing `ws_takeover_party`: an engine without it
+ignores the field and takes the offerer.
 
 **Joining a call the engine answered.** A call answered with `answer_local` (and no `ws_uri`) runs
 on the engine's own pipeline, and `attach_ws_bridge` hands that leg to the bot: the pipeline is

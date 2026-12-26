@@ -1078,26 +1078,7 @@ pub enum Command {
     /// replaces had; present on a re-point, it replaces that.
     ///
     /// A native siphon-rtp extension — the NG/bencode front-end does not carry it.
-    AttachWsBridge {
-        call_id: String,
-        from_tag: String,
-        /// `ws://` or `wss://` URI of the media server the engine dials as a client.
-        ws_uri: String,
-        /// The bridge's wire rate and uplink processing (see above). Omitted from the wire when
-        /// `None`, and defaulted when absent, so either side may predate it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        profile: Option<ProfileFlags>,
-        /// Opaque per-attach JSON **object**, sent unread as `metadata` in the `start` frame the bot's
-        /// socket opens with (for instance why a caller is handed back to it). It belongs to this
-        /// attach alone: a re-point sends the new attach's value, and an attach without one sends
-        /// none, never the one it replaces. Must be an object of at most [`MAX_WS_METADATA_BYTES`]
-        /// serialized bytes, else refused (`ws-metadata-not-an-object`, `ws-metadata-too-large`) before
-        /// anything is dialled. Omitted from the wire when `None` (a JSON `null` reads as absent), so
-        /// either side may predate it; a bot that ignores `metadata` is unaffected. Not checkpointed
-        /// (a WebSocket bridge is not restored).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        metadata: Option<serde_json::Value>,
-    },
+    AttachWsBridge(WsBridgeAttach),
     /// Detach a call's WebSocket **takeover** bridge and put its media path back the way it was.
     ///
     /// Only a bridge [`Command::AttachWsBridge`] created by taking over a live relay can be
@@ -1275,6 +1256,23 @@ pub enum WsTeeEndReason {
     /// still arrives and still means "the stream ended". This engine never sends it.
     #[serde(other)]
     Unknown,
+}
+
+/// Which party of an answered two-party call a WebSocket takeover bot stands in for
+/// ([`WsBridgeAttach::party`], echoed on [`Event::WsBridgeStarted`] and
+/// [`Event::WsBridgeEnded`]).
+///
+/// Deliberately not `#[non_exhaustive]` and with no catch-all: a value this build does not know
+/// fails the frame, because reading it as the offerer would take the wrong party of a live call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TakeoverParty {
+    /// The party that sent the offer (the call's `from_tag`, leg A). What a takeover always took
+    /// before this field existed.
+    #[default]
+    Offerer,
+    /// The party that answered (the `to_tag` leg, leg B).
+    Answerer,
 }
 
 /// Why a WebSocket **takeover** bridge ended, carried by [`Event::WsBridgeEnded`].
@@ -2725,6 +2723,7 @@ pub enum Event {
     /// leg A's audio is now flowing to and from it. Emitted for a bridge stood up at negotiation
     /// (`ProfileFlags::ws_uri`) as well as one attached or re-pointed with
     /// [`Command::AttachWsBridge`], so a controller sees every bridge this engine owns.
+    #[non_exhaustive]
     WsBridgeStarted {
         call_id: String,
         from_tag: String,
@@ -2735,6 +2734,10 @@ pub enum Event {
         /// Negotiated L16 wire sample rate in Hz, in both directions (`ProfileFlags::ws_sample_rate`
         /// when it was set, else the leg codec's own PCM rate).
         sample_rate: u32,
+        /// The party the bot took over. Present on every takeover this engine starts; omitted on
+        /// the wire when `None` (an engine predating it), which reads as the offerer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        party: Option<TakeoverParty>,
     },
     /// A WebSocket **takeover** bridge stopped. Emitted exactly once per started bridge, including
     /// when the *server* ends it — without which a takeover bridge dying is indistinguishable from a
@@ -2746,11 +2749,15 @@ pub enum Event {
     /// worth stating because the two are genuinely close together — a media server that closes on
     /// the handshake ends the bridge within microseconds of it starting, and both events are then
     /// in flight at once.
+    #[non_exhaustive]
     WsBridgeEnded {
         call_id: String,
         from_tag: String,
         stream_id: String,
         reason: WsBridgeEndReason,
+        /// The party the bot had taken over, as on [`Event::WsBridgeStarted`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        party: Option<TakeoverParty>,
     },
     /// A split started ([`Command::AttachWsSplit`]); see [`ws_split`].
     WsSplitStarted(WsSplitStarted),
@@ -2761,6 +2768,45 @@ pub enum Event {
     /// Unknown / future event kind (forward-compat).
     #[serde(other)]
     Unknown,
+}
+
+impl Event {
+    /// A [`Event::WsBridgeStarted`], which is `#[non_exhaustive]` so a field added later does not
+    /// break a consumer that builds one (a test, a stand-in engine).
+    pub fn ws_bridge_started(
+        call_id: String,
+        from_tag: String,
+        stream_id: String,
+        ws_uri: String,
+        sample_rate: u32,
+        party: Option<TakeoverParty>,
+    ) -> Self {
+        Event::WsBridgeStarted {
+            call_id,
+            from_tag,
+            stream_id,
+            ws_uri,
+            sample_rate,
+            party,
+        }
+    }
+
+    /// A [`Event::WsBridgeEnded`]; see [`Event::ws_bridge_started`].
+    pub fn ws_bridge_ended(
+        call_id: String,
+        from_tag: String,
+        stream_id: String,
+        reason: WsBridgeEndReason,
+        party: Option<TakeoverParty>,
+    ) -> Self {
+        Event::WsBridgeEnded {
+            call_id,
+            from_tag,
+            stream_id,
+            reason,
+            party,
+        }
+    }
 }
 
 /// Why lawful-interception content delivery ended, carried by [`Event::X3Ended`].
@@ -2911,8 +2957,10 @@ pub use capture::{
 };
 pub mod scope;
 pub mod vq_rtcpxr;
+pub mod ws_bridge;
 pub mod ws_split;
 pub use scope::{normalize_scope, validate_scope, ScopeError, Scoped, MAX_SCOPE_LEN};
+pub use ws_bridge::WsBridgeAttach;
 pub use ws_split::{
     resolve_ws_split_sample_rate, WsSplitAttach, WsSplitDetach, WsSplitEndReason, WsSplitEnded,
     WsSplitRateError, WsSplitStarted, WS_SPLIT_DEFAULT_SAMPLE_RATE, WS_SPLIT_SAMPLE_RATES,
@@ -3884,10 +3932,10 @@ mod tests {
             r#""echo_cancellation":true,"noise_suppression":true}}"#,
         );
         let decoded = serde_json::from_str::<Command>(wire).expect("decode attach_ws_bridge");
-        let Command::AttachWsBridge {
+        let Command::AttachWsBridge(WsBridgeAttach {
             profile: Some(profile),
             ..
-        } = &decoded
+        }) = &decoded
         else {
             panic!("expected attach_ws_bridge with a profile, got {decoded:?}");
         };
@@ -3910,10 +3958,10 @@ mod tests {
             r#""metadata":{"reason":"breakout","attempt":2}}"#,
         );
         let decoded = serde_json::from_str::<Command>(wire).expect("decode attach_ws_bridge");
-        let Command::AttachWsBridge {
+        let Command::AttachWsBridge(WsBridgeAttach {
             metadata: Some(metadata),
             ..
-        } = &decoded
+        }) = &decoded
         else {
             panic!("expected attach_ws_bridge with metadata, got {decoded:?}");
         };
@@ -3932,7 +3980,7 @@ mod tests {
         let wire =
             r#"{"command":"attach_ws_bridge","call_id":"c","from_tag":"f","ws_uri":"ws://h/s"}"#;
         let decoded = serde_json::from_str::<Command>(wire).expect("old controller decodes");
-        let Command::AttachWsBridge { metadata, .. } = &decoded else {
+        let Command::AttachWsBridge(WsBridgeAttach { metadata, .. }) = &decoded else {
             panic!("expected attach_ws_bridge, got {decoded:?}");
         };
         assert_eq!(*metadata, None);
@@ -3950,7 +3998,7 @@ mod tests {
             r#""metadata":null}"#,
         );
         let decoded = serde_json::from_str::<Command>(wire).expect("decode");
-        let Command::AttachWsBridge { metadata, .. } = decoded else {
+        let Command::AttachWsBridge(WsBridgeAttach { metadata, .. }) = decoded else {
             panic!("expected attach_ws_bridge");
         };
         assert_eq!(metadata, None);
@@ -4022,13 +4070,13 @@ mod tests {
         let wire =
             r#"{"command":"attach_ws_bridge","call_id":"c","from_tag":"f","ws_uri":"ws://h/s"}"#;
         match serde_json::from_str::<Command>(wire).expect("decode attach_ws_bridge") {
-            Command::AttachWsBridge {
+            Command::AttachWsBridge(WsBridgeAttach {
                 call_id,
                 from_tag,
                 ws_uri,
                 profile,
                 ..
-            } => {
+            }) => {
                 assert_eq!(call_id, "c");
                 assert_eq!(from_tag, "f");
                 assert_eq!(ws_uri, "ws://h/s");
@@ -4039,13 +4087,11 @@ mod tests {
             }
             other => panic!("expected attach_ws_bridge, got {other:?}"),
         }
-        let value = serde_json::to_value(Command::AttachWsBridge {
-            call_id: "c".into(),
-            from_tag: "f".into(),
-            ws_uri: "wss://h/s".into(),
-            profile: None,
-            metadata: None,
-        })
+        let value = serde_json::to_value(Command::AttachWsBridge(WsBridgeAttach::new(
+            "c".into(),
+            "f".into(),
+            "wss://h/s".into(),
+        )))
         .expect("serialize");
         assert_eq!(value["command"], "attach_ws_bridge");
         assert_eq!(value["ws_uri"], "wss://h/s");
@@ -4068,24 +4114,26 @@ mod tests {
 
     #[test]
     fn ws_bridge_events_wire_shape() {
-        let started = Event::WsBridgeStarted {
-            call_id: "c".into(),
-            from_tag: "f".into(),
-            stream_id: "ws-c".into(),
-            ws_uri: "ws://h/s".into(),
-            sample_rate: 16_000,
-        };
+        let started = Event::ws_bridge_started(
+            "c".into(),
+            "f".into(),
+            "ws-c".into(),
+            "ws://h/s".into(),
+            16_000,
+            None,
+        );
         let value = serde_json::to_value(&started).expect("serialize");
         assert_eq!(value["event"], "ws_bridge_started");
         assert_eq!(value["stream_id"], "ws-c");
         assert_eq!(value["sample_rate"], 16_000);
 
-        let ended = Event::WsBridgeEnded {
-            call_id: "c".into(),
-            from_tag: "f".into(),
-            stream_id: "ws-c".into(),
-            reason: WsBridgeEndReason::ServerClosed,
-        };
+        let ended = Event::ws_bridge_ended(
+            "c".into(),
+            "f".into(),
+            "ws-c".into(),
+            WsBridgeEndReason::ServerClosed,
+            None,
+        );
         let value = serde_json::to_value(&ended).expect("serialize");
         assert_eq!(value["event"], "ws_bridge_ended");
         assert_eq!(value["reason"], "server_closed");
@@ -4106,6 +4154,107 @@ mod tests {
     }
 
     #[test]
+    fn takeover_party_serialises_as_offerer_and_answerer() {
+        assert_eq!(
+            serde_json::to_string(&TakeoverParty::Offerer).expect("serialize"),
+            r#""offerer""#
+        );
+        assert_eq!(
+            serde_json::to_string(&TakeoverParty::Answerer).expect("serialize"),
+            r#""answerer""#
+        );
+        assert_eq!(TakeoverParty::default(), TakeoverParty::Offerer);
+    }
+
+    #[test]
+    fn a_party_this_build_does_not_know_fails_the_frame_instead_of_taking_the_offerer() {
+        let wire = concat!(
+            r#"{"command":"attach_ws_bridge","call_id":"c","from_tag":"f","ws_uri":"ws://h/s","#,
+            r#""party":"callee"}"#,
+        );
+        assert!(serde_json::from_str::<Command>(wire).is_err());
+    }
+
+    #[test]
+    fn attach_ws_bridge_carries_an_optional_party() {
+        let wire = concat!(
+            r#"{"command":"attach_ws_bridge","call_id":"c","from_tag":"f","ws_uri":"ws://h/s","#,
+            r#""party":"answerer"}"#,
+        );
+        let decoded = serde_json::from_str::<Command>(wire).expect("decode");
+        let Command::AttachWsBridge(WsBridgeAttach { party, .. }) = &decoded else {
+            panic!("expected attach_ws_bridge, got {decoded:?}");
+        };
+        assert_eq!(*party, Some(TakeoverParty::Answerer));
+        let value = serde_json::to_value(&decoded).expect("serialize");
+        assert_eq!(value["party"], "answerer");
+        assert_eq!(
+            serde_json::from_value::<Command>(value).expect("roundtrip"),
+            decoded
+        );
+    }
+
+    #[test]
+    fn attach_ws_bridge_without_party_decodes_as_absent_and_omits_the_field() {
+        let wire =
+            r#"{"command":"attach_ws_bridge","call_id":"c","from_tag":"f","ws_uri":"ws://h/s"}"#;
+        let decoded = serde_json::from_str::<Command>(wire).expect("old controller decodes");
+        let Command::AttachWsBridge(WsBridgeAttach { party, .. }) = &decoded else {
+            panic!("expected attach_ws_bridge, got {decoded:?}");
+        };
+        assert_eq!(*party, None);
+        let value = serde_json::to_value(&decoded).expect("serialize");
+        assert!(value.get("party").is_none());
+    }
+
+    #[test]
+    fn ws_bridge_events_carry_the_party_and_old_json_without_it_still_decodes() {
+        let started = Event::ws_bridge_started(
+            "c".into(),
+            "f".into(),
+            "ws-c".into(),
+            "ws://h/s".into(),
+            8_000,
+            Some(TakeoverParty::Answerer),
+        );
+        let value = serde_json::to_value(&started).expect("serialize");
+        assert_eq!(value["party"], "answerer");
+        assert_eq!(
+            serde_json::from_value::<Event>(value).expect("roundtrip"),
+            started
+        );
+        let ended = Event::ws_bridge_ended(
+            "c".into(),
+            "f".into(),
+            "ws-c".into(),
+            WsBridgeEndReason::Detached,
+            Some(TakeoverParty::Offerer),
+        );
+        let value = serde_json::to_value(&ended).expect("serialize");
+        assert_eq!(value["party"], "offerer");
+        assert_eq!(
+            serde_json::from_value::<Event>(value).expect("roundtrip"),
+            ended
+        );
+        let old = concat!(
+            r#"{"event":"ws_bridge_ended","call_id":"c","from_tag":"f","stream_id":"ws-c","#,
+            r#""reason":"detached"}"#,
+        );
+        let Event::WsBridgeEnded { party, .. } =
+            serde_json::from_str::<Event>(old).expect("an engine predating party decodes")
+        else {
+            panic!("expected ws_bridge_ended");
+        };
+        assert_eq!(party, None);
+        // A future engine's extra field is ignored too.
+        let newer = concat!(
+            r#"{"event":"ws_bridge_started","call_id":"c","from_tag":"f","stream_id":"s","#,
+            r#""ws_uri":"ws://h/s","sample_rate":8000,"party":"answerer","mode":"whisper"}"#,
+        );
+        assert!(serde_json::from_str::<Event>(newer).is_ok());
+    }
+
+    #[test]
     fn an_older_consumer_reads_a_ws_bridge_event_as_unknown() {
         // The JSON-wire half of forward compatibility: a controller built before these variants
         // existed decodes them as `Event::Unknown` rather than failing the frame.
@@ -4116,12 +4265,13 @@ mod tests {
             #[serde(other)]
             Unknown,
         }
-        let wire = serde_json::to_string(&Event::WsBridgeEnded {
-            call_id: "c".into(),
-            from_tag: "f".into(),
-            stream_id: "ws-c".into(),
-            reason: WsBridgeEndReason::TransportError,
-        })
+        let wire = serde_json::to_string(&Event::ws_bridge_ended(
+            "c".into(),
+            "f".into(),
+            "ws-c".into(),
+            WsBridgeEndReason::TransportError,
+            None,
+        ))
         .expect("serialize");
         assert!(matches!(
             serde_json::from_str::<OldEvent>(&wire).expect("decode"),

@@ -61,13 +61,11 @@ async fn relay_on_a_recording_datapath(
 }
 
 fn attach(call_id: &str, ws_uri: &str) -> Command {
-    Command::AttachWsBridge {
-        call_id: call_id.into(),
-        from_tag: "tag-a".into(),
-        ws_uri: ws_uri.into(),
-        profile: None,
-        metadata: None,
-    }
+    Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+        call_id.into(),
+        "tag-a".into(),
+        ws_uri.into(),
+    ))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -8,7 +8,9 @@ use siphon_rtp_media::bridge::ws::{BridgeControl, BRIDGE_CONTROL_QUEUE};
 use siphon_rtp_media::bridge::{run_bridge, BridgeEndReason, BridgeSession};
 use siphon_rtp_media::jitter::JitterBuffer;
 use siphon_rtp_media::leg::MediaLeg;
-use siphon_rtp_proto::{CmdResult, Event, ProfileFlags, WsBridgeEndReason, WsVadEngine};
+use siphon_rtp_proto::{
+    CmdResult, Event, ProfileFlags, TakeoverParty, WsBridgeEndReason, WsVadEngine,
+};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
@@ -558,6 +560,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     &from_tag,
                     &stream_id,
                     reason,
+                    // The registry path only ever takes the offerer (leg A).
+                    TakeoverParty::Offerer,
                 );
             })
         };
@@ -666,13 +670,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         );
         self.push_event(
             owner,
-            Event::WsBridgeStarted {
-                call_id: call_id.to_string(),
-                from_tag: from_tag_started,
-                stream_id: stream_id_started,
-                ws_uri: ws_uri.to_string(),
-                sample_rate: wire_rate,
-            },
+            Event::ws_bridge_started(
+                call_id.to_string(),
+                from_tag_started,
+                stream_id_started,
+                ws_uri.to_string(),
+                wire_rate,
+                Some(TakeoverParty::Offerer),
+            ),
         );
         // The start is enqueued: the bridge task may now report its end.
         let _ = announced.send(());
@@ -769,21 +774,29 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         client: ClientId,
         command: siphon_rtp_proto::Command,
     ) -> CmdResult {
-        let siphon_rtp_proto::Command::AttachWsBridge {
+        let siphon_rtp_proto::Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach {
             call_id,
             ws_uri,
             profile,
             metadata,
+            party,
             ..
-        } = command
+        }) = command
         else {
             return error_result(
                 "attach_ws_bridge",
                 &"not an attach_ws_bridge command".to_string(),
             );
         };
-        self.attach_ws_bridge(client, &call_id, &ws_uri, profile.as_ref(), metadata)
-            .await
+        self.attach_ws_bridge(
+            client,
+            &call_id,
+            &ws_uri,
+            profile.as_ref(),
+            metadata,
+            party.unwrap_or_default(),
+        )
+        .await
     }
 
     /// Attach — or re-point — a call's WebSocket **takeover** bridge ([`Command::AttachWsBridge`]).
@@ -804,6 +817,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         ws_uri: &str,
         profile: Option<&ProfileFlags>,
         metadata: Option<serde_json::Value>,
+        party: TakeoverParty,
     ) -> CmdResult {
         if self.owned_call(client, call_id, |_| ()).is_none() {
             return unknown_call(call_id);
@@ -826,7 +840,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             );
         }
         match self
-            .start_ws_bridge(call_id, ws_uri, requested, metadata)
+            .start_ws_bridge(call_id, ws_uri, requested, metadata, party)
             .await
         {
             Ok(()) => ok_empty(),
@@ -870,9 +884,28 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         ws_uri: &str,
         requested: Option<WsBridgeProcessing>,
         metadata: Option<serde_json::Value>,
+        party: TakeoverParty,
     ) -> Result<(), String> {
+        // The answerer exists only on an answered two-party call; checked before anything else so
+        // the refusal names the real problem on every path (an anchor, an unanswered offer, a
+        // single-leg bridge).
+        if party == TakeoverParty::Answerer
+            && self
+                .owned_call_internal(call_id, |call| call.is_single_leg() || call.far.is_none())
+                .unwrap_or(false)
+        {
+            return Err(NO_ANSWERER_REASON.to_string());
+        }
         // --- re-point ------------------------------------------------------------------------
         if let Some(state) = self.ws.route_state(call_id) {
+            // A registry-path bridge is always a takeover of the offerer (leg A).
+            if party == TakeoverParty::Answerer {
+                return Err(
+                    "ws-takeover-party-mismatch: the call's takeover is of the offerer, not \
+                     the answerer; detach it first"
+                        .to_string(),
+                );
+            }
             let Some(previous) = self.ws_bridges.get(call_id).map(|bridge| {
                 (
                     bridge.codec.clone(),
@@ -973,11 +1006,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // --- takeover from inside the media actor ----------------------------------------------
         // A call the registry path could not hand back verbatim: secure, behind ICE, transcoding, on
         // a crypto bridge. Its legs stay where they are (see `actor`); only the offerer is taken.
-        if self.takes_actor_path(call_id) {
+        // Naming the answerer takes it on any call: the registry relay path moves leg A, and only
+        // the actor can take leg B and park A.
+        if party == TakeoverParty::Answerer || self.takes_actor_path(call_id) {
             return self
-                .attach_actor_takeover(call_id, ws_uri, requested, metadata)
+                .attach_actor_takeover(call_id, ws_uri, requested, metadata, party)
                 .await;
         }
+        // A takeover of the other party is a mismatch, not an attach: the same party is the
+        // registry path's own already-bridged refusal below.
+        self.refuse_party_mismatch(call_id, party)?;
 
         // --- takeover of a live relay ----------------------------------------------------------
         let Some((pipeline, near, near_codec, relay_flows, near_secure, has_ice, received_from)) =
@@ -1024,7 +1062,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 && (pipeline != PipelineKind::Passthrough || self.media.is_media_call(call_id)))
         {
             return self
-                .attach_actor_takeover(call_id, ws_uri, requested, metadata)
+                .attach_actor_takeover(call_id, ws_uri, requested, metadata, party)
                 .await;
         }
         if relay_flows.is_empty() {
@@ -1278,6 +1316,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             &bridge.from_tag,
             &bridge.stream_id,
             reason,
+            TakeoverParty::Offerer,
         );
         if let Some(tasks) = self.ws.deregister(call_id) {
             tasks.joined().await;
@@ -1299,6 +1338,7 @@ fn emit_ws_bridge_ended(
     from_tag: &str,
     stream_id: &str,
     reason: WsBridgeEndReason,
+    party: TakeoverParty,
 ) {
     use std::sync::atomic::Ordering;
     if ended.swap(true, Ordering::SeqCst) {
@@ -1320,14 +1360,20 @@ fn emit_ws_bridge_ended(
         );
     }
     if let Some(sender) = events {
-        let _ = sender.try_send(Event::WsBridgeEnded {
-            call_id: call_id.to_string(),
-            from_tag: from_tag.to_string(),
-            stream_id: stream_id.to_string(),
+        let _ = sender.try_send(Event::ws_bridge_ended(
+            call_id.to_string(),
+            from_tag.to_string(),
+            stream_id.to_string(),
             reason,
-        });
+            Some(party),
+        ));
     }
 }
+
+/// Why `party: answerer` is refused on a call with no answered far party.
+const NO_ANSWERER_REASON: &str =
+    "ws-takeover-no-answerer: the call has no answerer (it is unanswered or single-leg), so \
+     there is no second party to take over; name the offerer or answer the call first";
 
 /// Default mean-square energy threshold for the WS uplink VAD (8/16 kHz L16) when the profile does
 /// not override it — the 8 kHz/20 ms starting point suggested by `EnergyVad`.

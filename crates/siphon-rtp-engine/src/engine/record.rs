@@ -16,6 +16,7 @@ use crate::text_pipeline::TextControl;
 
 mod live_source;
 mod pcap;
+pub(super) mod pending;
 mod seat;
 
 use pcap::{run_pcap_recorder, PCAP_CAPTURE_QUEUE};
@@ -817,6 +818,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let mixer = Arc::downgrade(&plan.mixer);
         let mut ingress_legs = Vec::new();
         let mut egress_legs = Vec::new();
+        let _pending =
+            self.register_pending_recording(call_id, &recording_id, &layout, &plan.mixer, rate);
+        // A recording that starts while the answerer is taken gets the takeover's view BEFORE any
+        // fork is attached, so no frame of the offerer's voice reaches the channel that is the bot.
+        match self
+            .recording_joins_takeover_view(call_id, &recording_id, (&plan.mixer, rate, &layout))
+            .await
+        {
+            Ok(true) => egress_legs.push(false),
+            Ok(false) => {}
+            Err(reason) => {
+                self.tee_leaves_takeover_view_if_taken(call_id, &recording_id)
+                    .await;
+                self.release_audio_recording_hold_unless_shared(call_id)
+                    .await;
+                return Err(reason);
+            }
+        }
         for (is_ingress, source_a, channel, resampler) in taps {
             let sink = WsTeeSink::new(channel, plan.mixer.clone(), recording_id.clone(), resampler);
             if !self
@@ -825,17 +844,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             {
                 self.detach_recording_sinks(call_id, &recording_id, &ingress_legs, &egress_legs)
                     .await;
-                self.release_userspace_hold(call_id, PromotionReason::AudioRecording)
+                self.tee_leaves_takeover_view_if_taken(call_id, &recording_id)
+                    .await;
+                self.release_audio_recording_hold_unless_shared(call_id)
                     .await;
                 return Err("media actor unavailable".to_string());
             }
             if is_ingress {
                 ingress_legs.push(source_a);
-            } else {
+            } else if !egress_legs.contains(&source_a) {
                 egress_legs.push(source_a);
             }
         }
 
+        let recording_id_for_view = recording_id.clone();
         let source_reason = new_source_reason();
         let writer = self.spawn_recording_writer(RecordingWriter {
             owner,
@@ -881,6 +903,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 added: Vec::new(),
             },
         );
+        self.adopt_takeover_egress_leg(call_id, &recording_id_for_view);
         Ok(())
     }
 
@@ -1304,6 +1327,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     &recording.egress_legs,
                 )
                 .await;
+                // A recording that stops while its call is taken takes its label off the view too.
+                self.media
+                    .drop_takeover_view_tag(&recording.call_id, &recording.recording_id);
                 settle_writer(recording.writer, &recording.call_id, recording_id).await;
                 // The hold is one reason per call, not per recording. Released while another
                 // recording still taps the call, a promoted relay would be demoted under it and that

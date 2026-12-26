@@ -37,16 +37,13 @@ async fn attach(engine: &Engine<UdpLoopbackDatapath>, call_id: &str, ws_uri: Str
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: call_id.into(),
-                from_tag: "tag-a".into(),
-                ws_uri,
-                profile: Some(ProfileFlags {
-                    ws_sample_rate: Some(16_000),
-                    ..Default::default()
-                }),
-                metadata: None,
-            },
+            Command::AttachWsBridge(
+                siphon_rtp_proto::WsBridgeAttach::new(call_id.into(), "tag-a".into(), ws_uri)
+                    .with_profile(ProfileFlags {
+                        ws_sample_rate: Some(16_000),
+                        ..Default::default()
+                    }),
+            ),
         )
         .await;
     assert!(
@@ -230,13 +227,11 @@ async fn a_hand_over_that_does_not_happen_leaves_the_recording_running() {
     let refused = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: "handover-refused".into(),
-                from_tag: "tag-a".into(),
-                ws_uri: format!("ws://{unreachable}/stream"),
-                profile: None,
-                metadata: None,
-            },
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                "handover-refused".into(),
+                "tag-a".into(),
+                format!("ws://{unreachable}/stream"),
+            )),
         )
         .await;
     assert!(matches!(refused, CmdResult::Error { .. }), "{refused:?}");

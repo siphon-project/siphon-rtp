@@ -14,10 +14,10 @@ fuzz_target!(|data: &[u8]| {
     // One decode of the front of the buffer (the server loops this over a growing read buffer).
     if let Ok(Some((request, _))) = frame::decode::<Request>(data) {
         // The attach's metadata is checked on whatever decoded: refuse or accept, never panic.
-        if let Command::AttachWsBridge {
+        if let Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach {
             metadata: Some(metadata),
             ..
-        } = &request.command
+        }) = &request.command
         {
             let _ = validate_ws_metadata(metadata);
         }

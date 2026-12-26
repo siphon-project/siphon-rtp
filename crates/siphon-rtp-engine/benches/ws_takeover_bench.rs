@@ -442,10 +442,14 @@ fn ws_takeover_actor_tick(criterion: &mut Criterion) {
         .collect();
     // `held` is a takeover of a call a tee and a recording hold: both parties' ingress forked to the
     // tee, and what the taken party hears recorded (the bot) through the heard sink.
-    for (name, takeover, held) in [
-        ("transcode", false, false),
-        ("takeover", true, false),
-        ("takeover_held", true, true),
+    // `offerer` says which party the bot took: the answerer swaps the fork, the playout and the
+    // heard sink onto the other direction.
+    for (name, takeover, held, offerer) in [
+        ("transcode", false, false, true),
+        ("takeover", true, false, true),
+        ("takeover_held", true, true, true),
+        ("takeover_answerer", true, false, false),
+        ("takeover_answerer_held", true, true, false),
     ] {
         let mut call = ulaw_call();
         let mut writer = None;
@@ -456,9 +460,9 @@ fn ws_takeover_actor_tick(criterion: &mut Criterion) {
         if takeover {
             let (sink, _uplink, _reader) =
                 hosted_uplink(8_000, 16_000, 20, "takeover").expect("uplink");
-            call.add_fork(true, Box::new(SharedUplink(Arc::new(Mutex::new(sink)))));
+            call.add_fork(offerer, Box::new(SharedUplink(Arc::new(Mutex::new(sink)))));
             let (queue_writer, reader) = playout_mono(8_000, 12);
-            let mut attach = SplitAttach::takeover(true, reader, 8_000, Default::default());
+            let mut attach = SplitAttach::takeover(offerer, reader, 8_000, Default::default());
             if held {
                 attach = attach.with_heard(vec![(
                     "tee".to_string(),

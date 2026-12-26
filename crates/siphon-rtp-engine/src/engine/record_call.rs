@@ -257,6 +257,21 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let caller_rate = near_codec.as_ref().map(pcm_rate_of).transpose()?;
         let callee_rate = far_codec.as_ref().map(pcm_rate_of).transpose()?;
 
+        // Only the egress legs the recording's own layout taps: a takeover's heard sink (the bot on
+        // the channel that carried the parked party) is on a leg the layout may not tap, and the
+        // takeover's own re-tap has just adopted it on the new actor; detaching it here would
+        // un-mute the re-added fork of the parked party's ingress.
+        let egress_legs: Vec<bool> = egress_legs
+            .into_iter()
+            .filter(|toward_a| {
+                taps.iter().any(|(source, _)| {
+                    *source
+                        == crate::engine::record::TapSource::Egress {
+                            toward_a: *toward_a,
+                        }
+                })
+            })
+            .collect();
         // Off whichever actor still holds them first — the answer may have kept the old one — so
         // a re-tap never leaves two sinks on one ring (the mailbox keeps the order).
         self.detach_recording_sinks(call_id, recording_id, &ingress_legs, &egress_legs)

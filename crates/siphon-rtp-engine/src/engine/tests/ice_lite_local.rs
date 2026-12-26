@@ -574,13 +574,11 @@ async fn attach_bridge(engine: &Engine<UdpLoopbackDatapath>, call_id: &str, ws_u
     let attached = engine
         .handle(
             CLIENT,
-            Command::AttachWsBridge {
-                call_id: call_id.into(),
-                from_tag: "tag-a".into(),
-                ws_uri: ws_uri.into(),
-                profile: None,
-                metadata: None,
-            },
+            Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                call_id.into(),
+                "tag-a".into(),
+                ws_uri.into(),
+            )),
         )
         .await;
     assert!(

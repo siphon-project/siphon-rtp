@@ -788,7 +788,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 self.detach_ws_tee(client, &call_id, stream_id.as_deref())
                     .await
             }
-            attach @ Command::AttachWsBridge { .. } => {
+            attach @ Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach { .. }) => {
                 self.attach_ws_bridge_command(client, attach).await
             }
             Command::DetachWsBridge { call_id, .. } => {
@@ -1267,7 +1267,7 @@ pub(super) fn command_name(command: &Command) -> &'static str {
         Command::ConferenceStopRecording { .. } => "conference_stop_recording",
         Command::AttachWsTee { .. } => "attach_ws_tee",
         Command::DetachWsTee { .. } => "detach_ws_tee",
-        Command::AttachWsBridge { .. } => "attach_ws_bridge",
+        Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach { .. }) => "attach_ws_bridge",
         Command::DetachWsBridge { .. } => "detach_ws_bridge",
         Command::AttachWsSplit(_) => "attach_ws_split",
         Command::DetachWsSplit(_) => "detach_ws_split",
@@ -1330,7 +1330,7 @@ pub(super) fn command_call_id(command: &Command) -> Option<&str> {
         | Command::Unsubscribe { call_id, .. }
         | Command::AttachWsTee { call_id, .. }
         | Command::DetachWsTee { call_id, .. }
-        | Command::AttachWsBridge { call_id, .. }
+        | Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach { call_id, .. })
         | Command::DetachWsBridge { call_id, .. }
         | Command::AttachX3 { call_id, .. }
         | Command::DetachX3 { call_id, .. }

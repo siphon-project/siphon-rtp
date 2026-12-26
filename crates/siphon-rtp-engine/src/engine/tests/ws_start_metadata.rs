@@ -5,13 +5,12 @@
 use super::*;
 
 fn attach(call_id: &str, ws_uri: &str, metadata: Option<serde_json::Value>) -> Command {
-    Command::AttachWsBridge {
-        call_id: call_id.into(),
-        from_tag: "tag-a".into(),
-        ws_uri: ws_uri.into(),
-        profile: None,
-        metadata,
-    }
+    Command::AttachWsBridge({
+        let mut attach =
+            siphon_rtp_proto::WsBridgeAttach::new(call_id.into(), "tag-a".into(), ws_uri.into());
+        attach.metadata = metadata;
+        attach
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

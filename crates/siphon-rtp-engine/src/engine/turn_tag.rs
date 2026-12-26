@@ -73,10 +73,10 @@ fn command_profile(command: &Command) -> Option<(&ProfileFlags, bool)> {
         | Command::ConferenceOffer { profile, .. }
         | Command::ForwardJoin { profile, .. }
         | Command::ForwardOffer { profile, .. } => Some((profile, false)),
-        Command::AttachWsBridge {
+        Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach {
             profile: Some(profile),
             ..
-        } => Some((profile, false)),
+        }) => Some((profile, false)),
         _ => None,
     }
 }

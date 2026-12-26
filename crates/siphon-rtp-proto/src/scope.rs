@@ -143,7 +143,6 @@ impl Command {
             | Command::Unsubscribe { call_id, .. }
             | Command::AttachWsTee { call_id, .. }
             | Command::DetachWsTee { call_id, .. }
-            | Command::AttachWsBridge { call_id, .. }
             | Command::DetachWsBridge { call_id, .. }
             | Command::AttachX3 { call_id, .. }
             | Command::DetachX3 { call_id, .. }
@@ -156,6 +155,7 @@ impl Command {
                 call_id.as_mut()
             }
             Command::AttachWsSplit(attach) => Some(&mut attach.call_id),
+            Command::AttachWsBridge(attach) => Some(&mut attach.call_id),
             Command::DetachWsSplit(detach) => Some(&mut detach.call_id),
             Command::StartCapture(start) => Some(&mut start.call_id),
             Command::StopCapture(stop) => Some(&mut stop.call_id),

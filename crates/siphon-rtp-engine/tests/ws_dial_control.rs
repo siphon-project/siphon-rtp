@@ -412,13 +412,13 @@ async fn a_bridge_attach_and_a_local_answer_are_bounded_too() {
     let wait = CONNECT_TIMEOUT + Duration::from_secs(1);
 
     let attach = control
-        .send(Command::AttachWsBridge {
-            call_id: "bridged".into(),
-            from_tag: "tag-a".into(),
-            ws_uri: format!("ws://{hung}/agent"),
-            profile: None,
-            metadata: None,
-        })
+        .send(Command::AttachWsBridge(
+            siphon_rtp_proto::WsBridgeAttach::new(
+                "bridged".into(),
+                "tag-a".into(),
+                format!("ws://{hung}/agent"),
+            ),
+        ))
         .await;
     let ping = control.send(Command::Ping).await;
     assert_eq!(control.response_to(ping, PROMPT).await, CmdResult::Pong);
