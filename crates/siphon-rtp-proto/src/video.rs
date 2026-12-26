@@ -92,6 +92,16 @@ impl VideoProfile {
     }
 }
 
+/// The packets and bytes one call's anchored video stream carried: the engine's datapath counters
+/// on the video endpoints, in from the parties and out toward them ([`crate::VideoRelay`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoStats {
+    pub packets_in: u64,
+    pub packets_out: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {
@@ -203,14 +213,4 @@ mod tests {
             crate::CmdResult::Ok { streams, video_declined: None, .. } if streams.is_empty()
         ));
     }
-}
-
-/// The packets and bytes one call's anchored video stream carried: the engine's datapath counters
-/// on the video endpoints, in from the parties and out toward them ([`crate::VideoRelay`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VideoStats {
-    pub packets_in: u64,
-    pub packets_out: u64,
-    pub bytes_in: u64,
-    pub bytes_out: u64,
 }

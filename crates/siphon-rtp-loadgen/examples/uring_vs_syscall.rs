@@ -165,7 +165,7 @@ struct Measurement {
 impl Measurement {
     /// Relay-thread CPU microseconds per packet relayed — the figure being compared.
     fn microseconds_per_packet(&self) -> Option<f64> {
-        (self.relayed > 0).then(|| self.relay_cpu_microseconds as f64 / self.relayed as f64)
+        (self.relayed > 0).then_some(self.relay_cpu_microseconds as f64 / self.relayed as f64)
     }
 
     fn packets_per_second(&self) -> f64 {
@@ -178,7 +178,7 @@ impl Measurement {
 
     /// Kernel-boundary crossings per packet: two syscalls, or one amortised `io_uring_enter`.
     fn crossings_per_packet(&self) -> Option<f64> {
-        (self.relayed > 0).then(|| self.submits as f64 / self.relayed as f64)
+        (self.relayed > 0).then_some(self.submits as f64 / self.relayed as f64)
     }
 }
 

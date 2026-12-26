@@ -407,7 +407,7 @@ impl EventRouter {
         if let Some(mut previous) = state.attached.take() {
             carried.extend(previous.take_unread());
         }
-        carried.extend(state.buffer.drain(..));
+        carried.append(&mut state.buffer);
         while carried.len() > EVENT_QUEUE_CAPACITY {
             if let Some(oldest) = carried.pop_front() {
                 shed(&mut dropped, oldest);

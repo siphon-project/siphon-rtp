@@ -103,7 +103,7 @@ impl Summary {
             engine_user_microseconds: engine.user_microseconds,
             engine_system_microseconds: engine.system_microseconds,
             engine_system_percent: (engine_total > 0)
-                .then(|| (engine.system_microseconds as f64 / engine_total as f64) * 100.0),
+                .then_some((engine.system_microseconds as f64 / engine_total as f64) * 100.0),
             latency_p50_microseconds: outcome.latency.percentile(50.0),
             latency_p99_microseconds: outcome.latency.percentile(99.0),
             latency_max_microseconds: outcome.latency.maximum_microseconds(),
