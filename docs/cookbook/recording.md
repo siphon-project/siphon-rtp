@@ -406,6 +406,11 @@ A bot that displaced one party of a **relayed** two-party call refuses it
 (`recording-needs-an-anchored-takeover`): handing that leg back restores an
 in-kernel relay, which has no decoded audio to carry the recording on.
 
+A recording on a call a bot takes over (`attach_ws_bridge`) runs on: one file, one
+`recording_finished`. While the bot has the caller, the "what the caller hears" channel
+records the bot (the caller's own channel stays the caller's voice, and the other party
+its own); after the detach it is the other party again.
+
 ### Adding a call to a running recording (warm transfer)
 
 A bot that puts the caller on hold and dials a consult wants the consult in the

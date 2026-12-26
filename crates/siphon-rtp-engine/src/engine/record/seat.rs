@@ -140,6 +140,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     mixer,
                     rate,
                     layout,
+                    heard_on_bridge: false,
                 }),
                 seat: Some((conference_id, tag)),
                 parked: std::sync::Mutex::new(Vec::new()),

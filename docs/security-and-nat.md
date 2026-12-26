@@ -1900,9 +1900,9 @@ rules are the split's (5d-iii) with one party and one bot:
   (`ws-takeover-already-bridged`); to move the call to another bot, detach and attach again, and the
   parties are reconnected between the two.
 - **Refused, with nothing changed:** seated, already bridged or split, unanswered, bundled or
-  separate video, and any call something else holds (`ws-takeover-call-is-held`) until the taps and
-  recordings follow it. A call a takeover holds is not checkpointed: a standby would reconnect the
-  parties.
+  separate video, and a call in echo-test mode (`ws-takeover-echo`: echo reflects each party to
+  itself, a view the taken party cannot be given). A call a takeover holds is not checkpointed: a
+  standby would reconnect the parties.
 - **A plain-RTP ICE relay an interception holds stays in the actor.** Such a relay is promoted for
   the takeover and, after the detach, stays on the processing actor, on the engine's own stream toward
   each party (a new SSRC), exactly as after a split: the interception still needs the decode. The
@@ -1912,6 +1912,78 @@ rules are the split's (5d-iii) with one party and one bot:
 - **Teardown.** `detach_ws_bridge` confirms the isolation is gone on the actor (epoch-checked) before it
   unmarks the call and releases the hold, and `delete` drops the takeover with the call. An attach that a
   delete overtakes drops the bot's side and leaves no entry, shell or mark behind.
+- **A held call is taken over, and its taps keep running.** A call a WebSocket tee, a decoded
+  recording, a SIPREC fork, a pcap capture, a DTMF block or an interception holds goes the actor path
+  (a plain relay among them: its relay-only actor is replaced by a decoding one, carrying every fork,
+  tap and capture across). No tap is torn down or rebuilt, so there is no gap beyond a ptime, no second
+  start or stop, one recording file, one SIPREC session and one capture file. What each carries while
+  the party is taken is decided, not incidental:
+  - **The "what the taken party hears" channel of a recording and of every tee** (a recording's
+    `direction: both` second channel, a tee's callee channel, and the mono mix of either) carries the
+    **bot**, what is played, instead of the parked party; the taken party's own channel stays its
+    ingress. The parked party's voice is on no tee or recording channel while the party is taken.
+    On a plain relay or an actor a recording's egress tap is fed from the playout tick under the
+    takeover's view, and a tee's callee fork is muted for the takeover and replaced by a sink on the
+    same tick; on a crypto bridge the channel is a decoder fed from the bridge's plaintext copy,
+    and the takeover swaps the parked party's copy for the same sink (`SplitAttach::with_heard`,
+    labelled with the tap, the label also muting that tap's fork or plaintext copy). The swap
+    happens in the actor, on the tick boundary, under the same epoch as the isolation, so a frame
+    never reaches a channel from both views, and a detach swaps it back. Every tee of the call is
+    swapped, however many (#667). A tee or recording started during the takeover gets the takeover
+    view from its first frame. A tee writes a pending record (its label, mixer and rate) before it
+    looks at the call's mark, and the takeover marks the call before it reads the pending records
+    and the registered tees: each side writes before it reads, so at least one sees the other, and
+    a sink given by both replaces by label instead of doubling. A tee only the takeover saw is
+    muted by label from the moment its fork is added, in every isolation mode, so it never carries
+    the parked party's voice even before the takeover's own attach lands; a sink adopted before
+    that attach is not fed the parked party's voice either. Neither side holds the call's tee gate
+    across the other, so a takeover or a re-offer answer never waits behind a tee dial. **Fails
+    closed:** a tee whose view cannot be built or confirmed is refused. A recording started
+    mid-takeover takes neither the gate nor the mark: it taps the actor's egress, which already
+    carries the takeover's view. One running at the detach keeps running with the normal view. A
+    recording of `direction: ingress` records the other party's own voice throughout.
+  - **Refused by name:** the first source of a multi-source tee carries what each source call
+    received, one channel per call, with no "what the party hears" channel to give the bot to:
+    `ws-takeover-multi-source-tee` (a later source is `ws-takeover-secondary-source`); a source of
+    a multi-source recording is `ws-takeover-multi-source-recording`. The refusal is symmetric:
+    a call a bot has taken over is refused as a source of either. A prompt, overlay or fetch in
+    flight at the attach is `ws-takeover-prompt-playing` (a playing prompt is ticked before the
+    split, so it would override the bot toward the taken party; a prompt started after the attach
+    check is not defined). A call whose parties number a format differently is
+    `ws-takeover-payload-type-map`. A prompt that finished earlier (the media hold) does not
+    refuse.
+  - **SIPREC** keeps each party's ingress on its own stream, and the recording session stays up
+    (RFC 7866: the session carries one stream per participant, and neither is renegotiated). **pcap** records the wire as it is: the
+    bot toward the taken party, the parked party's silence on its own stream toward the other.
+    **X3** follows the wires. On a crypto bridge the capture and the plaintext copies are fed by the
+    actor (ingress after authentication, egress before the receiver's encryption), so a capture
+    does not notice a hold, **except** the RTCP of a bridge with a separate RTCP port (no
+    rtcp-mux): the capture's feed of that flow is not carried onto the actor and is not re-armed
+    when the bridge has the call back, so reports sent from the first hold on are not in the file
+    (the pre-hold ones are, both hops; RTP and muxed RTCP are unaffected).
+  - **DTMF:** the taken party's RFC 4733 events go to the bot (`MediaSink::on_dtmf`); the parked
+    party's DTMF-hold or forwarding policy is unchanged, and a block is carried as it was.
+  - **A re-offer** during the takeover keeps the taps and the takeover (the DTLS, rate and isolation
+    rules above). The takeover's view is on the call's mark with the labels that stand for the
+    parked party's voice, so the replacement actor registers isolated **with the takeover's
+    view** (egress taps fed what is played, those labels muted) and the parked party's voice
+    never reaches a tee or recording channel between the registration and the re-sent attach,
+    nor after a re-offer that changes the taken party's rate, which ends the stream and leaves
+    both parties isolated, the channel silent, until the detach.
+  - **The attach is epoch-checked** like the detach: an attach the engine gave up on (it started a
+    new generation) and the actor applies late is ignored, so it cannot isolate a call whose
+    controller was told it is not.
+  - **After the detach**, a call a tap still holds stays on the decoding actor, on the engine's own
+    stream toward each party (the new SSRC the takeover started), until the last tap goes; it is
+    then given back to the kernel relay. It stays on the decoding actor meanwhile because the
+    tap needs decoded audio and the call is already on the engine's stream: tandem coding on a
+    transcoded pair, regenerated DTMF, and RTCP no longer end to end until the last tap goes (the
+    SSRC changes again at that point). A tee on a call nobody took over still relays verbatim.
+  - **The last tap going** during a takeover leaves the call on the actor until the detach, which
+    releases the holds once. A `delete` drains the tees, closes and finalises the recorder and
+    drops the actor.
+  - **SRTP:** a secure call keeps its SSRC, sequence numbers, rollover counter and SRTCP index
+    through the attach and the detach (RFC 3711 §3.3.1, §3.3.2), and a tee's `start` frame opens the same stream throughout.
 
 ### Layer 5c — The conference (MCU) Redirect path
 The N-party conference mixer (`engine/src/conference.rs`) is another `FlowAction::Redirect` consumer,

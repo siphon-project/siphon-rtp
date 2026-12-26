@@ -608,6 +608,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         Ok(())
     }
 
+    /// A running capture follows the call onto a media actor that replaced the one it tapped.
+    pub(super) async fn carry_capture_onto_replaced_actor(&self, call_id: &str) {
+        if !self.captures.sessions.contains_key(call_id) {
+            return;
+        }
+        let _changing = self.captures.change.lock().await;
+        self.reinstall_capture(call_id).await;
+    }
+
     /// Put a running capture's taps on the call's current media path, replacing what it put on the
     /// one before (a re-offer's answer rebuilds the pipeline and the bridge, and their taps with them).
     async fn reinstall_capture(&self, call_id: &str) {

@@ -362,6 +362,18 @@ impl MediaSink for SharedUplink {
     }
 }
 
+/// What a tee or a recording is to the tick: a fork that takes a frame and keeps nothing.
+struct CountingTap(usize, &'static str);
+
+impl MediaSink for CountingTap {
+    fn write_pcm(&mut self, pcm: &[i16]) {
+        self.0 = self.0.wrapping_add(pcm.len());
+    }
+    fn tag(&self) -> Option<&str> {
+        Some(self.1)
+    }
+}
+
 fn ulaw_call() -> MediaCall {
     let make =
         |ingress: u64, source: &str, egress: u64, destination: &str, ssrc: u32| DirectionConfig {
@@ -428,20 +440,32 @@ fn ws_takeover_actor_tick(criterion: &mut Criterion) {
             )
         })
         .collect();
-    for takeover in [false, true] {
+    // `held` is a takeover of a call a tee and a recording hold: both parties' ingress forked to the
+    // tee, and what the taken party hears recorded (the bot) through the heard sink.
+    for (name, takeover, held) in [
+        ("transcode", false, false),
+        ("takeover", true, false),
+        ("takeover_held", true, true),
+    ] {
         let mut call = ulaw_call();
         let mut writer = None;
+        if held {
+            call.add_fork(true, Box::new(CountingTap(0, "tee")));
+            call.add_fork(false, Box::new(CountingTap(0, "tee")));
+        }
         if takeover {
             let (sink, _uplink, _reader) =
                 hosted_uplink(8_000, 16_000, 20, "takeover").expect("uplink");
             call.add_fork(true, Box::new(SharedUplink(Arc::new(Mutex::new(sink)))));
             let (queue_writer, reader) = playout_mono(8_000, 12);
-            call.attach_split(SplitAttach::takeover(
-                true,
-                reader,
-                8_000,
-                Default::default(),
-            ));
+            let mut attach = SplitAttach::takeover(true, reader, 8_000, Default::default());
+            if held {
+                attach = attach.with_heard(vec![(
+                    "tee".to_string(),
+                    Box::new(CountingTap(0, "tee")) as Box<dyn MediaSink>,
+                )]);
+            }
+            call.attach_split(attach);
             writer = Some(queue_writer);
         }
         let frame: Vec<i16> = (0..160)
@@ -449,7 +473,7 @@ fn ws_takeover_actor_tick(criterion: &mut Criterion) {
             .collect();
         let (mut out, mut events) = (Vec::new(), Vec::new());
         let mut index = 0usize;
-        group.bench_function(if takeover { "takeover" } else { "transcode" }, |bencher| {
+        group.bench_function(name, |bencher| {
             bencher.iter(|| {
                 let (a, b) = &packets[index % packets.len()];
                 index += 1;

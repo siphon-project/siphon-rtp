@@ -76,7 +76,8 @@ pub use relay_tap::CarriedAttachments;
 use relay_tap::TapDecode;
 pub use secure_hold::{HeldBack, HeldEgress, HeldResume, HeldTaps};
 pub use split::{
-    ConfirmError, DetachOutcome, IsolationTaps, PlayoutSource, SplitAttach, CONTROL_CONFIRM_TIMEOUT,
+    ConfirmError, DetachOutcome, HeardSinks, IsolationTaps, PlayoutSource, SplitAttach,
+    CONTROL_CONFIRM_TIMEOUT,
 };
 pub use surrender::{SecureLegs, SurrenderedCall};
 
@@ -2381,7 +2382,19 @@ impl Direction {
         // A tee's or a recording's copy, taken off the bridge while this call is held (RTCP is not audio).
         if !self.plain_taps.is_empty()
             && !(64..=95).contains(&(data[1] & 0x7f))
-            && self.plain_taps.offer(data)
+            && self.plain_taps.offer_except(data, self.heard_taps())
+        {
+            self.plain_taps.prune_closed();
+        }
+        // The pcap capture a crypto bridge fed before this call was held: the same plaintext, RTCP
+        // included, with the facts the capture needs to write it truthfully.
+        if self.plain_taps.capturing()
+            && self.plain_taps.offer_capture(
+                crate::plain_tap::BridgeHop::Ingress,
+                self.ingress_endpoint,
+                source,
+                data,
+            )
         {
             self.plain_taps.prune_closed();
         }
@@ -4132,6 +4145,7 @@ impl MediaCall {
             }
         }
         direction.egress_taps.retain(|tap| tap.tag() != Some(tag));
+        direction.forget_heard(tag);
     }
 
     /// Detach every fork on a source leg's ingress ([`MediaControl::RemoveFork`]). Finalizes each sink
@@ -4482,8 +4496,24 @@ pub enum MediaControl {
     ResumeHeld(Box<HeldResume>),
     /// Remove the plaintext taps labelled `tag` a held call carries (media_pipeline/secure_hold.rs).
     RemovePlainTap { tag: String },
+    /// Ask whether a prompt or an overlay is playing on either direction (answered on `reply`).
+    PromptState {
+        reply: tokio::sync::oneshot::Sender<bool>,
+    },
     /// Isolate the two parties and play each its playout queue (media_pipeline/split.rs).
     SplitAttach(Box<split::SplitAttach>),
+    /// Give channels that carry the other party a sink that carries the bot, on a takeover that is
+    /// on already and still at generation `issued` (media_pipeline/split.rs).
+    AddHeard {
+        issued: u64,
+        heard: split::HeardSinks,
+        /// Set by the actor when the sinks were adopted (the takeover is current), so the sender can
+        /// refuse a tap that would stay on the other party's voice.
+        adopted: Arc<std::sync::atomic::AtomicBool>,
+    },
+    /// Mute these labels on the takeover's heard direction, without sinks: what a registry that
+    /// started an actor with an older view sends once the view has grown.
+    HeardLabels(Vec<String>),
     /// Take a split's forks (labelled `tag`) off and end the isolation, **if** the split is still the
     /// one `epoch` was issued under; a stale one, applied late after its sender gave up, is ignored
     /// (media_pipeline/split.rs).
@@ -4533,6 +4563,9 @@ pub struct MediaRegistry {
     rtcp_relays: crate::rtcp_relay::RtcpRelayRegistry,
     /// Calls with a split bridge on them: an actor registered for one starts isolated.
     split_calls: DashMap<String, Arc<std::sync::atomic::AtomicU64>>,
+    /// The calls whose split is a takeover, with the labels of the taps that stand for the other
+    /// party's voice in it (see [`MediaRegistry::set_takeover_view`]).
+    takeover_views: DashMap<String, Vec<String>>,
     /// Test probe: whether each call's actor was registered with its egress already withheld, which is
     /// the state it takes its first playout tick in.
     #[cfg(test)]
@@ -4637,8 +4670,15 @@ impl MediaRegistry {
         let mut call = call;
         call.set_rtcp_tap(datapath.rtcp_tap());
         let call_id = call.call_id.clone();
+        let mut seen_view: Option<Vec<String>> = None;
         if let Some(epoch) = self.split_calls.get(&call_id) {
-            call.begin_split(epoch.clone());
+            match self.takeover_views.get(&call_id) {
+                Some(heard) => {
+                    seen_view = Some(heard.clone());
+                    call.begin_takeover(epoch.clone(), heard.clone());
+                }
+                None => call.begin_split(epoch.clone()),
+            }
         }
         #[cfg(test)]
         self.started_withholding.insert(
@@ -4669,8 +4709,9 @@ impl MediaRegistry {
         }
         let call = call.observing(self.observed.clone());
         let task = tokio::spawn(run_media_call(call, inbox, datapath, events));
+        let announced = mailbox.clone();
         self.calls.insert(
-            call_id,
+            call_id.clone(),
             CallHandle {
                 mailbox,
                 endpoints,
@@ -4681,6 +4722,23 @@ impl MediaRegistry {
                 near_secure_leg,
             },
         );
+        // A label added to the takeover's view while this actor was being built missed its start: the
+        // view is read again under the new handle, and what grew is muted on it.
+        if let Some(seen) = seen_view {
+            let grown: Vec<String> = self
+                .takeover_views
+                .get(&call_id)
+                .map(|now| {
+                    now.iter()
+                        .filter(|label| !seen.contains(label))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !grown.is_empty() {
+                let _ = announced.try_send(MediaInput::Control(MediaControl::HeardLabels(grown)));
+            }
+        }
     }
 
     /// Send a control op to a call's actor, returning `false` if there is no such media call.
@@ -4785,6 +4843,25 @@ impl MediaRegistry {
             return None;
         }
         tokio::time::timeout(timeout, reply_rx).await.ok()?.ok()
+    }
+
+    /// Whether a prompt or an overlay is playing on `call_id`, by asking its actor; `None` when the
+    /// call has no actor or it does not answer within [`split::CONTROL_CONFIRM_TIMEOUT`].
+    pub async fn prompt_playing(&self, call_id: &str) -> Option<bool> {
+        let mailbox = self.calls.get(call_id)?.mailbox.clone();
+        let (reply, answered) = tokio::sync::oneshot::channel();
+        // The send waits for room in a full mailbox, so it is inside the bound with the reply: a
+        // stalled actor must not hold the caller (and the call's lane) forever.
+        let asked = async {
+            mailbox
+                .send_async(MediaInput::Control(MediaControl::PromptState { reply }))
+                .await
+                .ok()?;
+            answered.await.ok()
+        };
+        tokio::time::timeout(split::CONTROL_CONFIRM_TIMEOUT, asked)
+            .await
+            .ok()?
     }
 
     /// Tear a call's actor down: stop it, drop its routes, and let it run its teardown before the

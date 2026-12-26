@@ -19,6 +19,10 @@ use siphon_rtp_dsp::resample::Resampler;
 use siphon_rtp_dsp::NoiseSuppressor;
 use siphon_rtp_media::bridge::split::{MonoPlayoutReader, PlayoutReader};
 use siphon_rtp_media::bridge::wire_resampler;
+use siphon_rtp_media::fanout::MediaSink;
+
+/// The sinks that take what the taken party is played (a bridged recording's "heard" channel), by tag.
+pub type HeardSinks = Vec<(String, Box<dyn MediaSink>)>;
 
 use super::{
     Direction, MediaCall, MediaControl, MediaInput, MediaRegistry, Outbound, MAX_FRAME_SAMPLES,
@@ -65,6 +69,9 @@ pub struct SplitAttach {
     pub noise_suppression: [bool; 2],
     /// The split's generation: shared with the engine, read before any control lifts the isolation.
     pub epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The generation `epoch` was at when this attach was built. An attach the engine gave up on
+    /// (it bumped the generation) and the actor applies late is ignored, like a late detach.
+    pub issued: u64,
     /// What the egress taps of both directions are fed.
     pub taps: IsolationTaps,
     /// Set by the actor when it could not play a source (the queue's rate is not the rate the leg
@@ -72,6 +79,12 @@ pub struct SplitAttach {
     /// reads this once the attach is confirmed, to refuse instead of reporting a bridge that plays
     /// nothing.
     pub rejected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// A takeover's recordings and WebSocket tees whose "what the taken party hears" channel was
+    /// riding the other party's voice (a recording started on a crypto bridge, a tee's callee
+    /// channel): each is a label and a sink for that channel, fed what is played to the taken party from here on, while the plaintext
+    /// tap or fork of that label stops offering the other party's voice to it. Both go back when the
+    /// takeover ends ([`MediaCall::end_split`]).
+    pub heard: HeardSinks,
 }
 
 impl SplitAttach {
@@ -88,9 +101,11 @@ impl SplitAttach {
             toward_b: Some(PlayoutSource::Wire(toward_b)),
             wire_rate_hz,
             noise_suppression,
+            issued: epoch.load(std::sync::atomic::Ordering::Acquire),
             epoch,
             taps: IsolationTaps::OtherPartyVoice,
             rejected: Default::default(),
+            heard: Vec::new(),
         }
     }
 
@@ -117,10 +132,20 @@ impl SplitAttach {
             toward_b,
             wire_rate_hz: party_rate_hz,
             noise_suppression: [false, false],
+            issued: epoch.load(std::sync::atomic::Ordering::Acquire),
             epoch,
             taps: IsolationTaps::WhatIsPlayed,
             rejected: Default::default(),
+            heard: Vec::new(),
         }
+    }
+
+    /// The takeover's recordings that tap the other party's plaintext for their "what the taken
+    /// party hears" channel, which the bot replaces for as long as the takeover lasts.
+    #[must_use]
+    pub fn with_heard(mut self, heard: HeardSinks) -> Self {
+        self.heard = heard;
+        self
     }
 }
 
@@ -141,9 +166,18 @@ pub(super) struct SplitEgress {
     tap_pcm: Vec<i16>,
     /// What the direction's egress taps are fed.
     taps: IsolationTaps,
+    /// The labels of the plaintext taps this direction does not offer its ingress to while the party
+    /// it faces hears the bot: a takeover's recordings carry the bot on those channels instead, in
+    /// sinks that are egress taps of this direction (see [`SplitAttach::heard`]).
+    heard_tags: Vec<String>,
 }
 
 impl SplitEgress {
+    /// The labels this isolation mutes (see [`SplitAttach::heard`]).
+    pub(super) fn heard_tags(&self) -> &[String] {
+        &self.heard_tags
+    }
+
     fn isolated(epoch: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Self {
         Self {
             epoch,
@@ -153,6 +187,7 @@ impl SplitEgress {
             added_noise_suppressor: false,
             tap_pcm: Vec::with_capacity(MAX_FRAME_SAMPLES),
             taps: IsolationTaps::OtherPartyVoice,
+            heard_tags: Vec::new(),
         }
     }
 }
@@ -218,6 +253,45 @@ impl MediaRegistry {
     /// Clear [`Self::mark_split`].
     pub fn unmark_split(&self, call_id: &str) {
         self.split_calls.remove(call_id);
+        self.takeover_views.remove(call_id);
+    }
+
+    /// Record that `call_id`'s split is a takeover, so an actor registered for the call (a
+    /// re-offer's answer) starts with the takeover's view, and the labels added to it
+    /// ([`Self::add_takeover_view_tag`]) never carry the other party's voice to a channel that is the
+    /// bot. Keeps the labels it already has.
+    pub fn ensure_takeover_view(&self, call_id: &str) {
+        // Only for a call still marked: a deleted call id never gets a view that nothing would clear.
+        if self.split_calls.contains_key(call_id) {
+            self.takeover_views.entry(call_id.to_string()).or_default();
+        }
+    }
+
+    /// Add a label to the takeover's view ([`Self::ensure_takeover_view`]); `false` when the call has no
+    /// takeover view.
+    pub fn add_takeover_view_tag(&self, call_id: &str, tag: &str) -> bool {
+        match self.takeover_views.get_mut(call_id) {
+            Some(mut heard) => {
+                if !heard.iter().any(|known| known == tag) {
+                    heard.push(tag.to_string());
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Take a label off the takeover's view (the tap it named ended).
+    pub fn drop_takeover_view_tag(&self, call_id: &str, tag: &str) {
+        if let Some(mut heard) = self.takeover_views.get_mut(call_id) {
+            heard.retain(|known| known != tag);
+        }
+    }
+
+    /// Whether `call_id`'s split is a takeover.
+    #[must_use]
+    pub fn has_takeover_view(&self, call_id: &str) -> bool {
+        self.takeover_views.contains_key(call_id)
     }
 
     /// How many calls are marked as carrying a split bridge (zero once every split is gone).
@@ -434,13 +508,80 @@ impl Direction {
             .is_some_and(|split| split.epoch.load(std::sync::atomic::Ordering::Acquire) == issued)
     }
 
-    /// End the isolation: this direction carries its party's audio to the other again.
+    /// End the isolation: this direction carries its party's audio to the other again, and the
+    /// recording channels a takeover moved onto what is played go back to the other party's voice.
     fn end_split(&mut self) {
         if let Some(split) = self.split.take() {
             if split.added_noise_suppressor {
                 self.noise_suppressor = None;
             }
+            self.egress_taps.retain(|tap| {
+                tap.tag()
+                    .is_none_or(|tag| !split.heard_tags.iter().any(|heard| heard == tag))
+            });
             self.repacketizer.clear();
+        }
+    }
+
+    /// The labels of the plaintext taps this direction does not offer its ingress to now: while the
+    /// party this direction faces hears the bot, a bridged recording's "what that party hears" channel
+    /// is the bot (an egress tap of this direction) and not the voice of the party it decodes.
+    pub(super) fn heard_taps(&self) -> &[String] {
+        match &self.split {
+            Some(split) => &split.heard_tags,
+            None => &[],
+        }
+    }
+
+    /// Feed the ingress forks the decoded audio, except those labelled as standing in for the
+    /// party this direction faces being played the bot: a tee's callee channel is the bot while
+    /// the taken party hears it, not the voice this direction decodes.
+    pub(super) fn write_forks(&mut self, decoded: &[i16]) {
+        let muted: &[String] = match &self.split {
+            Some(split) => &split.heard_tags,
+            None => &[],
+        };
+        for fork in &mut self.forks {
+            if muted.is_empty()
+                || fork
+                    .tag()
+                    .is_none_or(|tag| !muted.iter().any(|heard| heard == tag))
+            {
+                fork.write_pcm(decoded);
+            }
+        }
+    }
+
+    /// A sink that stood for `tag` is gone: its plaintext tap or fork is offered the audio again.
+    pub(super) fn forget_heard(&mut self, tag: &str) {
+        if let Some(split) = self.split.as_mut() {
+            split.heard_tags.retain(|heard| heard != tag);
+        }
+    }
+
+    /// Whether this direction is isolated under generation `issued`, which is when a sink may stand
+    /// in for a channel that carried the other party.
+    fn takes_heard(&self, issued: u64) -> bool {
+        // Isolated is enough: a sink that arrives before the takeover's own attach (a tee that
+        // registered meanwhile) is muted by label and unfed until the bot is played, so it never
+        // carries the parked party's voice meanwhile.
+        self.split_is_current(issued)
+    }
+
+    /// Hand `heard` to this direction as egress taps standing in for plaintext taps of the same label
+    /// ([`SplitAttach::heard`]). Whatever a label already stood for is replaced, so attaching twice
+    /// never doubles a sink.
+    fn adopt_heard(&mut self, heard: HeardSinks) {
+        for (tag, sink) in heard {
+            self.egress_taps
+                .retain(|tap| tap.tag() != Some(tag.as_str()));
+            self.prepare_relay_tap();
+            self.egress_taps.push(sink);
+            if let Some(split) = self.split.as_mut() {
+                if !split.heard_tags.contains(&tag) {
+                    split.heard_tags.push(tag);
+                }
+            }
         }
     }
 
@@ -471,6 +612,14 @@ impl Direction {
             None => decoded,
         };
         for tap in &mut self.egress_taps {
+            // A tap standing in for the bot is fed what is played, never the voice of the party it
+            // faces: a sink adopted before the takeover's own attach plays nothing until then.
+            if tap
+                .tag()
+                .is_some_and(|tag| split.heard_tags.iter().any(|heard| heard == tag))
+            {
+                continue;
+            }
             tap.write_pcm(frame);
         }
         split.tap_pcm = converted;
@@ -556,7 +705,17 @@ impl MediaCall {
             epoch,
             taps,
             rejected,
+            heard,
+            issued,
         } = attach;
+        // An attach the engine gave up on (it started a new generation) must not isolate a call its
+        // controller was told is not.
+        if epoch.load(std::sync::atomic::Ordering::Acquire) != issued {
+            return;
+        }
+        // The party the bot took is the one whose queue is the bot's: it is the one that hears it.
+        let bot_toward_a = matches!(toward_a, Some(PlayoutSource::Party { .. }));
+        let bot_toward_b = matches!(toward_b, Some(PlayoutSource::Party { .. }));
         let toward_a_played =
             self.b_to_a
                 .attach_playout(toward_a, wire_rate_hz, epoch.clone(), taps);
@@ -566,11 +725,58 @@ impl MediaCall {
         if !(toward_a_played && toward_b_played) {
             rejected.store(true, std::sync::atomic::Ordering::Release);
         }
+        if bot_toward_a {
+            self.b_to_a.adopt_heard(heard);
+        } else if bot_toward_b {
+            self.a_to_b.adopt_heard(heard);
+        }
         if noise_suppression[0] {
             self.a_to_b.enable_uplink_noise_suppression();
         }
         if noise_suppression[1] {
             self.b_to_a.enable_uplink_noise_suppression();
+        }
+    }
+
+    /// Add sinks for channels that carry the other party to a takeover that is on already (a tee
+    /// attached while the party is taken), if it is still the generation `issued`; otherwise the
+    /// sinks are dropped and the channels keep what they carry.
+    pub fn add_heard(&mut self, issued: u64, heard: HeardSinks) -> bool {
+        if self.b_to_a.takes_heard(issued) {
+            self.b_to_a.adopt_heard(heard);
+            return true;
+        }
+        false
+    }
+
+    /// Mute `labels` on the heard direction (no sinks): see [`MediaControl::HeardLabels`].
+    pub fn add_heard_labels(&mut self, labels: Vec<String>) {
+        if let Some(split) = self.b_to_a.split.as_mut() {
+            for label in labels {
+                if !split.heard_tags.contains(&label) {
+                    split.heard_tags.push(label);
+                }
+            }
+        }
+    }
+
+    /// Start a call isolated and silent, with a takeover's view: the egress taps are fed what is
+    /// played (silence, until the takeover's playout is attached) and the plaintext taps and forks
+    /// labelled `heard` do not offer the other party's voice, so a replacement actor never carries
+    /// it to a channel that is the bot. A takeover is of the offerer, whose egress is `b_to_a`.
+    pub fn begin_takeover(
+        &mut self,
+        epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        heard: Vec<String>,
+    ) {
+        self.begin_split(epoch);
+        for direction in [&mut self.a_to_b, &mut self.b_to_a] {
+            if let Some(split) = direction.split.as_mut() {
+                split.taps = IsolationTaps::WhatIsPlayed;
+            }
+        }
+        if let Some(split) = self.b_to_a.split.as_mut() {
+            split.heard_tags = heard;
         }
     }
 

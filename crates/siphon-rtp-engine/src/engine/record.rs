@@ -95,6 +95,12 @@ pub(super) struct RecordingTaps {
     pub(super) rate: u32,
     /// Each sink: what it taps, and the file channel it writes.
     pub(super) layout: Vec<(TapSource, siphon_rtp_media::bridge::tee::TeeChannel)>,
+    /// On a crypto bridge: whether the `Callee` channel is *what the caller was sent* (a recording of
+    /// the egress, or of both directions), which a bridge can only tap as the other party's plaintext.
+    /// A takeover replaces that channel with what is played to the taken party, the bot
+    /// ([`Engine::takeover_heard_sinks`]). `false` for a recording of both parties' own voices, whose
+    /// second channel is the other party throughout, and for every recording that is not on a bridge.
+    pub(super) heard_on_bridge: bool,
 }
 
 /// What one recording sink taps, in the call's terms (`a` is the near party, the caller).
@@ -867,6 +873,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     mixer,
                     rate,
                     layout,
+                    heard_on_bridge: false,
                 }),
                 seat: None,
                 parked: std::sync::Mutex::new(Vec::new()),
@@ -1085,6 +1092,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     mixer,
                     rate,
                     layout,
+                    // The bridge has one tap per party and cannot tell the second channel's
+                    // meaning: it is the other party's voice, which is what the caller hears unless
+                    // only the parties' own voices were asked for.
+                    heard_on_bridge: !matches!(request.direction, RecordingDirection::Ingress),
                 }),
                 seat: None,
                 parked: std::sync::Mutex::new(Vec::new()),

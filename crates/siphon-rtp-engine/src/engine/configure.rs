@@ -108,6 +108,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             #[cfg(test)]
             dtls_actor_registered: std::sync::Mutex::new(None),
             #[cfg(test)]
+            takeover_marked_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
             reservation_gate: std::sync::Mutex::new(None),
             #[cfg(test)]
             ring_gates: std::sync::Mutex::default(),
@@ -160,6 +162,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             ),
             next_tee_attach: std::sync::atomic::AtomicU64::new(1),
             tee_attach_gates: Arc::new(DashMap::new()),
+            pending_tees: Arc::new(DashMap::new()),
             ws_bridges: DashMap::new(),
             // Lawful interception is unconfigured unless the daemon supplies `x3_*`, and `attach_x3`
             // refuses while it is — never accepted and left delivering nowhere.

@@ -87,7 +87,75 @@ impl Drop for TeeAttachGate {
     }
 }
 
+/// A tee that has dialled and is about to tap the callee channel of a call: enough for a takeover
+/// that marks the call meanwhile to put the bot on that channel from the tee's first frame.
+pub(super) struct PendingTee {
+    pub(super) tap_tag: String,
+    pub(super) mixer: TeeMixerHandle,
+    pub(super) wire_rate: u32,
+}
+
+/// Removes a [`PendingTee`] when the attach ends, however it ends.
+pub(super) struct PendingTeeGuard {
+    pending: Arc<dashmap::DashMap<String, Vec<PendingTee>>>,
+    call_id: String,
+    tap_tag: String,
+}
+
+impl Drop for PendingTeeGuard {
+    fn drop(&mut self) {
+        if let Some(mut tees) = self.pending.get_mut(&self.call_id) {
+            tees.retain(|tee| tee.tap_tag != self.tap_tag);
+        }
+        self.pending
+            .remove_if(&self.call_id, |_, tees| tees.is_empty());
+    }
+}
+
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Record a tee that is about to tap the callee channel, synchronously, so a takeover that reads
+    /// the pending tees after marking the call sees it. Removed when the guard drops.
+    fn register_pending_tee(
+        &self,
+        call_id: &str,
+        tap_tag: &str,
+        mixer: &TeeMixerHandle,
+        wire_rate: u32,
+    ) -> PendingTeeGuard {
+        self.pending_tees
+            .entry(call_id.to_string())
+            .or_default()
+            .push(PendingTee {
+                tap_tag: tap_tag.to_string(),
+                mixer: mixer.clone(),
+                wire_rate,
+            });
+        PendingTeeGuard {
+            pending: self.pending_tees.clone(),
+            call_id: call_id.to_string(),
+            tap_tag: tap_tag.to_string(),
+        }
+    }
+
+    /// The labels of the tees pending on `call_id` (dialled, not yet registered).
+    pub(super) fn pending_tee_tags(&self, call_id: &str) -> Vec<String> {
+        self.pending_tees
+            .get(call_id)
+            .map(|tees| tees.iter().map(|tee| tee.tap_tag.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether a tee labelled `tag` is still being attached or is registered on `call_id`.
+    pub(super) fn tee_is_pending_or_registered(&self, call_id: &str, tag: &str) -> bool {
+        self.pending_tees
+            .get(call_id)
+            .is_some_and(|tees| tees.iter().any(|tee| tee.tap_tag == tag))
+            || self
+                .ws_tees
+                .get(call_id)
+                .is_some_and(|tees| tees.iter().any(|tee| tee.tap_tag == tag))
+    }
+
     /// Take the call's tee-attach gate, reap the call's tees that ended on their own, and check the
     /// bound and the slot: what every tee attach does first, under one lock so the answer stays true
     /// until the new tee is registered.
@@ -130,6 +198,70 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     pub(super) async fn hold_tee_attach_for_test(&self, call_id: &str) -> TeeAttachGate {
         let guard = self.tee_gate(call_id).lock_owned().await;
         self.gate_held(call_id, guard)
+    }
+
+    /// The sinks that carry the bot into the callee channel of the call's tees while the taken party
+    /// hears it: one per tee that taps the callee leg (all of them, or only the one labelled `only`),
+    /// each feeding the tee's own frame assembler under the tee's own label. The tee's callee fork
+    /// (or, on a crypto bridge, its tap on the other party's plaintext) stops offering the other
+    /// party's voice while the sink is on the actor; the caller channel stays the taken party's own.
+    pub(super) fn tee_heard_sinks(
+        &self,
+        call_id: &str,
+        party_rate: u32,
+        only: Option<&str>,
+    ) -> Result<crate::media_pipeline::HeardSinks, String> {
+        use siphon_rtp_media::bridge::tee::{TeeChannel, WsTeeSink};
+        let mut heard: crate::media_pipeline::HeardSinks = Vec::new();
+        // Tees that dialled and are not registered yet count too: a takeover marks the call and then
+        // reads here, and a tee writes its record before it looks at the mark, so none is missed.
+        if let Some(pending) = self.pending_tees.get(call_id) {
+            for tee in pending
+                .iter()
+                .filter(|tee| only.is_none_or(|tag| tag == tee.tap_tag))
+            {
+                let resampler = siphon_rtp_media::bridge::wire_resampler(party_rate, tee.wire_rate)
+                    .map_err(|error| format!("a tee cannot take the bot's audio: {error}"))?;
+                heard.push((
+                    tee.tap_tag.clone(),
+                    Box::new(WsTeeSink::new(
+                        TeeChannel::Callee,
+                        tee.mixer.clone(),
+                        tee.tap_tag.clone(),
+                        resampler,
+                    )),
+                ));
+            }
+        }
+        let Some(tees) = self.ws_tees.get(call_id) else {
+            return Ok(heard);
+        };
+        for tee in tees.iter() {
+            if heard.iter().any(|(tag, _)| *tag == tee.tap_tag) {
+                continue;
+            }
+            let TeeCounters::Mixer(mixer) = &tee.counters else {
+                continue;
+            };
+            if tee.has_ended()
+                || !tee.tapped_legs.contains(&false)
+                || only.is_some_and(|tag| tag != tee.tap_tag)
+            {
+                continue;
+            }
+            let resampler = siphon_rtp_media::bridge::wire_resampler(party_rate, tee.wire_rate)
+                .map_err(|error| format!("a tee cannot take the bot's audio: {error}"))?;
+            heard.push((
+                tee.tap_tag.clone(),
+                Box::new(WsTeeSink::new(
+                    TeeChannel::Callee,
+                    mixer.clone(),
+                    tee.tap_tag.clone(),
+                    resampler,
+                )),
+            ));
+        }
+        Ok(heard)
     }
 
     /// Remove every tee whose transport ended on its own: take its taps off the call, wait for its
@@ -380,9 +512,34 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // cleanly with nothing to unwind. Bounded: see `ws_dial`.
         let socket = self.dial_ws(call_id, ws_uri).await?;
 
-        let (tapped_legs, bridge_taps) = self
+        // While the party is taken, the tee's callee channel is the bot from its first frame. The
+        // record goes first, then the look at the call's mark; a takeover marks first, then reads the
+        // records and the registered tees. Each side writes before it reads, so at least one sees the
+        // other, and a tee only the takeover saw is muted by label when its fork is added. If the
+        // view cannot be confirmed the tee is refused: it would carry the parked party's voice.
+        let _pending = tap_callee
+            .then(|| self.register_pending_tee(call_id, &tap_tag, &plan.mixer, wire_rate));
+        if tap_callee {
+            if let Err(reason) = self
+                .tee_joins_takeover_view(call_id, &tap_tag, &plan.mixer, wire_rate)
+                .await
+            {
+                self.tee_leaves_takeover_view_if_taken(call_id, &tap_tag)
+                    .await;
+                return Err(reason);
+            }
+        }
+        let (tapped_legs, bridge_taps) = match self
             .attach_tee_taps(call_id, &tap_tag, &plan.mixer, taps)
-            .await?;
+            .await
+        {
+            Ok(attached) => attached,
+            Err(reason) => {
+                self.tee_leaves_takeover_view_if_taken(call_id, &tap_tag)
+                    .await;
+                return Err(reason);
+            }
+        };
 
         // Replacing the tee in this slot (and only that one): the new one's taps are on, so the old
         // one's come off now, by their own label. A pipeline tee keeps the call's hold — the new tee
@@ -397,7 +554,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             )
             .await;
         }
-        self.announce_ws_tee(
+        let announced = self.announce_ws_tee(
             call_id,
             ws_uri,
             TeeShape {
@@ -409,10 +566,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 socket,
                 TeeOutput::single(plan),
                 (stream_id, slot.map(str::to_string)),
-                tap_tag,
+                tap_tag.clone(),
             ),
             (tapped_legs, bridge_taps),
-        )
+        );
+        if announced.is_err() {
+            self.tee_leaves_takeover_view_if_taken(call_id, &tap_tag)
+                .await;
+        }
+        announced
     }
 
     /// What a tee taps on the call as it stands now: one entry per tapped leg with the conversion
@@ -1046,6 +1208,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     tag: tee.tap_tag.clone(),
                 },
             );
+        }
+        // A tee that ends while the party is taken takes the bot's sink and its label off too.
+        if tee.tapped_legs.contains(&false) && self.media.has_takeover_view(call_id) {
+            self.tee_leaves_takeover_view(call_id, &tee.tap_tag).await;
         }
         // Abort **and wait**. `abort()` only schedules cancellation, so returning here would leave the
         // transport task alive for an unbounded moment still holding its WebSocket socket, the queued

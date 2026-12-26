@@ -319,6 +319,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         true
     }
 
+    /// Whether a URL fetch for a prompt on `call_id` is still running.
+    pub(super) fn has_pending_fetch(&self, call_id: &str) -> bool {
+        self.pending_fetches
+            .iter()
+            .any(|entry| entry.value().call_id == call_id)
+    }
+
     /// Cancel every still-running URL fetch on a call, reporting each as `reason`. Returns how many
     /// were cancelled. Called by a call-wide `stop_media` and by call teardown, so a fetch can never
     /// outlive the call it was started for and start playing into a torn-down actor.

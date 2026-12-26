@@ -7,6 +7,26 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Changed
+
+- **A held call can be taken over, and its taps follow.** `attach_ws_bridge` no longer refuses a call
+  a WS tee, a decoded recording, SIPREC, a pcap capture, a DTMF block or an interception holds
+  (`ws-takeover-call-is-held` is gone; echo-test mode is refused `ws-takeover-echo`). The taps keep
+  running through attach and detach: no restart, no second tee `start`, one recording file, one
+  capture. The "what the taken party hears" channel of a recording and of every tee (the callee
+  channel) carries the bot, the taken party's own voice stays its ingress, and the parked party is on
+  no tee or recording channel while the party is taken, across a re-offer too; pcap and X3 record the
+  wire, SIPREC keeps each party's ingress, and the taken party's DTMF goes to the bot. Taps started
+  during a takeover get the takeover view. A held plain relay takes the actor path and, after the
+  detach, stays on the decoding actor until its last tap goes (tandem coding, regenerated DTMF, RTCP
+  not end to end, and the SSRC changes again when the last tap goes). A pcap capture survives a
+  hold, except the RTCP of a bridge with a separate RTCP port (no rtcp-mux), which is not recorded
+  from the first hold on. The first source of a multi-source tee is refused `ws-takeover-multi-source-tee`, a source
+  of a multi-source recording `ws-takeover-multi-source-recording`, a call with a prompt in flight
+  `ws-takeover-prompt-playing`, and one whose parties number a format differently
+  `ws-takeover-payload-type-map`; a taken-over call is refused as a source in turn. An
+  attach the actor applies after the engine gave up on it is ignored.
+
 ## [1.10.1] — 2026-12-22
 
 ### Fixed

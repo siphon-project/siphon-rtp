@@ -1099,11 +1099,16 @@ pub struct Engine<D: Datapath> {
     /// and before it wires the associations, the window a retired handshake must not key in.
     #[cfg(test)]
     dtls_actor_registered: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Test hook: the next offer that reserves a session parks until released
-    /// (`reached`, `proceed`).
     /// Test hooks of a ring toward the app (`association_far`).
     #[cfg(test)]
     ring_gates: association_far::RingGates,
+    /// Test hook: the next takeover parks right after it marked the call, before it reads the tees
+    /// (`reached`, `proceed`).
+    #[cfg(test)]
+    takeover_marked_gate:
+        std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    /// Test hook: the next offer that reserves a session parks until released
+    /// (`reached`, `proceed`).
     #[cfg(test)]
     reservation_gate:
         std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
@@ -1253,6 +1258,8 @@ pub struct Engine<D: Datapath> {
     /// and only then registers, so two attaches on one call must not interleave (see
     /// `tee::TeeAttachGate`). An entry lives only while an attach holds or awaits it.
     tee_attach_gates: Arc<DashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Tees about to tap a call's callee channel, by call-id, for a takeover to read (`tee::PendingTeeGuard`).
+    pending_tees: Arc<DashMap<String, Vec<tee::PendingTee>>>,
     /// Live WebSocket **takeover** bridges, keyed by call-id — the control-plane half of what the
     /// [`crate::ws_bridge::WsRegistry`] routes. One per call; attaching again re-points it. Held
     /// here for the same reason `ws_tees` is: the `ws_bridge_ended` event is emitted during teardown,

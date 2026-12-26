@@ -366,3 +366,108 @@ async fn an_sdes_bridged_call_with_separate_rtcp_ports_captures_the_reports_of_b
         &at_b[..]
     );
 }
+
+/// What a hold costs a bridge capture whose RTCP rides ports of its own (no rtcp-mux): the capture
+/// keeps the report sent before the hold, on both hops, and loses the ones sent while the call is in
+/// the actor and after the bridge has it back. Pinned so the gap is stated, not assumed away.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridge_capture_with_separate_rtcp_ports_loses_its_reports_from_the_first_hold_on() {
+    let spool = tempfile::tempdir().expect("spool");
+    let engine = spool_engine(spool.path());
+    let mut events = engine.register_client(CLIENT);
+    let (a_rtp, a_addr, a_rtcp) = super::call_video::phone_with_rtcp().await;
+    let (b_rtp, b_addr, b_rtcp) = super::call_video::phone_with_rtcp().await;
+    let offered = engine
+        .handle(
+            CLIENT,
+            Command::Offer {
+                call_id: "split-rtcp-hold".into(),
+                from_tag: "a".into(),
+                sdp: sdp_for(a_addr, false),
+                profile: ProfileFlags {
+                    transport_protocol: Some("RTP/SAVP".into()),
+                    ..Default::default()
+                },
+                association: None,
+            },
+        )
+        .await;
+    let offered = sdp::parse(&ok_sdp_text(&offered)).expect("offer");
+    let engine_key = *offered.crypto.first().expect("engine key toward B");
+    let key_b = CryptoAttribute::generate(1, CryptoSuite::AesCm128HmacSha1_80).expect("key");
+    let answered = engine
+        .handle(
+            CLIENT,
+            Command::Answer {
+                call_id: "split-rtcp-hold".into(),
+                from_tag: "a".into(),
+                to_tag: "b".into(),
+                sdp: savp_split_answer(b_addr, &key_b),
+                profile: ProfileFlags::default(),
+                association: None,
+            },
+        )
+        .await;
+    let answered = sdp::parse(&ok_sdp_text(&answered)).expect("answer");
+    let _ = engine_key;
+    let started =
+        super::pcap_capture::start_leg(&engine, "split-rtcp-hold", "a", full_request("split"))
+            .await;
+    assert!(matches!(started, CmdResult::Ok { .. }), "{started:?}");
+    let report_a = {
+        let mut report = vec![0x80, 200, 0x00, 0x06];
+        report.extend_from_slice(&0x0A0A_0A0Au32.to_be_bytes());
+        report.extend_from_slice(&sender_info());
+        report
+    };
+    // A's report to the engine, per round.
+    let send_round = |label: &'static str| {
+        let report_a = report_a.clone();
+        let a_rtcp = &a_rtcp;
+        let to = answered.remote_rtcp;
+        async move {
+            a_rtcp.send_to(&report_a, to).await.expect(label);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let in_actor = || engine.media.is_media_call("split-rtcp-hold");
+    assert!(!in_actor(), "before the hold the bridge relays the call");
+    send_round("before").await;
+    let held = engine
+        .hold_in_userspace(
+            "split-rtcp-hold",
+            super::PromotionReason::WsTakeover,
+            super::PromoteMode::Processing,
+        )
+        .await;
+    assert!(held.is_ok(), "{held:?}");
+    assert!(
+        in_actor(),
+        "during the hold the call is in the actor, which is what this test is about"
+    );
+    send_round("during").await;
+    engine
+        .release_userspace_hold("split-rtcp-hold", super::PromotionReason::WsTakeover)
+        .await;
+    assert!(!in_actor(), "the bridge has the call back");
+    send_round("after").await;
+    let _ = (&a_rtp, &b_rtp);
+    let stopped = stop_party(&engine, "split-rtcp-hold", "a", CaptureCoverage::Call).await;
+    assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
+    let finished = next_finalized(&mut events).await;
+    let records = read_pcap(Path::new(&finished.path));
+    // What the capture keeps: the report sent before the hold, on both hops. The one sent while the
+    // call is in the actor is lost, and so is the one after the bridge has the call back: the
+    // bridge's capture feed of its separate RTCP flow is not carried onto the actor, nor re-armed on
+    // return. With rtcp-mux the report rides the RTP flow, which is carried.
+    let to_engine = answered.remote_rtcp.port();
+    let to_b = b_rtcp.local_addr().expect("b rtcp").port();
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record.udp_destination_port())
+            .collect::<Vec<_>>(),
+        vec![to_engine, to_b],
+        "the pre-hold report as the engine received it and as B was sent it, and nothing after"
+    );
+}
