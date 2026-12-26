@@ -55,6 +55,10 @@ name = "multi_source_bench"
 harness = false
 
 [[bench]]
+name = "join_bed_bench"
+harness = false
+
+[[bench]]
 name = "playback_bench"
 harness = false
 

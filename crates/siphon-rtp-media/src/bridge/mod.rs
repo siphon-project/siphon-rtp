@@ -17,6 +17,7 @@
 
 pub mod audio;
 pub mod hosted;
+pub mod join;
 pub mod multi_source;
 pub mod protocol;
 pub mod session;
