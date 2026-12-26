@@ -160,6 +160,33 @@ fn resolve_attach_profile(profile: &ProfileFlags) -> Result<WsBridgeProcessing, 
     Ok(processing)
 }
 
+/// Why an attach's `mode` / `whisper_to` cannot be honoured, before anything is looked up, dialled
+/// or parked. A refusal and never a fallback: a join or whisper must not silently take a party over.
+///
+/// `ws-takeover-join-unavailable` stands until the engine can join a running call (the verb
+/// advertises `ws_bridge_join` in `node_info` once it can); a controller must not send either mode
+/// before then.
+fn join_mode_refusal(
+    mode: siphon_rtp_proto::WsBridgeMode,
+    whisper_to: Option<siphon_rtp_proto::TakeoverParty>,
+) -> Option<&'static str> {
+    use siphon_rtp_proto::WsBridgeMode;
+    match (mode, whisper_to) {
+        (WsBridgeMode::Whisper, None) => Some(
+            "ws-takeover-whisper-to-missing: mode whisper names the party that hears the bot \
+             (whisper_to: offerer | answerer)",
+        ),
+        (WsBridgeMode::Takeover | WsBridgeMode::Join, Some(_)) => {
+            Some("ws-takeover-whisper-to-unexpected: whisper_to applies to mode whisper only")
+        }
+        (WsBridgeMode::Join | WsBridgeMode::Whisper, _) => Some(
+            "ws-takeover-join-unavailable: this engine cannot join or whisper into a running call \
+             yet (node_info does not advertise ws_bridge_join)",
+        ),
+        (WsBridgeMode::Takeover, None) => None,
+    }
+}
+
 #[cfg(test)]
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// The wire rate and uplink processing the call's takeover bridge runs, if it has one.
@@ -802,6 +829,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             profile,
             metadata,
             party,
+            mode,
+            whisper_to,
             ..
         }) = command
         else {
@@ -810,6 +839,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 &"not an attach_ws_bridge command".to_string(),
             );
         };
+        if let Some(reason) = join_mode_refusal(mode.unwrap_or_default(), whisper_to) {
+            return error_result("attach_ws_bridge", &reason);
+        }
         self.attach_ws_bridge(
             client,
             &call_id,

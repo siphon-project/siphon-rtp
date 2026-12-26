@@ -1077,6 +1077,13 @@ pub enum Command {
     /// leg's own codec rate with every uplink stage off, and a re-point keeps what the bridge it
     /// replaces had; present on a re-point, it replaces that.
     ///
+    /// `mode` is `takeover` (the default, all of the above), `join` (the bot is a third participant,
+    /// hearing a mono mix of both parties and heard by both) or `whisper` (the same, heard only by
+    /// `whisper_to`, which `whisper` requires and the other modes refuse). An engine older than the
+    /// one that advertises `ws_bridge_join` in `node_info` ignores `mode` and **takes over the
+    /// offerer**, so send `join` or `whisper` only to an engine that advertises it. Until the
+    /// engine can join, it refuses both with `ws-takeover-join-unavailable`.
+    ///
     /// A native siphon-rtp extension — the NG/bencode front-end does not carry it.
     AttachWsBridge(WsBridgeAttach),
     /// Detach a call's WebSocket **takeover** bridge and put its media path back the way it was.
@@ -1298,6 +1305,10 @@ pub enum WsBridgeEndReason {
     CallEnded,
     /// A WebSocket/transport error ended it.
     TransportError,
+    /// A standby restored a call that had a joined or whispering bot when it was checkpointed: the
+    /// checkpoint holds the plain two-party call, so the bot is not part of it. Only the join and
+    /// whisper modes end this way.
+    Restored,
     /// A reason this build does not know: what a newer engine's reason decodes to here, so the event
     /// still arrives and still means "the bridge ended". This engine never sends it.
     #[serde(other)]
@@ -2738,6 +2749,12 @@ pub enum Event {
         /// the wire when `None` (an engine predating it), which reads as the offerer.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         party: Option<TakeoverParty>,
+        /// `join` or `whisper` when the bot is not a takeover; omitted for a takeover.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<WsBridgeMode>,
+        /// The party that hears a whispering bot; omitted unless `mode` is `whisper`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        whisper_to: Option<TakeoverParty>,
     },
     /// A WebSocket **takeover** bridge stopped. Emitted exactly once per started bridge, including
     /// when the *server* ends it — without which a takeover bridge dying is indistinguishable from a
@@ -2758,6 +2775,12 @@ pub enum Event {
         /// The party the bot had taken over, as on [`Event::WsBridgeStarted`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         party: Option<TakeoverParty>,
+        /// As on [`Event::WsBridgeStarted`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<WsBridgeMode>,
+        /// As on [`Event::WsBridgeStarted`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        whisper_to: Option<TakeoverParty>,
     },
     /// A split started ([`Command::AttachWsSplit`]); see [`ws_split`].
     WsSplitStarted(WsSplitStarted),
@@ -2788,6 +2811,8 @@ impl Event {
             ws_uri,
             sample_rate,
             party,
+            mode: None,
+            whisper_to: None,
         }
     }
 
@@ -2805,7 +2830,35 @@ impl Event {
             stream_id,
             reason,
             party,
+            mode: None,
+            whisper_to: None,
         }
+    }
+
+    /// Stamp a [`Event::WsBridgeStarted`] or [`Event::WsBridgeEnded`] with the bridge's mode and
+    /// whisper target, as the wire carries them: a takeover is stamped with nothing (the fields
+    /// are omitted, as for an engine that predates them) and `whisper_to` is kept for a whisper
+    /// only. Any other event is returned unchanged.
+    #[must_use]
+    pub fn with_ws_bridge_mode(
+        mut self,
+        bridge_mode: WsBridgeMode,
+        bridge_whisper_to: Option<TakeoverParty>,
+    ) -> Self {
+        if let Event::WsBridgeStarted {
+            mode, whisper_to, ..
+        }
+        | Event::WsBridgeEnded {
+            mode, whisper_to, ..
+        } = &mut self
+        {
+            *mode = match bridge_mode {
+                WsBridgeMode::Takeover => None,
+                WsBridgeMode::Join | WsBridgeMode::Whisper => Some(bridge_mode),
+            };
+            *whisper_to = bridge_whisper_to.filter(|_| bridge_mode == WsBridgeMode::Whisper);
+        }
+        self
     }
 }
 
@@ -2960,7 +3013,7 @@ pub mod vq_rtcpxr;
 pub mod ws_bridge;
 pub mod ws_split;
 pub use scope::{normalize_scope, validate_scope, ScopeError, Scoped, MAX_SCOPE_LEN};
-pub use ws_bridge::WsBridgeAttach;
+pub use ws_bridge::{WsBridgeAttach, WsBridgeMode};
 pub use ws_split::{
     resolve_ws_split_sample_rate, WsSplitAttach, WsSplitDetach, WsSplitEndReason, WsSplitEnded,
     WsSplitRateError, WsSplitStarted, WS_SPLIT_DEFAULT_SAMPLE_RATE, WS_SPLIT_SAMPLE_RATES,
@@ -4252,6 +4305,125 @@ mod tests {
             r#""ws_uri":"ws://h/s","sample_rate":8000,"party":"answerer","mode":"whisper"}"#,
         );
         assert!(serde_json::from_str::<Event>(newer).is_ok());
+    }
+
+    #[test]
+    fn ws_bridge_events_carry_the_mode_and_omit_it_when_absent() {
+        let started = Event::ws_bridge_started(
+            "c".into(),
+            "f".into(),
+            "ws-c".into(),
+            "ws://h/s".into(),
+            8_000,
+            None,
+        );
+        let wire = serde_json::to_string(&started).expect("serialize");
+        assert_eq!(
+            wire,
+            concat!(
+                r#"{"event":"ws_bridge_started","call_id":"c","from_tag":"f","#,
+                r#""stream_id":"ws-c","ws_uri":"ws://h/s","sample_rate":8000}"#
+            )
+        );
+        let started =
+            started.with_ws_bridge_mode(WsBridgeMode::Whisper, Some(TakeoverParty::Answerer));
+        let wire = serde_json::to_string(&started).expect("serialize");
+        assert_eq!(
+            wire,
+            concat!(
+                r#"{"event":"ws_bridge_started","call_id":"c","from_tag":"f","#,
+                r#""stream_id":"ws-c","ws_uri":"ws://h/s","sample_rate":8000,"#,
+                r#""mode":"whisper","whisper_to":"answerer"}"#
+            )
+        );
+        assert_eq!(
+            serde_json::from_str::<Event>(&wire).expect("decode"),
+            started
+        );
+
+        let ended = Event::ws_bridge_ended(
+            "c".into(),
+            "f".into(),
+            "ws-c".into(),
+            WsBridgeEndReason::Restored,
+            None,
+        );
+        let wire = serde_json::to_string(&ended).expect("serialize");
+        assert_eq!(
+            wire,
+            concat!(
+                r#"{"event":"ws_bridge_ended","call_id":"c","from_tag":"f","#,
+                r#""stream_id":"ws-c","reason":"restored"}"#
+            )
+        );
+        let ended = ended.with_ws_bridge_mode(WsBridgeMode::Join, None);
+        let wire = serde_json::to_string(&ended).expect("serialize");
+        assert!(
+            wire.ends_with(r#""reason":"restored","mode":"join"}"#),
+            "{wire}"
+        );
+        assert_eq!(serde_json::from_str::<Event>(&wire).expect("decode"), ended);
+    }
+
+    #[test]
+    fn a_takeover_stamp_leaves_the_event_byte_identical() {
+        let ended = Event::ws_bridge_ended(
+            "c".into(),
+            "f".into(),
+            "ws-c".into(),
+            WsBridgeEndReason::Detached,
+            None,
+        );
+        let plain = serde_json::to_string(&ended).expect("serialize");
+        let stamped =
+            ended.with_ws_bridge_mode(WsBridgeMode::Takeover, Some(TakeoverParty::Answerer));
+        assert_eq!(serde_json::to_string(&stamped).expect("serialize"), plain);
+    }
+
+    #[test]
+    fn a_join_stamp_never_emits_whisper_to() {
+        let started = Event::ws_bridge_started(
+            "c".into(),
+            "f".into(),
+            "ws-c".into(),
+            "ws://h/s".into(),
+            8_000,
+            None,
+        )
+        .with_ws_bridge_mode(WsBridgeMode::Join, Some(TakeoverParty::Answerer));
+        let wire = serde_json::to_string(&started).expect("serialize");
+        assert!(wire.ends_with(r#""mode":"join"}"#), "{wire}");
+        assert!(!wire.contains("whisper_to"), "{wire}");
+    }
+
+    #[test]
+    fn with_ws_bridge_mode_leaves_other_events_alone() {
+        let event = Event::Unknown;
+        assert_eq!(
+            event.clone().with_ws_bridge_mode(WsBridgeMode::Join, None),
+            event
+        );
+    }
+
+    #[test]
+    fn an_older_consumer_reads_the_restored_reason_as_unknown() {
+        // Additive: an engine that does not know `restored` decodes it as the catch-all.
+        assert_eq!(
+            serde_json::from_str::<WsBridgeEndReason>(r#""restored""#).expect("decode"),
+            WsBridgeEndReason::Restored
+        );
+        #[derive(Debug, serde::Deserialize, PartialEq)]
+        #[serde(rename_all = "snake_case")]
+        enum OldReason {
+            Detached,
+            #[serde(other)]
+            Unknown,
+        }
+        assert_eq!(
+            serde_json::from_str::<OldReason>(r#""restored""#).expect("decode"),
+            OldReason::Unknown
+        );
+        let _ = OldReason::Detached;
     }
 
     #[test]

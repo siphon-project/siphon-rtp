@@ -7,6 +7,18 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **`attach_ws_bridge` contract for `mode: join | whisper`.** The proto crate gains `WsBridgeMode`
+  (`takeover` default, `join`, `whisper`; an unknown mode fails the frame, like `TakeoverParty`),
+  `mode` and `whisper_to` on the attach, optional `mode` and `whisper_to` on `ws_bridge_started` and
+  `ws_bridge_ended` (omitted when absent, so old frames serialize unchanged), and the end reason
+  `restored` (an older consumer reads it as `unknown`). The engine cannot join a call yet: `join` and
+  `whisper` are refused with `ws-takeover-join-unavailable` (a bad `whisper_to` with
+  `ws-takeover-whisper-to-missing` / `-unexpected`) and never take a party over. Gate sending them
+  on `node_info` listing `ws_bridge_join`, which a later release adds. The media crate gains the
+  bot's mix bed and per-hearer playout writer these modes will use.
+
 ## [1.11.1] — 2026-12-26
 
 ### Fixed

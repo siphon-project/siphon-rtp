@@ -149,6 +149,7 @@ mod turn_tag_race;
 mod webrtc_data_channels;
 mod webrtc_floor_channel;
 mod webrtc_floor_dcsa;
+mod ws_join_refusal;
 mod ws_sdes_rekey;
 mod ws_split;
 mod ws_start_metadata;

@@ -13,6 +13,25 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ProfileFlags, TakeoverParty};
 
+/// What the bot's WebSocket does to the call it attaches to ([`WsBridgeAttach::mode`], echoed on
+/// [`Event::WsBridgeStarted`](crate::Event::WsBridgeStarted) and
+/// [`Event::WsBridgeEnded`](crate::Event::WsBridgeEnded)).
+///
+/// Deliberately not `#[non_exhaustive]` and with no catch-all: a value this build does not know
+/// fails the frame, because reading it as `takeover` would park a party of a live call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WsBridgeMode {
+    /// The bot stands in for one party, which is parked (what an attach always did before this
+    /// field existed).
+    #[default]
+    Takeover,
+    /// The bot is a third participant: it hears a mono mix of both parties and both parties hear it.
+    Join,
+    /// The bot hears the same mix, but only [`WsBridgeAttach::whisper_to`] hears the bot.
+    Whisper,
+}
+
 /// [`Command::AttachWsBridge`](crate::Command::AttachWsBridge): what to attach and how. See the
 /// command for what each field means.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +64,15 @@ pub struct WsBridgeAttach {
     /// answerer of a call that has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub party: Option<TakeoverParty>,
+    /// What the bot does to the call: `takeover` (the default), `join` or `whisper`. Omitted from
+    /// the wire when `None`, and absent means `takeover`, so either side may predate it. An unknown
+    /// value is refused as a frame, never read as a takeover.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<WsBridgeMode>,
+    /// The only party that hears the bot in `whisper` mode (`offerer` or `answerer`). Required by
+    /// `whisper` and refused with any other mode. Omitted from the wire when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whisper_to: Option<TakeoverParty>,
 }
 
 impl WsBridgeAttach {
@@ -57,7 +85,14 @@ impl WsBridgeAttach {
             profile: None,
             metadata: None,
             party: None,
+            mode: None,
+            whisper_to: None,
         }
+    }
+
+    /// The effective mode: [`WsBridgeMode::Takeover`] when the frame named none.
+    pub fn mode(&self) -> WsBridgeMode {
+        self.mode.unwrap_or_default()
     }
 
     /// Set the bridge's wire rate and uplink processing.
@@ -78,6 +113,20 @@ impl WsBridgeAttach {
     #[must_use]
     pub fn with_party(mut self, party: TakeoverParty) -> Self {
         self.party = Some(party);
+        self
+    }
+
+    /// Set what the bot does to the call.
+    #[must_use]
+    pub fn with_mode(mut self, mode: WsBridgeMode) -> Self {
+        self.mode = Some(mode);
+        self
+    }
+
+    /// Set the party that hears a whispering bot.
+    #[must_use]
+    pub fn with_whisper_to(mut self, whisper_to: TakeoverParty) -> Self {
+        self.whisper_to = Some(whisper_to);
         self
     }
 }
@@ -145,5 +194,62 @@ mod tests {
             panic!("not an attach");
         };
         assert_eq!(attach.call_id, "scoped/c1");
+    }
+
+    #[test]
+    fn mode_and_whisper_to_serialize_as_snake_case_and_omit_when_none() {
+        let frame = concat!(
+            r#"{"command":"attach_ws_bridge","call_id":"c1","from_tag":"a","#,
+            r#""ws_uri":"ws://bot.example.net/call","mode":"whisper","#,
+            r#""whisper_to":"answerer"}"#
+        );
+        let command = Command::AttachWsBridge(
+            WsBridgeAttach::new("c1".into(), "a".into(), "ws://bot.example.net/call".into())
+                .with_mode(WsBridgeMode::Whisper)
+                .with_whisper_to(TakeoverParty::Answerer),
+        );
+        assert_eq!(serde_json::to_string(&command).expect("serializes"), frame);
+        assert_eq!(
+            serde_json::from_str::<Command>(frame).expect("parses"),
+            command
+        );
+        let Command::AttachWsBridge(attach) = command else {
+            panic!("not an attach");
+        };
+        assert_eq!(attach.mode, Some(WsBridgeMode::Whisper));
+        assert_eq!(attach.whisper_to, Some(TakeoverParty::Answerer));
+        assert_eq!(attach.mode(), WsBridgeMode::Whisper);
+    }
+
+    #[test]
+    fn an_attach_without_mode_reads_as_takeover() {
+        let attach = WsBridgeAttach::new("c1".into(), "a".into(), "ws://h/s".into());
+        assert_eq!(attach.mode, None);
+        assert_eq!(attach.mode(), WsBridgeMode::Takeover);
+        assert_eq!(WsBridgeMode::default(), WsBridgeMode::Takeover);
+    }
+
+    #[test]
+    fn each_mode_has_its_wire_name() {
+        for (mode, name) in [
+            (WsBridgeMode::Takeover, r#""takeover""#),
+            (WsBridgeMode::Join, r#""join""#),
+            (WsBridgeMode::Whisper, r#""whisper""#),
+        ] {
+            assert_eq!(serde_json::to_string(&mode).expect("serializes"), name);
+            assert_eq!(
+                serde_json::from_str::<WsBridgeMode>(name).expect("parses"),
+                mode
+            );
+        }
+    }
+
+    #[test]
+    fn a_mode_this_build_does_not_know_fails_the_frame() {
+        let frame = concat!(
+            r#"{"command":"attach_ws_bridge","call_id":"c1","from_tag":"a","#,
+            r#""ws_uri":"ws://h/s","mode":"eavesdrop"}"#
+        );
+        assert!(serde_json::from_str::<Command>(frame).is_err());
     }
 }
