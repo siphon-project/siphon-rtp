@@ -73,6 +73,18 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   frame carries the X bit, set by the terminal that received the DIS. Replayed against the
   receiving half of the reference sessions, it sends what spandsp's sender sent, octet for octet.
   A received DCS whose minimum scan line time uses one of those DIS-only codes is now refused.
+- **`siphon-rtp-fax`: ECM transmit.** The transmitter selects error correction mode when the
+  receiver offers it, MMR coding when both have it (T.6 only runs with ECM), and 64-octet frames
+  when the receiver prefers them. Each page goes out in blocks of up to 256 FCD frames, cut from the
+  caller's page data into one buffer allocated up front, so a block and its retransmissions never
+  allocate. A PPR gets the frames it asks for and a PPS that counts them. The fourth PPR for a block
+  gets CTC while the retransmissions still make progress, one rate slower (the same call as on
+  RTN; spandsp keeps the rate), with long training after CTR; once they stop making progress it
+  gets EOR, and the page goes on without the missing frames. RNR gets RR until the receiver is
+  ready or T5 runs out. Replayed against the receiving half of the five ECM reference sessions,
+  including the PPR and CTC ones, it sends every partial page and PPS that spandsp's sender sent,
+  octet for octet; the only difference is the CTC rate. Run against our own receiver with frames
+  lost on the way, the document arrives through PPR, CTC and EOR.
 
 ## [1.10.1] — 2026-12-22
 

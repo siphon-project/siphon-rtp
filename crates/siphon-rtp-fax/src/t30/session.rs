@@ -14,6 +14,9 @@ pub const T2: Millis = 6_000;
 /// T4: how long to wait for a response before repeating DIS (T.30 Figure 5-2, 3 s ± 15% for an
 /// automatic unit).
 pub const T4: Millis = 3_000;
+/// T5: how long an ECM transmitter keeps asking a busy receiver whether it is ready, from its first
+/// RNR (T.30 A.5.4.1, 60 ± 5 s).
+pub const T5: Millis = 60_000;
 
 /// How the pages are coded (T.4 §4, T.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
