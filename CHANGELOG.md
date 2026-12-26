@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.11.0] — 2026-12-26
+
 ### Added
 
 - **`attach_ws_bridge` takes `party`: `offerer` (default) or `answerer`.** A takeover of the
