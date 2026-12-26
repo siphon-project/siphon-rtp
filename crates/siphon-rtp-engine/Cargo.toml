@@ -153,6 +153,12 @@ harness = false
 name = "ws_split_bench"
 harness = false
 
+# The per-tick cost of a bot joined to a two-party call (both parties' mix, and the bot-only frame
+# when they are silent) against the same call transcoding plainly.
+[[bench]]
+name = "ws_join_bench"
+harness = false
+
 # The per-call control-plane cost of rewriting an offer's SDP — the call-setup serialize, across
 # both connection-line layouts and the configurations that differ in how much the engine adds.
 [[bench]]

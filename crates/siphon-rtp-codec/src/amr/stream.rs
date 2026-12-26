@@ -230,6 +230,17 @@ pub(super) fn decode_payload<C: FrameCodec>(
     decode_frames(codec, stream, payload, 0, out)
 }
 
+/// Whether `payload` carries only SID and NO_DATA frames: the pauses of a sender in DTX (RFC 4867
+/// §4.3.2, 3GPP TS 26.101 / TS 26.201). A payload that does not parse, or has one speech frame in
+/// it, is not.
+pub(super) fn is_silence_payload(stream: &RtpStream, payload: &[u8]) -> bool {
+    rtp::read_payload(payload, stream.format, stream.variant).is_ok_and(|layout| {
+        layout.frames().iter().all(|frame| {
+            frame.frame_type == stream.variant.sid_frame_type() || frame.frame_type == NO_DATA
+        })
+    })
+}
+
 /// [`decode_payload`] of a payload that carried RTP timestamp `rtp_timestamp`: the leading frames
 /// an earlier payload already carried (`RtpStream::repeated_frames`, RFC 4867 §4.3.2 / §8.1) are
 /// skipped, and a payload with nothing new gives 0 samples (its CMR still counts).

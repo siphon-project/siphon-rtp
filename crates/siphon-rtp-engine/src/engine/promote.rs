@@ -222,7 +222,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     layout.b_dst,
                     &near_codec,
                     &far_codec,
-                    near_te,
+                    (near_te, None),
                     far_te,
                     // Echo promotion is a runtime control action, not an offer/answer profile, so
                     // neither NS nor beep detection is armed here. An already-armed *transcoding* call
@@ -240,7 +240,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     layout.a_dst,
                     &far_codec,
                     &near_codec,
-                    far_te,
+                    (far_te, None),
                     near_te,
                     false,                                         // noise_suppression
                     crate::media_pipeline::EchoProfile::default(), // echo (a reflect path wants the echo)
@@ -290,7 +290,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     caller,
                     &near_codec,
                     &near_codec,
-                    near_te_in,
+                    (near_te_in, None),
                     near_te,
                     false,                                         // noise_suppression
                     crate::media_pipeline::EchoProfile::default(), // echo (a reflect path wants the echo)
@@ -304,7 +304,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     caller,
                     &near_codec,
                     &near_codec,
-                    near_te_in,
+                    (near_te_in, None),
                     near_te,
                     false,                                         // noise_suppression
                     crate::media_pipeline::EchoProfile::default(), // echo (a reflect path wants the echo)

@@ -194,6 +194,21 @@ impl Decoder for EvsRtpDecoder {
         }
     }
 
+    /// 3GPP TS 26.445 Annex A.2: every frame of the payload is a SID or NO_DATA frame, told by the
+    /// payload size in the compact format (A.2.1.3: the 48-bit primary SID) and by the frame type
+    /// of each table-of-contents entry in the header-full format (A.2.2: the primary and the
+    /// AMR-WB IO SID, `FT` 15). A payload with one speech frame is speech.
+    fn is_silence_payload(&self, payload: &[u8]) -> bool {
+        Packet::parse(payload, self.header_full_only).is_ok_and(|packet| {
+            packet.frames().all(|frame| {
+                matches!(
+                    frame.frame_type,
+                    FrameType::PrimarySid | FrameType::AmrWbIoSid | FrameType::NoData { .. }
+                )
+            })
+        })
+    }
+
     fn last_skipped_ticks(&self) -> u32 {
         self.skipped_ticks
     }

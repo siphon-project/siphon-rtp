@@ -104,6 +104,7 @@ mod live_recording_source;
 mod local_origin;
 mod multi_source_recording;
 mod multi_source_tee;
+mod near_comfort_noise;
 mod offer_far;
 mod offer_local;
 mod ogg_opus_recording;

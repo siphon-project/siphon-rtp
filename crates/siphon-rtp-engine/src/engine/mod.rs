@@ -645,6 +645,10 @@ struct Call {
     /// answer can pick the one that goes with the codec A ends up on. Empty for a call restored
     /// from an HA snapshot, which keeps the one it had selected.
     near_offered_telephone_events: Vec<sdp::TelephoneEvent>,
+    /// The RFC 3389 comfort-noise payload types A declared, with their clock rates, so the transcoder
+    /// can tell A's pauses in discontinuous transmission from speech. Empty for a call restored from
+    /// an HA snapshot, a single-leg call, or an offer with none: no comfort noise is negotiated then.
+    near_offered_comfort_noise: Vec<(u32, u8)>,
     /// The far leg's negotiated RFC 4733 telephone-event payload type, captured at answer. Paired
     /// with `near_telephone_event` so `block DTMF` can gate the telephone-event PT of either leg even
     /// on a plain (untranscoded) relay. `None` until the call is answered / if the far leg has none.

@@ -386,3 +386,45 @@ fn a_decoder_without_timestamps_decodes_every_payload_as_before() {
     assert_eq!(decoder.decode(&packet, &mut out), Ok(640));
     assert_eq!(decoder.decode(&packet, &mut out), Ok(640));
 }
+
+/// TS 26.445 A.2: a payload is a pause of a sender in DTX when every frame in it is a SID or NO_DATA
+/// frame, in the compact format (told by the payload size, A.2.1.3) and in the header-full format
+/// (told by the frame type of each table-of-contents entry, A.2.2). One speech frame makes it speech.
+#[test]
+fn evs_silence_payloads_are_told_from_speech_in_both_formats() {
+    use crate::Decoder as _;
+    let decoder =
+        EvsRtpDecoder::negotiated(&EvsParams::parse("bw=wb").expect("fmtp"), 20).expect("decoder");
+    // Compact: the 48-bit primary SID, and the 13.2 kbit/s primary speech frame (264 bits).
+    assert!(decoder.is_silence_payload(&[0u8; 6]), "compact primary SID");
+    assert!(
+        !decoder.is_silence_payload(&[0u8; 33]),
+        "compact 13.2 kbit/s speech"
+    );
+    // Header-full with a CMR octet: ToC FT 12 (primary SID) and 6 octets of SID bits.
+    let mut sid = vec![0xFF, 0x0C];
+    sid.extend_from_slice(&[0u8; 6]);
+    assert!(decoder.is_silence_payload(&sid), "header-full primary SID");
+    // The AMR-WB IO SID behind a CMR octet: E = 1, Q = 1, FT 9, then 35 + 1 + 4 bits.
+    let mut io_sid = vec![0xFF, 0x39];
+    io_sid.extend_from_slice(&[0u8; 5]);
+    assert!(
+        decoder.is_silence_payload(&io_sid),
+        "header-full AMR-WB IO SID"
+    );
+    // NO_DATA (FT 15) carries no bits.
+    assert!(
+        decoder.is_silence_payload(&[0xFF, 0x0F]),
+        "header-full NO_DATA"
+    );
+    // A speech frame (ToC 0x00: FT 0, primary 2.8 kbit/s, 56 bits, 7 octets) behind a SID (6 octets),
+    // the payload exactly the size of the two frames: speech.
+    let mut mixed = vec![0xFF, 0x4C, 0x00];
+    mixed.extend_from_slice(&[0u8; 6 + 7]);
+    assert!(
+        !decoder.is_silence_payload(&mixed),
+        "a SID with a speech frame"
+    );
+    // Not EVS at all.
+    assert!(!decoder.is_silence_payload(&[]));
+}

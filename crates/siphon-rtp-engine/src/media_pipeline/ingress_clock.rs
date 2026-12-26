@@ -45,10 +45,10 @@ impl IngressClock {
     }
 
     /// A decoded ingress packet of `samples` (per channel, at the ingress sample rate): the egress
-    /// RTP ticks of media clock that passed before it with no packet, 0 when it came on time. A new
-    /// SSRC, a timestamp behind the one due, or a jump past [`MAX_CARRIED_GAP_SECONDS`] carries
-    /// nothing.
-    pub(super) fn advance(&mut self, ssrc: u32, timestamp: u32, samples: usize) -> u32 {
+    /// RTP ticks of media clock that passed before it with no packet, `Some(0)` when it came on time.
+    /// A new SSRC, a timestamp behind the one due, or a jump past [`MAX_CARRIED_GAP_SECONDS`] is
+    /// not measured (`None`) and carries nothing.
+    pub(super) fn advance(&mut self, ssrc: u32, timestamp: u32, samples: usize) -> Option<u32> {
         let duration = rescale_ticks(
             u32::try_from(samples).unwrap_or(u32::MAX),
             self.sample_rate_hz,
@@ -62,12 +62,16 @@ impl IngressClock {
                 if ahead < (1 << 31)
                     && ahead <= self.rtp_clock_hz.saturating_mul(MAX_CARRIED_GAP_SECONDS)
                 {
-                    rescale_ticks(ahead, self.rtp_clock_hz, self.egress_rtp_clock_hz)
+                    Some(rescale_ticks(
+                        ahead,
+                        self.rtp_clock_hz,
+                        self.egress_rtp_clock_hz,
+                    ))
                 } else {
-                    0
+                    None
                 }
             }
-            _ => 0,
+            _ => None,
         };
         self.next = Some((ssrc, timestamp.wrapping_add(duration)));
         gap
@@ -88,8 +92,8 @@ mod tests {
     #[test]
     fn a_packet_on_time_carries_no_gap() {
         let mut clock = g711();
-        assert_eq!(clock.advance(SSRC, 160, 160), 0);
-        assert_eq!(clock.advance(SSRC, 320, 160), 0);
+        assert_eq!(clock.advance(SSRC, 160, 160), None, "the first packet");
+        assert_eq!(clock.advance(SSRC, 320, 160), Some(0));
     }
 
     #[test]
@@ -97,7 +101,7 @@ mod tests {
         let mut clock = g711();
         clock.advance(SSRC, 320, 160);
         // Due at 480, arrived at 1600: 1120 ticks the sender did not fill.
-        assert_eq!(clock.advance(SSRC, 1600, 160), 1120);
+        assert_eq!(clock.advance(SSRC, 1600, 160), Some(1120));
     }
 
     #[test]
@@ -105,21 +109,25 @@ mod tests {
         // 8 kHz ingress into a 16 kHz egress clock: the gap doubles.
         let mut clock = IngressClock::new(8_000, 8_000, 16_000);
         clock.advance(SSRC, 0, 160);
-        assert_eq!(clock.advance(SSRC, 480, 160), 640);
+        assert_eq!(clock.advance(SSRC, 480, 160), Some(640));
     }
 
     #[test]
     fn a_new_ssrc_a_late_timestamp_or_a_reset_carries_nothing() {
         let mut clock = g711();
         clock.advance(SSRC, 1_000, 160);
-        assert_eq!(clock.advance(SSRC + 1, 50_000, 160), 0, "new SSRC");
+        assert_eq!(clock.advance(SSRC + 1, 50_000, 160), None, "new SSRC");
         assert_eq!(
             clock.advance(SSRC + 1, 40_000, 160),
-            0,
+            None,
             "behind the one due"
         );
         let past_limit = 50_160 + 8_000 * MAX_CARRIED_GAP_SECONDS + 1;
-        assert_eq!(clock.advance(SSRC + 1, past_limit, 160), 0, "clock reset");
+        assert_eq!(
+            clock.advance(SSRC + 1, past_limit, 160),
+            None,
+            "clock reset"
+        );
     }
 
     #[test]
@@ -127,7 +135,7 @@ mod tests {
         let mut clock = g711();
         clock.advance(SSRC, u32::MAX - 79, 160);
         // Due at 80 after the wrap; arriving at 240 leaves 160 unfilled (RFC 3550 §5.1).
-        assert_eq!(clock.advance(SSRC, 240, 160), 160);
+        assert_eq!(clock.advance(SSRC, 240, 160), Some(160));
     }
 
     #[test]

@@ -80,6 +80,13 @@ impl PlayoutReader {
         self.chunks.len()
     }
 
+    /// Whether the writer has been dropped, so nothing more will ever be queued. Chunks already
+    /// queued can still be popped.
+    #[must_use]
+    pub fn writer_gone(&self) -> bool {
+        self.chunks.is_disconnected()
+    }
+
     /// Drop everything queued. The queue outlives its writer, so a transport that ended (or was
     /// aborted) leaves up to [`PLAYOUT_BOUND_MS`] of the bot's audio here to play out unless the
     /// engine clears it.
@@ -321,6 +328,12 @@ impl MonoPlayoutReader {
     /// Drop everything queued, so a bot that is gone does not play on.
     pub fn flush(&self) {
         self.reader.flush();
+    }
+
+    /// Whether the writer is gone (see [`PlayoutReader::writer_gone`]).
+    #[must_use]
+    pub fn writer_gone(&self) -> bool {
+        self.reader.writer_gone()
     }
 
     /// The queue's counters.

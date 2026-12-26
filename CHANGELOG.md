@@ -19,6 +19,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   on `node_info` listing `ws_bridge_join`, which a later release adds. The media crate gains the
   bot's mix bed and per-hearer playout writer these modes will use.
 
+### Fixed
+
+- **Egress clock after a prompt, and the echo reference.** On a transcoded call the egress timestamp
+  no longer jumps by the length of a prompt (or an overlay-only frame) when the party's packets were
+  swallowed during it: time the engine spent on the clock is netted against the ingress gap, and a gap
+  the ingress clock could not measure is discarded instead of carried as lead. The echo canceller's
+  reference now includes prompt, overlay-only and comfort frames, not only transcoded audio.
+
 ## [1.11.1] — 2026-12-26
 
 ### Fixed

@@ -996,6 +996,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Likewise every telephone-event payload type A declared: which one A uses follows the
         // codec it ends up on, so the one recorded here is re-selected at answer.
         let near_offered_telephone_events = info.telephone_events();
+        let near_offered_comfort_noise = info.comfort_noise_payload_types();
         // Did the codec policy take A's own codec out of the offer B sees? Read off the far offer the
         // policy actually produced rather than re-deriving it from the flags, so `mask`, `consume` and
         // an `offer` whitelist are all judged by their outcome. B cannot then select that codec, so its
@@ -1114,6 +1115,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     near_codec.as_ref(),
                 ),
                 near_offered_telephone_events,
+                near_offered_comfort_noise,
                 far_telephone_event: None,
                 pipeline,
                 fax_passthrough: profile.fax_passthrough,

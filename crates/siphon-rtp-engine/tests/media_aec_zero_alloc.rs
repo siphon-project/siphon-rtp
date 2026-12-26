@@ -80,6 +80,7 @@ fn ulaw_call(aec: bool) -> MediaCall {
         egress_ssrc: ssrc,
         egress_payload_type: 0,
         telephone_event_in: None,
+        comfort_noise_in: None,
         telephone_event_out: None,
         ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
         ingress_codec: None,

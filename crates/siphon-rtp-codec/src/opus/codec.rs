@@ -337,6 +337,12 @@ impl Decoder for OpusCodec {
         self.params
     }
 
+    /// By libopus convention (not an RFC 7587 rule): an encoder in DTX emits a packet of one or two
+    /// octets (a TOC, and at most a count octet), and a zero-length payload is its "no data".
+    fn is_silence_payload(&self, payload: &[u8]) -> bool {
+        payload.len() <= 2
+    }
+
     fn frame_samples(&self) -> usize {
         // The crate channel contract: this is the **interleaved** value count, i.e. a buffer size.
         self.params.frame_values()
@@ -433,6 +439,26 @@ mod tests {
     /// Same, config 30 (CELT-only, fullband, 10 ms) — configs 28..=31 are fullband CELT at
     /// 2.5 / 5 / 10 / 20 ms respectively.
     const TOC_CELT_FB_10MS_MONO: u8 = 30 << 3;
+
+    /// By libopus convention: while the encoder is in DTX the packets are one or two octets (the TOC
+    /// and at most a count octet) or empty; a coded frame is longer.
+    #[test]
+    fn a_toc_only_opus_packet_is_a_silence_payload() {
+        let codec = OpusCodec::new_decoder(48_000, 1, 20).expect("codec");
+        assert!(Decoder::is_silence_payload(&codec, &[]));
+        assert!(Decoder::is_silence_payload(
+            &codec,
+            &[TOC_CELT_FB_20MS_MONO]
+        ));
+        assert!(Decoder::is_silence_payload(
+            &codec,
+            &[TOC_CELT_FB_20MS_MONO, 0]
+        ));
+        assert!(!Decoder::is_silence_payload(
+            &codec,
+            &[TOC_CELT_FB_20MS_MONO, 1, 2]
+        ));
+    }
 
     /// A deterministic 48 kHz signal in `[-1, 1)`: two harmonics plus a little noise, so the CELT
     /// analysis takes realistic branches instead of the degenerate ones silence would.

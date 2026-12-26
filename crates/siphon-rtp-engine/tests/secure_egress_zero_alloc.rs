@@ -72,6 +72,7 @@ fn direction(ingress: u64, egress: u64, source: &str, destination: &str) -> Dire
         egress_ssrc: 0xE0E0_0001,
         egress_payload_type: 0,
         telephone_event_in: None,
+        comfort_noise_in: None,
         telephone_event_out: None,
         noise_suppression: false,
         echo: EchoProfile::default(),

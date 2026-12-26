@@ -177,18 +177,9 @@ pub(super) struct SplitEgress {
     tap_pcm: Vec<i16>,
     /// What the direction's egress taps are fed.
     taps: IsolationTaps,
-    /// The labels of the plaintext taps this direction does not offer its ingress to while the party
-    /// it faces hears the bot: a takeover's recordings carry the bot on those channels instead, in
-    /// sinks that are egress taps of this direction (see [`SplitAttach::heard`]).
-    heard_tags: Vec<String>,
 }
 
 impl SplitEgress {
-    /// The labels this isolation mutes (see [`SplitAttach::heard`]).
-    pub(super) fn heard_tags(&self) -> &[String] {
-        &self.heard_tags
-    }
-
     fn isolated(epoch: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Self {
         Self {
             epoch,
@@ -198,7 +189,6 @@ impl SplitEgress {
             added_noise_suppressor: false,
             tap_pcm: Vec::with_capacity(MAX_FRAME_SAMPLES),
             taps: IsolationTaps::OtherPartyVoice,
-            heard_tags: Vec::new(),
         }
     }
 }
@@ -464,6 +454,15 @@ impl Direction {
             );
             return;
         }
+        if self.has_join() {
+            // The bot is mixed into this direction's egress; an isolated direction plays its own
+            // playout, so the two cannot share it (join_bed_fits refuses the reverse).
+            tracing::error!(
+                target: "siphon_rtp::media",
+                "a direction that carries a joined bot cannot be isolated; the split is refused here"
+            );
+            return;
+        }
         if self.split.is_none() {
             self.split = Some(Box::new(SplitEgress::isolated(epoch)));
         }
@@ -559,47 +558,11 @@ impl Direction {
             if split.added_noise_suppressor {
                 self.noise_suppressor = None;
             }
-            self.egress_taps.retain(|tap| {
-                tap.tag()
-                    .is_none_or(|tag| !split.heard_tags.iter().any(|heard| heard == tag))
-            });
+            self.egress_taps
+                .retain(|tap| tap.tag().is_none_or(|tag| !self.heard.mutes(tag)));
+            // The channels a takeover moved onto what is played go back to the other party's voice.
+            self.heard.clear();
             self.repacketizer.clear();
-        }
-    }
-
-    /// The labels of the plaintext taps this direction does not offer its ingress to now: while the
-    /// party this direction faces hears the bot, a bridged recording's "what that party hears" channel
-    /// is the bot (an egress tap of this direction) and not the voice of the party it decodes.
-    pub(super) fn heard_taps(&self) -> &[String] {
-        match &self.split {
-            Some(split) => &split.heard_tags,
-            None => &[],
-        }
-    }
-
-    /// Feed the ingress forks the decoded audio, except those labelled as standing in for the
-    /// party this direction faces being played the bot: a tee's callee channel is the bot while
-    /// the taken party hears it, not the voice this direction decodes.
-    pub(super) fn write_forks(&mut self, decoded: &[i16]) {
-        let muted: &[String] = match &self.split {
-            Some(split) => &split.heard_tags,
-            None => &[],
-        };
-        for fork in &mut self.forks {
-            if muted.is_empty()
-                || fork
-                    .tag()
-                    .is_none_or(|tag| !muted.iter().any(|heard| heard == tag))
-            {
-                fork.write_pcm(decoded);
-            }
-        }
-    }
-
-    /// A sink that stood for `tag` is gone: its plaintext tap or fork is offered the audio again.
-    pub(super) fn forget_heard(&mut self, tag: &str) {
-        if let Some(split) = self.split.as_mut() {
-            split.heard_tags.retain(|heard| heard != tag);
         }
     }
 
@@ -610,23 +573,6 @@ impl Direction {
         // registered meanwhile) is muted by label and unfed until the bot is played, so it never
         // carries the parked party's voice meanwhile.
         self.split_is_current(issued)
-    }
-
-    /// Hand `heard` to this direction as egress taps standing in for plaintext taps of the same label
-    /// ([`SplitAttach::heard`]). Whatever a label already stood for is replaced, so attaching twice
-    /// never doubles a sink.
-    fn adopt_heard(&mut self, heard: HeardSinks) {
-        for (tag, sink) in heard {
-            self.egress_taps
-                .retain(|tap| tap.tag() != Some(tag.as_str()));
-            self.prepare_relay_tap();
-            self.egress_taps.push(sink);
-            if let Some(split) = self.split.as_mut() {
-                if !split.heard_tags.contains(&tag) {
-                    split.heard_tags.push(tag);
-                }
-            }
-        }
     }
 
     /// Keep an egress tap meaning what it meant before the split. A tap on a party's egress records
@@ -662,10 +608,7 @@ impl Direction {
         for tap in &mut self.egress_taps {
             // A tap standing in for the bot is fed what is played, never the voice of the party it
             // faces: a sink adopted before the takeover's own attach plays nothing until then.
-            if tap
-                .tag()
-                .is_some_and(|tag| split.heard_tags.iter().any(|heard| heard == tag))
-            {
+            if tap.tag().is_some_and(|tag| self.heard.mutes(tag)) {
                 continue;
             }
             tap.write_pcm(frame);
@@ -834,8 +777,8 @@ impl MediaCall {
         } else {
             &mut self.a_to_b
         };
-        if let Some(split) = facing_taken.split.as_mut() {
-            split.heard_tags = heard;
+        if facing_taken.split.is_some() {
+            facing_taken.heard.set(heard);
         }
     }
 

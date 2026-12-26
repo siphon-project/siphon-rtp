@@ -225,6 +225,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             far_codec: &inputs.far_codec,
             near_telephone_event: inputs.near_telephone_event,
             far_telephone_event: inputs.far_telephone_event,
+            // The held call's pauses are not told from speech (a restored or held call negotiated
+            // none, as far as the checkpoint records).
+            near_comfort_noise: None,
+            far_comfort_noise: None,
             // A call that needed any of these would not have resolved to a crypto bridge.
             noise_suppression: false,
             echo: EchoProfile::default(),

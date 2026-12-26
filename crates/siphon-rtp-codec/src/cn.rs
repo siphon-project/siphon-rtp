@@ -121,6 +121,11 @@ impl Decoder for Cn {
         self.params
     }
 
+    /// A comfort-noise payload is never speech (RFC 3389 §3).
+    fn is_silence_payload(&self, _payload: &[u8]) -> bool {
+        true
+    }
+
     fn frame_samples(&self) -> usize {
         self.params.frame_samples()
     }

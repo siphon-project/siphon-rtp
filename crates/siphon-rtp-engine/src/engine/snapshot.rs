@@ -875,6 +875,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }),
                 // Like the offered codecs, the declared set is not carried: the selection above is.
                 near_offered_telephone_events: Vec::new(),
+                near_offered_comfort_noise: Vec::new(),
                 // The far leg's telephone-event PT is not carried in the HA snapshot (a restored call
                 // is not DTMF-blocked — the reason set is cleared above too); resolved only on a fresh
                 // answer. `block DTMF` after a restore on a plain relay gates whichever side's PT is
@@ -1143,6 +1144,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             far_codec: &far_codec,
             near_telephone_event: snapshot.near_telephone_event,
             far_telephone_event: None,
+            near_comfort_noise: None,
+            far_comfort_noise: None,
             // Noise suppression, echo cancellation and record-tone detection are not carried in the
             // checkpoint snapshot, so a cold restore resumes without them — matching how a
             // recording is not restored. The controller re-arms them by re-issuing the profile.

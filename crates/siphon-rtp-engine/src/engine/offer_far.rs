@@ -308,6 +308,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     local.far_offered_codecs = far_offered_codecs;
                 }
                 call.near_offered_telephone_events = telephone_events;
+                call.near_offered_comfort_noise = Vec::new();
                 call.far_sip_call_id = None;
                 true
             }

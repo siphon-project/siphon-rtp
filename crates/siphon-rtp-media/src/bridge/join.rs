@@ -21,9 +21,10 @@ use super::split::{
 };
 use super::wire_rate::{validate_wire_sample_rate, wire_resampler, WireRateError};
 
-/// Chunks (of [`super::split::PLAYOUT_CHUNK_MS`] each) a [`JoinBed`] holds: the 20 ms being played
-/// plus slack for a 40 ms ptime and one tick of scheduling jitter.
-const BED_CHUNKS: usize = 3;
+/// Chunks (of [`super::split::PLAYOUT_CHUNK_MS`] each) a [`JoinBed`] keeps beyond the egress frame it
+/// is built for: one for the chunk that arrives while a frame is being cut, one for a tick of
+/// scheduling jitter.
+const SLACK_CHUNKS: usize = 2;
 
 /// Longest input frame, in milliseconds, a [`JoinPlayoutWriter`] resamples without growing its
 /// scratch. A longer frame still works; it just allocates once.
@@ -32,6 +33,7 @@ const WRITER_SCRATCH_MS: usize = 120;
 /// The media actor's end: a fixed ring of the bot's audio at one direction's egress rate.
 pub struct JoinBed {
     reader: MonoPlayoutReader,
+    egress_rate_hz: u32,
     ring: Box<[i16]>,
     /// Index of the oldest sample.
     head: usize,
@@ -44,13 +46,23 @@ pub struct JoinBed {
 
 impl JoinBed {
     /// A bed for a direction whose egress runs at `egress_rate_hz`, fed by `reader` (a queue built
-    /// at that same rate by [`JoinPlayoutWriter::new`]).
+    /// at that same rate by [`JoinPlayoutWriter::new`]), sized for a frame of one chunk (20 ms).
     #[must_use]
     pub fn new(egress_rate_hz: u32, reader: MonoPlayoutReader) -> Self {
+        Self::for_frame(egress_rate_hz, 0, reader)
+    }
+
+    /// A bed for a direction whose egress frame is `frame_samples` long (its ptime at the egress
+    /// rate): the ring holds the whole frame plus two chunks of slack, so a frame can be cut
+    /// while the next chunk arrives. Allocated once, here.
+    #[must_use]
+    pub fn for_frame(egress_rate_hz: u32, frame_samples: usize, reader: MonoPlayoutReader) -> Self {
         let chunk = playout_chunk_samples(egress_rate_hz).max(1);
+        let frame_chunks = frame_samples.div_ceil(chunk).max(1);
         Self {
             reader,
-            ring: vec![0; chunk * BED_CHUNKS].into_boxed_slice(),
+            egress_rate_hz,
+            ring: vec![0; chunk * (frame_chunks + SLACK_CHUNKS)].into_boxed_slice(),
             head: 0,
             len: 0,
             scratch: vec![0; chunk].into_boxed_slice(),
@@ -109,6 +121,27 @@ impl JoinBed {
         true
     }
 
+    /// The rate the ring is at, which the direction it is installed on must encode at.
+    #[must_use]
+    pub fn egress_rate_hz(&self) -> u32 {
+        self.egress_rate_hz
+    }
+
+    /// Whether the ring can serve an egress frame of `frame_samples`: it holds the frame and the
+    /// slack. A bed that cannot is refused at attach rather than played wrongly.
+    #[must_use]
+    pub fn serves_frame(&self, frame_samples: usize) -> bool {
+        let chunk = playout_chunk_samples(self.egress_rate_hz).max(1);
+        self.ring.len() >= frame_samples + SLACK_CHUNKS * chunk
+    }
+
+    /// Whether the bot's transport has dropped its end of the queue: nobody will ever send more, so
+    /// the bed is dead weight and the direction should be a plain relay again.
+    #[must_use]
+    pub fn writer_gone(&self) -> bool {
+        self.reader.writer_gone()
+    }
+
     /// Whether the ring holds any audio, so a bot-only frame is worth sending.
     #[must_use]
     pub fn has_audio(&self) -> bool {
@@ -133,6 +166,15 @@ impl JoinBed {
     #[must_use]
     pub fn buffered_samples(&self) -> usize {
         self.len
+    }
+
+    /// Drop what the ring holds (not what is still queued behind it) and count it as dropped: the
+    /// tail of a bot's speech too short for a frame, which would otherwise sit there and be mixed
+    /// into the party's speech whenever the next frame came.
+    pub fn discard_buffered(&mut self) {
+        self.dropped_samples += self.len as u64;
+        self.head = 0;
+        self.len = 0;
     }
 
     /// Drop everything held and queued, so a bot that is gone does not play on.
@@ -263,6 +305,55 @@ mod tests {
         let (writer, reader, _) =
             JoinPlayoutWriter::new(rate, rate, None).expect("a serviceable rate");
         (writer, JoinBed::new(rate, reader))
+    }
+
+    #[test]
+    fn discarding_the_buffered_tail_counts_it_as_dropped() {
+        let (mut writer, mut bed) = bed_with_writer(8_000);
+        writer.push_frame(&chunk(8_000, 7));
+        assert!(bed.refill());
+        assert_eq!(bed.buffered_samples(), 160);
+        bed.discard_buffered();
+        assert_eq!(bed.buffered_samples(), 0);
+        assert_eq!(bed.dropped_samples(), 160);
+        assert!(!bed.has_audio());
+    }
+
+    #[test]
+    fn the_bed_notices_when_the_writer_is_dropped() {
+        let (mut writer, mut bed) = bed_with_writer(8_000);
+        assert!(!bed.writer_gone());
+        writer.push_frame(&chunk(8_000, 7));
+        drop(writer);
+        assert!(bed.writer_gone());
+        // What was already queued can still be read; the owner decides whether to play it.
+        assert!(bed.refill());
+        assert_eq!(bed.egress_rate_hz(), 8_000);
+    }
+
+    #[test]
+    fn a_bed_is_sized_for_the_frame_it_serves() {
+        let chunk = playout_chunk_samples(8_000);
+        for (frame_ms, chunks) in [
+            (10usize, 3usize),
+            (20, 3),
+            (30, 4),
+            (40, 4),
+            (60, 5),
+            (120, 8),
+        ] {
+            let frame = 8 * frame_ms;
+            let (_writer, reader, _) = JoinPlayoutWriter::new(8_000, 8_000, None).expect("rate");
+            let bed = JoinBed::for_frame(8_000, frame, reader);
+            assert_eq!(bed.capacity_samples(), chunks * chunk, "{frame_ms} ms");
+            assert!(bed.serves_frame(frame), "{frame_ms} ms");
+            assert!(!bed.serves_frame(frame + chunk + 1), "{frame_ms} ms");
+        }
+        // The plain constructor is for the 20 ms chunk: a longer frame is not served.
+        let (_writer, reader, _) = JoinPlayoutWriter::new(8_000, 8_000, None).expect("rate");
+        let plain = JoinBed::new(8_000, reader);
+        assert!(plain.serves_frame(chunk));
+        assert!(!plain.serves_frame(2 * chunk));
     }
 
     #[test]

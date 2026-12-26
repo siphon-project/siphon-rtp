@@ -66,6 +66,7 @@ fn direction(
         egress_ssrc,
         egress_payload_type: egress_codec.payload_type,
         telephone_event_in: None,
+        comfort_noise_in: None,
         telephone_event_out: None,
         noise_suppression: false,
         echo: siphon_rtp_engine::media_pipeline::EchoProfile::default(),
