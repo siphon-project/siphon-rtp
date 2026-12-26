@@ -23,6 +23,28 @@ pub(super) mod actor;
 mod anchor;
 mod x3;
 
+/// Test hooks of a takeover's stages: parked after it marked the call, parked after the actor applied
+/// its attach (each `(reached, proceed)`), and run inside its read of the recordings.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct TakeoverHooks {
+    pub(super) marked: std::sync::Mutex<Option<TakeoverGate>>,
+    pub(super) applied: std::sync::Mutex<Option<TakeoverGate>>,
+    pub(super) heard_scan: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs once between the two reads of [`Engine::recording_is_pending_or_registered`], with the
+    /// registered recordings.
+    pub(super) between_recording_reads: std::sync::Mutex<Option<RecordingReadsHook>>,
+}
+
+/// A hook run with the registered recordings.
+#[cfg(test)]
+pub(super) type RecordingReadsHook =
+    Box<dyn FnOnce(&dashmap::DashMap<String, super::record::AudioRecording>) + Send>;
+
+/// `(reached, proceed)`: the takeover notifies the first and waits for the second.
+#[cfg(test)]
+pub(super) type TakeoverGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
 /// Everything [`Engine::setup_ws_bridge`] needs to stand one WebSocket-takeover bridge up. A struct
 /// rather than a parameter list because a secure takeover adds the leg's SRTP state and its ICE gate
 /// to an already-wide signature.

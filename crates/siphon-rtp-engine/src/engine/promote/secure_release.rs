@@ -59,6 +59,14 @@ pub(in crate::engine) enum HeldAnswer {
     /// refused before the hold is released, because the twin would install a fresh SDES leg over the
     /// restored bridge flows' kept one. The call stays held, as it was.
     SwitchRefused(PipelineKind),
+    /// A DTLS re-handshake while another release of the call is under way: refused, because the new
+    /// association would be installed over a bridge that is being handed back. The controller
+    /// retries once the release has ended.
+    ReleaseInFlight(PipelineKind),
+    /// A DTLS re-handshake whose release of the hold failed and left the call held: refused, the
+    /// new association is not installed. Only that is guaranteed: a release can fail after the
+    /// actor has surrendered its streams, so the call's media may be in a partial state.
+    ReleaseFailed(PipelineKind),
 }
 
 impl HeldAnswer {
@@ -69,7 +77,9 @@ impl HeldAnswer {
             | Self::Kept(kind)
             | Self::ReleasedForRekey(kind)
             | Self::SplitRefusesRekey(kind)
-            | Self::SwitchRefused(kind) => kind,
+            | Self::SwitchRefused(kind)
+            | Self::ReleaseInFlight(kind)
+            | Self::ReleaseFailed(kind) => kind,
         }
     }
 }
@@ -104,11 +114,71 @@ pub(in crate::engine) fn carried_leg(
     Some(live.clone())
 }
 
+/// What a [`Engine::release_secure_hold`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::engine) enum Released {
+    /// The call is not held any more (it was released here, or was not held).
+    Done,
+    /// Another release of the call is under way and this entry did nothing.
+    InFlight,
+}
+
+/// The mark of a release under way on a call's hold, cleared when the release ends however it ends.
+struct ReleaseClaim<'a, D: Datapath + Clone + Send + 'static> {
+    engine: &'a Engine<D>,
+    call_id: &'a str,
+}
+
+impl<D: Datapath + Clone + Send + 'static> Drop for ReleaseClaim<'_, D> {
+    fn drop(&mut self) {
+        if let Some(mut call) = self.engine.calls.get_mut(self.call_id) {
+            if let Some(hold) = call.secure_hold.as_mut() {
+                hold.releasing = false;
+            }
+        }
+    }
+}
+
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Give a held call back to its crypto bridge. Registers the bridge's side first, then stops the
     /// actor and starts the bridge from where the actor left each stream. On a failure before the
     /// bridge is registered the call stays held, with its actor running.
-    pub(in crate::engine) async fn release_secure_hold(&self, call_id: &str) -> Result<(), String> {
+    ///
+    /// **Not cancellable once it has started.** Once the actor has been asked to surrender, a dropped
+    /// release leaves a call with no media on the actor and a bridge registered but not started; no
+    /// production path drops this future (each caller awaits it to the end), and the mark below is
+    /// cleared on a drop only so that the call is not also left looking "in flight" for ever.
+    ///
+    /// One release at a time: a second entry while the first awaits the actor (a `detach_ws_bridge`
+    /// racing a `detach_x3` on the same held call) finds the hold marked and does nothing, so the
+    /// bridge is never registered twice.
+    pub(in crate::engine) async fn release_secure_hold(
+        &self,
+        call_id: &str,
+    ) -> Result<Released, String> {
+        let claimed = self
+            .calls
+            .get_mut(call_id)
+            .and_then(|mut call| {
+                call.secure_hold
+                    .as_mut()
+                    .map(|hold| !std::mem::replace(&mut hold.releasing, true))
+            })
+            .unwrap_or(true);
+        if !claimed {
+            return Ok(Released::InFlight);
+        }
+        // Clears the mark on every exit, a dropped future included.
+        let _claim = ReleaseClaim {
+            engine: self,
+            call_id,
+        };
+        self.release_secure_hold_once(call_id)
+            .await
+            .map(|()| Released::Done)
+    }
+
+    async fn release_secure_hold_once(&self, call_id: &str) -> Result<(), String> {
         let Some((hold, near, far)) = self
             .owned_call_internal(call_id, |call| {
                 Some((call.secure_hold.clone()?, call.near, call.far?))
@@ -430,6 +500,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
             return HeldAnswer::Unheld(resolved);
         };
+        // Another release is handing the call back: this answer would rebuild or re-key the actor
+        // that release is stopping.
+        if hold.releasing {
+            return HeldAnswer::ReleaseInFlight(resolved);
+        }
         // Only a held bridge's own associations are judged here: a re-offer that already moved the
         // hold onto a decoding kind has no bridge association left to differ from.
         let held_keying = hold
@@ -459,8 +534,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 call_id,
                 "a DTLS re-handshake ends the hold: the call goes back to its bridge first"
             );
-            if let Err(reason) = self.release_secure_hold(call_id).await {
-                tracing::error!(target: "siphon_rtp::media", call_id, reason, "held call could not go back to its bridge");
+            // Boxed: the release's future is large and this sits inside the answer's.
+            match Box::pin(self.release_secure_hold(call_id)).await {
+                Ok(Released::InFlight) => return HeldAnswer::ReleaseInFlight(resolved),
+                Ok(Released::Done) => {}
+                Err(reason) => {
+                    tracing::error!(target: "siphon_rtp::media", call_id, reason, "held call could not go back to its bridge");
+                    // Still held: the new association would be installed over the actor's.
+                    if self.is_secure_held(call_id) {
+                        return HeldAnswer::ReleaseFailed(resolved);
+                    }
+                }
             }
             return HeldAnswer::ReleasedForRekey(resolved);
         }

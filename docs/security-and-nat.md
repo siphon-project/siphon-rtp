@@ -1947,8 +1947,17 @@ bot (the second channel for the offerer, the first for the answerer):
     that attach is not fed the parked party's voice either. Neither side holds the call's tee gate
     across the other, so a takeover or a re-offer answer never waits behind a tee dial. **Fails
     closed:** a tee whose view cannot be built or confirmed is refused. A recording started
-    mid-takeover takes neither the gate nor the mark: it taps the actor's egress, which already
-    carries the takeover's view. One running at the detach keeps running with the normal view. A
+    mid-takeover takes the same handshake as a tee, with its own pending record (its label,
+    mixer, rate and layout): the recording writes the record before it looks at the call's mark,
+    and the takeover marks the call before it reads the pending records, **pending first and
+    then the registered recordings**, because a recording moves from pending to registered and the
+    other order can see it in neither. A recording both sides saw is given the sink once (replaced
+    by label). After the actor has applied the takeover's attach, every label the takeover gave a sink that the
+    tee pass did not already judge, and that is no tee and no recording (pending or registered) any
+    more, has its sink and view tag taken off again (the stand-up of a recording failed after the
+    read), so a failed recording leaves nothing on the takeover; the same test reads the pending
+    records first. One running at the detach keeps
+    running with the normal view. A
     recording of `direction: ingress` records the other party's own voice throughout.
   - **Refused by name:** the first source of a multi-source tee carries what each source call
     received, one channel per call, with no "what the party hears" channel to give the bot to:
@@ -1992,6 +2001,28 @@ bot (the second channel for the offerer, the first for the answerer):
     actor, and their taps are re-installed on the bridge's endpoints. The bridge relays each peer's
     own stream, so the warrant changes nothing a party receives. Any other hold (a recording a
     takeover started on the actor, say) keeps the call on the actor until it ends.
+    **One release at a time.** A release of a held call marks the hold while it awaits the actor
+    (cleared on every exit, a dropped future included); a second entry (a `detach_ws_bridge`
+    racing a `detach_x3`) does nothing and reports that one is under way, and any answer
+    arriving meanwhile (a re-handshake or not) is refused (`secure-release-in-progress`, retry)
+    instead of installing over the bridge being handed back. The check narrows the window but does
+    not close it: an answer that read the hold just before the release marked it is not refused. **A failed release keeps the holds**: the interception and
+    capture holds the release was entered for stay recorded while the call is still held, so a
+    later release or a re-offer finds them; once the call is back on its bridge, whatever the
+    release reported, the interception and the capture are carried onto it. **Lock order:** the
+    interception lock is taken before the capture lock, never the reverse; the capture paths drop
+    their reasons under their lock but demote after dropping it (a demotion can carry the
+    interceptions), and the demotion re-reads the call's reasons, so a capture begun meanwhile
+    keeps the call held. The reasons put back after a failed release are only those still wanted:
+    an interception that ended, or a capture that stopped, meanwhile is not put back. A release
+    entered from an interception detach can refuse a concurrent answer with the generic
+    `secure-release-in-progress` (no interception is named); that happens only while another
+    release of the call is under way, which after an earlier failed release a retry can be. An
+    answer that would re-key the association while the release fails and leaves the call held is
+    refused `secure-release-failed`: the new association is not installed, and nothing more is
+    promised, because a release can fail after the actor has surrendered its streams. A
+    `start_capture` that races a release can fail loudly with "media actor unavailable" and is
+    retried by the controller.
   - **A prompt toward the parked party** (`play_media`, `play_dtmf`) is ticked ahead of the isolation's
     silence on the parked party's own egress, so it rides the same SSRC, sequence and timestamp
     clock and is sealed under the same SRTP context (RFC 3550 §5.1, RFC 3711 §3.3.1, §9.1): no new

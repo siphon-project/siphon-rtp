@@ -2170,7 +2170,7 @@ async fn tee_starting_around_a_takeover(mut rig: Rig, when: TeeStarts) {
     let reached = Arc::new(tokio::sync::Notify::new());
     let proceed = Arc::new(tokio::sync::Notify::new());
     if matches!(when, TeeStarts::BetweenMarkAndRead) {
-        *rig.engine.takeover_marked_gate.lock().expect("hook") =
+        *rig.engine.takeover_hooks.marked.lock().expect("hook") =
             Some((reached.clone(), proceed.clone()));
     }
     let engine = &rig.engine;

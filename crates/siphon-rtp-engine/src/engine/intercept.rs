@@ -71,6 +71,10 @@ pub(super) struct X3Session {
 /// carry across an answer, end). Installing is always "the whole set of the call", so two of them
 /// interleaving could install a set missing the other's session and silently drop its taps. It is
 /// taken by the entry points only, never by the helpers they call.
+///
+/// **Lock order: this lock before `captures.change`, never the reverse.** The interception paths
+/// that hold this lock may carry a capture onto a new media path (which takes `captures.change`);
+/// the capture paths drop `captures.change` before they release a hold, which may take this one.
 #[derive(Default)]
 pub(super) struct X3Sessions {
     map: DashMap<String, Vec<X3Session>>,

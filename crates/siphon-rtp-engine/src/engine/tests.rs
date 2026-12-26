@@ -137,6 +137,7 @@ mod siprec_per_leg;
 mod split_recording_teardown;
 mod srtcp_ledger;
 mod stream_identity;
+mod takeover_followups;
 mod tee_sendonly;
 mod tee_undecodable;
 mod transcode_offer;

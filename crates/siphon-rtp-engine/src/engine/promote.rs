@@ -438,6 +438,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             })
     }
 
+    /// Carry the interception and the capture of a call that is back on its bridge. No interception
+    /// is left when this is entered from the release of the last one, which holds the interception
+    /// lock, so only a call that still has sessions takes the lock again.
+    async fn carry_bridge_holds_after_release(&self, call_id: &str) {
+        if self.x3_sessions.contains_key(call_id) {
+            self.carry_x3_across_answer(call_id).await;
+        } else {
+            self.carry_capture_across_answer(call_id).await;
+        }
+    }
+
     /// Demote a *promoted passthrough* relay back to the in-kernel `FlowAction::Forward` fast path once
     /// nothing holds it in userspace: deregister the [`MediaCall`] actor (relay-only or processing) and
     /// reinstall the stored `Forward` rules (the same ones promotion redirected away from). Best-effort
@@ -541,7 +552,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// (`Echo`, `MediaOp`, `WsSplit`, `WsTakeover` do). The inverse of
     /// [`Self::upgrade_relay_to_processing`]; on a failure to rebuild, the processing actor is put
     /// back so the call is left as it was.
-    async fn downgrade_to_relay_if_only_relay_holds(&self, call_id: &str) {
+    pub(super) async fn downgrade_to_relay_if_only_relay_holds(&self, call_id: &str) {
         // Holds that need the decode and re-encode: with any of them left, nothing is downgraded.
         let needs_processing = |engine: &Self| {
             engine.calls.get(call_id).is_none_or(|call| {
@@ -588,6 +599,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // arrived. The actor is still registered, so what it handed over goes straight back.
         if needs_processing(self) || self.media.is_split_marked(call_id) {
             self.restore_attachments(call_id, attachments);
+            return;
+        }
+        // …or the last hold ended and the call was demoted meanwhile: nothing is left to hold the
+        // call, and what the actor handed over belongs to holds that are gone, so it is dropped
+        // rather than re-promoting a call with no hold and an orphan sink.
+        if !self.call_has_userspace_hold(call_id) || !self.media.is_media_call(call_id) {
+            tracing::error!(target: "siphon_rtp::media", call_id, "the call is no longer held in userspace or on a media actor after the actor handed over its attachments; they are dropped");
             return;
         }
         self.media.deregister(call_id);
@@ -837,16 +855,47 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // interception never changes what a party receives, and the bridge relays the peer's own
         // stream). Their reasons are dropped here and their taps re-installed on the bridge.
         if self.is_secure_held(call_id) && self.only_bridge_carried_holds(call_id) {
+            // Dropped before the release so the re-tap sees a call that holds nothing, and put back
+            // if the release leaves the call held: the hold is then still what they are for.
+            let mut dropped = Vec::new();
             if let Some(mut call) = self.calls.get_mut(call_id) {
-                call.promotion_reasons
-                    .retain(|reason| !BRIDGE_CARRIED_HOLDS.contains(reason));
+                for reason in BRIDGE_CARRIED_HOLDS {
+                    if call.promotion_reasons.remove(&reason) {
+                        dropped.push(reason);
+                    }
+                }
             }
             // Boxed: the release re-taps the call's tees, whose own teardown can release a hold.
-            if let Err(reason) = Box::pin(self.release_secure_hold(call_id)).await {
+            let released = Box::pin(self.release_secure_hold(call_id)).await;
+            if let Err(reason) = &released {
                 tracing::error!(target: "siphon_rtp::media", call_id, reason, "held call could not go back to its bridge");
+            }
+            if self.is_secure_held(call_id) {
+                // Still held, whatever the release returned: the holds are what it is held for. Not
+                // when another release is under way, which owns the call's outcome: a hold put back
+                // here would outlive its success.
+                // Only those still asked for: an interception that ended, or a capture that
+                // stopped, while the release ran must not leave a hold that keeps the call on the
+                // actor.
+                if !matches!(released, Ok(secure_release::Released::InFlight)) {
+                    // Computed before the write guard: no map read nests inside it.
+                    let kept: Vec<PromotionReason> = dropped
+                        .into_iter()
+                        .filter(|reason| match reason {
+                            PromotionReason::X3 => self.x3_sessions.contains_key(call_id),
+                            PromotionReason::Capture => self.is_capturing(call_id),
+                            _ => false,
+                        })
+                        .collect();
+                    if let Some(mut call) = self.calls.get_mut(call_id) {
+                        call.promotion_reasons.extend(kept);
+                    }
+                }
                 return;
             }
-            Box::pin(self.carry_x3_across_answer(call_id)).await;
+            // Back on its bridge, whatever the release reported (its last step can fail after the
+            // call is already there): the interception and the capture follow it.
+            Box::pin(self.carry_bridge_holds_after_release(call_id)).await;
             return;
         }
         if self.call_has_userspace_hold(call_id) {
@@ -861,6 +910,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // Boxed: the release re-taps the call's tees, whose own teardown can release a hold.
             if let Err(reason) = Box::pin(self.release_secure_hold(call_id)).await {
                 tracing::error!(target: "siphon_rtp::media", call_id, reason, "held call could not go back to its bridge");
+            }
+            // An interception or a capture can still be running with no reason left on the call
+            // (their holds were dropped by an earlier release that failed): once the call is back
+            // on its bridge they follow it.
+            if !self.is_secure_held(call_id) {
+                Box::pin(self.carry_bridge_holds_after_release(call_id)).await;
             }
             return;
         }
@@ -934,6 +989,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(mut call) = self.calls.get_mut(call_id) {
             call.text_promotion_reasons.remove(&reason);
         }
+        self.demote_text_if_idle(call_id).await;
+    }
+
+    /// Demote the text stream to the in-kernel relay if no text hold is left.
+    pub(super) async fn demote_text_if_idle(&self, call_id: &str) {
         let idle = self
             .owned_call_internal(call_id, |call| call.text_promotion_reasons.is_empty())
             .unwrap_or(true);

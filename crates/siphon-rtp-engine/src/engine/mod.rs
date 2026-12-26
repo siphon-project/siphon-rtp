@@ -1102,11 +1102,9 @@ pub struct Engine<D: Datapath> {
     /// Test hooks of a ring toward the app (`association_far`).
     #[cfg(test)]
     ring_gates: association_far::RingGates,
-    /// Test hook: the next takeover parks right after it marked the call, before it reads the tees
-    /// (`reached`, `proceed`).
+    /// Test hooks of a takeover's stages ([`takeover::TakeoverHooks`]).
     #[cfg(test)]
-    takeover_marked_gate:
-        std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    takeover_hooks: takeover::TakeoverHooks,
     /// Test hook: the next offer that reserves a session parks until released
     /// (`reached`, `proceed`).
     #[cfg(test)]

@@ -749,7 +749,12 @@ pub(super) async fn srtp_transcrypt_rig() -> Rig {
 
 /// A plain A and a DTLS-SRTP B (`PipelineKind::Dtls`).
 pub(super) async fn dtls_rig() -> Rig {
-    let engine = engine_with_dispatcher();
+    dtls_rig_on(engine_with_dispatcher()).await
+}
+
+/// [`dtls_rig`] on an engine of the caller's making (one with a pcap spool, say) that already runs
+/// the redirect dispatcher ([`engine_with_dispatcher_of`]).
+pub(super) async fn dtls_rig_on(engine: Engine<UdpLoopbackDatapath>) -> Rig {
     let (phone_a, addr_a) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
     let peer_b = Arc::new(
         UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 3), 0))

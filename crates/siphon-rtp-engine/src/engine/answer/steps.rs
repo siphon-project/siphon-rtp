@@ -177,16 +177,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             })
         })?;
         // A call held for a split stays on the actor's kind (promote/secure_hold.rs).
-        let held = self
-            .settle_held_pipeline(
-                call_id,
-                pipeline,
-                (
-                    info.fingerprint.as_ref(),
-                    near_dtls.map(|keying| &keying.peer_fingerprint),
-                ),
-            )
-            .await;
+        // Boxed: its future holds a whole release and this sits inside the answer's.
+        let held = Box::pin(self.settle_held_pipeline(
+            call_id,
+            pipeline,
+            (
+                info.fingerprint.as_ref(),
+                near_dtls.map(|keying| &keying.peer_fingerprint),
+            ),
+        ))
+        .await;
         if matches!(held, HeldAnswer::SplitRefusesRekey(_)) {
             // RFC 5764 / RFC 8842 §3.1: the new association would key a leg the actor does not have.
             let reason = if self.has_actor_takeover(call_id) {
@@ -200,6 +200,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             };
             return Err(Box::new(CmdResult::Error {
                 reason: reason.to_string(),
+            }));
+        }
+        if matches!(held, HeldAnswer::ReleaseInFlight(_)) {
+            return Err(Box::new(CmdResult::Error {
+                reason:
+                    "answer: secure-release-in-progress: the held call is being handed back to \
+                         its bridge; send the answer again once that has finished"
+                        .to_string(),
+            }));
+        }
+        if matches!(held, HeldAnswer::ReleaseFailed(_)) {
+            return Err(Box::new(CmdResult::Error {
+                reason: "answer: secure-release-failed: the held call could not be handed back to \
+                         its bridge for the new association, so the new association was not \
+                         installed; retry, or detach first"
+                    .to_string(),
             }));
         }
         if matches!(held, HeldAnswer::SwitchRefused(_)) {

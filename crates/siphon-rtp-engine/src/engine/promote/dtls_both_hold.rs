@@ -163,6 +163,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 plans: Vec::new(),
                 plain: None,
                 carry: None,
+                releasing: false,
                 signalled: (inputs.near.remote_rtp, inputs.far.remote_rtp),
             },
         );
