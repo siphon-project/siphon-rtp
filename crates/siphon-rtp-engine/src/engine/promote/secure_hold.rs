@@ -119,6 +119,11 @@ pub(in crate::engine) struct HoldInputs {
     far_codec: CodecSpec,
     near_telephone_event: Option<u8>,
     far_telephone_event: Option<u8>,
+    /// The comfort-noise type A's pauses arrive on: the one in the SDP A **received** (B's answer),
+    /// RFC 3264 §6.1 / §7.
+    near_ingress_comfort_noise: Option<u8>,
+    /// The comfort-noise type B's pauses arrive on: the one in the SDP B received (A's offer).
+    far_ingress_comfort_noise: Option<u8>,
     /// The legs that are `asymmetric`: whatever rebuilds the actor installs no learning latch there.
     latch_off: super::super::LegLatchOff,
 }
@@ -162,10 +167,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     || call
                         .promotion_reasons
                         .contains(&PromotionReason::WsTakeover)
+                    || call.promotion_reasons.contains(&PromotionReason::WsJoin)
                 {
                     Some((
                         "already-bridged",
-                        "the call already has a WebSocket takeover or a split",
+                        "the call already has a WebSocket takeover, a joined bot or a split",
                     ))
                 } else if call.is_single_leg() || call.far_codec.is_none() {
                     Some(("not-answered", "the call has no answered far party"))
@@ -199,6 +205,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 far_codec: call.far_codec.clone()?,
                 near_telephone_event: call.near_telephone_event.map(|event| event.payload_type),
                 far_telephone_event: call.far_telephone_event,
+                near_ingress_comfort_noise: call.far_comfort_noise,
+                far_ingress_comfort_noise: call.near_comfort_noise(),
                 latch_off: call.latch_off,
             })
         })
@@ -225,10 +233,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             far_codec: &inputs.far_codec,
             near_telephone_event: inputs.near_telephone_event,
             far_telephone_event: inputs.far_telephone_event,
-            // The held call's pauses are not told from speech (a restored or held call negotiated
-            // none, as far as the checkpoint records).
-            near_comfort_noise: None,
-            far_comfort_noise: None,
+            // RFC 3389 §2: each party's comfort-noise type, so its pauses are told from speech. A
+            // call restored from a checkpoint negotiated none, as far as the checkpoint records.
+            near_comfort_noise: inputs.near_ingress_comfort_noise,
+            far_comfort_noise: inputs.far_ingress_comfort_noise,
             // A call that needed any of these would not have resolved to a crypto bridge.
             noise_suppression: false,
             echo: EchoProfile::default(),

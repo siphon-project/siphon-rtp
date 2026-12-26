@@ -423,6 +423,16 @@ impl Call {
         self.near_offered_comfort_noise = info.comfort_noise_payload_types();
     }
 
+    /// The near party's negotiated RFC 3389 comfort-noise payload type: of the ones it declared, the
+    /// one at the clock rate of its codec (RFC 3389 §2).
+    pub(super) fn near_comfort_noise(&self) -> Option<u8> {
+        let codec = self.near_codec.as_ref()?;
+        self.near_offered_comfort_noise
+            .iter()
+            .find(|(clock_rate_hz, _)| *clock_rate_hz == codec.clock_rate_hz)
+            .map(|(_, payload_type)| *payload_type)
+    }
+
     /// Record A's keying as [`near_sdes_after_reoffer`] settled it.
     fn record_near_sdes(&mut self, keys: Option<(CryptoAttribute, CryptoAttribute)>) {
         if let Some((local, remote)) = keys {

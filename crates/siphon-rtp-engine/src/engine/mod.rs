@@ -653,6 +653,12 @@ struct Call {
     /// with `near_telephone_event` so `block DTMF` can gate the telephone-event PT of either leg even
     /// on a plain (untranscoded) relay. `None` until the call is answered / if the far leg has none.
     far_telephone_event: Option<u8>,
+    /// The far leg's negotiated RFC 3389 comfort-noise payload type (the one at its codec's clock
+    /// rate), captured at answer: with `near_offered_comfort_noise` it tells a party's pauses in
+    /// discontinuous transmission from speech wherever the call is rebuilt on the decoding actor (a
+    /// hold, a promotion). `None` for a call restored from an HA snapshot or one whose far party
+    /// declared none.
+    far_comfort_noise: Option<u8>,
     /// How this call's media is handled once answered (set in `answer`).
     pipeline: PipelineKind,
     /// Whether the controller pinned this call to opaque relay (`ProfileFlags.fax_passthrough`),
@@ -851,6 +857,11 @@ enum PromotionReason {
     /// (`attach_ws_bridge` on a call whose media runs there): the other party is parked, isolated and
     /// played silence. Holds the call exactly as [`Self::WsSplit`] does, crypto bridges included.
     WsTakeover,
+    /// A WebSocket bot has joined (or whispers into) this call (`attach_ws_bridge` with `mode: join`
+    /// or `whisper`): the call is held in the decoding actor so the bot can be summed into what a
+    /// party hears. Nothing is isolated and nobody is parked. A crypto bridge is held exactly as
+    /// [`Self::WsSplit`] holds it.
+    WsJoin,
     /// A per-call media pcap capture is running (`start_capture`, or the offer's `capture` flag):
     /// the taps sit on the media actor's decrypted ingress, so a plain relay is held **relay-only**.
     Capture,
@@ -1242,6 +1253,18 @@ pub struct Engine<D: Datapath> {
     /// call whose media runs in the media actor). One per call; held here for the same reason
     /// `ws_splits` is: the transport task outlives control ops and is torn down on `delete`.
     ws_actor_takeovers: DashMap<String, takeover::actor::ActorTakeover>,
+    /// Live joined (or whispering) bots, keyed by call-id (`attach_ws_bridge` with `mode: join` or
+    /// `whisper`). One per call; held here for the same reason `ws_actor_takeovers` is: the
+    /// transport task outlives control ops and is torn down on `delete`.
+    ws_joins: DashMap<String, takeover::join::WsJoin>,
+    /// The transports' reports that a joined bot's stream ended, for the daemon task that restores
+    /// the call ([`Engine::drive_ended_joins`]). Bounded.
+    join_ended: (
+        flume::Sender<takeover::join::JoinEnded>,
+        flume::Receiver<takeover::join::JoinEnded>,
+    ),
+    /// Numbers each join, so a report that outlived its join never ends a later join of the same id.
+    next_join_id: std::sync::atomic::AtomicU64,
     /// Decoded host-file prompts, so a bed played to many callers is decoded once
     /// ([`crate::prompt_cache`]).
     prompts: Arc<crate::prompt_cache::PromptCache>,

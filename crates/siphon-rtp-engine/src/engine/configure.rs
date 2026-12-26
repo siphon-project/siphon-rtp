@@ -152,6 +152,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             ws_tees: DashMap::new(),
             ws_splits: DashMap::new(),
             ws_actor_takeovers: DashMap::new(),
+            ws_joins: DashMap::new(),
+            join_ended: flume::bounded(super::takeover::join::JOIN_ENDED_QUEUE),
+            next_join_id: std::sync::atomic::AtomicU64::new(1),
             prompts: Arc::new(crate::prompt_cache::PromptCache::new(
                 DEFAULT_PROMPT_CACHE_BYTES,
             )),

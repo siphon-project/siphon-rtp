@@ -54,6 +54,12 @@ pub enum BridgeError {
 /// controller (`ws_bridge_ended` / `ws_tee_ended`, reason `transport_error`), which can act on it.
 pub const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The largest WebSocket message or frame the engine accepts from a bot it dialled. Audio arrives in
+/// ptime-sized frames (at most [`crate::bridge::audio::MAX_FRAME_SAMPLES`] samples of L16, 11 520
+/// bytes); this leaves room for a bot that batches a few hundred milliseconds, and no more, so a
+/// peer cannot make a reactor thread buffer and decode a message of tens of megabytes.
+pub const MAX_INBOUND_MESSAGE_BYTES: usize = 256 * 1024;
+
 /// Send one message to a WebSocket peer, giving up after [`WS_WRITE_TIMEOUT`]. Every write a bridge
 /// or a tee makes goes through here, so no stream can block on a peer for longer than that.
 pub(crate) async fn send_within<W>(sink: &mut W, message: Message) -> Result<(), BridgeError>

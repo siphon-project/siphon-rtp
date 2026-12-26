@@ -2045,6 +2045,33 @@ bot (the second channel for the offerer, the first for the answerer):
   - **SRTP:** a secure call keeps its SSRC, sequence numbers, rollover counter and SRTCP index
     through the attach and the detach (RFC 3711 §3.3.1, §3.3.2), and a tee's `start` frame opens the same stream throughout.
 
+### Layer 5d-v — A bot joined into a call
+
+`attach_ws_bridge` with `mode: join` or `whisper` adds a bot to an answered two-party call without
+moving or isolating either party. It reuses the 5d-ii hold (`PromotionReason::WsJoin`): a plain relay
+is promoted into the decoding actor, a crypto bridge hands its legs to it, and the source gate, the
+secure latch, the SRTP/DTLS keys and ICE selection are the call's own and are not touched (RFC 3711
+§3.3.1: the streams carry on; RFC 3550 §8.2 for the new stream a promoted plain relay starts).
+
+- **Hearing.** The bot's audio is added to each hearer's egress (both parties, or only `whisper_to`)
+  at that party's own rate. A party that is not a hearer never receives bot audio; its stream is the
+  other party's voice decoded and re-encoded by the actor (a plain relay is promoted to decode, so
+  it is not a verbatim copy). The bot hears one mono saturating sum of both parties' ingress, taken
+  after the gate.
+- **Refusals** come before any side effect (no dial, hold or fork): the takeover's own checks plus
+  `ws-takeover-join-party`, `-mode-mismatch`, `-already-bridged` and `-join-profile`.
+- **End.** A detach, a bot that closes, a transport error, a delete or a re-offer the stream cannot
+  follow end the join once (one teardown, decided by the registry entry, which stays until the hold
+  is released so a detach or an attach of the same call waits for it); the hold is released with no
+  re-INVITE, a running pcap capture and interception are carried across the promotion and back, and
+  the bot is sent `stop` (naming why: `detached`, `call_ended` or `transport_error`) and a WebSocket
+  Close. An actor that does not confirm the bot off three times in a row is treated as wedged: the
+  join ends from the engine's side (forks retired, hold released, one `ws_bridge_ended` with
+  `transport_error`) so a stuck call cannot keep a bot and its queues for ever. A teardown of an
+  earlier instance of a call id never takes the join of the call that replaced it.
+- **Interception (X3)** delivers what the target hears, so the bot is on the intercepted stream like
+  any other audio. An interception never changes the path a join takes or any refusal.
+
 ### Layer 5c — The conference (MCU) Redirect path
 The N-party conference mixer (`engine/src/conference.rs`) is another `FlowAction::Redirect` consumer,
 so it carries the **same** RTPBleed posture as Layers 5a/5b — and, unlike the send-only SIPREC tee,

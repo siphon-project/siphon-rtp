@@ -49,6 +49,9 @@ pub(super) struct MonoBot {
     pub(super) control: Arc<StdMutex<MonoControl>>,
     /// Set when the bot's connection is over, however it ended.
     pub(super) ended: Arc<std::sync::atomic::AtomicBool>,
+    /// Set when the engine closed the socket with a WebSocket Close frame (RFC 6455 §5.5.1), not by
+    /// dropping the connection.
+    pub(super) closed_politely: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MonoBot {
@@ -87,7 +90,9 @@ pub(super) async fn mono_bot() -> MonoBot {
         close: false,
     }));
     let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let closed_politely = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (task_seen, task_control, task_ended) = (seen.clone(), control.clone(), ended.clone());
+    let task_closed = closed_politely.clone();
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept");
         let socket = tokio_tungstenite::accept_async(stream)
@@ -96,6 +101,9 @@ pub(super) async fn mono_bot() -> MonoBot {
         let (mut sink, mut source) = socket.split();
         let mut ticker = tokio::time::interval(Duration::from_millis(20));
         let mut sent = 0usize;
+        // A write that fails (the engine closed first) ends the ticking, not the reading: the Close
+        // the engine sent is still to be read, and `closed_politely` records it.
+        let mut writable = true;
         loop {
             tokio::select! {
                 incoming = source.next() => match incoming {
@@ -115,10 +123,13 @@ pub(super) async fn mono_bot() -> MonoBot {
                             seen.uplink.push(i16::from_le_bytes([pair[0], pair[1]]));
                         }
                     }
+                    Some(Ok(Message::Close(_))) => {
+                        task_closed.store(true, std::sync::atomic::Ordering::Release);
+                    }
                     Some(Ok(_)) => {}
                     _ => break,
                 },
-                _ = ticker.tick() => {
+                _ = ticker.tick(), if writable => {
                     let (tone, close) = {
                         let control = task_control.lock().expect("control");
                         (control.tone, control.close)
@@ -139,7 +150,7 @@ pub(super) async fn mono_bot() -> MonoBot {
                     }
                     sent += 1;
                     if sink.send(Message::binary(bytes)).await.is_err() {
-                        break;
+                        writable = false;
                     }
                 }
             }
@@ -151,6 +162,7 @@ pub(super) async fn mono_bot() -> MonoBot {
         seen,
         control,
         ended,
+        closed_politely,
     }
 }
 
@@ -601,6 +613,7 @@ async fn a_bot_that_cannot_be_dialled_leaves_the_call_exactly_as_it_was() {
             seen: Default::default(),
             control: Default::default(),
             ended: Default::default(),
+            closed_politely: Default::default(),
         };
         let reason = refusal(rig.engine.handle(CLIENT, attach_command(&rig, &bot)).await);
         assert!(reason.contains("dial"), "{reason}");

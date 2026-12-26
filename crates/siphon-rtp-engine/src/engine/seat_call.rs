@@ -652,6 +652,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // A split holds both legs in the actor, which a room cannot take from it.
             PromotionReason::WsSplit => Some("a split bridge (ws split)"),
             PromotionReason::WsTakeover => Some("a WebSocket takeover of one party"),
+            PromotionReason::WsJoin => Some("a joined WebSocket bot (attach_ws_bridge mode join)"),
             // An interception follows the leg into the room ([`Engine::conference_seat`]).
             PromotionReason::X3 => None,
             // The capture's taps sit on the actor the seat takes the leg from; the room has none.
@@ -1203,6 +1204,7 @@ fn record_seat(call: &mut super::Call, plan: &SeatPlan, seat: CallSeat) {
         call.far_codec = None;
         call.near_telephone_event = plan.telephone_event;
         call.far_telephone_event = None;
+        call.far_comfort_noise = None;
         call.near_direction = plan.direction;
         call.far_direction = sdp::MediaDirection::SendRecv;
         call.near_sip_call_id = plan.sip_call_id.clone();

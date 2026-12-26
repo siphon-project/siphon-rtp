@@ -917,6 +917,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             call.far_telephone_event = info
                 .primary_telephone_event()
                 .map(|event| event.payload_type);
+            // RFC 3389 §2: the comfort-noise type at the far codec's clock rate, so a rebuild of the
+            // call on the decoding actor tells B's pauses from speech as the answer's own wiring does.
+            call.far_comfort_noise = call
+                .far_codec
+                .as_ref()
+                .and_then(|codec| info.comfort_noise_payload_type(codec.clock_rate_hz));
             // B's own direction, for the idle reaper. This is where hold becomes visible on an answered
             // call: A offers `sendonly` and B answers `recvonly` (RFC 3264 §8.4), so neither party is
             // expected to send and the call is held rather than dead.

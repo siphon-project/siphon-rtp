@@ -18,6 +18,7 @@
 pub mod audio;
 pub mod hosted;
 pub mod join;
+pub mod join_transport;
 pub mod multi_source;
 pub mod protocol;
 pub mod session;
@@ -46,7 +47,9 @@ pub use tee::{
     plan_ws_tee, run_ws_tee, start_message, TeeChannel, TeeEndReason, WsTeePlan, WsTeeSink,
 };
 pub use wire_rate::{validate_wire_sample_rate, wire_resampler, WireRateError};
-pub use ws::{run_bridge, BridgeEndReason, BridgeError, WS_WRITE_TIMEOUT};
+pub use ws::{
+    run_bridge, BridgeEndReason, BridgeError, MAX_INBOUND_MESSAGE_BYTES, WS_WRITE_TIMEOUT,
+};
 
 /// Encode i16 PCM samples to little-endian L16 bytes (the M1 binary-frame wire order).
 ///

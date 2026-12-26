@@ -151,6 +151,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             far_codec,
             near_te,
             far_te,
+            (near_ingress_cn, far_ingress_cn),
             caller_facing_endpoint,
             caller_signalled_rtp,
             offer_received_from,
@@ -169,6 +170,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 call.far_codec.clone(),
                 call.near_telephone_event.map(|event| event.payload_type),
                 call.far_telephone_event,
+                // RFC 3389 §2: the comfort-noise type each party's pauses arrive on, so a 2-leg
+                // promotion tells them from speech. RFC 3264 §6.1 / §7: a party sends on the payload
+                // types of the SDP it **received**, so A's ingress is the type B answered with (the
+                // answer A got) and B's is the type A offered (the offer B got).
+                (call.far_comfort_noise, call.near_comfort_noise()),
                 // The engine socket the caller reaches for a single-leg (offer-only) echo — recorded on
                 // the call when its legs were allocated, because only the verb that wrote the SDP knows
                 // which socket it advertised (see [`CallerMediaLeg`]). Unused by the 2-leg arm.
@@ -222,7 +228,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     layout.b_dst,
                     &near_codec,
                     &far_codec,
-                    (near_te, None),
+                    (near_te, near_ingress_cn),
                     far_te,
                     // Echo promotion is a runtime control action, not an offer/answer profile, so
                     // neither NS nor beep detection is armed here. An already-armed *transcoding* call
@@ -240,7 +246,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     layout.a_dst,
                     &far_codec,
                     &near_codec,
-                    (far_te, None),
+                    (far_te, far_ingress_cn),
                     near_te,
                     false,                                         // noise_suppression
                     crate::media_pipeline::EchoProfile::default(), // echo (a reflect path wants the echo)
@@ -493,6 +499,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         match reason {
             PromotionReason::WsSplit => self.ws_split_refusal(call_id)?,
             PromotionReason::WsTakeover => self.ws_takeover_refusal(call_id)?,
+            PromotionReason::WsJoin => self.ws_takeover_refusal(call_id)?,
             _ => {}
         }
         // A call pinned to opaque relay (`fax_passthrough`) cannot host a feature that decodes it.
@@ -520,7 +527,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // After promotion the call's pipeline is `Media`, so a second hold skips this and just records.
         if matches!(
             reason,
-            PromotionReason::WsSplit | PromotionReason::WsTakeover
+            PromotionReason::WsSplit | PromotionReason::WsTakeover | PromotionReason::WsJoin
         ) && pipeline.is_crypto_bridge()
         {
             // A crypto bridge relays ciphertext it cannot decode: its legs move into the actor, keys and
@@ -563,6 +570,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                             | PromotionReason::MediaOp
                             | PromotionReason::WsSplit
                             | PromotionReason::WsTakeover
+                            | PromotionReason::WsJoin
                     )
                 })
             })
@@ -778,6 +786,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                             | PromotionReason::MediaOp
                             | PromotionReason::WsSplit
                             | PromotionReason::WsTakeover
+                            | PromotionReason::WsJoin
                     )
                 });
                 let promoted = if processing {
@@ -809,6 +818,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // …and a takeover bot, the same way: its sink and its queue move, the party keeps its bot.
         if self.ws_actor_takeovers.contains_key(call_id) {
             self.retap_actor_takeover(call_id).await;
+        }
+        // …and a joined bot: its forks and its beds go on the new actor, or the join ends and the
+        // relay is restored when the new media path cannot carry it.
+        if self.ws_joins.contains_key(call_id) {
+            self.retap_ws_join(call_id).await;
         }
         // Decoded recordings, the same way: their sinks lived on the actor the answer replaced.
         // `answer` pinned their assemblers before it installed, so the files are still open here.

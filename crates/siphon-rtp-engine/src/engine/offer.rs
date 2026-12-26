@@ -1117,6 +1117,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 near_offered_telephone_events,
                 near_offered_comfort_noise,
                 far_telephone_event: None,
+                far_comfort_noise: None,
                 pipeline,
                 fax_passthrough: profile.fax_passthrough,
                 near_sip_call_id: profile.sip_call_id.clone(),

@@ -596,6 +596,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 || call
                     .promotion_reasons
                     .contains(&PromotionReason::WsTakeover)
+                || call.promotion_reasons.contains(&PromotionReason::WsJoin)
             {
                 continue;
             }
