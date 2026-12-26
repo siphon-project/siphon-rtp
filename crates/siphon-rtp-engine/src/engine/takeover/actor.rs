@@ -55,7 +55,7 @@ use siphon_rtp_media::bridge::{
     HostedUplinkSink,
 };
 use siphon_rtp_media::fanout::MediaSink;
-use siphon_rtp_proto::{CmdResult, Event, TakeoverParty, WsBridgeEndReason};
+use siphon_rtp_proto::{CmdResult, Event, PlayEndReason, TakeoverParty, WsBridgeEndReason};
 
 use crate::media_pipeline::{MediaControl, SplitAttach};
 
@@ -97,6 +97,17 @@ pub(in crate::engine) const PAYLOAD_TYPE_MAP_REASON: &str =
 pub(in crate::engine) const ECHO_REASON: &str =
     "ws-takeover-echo: echo-test mode is on for this call, which reflects each party to itself; \
      turn it off first";
+
+/// Why a prompt, tone or overlay named at the taken party is refused: the taken party hears the bot,
+/// and a prompt would replace it. The parked party is the one a prompt can be played to.
+pub(in crate::engine) const PLAY_MEDIA_TAKEN_REASON: &str =
+    "play-media-party-taken-over: this party is taken over by a WebSocket bot and hears only the \
+     bot; play to the other, parked, party or detach_ws_bridge first";
+
+/// [`PLAY_MEDIA_TAKEN_REASON`] for a DTMF burst, which would replace the bot's audio the same way.
+pub(in crate::engine) const PLAY_DTMF_TAKEN_REASON: &str =
+    "play-dtmf-party-taken-over: this party is taken over by a WebSocket bot and hears only the \
+     bot; play to the other, parked, party or detach_ws_bridge first";
 
 /// Longest a detach waits for the shell to close its socket politely before it aborts it.
 const SHELL_CLOSE_WAIT: Duration = Duration::from_secs(2);
@@ -696,8 +707,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Detach a takeover of the media actor ([`siphon_rtp_proto::Command::DetachWsBridge`] on a
     /// call that has one). The only thing that lifts the isolation: the actor has to confirm it
     /// applied the removal, under the epoch the takeover is at, before anything else changes. If it
-    /// does not, `Err` comes back with the takeover exactly as it was, and the controller sends the
-    /// detach again.
+    /// does not, `Err` comes back with the takeover still on the call, and the controller sends the
+    /// detach again. (In-flight URL prompts toward the parked party are cancelled first, so a failed
+    /// detach does not restore them: they end `stopped` and are not replayed.)
     pub(in crate::engine) async fn detach_actor_takeover(&self, call_id: &str) -> CmdResult {
         match self.detach_actor_takeover_inner(call_id).await {
             Ok(()) => ok_empty(),
@@ -731,6 +743,29 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
     }
 
+    /// Whether a verb that plays toward a party (`toward_a`: leg A, the offerer) names the party a bot
+    /// has taken over on `call_id`. The taken party hears the bot, so a prompt toward it is refused;
+    /// the parked party can be played to. A call with no takeover names nobody.
+    ///
+    /// Covers both takeover paths: the actor's (the entry records which party it took) and the
+    /// registry relay's, which always takes the offerer.
+    pub(in crate::engine) fn names_taken_party(&self, call_id: &str, toward_a: bool) -> bool {
+        if let Some(takeover) = self.ws_actor_takeovers.get(call_id) {
+            return (takeover.party == TakeoverParty::Offerer) == toward_a;
+        }
+        // An attach in flight: the party is on the registry from `ensure_takeover_view`, before the
+        // attach's controls reach the actor. The window that remains (a request on another
+        // connection before the view is set) is documented in the control docs.
+        if let Some(taken_is_offerer) = self.media.takeover_is_of_offerer(call_id) {
+            return taken_is_offerer == toward_a;
+        }
+        toward_a
+            && self
+                .ws_bridges
+                .get(call_id)
+                .is_some_and(|bridge| bridge.takeover.is_some())
+    }
+
     /// Whether `call_id` carries a takeover of the media actor: registered, or left held by an attach
     /// that could not undo itself.
     pub(in crate::engine) fn has_actor_takeover(&self, call_id: &str) -> bool {
@@ -748,10 +783,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             || format!("takeover-{}", super::super::scope::external(call_id)),
             |takeover| takeover.tap_tag.clone(),
         );
+        // A prompt toward the parked party whose fetch is still in flight would start playing into
+        // the reconnected call; it ends here as stopped. The ones already playing end on the actor,
+        // in the same step that lifts the isolation (`MediaCall::end_split_ending_plays`).
+        self.cancel_pending_fetches_for_call(call_id, PlayEndReason::Stopped);
         // RFC 3550 §5.1 / RFC 3711 §3.3.1: one step on the actor lifts the isolation and takes the
         // fork off, under the epoch this takeover is at; the streams carry on where they were.
         if self.media.is_media_call(call_id) {
-            if let Err(error) = self.remove_split_from_actor(call_id, &tap_tag).await {
+            if let Err(error) = self.remove_split_from_actor(call_id, &tap_tag, true).await {
                 return Err(format!(
                     "the media actor did not confirm ({error}); the takeover is still on the call, \
                      send detach_ws_bridge again"

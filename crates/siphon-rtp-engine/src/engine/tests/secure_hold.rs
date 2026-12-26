@@ -1759,6 +1759,7 @@ pub(super) async fn assert_no_index_reuse_when_the_actor_ran_ahead_and_cannot_re
             duration_cap_ms: None,
             play_id: 1,
             reply: None,
+            fetch: None,
         },
     );
     for _ in 0..60 {

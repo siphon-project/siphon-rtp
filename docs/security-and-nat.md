@@ -1992,6 +1992,22 @@ bot (the second channel for the offerer, the first for the answerer):
     actor, and their taps are re-installed on the bridge's endpoints. The bridge relays each peer's
     own stream, so the warrant changes nothing a party receives. Any other hold (a recording a
     takeover started on the actor, say) keeps the call on the actor until it ends.
+  - **A prompt toward the parked party** (`play_media`, `play_dtmf`) is ticked ahead of the isolation's
+    silence on the parked party's own egress, so it rides the same SSRC, sequence and timestamp
+    clock and is sealed under the same SRTP context (RFC 3550 §5.1, RFC 3711 §3.3.1, §9.1): no new
+    stream, no key or index moved, nothing the gate or latch decide changes (no RTPbleed
+    surface). The isolation is untouched, so the prompt reaches only the parked party: not the
+    taken party, not the bot, not an uplink or recording channel of the taken party's view. The
+    parked direction's decode still runs while a prompt plays, because it feeds the forks (the
+    other party's own ingress), so the bot, a tee and a recording keep hearing it. A prompt named
+    at the **taken** party is refused (`play-media-party-taken-over`, `play-dtmf-party-taken-over`):
+    an injection is ticked before the bot's playout and would replace the bot. **The detach stops
+    every prompt first**, in the same actor step, under the same epoch, that lifts the isolation
+    (`MediaCall::end_split_ending_plays`): a stale detach stops nothing, an applied one reports each
+    prompt `stopped` before the parties hear each other, so a prompt the controlling connection
+    started does not leak into the reconnected call. The bot ending keeps the isolation (above) and therefore the prompts, until
+    the detach. A re-offer that replaces the actor ends the prompts on the old one (`play_finished`
+    `error`); a `delete` ends them with the actor.
   - **The last tap going** during a takeover leaves the call on the actor until the detach, which
     releases the holds once. A `delete` drains the tees, closes and finalises the recorder and
     drops the actor.

@@ -12,6 +12,7 @@ use crate::media_fetch::{self, MediaFetchLimits};
 use crate::media_pipeline::{MediaControl, MediaRegistry, PlayRequest};
 
 use super::inject::resolve_toward_a;
+use super::takeover::actor::PLAY_MEDIA_TAKEN_REASON;
 use super::{error_result, ok_empty, unknown_call, ClientId, Engine, PromoteMode, PromotionReason};
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
@@ -46,12 +47,32 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let Some(call_to) = self.owned_call(client, call_id, |call| call.to_tag.clone()) else {
             return Err(Box::new(unknown_call(call_id)));
         };
+        // The party a WebSocket bot has taken over hears the bot, and a prompt toward it would replace
+        // it (the actor ticks an injection before the bot's playout): refused, with nothing changed.
+        // The parked party is the one a prompt plays to, on its own stream (RFC 3550 §5.1).
+        if self.names_taken_party(
+            call_id,
+            resolve_toward_a(from_tag, call_to.as_deref(), to_tag),
+        ) {
+            return Err(Box::new(CmdResult::Error {
+                reason: PLAY_MEDIA_TAKEN_REASON.to_string(),
+            }));
+        }
         // A leg seated in a room hears its prompts from its seat: nothing to promote.
         let seat = self.seated_room(call_id);
         // Promote an offer-only single-leg IVR call (or a plain relay) to a processing MediaCall so a
         // prompt can play with no B leg — the same promote `set_echo` uses. Idempotent on an
         // already-transcoding call. Rejected only when a relay is held for recording / a DTMF block
         // (a relay-only actor cannot synthesize decoded audio — same guard as echo).
+        // A call a bot holds on the registry path has no media actor and never will: refuse before a
+        // hold is taken, or a `MediaOp` reason would outlive the refused prompt.
+        if seat.is_none() && self.bridge_recording_target(call_id).is_some() {
+            return Err(Box::new(error_result(
+                "play_media",
+                &"call is not a media-processing call (a secure bridge or a WebSocket takeover \
+                   has no pipeline to inject into)",
+            )));
+        }
         if seat.is_none() && !self.media.is_transcoding_call(call_id) {
             if let Err(reason) = self
                 .hold_in_userspace(call_id, PromotionReason::MediaOp, PromoteMode::Processing)
@@ -122,6 +143,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     start_pos_ms: start,
                     play_id,
                     seat: seat.clone(),
+                    state: Arc::new(std::sync::atomic::AtomicU8::new(
+                        crate::media_pipeline::FETCH_PENDING,
+                    )),
                 });
                 // The length is not known until the body has arrived, so the accept reports none.
                 return Ok((None, play_id));
@@ -224,6 +248,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 duration_cap_ms: options.duration_ms,
                 play_id,
                 reply: sender,
+                fetch: None,
             },
         ) {
             return Err(Box::new(error_result(
@@ -270,6 +295,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             client: request.client,
             // Filled in by `with_abort` once the task exists.
             abort: None,
+            state: request.state.clone(),
         };
         let play_id = request.play_id;
         let failure_event = pending.play_finished(play_id, PlayEndReason::Error);
@@ -306,17 +332,43 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .insert(play_id, pending.with_abort(task.abort_handle()));
     }
 
-    /// Cancel a still-running URL fetch for `play_id`, reporting it as `reason`. Returns whether a
-    /// pending fetch was cancelled.
-    fn cancel_pending_fetch(&self, play_id: u64, reason: PlayEndReason) -> bool {
+    /// Cancel a still-running URL fetch for `play_id`, reporting it as `reason`. Says whether the
+    /// fetch was still pending (cancelled and reported here), already handed to the media actor (which
+    /// may be playing it: the caller must stop it there), or unknown.
+    fn cancel_pending_fetch(&self, play_id: u64, reason: PlayEndReason) -> FetchCancel {
         let Some((_, pending)) = self.pending_fetches.remove(&play_id) else {
-            return false;
+            return FetchCancel::None;
         };
+        // The flag is set first: a fetch that is past its last await (it parsed the WAV and sends the
+        // start with nothing in between) is not stopped by `abort`, but the actor refuses a start whose
+        // fetch is cancelled. Only a fetch that was still pending is reported here; one already handed
+        // to the actor is reported by the actor, which either refuses it or stops it.
+        use std::sync::atomic::Ordering;
+        let still_pending = pending
+            .state
+            .compare_exchange(
+                crate::media_pipeline::FETCH_PENDING,
+                crate::media_pipeline::FETCH_CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok();
+        if !still_pending {
+            pending
+                .state
+                .store(crate::media_pipeline::FETCH_CANCELLED, Ordering::Release);
+        }
         if let Some(abort) = &pending.abort {
             abort.abort();
         }
-        self.push_event(pending.client, pending.play_finished(play_id, reason));
-        true
+        if still_pending || reason != PlayEndReason::Stopped {
+            self.push_event(pending.client, pending.play_finished(play_id, reason));
+        }
+        if still_pending {
+            FetchCancel::Pending
+        } else {
+            FetchCancel::Handed
+        }
     }
 
     /// Whether a URL fetch for a prompt on `call_id` is still running.
@@ -341,7 +393,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .map(|entry| *entry.key())
             .collect();
         ids.into_iter()
-            .filter(|play_id| self.cancel_pending_fetch(*play_id, reason))
+            .filter(|play_id| self.cancel_pending_fetch(*play_id, reason) != FetchCancel::None)
             .count()
     }
 
@@ -399,7 +451,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         if let Some((conference_id, tag)) = self.seated_room(call_id) {
             let cancelled = match play_id {
-                Some(play_id) => self.cancel_pending_fetch(play_id, PlayEndReason::Stopped),
+                Some(play_id) => {
+                    self.cancel_pending_fetch(play_id, PlayEndReason::Stopped) != FetchCancel::None
+                }
                 None => self.cancel_pending_fetches_for_call(call_id, PlayEndReason::Stopped) > 0,
             };
             let stopped = self
@@ -434,7 +488,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             };
         };
         // Same window, targeted: the id may name a fetch that has not produced audio yet.
-        if self.cancel_pending_fetch(play_id, PlayEndReason::Stopped) {
+        // A fetch already handed to the actor is not answered here: it may be playing, so the stop
+        // goes on to the actor (which refuses a cancelled start itself).
+        if self.cancel_pending_fetch(play_id, PlayEndReason::Stopped) == FetchCancel::Pending {
             return ok_empty();
         }
         let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -568,6 +624,32 @@ struct MediaFetchRequest {
     play_id: u64,
     /// The room seat (`conference_id`, tag) to play to, when the call's leg is seated in one.
     seat: Option<(String, String)>,
+    /// Where this fetch stands ([`crate::media_pipeline::FETCH_PENDING`] and the two after it),
+    /// shared with its [`PendingFetch`] so a cancel and the start race through one word.
+    state: Arc<std::sync::atomic::AtomicU8>,
+}
+
+/// Where a cancelled URL fetch stood.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FetchCancel {
+    /// No such fetch.
+    None,
+    /// Still fetching: cancelled and reported by the canceller.
+    Pending,
+    /// Already handed to the media actor, which reports it.
+    Handed,
+}
+
+/// Claim the start of a fetched prompt: `true` once, and only for a fetch nobody cancelled.
+fn claim_fetch_start(state: &std::sync::atomic::AtomicU8) -> bool {
+    state
+        .compare_exchange(
+            crate::media_pipeline::FETCH_PENDING,
+            crate::media_pipeline::FETCH_HANDED,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
 }
 
 /// A URL playback whose fetch has not finished. Holds what a cancellation needs: the call it
@@ -578,6 +660,7 @@ pub(super) struct PendingFetch {
     to_tag: Option<String>,
     client: ClientId,
     abort: Option<tokio::task::AbortHandle>,
+    state: Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl PendingFetch {
@@ -629,6 +712,11 @@ async fn fetch_and_start(
         request.start_pos_ms,
     );
     let gain = Gain::from_decibels(request.options.gain_decibels.unwrap_or(0));
+    // Claim the start: a fetch cancelled while its bytes were arriving is not handed over, and its
+    // canceller has already reported it.
+    if !claim_fetch_start(&request.state) {
+        return Ok(());
+    }
 
     if let Some((conference_id, tag)) = request.seat.clone() {
         return match conference
@@ -663,6 +751,7 @@ async fn fetch_and_start(
             // no control response left to carry a rejection, so the only way an over-cap overlay can
             // be reported at all is through this reply turning into a `PlayFinished{Error}`.
             reply: Some(sender),
+            fetch: Some(request.state.clone()),
         },
     ) {
         return Err("call has no media-processing actor".to_string());
@@ -686,4 +775,135 @@ pub(super) fn parse_prompt_wav(bytes: &[u8]) -> Result<ResolvedPlaySource, WavEr
             sample_rate_hz: source.sample_rate_hz(),
         })
     })
+}
+
+#[cfg(test)]
+impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Register a pending URL fetch by hand, in `state`, for a test of the cancel.
+    pub(super) fn insert_pending_fetch_for_test(
+        &self,
+        client: ClientId,
+        call_id: &str,
+        play_id: u64,
+        state: u8,
+    ) -> Arc<std::sync::atomic::AtomicU8> {
+        let state = Arc::new(std::sync::atomic::AtomicU8::new(state));
+        self.pending_fetches.insert(
+            play_id,
+            PendingFetch {
+                call_id: call_id.to_string(),
+                from_tag: "a".to_string(),
+                to_tag: None,
+                client,
+                abort: None,
+                state: state.clone(),
+            },
+        );
+        state
+    }
+
+    /// Cancel every pending fetch of `call_id` as stopped (the detach and the call-wide stop do).
+    pub(super) fn cancel_fetches_for_test(&self, call_id: &str) -> usize {
+        self.cancel_pending_fetches_for_call(call_id, PlayEndReason::Stopped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media_pipeline::{FETCH_CANCELLED, FETCH_HANDED, FETCH_PENDING};
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    #[test]
+    fn a_start_is_claimed_once_and_never_after_a_cancel() {
+        let pending = AtomicU8::new(FETCH_PENDING);
+        assert!(claim_fetch_start(&pending));
+        assert_eq!(pending.load(Ordering::Acquire), FETCH_HANDED);
+        assert!(!claim_fetch_start(&pending), "a second claim loses");
+        let cancelled = AtomicU8::new(FETCH_CANCELLED);
+        assert!(!claim_fetch_start(&cancelled));
+        assert_eq!(cancelled.load(Ordering::Acquire), FETCH_CANCELLED);
+    }
+
+    /// A WAV of 160 silent 8 kHz samples, served once over HTTP on loopback.
+    fn serve_wav() -> std::net::SocketAddr {
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + 320).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&320u32.to_le_bytes());
+        wav.extend_from_slice(&[0u8; 320]);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    wav.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&wav);
+            }
+        });
+        address
+    }
+
+    fn request_for(address: std::net::SocketAddr, state: u8) -> MediaFetchRequest {
+        MediaFetchRequest {
+            client: ClientId(1),
+            call_id: "no-such-call".to_string(),
+            from_tag: "a".to_string(),
+            to_tag: None,
+            url: format!("http://{address}/prompt.wav"),
+            toward_a: true,
+            options: PlayOptions::default(),
+            repeat: PcmRepeat::Times(0),
+            start_pos_ms: 0,
+            play_id: 7,
+            seat: None,
+            state: Arc::new(AtomicU8::new(state)),
+        }
+    }
+
+    async fn run_fetch(state: u8) -> (Result<(), String>, u8) {
+        let engine = Engine::new(siphon_rtp_datapath::udp::UdpLoopbackDatapath::new());
+        let tls = engine.ws_tls_client_config().expect("tls config");
+        let request = request_for(serve_wav(), state);
+        let outcome = fetch_and_start(
+            &Arc::new(MediaRegistry::default()),
+            &Arc::new(ConferenceRegistry::default()),
+            &MediaFetchLimits::default(),
+            tls,
+            &request,
+        )
+        .await;
+        (outcome, request.state.load(Ordering::Acquire))
+    }
+
+    #[tokio::test]
+    async fn a_fetch_cancelled_while_its_bytes_arrived_hands_nothing_to_the_actor() {
+        // With no call behind it a hand-over fails ("no such call"); a cancelled fetch never gets
+        // that far, and says nothing.
+        let (outcome, state) = run_fetch(FETCH_CANCELLED).await;
+        assert_eq!(outcome, Ok(()), "a cancelled fetch ends silently");
+        assert_eq!(state, FETCH_CANCELLED);
+    }
+
+    #[tokio::test]
+    async fn a_pending_fetch_is_handed_to_the_actor() {
+        let (outcome, state) = run_fetch(FETCH_PENDING).await;
+        assert!(outcome.is_err(), "the hand-over was attempted: {outcome:?}");
+        assert_eq!(state, FETCH_HANDED);
+    }
 }

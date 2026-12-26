@@ -367,8 +367,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         call_id: &str,
         tap_tag: &str,
+        stop_plays: bool,
     ) -> Result<(), String> {
-        match self.media.split_detach(call_id, tap_tag).await {
+        match self.media.split_detach(call_id, tap_tag, stop_plays).await {
             Ok(DetachOutcome::Lifted | DetachOutcome::AlreadyOpen) => Ok(()),
             Ok(DetachOutcome::Stale) => {
                 self.media.bump_split_epoch(call_id);
@@ -393,7 +394,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         reason: String,
     ) -> String {
         if self.media.is_media_call(call_id) {
-            if let Err(error) = self.remove_split_from_actor(call_id, tap_tag).await {
+            if let Err(error) = self.remove_split_from_actor(call_id, tap_tag, false).await {
                 if let Some(mut call) = self.calls.get_mut(call_id) {
                     call.promotion_reasons.insert(hold);
                 }
@@ -421,7 +422,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         hold: PromotionReason,
     ) -> Result<(), String> {
         if self.media.is_media_call(call_id) {
-            self.remove_split_from_actor(call_id, tap_tag).await?;
+            self.remove_split_from_actor(call_id, tap_tag, false)
+                .await?;
         }
         self.media.unmark_split(call_id);
         self.release_userspace_hold(call_id, hold).await;
@@ -456,7 +458,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             |split| split.tap_tag.clone(),
         );
         if self.media.is_media_call(call_id) {
-            if let Err(error) = self.remove_split_from_actor(call_id, &tap_tag).await {
+            if let Err(error) = self.remove_split_from_actor(call_id, &tap_tag, false).await {
                 return Err(format!(
                     "the media actor did not confirm ({error}); the split is still on the call, \
                      send detach_ws_split again"

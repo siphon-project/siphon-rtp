@@ -1253,8 +1253,26 @@ enum Injection {
         /// The RTP timestamp of the sequence's first event; later digit events start at this plus the
         /// step's `timestamp_offset` so the peer resolves each press separately (RFC 4733 §2.5.1.2).
         base_timestamp: u32,
+        /// Ticks this burst has occupied, gaps between digits included: when it ends the egress
+        /// timestamp moves on by that many frames, so the stream's clock is not left behind the
+        /// burst (RFC 4733 §2.5.1.2, RFC 3550 §5.1).
+        ticks: u32,
     },
 }
+
+/// One tick of a DTMF burst: count it, and take the next step of the sequence.
+fn dtmf_next_step(sequence: &mut DtmfSequence, ticks: &mut u32) -> DtmfStep {
+    *ticks = ticks.saturating_add(1);
+    sequence.next_step()
+}
+
+/// A URL fetch that has not been handed to the actor yet.
+pub const FETCH_PENDING: u8 = 0;
+/// A URL fetch whose start has been sent to the actor.
+pub const FETCH_HANDED: u8 = 1;
+/// A URL fetch that was cancelled: the actor refuses its start, and what the controller is told is
+/// decided by who moved it here (the canceller when it was still pending, the actor when it was handed).
+pub const FETCH_CANCELLED: u8 = 2;
 
 /// Per-direction construction parameters, built by the engine from the negotiated SDP.
 pub struct DirectionConfig {
@@ -1926,6 +1944,15 @@ impl Direction {
         (self.egress_frame_samples * 1000 / self.egress_sample_rate).max(1)
     }
 
+    /// Move the egress timestamp on by the `ticks` a DTMF burst occupied: the burst advanced only the
+    /// sequence, and the audio that follows must continue at the stream's clock, not where the burst
+    /// began (RFC 4733 §2.5.1.2, RFC 3550 §5.1).
+    fn advance_timestamp_past_burst(&mut self, ticks: u32) {
+        self.egress_timestamp = self
+            .egress_timestamp
+            .wrapping_add(self.egress_timestamp_increment.wrapping_mul(ticks));
+    }
+
     /// Advance an active injection by one tick, emitting at most one egress packet. Clears the
     /// injection when the prompt / DTMF burst is exhausted, returning [`FinishedPlay`] when a
     /// `play_media` prompt drained naturally (all repeats / the duration cap) so the caller emits the
@@ -1944,7 +1971,8 @@ impl Direction {
                 sequence,
                 payload_type,
                 base_timestamp,
-            }) => match sequence.next_step() {
+                ticks,
+            }) => match dtmf_next_step(sequence, ticks) {
                 DtmfStep::Event {
                     payload,
                     timestamp_offset,
@@ -1997,6 +2025,10 @@ impl Direction {
                         reason: PlayEndReason::Completed,
                         played_ms: playback.played_ms(),
                     }),
+                    Some(Injection::Dtmf { ticks, .. }) => {
+                        self.advance_timestamp_past_burst(ticks);
+                        None
+                    }
                     _ => None,
                 }
             }
@@ -2573,7 +2605,7 @@ impl Direction {
         }
         // While a prompt / DTMF burst plays toward this party, suppress the transcoded audio so the
         // injection is heard cleanly (the playout clock drives the egress instead — see `tick_injection`).
-        if self.injection.is_some() {
+        if self.ingress_yields_to_injection() {
             return Ok(admitted);
         }
 
@@ -4010,6 +4042,7 @@ impl MediaCall {
         duration_ms: u32,
         volume: u8,
         pause_ms: u32,
+        events: &mut Vec<Event>,
     ) -> PlayDtmfOutcome {
         let direction = self.direction_toward(toward_a);
         let Some(payload_type) = direction.telephone_event_out else {
@@ -4022,12 +4055,20 @@ impl MediaCall {
         else {
             return PlayDtmfOutcome::InvalidDigits;
         };
+        // The digits replace whatever injection is in flight on this direction. A burst moves the
+        // clock on by the ticks it occupied when it ends (RFC 4733 §2.5.1.2), so the base is read
+        // AFTER the take, and a prompt it displaces is reported as superseded.
+        let superseded = Self::take_finished_play(direction, PlayEndReason::Superseded);
         let base_timestamp = direction.egress_timestamp;
         direction.injection = Some(Injection::Dtmf {
             sequence,
             payload_type,
             base_timestamp,
+            ticks: 0,
         });
+        if let Some(finished) = superseded {
+            events.push(self.play_finished_event(finished));
+        }
         PlayDtmfOutcome::Started
     }
 
@@ -4087,6 +4128,10 @@ impl MediaCall {
                 reason,
                 played_ms: playback.played_ms(),
             }),
+            Some(Injection::Dtmf { ticks, .. }) => {
+                direction.advance_timestamp_past_burst(ticks);
+                None
+            }
             _ => None,
         }
     }
@@ -4377,6 +4422,10 @@ pub enum MediaControl {
         /// Present only for an overlay start, whose rejection the control plane must answer with.
         /// A superseding start stays fire-and-forget, exactly as it has always been.
         reply: Option<tokio::sync::oneshot::Sender<Result<(), PlaybackError>>>,
+        /// The state of the URL fetch this start comes from, when it comes from one: a start whose
+        /// fetch was cancelled ([`FETCH_CANCELLED`]) before the actor began it is refused, so a fetch
+        /// that outran the cancel (a takeover's detach) never plays into the reconnected call.
+        fetch: Option<Arc<std::sync::atomic::AtomicU8>>,
     },
     /// Play a DTMF sequence toward a party: `digits` is the (validated) multi-digit code, each digit
     /// played `duration_ms` long with `pause_ms` of inter-digit silence (RFC 4733 telephone-events).
@@ -4519,6 +4568,9 @@ pub enum MediaControl {
     SplitDetach {
         epoch: u64,
         tag: String,
+        /// Whether the detach ends every prompt toward the parties first, as the takeover's does (set
+        /// only by a takeover's own detach; a split's, and an attach that is undone, stop nothing).
+        stop_plays: bool,
         reply: Option<tokio::sync::oneshot::Sender<split::DetachOutcome>>,
     },
     /// Isolate both parties now, silent until [`MediaControl::SplitAttach`] arrives. `epoch` is the
@@ -9626,7 +9678,7 @@ mod tests {
     fn play_dtmf_injects_telephone_events_toward_the_target() {
         let mut call = ulaw_alaw_call();
         assert_eq!(
-            call.start_play_dtmf(true, "5", 100, 10, 40),
+            call.start_play_dtmf(true, "5", 100, 10, 40, &mut Vec::new()),
             PlayDtmfOutcome::Started,
             "A negotiated telephone-event"
         );
@@ -9643,13 +9695,121 @@ mod tests {
     }
 
     #[test]
+    fn a_dtmf_burst_moves_the_egress_clock_on_by_the_ticks_it_occupied() {
+        // RFC 4733 §2.5.1.2, RFC 3550 §5.1: the burst advances the sequence only, so when it ends the
+        // timestamp is moved on by one frame per tick it occupied, and the audio after it continues
+        // at the stream's clock instead of lagging by the burst's length.
+        let mut call = ulaw_alaw_call();
+        assert_eq!(
+            call.start_play_dtmf(true, "12", 100, 10, 40, &mut Vec::new()),
+            PlayDtmfOutcome::Started
+        );
+        let increment = call.direction_toward(true).egress_timestamp_increment;
+        let before = call.direction_toward(true).egress_timestamp;
+        let mut ticks = 0u32;
+        while call.direction_toward(true).injection.is_some() {
+            call.tick(&mut Vec::new(), &mut Vec::new());
+            ticks += 1;
+            assert!(ticks < 100, "the burst drains");
+        }
+        assert!(ticks > 10, "a two-digit burst spans many ticks: {ticks}");
+        assert_eq!(
+            call.direction_toward(true).egress_timestamp,
+            before.wrapping_add(increment * ticks),
+            "one frame of clock per tick the burst occupied"
+        );
+    }
+
+    #[test]
+    fn a_dtmf_burst_over_a_burst_starts_past_the_end_of_the_first() {
+        // RFC 4733 §2.5.1.2: two events never share a timestamp, so the second burst starts at or
+        // past the end of the first, which the displaced burst's ticks moved the clock on to.
+        let mut call = ulaw_alaw_call();
+        let mut events = Vec::new();
+        assert_eq!(
+            call.start_play_dtmf(true, "1", 100, 10, 40, &mut events),
+            PlayDtmfOutcome::Started
+        );
+        let first_base = match &call.direction_toward(true).injection {
+            Some(Injection::Dtmf { base_timestamp, .. }) => *base_timestamp,
+            other => panic!("a burst is in flight, got {}", other.is_some()),
+        };
+        let increment = call.direction_toward(true).egress_timestamp_increment;
+        for _ in 0..3 {
+            call.tick(&mut Vec::new(), &mut Vec::new());
+        }
+        assert_eq!(
+            call.start_play_dtmf(true, "2", 100, 10, 40, &mut events),
+            PlayDtmfOutcome::Started
+        );
+        let second_base = match &call.direction_toward(true).injection {
+            Some(Injection::Dtmf { base_timestamp, .. }) => *base_timestamp,
+            other => panic!("a burst is in flight, got {}", other.is_some()),
+        };
+        assert_eq!(
+            second_base,
+            first_base.wrapping_add(increment * 3),
+            "the second burst starts where the first left the clock"
+        );
+        assert!(events.is_empty(), "a burst displaces no prompt");
+    }
+
+    #[test]
+    fn a_dtmf_burst_over_a_prompt_reports_the_prompt_superseded() {
+        let mut call = ulaw_alaw_call();
+        let spec = ToneSpec::resolve("425/1000*inf").expect("spec parses");
+        call.start_play_audio(
+            true,
+            PlayRequest::Tone(spec),
+            Gain::unity(),
+            None,
+            11,
+            &mut Vec::new(),
+        )
+        .expect("the prompt starts");
+        let mut events = Vec::new();
+        assert_eq!(
+            call.start_play_dtmf(true, "5", 100, 10, 40, &mut events),
+            PlayDtmfOutcome::Started
+        );
+        assert_eq!(
+            expect_one_play_finished(&events).0,
+            11,
+            "the displaced prompt is reported"
+        );
+        assert_eq!(
+            expect_one_play_finished(&events).1,
+            PlayEndReason::Superseded
+        );
+    }
+
+    #[test]
+    fn a_stopped_dtmf_burst_moves_the_egress_clock_on_by_the_ticks_it_occupied() {
+        let mut call = ulaw_alaw_call();
+        assert_eq!(
+            call.start_play_dtmf(true, "5", 100, 10, 40, &mut Vec::new()),
+            PlayDtmfOutcome::Started
+        );
+        let increment = call.direction_toward(true).egress_timestamp_increment;
+        let before = call.direction_toward(true).egress_timestamp;
+        for _ in 0..3 {
+            call.tick(&mut Vec::new(), &mut Vec::new());
+        }
+        call.stop_play(&mut Vec::new());
+        assert_eq!(
+            call.direction_toward(true).egress_timestamp,
+            before.wrapping_add(increment * 3)
+        );
+    }
+
+    #[test]
     fn play_dtmf_plays_a_multi_digit_code_as_distinct_events() {
         // A multi-digit code "12" injects one RFC 4733 event per digit: event code 1 then 2, each
         // opening with the marker, the second event's timestamp advanced past the first, and an
         // inter-digit gap (no telephone-event) between them. The injection clears when the code drains.
         let mut call = ulaw_alaw_call();
         assert_eq!(
-            call.start_play_dtmf(true, "12", 100, 10, 40),
+            call.start_play_dtmf(true, "12", 100, 10, 40, &mut Vec::new()),
             PlayDtmfOutcome::Started
         );
 
@@ -9742,7 +9902,7 @@ mod tests {
         };
         let mut call = MediaCall::new("c", "a", None, a_to_b, b_to_a, true);
         assert_eq!(
-            call.start_play_dtmf(true, "5", 100, 10, 40),
+            call.start_play_dtmf(true, "5", 100, 10, 40, &mut Vec::new()),
             PlayDtmfOutcome::NoTelephoneEvent,
             "no telephone-event ⇒ cannot inject, and the actor says which reason"
         );
@@ -9755,12 +9915,12 @@ mod tests {
         // it must not be reported as a missing payload type.
         let mut call = ulaw_alaw_call();
         assert_eq!(
-            call.start_play_dtmf(true, "", 100, 10, 40),
+            call.start_play_dtmf(true, "", 100, 10, 40, &mut Vec::new()),
             PlayDtmfOutcome::InvalidDigits,
             "an empty code is not a missing payload type"
         );
         assert_eq!(
-            call.start_play_dtmf(true, "1", 100, 10, 40),
+            call.start_play_dtmf(true, "1", 100, 10, 40, &mut Vec::new()),
             PlayDtmfOutcome::Started
         );
     }
