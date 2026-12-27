@@ -58,7 +58,7 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   connection (which could reset it under audio the bot had not read) or aborting the task, which sent
   no Close at all. An end the engine causes (detach, delete, re-offer, the idle and consent sweeps)
   reports the end and returns without waiting: the stream's task finishes in the background and is
-  aborted at three seconds. A detach and a delete are no slower than before, and a silent bot no longer
+  aborted at two seconds (the takeover shell) or three (the other streams). A detach and a delete are no slower than before, and a silent bot no longer
   stalls the sweeper. `ws_*_ended` can be out before the bot has answered the Close.
 
 ### Fixed

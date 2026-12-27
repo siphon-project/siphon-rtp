@@ -2100,7 +2100,7 @@ secure latch, the SRTP/DTLS keys and ICE selection are the call's own and are no
   `answer_local` with `ws_uri`) follows RFC 6455 §7.1.1: the engine sends Close (§5.5.1) and waits for
   the bot's, at most one second, in a task of the stream's own. The engine never waits for it: a
   detach, a delete, a re-offer, the idle sweep and a consent failure answer and move on as soon as the
-  end is reported, and the stream's task finishes (or is aborted at three seconds) in the background.
+  end is reported, and the stream's task finishes (or is aborted at two seconds (the takeover shell) or three (the other streams)) in the background.
   `ws_*_ended` can therefore be out before the bot has answered the Close.
 
 ### Layer 5c — The conference (MCU) Redirect path

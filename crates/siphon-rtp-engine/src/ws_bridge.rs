@@ -910,6 +910,7 @@ impl WsRegistry {
 
 /// The two tasks of a torn-down bridge, handed back by [`WsRegistry::deregister`]: the aborted drain
 /// to be awaited rather than raced, and the bridge, which is finishing its own close.
+#[must_use = "the bridge task is only bounded once `joined` has run"]
 pub struct WsCallTasks {
     bridge_task: tokio::task::JoinHandle<()>,
     drain_task: tokio::task::JoinHandle<()>,

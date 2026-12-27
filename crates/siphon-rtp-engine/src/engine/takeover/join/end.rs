@@ -67,6 +67,24 @@ impl Drop for ReopenOnDrop<'_> {
     }
 }
 
+/// Run one step of a forced end under its own panic guard: a panic is logged with the step's name and
+/// the next step still runs.
+async fn guarded_step(call_id: &str, step: &str, work: impl std::future::Future<Output = ()>) {
+    use futures_util::future::FutureExt;
+    if std::panic::AssertUnwindSafe(work)
+        .catch_unwind()
+        .await
+        .is_err()
+    {
+        tracing::error!(
+            target: "siphon_rtp::media",
+            call_id,
+            step,
+            "a step of forcing a ws join to end panicked; the next step still runs"
+        );
+    }
+}
+
 /// What a task that asked to end a join found.
 enum Claim {
     /// The join is not there (or is a later one than the report names): nothing to do.
@@ -269,6 +287,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         tap_tag: &str,
         retired: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<(), String> {
+        #[cfg(test)]
+        super::end_hook::fire(super::end_hook::key(self), super::end_hook::Step::Start);
         // RFC 3550 §5.1 / RFC 3711 §3.3.1: the bot comes off the actor in one step under the join's
         // generation; the streams carry on where they were.
         let mut forced = false;
@@ -343,7 +363,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .map(|join| join.hearer());
         if let Some(hearer) = hearer {
             #[cfg(test)]
-            super::end_hook::fire(super::end_hook::key(self));
+            super::end_hook::fire(super::end_hook::key(self), super::end_hook::Step::View);
             self.join_view_ended(call_id, hearer);
         }
         self.release_userspace_hold(call_id, PromotionReason::WsJoin)
@@ -383,7 +403,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         tap_tag: &str,
         retired: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) {
-        use futures_util::future::FutureExt;
         tracing::error!(
             target: "siphon_rtp::media",
             call_id,
@@ -392,16 +411,31 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         );
         retired.store(true, Ordering::Release);
         epoch.fetch_add(1, Ordering::AcqRel);
-        let steps = async {
+        // Each step under its own guard: a panic in one never skips the ones after it, and above
+        // all never skips the release of the hold, which is what restores the relay.
+        guarded_step(call_id, "take the bed off the actor", async {
             if self.media.is_media_call(call_id) {
                 // Best effort: the bed comes off if the actor answers, and goes with the actor if not.
                 let _ = self
                     .media
                     .join_detach(call_id, epoch.load(Ordering::Acquire))
                     .await;
+            }
+        })
+        .await;
+        guarded_step(call_id, "remove the uplink forks", async {
+            if self.media.is_media_call(call_id) {
                 self.remove_join_forks(call_id, tap_tag, retired).await;
             }
+        })
+        .await;
+        guarded_step(call_id, "stop the transport", async {
             self.stop_join_transport(call_id, join_id, JoinStopReason::TransportError);
+        })
+        .await;
+        guarded_step(call_id, "end the heard view", async {
+            #[cfg(test)]
+            super::end_hook::fire(super::end_hook::key(self), super::end_hook::Step::View);
             let hearer = self
                 .ws_joins
                 .get(call_id)
@@ -410,20 +444,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             if let Some(hearer) = hearer {
                 self.join_view_ended(call_id, hearer);
             }
+        })
+        .await;
+        guarded_step(call_id, "release the hold", async {
             self.release_userspace_hold(call_id, PromotionReason::WsJoin)
                 .await;
-        };
-        if std::panic::AssertUnwindSafe(steps)
-            .catch_unwind()
-            .await
-            .is_err()
-        {
-            tracing::error!(
-                target: "siphon_rtp::media",
-                call_id,
-                "a step of forcing a ws join to end panicked; the join is dropped anyway"
-            );
-        }
+        })
+        .await;
         let Some((_, join)) = self
             .ws_joins
             .remove_if(call_id, |_, join| join.join_id == join_id)
@@ -575,10 +602,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .iter()
             .filter(|join| {
                 *join.phase.borrow() == JoinPhase::Live
-                    && join
-                        .transport
-                        .as_ref()
-                        .is_none_or(tokio::task::JoinHandle::is_finished)
+                    && (join.failed_ends > 0
+                        || join
+                            .transport
+                            .as_ref()
+                            .is_none_or(tokio::task::JoinHandle::is_finished))
             })
             .map(|join| JoinEnded {
                 call_id: join.key().clone(),

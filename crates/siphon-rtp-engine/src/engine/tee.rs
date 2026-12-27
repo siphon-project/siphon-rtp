@@ -48,7 +48,8 @@ pub(super) struct WsTee {
     /// The L16 rate the tee announced in `start`. Every re-tap converts into this one, whatever the
     /// legs negotiate afterwards: the consumer was told a format, and the stream keeps it.
     wire_rate: u32,
-    /// The transport task (dial → `start` → drain). Aborted on detach; it emits
+    /// The transport task (dial → `start` → drain). On an end the engine causes it is told to stop
+    /// ([`Self::stop`]), closes the stream itself and is aborted only past the end bound; it emits
     /// [`Event::WsTeeEnded`] itself when the *server* ends the stream first.
     pub(super) transport: tokio::task::JoinHandle<()>,
     /// Tells the transport the engine is ending the stream, so it sends the Close itself; dropped

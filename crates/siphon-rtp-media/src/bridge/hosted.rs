@@ -639,7 +639,12 @@ where
                 Some(Err(error)) => return Err(error.into()),
             },
             message = control.recv_async(), if control_open => match message {
-                Ok(HostedControl::Detach) => break HostedEndReason::Detached,
+                Ok(HostedControl::Detach) => {
+                    // What the bot said and the actor has not played goes now, before the closing
+                    // handshake, which can take a second: nothing plays after the end is reported.
+                    bridge.finish();
+                    break HostedEndReason::Detached;
+                }
                 Err(_) => control_open = false,
             },
             _ = ticker.tick() => {

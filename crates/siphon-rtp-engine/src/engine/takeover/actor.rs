@@ -813,10 +813,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         Ok(())
     }
 
-    /// Stop a takeover's shell and report its end once: a detach and an await, then the flush, then the
-    /// end event. The shell closes the socket politely and reports a reason; a shell that does not
-    /// answer within [`SHELL_CLOSE_WAIT`] is aborted, which is safe because dropping it flushes the
-    /// queue.
+    /// Stop a takeover's shell and report its end once: the end event first, then a detach, then the
+    /// flush. The shell closes the socket politely in the background and nothing waits for it; a shell
+    /// that has not finished within [`SHELL_CLOSE_WAIT`] is aborted, which is safe because dropping
+    /// it flushes the queue.
     async fn finish_shell(
         &self,
         call_id: &str,

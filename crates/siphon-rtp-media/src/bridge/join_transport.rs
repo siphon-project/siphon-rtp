@@ -236,6 +236,20 @@ where
     let mut dtmf_open = true;
     let reason = loop {
         tokio::select! {
+            // First: the engine sends its stop before it lets go of the uplink, and the end that
+            // closes the uplink must not win the race and be told as the call going away.
+            biased;
+            // The engine ends the stream: the bot is told (RFC 6455 §5.5.1 Close follows below).
+            stopped = &mut shutdown => {
+                // A sender dropped without a word is the call going away.
+                let why = stopped.unwrap_or(JoinStopReason::CallEnded);
+                let stop = ControlMessage::Stop(StopData {
+                    stream_id: stream_id.to_string(),
+                    reason: why.as_str().to_string(),
+                });
+                let _ = send_within(&mut sink, Message::text(stop.to_json()?)).await;
+                break JoinEndReason::EngineStopped;
+            }
             incoming = stream.next() => match incoming {
                 Some(Ok(Message::Binary(bytes))) => {
                     decode_frame(&bytes, &mut carry_byte, &mut decoded);
@@ -268,17 +282,6 @@ where
                 }
                 Err(_) => break JoinEndReason::CallEnded,
             },
-            // The engine ends the stream: the bot is told (RFC 6455 §5.5.1 Close follows below).
-            stopped = &mut shutdown => {
-                // A sender dropped without a word is the call going away.
-                let why = stopped.unwrap_or(JoinStopReason::CallEnded);
-                let stop = ControlMessage::Stop(StopData {
-                    stream_id: stream_id.to_string(),
-                    reason: why.as_str().to_string(),
-                });
-                let _ = send_within(&mut sink, Message::text(stop.to_json()?)).await;
-                break JoinEndReason::EngineStopped;
-            }
             press = dtmf.recv_async(), if dtmf_open => match press {
                 Ok(press) => {
                     let message = ControlMessage::Dtmf(DtmfData {
@@ -611,6 +614,33 @@ mod tests {
             .expect("ends")
             .expect("joined");
         assert_eq!(reason.expect("clean end"), JoinEndReason::EngineStopped);
+    }
+
+    /// The engine sends its stop and lets go of the uplink in the same breath (a delete drops the
+    /// join's sinks right after): the bot is told the stop, not that the call went away.
+    #[tokio::test]
+    async fn a_stop_sent_as_the_uplink_closes_is_still_told_to_the_bot() {
+        for _ in 0..20 {
+            let mut rig = rig(None).await;
+            let _start = next_text(&mut rig.bot).await;
+            let Rig {
+                mut bot,
+                mixer,
+                shutdown,
+                task,
+                ..
+            } = rig;
+            drop(mixer);
+            shutdown
+                .expect("a shutdown handle")
+                .send(JoinStopReason::Detached)
+                .expect("the transport listens");
+            let stop = next_text(&mut bot).await;
+            assert_eq!(stop["type"], "stop");
+            assert_eq!(stop["data"]["reason"], "detached");
+            drop(bot);
+            let _ = timeout(BOUND, task).await;
+        }
     }
 
     /// RFC 6455 §7.1.1: after the engine ends the stream it waits for the bot's Close, at most one

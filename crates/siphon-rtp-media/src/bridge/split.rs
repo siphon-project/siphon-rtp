@@ -342,9 +342,14 @@ impl MonoPlayoutReader {
     /// instead of waiting in the queue, so nothing said while nobody listened is played late.
     /// Muting also drops what is already queued.
     pub fn set_muted(&self, muted: bool) {
-        self.stats.muted.store(muted, Ordering::Release);
         if muted {
+            self.stats.muted.store(true, Ordering::Release);
             self.reader.flush();
+        } else {
+            // A chunk the writer emitted just before it saw the mute is still queued: it goes
+            // before the flag is cleared, so nothing said while nobody listened plays on resume.
+            self.reader.flush();
+            self.stats.muted.store(false, Ordering::Release);
         }
     }
 
@@ -501,7 +506,12 @@ where
             },
             // The engine ended the split (or is gone): close the stream the way a stream that ends
             // is closed, in this task, so nothing that ended it waits for the peer.
-            _ = &mut stop => break SplitEndReason::CallEnded,
+            _ = &mut stop => {
+                // Before the closing handshake, which can take a second: what the bot said and the
+                // actor has not played goes now, so nothing plays after the end is reported.
+                downlink.flush();
+                break SplitEndReason::CallEnded;
+            }
         }
     };
     close_handshake(&mut sink, &mut stream).await;
@@ -999,5 +1009,58 @@ mod tests {
             elapsed.push(time_the_close(server, answers, transport).await);
         }
         assert_bounded(elapsed[0], elapsed[1]);
+    }
+
+    /// A chunk the writer emitted just before it saw the mute is still queued when the hold ends: it
+    /// goes with the unmute, and does not play on resume.
+    #[test]
+    fn unmuting_drops_a_chunk_that_slipped_in_before_the_writer_saw_the_mute() {
+        let (mut writer, reader) = playout_mono(8_000, 4);
+        writer.push_pcm(&vec![7i16; playout_chunk_samples(8_000)]);
+        // The reader's mute and flush ran, then the writer, past its check, queued one more.
+        reader.stats.muted.store(true, Ordering::Release);
+        assert_eq!(reader.queued(), 1);
+        reader.set_muted(false);
+        assert_eq!(reader.queued(), 0);
+        writer.push_pcm(&vec![9i16; playout_chunk_samples(8_000)]);
+        assert_eq!(reader.queued(), 1, "and the writer queues again afterwards");
+    }
+
+    /// The engine ends a split: what the bot had said and the actor had not played is dropped at the
+    /// stop, not after the closing handshake, which a peer that never answers holds for a second.
+    #[tokio::test]
+    async fn a_stop_drops_the_queued_downlink_before_the_closing_handshake() {
+        let (client, mut server) = socket_pair().await;
+        let plan = plan_ws_tee(format(), true, false);
+        let start = start_message("s", "c", plan.format, plan.tracks, Direction::Duplex);
+        let (writer, [first, _second]) = playout(8_000);
+        let (stop_tx, stop) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(run_ws_split(
+            client,
+            start,
+            plan.frames,
+            plan.recycle,
+            writer,
+            stop,
+        ));
+        let _ = server.next().await;
+        for _ in 0..5 {
+            server
+                .send(Message::binary(interleave(&[5i16; 160], &[5i16; 160])))
+                .await
+                .expect("server sends");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while first.queued() == 0 {
+            assert!(std::time::Instant::now() < deadline, "audio queued");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The peer is held and never answers the Close.
+        stop_tx.send(()).expect("stop");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!task.is_finished(), "still inside the closing handshake");
+        assert_eq!(first.queued(), 0, "nothing plays after the stop");
+        drop(server);
+        let _ = task.await;
     }
 }

@@ -1143,7 +1143,7 @@ async fn an_end_that_keeps_panicking_is_retried_by_the_sweep_then_forced_once() 
         assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
         let _ = bridge_events(&mut events);
         let hook = end_hook::key(&rig.engine);
-        end_hook::arm(hook);
+        end_hook::arm(hook, end_hook::Step::View);
         bot.close();
         let mut rounds = 0;
         while rig.engine.ws_join_count() > 0 {
@@ -1153,10 +1153,17 @@ async fn an_end_that_keeps_panicking_is_retried_by_the_sweep_then_forced_once() 
             restore_reported_joins(&rig.engine).await;
         }
         let hits = end_hook::disarm(hook);
-        assert_eq!(hits, 3, "retried a bounded number of times, then forced");
+        assert_eq!(
+            hits, 4,
+            "three retries, then the forced end, whose own step panics too"
+        );
         let ended = ended_for(&mut events);
         assert_eq!(ended.len(), 1, "exactly one ws_bridge_ended: {ended:?}");
-        assert_eq!(rig.kind(), rig.original, "the relay is restored");
+        assert_eq!(
+            rig.kind(),
+            rig.original,
+            "the hold is released and the relay restored although a step of the forced end panicked"
+        );
         let again = mono_bot().await;
         let attached = rig
             .engine
@@ -1167,6 +1174,49 @@ async fn an_end_that_keeps_panicking_is_retried_by_the_sweep_then_forced_once() 
             "a new bot can join: {attached:?}"
         );
         assert_eq!(rig.engine.ws_join_count(), 1);
+    })
+    .await
+    .expect("within the bound");
+}
+
+/// A panic before the transport is stopped leaves a join whose bot is still connected: the sweep retries
+/// it all the same (it has failed ends), and ends it once the retries are spent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_that_panics_before_the_transport_stops_is_retried_by_the_sweep() {
+    use super::super::takeover::join::end_hook;
+    use super::ws_join::restore_reported_joins;
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = plain_rig().await;
+        let mut events = rig.engine.register_client(CLIENT);
+        rig.warm_up().await;
+        let bot = mono_bot().await;
+        let attached = rig
+            .engine
+            .handle(CLIENT, join_command(&rig, &bot, WsBridgeMode::Join, None))
+            .await;
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        let _ = bridge_events(&mut events);
+        let hook = end_hook::key(&rig.engine);
+        end_hook::arm(hook, end_hook::Step::Start);
+        let detached = rig
+            .engine
+            .handle(CLIENT, super::ws_join::detach_command(&rig))
+            .await;
+        assert!(matches!(detached, CmdResult::Error { .. }), "{detached:?}");
+        assert!(
+            !bot.ended.load(std::sync::atomic::Ordering::Acquire),
+            "the bot is still connected"
+        );
+        let mut rounds = 0;
+        while rig.engine.ws_join_count() > 0 {
+            rounds += 1;
+            assert!(rounds < 200, "the sweep never retried the join");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            restore_reported_joins(&rig.engine).await;
+        }
+        assert_eq!(end_hook::disarm(hook), 3, "the detach and two retries");
+        assert_eq!(ended_for(&mut events).len(), 1);
+        assert_eq!(rig.kind(), rig.original);
     })
     .await
     .expect("within the bound");
