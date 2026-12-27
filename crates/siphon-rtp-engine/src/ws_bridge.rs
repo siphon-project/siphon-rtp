@@ -886,21 +886,21 @@ impl WsRegistry {
         })
     }
 
-    /// Tear a WS-bridge call down: drop its route and abort the bridge + drain tasks (closing the WS
-    /// connection and the RTP-out drain). The WS half of call teardown.
+    /// Tear a WS-bridge call down: drop its route (which closes the bridge's `rtp_in`, so the bridge
+    /// task ends the stream the way any ending stream is ended: a Close, RFC 6455 section 7.1.1) and
+    /// abort the drain task.
     ///
-    /// Returns the two aborted task handles so the caller can **await** them. `abort()` only
-    /// schedules cancellation, so a caller that returns here leaves the WebSocket socket, the
-    /// bridge's codec state and the drain's buffers alive for an unbounded moment — the same reason
-    /// [`crate::engine`]'s tee teardown awaits its transport. It matters more here than for a tee: a
-    /// re-point stands a *replacement* bridge up on the same endpoint, and the outgoing drain task
-    /// must be gone before the new one starts writing, or two drains briefly interleave RTP (two
-    /// sequence-number and timestamp series, RFC 3550 §5.1) toward the same peer. A no-op returning
-    /// `None` for a call this registry does not hold.
+    /// Returns the two tasks so the caller can finish with them ([`WsCallTasks::joined`]). The drain
+    /// is aborted at once and awaited there: a re-point stands a *replacement* bridge up on the same
+    /// endpoint, and the outgoing drain task must be gone before the new one starts writing, or two
+    /// drains briefly interleave RTP (two sequence-number and timestamp series, RFC 3550 section
+    /// 5.1) toward the same peer. The bridge task is not awaited: it closes the socket in the
+    /// background, bounded, and a bot that never answers the Close holds nothing up. A no-op
+    /// returning `None` for a call this registry does not hold.
+    #[must_use = "the bridge task is only bounded once `WsCallTasks::joined` has run"]
     pub fn deregister(&self, call_id: &str) -> Option<WsCallTasks> {
         let (_, handle) = self.calls.remove(call_id)?;
         self.routes.remove(&handle.endpoint_a);
-        handle.bridge_task.abort();
         handle.drain_task.abort();
         Some(WsCallTasks {
             bridge_task: handle.bridge_task,
@@ -909,19 +909,25 @@ impl WsRegistry {
     }
 }
 
-/// The two aborted tasks of a torn-down bridge, handed back by [`WsRegistry::deregister`] so the
-/// caller can await their cancellation rather than racing it.
+/// The two tasks of a torn-down bridge, handed back by [`WsRegistry::deregister`]: the aborted drain
+/// to be awaited rather than raced, and the bridge, which is finishing its own close.
+#[must_use = "the bridge task is only bounded once `joined` has run"]
 pub struct WsCallTasks {
     bridge_task: tokio::task::JoinHandle<()>,
     drain_task: tokio::task::JoinHandle<()>,
 }
 
 impl WsCallTasks {
-    /// Wait for both aborted tasks to actually finish. Each resolves promptly with
-    /// `JoinError::Cancelled` — both are cancel-safe select loops.
+    /// Wait for the aborted drain to actually finish (it resolves promptly with
+    /// `JoinError::Cancelled`, a cancel-safe select loop), and leave the bridge to close its
+    /// WebSocket in the background, aborted if it takes longer than
+    /// [`siphon_rtp_media::bridge::ws::STREAM_END_BOUND`].
     pub async fn joined(self) {
-        let _ = self.bridge_task.await;
         let _ = self.drain_task.await;
+        siphon_rtp_media::bridge::ws::finish_in_background(
+            self.bridge_task,
+            siphon_rtp_media::bridge::ws::STREAM_END_BOUND,
+        );
     }
 }
 
@@ -1122,7 +1128,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn deregister_stops_owning_and_aborts_the_tasks() {
+    async fn deregister_stops_owning_aborts_the_drain_and_leaves_the_bridge_to_close() {
         let registry = WsRegistry::default();
         let (rtp_in_tx, _rtp_in_rx) = flume::unbounded::<Bytes>();
         let mut registration = plan("call-1", endpoint(1), SourceFilter::Any, rtp_in_tx);
@@ -1135,16 +1141,18 @@ mod tests {
         let _ = registry.deregister("call-1");
         assert!(!registry.owns(endpoint(1)), "route dropped");
         assert!(!registry.is_ws_call("call-1"), "call dropped");
-        // The tasks were aborted (pending() never completes otherwise). `abort()` schedules
-        // cancellation asynchronously, so yield until the runtime finalizes both handles.
+        // The drain was aborted (pending() never completes otherwise). `abort()` schedules
+        // cancellation asynchronously, so yield until the runtime finalizes the handle.
         for _ in 0..100 {
-            if bridge_abort.is_finished() && drain_abort.is_finished() {
+            if drain_abort.is_finished() {
                 break;
             }
             tokio::task::yield_now().await;
         }
-        assert!(bridge_abort.is_finished(), "bridge task aborted");
         assert!(drain_abort.is_finished(), "drain task aborted");
+        // The bridge is not aborted: it closes its stream itself (a Close, RFC 6455 section 7.1.1),
+        // and this idle one is only reaped at the end bound.
+        assert!(!bridge_abort.is_finished(), "bridge task left to close");
     }
 
     #[tokio::test]

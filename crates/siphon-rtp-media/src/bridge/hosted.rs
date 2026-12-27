@@ -76,7 +76,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use siphon_rtp_dsp::Resampler;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::interval;
@@ -87,7 +87,7 @@ use crate::bridge::audio::{BridgeCore, MAX_FRAME_SAMPLES};
 use crate::bridge::protocol::ControlMessage;
 use crate::bridge::split::{playout_mono, MonoPlayoutReader, MonoPlayoutWriter, PLAYOUT_CHUNK_MS};
 use crate::bridge::wire_rate::{validate_wire_sample_rate, wire_resampler, WireRateError};
-use crate::bridge::ws::{send_within, BridgeError, CLOSE_SEND_TIMEOUT};
+use crate::bridge::ws::{close_handshake, send_within, BridgeError};
 use crate::fanout::MediaSink;
 
 /// Most audio the uplink accumulator holds, in milliseconds. The actor and the shell run separate
@@ -659,7 +659,10 @@ where
         }
     };
 
-    let _ = tokio::time::timeout(CLOSE_SEND_TIMEOUT, sink.send(Message::Close(None))).await;
+    // Whatever ended the stream: before the closing handshake, which can take a second, what the
+    // bot said and the actor has not played goes, so nothing plays after the end is reported.
+    bridge.finish();
+    close_handshake(&mut sink, &mut stream).await;
     Ok(reason)
 }
 
@@ -1579,5 +1582,21 @@ mod tests {
                 "{how}: nothing plays on after the end"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_close_handshake_is_bounded_and_returns_early_when_the_bot_answers() {
+        use crate::bridge::ws::close_test_support::{assert_bounded, time_the_close};
+        let mut elapsed = Vec::new();
+        for answers in [false, true] {
+            let (engine_io, bot_io) = tokio::io::duplex(256 * 1024);
+            let socket = WebSocketStream::from_raw_socket(engine_io, Role::Client, None).await;
+            let bot = WebSocketStream::from_raw_socket(bot_io, Role::Server, None).await;
+            let running = spawn(core(), socket, bot);
+            running.control.send(HostedControl::Detach).expect("detach");
+            let (bot, task, _keep) = (running.bot, running.task, (running.sink, running.reader));
+            elapsed.push(time_the_close(bot, answers, task).await);
+        }
+        assert_bounded(elapsed[0], elapsed[1]);
     }
 }

@@ -2,6 +2,7 @@
 
 use siphon_rtp_datapath::Datapath;
 use siphon_rtp_media::bridge::protocol::MediaFormat;
+use siphon_rtp_media::bridge::ws::end_in_background;
 use siphon_rtp_proto::{
     validate_ws_tee_stream_id, CmdResult, Command, Event, ProfileFlags, WsTeeDirection,
     WsTeeEndReason, MAX_WS_TEES_PER_CALL,
@@ -47,9 +48,13 @@ pub(super) struct WsTee {
     /// The L16 rate the tee announced in `start`. Every re-tap converts into this one, whatever the
     /// legs negotiate afterwards: the consumer was told a format, and the stream keeps it.
     wire_rate: u32,
-    /// The transport task (dial → `start` → drain). Aborted on detach; it emits
+    /// The transport task (dial → `start` → drain). On an end the engine causes it is told to stop
+    /// ([`Self::stop`]), closes the stream itself and is aborted only past the end bound; it emits
     /// [`Event::WsTeeEnded`] itself when the *server* ends the stream first.
     pub(super) transport: tokio::task::JoinHandle<()>,
+    /// Tells the transport the engine is ending the stream, so it sends the Close itself; dropped
+    /// with the tee (and so with the engine) it does the same.
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     /// Set once an end event has been emitted for this tee, so the controller sees exactly one
     /// `ws_tee_ended` whether the server or the detach won the race.
     ended: Arc<std::sync::atomic::AtomicBool>,
@@ -964,6 +969,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             plan.format,
             plan.tracks.clone(),
         );
+        let (stop, stop_signal) = tokio::sync::oneshot::channel();
         let transport = {
             let events = self.event_sink(owner);
             let frames = plan.frames;
@@ -974,8 +980,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             let stream_id = stream_id.clone();
             let ended = ended.clone();
             tokio::spawn(async move {
-                let outcome =
-                    siphon_rtp_media::bridge::run_ws_tee(socket, start, frames, recycle).await;
+                let outcome = siphon_rtp_media::bridge::run_ws_tee(
+                    socket,
+                    start,
+                    frames,
+                    recycle,
+                    stop_signal,
+                )
+                .await;
                 let reason = match outcome {
                     Ok(siphon_rtp_media::bridge::TeeEndReason::ServerClosed) => {
                         WsTeeEndReason::ServerClosed
@@ -1018,6 +1030,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 tapped_legs,
                 wire_rate,
                 transport,
+                stop: Some(stop),
                 ended,
                 bridge_taps,
             });
@@ -1243,22 +1256,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         // …and one that ends while a bot is joined takes its sink off the hearer's egress.
         self.leave_join_view(call_id, &tee.tap_tag).await;
-        // Abort **and wait**. `abort()` only schedules cancellation, so returning here would leave the
-        // transport task alive for an unbounded moment still holding its WebSocket socket, the queued
-        // wire frames (up to the channel depth) and the recycle pool — memory and a file descriptor
-        // that teardown is supposed to have released. Awaiting the handle makes detach deterministic,
-        // which the project's structured-concurrency rule asks for ("tearing down a leg frees its
-        // actor, its sockets and its datapath flow — zero orphan tasks") and which a caller that
-        // deletes a call and immediately re-offers on the same ports depends on. The task is a
-        // cancel-safe select loop, so this resolves promptly with `JoinError::Cancelled`.
-        tee.transport.abort();
-        let _ = tee.transport.await;
-        // After the transport: a multi-source feed ending closes the transport's input, which it
-        // would otherwise report first, as the call ending.
-        if let Some(feed) = tee.multi {
-            self.release_multi_source_tee(call_id, &tee.tap_tag, feed)
-                .await;
-        }
+        // Reported first, then the transport is told to close the stream itself in the background
+        // (RFC 6455 section 7.1.1): its own end would otherwise win the once-only latch, and the
+        // consumer's answer to the Close is never waited for. The task holds the socket, the queued
+        // wire frames and the recycle pool for at most `STREAM_END_BOUND` after this, then goes.
         let events = self.event_sink(tee.owner);
         emit_ws_tee_ended(
             events.as_ref(),
@@ -1269,6 +1270,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             reason,
             &tee.counters,
         );
+        end_in_background(tee.stop, Some(tee.transport));
+        // After the end is reported: a multi-source feed ending closes the transport's input, which
+        // the transport would otherwise report first, as the call ending.
+        if let Some(feed) = tee.multi {
+            self.release_multi_source_tee(call_id, &tee.tap_tag, feed)
+                .await;
+        }
         if !bridged && release_hold && !self.call_still_held_by_a_tee(call_id) {
             self.release_userspace_hold(call_id, PromotionReason::WsTee)
                 .await;

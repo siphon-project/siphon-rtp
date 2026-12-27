@@ -76,7 +76,10 @@ use super::super::{
 /// dropped and the 1 s sweep finds the transport instead, so a burst of closes never grows a queue.
 pub(in crate::engine) const JOIN_ENDED_QUEUE: usize = 64;
 
-mod end;
+pub(in crate::engine) mod end;
+#[cfg(test)]
+pub(in crate::engine) mod end_hook;
+mod restored;
 mod view;
 
 /// How long a detach or an attach waits for the end of the same call's join that another task is
@@ -140,6 +143,8 @@ pub(in crate::engine) struct WsJoin {
     instance: u64,
     /// Detaches the actor did not confirm; at the bound the join ends without it.
     unconfirmed_detaches: u32,
+    /// Ends of this join that panicked; at the bound the join is ended without the failing steps.
+    failed_ends: u32,
     /// The join's generation, which every control that takes the bot off is issued under.
     epoch: Arc<AtomicU64>,
     /// The transport task.
@@ -155,15 +160,33 @@ pub(in crate::engine) struct WsJoin {
     /// hearer (voice and bot), not the other party's plaintext: what the actor was given as its heard
     /// view, kept so a stop takes exactly its own sink off (view.rs).
     pub(in crate::engine) heard: Vec<String>,
+    /// Whose heard channel carries the bot now ([`WsJoin::hearer`]); moved by each attach on an actor.
+    hearer: Option<TakeoverParty>,
 }
 
 impl WsJoin {
     /// The party the bot is recorded on: the one that hears it (the offerer for a join, whose bot is
     /// heard by both, and for a whisper to the offerer; the answerer for a whisper to the answerer).
     /// Recordings and interceptions mirror what each party heard, so the bot is on one channel only.
-    fn hearer(&self) -> TakeoverParty {
-        hearer_of(self.mode, self.whisper_to)
+    ///
+    /// The party **as the call stands now**: a hearer that is on hold (RFC 3264 §8.4) is sent no bot,
+    /// so a join whose offerer is held is heard, and recorded, on the answerer's channel instead, and
+    /// `None` is a join nobody currently hears ([`effective_hearer`]).
+    fn hearer(&self) -> Option<TakeoverParty> {
+        self.hearer
     }
+}
+
+/// Who hears the bot given who can receive: the offerer if it has a seat and receives, else the
+/// answerer likewise, `None` when neither does. A whisper has one seat, so it is that party or nobody.
+fn effective_hearer(seats: &[Option<HearerSeat>; 2], receives: [bool; 2]) -> Option<TakeoverParty> {
+    [
+        (TakeoverParty::Offerer, 0usize),
+        (TakeoverParty::Answerer, 1usize),
+    ]
+    .into_iter()
+    .find(|(_, index)| seats[*index].is_some() && receives[*index])
+    .map(|(party, _)| party)
 }
 
 /// The party whose heard channel carries the bot ([`WsJoin::hearer`]).
@@ -431,10 +454,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 stop: Some(stop),
                 instance: plan.instance,
                 unconfirmed_detaches: 0,
+                failed_ends: 0,
                 end_reason: end_reason.clone(),
                 phase: tokio::sync::watch::channel(JoinPhase::Attaching).0,
                 retired: retired.clone(),
                 heard: Vec::new(),
+                hearer: Some(hearer_of(mode, whisper_to)),
             },
         )?;
         let claimed = ClaimedJoin {
@@ -457,7 +482,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             hearers: &hearers,
             epoch: &epoch,
             retired: &retired,
-            hearer: hearer_of(mode, whisper_to),
             join_id,
         };
         let outcome = self
@@ -629,20 +653,55 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 )),
             });
         }
-        let bed = |seat: &Option<HearerSeat>| {
-            seat.as_ref()
-                .map(|seat| JoinBed::for_frame(seat.rate, seat.frame_samples, seat.reader.clone()))
+        // RFC 3264 §5.1, §8.4: a party that declared `sendonly` or `inactive` is sent no media, so
+        // no bot is mixed toward it and nothing the bot said meanwhile waits to play when the call
+        // resumes. Read here, on every attach and every re-attach: a direction changes only with an
+        // offer and its answer, and the answer re-installs the media path and re-attaches the join.
+        let receives = self
+            .owned_call_internal(call_id, |call| {
+                [
+                    call.near_direction.receives(),
+                    call.far_direction.receives(),
+                ]
+            })
+            .unwrap_or([true, true]);
+        let bed = |seat: &Option<HearerSeat>, receives: bool| {
+            let seat = seat.as_ref()?;
+            // A hearer that does not receive is muted at the writer: what the bot says while it is
+            // held is dropped, not queued to be played late on resume (RFC 3264 section 8.4).
+            seat.reader.set_muted(!receives);
+            if !receives {
+                return None;
+            }
+            Some(JoinBed::for_frame(
+                seat.rate,
+                seat.frame_samples,
+                seat.reader.clone(),
+            ))
         };
+        // Who hears the bot on this actor, and so whose heard channel carries it: the call's own
+        // answer to the question, kept on the join for the taps that attach later.
+        let hearer = effective_hearer(parts.hearers, receives);
+        if let Some(mut join) = self
+            .ws_joins
+            .get_mut(call_id)
+            .filter(|join| join.join_id == parts.join_id)
+        {
+            join.hearer = hearer;
+        }
         let rejected = Arc::new(AtomicBool::new(false));
         controls.push(MediaControl::JoinAttach(Box::new(JoinAttach {
-            toward_a: bed(&parts.hearers[0]),
-            toward_b: bed(&parts.hearers[1]),
+            toward_a: bed(&parts.hearers[0], receives[0]),
+            toward_b: bed(&parts.hearers[1], receives[1]),
             epoch: parts.epoch.clone(),
             issued,
             rejected: rejected.clone(),
         })));
         // The taps' heard view rides in the same batch, right behind the bed (view.rs).
-        let mut view = self.join_view_batch(call_id, parts)?;
+        let mut view = match hearer {
+            Some(hearer) => self.join_view_batch(call_id, parts, hearer)?,
+            None => None,
+        };
         if let Some(control) = view.as_mut().and_then(|batch| batch.control.take()) {
             controls.push(control);
         }
@@ -693,7 +752,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.remove_join_forks(call_id, parts.tap_tag, parts.retired)
                 .await;
         }
-        self.join_view_ended(call_id, parts.hearer);
+        let hearer = self.ws_joins.get(call_id).and_then(|join| join.hearer());
+        self.join_view_ended(call_id, hearer);
         self.release_userspace_hold(call_id, PromotionReason::WsJoin)
             .await;
     }
@@ -750,8 +810,6 @@ struct JoinParts<'a> {
     hearers: &'a [Option<HearerSeat>; 2],
     epoch: &'a Arc<AtomicU64>,
     retired: &'a Arc<AtomicBool>,
-    /// Who hears the bot, and so whose heard channel it is recorded on ([`WsJoin::hearer`]).
-    hearer: TakeoverParty,
     join_id: u64,
 }
 

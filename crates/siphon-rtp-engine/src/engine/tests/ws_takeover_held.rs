@@ -75,6 +75,15 @@ impl TeeServer {
             .count()
     }
 
+    /// Whether the engine closed the stream with a WebSocket Close frame (RFC 6455 section 5.5.1).
+    pub(super) fn closed(&self) -> bool {
+        self.seen
+            .lock()
+            .expect("seen")
+            .iter()
+            .any(|(_, message)| matches!(message, Message::Close(_)))
+    }
+
     /// The audio frames received so far: the arrival instant and the interleaved samples.
     pub(super) fn audio(&self) -> Vec<(std::time::Instant, Vec<i16>)> {
         self.seen

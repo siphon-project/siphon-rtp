@@ -25,7 +25,7 @@ use crate::bridge::join::JoinPlayoutWriter;
 use crate::bridge::protocol::{
     ControlMessage, Direction, DtmfData, MediaFormat, StartData, StopData,
 };
-use crate::bridge::ws::{send_within, BridgeError};
+use crate::bridge::ws::{close_handshake, send_within, BridgeError};
 use crate::fanout::MediaSink;
 
 /// Telephone-events queued for the transport at most; past it the oldest news is not worth keeping
@@ -236,6 +236,43 @@ where
     let mut dtmf_open = true;
     let reason = loop {
         tokio::select! {
+            // In this order: the engine sends its stop before it lets go of the uplink, and the end
+            // that closes the uplink must not win the race and be told as the call going away; the
+            // uplink and the key presses come before what the bot sends, which must not starve them.
+            biased;
+            // The engine ends the stream: the bot is told (RFC 6455 §5.5.1 Close follows below).
+            stopped = &mut shutdown => {
+                // A sender dropped without a word is the call going away.
+                let why = stopped.unwrap_or(JoinStopReason::CallEnded);
+                let stop = ControlMessage::Stop(StopData {
+                    stream_id: stream_id.to_string(),
+                    reason: why.as_str().to_string(),
+                });
+                let _ = send_within(&mut sink, Message::text(stop.to_json()?)).await;
+                break JoinEndReason::EngineStopped;
+            }
+            received = frames.recv_async() => match received {
+                Ok(frame) => {
+                    let result =
+                        send_within(&mut sink, Message::binary(Bytes::copy_from_slice(&frame))).await;
+                    let _ = recycle.send(frame);
+                    result?;
+                }
+                Err(_) => break JoinEndReason::CallEnded,
+            },
+            press = dtmf.recv_async(), if dtmf_open => match press {
+                Ok(press) => {
+                    let message = ControlMessage::Dtmf(DtmfData {
+                        stream_id: stream_id.to_string(),
+                        digit: press.digit.to_string(),
+                        track: press.track.to_string(),
+                        duration_ms: press.duration_ms,
+                    });
+                    send_within(&mut sink, Message::text(message.to_json()?)).await?;
+                }
+                // Every sender is gone: the uplink arm reports the call's end.
+                Err(_) => dtmf_open = false,
+            },
             incoming = stream.next() => match incoming {
                 Some(Ok(Message::Binary(bytes))) => {
                     decode_frame(&bytes, &mut carry_byte, &mut decoded);
@@ -259,58 +296,14 @@ where
                 Some(Ok(_)) => {} // ping / pong: handled by tungstenite
                 Some(Err(error)) => return Err(error.into()),
             },
-            received = frames.recv_async() => match received {
-                Ok(frame) => {
-                    let result =
-                        send_within(&mut sink, Message::binary(Bytes::copy_from_slice(&frame))).await;
-                    let _ = recycle.send(frame);
-                    result?;
-                }
-                Err(_) => break JoinEndReason::CallEnded,
-            },
-            // The engine ends the stream: the bot is told (RFC 6455 §5.5.1 Close follows below).
-            stopped = &mut shutdown => {
-                // A sender dropped without a word is the call going away.
-                let why = stopped.unwrap_or(JoinStopReason::CallEnded);
-                let stop = ControlMessage::Stop(StopData {
-                    stream_id: stream_id.to_string(),
-                    reason: why.as_str().to_string(),
-                });
-                let _ = send_within(&mut sink, Message::text(stop.to_json()?)).await;
-                break JoinEndReason::EngineStopped;
-            }
-            press = dtmf.recv_async(), if dtmf_open => match press {
-                Ok(press) => {
-                    let message = ControlMessage::Dtmf(DtmfData {
-                        stream_id: stream_id.to_string(),
-                        digit: press.digit.to_string(),
-                        track: press.track.to_string(),
-                        duration_ms: press.duration_ms,
-                    });
-                    send_within(&mut sink, Message::text(message.to_json()?)).await?;
-                }
-                // Every sender is gone: the uplink arm reports the call's end.
-                Err(_) => dtmf_open = false,
-            },
         }
     };
-    let _ = send_within(&mut sink, Message::Close(None)).await;
-    // RFC 6455 §7.1.1: the side that sends Close waits for the peer's Close before the TCP connection
-    // goes. Closing with the bot's audio still unread would reset the connection and the bot would
-    // lose the Close (and the `stop` before it).
-    let _ = tokio::time::timeout(CLOSE_HANDSHAKE_BOUND, async {
-        while let Some(Ok(message)) = stream.next().await {
-            if matches!(message, Message::Close(_)) {
-                break;
-            }
-        }
-    })
-    .await;
+    // Whatever ended the stream: before the closing handshake, which can take a second, what the
+    // bot said and the actor has not played goes, so nothing plays after the end is reported.
+    writer.flush();
+    close_handshake(&mut sink, &mut stream).await;
     Ok(reason)
 }
-
-/// How long the engine waits for the bot's Close after sending its own.
-const CLOSE_HANDSHAKE_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Decode a binary frame into `decoded` (cleared first), joining a half sample left over from the
 /// previous frame with the first byte of this one.
@@ -625,5 +618,81 @@ mod tests {
             .expect("ends")
             .expect("joined");
         assert_eq!(reason.expect("clean end"), JoinEndReason::EngineStopped);
+    }
+
+    /// The engine sends its stop and lets go of the uplink in the same breath (a delete drops the
+    /// join's sinks right after): the bot is told the stop, not that the call went away.
+    #[tokio::test]
+    async fn a_stop_sent_as_the_uplink_closes_is_still_told_to_the_bot() {
+        for _ in 0..20 {
+            let mut rig = rig(None).await;
+            let _start = next_text(&mut rig.bot).await;
+            let Rig {
+                mut bot,
+                mixer,
+                shutdown,
+                task,
+                ..
+            } = rig;
+            drop(mixer);
+            shutdown
+                .expect("a shutdown handle")
+                .send(JoinStopReason::Detached)
+                .expect("the transport listens");
+            let stop = next_text(&mut bot).await;
+            assert_eq!(stop["type"], "stop");
+            assert_eq!(stop["data"]["reason"], "detached");
+            drop(bot);
+            let _ = timeout(BOUND, task).await;
+        }
+    }
+
+    /// However the stream ends, what the bot said and has not been played goes before the closing
+    /// handshake, which a bot that never answers holds for a second.
+    #[tokio::test]
+    async fn the_queued_bot_audio_is_dropped_before_the_closing_handshake() {
+        let mut rig = rig(None).await;
+        let _start = next_text(&mut rig.bot).await;
+        for _ in 0..5 {
+            rig.bot
+                .send(Message::binary(vec![0x10u8; 640]))
+                .await
+                .expect("bot sends");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while rig.bed.reader().queued() == 0 {
+            assert!(std::time::Instant::now() < deadline, "audio queued");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        rig.shutdown
+            .take()
+            .expect("a shutdown handle")
+            .send(JoinStopReason::Detached)
+            .expect("the transport listens");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !rig.task.is_finished(),
+            "still inside the closing handshake"
+        );
+        assert_eq!(rig.bed.reader().queued(), 0, "nothing plays after the stop");
+    }
+
+    /// RFC 6455 §7.1.1: after the engine ends the stream it waits for the bot's Close, at most one
+    /// second, and not at all when the bot has answered.
+    #[tokio::test]
+    async fn the_close_handshake_is_bounded_and_returns_early_when_the_bot_answers() {
+        use crate::bridge::ws::close_test_support::{assert_bounded, time_the_close};
+        let mut elapsed = Vec::new();
+        for answers in [false, true] {
+            let mut rig = rig(None).await;
+            let _start = next_text(&mut rig.bot).await;
+            rig.shutdown
+                .take()
+                .expect("a shutdown handle")
+                .send(JoinStopReason::Detached)
+                .expect("the transport listens");
+            elapsed.push(time_the_close(rig.bot, answers, rig.task).await);
+        }
+        assert_bounded(elapsed[0], elapsed[1]);
     }
 }

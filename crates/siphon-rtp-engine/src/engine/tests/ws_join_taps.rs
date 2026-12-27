@@ -41,7 +41,7 @@ fn carries(chunk: &[i16], tone: f32) -> bool {
 }
 
 /// How many 20 ms chunks of `samples` carry `tone`.
-fn chunks_with(samples: &[i16], tone: f32) -> usize {
+pub(super) fn chunks_with(samples: &[i16], tone: f32) -> usize {
     samples
         .as_chunks::<160>()
         .0
@@ -260,7 +260,7 @@ async fn a_recording_of_an_sdes_bridge_carries_the_bot_on_its_hearers_channel_on
 // ---- a tee ------------------------------------------------------------------------------------------------
 
 /// The samples of channel `channel` of a tee's stream between audio frames `from` and `to`.
-fn window(server: &TeeServer, channel: usize, from: usize, to: usize) -> Vec<i16> {
+pub(super) fn window(server: &TeeServer, channel: usize, from: usize, to: usize) -> Vec<i16> {
     server
         .audio()
         .into_iter()

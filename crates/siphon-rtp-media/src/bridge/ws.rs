@@ -146,9 +146,32 @@ where
     outcome
 }
 
-/// Bound on the closing frame's send: a peer that stopped reading must not keep a bridge that is
-/// already ending alive.
-pub(crate) const CLOSE_SEND_TIMEOUT: Duration = Duration::from_secs(1);
+/// Bound on the whole closing handshake of a stream that is ending (`close_handshake`): a peer that
+/// stopped reading, or that never answers the Close, must not keep it alive past this.
+pub(crate) const CLOSE_HANDSHAKE_BOUND: Duration = Duration::from_secs(1);
+
+/// End a stream the way RFC 6455 §7.1.1 asks: send a Close (§5.5.1), then wait for the peer's own,
+/// so the TCP connection is not reset under audio the peer has yet to read (it would lose the Close,
+/// and the `stop` before it). One bound, [`CLOSE_HANDSHAKE_BOUND`], covers the send and the wait,
+/// and it returns as soon as the peer's Close arrives (or the stream is over). It runs in the
+/// stream's own task, after the end is decided, so nothing that tears a call down waits on it.
+pub(crate) async fn close_handshake<W, R>(sink: &mut W, stream: &mut R)
+where
+    W: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+    R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let _ = tokio::time::timeout(CLOSE_HANDSHAKE_BOUND, async {
+        if sink.send(Message::Close(None)).await.is_err() {
+            return;
+        }
+        while let Some(Ok(message)) = stream.next().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    })
+    .await;
+}
 
 async fn drive_bridge<S>(
     socket: WebSocketStream<S>,
@@ -194,18 +217,7 @@ where
                 Some(Err(error)) => return Err(error.into()),
             },
             message = control.recv_async(), if control_open => match message {
-                Ok(BridgeControl::AddRecordingTap { side, sink }) => {
-                    session.add_recording_tap(side, sink);
-                }
-                Ok(BridgeControl::RemoveRecordingTaps { tag, done }) => {
-                    session.remove_recording_taps(&tag);
-                    let _ = done.send(());
-                }
-                Ok(BridgeControl::TakeRecordingTaps { reply }) => {
-                    // A requester that went away drops the sinks, which ends their recordings —
-                    // the same outcome as a call ending under them.
-                    let _ = reply.send(session.take_recording_taps());
-                }
+                Ok(message) => serve_control(&mut session, message),
                 Err(_) => control_open = false,
             },
             received = rtp_in.recv_async() => match received {
@@ -229,8 +241,130 @@ where
         }
     };
 
-    let _ = tokio::time::timeout(CLOSE_SEND_TIMEOUT, sink.send(Message::Close(None))).await;
+    // The handshake can take its whole bound, and the loop above no longer reads the mailbox: the
+    // requests are served here, so a recording stop or a move onto another path does not wait a
+    // second on a bot that does not answer the Close.
+    let handshake = close_handshake(&mut sink, &mut stream);
+    tokio::pin!(handshake);
+    loop {
+        tokio::select! {
+            () = &mut handshake => break,
+            message = control.recv_async(), if control_open => match message {
+                Ok(message) => serve_control(&mut session, message),
+                Err(_) => control_open = false,
+            },
+        }
+    }
     Ok(reason)
+}
+
+/// Answer one request of the engine's mailbox against the session.
+fn serve_control(session: &mut BridgeSession, message: BridgeControl) {
+    match message {
+        BridgeControl::AddRecordingTap { side, sink } => session.add_recording_tap(side, sink),
+        BridgeControl::RemoveRecordingTaps { tag, done } => {
+            session.remove_recording_taps(&tag);
+            let _ = done.send(());
+        }
+        BridgeControl::TakeRecordingTaps { reply } => {
+            // A requester that went away drops the sinks, which ends their recordings: the same
+            // outcome as a call ending under them.
+            let _ = reply.send(session.take_recording_taps());
+        }
+    }
+}
+
+/// Let a stream's task finish its own closing handshake (`close_handshake`) without anything
+/// waiting for it: the task is given `bound` and aborted past it. For the ends the engine causes (a
+/// detach, a delete, a re-offer), whose reply and teardown must not depend on a bot answering a
+/// Close. The watcher is bounded by `bound`, so it ends on its own; nothing is left holding the
+/// socket longer than that.
+pub fn finish_in_background<T: Send + 'static>(
+    mut task: tokio::task::JoinHandle<T>,
+    bound: Duration,
+) {
+    if task.is_finished() {
+        return;
+    }
+    tokio::spawn(async move {
+        if tokio::time::timeout(bound, &mut task).await.is_err() {
+            task.abort();
+            let _ = task.await;
+        }
+    });
+}
+
+/// How long a stream the engine ended is given to finish before it is aborted
+/// ([`end_in_background`]): the closing handshake's own bound (`CLOSE_HANDSHAKE_BOUND`, one second,
+/// send and wait together) with margin. A task held inside a write to a peer that stopped reading
+/// (up to [`WS_WRITE_TIMEOUT`]) is cut at this bound instead, and sends no Close: that peer is not
+/// reading anyway.
+pub const STREAM_END_BOUND: Duration = Duration::from_secs(3);
+
+/// End a stream from the engine's side: tell its task to stop (it sends the Close and waits for the
+/// peer's own, `close_handshake`) and leave it to finish in the background
+/// ([`finish_in_background`], [`STREAM_END_BOUND`]). Never waits.
+pub fn end_in_background(
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+) {
+    if let Some(stop) = stop {
+        let _ = stop.send(());
+    }
+    if let Some(task) = task {
+        finish_in_background(task, STREAM_END_BOUND);
+    }
+}
+
+/// What the transports' tests share to check their closing handshake (RFC 6455 §7.1.1).
+#[cfg(test)]
+pub(crate) mod close_test_support {
+    use super::CLOSE_HANDSHAKE_BOUND;
+    use futures_util::StreamExt;
+    use std::time::{Duration, Instant};
+    use tokio_tungstenite::WebSocketStream;
+
+    /// How long `ended` (a transport the engine has just told to end) takes to finish, against a bot
+    /// that `answers` the engine's Close or never reads it.
+    pub(crate) async fn time_the_close<T: Send + 'static>(
+        bot: WebSocketStream<tokio::io::DuplexStream>,
+        answers: bool,
+        ended: tokio::task::JoinHandle<T>,
+    ) -> Duration {
+        // A bot that answers reads, so the Close is seen and answered (tungstenite replies as it
+        // reads); one that does not is kept open and unread until the transport is done.
+        let (reader, held) = if answers {
+            let reader = tokio::spawn(async move {
+                let mut bot = bot;
+                while bot.next().await.is_some() {}
+            });
+            (Some(reader), None)
+        } else {
+            (None, Some(bot))
+        };
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(10), ended)
+            .await
+            .expect("the transport ends within the test bound")
+            .expect("joined");
+        let elapsed = started.elapsed();
+        drop((reader, held));
+        elapsed
+    }
+
+    /// A bot that never answers is waited for the whole bound and not past it; one that answers
+    /// ends the stream at once.
+    #[track_caller]
+    pub(crate) fn assert_bounded(silent: Duration, answering: Duration) {
+        assert!(
+            silent >= CLOSE_HANDSHAKE_BOUND.mul_f32(0.9) && silent < CLOSE_HANDSHAKE_BOUND * 3,
+            "a silent bot is waited for the bound ({CLOSE_HANDSHAKE_BOUND:?}), not less or much more: {silent:?}"
+        );
+        assert!(
+            answering < CLOSE_HANDSHAKE_BOUND / 2,
+            "a bot that answers the Close ends the stream early: {answering:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -766,5 +900,71 @@ mod tests {
             matches!(ended, Err(BridgeError::WriteStalled)),
             "a stalled bot is a transport failure: {ended:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_close_handshake_waits_for_a_silent_peer_for_the_bound_and_no_longer() {
+        use super::close_test_support::{assert_bounded, time_the_close};
+        let mut elapsed = Vec::new();
+        for answers in [false, true] {
+            let (engine_io, bot_io) = tokio::io::duplex(64 * 1024);
+            let engine = WebSocketStream::from_raw_socket(engine_io, Role::Client, None).await;
+            let bot = WebSocketStream::from_raw_socket(bot_io, Role::Server, None).await;
+            let ended = tokio::spawn(async move {
+                let (mut sink, mut stream) = engine.split();
+                close_handshake(&mut sink, &mut stream).await;
+            });
+            elapsed.push(time_the_close(bot, answers, ended).await);
+        }
+        assert_bounded(elapsed[0], elapsed[1]);
+    }
+
+    #[tokio::test]
+    async fn the_close_handshake_of_a_peer_that_is_gone_returns_at_once() {
+        let (engine_io, bot_io) = tokio::io::duplex(64 * 1024);
+        let engine = WebSocketStream::from_raw_socket(engine_io, Role::Client, None).await;
+        drop(bot_io);
+        let (mut sink, mut stream) = engine.split();
+        let started = std::time::Instant::now();
+        close_handshake(&mut sink, &mut stream).await;
+        assert!(started.elapsed() < CLOSE_HANDSHAKE_BOUND / 2);
+    }
+
+    /// A bridge that is ending (the call side went away) and waits on a peer that never answers the
+    /// Close still serves what the engine asks of it: a recording stop is answered at once, not
+    /// dropped and not held for the handshake's whole bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bridge_waiting_for_the_close_still_serves_a_recording_stop() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_ws = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+        // The peer is held and never read: it never answers the Close.
+        let _peer = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+        let (rtp_in_tx, rtp_in_rx) = flume::unbounded::<Bytes>();
+        let (rtp_out_tx, _rtp_out_rx) = flume::unbounded::<Bytes>();
+        let (control_tx, control_rx) = flume::bounded(BRIDGE_CONTROL_QUEUE);
+        let bridge = tokio::spawn(run_bridge(
+            server_ws,
+            session_fixture(),
+            rtp_in_rx,
+            rtp_out_tx,
+            control_rx,
+            Duration::from_millis(10),
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(rtp_in_tx);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (done, removed) = tokio::sync::oneshot::channel();
+        control_tx
+            .send_async(BridgeControl::RemoveRecordingTaps {
+                tag: "r".into(),
+                done,
+            })
+            .await
+            .expect("queued");
+        let answered = timeout(Duration::from_millis(400), removed)
+            .await
+            .expect("answered well inside the closing handshake");
+        assert!(answered.is_ok(), "served, not dropped");
+        bridge.abort();
     }
 }

@@ -1042,6 +1042,7 @@ impl Call {
             asymmetric_near: self.latch_off.near,
             asymmetric_far: self.latch_off.far,
             split_isolated: self.promotion_reasons.contains(&PromotionReason::WsSplit),
+            ws_join: None,
             near_sip_call_id: self.near_sip_call_id.clone(),
             far_sip_call_id: self.far_sip_call_id.clone(),
             ice: self.ice.as_ref().map(|ice| ha::IceSnapshot {

@@ -408,5 +408,12 @@ fn build_features() -> Vec<String> {
         // controller gates sending the field on this entry; an older engine would ignore it and take
         // the offerer, which is the wrong party of a live call.
         "ws_takeover_party".to_string(),
+        // `attach_ws_bridge` takes `mode` (`takeover`, `join` or `whisper`) and `whisper_to`, and
+        // `ws_bridge_started` / `ws_bridge_ended` carry them: a bot joins a running two-party call
+        // as a third participant, heard by both parties (`join`) or by one (`whisper`), on a plain,
+        // secure, ICE or transcoding call, with a checkpointed joined call restored without its bot
+        // (`ws_bridge_ended` `restored`). An engine without it ignores both fields and takes over
+        // the offerer, so a controller sends a mode other than `takeover` only when this is listed.
+        "ws_bridge_join".to_string(),
     ]
 }

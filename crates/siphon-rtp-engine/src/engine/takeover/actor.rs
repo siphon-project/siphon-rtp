@@ -813,18 +813,19 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         Ok(())
     }
 
-    /// Stop a takeover's shell and report its end once: a detach and an await, then the flush, then the
-    /// end event. The shell closes the socket politely and reports a reason; a shell that does not
-    /// answer within [`SHELL_CLOSE_WAIT`] is aborted, which is safe because dropping it flushes the
-    /// queue.
+    /// Stop a takeover's shell and report its end once: the end event first, then a detach, then the
+    /// flush. The shell closes the socket politely in the background and nothing waits for it; a shell
+    /// that has not finished within [`SHELL_CLOSE_WAIT`] is aborted, which is safe because dropping
+    /// it flushes the queue.
     async fn finish_shell(
         &self,
         call_id: &str,
         mut takeover: ActorTakeover,
         reason: WsBridgeEndReason,
     ) {
-        stop_shell(&mut takeover).await;
-        takeover.reader.flush();
+        // Reported first: the shell answers the detach with an end of its own, and the first end
+        // wins the once-only latch. The shell closes the socket itself, in the background and
+        // bounded, so a bot that never answers the Close holds up neither this nor the reply.
         emit_ws_bridge_ended(
             self.event_sink(takeover.owner).as_ref(),
             &takeover.ended,
@@ -834,6 +835,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             reason,
             takeover.party,
         );
+        stop_shell(&mut takeover);
+        takeover.reader.flush();
         self.pump_all_events();
     }
 
@@ -868,7 +871,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             reason,
             party,
         );
-        stop_shell_handle(&control, shell).await;
+        stop_shell_handle(&control, shell);
         // The queue outlives the shell that filled it: what the bot had sent and the actor had not
         // played must not play on after the end is reported.
         reader.flush();
@@ -882,11 +885,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let Some((_, mut takeover)) = self.ws_actor_takeovers.remove(call_id) else {
             return;
         };
-        if let Some(shell) = takeover.shell.take() {
-            shell.abort();
-            let _ = shell.await;
-        }
-        takeover.reader.flush();
         emit_ws_bridge_ended(
             self.event_sink(takeover.owner).as_ref(),
             &takeover.ended,
@@ -896,6 +894,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             WsBridgeEndReason::CallEnded,
             takeover.party,
         );
+        stop_shell(&mut takeover);
+        takeover.reader.flush();
     }
 
     /// Move a call's takeover onto the media path an answer just installed (RFC 3264 §8: the answer
@@ -1376,28 +1376,23 @@ fn party_name(party: TakeoverParty) -> &'static str {
     }
 }
 
-/// Ask the shell to detach and wait for it, aborting past [`SHELL_CLOSE_WAIT`].
-async fn stop_shell(takeover: &mut ActorTakeover) {
+/// Ask the shell to detach; it closes the socket itself, and is aborted past [`SHELL_CLOSE_WAIT`].
+/// Nothing waits for it: the reply of a detach or a delete does not depend on the bot answering.
+fn stop_shell(takeover: &mut ActorTakeover) {
     let shell = takeover.shell.take();
-    stop_shell_handle(&takeover.control, shell).await;
+    stop_shell_handle(&takeover.control, shell);
 }
 
-async fn stop_shell_handle(
+fn stop_shell_handle(
     control: &flume::Sender<HostedControl>,
     shell: Option<tokio::task::JoinHandle<()>>,
 ) {
-    let Some(mut shell) = shell else {
+    let Some(shell) = shell else {
         return;
     };
-    // A full or closed mailbox is a shell that is ending anyway; the wait below covers it.
+    // A full or closed mailbox is a shell that is ending anyway; the bound below covers it.
     let _ = control.try_send(HostedControl::Detach);
-    if tokio::time::timeout(SHELL_CLOSE_WAIT, &mut shell)
-        .await
-        .is_err()
-    {
-        shell.abort();
-        let _ = shell.await;
-    }
+    siphon_rtp_media::bridge::ws::finish_in_background(shell, SHELL_CLOSE_WAIT);
 }
 
 /// Build the bot's side from the plan: the uplink pair and the core the shell runs, at the wire rate

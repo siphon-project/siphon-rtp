@@ -31,6 +31,7 @@ use siphon_rtp_media::bridge::protocol::{Direction, Encoding, Endianness, MediaF
 use siphon_rtp_media::bridge::split::{playout, run_ws_split, PlayoutReader, SplitEndReason};
 use siphon_rtp_media::bridge::tee::{plan_ws_tee, start_message, TeeChannel, WsTeeSink};
 use siphon_rtp_media::bridge::wire_resampler;
+use siphon_rtp_media::bridge::ws::end_in_background;
 use siphon_rtp_proto::{
     resolve_ws_split_sample_rate, CmdResult, Event, ProfileFlags, WsSplitAttach, WsSplitEndReason,
     WsSplitEnded, WsSplitStarted,
@@ -68,6 +69,9 @@ pub(super) struct WsSplit {
     /// The transport task (`start`, uplink frames, downlink frames). It emits the end event itself
     /// when the bot ends the stream first.
     transport: Option<tokio::task::JoinHandle<()>>,
+    /// Tells the transport the engine is ending the stream, so it sends the Close itself; dropped
+    /// with the entry (and so with the engine) it does the same.
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
     /// Latch: exactly one `ws_split_ended` per started split, whoever gets there first.
     pub(super) ended: Arc<AtomicBool>,
 }
@@ -234,6 +238,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             uplink.tracks,
             Direction::Duplex,
         );
+        let (stop, stop_signal) = tokio::sync::oneshot::channel();
         let transport = {
             let events = self.event_sink(owner);
             let (call_id, from_tag, stream_id) =
@@ -246,6 +251,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     uplink.frames,
                     uplink.recycle,
                     downlink,
+                    stop_signal,
                 )
                 .await
                 {
@@ -279,6 +285,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 mixer: uplink.mixer,
                 readers,
                 transport: Some(transport),
+                stop: Some(stop),
                 ended,
             },
         );
@@ -466,12 +473,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
         }
         if let Some((_, split)) = self.ws_splits.remove(call_id) {
-            if let Some(transport) = split.transport {
-                // Abort and wait, so nothing is left holding the socket or the queues.
-                transport.abort();
-                let _ = transport.await;
-            }
-            split.readers.iter().for_each(PlayoutReader::flush);
+            // Reported first: the transport answers the stop with an end of its own, and the first
+            // end wins the once-only latch. The transport closes the stream itself (RFC 6455
+            // section 7.1.1) in the background, bounded, so a bot that never answers the Close does
+            // not hold this reply.
             let events = self.event_sink(split.owner);
             emit_ws_split_ended(
                 events.as_ref(),
@@ -481,6 +486,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 &split.stream_id,
                 WsSplitEndReason::Detached,
             );
+            end_in_background(split.stop, split.transport);
+            split.readers.iter().for_each(PlayoutReader::flush);
         }
         self.media.unmark_split(call_id);
         self.release_userspace_hold(call_id, PromotionReason::WsSplit)
@@ -496,7 +503,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let Some(mut split) = self.ws_splits.get_mut(call_id) else {
             return;
         };
-        let transport = split.transport.take();
+        let (transport, stop) = (split.transport.take(), split.stop.take());
         let readers = split.readers.clone();
         let (events, ended, from_tag, stream_id) = (
             self.event_sink(split.owner),
@@ -505,13 +512,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             split.stream_id.clone(),
         );
         drop(split);
-        if let Some(transport) = transport {
-            transport.abort();
-            let _ = transport.await;
-        }
-        // The queues outlive the transport that filled them: what the bot had sent and the actor had
-        // not played must not play on after the end is reported.
-        readers.iter().for_each(PlayoutReader::flush);
+        // Reported first, then the transport is told to close the stream itself in the background:
+        // its own end would otherwise win the once-only latch, and the bot's answer to the Close is
+        // not waited for.
         emit_ws_split_ended(
             events.as_ref(),
             &ended,
@@ -520,6 +523,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             &stream_id,
             reason,
         );
+        end_in_background(stop, transport);
+        // The queues outlive the transport that filled them: what the bot had sent and the actor had
+        // not played must not play on after the end is reported.
+        readers.iter().for_each(PlayoutReader::flush);
         self.pump_all_events();
     }
 
@@ -532,11 +539,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let Some((_, split)) = self.ws_splits.remove(call_id) else {
             return;
         };
-        if let Some(transport) = split.transport {
-            transport.abort();
-            let _ = transport.await;
-        }
-        split.readers.iter().for_each(PlayoutReader::flush);
         let events = self.event_sink(split.owner);
         emit_ws_split_ended(
             events.as_ref(),
@@ -546,6 +548,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             &split.stream_id,
             WsSplitEndReason::CallDeleted,
         );
+        end_in_background(split.stop, split.transport);
+        split.readers.iter().for_each(PlayoutReader::flush);
     }
 
     /// Move a call's split onto the media path an answer just installed (RFC 3264 §8: the answer to
@@ -645,6 +649,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 mixer: uplink.mixer,
                 readers,
                 transport: None,
+                stop: None,
                 ended,
             },
         );

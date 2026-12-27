@@ -87,6 +87,16 @@ pub const SNAPSHOT_VERSION_VIDEO_SECURE: u16 = 9;
 /// such a standby refuses the blob instead.
 pub const SNAPSHOT_VERSION_SPLIT: u16 = 10;
 
+/// What a checkpoint remembers of a joined or whispering bot ([`CallSnapshot::ws_join`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinMarker {
+    /// `join` or `whisper`.
+    pub mode: siphon_rtp_proto::WsBridgeMode,
+    /// The party that heard the bot, for a whisper.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whisper_to: Option<siphon_rtp_proto::TakeoverParty>,
+}
+
 /// A portable snapshot of one live call's negotiated state (see the module docs). All fields are
 /// plain data (strings / integers / enums / `std::net` addresses), so the whole thing round-trips
 /// through JSON and compares exactly.
@@ -126,6 +136,15 @@ pub struct CallSnapshot {
     /// socket, and the restoring engine reports `ws_split_ended` (`restored`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub split_isolated: bool,
+    /// The mode (and whisper hearer) of the bot that was joined to the call when it was
+    /// checkpointed. A marker only: the checkpoint is the plain two-party call and the bot's
+    /// connection is not replicable, so the standby restores the call without it and reports
+    /// `ws_bridge_ended` (`restored`) stamped with this, once. Optional and skipped when absent, so
+    /// a snapshot of a call with no bot keeps its bytes, an older standby ignores the key and
+    /// restores the plain call it always would, and an older snapshot restores as today; the
+    /// version is unchanged for that reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_join: Option<JoinMarker>,
     /// Each leg's SIP `Call-ID`, the correlation id of its HEP captures — carried so a restored call
     /// keeps filing its media under the call's signalling. Defaulted: an older snapshot restores
     /// correlated by the engine `call_id`, as it was written.
@@ -909,6 +928,38 @@ mod tests {
     use std::net::Ipv4Addr;
 
     #[test]
+    fn a_join_marker_is_optional_and_keeps_the_version() {
+        use siphon_rtp_proto::{TakeoverParty, WsBridgeMode};
+        let mut snapshot = sample();
+        let plain = snapshot.to_json().expect("json");
+        assert!(!plain.contains("ws_join"), "no marker, no key: {plain}");
+        snapshot.ws_join = Some(JoinMarker {
+            mode: WsBridgeMode::Whisper,
+            whisper_to: Some(TakeoverParty::Answerer),
+        });
+        let blob = snapshot.to_json().expect("json");
+        assert!(
+            blob.contains(r#""ws_join":{"mode":"whisper","whisper_to":"answerer"}"#),
+            "{blob}"
+        );
+        assert_eq!(snapshot.expected_version(), SNAPSHOT_VERSION);
+        assert_eq!(CallSnapshot::from_json(&blob).expect("parses"), snapshot);
+        // A snapshot written before the marker existed restores with none.
+        assert_eq!(
+            CallSnapshot::from_json(&plain).expect("parses").ws_join,
+            None
+        );
+        snapshot.ws_join = Some(JoinMarker {
+            mode: WsBridgeMode::Join,
+            whisper_to: None,
+        });
+        assert!(snapshot
+            .to_json()
+            .expect("json")
+            .contains(r#""ws_join":{"mode":"join"}"#));
+    }
+
+    #[test]
     fn a_snapshot_of_a_split_call_has_its_own_version_and_round_trips() {
         let mut snapshot = sample();
         assert!(!snapshot.to_json().expect("json").contains("split_isolated"));
@@ -963,6 +1014,7 @@ mod tests {
             asymmetric_near: false,
             asymmetric_far: false,
             split_isolated: false,
+            ws_join: None,
             near_sip_call_id: Some("a84b4c76e66710@pc33.example.com".into()),
             far_sip_call_id: None,
             ice: Some(IceSnapshot {

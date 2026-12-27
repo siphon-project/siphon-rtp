@@ -32,6 +32,10 @@ const TRANSPORT_CLOSE_BOUND: Duration = Duration::from_secs(3);
 /// How many detaches the actor may leave unconfirmed before the join is ended without it.
 const MAX_UNCONFIRMED_DETACHES: u32 = 3;
 
+/// How many times the end of a join may fail (a step of it panics) before the join is ended without
+/// the failing steps ([`Engine::force_end_ws_join`]).
+const MAX_FAILED_ENDS: u32 = 3;
+
 /// How many ended joins are restored at once: a call whose actor is wedged holds up its own restore
 /// for seconds, never that of another call.
 const MAX_CONCURRENT_RESTORES: usize = 8;
@@ -60,6 +64,24 @@ impl Drop for ReopenOnDrop<'_> {
                 ending
             });
         }
+    }
+}
+
+/// Run one step of a forced end under its own panic guard: a panic is logged with the step's name and
+/// the next step still runs.
+async fn guarded_step(call_id: &str, step: &str, work: impl std::future::Future<Output = ()>) {
+    use futures_util::future::FutureExt;
+    if std::panic::AssertUnwindSafe(work)
+        .catch_unwind()
+        .await
+        .is_err()
+    {
+        tracing::error!(
+            target: "siphon_rtp::media",
+            call_id,
+            step,
+            "a step of forcing a ws join to end panicked; the next step still runs"
+        );
     }
 }
 
@@ -165,7 +187,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         expected: Option<u64>,
         reason: WsBridgeEndReason,
     ) -> Result<(), String> {
-        let mut reason = reason;
         let (join_id, epoch, tap_tag, retired) = match self.claim_end(call_id, expected) {
             Claim::Gone => return Ok(()),
             Claim::Attaching => {
@@ -216,6 +237,64 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             call_id,
             join_id,
         };
+        // A join whose end has failed this many times is ended without the steps that fail.
+        let failed = self
+            .ws_joins
+            .get(call_id)
+            .filter(|join| join.join_id == join_id)
+            .map_or(0, |join| join.failed_ends);
+        if failed >= MAX_FAILED_ENDS {
+            self.force_end_ws_join(call_id, join_id, &epoch, &tap_tag, &retired)
+                .await;
+            return Ok(());
+        }
+        use futures_util::future::FutureExt;
+        let requested = reason;
+        let attempt = std::panic::AssertUnwindSafe(
+            self.run_join_end(call_id, join_id, reason, &epoch, &tap_tag, &retired),
+        )
+        .catch_unwind()
+        .await;
+        match attempt {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // A panic in a step of the end: the entry goes back to `Live` (the guard above), the
+                // attempt is counted, and the 1 s sweep finds the join and tries again, up to
+                // [`MAX_FAILED_ENDS`] times, when it is ended without the failing step.
+                if let Some(mut join) = self
+                    .ws_joins
+                    .get_mut(call_id)
+                    .filter(|join| join.join_id == join_id)
+                {
+                    join.failed_ends += 1;
+                    // The retry the sweep makes ends the join for the reason this end was asked
+                    // for (a controller's detach is `detached`), unless one is already named.
+                    if let Ok(mut slot) = join.end_reason.lock() {
+                        slot.get_or_insert(requested);
+                    }
+                }
+                tracing::error!(
+                    target: "siphon_rtp::media",
+                    call_id,
+                    "ending a ws join panicked; the sweep tries again"
+                );
+                Err("ending the join failed unexpectedly; send detach_ws_bridge again".to_string())
+            }
+        }
+    }
+
+    /// The steps of a join's end, run by the task that won the claim ([`Self::end_ws_join`]).
+    async fn run_join_end(
+        &self,
+        call_id: &str,
+        join_id: u64,
+        mut reason: WsBridgeEndReason,
+        epoch: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+        tap_tag: &str,
+        retired: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        super::end_hook::fire(super::end_hook::key(self), super::end_hook::Step::Start);
         // RFC 3550 §5.1 / RFC 3711 §3.3.1: the bot comes off the actor in one step under the join's
         // generation; the streams carry on where they were.
         let mut forced = false;
@@ -275,10 +354,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // A wedged actor is not asked again: the retired forks write nothing, and the actor's own
         // teardown or demotion drops them.
         if !forced {
-            self.remove_join_forks(call_id, &tap_tag, &retired).await;
+            self.remove_join_forks(call_id, tap_tag, retired).await;
         }
-        self.stop_join_transport(call_id, join_id, stop_reason_of(reason))
-            .await;
+        self.stop_join_transport(call_id, join_id, stop_reason_of(reason));
         if !self.is_this_join(call_id, join_id) {
             return Ok(());
         }
@@ -290,6 +368,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .filter(|join| join.join_id == join_id)
             .map(|join| join.hearer());
         if let Some(hearer) = hearer {
+            #[cfg(test)]
+            super::end_hook::fire(super::end_hook::key(self), super::end_hook::Step::View);
             self.join_view_ended(call_id, hearer);
         }
         self.release_userspace_hold(call_id, PromotionReason::WsJoin)
@@ -302,8 +382,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // A delete took the entry (and announced the end as the call's) while this ran.
             return Ok(());
         };
-        join.flush_queues();
+        // Nothing that can fail sits between the entry going and the one event: it is reported
+        // first, the queues are flushed after.
         self.emit_join_ended(call_id, &join, reason);
+        join.flush_queues();
         tracing::info!(
             target: "siphon_rtp::media",
             call_id,
@@ -312,6 +394,91 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         );
         drop(join);
         Ok(())
+    }
+
+    /// End a join whose end has failed [`MAX_FAILED_ENDS`] times, without waiting for the steps that
+    /// failed: the bed and the heard view are dropped, the relay restored, and the one
+    /// `ws_bridge_ended` goes out, as `transport_error` (the bot is not known to be off the actor).
+    /// Every step is best effort and under a panic guard, so nothing can keep the entry or the
+    /// event from going, and the call cannot stay held for a bot that no longer exists.
+    async fn force_end_ws_join(
+        &self,
+        call_id: &str,
+        join_id: u64,
+        epoch: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+        tap_tag: &str,
+        retired: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        tracing::error!(
+            target: "siphon_rtp::media",
+            call_id,
+            attempts = MAX_FAILED_ENDS,
+            "ending a ws join kept failing; forcing it to end"
+        );
+        retired.store(true, Ordering::Release);
+        epoch.fetch_add(1, Ordering::AcqRel);
+        // Each step under its own guard: a panic in one never skips the ones after it, and above
+        // all never skips the release of the hold, which is what restores the relay.
+        guarded_step(call_id, "take the bed off the actor", async {
+            if self.media.is_media_call(call_id) {
+                // Best effort: the bed comes off if the actor answers, and goes with the actor if not.
+                let _ = self
+                    .media
+                    .join_detach(call_id, epoch.load(Ordering::Acquire))
+                    .await;
+            }
+        })
+        .await;
+        guarded_step(call_id, "remove the uplink forks", async {
+            if self.media.is_media_call(call_id) {
+                self.remove_join_forks(call_id, tap_tag, retired).await;
+            }
+        })
+        .await;
+        guarded_step(call_id, "stop the transport", async {
+            self.stop_join_transport(call_id, join_id, JoinStopReason::TransportError);
+        })
+        .await;
+        guarded_step(call_id, "end the heard view", async {
+            // The waits above are long: a delete and a new join of the same call id may have
+            // replaced this one. What is there now is not this end's to touch.
+            if !self.is_this_join(call_id, join_id) {
+                return;
+            }
+            #[cfg(test)]
+            super::end_hook::fire(super::end_hook::key(self), super::end_hook::Step::View);
+            let hearer = self
+                .ws_joins
+                .get(call_id)
+                .filter(|join| join.join_id == join_id)
+                .map(|join| join.hearer());
+            if let Some(hearer) = hearer {
+                self.join_view_ended(call_id, hearer);
+            }
+        })
+        .await;
+        guarded_step(call_id, "release the hold", async {
+            self.release_hold_of_join(call_id, join_id).await;
+        })
+        .await;
+        let Some((_, join)) = self
+            .ws_joins
+            .remove_if(call_id, |_, join| join.join_id == join_id)
+        else {
+            return;
+        };
+        self.emit_join_ended(call_id, &join, WsBridgeEndReason::TransportError);
+        join.flush_queues();
+    }
+
+    /// Release the join's reason for holding the call, only if the registry still holds this join.
+    /// An entry that is gone means a delete owns the call (and a later join of the same id holds it
+    /// for itself): releasing then would take the new join's hold away.
+    pub(in crate::engine) async fn release_hold_of_join(&self, call_id: &str, join_id: u64) {
+        if self.is_this_join(call_id, join_id) {
+            self.release_userspace_hold(call_id, PromotionReason::WsJoin)
+                .await;
+        }
     }
 
     /// Whether the registry still holds this join (not none, not a later one).
@@ -346,14 +513,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// Ask a join's transport to send `stop` and a Close and finish; abort it if it does not within
     /// [`TRANSPORT_CLOSE_BOUND`]. Nothing is left holding the socket or the queues.
-    async fn stop_join_transport(&self, call_id: &str, join_id: u64, stop_reason: JoinStopReason) {
+    fn stop_join_transport(&self, call_id: &str, join_id: u64, stop_reason: JoinStopReason) {
         let taken = self
             .ws_joins
             .get_mut(call_id)
             .filter(|join| join.join_id == join_id)
             .map(|mut join| (join.stop.take(), join.transport.take()));
         if let Some((stop, transport)) = taken {
-            stop_transport(stop, transport, stop_reason).await;
+            stop_transport(stop, transport, stop_reason);
         }
     }
 
@@ -404,8 +571,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// The daemon's task for the transports' reports: restores each ended join. Runs for the life
     /// of the engine, so a teardown that waits on a wedged actor delays only the next report, never
-    /// the 1 s sweeper.
+    /// the 1 s sweeper. A restore that panics is logged and costs that one report (the 1 s sweep
+    /// hands the join to this task again), never the task: it is the only thing that restores a
+    /// joined call whose bot has gone.
     pub(crate) async fn drive_ended_joins(&self) {
+        self.drive_join_reports(|ended| async move { self.finish_ended_join(&ended).await })
+            .await;
+    }
+
+    /// [`Self::drive_ended_joins`] with the restore passed in, up to [`MAX_CONCURRENT_RESTORES`] at
+    /// once, each under a panic guard.
+    pub(in crate::engine) async fn drive_join_reports<F, Fut>(&self, restore: F)
+    where
+        F: Fn(JoinEnded) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        use futures_util::future::FutureExt;
         use futures_util::stream::{FuturesUnordered, StreamExt};
         let reports = self.join_ended.1.clone();
         let mut running = FuturesUnordered::new();
@@ -414,7 +595,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 Some(()) = running.next(), if !running.is_empty() => {}
                 ended = reports.recv_async(), if running.len() < MAX_CONCURRENT_RESTORES => {
                     let Ok(ended) = ended else { break };
-                    running.push(Box::pin(async move { self.finish_ended_join(&ended).await }));
+                    let call_id = ended.call_id.clone();
+                    let restoring = std::panic::AssertUnwindSafe(restore(ended)).catch_unwind();
+                    running.push(Box::pin(async move {
+                        if restoring.await.is_err() {
+                            tracing::error!(
+                                target: "siphon_rtp::media",
+                                call_id,
+                                "restoring the call of an ended join panicked; the sweep tries again"
+                            );
+                        }
+                    }));
                 }
             }
         }
@@ -431,10 +622,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .iter()
             .filter(|join| {
                 *join.phase.borrow() == JoinPhase::Live
-                    && join
-                        .transport
-                        .as_ref()
-                        .is_some_and(tokio::task::JoinHandle::is_finished)
+                    && (join.failed_ends > 0
+                        || join
+                            .transport
+                            .as_ref()
+                            .is_none_or(tokio::task::JoinHandle::is_finished))
             })
             .map(|join| JoinEnded {
                 call_id: join.key().clone(),
@@ -477,8 +669,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             join.stop.take(),
             join.transport.take(),
             JoinStopReason::CallEnded,
-        )
-        .await;
+        );
         if *join.phase.borrow() == JoinPhase::Attaching {
             return;
         }
@@ -494,35 +685,23 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// a DTLS re-handshake), ends the join like any end the engine causes: the transport is told to
     /// stop and the restore runs as for a bot that closed, reporting `transport_error`.
     pub(in crate::engine) async fn retap_ws_join(&self, call_id: &str) {
-        let Some((
-            join_id,
-            tap_tag,
-            mixer,
-            dtmf,
-            wire_rate,
-            party_rates,
-            hearers,
-            epoch,
-            retired,
-            hearer,
-        )) = self
-            .ws_joins
-            .get(call_id)
-            .filter(|join| *join.phase.borrow() == JoinPhase::Live)
-            .map(|join| {
-                (
-                    join.join_id,
-                    join.tap_tag.clone(),
-                    join.mixer.clone(),
-                    join.dtmf.clone(),
-                    join.wire_rate,
-                    join.party_rates,
-                    join.hearers.clone(),
-                    join.epoch.clone(),
-                    join.retired.clone(),
-                    join.hearer(),
-                )
-            })
+        let Some((join_id, tap_tag, mixer, dtmf, wire_rate, party_rates, hearers, epoch, retired)) =
+            self.ws_joins
+                .get(call_id)
+                .filter(|join| *join.phase.borrow() == JoinPhase::Live)
+                .map(|join| {
+                    (
+                        join.join_id,
+                        join.tap_tag.clone(),
+                        join.mixer.clone(),
+                        join.dtmf.clone(),
+                        join.wire_rate,
+                        join.party_rates,
+                        join.hearers.clone(),
+                        join.epoch.clone(),
+                        join.retired.clone(),
+                    )
+                })
         else {
             return;
         };
@@ -544,7 +723,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     hearers: &hearers,
                     epoch: &epoch,
                     retired: &retired,
-                    hearer,
                     join_id,
                 };
                 // The new actor starts without the heard view: the taps it carried over are given
@@ -638,8 +816,12 @@ fn stop_reason_of(reason: WsBridgeEndReason) -> JoinStopReason {
     }
 }
 
-/// Tell a transport to finish, and wait for it for [`TRANSPORT_CLOSE_BOUND`], then abort it.
-async fn stop_transport(
+/// Tell a transport to finish (it sends `stop` and a Close and waits for the bot's own), and leave it
+/// to do that in the background: it is aborted if it has not finished within
+/// [`TRANSPORT_CLOSE_BOUND`]. Nothing waits for the bot: the reply of a detach or a delete, the
+/// re-offer, and the 1 s sweeper that reaps idle calls never wait on a bot that answers the Close
+/// slowly or never.
+fn stop_transport(
     stop: Option<tokio::sync::oneshot::Sender<JoinStopReason>>,
     transport: Option<tokio::task::JoinHandle<()>>,
     reason: JoinStopReason,
@@ -647,14 +829,8 @@ async fn stop_transport(
     if let Some(stop) = stop {
         let _ = stop.send(reason);
     }
-    if let Some(mut transport) = transport {
-        if tokio::time::timeout(TRANSPORT_CLOSE_BOUND, &mut transport)
-            .await
-            .is_err()
-        {
-            transport.abort();
-            let _ = transport.await;
-        }
+    if let Some(transport) = transport {
+        siphon_rtp_media::bridge::ws::finish_in_background(transport, TRANSPORT_CLOSE_BOUND);
     }
 }
 

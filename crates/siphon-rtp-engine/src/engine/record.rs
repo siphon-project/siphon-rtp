@@ -1223,7 +1223,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }
             };
             // Bounded, because the bridge's answer depends on its WebSocket peer: a bot that stops
-            // reading blocks the bridge's writes, and a blocked bridge does not read this request.
+            // reading blocks the bridge's writes, and a blocked bridge does not read this request (an ending one serves it during its closing handshake).
             // This runs on the control path, so an unbounded wait here is a control plane that
             // waits on a remote server. Past the bound the request stays queued, and the bridge
             // honours it (or drops it with its sinks when it ends): the writer then finalizes on

@@ -74,8 +74,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             let seen = self.ws_joins.get(call_id).map(|join| {
                 let hearer = join.hearer();
                 let rate = match hearer {
-                    TakeoverParty::Offerer => join.hearers[0].as_ref(),
-                    TakeoverParty::Answerer => join.hearers[1].as_ref(),
+                    Some(TakeoverParty::Offerer) => join.hearers[0].as_ref(),
+                    Some(TakeoverParty::Answerer) => join.hearers[1].as_ref(),
+                    None => None,
                 }
                 .map(|seat| seat.rate);
                 let mut changed = join.phase.subscribe();
@@ -93,7 +94,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 return Ok(None);
             };
             if phase == JoinPhase::Live {
-                let rate = rate.ok_or_else(|| "the joined bot has no hearer".to_string())?;
+                // Nobody receives the bot (every hearer is on hold, RFC 3264 §8.4): the taps carry
+                // each party's plain ingress, which is what a party that is sent no bot hears, so
+                // there is no view to give.
+                let (Some(hearer), Some(rate)) = (hearer, rate) else {
+                    return Ok(None);
+                };
                 return Ok(Some(JoinView {
                     join_id,
                     hearer,
@@ -173,8 +179,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         call_id: &str,
         parts: &JoinParts<'_>,
+        hearer: TakeoverParty,
     ) -> Result<Option<HeardBatch>, String> {
-        let hearer_seat = match parts.hearer {
+        let hearer_seat = match hearer {
             TakeoverParty::Offerer => parts.hearers[0].as_ref(),
             TakeoverParty::Answerer => parts.hearers[1].as_ref(),
         };
@@ -183,7 +190,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         // The pending records are read inside, before the registered ones.
         let heard = self
-            .takeover_heard_sinks(call_id, parts.hearer, rate)
+            .takeover_heard_sinks(call_id, hearer, rate)
             .map_err(|reason| format!("the join cannot give the taps their view: {reason}"))?;
         if heard.is_empty() {
             return Ok(None);
@@ -196,7 +203,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         Ok(Some(HeardBatch {
             control: Some(MediaControl::AddHeard {
                 issued: parts.epoch.load(Ordering::Acquire),
-                toward_a: parts.hearer == TakeoverParty::Offerer,
+                toward_a: hearer == TakeoverParty::Offerer,
                 heard,
                 adopted: adopted.clone(),
             }),
@@ -376,12 +383,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Whether or not the join lists the label: a sink the join added while the tap was being
         // stood up (it read the tap's pending record) may not be listed yet, and must not outlive
         // the tap, nor the mixer it holds.
-        let Some(toward_a) = self.ws_joins.get_mut(call_id).map(|mut join| {
+        let Some(hearer) = self.ws_joins.get_mut(call_id).map(|mut join| {
             join.heard.retain(|known| known != tap_tag);
-            join.hearer() == TakeoverParty::Offerer
+            join.hearer()
         }) else {
             return;
         };
+        // Nobody receives the bot now, so no actor carries a view to take the sink off.
+        let Some(hearer) = hearer else {
+            return;
+        };
+        let toward_a = hearer == TakeoverParty::Offerer;
         let removed = self
             .media
             .control_confirmed(
@@ -418,7 +430,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .ws_joins
             .get(call_id)
             .filter(|join| join.heard.iter().any(|known| known == recording_id))
-            .map(|join| join.hearer() == TakeoverParty::Offerer)
+            .map(|join| join.hearer() == Some(TakeoverParty::Offerer))
         else {
             return;
         };
@@ -431,10 +443,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// The join is off the actor: the recordings that took the bot's egress as a channel carry no
     /// sink of their own on it any more, and the join lists no label.
-    pub(super) fn join_view_ended(&self, call_id: &str, hearer: TakeoverParty) {
+    pub(super) fn join_view_ended(&self, call_id: &str, hearer: Option<TakeoverParty>) {
         if let Some(mut join) = self.ws_joins.get_mut(call_id) {
             join.heard.clear();
         }
-        self.takeover_heard_ended(call_id, hearer);
+        // A join nobody was hearing may have had the answerer's egress legs before it went on hold.
+        self.takeover_heard_ended(call_id, hearer.unwrap_or(TakeoverParty::Answerer));
     }
 }

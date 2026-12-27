@@ -25,7 +25,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 use crate::bridge::protocol::ControlMessage;
-use crate::bridge::ws::{send_within, BridgeError};
+use crate::bridge::ws::{close_handshake, send_within, BridgeError};
 
 /// How much audio one playout chunk carries, in milliseconds: the actor's tick.
 pub const PLAYOUT_CHUNK_MS: usize = 20;
@@ -260,6 +260,10 @@ pub struct MonoPlayoutStats {
     underruns: AtomicU64,
     overruns: AtomicU64,
     truncations: AtomicU64,
+    /// Set by the reader: nobody is listening, so the writer queues nothing.
+    muted: std::sync::atomic::AtomicBool,
+    /// Counts mutes, so the writer can drop a partial chunk of the audio before one.
+    mute_epoch: AtomicU64,
 }
 
 impl MonoPlayoutStats {
@@ -336,6 +340,26 @@ impl MonoPlayoutReader {
         self.reader.writer_gone()
     }
 
+    /// Stop (or resume) the writer queueing: while muted, whatever the writer is given is dropped
+    /// instead of waiting in the queue, so nothing said while nobody listened is played late.
+    /// Muting also drops what is already queued.
+    pub fn set_muted(&self, muted: bool) {
+        if muted {
+            // A new mute: the writer drops what it half-assembled when it sees the epoch move.
+            // The flag goes first, so a writer that sees the new epoch also sees the mute and
+            // cannot append pre-mute audio after clearing its partial chunk.
+            self.stats.muted.store(true, Ordering::Release);
+            self.stats.mute_epoch.fetch_add(1, Ordering::AcqRel);
+            self.reader.flush();
+        } else if self.stats.muted.load(Ordering::Acquire) {
+            // A chunk the writer emitted just before it saw the mute is still queued: it goes
+            // before the flag is cleared, so nothing said while nobody listened plays on resume.
+            // Only on a real resume: unmuting a queue that was never muted keeps what it holds.
+            self.reader.flush();
+            self.stats.muted.store(false, Ordering::Release);
+        }
+    }
+
     /// The queue's counters.
     #[must_use]
     pub fn stats(&self) -> &Arc<MonoPlayoutStats> {
@@ -349,6 +373,8 @@ pub struct MonoPlayoutWriter {
     chunk_samples: usize,
     stats: Arc<MonoPlayoutStats>,
     reader_alive: std::sync::Weak<()>,
+    /// The mute epoch the writer last saw ([`MonoPlayoutStats`]).
+    seen_mute_epoch: u64,
 }
 
 /// A bounded mono playout queue at `sample_rate_hz`: one [`PLAYOUT_CHUNK_MS`] chunk per actor tick,
@@ -369,6 +395,7 @@ pub fn playout_mono(
             chunk_samples,
             stats: Arc::clone(&stats),
             reader_alive: Arc::downgrade(&alive),
+            seen_mute_epoch: 0,
         },
         MonoPlayoutReader {
             reader,
@@ -384,6 +411,16 @@ impl MonoPlayoutWriter {
         if self.reader_gone() {
             return;
         }
+        let epoch = self.stats.mute_epoch.load(Ordering::Acquire);
+        if epoch != self.seen_mute_epoch {
+            // Audio assembled before a mute is not completed by audio after it.
+            self.seen_mute_epoch = epoch;
+            self.queue.pending.clear();
+        }
+        if self.is_muted() {
+            self.queue.pending.clear();
+            return;
+        }
         self.queue.pending.extend_from_slice(pcm);
         while self.queue.pending.len() >= self.chunk_samples {
             let before = self.queue.dropped;
@@ -393,6 +430,12 @@ impl MonoPlayoutWriter {
                 self.stats.overruns.fetch_add(dropped, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Whether the reader has muted the queue ([`MonoPlayoutReader::set_muted`]).
+    #[must_use]
+    pub fn is_muted(&self) -> bool {
+        self.stats.muted.load(Ordering::Acquire)
     }
 
     /// Drop everything queued and half-assembled (a barge-in, a `clear`, the end of the stream).
@@ -427,11 +470,12 @@ pub async fn run_ws_split<S>(
     frames: flume::Receiver<Vec<u8>>,
     recycle: flume::Sender<Vec<u8>>,
     mut downlink: PlayoutWriter,
+    stop: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<SplitEndReason, BridgeError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let outcome = drive_ws_split(socket, start, frames, recycle, &mut downlink).await;
+    let outcome = drive_ws_split(socket, start, frames, recycle, &mut downlink, stop).await;
     // However the stream ended, what the bot had sent and the actor had not yet played goes with it,
     // before the end is reported: queued audio outlives its writer, and up to a second of a bot that
     // is gone would otherwise play on into a call the controller has been told is silent.
@@ -445,6 +489,7 @@ async fn drive_ws_split<S>(
     frames: flume::Receiver<Vec<u8>>,
     recycle: flume::Sender<Vec<u8>>,
     downlink: &mut PlayoutWriter,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<SplitEndReason, BridgeError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -475,9 +520,15 @@ where
                 }
                 Err(_) => break SplitEndReason::CallEnded,
             },
+            // The engine ended the split (or is gone): close the stream the way a stream that ends
+            // is closed, in this task, so nothing that ended it waits for the peer.
+            _ = &mut stop => break SplitEndReason::CallEnded,
         }
     };
-    let _ = send_within(&mut sink, Message::Close(None)).await;
+    // Whatever ended the stream: before the closing handshake, which can take a second, what the
+    // bot said and the actor has not played goes, so nothing plays after the end is reported.
+    downlink.flush();
+    close_handshake(&mut sink, &mut stream).await;
     Ok(reason)
 }
 
@@ -790,12 +841,14 @@ mod tests {
             Direction::Duplex,
         );
         let (writer, [first, second]) = playout(8_000);
+        let (_keep, stop) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(run_ws_split(
             client,
             start,
             plan.frames.clone(),
             plan.recycle.clone(),
             writer,
+            stop,
         ));
 
         let announced = server.next().await.expect("frame").expect("ok");
@@ -878,12 +931,14 @@ mod tests {
             let plan = plan_ws_tee(format(), true, false);
             let start = start_message("s", "c", plan.format, plan.tracks, Direction::Duplex);
             let (writer, [first, second]) = playout(8_000);
+            let (_keep, stop) = tokio::sync::oneshot::channel();
             let task = tokio::spawn(run_ws_split(
                 client,
                 start,
                 plan.frames,
                 plan.recycle,
                 writer,
+                stop,
             ));
             let _ = server.next().await;
             for _ in 0..10 {
@@ -928,12 +983,14 @@ mod tests {
         let plan = plan_ws_tee(format(), true, false);
         let start = start_message("s", "c", plan.format, plan.tracks, Direction::Duplex);
         let (writer, _readers) = playout(8_000);
+        let (_keep, stop) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(run_ws_split(
             client,
             start,
             plan.frames,
             plan.recycle,
             writer,
+            stop,
         ));
         let _ = server.next().await;
         server.close(None).await.expect("close");
@@ -941,5 +998,143 @@ mod tests {
             task.await.expect("joined").expect("ended cleanly"),
             SplitEndReason::ServerClosed
         );
+    }
+
+    #[tokio::test]
+    async fn the_close_handshake_is_bounded_and_returns_early_when_the_bot_answers() {
+        use crate::bridge::ws::close_test_support::{assert_bounded, time_the_close};
+        let mut elapsed = Vec::new();
+        for answers in [false, true] {
+            let (client, server) = socket_pair().await;
+            let plan = plan_ws_tee(format(), true, false);
+            let start = start_message("s", "c", plan.format, plan.tracks, Direction::Duplex);
+            let (writer, _readers) = playout(8_000);
+            let (_keep, stop) = tokio::sync::oneshot::channel();
+            let transport = tokio::spawn(run_ws_split(
+                client,
+                start,
+                plan.frames,
+                plan.recycle,
+                writer,
+                stop,
+            ));
+            // The call side is gone: the frames channel closes and the split ends.
+            drop(plan.mixer);
+            elapsed.push(time_the_close(server, answers, transport).await);
+        }
+        assert_bounded(elapsed[0], elapsed[1]);
+    }
+
+    /// A chunk the writer emitted just before it saw the mute is still queued when the hold ends: it
+    /// goes with the unmute, and does not play on resume.
+    #[test]
+    fn unmuting_drops_a_chunk_that_slipped_in_before_the_writer_saw_the_mute() {
+        let (mut writer, reader) = playout_mono(8_000, 4);
+        writer.push_pcm(&vec![7i16; playout_chunk_samples(8_000)]);
+        // The reader's mute and flush ran, then the writer, past its check, queued one more.
+        reader.stats.muted.store(true, Ordering::Release);
+        assert_eq!(reader.queued(), 1);
+        reader.set_muted(false);
+        assert_eq!(reader.queued(), 0);
+        writer.push_pcm(&vec![9i16; playout_chunk_samples(8_000)]);
+        assert_eq!(reader.queued(), 1, "and the writer queues again afterwards");
+    }
+
+    /// The engine ends a split: what the bot had said and the actor had not played is dropped at the
+    /// stop, not after the closing handshake, which a peer that never answers holds for a second.
+    #[tokio::test]
+    async fn a_stop_drops_the_queued_downlink_before_the_closing_handshake() {
+        let (client, mut server) = socket_pair().await;
+        let plan = plan_ws_tee(format(), true, false);
+        let start = start_message("s", "c", plan.format, plan.tracks, Direction::Duplex);
+        let (writer, [first, _second]) = playout(8_000);
+        let (stop_tx, stop) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(run_ws_split(
+            client,
+            start,
+            plan.frames,
+            plan.recycle,
+            writer,
+            stop,
+        ));
+        let _ = server.next().await;
+        for _ in 0..5 {
+            server
+                .send(Message::binary(interleave(&[5i16; 160], &[5i16; 160])))
+                .await
+                .expect("server sends");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while first.queued() == 0 {
+            assert!(std::time::Instant::now() < deadline, "audio queued");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The peer is held and never answers the Close.
+        stop_tx.send(()).expect("stop");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!task.is_finished(), "still inside the closing handshake");
+        assert_eq!(first.queued(), 0, "nothing plays after the stop");
+        drop(server);
+        let _ = task.await;
+    }
+
+    /// Unmuting a queue that was not muted (a refresh that changes no direction) keeps what it holds.
+    #[test]
+    fn unmuting_a_queue_that_was_never_muted_keeps_what_it_holds() {
+        let (mut writer, reader) = playout_mono(8_000, 4);
+        writer.push_pcm(&vec![7i16; playout_chunk_samples(8_000)]);
+        reader.set_muted(false);
+        assert_eq!(reader.queued(), 1);
+    }
+
+    /// Half a chunk assembled before a mute is not completed by audio after it.
+    #[test]
+    fn a_partial_chunk_does_not_survive_a_mute() {
+        let (mut writer, reader) = playout_mono(8_000, 4);
+        let half = playout_chunk_samples(8_000) / 2;
+        writer.push_pcm(&vec![7i16; half]);
+        reader.set_muted(true);
+        reader.set_muted(false);
+        writer.push_pcm(&vec![9i16; half]);
+        assert_eq!(reader.queued(), 0, "the halves are not joined into a chunk");
+    }
+
+    /// The uplink closes together with the stop (the call going away): the downlink is dropped before
+    /// the closing handshake all the same.
+    #[tokio::test]
+    async fn a_stop_with_the_uplink_closed_drops_the_queued_downlink_before_the_handshake() {
+        for _ in 0..10 {
+            let (client, mut server) = socket_pair().await;
+            let plan = plan_ws_tee(format(), true, false);
+            let start = start_message("s", "c", plan.format, plan.tracks, Direction::Duplex);
+            let (writer, [first, _second]) = playout(8_000);
+            let (_keep, stop) = tokio::sync::oneshot::channel();
+            let task = tokio::spawn(run_ws_split(
+                client,
+                start,
+                plan.frames,
+                plan.recycle,
+                writer,
+                stop,
+            ));
+            let _ = server.next().await;
+            for _ in 0..5 {
+                server
+                    .send(Message::binary(interleave(&[5i16; 160], &[5i16; 160])))
+                    .await
+                    .expect("server sends");
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while first.queued() == 0 {
+                assert!(std::time::Instant::now() < deadline, "audio queued");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            drop(plan.mixer);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            assert!(!task.is_finished(), "still inside the closing handshake");
+            assert_eq!(first.queued(), 0, "nothing plays once the stream is over");
+            drop(server);
+            let _ = task.await;
+        }
     }
 }
