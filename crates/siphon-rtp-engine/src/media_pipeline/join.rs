@@ -177,7 +177,7 @@ impl Direction {
     }
 
     /// Whether the join on this direction is the generation `issued`.
-    fn join_is_current(&self, issued: u64) -> bool {
+    pub(super) fn join_is_current(&self, issued: u64) -> bool {
         self.join
             .slot
             .as_ref()
@@ -240,6 +240,9 @@ impl Direction {
         if let Some(mut slot) = self.join.slot.take() {
             slot.bed.clear();
         }
+        // What stood in for a channel while the bot was heard goes with it: the plaintext tap or fork
+        // of the same label is offered the party's own audio again, and nothing stays muted.
+        self.drop_heard_taps();
         self.settle_join_boundary();
     }
 
@@ -2165,6 +2168,61 @@ mod tests {
         fn tag(&self) -> Option<&str> {
             Some(self.0)
         }
+    }
+
+    /// A sink standing in for a recording channel, with a label.
+    fn heard_sink(tag: &'static str) -> crate::media_pipeline::HeardSinks {
+        vec![(
+            tag.to_string(),
+            Box::new(LabelledSink(tag)) as Box<dyn siphon_rtp_media::fanout::MediaSink>,
+        )]
+    }
+
+    #[test]
+    fn a_direction_with_a_bot_takes_a_heard_sink_under_the_joins_generation_only() {
+        let mut call = ulaw_alaw_call();
+        let _writer = join_both(&mut call, 8_000);
+        assert!(
+            !call.add_heard(7, true, heard_sink("tee")),
+            "a sink issued under another generation is refused"
+        );
+        assert!(call.b_to_a.heard_taps().is_empty());
+        assert!(call.add_heard(0, true, heard_sink("tee")), "the join's own");
+        assert_eq!(call.b_to_a.heard_taps(), ["tee"], "muted toward A");
+        assert!(
+            call.a_to_b.heard_taps().is_empty(),
+            "the bot is on the hearer's channel once, never on the other party's"
+        );
+    }
+
+    #[test]
+    fn a_whisper_takes_a_heard_sink_only_toward_its_hearer() {
+        let mut call = ulaw_alaw_call();
+        let _writer = join_toward_b(&mut call);
+        assert!(
+            !call.add_heard(0, true, heard_sink("tee")),
+            "nobody hears the bot toward A, so nothing stands in for A's channel"
+        );
+        assert!(call.add_heard(0, false, heard_sink("tee")));
+        assert_eq!(call.a_to_b.heard_taps(), ["tee"]);
+        assert!(call.b_to_a.heard_taps().is_empty());
+    }
+
+    #[test]
+    fn ending_a_join_takes_the_heard_view_and_its_egress_taps_off() {
+        let mut call = ulaw_alaw_call();
+        let _writer = join_both(&mut call, 8_000);
+        assert!(call.add_heard(0, true, heard_sink("tee")));
+        assert_eq!(call.b_to_a.egress_taps.len(), 1);
+        assert_eq!(call.end_join(0), DetachOutcome::Lifted);
+        assert!(
+            call.b_to_a.heard_taps().is_empty() && call.a_to_b.heard_taps().is_empty(),
+            "no tag stays muted: the party's own audio is offered to the tap again"
+        );
+        assert!(
+            call.b_to_a.egress_taps.is_empty(),
+            "the sink that stood in for the channel is gone"
+        );
     }
 
     #[test]

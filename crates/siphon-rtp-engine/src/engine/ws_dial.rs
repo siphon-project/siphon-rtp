@@ -131,6 +131,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     // close its socket politely, seconds in the worst case.
                     | Command::DetachWsBridge { .. }
                     | Command::StopRecording { .. }
+                    // A recording started while a bot is joining waits, bounded, for the join
+                    // to settle so it is given the same view (takeover/join/view.rs).
+                    | Command::StartRecording { .. }
                     | Command::RemoveRecordingSource { .. }
             )
     }

@@ -77,6 +77,7 @@ use super::super::{
 pub(in crate::engine) const JOIN_ENDED_QUEUE: usize = 64;
 
 mod end;
+mod view;
 
 /// How long a detach or an attach waits for the end of the same call's join that another task is
 /// carrying out. Past it the caller gets a transient error and asks again.
@@ -150,6 +151,27 @@ pub(in crate::engine) struct WsJoin {
     phase: tokio::sync::watch::Sender<JoinPhase>,
     /// Set when a fork could not be taken off the actor: it then writes nothing.
     retired: Arc<AtomicBool>,
+    /// The labels of the taps and recordings whose channel for the hearer is the egress toward the
+    /// hearer (voice and bot), not the other party's plaintext: what the actor was given as its heard
+    /// view, kept so a stop takes exactly its own sink off (view.rs).
+    pub(in crate::engine) heard: Vec<String>,
+}
+
+impl WsJoin {
+    /// The party the bot is recorded on: the one that hears it (the offerer for a join, whose bot is
+    /// heard by both, and for a whisper to the offerer; the answerer for a whisper to the answerer).
+    /// Recordings and interceptions mirror what each party heard, so the bot is on one channel only.
+    fn hearer(&self) -> TakeoverParty {
+        hearer_of(self.mode, self.whisper_to)
+    }
+}
+
+/// The party whose heard channel carries the bot ([`WsJoin::hearer`]).
+fn hearer_of(mode: WsBridgeMode, whisper_to: Option<TakeoverParty>) -> TakeoverParty {
+    match (mode, whisper_to) {
+        (WsBridgeMode::Whisper, Some(TakeoverParty::Answerer)) => TakeoverParty::Answerer,
+        _ => TakeoverParty::Offerer,
+    }
 }
 
 /// What a join needs of the call, read once before anything is touched.
@@ -412,6 +434,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 end_reason: end_reason.clone(),
                 phase: tokio::sync::watch::channel(JoinPhase::Attaching).0,
                 retired: retired.clone(),
+                heard: Vec::new(),
             },
         )?;
         let claimed = ClaimedJoin {
@@ -434,6 +457,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             hearers: &hearers,
             epoch: &epoch,
             retired: &retired,
+            hearer: hearer_of(mode, whisper_to),
+            join_id,
         };
         let outcome = self
             .go_live_with_bot(
@@ -494,6 +519,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // starts without it: the same capture, and the same files, go onto the new actor.
             self.carry_capture_onto_replaced_actor(call_id).await;
         }
+        // The bot on the actor, with the heard view of the taps already on the call in the same
+        // batch (view.rs); a tap that attaches from now on waits for this attach to settle, then
+        // gives itself the view.
         if let Err(reason) = self.put_join_on_actor(call_id, parts).await {
             self.unwind_join_attach(call_id, claimed.instance, parts)
                 .await;
@@ -613,6 +641,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             issued,
             rejected: rejected.clone(),
         })));
+        // The taps' heard view rides in the same batch, right behind the bed (view.rs).
+        let mut view = self.join_view_batch(call_id, parts)?;
+        if let Some(control) = view.as_mut().and_then(|batch| batch.control.take()) {
+            controls.push(control);
+        }
         if let Err(error) = self.media.control_confirmed(call_id, controls).await {
             // Whether the actor applied the attach is not known: a new generation makes a late one a
             // no-op, so it cannot mix a bot the controller was told is not there.
@@ -629,7 +662,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     .to_string(),
             );
         }
-        Ok(())
+        match view {
+            Some(batch) => self.finish_join_view(call_id, batch).await,
+            None => Ok(()),
+        }
     }
 
     /// Take the forks off the actor and release the hold of an attach that did not get as far as
@@ -657,6 +693,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.remove_join_forks(call_id, parts.tap_tag, parts.retired)
                 .await;
         }
+        self.join_view_ended(call_id, parts.hearer);
         self.release_userspace_hold(call_id, PromotionReason::WsJoin)
             .await;
     }
@@ -713,6 +750,9 @@ struct JoinParts<'a> {
     hearers: &'a [Option<HearerSeat>; 2],
     epoch: &'a Arc<AtomicU64>,
     retired: &'a Arc<AtomicBool>,
+    /// Who hears the bot, and so whose heard channel it is recorded on ([`WsJoin::hearer`]).
+    hearer: TakeoverParty,
+    join_id: u64,
 }
 
 /// What a live-making attach announces and checks, besides what goes on the actor.

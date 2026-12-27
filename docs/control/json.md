@@ -536,6 +536,26 @@ including ones it cannot transcode. Both are rejected on SRTP-bridged and
 WebSocket-bridged calls, whose on-the-wire bytes are ciphertext or diverted; decrypting
 before recording is a follow-up.
 
+#### What each tap carries while a bot is joined
+
+`attach_ws_bridge` with `mode: join` or `mode: whisper` mixes the bot into what a party hears.
+Recordings and interceptions mirror what each party actually heard, so the bot is recorded
+**once, on the heard channel of its hearer**: the offerer for a join and for a whisper to the
+offerer, the answerer for a whisper to the answerer. Every end of the join (a detach, the bot
+closing, an engine-side end, a delete) gives the channels back.
+
+| Tap | Offerer's side | Answerer's side |
+|---|---|---|
+| Decoded recording, `both` (channel 0 the offerer, channel 1 what the offerer hears) | channel 1 carries the bot on a join and on a whisper to the offerer (channel 0 never carries it when the offerer is the hearer) | channel 0 is swapped for what the answerer hears (the offerer's voice and the bot) during a whisper to the answerer, never on a join or a whisper to the offerer |
+| Decoded recording of an SDES or DTLS call, and a WebSocket tee (caller and callee channels) | the callee channel is what the offerer hears (the other party and the bot) | the caller channel is what the answerer hears, during a whisper to the answerer only. A caller-only tee carries the offerer plus the bot during a whisper to the answerer |
+| SIPREC (`subscribe_request`) | each party's own ingress, byte for byte: never the bot | the same |
+| pcap capture | the wire: the mix toward every party that hears the bot | the same |
+| Lawful interception (X3) | what the target hears | what the target hears |
+
+A recording or tee started while the bot is joined gets the same view from its first frame,
+also while the bot is still being dialled (the tap waits for the join to settle, bounded). A
+tap that cannot be given its view is refused, never left on the wrong channel.
+
 ### Conferencing
 
 | Verb | Fields | Purpose |

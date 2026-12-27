@@ -106,6 +106,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// A takeover that read the pending record put the bot on this recording's view before it was
     /// registered: the egress tap it added is the recording's to remove on a stop.
     pub(super) fn adopt_takeover_egress_leg(&self, call_id: &str, recording_id: &str) {
+        // The same for a bot joined to the call (takeover/join/view.rs).
+        self.adopt_join_egress_leg(call_id, recording_id);
         if !self.media.takeover_view_has_tag(call_id, recording_id) {
             return;
         }

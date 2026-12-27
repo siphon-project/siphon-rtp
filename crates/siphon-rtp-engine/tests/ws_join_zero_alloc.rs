@@ -115,7 +115,28 @@ fn packet(endpoint: u64, source: &str, sequence: u16, ssrc: u32) -> RxPacket {
     }
 }
 
+/// A sink that counts what it is written: the plaintext fork and the heard egress tap of one label.
+struct CountingSink(&'static str, Arc<AtomicUsize>);
+
+impl siphon_rtp_media::fanout::MediaSink for CountingSink {
+    fn write_pcm(&mut self, pcm: &[i16]) {
+        self.1.fetch_add(pcm.len(), Ordering::Relaxed);
+    }
+    fn tag(&self) -> Option<&str> {
+        Some(self.0)
+    }
+}
+
 fn joined_ticks(parties_talk: bool) -> (usize, usize, u64) {
+    joined_ticks_with(parties_talk, None).0
+}
+
+/// [`joined_ticks`], with a heard sink on the direction toward A: a tee's callee fork muted by its
+/// label and an egress tap of the same label standing in for it. Returns what each was written.
+fn joined_ticks_with(
+    parties_talk: bool,
+    heard: Option<(Arc<AtomicUsize>, Arc<AtomicUsize>)>,
+) -> ((usize, usize, u64), ()) {
     let _turn = MEASURING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -129,6 +150,17 @@ fn joined_ticks(parties_talk: bool) -> (usize, usize, u64) {
         issued: 0,
         rejected: Arc::default(),
     });
+    if let Some((fork_written, tap_written)) = heard {
+        call.add_fork(false, Box::new(CountingSink("tee", fork_written)));
+        assert!(call.add_heard(
+            0,
+            true,
+            vec![(
+                "tee".to_string(),
+                Box::new(CountingSink("tee", tap_written))
+            )],
+        ));
+    }
     // The bot's audio: 20 ms of 16 kHz mono.
     let bot_frame: Vec<i16> = (0..320)
         .map(|index: i32| ((index * 31) % 4000 - 2000) as i16)
@@ -167,7 +199,7 @@ fn joined_ticks(parties_talk: bool) -> (usize, usize, u64) {
     let allocated = ALLOCATIONS.load(Ordering::Relaxed) - before;
     ARMED.with(|armed| armed.set(false));
     let dropped = call.joined_dropped_samples() - dropped_before;
-    (allocated, sent, dropped)
+    ((allocated, sent, dropped), ())
 }
 
 #[test]
@@ -198,4 +230,30 @@ fn a_joined_tick_with_both_parties_silent_allocates_only_the_datagrams_it_sends(
         allocated, sent,
         "{allocated} allocations for {sent} packets: one is the datagram each carries, anything more is the join's"
     );
+}
+
+/// A direction that carries a heard sink (a tee or a recording of a joined call) pays nothing more
+/// per frame: the muted fork is skipped by label and the egress tap is written the mixed frame.
+#[test]
+fn a_joined_tick_with_a_heard_sink_allocates_only_the_datagrams_it_sends() {
+    for parties_talk in [true, false] {
+        let fork = Arc::new(AtomicUsize::new(0));
+        let tap = Arc::new(AtomicUsize::new(0));
+        let ((allocated, sent, _), ()) =
+            joined_ticks_with(parties_talk, Some((fork.clone(), tap.clone())));
+        assert_eq!(
+            allocated, sent,
+            "talking {parties_talk}: {allocated} allocations for {sent} packets"
+        );
+        assert_eq!(
+            fork.load(Ordering::Relaxed),
+            0,
+            "the plaintext fork of the label is muted while the egress tap stands in for it"
+        );
+        assert!(
+            tap.load(Ordering::Relaxed) >= 160 * 100,
+            "the egress tap is written what the hearer hears: {}",
+            tap.load(Ordering::Relaxed)
+        );
+    }
 }
