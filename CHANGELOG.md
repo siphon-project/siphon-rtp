@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.12.0] — 2026-12-27
+
 ### Added
 
 - **A WebSocket bot joins a running call: `attach_ws_bridge` `mode: join | whisper`.** The bot is a
