@@ -7,6 +7,23 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **`join_leg` / `unjoin_leg`: a browser's leg joins another call's relay in place.** The lender is a
+  single-leg call (`answer_local` / `offer_local`) with a keyed DTLS-SRTP leg; the host is a plain RTP
+  or SDES call, single-leg or relayed (for a two-leg host `from_tag` names the leg that stays, and the
+  other is released only once the join is in). No SDP, no new handshake (RFC 8842 section 5.5): the
+  browser's association, replay window, ICE pair, source gate and reply latch carry into the relay,
+  so nothing is derived again from the signalled address and a stranger is still dropped. The relay
+  transcodes between the two codecs and starts a fresh SSRC toward each party after an RTCP `BYE`.
+  Lawful interception on either call follows its leg and is never refused. While joined the calls
+  report `joined` and `lent` and answer `call-joined` to the verbs that would rebuild their media
+  (`answer_local` and `reoffer` included). Refusals are named `join-leg-*` and leave both calls as they
+  were. `unjoin_leg`, a delete or a reap of either call ends the join (`join_ended` with `unjoined`,
+  `peer_deleted`, `peer_media_timeout` or `error`) and puts the survivor back on its own pipeline. Not
+  carried yet: both legs DTLS, and a pcap, tee, SIPREC, DTMF block or decoded recording on either call
+  (refused by name). A joined or lent call is not checkpointed.
+
 ### Fixed
 
 - **A decoded recording no longer loses audio when its file writer lags.** The recording's frame

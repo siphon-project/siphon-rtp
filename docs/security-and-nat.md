@@ -2103,6 +2103,43 @@ secure latch, the SRTP/DTLS keys and ICE selection are the call's own and are no
   end is reported, and the stream's task finishes (or is aborted at two seconds (the takeover shell) or three (the other streams)) in the background.
   `ws_*_ended` can therefore be out before the bot has answered the Close.
 
+### Layer 5d-vi — A leg lent to another call's relay
+
+`join_leg` puts a browser's keyed DTLS-SRTP leg (the **lender**, a single-leg call) into the relay of
+a plain RTP or SDES call (the **host**), so the two parties talk with no new handshake. The relay's
+actor owns both legs afterwards (single owner, as everywhere in this document); what changes is
+only who owns them, never what each leg accepts.
+
+- **Nothing is re-derived.** The source gate and the reply latch in force on each leg are taken from
+  the actor that enforced them (the surrender) and installed on the relay before its first packet.
+  The gate is never rebuilt from the signalled address: an ICE-selected pair stays the only pair
+  accepted, and authentic SRTP from an address the browser merely signalled is dropped after the join
+  as before it (RFC 8445 section 7.3, RFC 3550 section 8). The join never calls `renegotiate`, which
+  would derive the gate again. A stranger racing either leg before, during or after the commit is
+  relayed nowhere and latched nowhere; a leg with no destination drops, it never guesses.
+- **The association stays.** The lent leg's DTLS flow keeps its association and retained key; only the
+  media owner it keys and feeds changes (`retarget`), so the browser sees no handshake (RFC 8842
+  section 5.5) and its SRTP replay window and rollover counter continue (RFC 3711 section 3.3.2). The
+  ICE pair, selected before the join, is replayed to the relay, whose egress toward an ICE leg waits for
+  it (RFC 8445 section 12); consent freshness (RFC 7675) runs on the endpoint as before.
+- **A new stream toward each party.** The relay sends its own SSRC, sequence and timestamp base
+  (RFC 3550 section 8.2), after an RTCP `BYE` for the stream the party had been receiving (section
+  6.3.7). The engine signals no `a=ssrc`, so no signalled SSRC is contradicted.
+- **Refusals first.** Every refusal (`join-leg-*`) is settled while both calls relay as they did; the
+  two calls' media owners are stopped only after the last one. A failure after that puts both calls
+  back from the legs already held. A two-leg host's released peer is freed only once the join is in.
+- **Both ways with a bot.** A call held by a WebSocket takeover, split, joined bot or bridge is refused
+  `join-leg-ws-takeover`; `attach_ws_bridge` (any mode) on a joined or lent call is refused
+  `call-joined`. The relay and a bot would otherwise both claim the actor.
+- **Lawful interception follows the leg.** A warrant on either call is carried into the relay
+  (never refused, so a refusal cannot reveal it) and keeps its connection, correlation id and
+  sequence; the join changes no answer the target's call gives.
+- **Ending.** `unjoin_leg`, a delete or a reap of either call ends the join first: the survivor goes
+  back to a local pipeline of its own, with the gate and latch the relay had in force carried back and
+  its association untouched.
+- **Not carried.** Both legs DTLS (`join-leg-dtls-both`), a pcap, tee, SIPREC, DTMF block or decoded
+  recording on either call, and a checkpoint of a joined call are refused by name.
+
 ### Layer 5c — The conference (MCU) Redirect path
 The N-party conference mixer (`engine/src/conference.rs`) is another `FlowAction::Redirect` consumer,
 so it carries the **same** RTPBleed posture as Layers 5a/5b — and, unlike the send-only SIPREC tee,
