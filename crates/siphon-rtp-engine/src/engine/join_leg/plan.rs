@@ -1,0 +1,328 @@
+//! Reading a call for `join_leg`: every refusal the verb has, settled while both calls still relay
+//! as they did. Nothing here changes a call; a refusal is a named token, `join-leg-<token>`.
+
+use siphon_rtp_datapath::Datapath;
+use siphon_rtp_proto::CmdResult;
+
+use super::super::offer_local::LocalIngress;
+use super::super::promote::party_keying::Keying;
+use super::super::seat_call::SeatPlan;
+use super::super::{
+    error_result, unknown_call, CallerMediaLeg, ClientId, Engine, Party, PipelineKind,
+    PromotionReason,
+};
+use crate::sdp;
+
+/// Which end of the join a call is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::engine) enum JoinRole {
+    /// The call whose actor carries the relay; its kept leg is party A.
+    Host,
+    /// The single-leg call whose leg is lent to the host's relay; party B.
+    Lender,
+}
+
+/// One refusal of `join_leg`: `join_leg: join-leg-<token>: <reason>`.
+pub(super) fn refused(token: &str, reason: &str) -> Box<CmdResult> {
+    Box::new(error_result(
+        "join_leg",
+        &format!("join-leg-{token}: {reason}"),
+    ))
+}
+
+/// Everything read off one call before anything changes.
+pub(super) struct LegRead {
+    pub(super) call_id: String,
+    pub(super) tag: String,
+    pub(super) instance: u64,
+    pub(super) seat: SeatPlan,
+    /// The numbering an answered `offer_local` call receives on, when it is one.
+    pub(super) ingress: Option<LocalIngress>,
+    /// The leg runs ICE: its egress waits for a validated pair (RFC 8445 §12).
+    pub(super) ice: bool,
+    /// Whether the party receives media at all (its negotiated direction, RFC 3264 §5.1).
+    pub(super) receives: bool,
+    /// The kept leg is its call's near (caller) leg.
+    pub(super) kept_is_caller: bool,
+}
+
+impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Read call `call_id` as the `role` of a join, naming its leg `from_tag`, refusing a call that
+    /// cannot take part in one.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn read_join_leg(
+        &self,
+        client: ClientId,
+        call_id: &str,
+        from_tag: &str,
+        role: JoinRole,
+    ) -> Result<LegRead, Box<CmdResult>> {
+        let Some(call) = self.calls.get(call_id) else {
+            return Err(Box::new(unknown_call(call_id)));
+        };
+        if !call.admits(client, call_id) {
+            return Err(Box::new(unknown_call(call_id)));
+        }
+        if call.seating || call.seat.is_some() || self.joins.peer_of(call_id).is_some() {
+            return Err(refused(
+                "busy",
+                "the call is already joined, lent, or seated in a conference room",
+            ));
+        }
+        match call.pipeline {
+            PipelineKind::Seated | PipelineKind::Joined | PipelineKind::Lent => {
+                return Err(refused("busy", "the call's leg is held by another relay"))
+            }
+            PipelineKind::Ws => {
+                return Err(refused(
+                    "ws-takeover",
+                    "the call's leg is bridged to a media server; detach the bridge first",
+                ))
+            }
+            PipelineKind::DataOnly => {
+                return Err(refused(
+                    "data-only",
+                    "a data-only call carries no audio to join",
+                ))
+            }
+            _ => {}
+        }
+        // A bot that holds the call (a takeover, a split, or a join, #678) owns the media path the relay
+        // would rebuild: refused by name, whichever of the two calls it is on.
+        if self.ws_bridges.contains_key(call_id)
+            || self.ws_actor_takeovers.contains_key(call_id)
+            || self.ws_joins.contains_key(call_id)
+            || call.promotion_reasons.contains(&PromotionReason::WsJoin)
+            || call.promotion_reasons.contains(&PromotionReason::WsSplit)
+            || call
+                .promotion_reasons
+                .contains(&PromotionReason::WsTakeover)
+        {
+            return Err(refused(
+                "ws-takeover",
+                "the call's leg is bridged to a media server; detach the bridge first",
+            ));
+        }
+        if self.associations.by_phone.contains_key(call_id) {
+            return Err(refused(
+                "association-call",
+                "the phone call's WebRTC leg is the data-only call's transport, which an \
+                 established association cannot hand to a relay; end the phone call first",
+            ));
+        }
+        if call.far_offer_pending() || call.pending_local_offer().is_some() {
+            return Err(refused(
+                "not-single-leg",
+                "a far offer or an offer_local is still waiting for its answer",
+            ));
+        }
+        if call.fax_passthrough
+            || call.near.image.is_some()
+            || call.far.is_some_and(|far| far.image.is_some())
+        {
+            return Err(refused(
+                "fax",
+                "the call is a fax call, which a decoding relay would not carry",
+            ));
+        }
+        let extra_media = |leg: &super::super::Leg| {
+            leg.text.is_some() || leg.video.is_some() || leg.floor.is_some()
+        };
+        if extra_media(&call.near)
+            || call.far.as_ref().is_some_and(extra_media)
+            || self
+                .call_floor_channels
+                .iter()
+                .any(|entry| entry.key().0 == call_id)
+        {
+            return Err(refused(
+                "media-kinds",
+                "the call carries text, video, a floor or a data channel besides its audio",
+            ));
+        }
+
+        // Which leg stays, and what the call records of it.
+        let single = call.is_single_leg();
+        let (party, peer) = match role {
+            JoinRole::Lender => {
+                if !single {
+                    return Err(refused(
+                        "not-single-leg",
+                        "the lent call must be a single-leg call (a two-party call cannot lend one \
+                         of its legs)",
+                    ));
+                }
+                if call.from_tag != from_tag {
+                    return Err(refused(
+                        "leg-unknown",
+                        &format!("from-tag {from_tag} is not this call's leg"),
+                    ));
+                }
+                (Party::Near, None)
+            }
+            JoinRole::Host if single => {
+                if call.from_tag != from_tag {
+                    return Err(refused(
+                        "leg-unknown",
+                        &format!("from-tag {from_tag} is not this call's leg"),
+                    ));
+                }
+                (Party::Near, None)
+            }
+            JoinRole::Host => {
+                let Some(far) = call.far else {
+                    return Err(refused("not-single-leg", "the call has no second leg"));
+                };
+                if call.from_tag == from_tag {
+                    (Party::Near, Some(far))
+                } else if call.to_tag.as_deref() == Some(from_tag) {
+                    (Party::Far, Some(call.near))
+                } else {
+                    return Err(refused(
+                        "leg-unknown",
+                        &format!("from-tag {from_tag} names neither leg of this call"),
+                    ));
+                }
+            }
+        };
+        let (leg, codec, telephone_event, direction, sip_call_id, keying, started) = match party {
+            Party::Near => {
+                // A single-leg call's caller reaches the socket its answer advertised.
+                let mut leg = if single {
+                    *call.caller_leg()
+                } else {
+                    call.near
+                };
+                if single && call.caller_media_leg == CallerMediaLeg::Far {
+                    leg.remote_rtp = call.near.remote_rtp;
+                }
+                (
+                    leg,
+                    call.near_codec.clone(),
+                    call.near_telephone_event,
+                    call.near_direction,
+                    call.near_sip_call_id.clone(),
+                    Keying::of_leg(
+                        call.near_local_crypto.is_some() && call.near_remote_crypto.is_some(),
+                        call.near_dtls.is_some(),
+                    ),
+                    call.near_media_started_at_unix_ms,
+                )
+            }
+            Party::Far => (
+                call.far.unwrap_or(call.near),
+                call.far_codec.clone(),
+                call.far_telephone_event
+                    .map(|payload_type| sdp::TelephoneEvent {
+                        payload_type,
+                        clock_rate_hz: sdp::TelephoneEvent::DEFAULT_CLOCK_RATE_HZ,
+                    }),
+                call.far_direction,
+                call.far_sip_call_id.clone(),
+                Keying::of_leg(
+                    call.far_local_crypto.is_some() && call.far_remote_crypto.is_some(),
+                    call.far_dtls,
+                ),
+                call.far_media_started_at_unix_ms,
+            ),
+        };
+        // A single-leg call's DTLS handshake (answer_local / offer_local, RFC 5764) is registered with
+        // the bridge for the leg's endpoint, not recorded on the call.
+        let bridge_dtls = single && self.dtls_bridge().awaits_handshake(leg.rtp.id);
+        let keying = if bridge_dtls { Keying::Dtls } else { keying };
+        match (role, keying) {
+            (JoinRole::Lender, Keying::Dtls) => {}
+            (JoinRole::Lender, _) => {
+                return Err(refused(
+                    "lender-not-dtls",
+                    "the lent leg must be a DTLS-SRTP leg (a browser's)",
+                ))
+            }
+            (JoinRole::Host, Keying::Dtls) => {
+                return Err(refused(
+                    "dtls-both",
+                    "both legs are DTLS-SRTP, which join_leg does not join yet",
+                ))
+            }
+            (JoinRole::Host, _) => {}
+        }
+        // An SRTP the engine relays end to end without a key could only be mixed as ciphertext.
+        if party == Party::Near
+            && call.near_secure
+            && call.near_local_crypto.is_none()
+            && call.near_dtls.is_none()
+            && !bridge_dtls
+        {
+            return Err(refused(
+                "attachment",
+                "the call's SRTP runs end to end between the parties; the engine holds no key to \
+                 decrypt the leg",
+            ));
+        }
+        if leg.rtcp.is_some() {
+            return Err(refused(
+                "rtcp-not-muxed",
+                "the leg keeps a separate RTCP port, which the join's relay does not carry",
+            ));
+        }
+        let Some(codec) = codec else {
+            return Err(refused(
+                "no-transcode",
+                "the leg has no negotiated codec to decode",
+            ));
+        };
+        if let Some(attached) = self.seat_blocking_attachment(call_id, &call.promotion_reasons) {
+            return Err(refused(
+                "attachment",
+                &format!(
+                    "{attached} is attached to the call; stop it first (the relay would drop it)"
+                ),
+            ));
+        }
+        if self
+            .recordings
+            .iter()
+            .any(|entry| entry.value().call_id == call_id)
+        {
+            return Err(refused(
+                "attachment",
+                "a decoded recording (start_recording) is attached to the call; stop it first",
+            ));
+        }
+        let ice = call.ice.is_some();
+        if ice && self.datapath.ice_validated_source(leg.rtp.id).is_none() {
+            return Err(refused(
+                "ice-pending",
+                "the leg runs ICE and no connectivity check has validated a pair yet",
+            ));
+        }
+        let latch_off = call.latch_off.of(party);
+        let kept_is_caller = party == Party::Near;
+        Ok(LegRead {
+            call_id: call_id.to_string(),
+            tag: from_tag.to_string(),
+            instance: call.instance,
+            ingress: call.local_ingress(),
+            ice,
+            receives: direction.receives(),
+            kept_is_caller,
+            seat: SeatPlan {
+                owner: call.owner,
+                leg,
+                peer,
+                party,
+                pipeline: call.pipeline,
+                relay_flows: call.relay_flows.clone(),
+                codec,
+                telephone_event,
+                direction,
+                sip_call_id,
+                keying,
+                media_started_at_unix_ms: started,
+                reseat: None,
+                latch_off,
+                single_leg: single,
+            },
+        })
+    }
+}

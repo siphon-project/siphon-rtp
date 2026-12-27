@@ -56,6 +56,7 @@ use crate::x3::X3Taps;
 
 mod actor;
 mod capture;
+mod carry;
 mod direction_gate;
 mod dtls_keys;
 mod heard;

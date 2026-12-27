@@ -400,6 +400,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         } else {
             self.pretap_relay(call_id, &mut call);
         }
+        // A call put back on its own pipeline by the end of a join keeps the gate, latch and
+        // destination the join's relay had in force: installed before the actor can take a packet,
+        // never derived again from the signalled address (RFC 3550 §8, docs/security-and-nat.md).
+        self.apply_join_carry(call_id, &mut call);
         self.media
             .register(call, self.datapath.clone(), owner_events);
         // Switch the RTP endpoint(s) to Redirect so the dispatcher routes them to the media actor,
@@ -1179,4 +1183,20 @@ fn relay_layout_from_flows(
         a_dst,
         latch,
     })
+}
+
+impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Install the gate, latch and destination an ended join carried for `call_id`, if any. Kept out
+    /// of the (debug build) frame of the promotion that calls it.
+    #[inline(never)]
+    fn apply_join_carry(&self, call_id: &str, call: &mut crate::media_pipeline::MediaCall) {
+        if let Some((_, carried)) = self.join_carry.remove(call_id) {
+            call.carry_ingress(
+                carried.endpoint,
+                carried.gate,
+                &carried.latch,
+                Some(carried.destination),
+            );
+        }
+    }
 }

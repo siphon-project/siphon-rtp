@@ -64,6 +64,7 @@ mod data_channel;
 mod data_only;
 mod data_only_offer;
 mod data_only_reoffer;
+mod join_leg;
 mod multi_source;
 mod near_dtls;
 mod offer;
@@ -1107,6 +1108,14 @@ pub struct Engine<D: Datapath> {
     /// The phone calls riding the transport of a data-only call, and the audio sections they freed
     /// ([`association`]). Drained with the calls.
     associations: association::Associations,
+    /// The legs joined by `join_leg` ([`join_leg`]). Drained with the calls.
+    joins: join_leg::Joins,
+    /// The gate, latch and destination of a leg an ended join hands back to its own pipeline, read by
+    /// the promotion that builds that pipeline so they are in place before its first packet.
+    join_carry: DashMap<String, join_leg::unjoin::CarriedIngress>,
+    /// Test hook: the next join's retarget of the lent leg's DTLS flow fails.
+    #[cfg(test)]
+    join_retarget_fault: std::sync::atomic::AtomicBool,
     /// Test hook: the datapath refuses the redirect of this endpoint, so an install fails after it
     /// registered its owners.
     #[cfg(test)]

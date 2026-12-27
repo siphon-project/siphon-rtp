@@ -70,38 +70,52 @@ pub(super) struct CallSeat {
 
 /// Everything read off a call before anything is changed: the leg being seated, the leg being
 /// released, and how the call's media is carried today.
-struct SeatPlan {
-    owner: ClientId,
-    leg: Leg,
+pub(super) struct SeatPlan {
+    pub(super) owner: ClientId,
+    pub(super) leg: Leg,
     /// The leg released once the seat is in. `None` when a leg taken back out by `conference_leave`
     /// is seated again: it has no peer left.
-    peer: Option<Leg>,
-    party: Party,
-    pipeline: PipelineKind,
-    relay_flows: Vec<(EndpointId, FlowAction)>,
-    codec: CodecSpec,
-    telephone_event: Option<sdp::TelephoneEvent>,
-    direction: sdp::MediaDirection,
-    sip_call_id: Option<String>,
+    pub(super) peer: Option<Leg>,
+    pub(super) party: Party,
+    pub(super) pipeline: PipelineKind,
+    pub(super) relay_flows: Vec<(EndpointId, FlowAction)>,
+    pub(super) codec: CodecSpec,
+    pub(super) telephone_event: Option<sdp::TelephoneEvent>,
+    pub(super) direction: sdp::MediaDirection,
+    pub(super) sip_call_id: Option<String>,
     /// How the engine keys the seated party: not at all, by SDES keys it terminates, or by a DTLS
     /// handshake it terminates on the leg. Its own, whatever keys the party being released.
-    keying: Keying,
-    media_started_at_unix_ms: Option<u64>,
+    pub(super) keying: Keying,
+    pub(super) media_started_at_unix_ms: Option<u64>,
     /// For a leg seated again after `conference_leave`: what its last seat recorded. Its SRTP
     /// contexts, which the room handed back when it left, are taken off the call when the move runs.
-    reseat: Option<CallSeat>,
+    pub(super) reseat: Option<CallSeat>,
     /// The call is `asymmetric` (first seating and a reseat alike): the seat learns no source.
-    latch_off: bool,
+    pub(super) latch_off: bool,
+    /// The call is a single-leg one (no far party): the leg's own media owner is a single-leg
+    /// actor, whose one direction carries both the party's ingress and its egress stream.
+    pub(super) single_leg: bool,
+}
+
+/// Who takes a leg over from the media owner that carries it: a conference room, or the relay of a
+/// `join_leg` (which keeps the leg's DTLS association on its bridge flow and retargets it itself).
+#[derive(Clone, Copy)]
+pub(super) enum Handover<'a> {
+    Conference {
+        conference_id: &'a str,
+        tag: &'a str,
+    },
+    Join,
 }
 
 /// What the call's previous media owner left for the seat once it stopped.
-struct TakenOver {
-    secure: Option<SecureLeg>,
-    accepted_source: SourceFilter,
+pub(super) struct TakenOver {
+    pub(super) secure: Option<SecureLeg>,
+    pub(super) accepted_source: SourceFilter,
     /// The SSRC of the stream the seated party was receiving, for its RTCP `BYE`.
-    relayed_ssrc: Option<u32>,
+    pub(super) relayed_ssrc: Option<u32>,
     /// The reply latch the party's previous owner had learned, for the seat to go on from.
-    latch: SymmetricLatch,
+    pub(super) latch: SymmetricLatch,
 }
 
 /// Clears a call's `seating` flag however the move ends, so a refused or failed seat never leaves the
@@ -278,7 +292,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // The call-level taps stop with it: the room's own are on the seat already.
         self.stop_x3_call_taps(call_id).await;
         let taken = self
-            .take_over_leg(call_id, conference_id, from_tag, &plan)
+            .take_over_leg(
+                call_id,
+                Handover::Conference {
+                    conference_id,
+                    tag: from_tag,
+                },
+                &plan,
+            )
             .await;
         let taken = match taken {
             Ok(taken) => taken,
@@ -513,6 +534,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 keying: Keying::of_leg(false, seat.dtls),
                 media_started_at_unix_ms: call.near_media_started_at_unix_ms,
                 reseat: Some(seat),
+                single_leg: true,
             };
             call.seating = true;
             return Ok(plan);
@@ -627,13 +649,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             keying,
             media_started_at_unix_ms: started,
             reseat: None,
+            single_leg: false,
         })
     }
 
     /// The first feature attached to the call's current media owner that a seat would silently end,
     /// named for the refusal. A room carries none of them, so the controller decides rather than the
     /// engine quietly dropping an interception, a recording or a stream.
-    fn seat_blocking_attachment(
+    pub(super) fn seat_blocking_attachment(
         &self,
         call_id: &str,
         promotion_reasons: &std::collections::HashSet<super::PromotionReason>,
@@ -796,26 +819,37 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// Stop whatever carries the call's media today and take the seated leg's state off it: its SRTP
     /// contexts, the source gate in force, and the SSRC of the stream its party was receiving.
-    async fn take_over_leg(
+    pub(super) async fn take_over_leg(
         &self,
         call_id: &str,
-        conference_id: &str,
-        tag: &str,
+        handover: Handover<'_>,
         plan: &SeatPlan,
     ) -> Result<TakenOver, String> {
         let endpoint = plan.leg.rtp.id;
-        let conference_target = || PipelineTarget::Conference {
-            conference: self.conference.clone(),
-            conference_id: conference_id.to_string(),
-            tag: tag.to_string(),
+        // The bridge flow of a DTLS leg goes to the room that takes it; a join retargets the flow
+        // itself once its relay is registered, so the association is never without an owner it can
+        // name and the key is never delivered to an actor that does not exist yet.
+        let hand_flow = |endpoint: EndpointId| -> Result<Option<SecureLeg>, String> {
+            match handover {
+                Handover::Conference { conference_id, tag } => self
+                    .dtls_bridge()
+                    .hand_to_conference(
+                        endpoint,
+                        PipelineTarget::Conference {
+                            conference: self.conference.clone(),
+                            conference_id: conference_id.to_string(),
+                            tag: tag.to_string(),
+                        },
+                    )
+                    .map_err(str::to_string),
+                Handover::Join => Ok(None),
+            }
         };
         // A leg taken back out by `conference_leave` has no owner but its retained key and, for DTLS,
         // the bridge flow still pointed at the room it left.
         if let Some(seat) = plan.reseat.as_ref() {
             if plan.keying.is_dtls() {
-                self.dtls_bridge()
-                    .hand_to_conference(endpoint, conference_target())
-                    .map_err(str::to_string)?;
+                hand_flow(endpoint)?;
             }
             let retained = self
                 .calls
@@ -874,16 +908,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             };
             // A transcoded direction originates its own stream; a relayed one forwards the other
             // party's verbatim, so its ingress SSRC is what the party was receiving.
-            let relayed_ssrc = toward_party.egress_ssrc.or(toward_party.ssrc);
+            let relayed_ssrc = if plan.single_leg {
+                // A single-leg actor sends the party its stream from the one direction that also
+                // takes its ingress (media_pipeline/x3_single_leg.rs).
+                Some(surrendered.held[0].next.ssrc)
+            } else {
+                toward_party.egress_ssrc.or(toward_party.ssrc)
+            };
             let accepted_source = surrendered.gates[gate_index].1;
             // The party's ingress latch goes with its leg (RFC 3550 §8): a call held off a DTLS
             // bridge carries the bridge's into the actor first (dtls_bridge/both_hold.rs).
             let latch = surrendered.held[gate_index].taps.latch.clone();
             if plan.keying.is_dtls() {
                 // The bridge keeps the association and now forwards the leg's media to the room.
-                self.dtls_bridge()
-                    .hand_to_conference(endpoint, conference_target())
-                    .map_err(str::to_string)?;
+                hand_flow(endpoint)?;
             }
             // Drop any bridge flow left on the peer (a DTLS party's handshake side among them).
             self.bridge
@@ -935,9 +973,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 if plan.keying.is_dtls() {
                     // The DTLS party: its key moves out of the relaying flow, which becomes the
                     // seat's (the association is untouched), and the plain side goes with the peer.
-                    let secure = dtls
-                        .hand_to_conference(endpoint, conference_target())
-                        .map_err(str::to_string)?;
+                    let secure = hand_flow(endpoint)?;
                     self.bridge
                         .deregister(plan.peer.iter().flat_map(Leg::endpoint_ids));
                     Ok(TakenOver {
@@ -1001,30 +1037,21 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// Send the RTCP compound that says `ssrc` is leaving toward the seated party: on its RTCP port
     /// when it does not multiplex, else on its RTP port, SRTCP-protected on a secure leg.
-    async fn send_goodbye(
+    pub(super) async fn send_goodbye(
         &self,
         leg: &Leg,
         remote: SocketAddr,
         ssrc: Option<u32>,
         secure: Option<&mut SecureLeg>,
     ) {
-        let Some(ssrc) = ssrc else {
+        let Some(wire) = goodbye_wire(ssrc, secure) else {
             return;
         };
-        let mut compound = [0u8; siphon_rtp_media::rtcp::GOODBYE_LEN];
-        let Some(len) = siphon_rtp_media::rtcp::write_goodbye(ssrc, &mut compound) else {
-            return;
-        };
-        let mut protected = Vec::new();
-        let wire: &[u8] = match secure {
-            Some(secure) => {
-                if secure.protect(&compound[..len], &mut protected).is_err() {
-                    return;
-                }
-                &protected
-            }
-            None => &compound[..len],
-        };
+        self.send_goodbye_wire(leg, remote, &wire).await;
+    }
+
+    /// Send a compound [`goodbye_wire`] built, toward the party of `leg`.
+    pub(super) async fn send_goodbye_wire(&self, leg: &Leg, remote: SocketAddr, wire: &[u8]) {
         let (endpoint, dst) = match (leg.rtcp, leg.remote_rtcp) {
             (Some(rtcp), Some(remote_rtcp)) => (rtcp.id, remote_rtcp),
             _ => (leg.rtp.id, remote),
@@ -1035,7 +1062,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     /// Free the leg a seat released: its endpoints, and the consent, ICE and TURN state on them.
-    async fn release_peer_leg(&self, peer: &Leg) {
+    pub(super) async fn release_peer_leg(&self, peer: &Leg) {
         for endpoint in peer.all_endpoint_ids() {
             if let Some(consent) = &self.consent {
                 consent.unregister(endpoint);
@@ -1232,11 +1259,27 @@ fn record_seat(call: &mut super::Call, plan: &SeatPlan, seat: CallSeat) {
     call.seat = Some(seat);
 }
 
+/// The RTCP compound that says `ssrc` is leaving (RFC 3550 §6.3.7), SRTCP-protected when the party's
+/// leg is secure. `None` when there is no stream to end or the compound cannot be built.
+pub(super) fn goodbye_wire(ssrc: Option<u32>, secure: Option<&mut SecureLeg>) -> Option<Vec<u8>> {
+    let ssrc = ssrc?;
+    let mut compound = [0u8; siphon_rtp_media::rtcp::GOODBYE_LEN];
+    let len = siphon_rtp_media::rtcp::write_goodbye(ssrc, &mut compound)?;
+    match secure {
+        Some(secure) => {
+            let mut protected = Vec::new();
+            secure.protect(&compound[..len], &mut protected).ok()?;
+            Some(protected)
+        }
+        None => Some(compound[..len].to_vec()),
+    }
+}
+
 /// The one owned copy of a leg's SRTP contexts. Every other holder is left with an inert leg: the
 /// contexts themselves move (master keys, rollover, replay windows, SRTCP index), never a rebuild
 /// from a snapshot, so a handler still holding a clone cannot use them beside the new owner and
 /// nothing a leg accepted is accepted again (RFC 3711 §3.3.1, §3.3.2).
-fn owned_leg(leg: Arc<Mutex<SecureLeg>>) -> Result<SecureLeg, String> {
+pub(super) fn owned_leg(leg: Arc<Mutex<SecureLeg>>) -> Result<SecureLeg, String> {
     match Arc::try_unwrap(leg) {
         Ok(mutex) => mutex
             .into_inner()

@@ -107,6 +107,10 @@ pub(crate) fn compose_sources(scope: Option<&str>, command: &mut Command) -> Res
         | Command::RemoveRecordingSource { source, .. } => {
             source.call_id = compose(scope, &source.call_id)?;
         }
+        // The lender of a join is another call of the same controller, so it is in the same scope.
+        Command::JoinLeg { leg, .. } => {
+            leg.call_id = compose(scope, &leg.call_id)?;
+        }
         _ => {}
     }
     Ok(())
@@ -132,6 +136,12 @@ pub fn scoped_event(mut event: Event) -> Scoped<Event> {
     if let Event::RecordingSourceRemoved { source, .. } = &mut event {
         if let Some(plain_len) = source.call_id.find(MARKER) {
             source.call_id.truncate(plain_len);
+        }
+    }
+    // The call a join was made with is a call of the same controller, in the same scope.
+    if let Event::JoinEnded { peer_call_id, .. } = &mut event {
+        if let Some(plain_len) = peer_call_id.find(MARKER) {
+            peer_call_id.truncate(plain_len);
         }
     }
     Scoped::new(scope, event)

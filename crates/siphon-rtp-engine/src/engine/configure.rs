@@ -103,6 +103,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             media_endpoints: Arc::new(crate::media_endpoints::MediaEndpointRegistry::new()),
             call_floor_channels: DashMap::new(),
             associations: super::association::Associations::default(),
+            joins: super::join_leg::Joins::default(),
+            join_carry: DashMap::new(),
+            #[cfg(test)]
+            join_retarget_fault: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             redirect_fault: std::sync::Mutex::new(None),
             #[cfg(test)]

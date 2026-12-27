@@ -1,0 +1,500 @@
+#![cfg(test)]
+
+//! `join_leg`: a browser's keyed DTLS-SRTP leg (the lender) joined with a plain RTP or SDES caller's
+//! leg (the host) in one relay, with no new handshake, no re-latch and no re-opened gate.
+
+use super::dtls_both::{opus, opus_packet};
+use super::dtls_sdes_transcrypt::on_big_stack;
+use super::ice_lite_local::{
+    bound_on, datagrams_within, lite_answer, lite_engine, nominate, Browser,
+};
+use super::*;
+use siphon_rtp_codec::factory::{decoder_for, encoder_for};
+use siphon_rtp_proto::JoinedLeg;
+
+pub(super) const BROWSER_CALL: &str = "browser-call";
+pub(super) const BROWSER_TAG: &str = "browser-tag";
+pub(super) const CALLER_CALL: &str = "caller-call";
+pub(super) const CALLER_TAG: &str = "caller-tag";
+pub(super) const CALLEE_TAG: &str = "callee-tag";
+pub(super) const BROWSER_SSRC: u32 = 0x0B0B_0B0B;
+const CALLER_SSRC: u32 = 0x0C0C_0C0C;
+const LOUD: i16 = 9000;
+
+/// How the caller (the host) is keyed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum HostKeying {
+    Plain,
+    Sdes,
+}
+
+/// A browser with a keyed DTLS-SRTP Opus leg, and a caller on plain or SDES PCMU, each on a call
+/// of its own.
+pub(super) struct Rig {
+    pub(super) engine: Engine<UdpLoopbackDatapath>,
+    pub(super) events: ConnectionEvents,
+    pub(super) browser: Browser,
+    pub(super) browser_leg: SecureLeg,
+    pub(super) browser_media: SocketAddr,
+    pub(super) caller: UdpSocket,
+    pub(super) caller_leg: Option<SecureLeg>,
+    pub(super) caller_media: SocketAddr,
+    /// A two-leg host's far party: its socket and the engine address it sends to.
+    pub(super) callee: Option<(UdpSocket, SocketAddr)>,
+}
+
+pub(super) fn join_command() -> Command {
+    Command::JoinLeg {
+        call_id: CALLER_CALL.into(),
+        from_tag: CALLER_TAG.into(),
+        leg: JoinedLeg {
+            call_id: BROWSER_CALL.into(),
+            from_tag: BROWSER_TAG.into(),
+        },
+    }
+}
+
+pub(super) fn unjoin_command() -> Command {
+    Command::UnjoinLeg {
+        call_id: CALLER_CALL.into(),
+        from_tag: CALLER_TAG.into(),
+    }
+}
+
+pub(super) async fn rig(keying: HostKeying) -> Rig {
+    build_rig(keying, false).await
+}
+
+/// The host is a relayed two-leg call (caller to callee, plain PCMU), not an answered one.
+pub(super) async fn two_leg_rig() -> Rig {
+    build_rig(HostKeying::Plain, true).await
+}
+
+async fn build_rig(keying: HostKeying, two_leg: bool) -> Rig {
+    let engine = lite_engine();
+    let events = engine.register_client(CLIENT);
+    let browser = Browser::new().await;
+    let certificate = siphon_rtp_dtls::DtlsCertificate::generate().expect("browser certificate");
+    let fingerprint = certificate.fingerprint();
+    let hex = fingerprint
+        .bytes
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    let offer = browser.offer(&format!(
+        "m=audio {} UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n\
+         a=fmtp:111 minptime=10;useinbandfec=1\r\na=rtcp-mux\r\na=setup:passive\r\n\
+         a=fingerprint:{} {hex}\r\n",
+        browser.signalled_address.port(),
+        fingerprint.hash_function,
+    ));
+    let result = engine
+        .handle(
+            CLIENT,
+            Command::AnswerLocal {
+                call_id: BROWSER_CALL.into(),
+                from_tag: BROWSER_TAG.into(),
+                sdp: offer,
+                profile: Default::default(),
+            },
+        )
+        .await;
+    let answer = lite_answer(&result);
+    let browser_media = answer.remote_rtp;
+    let engine_fingerprint = answer.fingerprint.clone().expect("engine fingerprint");
+    nominate(&browser.reflexive, &answer, 100, 1).await;
+    let browser_leg = peer_dtls_handshake_server(
+        browser.reflexive.clone(),
+        browser.reflexive_address,
+        browser_media,
+        &certificate,
+        &engine_fingerprint,
+    )
+    .await;
+
+    let (caller, caller_addr) = bound_on(5).await;
+    let (offer, caller_key) = match keying {
+        HostKeying::Plain => (sdp_for(caller_addr, true), None),
+        HostKeying::Sdes => {
+            let key = CryptoAttribute::generate(1, CryptoSuite::AesCm128HmacSha1_80).expect("key");
+            (savp_answer_sdp(caller_addr, &key), Some(key))
+        }
+    };
+    let mut callee = None;
+    let result = if two_leg {
+        let (callee_socket, callee_addr) = bound_on(6).await;
+        let offered = engine
+            .handle(
+                CLIENT,
+                Command::Offer {
+                    call_id: CALLER_CALL.into(),
+                    from_tag: CALLER_TAG.into(),
+                    sdp: offer,
+                    profile: Default::default(),
+                    association: None,
+                },
+            )
+            .await;
+        let toward_callee = sdp::parse(&ok_sdp_text(&offered))
+            .expect("offer")
+            .remote_rtp;
+        callee = Some((callee_socket, toward_callee));
+        engine
+            .handle(
+                CLIENT,
+                Command::Answer {
+                    call_id: CALLER_CALL.into(),
+                    from_tag: CALLER_TAG.into(),
+                    to_tag: CALLEE_TAG.into(),
+                    sdp: sdp_for(callee_addr, true),
+                    profile: Default::default(),
+                    association: None,
+                },
+            )
+            .await
+    } else {
+        engine
+            .handle(
+                CLIENT,
+                Command::AnswerLocal {
+                    call_id: CALLER_CALL.into(),
+                    from_tag: CALLER_TAG.into(),
+                    sdp: offer,
+                    profile: Default::default(),
+                },
+            )
+            .await
+    };
+    let answered = sdp::parse(&ok_sdp_text(&result)).expect("caller answer");
+    let caller_leg = caller_key.map(|key| SecureLeg::new(&key.key, &answered.crypto[0].key));
+    Rig {
+        engine,
+        events,
+        browser,
+        browser_leg,
+        browser_media,
+        caller,
+        caller_leg,
+        caller_media: answered.remote_rtp,
+        callee,
+    }
+}
+
+impl Rig {
+    pub(super) async fn join(&self) -> CmdResult {
+        self.engine.handle(CLIENT, join_command()).await
+    }
+
+    pub(super) async fn join_ok(&self) {
+        let joined = self.join().await;
+        assert!(matches!(joined, CmdResult::Ok { .. }), "{joined:?}");
+    }
+
+    /// The browser sends `count` 20 ms Opus frames from `first` on, sealed under its own keys, to the
+    /// engine endpoint of its call.
+    pub(super) async fn browser_sends(&mut self, first: u16, count: u16) {
+        let mut encoder = encoder_for(&opus()).expect("opus encoder");
+        for sequence in first..first + count {
+            let packet = opus_packet(&mut encoder, sequence, BROWSER_SSRC);
+            let mut sealed = Vec::new();
+            self.browser_leg
+                .protect(&packet, &mut sealed)
+                .expect("browser SRTP");
+            self.browser
+                .reflexive
+                .send_to(&sealed, self.browser_media)
+                .await
+                .expect("browser send");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// The caller sends `count` loud 20 ms PCMU frames from `first` on.
+    pub(super) async fn caller_sends(&mut self, first: u16, count: u16) {
+        for sequence in first..first + count {
+            // A 500 Hz square wave: Opus high-passes a constant level away.
+            let (high, low) = (ulaw_byte(LOUD), ulaw_byte(-LOUD));
+            let mut packet = ulaw_rtp_packet(sequence, CALLER_SSRC, high);
+            for (index, byte) in packet[12..].iter_mut().enumerate() {
+                *byte = if (index / 8) % 2 == 0 { high } else { low };
+            }
+            let wire = match self.caller_leg.as_mut() {
+                Some(leg) => {
+                    let mut sealed = Vec::new();
+                    leg.protect(&packet, &mut sealed).expect("caller SRTP");
+                    sealed
+                }
+                None => packet,
+            };
+            self.caller
+                .send_to(&wire, self.caller_media)
+                .await
+                .expect("caller send");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Whether a PCMU packet with loud audio reaches the caller within `window`: the browser's Opus
+    /// transcoded (comfort noise is quiet).
+    pub(super) async fn caller_hears_loud(&mut self, window: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + window;
+        let mut buffer = [0u8; 2048];
+        while let Ok(Ok((length, from))) =
+            tokio::time::timeout_at(deadline, self.caller.recv_from(&mut buffer)).await
+        {
+            if from != self.caller_media || !(128..=191).contains(&buffer[0]) {
+                continue;
+            }
+            let mut clear = Vec::new();
+            let rtp: &[u8] = match self.caller_leg.as_mut() {
+                Some(leg) => {
+                    if leg.unprotect(&buffer[..length], &mut clear).is_err() {
+                        continue;
+                    }
+                    &clear
+                }
+                None => &buffer[..length],
+            };
+            if rtp.len() > 12
+                && (rtp[1] & 0x7F) == 0
+                && rtp[12..].iter().any(|&byte| ((!byte >> 4) & 7) >= 4)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The first Opus frame the browser decrypts within `window`, decoded; whether it is loud.
+    /// `None` when none arrived. Records every datagram class seen in `dtls_records`.
+    pub(super) async fn browser_hears_loud(
+        &mut self,
+        window: Duration,
+        dtls_records: &mut usize,
+    ) -> Option<bool> {
+        let deadline = tokio::time::Instant::now() + window;
+        let mut buffer = [0u8; 2048];
+        let mut decoder = decoder_for(&opus()).expect("opus decoder");
+        let mut heard = None;
+        while let Ok(Ok((length, _))) =
+            tokio::time::timeout_at(deadline, self.browser.reflexive.recv_from(&mut buffer)).await
+        {
+            // RFC 7983 §7: 20..=63 is DTLS.
+            if (20..=63).contains(&buffer[0]) {
+                *dtls_records += 1;
+                continue;
+            }
+            if !(128..=191).contains(&buffer[0]) || (192..=223).contains(&buffer[1]) {
+                continue;
+            }
+            let mut clear = Vec::new();
+            if self
+                .browser_leg
+                .unprotect(&buffer[..length], &mut clear)
+                .is_err()
+            {
+                continue;
+            }
+            if clear.len() > 12 && (clear[1] & 0x7F) == 111 {
+                let mut pcm = vec![0i16; 5760];
+                if let Ok(count) = decoder.decode(&clear[12..], &mut pcm) {
+                    let energy: i64 = pcm[..count].iter().map(|&s| i64::from(s).abs()).sum();
+                    let loud = count > 0 && energy / (count as i64) > 1500;
+                    heard = Some(heard.unwrap_or(false) || loud);
+                    if loud {
+                        return heard;
+                    }
+                }
+            }
+        }
+        heard
+    }
+
+    pub(super) fn kinds(&self) -> (PipelineKind, PipelineKind) {
+        let kind = |id: &str| self.engine.calls.get(id).expect("call").pipeline;
+        (kind(CALLER_CALL), kind(BROWSER_CALL))
+    }
+
+    pub(super) fn events_of(&mut self) -> Vec<Event> {
+        self.events.try_iter().collect()
+    }
+}
+
+// ----------------------------------------------------------------------------------------------
+// P30: the red-on-main tests.
+
+/// The characterization of P30: a fresh call built for a browser that already holds a keyed
+/// association never keys (the browser does not handshake again, RFC 8842 §5.5), so nothing the
+/// caller sends reaches it.
+#[test]
+fn a_fresh_call_for_a_keyed_browser_never_keys() {
+    on_big_stack(fresh_call_never_keys());
+}
+
+async fn fresh_call_never_keys() {
+    let rig = rig(HostKeying::Plain).await;
+    rig.engine.set_dtls_key_wait(Duration::from_millis(600));
+    // The same browser, offered again under a call id of its own: the browser keeps its old
+    // association and does not answer the new endpoint.
+    let certificate = siphon_rtp_dtls::DtlsCertificate::generate().expect("certificate");
+    let fingerprint = certificate.fingerprint();
+    let hex = fingerprint
+        .bytes
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    let offer = rig.browser.offer(&format!(
+        "m=audio {} UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=rtcp-mux\r\n\
+         a=setup:passive\r\na=fingerprint:{} {hex}\r\n",
+        rig.browser.signalled_address.port(),
+        fingerprint.hash_function,
+    ));
+    let result = rig
+        .engine
+        .handle(
+            CLIENT,
+            Command::AnswerLocal {
+                call_id: "fresh-call".into(),
+                from_tag: "fresh-tag".into(),
+                sdp: offer,
+                profile: Default::default(),
+            },
+        )
+        .await;
+    let fresh = sdp::parse(&ok_sdp_text(&result))
+        .expect("answer")
+        .remote_rtp;
+    let endpoint = rig
+        .engine
+        .calls
+        .get("fresh-call")
+        .map(|call| call.near.rtp.id)
+        .expect("fresh call");
+    assert_ne!(
+        fresh, rig.browser_media,
+        "a new endpoint, as the bridge builds today"
+    );
+    let waited = timeout(Duration::from_secs(10), rig.engine.await_dtls_key(endpoint))
+        .await
+        .expect("the wait is bounded");
+    assert_ne!(
+        waited,
+        crate::dtls_bridge::KeyWait::Keyed,
+        "the browser never handshakes with the fresh endpoint"
+    );
+}
+
+#[test]
+fn join_leg_answers_ok_with_no_sdp_and_the_kinds_follow() {
+    on_big_stack(answers_ok_and_kinds_follow());
+}
+
+async fn answers_ok_and_kinds_follow() {
+    let rig = rig(HostKeying::Plain).await;
+    let joined = rig.join().await;
+    match joined {
+        CmdResult::Ok { sdp, to_tag, .. } => {
+            assert!(sdp.is_none() && to_tag.is_none(), "nothing is signalled");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(rig.kinds(), (PipelineKind::Joined, PipelineKind::Lent));
+    assert!(rig.engine.media().is_media_call(CALLER_CALL));
+    assert!(
+        !rig.engine.media().is_media_call(BROWSER_CALL),
+        "the lent call has no actor of its own"
+    );
+}
+
+async fn opus_to_pcmu_and_back(keying: HostKeying) {
+    let mut rig = rig(keying).await;
+    rig.join_ok().await;
+    let mut dtls_records = 0;
+    // Browser to caller: Opus SRTP in, PCMU out.
+    rig.browser_sends(100, 40).await;
+    let mut heard_by_caller = false;
+    for round in 0..3u16 {
+        rig.browser_sends(200 + round * 20, 20).await;
+        if rig.caller_hears_loud(Duration::from_millis(300)).await {
+            heard_by_caller = true;
+            break;
+        }
+    }
+    assert!(
+        heard_by_caller,
+        "the browser's Opus reaches the caller as PCMU"
+    );
+    // Caller to browser: PCMU in, Opus SRTP out, under the keys the browser already holds.
+    let mut heard_by_browser = false;
+    for round in 0..3u16 {
+        rig.caller_sends(300 + round * 20, 20).await;
+        if rig
+            .browser_hears_loud(Duration::from_millis(400), &mut dtls_records)
+            .await
+            == Some(true)
+        {
+            heard_by_browser = true;
+            break;
+        }
+    }
+    assert!(
+        heard_by_browser,
+        "the caller's PCMU reaches the browser as Opus SRTP"
+    );
+    assert_eq!(
+        dtls_records, 0,
+        "no new DTLS record crossed the browser's socket (RFC 8842 §5.5)"
+    );
+}
+
+#[test]
+fn a_plain_caller_and_a_keyed_browser_talk_through_the_join_without_a_new_handshake() {
+    on_big_stack(opus_to_pcmu_and_back(HostKeying::Plain));
+}
+
+#[test]
+fn an_sdes_caller_and_a_keyed_browser_talk_through_the_join() {
+    on_big_stack(opus_to_pcmu_and_back(HostKeying::Sdes));
+}
+
+/// The browser's SRTP replay window and rollover continue across the join: a datagram the browser
+/// sent before it is still a replay after it (a re-keyed context would accept it again).
+#[test]
+fn the_browsers_replay_window_continues_across_the_join() {
+    on_big_stack(async {
+        let mut rig = rig(HostKeying::Plain).await;
+        // One loud packet before the join, kept as it went out.
+        let mut encoder = encoder_for(&opus()).expect("encoder");
+        let packet = opus_packet(&mut encoder, 50, BROWSER_SSRC);
+        let mut sealed = Vec::new();
+        rig.browser_leg.protect(&packet, &mut sealed).expect("seal");
+        rig.browser
+            .reflexive
+            .send_to(&sealed, rig.browser_media)
+            .await
+            .expect("send");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        rig.join_ok().await;
+        // Drain whatever the caller has been sent so far, then replay.
+        let _ = datagrams_within(&rig.caller, Duration::from_millis(100)).await;
+        for _ in 0..15 {
+            rig.browser
+                .reflexive
+                .send_to(&sealed, rig.browser_media)
+                .await
+                .expect("replay");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !rig.caller_hears_loud(Duration::from_millis(300)).await,
+            "a replayed datagram is refused after the join, as before it"
+        );
+        rig.browser_sends(60, 30).await;
+        assert!(
+            rig.caller_hears_loud(Duration::from_millis(400)).await,
+            "fresh audio still flows"
+        );
+    });
+}

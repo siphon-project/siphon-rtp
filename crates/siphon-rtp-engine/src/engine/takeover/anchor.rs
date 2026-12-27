@@ -500,7 +500,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// leg is keyed by a handshake (the flow is retargeted at the pipeline, which keeps the
     /// association and retains the key for a renegotiation), else directly, keeping the key on the
     /// call for a later takeover.
-    pub(super) fn key_anchor(
+    pub(in crate::engine) fn key_anchor(
         &self,
         call_id: &str,
         endpoint: siphon_rtp_datapath::EndpointId,
@@ -532,7 +532,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// Tell the pipeline on `endpoint` the pair its RFC 8445 agent has already selected, if any. A
     /// selection that lands later reaches it through the sweep, like any other.
-    pub(super) fn follow_ice_selection(&self, endpoint: siphon_rtp_datapath::EndpointId) {
+    pub(in crate::engine) fn follow_ice_selection(
+        &self,
+        endpoint: siphon_rtp_datapath::EndpointId,
+    ) {
         if let Some(remote) = self.datapath.ice_validated_source(endpoint) {
             self.media.ice_selected(endpoint, remote);
         }
