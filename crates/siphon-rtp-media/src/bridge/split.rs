@@ -260,6 +260,8 @@ pub struct MonoPlayoutStats {
     underruns: AtomicU64,
     overruns: AtomicU64,
     truncations: AtomicU64,
+    /// Set by the reader: nobody is listening, so the writer queues nothing.
+    muted: std::sync::atomic::AtomicBool,
 }
 
 impl MonoPlayoutStats {
@@ -336,6 +338,16 @@ impl MonoPlayoutReader {
         self.reader.writer_gone()
     }
 
+    /// Stop (or resume) the writer queueing: while muted, whatever the writer is given is dropped
+    /// instead of waiting in the queue, so nothing said while nobody listened is played late.
+    /// Muting also drops what is already queued.
+    pub fn set_muted(&self, muted: bool) {
+        self.stats.muted.store(muted, Ordering::Release);
+        if muted {
+            self.reader.flush();
+        }
+    }
+
     /// The queue's counters.
     #[must_use]
     pub fn stats(&self) -> &Arc<MonoPlayoutStats> {
@@ -384,6 +396,10 @@ impl MonoPlayoutWriter {
         if self.reader_gone() {
             return;
         }
+        if self.is_muted() {
+            self.queue.pending.clear();
+            return;
+        }
         self.queue.pending.extend_from_slice(pcm);
         while self.queue.pending.len() >= self.chunk_samples {
             let before = self.queue.dropped;
@@ -393,6 +409,12 @@ impl MonoPlayoutWriter {
                 self.stats.overruns.fetch_add(dropped, Ordering::Relaxed);
             }
         }
+    }
+
+    /// Whether the reader has muted the queue ([`MonoPlayoutReader::set_muted`]).
+    #[must_use]
+    pub fn is_muted(&self) -> bool {
+        self.stats.muted.load(Ordering::Acquire)
     }
 
     /// Drop everything queued and half-assembled (a barge-in, a `clear`, the end of the stream).

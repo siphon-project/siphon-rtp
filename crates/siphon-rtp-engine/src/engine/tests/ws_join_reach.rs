@@ -368,6 +368,212 @@ async fn a_party_on_hold_is_sent_no_bot_and_hears_it_again_on_resume() {
     .expect("within the bound");
 }
 
+/// What the bot says while A is held is dropped, not queued: A hears nothing of it on resume and the
+/// bot's audio is current (within a frame), not a second behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_bot_says_during_a_hold_is_not_played_on_resume() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = plain_rig().await;
+        rig.warm_up().await;
+        let bot = mono_bot().await;
+        let attached = rig
+            .engine
+            .handle(CLIENT, join_command(&rig, &bot, WsBridgeMode::Join, None))
+            .await;
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        let mut frame = 0usize;
+        let mut log = (Heard::default(), Heard::default());
+        super::ws_split::talk(&mut rig, &mut frame, 20, &mut log).await;
+
+        renegotiate(&rig, 2, "sendonly", "recvonly").await;
+        // The bot speaks a marker only while A is held: a second of it, the length of the queue.
+        bot.say(Some(super::ws_split::TO_B_TONE));
+        listen_to_a_alone(&mut rig, &mut frame, 70).await;
+        bot.say(Some(TO_A_TONE));
+
+        renegotiate(&rig, 3, "sendrecv", "sendrecv").await;
+        let (after_a, _) = super::ws_split::talk(&mut rig, &mut frame, 40, &mut log).await;
+        let heard_a = decode(&after_a);
+        assert_has_tone(steady(&heard_a), 8_000.0, TO_A_TONE, "A hears the bot now");
+        let stale = super::ws_split::power(&heard_a, 8_000.0, super::ws_split::TO_B_TONE);
+        let current = super::ws_split::power(&heard_a, 8_000.0, TO_A_TONE);
+        assert!(
+            stale * 20.0 < current,
+            "hold-time bot audio reached A on resume: marker {stale}, current {current}"
+        );
+    })
+    .await
+    .expect("within the bound");
+}
+
+// ---- hold with a tap on the call ----------------------------------------------------------------------------
+
+use super::ws_join_taps::{chunks_with, window};
+use super::ws_takeover_held::{
+    detach_tee_command, finished_path, read_stereo_wav, record_command, recording_id,
+    scratch_directory, stop_recording_command, tee_command, tee_server,
+};
+
+fn ended_for(events: &mut ConnectionEvents) -> Vec<Seen> {
+    bridge_events(events)
+        .into_iter()
+        .filter(|seen| matches!(seen, Seen::Ended { .. }))
+        .collect()
+}
+
+/// A hold by the party that hears the bot, on a call a tee taps on both legs, keeps the join; the
+/// tee follows what the party that is still listening hears (the answerer, for a held offerer) and
+/// goes back to the offerer on resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hold_by_the_hearer_keeps_the_join_and_its_tee() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = plain_rig().await;
+        let mut events = rig.engine.register_client(CLIENT);
+        rig.warm_up().await;
+        let server = tee_server().await;
+        let bot = mono_bot().await;
+        let mut frame = 0usize;
+        let mut log = (Heard::default(), Heard::default());
+        let tapped = rig
+            .engine
+            .handle(CLIENT, tee_command(&rig, &server, None))
+            .await;
+        assert!(matches!(tapped, CmdResult::Ok { .. }), "{tapped:?}");
+        let attached = rig
+            .engine
+            .handle(CLIENT, join_command(&rig, &bot, WsBridgeMode::Join, None))
+            .await;
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        super::ws_split::talk(&mut rig, &mut frame, 20, &mut log).await;
+
+        renegotiate(&rig, 2, "sendonly", "recvonly").await;
+        assert_eq!(rig.engine.ws_join_count(), 1, "a hold keeps the join");
+        listen_to_a_alone(&mut rig, &mut frame, 15).await;
+        let from = server.frame_count();
+        listen_to_a_alone(&mut rig, &mut frame, 50).await;
+        let to = server.frame_count();
+        assert_eq!(rig.engine.ws_join_count(), 1, "and the tap does not end it");
+        assert!(
+            chunks_with(&window(&server, 0, from, to), TO_A_TONE) >= 20,
+            "the tee mirrors what the answerer hears: the bot, on its heard channel"
+        );
+
+        renegotiate(&rig, 3, "sendrecv", "sendrecv").await;
+        super::ws_split::talk(&mut rig, &mut frame, 20, &mut log).await;
+        let from = server.frame_count();
+        super::ws_split::talk(&mut rig, &mut frame, 50, &mut log).await;
+        let to = server.frame_count();
+        assert!(
+            chunks_with(&window(&server, 1, from, to), TO_A_TONE) >= 20,
+            "after the resume the bot is on what the offerer hears again"
+        );
+        assert_eq!(rig.engine.ws_join_count(), 1);
+        assert!(ended_for(&mut events).is_empty(), "no end of the join");
+        assert_eq!(server.controls("start"), 1, "one stream throughout");
+        let detached = rig
+            .engine
+            .handle(CLIENT, super::ws_join::detach_command(&rig))
+            .await;
+        assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
+        let _ = rig
+            .engine
+            .handle(CLIENT, detach_tee_command(&rig, None))
+            .await;
+    })
+    .await
+    .expect("within the bound");
+}
+
+/// A whisper to the answerer, held, on a call an actor recording swaps a channel of: the
+/// whisper has nobody to be heard by, and neither the join nor the recording ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whisper_to_a_held_answerer_keeps_the_join_and_a_swapped_recording() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = plain_rig().await;
+        let mut events = rig.engine.register_client(CLIENT);
+        rig.warm_up().await;
+        let directory = scratch_directory("whisper-held");
+        let recording = recording_id(
+            rig.engine
+                .handle(CLIENT, record_command(&rig, &directory))
+                .await,
+        );
+        let bot = mono_bot().await;
+        let attached = rig
+            .engine
+            .handle(
+                CLIENT,
+                join_command(
+                    &rig,
+                    &bot,
+                    WsBridgeMode::Whisper,
+                    Some(siphon_rtp_proto::TakeoverParty::Answerer),
+                ),
+            )
+            .await;
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        let mut frame = 0usize;
+        let mut log = (Heard::default(), Heard::default());
+        super::ws_split::talk(&mut rig, &mut frame, 20, &mut log).await;
+        renegotiate(&rig, 2, "sendrecv", "sendonly").await;
+        assert_eq!(rig.engine.ws_join_count(), 1, "the held answerer keeps it");
+        super::ws_split::talk(&mut rig, &mut frame, 30, &mut log).await;
+        assert_eq!(rig.engine.ws_join_count(), 1);
+        assert!(ended_for(&mut events).is_empty(), "no end of the join");
+        renegotiate(&rig, 3, "sendrecv", "sendrecv").await;
+        super::ws_split::talk(&mut rig, &mut frame, 40, &mut log).await;
+        let stopped = rig
+            .engine
+            .handle(CLIENT, stop_recording_command(&rig, &recording))
+            .await;
+        assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
+        let mut finished = Vec::new();
+        let (path, _) = finished_path(&mut events, &mut finished, &recording).await;
+        let channels = read_stereo_wav(&path);
+        let _ = std::fs::remove_dir_all(&directory);
+        assert!(
+            chunks_with(&channels[0], TO_A_TONE) >= 20,
+            "after the resume the whisper is on the answerer's heard channel again"
+        );
+    })
+    .await
+    .expect("within the bound");
+}
+
+/// A bot attached to a call that is already on hold, with a tap on it, is not refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_attach_on_a_held_call_with_a_tap_is_accepted() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = plain_rig().await;
+        rig.warm_up().await;
+        let server = tee_server().await;
+        let bot = mono_bot().await;
+        let mut frame = 0usize;
+        let tapped = rig
+            .engine
+            .handle(CLIENT, tee_command(&rig, &server, None))
+            .await;
+        assert!(matches!(tapped, CmdResult::Ok { .. }), "{tapped:?}");
+        renegotiate(&rig, 2, "sendonly", "recvonly").await;
+        listen_to_a_alone(&mut rig, &mut frame, 10).await;
+        let attached = rig
+            .engine
+            .handle(CLIENT, join_command(&rig, &bot, WsBridgeMode::Join, None))
+            .await;
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        let from = server.frame_count();
+        listen_to_a_alone(&mut rig, &mut frame, 50).await;
+        let to = server.frame_count();
+        assert_eq!(rig.engine.ws_join_count(), 1);
+        assert!(
+            chunks_with(&window(&server, 0, from, to), TO_A_TONE) >= 20,
+            "B hears the bot, and so does the tee"
+        );
+    })
+    .await
+    .expect("within the bound");
+}
+
 /// RFC 3264 §8.4: an `inactive` call is sent nothing in either direction, and the bot, which only
 /// ever speaks to the parties, stays quiet with it; the join itself is not a media stream and stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

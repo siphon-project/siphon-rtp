@@ -63,6 +63,11 @@ impl MonoBot {
         self.seen.lock().expect("seen").uplink.clear();
     }
 
+    /// Speak `tone` from the next tick on (`None` is silence).
+    pub(super) fn say(&self, tone: Option<f32>) {
+        self.control.lock().expect("control").tone = tone;
+    }
+
     pub(super) fn close(&self) {
         self.control.lock().expect("control").close = true;
     }

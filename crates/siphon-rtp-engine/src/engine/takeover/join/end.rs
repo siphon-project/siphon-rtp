@@ -518,35 +518,23 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// a DTLS re-handshake), ends the join like any end the engine causes: the transport is told to
     /// stop and the restore runs as for a bot that closed, reporting `transport_error`.
     pub(in crate::engine) async fn retap_ws_join(&self, call_id: &str) {
-        let Some((
-            join_id,
-            tap_tag,
-            mixer,
-            dtmf,
-            wire_rate,
-            party_rates,
-            hearers,
-            epoch,
-            retired,
-            hearer,
-        )) = self
-            .ws_joins
-            .get(call_id)
-            .filter(|join| *join.phase.borrow() == JoinPhase::Live)
-            .map(|join| {
-                (
-                    join.join_id,
-                    join.tap_tag.clone(),
-                    join.mixer.clone(),
-                    join.dtmf.clone(),
-                    join.wire_rate,
-                    join.party_rates,
-                    join.hearers.clone(),
-                    join.epoch.clone(),
-                    join.retired.clone(),
-                    join.hearer(),
-                )
-            })
+        let Some((join_id, tap_tag, mixer, dtmf, wire_rate, party_rates, hearers, epoch, retired)) =
+            self.ws_joins
+                .get(call_id)
+                .filter(|join| *join.phase.borrow() == JoinPhase::Live)
+                .map(|join| {
+                    (
+                        join.join_id,
+                        join.tap_tag.clone(),
+                        join.mixer.clone(),
+                        join.dtmf.clone(),
+                        join.wire_rate,
+                        join.party_rates,
+                        join.hearers.clone(),
+                        join.epoch.clone(),
+                        join.retired.clone(),
+                    )
+                })
         else {
             return;
         };
@@ -568,7 +556,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     hearers: &hearers,
                     epoch: &epoch,
                     retired: &retired,
-                    hearer,
                     join_id,
                 };
                 // The new actor starts without the heard view: the taps it carried over are given

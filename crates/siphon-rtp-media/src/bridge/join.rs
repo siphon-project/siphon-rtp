@@ -221,6 +221,12 @@ impl Hearer {
         if self.writer.reader_gone() {
             return;
         }
+        if self.writer.is_muted() {
+            // No bed mixes this hearer in: converting the audio would only queue it to be played
+            // late on resume.
+            self.writer.push_pcm(&[]);
+            return;
+        }
         match self.resampler.as_mut() {
             None => self.writer.push_pcm(pcm),
             Some(resampler) => {
