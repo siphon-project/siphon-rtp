@@ -38,6 +38,8 @@ pub(super) struct BotSeen {
     pub(super) start: Option<serde_json::Value>,
     /// What the bot received on each channel, at the wire rate.
     uplink: [Vec<i16>; 2],
+    /// Set when the engine closed the stream with a WebSocket Close frame.
+    pub(super) closed_by_engine: bool,
 }
 
 #[derive(Default)]
@@ -110,6 +112,9 @@ pub(super) async fn bot() -> Bot {
                             seen.uplink[0].push(i16::from_le_bytes([pair[0], pair[1]]));
                             seen.uplink[1].push(i16::from_le_bytes([pair[2], pair[3]]));
                         }
+                    }
+                    Some(Ok(Message::Close(_))) => {
+                        task_seen.lock().expect("seen").closed_by_engine = true;
                     }
                     Some(Ok(_)) => {}
                     _ => break,

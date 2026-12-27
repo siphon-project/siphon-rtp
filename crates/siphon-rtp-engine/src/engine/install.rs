@@ -156,6 +156,12 @@ impl AnswerWiring<'_> {
                 .primary_telephone_event()
                 .map(|event| event.payload_type),
             near_comfort_noise: self.near_comfort_noise,
+            // Known gap, left out of the join work on purpose: the comfort-noise type recognised on
+            // B's ingress (the one a join keeps the bot audible across, RFC 3389) is matched against
+            // B's own answer only, at the far codec's clock rate. A B that sends comfort noise on a
+            // type it offered but its answer did not carry is not recognised, so the bot is not kept
+            // continuous across that party's DTX. It shares its wiring with the telephone-event
+            // types, which is why it is not changed here.
             far_comfort_noise: self
                 .info
                 .comfort_noise_payload_type(inputs.far_codec.clock_rate_hz),

@@ -90,6 +90,95 @@ pub(super) async fn mono_bot() -> MonoBot {
 
 /// [`mono_bot`] whose WebSocket handshake waits for `release`, so the attach that dials it stays in
 /// flight for as long as a test wants.
+/// A bot that completes the WebSocket upgrade and then reads and discards whatever comes, never
+/// parsing a frame: it sends nothing and never answers a Close, as a wedged peer does.
+pub(super) async fn silent_mono_bot() -> MonoBot {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind bot");
+    let uri = format!("ws://{}/takeover", listener.local_addr().expect("addr"));
+    let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task_ended = ended.clone();
+    let closed_politely = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task_closed = closed_politely.clone();
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut chunk).await.expect("read upgrade");
+            if read == 0 {
+                return;
+            }
+            request.extend_from_slice(&chunk[..read]);
+        }
+        let text = String::from_utf8_lossy(&request).into_owned();
+        let key = text
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| value.trim().to_string())
+            })
+            .expect("a key");
+        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("upgrade");
+        // Frames are scanned only to see whether a Close (opcode 8) comes: a client frame is masked
+        // (RFC 6455 section 5.3), its length 7 bits, or 16 or 64 behind a marker.
+        let mut pending: Vec<u8> = Vec::new();
+        while let Ok(read) = stream.read(&mut chunk).await {
+            if read == 0 {
+                break;
+            }
+            pending.extend_from_slice(&chunk[..read]);
+            while let Some(&[first, second]) = pending.first_chunk::<2>() {
+                let (header, length) = match second & 0x7f {
+                    126 if pending.len() >= 4 => {
+                        (4, usize::from(u16::from_be_bytes([pending[2], pending[3]])))
+                    }
+                    127 if pending.len() >= 10 => {
+                        let mut bytes = [0u8; 8];
+                        bytes.copy_from_slice(&pending[2..10]);
+                        (
+                            10,
+                            usize::try_from(u64::from_be_bytes(bytes)).unwrap_or(usize::MAX),
+                        )
+                    }
+                    126 | 127 => break,
+                    short => (2, usize::from(short)),
+                };
+                let total = header + 4 + length;
+                if pending.len() < total {
+                    break;
+                }
+                if first & 0x0f == 8 {
+                    task_closed.store(true, std::sync::atomic::Ordering::Release);
+                }
+                pending.drain(..total);
+            }
+        }
+        task_ended.store(true, std::sync::atomic::Ordering::Release);
+    });
+    MonoBot {
+        uri,
+        seen: Arc::new(StdMutex::new(MonoSeen::default())),
+        control: Arc::new(StdMutex::new(MonoControl {
+            tone: None,
+            close: false,
+        })),
+        ended,
+        closed_politely,
+    }
+}
+
 pub(super) async fn mono_bot_after(release: Option<Arc<tokio::sync::Notify>>) -> MonoBot {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

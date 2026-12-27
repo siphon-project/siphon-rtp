@@ -76,7 +76,9 @@ use super::super::{
 /// dropped and the 1 s sweep finds the transport instead, so a burst of closes never grows a queue.
 pub(in crate::engine) const JOIN_ENDED_QUEUE: usize = 64;
 
-mod end;
+pub(in crate::engine) mod end;
+#[cfg(test)]
+pub(in crate::engine) mod end_hook;
 mod restored;
 mod view;
 
@@ -141,6 +143,8 @@ pub(in crate::engine) struct WsJoin {
     instance: u64,
     /// Detaches the actor did not confirm; at the bound the join ends without it.
     unconfirmed_detaches: u32,
+    /// Ends of this join that panicked; at the bound the join is ended without the failing steps.
+    failed_ends: u32,
     /// The join's generation, which every control that takes the bot off is issued under.
     epoch: Arc<AtomicU64>,
     /// The transport task.
@@ -450,6 +454,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 stop: Some(stop),
                 instance: plan.instance,
                 unconfirmed_detaches: 0,
+                failed_ends: 0,
                 end_reason: end_reason.clone(),
                 phase: tokio::sync::watch::channel(JoinPhase::Attaching).0,
                 retired: retired.clone(),

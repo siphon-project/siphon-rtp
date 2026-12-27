@@ -449,11 +449,12 @@ pub async fn run_ws_split<S>(
     frames: flume::Receiver<Vec<u8>>,
     recycle: flume::Sender<Vec<u8>>,
     mut downlink: PlayoutWriter,
+    stop: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<SplitEndReason, BridgeError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let outcome = drive_ws_split(socket, start, frames, recycle, &mut downlink).await;
+    let outcome = drive_ws_split(socket, start, frames, recycle, &mut downlink, stop).await;
     // However the stream ended, what the bot had sent and the actor had not yet played goes with it,
     // before the end is reported: queued audio outlives its writer, and up to a second of a bot that
     // is gone would otherwise play on into a call the controller has been told is silent.
@@ -467,6 +468,7 @@ async fn drive_ws_split<S>(
     frames: flume::Receiver<Vec<u8>>,
     recycle: flume::Sender<Vec<u8>>,
     downlink: &mut PlayoutWriter,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<SplitEndReason, BridgeError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -497,6 +499,9 @@ where
                 }
                 Err(_) => break SplitEndReason::CallEnded,
             },
+            // The engine ended the split (or is gone): close the stream the way a stream that ends
+            // is closed, in this task, so nothing that ended it waits for the peer.
+            _ = &mut stop => break SplitEndReason::CallEnded,
         }
     };
     close_handshake(&mut sink, &mut stream).await;
@@ -812,12 +817,14 @@ mod tests {
             Direction::Duplex,
         );
         let (writer, [first, second]) = playout(8_000);
+        let (_keep, stop) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(run_ws_split(
             client,
             start,
             plan.frames.clone(),
             plan.recycle.clone(),
             writer,
+            stop,
         ));
 
         let announced = server.next().await.expect("frame").expect("ok");
@@ -900,12 +907,14 @@ mod tests {
             let plan = plan_ws_tee(format(), true, false);
             let start = start_message("s", "c", plan.format, plan.tracks, Direction::Duplex);
             let (writer, [first, second]) = playout(8_000);
+            let (_keep, stop) = tokio::sync::oneshot::channel();
             let task = tokio::spawn(run_ws_split(
                 client,
                 start,
                 plan.frames,
                 plan.recycle,
                 writer,
+                stop,
             ));
             let _ = server.next().await;
             for _ in 0..10 {
@@ -950,12 +959,14 @@ mod tests {
         let plan = plan_ws_tee(format(), true, false);
         let start = start_message("s", "c", plan.format, plan.tracks, Direction::Duplex);
         let (writer, _readers) = playout(8_000);
+        let (_keep, stop) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(run_ws_split(
             client,
             start,
             plan.frames,
             plan.recycle,
             writer,
+            stop,
         ));
         let _ = server.next().await;
         server.close(None).await.expect("close");
@@ -974,12 +985,14 @@ mod tests {
             let plan = plan_ws_tee(format(), true, false);
             let start = start_message("s", "c", plan.format, plan.tracks, Direction::Duplex);
             let (writer, _readers) = playout(8_000);
+            let (_keep, stop) = tokio::sync::oneshot::channel();
             let transport = tokio::spawn(run_ws_split(
                 client,
                 start,
                 plan.frames,
                 plan.recycle,
                 writer,
+                stop,
             ));
             // The call side is gone: the frames channel closes and the split ends.
             drop(plan.mixer);

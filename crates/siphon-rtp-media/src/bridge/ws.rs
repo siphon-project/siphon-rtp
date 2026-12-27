@@ -146,7 +146,7 @@ where
     outcome
 }
 
-/// Bound on the whole closing handshake of a stream that is ending ([`close_handshake`]): a peer that
+/// Bound on the whole closing handshake of a stream that is ending (`close_handshake`): a peer that
 /// stopped reading, or that never answers the Close, must not keep it alive past this.
 pub(crate) const CLOSE_HANDSHAKE_BOUND: Duration = Duration::from_secs(1);
 
@@ -252,8 +252,61 @@ where
         }
     };
 
-    close_handshake(&mut sink, &mut stream).await;
+    // The handshake can take its whole bound, and the mailbox is not read meanwhile by the loop
+    // above: answer it here by dropping what is asked (the requester's "the bridge is gone", as
+    // the drain in `run_bridge` does once this returns), so nobody waits a second on a bot that
+    // does not answer the Close.
+    let handshake = close_handshake(&mut sink, &mut stream);
+    tokio::pin!(handshake);
+    loop {
+        tokio::select! {
+            () = &mut handshake => break,
+            message = control.recv_async(), if control_open => match message {
+                Ok(message) => drop(message),
+                Err(_) => control_open = false,
+            },
+        }
+    }
     Ok(reason)
+}
+
+/// Let a stream's task finish its own closing handshake (`close_handshake`) without anything
+/// waiting for it: the task is given `bound` and aborted past it. For the ends the engine causes (a
+/// detach, a delete, a re-offer), whose reply and teardown must not depend on a bot answering a
+/// Close. The watcher is bounded by `bound`, so it ends on its own; nothing is left holding the
+/// socket longer than that.
+pub fn finish_in_background<T: Send + 'static>(
+    mut task: tokio::task::JoinHandle<T>,
+    bound: Duration,
+) {
+    if task.is_finished() {
+        return;
+    }
+    tokio::spawn(async move {
+        if tokio::time::timeout(bound, &mut task).await.is_err() {
+            task.abort();
+            let _ = task.await;
+        }
+    });
+}
+
+/// How long a stream the engine ended is given to finish its closing handshake before it is aborted
+/// ([`end_in_background`]): the handshake's own bound, and room for the write that precedes it.
+pub const STREAM_END_BOUND: Duration = Duration::from_secs(3);
+
+/// End a stream from the engine's side: tell its task to stop (it sends the Close and waits for the
+/// peer's own, `close_handshake`) and leave it to finish in the background
+/// ([`finish_in_background`], [`STREAM_END_BOUND`]). Never waits.
+pub fn end_in_background(
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+) {
+    if let Some(stop) = stop {
+        let _ = stop.send(());
+    }
+    if let Some(task) = task {
+        finish_in_background(task, STREAM_END_BOUND);
+    }
 }
 
 /// What the transports' tests share to check their closing handshake (RFC 6455 §7.1.1).

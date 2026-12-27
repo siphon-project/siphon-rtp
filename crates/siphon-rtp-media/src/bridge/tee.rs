@@ -628,6 +628,7 @@ pub async fn run_ws_tee<S>(
     start: ControlMessage,
     frames: flume::Receiver<Vec<u8>>,
     recycle: flume::Sender<Vec<u8>>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<TeeEndReason, BridgeError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -658,6 +659,9 @@ where
                 }
                 Err(_) => break TeeEndReason::CallEnded, // every sink dropped — the call is gone
             },
+            // The engine ended the tee (or is gone): close the stream the way a stream that ends
+            // is closed, in this task, so nothing that ended it waits for the peer.
+            _ = &mut stop => break TeeEndReason::CallEnded,
         }
     };
 
@@ -1172,7 +1176,14 @@ mod tests {
         let start = tee_start_message("tee-1", "call-1", plan.format, plan.tracks.clone());
         let mixer = plan.mixer.clone();
         let mut sink = WsTeeSink::new(TeeChannel::Caller, plan.mixer.clone(), "tee-1", None);
-        let transport = tokio::spawn(run_ws_tee(server_ws, start, plan.frames, plan.recycle));
+        let (_keep, stop) = tokio::sync::oneshot::channel();
+        let transport = tokio::spawn(run_ws_tee(
+            server_ws,
+            start,
+            plan.frames,
+            plan.recycle,
+            stop,
+        ));
 
         // Ten seconds of audio at 20 ms a frame. Each write has to return whether or not the
         // transport has room, and the whole run must take no time worth the name.
@@ -1219,7 +1230,14 @@ mod tests {
         let plan = plan_ws_tee(format(8000, 1), false, false);
         let start = tee_start_message("tee-1", "call-1", plan.format, plan.tracks.clone());
         let mixer = plan.mixer.clone();
-        let transport = tokio::spawn(run_ws_tee(server_ws, start, plan.frames, plan.recycle));
+        let (_keep, stop) = tokio::sync::oneshot::channel();
+        let transport = tokio::spawn(run_ws_tee(
+            server_ws,
+            start,
+            plan.frames,
+            plan.recycle,
+            stop,
+        ));
 
         let (mut client_tx, mut client_rx) = client_ws.split();
 
@@ -1279,7 +1297,8 @@ mod tests {
         let plan = plan_ws_tee(format(8000, 1), false, false);
         let start = tee_start_message("tee-1", "call-1", plan.format, plan.tracks.clone());
         let frames = plan.frames;
-        let transport = tokio::spawn(run_ws_tee(server_ws, start, frames, plan.recycle));
+        let (_keep, stop) = tokio::sync::oneshot::channel();
+        let transport = tokio::spawn(run_ws_tee(server_ws, start, frames, plan.recycle, stop));
         // Dropping the mixer drops the sender half of the frame channel — the call side is gone.
         drop(plan.mixer);
         let outcome = timeout(Duration::from_secs(2), transport)
@@ -1300,7 +1319,8 @@ mod tests {
         let start = tee_start_message("tee-1", "call-1", plan.format, plan.tracks.clone());
         let (frames_tx, frames_rx) = flume::bounded::<Vec<u8>>(64);
         let (recycle_tx, _recycle_rx) = flume::unbounded::<Vec<u8>>();
-        let transport = tokio::spawn(run_ws_tee(server_ws, start, frames_rx, recycle_tx));
+        let (_keep, stop) = tokio::sync::oneshot::channel();
+        let transport = tokio::spawn(run_ws_tee(server_ws, start, frames_rx, recycle_tx, stop));
         for _ in 0..32 {
             let _ = frames_tx.try_send(vec![0u8; 640]);
         }
@@ -1325,7 +1345,9 @@ mod tests {
             let consumer = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
             let plan = plan_ws_tee(format(8000, 1), false, false);
             let start = tee_start_message("tee-1", "call-1", plan.format, plan.tracks.clone());
-            let transport = tokio::spawn(run_ws_tee(engine, start, plan.frames, plan.recycle));
+            let (_keep, stop) = tokio::sync::oneshot::channel();
+            let transport =
+                tokio::spawn(run_ws_tee(engine, start, plan.frames, plan.recycle, stop));
             // Every sink dropped: the call is gone and the tee ends.
             drop(plan.mixer);
             elapsed.push(time_the_close(consumer, answers, transport).await);

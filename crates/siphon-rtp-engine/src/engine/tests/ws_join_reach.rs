@@ -45,7 +45,7 @@ struct IceJoin {
     engine_near: SocketAddr,
     events: ConnectionEvents,
     _phone_b: UdpSocket,
-    _bot: super::ws_takeover_actor::MonoBot,
+    bot: super::ws_takeover_actor::MonoBot,
 }
 
 const CALL: &str = "join-ice";
@@ -85,7 +85,37 @@ async fn joined_ice_call() -> IceJoin {
         engine_near,
         events,
         _phone_b: phone_b,
-        _bot: bot,
+        bot,
+    }
+}
+
+impl IceJoin {
+    /// The bot's connection is still up, and its audio still reaches A (RTP, not a STUN check).
+    async fn assert_bot_still_heard(&self, after: &str) {
+        assert!(
+            !self.bot.ended.load(std::sync::atomic::Ordering::Acquire),
+            "the bot's connection is still up after {after}"
+        );
+        let mut media = 0;
+        let mut buffer = [0u8; 2048];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while media < 10 && tokio::time::Instant::now() < deadline {
+            if let Ok(Ok((len, _))) = timeout(
+                Duration::from_millis(100),
+                self.phone_a.recv_from(&mut buffer),
+            )
+            .await
+            {
+                // RTP is version 2 (RFC 3550 section 5.1); a STUN message starts with two zero bits.
+                if len > 12 && buffer[0] >> 6 == 2 {
+                    media += 1;
+                }
+            }
+        }
+        assert!(
+            media >= 10,
+            "the bot is still heard after {after}: {media} packets"
+        );
     }
 }
 
@@ -127,6 +157,7 @@ async fn consent_keeps_a_joined_call_up_while_the_peer_answers() {
         }
         assert_eq!(joined.engine.session_count(), 1, "the call is still up");
         assert_eq!(joined.engine.ws_join_count(), 1, "and the bot is on it");
+        joined.assert_bot_still_heard("consent checks").await;
         let detached = joined.engine.handle(CLIENT, detach_command_for(CALL)).await;
         assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
     })
@@ -238,6 +269,7 @@ async fn an_ice_restart_keeps_the_bot_on_the_call() {
                 .message_type,
             siphon_rtp_stun::BINDING_SUCCESS
         );
+        joined.assert_bot_still_heard("the restart").await;
         let detached = joined.engine.handle(CLIENT, detach_command_for(CALL)).await;
         assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
     })
@@ -1085,6 +1117,295 @@ async fn a_woken_actor_of_a_forced_end_on_a_transcoding_call_plays_no_bot() {
             bridge_events(&mut events).is_empty(),
             "nothing is announced twice"
         );
+    })
+    .await
+    .expect("within the bound");
+}
+
+// ---- an end that panics is retried, and bounded ---------------------------------------------------------
+
+/// A step of a join's end that panics (injected inside the end itself) leaves the join `Live` with its
+/// transport gone; the sweep finds it again and tries, a bounded number of times, and then ends it
+/// without the failing step: one `ws_bridge_ended`, the relay restored, the call free for a new bot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_end_that_keeps_panicking_is_retried_by_the_sweep_then_forced_once() {
+    use super::super::takeover::join::end_hook;
+    use super::ws_join::restore_reported_joins;
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = plain_rig().await;
+        let mut events = rig.engine.register_client(CLIENT);
+        rig.warm_up().await;
+        let bot = mono_bot().await;
+        let attached = rig
+            .engine
+            .handle(CLIENT, join_command(&rig, &bot, WsBridgeMode::Join, None))
+            .await;
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        let _ = bridge_events(&mut events);
+        let hook = end_hook::key(&rig.engine);
+        end_hook::arm(hook);
+        bot.close();
+        let mut rounds = 0;
+        while rig.engine.ws_join_count() > 0 {
+            rounds += 1;
+            assert!(rounds < 200, "the join is never ended");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            restore_reported_joins(&rig.engine).await;
+        }
+        let hits = end_hook::disarm(hook);
+        assert_eq!(hits, 3, "retried a bounded number of times, then forced");
+        let ended = ended_for(&mut events);
+        assert_eq!(ended.len(), 1, "exactly one ws_bridge_ended: {ended:?}");
+        assert_eq!(rig.kind(), rig.original, "the relay is restored");
+        let again = mono_bot().await;
+        let attached = rig
+            .engine
+            .handle(CLIENT, join_command(&rig, &again, WsBridgeMode::Join, None))
+            .await;
+        assert!(
+            matches!(attached, CmdResult::Ok { .. }),
+            "a new bot can join: {attached:?}"
+        );
+        assert_eq!(rig.engine.ws_join_count(), 1);
+    })
+    .await
+    .expect("within the bound");
+}
+
+// ---- the end of a stream never waits for the bot -----------------------------------------------------------
+
+use super::ws_takeover_actor::silent_mono_bot;
+
+/// Long enough for a loaded machine, and well under the 1 s a bot that never answers a Close is given.
+const PROMPT: Duration = Duration::from_millis(500);
+
+async fn delete(engine: &Engine<UdpLoopbackDatapath>, call_id: &str) {
+    let deleted = engine
+        .handle(
+            CLIENT,
+            Command::Delete {
+                call_id: call_id.into(),
+                from_tag: "a".into(),
+                to_tag: None,
+            },
+        )
+        .await;
+    assert!(matches!(deleted, CmdResult::Ok { .. }), "{deleted:?}");
+}
+
+/// A takeover's detach and its delete answer at once on a bot that never answers the Close.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_detach_and_delete_do_not_wait_for_a_silent_bot() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = plain_rig().await;
+        rig.warm_up().await;
+        for end in ["detach", "delete"] {
+            let bot = silent_mono_bot().await;
+            // The answerer is taken inside the media actor (the shell); the offerer of a plain relay
+            // goes through the registry's bridge. Both are ended by the engine.
+            let Command::AttachWsBridge(attach) =
+                super::ws_takeover_actor::attach_command(&rig, &bot)
+            else {
+                unreachable!("an attach_ws_bridge");
+            };
+            let attached = rig
+                .engine
+                .handle(
+                    CLIENT,
+                    Command::AttachWsBridge(attach.with_party(TakeoverParty::Answerer)),
+                )
+                .await;
+            assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+            let started = std::time::Instant::now();
+            if end == "detach" {
+                let detached = rig
+                    .engine
+                    .handle(CLIENT, super::ws_takeover_actor::detach_command(&rig))
+                    .await;
+                assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
+            } else {
+                delete(&rig.engine, rig.call_id).await;
+            }
+            assert!(
+                started.elapsed() < PROMPT,
+                "{end} waited {:?} on a silent bot",
+                started.elapsed()
+            );
+            wait_for_close(end, || {
+                bot.closed_politely
+                    .load(std::sync::atomic::Ordering::Acquire)
+            })
+            .await;
+        }
+    })
+    .await
+    .expect("within the bound");
+}
+
+/// Deleting several calls that each have a silent bot joined takes no longer than deleting them with
+/// none: the reap and consent sweeps, which delete serially, are not held up by the bots.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deleting_calls_with_silent_joined_bots_is_not_stalled_by_them() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rigs = Vec::new();
+        for _ in 0..3 {
+            let mut rig = plain_rig().await;
+            rig.warm_up().await;
+            let bot = silent_mono_bot().await;
+            let attached = rig
+                .engine
+                .handle(CLIENT, join_command(&rig, &bot, WsBridgeMode::Join, None))
+                .await;
+            assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+            rigs.push(rig);
+        }
+        let started = std::time::Instant::now();
+        for rig in &rigs {
+            delete(&rig.engine, rig.call_id).await;
+            assert_eq!(rig.engine.ws_join_count(), 0);
+        }
+        assert!(
+            started.elapsed() < PROMPT,
+            "three deletes waited {:?} on silent bots",
+            started.elapsed()
+        );
+    })
+    .await
+    .expect("within the bound");
+}
+
+/// A join's detach answers at once on a silent bot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_join_detach_does_not_wait_for_a_silent_bot() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = plain_rig().await;
+        rig.warm_up().await;
+        let bot = silent_mono_bot().await;
+        let attached = rig
+            .engine
+            .handle(CLIENT, join_command(&rig, &bot, WsBridgeMode::Join, None))
+            .await;
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        let started = std::time::Instant::now();
+        let detached = rig
+            .engine
+            .handle(CLIENT, super::ws_join::detach_command(&rig))
+            .await;
+        assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
+        assert!(started.elapsed() < PROMPT, "{:?}", started.elapsed());
+        assert_eq!(rig.engine.ws_join_count(), 0);
+    })
+    .await
+    .expect("within the bound");
+}
+
+/// Wait (bounded) until `closed` says the peer was sent a Close.
+async fn wait_for_close(what: &str, mut closed: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !closed() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what}: the peer was never sent a Close"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// An engine-initiated end of a split sends the bot a Close (RFC 6455 section 7.1.1), not a reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_split_detach_sends_the_bot_a_close() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = plain_rig().await;
+        rig.warm_up().await;
+        let bot = super::ws_split::bot().await;
+        let attached = rig
+            .engine
+            .handle(CLIENT, super::ws_split::attach_command(&rig, &bot, None))
+            .await;
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        let detached = rig
+            .engine
+            .handle(CLIENT, super::ws_split::detach_command(&rig))
+            .await;
+        assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
+        wait_for_close("split", || bot.seen.lock().expect("seen").closed_by_engine).await;
+    })
+    .await
+    .expect("within the bound");
+}
+
+/// The same for a tee.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tee_detach_sends_the_server_a_close() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = plain_rig().await;
+        rig.warm_up().await;
+        let server = tee_server().await;
+        let tapped = rig
+            .engine
+            .handle(CLIENT, tee_command(&rig, &server, None))
+            .await;
+        assert!(matches!(tapped, CmdResult::Ok { .. }), "{tapped:?}");
+        let detached = rig
+            .engine
+            .handle(CLIENT, detach_tee_command(&rig, None))
+            .await;
+        assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
+        wait_for_close("tee", || server.closed()).await;
+    })
+    .await
+    .expect("within the bound");
+}
+
+/// And for the standalone bridge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bridge_detach_sends_the_bot_a_close() {
+    use futures_util::StreamExt;
+    tokio::time::timeout(TEST_BOUND, async {
+        let (engine, _a, _b) = two_party_relay("bridge-close").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let uri = format!("ws://{}/bridge", listener.local_addr().expect("addr"));
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = closed.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let socket = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+            let (_sink, mut source) = socket.split();
+            while let Some(Ok(message)) = source.next().await {
+                if matches!(message, tokio_tungstenite::tungstenite::Message::Close(_)) {
+                    seen.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        });
+        let attached = engine
+            .handle(
+                CLIENT,
+                Command::AttachWsBridge(siphon_rtp_proto::WsBridgeAttach::new(
+                    "bridge-close".into(),
+                    "tag-a".into(),
+                    uri,
+                )),
+            )
+            .await;
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        let detached = engine
+            .handle(
+                CLIENT,
+                Command::DetachWsBridge {
+                    call_id: "bridge-close".into(),
+                    from_tag: "tag-a".into(),
+                },
+            )
+            .await;
+        assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
+        wait_for_close("bridge", || {
+            closed.load(std::sync::atomic::Ordering::Acquire)
+        })
+        .await;
     })
     .await
     .expect("within the bound");
