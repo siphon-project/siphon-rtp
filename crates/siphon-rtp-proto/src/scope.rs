@@ -149,7 +149,9 @@ impl Command {
             | Command::SendDataChannel { call_id, .. }
             | Command::OpenDataChannel { call_id, .. }
             // Names a call (the leg it moves) as well as a room, so the frame's scope keys it.
-            | Command::ConferenceSeat { call_id, .. } => Some(call_id),
+            | Command::ConferenceSeat { call_id, .. }
+            | Command::JoinLeg { call_id, .. }
+            | Command::UnjoinLeg { call_id, .. } => Some(call_id),
             // A two-party send names a call; a room-wide one names a room and has no call.
             Command::SendRtcpApp { call_id, .. } | Command::SetFloorKeys { call_id, .. } => {
                 call_id.as_mut()
@@ -251,6 +253,7 @@ impl Event {
             | Event::X3Ended { call_id, .. }
             | Event::WsBridgeStarted { call_id, .. }
             | Event::WsBridgeEnded { call_id, .. }
+            | Event::JoinEnded { call_id, .. }
             | Event::DataChannelOpen { call_id, .. }
             | Event::DataChannelMessage { call_id, .. }
             | Event::DataChannelClosed { call_id, .. } => Some(call_id),
