@@ -346,8 +346,10 @@ impl MonoPlayoutReader {
     pub fn set_muted(&self, muted: bool) {
         if muted {
             // A new mute: the writer drops what it half-assembled when it sees the epoch move.
-            self.stats.mute_epoch.fetch_add(1, Ordering::AcqRel);
+            // The flag goes first, so a writer that sees the new epoch also sees the mute and
+            // cannot append pre-mute audio after clearing its partial chunk.
             self.stats.muted.store(true, Ordering::Release);
+            self.stats.mute_epoch.fetch_add(1, Ordering::AcqRel);
             self.reader.flush();
         } else if self.stats.muted.load(Ordering::Acquire) {
             // A chunk the writer emitted just before it saw the mute is still queued: it goes
