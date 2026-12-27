@@ -237,6 +237,10 @@ impl Hearer {
 pub struct JoinPlayoutWriter {
     first: Hearer,
     second: Option<Hearer>,
+    /// The most input one frame may carry before it is resampled: a second of the wire rate, the
+    /// length of the queue it feeds, so a bot that floods cannot make the transport resample audio
+    /// that would only be dropped.
+    max_frame_samples: usize,
 }
 
 impl JoinPlayoutWriter {
@@ -261,11 +265,23 @@ impl JoinPlayoutWriter {
             }
             None => (None, None),
         };
-        Ok((Self { first, second }, first_reader, second_reader))
+        Ok((
+            Self {
+                first,
+                second,
+                max_frame_samples: wire_rate_hz as usize,
+            },
+            first_reader,
+            second_reader,
+        ))
     }
 
     /// Queue one decoded mono frame (L16 at the wire rate) for every hearer.
+    ///
+    /// Only the last second of a frame is kept, **before** it is resampled: the queue is a second
+    /// long, so anything earlier would be dropped after the work of converting it.
     pub fn push_frame(&mut self, pcm: &[i16]) {
+        let pcm = &pcm[pcm.len().saturating_sub(self.max_frame_samples)..];
         self.first.push(pcm);
         if let Some(second) = self.second.as_mut() {
             second.push(pcm);
@@ -494,6 +510,21 @@ mod tests {
         assert!(!writer.hearers_gone());
         drop(second);
         assert!(writer.hearers_gone());
+    }
+
+    #[test]
+    fn a_frame_longer_than_the_queue_is_clamped_before_it_is_resampled() {
+        // Five seconds in one frame at 16 kHz, heard at 8 kHz: only the last second is converted and
+        // queued, so nothing overruns.
+        let (mut writer, first, _) = JoinPlayoutWriter::new(16_000, 8_000, None).expect("rates");
+        let frame: Vec<i16> = (0..80_000).map(|index| (index % 1000) as i16).collect();
+        writer.push_frame(&frame);
+        assert_eq!(
+            first.stats().overruns(),
+            0,
+            "nothing was dropped after converting"
+        );
+        assert_eq!(first.queued(), PLAYOUT_CHUNKS);
     }
 
     #[test]

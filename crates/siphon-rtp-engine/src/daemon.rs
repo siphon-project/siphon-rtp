@@ -1253,6 +1253,8 @@ where
     // timeout (docs/security-and-nat.md §4 layer 6), and reap expired TURN allocations on the same
     // clock (§11). `advance_clock` is the additive `Datapath` trait method — a no-op on a real-time
     // backend, which advances the deterministic loopback clock and leaves the kernel clock alone.
+    let join_driver = engine.clone();
+    tokio::spawn(async move { join_driver.drive_ended_joins().await });
     let sweeper = engine.clone();
     let turn_sweeper = turn.clone();
     let timeout_ticks = config.media_timeout_secs;
@@ -1283,6 +1285,9 @@ where
             // handed the far party's out-of-band parameter sets (RFC 6184 §8.1); this returns it to
             // the kernel path once it has been.
             sweeper.sweep_video_injectors();
+            // A joined bot whose stream ended without its report being heard: the daemon task above
+            // restores the call on the report, this finds the ones it never got.
+            sweeper.sweep_ended_joins().await;
             // RFC 7675 consent freshness on ICE legs: probe each validated pair and tear down a call
             // whose peer stopped answering. A no-op unless `--ice-consent` is set. Runs *before* the
             // idle reap so a call the peer just refreshed is not also evaluated as idle this tick.

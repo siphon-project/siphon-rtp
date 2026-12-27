@@ -631,6 +631,7 @@ fn forget_far_party(call: &mut Call) {
     call.far_remote_ice = None;
     call.far_remote_crypto = None;
     call.far_telephone_event = None;
+    call.far_comfort_noise = None;
     call.far_direction = sdp::MediaDirection::default();
     call.far_received_from = None;
     call.far_sip_call_id = None;

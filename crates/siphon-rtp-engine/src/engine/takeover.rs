@@ -21,6 +21,8 @@ use super::{error_result, ok_empty, unknown_call, ClientId, Engine, Leg, Pipelin
 
 pub(super) mod actor;
 mod anchor;
+pub(super) mod join;
+mod shared_refusals;
 mod x3;
 
 /// Test hooks of a takeover's stages: parked after it marked the call, parked after the actor applied
@@ -163,9 +165,8 @@ fn resolve_attach_profile(profile: &ProfileFlags) -> Result<WsBridgeProcessing, 
 /// Why an attach's `mode` / `whisper_to` cannot be honoured, before anything is looked up, dialled
 /// or parked. A refusal and never a fallback: a join or whisper must not silently take a party over.
 ///
-/// `ws-takeover-join-unavailable` stands until the engine can join a running call (the verb
-/// advertises `ws_bridge_join` in `node_info` once it can); a controller must not send either mode
-/// before then.
+/// Only the combinations of `mode` and `whisper_to` that make no sense are refused here; whether the
+/// call can be joined is the plan's question ([`Engine::attach_ws_join`]).
 fn join_mode_refusal(
     mode: siphon_rtp_proto::WsBridgeMode,
     whisper_to: Option<siphon_rtp_proto::TakeoverParty>,
@@ -179,12 +180,31 @@ fn join_mode_refusal(
         (WsBridgeMode::Takeover | WsBridgeMode::Join, Some(_)) => {
             Some("ws-takeover-whisper-to-unexpected: whisper_to applies to mode whisper only")
         }
-        (WsBridgeMode::Join | WsBridgeMode::Whisper, _) => Some(
-            "ws-takeover-join-unavailable: this engine cannot join or whisper into a running call \
-             yet (node_info does not advertise ws_bridge_join)",
-        ),
-        (WsBridgeMode::Takeover, None) => None,
+        (WsBridgeMode::Join | WsBridgeMode::Whisper, _) | (WsBridgeMode::Takeover, None) => None,
     }
+}
+
+/// Check an attach's opaque `metadata` (an object of bounded size) before anything is dialled or
+/// stopped, and leave a trace of its size, never its content.
+///
+/// # Errors
+/// `ws-metadata-not-an-object` or `ws-metadata-too-large`.
+fn validate_attach_metadata(
+    call_id: &str,
+    metadata: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    let Some(value) = metadata else {
+        return Ok(());
+    };
+    let bytes = siphon_rtp_proto::validate_ws_metadata(value).map_err(|error| error.to_string())?;
+    tracing::debug!(
+        target: "siphon_rtp::media",
+        call_id,
+        bytes,
+        keys = value.as_object().map_or(0, serde_json::Map::len),
+        "ws bridge attach carries start metadata"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -839,8 +859,31 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 &"not an attach_ws_bridge command".to_string(),
             );
         };
-        if let Some(reason) = join_mode_refusal(mode.unwrap_or_default(), whisper_to) {
+        let mode = mode.unwrap_or_default();
+        if let Some(reason) = join_mode_refusal(mode, whisper_to) {
             return error_result("attach_ws_bridge", &reason);
+        }
+        if mode != siphon_rtp_proto::WsBridgeMode::Takeover {
+            // A join names both parties and a whisper names its hearer: `party` picks the one a
+            // takeover parks, which neither mode does.
+            if party.is_some() {
+                return error_result(
+                    "attach_ws_bridge",
+                    &"ws-takeover-join-party: party applies to a takeover only; a join hears both \
+                      parties and a whisper names its hearer with whisper_to",
+                );
+            }
+            return self
+                .attach_ws_join(
+                    client,
+                    &call_id,
+                    &ws_uri,
+                    profile.as_ref(),
+                    metadata,
+                    mode,
+                    whisper_to,
+                )
+                .await;
         }
         self.attach_ws_bridge(
             client,
@@ -876,22 +919,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if self.owned_call(client, call_id, |_| ()).is_none() {
             return unknown_call(call_id);
         }
+        // A takeover of a call a bot has joined is a different mode of bridge, never a re-point.
+        if let Err(reason) =
+            self.refuse_bridge_mode(call_id, siphon_rtp_proto::WsBridgeMode::Takeover)
+        {
+            return error_result("attach_ws_bridge", &reason);
+        }
         let requested = match profile.map(resolve_attach_profile).transpose() {
             Ok(requested) => requested,
             Err(reason) => return error_result("attach_ws_bridge", &reason),
         };
-        if let Some(value) = metadata.as_ref() {
-            let bytes = match siphon_rtp_proto::validate_ws_metadata(value) {
-                Ok(bytes) => bytes,
-                Err(error) => return error_result("attach_ws_bridge", &error.to_string()),
-            };
-            tracing::debug!(
-                target: "siphon_rtp::media",
-                call_id,
-                bytes,
-                keys = value.as_object().map_or(0, serde_json::Map::len),
-                "ws bridge attach carries start metadata"
-            );
+        if let Err(reason) = validate_attach_metadata(call_id, metadata.as_ref()) {
+            return error_result("attach_ws_bridge", &reason);
         }
         match self
             .start_ws_bridge(call_id, ws_uri, requested, metadata, party)
@@ -1247,6 +1286,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     pub(super) async fn detach_ws_bridge(&self, client: ClientId, call_id: &str) -> CmdResult {
         if self.owned_call(client, call_id, |_| ()).is_none() {
             return unknown_call(call_id);
+        }
+        // A joined bot has its own record and its own teardown, which restores the relay.
+        if self.has_ws_join(call_id) {
+            return self.detach_ws_join(call_id).await;
         }
         // A takeover from inside the media actor has no bridge record: its own detach.
         if self.has_actor_takeover(call_id) {

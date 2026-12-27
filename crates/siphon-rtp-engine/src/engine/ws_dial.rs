@@ -62,8 +62,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let connector = tokio_tungstenite::Connector::Rustls(self.ws_tls_client_config()?);
         let bound = self.ws_connect_timeout;
         let started = Instant::now();
-        let dial =
-            tokio_tungstenite::connect_async_tls_with_config(ws_uri, None, false, Some(connector));
+        // A message or frame past the bound is a protocol error that ends the stream, so a bot cannot
+        // make a reactor thread buffer and decode tens of megabytes.
+        let limits = tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(siphon_rtp_media::bridge::MAX_INBOUND_MESSAGE_BYTES))
+            .max_frame_size(Some(siphon_rtp_media::bridge::MAX_INBOUND_MESSAGE_BYTES));
+        let dial = tokio_tungstenite::connect_async_tls_with_config(
+            ws_uri,
+            Some(limits),
+            false,
+            Some(connector),
+        );
         let (class, reason) = match tokio::time::timeout(bound, dial).await {
             Ok(Ok((socket, _response))) => return Ok(socket),
             Ok(Err(error)) => (failure_class(&error), format!("dial {ws_uri}: {error}")),

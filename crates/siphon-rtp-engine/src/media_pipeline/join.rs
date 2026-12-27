@@ -610,6 +610,62 @@ impl MediaCall {
     }
 }
 
+/// The rate and frame length (samples) of the egress of a direction that encodes `codec`, sized the
+/// way the actor sizes its egress frame (the encoder's own frame, bounded by the media path's frame
+/// ceiling): what a [`JoinBed`] for that direction has to be built for, or the actor refuses it.
+///
+/// # Errors
+/// The reason no encoder can be built for `codec`.
+pub fn egress_frame_shape(
+    codec: &siphon_rtp_codec::factory::CodecSpec,
+) -> Result<(u32, usize), String> {
+    let encoder = siphon_rtp_codec::factory::encoder_for(codec)
+        .map_err(|error| format!("no encoder for {}: {error}", codec.encoding_name))?;
+    let params = encoder.params();
+    Ok((
+        params.sample_rate_hz,
+        params.frame_samples().min(super::MAX_FRAME_SAMPLES),
+    ))
+}
+
+impl super::MediaRegistry {
+    /// Ask a call's actor to take a join's bot off ([`MediaControl::JoinDetach`](super::MediaControl))
+    /// under the generation `epoch` and return what it did. The actor answers on the control itself,
+    /// so a timeout means the answer was not heard, not that nothing happened: a retry asks again
+    /// ([`DetachOutcome::AlreadyOpen`] says it had).
+    ///
+    /// # Errors
+    /// The call has no actor, its mailbox is gone, or it did not answer within
+    /// [`super::split::CONTROL_CONFIRM_TIMEOUT`].
+    pub async fn join_detach(
+        &self,
+        call_id: &str,
+        epoch: u64,
+    ) -> Result<DetachOutcome, super::split::ConfirmError> {
+        use super::split::{ConfirmError, CONTROL_CONFIRM_TIMEOUT};
+        let mailbox = self
+            .calls
+            .get(call_id)
+            .map(|handle| handle.mailbox.clone())
+            .ok_or(ConfirmError::NoActor)?;
+        let (reply, answered) = tokio::sync::oneshot::channel();
+        let control = super::MediaControl::JoinDetach {
+            epoch,
+            reply: Some(reply),
+        };
+        let delivery = async {
+            mailbox
+                .send_async(super::MediaInput::Control(control))
+                .await
+                .map_err(|_| ConfirmError::Gone)?;
+            answered.await.map_err(|_| ConfirmError::Gone)
+        };
+        tokio::time::timeout(CONTROL_CONFIRM_TIMEOUT, delivery)
+            .await
+            .map_err(|_| ConfirmError::TimedOut)?
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;

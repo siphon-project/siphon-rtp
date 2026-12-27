@@ -461,25 +461,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.refuse_party_mismatch(call_id, party)?;
         // Seated, already bridged, not answered: the same questions a split asks.
         self.ws_takeover_refusal(call_id)?;
-        // A multi-source tee takes its sources from any call, two-leg ones included, and holds them.
-        if self.is_secondary_tee_source(call_id) {
-            return Err(SECONDARY_SOURCE_REASON.to_string());
-        }
-        if self.is_primary_multi_source_tee(call_id) {
-            return Err(PRIMARY_SOURCE_REASON.to_string());
-        }
-        if self.is_multi_source_recording_source(call_id) {
-            return Err(RECORDING_SOURCE_REASON.to_string());
-        }
-        if self.call_has_payload_type_map(call_id) {
-            return Err(PAYLOAD_TYPE_MAP_REASON.to_string());
-        }
-        // A held call (tees, recordings, SIPREC, pcap, a DTMF block, an interception) is taken over
-        // like any other: every tap stays on the actor and keeps running (see the module docs).
-        // Echo is the one hold that contradicts a takeover, whose isolation it would reflect around.
-        if self.call_is_in_echo(call_id) {
-            return Err(ECHO_REASON.to_string());
-        }
+        self.takeover_conflict_refusals(call_id)?;
+        self.stream_shape_refusal(call_id)?;
         let facts = self
             .owned_call_internal(call_id, |call| {
                 (
@@ -492,48 +475,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         TakeoverParty::Offerer => call.near_codec.clone(),
                         TakeoverParty::Answerer => call.far_codec.clone(),
                     },
-                    call.fax_passthrough,
-                    call.near.text.is_some() || call.far.is_some_and(|far| far.text.is_some()),
-                    call.near.image.is_some() || call.far.is_some_and(|far| far.image.is_some()),
-                    call.near.video.is_some()
-                        || call.far.is_some_and(|far| far.video.is_some())
-                        || !call.video.flows.is_empty()
-                        || !call.video.bridged.is_empty(),
                     (call.near.rtp.id, call.far.map(|far| far.rtp.id)),
                 )
             })
             .ok_or_else(|| "call no longer exists".to_string())?;
-        let (from_tag, owner, instance, codec, fax_passthrough, text, image, video, (near, far)) =
-            facts;
-        if video {
-            return Err(
-                "ws-takeover-bundled-video: the call carries a video stream (separate or bundled), \
-                 which a takeover of the audio would leave running between the parties; take over a \
-                 call without video"
-                    .to_string(),
-            );
-        }
-        if text {
-            return Err(
-                "ws-takeover-text: the call carries an RFC 4103 real-time text stream, which a \
-                 takeover of the audio would leave running between the parties"
-                    .to_string(),
-            );
-        }
-        if image {
-            return Err(
-                "ws-takeover-fax-passthrough: the call carries a T.38 fax stream, which a takeover \
-                 of the audio would leave running between the parties"
-                    .to_string(),
-            );
-        }
-        if fax_passthrough {
-            return Err(
-                "ws-takeover-fax-passthrough: the call is pinned to opaque relay, so its audio \
-                 cannot be decoded for a bot"
-                    .to_string(),
-            );
-        }
+        let (from_tag, owner, instance, codec, (near, far)) = facts;
         let party_name = party_name(party);
         let codec = codec.ok_or_else(|| {
             format!("ws-takeover-undecodable: the call has no negotiated codec on the {party_name}'s leg")
@@ -566,7 +512,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// DTLS leg of the call, within one bound for both together (the engine's DTLS key wait, five
     /// seconds), and refuses with `ws-takeover-dtls-pending` if one is still unkeyed. Nothing has
     /// changed yet.
-    async fn await_takeover_keys(
+    pub(in crate::engine) async fn await_takeover_keys(
         &self,
         call_id: &str,
         endpoints: [siphon_rtp_datapath::EndpointId; 2],

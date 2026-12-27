@@ -881,6 +881,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // answer. `block DTMF` after a restore on a plain relay gates whichever side's PT is
                 // known (near), which is the documented relay-path limitation.
                 far_telephone_event: None,
+                far_comfort_noise: None,
                 pipeline: media.pipeline,
                 fax_passthrough: snapshot.fax_passthrough,
                 latch_off: super::LegLatchOff {

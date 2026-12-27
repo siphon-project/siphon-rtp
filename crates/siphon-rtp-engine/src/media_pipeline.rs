@@ -74,7 +74,7 @@ pub(crate) use actor::send_all;
 use actor::{run_media_call, ACTOR_TEARDOWN_GRACE};
 pub use capture::{ActorCapture, Party};
 use ingress_clock::IngressClock;
-pub use join::JoinAttach;
+pub use join::{egress_frame_shape, JoinAttach};
 pub use relay_tap::CarriedAttachments;
 use relay_tap::TapDecode;
 pub use secure_hold::{HeldBack, HeldEgress, HeldResume, HeldTaps};

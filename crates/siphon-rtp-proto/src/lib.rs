@@ -1081,8 +1081,7 @@ pub enum Command {
     /// hearing a mono mix of both parties and heard by both) or `whisper` (the same, heard only by
     /// `whisper_to`, which `whisper` requires and the other modes refuse). An engine older than the
     /// one that advertises `ws_bridge_join` in `node_info` ignores `mode` and **takes over the
-    /// offerer**, so send `join` or `whisper` only to an engine that advertises it. Until the
-    /// engine can join, it refuses both with `ws-takeover-join-unavailable`.
+    /// offerer**, so send `join` or `whisper` only to an engine that advertises it.
     ///
     /// A native siphon-rtp extension — the NG/bencode front-end does not carry it.
     AttachWsBridge(WsBridgeAttach),

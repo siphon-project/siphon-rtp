@@ -47,26 +47,6 @@ async fn assert_refused(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn join_and_whisper_are_refused_until_the_engine_can_join() {
-    tokio::time::timeout(TEST_BOUND, async {
-        assert_refused(
-            Some(WsBridgeMode::Join),
-            None,
-            "ws-takeover-join-unavailable",
-        )
-        .await;
-        assert_refused(
-            Some(WsBridgeMode::Whisper),
-            Some(TakeoverParty::Offerer),
-            "ws-takeover-join-unavailable",
-        )
-        .await;
-    })
-    .await
-    .expect("within the bound");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn whisper_without_a_target_and_a_target_without_whisper_are_refused() {
     tokio::time::timeout(TEST_BOUND, async {
         assert_refused(

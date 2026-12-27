@@ -13,11 +13,26 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   (`takeover` default, `join`, `whisper`; an unknown mode fails the frame, like `TakeoverParty`),
   `mode` and `whisper_to` on the attach, optional `mode` and `whisper_to` on `ws_bridge_started` and
   `ws_bridge_ended` (omitted when absent, so old frames serialize unchanged), and the end reason
-  `restored` (an older consumer reads it as `unknown`). The engine cannot join a call yet: `join` and
-  `whisper` are refused with `ws-takeover-join-unavailable` (a bad `whisper_to` with
-  `ws-takeover-whisper-to-missing` / `-unexpected`) and never take a party over. Gate sending them
-  on `node_info` listing `ws_bridge_join`, which a later release adds. The media crate gains the
-  bot's mix bed and per-hearer playout writer these modes will use.
+  `restored` (an older consumer reads it as `unknown`). A bad `whisper_to` is refused with
+  `ws-takeover-whisper-to-missing` / `-unexpected`. Gate sending `join` or `whisper` on
+  `node_info` listing `ws_bridge_join`, which a later release adds. The media crate gains the
+  bot's mix bed and per-hearer playout writer these modes use.
+- **The engine joins a running call.** `attach_ws_bridge` with `mode: join` makes a bot a third
+  participant: both parties keep hearing each other and hear the bot, the bot hears a mono mix of
+  both, and the call is promoted into the decoding actor with no re-INVITE and the keys, latch and
+  gate untouched. `mode: whisper` plays the bot to `whisper_to` only. `detach_ws_bridge` restores
+  the call; a bot that closes restores it too, with one `ws_bridge_ended` carrying the mode. Refused
+  before any dial: `ws-takeover-join-party`, `-mode-mismatch`, `-already-bridged`, `-join-profile`
+  and the takeover's own tokens. A party in DTX on a negotiated comfort-noise type (RFC 3389) keeps the
+  bot audible: both parties' types are carried onto the actor. The engine does not advertise
+  `ws_bridge_join` yet.
+
+### Changed
+
+- **A bot's inbound WebSocket message is capped at 256 KiB on every stream.** The cap applies at the
+  dial, so the takeover, `attach_ws_tee`, `attach_ws_split`, `answer_local` with `ws_uri` and the join
+  all share it: a larger message now ends the stream with a transport error, where the WebSocket
+  library's own default (tens of MiB) applied before. A bot that stays under it is unaffected.
 
 ### Fixed
 
