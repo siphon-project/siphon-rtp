@@ -1241,6 +1241,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if tee.tapped_legs.contains(&replaced_leg_is_a) && self.media.has_takeover_view(call_id) {
             self.tee_leaves_takeover_view(call_id, &tee.tap_tag).await;
         }
+        // …and one that ends while a bot is joined takes its sink off the hearer's egress.
+        self.leave_join_view(call_id, &tee.tap_tag).await;
         // Abort **and wait**. `abort()` only schedules cancellation, so returning here would leave the
         // transport task alive for an unbounded moment still holding its WebSocket socket, the queued
         // wire frames (up to the channel depth) and the recycle pool — memory and a file descriptor

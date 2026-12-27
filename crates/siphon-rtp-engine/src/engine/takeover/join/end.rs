@@ -282,6 +282,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if !self.is_this_join(call_id, join_id) {
             return Ok(());
         }
+        // The heard view went with the bed (the actor's own end of it), forced or not: the
+        // recordings that took the egress toward the hearer as a channel carry no sink on the actor.
+        let hearer = self
+            .ws_joins
+            .get(call_id)
+            .filter(|join| join.join_id == join_id)
+            .map(|join| join.hearer());
+        if let Some(hearer) = hearer {
+            self.join_view_ended(call_id, hearer);
+        }
         self.release_userspace_hold(call_id, PromotionReason::WsJoin)
             .await;
         // Last: the entry goes, and everything waiting on it is released.
@@ -484,23 +494,35 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// a DTLS re-handshake), ends the join like any end the engine causes: the transport is told to
     /// stop and the restore runs as for a bot that closed, reporting `transport_error`.
     pub(in crate::engine) async fn retap_ws_join(&self, call_id: &str) {
-        let Some((join_id, tap_tag, mixer, dtmf, wire_rate, party_rates, hearers, epoch, retired)) =
-            self.ws_joins
-                .get(call_id)
-                .filter(|join| *join.phase.borrow() == JoinPhase::Live)
-                .map(|join| {
-                    (
-                        join.join_id,
-                        join.tap_tag.clone(),
-                        join.mixer.clone(),
-                        join.dtmf.clone(),
-                        join.wire_rate,
-                        join.party_rates,
-                        join.hearers.clone(),
-                        join.epoch.clone(),
-                        join.retired.clone(),
-                    )
-                })
+        let Some((
+            join_id,
+            tap_tag,
+            mixer,
+            dtmf,
+            wire_rate,
+            party_rates,
+            hearers,
+            epoch,
+            retired,
+            hearer,
+        )) = self
+            .ws_joins
+            .get(call_id)
+            .filter(|join| *join.phase.borrow() == JoinPhase::Live)
+            .map(|join| {
+                (
+                    join.join_id,
+                    join.tap_tag.clone(),
+                    join.mixer.clone(),
+                    join.dtmf.clone(),
+                    join.wire_rate,
+                    join.party_rates,
+                    join.hearers.clone(),
+                    join.epoch.clone(),
+                    join.retired.clone(),
+                    join.hearer(),
+                )
+            })
         else {
             return;
         };
@@ -522,7 +544,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     hearers: &hearers,
                     epoch: &epoch,
                     retired: &retired,
+                    hearer,
+                    join_id,
                 };
+                // The new actor starts without the heard view: the taps it carried over are given
+                // it again, with those that attached since.
                 self.put_join_on_actor(call_id, &parts).await
             }
             Ok(_) => {

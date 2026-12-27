@@ -1328,8 +1328,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 )
                 .await;
                 // A recording that stops while its call is taken takes its label off the view too.
-                self.media
-                    .drop_takeover_view_tag(&recording.call_id, &recording.recording_id);
+                self.drop_view_tags(&recording.call_id, &recording.recording_id)
+                    .await;
                 settle_writer(recording.writer, &recording.call_id, recording_id).await;
                 // The hold is one reason per call, not per recording. Released while another
                 // recording still taps the call, a promoted relay would be demoted under it and that

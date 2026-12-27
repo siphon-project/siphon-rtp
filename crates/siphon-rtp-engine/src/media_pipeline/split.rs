@@ -558,10 +558,8 @@ impl Direction {
             if split.added_noise_suppressor {
                 self.noise_suppressor = None;
             }
-            self.egress_taps
-                .retain(|tap| tap.tag().is_none_or(|tag| !self.heard.mutes(tag)));
             // The channels a takeover moved onto what is played go back to the other party's voice.
-            self.heard.clear();
+            self.drop_heard_taps();
             self.repacketizer.clear();
         }
     }
@@ -571,8 +569,9 @@ impl Direction {
     fn takes_heard(&self, issued: u64) -> bool {
         // Isolated is enough: a sink that arrives before the takeover's own attach (a tee that
         // registered meanwhile) is muted by label and unfed until the bot is played, so it never
-        // carries the parked party's voice meanwhile.
-        self.split_is_current(issued)
+        // carries the parked party's voice meanwhile. A direction a bot is joined to takes it too:
+        // the sink is what the party hears, the bot mixed in.
+        self.split_is_current(issued) || self.join_is_current(issued)
     }
 
     /// Keep an egress tap meaning what it meant before the split. A tap on a party's egress records

@@ -70,6 +70,15 @@ impl Direction {
         }
     }
 
+    /// Take the sinks that stand in for a channel off, and let the plaintext taps and forks of the
+    /// same labels be offered the party's own audio again: the isolation or the join that made the
+    /// view has ended, so a tap muted for it must not stay muted.
+    pub(super) fn drop_heard_taps(&mut self) {
+        self.egress_taps
+            .retain(|tap| tap.tag().is_none_or(|tag| !self.heard.mutes(tag)));
+        self.heard.clear();
+    }
+
     /// A sink that stood for `tag` is gone: its plaintext tap or fork is offered the audio again.
     pub(super) fn forget_heard(&mut self, tag: &str) {
         self.heard.forget(tag);

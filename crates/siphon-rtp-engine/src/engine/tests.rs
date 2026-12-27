@@ -154,6 +154,7 @@ mod ws_join;
 mod ws_join_ending;
 mod ws_join_followups;
 mod ws_join_refusal;
+mod ws_join_taps;
 mod ws_sdes_rekey;
 mod ws_split;
 mod ws_start_metadata;

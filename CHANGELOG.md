@@ -26,6 +26,15 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   and the takeover's own tokens. A party in DTX on a negotiated comfort-noise type (RFC 3389) keeps the
   bot audible: both parties' types are carried onto the actor. The engine does not advertise
   `ws_bridge_join` yet.
+- **Recordings and tees of a joined call mirror what each party heard.** The bot is recorded once, on
+  the heard channel of its hearer (the offerer for a join, `whisper_to` for a whisper): an actor
+  recording needs nothing for the offerer and swaps its other channel for the egress toward the
+  answerer when the answerer hears the bot; a recording of a crypto bridge and a WebSocket tee swap
+  the channel that carried the other party's plaintext. A tap attached during the join, also while
+  the bot is still dialling, gets the same view, and a re-offer re-applies it on the new actor.
+  SIPREC stays each party's own ingress, a pcap capture is the wire and X3 is unchanged. Ending the
+  join (a detach, the bot closing, a forced end) clears the view and its sinks, so no tap stays muted
+  on a call that keeps its actor.
 
 ### Changed
 

@@ -2118,7 +2118,7 @@ async fn slow_tee_server(release: Arc<tokio::sync::Notify>) -> TeeServer {
 }
 
 /// Phones that talk until `stop`: A with its tone, B (the parked party) with [`PARKED_TONE`].
-async fn pump_phones(
+pub(super) async fn pump_phones(
     a: &mut Phone,
     b: &mut Phone,
     stop: &std::sync::atomic::AtomicBool,

@@ -80,6 +80,12 @@ impl MonoBot {
 /// A bot on a loopback socket: it records `start` and the mono uplink, and says `TO_A_TONE` in real
 /// time, one 20 ms frame per 20 ms, until told to close.
 pub(super) async fn mono_bot() -> MonoBot {
+    mono_bot_after(None).await
+}
+
+/// [`mono_bot`] whose WebSocket handshake waits for `release`, so the attach that dials it stays in
+/// flight for as long as a test wants.
+pub(super) async fn mono_bot_after(release: Option<Arc<tokio::sync::Notify>>) -> MonoBot {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind bot");
@@ -95,6 +101,9 @@ pub(super) async fn mono_bot() -> MonoBot {
     let task_closed = closed_politely.clone();
     tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept");
+        if let Some(release) = release {
+            release.notified().await;
+        }
         let socket = tokio_tungstenite::accept_async(stream)
             .await
             .expect("handshake");

@@ -1086,7 +1086,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     ) -> Result<(), String> {
         use siphon_rtp_media::bridge::tee::WsTeeSink;
         let Some(taken_is_offerer) = self.media.takeover_is_of_offerer(call_id) else {
-            return Ok(());
+            // Not taken over: a bot joined to the call gives the tee its own view (join/view.rs).
+            return self
+                .tee_joins_join_view(
+                    call_id,
+                    tap_tag,
+                    mixer,
+                    wire_rate,
+                    (taps_caller, taps_callee),
+                )
+                .await;
         };
         let party = if taken_is_offerer {
             TakeoverParty::Offerer
@@ -1168,6 +1177,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     ) {
         if self.media.has_takeover_view(call_id) {
             self.tee_leaves_takeover_view(call_id, tap_tag).await;
+        } else {
+            // A bot joined to the call: the tap leaves its view if it had joined it.
+            self.leave_join_view(call_id, tap_tag).await;
         }
     }
 
@@ -1206,7 +1218,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// The takeover ended: the recordings that took the bot into their "what the taken party hears"
     /// channel have it back on the other party (the actor did that in the step that lifted the
     /// isolation), so they no longer carry a sink of their own on the actor.
-    fn takeover_heard_ended(&self, call_id: &str, party: TakeoverParty) {
+    pub(in crate::engine) fn takeover_heard_ended(&self, call_id: &str, party: TakeoverParty) {
         for mut entry in self.recordings.iter_mut() {
             let recording = entry.value_mut();
             if recording.call_id != call_id {
@@ -1238,10 +1250,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         ),
     ) -> Result<bool, String> {
         use siphon_rtp_media::bridge::tee::WsTeeSink;
-        if self.media.takeover_is_of_offerer(call_id) != Some(false)
-            || !recording_carries_heard_on_actor(layout, TakeoverParty::Answerer)
-        {
-            return Ok(false);
+        match self.media.takeover_is_of_offerer(call_id) {
+            // Not taken over: a bot joined to the call gives the recording its own view.
+            None => {
+                return self
+                    .recording_joins_join_view(call_id, recording_id, (mixer, rate, layout))
+                    .await;
+            }
+            Some(false) if recording_carries_heard_on_actor(layout, TakeoverParty::Answerer) => {}
+            Some(_) => return Ok(false),
         }
         let refusal = |why: String| {
             format!(
@@ -1325,7 +1342,7 @@ pub(in crate::engine) fn replaced_channel(party: TakeoverParty) -> TeeChannel {
 /// heard) is replaced by the bot while the answerer is taken: a recording of what the parties were
 /// sent (it has an egress tap toward A), not one of their own voices. The offerer's takeover needs
 /// nothing here: the egress tap toward A is what the bot is played to.
-fn recording_carries_heard_on_actor(
+pub(in crate::engine) fn recording_carries_heard_on_actor(
     layout: &[(crate::engine::record::TapSource, TeeChannel)],
     party: TakeoverParty,
 ) -> bool {
@@ -1337,6 +1354,18 @@ fn recording_carries_heard_on_actor(
         && layout.iter().any(|(source, channel)| {
             *source == TapSource::Ingress { source_a: true } && *channel == TeeChannel::Caller
         })
+}
+
+/// Whether a tee that taps the callers' channel (`.0`) and/or the callees' (`.1`) taps the channel
+/// the bot replaces for `party`'s hearer: the one that carries the other party's voice.
+pub(in crate::engine) fn tee_channel_taps_heard(
+    party: TakeoverParty,
+    (taps_caller, taps_callee): (bool, bool),
+) -> bool {
+    match replaced_channel(party) {
+        TeeChannel::Caller => taps_caller,
+        TeeChannel::Callee => taps_callee,
+    }
 }
 
 /// How the refusal texts name a party.
