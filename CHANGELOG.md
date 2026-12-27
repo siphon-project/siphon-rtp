@@ -9,32 +9,27 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Added
 
-- **`attach_ws_bridge` contract for `mode: join | whisper`.** The proto crate gains `WsBridgeMode`
-  (`takeover` default, `join`, `whisper`; an unknown mode fails the frame, like `TakeoverParty`),
-  `mode` and `whisper_to` on the attach, optional `mode` and `whisper_to` on `ws_bridge_started` and
-  `ws_bridge_ended` (omitted when absent, so old frames serialize unchanged), and the end reason
-  `restored` (an older consumer reads it as `unknown`). A bad `whisper_to` is refused with
-  `ws-takeover-whisper-to-missing` / `-unexpected`. Gate sending `join` or `whisper` on
-  `node_info` listing `ws_bridge_join`, which a later release adds. The media crate gains the
-  bot's mix bed and per-hearer playout writer these modes use.
-- **The engine joins a running call.** `attach_ws_bridge` with `mode: join` makes a bot a third
-  participant: both parties keep hearing each other and hear the bot, the bot hears a mono mix of
-  both, and the call is promoted into the decoding actor with no re-INVITE and the keys, latch and
-  gate untouched. `mode: whisper` plays the bot to `whisper_to` only. `detach_ws_bridge` restores
-  the call; a bot that closes restores it too, with one `ws_bridge_ended` carrying the mode. Refused
-  before any dial: `ws-takeover-join-party`, `-mode-mismatch`, `-already-bridged`, `-join-profile`
+- **A WebSocket bot joins a running call: `attach_ws_bridge` `mode: join | whisper`.** The bot is a
+  third participant of an answered two-party call. With `join` both parties keep hearing each other
+  and hear the bot; with `whisper` only `whisper_to` (`offerer` or `answerer`) does. The bot hears a
+  mono mix of both parties. The call is held in the decoding actor, with no re-INVITE and the keys,
+  latch, gate and ICE selection untouched: a plain, SDES, DTLS, ICE or transcoding call alike.
+  `detach_ws_bridge`, a bot that closes or stops, and a delete end it, restoring the call, with one
+  `ws_bridge_ended` stamped with `mode` and `whisper_to`. A re-offer at the same rates (an ICE
+  restart included) keeps the bot; one that changes a rate ends it (`transport_error`). A party on
+  hold (`sendonly` or `inactive`) is sent no bot and hears it again on resume. A checkpoint of a joined
+  call is the plain two-party call plus a marker of the mode; the standby restores it without the bot
+  and reports `ws_bridge_ended` (`restored`) once. Refused before any dial: `ws-takeover-join-party`,
+  `-mode-mismatch`, `-already-bridged`, `-join-profile`, `ws-takeover-whisper-to-missing` / `-unexpected`
   and the takeover's own tokens. A party in DTX on a negotiated comfort-noise type (RFC 3389) keeps the
-  bot audible: both parties' types are carried onto the actor. The engine does not advertise
-  `ws_bridge_join` yet.
-- **Recordings and tees of a joined call mirror what each party heard.** The bot is recorded once, on
-  the heard channel of its hearer (the offerer for a join, `whisper_to` for a whisper): an actor
-  recording needs nothing for the offerer and swaps its other channel for the egress toward the
-  answerer when the answerer hears the bot; a recording of a crypto bridge and a WebSocket tee swap
-  the channel that carried the other party's plaintext. A tap attached during the join, also while
-  the bot is still dialling, gets the same view, and a re-offer re-applies it on the new actor.
-  SIPREC stays each party's own ingress, a pcap capture is the wire and X3 is unchanged. Ending the
-  join (a detach, the bot closing, a forced end) clears the view and its sinks, so no tap stays muted
-  on a call that keeps its actor.
+  bot audible. Recordings and WebSocket tees mirror what each party heard: the bot is on the heard
+  channel of its hearer only, and ending the join clears the view; SIPREC stays each party's own
+  ingress, a pcap capture is the wire and X3 delivers what the target hears. New proto types:
+  `WsBridgeMode`, optional `mode` / `whisper_to` on the attach and on `ws_bridge_started` /
+  `ws_bridge_ended`, and the end reason `restored` (an older consumer reads it as `unknown`). The
+  engine lists `ws_bridge_join` in `node_info`: gate sending a mode other than `takeover` on it, since
+  an older engine ignores the field and takes over the offerer. The snapshot record gains an optional
+  `ws_join` marker (the version is unchanged: an older standby ignores it and restores the plain call).
 
 ### Changed
 
@@ -42,9 +37,15 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   dial, so the takeover, `attach_ws_tee`, `attach_ws_split`, `answer_local` with `ws_uri` and the join
   all share it: a larger message now ends the stream with a transport error, where the WebSocket
   library's own default (tens of MiB) applied before. A bot that stays under it is unaffected.
+- **Every bot stream ends with the RFC 6455 close handshake.** The takeover shell, `attach_ws_tee`,
+  `attach_ws_split`, the standalone bridge and the join send Close and wait for the bot's, at most one
+  second, inside the stream's own task, instead of dropping the connection after sending Close (which
+  could reset it under audio the bot had not read). A detach waits no longer than it did.
 
 ### Fixed
 
+- **The task that restores joined calls survives a panic.** A restore that panics is logged and the
+  next ended join is still restored, instead of the task dying and no joined call being restored again.
 - **Egress clock after a prompt, and the echo reference.** On a transcoded call the egress timestamp
   no longer jumps by the length of a prompt (or an overlay-only frame) when the party's packets were
   swallowed during it: time the engine spent on the clock is netted against the ingress gap, and a gap

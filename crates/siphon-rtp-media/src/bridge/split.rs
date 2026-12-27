@@ -25,7 +25,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
 use crate::bridge::protocol::ControlMessage;
-use crate::bridge::ws::{send_within, BridgeError};
+use crate::bridge::ws::{close_handshake, send_within, BridgeError};
 
 /// How much audio one playout chunk carries, in milliseconds: the actor's tick.
 pub const PLAYOUT_CHUNK_MS: usize = 20;
@@ -477,7 +477,7 @@ where
             },
         }
     };
-    let _ = send_within(&mut sink, Message::Close(None)).await;
+    close_handshake(&mut sink, &mut stream).await;
     Ok(reason)
 }
 
@@ -941,5 +941,28 @@ mod tests {
             task.await.expect("joined").expect("ended cleanly"),
             SplitEndReason::ServerClosed
         );
+    }
+
+    #[tokio::test]
+    async fn the_close_handshake_is_bounded_and_returns_early_when_the_bot_answers() {
+        use crate::bridge::ws::close_test_support::{assert_bounded, time_the_close};
+        let mut elapsed = Vec::new();
+        for answers in [false, true] {
+            let (client, server) = socket_pair().await;
+            let plan = plan_ws_tee(format(), true, false);
+            let start = start_message("s", "c", plan.format, plan.tracks, Direction::Duplex);
+            let (writer, _readers) = playout(8_000);
+            let transport = tokio::spawn(run_ws_split(
+                client,
+                start,
+                plan.frames,
+                plan.recycle,
+                writer,
+            ));
+            // The call side is gone: the frames channel closes and the split ends.
+            drop(plan.mixer);
+            elapsed.push(time_the_close(server, answers, transport).await);
+        }
+        assert_bounded(elapsed[0], elapsed[1]);
     }
 }

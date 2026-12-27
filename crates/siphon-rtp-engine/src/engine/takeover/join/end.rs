@@ -404,8 +404,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// The daemon's task for the transports' reports: restores each ended join. Runs for the life
     /// of the engine, so a teardown that waits on a wedged actor delays only the next report, never
-    /// the 1 s sweeper.
+    /// the 1 s sweeper. A restore that panics is logged and costs that one report (the 1 s sweep
+    /// hands the join to this task again), never the task: it is the only thing that restores a
+    /// joined call whose bot has gone.
     pub(crate) async fn drive_ended_joins(&self) {
+        self.drive_join_reports(|ended| async move { self.finish_ended_join(&ended).await })
+            .await;
+    }
+
+    /// [`Self::drive_ended_joins`] with the restore passed in, up to [`MAX_CONCURRENT_RESTORES`] at
+    /// once, each under a panic guard.
+    pub(in crate::engine) async fn drive_join_reports<F, Fut>(&self, restore: F)
+    where
+        F: Fn(JoinEnded) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        use futures_util::future::FutureExt;
         use futures_util::stream::{FuturesUnordered, StreamExt};
         let reports = self.join_ended.1.clone();
         let mut running = FuturesUnordered::new();
@@ -414,7 +428,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 Some(()) = running.next(), if !running.is_empty() => {}
                 ended = reports.recv_async(), if running.len() < MAX_CONCURRENT_RESTORES => {
                     let Ok(ended) = ended else { break };
-                    running.push(Box::pin(async move { self.finish_ended_join(&ended).await }));
+                    let call_id = ended.call_id.clone();
+                    let restoring = std::panic::AssertUnwindSafe(restore(ended)).catch_unwind();
+                    running.push(Box::pin(async move {
+                        if restoring.await.is_err() {
+                            tracing::error!(
+                                target: "siphon_rtp::media",
+                                call_id,
+                                "restoring the call of an ended join panicked; the sweep tries again"
+                            );
+                        }
+                    }));
                 }
             }
         }

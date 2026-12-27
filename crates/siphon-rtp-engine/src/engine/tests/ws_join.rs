@@ -139,7 +139,7 @@ pub(super) fn steady(samples: &[i16]) -> &[i16] {
 /// Join, listen, detach, listen, on one rig. `continuous_stream` says whether the call's streams carry
 /// on through the join (false for a plain relay, which the join promotes into the actor: the engine's
 /// own stream starts then, with a new SSRC, RFC 3550 §8.2).
-async fn assert_join_cycle(mut rig: Rig, continuous_stream: bool) {
+pub(super) async fn assert_join_cycle(mut rig: Rig, continuous_stream: bool) {
     let mut events = rig.engine.register_client(CLIENT);
     rig.warm_up().await;
     let mut frame = 0usize;

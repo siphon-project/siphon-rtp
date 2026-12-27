@@ -25,7 +25,7 @@ use crate::bridge::join::JoinPlayoutWriter;
 use crate::bridge::protocol::{
     ControlMessage, Direction, DtmfData, MediaFormat, StartData, StopData,
 };
-use crate::bridge::ws::{send_within, BridgeError};
+use crate::bridge::ws::{close_handshake, send_within, BridgeError};
 use crate::fanout::MediaSink;
 
 /// Telephone-events queued for the transport at most; past it the oldest news is not worth keeping
@@ -294,23 +294,9 @@ where
             },
         }
     };
-    let _ = send_within(&mut sink, Message::Close(None)).await;
-    // RFC 6455 §7.1.1: the side that sends Close waits for the peer's Close before the TCP connection
-    // goes. Closing with the bot's audio still unread would reset the connection and the bot would
-    // lose the Close (and the `stop` before it).
-    let _ = tokio::time::timeout(CLOSE_HANDSHAKE_BOUND, async {
-        while let Some(Ok(message)) = stream.next().await {
-            if matches!(message, Message::Close(_)) {
-                break;
-            }
-        }
-    })
-    .await;
+    close_handshake(&mut sink, &mut stream).await;
     Ok(reason)
 }
-
-/// How long the engine waits for the bot's Close after sending its own.
-const CLOSE_HANDSHAKE_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Decode a binary frame into `decoded` (cleared first), joining a half sample left over from the
 /// previous frame with the first byte of this one.
@@ -625,5 +611,24 @@ mod tests {
             .expect("ends")
             .expect("joined");
         assert_eq!(reason.expect("clean end"), JoinEndReason::EngineStopped);
+    }
+
+    /// RFC 6455 §7.1.1: after the engine ends the stream it waits for the bot's Close, at most one
+    /// second, and not at all when the bot has answered.
+    #[tokio::test]
+    async fn the_close_handshake_is_bounded_and_returns_early_when_the_bot_answers() {
+        use crate::bridge::ws::close_test_support::{assert_bounded, time_the_close};
+        let mut elapsed = Vec::new();
+        for answers in [false, true] {
+            let mut rig = rig(None).await;
+            let _start = next_text(&mut rig.bot).await;
+            rig.shutdown
+                .take()
+                .expect("a shutdown handle")
+                .send(JoinStopReason::Detached)
+                .expect("the transport listens");
+            elapsed.push(time_the_close(rig.bot, answers, rig.task).await);
+        }
+        assert_bounded(elapsed[0], elapsed[1]);
     }
 }

@@ -40,7 +40,7 @@ use crate::bridge::pcm_to_l16_le;
 use crate::bridge::protocol::{ControlMessage, Direction, MediaFormat, StartData};
 #[cfg(test)]
 use crate::bridge::ws::WS_WRITE_TIMEOUT;
-use crate::bridge::ws::{send_within, BridgeError};
+use crate::bridge::ws::{close_handshake, send_within, BridgeError};
 use crate::fanout::MediaSink;
 
 mod overlay;
@@ -661,8 +661,8 @@ where
         }
     };
 
-    // Bounded like every write: a consumer that stopped reading must not hold the ending tee.
-    let _ = send_within(&mut sink, Message::Close(None)).await;
+    // Bounded: a consumer that stopped reading must not hold the ending tee.
+    close_handshake(&mut sink, &mut stream).await;
     Ok(reason)
 }
 
@@ -1313,5 +1313,23 @@ mod tests {
             "a stalled consumer is a transport failure: {outcome:?}"
         );
         drop(frames_tx);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_close_handshake_is_bounded_and_returns_early_when_the_consumer_answers() {
+        use crate::bridge::ws::close_test_support::{assert_bounded, time_the_close};
+        let mut elapsed = Vec::new();
+        for answers in [false, true] {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let engine = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+            let consumer = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+            let plan = plan_ws_tee(format(8000, 1), false, false);
+            let start = tee_start_message("tee-1", "call-1", plan.format, plan.tracks.clone());
+            let transport = tokio::spawn(run_ws_tee(engine, start, plan.frames, plan.recycle));
+            // Every sink dropped: the call is gone and the tee ends.
+            drop(plan.mixer);
+            elapsed.push(time_the_close(consumer, answers, transport).await);
+        }
+        assert_bounded(elapsed[0], elapsed[1]);
     }
 }

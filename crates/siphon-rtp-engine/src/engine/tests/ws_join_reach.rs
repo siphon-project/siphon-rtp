@@ -1,0 +1,885 @@
+#![cfg(test)]
+
+//! A joined bot where the call is harder to reach: behind ICE, on hold, across a checkpoint.
+
+use super::secure_hold::*;
+use super::ws_join::{assert_join_cycle, TEST_BOUND};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bot_joins_an_sdes_call_behind_ice() {
+    tokio::time::timeout(TEST_BOUND, assert_join_cycle(srtp_ice_rig().await, true))
+        .await
+        .expect("within the bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bot_joins_a_dtls_call_behind_ice() {
+    tokio::time::timeout(TEST_BOUND, assert_join_cycle(dtls_ice_rig().await, true))
+        .await
+        .expect("within the bound");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bot_joins_a_dtls_offerer_behind_ice() {
+    tokio::time::timeout(
+        TEST_BOUND,
+        assert_join_cycle(dtls_offerer_rig().await, true),
+    )
+    .await
+    .expect("within the bound");
+}
+
+// ---- ICE: consent and restart on a joined call -------------------------------------------------
+
+use super::ws_join::{bridge_events, Seen};
+use super::ws_takeover_actor::mono_bot;
+use super::*;
+use siphon_rtp_proto::{WsBridgeEndReason, WsBridgeMode};
+
+/// A's side of an ICE call that is validated and joined, with consent on a short clock.
+struct IceJoin {
+    engine: Engine<UdpLoopbackDatapath>,
+    phone_a: UdpSocket,
+    addr_a: SocketAddr,
+    addr_b: SocketAddr,
+    engine_near: SocketAddr,
+    events: ConnectionEvents,
+    _phone_b: UdpSocket,
+    _bot: super::ws_takeover_actor::MonoBot,
+}
+
+const CALL: &str = "join-ice";
+
+async fn joined_ice_call() -> IceJoin {
+    let engine = Engine::new(UdpLoopbackDatapath::new()).with_consent(test_consent());
+    let mut events = engine.register_client(CLIENT);
+    let (phone_a, addr_a) = phone().await;
+    let (phone_b, addr_b) = phone().await;
+    let engine_near = ice_call_with_validated_a(
+        &engine,
+        CLIENT,
+        CALL,
+        &phone_a,
+        ice_offer_from(addr_a),
+        addr_b,
+    )
+    .await;
+    let bot = mono_bot().await;
+    let attached = engine
+        .handle(
+            CLIENT,
+            Command::AttachWsBridge(
+                siphon_rtp_proto::WsBridgeAttach::new(CALL.into(), "a".into(), bot.uri.clone())
+                    .with_mode(WsBridgeMode::Join),
+            ),
+        )
+        .await;
+    assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+    assert_eq!(engine.ws_join_count(), 1);
+    let _ = bridge_events(&mut events);
+    IceJoin {
+        engine,
+        phone_a,
+        addr_a,
+        addr_b,
+        engine_near,
+        events,
+        _phone_b: phone_b,
+        _bot: bot,
+    }
+}
+
+/// RFC 7675 §5: the engine keeps probing the validated pair and A keeps answering, as a real agent
+/// does, for as long as the bot is on the call; the join and the call both outlive the timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consent_keeps_a_joined_call_up_while_the_peer_answers() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let joined = joined_ice_call().await;
+        for tick in 0..20 {
+            joined.engine.datapath().advance_clock(1);
+            assert!(
+                joined.engine.drive_consent().await.is_empty(),
+                "consent holds while the peer answers (tick {tick})"
+            );
+            let mut buffer = [0u8; 2048];
+            if let Ok(Ok((len, _))) = timeout(
+                Duration::from_millis(200),
+                joined.phone_a.recv_from(&mut buffer),
+            )
+            .await
+            {
+                // The bot's audio reaches A on the same socket: only a STUN check is answered.
+                let check = siphon_rtp_stun::parse(&buffer[..len]);
+                if let Some(check) = check.ok().filter(|check| check.is_binding_request()) {
+                    let response = siphon_rtp_stun::binding_success_response(
+                        &check.transaction_id,
+                        joined.addr_a,
+                        Some(A_PWD.as_bytes()),
+                    );
+                    joined
+                        .phone_a
+                        .send_to(&response, joined.engine_near)
+                        .await
+                        .expect("answer the check");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        }
+        assert_eq!(joined.engine.session_count(), 1, "the call is still up");
+        assert_eq!(joined.engine.ws_join_count(), 1, "and the bot is on it");
+        let detached = joined.engine.handle(CLIENT, detach_command_for(CALL)).await;
+        assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
+    })
+    .await
+    .expect("within the bound");
+}
+
+fn detach_command_for(call_id: &str) -> Command {
+    Command::DetachWsBridge {
+        call_id: call_id.into(),
+        from_tag: "a".into(),
+    }
+}
+
+/// RFC 7675 §5.1: a peer that stops answering ends the call even with a bot on it, and the bot is
+/// told the call ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn consent_that_expires_ends_a_joined_call_and_its_bot() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut joined = joined_ice_call().await;
+        let mut failed = Vec::new();
+        for _ in 0..12 {
+            joined.engine.datapath().advance_clock(1);
+            failed = joined.engine.drive_consent().await;
+            if !failed.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(failed, vec![CALL.to_string()], "consent expired");
+        assert_eq!(joined.engine.ws_join_count(), 0, "the join went with it");
+        let seen = bridge_events(&mut joined.events);
+        assert_eq!(
+            seen,
+            vec![Seen::Ended {
+                reason: WsBridgeEndReason::CallEnded,
+                mode: Some(WsBridgeMode::Join),
+                whisper_to: None
+            }]
+        );
+    })
+    .await
+    .expect("within the bound");
+}
+
+/// RFC 8445 §9.1.1.1: a re-offer with new credentials is an ICE restart. The bot stays on the call,
+/// the old credentials stop validating and the new ones nominate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ice_restart_keeps_the_bot_on_the_call() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut joined = joined_ice_call().await;
+        let old_ufrag = engine_ufrag_of(&joined.engine, CALL);
+        let restarted = joined
+            .engine
+            .handle(
+                CLIENT,
+                Command::Reoffer {
+                    call_id: CALL.into(),
+                    from_tag: "a".into(),
+                    sdp: ice_offer_from(joined.addr_a)
+                        .replace(A_UFRAG, "AAAAA2")
+                        .replace(A_PWD, "apasswordapasswordaps2"),
+                    profile: Default::default(),
+                },
+            )
+            .await;
+        let restarted = sdp::parse(&ok_sdp_text(&restarted)).expect("parse");
+        answer_from_b(
+            &joined.engine,
+            CALL,
+            sdp_for(joined.addr_b, false),
+            Default::default(),
+        )
+        .await;
+        let new_ufrag = restarted.ice_ufrag.clone().expect("fresh ufrag");
+        assert_ne!(
+            new_ufrag, old_ufrag,
+            "a restart answers with fresh credentials"
+        );
+        assert_eq!(
+            joined.engine.ws_join_count(),
+            1,
+            "the bot is still on the call"
+        );
+        assert!(
+            bridge_events(&mut joined.events).is_empty(),
+            "a restart is not the end of the join"
+        );
+        let check = nominating_binding_request(
+            &[8u8; 12],
+            &format!("{new_ufrag}:AAAAA2"),
+            restarted.ice_pwd.clone().expect("pwd").as_bytes(),
+        );
+        joined
+            .phone_a
+            .send_to(&check, joined.engine_near)
+            .await
+            .expect("send");
+        let mut buffer = [0u8; 2048];
+        let (len, _) = timeout(
+            Duration::from_secs(2),
+            joined.phone_a.recv_from(&mut buffer),
+        )
+        .await
+        .expect("the new credentials are answered")
+        .expect("recv");
+        assert_eq!(
+            siphon_rtp_stun::parse(&buffer[..len])
+                .expect("parse")
+                .message_type,
+            siphon_rtp_stun::BINDING_SUCCESS
+        );
+        let detached = joined.engine.handle(CLIENT, detach_command_for(CALL)).await;
+        assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
+    })
+    .await
+    .expect("within the bound");
+}
+
+// ---- hold: a party that does not receive is sent no bot -----------------------------------------
+
+use super::ws_join::{assert_has_tone, assert_lacks_tone, join_command, steady};
+use super::ws_split::{decode, send_tone, A_TONE, B_TONE, TO_A_TONE};
+use super::ws_takeover_actor::BOT_RATE;
+
+/// `sdp` with `direction` as the audio section's own attribute (RFC 3264 §5.1) and a new session
+/// version (§8), as a re-offer or its answer carries it.
+fn with_direction(sdp: &str, version: u32, direction: &str) -> String {
+    format!(
+        "{}a={direction}\r\n",
+        sdp.replacen("o=- 1 1 ", &format!("o=- 1 {version} "), 1)
+    )
+}
+
+/// One re-offer from A and B's answer, each in the direction named.
+async fn renegotiate(rig: &Rig, version: u32, a: &str, b: &str) {
+    let addr_a = rig.a.socket.local_addr().expect("a");
+    let addr_b = rig.b.socket.local_addr().expect("b");
+    let result = reoffer_from(
+        &rig.engine,
+        rig.call_id,
+        "a",
+        with_direction(&sdp_for(addr_a, true), version, a),
+        Default::default(),
+    )
+    .await;
+    assert!(matches!(result, CmdResult::Ok { .. }), "{result:?}");
+    answer_from_b(
+        &rig.engine,
+        rig.call_id,
+        with_direction(&sdp_for(addr_b, true), version, b),
+        Default::default(),
+    )
+    .await;
+}
+
+/// What A hears while only A talks (a party on hold sends nothing).
+async fn listen_to_a_alone(rig: &mut Rig, frame: &mut usize, frames: usize) -> (Heard, Heard) {
+    let (mut at_a, mut at_b) = (Heard::default(), Heard::default());
+    for _ in 0..frames {
+        send_tone(&mut rig.a, A_TONE, *frame).await;
+        *frame += 1;
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        at_a.absorb(rig.a.listen(Duration::from_millis(8)).await);
+        at_b.absorb(rig.b.listen(Duration::from_millis(8)).await);
+    }
+    (at_a, at_b)
+}
+
+/// RFC 3264 §8.4: A puts the call on hold (`sendonly`, answered `recvonly`) while the bot is on it.
+/// A is sent nothing, bot included; B still hears A and the bot; the join survives and A hears the
+/// bot again once the call resumes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_party_on_hold_is_sent_no_bot_and_hears_it_again_on_resume() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = plain_rig().await;
+        let mut events = rig.engine.register_client(CLIENT);
+        rig.warm_up().await;
+        let bot = mono_bot().await;
+        let attached = rig
+            .engine
+            .handle(CLIENT, join_command(&rig, &bot, WsBridgeMode::Join, None))
+            .await;
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        let _ = bridge_events(&mut events);
+        let mut frame = 0usize;
+        let mut log = (Heard::default(), Heard::default());
+        super::ws_split::talk(&mut rig, &mut frame, 20, &mut log).await;
+
+        renegotiate(&rig, 2, "sendonly", "recvonly").await;
+        assert_eq!(rig.engine.ws_join_count(), 1, "a hold keeps the join");
+        // Settle past what was already in flight, then listen.
+        listen_to_a_alone(&mut rig, &mut frame, 15).await;
+        bot.take_uplink();
+        let (at_a, at_b) = listen_to_a_alone(&mut rig, &mut frame, 40).await;
+        assert!(
+            at_a.media.is_empty(),
+            "a party that does not receive is sent no media, the bot's included: {} packets",
+            at_a.media.len()
+        );
+        let heard_b = decode(&at_b);
+        assert_has_tone(steady(&heard_b), 8_000.0, A_TONE, "B hears A on hold");
+        assert_has_tone(steady(&heard_b), 8_000.0, TO_A_TONE, "B hears the bot");
+        assert_has_tone(
+            steady(&bot.uplink()),
+            BOT_RATE as f32,
+            A_TONE,
+            "the bot hears A",
+        );
+
+        renegotiate(&rig, 3, "sendrecv", "sendrecv").await;
+        assert_eq!(rig.engine.ws_join_count(), 1);
+        super::ws_split::talk(&mut rig, &mut frame, 20, &mut log).await;
+        let (after_a, _) = super::ws_split::talk(&mut rig, &mut frame, 40, &mut log).await;
+        let heard_a = decode(&after_a);
+        assert_has_tone(
+            steady(&heard_a),
+            8_000.0,
+            B_TONE,
+            "A hears B after the resume",
+        );
+        assert_has_tone(
+            steady(&heard_a),
+            8_000.0,
+            TO_A_TONE,
+            "A hears the bot again",
+        );
+        assert_lacks_tone(steady(&heard_a), 8_000.0, A_TONE, "never itself");
+        assert!(
+            bridge_events(&mut events).is_empty(),
+            "a hold and a resume are not the end of the join"
+        );
+        let detached = rig
+            .engine
+            .handle(CLIENT, super::ws_join::detach_command(&rig))
+            .await;
+        assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
+    })
+    .await
+    .expect("within the bound");
+}
+
+/// RFC 3264 §8.4: an `inactive` call is sent nothing in either direction, and the bot, which only
+/// ever speaks to the parties, stays quiet with it; the join itself is not a media stream and stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inactive_call_is_sent_no_bot_in_either_direction() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = plain_rig().await;
+        rig.warm_up().await;
+        let bot = mono_bot().await;
+        let attached = rig
+            .engine
+            .handle(CLIENT, join_command(&rig, &bot, WsBridgeMode::Join, None))
+            .await;
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        let mut frame = 0usize;
+        renegotiate(&rig, 2, "inactive", "inactive").await;
+        listen_to_a_alone(&mut rig, &mut frame, 15).await;
+        let (at_a, at_b) = listen_to_a_alone(&mut rig, &mut frame, 40).await;
+        assert!(at_a.media.is_empty(), "A: {} packets", at_a.media.len());
+        let heard_b = decode(&at_b);
+        assert_lacks_tone(
+            &heard_b,
+            8_000.0,
+            TO_A_TONE,
+            "B is sent no bot while the call is inactive",
+        );
+        assert_eq!(rig.engine.ws_join_count(), 1);
+    })
+    .await
+    .expect("within the bound");
+}
+
+// ---- HA: a joined call is checkpointed as the plain two-party call ------------------------------
+
+use siphon_rtp_proto::TakeoverParty;
+
+async fn checkpoint_of(rig: &Rig) -> String {
+    let CmdResult::Checkpoint { snapshot } = rig
+        .engine
+        .handle(
+            CLIENT,
+            Command::Checkpoint {
+                call_id: rig.call_id.into(),
+                from_tag: "a".into(),
+            },
+        )
+        .await
+    else {
+        panic!("a joined call checkpoints");
+    };
+    snapshot
+}
+
+/// The checkpoint is taken, the active node goes away, a standby restores it.
+async fn fail_over(rig: &Rig, snapshot: String) -> CmdResult {
+    rig.engine
+        .handle(
+            CLIENT,
+            Command::Delete {
+                call_id: rig.call_id.into(),
+                from_tag: "a".into(),
+                to_tag: None,
+            },
+        )
+        .await;
+    rig.engine
+        .handle(CLIENT, Command::Restore { snapshot })
+        .await
+}
+
+/// A joined call checkpoints (nothing about the bot is refused), the active side's bot is untouched
+/// by it, and the standby restores the two parties with no bot, reporting `ws_bridge_ended`
+/// (`restored`) once, stamped with the mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joined_call_is_restored_without_its_bot_and_the_standby_says_so_once() {
+    for (mode, whisper_to) in [
+        (WsBridgeMode::Join, None),
+        (WsBridgeMode::Whisper, Some(TakeoverParty::Answerer)),
+    ] {
+        tokio::time::timeout(TEST_BOUND, async {
+            let mut rig = plain_rig().await;
+            let mut events = rig.engine.register_client(CLIENT);
+            rig.warm_up().await;
+            let bot = mono_bot().await;
+            let attached = rig
+                .engine
+                .handle(CLIENT, join_command(&rig, &bot, mode, whisper_to))
+                .await;
+            assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+            let mut frame = 0usize;
+            let mut log = (Heard::default(), Heard::default());
+            super::ws_split::talk(&mut rig, &mut frame, 15, &mut log).await;
+            let _ = bridge_events(&mut events);
+
+            let snapshot = checkpoint_of(&rig).await;
+            assert!(snapshot.contains("\"ws_join\""), "{snapshot}");
+            assert!(!snapshot.contains("split_isolated"), "{snapshot}");
+            // The checkpoint changed nothing on the active side: the bot is still on the call.
+            assert_eq!(rig.engine.ws_join_count(), 1);
+            assert!(bridge_events(&mut events).is_empty());
+
+            let restored = fail_over(&rig, snapshot.clone()).await;
+            assert!(matches!(restored, CmdResult::Ok { .. }), "{restored:?}");
+            let seen = bridge_events(&mut events);
+            assert_eq!(
+                seen.iter().rfind(|seen| matches!(seen, Seen::Ended { .. })),
+                Some(&Seen::Ended {
+                    reason: WsBridgeEndReason::Restored,
+                    mode: Some(mode),
+                    whisper_to,
+                }),
+                "{seen:?}"
+            );
+            assert_eq!(
+                seen.iter()
+                    .filter(|seen| matches!(
+                        seen,
+                        Seen::Ended {
+                            reason: WsBridgeEndReason::Restored,
+                            ..
+                        }
+                    ))
+                    .count(),
+                1,
+                "once: {seen:?}"
+            );
+            assert_eq!(
+                rig.engine.ws_join_count(),
+                0,
+                "no bot is on the restored call"
+            );
+            // The parties hear each other and no bot.
+            super::ws_split::talk(&mut rig, &mut frame, 15, &mut log).await;
+            let (at_a, at_b) = super::ws_split::talk(&mut rig, &mut frame, 30, &mut log).await;
+            assert_has_tone(
+                &decode(&at_b),
+                8_000.0,
+                A_TONE,
+                "B hears A after the failover",
+            );
+            assert_has_tone(
+                &decode(&at_a),
+                8_000.0,
+                B_TONE,
+                "A hears B after the failover",
+            );
+            assert_lacks_tone(&decode(&at_a), 8_000.0, TO_A_TONE, "no bot at A");
+            assert_lacks_tone(&decode(&at_b), 8_000.0, TO_A_TONE, "no bot at B");
+            // A bot detach on the restored call finds none and is an ok no-op.
+            let detached = rig
+                .engine
+                .handle(CLIENT, super::ws_join::detach_command(&rig))
+                .await;
+            assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
+            assert!(bridge_events(&mut events).is_empty());
+        })
+        .await
+        .expect("within the bound");
+    }
+}
+
+/// A snapshot written before the marker existed (or of a call with no bot) restores silently, as
+/// it always did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkpoint_without_a_marker_restores_without_an_event() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = plain_rig().await;
+        let mut events = rig.engine.register_client(CLIENT);
+        rig.warm_up().await;
+        let snapshot = checkpoint_of(&rig).await;
+        assert!(!snapshot.contains("ws_join"), "{snapshot}");
+        let restored = fail_over(&rig, snapshot).await;
+        assert!(matches!(restored, CmdResult::Ok { .. }), "{restored:?}");
+        assert!(bridge_events(&mut events).is_empty());
+    })
+    .await
+    .expect("within the bound");
+}
+
+/// A joined SDES call is held as the secure transcoding kind, which checkpoints and restores like
+/// any other call of that kind: the record carries its keys, the marker is one more field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_joined_sdes_call_checkpoints_and_restores_with_the_marker() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = srtp_rig().await;
+        let mut events = rig.engine.register_client(CLIENT);
+        rig.warm_up().await;
+        let bot = mono_bot().await;
+        let attached = rig
+            .engine
+            .handle(CLIENT, join_command(&rig, &bot, WsBridgeMode::Join, None))
+            .await;
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        let mut frame = 0usize;
+        let mut log = (Heard::default(), Heard::default());
+        super::ws_split::talk(&mut rig, &mut frame, 10, &mut log).await;
+        let _ = bridge_events(&mut events);
+        let snapshot = checkpoint_of(&rig).await;
+        assert!(
+            snapshot.contains(r#""ws_join":{"mode":"join"}"#),
+            "{snapshot}"
+        );
+        let restored = fail_over(&rig, snapshot).await;
+        assert!(matches!(restored, CmdResult::Ok { .. }), "{restored:?}");
+        assert!(bridge_events(&mut events).contains(&Seen::Ended {
+            reason: WsBridgeEndReason::Restored,
+            mode: Some(WsBridgeMode::Join),
+            whisper_to: None
+        }));
+    })
+    .await
+    .expect("within the bound");
+}
+
+// ---- advertised ----------------------------------------------------------------------------------
+
+/// A controller gates sending `mode` other than `takeover` on the feature: an engine without it
+/// would ignore the field and take over the offerer, the wrong thing to do to a live call.
+#[tokio::test]
+async fn node_info_advertises_ws_bridge_join() {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let CmdResult::NodeInfo { node } = engine.handle(CLIENT, Command::NodeInfo).await else {
+        panic!("node_info answers a node");
+    };
+    assert!(
+        node.features.iter().any(|name| name == "ws_bridge_join"),
+        "{:?}",
+        node.features
+    );
+}
+
+// ---- the daemon task that restores ended joins survives a panic ----------------------------------
+
+/// A restore that panics is logged and costs that report alone: the next call's join is still
+/// restored by the same task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_in_one_restore_does_not_stop_the_task_that_restores_the_next() {
+    use super::takeover::join::JoinEnded;
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let restored = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let record = restored.clone();
+    let driver = engine.drive_join_reports(move |ended: JoinEnded| {
+        let record = record.clone();
+        async move {
+            assert_ne!(ended.call_id, "boom", "injected panic");
+            record.lock().expect("record").push(ended.call_id);
+        }
+    });
+    let reports = engine.join_ended.0.clone();
+    let drive = async move {
+        for call_id in ["boom", "after-one", "after-two"] {
+            reports
+                .send(JoinEnded {
+                    call_id: call_id.to_string(),
+                    join_id: 1,
+                })
+                .expect("queue");
+        }
+        for _ in 0..200 {
+            if restored.lock().expect("record").len() == 2 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the driver stopped after a panic: {:?}", restored.lock());
+    };
+    tokio::select! {
+        () = driver => panic!("the driver ended"),
+        () = drive => {}
+    }
+}
+
+// ---- a stale teardown ----------------------------------------------------------------------------
+
+/// The reap of an earlier call with the same id, arriving late through the real teardown (not the
+/// join's own drop): the call that replaced it keeps its call, its actor, its join and its bot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_call_teardown_leaves_the_call_that_replaced_it_with_its_join() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = plain_rig().await;
+        rig.warm_up().await;
+        let old_instance = rig.engine.calls.get(rig.call_id).expect("call").instance;
+        let deleted = rig
+            .engine
+            .handle(
+                CLIENT,
+                Command::Delete {
+                    call_id: rig.call_id.into(),
+                    from_tag: "a".into(),
+                    to_tag: None,
+                },
+            )
+            .await;
+        assert!(matches!(deleted, CmdResult::Ok { .. }), "{deleted:?}");
+        let (phone_a, addr_a) = phone().await;
+        let (phone_b, addr_b) = phone().await;
+        let offered = offer_from_a(
+            &rig.engine,
+            rig.call_id,
+            sdp_for(addr_a, true),
+            Default::default(),
+        )
+        .await;
+        let answered = answer_from_b(
+            &rig.engine,
+            rig.call_id,
+            sdp_for(addr_b, true),
+            Default::default(),
+        )
+        .await;
+        rig.a = Phone::new(Arc::new(phone_a), answered.remote_rtp, None, 0x0A0A_0A0A);
+        rig.b = Phone::new(Arc::new(phone_b), offered.remote_rtp, None, 0x0B0B_0B0B);
+        rig.warm_up().await;
+        let bot = mono_bot().await;
+        let mut events = rig.engine.register_client(CLIENT);
+        let attached = rig
+            .engine
+            .handle(CLIENT, join_command(&rig, &bot, WsBridgeMode::Join, None))
+            .await;
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        let _ = bridge_events(&mut events);
+
+        rig.engine
+            .teardown_call_instance(rig.call_id, Some(old_instance))
+            .await;
+
+        assert!(
+            rig.engine.calls.contains_key(rig.call_id),
+            "the new call stays"
+        );
+        assert_eq!(rig.engine.ws_join_count(), 1, "and so does its bot");
+        assert!(rig.engine.media.is_media_call(rig.call_id));
+        assert!(!bot.ended.load(std::sync::atomic::Ordering::Acquire));
+        assert!(bridge_events(&mut events).is_empty(), "no end announced");
+        let mut frame = 0usize;
+        let mut log = (Heard::default(), Heard::default());
+        super::ws_split::talk(&mut rig, &mut frame, 15, &mut log).await;
+        let (at_a, _) = super::ws_split::talk(&mut rig, &mut frame, 30, &mut log).await;
+        assert_has_tone(
+            steady(&decode(&at_a)),
+            8_000.0,
+            TO_A_TONE,
+            "the bot is still heard",
+        );
+        // The current instance's teardown does end it, as the call's end.
+        let instance = rig.engine.calls.get(rig.call_id).expect("call").instance;
+        rig.engine
+            .teardown_call_instance(rig.call_id, Some(instance))
+            .await;
+        assert_eq!(rig.engine.ws_join_count(), 0);
+        assert_eq!(
+            bridge_events(&mut events),
+            vec![Seen::Ended {
+                reason: WsBridgeEndReason::CallEnded,
+                mode: Some(WsBridgeMode::Join),
+                whisper_to: None
+            }]
+        );
+    })
+    .await
+    .expect("within the bound");
+}
+
+// ---- the actor that wakes after a forced end ------------------------------------------------------
+
+/// One 20 ms frame each of A's µ-law tone and B's A-law tone.
+async fn speak_transcoding(a: &mut Phone, b: &mut Phone, index: usize) {
+    use siphon_rtp_codec::Encoder;
+    for (phone, payload_type, tone, alaw) in
+        [(&mut *a, 0u8, A_TONE, false), (&mut *b, 8u8, B_TONE, true)]
+    {
+        let pcm: Vec<i16> = (0..160)
+            .map(|at| {
+                (((index * 160 + at) as f32 * tone * std::f32::consts::TAU / 8_000.0).sin()
+                    * 8_000.0) as i16
+            })
+            .collect();
+        let mut payload = [0u8; 160];
+        let mut encoder = if alaw {
+            siphon_rtp_codec::g711::G711::alaw()
+        } else {
+            siphon_rtp_codec::g711::G711::ulaw()
+        };
+        encoder.encode(&pcm, &mut payload).expect("encode");
+        let mut packet = g711_rtp(payload_type, phone.next_sequence, phone.ssrc, 0);
+        packet[12..].copy_from_slice(&payload);
+        phone.next_sequence = phone.next_sequence.wrapping_add(1);
+        phone
+            .socket
+            .send_to(&packet, phone.engine)
+            .await
+            .expect("phone sends");
+    }
+    tokio::time::sleep(Duration::from_millis(12)).await;
+}
+
+/// A media actor that does not answer three detaches ends the join from the engine's side. When it
+/// wakes and works through what was queued for it (the stale detaches, the bed that was never taken
+/// off), the call goes on as the two parties' call and nothing of the bot is heard on it: the bed
+/// finds its writer gone, and the queues the bot filled were flushed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_woken_actor_of_a_forced_end_on_a_transcoding_call_plays_no_bot() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let engine = engine_with_dispatcher();
+        let (phone_a, addr_a) = phone().await;
+        let (phone_b, addr_b) = phone().await;
+        let call_id = "join-forced-transcode";
+        let offered = offer_from_a(
+            &engine,
+            call_id,
+            sdp_single_codec(addr_a, 0, "PCMU"),
+            Default::default(),
+        )
+        .await;
+        let answered = answer_from_b(
+            &engine,
+            call_id,
+            sdp_single_codec(addr_b, 8, "PCMA"),
+            Default::default(),
+        )
+        .await;
+        let mut a = Phone::new(Arc::new(phone_a), answered.remote_rtp, None, 0x0A0A_0A0A);
+        let mut b = Phone::new(Arc::new(phone_b), offered.remote_rtp, None, 0x0B0B_0B0B);
+        let mut events = engine.register_client(CLIENT);
+        let bot = mono_bot().await;
+        let attached = engine
+            .handle(
+                CLIENT,
+                Command::AttachWsBridge(
+                    siphon_rtp_proto::WsBridgeAttach::new(
+                        call_id.into(),
+                        "a".into(),
+                        bot.uri.clone(),
+                    )
+                    .with_mode(WsBridgeMode::Join)
+                    .with_profile(ProfileFlags {
+                        ws_sample_rate: Some(BOT_RATE),
+                        ..Default::default()
+                    }),
+                ),
+            )
+            .await;
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        let _ = bridge_events(&mut events);
+        let mut index = 0usize;
+        let mut heard = (Heard::default(), Heard::default());
+        for _ in 0..60 {
+            speak_transcoding(&mut a, &mut b, index).await;
+            index += 1;
+            heard.0.absorb(a.listen(Duration::from_millis(8)).await);
+            heard.1.absorb(b.listen(Duration::from_millis(8)).await);
+        }
+        assert_has_tone(
+            steady(&decode(&heard.0)),
+            8_000.0,
+            TO_A_TONE,
+            "the bot is heard",
+        );
+
+        let (mailbox, unread) = engine
+            .media
+            .wedge_mailbox_unbounded(call_id)
+            .expect("an actor to wedge");
+        let detach = || Command::DetachWsBridge {
+            call_id: call_id.into(),
+            from_tag: "a".into(),
+        };
+        for _ in 0..2 {
+            assert!(matches!(
+                engine.handle(CLIENT, detach()).await,
+                CmdResult::Error { .. }
+            ));
+        }
+        assert!(matches!(
+            engine.handle(CLIENT, detach()).await,
+            CmdResult::Ok { .. }
+        ));
+        assert_eq!(engine.ws_join_count(), 0);
+        let _ = bridge_events(&mut events);
+
+        // The actor wakes: the real mailbox is back, and everything queued meanwhile reaches it.
+        engine.media.unwedge_mailbox(call_id, mailbox.clone());
+        for input in unread.try_iter() {
+            mailbox
+                .send(input)
+                .expect("the actor takes what was queued");
+        }
+        for _ in 0..15 {
+            speak_transcoding(&mut a, &mut b, index).await;
+            index += 1;
+            let _ = a.listen(Duration::from_millis(8)).await;
+            let _ = b.listen(Duration::from_millis(8)).await;
+        }
+        let mut after = (Heard::default(), Heard::default());
+        for _ in 0..30 {
+            speak_transcoding(&mut a, &mut b, index).await;
+            index += 1;
+            after.0.absorb(a.listen(Duration::from_millis(8)).await);
+            after.1.absorb(b.listen(Duration::from_millis(8)).await);
+        }
+        let at_a = decode(&after.0);
+        assert_has_tone(steady(&at_a), 8_000.0, B_TONE, "A hears B");
+        assert_lacks_tone(
+            steady(&at_a),
+            8_000.0,
+            TO_A_TONE,
+            "A hears no bot after the wake",
+        );
+        assert!(
+            bridge_events(&mut events).is_empty(),
+            "nothing is announced twice"
+        );
+    })
+    .await
+    .expect("within the bound");
+}

@@ -416,6 +416,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let (plain_call_id, call_scope) = super::scope::split(call_id);
         snapshot.call_id = plain_call_id.to_string();
         snapshot.scope = call_scope.map(str::to_owned);
+        // A joined bot is not part of the record (its connection cannot move); only its mode is, so the
+        // standby can tell the controller it is not there.
+        snapshot.ws_join = self.join_marker(call_id);
         // Each party's floor stream, as its actor holds it now. A stream nobody serves (the answerer
         // declined it) is not in the record, exactly as it is not on the call.
         for (leg, floor) in [&mut snapshot.near, &mut snapshot.far]
@@ -617,6 +620,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.media.mark_split(call_id);
         }
         let restored_call_id = snapshot.call_id.clone();
+        let join_marker = snapshot
+            .ws_join
+            .map(|marker| (marker, snapshot.from_tag.clone()));
         // Whichever step refuses from here on, the endpoints bound above are rolled back.
         if let Err(result) = self.restore_bound(client, snapshot, &bound, floors) {
             if let Some((call_id, _)) = &split {
@@ -631,6 +637,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // A call that translated payload types comes back carrying them (RFC 3264 §8.3.2).
         if let Err(reason) = self.sync_payload_type_map(&restored_call_id).await {
             return error_result("restore: payload-type translation", &reason);
+        }
+        if let Some((marker, from_tag)) = join_marker {
+            self.announce_restored_join(client, &restored_call_id, &from_tag, marker);
         }
         ok_empty()
     }

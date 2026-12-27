@@ -2071,6 +2071,30 @@ secure latch, the SRTP/DTLS keys and ICE selection are the call's own and are no
   earlier instance of a call id never takes the join of the call that replaced it.
 - **Interception (X3)** delivers what the target hears, so the bot is on the intercepted stream like
   any other audio. An interception never changes the path a join takes or any refusal.
+- **ICE.** A call with an ICE leg (ice-lite or full agent) is joined like any other: the leg's
+  selected pair, nomination and consent freshness (RFC 7675) run on the engine's own endpoints, not on
+  the media path the bot sits on, so a join neither delays nor skips them, and a consent failure ends
+  the call and the join with it (`call_ended`). An ICE restart (RFC 8445 §9.1.1.1) is a re-offer: the
+  answer re-installs the media path, the join is put on it again and the new credentials validate as
+  they would with no bot. The gate that a check validates (Layer 4) is the one the join runs behind.
+- **Hold (RFC 3264 §5.1, §8.4).** A party that declared `sendonly` or `inactive` is sent no bot: its
+  direction gets no bed on the actor, what the bot said meanwhile is dropped (it does not play when
+  the call resumes), and the join stays. The parties' own streams are not changed by a join, so what
+  a held call carried between them before is what it carries now. A `sendrecv` re-offer gives the bed
+  back. A direction only changes with an offer and its answer, and the answer re-attaches the join, so
+  the bed follows the negotiated direction with nothing polled.
+- **HA.** A checkpoint of a joined call is the plain two-party call: it is never refused for the bot, and
+  the record carries only a marker of the bot's mode (`ws_join`: `mode`, `whisper_to`), because the
+  bot's connection is not replicable. The standby restores the parties with no bot, the same source
+  gate, latch and keys it restores any call with, and reports one `ws_bridge_ended` with reason
+  `restored` and the mode. The active node's bot is not touched by the checkpoint and runs on until
+  that node goes away (its transport ends with the process) or the controller detaches it; the
+  controller attaches a bot to the restored call again if it wants one.
+- **Closing the bot's stream** (every bot stream: takeover, tee, split, join, `answer_local` with
+  `ws_uri`) follows RFC 6455 §7.1.1: the engine sends Close (§5.5.1) and waits for the bot's, at most
+  one second and no longer than it takes the bot to answer, inside the stream's own task. A delete or a
+  detach never waits for it in line with other streams; the existing bounds on how long a teardown
+  waits for a stream still apply.
 
 ### Layer 5c — The conference (MCU) Redirect path
 The N-party conference mixer (`engine/src/conference.rs`) is another `FlowAction::Redirect` consumer,

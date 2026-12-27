@@ -77,6 +77,7 @@ use super::super::{
 pub(in crate::engine) const JOIN_ENDED_QUEUE: usize = 64;
 
 mod end;
+mod restored;
 mod view;
 
 /// How long a detach or an attach waits for the end of the same call's join that another task is
@@ -629,14 +630,34 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 )),
             });
         }
-        let bed = |seat: &Option<HearerSeat>| {
-            seat.as_ref()
-                .map(|seat| JoinBed::for_frame(seat.rate, seat.frame_samples, seat.reader.clone()))
+        // RFC 3264 §5.1, §8.4: a party that declared `sendonly` or `inactive` is sent no media, so
+        // no bot is mixed toward it and nothing the bot said meanwhile waits to play when the call
+        // resumes. Read here, on every attach and every re-attach: a direction changes only with an
+        // offer and its answer, and the answer re-installs the media path and re-attaches the join.
+        let receives = self
+            .owned_call_internal(call_id, |call| {
+                [
+                    call.near_direction.receives(),
+                    call.far_direction.receives(),
+                ]
+            })
+            .unwrap_or([true, true]);
+        let bed = |seat: &Option<HearerSeat>, receives: bool| {
+            let seat = seat.as_ref()?;
+            if !receives {
+                seat.reader.flush();
+                return None;
+            }
+            Some(JoinBed::for_frame(
+                seat.rate,
+                seat.frame_samples,
+                seat.reader.clone(),
+            ))
         };
         let rejected = Arc::new(AtomicBool::new(false));
         controls.push(MediaControl::JoinAttach(Box::new(JoinAttach {
-            toward_a: bed(&parts.hearers[0]),
-            toward_b: bed(&parts.hearers[1]),
+            toward_a: bed(&parts.hearers[0], receives[0]),
+            toward_b: bed(&parts.hearers[1], receives[1]),
             epoch: parts.epoch.clone(),
             issued,
             rejected: rejected.clone(),
