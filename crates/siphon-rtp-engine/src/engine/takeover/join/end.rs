@@ -249,6 +249,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return Ok(());
         }
         use futures_util::future::FutureExt;
+        let requested = reason;
         let attempt = std::panic::AssertUnwindSafe(
             self.run_join_end(call_id, join_id, reason, &epoch, &tap_tag, &retired),
         )
@@ -266,6 +267,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     .filter(|join| join.join_id == join_id)
                 {
                     join.failed_ends += 1;
+                    // The retry the sweep makes ends the join for the reason this end was asked
+                    // for (a controller's detach is `detached`), unless one is already named.
+                    if let Ok(mut slot) = join.end_reason.lock() {
+                        slot.get_or_insert(requested);
+                    }
                 }
                 tracing::error!(
                     target: "siphon_rtp::media",
@@ -434,6 +440,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         })
         .await;
         guarded_step(call_id, "end the heard view", async {
+            // The waits above are long: a delete and a new join of the same call id may have
+            // replaced this one. What is there now is not this end's to touch.
+            if !self.is_this_join(call_id, join_id) {
+                return;
+            }
             #[cfg(test)]
             super::end_hook::fire(super::end_hook::key(self), super::end_hook::Step::View);
             let hearer = self
@@ -447,8 +458,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         })
         .await;
         guarded_step(call_id, "release the hold", async {
-            self.release_userspace_hold(call_id, PromotionReason::WsJoin)
-                .await;
+            self.release_hold_of_join(call_id, join_id).await;
         })
         .await;
         let Some((_, join)) = self
@@ -459,6 +469,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         self.emit_join_ended(call_id, &join, WsBridgeEndReason::TransportError);
         join.flush_queues();
+    }
+
+    /// Release the join's reason for holding the call, only if the registry still holds this join.
+    /// An entry that is gone means a delete owns the call (and a later join of the same id holds it
+    /// for itself): releasing then would take the new join's hold away.
+    pub(in crate::engine) async fn release_hold_of_join(&self, call_id: &str, join_id: u64) {
+        if self.is_this_join(call_id, join_id) {
+            self.release_userspace_hold(call_id, PromotionReason::WsJoin)
+                .await;
+        }
     }
 
     /// Whether the registry still holds this join (not none, not a later one).

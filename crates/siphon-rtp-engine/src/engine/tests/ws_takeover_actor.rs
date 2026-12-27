@@ -41,6 +41,8 @@ pub(super) struct MonoSeen {
 pub(super) struct MonoControl {
     tone: Option<f32>,
     close: bool,
+    /// Frames to send at once on the next tick, as a bot that answers faster than real time does.
+    burst: usize,
 }
 
 pub(super) struct MonoBot {
@@ -61,6 +63,11 @@ impl MonoBot {
 
     pub(super) fn take_uplink(&self) {
         self.seen.lock().expect("seen").uplink.clear();
+    }
+
+    /// Send `frames` more frames at once on the next tick.
+    pub(super) fn burst(&self, frames: usize) {
+        self.control.lock().expect("control").burst = frames;
     }
 
     /// Speak `tone` from the next tick on (`None` is silence).
@@ -173,6 +180,7 @@ pub(super) async fn silent_mono_bot() -> MonoBot {
         control: Arc::new(StdMutex::new(MonoControl {
             tone: None,
             close: false,
+            burst: 0,
         })),
         ended,
         closed_politely,
@@ -188,6 +196,7 @@ pub(super) async fn mono_bot_after(release: Option<Arc<tokio::sync::Notify>>) ->
     let control = Arc::new(StdMutex::new(MonoControl {
         tone: Some(TO_A_TONE),
         close: false,
+        burst: 0,
     }));
     let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let closed_politely = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -233,27 +242,30 @@ pub(super) async fn mono_bot_after(release: Option<Arc<tokio::sync::Notify>>) ->
                     _ => break,
                 },
                 _ = ticker.tick(), if writable => {
-                    let (tone, close) = {
-                        let control = task_control.lock().expect("control");
-                        (control.tone, control.close)
+                    let (tone, close, burst) = {
+                        let mut control = task_control.lock().expect("control");
+                        (control.tone, control.close, std::mem::take(&mut control.burst))
                     };
                     if close {
                         let _ = sink.send(Message::Close(None)).await;
                         break;
                     }
                     let frame = BOT_RATE as usize / 50;
-                    let mut bytes = Vec::with_capacity(frame * 2);
-                    for index in 0..frame {
-                        let sample = tone.map_or(0, |frequency| {
-                            let at = (sent * frame + index) as f32;
-                            ((at * frequency * std::f32::consts::TAU / BOT_RATE as f32).sin()
-                                * 8_000.0) as i16
-                        });
-                        bytes.extend_from_slice(&sample.to_le_bytes());
-                    }
-                    sent += 1;
-                    if sink.send(Message::binary(bytes)).await.is_err() {
-                        writable = false;
+                    for _ in 0..=burst {
+                        let mut bytes = Vec::with_capacity(frame * 2);
+                        for index in 0..frame {
+                            let sample = tone.map_or(0, |frequency| {
+                                let at = (sent * frame + index) as f32;
+                                ((at * frequency * std::f32::consts::TAU / BOT_RATE as f32).sin()
+                                    * 8_000.0) as i16
+                            });
+                            bytes.extend_from_slice(&sample.to_le_bytes());
+                        }
+                        sent += 1;
+                        if sink.send(Message::binary(bytes)).await.is_err() {
+                            writable = false;
+                            break;
+                        }
                     }
                 }
             }

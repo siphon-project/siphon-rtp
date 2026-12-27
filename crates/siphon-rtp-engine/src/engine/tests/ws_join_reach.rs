@@ -606,6 +606,133 @@ async fn a_first_attach_on_a_held_call_with_a_tap_is_accepted() {
     .expect("within the bound");
 }
 
+/// A re-offer that changes no direction (a session refresh) keeps the bot's queued speech: what the bot
+/// said just before it is still played after it, not dropped with the old actor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_that_changes_no_direction_keeps_the_queued_bot_audio() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = plain_rig().await;
+        rig.warm_up().await;
+        let bot = mono_bot().await;
+        let attached = rig
+            .engine
+            .handle(CLIENT, join_command(&rig, &bot, WsBridgeMode::Join, None))
+            .await;
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        let mut frame = 0usize;
+        let mut log = (Heard::default(), Heard::default());
+        super::ws_split::talk(&mut rig, &mut frame, 20, &mut log).await;
+        // Nearly a second of a marker, sent at once: it waits in the queue and plays out in real time.
+        bot.say(Some(super::ws_split::TO_B_TONE));
+        bot.burst(45);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        bot.say(Some(TO_A_TONE));
+        renegotiate(&rig, 2, "sendrecv", "sendrecv").await;
+        let (after_a, _) = super::ws_split::talk(&mut rig, &mut frame, 45, &mut log).await;
+        let marker = chunks_with(&decode(&after_a), super::ws_split::TO_B_TONE);
+        assert!(
+            marker >= 15,
+            "the queued marker is still heard: {marker} chunks"
+        );
+    })
+    .await
+    .expect("within the bound");
+}
+
+/// A controller's detach whose end failed is finished by the sweep as the detach it was: the end
+/// event and the bot's stop name `detached`, not a transport error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_detach_the_sweep_has_to_finish_is_still_reported_as_detached() {
+    use super::super::takeover::join::end_hook;
+    use super::ws_join::restore_reported_joins;
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = plain_rig().await;
+        let mut events = rig.engine.register_client(CLIENT);
+        rig.warm_up().await;
+        let bot = mono_bot().await;
+        let attached = rig
+            .engine
+            .handle(CLIENT, join_command(&rig, &bot, WsBridgeMode::Join, None))
+            .await;
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        let _ = bridge_events(&mut events);
+        let hook = end_hook::key(&rig.engine);
+        end_hook::arm(hook, end_hook::Step::Start);
+        let detached = rig
+            .engine
+            .handle(CLIENT, super::ws_join::detach_command(&rig))
+            .await;
+        assert!(matches!(detached, CmdResult::Error { .. }), "{detached:?}");
+        end_hook::disarm(hook);
+        let mut rounds = 0;
+        while rig.engine.ws_join_count() > 0 {
+            rounds += 1;
+            assert!(rounds < 200, "the sweep never finished the end");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            restore_reported_joins(&rig.engine).await;
+        }
+        let ended = ended_for(&mut events);
+        assert!(
+            matches!(
+                ended.as_slice(),
+                [Seen::Ended {
+                    reason: WsBridgeEndReason::Detached,
+                    ..
+                }]
+            ),
+            "{ended:?}"
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let told = bot
+                .seen
+                .lock()
+                .expect("seen")
+                .controls
+                .iter()
+                .any(|frame| frame["type"] == "stop" && frame["data"]["reason"] == "detached");
+            if told {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the bot is told `detached`"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("within the bound");
+}
+
+/// The forced end releases the hold only for the join it is ending: a stale id (the call was deleted
+/// and a new join attached while it waited on a wedged actor) leaves the new join's hold alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn releasing_the_hold_of_a_join_that_is_gone_leaves_the_call_held() {
+    tokio::time::timeout(TEST_BOUND, async {
+        let mut rig = plain_rig().await;
+        rig.warm_up().await;
+        let bot = mono_bot().await;
+        let attached = rig
+            .engine
+            .handle(CLIENT, join_command(&rig, &bot, WsBridgeMode::Join, None))
+            .await;
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        assert_ne!(rig.kind(), rig.original, "the join holds the call");
+        rig.engine.release_hold_of_join(rig.call_id, u64::MAX).await;
+        assert_ne!(rig.kind(), rig.original, "a stale join does not release it");
+        assert_eq!(rig.engine.ws_join_count(), 1);
+        let detached = rig
+            .engine
+            .handle(CLIENT, super::ws_join::detach_command(&rig))
+            .await;
+        assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
+        assert_eq!(rig.kind(), rig.original, "the real end releases it");
+    })
+    .await
+    .expect("within the bound");
+}
+
 /// RFC 3264 §8.4: an `inactive` call is sent nothing in either direction, and the bot, which only
 /// ever speaks to the parties, stays quiet with it; the join itself is not a media stream and stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

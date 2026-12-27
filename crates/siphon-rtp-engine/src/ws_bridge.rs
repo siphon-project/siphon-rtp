@@ -897,6 +897,7 @@ impl WsRegistry {
     /// 5.1) toward the same peer. The bridge task is not awaited: it closes the socket in the
     /// background, bounded, and a bot that never answers the Close holds nothing up. A no-op
     /// returning `None` for a call this registry does not hold.
+    #[must_use = "the bridge task is only bounded once `WsCallTasks::joined` has run"]
     pub fn deregister(&self, call_id: &str) -> Option<WsCallTasks> {
         let (_, handle) = self.calls.remove(call_id)?;
         self.routes.remove(&handle.endpoint_a);
