@@ -7,6 +7,51 @@ use super::super::dispatch::{command_call_id, command_name};
 use super::super::{error_result, ClientId, Engine};
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// The hold every verb that can rebuild a call's media path keeps on its call, from the top of
+    /// the dispatch to its end (through every install and the carry that follows): every verb that
+    /// names a call except the ones a joined call answers (`delete`, `query`, `ice_candidate`,
+    /// `attach_x3`, `detach_x3`, the join verbs and `checkpoint`) and the conference verbs, which
+    /// have their own seat claim. A join and such a verb can therefore never overlap: a join that
+    /// arrives meanwhile answers `join-leg-busy`, and a verb that arrives on a claimed or joined
+    /// call is refused `call-joined` before it changes anything. A caller that is not the call's
+    /// owner is passed on unguarded: the verb answers it `unknown call`, as for any call. The error
+    /// is the refusal's reason.
+    pub(in crate::engine) fn join_dispatch_guard(
+        &self,
+        client: ClientId,
+        command: &Command,
+    ) -> Result<Option<super::VerbGuard<'_>>, String> {
+        let Some(call_id) = command_call_id(command) else {
+            return Ok(None);
+        };
+        if command.is_conference() || Self::answers_when_joined(command) {
+            return Ok(None);
+        }
+        if self
+            .calls
+            .get(call_id)
+            .is_some_and(|call| !call.admits(client, call_id))
+        {
+            return Ok(None);
+        }
+        self.join_verb_guard(call_id).map(Some)
+    }
+
+    /// The verbs a joined or claimed call answers (see [`Self::joined_call_refusal`]).
+    fn answers_when_joined(command: &Command) -> bool {
+        matches!(
+            command,
+            Command::Delete { .. }
+                | Command::Query { .. }
+                | Command::IceCandidate { .. }
+                | Command::AttachX3 { .. }
+                | Command::DetachX3 { .. }
+                | Command::JoinLeg { .. }
+                | Command::UnjoinLeg { .. }
+                | Command::Checkpoint { .. }
+        )
+    }
+
     /// The refusal for a verb a joined call (host or lender) cannot take, or `None` when the command
     /// is not addressed to such a call or is one it answers: `delete`, `query`, `ice_candidate`,
     /// `attach_x3` / `detach_x3` (an interception follows the leg), the join verbs themselves (which
@@ -47,18 +92,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 ))
             }
         }
-        let allowed = matches!(
-            command,
-            Command::Delete { .. }
-                | Command::Query { .. }
-                | Command::IceCandidate { .. }
-                | Command::AttachX3 { .. }
-                | Command::DetachX3 { .. }
-                | Command::JoinLeg { .. }
-                | Command::UnjoinLeg { .. }
-                | Command::Checkpoint { .. }
-        );
-        if allowed {
+        if Self::answers_when_joined(command) {
             return None;
         }
         Some(error_result(

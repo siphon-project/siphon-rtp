@@ -473,36 +473,28 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.join_pause
             .at(super::join_leg::JoinPoint::BeforeDeregister)
             .await;
-        // Tear down the relay-only actor (drops its routes), then restore the kernel Forward rules.
-        // Re-checked immediately before, under the call's own guard: an interception attached since
-        // the caller looked inserts its reason before it promotes, and its actor is not ours to drop.
-        let held = {
-            let Some(call) = self.calls.get(call_id) else {
-                return;
-            };
-            let has_subscription = self
-                .subscriptions
-                .get(call_id)
-                .is_some_and(|list| !list.is_empty());
-            if !call.promotion_reasons.is_empty() || has_subscription {
-                true
-            } else {
-                self.media.deregister(call_id);
-                false
-            }
+        // Read first: a `subscriptions` read is never nested inside a `calls` guard.
+        let has_subscription = self
+            .subscriptions
+            .get(call_id)
+            .is_some_and(|list| !list.is_empty());
+        // Tear down the relay-only actor (drops its routes), restore the kernel Forward rules and
+        // write the pipeline under ONE guard, re-checked first: an interception attached since the
+        // caller looked inserts its reason before it promotes, and its actor is not ours to drop.
+        let Some(mut call) = self.calls.get_mut(call_id) else {
+            return;
         };
-        if held {
+        if !call.promotion_reasons.is_empty() || has_subscription {
             return;
         }
+        self.media.deregister(call_id);
         for (endpoint, action) in &relay_flows {
             if let Err(error) = self.datapath.install_flow(*endpoint, *action) {
                 tracing::warn!(%error, call_id, "demote: failed to reinstall Forward rule; leg stays redirected");
                 return;
             }
         }
-        if let Some(mut call) = self.calls.get_mut(call_id) {
-            call.pipeline = PipelineKind::Passthrough;
-        }
+        call.pipeline = PipelineKind::Passthrough;
     }
 
     /// Ensure `call_id` runs in the userspace media pipeline so a per-packet feature (pcap recording,
@@ -832,32 +824,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// holds require), every answered SIPREC subscription's raw tee is re-attached to the actor now
     /// carrying the call, and the WebSocket tee is re-tapped onto the new path.
     ///
-    /// A call a join owns carries nothing here (see the table in `join_leg.rs`). One that is joined
-    /// has had those holds released by the join. One a join has merely claimed (the answer was past
-    /// the dispatcher when the join came) cannot carry now, since the join's commit rebuilds the
-    /// pipeline and the carry would deregister or promote under it: the carry is marked pending
-    /// and the join runs it ([`Engine::settle_unjoined`]) for a call it leaves un-joined. The mark
-    /// is made before the claim is looked at, so a join that settles after this look always sees it.
+    /// The caller is an answer, which holds the call's join verb guard from the dispatcher to its
+    /// end (see the table in `join_leg.rs`), so a join can neither claim nor have joined the call
+    /// here. Finding it so is a bug: it is logged with its context and the carry is skipped.
     pub(super) async fn carry_holds_across_answer(&self, call_id: &str) {
-        if self.joins.peer_of(call_id).is_some() {
+        if self.joins.peer_of(call_id).is_some() || self.joins.is_claimed(call_id) {
+            tracing::error!(
+                call_id,
+                "carry across an answer reached a claimed or joined call; the verb guard should have excluded it"
+            );
             return;
         }
-        self.joins.mark_carry_pending(call_id);
-        if self.joins.is_claimed(call_id) {
-            return;
-        }
-        self.joins.take_carry_pending(call_id);
-        // Held against a join for the whole carry; a join that claimed in between has the call, and
-        // settles it.
-        let Ok(_join_hold) = self.join_verb_guard(call_id) else {
-            self.joins.mark_carry_pending(call_id);
-            return;
-        };
         self.carry_holds_across_answer_owned(call_id).await;
     }
 
-    /// [`Self::carry_holds_across_answer`] for the owner of the call's pipeline: the guarded carry,
-    /// the release of a secure hold (which holds the call), and the join's settle.
+    /// [`Self::carry_holds_across_answer`] for the owner of the call's pipeline: the answer's carry
+    /// and the release of a secure hold (which holds the call).
     pub(super) async fn carry_holds_across_answer_owned(&self, call_id: &str) {
         let Some((pipeline, reasons)) = self.owned_call_internal(call_id, |call| {
             (call.pipeline, call.promotion_reasons.clone())

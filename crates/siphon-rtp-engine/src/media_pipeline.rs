@@ -5018,6 +5018,7 @@ impl MediaRegistry {
 
     /// The identity of the actor registered under `call_id` right now, to stop that registration
     /// and no other later ([`Self::stop_registration`]).
+    #[cfg(test)]
     #[must_use]
     pub fn registration_of(&self, call_id: &str) -> Option<tokio::task::Id> {
         self.calls.get(call_id).map(|handle| handle.task.id())
@@ -5396,6 +5397,23 @@ mod tests {
             !out.is_empty(),
             "after AttachSecureLeg the prompt must play out to the now-keyed peer"
         );
+    }
+
+    /// `register` returns the identity of the registration it made, the one `registration_of`
+    /// reports and `stop_registration` stops; a later registration of the same id has another.
+    #[tokio::test]
+    async fn register_returns_the_identity_of_its_registration() {
+        use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
+
+        let registry = MediaRegistry::default();
+        let datapath = UdpLoopbackDatapath::new();
+        let first = registry.register(ulaw_alaw_call(), datapath.clone(), None);
+        assert_eq!(registry.registration_of("call-1"), Some(first));
+        let second = registry.register(ulaw_alaw_call_on(11, 12), datapath, None);
+        assert_ne!(first, second);
+        assert_eq!(registry.registration_of("call-1"), Some(second));
+        registry.stop_registration("call-1", first).await;
+        assert!(registry.is_media_call("call-1"), "a stale id stops nothing");
     }
 
     /// Re-registering a call id must **retire** the displaced actor, not detach it. Dropping a

@@ -21,18 +21,27 @@
 //!
 //! | phase | owner | the join's claim | interception lock | verbs, holds, releases |
 //! |---|---|---|---|---|
-//! | free | the call (its own actor or kernel flows) | none | none | run; each takes the verb guard (`join_verb_guard`), so a join answers busy meanwhile; the interception's own release takes no guard (it holds the lock) |
-//! | claimed (a `join_leg` before its record, or an end of a join) | the join | held | held from the release loop to the end of the commit (a dissolve holds it throughout) | refused `call-joined` (holds, sources); a release drops its reason and leaves the media alone; an answer's carry marks the call carry-pending |
-//! | joined (recorded) | the join's relay | none (dropped under the lock at the record's success) | free | refused `call-joined`; holds and releases are no-ops on the pipeline; the carry is skipped (the join released those holds) |
+//! | free | the call (its own actor or kernel flows) | none | none | run; each holds the verb guard (`join_verb_guard`) from the dispatcher to its end, so a join answers busy meanwhile; the interception's own release takes no guard (it takes the lock) |
+//! | claimed (a `join_leg` before its record, or an end of a join) | the join | held | taken after the release loop, held to the end of the commit (a dissolve holds it throughout) | refused `call-joined` before they change anything; a release drops its reason and leaves the media alone |
+//! | joined (recorded) | the join's relay | none (dropped under the lock at the record's success) | free | refused `call-joined`; holds and releases are no-ops on the pipeline |
 //! | dissolving | the join | held by `take_pair` | held | as claimed |
 //!
-//! The join settles every call it leaves un-joined ([`Engine::settle_unjoined`]): once the lock is
-//! free and before the claim is dropped it runs the carry a claimed answer left pending, then the
-//! interception carry, then the demote a release skipped. A call the join reported stopped is not
-//! settled (its state matches the reply). Paths that run with neither the claim nor the lock: the
-//! verbs' dials and file opens (held by a guard), the dispatcher's refusal (which only reads), an
-//! answer already past the dispatcher (its carry, above), and the interception's release (ordered
-//! by the lock, which a join waits on).
+//! The guard is taken once, in the dispatcher (`Engine::join_dispatch_guard`), for every verb that
+//! addresses a call: offer, answer, reoffer, answer_local, offer_local, offer_far, the media verbs
+//! (play, record, tee, fork, anchor, block, echo and the like) and the rest. It is held through the
+//! verb's last install. Not guarded: delete, query, ICE candidates, attach and detach of an
+//! interception, join and unjoin themselves, checkpoint, and the conference verbs (they have their
+//! own seat claim). A join and a guarded verb therefore never overlap: a join arriving during a
+//! verb is `join-leg-busy`, a verb arriving on a claimed or joined call is `call-joined`. So the
+//! carry an answer runs can never meet a claim (it logs an error if it does).
+//!
+//! After the claim is dropped the join settles every call it leaves un-joined
+//! ([`Engine::settle_unjoined`]) through the ordinary guarded demote. A call the join reported
+//! stopped is not settled (its state matches the reply); the ids travel as locals. The paths that
+//! run with neither the guard nor the claim are: the dispatcher's refusal (read-only), the
+//! interception's attach and release (ordered by the interception lock and `join_claimed`), and the
+//! non-verb internal paths (ICE and DTLS events, reaps), which end a join only through
+//! `end_join_of`, which takes the claim.
 
 use std::sync::{Arc, Mutex};
 
@@ -79,12 +88,6 @@ pub(super) struct Joins {
     claims: Box<DashMap<String, u64>>,
     /// The next claim owner token.
     next_token: std::sync::atomic::AtomicU64,
-    /// Calls whose answer ran its carry while a join held them: the join settles them
-    /// ([`Engine::settle_unjoined`]), which runs the carry it skipped.
-    carry_pending: Box<DashMap<String, ()>>,
-    /// Calls the join reported stopped ("delete the call"): settled by nobody, so the state matches
-    /// the reply.
-    stopped: Box<DashMap<String, ()>>,
     /// Calls a verb that dials a bot is working on, with how many: a join over one of them is
     /// refused `join-leg-busy`, so the verb's commit cannot interleave with a join's.
     verbs: Box<DashMap<String, usize>>,
@@ -195,24 +198,16 @@ impl Joins {
         Some(claim)
     }
 
-    /// Note that an answer's carry was skipped on `call_id` while a join held it.
-    pub(super) fn mark_carry_pending(&self, call_id: &str) {
-        self.carry_pending.insert(call_id.to_string(), ());
+    /// Hold `call_id` as a stranger would (a test of the end of a join meeting a foreign claim).
+    #[cfg(test)]
+    pub(super) fn hold_foreign(&self, call_id: &str) {
+        self.claims.insert(call_id.to_string(), self.token());
     }
 
-    /// Whether a carry was left pending on `call_id` (and forget it).
-    pub(super) fn take_carry_pending(&self, call_id: &str) -> bool {
-        self.carry_pending.remove(call_id).is_some()
-    }
-
-    /// Note that the join reported `call_id` stopped.
-    pub(super) fn mark_stopped(&self, call_id: &str) {
-        self.stopped.insert(call_id.to_string(), ());
-    }
-
-    /// Whether the join reported `call_id` stopped (and forget it).
-    pub(super) fn take_stopped(&self, call_id: &str) -> bool {
-        self.stopped.remove(call_id).is_some()
+    /// Let go of what [`Self::hold_foreign`] held.
+    #[cfg(test)]
+    pub(super) fn release_foreign(&self, call_id: &str) {
+        self.claims.remove(call_id);
     }
 
     /// Whether a `join_leg`, or the end of a join, is working on the call right now.
@@ -290,10 +285,7 @@ impl Joins {
 
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
-        self.by_call.is_empty()
-            && self.claims.is_empty()
-            && self.carry_pending.is_empty()
-            && self.stopped.is_empty()
+        self.by_call.is_empty() && self.claims.is_empty()
     }
 
     /// How many calls are in a join (two for each join).
@@ -319,6 +311,8 @@ pub(super) enum JoinPoint {
     BeforeHold,
     /// A hold on a call has done its awaits and is about to record its reason.
     InHold,
+    /// A verb holds its call's guard and has not begun.
+    InVerb,
     /// A release is about to demote a call that nothing holds any more.
     InDemote,
     /// A demote has decided and is about to re-check the call's holds before it deregisters.
@@ -513,40 +507,26 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             );
         };
         let mut claim = Some(claim);
+        let mut stopped = Vec::new();
         let result = self
-            .join_leg_claimed(client, call_id, from_tag, lender, &mut claim)
+            .join_leg_claimed(client, call_id, from_tag, lender, &mut claim, &mut stopped)
             .await;
-        // The join owns the calls until here: a release that landed while it held the claim left
-        // the pipeline to it (`demote_if_idle`), so a call this join leaves un-joined is settled now
-        // that the interception lock is free and before the claim is.
-        self.settle_unjoined(&[call_id, lender_id]).await;
+        // The claim goes (on success it went under the lock already), then the calls the join left
+        // un-joined are settled by the ordinary guarded paths: a release that landed while the join
+        // owned a call left its pipeline alone.
         drop(claim);
+        self.settle_unjoined(&[call_id, lender_id], &stopped).await;
         result
     }
 
-    /// Settle every call of `ids` that is not joined: a hold released while a join owned the call
-    /// is demoted now, so a call a join leaves un-joined is as it would be had the join never come.
-    pub(super) async fn settle_unjoined(&self, ids: &[&str]) {
+    /// Demote what a release left alone while a join held it, for every call of `ids` that is not
+    /// joined and that the join did not report stopped (its state matches the reply).
+    pub(super) async fn settle_unjoined(&self, ids: &[&str], stopped: &[String]) {
         for id in ids {
-            if self.joins.take_stopped(id) {
-                self.joins.take_carry_pending(id);
+            if stopped.iter().any(|call| call == id) || self.joins.peer_of(id).is_some() {
                 continue;
             }
-            if self.joins.peer_of(id).is_some() {
-                // Joined: the join released what a carry would put back.
-                self.joins.take_carry_pending(id);
-                continue;
-            }
-            // An answer that ran while the join held the call skipped its carry: do it now, then
-            // the interception's, then the demote a release skipped.
-            if self.joins.take_carry_pending(id) {
-                self.carry_holds_across_answer_owned(id).await;
-                if let Err(reason) = self.sync_payload_type_map(id).await {
-                    tracing::warn!(target: "siphon_rtp::media", call_id = id, reason, "the payload-type map could not be put back after the join");
-                }
-                self.carry_x3_across_answer(id).await;
-            }
-            self.demote_if_idle_owned(id).await;
+            self.demote_if_idle(id).await;
         }
     }
 
@@ -559,6 +539,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         from_tag: &str,
         lender: &JoinedLeg,
         claim: &mut Option<JoinClaim<'_>>,
+        stopped: &mut Vec<String>,
     ) -> CmdResult {
         let lender_id = lender.call_id.as_str();
         let host_first = match self.read_join_leg(client, call_id, from_tag, JoinRole::Host) {
@@ -691,7 +672,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // The lender's owner did not answer: nothing else was touched.
                 tracing::error!(target: "siphon_rtp::media", call_id = lender_id, reason, "join_leg: the lender's media owner did not hand its leg over");
                 self.carry_x3_across_answer_locked(call_id).await;
-                self.joins.mark_stopped(lender_id);
+                stopped.push(lender_id.to_string());
                 self.end_x3_of_stopped_call_locked(lender_id).await;
                 return error_result(
                     "join_leg",
@@ -706,9 +687,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 let restored = self
                     .restore_lent_after_failure(lender_id, &lent, lent_taken, lent_remote)
                     .await;
-                self.joins.mark_stopped(call_id);
+                stopped.push(call_id.to_string());
                 if !restored {
-                    self.joins.mark_stopped(lender_id);
+                    stopped.push(lender_id.to_string());
                 }
                 self.end_x3_of_stopped_call_locked(call_id).await;
                 return error_result(
@@ -767,6 +748,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     held_lent(None),
                     None,
                     None,
+                    stopped,
                 )
                 .await;
         };
@@ -822,6 +804,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     held_lent(Some(lent_key)),
                     None,
                     registration,
+                    stopped,
                 )
                 .await;
         }
@@ -837,6 +820,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     held_lent(Some(lent_key)),
                     None,
                     registration,
+                    stopped,
                 )
                 .await;
         }
@@ -859,6 +843,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     held_lent(Some(lent_key)),
                     Some(&gone),
                     registration,
+                    stopped,
                 )
                 .await;
         }
@@ -884,13 +869,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         {
             // A call ended after it was recorded: end the join as its end would have.
             if let Some((host_id, lender_id)) = self.joins.take_pair_claimed(call_id) {
-                self.dissolve_locked(
-                    &host_id,
-                    &lender_id,
-                    Some(&gone),
-                    siphon_rtp_proto::JoinEndReason::PeerDeleted,
-                )
-                .await;
+                stopped.extend(
+                    self.dissolve_locked(
+                        &host_id,
+                        &lender_id,
+                        Some(&gone),
+                        siphon_rtp_proto::JoinEndReason::PeerDeleted,
+                    )
+                    .await,
+                );
             }
             return unknown_call(&gone);
         }
@@ -1069,6 +1056,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         lent: HeldLeg<'_>,
         gone: Option<&str>,
         registration: Option<tokio::task::Id>,
+        stopped: &mut Vec<String>,
     ) -> CmdResult {
         // Nothing may run beside the pipelines that go back.
         // Only the actor this join registered, by identity: a call deleted and created again under
@@ -1117,7 +1105,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         for (read, back) in [(host.read, host_back), (lent.read, lent_back)] {
             if !back {
-                self.joins.mark_stopped(&read.call_id);
+                stopped.push(read.call_id.clone());
                 self.end_x3_of_stopped_call_locked(&read.call_id).await;
             }
         }

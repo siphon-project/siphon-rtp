@@ -71,22 +71,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
             _ => return unknown_call(call_id),
         }
-        let (stopped, host, lender, claim) = {
-            let _changing = self.x3_sessions.lock.lock().await;
-            let Some((host, lender, claim)) = self.joins.take_pair(call_id) else {
-                return error_result(
-                    "unjoin_leg",
-                    &"join-leg-not-joined: the call is not the host of a join",
-                );
-            };
-            let stopped = self
-                .dissolve_locked(&host, &lender, None, JoinEndReason::Unjoined)
-                .await;
-            (stopped, host, lender, claim)
+        let Some((host, lender, stopped, claim)) =
+            self.end_pair(call_id, None, JoinEndReason::Unjoined).await
+        else {
+            return error_result(
+                "unjoin_leg",
+                &"join-leg-not-joined: the call is not the host of a join",
+            );
         };
-        // The lock is free and the claim still held: what a release left to the join is settled.
-        self.settle_unjoined(&[&host, &lender]).await;
+        // The claim goes, then what a release left alone while the join held the calls is settled.
         drop(claim);
+        self.settle_unjoined(&[&host, &lender], &stopped).await;
         if stopped.is_empty() {
             return ok_empty();
         }
@@ -116,17 +111,39 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if self.joins.peer_of(call_id).is_none() && !self.joins.is_claimed(call_id) {
             return;
         }
-        let (host, lender, claim) = {
-            let _changing = self.x3_sessions.lock.lock().await;
-            let Some((host, lender, claim)) = self.joins.take_pair(call_id) else {
-                return;
-            };
-            self.dissolve_locked(&host, &lender, Some(call_id), reason)
-                .await;
-            (host, lender, claim)
+        let Some((host, lender, stopped, claim)) =
+            self.end_pair(call_id, Some(call_id), reason).await
+        else {
+            return;
         };
-        self.settle_unjoined(&[&host, &lender]).await;
         drop(claim);
+        self.settle_unjoined(&[&host, &lender], &stopped).await;
+    }
+
+    /// Take the pair `call_id` is part of and dissolve it, under the interception lock. The claim is
+    /// handed back to the caller, who drops it after the lock is gone. A pair another owner still
+    /// holds the claim of is not ended from under it: the lock is let go and the take tried again
+    /// (bounded), so the end of a call is never lost to it. `None` when the call is not joined.
+    async fn end_pair(
+        &self,
+        call_id: &str,
+        ended: Option<&str>,
+        reason: JoinEndReason,
+    ) -> Option<(String, String, Vec<String>, super::JoinClaim<'_>)> {
+        const TRIES: usize = 200;
+        for _ in 0..TRIES {
+            {
+                let _changing = self.x3_sessions.lock.lock().await;
+                if let Some((host, lender, claim)) = self.joins.take_pair(call_id) {
+                    let stopped = self.dissolve_locked(&host, &lender, ended, reason).await;
+                    return Some((host, lender, stopped, claim));
+                }
+                self.joins.peer_of(call_id)?;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tracing::error!(target: "siphon_rtp::media", call_id, "the end of a join found its claim held by another owner and gave up; the join stands");
+        None
     }
 
     /// End the join of `host_id` and `lender_id`, whose registry entries the caller has taken. The
@@ -189,7 +206,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     call.pipeline = PipelineKind::Passthrough;
                 }
                 self.end_x3_of_stopped_call_locked(call_id).await;
-                self.joins.mark_stopped(call_id);
                 stopped.push(call_id.to_string());
             }
             let reported = if restored {

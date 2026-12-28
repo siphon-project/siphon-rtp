@@ -2115,22 +2115,48 @@ fn a_decoded_recording_on_a_claimed_call_is_refused_and_leaves_no_file() {
     });
 }
 
-/// An answer whose carry ran while a join held the call and was then refused: the carry is done by
-/// the join's settle, so the interception still delivers on the actor the call is fed through.
+/// An answer's carry followed by a refused join: the interception and a decoded recording the
+/// answer carried are still fed, because the join (refused before it commits) leaves the call alone.
 #[test]
-fn an_answers_carry_skipped_under_a_claim_is_done_when_the_join_is_refused() {
+fn what_an_answer_carried_survives_a_refused_join() {
     on_big_stack(async {
         let mut rig = two_leg_rig().await;
         let _config = with_x3_config(&mut rig);
         attach_for_real(&rig, CALLER_CALL, xid_of(1), "callee").await;
-        // The answer to a re-offer re-installs the plain relay's flows over the redirect the
-        // interception's hold took: the actor is stranded and nothing feeds it.
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("host.wav");
+        let started = rig
+            .engine
+            .start_wav_recording(
+                CLIENT,
+                CALLER_CALL,
+                CALLER_TAG,
+                crate::engine::record::DecodedRecordingRequest {
+                    format: crate::engine::record::DecodedFormat::Wav,
+                    direction: RecordingDirection::Ingress,
+                    channels: RecordingChannels::Mono,
+                    limits: Default::default(),
+                    path: Some(path.to_string_lossy().into_owned()),
+                    recording_dir: None,
+                },
+            )
+            .await;
+        assert!(matches!(started, CmdResult::Ok { .. }), "{started:?}");
+        let (uri, frames) = super::tee_server().await;
+        let teed = rig
+            .engine
+            .handle(CLIENT, tee_of(CALLER_CALL, CALLER_TAG, &uri, Vec::new()))
+            .await;
+        assert!(matches!(teed, CmdResult::Ok { .. }), "{teed:?}");
+        // The answer to a re-offer re-installs the plain relay's flows over the redirect the holds
+        // took: the actor is stranded and nothing feeds it until the carry puts it back.
         let flows = rig
             .engine
             .calls
             .get(CALLER_CALL)
             .map(|call| call.relay_flows.clone())
             .expect("host");
+        let pinned = rig.engine.pin_call_recordings(CALLER_CALL, true);
         for (endpoint, action) in &flows {
             rig.engine
                 .datapath()
@@ -2140,27 +2166,47 @@ fn an_answers_carry_skipped_under_a_claim_is_done_when_the_join_is_refused() {
         if let Some(mut call) = rig.engine.calls.get_mut(CALLER_CALL) {
             call.pipeline = PipelineKind::Passthrough;
         }
-        // A join from another connection claims the call as that answer's carry begins.
-        let claim = rig
-            .engine
-            .joins
-            .claim(CALLER_CALL, BROWSER_CALL)
-            .expect("claim");
         rig.engine.carry_holds_across_answer(CALLER_CALL).await;
         rig.engine.carry_x3_across_answer(CALLER_CALL).await;
-        // The join is refused: it settles both calls, then lets go of the claim.
-        rig.engine
-            .settle_unjoined(&[CALLER_CALL, BROWSER_CALL])
-            .await;
-        drop(claim);
+        drop(pinned);
+        let refused = rig.join().await;
+        assert!(matches!(refused, CmdResult::Error { .. }), "{refused:?}");
         let before = delivered_of(&rig, CALLER_CALL);
+        while frames.try_recv().is_ok() {}
         rig.caller_sends(60, 10).await;
+        let audio = super::next_tee_audio(&frames).await;
+        assert!(!audio.is_empty(), "the tee still receives audio");
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
             delivered_of(&rig, CALLER_CALL) > before,
             "the warrant still delivers"
         );
-        assert!(rig.engine.joins.is_empty(), "nothing is left pending");
+        let stopped = rig
+            .engine
+            .handle(
+                CLIENT,
+                Command::StopRecording {
+                    call_id: CALLER_CALL.into(),
+                    from_tag: CALLER_TAG.into(),
+                    recording_id: None,
+                },
+            )
+            .await;
+        assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
+        let mut recorded_ms = 0;
+        for _ in 0..100 {
+            for event in rig.events_of() {
+                if let Event::RecordingFinished { duration_ms, .. } = event {
+                    recorded_ms = duration_ms;
+                }
+            }
+            if recorded_ms > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(recorded_ms > 0, "the recording kept receiving audio");
+        assert!(rig.engine.joins.is_empty());
     });
 }
 
@@ -2187,41 +2233,158 @@ fn a_release_landing_in_the_commit_window_is_settled_when_the_join_is_refused() 
     });
 }
 
-/// `unjoin_leg` and the end of a join by a delete settle what an answer left pending while they
-/// held the calls: nothing stays marked.
+/// A verb that rebuilds a call's media holds the call from the dispatcher on: a join that arrives
+/// while it runs is busy, and it is not interleaved.
 #[test]
-fn the_end_of_a_join_settles_what_an_answer_left_pending() {
+fn a_join_arriving_while_a_verb_runs_on_the_call_is_busy() {
     on_big_stack(async {
-        for by_delete in [false, true] {
+        for answer_local in [false, true] {
             let rig = rig(HostKeying::Plain).await;
-            rig.join_ok().await;
-            let (reached, resume) = rig.engine.join_pause.arm(JoinPoint::BeforeRestore);
-            let driver = async {
-                reached.notified().await;
-                // An answer already running on the host finds the claim of the end.
-                rig.engine.carry_holds_across_answer(CALLER_CALL).await;
-                assert!(rig.engine.joins.take_carry_pending(CALLER_CALL));
-                rig.engine.joins.mark_carry_pending(CALLER_CALL);
-                resume.notify_one();
-            };
-            let ending = async {
-                if by_delete {
-                    rig.engine
-                        .handle(CLIENT, delete(BROWSER_CALL, BROWSER_TAG))
-                        .await
-                } else {
-                    rig.engine.handle(CLIENT, unjoin_command()).await
+            let (_socket, address) = super::ice_lite_local::bound_on(9).await;
+            let command = if answer_local {
+                Command::AnswerLocal {
+                    call_id: CALLER_CALL.into(),
+                    from_tag: CALLER_TAG.into(),
+                    sdp: sdp_for(address, true),
+                    profile: Default::default(),
+                }
+            } else {
+                Command::Reoffer {
+                    call_id: CALLER_CALL.into(),
+                    from_tag: CALLER_TAG.into(),
+                    sdp: sdp_for(address, true),
+                    profile: Default::default(),
                 }
             };
-            let (ended, ()) = tokio::time::timeout(LONG, async { tokio::join!(ending, driver) })
+            let (reached, resume) = rig.engine.join_pause.arm(JoinPoint::InVerb);
+            let verb = rig.engine.handle(CLIENT, command);
+            let driver = async {
+                reached.notified().await;
+                let busy = rig.join().await;
+                assert!(
+                    reason_of(&busy).contains("join-leg-busy"),
+                    "answer_local={answer_local}: {busy:?}"
+                );
+                resume.notify_one();
+            };
+            let (_answered, ()) = tokio::time::timeout(LONG, async { tokio::join!(verb, driver) })
                 .await
-                .expect("the end answers");
-            assert!(matches!(ended, CmdResult::Ok { .. }), "{ended:?}");
-            assert!(
-                rig.engine.joins.is_empty(),
-                "by_delete={by_delete}: the pending carry was consumed by the end of the join"
-            );
+                .expect("the verb answers");
+            assert!(rig.engine.joins.is_empty(), "the guard is let go");
         }
+    });
+}
+
+/// A verb that reaches a call a join holds (claimed, paused) is refused `call-joined` before it
+/// changes anything: the call keeps its pipeline and its actor.
+#[test]
+fn a_verb_landing_on_a_claimed_call_changes_nothing() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let (_socket, address) = super::ice_lite_local::bound_on(9).await;
+        let joined = join_at(&rig, JoinPoint::AfterLock, async {
+            let before = (
+                kind_of(&rig, CALLER_CALL),
+                rig.engine.media().registration_of(CALLER_CALL),
+            );
+            for command in [
+                Command::Reoffer {
+                    call_id: CALLER_CALL.into(),
+                    from_tag: CALLER_TAG.into(),
+                    sdp: sdp_for(address, true),
+                    profile: Default::default(),
+                },
+                Command::AnswerLocal {
+                    call_id: CALLER_CALL.into(),
+                    from_tag: CALLER_TAG.into(),
+                    sdp: sdp_for(address, true),
+                    profile: Default::default(),
+                },
+            ] {
+                let answered = rig.engine.handle(CLIENT, command).await;
+                assert!(reason_of(&answered).contains("call-joined"), "{answered:?}");
+            }
+            assert_eq!(
+                before,
+                (
+                    kind_of(&rig, CALLER_CALL),
+                    rig.engine.media().registration_of(CALLER_CALL)
+                )
+            );
+        })
+        .await;
+        assert!(matches!(joined, CmdResult::Ok { .. }), "{joined:?}");
+    });
+}
+
+/// The interception's hold records its reason before it promotes (so a demote that looks meanwhile
+/// leaves the actor alone), and takes it back when the promotion fails.
+#[test]
+fn the_x3_hold_records_its_reason_early_and_takes_it_back_on_failure() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        let _config = with_x3_config(&mut rig);
+        let (reached, resume) = rig.engine.join_pause.arm(JoinPoint::InHold);
+        let attach = rig
+            .engine
+            .handle(CLIENT, attach_command(CALLER_CALL, xid_of(1), "callee"));
+        let driver = async {
+            reached.notified().await;
+            assert!(
+                rig.engine
+                    .calls
+                    .get(CALLER_CALL)
+                    .is_some_and(|call| call.promotion_reasons.contains(&PromotionReason::X3)),
+                "the reason is there while the promotion runs"
+            );
+            resume.notify_one();
+        };
+        let (attached, ()) = tokio::time::timeout(LONG, async { tokio::join!(attach, driver) })
+            .await
+            .expect("the attach answers");
+        assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+
+        // A promotion that fails leaves no reason behind.
+        let rig = two_leg_rig().await;
+        if let Some(mut call) = rig.engine.calls.get_mut(CALLER_CALL) {
+            call.relay_flows.clear();
+            call.pipeline = PipelineKind::Passthrough;
+        }
+        let held = rig
+            .engine
+            .hold_in_userspace(CALLER_CALL, PromotionReason::X3, PromoteMode::RelayOnly)
+            .await;
+        assert!(held.is_err(), "{held:?}");
+        assert!(
+            rig.engine
+                .calls
+                .get(CALLER_CALL)
+                .is_some_and(|call| call.promotion_reasons.is_empty()),
+            "the early reason was taken back"
+        );
+    });
+}
+
+/// The end of a join that finds a call held by another owner does not leak the join: it retries
+/// until the hold is gone, then ends the join.
+#[test]
+fn the_end_of_a_join_retries_while_a_stranger_holds_the_call() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        rig.join_ok().await;
+        rig.engine.joins.hold_foreign(CALLER_CALL);
+        let driver = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            rig.engine.joins.release_foreign(CALLER_CALL);
+        };
+        let (ended, ()) = tokio::time::timeout(LONG, async {
+            tokio::join!(rig.engine.handle(CLIENT, unjoin_command()), driver)
+        })
+        .await
+        .expect("the unjoin answers");
+        assert!(matches!(ended, CmdResult::Ok { .. }), "{ended:?}");
+        assert!(rig.engine.joins.is_empty(), "the join is gone");
+        assert_ne!(kind_of(&rig, CALLER_CALL), PipelineKind::Joined);
     });
 }
 

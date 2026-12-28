@@ -591,6 +591,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(refusal) = super::call_video::video_relay_refusal(&command) {
             return refusal;
         }
+        // Held to the end of the verb (see `join_dispatch_guard`).
+        let _join_hold = match self.join_dispatch_guard(client, &command) {
+            Ok(hold) => hold,
+            Err(reason) => return error_result(command_name(&command), &reason),
+        };
+        #[cfg(test)]
+        self.join_pause.at(super::join_leg::JoinPoint::InVerb).await;
         match command {
             Command::JoinLeg {
                 call_id,
