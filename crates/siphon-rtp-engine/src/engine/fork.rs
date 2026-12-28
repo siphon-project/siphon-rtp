@@ -134,6 +134,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // media call and skips. On a call that already runs in the media slow path (transcode/record)
         // this is a no-op.
         if pipeline == PipelineKind::Passthrough && !self.media.is_media_call(call_id) {
+            // A promotion is a hold like any other: a call a join owns is refused, and a join
+            // that arrives meanwhile is busy (`hold_in_userspace` is the choke point).
+            let _join_hold = match self.join_verb_guard(call_id) {
+                Ok(hold) => hold,
+                Err(reason) => return error_result("subscribe_request", &reason),
+            };
             if let Err(reason) = self.promote_passthrough(call_id).await {
                 return error_result("subscribe_request: promote relay", &reason);
             }

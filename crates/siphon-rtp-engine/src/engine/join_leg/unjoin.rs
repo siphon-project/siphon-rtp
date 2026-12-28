@@ -71,16 +71,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
             _ => return unknown_call(call_id),
         }
-        let _changing = self.x3_sessions.lock.lock().await;
-        let Some((host, lender, _claim)) = self.joins.take_pair(call_id) else {
-            return error_result(
-                "unjoin_leg",
-                &"join-leg-not-joined: the call is not the host of a join",
-            );
+        let (stopped, host, lender, claim) = {
+            let _changing = self.x3_sessions.lock.lock().await;
+            let Some((host, lender, claim)) = self.joins.take_pair(call_id) else {
+                return error_result(
+                    "unjoin_leg",
+                    &"join-leg-not-joined: the call is not the host of a join",
+                );
+            };
+            let stopped = self
+                .dissolve_locked(&host, &lender, None, JoinEndReason::Unjoined)
+                .await;
+            (stopped, host, lender, claim)
         };
-        let stopped = self
-            .dissolve_locked(&host, &lender, None, JoinEndReason::Unjoined)
-            .await;
+        // The lock is free and the claim still held: what a release left to the join is settled.
+        self.settle_unjoined(&[&host, &lender]).await;
+        drop(claim);
         if stopped.is_empty() {
             return ok_empty();
         }
@@ -110,12 +116,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if self.joins.peer_of(call_id).is_none() && !self.joins.is_claimed(call_id) {
             return;
         }
-        let _changing = self.x3_sessions.lock.lock().await;
-        let Some((host, lender, _claim)) = self.joins.take_pair(call_id) else {
-            return;
+        let (host, lender, claim) = {
+            let _changing = self.x3_sessions.lock.lock().await;
+            let Some((host, lender, claim)) = self.joins.take_pair(call_id) else {
+                return;
+            };
+            self.dissolve_locked(&host, &lender, Some(call_id), reason)
+                .await;
+            (host, lender, claim)
         };
-        self.dissolve_locked(&host, &lender, Some(call_id), reason)
-            .await;
+        self.settle_unjoined(&[&host, &lender]).await;
+        drop(claim);
     }
 
     /// End the join of `host_id` and `lender_id`, whose registry entries the caller has taken. The

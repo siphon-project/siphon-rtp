@@ -56,7 +56,9 @@ pub(super) struct JoinPeer {
 pub(super) struct Joins {
     /// Calls a `join_leg` is working on, so two joins naming one call (crossed, or twice) never
     /// interleave: the second is refused `join-leg-busy`.
-    claims: Box<DashMap<String, ()>>,
+    claims: Box<DashMap<String, u64>>,
+    /// The next claim owner token.
+    next_token: std::sync::atomic::AtomicU64,
     /// Calls a verb that dials a bot is working on, with how many: a join over one of them is
     /// refused `join-leg-busy`, so the verb's commit cannot interleave with a join's.
     verbs: Box<DashMap<String, usize>>,
@@ -64,15 +66,20 @@ pub(super) struct Joins {
 }
 
 /// Holds both calls of a join in progress; frees them however the join ends.
-struct JoinClaim<'a> {
+pub(super) struct JoinClaim<'a> {
     joins: &'a Joins,
     keys: [String; 2],
+    /// The owner token each key was claimed with (`0`: held by another owner, not ours to free): a
+    /// claim frees only what it took, so it can never drop another owner's hold on a call.
+    tokens: [u64; 2],
 }
 
 impl Drop for JoinClaim<'_> {
     fn drop(&mut self) {
-        for key in &self.keys {
-            self.joins.claims.remove(key);
+        for (key, token) in self.keys.iter().zip(self.tokens) {
+            if token != 0 {
+                self.joins.claims.remove_if(key, |_, owner| *owner == token);
+            }
         }
     }
 }
@@ -107,25 +114,56 @@ impl Joins {
         Some(guard)
     }
 
+    /// The next owner token (never `0`).
+    fn token(&self) -> u64 {
+        self.next_token
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1
+    }
+
+    /// Take `key` for `token` if nobody holds it; `0` when someone does.
+    fn take_key(&self, key: &str) -> u64 {
+        let token = self.token();
+        match self.claims.entry(key.to_string()) {
+            dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                vacant.insert(token);
+                token
+            }
+            dashmap::mapref::entry::Entry::Occupied(_) => 0,
+        }
+    }
+
     /// Claim both calls, the lexically smaller key first, so two crossed joins contend on the same
-    /// key and exactly one wins. `None` when either is already claimed or joined.
-    fn claim<'a>(&'a self, first: &str, second: &str) -> Option<JoinClaim<'a>> {
+    /// key and exactly one wins. `None` when either is already claimed or joined, or a verb that
+    /// dials a bot holds either.
+    pub(super) fn claim<'a>(&'a self, first: &str, second: &str) -> Option<JoinClaim<'a>> {
         let mut keys = [first.to_string(), second.to_string()];
         keys.sort();
-        let taken = |key: &str| self.claims.insert(key.to_string(), ()).is_some();
-        if taken(&keys[0]) {
+        if keys.iter().any(|key| self.by_call.contains_key(key)) {
             return None;
         }
-        let claim = JoinClaim { joins: self, keys };
+        let tokens = [self.take_key(&keys[0]), 0];
+        let mut claim = JoinClaim {
+            joins: self,
+            keys,
+            tokens,
+        };
         // The first key is ours now: a failure on the second drops the claim and frees it.
-        if taken(&claim.keys[1]) {
-            self.claims.remove(&claim.keys[0]);
-            std::mem::forget(claim);
+        if claim.tokens[0] == 0 {
+            return None;
+        }
+        claim.tokens[1] = self.take_key(&claim.keys[1]);
+        if claim.tokens[1] == 0 {
             return None;
         }
         // A verb that dials a bot on either call keeps it: the claims are already ours, so a verb
         // arriving now sees them and gives way.
         if claim.keys.iter().any(|key| self.verbs.contains_key(key)) {
+            return None;
+        }
+        // A join recorded between the first look and the claim (it holds no claim once it is
+        // recorded) is not ours to work on.
+        if claim.keys.iter().any(|key| self.by_call.contains_key(key)) {
             return None;
         }
         Some(claim)
@@ -140,7 +178,7 @@ impl Joins {
         self.by_call.get(call_id).map(|entry| entry.value().clone())
     }
 
-    fn record(&self, host: &str, lender: &str) {
+    pub(super) fn record(&self, host: &str, lender: &str) {
         self.by_call.insert(
             host.to_string(),
             JoinPeer {
@@ -163,15 +201,16 @@ impl Joins {
     /// Both calls are claimed first, so an end of either call that looks while the pair is being
     /// put back waits for it (`end_join_of`) and a verb on either is refused. The caller holds the
     /// interception sessions lock and ends the join with `dissolve_locked`, which frees the claims.
-    fn take_pair(&self, call_id: &str) -> Option<(String, String, JoinClaim<'_>)> {
+    pub(super) fn take_pair(&self, call_id: &str) -> Option<(String, String, JoinClaim<'_>)> {
         let peer = self.by_call.get(call_id)?.peer.clone();
-        self.claims.insert(call_id.to_string(), ());
-        self.claims.insert(peer.clone(), ());
         // Freed when the caller drops it, however its end of the join goes (a dropped future
-        // included), never by hand.
+        // included), never by hand. A key someone else holds stays theirs: this claim owns only
+        // what it took, and the other owner's drop frees the rest.
+        let tokens = [self.take_key(call_id), self.take_key(&peer)];
         let claim = JoinClaim {
             joins: self,
             keys: [call_id.to_string(), peer],
+            tokens,
         };
         let (host, lender) = self.take_pair_claimed(call_id)?;
         Some((host, lender, claim))
@@ -186,11 +225,6 @@ impl Joins {
             JoinRole::Host => (call_id.to_string(), own.peer),
             JoinRole::Lender => (own.peer, call_id.to_string()),
         })
-    }
-
-    /// Whether a verb that dials a bot holds the call.
-    fn is_verb_held(&self, call_id: &str) -> bool {
-        self.verbs.contains_key(call_id)
     }
 
     /// The `(host, lender)` call ids of the join `call_id` is part of.
@@ -230,6 +264,10 @@ pub(super) enum JoinPoint {
     BeforeHold,
     /// A hold on a call has done its awaits and is about to record its reason.
     InHold,
+    /// A release is about to demote a call that nothing holds any more.
+    InDemote,
+    /// The lender's key is in; nothing has been released yet and the interception lock is not held.
+    BeforeRelease,
 }
 
 /// An armed pause: the point, the signal that it was reached, and the signal to go on.
@@ -407,16 +445,47 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return *refused("same-call", "a call cannot be joined with itself");
         }
         let Some(claim) = self.joins.claim(call_id, lender_id) else {
-            let verb_held = self.joins.is_verb_held(call_id) || self.joins.is_verb_held(lender_id);
             return *refused(
                 "busy",
-                if verb_held {
-                    "a verb that dials a bot is working on one of the calls"
+                if self.joins.peer_of(call_id).is_some() || self.joins.peer_of(lender_id).is_some()
+                {
+                    "the call is already joined, lent, or seated in a conference room"
                 } else {
-                    "another join_leg is working on one of the calls"
+                    "another operation is working on one of the calls"
                 },
             );
         };
+        let result = self
+            .join_leg_claimed(client, call_id, from_tag, lender)
+            .await;
+        // The join owns the calls until here: a release that landed while it held the claim left
+        // the pipeline to it (`demote_if_idle`), so a call this join leaves un-joined is settled now
+        // that the interception lock is free and before the claim is.
+        self.settle_unjoined(&[call_id, lender_id]).await;
+        drop(claim);
+        result
+    }
+
+    /// Settle every call of `ids` that is not joined: a hold released while a join owned the call
+    /// is demoted now, so a call a join leaves un-joined is as it would be had the join never come.
+    pub(super) async fn settle_unjoined(&self, ids: &[&str]) {
+        for id in ids {
+            if self.joins.peer_of(id).is_none() {
+                self.demote_if_idle_owned(id).await;
+            }
+        }
+    }
+
+    /// [`Self::join_leg`] with both calls claimed by the caller.
+    #[allow(clippy::too_many_lines)]
+    async fn join_leg_claimed(
+        &self,
+        client: ClientId,
+        call_id: &str,
+        from_tag: &str,
+        lender: &JoinedLeg,
+    ) -> CmdResult {
+        let lender_id = lender.call_id.as_str();
         let host_first = match self.read_join_leg(client, call_id, from_tag, JoinRole::Host) {
             Ok(read) => read,
             Err(result) => return *result,
@@ -462,6 +531,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 return *refused("no-transcode", &reason);
             }
         }
+        #[cfg(test)]
+        self.join_pause.at(JoinPoint::BeforeRelease).await;
         // A recording either call was added to cannot follow it into the relay. Released here, before
         // the interception lock: releasing a hold can carry interceptions onto a rebuilt media path,
         // which takes that lock itself. The calls are read again once the lock is held.
@@ -471,13 +542,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 siphon_rtp_proto::RecordingSourceRemovedReason::SourceReleased,
             )
             .await;
+            // The release left the pipeline to this join (the claim is held): a host that was
+            // promoted only for the recording goes back to its kernel relay now, so a join that then
+            // fails restores it, and a refusal leaves it as it was. No interception lock is held,
+            // so this may carry an interception, which takes it. (A relock under the lock cannot
+            // happen: every release under a claim is a no-op until here.)
+            self.demote_if_idle_owned(id).await;
         }
         // The calls' lawful interceptions follow their legs (ETSI TS 103 221-2): a warrant is never
         // refused, since a refusal would tell the target. The set cannot change under the join.
-        let changing = self.x3_sessions.lock.lock().await;
-        // The claim is released before the lock (fields drop in order), so the lock is never free
-        // while the claim is gone, and nothing else owns the claim's keys.
-        let _held = (claim, changing);
+        // Freed on return, before the caller's claim: the lock is never free while the claim is gone.
+        let _changing = self.x3_sessions.lock.lock().await;
         #[cfg(test)]
         self.join_pause.at(JoinPoint::AfterLock).await;
         // Both calls are read again now, with the lock held and nothing changed: either can have been
@@ -611,6 +686,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     held_host(host_key),
                     held_lent(None),
                     None,
+                    None,
                 )
                 .await;
         };
@@ -636,6 +712,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let owner_events = self.event_sink(host.seat.owner);
         self.media
             .register(media_call, self.datapath.clone(), owner_events);
+        // This join's actor, by identity: an unwind stops it and never a later call's.
+        let registration = self.media.registration_of(call_id);
         // A kernel-relayed host's released peer must not forward into the kept party from before the
         // redirect to its release: its flows drop until the join is recorded (a failed join
         // installs the relay's flows again).
@@ -661,6 +739,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     held_host(host_key),
                     held_lent(Some(lent_key)),
                     None,
+                    registration,
                 )
                 .await;
         }
@@ -670,7 +749,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Err(reason) = retargeted {
             tracing::error!(target: "siphon_rtp::media", call_id, reason, "join_leg: retarget the lent leg");
             return self
-                .unwind_commit(reason, held_host(host_key), held_lent(Some(lent_key)), None)
+                .unwind_commit(
+                    reason,
+                    held_host(host_key),
+                    held_lent(Some(lent_key)),
+                    None,
+                    registration,
+                )
                 .await;
         }
         // Each leg with an ICE agent keeps following the pair it selects, now into the relay.
@@ -691,6 +776,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     held_host(host_key),
                     held_lent(Some(lent_key)),
                     Some(&gone),
+                    registration,
                 )
                 .await;
         }
@@ -897,16 +983,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         host: HeldLeg<'_>,
         lent: HeldLeg<'_>,
         gone: Option<&str>,
+        registration: Option<tokio::task::Id>,
     ) -> CmdResult {
         // Nothing may run beside the pipelines that go back.
-        // Only the actor this join registered: a call deleted and created again under the same id
-        // owns its own actor, which is not ours to stop.
-        let same_host = self
-            .calls
-            .get(&host.read.call_id)
-            .is_none_or(|call| call.instance == host.read.instance);
-        if same_host {
-            self.media.stop(&host.read.call_id).await;
+        // Only the actor this join registered, by identity: a call deleted and created again under
+        // the same id owns its own actor, which is not ours to stop.
+        if let Some(registration) = registration {
+            self.media
+                .stop_registration(&host.read.call_id, registration)
+                .await;
         }
         let lent_back = if gone == Some(lent.read.call_id.as_str()) {
             true

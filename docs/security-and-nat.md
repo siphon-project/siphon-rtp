@@ -2154,8 +2154,12 @@ only who owns them, never what each leg accepts.
   hold (`hold_in_userspace`, except the interception's) takes the same guard and is refused
   `call-joined`; every release (`demote_if_idle`) takes it too and, on a call that is claimed or
   joined, only drops its reason and leaves the media alone. The join settles the call itself when it
-  puts it back. One choke point, so no verb or internal release can promote, demote, deregister or
-  re-register an actor under a join.
+  puts it back (every exit that leaves a call un-joined settles it once the interception lock is free
+  and before the claim is). An interception's own release runs under the interception lock, which
+  already orders it against a join, so it takes no guard and a join arriving meanwhile waits on the
+  lock exactly as it would with no interception. Also guarded: the SIPREC promotion, the carry of
+  holds across an answer, and the single-call recording (before its file opens). A claim frees only
+  the keys it took, and a call that is already joined cannot be claimed.
 - **An interception's hold does not change a failed join.** A kernel-relayed host held in userspace
   only for an interception is restored like an unintercepted one: its flows are installed again and
   its interceptions take their hold again. The released peer's flows drop from the redirect until the

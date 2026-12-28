@@ -796,7 +796,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// stranded actor is retired and the relay promoted again (processing or relay-only, as the
     /// holds require), every answered SIPREC subscription's raw tee is re-attached to the actor now
     /// carrying the call, and the WebSocket tee is re-tapped onto the new path.
+    ///
+    /// A call a join owns carries nothing here: the guard keeps this from deregistering or promoting
+    /// under the join's relay (the dispatcher refuses an answer on such a call, but one already
+    /// running when the join claimed it gets here), and the join has released those holds.
     pub(super) async fn carry_holds_across_answer(&self, call_id: &str) {
+        let Ok(_join_hold) = self.join_verb_guard(call_id) else {
+            return;
+        };
         let Some((pipeline, reasons)) = self.owned_call_internal(call_id, |call| {
             (call.pipeline, call.promotion_reasons.clone())
         }) else {
@@ -869,6 +876,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(mut call) = self.calls.get_mut(call_id) {
             call.promotion_reasons.remove(&reason);
         }
+        if reason == PromotionReason::X3 {
+            // An interception's release runs under the interception lock, which already orders it
+            // against a join's commit: it takes no guard (a join arriving meanwhile must wait on the
+            // lock as it would with no interception, never answer busy), and leaves a call a join
+            // owns to the join.
+            if !self.join_claimed(call_id) {
+                Box::pin(self.demote_if_idle_owned(call_id)).await;
+            }
+            return;
+        }
         self.demote_if_idle(call_id).await;
     }
 
@@ -906,6 +923,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// [`Self::demote_if_idle`] for the owner of the call's pipeline (the join that has just put the
     /// call back on its own).
     pub(super) async fn demote_if_idle_owned(&self, call_id: &str) {
+        #[cfg(test)]
+        self.join_pause
+            .at(super::join_leg::JoinPoint::InDemote)
+            .await;
         // A crypto-bridged call a takeover held on the actor: an interception or a pcap capture
         // attached to it is carried by the bridge itself, so once nothing else needs the decoded
         // audio the call goes back to its bridge and they follow it (ETSI TS 103 221-2 §5.2: an

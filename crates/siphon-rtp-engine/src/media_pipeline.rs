@@ -5008,10 +5008,43 @@ impl MediaRegistry {
         }
     }
 
+    /// The identity of the actor registered under `call_id` right now, to stop that registration
+    /// and no other later ([`Self::stop_registration`]).
+    #[must_use]
+    pub fn registration_of(&self, call_id: &str) -> Option<tokio::task::Id> {
+        self.calls.get(call_id).map(|handle| handle.task.id())
+    }
+
+    /// [`Self::stop`] for one registration: a no-op when `call_id` has been registered again since
+    /// (a call created under the id owns its own actor, which is not the caller's to stop).
+    pub async fn stop_registration(&self, call_id: &str, registration: tokio::task::Id) {
+        let Some(mut task) = self.detach_actor_matching(call_id, Some(registration)) else {
+            return;
+        };
+        if tokio::time::timeout(ACTOR_TEARDOWN_GRACE, &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
     /// Remove `call_id`'s actor from the registry and its routes, and tell it to stop; the caller
     /// decides whether to wait for it.
     fn detach_actor(&self, call_id: &str) -> Option<tokio::task::JoinHandle<()>> {
-        let (_, handle) = self.calls.remove(call_id)?;
+        self.detach_actor_matching(call_id, None)
+    }
+
+    /// [`Self::detach_actor`], only for the registration `only` names when it is given.
+    fn detach_actor_matching(
+        &self,
+        call_id: &str,
+        only: Option<tokio::task::Id>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let (_, handle) = self.calls.remove_if(call_id, |_, handle| {
+            only.is_none_or(|id| handle.task.id() == id)
+        })?;
         // Dropped first (`dispatch` holds a route while it queues), so no packet queues behind `Stop`.
         for endpoint in handle
             .endpoints

@@ -396,6 +396,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 &"no recording directory (set recording-dir)",
             );
         };
+        // Held against a join from before the file opens: a refused hold leaves no file behind.
+        let _join_hold = match self.join_verb_guard(call_id) {
+            Ok(hold) => hold,
+            Err(reason) => return error_result("start_recording", &reason),
+        };
         // Open the pcap up front so a bad path fails cleanly before we promote or spawn anything.
         let path = format!("{directory}/{}.pcap", super::scope::external(call_id));
         let file = match tokio::fs::File::create(&path).await {
@@ -708,6 +713,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
 
         let encoding = request.format.encoding(rate, channels)?;
+        // Held against a join from before the file opens: a refused hold leaves no file behind.
+        let _join_hold = self.join_verb_guard(call_id)?;
         let recording_id = self.next_recording_id();
         let (path, file) = open_recording_output(
             call_id,

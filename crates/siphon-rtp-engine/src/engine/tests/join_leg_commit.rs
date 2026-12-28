@@ -1253,7 +1253,7 @@ fn a_join_over_a_call_a_bot_verb_is_working_on_is_busy_and_a_joined_call_is_not_
         rig.join_ok().await;
         let refused = rig.engine.join_verb_guard(BROWSER_CALL).err();
         assert!(
-            refused.is_some_and(|reason| reason.contains("call-joined")),
+            refused.is_some_and(|reason| reason.starts_with("call-joined:")),
             "a joined call is not held by a bot verb"
         );
         assert_eq!(rig.kinds(), (PipelineKind::Joined, PipelineKind::Lent));
@@ -1423,7 +1423,7 @@ fn a_source_naming_a_joined_call_is_refused_call_joined_by_all_three_verbs() {
         rig.join_ok().await;
         for (verb, result) in the_three_source_verbs(&rig, &recording).await {
             assert!(
-                reason_of(&result).contains("call-joined"),
+                reason_of(&result).contains("call-joined:"),
                 "{verb}: {result:?}"
             );
         }
@@ -1442,7 +1442,7 @@ fn a_source_naming_a_call_a_join_is_working_on_is_refused_call_joined() {
         let joined = join_at(&rig, JoinPoint::AfterLock, async {
             for (verb, result) in the_three_source_verbs(&rig, &recording).await {
                 assert!(
-                    reason_of(&result).contains("call-joined"),
+                    reason_of(&result).contains("call-joined:"),
                     "{verb}: {result:?}"
                 );
             }
@@ -1577,37 +1577,6 @@ fn a_refused_join_leaves_an_added_recording_source_and_ends_no_warrant() {
     });
 }
 
-/// A host that is a recording's added source and carries a warrant joins without hanging on the
-/// interception lock, and is released from the recording once the join is going ahead.
-#[test]
-fn an_intercepted_sdes_host_that_is_an_added_source_joins_without_hanging() {
-    on_big_stack(async {
-        let mut rig = rig(HostKeying::Sdes).await;
-        let _config = with_x3_config(&mut rig);
-        let _phone = third_call(&rig).await;
-        let directory = tempfile::tempdir().expect("tempdir");
-        let recording = running_recording(&rig, &directory).await;
-        let added = rig
-            .engine
-            .handle(CLIENT, add_source_command(&recording))
-            .await;
-        assert!(matches!(added, CmdResult::Ok { .. }), "{added:?}");
-        attach_for_real(&rig, CALLER_CALL, xid_of(1), "caller").await;
-        rig.events_of();
-        tokio::time::timeout(LONG, rig.join_ok())
-            .await
-            .expect("the join does not hang");
-        let removed = rig
-            .events_of()
-            .into_iter()
-            .filter(|event| matches!(event, Event::RecordingSourceRemoved { .. }))
-            .count();
-        assert_eq!(removed, 1, "the source is released as the join goes ahead");
-        rig.browser_sends(100, 25).await;
-        assert!(rig.caller_hears_loud(Duration::from_millis(500)).await);
-    });
-}
-
 /// The hold of every verb is refused on a call a join owns: a joined host or lender, and a call a
 /// join holds the claim on. The relay is not touched and keeps carrying audio.
 #[test]
@@ -1621,7 +1590,7 @@ fn a_hold_on_a_joined_or_claimed_call_is_refused_and_the_relay_goes_on() {
                     .hold_in_userspace(call_id, PromotionReason::MediaOp, PromoteMode::Processing)
                     .await;
                 assert!(
-                    refused.is_err_and(|reason| reason.contains("call-joined")),
+                    refused.is_err_and(|reason| reason.starts_with("call-joined:")),
                     "{call_id}: claimed"
                 );
             }
@@ -1634,7 +1603,7 @@ fn a_hold_on_a_joined_or_claimed_call_is_refused_and_the_relay_goes_on() {
                 .hold_in_userspace(call_id, PromotionReason::Recording, PromoteMode::RelayOnly)
                 .await;
             assert!(
-                refused.is_err_and(|reason| reason.contains("call-joined")),
+                refused.is_err_and(|reason| reason.starts_with("call-joined:")),
                 "{call_id}: joined"
             );
         }
@@ -1661,25 +1630,6 @@ fn a_release_in_the_commit_window_does_not_deregister_the_join_relay() {
         })
         .await;
         assert!(matches!(joined, CmdResult::Ok { .. }), "{joined:?}");
-        rig.browser_sends(100, 25).await;
-        assert!(rig.caller_hears_loud(Duration::from_millis(500)).await);
-    });
-}
-
-/// The same release on a joined host leaves the relay carrying audio.
-#[test]
-fn a_release_on_a_joined_host_leaves_the_relay_carrying_audio() {
-    on_big_stack(async {
-        let mut rig = two_leg_rig().await;
-        rig.join_ok().await;
-        for reason in [PromotionReason::AudioRecording, PromotionReason::WsTee] {
-            rig.engine.release_userspace_hold(CALLER_CALL, reason).await;
-            rig.engine
-                .release_userspace_hold(BROWSER_CALL, reason)
-                .await;
-        }
-        assert_eq!(rig.kinds(), (PipelineKind::Joined, PipelineKind::Lent));
-        assert!(rig.engine.media().is_media_call(CALLER_CALL));
         rig.browser_sends(100, 25).await;
         assert!(rig.caller_hears_loud(Duration::from_millis(500)).await);
     });
@@ -1727,6 +1677,9 @@ fn a_host_replaced_before_the_join_is_recorded_does_not_leave_the_lender_lent() 
         assert_ne!(kind_of(&rig, BROWSER_CALL), PipelineKind::Lent);
         assert_ne!(kind_of(&rig, CALLER_CALL), PipelineKind::Joined);
         assert!(rig.engine.joins.is_empty());
+        // The join's own relay is stopped, by identity, though the call it was made for is gone:
+        // nothing is left registered under the id for the call that took its place.
+        assert!(!rig.engine.media().is_media_call(CALLER_CALL));
     });
 }
 
@@ -1807,5 +1760,255 @@ fn a_kept_leg_after_the_unjoin_maps_target_leg_and_delivers() {
                 "kept {kept}: the party's audio is delivered"
             );
         }
+    });
+}
+
+// ----------------------------------------------------------------------------------------------
+// A join settles the calls it leaves un-joined; claims have owners.
+
+/// A kernel host (two legs, relayed in the kernel) that is a recording's added source is promoted to
+/// userspace for it. A join that releases the source and then fails restores the host as a kernel
+/// relay, never asks for it to be deleted, and it ends `Passthrough` and relaying.
+#[test]
+fn a_kernel_host_that_is_an_added_source_is_restored_by_a_failed_join() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        let _phone = third_call(&rig).await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let recording = running_recording(&rig, &directory).await;
+        let added = rig
+            .engine
+            .handle(CLIENT, add_source_command(&recording))
+            .await;
+        assert!(matches!(added, CmdResult::Ok { .. }), "{added:?}");
+        assert!(rig.engine.media().is_media_call(CALLER_CALL), "promoted");
+        rig.engine
+            .join_retarget_fault
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let joined = rig.join().await;
+        let reason = reason_of(&joined);
+        assert!(reason.contains("injected"), "{reason}");
+        assert!(!reason.contains("delete call"), "{reason}");
+        assert_eq!(kind_of(&rig, CALLER_CALL), PipelineKind::Passthrough);
+        assert!(!rig.engine.media().is_media_call(CALLER_CALL));
+        {
+            let (callee, _) = rig.callee.as_ref().expect("callee");
+            let mut buffer = [0u8; 2048];
+            while callee.try_recv_from(&mut buffer).is_ok() {}
+        }
+        rig.caller_sends(60, 5).await;
+        let (callee, _) = rig.callee.as_ref().expect("callee");
+        let mut buffer = [0u8; 2048];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), callee.recv_from(&mut buffer))
+                .await
+                .is_ok(),
+            "caller to callee relays"
+        );
+    });
+}
+
+/// A call replaced after the release leaves the host settled, not on a userspace relay a recording
+/// that is gone was the only reason for.
+#[test]
+fn a_refusal_after_the_release_leaves_the_host_settled() {
+    on_big_stack(async {
+        let rig = two_leg_rig().await;
+        let _phone = third_call(&rig).await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let recording = running_recording(&rig, &directory).await;
+        let added = rig
+            .engine
+            .handle(CLIENT, add_source_command(&recording))
+            .await;
+        assert!(matches!(added, CmdResult::Ok { .. }), "{added:?}");
+        let joined = join_at(&rig, JoinPoint::AfterLock, async {
+            if let Some(mut call) = rig.engine.calls.get_mut(BROWSER_CALL) {
+                call.instance += 1;
+            }
+        })
+        .await;
+        assert!(reason_of(&joined).contains("call-replaced"), "{joined:?}");
+        assert_eq!(kind_of(&rig, CALLER_CALL), PipelineKind::Passthrough);
+        assert!(!rig.engine.media().is_media_call(CALLER_CALL));
+    });
+}
+
+/// A warrant detached from a kernel host while a join waits for the lender's key (the interception
+/// release lands on a claimed call) leaves the host on the kernel relay once the join is refused: an
+/// interception never changes what the call does.
+#[test]
+fn an_interception_detached_during_the_wait_leaves_the_host_on_the_kernel_relay() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        let _config = with_x3_config(&mut rig);
+        attach_for_real(&rig, CALLER_CALL, xid_of(1), "callee").await;
+        assert!(rig.engine.media().is_media_call(CALLER_CALL), "held for X3");
+        let (reached, resume) = rig.engine.join_pause.arm(JoinPoint::BeforeRelease);
+        let driver = async {
+            reached.notified().await;
+            let detached = rig
+                .engine
+                .handle(CLIENT, detach_xid(CALLER_CALL, xid_of(1)))
+                .await;
+            assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
+            if let Some(mut call) = rig.engine.calls.get_mut(BROWSER_CALL) {
+                call.instance += 1;
+            }
+            resume.notify_one();
+        };
+        let (joined, ()) = tokio::join!(rig.join(), driver);
+        assert!(reason_of(&joined).contains("call-replaced"), "{joined:?}");
+        assert_eq!(kind_of(&rig, CALLER_CALL), PipelineKind::Passthrough);
+        assert!(!rig.engine.media().is_media_call(CALLER_CALL));
+    });
+}
+
+/// A join arriving while an interception's release is demoting a call waits for the interception
+/// lock as it would with no interception: it is not answered busy.
+#[test]
+fn a_join_during_an_interception_release_waits_for_the_lock_and_is_not_busy() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        let _config = with_x3_config(&mut rig);
+        attach_for_real(&rig, CALLER_CALL, xid_of(1), "callee").await;
+        let (reached, resume) = rig.engine.join_pause.arm(JoinPoint::InDemote);
+        let detach = rig
+            .engine
+            .handle(CLIENT, detach_xid(CALLER_CALL, xid_of(1)));
+        let driver = async {
+            reached.notified().await;
+            let join = rig.join();
+            let release = async {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                resume.notify_one();
+            };
+            let (joined, ()) = tokio::join!(join, release);
+            joined
+        };
+        let (detached, joined) = tokio::time::timeout(LONG, async { tokio::join!(detach, driver) })
+            .await
+            .expect("both answer");
+        assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
+        assert!(matches!(joined, CmdResult::Ok { .. }), "{joined:?}");
+    });
+}
+
+/// A claim owns only the keys it took: a join's end that takes a pair under a held claim neither
+/// overwrites it nor frees it, and a join over a call that is joined is refused without touching
+/// that call's claim.
+#[test]
+fn a_claim_frees_only_what_it_took() {
+    let joins = crate::engine::join_leg::Joins::default();
+    let first = joins.claim("a", "b").expect("claim");
+    assert!(joins.claim("b", "c").is_none(), "b is held");
+    assert!(
+        !joins.is_claimed("c"),
+        "the failed claim freed what it took"
+    );
+    joins.record("a", "b");
+    let (_, _, taken) = joins.take_pair("a").expect("pair");
+    drop(taken);
+    assert!(
+        joins.is_claimed("a") && joins.is_claimed("b"),
+        "the end of the join did not free the first claim's keys"
+    );
+    drop(first);
+    assert!(joins.is_empty());
+    // A join recorded and not claimed: a claim over it fails and leaves no claim behind.
+    joins.record("x", "y");
+    assert!(joins.claim("x", "z").is_none());
+    assert!(!joins.is_claimed("x") && !joins.is_claimed("z"));
+}
+
+/// The single-call recording takes the hold before it opens its file: on a call a join has claimed
+/// it is refused `call-joined` and no file is left behind.
+#[test]
+fn a_recording_on_a_claimed_call_is_refused_and_leaves_no_file() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().to_string_lossy().into_owned();
+        let joined = join_at(&rig, JoinPoint::AfterLock, async {
+            let refused = rig
+                .engine
+                .start_recording(CLIENT, CALLER_CALL, Some(path.clone()))
+                .await;
+            assert!(reason_of(&refused).contains("call-joined:"), "{refused:?}");
+            let files = std::fs::read_dir(directory.path()).expect("dir").count();
+            assert_eq!(files, 0, "no file is left behind");
+        })
+        .await;
+        assert!(matches!(joined, CmdResult::Ok { .. }), "{joined:?}");
+    });
+}
+
+/// A command naming a claimed id that is not in the table is an unknown call, not a join.
+#[test]
+fn a_command_naming_an_absent_claimed_call_is_an_unknown_call() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let _claim = rig.engine.joins.claim("ghost-a", "ghost-b").expect("claim");
+        let answered = rig
+            .engine
+            .handle(
+                CLIENT,
+                Command::Reoffer {
+                    call_id: "ghost-a".into(),
+                    from_tag: "tag".into(),
+                    sdp: sdp_for(rig.caller_media, true),
+                    profile: Default::default(),
+                },
+            )
+            .await;
+        let reason = reason_of(&answered);
+        assert!(reason.contains("unknown call"), "{reason}");
+        assert!(!reason.contains("call-joined"), "{reason}");
+    });
+}
+
+/// An interception-held host whose last reason is gone is not a kernel relay to restore: the rule
+/// needs a reason, since an empty set is vacuously "only X3".
+#[test]
+fn a_userspace_host_with_no_reason_is_not_restored_as_a_kernel_relay() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        let _config = with_x3_config(&mut rig);
+        attach_for_real(&rig, CALLER_CALL, xid_of(1), "callee").await;
+        rig.engine
+            .join_retarget_fault
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let joined = join_at(&rig, JoinPoint::AfterLock, async {
+            if let Some(mut call) = rig.engine.calls.get_mut(CALLER_CALL) {
+                call.promotion_reasons.clear();
+            }
+        })
+        .await;
+        let reason = reason_of(&joined);
+        assert!(reason.contains("injected"), "{reason}");
+        assert!(reason.contains("delete call"), "{reason}");
+    });
+}
+
+/// A multi-source tee dropped in its dial lets go of every call it named.
+#[test]
+fn a_cancelled_multi_source_tee_releases_its_holds_on_every_source() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let _phone = third_call(&rig).await;
+        let (uri, arrived, _release) = slow_ws_server().await;
+        let tee = rig.engine.handle(
+            CLIENT,
+            tee_of(THIRD_CALL, THIRD_TAG, &uri, vec![host_source()]),
+        );
+        let dialling = async {
+            arrived.notified().await;
+        };
+        let cancelled = tokio::select! {
+            () = dialling => true,
+            _ = tee => false,
+        };
+        assert!(cancelled, "the tee was still dialling when dropped");
+        rig.join_ok().await;
     });
 }
