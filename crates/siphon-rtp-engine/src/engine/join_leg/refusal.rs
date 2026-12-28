@@ -34,12 +34,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if peer.is_none() && !self.joins.is_claimed(call_id) {
             return None;
         }
-        if !self
-            .calls
-            .get(call_id)
-            .is_some_and(|call| call.admits(client, call_id))
-        {
-            return None;
+        // A claimed id that is not in the table (deleted, or not yet created again) answers like any
+        // other verb on an unknown call would not: it is refused, never let through to build a call
+        // the join is working on.
+        match self.calls.get(call_id) {
+            Some(call) if !call.admits(client, call_id) => return None,
+            _ => {}
         }
         let allowed = matches!(
             command,

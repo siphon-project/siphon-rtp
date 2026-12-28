@@ -114,11 +114,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .or_else(|| self.media.latched_source(caller))
             .unwrap_or(expected);
 
+        // Held through the dial and the commit: a join cannot start in between.
+        let _verb_hold = self.join_verb_guard(call_id)?;
         // Nothing has changed yet, so a dial failure is a clean refusal on a call still anchored.
         let socket = self.dial_ws(call_id, ws_uri).await?;
-        // The dial took time: a join_leg may have claimed the call meanwhile, and this is the last
-        // point at which nothing has changed.
-        self.join_claim_refusal(call_id)?;
 
         // A decoded recording's sinks come off the actor before it stops — taken, not dropped, so
         // the file stays open — and go onto the bridge once it is up: one recording across the

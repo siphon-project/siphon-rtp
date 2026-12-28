@@ -432,6 +432,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Dial the WS server (or take the connection the caller already dialled — see
         // `WsBridgeSetup::socket`). Before anything is installed, so a dial that fails leaves the
         // call's datapath untouched, which for a runtime attach means still relaying.
+        let _verb_hold = self.join_verb_guard(call_id)?;
         let socket = match dialled {
             Some(socket) => socket,
             None => {

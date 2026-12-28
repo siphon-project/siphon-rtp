@@ -522,6 +522,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         // Dial before anything is attached, so a bad URI fails with nothing to unwind.
+        let _verb_hold = self.join_verb_guard(call_id)?;
         let socket = self.dial_ws(call_id, ws_uri).await?;
         self.hold_sources(&sources, PromotionReason::WsTee).await?;
         self.attach_sources(

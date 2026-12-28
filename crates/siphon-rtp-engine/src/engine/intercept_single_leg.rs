@@ -24,6 +24,16 @@ impl Call {
     pub(super) fn is_single_leg_answer(&self) -> bool {
         self.local_answer.is_some() && self.to_tag.is_none()
     }
+
+    /// Whether the call's media is one party on the engine's own single-leg pipeline: an answered
+    /// call as above, or a call put back on its own pipeline from a join with one leg (it keeps no
+    /// local answer, so it can only be deleted or joined again, but it can be intercepted).
+    pub(super) fn is_single_leg_media(&self) -> bool {
+        self.is_single_leg_answer()
+            || (self.far.is_none()
+                && self.pipeline == PipelineKind::Media
+                && !self.local_offer_pending())
+    }
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {

@@ -155,6 +155,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let tap_tag = stream_id.clone();
 
         // Dial first, so a bot that is not there costs the call nothing. Bounded: see `ws_dial`.
+        let _verb_hold = self.join_verb_guard(call_id)?;
         let socket = self.dial_ws(call_id, &attach.ws_uri).await?;
 
         // From here the call changes, and every failure puts it back. An actor the call already has

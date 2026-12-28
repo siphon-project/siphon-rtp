@@ -268,7 +268,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         .as_ref()
                         .is_some_and(|far| far.remote_rtp.is_some()),
                     call.seat.as_ref().is_some_and(|seat| seat.seated),
-                    call.is_single_leg_answer(),
+                    call.is_single_leg_media(),
                     call.local_offer_pending(),
                 )
             })
@@ -305,6 +305,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // content (early media included) flows from the first answer on. What is left without any
         // far leg is not a call the engine answered, so there is nothing to tap.
         let joined = matches!(pipeline, PipelineKind::Joined | PipelineKind::Lent);
+        // A warrant names its target by the call's own legs. On a host that was a two-leg call only
+        // the leg that stayed is on the call: naming the released one is refused, with no word
+        // about any other warrant, and the kept one reads "the target is the kept leg".
+        let mut target_is_caller = matches!(target_leg, X3TargetLeg::Caller);
+        if let Some(kept_is_caller) = self
+            .joins
+            .peer_of(call_id)
+            .and_then(|joined| joined.kept_is_caller)
+        {
+            if target_is_caller != kept_is_caller {
+                return Err(
+                    "x3-target-not-on-call: the target's leg is not on this call".to_string(),
+                );
+            }
+            target_is_caller = true;
+        }
         if !x3_has_tap_site(
             pipeline,
             has_far_leg,
@@ -341,7 +357,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let others = self.x3_tap_sources(call_id);
 
         let (factory, delivery_channel) = x3_channel(config.buffer_packets);
-        let target_is_caller = matches!(target_leg, X3TargetLeg::Caller);
         // Before the first answer there is no media path to tap yet. The session (and with it the
         // delivery connection, the Correlation ID and the sequence counter) is stood up now, and
         // every answer, the first one included, puts the taps onto whatever it installed
@@ -546,7 +561,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         .map_or(caller.rtp.local_addr, |far| far.rtp.local_addr),
                     call.near.rtp.id,
                     call.far.as_ref().map(|far| far.rtp.id),
-                    call.is_single_leg_answer(),
+                    call.is_single_leg_media(),
                 )
             })
         else {

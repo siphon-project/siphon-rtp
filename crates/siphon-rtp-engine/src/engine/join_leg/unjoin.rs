@@ -72,7 +72,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             _ => return unknown_call(call_id),
         }
         let _changing = self.x3_sessions.lock.lock().await;
-        let Some((host, lender)) = self.joins.take_pair(call_id) else {
+        let Some((host, lender, _claim)) = self.joins.take_pair(call_id) else {
             return error_result(
                 "unjoin_leg",
                 &"join-leg-not-joined: the call is not the host of a join",
@@ -111,7 +111,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return;
         }
         let _changing = self.x3_sessions.lock.lock().await;
-        let Some((host, lender)) = self.joins.take_pair(call_id) else {
+        let Some((host, lender, _claim)) = self.joins.take_pair(call_id) else {
             return;
         };
         self.dissolve_locked(&host, &lender, Some(call_id), reason)
@@ -133,11 +133,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         reason: JoinEndReason,
     ) -> Vec<String> {
         let mut stopped = Vec::new();
-        // Held until the end, so a second join cannot start on either call while they are put back.
-        let _hold = (
-            self.joins.claims.insert(host_id.to_string(), ()),
-            self.joins.claims.insert(lender_id.to_string(), ()),
-        );
         #[cfg(test)]
         self.join_pause.at(super::JoinPoint::BeforeRestore).await;
         let surrendered = self.media.surrender(host_id).await;
@@ -146,17 +141,30 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             if ended == Some(call_id) {
                 continue;
             }
-            let Some((leg, owner, from_tag)) = self
-                .calls
-                .get(call_id)
-                .map(|call| (*call.caller_leg(), call.owner, call.from_tag.clone()))
-            else {
+            let Some((leg, owner, from_tag, instance)) = self.calls.get(call_id).map(|call| {
+                (
+                    *call.caller_leg(),
+                    call.owner,
+                    call.from_tag.clone(),
+                    call.instance,
+                )
+            }) else {
                 continue;
             };
             let restored = match surrendered.as_ref() {
                 Some(surrendered) => self.restore_from(call_id, &leg, surrendered, is_host).await,
                 None => false,
             };
+            // A call deleted while it was put back is gone, not unrestorable: no report, nothing to
+            // delete.
+            if !restored
+                && self
+                    .calls
+                    .get(call_id)
+                    .is_none_or(|call| call.instance != instance)
+            {
+                continue;
+            }
             if !restored {
                 tracing::error!(
                     target: "siphon_rtp::media",
@@ -187,8 +195,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 },
             );
         }
-        self.joins.claims.remove(host_id);
-        self.joins.claims.remove(lender_id);
         stopped
     }
 
@@ -274,12 +280,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.join_pause.at(super::JoinPoint::BeforeHold).await;
         // The call may have been deleted while its pipeline was built (its teardown found no actor
         // yet): the actor just built belongs to nothing, so it stops here.
-        if self
-            .calls
-            .get(call_id)
-            .is_none_or(|call| call.instance != instance)
-        {
-            self.media.stop(call_id).await;
+        let current = self.calls.get(call_id).map(|call| call.instance);
+        if current != Some(instance) {
+            // Only a call that is gone owns no actor: one created again under the id has its own,
+            // which is not this one to stop.
+            if current.is_none() {
+                self.media.stop(call_id).await;
+            }
             return false;
         }
         if let Err(reason) = held {

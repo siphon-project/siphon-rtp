@@ -2143,6 +2143,14 @@ only who owns them, never what each leg accepts.
   commit later than the dispatcher (a conference seat, a bot's takeover, an anchor takeover after its
   dial) check the claim at their own commit point. The end of a call that is claimed waits for the
   join, so its teardown always comes after the pipelines that were put back.
+- **A verb that dials a bot holds the call.** `attach_ws_bridge` (takeover, anchor, split, join, tee,
+  multi-source) holds the call from before its dial to its end: a join over it is `join-leg-busy`,
+  and a call that is joined or claimed is refused `call-joined`, so the dial's long await can never
+  end with the verb moving a lent leg's flow off the relay.
+- **An interception's hold does not change a failed join.** A kernel-relayed host held in userspace
+  only for an interception is restored like an unintercepted one: its flows are installed again and
+  its interceptions take their hold again. The released peer's flows drop from the redirect until the
+  join is recorded, so it never forwards into the kept party.
 - **ICE belongs to a leg.** A leg waits for a validated pair only if it runs ICE itself (RFC 8445
   section 12), not because the call carries credentials: the released leg's ICE does not refuse a join
   of the kept leg (`join-leg-ice-pending`), and the kept call carries ICE credentials afterwards only
@@ -2155,7 +2163,7 @@ only who owns them, never what each leg accepts.
   sequence; the join changes no answer the target's call gives, and an interception never changes
   the call's behaviour. A warrant attached while the calls are joined (`attach_x3`, `detach_x3`) rides
   the same relay, on either call. A warrant whose target is the leg a two-leg host's join releases is
-  ended at the commit with `x3_ended` reason `target_left`: the call goes on with the other leg,
+  ended once the join is recorded (never before, so a failed join ends nothing) with `x3_ended` reason `target_left`: the call goes on with the other leg,
   which the warrant does not name, so the browser's audio is never attributed to the departed target
   (ETSI TS 103 221-2 section 5.2.6 is target-relative). A warrant on the kept leg is restated
   relative to that leg when the join is recorded, so its directions do not change; a join that fails

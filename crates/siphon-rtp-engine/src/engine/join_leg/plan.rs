@@ -313,9 +313,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             receives: direction.receives(),
             kept_is_caller,
             kernel_relay: !single
-                && call.pipeline == PipelineKind::Passthrough
+                && matches!(call.pipeline, PipelineKind::Passthrough | PipelineKind::Media)
                 && !call.relay_flows.is_empty()
-                && !self.media.is_media_call(call_id),
+                // Held in userspace only for an interception: that hold is the engine's own and is
+                // given again after the flows are back (an interception never changes the outcome).
+                && (!self.media.is_media_call(call_id)
+                    || call
+                        .promotion_reasons
+                        .iter()
+                        .all(|reason| *reason == PromotionReason::X3)),
             seat: SeatPlan {
                 owner: call.owner,
                 leg,

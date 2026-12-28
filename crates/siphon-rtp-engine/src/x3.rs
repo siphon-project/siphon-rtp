@@ -427,6 +427,13 @@ pub struct X3TapFactory {
 }
 
 impl X3TapFactory {
+    /// Packets taps have queued that the delivery task has not taken yet (a test with no Mediation
+    /// Function to deliver to reads delivery off this).
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.packets.len()
+    }
+
     /// A tap for one direction: packets arriving on `destination` are delivered with `direction`.
     #[must_use]
     pub fn tap(&self, destination: SocketAddr, direction: PayloadDirection) -> X3Tap {

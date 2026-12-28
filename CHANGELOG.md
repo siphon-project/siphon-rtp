@@ -28,6 +28,11 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   on the kept leg keeps its directions, and `attach_x3` / `detach_x3` work while the calls are joined.
   A call that ends while the join moves, a failed handover and a join whose end cannot restore a call
   are answered by name, and the commit window is closed to verbs (`call-joined`, retry).
+  A warrant on the released leg ends only once the join is recorded, so a failed join ends nothing;
+  an attach naming the released leg of a collapsed two-leg host is refused `x3-target-not-on-call`.
+  A bot verb working on a call (tee, takeover, anchor, split, multi source) makes a join over it
+  `join-leg-busy`, and a joined call refuses the verb. An intercepted kernel host is restored by a
+  failed join with its warrant intact.
 
 ### Fixed
 
