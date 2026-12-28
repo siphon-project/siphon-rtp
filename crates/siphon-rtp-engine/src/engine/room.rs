@@ -866,7 +866,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         limits: crate::recording::RecordingLimits,
     ) -> CmdResult {
         use siphon_rtp_media::bridge::protocol::{Encoding, Endianness, MediaFormat};
-        use siphon_rtp_media::bridge::tee::{plan_ws_tee, TeeChannel, WsTeeSink};
+        use siphon_rtp_media::bridge::tee::{plan_recording_tee, TeeChannel, WsTeeSink};
 
         if !self.conference.has_room(conference_id) {
             return error_result(
@@ -918,7 +918,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             endianness: Endianness::Little,
             ptime: 20,
         };
-        let plan = plan_ws_tee(format, false, false);
+        let plan = plan_recording_tee(format, false, false);
         // No resampler on the sink: the room owns that conversion, because the room is the only thing
         // that knows when its own rate moves.
         let sink = WsTeeSink::new(

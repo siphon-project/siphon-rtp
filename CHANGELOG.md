@@ -7,6 +7,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A decoded recording no longer loses audio when its file writer lags.** The recording's frame
+  queue was the 16-frame (320 ms) queue sized for a socket tee, where late audio is worthless; a
+  writer held up by a disk stall or a starved worker for longer than that dropped the audio that
+  arrived meanwhile (a burst of 30 frames lost 6). A recording now queues up to 30 s of audio before
+  it sheds, for call, bridged, seat and room recordings alike.
+
 ## [1.12.0] — 2026-12-27
 
 ### Added

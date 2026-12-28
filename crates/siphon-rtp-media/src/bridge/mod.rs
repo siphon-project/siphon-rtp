@@ -44,7 +44,8 @@ pub use split::{
     PlayoutReader, PlayoutWriter, SplitEndReason,
 };
 pub use tee::{
-    plan_ws_tee, run_ws_tee, start_message, TeeChannel, TeeEndReason, WsTeePlan, WsTeeSink,
+    plan_recording_tee, plan_ws_tee, run_ws_tee, start_message, TeeChannel, TeeEndReason,
+    WsTeePlan, WsTeeSink,
 };
 pub use wire_rate::{validate_wire_sample_rate, wire_resampler, WireRateError};
 pub use ws::{
