@@ -14,6 +14,26 @@
 //! leg's state off it, register the relay with that state, retarget the lender's flow and, last,
 //! release the host's other leg when it had one.
 
+//! # Who owns a call's media pipeline
+//!
+//! Every path that promotes, demotes, deregisters or re-registers a call's actor is checked against
+//! this table; a change that adds a path updates it.
+//!
+//! | phase | owner | the join's claim | interception lock | verbs, holds, releases |
+//! |---|---|---|---|---|
+//! | free | the call (its own actor or kernel flows) | none | none | run; each takes the verb guard (`join_verb_guard`), so a join answers busy meanwhile; the interception's own release takes no guard (it holds the lock) |
+//! | claimed (a `join_leg` before its record, or an end of a join) | the join | held | held from the release loop to the end of the commit (a dissolve holds it throughout) | refused `call-joined` (holds, sources); a release drops its reason and leaves the media alone; an answer's carry marks the call carry-pending |
+//! | joined (recorded) | the join's relay | none (dropped under the lock at the record's success) | free | refused `call-joined`; holds and releases are no-ops on the pipeline; the carry is skipped (the join released those holds) |
+//! | dissolving | the join | held by `take_pair` | held | as claimed |
+//!
+//! The join settles every call it leaves un-joined ([`Engine::settle_unjoined`]): once the lock is
+//! free and before the claim is dropped it runs the carry a claimed answer left pending, then the
+//! interception carry, then the demote a release skipped. A call the join reported stopped is not
+//! settled (its state matches the reply). Paths that run with neither the claim nor the lock: the
+//! verbs' dials and file opens (held by a guard), the dispatcher's refusal (which only reads), an
+//! answer already past the dispatcher (its carry, above), and the interception's release (ordered
+//! by the lock, which a join waits on).
+
 use std::sync::{Arc, Mutex};
 
 use dashmap::DashMap;
@@ -59,6 +79,12 @@ pub(super) struct Joins {
     claims: Box<DashMap<String, u64>>,
     /// The next claim owner token.
     next_token: std::sync::atomic::AtomicU64,
+    /// Calls whose answer ran its carry while a join held them: the join settles them
+    /// ([`Engine::settle_unjoined`]), which runs the carry it skipped.
+    carry_pending: Box<DashMap<String, ()>>,
+    /// Calls the join reported stopped ("delete the call"): settled by nobody, so the state matches
+    /// the reply.
+    stopped: Box<DashMap<String, ()>>,
     /// Calls a verb that dials a bot is working on, with how many: a join over one of them is
     /// refused `join-leg-busy`, so the verb's commit cannot interleave with a join's.
     verbs: Box<DashMap<String, usize>>,
@@ -169,6 +195,26 @@ impl Joins {
         Some(claim)
     }
 
+    /// Note that an answer's carry was skipped on `call_id` while a join held it.
+    pub(super) fn mark_carry_pending(&self, call_id: &str) {
+        self.carry_pending.insert(call_id.to_string(), ());
+    }
+
+    /// Whether a carry was left pending on `call_id` (and forget it).
+    pub(super) fn take_carry_pending(&self, call_id: &str) -> bool {
+        self.carry_pending.remove(call_id).is_some()
+    }
+
+    /// Note that the join reported `call_id` stopped.
+    pub(super) fn mark_stopped(&self, call_id: &str) {
+        self.stopped.insert(call_id.to_string(), ());
+    }
+
+    /// Whether the join reported `call_id` stopped (and forget it).
+    pub(super) fn take_stopped(&self, call_id: &str) -> bool {
+        self.stopped.remove(call_id).is_some()
+    }
+
     /// Whether a `join_leg`, or the end of a join, is working on the call right now.
     pub(super) fn is_claimed(&self, call_id: &str) -> bool {
         self.claims.contains_key(call_id)
@@ -212,6 +258,12 @@ impl Joins {
             keys: [call_id.to_string(), peer],
             tokens,
         };
+        // Impossible: the caller holds the interception lock, and a join frees its claim under it
+        // before it returns. If it ever happens the join is not ended (it is not ours to end).
+        if tokens.contains(&0) {
+            tracing::error!(target: "siphon_rtp::media", call_id, "a join's end found another owner on the claim; the join is left as it is");
+            return None;
+        }
         let (host, lender) = self.take_pair_claimed(call_id)?;
         Some((host, lender, claim))
     }
@@ -238,7 +290,10 @@ impl Joins {
 
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
-        self.by_call.is_empty() && self.claims.is_empty()
+        self.by_call.is_empty()
+            && self.claims.is_empty()
+            && self.carry_pending.is_empty()
+            && self.stopped.is_empty()
     }
 
     /// How many calls are in a join (two for each join).
@@ -266,6 +321,8 @@ pub(super) enum JoinPoint {
     InHold,
     /// A release is about to demote a call that nothing holds any more.
     InDemote,
+    /// A demote has decided and is about to re-check the call's holds before it deregisters.
+    BeforeDeregister,
     /// The lender's key is in; nothing has been released yet and the interception lock is not held.
     BeforeRelease,
 }
@@ -455,8 +512,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 },
             );
         };
+        let mut claim = Some(claim);
         let result = self
-            .join_leg_claimed(client, call_id, from_tag, lender)
+            .join_leg_claimed(client, call_id, from_tag, lender, &mut claim)
             .await;
         // The join owns the calls until here: a release that landed while it held the claim left
         // the pipeline to it (`demote_if_idle`), so a call this join leaves un-joined is settled now
@@ -470,9 +528,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// is demoted now, so a call a join leaves un-joined is as it would be had the join never come.
     pub(super) async fn settle_unjoined(&self, ids: &[&str]) {
         for id in ids {
-            if self.joins.peer_of(id).is_none() {
-                self.demote_if_idle_owned(id).await;
+            if self.joins.take_stopped(id) {
+                self.joins.take_carry_pending(id);
+                continue;
             }
+            if self.joins.peer_of(id).is_some() {
+                // Joined: the join released what a carry would put back.
+                self.joins.take_carry_pending(id);
+                continue;
+            }
+            // An answer that ran while the join held the call skipped its carry: do it now, then
+            // the interception's, then the demote a release skipped.
+            if self.joins.take_carry_pending(id) {
+                self.carry_holds_across_answer_owned(id).await;
+                if let Err(reason) = self.sync_payload_type_map(id).await {
+                    tracing::warn!(target: "siphon_rtp::media", call_id = id, reason, "the payload-type map could not be put back after the join");
+                }
+                self.carry_x3_across_answer(id).await;
+            }
+            self.demote_if_idle_owned(id).await;
         }
     }
 
@@ -484,6 +558,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         call_id: &str,
         from_tag: &str,
         lender: &JoinedLeg,
+        claim: &mut Option<JoinClaim<'_>>,
     ) -> CmdResult {
         let lender_id = lender.call_id.as_str();
         let host_first = match self.read_join_leg(client, call_id, from_tag, JoinRole::Host) {
@@ -616,6 +691,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // The lender's owner did not answer: nothing else was touched.
                 tracing::error!(target: "siphon_rtp::media", call_id = lender_id, reason, "join_leg: the lender's media owner did not hand its leg over");
                 self.carry_x3_across_answer_locked(call_id).await;
+                self.joins.mark_stopped(lender_id);
                 self.end_x3_of_stopped_call_locked(lender_id).await;
                 return error_result(
                     "join_leg",
@@ -630,6 +706,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 let restored = self
                     .restore_lent_after_failure(lender_id, &lent, lent_taken, lent_remote)
                     .await;
+                self.joins.mark_stopped(call_id);
+                if !restored {
+                    self.joins.mark_stopped(lender_id);
+                }
                 self.end_x3_of_stopped_call_locked(call_id).await;
                 return error_result(
                     "join_leg",
@@ -710,10 +790,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             media_call.start_x3((taps_a, taps_b));
         }
         let owner_events = self.event_sink(host.seat.owner);
-        self.media
-            .register(media_call, self.datapath.clone(), owner_events);
         // This join's actor, by identity: an unwind stops it and never a later call's.
-        let registration = self.media.registration_of(call_id);
+        let registration = Some(self.media.register(
+            media_call,
+            self.datapath.clone(),
+            owner_events,
+        ));
         // A kernel-relayed host's released peer must not forward into the kept party from before the
         // redirect to its release: its flows drop until the join is recorded (a failed join
         // installs the relay's flows again).
@@ -813,6 +895,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return unknown_call(&gone);
         }
         tracing::info!(target: "siphon_rtp::media", call_id, lender = lender_id, "call legs joined");
+        // Recorded: the claim goes while the interception lock is still held, so an end of the join
+        // that waited on the lock finds the keys free.
+        drop(claim.take());
         ok_empty()
     }
 
@@ -1032,6 +1117,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         for (read, back) in [(host.read, host_back), (lent.read, lent_back)] {
             if !back {
+                self.joins.mark_stopped(&read.call_id);
                 self.end_x3_of_stopped_call_locked(&read.call_id).await;
             }
         }

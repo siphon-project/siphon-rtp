@@ -4775,8 +4775,14 @@ impl MediaRegistry {
     }
 
     /// Register a built [`MediaCall`] and spawn its actor over `datapath`, with `events` as the
-    /// owner's async event sink (DTMF events are pushed there). Returns once the actor is spawned.
-    pub fn register<D>(&self, call: MediaCall, datapath: D, events: Option<flume::Sender<Event>>)
+    /// owner's async event sink (DTMF events are pushed there). Returns once the actor is spawned, with
+    /// the identity of the registration ([`Self::stop_registration`]).
+    pub fn register<D>(
+        &self,
+        call: MediaCall,
+        datapath: D,
+        events: Option<flume::Sender<Event>>,
+    ) -> tokio::task::Id
     where
         D: Datapath + Clone + Send + 'static,
     {
@@ -4822,6 +4828,7 @@ impl MediaRegistry {
         }
         let call = call.observing(self.observed.clone());
         let task = tokio::spawn(run_media_call(call, inbox, datapath, events));
+        let registration = task.id();
         self.calls.insert(
             call_id,
             CallHandle {
@@ -4834,6 +4841,7 @@ impl MediaRegistry {
                 near_secure_leg,
             },
         );
+        registration
     }
 
     /// Send a control op to a call's actor, returning `false` if there is no such media call.

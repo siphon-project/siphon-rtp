@@ -189,6 +189,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     call.pipeline = PipelineKind::Passthrough;
                 }
                 self.end_x3_of_stopped_call_locked(call_id).await;
+                self.joins.mark_stopped(call_id);
                 stopped.push(call_id.to_string());
             }
             let reported = if restored {

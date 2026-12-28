@@ -38,6 +38,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   and release of a call's pipeline is refused or left alone while a join owns it. After an unjoin a
   collapsed host still maps `attach_x3` `target_leg` onto the leg that stayed. A refused join no
   longer releases the recording sources first.
+  An answer that ran while a join held the call has its carry done by the join when it leaves the
+  call un-joined, and a call the join reports stopped is left as the reply says.
 
 ### Fixed
 

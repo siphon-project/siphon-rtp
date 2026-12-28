@@ -1894,9 +1894,9 @@ fn a_join_during_an_interception_release_waits_for_the_lock_and_is_not_busy() {
     });
 }
 
-/// A claim owns only the keys it took: a join's end that takes a pair under a held claim neither
-/// overwrites it nor frees it, and a join over a call that is joined is refused without touching
-/// that call's claim.
+/// A claim owns only the keys it took: a join's end that finds a key under another owner refuses
+/// to end the join (it is not its to end) and frees nothing of the other's, and a claim over a call
+/// that is joined fails without leaving a claim behind.
 #[test]
 fn a_claim_frees_only_what_it_took() {
     let joins = crate::engine::join_leg::Joins::default();
@@ -1907,13 +1907,19 @@ fn a_claim_frees_only_what_it_took() {
         "the failed claim freed what it took"
     );
     joins.record("a", "b");
-    let (_, _, taken) = joins.take_pair("a").expect("pair");
-    drop(taken);
+    assert!(
+        joins.take_pair("a").is_none(),
+        "another owner holds the keys: the join is not ended from under it"
+    );
     assert!(
         joins.is_claimed("a") && joins.is_claimed("b"),
-        "the end of the join did not free the first claim's keys"
+        "the refused end freed nothing of the first claim"
     );
+    assert!(joins.peer_of("a").is_some(), "the join stands");
     drop(first);
+    let (_, _, taken) = joins.take_pair("a").expect("the keys are free now");
+    assert!(joins.is_claimed("a"), "the end of the join claims the pair");
+    drop(taken);
     assert!(joins.is_empty());
     // A join recorded and not claimed: a claim over it fails and leaves no claim behind.
     joins.record("x", "y");
@@ -2010,5 +2016,323 @@ fn a_cancelled_multi_source_tee_releases_its_holds_on_every_source() {
         };
         assert!(cancelled, "the tee was still dialling when dropped");
         rig.join_ok().await;
+    });
+}
+
+// ----------------------------------------------------------------------------------------------
+// Round 6: the carry an answer leaves pending, the settle, the demote re-check, the stopped calls.
+
+/// An SDES host kept on the actor by an added recording source and a warrant joins without hanging
+/// on the interception lock. This exercises the pre-lock demote and carry of the release loop. It
+/// cannot go red today: no relock under the lock is reachable (every release under a claim is a
+/// no-op until the loop settles it before the lock is taken), so it stands as a regression test for
+/// that ordering.
+#[test]
+fn an_intercepted_sdes_host_that_is_an_added_source_joins_without_hanging() {
+    on_big_stack(async {
+        let mut rig = rig(HostKeying::Sdes).await;
+        let _config = with_x3_config(&mut rig);
+        let _phone = third_call(&rig).await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let recording = running_recording(&rig, &directory).await;
+        let added = rig
+            .engine
+            .handle(CLIENT, add_source_command(&recording))
+            .await;
+        assert!(matches!(added, CmdResult::Ok { .. }), "{added:?}");
+        attach_for_real(&rig, CALLER_CALL, xid_of(1), "caller").await;
+        rig.events_of();
+        tokio::time::timeout(LONG, rig.join_ok())
+            .await
+            .expect("the join does not hang");
+        let removed = rig
+            .events_of()
+            .into_iter()
+            .filter(|event| matches!(event, Event::RecordingSourceRemoved { .. }))
+            .count();
+        assert_eq!(removed, 1, "the source is released as the join goes ahead");
+        rig.browser_sends(100, 25).await;
+        assert!(rig.caller_hears_loud(Duration::from_millis(500)).await);
+    });
+}
+
+/// A release on a joined host whose call still carries the flows it relayed with (they are stale
+/// once it is joined) does not deregister the join's relay, and audio keeps flowing.
+#[test]
+fn a_release_on_a_joined_host_with_stale_flows_leaves_the_relay_carrying_audio() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        let flows = rig
+            .engine
+            .calls
+            .get(CALLER_CALL)
+            .map(|call| call.relay_flows.clone())
+            .expect("host");
+        assert!(!flows.is_empty(), "a kernel host has relay flows");
+        rig.join_ok().await;
+        if let Some(mut call) = rig.engine.calls.get_mut(CALLER_CALL) {
+            call.relay_flows = flows;
+        }
+        rig.engine
+            .release_userspace_hold(CALLER_CALL, PromotionReason::AudioRecording)
+            .await;
+        assert!(rig.engine.media().is_media_call(CALLER_CALL));
+        assert_eq!(rig.kinds(), (PipelineKind::Joined, PipelineKind::Lent));
+        rig.browser_sends(100, 25).await;
+        assert!(rig.caller_hears_loud(Duration::from_millis(500)).await);
+    });
+}
+
+/// The single-call decoded recording takes the hold before it opens its file too.
+#[test]
+fn a_decoded_recording_on_a_claimed_call_is_refused_and_leaves_no_file() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("claimed.wav");
+        let joined = join_at(&rig, JoinPoint::AfterLock, async {
+            let refused = rig
+                .engine
+                .start_wav_recording(
+                    CLIENT,
+                    CALLER_CALL,
+                    CALLER_TAG,
+                    crate::engine::record::DecodedRecordingRequest {
+                        format: crate::engine::record::DecodedFormat::Wav,
+                        direction: RecordingDirection::Ingress,
+                        channels: RecordingChannels::Mono,
+                        limits: Default::default(),
+                        path: Some(path.to_string_lossy().into_owned()),
+                        recording_dir: None,
+                    },
+                )
+                .await;
+            assert!(reason_of(&refused).contains("call-joined:"), "{refused:?}");
+            assert!(!path.exists(), "no file is left behind");
+        })
+        .await;
+        assert!(matches!(joined, CmdResult::Ok { .. }), "{joined:?}");
+    });
+}
+
+/// An answer whose carry ran while a join held the call and was then refused: the carry is done by
+/// the join's settle, so the interception still delivers on the actor the call is fed through.
+#[test]
+fn an_answers_carry_skipped_under_a_claim_is_done_when_the_join_is_refused() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        let _config = with_x3_config(&mut rig);
+        attach_for_real(&rig, CALLER_CALL, xid_of(1), "callee").await;
+        // The answer to a re-offer re-installs the plain relay's flows over the redirect the
+        // interception's hold took: the actor is stranded and nothing feeds it.
+        let flows = rig
+            .engine
+            .calls
+            .get(CALLER_CALL)
+            .map(|call| call.relay_flows.clone())
+            .expect("host");
+        for (endpoint, action) in &flows {
+            rig.engine
+                .datapath()
+                .install_flow(*endpoint, *action)
+                .expect("reinstall the forward flows");
+        }
+        if let Some(mut call) = rig.engine.calls.get_mut(CALLER_CALL) {
+            call.pipeline = PipelineKind::Passthrough;
+        }
+        // A join from another connection claims the call as that answer's carry begins.
+        let claim = rig
+            .engine
+            .joins
+            .claim(CALLER_CALL, BROWSER_CALL)
+            .expect("claim");
+        rig.engine.carry_holds_across_answer(CALLER_CALL).await;
+        rig.engine.carry_x3_across_answer(CALLER_CALL).await;
+        // The join is refused: it settles both calls, then lets go of the claim.
+        rig.engine
+            .settle_unjoined(&[CALLER_CALL, BROWSER_CALL])
+            .await;
+        drop(claim);
+        let before = delivered_of(&rig, CALLER_CALL);
+        rig.caller_sends(60, 10).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            delivered_of(&rig, CALLER_CALL) > before,
+            "the warrant still delivers"
+        );
+        assert!(rig.engine.joins.is_empty(), "nothing is left pending");
+    });
+}
+
+/// A release that landed after the release loop (the claim held, so it left the pipeline alone) and
+/// a join refused after that: it is the settle that puts the host back on the kernel relay.
+#[test]
+fn a_release_landing_in_the_commit_window_is_settled_when_the_join_is_refused() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        let _config = with_x3_config(&mut rig);
+        attach_for_real(&rig, CALLER_CALL, xid_of(1), "callee").await;
+        let joined = join_at(&rig, JoinPoint::AfterLock, async {
+            rig.engine
+                .release_userspace_hold(CALLER_CALL, PromotionReason::X3)
+                .await;
+            if let Some(mut call) = rig.engine.calls.get_mut(BROWSER_CALL) {
+                call.instance += 1;
+            }
+        })
+        .await;
+        assert!(reason_of(&joined).contains("call-replaced"), "{joined:?}");
+        assert_eq!(kind_of(&rig, CALLER_CALL), PipelineKind::Passthrough);
+        assert!(!rig.engine.media().is_media_call(CALLER_CALL));
+    });
+}
+
+/// `unjoin_leg` and the end of a join by a delete settle what an answer left pending while they
+/// held the calls: nothing stays marked.
+#[test]
+fn the_end_of_a_join_settles_what_an_answer_left_pending() {
+    on_big_stack(async {
+        for by_delete in [false, true] {
+            let rig = rig(HostKeying::Plain).await;
+            rig.join_ok().await;
+            let (reached, resume) = rig.engine.join_pause.arm(JoinPoint::BeforeRestore);
+            let driver = async {
+                reached.notified().await;
+                // An answer already running on the host finds the claim of the end.
+                rig.engine.carry_holds_across_answer(CALLER_CALL).await;
+                assert!(rig.engine.joins.take_carry_pending(CALLER_CALL));
+                rig.engine.joins.mark_carry_pending(CALLER_CALL);
+                resume.notify_one();
+            };
+            let ending = async {
+                if by_delete {
+                    rig.engine
+                        .handle(CLIENT, delete(BROWSER_CALL, BROWSER_TAG))
+                        .await
+                } else {
+                    rig.engine.handle(CLIENT, unjoin_command()).await
+                }
+            };
+            let (ended, ()) = tokio::time::timeout(LONG, async { tokio::join!(ending, driver) })
+                .await
+                .expect("the end answers");
+            assert!(matches!(ended, CmdResult::Ok { .. }), "{ended:?}");
+            assert!(
+                rig.engine.joins.is_empty(),
+                "by_delete={by_delete}: the pending carry was consumed by the end of the join"
+            );
+        }
+    });
+}
+
+/// A host the join reported stopped (its media owner did not hand the leg over) is not settled back
+/// onto the kernel relay: its state matches the reply.
+#[test]
+fn a_call_the_join_reported_stopped_is_not_revived_by_the_settle() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        let _config = with_x3_config(&mut rig);
+        attach_for_real(&rig, CALLER_CALL, xid_of(1), "callee").await;
+        rig.engine.join_pause.fail_surrender_of(CALLER_CALL);
+        let joined = rig.join().await;
+        assert!(reason_of(&joined).contains("delete"), "{joined:?}");
+        assert!(
+            rig.engine.media().is_media_call(CALLER_CALL),
+            "the host is left as the reply says, not put back on the kernel relay"
+        );
+        assert!(rig.engine.joins.is_empty());
+    });
+}
+
+/// An interception attached while a demote has decided to drop the relay is not undone: the demote
+/// looks again under the call's guard, right before it deregisters.
+#[test]
+fn a_demote_does_not_drop_an_actor_an_interception_took_meanwhile() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        let _config = with_x3_config(&mut rig);
+        attach_for_real(&rig, CALLER_CALL, xid_of(1), "callee").await;
+        if let Some(mut call) = rig.engine.calls.get_mut(CALLER_CALL) {
+            call.promotion_reasons.clear();
+        }
+        let (reached, resume) = rig.engine.join_pause.arm(JoinPoint::BeforeDeregister);
+        let demote = rig.engine.demote_if_idle(CALLER_CALL);
+        let driver = async {
+            reached.notified().await;
+            if let Some(mut call) = rig.engine.calls.get_mut(CALLER_CALL) {
+                call.promotion_reasons.insert(PromotionReason::X3);
+            }
+            resume.notify_one();
+        };
+        tokio::time::timeout(LONG, async { tokio::join!(demote, driver) })
+            .await
+            .expect("the demote answers");
+        assert!(
+            rig.engine.media().is_media_call(CALLER_CALL),
+            "the interception's actor stays"
+        );
+    });
+}
+
+/// A SIPREC subscription holds the call from before it is read: a join arriving while it allocates
+/// is busy, and one that has the call refuses it.
+#[test]
+fn a_subscribe_and_a_join_never_both_proceed() {
+    on_big_stack(async {
+        let rig = two_leg_rig().await;
+        let profile = ProfileFlags::default();
+        let (reached, resume) = rig.engine.join_pause.arm(JoinPoint::InHold);
+        let subscribe = rig
+            .engine
+            .subscribe_request(CLIENT, CALLER_CALL, &[], None, &profile);
+        let during = async {
+            reached.notified().await;
+            let busy = rig.join().await;
+            resume.notify_one();
+            busy
+        };
+        let (subscribed, busy) =
+            tokio::time::timeout(LONG, async { tokio::join!(subscribe, during) })
+                .await
+                .expect("both answer");
+        assert!(matches!(subscribed, CmdResult::Ok { .. }), "{subscribed:?}");
+        assert!(reason_of(&busy).contains("join-leg-busy"), "{busy:?}");
+        // And a join that has the call refuses the subscription.
+        let rig = two_leg_rig().await;
+        let joined = join_at(&rig, JoinPoint::AfterLock, async {
+            let refused = rig
+                .engine
+                .subscribe_request(CLIENT, CALLER_CALL, &[], None, &Default::default())
+                .await;
+            assert!(reason_of(&refused).contains("call-joined:"), "{refused:?}");
+            assert!(rig.engine.subscriptions.get(CALLER_CALL).is_none());
+        })
+        .await;
+        assert!(matches!(joined, CmdResult::Ok { .. }), "{joined:?}");
+    });
+}
+
+/// Stopping a registration that is not the call's current one does nothing.
+#[test]
+fn stopping_another_registration_leaves_the_actor_registered() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let other = rig
+            .engine
+            .media()
+            .registration_of(BROWSER_CALL)
+            .expect("the browser call has an actor");
+        rig.engine
+            .media()
+            .stop_registration(CALLER_CALL, other)
+            .await;
+        assert!(rig.engine.media().is_media_call(CALLER_CALL));
+        let own = rig
+            .engine
+            .media()
+            .registration_of(CALLER_CALL)
+            .expect("own");
+        rig.engine.media().stop_registration(CALLER_CALL, own).await;
+        assert!(!rig.engine.media().is_media_call(CALLER_CALL));
     });
 }

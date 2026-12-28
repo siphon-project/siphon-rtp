@@ -2160,6 +2160,12 @@ only who owns them, never what each leg accepts.
   lock exactly as it would with no interception. Also guarded: the SIPREC promotion, the carry of
   holds across an answer, and the single-call recording (before its file opens). A claim frees only
   the keys it took, and a call that is already joined cannot be claimed.
+  An answer that was past the dispatcher when a join claimed its call cannot carry the call's holds
+  onto the new path at once: the carry is marked pending, and the join runs it (then the
+  interception carry) for a call it leaves un-joined, so a refused or failed join never leaves the
+  interception, a tee or a recording on an actor the kernel no longer feeds. A call the join reported
+  stopped is not settled. The table at the top of `join_leg.rs` states who owns the pipeline in each
+  phase.
 - **An interception's hold does not change a failed join.** A kernel-relayed host held in userspace
   only for an interception is restored like an unintercepted one: its flows are installed again and
   its interceptions take their hold again. The released peer's flows drop from the redirect until the
