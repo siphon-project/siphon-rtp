@@ -85,6 +85,24 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   including the PPR and CTC ones, it sends every partial page and PPS that spandsp's sender sent,
   octet for octet; the only difference is the CTC rate. Run against our own receiver with frames
   lost on the way, the document arrives through PPR, CTC and EOR.
+- **`siphon-rtp-fax`: the sending terminal over T.38.** `SendingTerminal` binds the T.30
+  transmitter to a UDPTL stream, the way `ReceivingTerminal` binds the receiver. Pages are asked
+  for when they are about to go out, since how they must be coded is known only after the DIS, and
+  kept for an RTN resend and for every ECM block. The link now puts high-speed signals on the wire
+  too: CNG until the next signal, the training check as 1.5 s of zeros after a long training, pages
+  after a short one (V.17's resync train, except for TCF and the first partial page after CTC),
+  ECM frames as HDLC at the image rate, each after its modem's training time (Table 3/V.17,
+  Table 5/V.29, Table 3/V.27 ter) and paced at the line rate in 30 ms packets cut to fit the peer's
+  `T38FaxMaxDatagram`. Our own signals keep 75 ms apart where the modulation changes, our first
+  high-speed signal waits 75 ms after the receiver's V.21 (T.30 §5.3), and a high-speed signal ends
+  for the T.30 timers when its last octets have, not when its last packet left. This adds the
+  75 ms after CED to the receiving terminal that T.30 §4.1.1 asks for. Replayed in closed loop
+  against the receiving half of all seven reference sessions, it sends what spandsp's sender sent:
+  the same frames octet for octet, the same trainings, the same page data in packets of the same
+  size at the same rates, never slower than spandsp; only the training check is 1.5 s against
+  spandsp's 1.62 (both within T.30's ± 10%) and the CTC rate differs as before. Wireshark's T.38
+  dissector reads every datagram it sends, and against our receiving terminal the document
+  arrives through datagram loss, with and without UDPTL redundancy.
 
 ## [1.15.0] — 2026-12-31
 

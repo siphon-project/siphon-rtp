@@ -6,8 +6,9 @@ syntax, the UDPTL transport of T.38 Annex A with redundancy recovery, and the IT
 T.38 carries: HDLC reassembly, signals, the DIS/DTC/DCS capability field, identifications and the
 error correction mode frames. On top of them, the T.30 procedures of both terminals as sans-I/O
 state machines, with and without error correction mode: the called terminal's for receiving and the
-calling terminal's for sending. The called terminal is also bound to a UDPTL stream: datagrams in,
-page data out, its answers paced onto the wire at the rate a modem would send them.
+calling terminal's for sending. Both are also bound to a UDPTL stream as T.38 terminals: datagrams
+in and out, what they send paced onto the wire at the rate a modem would send it, the calling one
+asking for each page's data as it is about to go out.
 
 Encoded with BASIC-ALIGNED PER (ITU-T X.691), as T.38 clause 7.1 specifies. Decoding borrows from
 the datagram and allocates nothing. Dependency-light (only `thiserror`). Zero C.

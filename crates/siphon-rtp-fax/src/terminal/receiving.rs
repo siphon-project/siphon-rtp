@@ -166,7 +166,7 @@ impl ReceivingTerminal {
         let Some(sent) = self.link.poll_transmit(now, out)? else {
             return Ok(false);
         };
-        if sent.signal_ended {
+        if sent.signal_ended.is_some() {
             // T2 and T4 run from the end of our signal, not from when it was queued.
             self.receiver.transmitted(now);
         }

@@ -3,7 +3,8 @@
 //!
 //! The datagram is the heaviest common shape: an ECM page frame (T.30 §A: a 256-octet HDLC frame
 //! carried as `hdlc-data` + `hdlc-fcs-OK`) at V.17 14400, with two redundant secondaries of the same
-//! size, the depth a typical gateway sends.
+//! size, the depth a typical gateway sends. The sending terminal's partial page goes out the same
+//! way, in 54-octet parts of those frames.
 
 #![allow(clippy::expect_used)]
 
@@ -12,7 +13,10 @@ use siphon_rtp_fax::t30::{
     FcdFrame, Fcf, Frame, ImageData, PartialPageSignal, PostMessage, Receiver, ReceiverConfig,
     Transmitter, TransmitterConfig, TransmitterOutput,
 };
-use siphon_rtp_fax::terminal::{LinkConfig, PageData, ReceivingConfig, ReceivingTerminal};
+use siphon_rtp_fax::terminal::{
+    LinkConfig, PageData, ReceivingConfig, ReceivingTerminal, SendingConfig, SendingEvent,
+    SendingTerminal, T38Link,
+};
 use siphon_rtp_fax::{
     DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, Indicator, MessageType,
     Syntax, UdptlPacket, UdptlReceiver, UdptlSender,
@@ -442,6 +446,91 @@ fn transmitter_benchmarks(criterion: &mut Criterion) {
     });
 }
 
+/// A sending terminal that negotiated ECM with the v2-ecm fixture receiver, trained, and has the
+/// first partial page of a page longer than a block queued; and the time on its clock.
+fn sending_terminal() -> (SendingTerminal, u64) {
+    let link = LinkConfig {
+        version: 2,
+        redundancy: 2,
+        max_datagram: 400,
+    };
+    let mut terminal = SendingTerminal::new(SendingConfig {
+        link,
+        transmitter: TransmitterConfig::default(),
+    })
+    .expect("valid config");
+    let mut peer = T38Link::new(link);
+    let mut now = 0;
+    let mut out = Vec::new();
+    terminal.start(now);
+    for (fcf, fif) in [
+        (
+            Fcf::Dis,
+            &[0x20, 0x77, 0x1F, 0x23, 0x01, 0x89, 0x01, 0x01, 0x01, 0x18][..],
+        ),
+        (Fcf::Cfr, &[][..]),
+    ] {
+        let mut frame = Vec::new();
+        Frame {
+            final_frame: true,
+            fcf,
+            x: false,
+            fif,
+        }
+        .encode(&mut frame);
+        peer.send_frames(&[frame], now);
+        while let Some(at) = peer.next_deadline() {
+            now = now.max(at);
+            out.clear();
+            peer.poll_transmit(now, &mut out).expect("peer datagram");
+            terminal.receive(&out, now).expect("udptl");
+        }
+        // Our answer goes out: TSI, DCS and the training check after the DIS.
+        while let Some(at) = terminal.next_deadline().filter(|&at| at <= now + 2_000) {
+            now = now.max(at);
+            terminal.tick(now);
+            out.clear();
+            terminal.poll_transmit(now, &mut out).expect("datagram");
+        }
+    }
+    while let Some(event) = terminal.poll_event() {
+        if event == SendingEvent::PageWanted(1) {
+            assert!(terminal.supply_page(1, &vec![0x5a; 256 * 256 + 1], now));
+            return (terminal, now);
+        }
+    }
+    panic!("no page asked for");
+}
+
+fn sending_terminal_benchmarks(criterion: &mut Criterion) {
+    // One full ECM partial page out through the whole send path, as the clock reaches each
+    // datagram: the training indicator, 256 FCD frames of 260 octets in 54-octet hdlc-data packets
+    // with two redundant secondaries each, their FCS indications, three RCP, the signal end and the
+    // PPS it calls for. About 1550 datagrams: divide by that for the cost of one.
+    criterion.bench_function("terminal_send_ecm_block", |bencher| {
+        bencher.iter_batched(
+            sending_terminal,
+            |(mut terminal, mut now)| {
+                let mut out = Vec::with_capacity(512);
+                let mut datagrams = 0usize;
+                while let Some(at) = terminal.next_deadline().filter(|&at| at <= now + 2_000) {
+                    now = now.max(at);
+                    terminal.tick(now);
+                    out.clear();
+                    if terminal.poll_transmit(now, &mut out).expect("datagram") {
+                        datagrams += 1;
+                    }
+                }
+                assert!(datagrams > 1_500, "a whole partial page");
+                black_box(datagrams);
+                // Returned, so the drop is not timed.
+                terminal
+            },
+            BatchSize::LargeInput,
+        );
+    });
+}
+
 criterion_group!(
     benches,
     benchmarks,
@@ -449,6 +538,7 @@ criterion_group!(
     receiver_benchmarks,
     ecm_benchmarks,
     transmitter_benchmarks,
-    terminal_benchmarks
+    terminal_benchmarks,
+    sending_terminal_benchmarks
 );
 criterion_main!(benches);

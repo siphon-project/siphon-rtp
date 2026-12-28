@@ -18,13 +18,13 @@
 
 mod common;
 
-use std::collections::BTreeMap;
-
-use common::{bursts, fcfs, read_log, Packet};
+use common::{
+    fcfs, read_log, sender_pages, sent_by_sender, spandsp_sender_bursts, spandsp_trainings, Packet,
+};
 use siphon_rtp_fax::t30::ecm::parse_continue_to_correct;
 use siphon_rtp_fax::t30::{
-    FcdFrame, Fcf, Frame, PartialPageSignal, SignallingRate, Transmitter, TransmitterConfig,
-    TransmitterEvent, TransmitterOutput,
+    FcdFrame, Fcf, Frame, SignallingRate, Transmitter, TransmitterConfig, TransmitterEvent,
+    TransmitterOutput,
 };
 use siphon_rtp_fax::{
     FieldType, HdlcAssembler, HdlcEvent, IfpPacket, Indicator, MessageType, Syntax,
@@ -91,51 +91,6 @@ fn drain(transmitter: &mut Transmitter, outcome: &mut Outcome, document: &mut Do
             TransmitterOutput::Cng => {}
         }
     }
-}
-
-/// The sender's packets: those that arrived (`A`) and those lost on the way (`a`), which it sent
-/// all the same.
-fn sent_by_sender(packet: &Packet) -> bool {
-    matches!(packet.side, 'A' | 'a')
-}
-
-/// Each page's coded data as spandsp's sender cut it into FCD frames: every frame of every block
-/// once (a frame sent again is the same frame), in block and frame order. A partial page's frames
-/// belong to the PPS that follows them.
-fn sender_pages(packets: &[Packet], syntax: Syntax) -> Vec<Vec<u8>> {
-    let mut assembler = HdlcAssembler::new();
-    let mut pending: Vec<(u8, Vec<u8>)> = Vec::new();
-    let mut frames: BTreeMap<(u8, u8, u8), Vec<u8>> = BTreeMap::new();
-    for packet in packets.iter().filter(|packet| sent_by_sender(packet)) {
-        let decoded = IfpPacket::decode(&packet.ifp, syntax).unwrap();
-        for field in decoded.fields() {
-            let Some(HdlcEvent::Frame { octets, .. }) = assembler.push(field) else {
-                continue;
-            };
-            let frame = Frame::parse(octets).unwrap();
-            match frame.fcf {
-                Fcf::Fcd => {
-                    let fcd = FcdFrame::parse(frame.fif).unwrap();
-                    pending.push((fcd.number, fcd.data.to_vec()));
-                }
-                Fcf::Pps => {
-                    let pps = PartialPageSignal::parse(frame.fif).unwrap();
-                    for (number, data) in pending.drain(..) {
-                        frames.entry((pps.page, pps.block, number)).or_insert(data);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut pages: Vec<Vec<u8>> = Vec::new();
-    for ((page, _, _), data) in frames {
-        if pages.len() <= usize::from(page) {
-            pages.resize(usize::from(page) + 1, Vec::new());
-        }
-        pages[usize::from(page)].extend_from_slice(&data);
-    }
-    pages
 }
 
 fn replay(case: &str, syntax: Syntax) -> (Outcome, Vec<Packet>) {
@@ -213,38 +168,6 @@ fn replay(case: &str, syntax: Syntax) -> (Outcome, Vec<Packet>) {
         }
     }
     (outcome, packets)
-}
-
-/// The frames spandsp's sender sent, grouped into bursts the way it sent them.
-fn spandsp_sender_bursts(packets: &[Packet], syntax: Syntax) -> Vec<Vec<Vec<u8>>> {
-    bursts(
-        packets
-            .iter()
-            .filter(|packet| sent_by_sender(packet))
-            .map(|packet| packet.ifp.as_slice()),
-        syntax,
-    )
-}
-
-/// The training indicators spandsp's sender sent, in order.
-fn spandsp_trainings(packets: &[Packet], syntax: Syntax) -> Vec<Indicator> {
-    packets
-        .iter()
-        .filter(|packet| sent_by_sender(packet))
-        .filter_map(
-            |packet| match IfpPacket::decode(&packet.ifp, syntax).ok()?.message {
-                MessageType::Indicator(indicator)
-                    if !matches!(
-                        indicator,
-                        Indicator::NoSignal | Indicator::Cng | Indicator::V21Preamble
-                    ) =>
-                {
-                    Some(indicator)
-                }
-                _ => None,
-            },
-        )
-        .collect()
 }
 
 fn check_non_ecm(case: &str, syntax: Syntax) {
