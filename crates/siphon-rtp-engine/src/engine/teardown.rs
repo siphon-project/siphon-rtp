@@ -11,7 +11,7 @@ use siphon_rtp_proto::{
 
 use crate::media_pipeline::{DirectionQuality, FinalCallQuality};
 
-use super::{unix_time_ms, unknown_call, Call, ClientId, Engine, Leg};
+use super::{unix_time_ms, unknown_call, Call, ClientId, Engine, Leg, PipelineKind};
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Tear down a call's datapath + slow-path state without an ownership check (an internal cleanup
@@ -38,6 +38,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             );
             // A seated leg leaves its room with the call.
             self.release_seat_of(&call).await;
+            // A joined call's relay ends first, so the other call is back on its own pipeline.
+            // Boxed, as below: a teardown future is embedded in every verb that can end a call.
+            self.end_join_of_boxed(call_id, siphon_rtp_proto::JoinEndReason::PeerDeleted)
+                .await;
             // A phone call riding this call's association ends with it.
             self.end_phone_of_data_only(call_id).await;
             let endpoints: Vec<EndpointId> = call.all_endpoint_ids().collect();
@@ -166,7 +170,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .as_ref()
             .map(|far| Self::leg_drop_reasons(call, far))
             .unwrap_or_default();
-        let quality = self.media.final_quality(call_id, CDR_QUALITY_TIMEOUT).await;
+        // A lent leg is carried by the host's relay, which measured it (`join_leg`).
+        let quality = if call.pipeline == PipelineKind::Lent {
+            self.lent_quality_boxed(call_id, CDR_QUALITY_TIMEOUT).await
+        } else {
+            self.media.final_quality(call_id, CDR_QUALITY_TIMEOUT).await
+        };
+        // A joined call's relay ends before the call is freed, so the other call goes back to its
+        // own pipeline and is told why (`join_ended`); each call reports its own leg above.
+        self.end_join_of_boxed(
+            call_id,
+            // `delete`, a re-answer and a lost association end a call by decision; the rest are the
+            // sweeps' dead-path reasons (idle, ICE, consent).
+            if matches!(reason, "delete" | "replaced" | "association_lost") {
+                siphon_rtp_proto::JoinEndReason::PeerDeleted
+            } else {
+                siphon_rtp_proto::JoinEndReason::PeerMediaTimeout
+            },
+        )
+        .await;
         // RFC 4103 content QoS from the userspace text processor, when the text stream was promoted for
         // observability. `None` for an audio-only call, or a text stream left on the in-kernel relay
         // (which contributes only the datapath packet/byte counts, no content-level text QoS). The near

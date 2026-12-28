@@ -400,6 +400,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         } else {
             self.pretap_relay(call_id, &mut call);
         }
+        // A call put back on its own pipeline by the end of a join keeps the gate, latch and
+        // destination the join's relay had in force: installed before the actor can take a packet,
+        // never derived again from the signalled address (RFC 3550 §8, docs/security-and-nat.md).
+        self.apply_join_carry(call_id, &mut call);
         self.media
             .register(call, self.datapath.clone(), owner_events);
         // Switch the RTP endpoint(s) to Redirect so the dispatcher routes them to the media actor,
@@ -461,21 +465,35 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// — on any install error the call is left redirected (still relaying through the actor), which is
     /// correct if slower, and logged.
     async fn demote_to_passthrough(&self, call_id: &str) {
-        let Some(relay_flows) = self.owned_call_internal(call_id, |call| call.relay_flows.clone())
-        else {
+        if !self.calls.contains_key(call_id) {
+            return;
+        }
+        #[cfg(test)]
+        self.join_pause
+            .at(super::join_leg::JoinPoint::BeforeDeregister)
+            .await;
+        // Read first: a `subscriptions` read is never nested inside a `calls` guard.
+        let has_subscription = self
+            .subscriptions
+            .get(call_id)
+            .is_some_and(|list| !list.is_empty());
+        // Tear down the relay-only actor (drops its routes), restore the kernel Forward rules and
+        // write the pipeline under ONE guard, re-checked first: an interception attached since the
+        // caller looked inserts its reason before it promotes, and its actor is not ours to drop.
+        let Some(mut call) = self.calls.get_mut(call_id) else {
             return;
         };
-        // Tear down the relay-only actor (drops its routes), then restore the kernel Forward rules.
+        if !call.promotion_reasons.is_empty() || has_subscription {
+            return;
+        }
         self.media.deregister(call_id);
-        for (endpoint, action) in &relay_flows {
+        for (endpoint, action) in &call.relay_flows {
             if let Err(error) = self.datapath.install_flow(*endpoint, *action) {
                 tracing::warn!(%error, call_id, "demote: failed to reinstall Forward rule; leg stays redirected");
                 return;
             }
         }
-        if let Some(mut call) = self.calls.get_mut(call_id) {
-            call.pipeline = PipelineKind::Passthrough;
-        }
+        call.pipeline = PipelineKind::Passthrough;
     }
 
     /// Ensure `call_id` runs in the userspace media pipeline so a per-packet feature (pcap recording,
@@ -487,7 +505,42 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// happens, but the reason is still recorded (harmlessly; demotion is gated on the presence of
     /// stored `relay_flows`, so a genuine media call is never demoted). Ownership must already be
     /// validated.
+    ///
+    /// Who owns the pipeline (the one choke point for every hold): a call a `join_leg` is working on
+    /// or has joined belongs to the join's relay, and a hold would promote, rebuild or re-register
+    /// the actor under it. So a hold takes the join verb guard for its whole run: it is refused
+    /// `call-joined` when the call is claimed or joined, and a join that arrives meanwhile answers
+    /// `join-leg-busy` instead of interleaving. The interception's hold is the exception: a warrant
+    /// follows its leg onto the join's relay and is never refused (ETSI TS 103 221-2).
     pub(super) async fn hold_in_userspace(
+        &self,
+        call_id: &str,
+        reason: PromotionReason,
+        mode: PromoteMode,
+    ) -> Result<(), String> {
+        if reason == PromotionReason::X3 {
+            // Recorded before the promotion, so a demote that looks meanwhile sees the hold and
+            // leaves the actor alone (`demote_to_passthrough` re-checks under the call's guard);
+            // taken back if the promotion fails and the hold was not there before.
+            let was_held = self
+                .calls
+                .get_mut(call_id)
+                .is_none_or(|mut call| !call.promotion_reasons.insert(PromotionReason::X3));
+            let held = Box::pin(self.hold_in_userspace_owned(call_id, reason, mode)).await;
+            if held.is_err() && !was_held {
+                if let Some(mut call) = self.calls.get_mut(call_id) {
+                    call.promotion_reasons.remove(&PromotionReason::X3);
+                }
+            }
+            return held;
+        }
+        let _join_hold = self.join_verb_guard(call_id)?;
+        Box::pin(self.hold_in_userspace_owned(call_id, reason, mode)).await
+    }
+
+    /// [`Self::hold_in_userspace`] for the caller that owns the call's pipeline: the join's own
+    /// restore, which holds the claim, and the interception.
+    pub(super) async fn hold_in_userspace_owned(
         &self,
         call_id: &str,
         reason: PromotionReason,
@@ -523,6 +576,32 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     .to_string(),
             );
         }
+        // Recorded before the promotion, so a demote that looks meanwhile sees the hold and leaves
+        // the actor alone; taken back if the promotion fails and the hold was not there before.
+        let was_held = self
+            .calls
+            .get_mut(call_id)
+            .is_none_or(|mut call| !call.promotion_reasons.insert(reason));
+        let promoted = self.promote_for_hold(call_id, reason, mode, pipeline).await;
+        if promoted.is_err() && !was_held {
+            if let Some(mut call) = self.calls.get_mut(call_id) {
+                call.promotion_reasons.remove(&reason);
+            }
+        }
+        promoted?;
+        #[cfg(test)]
+        self.join_pause.at(super::join_leg::JoinPoint::InHold).await;
+        Ok(())
+    }
+
+    /// The promotion a hold calls for (see [`Self::hold_in_userspace_owned`]).
+    async fn promote_for_hold(
+        &self,
+        call_id: &str,
+        reason: PromotionReason,
+        mode: PromoteMode,
+        pipeline: PipelineKind,
+    ) -> Result<(), String> {
         // Mirror `subscribe_request`'s guard: promote only a plain relay not already in the pipeline.
         // After promotion the call's pipeline is `Media`, so a second hold skips this and just records.
         if matches!(
@@ -547,9 +626,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // Rebuild it as a processing actor, carrying everything attached to it.
             self.upgrade_relay_to_processing(call_id, matches!(reason, PromotionReason::Echo))
                 .await?;
-        }
-        if let Some(mut call) = self.calls.get_mut(call_id) {
-            call.promotion_reasons.insert(reason);
         }
         Ok(())
     }
@@ -767,7 +843,26 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// stranded actor is retired and the relay promoted again (processing or relay-only, as the
     /// holds require), every answered SIPREC subscription's raw tee is re-attached to the actor now
     /// carrying the call, and the WebSocket tee is re-tapped onto the new path.
+    ///
+    /// The caller is an answer, which holds the call's join verb guard from the dispatcher to its
+    /// end (see the table in `join_leg.rs`), so no join can commit on the call here. A transient
+    /// claim (a join that took the keys and is about to find the verb guard and answer busy) is
+    /// not a join and does not stop the carry. A call found joined is a bug: it is logged with its
+    /// context and the carry is skipped.
     pub(super) async fn carry_holds_across_answer(&self, call_id: &str) {
+        if self.joins.peer_of(call_id).is_some() {
+            tracing::error!(
+                call_id,
+                "carry across an answer reached a joined call; the verb guard should have excluded it"
+            );
+            return;
+        }
+        self.carry_holds_across_answer_owned(call_id).await;
+    }
+
+    /// [`Self::carry_holds_across_answer`] for the owner of the call's pipeline: the answer's carry
+    /// and the release of a secure hold (which holds the call).
+    pub(super) async fn carry_holds_across_answer_owned(&self, call_id: &str) {
         let Some((pipeline, reasons)) = self.owned_call_internal(call_id, |call| {
             (call.pipeline, call.promotion_reasons.clone())
         }) else {
@@ -840,6 +935,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(mut call) = self.calls.get_mut(call_id) {
             call.promotion_reasons.remove(&reason);
         }
+        if reason == PromotionReason::X3 {
+            // An interception's release runs under the interception lock, which already orders it
+            // against a join's commit: it takes no guard (a join arriving meanwhile must wait on the
+            // lock as it would with no interception, never answer busy), and leaves a call a join
+            // owns to the join.
+            if !self.join_claimed(call_id) {
+                Box::pin(self.demote_if_idle_owned(call_id)).await;
+            }
+            return;
+        }
         self.demote_if_idle(call_id).await;
     }
 
@@ -862,7 +967,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// identified by its stored `relay_flows` (non-empty only for a passthrough; empty for a genuine
     /// transcoding/secure `Media` call, which must never be demoted) — not by `is_relay_call`, because
     /// echo promotes to a **processing** (non-relay-only) actor that must still demote when it clears.
+    ///
+    /// A call a join has claimed or joined is the join's: its pipeline is not this release's to
+    /// demote, deregister or re-register, so the release only drops its reason (the caller did) and
+    /// leaves the media alone. The join settles the call itself when it ends
+    /// ([`Self::demote_if_idle_owned`]). The guard keeps a join from starting while this runs.
     pub(super) async fn demote_if_idle(&self, call_id: &str) {
+        let Ok(_join_hold) = self.join_verb_guard(call_id) else {
+            return;
+        };
+        Box::pin(self.demote_if_idle_owned(call_id)).await;
+    }
+
+    /// [`Self::demote_if_idle`] for the owner of the call's pipeline (the join that has just put the
+    /// call back on its own).
+    pub(super) async fn demote_if_idle_owned(&self, call_id: &str) {
+        #[cfg(test)]
+        self.join_pause
+            .at(super::join_leg::JoinPoint::InDemote)
+            .await;
         // A crypto-bridged call a takeover held on the actor: an interception or a pcap capture
         // attached to it is carried by the bridge itself, so once nothing else needs the decoded
         // audio the call goes back to its bridge and they follow it (ETSI TS 103 221-2 §5.2: an
@@ -1179,4 +1302,20 @@ fn relay_layout_from_flows(
         a_dst,
         latch,
     })
+}
+
+impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Install the gate, latch and destination an ended join carried for `call_id`, if any. Kept out
+    /// of the (debug build) frame of the promotion that calls it.
+    #[inline(never)]
+    fn apply_join_carry(&self, call_id: &str, call: &mut crate::media_pipeline::MediaCall) {
+        if let Some((_, carried)) = self.join_carry.remove(call_id) {
+            call.carry_ingress(
+                carried.endpoint,
+                carried.gate,
+                &carried.latch,
+                Some(carried.destination),
+            );
+        }
+    }
 }

@@ -64,6 +64,7 @@ mod data_channel;
 mod data_only;
 mod data_only_offer;
 mod data_only_reoffer;
+mod join_leg;
 mod multi_source;
 mod near_dtls;
 mod offer;
@@ -772,6 +773,11 @@ struct Call {
     /// What an `answer_local` call keeps so `offer_far` can grow a far leg on it and a `delete` with a
     /// `to_tag` can take it back (see [`offer_far`]). `None` on every other call.
     local_answer: Option<Box<offer_far::LocalAnswer>>,
+    /// Set when a `join_leg` collapsed a two-leg call to the leg that stayed: whether that leg was
+    /// the caller's. A warrant names its target by the call's original legs, so `attach_x3` maps
+    /// `target_leg` through it (the released leg is not on the call), joined or not. `None` on every
+    /// other call.
+    collapsed_kept_is_caller: Option<bool>,
     /// Set once `conference_seat` has moved this call's one remaining leg into a conference room
     /// (see [`seat_call::CallSeat`]); `None` on every other call.
     seat: Option<seat_call::CallSeat>,
@@ -1107,6 +1113,17 @@ pub struct Engine<D: Datapath> {
     /// The phone calls riding the transport of a data-only call, and the audio sections they freed
     /// ([`association`]). Drained with the calls.
     associations: association::Associations,
+    /// The legs joined by `join_leg` ([`join_leg`]). Drained with the calls.
+    joins: join_leg::Joins,
+    /// The gate, latch and destination of a leg an ended join hands back to its own pipeline, read by
+    /// the promotion that builds that pipeline so they are in place before its first packet.
+    join_carry: DashMap<String, join_leg::unjoin::CarriedIngress>,
+    /// Test hook: the next join's retarget of the lent leg's DTLS flow fails.
+    #[cfg(test)]
+    join_retarget_fault: std::sync::atomic::AtomicBool,
+    /// Test hook: holds a join or its end open at a named point (see `join_leg::JoinPause`).
+    #[cfg(test)]
+    join_pause: Arc<join_leg::JoinPause>,
     /// Test hook: the datapath refuses the redirect of this endpoint, so an install fails after it
     /// registered its owners.
     #[cfg(test)]

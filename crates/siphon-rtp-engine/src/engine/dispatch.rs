@@ -580,6 +580,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // An `offer_local` call still waiting for its answer has no pipeline to act on either.
         if let Some(refusal) = self
             .seated_call_refusal(client, &command)
+            .or_else(|| self.joined_call_refusal(client, &command))
             .or_else(|| self.pending_offer_refusal(client, &command))
             .or_else(|| self.data_only_call_refusal(client, &command))
             .or_else(|| self.data_only_relay_refusal(client, &command))
@@ -590,7 +591,26 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(refusal) = super::call_video::video_relay_refusal(&command) {
             return refusal;
         }
+        // Held to the end of the verb (see `join_dispatch_guard`).
+        let _join_hold = match self.join_dispatch_guard(client, &command) {
+            Ok(hold) => hold,
+            Err(reason) => return error_result(command_name(&command), &reason),
+        };
+        #[cfg(test)]
+        self.join_pause.at(super::join_leg::JoinPoint::InVerb).await;
         match command {
+            Command::JoinLeg {
+                call_id,
+                from_tag,
+                leg,
+            } => {
+                // Boxed: the join's commit sequence holds large locals, which would otherwise grow
+                // the state of every command this function awaits.
+                self.join_leg_boxed(client, &call_id, &from_tag, &leg).await
+            }
+            Command::UnjoinLeg { call_id, from_tag } => {
+                self.unjoin_leg_boxed(client, &call_id, &from_tag).await
+            }
             Command::ConferenceSeat {
                 call_id,
                 from_tag,
@@ -1254,6 +1274,8 @@ pub(super) fn command_name(command: &Command) -> &'static str {
         Command::Unsubscribe { .. } => "unsubscribe",
         Command::ConferenceJoin { .. } => "conference_join",
         Command::ConferenceSeat { .. } => "conference_seat",
+        Command::JoinLeg { .. } => "join_leg",
+        Command::UnjoinLeg { .. } => "unjoin_leg",
         Command::ConferenceOffer { .. } => "conference_offer",
         Command::ConferenceAnswer { .. } => "conference_answer",
         Command::ConferenceLeave { .. } => "conference_leave",
@@ -1336,7 +1358,9 @@ pub(super) fn command_call_id(command: &Command) -> Option<&str> {
         | Command::DetachX3 { call_id, .. }
         | Command::SendDataChannel { call_id, .. }
         | Command::OpenDataChannel { call_id, .. }
-        | Command::ConferenceSeat { call_id, .. } => Some(call_id),
+        | Command::ConferenceSeat { call_id, .. }
+        | Command::JoinLeg { call_id, .. }
+        | Command::UnjoinLeg { call_id, .. } => Some(call_id),
         Command::AttachWsSplit(attach) => Some(&attach.call_id),
         Command::DetachWsSplit(detach) => Some(&detach.call_id),
         Command::ConferenceJoin { conference_id, .. }

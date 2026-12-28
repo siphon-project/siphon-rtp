@@ -117,6 +117,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             else {
                 return Err(format!("unknown call: {}", super::scope::Key(id)));
             };
+            self.joined_source_refusal(id)?;
             if pipeline == PipelineKind::Seated {
                 return Err(format!(
                     "call {named} is seated in a conference room, whose audio is the room's, not a \
@@ -261,6 +262,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             );
         }
         let Prepared { sources } = self.resolve_sources(client, call_id, additional)?;
+        // Every source is held against a join from before the file opens to the end of the verb.
+        let source_ids: Vec<&str> = sources.iter().map(|s| s.call_id.as_str()).collect();
+        let _verb_holds = self.join_verb_guards(&source_ids)?;
         let channels: u8 = match request.channels {
             RecordingChannels::Stereo if sources.len() == 2 => 2,
             RecordingChannels::Stereo => {
@@ -522,6 +526,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         // Dial before anything is attached, so a bad URI fails with nothing to unwind.
+        let source_ids: Vec<&str> = sources.iter().map(|s| s.call_id.as_str()).collect();
+        let _verb_holds = self.join_verb_guards(&source_ids)?;
         let socket = self.dial_ws(call_id, ws_uri).await?;
         self.hold_sources(&sources, PromotionReason::WsTee).await?;
         self.attach_sources(

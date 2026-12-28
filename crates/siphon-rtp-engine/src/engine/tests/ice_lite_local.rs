@@ -11,21 +11,21 @@
 use super::*;
 use crate::srtp_bridge::run_redirect_dispatcher;
 
-const BROWSER_UFRAG: &str = "BRWSRU";
-const BROWSER_PWD: &str = "browserpasswordbrowser";
+pub(super) const BROWSER_UFRAG: &str = "BRWSRU";
+pub(super) const BROWSER_PWD: &str = "browserpasswordbrowser";
 const QUIET: Duration = Duration::from_millis(400);
 
 /// A browser behind NAT: the address it signals, the address it really sends from, and a second
 /// transport it can move to.
-struct Browser {
-    signalled: UdpSocket,
-    signalled_address: SocketAddr,
-    reflexive: Arc<UdpSocket>,
-    reflexive_address: SocketAddr,
-    moved: Arc<UdpSocket>,
+pub(super) struct Browser {
+    pub(super) signalled: UdpSocket,
+    pub(super) signalled_address: SocketAddr,
+    pub(super) reflexive: Arc<UdpSocket>,
+    pub(super) reflexive_address: SocketAddr,
+    pub(super) moved: Arc<UdpSocket>,
 }
 
-async fn bound_on(octet: u8) -> (UdpSocket, SocketAddr) {
+pub(super) async fn bound_on(octet: u8) -> (UdpSocket, SocketAddr) {
     let socket = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, octet), 0))
         .await
         .expect("bind");
@@ -34,7 +34,7 @@ async fn bound_on(octet: u8) -> (UdpSocket, SocketAddr) {
 }
 
 impl Browser {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let (signalled, signalled_address) = bound_on(1).await;
         let (reflexive, reflexive_address) = bound_on(2).await;
         let (moved, _) = bound_on(3).await;
@@ -49,7 +49,7 @@ impl Browser {
 
     /// The browser's offer: ICE credentials and the one candidate it signals, plus `media` (the
     /// `m=` section and its attributes).
-    fn offer(&self, media: &str) -> String {
+    pub(super) fn offer(&self, media: &str) -> String {
         self.offer_with(BROWSER_UFRAG, BROWSER_PWD, media)
     }
 
@@ -89,7 +89,7 @@ impl Browser {
     }
 }
 
-fn lite_engine() -> Engine<UdpLoopbackDatapath> {
+pub(super) fn lite_engine() -> Engine<UdpLoopbackDatapath> {
     let engine = Engine::new(UdpLoopbackDatapath::new()); // no `--ice-full`
     tokio::spawn(run_redirect_dispatcher(
         engine.datapath().rx(),
@@ -103,7 +103,7 @@ fn lite_engine() -> Engine<UdpLoopbackDatapath> {
 }
 
 /// The engine's answer, checked to be an ICE-lite one with credentials of its own.
-fn lite_answer(result: &CmdResult) -> sdp::MediaInfo {
+pub(super) fn lite_answer(result: &CmdResult) -> sdp::MediaInfo {
     let text = ok_sdp_text(result);
     assert!(
         text.contains("a=ice-lite"),
@@ -125,7 +125,12 @@ fn lite_answer(result: &CmdResult) -> sdp::MediaInfo {
 
 /// Send a nominating check (USE-CANDIDATE) from `socket` and wait for the engine's Binding success.
 /// Anything else the engine sends the socket in the meantime is skipped.
-async fn nominate(socket: &UdpSocket, answer: &sdp::MediaInfo, priority: u32, transaction: u8) {
+pub(super) async fn nominate(
+    socket: &UdpSocket,
+    answer: &sdp::MediaInfo,
+    priority: u32,
+    transaction: u8,
+) {
     assert!(
         try_nominate(socket, answer, BROWSER_UFRAG, priority, transaction).await,
         "the engine did not answer the check"
@@ -174,7 +179,7 @@ async fn try_nominate(
 }
 
 /// How many datagrams of any kind reach `socket` within `window`.
-async fn datagrams_within(socket: &UdpSocket, window: Duration) -> usize {
+pub(super) async fn datagrams_within(socket: &UdpSocket, window: Duration) -> usize {
     let deadline = tokio::time::Instant::now() + window;
     let mut buffer = [0u8; 2048];
     let mut count = 0;
@@ -185,7 +190,7 @@ async fn datagrams_within(socket: &UdpSocket, window: Duration) -> usize {
 }
 
 /// Wait for one RTP packet from `engine_media` on `socket`; the packet's bytes.
-async fn rtp_from(
+pub(super) async fn rtp_from(
     socket: &UdpSocket,
     engine_media: SocketAddr,
     window: Duration,

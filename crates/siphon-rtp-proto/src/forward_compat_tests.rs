@@ -115,3 +115,17 @@ fn a_turn_tag_survives_a_round_trip_on_the_wire() {
         command
     );
 }
+
+/// A warrant whose target left in a `join_leg` ends with `target_left` on the wire, and an older
+/// consumer still reads it as an end.
+#[test]
+fn x3_target_left_has_its_own_wire_name() {
+    assert_eq!(
+        serde_json::to_string(&X3EndReason::TargetLeft).expect("encodes"),
+        "\"target_left\""
+    );
+    assert_eq!(
+        serde_json::from_str::<X3EndReason>("\"target_left\"").expect("decodes"),
+        X3EndReason::TargetLeft
+    );
+}

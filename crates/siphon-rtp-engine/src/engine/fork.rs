@@ -76,6 +76,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 &"SDP-offer-from-subscriber is not supported (the engine offers; send sdp: null)",
             );
         }
+        // Held from before the call is read to after the subscription is recorded: a call a join
+        // owns is refused, and a join that arrives meanwhile is busy, whether or not this promotes.
+        let _join_hold = match self.join_verb_guard(call_id) {
+            Ok(hold) => hold,
+            Err(reason) => {
+                return if self.owned_call(client, call_id, |_| ()).is_none() {
+                    unknown_call(call_id)
+                } else {
+                    error_result("subscribe_request", &reason)
+                };
+            }
+        };
         // Snapshot the leg identity/codecs/pipeline under the ownership guard (A3 — docs §5).
         let Some((call_to, near_codec, far_codec, pipeline, family)) =
             self.owned_call(client, call_id, |call| {
@@ -139,6 +151,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
         }
 
+        #[cfg(test)]
+        self.join_pause.at(super::join_leg::JoinPoint::InHold).await;
         // Allocate one send-only subscriber endpoint per stream in the call's address family (all
         // or nothing). SIPREC has no per-leg `direction`, so the legs use the default interface — its
         // bind IP and its advertised (public) address, which the SRS must be able to reach.

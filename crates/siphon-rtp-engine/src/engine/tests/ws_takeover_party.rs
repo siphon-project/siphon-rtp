@@ -262,9 +262,13 @@ async fn an_sdes_to_sdes_answerer_is_taken_over_and_restored_under_its_own_keys(
     bounded(answerer_cycle(srtp_transcrypt_rig().await)).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_dtls_answerer_is_taken_over_and_restored() {
-    bounded(answerer_cycle(dtls_rig().await)).await;
+// On a larger stack: this test's frames sit within a few KiB of a test thread's default 2 MiB, so any
+// growth of a debug frame on its path (new match arms elsewhere in the engine) would abort the run.
+#[test]
+fn a_dtls_answerer_is_taken_over_and_restored() {
+    super::dtls_sdes_transcrypt::on_big_stack(async {
+        bounded(answerer_cycle(dtls_rig().await)).await;
+    });
 }
 
 /// The association is the one the handshake built: attaching and detaching starts no other, and no

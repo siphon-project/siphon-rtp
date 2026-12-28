@@ -527,6 +527,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
         // Dial before attaching anything, so a bad URI or a server that never answers fails
         // cleanly with nothing to unwind. Bounded: see `ws_dial`.
+        let _verb_hold = self.join_verb_guard(call_id)?;
         let socket = self.dial_ws(call_id, ws_uri).await?;
 
         // While the party is taken, the tee's callee channel is the bot from its first frame. The

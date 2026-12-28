@@ -108,9 +108,13 @@ impl PipelineKind {
             Self::DtlsTranscrypt | Self::DtlsTranscryptMedia => (Sdes, Dtls),
             // One association per leg, each keyed against its own party's certificate.
             Self::DtlsBoth | Self::DtlsBothMedia => (Dtls, Dtls),
-            Self::Passthrough | Self::Media | Self::Ws | Self::Seated | Self::DataOnly => {
-                return None
-            }
+            Self::Passthrough
+            | Self::Media
+            | Self::Ws
+            | Self::Seated
+            | Self::DataOnly
+            | Self::Joined
+            | Self::Lent => return None,
         };
         Some(PartyKeying { near, far })
     }
@@ -214,7 +218,7 @@ mod tests {
 
     use super::*;
 
-    const ALL_KINDS: [PipelineKind; 21] = [
+    const ALL_KINDS: [PipelineKind; 23] = [
         PipelineKind::Passthrough,
         PipelineKind::Srtp,
         PipelineKind::SrtpOfferer,
@@ -236,6 +240,8 @@ mod tests {
         PipelineKind::DtlsBothMedia,
         PipelineKind::Seated,
         PipelineKind::DataOnly,
+        PipelineKind::Joined,
+        PipelineKind::Lent,
     ];
 
     fn keying(near: Keying, far: Keying) -> Option<PartyKeying> {
@@ -272,7 +278,9 @@ mod tests {
             | PipelineKind::Media
             | PipelineKind::Ws
             | PipelineKind::Seated
-            | PipelineKind::DataOnly => None,
+            | PipelineKind::DataOnly
+            | PipelineKind::Joined
+            | PipelineKind::Lent => None,
         };
         for kind in ALL_KINDS {
             assert_eq!(kind.party_keying(), expected(kind), "{kind:?}");

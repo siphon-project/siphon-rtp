@@ -7,6 +7,41 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **`join_leg` / `unjoin_leg`: a browser's leg joins another call's relay in place.** The lender is a
+  single-leg call (`answer_local` / `offer_local`) with a keyed DTLS-SRTP leg; the host is a plain RTP
+  or SDES call, single-leg or relayed (for a two-leg host `from_tag` names the leg that stays, and the
+  other is released only once the join is in). No SDP, no new handshake (RFC 8842 section 5.5): the
+  browser's association, replay window, ICE pair, source gate and reply latch carry into the relay,
+  so nothing is derived again from the signalled address and a stranger is still dropped. The relay
+  transcodes between the two codecs and starts a fresh SSRC toward each party after an RTCP `BYE`.
+  Lawful interception on either call follows its leg and is never refused. While joined the calls
+  report `joined` and `lent` and answer `call-joined` to the verbs that would rebuild their media
+  (`answer_local` and `reoffer` included). Refusals are named `join-leg-*` and leave both calls as they
+  were. `unjoin_leg`, a delete or a reap of either call ends the join (`join_ended` with `unjoined`,
+  `peer_deleted`, `peer_media_timeout` or `error`) and puts the survivor back on its own pipeline. Not
+  carried yet: both legs DTLS, and a pcap, tee, SIPREC, DTMF block or decoded recording on either call
+  (refused by name). A joined or lent call is not checkpointed.
+  A warrant whose target is the leg a two-leg host's join releases ends there with `x3_ended` reason
+  `target_left` (new), so the browser's audio is never attributed to the departed target; a warrant
+  on the kept leg keeps its directions, and `attach_x3` / `detach_x3` work while the calls are joined.
+  A call that ends while the join moves, a failed handover and a join whose end cannot restore a call
+  are answered by name, and the commit window is closed to verbs (`call-joined`, retry).
+  A warrant on the released leg ends only once the join is recorded, so a failed join ends nothing;
+  an attach naming the released leg of a collapsed two-leg host is refused `x3-target-not-on-call`.
+  A bot verb working on a call (tee, takeover, anchor, split, multi source) makes a join over it
+  `join-leg-busy`, and a joined call refuses the verb. An intercepted kernel host is restored by a
+  failed join with its warrant intact.
+  A source named by `add_recording_source`, a multi-source recording or a multi-source tee is held
+  against a join like the call the verb addresses, and refused `call-joined` when joined. Every hold
+  and release of a call's pipeline is refused or left alone while a join owns it. After an unjoin a
+  collapsed host still maps `attach_x3` `target_leg` onto the leg that stayed. A refused join no
+  longer releases the recording sources first.
+  Every verb that addresses a call holds the join guard from the dispatcher to its end, so a join
+  and an answer, re-offer or offer never overlap (`join-leg-busy` / `call-joined`), and a call the
+  join reports stopped is left as the reply says.
+
 ### Fixed
 
 - **A decoded recording no longer loses audio when its file writer lags.** The recording's frame

@@ -709,6 +709,33 @@ pub enum Command {
         #[serde(default)]
         dtmf: ConferenceDtmf,
     },
+    /// Join the single leg of another call to this call's leg, in one relay, without moving either
+    /// call: the engine call `call_id` (the **host**; `from_tag` names the host leg that stays) carries
+    /// the media of `leg` (the **lender**, a single-leg call such as a browser's `answer_local` call).
+    ///
+    /// Neither call is signalled and neither changes its dialog state (SDP origin, ICE credentials,
+    /// DTLS identity, owner). Only the media owner of the lender's endpoint changes: its DTLS
+    /// association, its selected ICE pair, its source gate and its reply latch all stay, so the
+    /// browser sees no new handshake and no new path (RFC 5764 §4.2, RFC 8842 §5.5, RFC 8445 §12).
+    /// The host is a plain RTP or SDES call, single-leg or two-leg; on a two-leg host the leg `from_tag`
+    /// names stays and the other is released once the join is in, so a refusal leaves the host relaying
+    /// as it was. Codecs are bridged by the engine's transcoder (Opus to G.711, AMR-WB, ...).
+    ///
+    /// Reply: `ok`, with no SDP. Every refusal is a named token, `join_leg: join-leg-<token>: ...`,
+    /// and is answered before anything changes. A call that is joined answers most verbs with
+    /// `<verb>: call-joined: ... (joined with <peer call id>)`. [`Command::UnjoinLeg`], or the end of
+    /// either call, ends the join and raises [`Event::JoinEnded`] for each call's owner. Both calls
+    /// are keyed under the frame's `scope`.
+    JoinLeg {
+        call_id: String,
+        from_tag: String,
+        leg: JoinedLeg,
+    },
+    /// End a join made by [`Command::JoinLeg`], on the host call. Each call goes back to its own local
+    /// pipeline with its association, gate and latch intact, and [`Event::JoinEnded`] with reason
+    /// `unjoined` is raised for each call's owner. Refused with `join-leg-not-joined` on a call that is
+    /// not the host of a join.
+    UnjoinLeg { call_id: String, from_tag: String },
     /// Leave a conference (by participant `from_tag`). The room is torn down when its last participant
     /// leaves. A leg seated by [`Command::ConferenceSeat`] is not freed: it returns to its call as a
     /// one-legged call on the same endpoint, which the controller deletes (or seats again).
@@ -1310,6 +1337,37 @@ pub enum WsBridgeEndReason {
     Restored,
     /// A reason this build does not know: what a newer engine's reason decodes to here, so the event
     /// still arrives and still means "the bridge ended". This engine never sends it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The lender of a [`Command::JoinLeg`]: the single-leg call whose leg is joined to the host's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinedLeg {
+    /// The `call_id` of the lender call.
+    pub call_id: String,
+    /// The `from_tag` the lender call was made with.
+    pub from_tag: String,
+}
+
+/// Why a join ended ([`Event::JoinEnded`]).
+///
+/// `#[non_exhaustive]`: engine-emitted, purely informational. A reason a consumer has not heard of
+/// still means "the join ended", which is the part that drives its state machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum JoinEndReason {
+    /// The controller ended it ([`Command::UnjoinLeg`]).
+    Unjoined,
+    /// The other call was deleted.
+    PeerDeleted,
+    /// The other call was reaped for want of media or a failed consent check.
+    PeerMediaTimeout,
+    /// An internal error ended it.
+    Error,
+    /// A reason this build does not know: what a newer engine's reason decodes to here. This engine
+    /// never sends it.
     #[serde(other)]
     Unknown,
 }
@@ -2781,6 +2839,15 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         whisper_to: Option<TakeoverParty>,
     },
+    /// A join made by [`Command::JoinLeg`] ended. Raised once for each of the two calls, to that
+    /// call's owner, naming the call and the call it was joined with. Each call is back on its own
+    /// local pipeline unless it is the one that ended (`reason` says which).
+    JoinEnded {
+        call_id: String,
+        from_tag: String,
+        peer_call_id: String,
+        reason: JoinEndReason,
+    },
     /// A split started ([`Command::AttachWsSplit`]); see [`ws_split`].
     WsSplitStarted(WsSplitStarted),
     /// A split ended, once per started one ([`ws_split`]).
@@ -2878,6 +2945,9 @@ pub enum X3EndReason {
     MediationClosed,
     /// The delivery connection failed and could not be re-established.
     TransportError,
+    /// The warrant's target is the leg a `join_leg` released: the call carries on with the other
+    /// leg, which is not the target, so the delivery ends there (`target_left`).
+    TargetLeft,
     /// A reason this build does not know: what a newer engine's reason decodes to here, so the event
     /// still arrives and still means "delivery stopped". This engine never sends it.
     #[serde(other)]
@@ -7354,5 +7424,83 @@ mod tests {
         let unknown =
             r#"{"command":"forward_offer","conference_id":"g","from_tag":"f","media":"relay"}"#;
         assert!(serde_json::from_str::<Command>(unknown).is_err());
+    }
+
+    #[test]
+    fn join_leg_wire_shape_and_scope_keying() {
+        let json = r#"{"id":41,"command":"join_leg","call_id":"caller-dialog","from_tag":"caller-tag","leg":{"call_id":"browser-dialog","from_tag":"browser-tag"}}"#;
+        let request: Request = serde_json::from_str(json).expect("deserialize");
+        assert_eq!(serde_json::to_string(&request).expect("serialize"), json);
+        roundtrip(&request);
+        let mut command = request.command;
+        assert!(
+            !command.is_conference(),
+            "a join names calls, so the frame's scope applies to it"
+        );
+        assert_eq!(
+            command.call_id_mut().map(|id| id.as_str()),
+            Some("caller-dialog")
+        );
+        // A join without its lender is not a join.
+        assert!(serde_json::from_str::<Command>(
+            r#"{"command":"join_leg","call_id":"c","from_tag":"t"}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn unjoin_leg_wire_shape() {
+        let request = Request {
+            id: 42,
+            command: Command::UnjoinLeg {
+                call_id: "caller-dialog".into(),
+                from_tag: "caller-tag".into(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&request).expect("serialize"),
+            r#"{"id":42,"command":"unjoin_leg","call_id":"caller-dialog","from_tag":"caller-tag"}"#
+        );
+        roundtrip(&request);
+    }
+
+    #[test]
+    fn join_ended_wire_shape_and_unknown_reason() {
+        for (reason, wire) in [
+            (JoinEndReason::Unjoined, "unjoined"),
+            (JoinEndReason::PeerDeleted, "peer_deleted"),
+            (JoinEndReason::PeerMediaTimeout, "peer_media_timeout"),
+            (JoinEndReason::Error, "error"),
+        ] {
+            let ended = Event::JoinEnded {
+                call_id: "c".into(),
+                from_tag: "f".into(),
+                peer_call_id: "p".into(),
+                reason,
+            };
+            let value = serde_json::to_value(&ended).expect("to_value");
+            assert_eq!(value["event"], "join_ended");
+            assert_eq!(value["peer_call_id"], "p");
+            assert_eq!(value["reason"], wire);
+            roundtrip(&ended);
+        }
+        // A reason a newer engine added still decodes as a join that ended.
+        let future = r#"{"event":"join_ended","call_id":"c","from_tag":"f","peer_call_id":"p","reason":"from_the_future"}"#;
+        match serde_json::from_str::<Event>(future).expect("decode") {
+            Event::JoinEnded { reason, .. } => assert_eq!(reason, JoinEndReason::Unknown),
+            other => panic!("expected join_ended, got {other:?}"),
+        }
+        // An older controller that has never heard of the event decodes it as unknown.
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "event", rename_all = "snake_case")]
+        enum OldEvent {
+            Dtmf,
+            #[serde(other)]
+            Unknown,
+        }
+        assert!(matches!(
+            serde_json::from_str::<OldEvent>(future).expect("decode"),
+            OldEvent::Unknown
+        ));
     }
 }

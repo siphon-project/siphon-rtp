@@ -41,6 +41,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         processing: WsBridgeProcessing,
         metadata: Option<serde_json::Value>,
     ) -> Result<(), String> {
+        // A join_leg that is moving the call's media owner (or putting it back) gets the call whole.
+        self.join_claim_refusal(call_id)?;
         let Some((codec, caller, signalled, received_from, posture, secure, others)) = self
             .owned_call_internal(call_id, |call| {
                 (
@@ -112,6 +114,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .or_else(|| self.media.latched_source(caller))
             .unwrap_or(expected);
 
+        // Held through the dial and the commit: a join cannot start in between.
+        let _verb_hold = self.join_verb_guard(call_id)?;
         // Nothing has changed yet, so a dial failure is a clean refusal on a call still anchored.
         let socket = self.dial_ws(call_id, ws_uri).await?;
 
@@ -500,7 +504,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// leg is keyed by a handshake (the flow is retargeted at the pipeline, which keeps the
     /// association and retains the key for a renegotiation), else directly, keeping the key on the
     /// call for a later takeover.
-    pub(super) fn key_anchor(
+    pub(in crate::engine) fn key_anchor(
         &self,
         call_id: &str,
         endpoint: siphon_rtp_datapath::EndpointId,
@@ -532,7 +536,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// Tell the pipeline on `endpoint` the pair its RFC 8445 agent has already selected, if any. A
     /// selection that lands later reaches it through the sweep, like any other.
-    pub(super) fn follow_ice_selection(&self, endpoint: siphon_rtp_datapath::EndpointId) {
+    pub(in crate::engine) fn follow_ice_selection(
+        &self,
+        endpoint: siphon_rtp_datapath::EndpointId,
+    ) {
         if let Some(remote) = self.datapath.ice_validated_source(endpoint) {
             self.media.ice_selected(endpoint, remote);
         }

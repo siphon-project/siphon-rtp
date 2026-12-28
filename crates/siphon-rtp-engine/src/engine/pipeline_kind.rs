@@ -123,6 +123,16 @@ pub(super) enum PipelineKind {
     /// transport endpoint, its ICE and the DTLS association SCTP rides on (RFC 8261), and no media
     /// actor: there is no audio pipeline behind it until a later re-offer adds one.
     DataOnly,
+    /// The call is the **host** of a `join_leg`: its one leg and the lender's leg are one relay in
+    /// a media actor registered under this call's id, which owns both legs' media (each keeps its own
+    /// SRTP contexts, source gate and reply latch). The call stays in the registry as a one-legged
+    /// call so the controller's view of it (`delete`, the summary, the events, the timeout) survives
+    /// the join.
+    Joined,
+    /// The call is the **lender** of a `join_leg`: its one leg's media is carried by the host call's
+    /// actor. The call keeps its dialog state, its endpoint, its ICE agent and its DTLS association,
+    /// and has no media actor of its own while lent.
+    Lent,
 }
 
 impl PipelineKind {
@@ -171,6 +181,14 @@ impl PipelineKind {
             Self::DataOnly => Some(
                 "a data-only call's SCTP association and DTLS keys live in the handshake, not in \
                  the SDP, so an established association cannot move to a standby",
+            ),
+            Self::Joined => Some(
+                "call-joined: the call's leg is joined with another call's leg in one relay, whose \
+                 state the snapshot record does not carry; unjoin_leg first",
+            ),
+            Self::Lent => Some(
+                "call-leg-lent: the call's leg is lent to another call's relay, whose state the \
+                 snapshot record does not carry; unjoin_leg first",
             ),
         }
     }

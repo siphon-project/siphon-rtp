@@ -175,7 +175,7 @@ impl Call {
     }
 
     /// The offer this call is still waiting to have answered.
-    fn pending_local_offer(&self) -> Option<&PendingLocalOffer> {
+    pub(super) fn pending_local_offer(&self) -> Option<&PendingLocalOffer> {
         match self.local_offer.as_ref()? {
             LocalOfferState::Pending(pending) => Some(pending),
             LocalOfferState::Answered { .. } => None,

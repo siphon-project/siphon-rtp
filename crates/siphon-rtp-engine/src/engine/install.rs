@@ -227,6 +227,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     &"the call's leg is seated in a conference room (internal)",
                 ));
             }
+            // An answer never resolves to a join: only `join_leg` makes one.
+            PipelineKind::Joined | PipelineKind::Lent => {
+                return Err(boxed_error_result(
+                    "answer",
+                    &"the call's leg is joined with another call's (internal)",
+                ));
+            }
             PipelineKind::Srtp => {
                 // `resolve_pipeline` only yields `Srtp` when `far_local_crypto` is set, so this is an
                 // internal invariant; answer gracefully rather than panic on the control path.

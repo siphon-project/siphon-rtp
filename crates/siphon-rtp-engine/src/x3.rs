@@ -347,6 +347,14 @@ impl X3Taps {
         self.0.len()
     }
 
+    /// The taps of both sets at one position: what two calls' interceptions carry when their legs
+    /// are joined into one relay, each delivery keeping its own channel, Correlation ID and
+    /// sequence.
+    #[must_use]
+    pub fn merged(&self, other: &Self) -> Self {
+        Self::new(self.0.iter().chain(other.0.iter()).cloned().collect())
+    }
+
     /// Deliver one accepted, decrypted packet to every delivery ([`X3Tap::deliver`]).
     pub fn deliver(&self, source: SocketAddr, data: &[u8]) {
         for tap in self.0.iter() {
@@ -419,6 +427,13 @@ pub struct X3TapFactory {
 }
 
 impl X3TapFactory {
+    /// Packets taps have queued that the delivery task has not taken yet (a test with no Mediation
+    /// Function to deliver to reads delivery off this).
+    #[cfg(test)]
+    pub(crate) fn queued(&self) -> usize {
+        self.packets.len()
+    }
+
     /// A tap for one direction: packets arriving on `destination` are delivered with `direction`.
     #[must_use]
     pub fn tap(&self, destination: SocketAddr, direction: PayloadDirection) -> X3Tap {

@@ -527,6 +527,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         end_reason: Arc<Mutex<Option<WsBridgeEndReason>>>,
     ) -> Result<(), String> {
         // Dial first, so a bot that is not there costs the call nothing. Bounded: see `ws_dial`.
+        let _verb_hold = self.join_verb_guard(call_id)?;
         let socket = self.dial_ws(call_id, claimed.ws_uri).await?;
         // The dial is a long await: what comes back belongs to the call this attach began on, or to
         // nothing.

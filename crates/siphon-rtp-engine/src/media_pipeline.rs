@@ -56,6 +56,7 @@ use crate::x3::X3Taps;
 
 mod actor;
 mod capture;
+mod carry;
 mod direction_gate;
 mod dtls_keys;
 mod heard;
@@ -4774,8 +4775,14 @@ impl MediaRegistry {
     }
 
     /// Register a built [`MediaCall`] and spawn its actor over `datapath`, with `events` as the
-    /// owner's async event sink (DTMF events are pushed there). Returns once the actor is spawned.
-    pub fn register<D>(&self, call: MediaCall, datapath: D, events: Option<flume::Sender<Event>>)
+    /// owner's async event sink (DTMF events are pushed there). Returns once the actor is spawned, with
+    /// the identity of the registration ([`Self::stop_registration`]).
+    pub fn register<D>(
+        &self,
+        call: MediaCall,
+        datapath: D,
+        events: Option<flume::Sender<Event>>,
+    ) -> tokio::task::Id
     where
         D: Datapath + Clone + Send + 'static,
     {
@@ -4821,6 +4828,7 @@ impl MediaRegistry {
         }
         let call = call.observing(self.observed.clone());
         let task = tokio::spawn(run_media_call(call, inbox, datapath, events));
+        let registration = task.id();
         self.calls.insert(
             call_id,
             CallHandle {
@@ -4833,6 +4841,7 @@ impl MediaRegistry {
                 near_secure_leg,
             },
         );
+        registration
     }
 
     /// Send a control op to a call's actor, returning `false` if there is no such media call.
@@ -5007,10 +5016,44 @@ impl MediaRegistry {
         }
     }
 
+    /// The identity of the actor registered under `call_id` right now, to stop that registration
+    /// and no other later ([`Self::stop_registration`]).
+    #[cfg(test)]
+    #[must_use]
+    pub fn registration_of(&self, call_id: &str) -> Option<tokio::task::Id> {
+        self.calls.get(call_id).map(|handle| handle.task.id())
+    }
+
+    /// [`Self::stop`] for one registration: a no-op when `call_id` has been registered again since
+    /// (a call created under the id owns its own actor, which is not the caller's to stop).
+    pub async fn stop_registration(&self, call_id: &str, registration: tokio::task::Id) {
+        let Some(mut task) = self.detach_actor_matching(call_id, Some(registration)) else {
+            return;
+        };
+        if tokio::time::timeout(ACTOR_TEARDOWN_GRACE, &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
     /// Remove `call_id`'s actor from the registry and its routes, and tell it to stop; the caller
     /// decides whether to wait for it.
     fn detach_actor(&self, call_id: &str) -> Option<tokio::task::JoinHandle<()>> {
-        let (_, handle) = self.calls.remove(call_id)?;
+        self.detach_actor_matching(call_id, None)
+    }
+
+    /// [`Self::detach_actor`], only for the registration `only` names when it is given.
+    fn detach_actor_matching(
+        &self,
+        call_id: &str,
+        only: Option<tokio::task::Id>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let (_, handle) = self.calls.remove_if(call_id, |_, handle| {
+            only.is_none_or(|id| handle.task.id() == id)
+        })?;
         // Dropped first (`dispatch` holds a route while it queues), so no packet queues behind `Stop`.
         for endpoint in handle
             .endpoints
@@ -5354,6 +5397,23 @@ mod tests {
             !out.is_empty(),
             "after AttachSecureLeg the prompt must play out to the now-keyed peer"
         );
+    }
+
+    /// `register` returns the identity of the registration it made, the one `registration_of`
+    /// reports and `stop_registration` stops; a later registration of the same id has another.
+    #[tokio::test]
+    async fn register_returns_the_identity_of_its_registration() {
+        use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
+
+        let registry = MediaRegistry::default();
+        let datapath = UdpLoopbackDatapath::new();
+        let first = registry.register(ulaw_alaw_call(), datapath.clone(), None);
+        assert_eq!(registry.registration_of("call-1"), Some(first));
+        let second = registry.register(ulaw_alaw_call_on(11, 12), datapath, None);
+        assert_ne!(first, second);
+        assert_eq!(registry.registration_of("call-1"), Some(second));
+        registry.stop_registration("call-1", first).await;
+        assert!(registry.is_media_call("call-1"), "a stale id stops nothing");
     }
 
     /// Re-registering a call id must **retire** the displaced actor, not detach it. Dropping a
