@@ -272,7 +272,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             },
         );
         let held = self
-            .hold_in_userspace(call_id, PromotionReason::MediaOp, PromoteMode::Processing)
+            .hold_in_userspace_owned(call_id, PromotionReason::MediaOp, PromoteMode::Processing)
             .await;
         // Never left behind for a later build to pick up.
         self.join_carry.remove(call_id);

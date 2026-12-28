@@ -33,6 +33,11 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   A bot verb working on a call (tee, takeover, anchor, split, multi source) makes a join over it
   `join-leg-busy`, and a joined call refuses the verb. An intercepted kernel host is restored by a
   failed join with its warrant intact.
+  A source named by `add_recording_source`, a multi-source recording or a multi-source tee is held
+  against a join like the call the verb addresses, and refused `call-joined` when joined. Every hold
+  and release of a call's pipeline is refused or left alone while a join owns it. After an unjoin a
+  collapsed host still maps `attach_x3` `target_leg` onto the leg that stayed. A refused join no
+  longer releases the recording sources first.
 
 ### Fixed
 

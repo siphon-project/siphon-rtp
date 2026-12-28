@@ -258,20 +258,29 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     ) -> Result<(), String> {
         let config = self.validate_x3_request(delivery, xid, correlation_id)?;
 
-        let Some((pipeline, echo, has_far_leg, answered, seated, single_leg, awaiting_answer)) =
-            self.owned_call_internal(call_id, |call| {
-                (
-                    call.pipeline,
-                    call.promotion_reasons.contains(&PromotionReason::Echo),
-                    call.far.is_some(),
-                    call.far
-                        .as_ref()
-                        .is_some_and(|far| far.remote_rtp.is_some()),
-                    call.seat.as_ref().is_some_and(|seat| seat.seated),
-                    call.is_single_leg_media(),
-                    call.local_offer_pending(),
-                )
-            })
+        let Some((
+            pipeline,
+            echo,
+            has_far_leg,
+            answered,
+            seated,
+            single_leg,
+            awaiting_answer,
+            kept,
+        )) = self.owned_call_internal(call_id, |call| {
+            (
+                call.pipeline,
+                call.promotion_reasons.contains(&PromotionReason::Echo),
+                call.far.is_some(),
+                call.far
+                    .as_ref()
+                    .is_some_and(|far| far.remote_rtp.is_some()),
+                call.seat.as_ref().is_some_and(|seat| seat.seated),
+                call.is_single_leg_media(),
+                call.local_offer_pending(),
+                call.collapsed_kept_is_caller,
+            )
+        })
         else {
             return Err("call no longer exists".to_string());
         };
@@ -307,13 +316,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let joined = matches!(pipeline, PipelineKind::Joined | PipelineKind::Lent);
         // A warrant names its target by the call's own legs. On a host that was a two-leg call only
         // the leg that stayed is on the call: naming the released one is refused, with no word
-        // about any other warrant, and the kept one reads "the target is the kept leg".
+        // about any other warrant, and the kept one reads "the target is the kept leg". The call
+        // remembers which side stayed (`collapsed_kept_is_caller`), joined or not, so the mapping
+        // outlives the join.
         let mut target_is_caller = matches!(target_leg, X3TargetLeg::Caller);
-        if let Some(kept_is_caller) = self
-            .joins
-            .peer_of(call_id)
-            .and_then(|joined| joined.kept_is_caller)
-        {
+        if let Some(kept_is_caller) = kept {
             if target_is_caller != kept_is_caller {
                 return Err(
                     "x3-target-not-on-call: the target's leg is not on this call".to_string(),

@@ -318,10 +318,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // Held in userspace only for an interception: that hold is the engine's own and is
                 // given again after the flows are back (an interception never changes the outcome).
                 && (!self.media.is_media_call(call_id)
-                    || call
-                        .promotion_reasons
-                        .iter()
-                        .all(|reason| *reason == PromotionReason::X3)),
+                    || (!call.promotion_reasons.is_empty()
+                        && call
+                            .promotion_reasons
+                            .iter()
+                            .all(|reason| *reason == PromotionReason::X3))),
             seat: SeatPlan {
                 owner: call.owner,
                 leg,

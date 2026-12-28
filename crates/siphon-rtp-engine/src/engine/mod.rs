@@ -773,6 +773,11 @@ struct Call {
     /// What an `answer_local` call keeps so `offer_far` can grow a far leg on it and a `delete` with a
     /// `to_tag` can take it back (see [`offer_far`]). `None` on every other call.
     local_answer: Option<Box<offer_far::LocalAnswer>>,
+    /// Set when a `join_leg` collapsed a two-leg call to the leg that stayed: whether that leg was
+    /// the caller's. A warrant names its target by the call's original legs, so `attach_x3` maps
+    /// `target_leg` through it (the released leg is not on the call), joined or not. `None` on every
+    /// other call.
+    collapsed_kept_is_caller: Option<bool>,
     /// Set once `conference_seat` has moved this call's one remaining leg into a conference room
     /// (see [`seat_call::CallSeat`]); `None` on every other call.
     seat: Option<seat_call::CallSeat>,

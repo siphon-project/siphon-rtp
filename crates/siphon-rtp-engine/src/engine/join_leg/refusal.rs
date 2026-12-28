@@ -39,7 +39,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // the join is working on.
         match self.calls.get(call_id) {
             Some(call) if !call.admits(client, call_id) => return None,
-            _ => {}
+            Some(_) => {}
+            None => {
+                return Some(error_result(
+                    command_name(command),
+                    &format!("unknown call: {}", super::super::scope::Key(call_id)),
+                ))
+            }
         }
         let allowed = matches!(
             command,

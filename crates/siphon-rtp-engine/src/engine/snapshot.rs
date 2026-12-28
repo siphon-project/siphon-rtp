@@ -933,6 +933,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 near_text_local_crypto: None,
                 video: restored_video,
                 local_answer: None,
+                collapsed_kept_is_caller: None,
                 seat: None,
                 seating: false,
                 secure_hold: None,

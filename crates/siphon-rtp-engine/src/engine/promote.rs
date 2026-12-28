@@ -491,7 +491,30 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// happens, but the reason is still recorded (harmlessly; demotion is gated on the presence of
     /// stored `relay_flows`, so a genuine media call is never demoted). Ownership must already be
     /// validated.
+    ///
+    /// Who owns the pipeline (the one choke point for every hold): a call a `join_leg` is working on
+    /// or has joined belongs to the join's relay, and a hold would promote, rebuild or re-register
+    /// the actor under it. So a hold takes the join verb guard for its whole run: it is refused
+    /// `call-joined` when the call is claimed or joined, and a join that arrives meanwhile answers
+    /// `join-leg-busy` instead of interleaving. The interception's hold is the exception: a warrant
+    /// follows its leg onto the join's relay and is never refused (ETSI TS 103 221-2).
     pub(super) async fn hold_in_userspace(
+        &self,
+        call_id: &str,
+        reason: PromotionReason,
+        mode: PromoteMode,
+    ) -> Result<(), String> {
+        let _join_hold = if reason == PromotionReason::X3 {
+            None
+        } else {
+            Some(self.join_verb_guard(call_id)?)
+        };
+        Box::pin(self.hold_in_userspace_owned(call_id, reason, mode)).await
+    }
+
+    /// [`Self::hold_in_userspace`] for the caller that owns the call's pipeline: the join's own
+    /// restore, which holds the claim, and the interception.
+    pub(super) async fn hold_in_userspace_owned(
         &self,
         call_id: &str,
         reason: PromotionReason,
@@ -552,6 +575,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.upgrade_relay_to_processing(call_id, matches!(reason, PromotionReason::Echo))
                 .await?;
         }
+        #[cfg(test)]
+        self.join_pause.at(super::join_leg::JoinPoint::InHold).await;
         if let Some(mut call) = self.calls.get_mut(call_id) {
             call.promotion_reasons.insert(reason);
         }
@@ -866,7 +891,21 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// identified by its stored `relay_flows` (non-empty only for a passthrough; empty for a genuine
     /// transcoding/secure `Media` call, which must never be demoted) — not by `is_relay_call`, because
     /// echo promotes to a **processing** (non-relay-only) actor that must still demote when it clears.
+    ///
+    /// A call a join has claimed or joined is the join's: its pipeline is not this release's to
+    /// demote, deregister or re-register, so the release only drops its reason (the caller did) and
+    /// leaves the media alone. The join settles the call itself when it ends
+    /// ([`Self::demote_if_idle_owned`]). The guard keeps a join from starting while this runs.
     pub(super) async fn demote_if_idle(&self, call_id: &str) {
+        let Ok(_join_hold) = self.join_verb_guard(call_id) else {
+            return;
+        };
+        Box::pin(self.demote_if_idle_owned(call_id)).await;
+    }
+
+    /// [`Self::demote_if_idle`] for the owner of the call's pipeline (the join that has just put the
+    /// call back on its own).
+    pub(super) async fn demote_if_idle_owned(&self, call_id: &str) {
         // A crypto-bridged call a takeover held on the actor: an interception or a pcap capture
         // attached to it is carried by the bridge itself, so once nothing else needs the decoded
         // audio the call goes back to its bridge and they follow it (ETSI TS 103 221-2 §5.2: an

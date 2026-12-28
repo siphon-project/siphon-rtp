@@ -192,6 +192,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // Set once the local answer is complete (see the end of `answer_local`).
             video: super::call_video::CallVideo::default(),
             local_answer: None,
+            collapsed_kept_is_caller: None,
             seat: None,
             seating: false,
             secure_hold: None,

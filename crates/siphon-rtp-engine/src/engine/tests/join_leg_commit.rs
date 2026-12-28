@@ -735,6 +735,11 @@ fn a_kernel_relayed_host_relays_again_after_a_failed_join() {
             .expect("host")
             .far
             .is_some());
+        {
+            let (callee, _) = rig.callee.as_ref().expect("callee");
+            let mut buffer = [0u8; 2048];
+            while callee.try_recv_from(&mut buffer).is_ok() {}
+        }
         rig.caller_sends(60, 5).await;
         let (callee, _) = rig.callee.as_ref().expect("callee");
         let mut buffer = [0u8; 2048];
@@ -898,22 +903,17 @@ fn a_refused_join_ends_no_warrant() {
         if let Some(mut sessions) = rig.engine.x3_sessions.get_mut(CALLER_CALL) {
             sessions[0].target_is_caller = false;
         }
+        // Refused on what the calls are, after the legs are read and the lender's key is waited for:
+        // the host has no address to relay to.
+        if let Some(mut call) = rig.engine.calls.get_mut(CALLER_CALL) {
+            call.near.remote_rtp = None;
+        }
         rig.events_of();
-        let refused = rig
-            .engine
-            .handle(
-                CLIENT,
-                Command::JoinLeg {
-                    call_id: CALLER_CALL.into(),
-                    from_tag: CALLER_TAG.into(),
-                    leg: JoinedLeg {
-                        call_id: BROWSER_CALL.into(),
-                        from_tag: "not-the-browsers-tag".into(),
-                    },
-                },
-            )
-            .await;
-        assert!(matches!(refused, CmdResult::Error { .. }), "{refused:?}");
+        let refused = rig.join().await;
+        assert!(
+            reason_of(&refused).contains("no-peer-address"),
+            "{refused:?}"
+        );
         assert!(x3_ends(&mut rig).is_empty());
         assert!(rig.engine.x3_sessions.contains_key(CALLER_CALL));
     });
@@ -933,7 +933,7 @@ fn a_failed_join_ends_no_warrant_and_the_warrant_still_delivers() {
             .join_retarget_fault
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let joined = rig.join().await;
-        assert!(matches!(joined, CmdResult::Error { .. }), "{joined:?}");
+        assert!(reason_of(&joined).contains("injected"), "{joined:?}");
         assert!(x3_ends(&mut rig).is_empty(), "nothing ended");
         assert!(rig.engine.x3_sessions.contains_key(CALLER_CALL));
         assert!(rig
@@ -1144,6 +1144,7 @@ fn an_intercepted_kernel_host_is_restored_by_a_failed_join_and_keeps_its_warrant
             )
             .await;
         let reason = reason_of(&joined);
+        assert!(reason.contains("injected"), "the fault ran: {reason}");
         assert!(!reason.contains("delete call"), "{reason}");
         let flag_after: Vec<bool> = rig
             .engine
@@ -1153,6 +1154,12 @@ fn an_intercepted_kernel_host_is_restored_by_a_failed_join_and_keeps_its_warrant
             .unwrap_or_default();
         assert_eq!(flag_before, flag_after, "the warrant is as it was attached");
         let before = delivered_of(&rig, CALLER_CALL);
+        // Anything the callee was sent earlier is not what is asked: read it off first.
+        {
+            let (callee, _) = rig.callee.as_ref().expect("callee");
+            let mut buffer = [0u8; 2048];
+            while callee.try_recv_from(&mut buffer).is_ok() {}
+        }
         rig.caller_sends(60, 10).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(delivered_of(&rig, CALLER_CALL) > before);
@@ -1266,5 +1273,539 @@ fn an_intercepted_sdes_host_joins_without_relocking_the_interception_lock() {
             .expect("the join does not hang");
         rig.browser_sends(100, 25).await;
         assert!(rig.caller_hears_loud(Duration::from_millis(500)).await);
+    });
+}
+
+// ----------------------------------------------------------------------------------------------
+// Verbs that name a second call, the choke point of every hold, and the end of a hold.
+
+use siphon_rtp_proto::{
+    RecordingChannels, RecordingDirection, RecordingFormat, RecordingInput, RecordingOwnerEgress,
+    RecordingSource, WsTeeDirection,
+};
+
+const THIRD_CALL: &str = "third-call";
+const THIRD_TAG: &str = "third-tag";
+
+/// A call of its own, answered by the engine on PCMU, for a verb of the host or lender to name.
+async fn third_call(rig: &Rig) -> UdpSocket {
+    let (phone, address) = phone().await;
+    let answered = rig
+        .engine
+        .handle(
+            CLIENT,
+            Command::AnswerLocal {
+                call_id: THIRD_CALL.into(),
+                from_tag: THIRD_TAG.into(),
+                sdp: sdp_single_codec(address, 0, "PCMU"),
+                profile: Default::default(),
+            },
+        )
+        .await;
+    assert!(matches!(answered, CmdResult::Ok { .. }), "{answered:?}");
+    phone
+}
+
+fn host_source() -> RecordingSource {
+    RecordingSource {
+        call_id: CALLER_CALL.into(),
+        from_tag: CALLER_TAG.into(),
+    }
+}
+
+fn start_recording_of(path: &std::path::Path, additional_sources: Vec<RecordingSource>) -> Command {
+    Command::StartRecording {
+        call_id: THIRD_CALL.into(),
+        from_tag: THIRD_TAG.into(),
+        recording_dir: None,
+        format: Some(RecordingFormat::Wav),
+        direction: Some(RecordingDirection::Ingress),
+        channels: Some(if additional_sources.is_empty() {
+            RecordingChannels::Mono
+        } else {
+            RecordingChannels::Stereo
+        }),
+        max_duration_ms: None,
+        silence_ms: None,
+        path: Some(path.to_string_lossy().into_owned()),
+        bitrate_bps: None,
+        additional_sources,
+    }
+}
+
+fn tee_of(call_id: &str, tag: &str, ws_uri: &str, additional: Vec<RecordingSource>) -> Command {
+    Command::AttachWsTee {
+        stream_id: None,
+        call_id: call_id.into(),
+        from_tag: tag.into(),
+        ws_uri: ws_uri.into(),
+        direction: WsTeeDirection::Caller,
+        channels: Some(if additional.is_empty() { 1 } else { 2 }),
+        sample_rate: None,
+        additional_sources: additional,
+    }
+}
+
+fn add_source_command(recording_id: &str) -> Command {
+    Command::AddRecordingSource {
+        call_id: THIRD_CALL.into(),
+        from_tag: THIRD_TAG.into(),
+        recording_id: recording_id.into(),
+        source: host_source(),
+        ingress: RecordingInput::Left,
+        egress: RecordingInput::None,
+        owner_egress: RecordingOwnerEgress::Record,
+        label: None,
+    }
+}
+
+async fn running_recording(rig: &Rig, directory: &tempfile::TempDir) -> String {
+    let started = rig
+        .engine
+        .handle(
+            CLIENT,
+            start_recording_of(&directory.path().join("third.wav"), Vec::new()),
+        )
+        .await;
+    match started {
+        CmdResult::Ok {
+            recording_id: Some(id),
+            ..
+        } => id,
+        other => panic!("the recording starts, got {other:?}"),
+    }
+}
+
+/// The three verbs that take a second call's audio, each naming the host as that call.
+async fn the_three_source_verbs(rig: &Rig, recording_id: &str) -> Vec<(&'static str, CmdResult)> {
+    let directory = tempfile::tempdir().expect("tempdir");
+    vec![
+        (
+            "add_recording_source",
+            rig.engine
+                .handle(CLIENT, add_source_command(recording_id))
+                .await,
+        ),
+        (
+            "start_recording",
+            rig.engine
+                .handle(
+                    CLIENT,
+                    start_recording_of(&directory.path().join("two.wav"), vec![host_source()]),
+                )
+                .await,
+        ),
+        (
+            "attach_ws_tee",
+            rig.engine
+                .handle(
+                    CLIENT,
+                    tee_of(
+                        THIRD_CALL,
+                        THIRD_TAG,
+                        "ws://127.0.0.1:1/unreachable",
+                        vec![host_source()],
+                    ),
+                )
+                .await,
+        ),
+    ]
+}
+
+/// A source that is already joined is refused by name by all three verbs, and nothing is tapped.
+#[test]
+fn a_source_naming_a_joined_call_is_refused_call_joined_by_all_three_verbs() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let _phone = third_call(&rig).await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let recording = running_recording(&rig, &directory).await;
+        rig.join_ok().await;
+        for (verb, result) in the_three_source_verbs(&rig, &recording).await {
+            assert!(
+                reason_of(&result).contains("call-joined"),
+                "{verb}: {result:?}"
+            );
+        }
+        assert_eq!(rig.kinds(), (PipelineKind::Joined, PipelineKind::Lent));
+    });
+}
+
+/// The same three verbs landing while a join holds the call (the commit window) are refused by name.
+#[test]
+fn a_source_naming_a_call_a_join_is_working_on_is_refused_call_joined() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let _phone = third_call(&rig).await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let recording = running_recording(&rig, &directory).await;
+        let joined = join_at(&rig, JoinPoint::AfterLock, async {
+            for (verb, result) in the_three_source_verbs(&rig, &recording).await {
+                assert!(
+                    reason_of(&result).contains("call-joined"),
+                    "{verb}: {result:?}"
+                );
+            }
+        })
+        .await;
+        assert!(matches!(joined, CmdResult::Ok { .. }), "{joined:?}");
+    });
+}
+
+/// A WebSocket server that takes the connection and waits to be released before it answers the
+/// handshake: the verb that dials it is held in its dial. Returns the URI, the signal that the
+/// connection arrived, and the release.
+async fn slow_ws_server() -> (String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+    use futures_util::StreamExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (signal, wait) = (arrived.clone(), release.clone());
+    tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        signal.notify_one();
+        wait.notified().await;
+        if let Ok(socket) = tokio_tungstenite::accept_async(stream).await {
+            let (_sink, mut source) = socket.split();
+            while source.next().await.is_some() {}
+        }
+    });
+    (format!("ws://{address}/tee"), arrived, release)
+}
+
+/// A real verb held in its dial keeps a join off the calls it names, the call it addresses and every
+/// source it takes: the join answers busy, and goes through once the verb is done. Removing the
+/// verb's guard lets the join in, which is what turns this red.
+#[test]
+fn a_join_over_a_call_a_tee_is_dialling_for_is_busy_until_the_tee_is_done() {
+    on_big_stack(async {
+        // (the tee's own call, its additional sources): a single-call tee on the host, and a
+        // multi-source tee of another call that takes the host as a source.
+        for (own_call, own_tag, additional) in [
+            (CALLER_CALL, CALLER_TAG, Vec::new()),
+            (THIRD_CALL, THIRD_TAG, vec![host_source()]),
+        ] {
+            let rig = rig(HostKeying::Plain).await;
+            let _phone = third_call(&rig).await;
+            let (uri, arrived, release) = slow_ws_server().await;
+            let tee = rig
+                .engine
+                .handle(CLIENT, tee_of(own_call, own_tag, &uri, additional));
+            let during = async {
+                arrived.notified().await;
+                let busy = rig.join().await;
+                release.notify_one();
+                busy
+            };
+            let (teed, busy) = tokio::time::timeout(LONG, async { tokio::join!(tee, during) })
+                .await
+                .expect("the tee and the join answer");
+            assert!(matches!(teed, CmdResult::Ok { .. }), "{own_call}: {teed:?}");
+            assert!(
+                reason_of(&busy).contains("join-leg-busy"),
+                "{own_call}: {busy:?}"
+            );
+            assert_eq!(rig.kinds().0, PipelineKind::Media, "{own_call}");
+        }
+    });
+}
+
+/// A verb whose future is dropped in its dial lets go of its calls: a join that follows is not busy.
+#[test]
+fn a_cancelled_tee_releases_its_hold_on_the_calls() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let (uri, arrived, _release) = slow_ws_server().await;
+        let tee = rig
+            .engine
+            .handle(CLIENT, tee_of(CALLER_CALL, CALLER_TAG, &uri, Vec::new()));
+        let dialling = async {
+            arrived.notified().await;
+        };
+        let cancelled = tokio::select! {
+            () = dialling => true,
+            _ = tee => false,
+        };
+        assert!(cancelled, "the tee was still dialling when dropped");
+        rig.join_ok().await;
+    });
+}
+
+/// A join that is refused on what the calls are (no peer address to relay to) changes nothing: the
+/// host stays a source of the recording it was added to, no `recording_source_removed` is sent, and
+/// a warrant on either leg is not ended.
+#[test]
+fn a_refused_join_leaves_an_added_recording_source_and_ends_no_warrant() {
+    on_big_stack(async {
+        let mut rig = rig(HostKeying::Plain).await;
+        let _phone = third_call(&rig).await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let recording = running_recording(&rig, &directory).await;
+        let added = rig
+            .engine
+            .handle(CLIENT, add_source_command(&recording))
+            .await;
+        assert!(matches!(added, CmdResult::Ok { .. }), "{added:?}");
+        let _warrant = inject_session_as(&rig.engine, CALLER_CALL, xid_of(2), "mdf.example.net:2");
+        if let Some(mut call) = rig.engine.calls.get_mut(CALLER_CALL) {
+            call.near.remote_rtp = None;
+        }
+        rig.events_of();
+        let refused = rig.join().await;
+        assert!(
+            reason_of(&refused).contains("no-peer-address"),
+            "{refused:?}"
+        );
+        let removed = rig
+            .events_of()
+            .into_iter()
+            .filter(|event| matches!(event, Event::RecordingSourceRemoved { .. }))
+            .count();
+        assert_eq!(removed, 0, "the source stays on the recording");
+        assert!(rig
+            .engine
+            .recordings
+            .get(&recording)
+            .is_some_and(|recording| recording.added.len() == 1));
+        assert!(rig.engine.x3_sessions.contains_key(CALLER_CALL));
+        assert!(x3_ends(&mut rig).is_empty());
+    });
+}
+
+/// A host that is a recording's added source and carries a warrant joins without hanging on the
+/// interception lock, and is released from the recording once the join is going ahead.
+#[test]
+fn an_intercepted_sdes_host_that_is_an_added_source_joins_without_hanging() {
+    on_big_stack(async {
+        let mut rig = rig(HostKeying::Sdes).await;
+        let _config = with_x3_config(&mut rig);
+        let _phone = third_call(&rig).await;
+        let directory = tempfile::tempdir().expect("tempdir");
+        let recording = running_recording(&rig, &directory).await;
+        let added = rig
+            .engine
+            .handle(CLIENT, add_source_command(&recording))
+            .await;
+        assert!(matches!(added, CmdResult::Ok { .. }), "{added:?}");
+        attach_for_real(&rig, CALLER_CALL, xid_of(1), "caller").await;
+        rig.events_of();
+        tokio::time::timeout(LONG, rig.join_ok())
+            .await
+            .expect("the join does not hang");
+        let removed = rig
+            .events_of()
+            .into_iter()
+            .filter(|event| matches!(event, Event::RecordingSourceRemoved { .. }))
+            .count();
+        assert_eq!(removed, 1, "the source is released as the join goes ahead");
+        rig.browser_sends(100, 25).await;
+        assert!(rig.caller_hears_loud(Duration::from_millis(500)).await);
+    });
+}
+
+/// The hold of every verb is refused on a call a join owns: a joined host or lender, and a call a
+/// join holds the claim on. The relay is not touched and keeps carrying audio.
+#[test]
+fn a_hold_on_a_joined_or_claimed_call_is_refused_and_the_relay_goes_on() {
+    on_big_stack(async {
+        let mut rig = rig(HostKeying::Plain).await;
+        let during = join_at(&rig, JoinPoint::AfterLock, async {
+            for call_id in [CALLER_CALL, BROWSER_CALL] {
+                let refused = rig
+                    .engine
+                    .hold_in_userspace(call_id, PromotionReason::MediaOp, PromoteMode::Processing)
+                    .await;
+                assert!(
+                    refused.is_err_and(|reason| reason.contains("call-joined")),
+                    "{call_id}: claimed"
+                );
+            }
+        })
+        .await;
+        assert!(matches!(during, CmdResult::Ok { .. }), "{during:?}");
+        for call_id in [CALLER_CALL, BROWSER_CALL] {
+            let refused = rig
+                .engine
+                .hold_in_userspace(call_id, PromotionReason::Recording, PromoteMode::RelayOnly)
+                .await;
+            assert!(
+                refused.is_err_and(|reason| reason.contains("call-joined")),
+                "{call_id}: joined"
+            );
+        }
+        assert_eq!(rig.kinds(), (PipelineKind::Joined, PipelineKind::Lent));
+        rig.browser_sends(100, 25).await;
+        assert!(rig.caller_hears_loud(Duration::from_millis(500)).await);
+    });
+}
+
+/// A release that ends while a join is being made (a recording finishing, a bot socket closing)
+/// leaves the join's relay where it is: the host's two-leg flows are not reinstalled over it.
+#[test]
+fn a_release_in_the_commit_window_does_not_deregister_the_join_relay() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        let joined = join_at(&rig, JoinPoint::BeforeRecord, async {
+            rig.engine
+                .release_userspace_hold(CALLER_CALL, PromotionReason::AudioRecording)
+                .await;
+            assert!(
+                rig.engine.media().is_media_call(CALLER_CALL),
+                "the relay is still registered"
+            );
+        })
+        .await;
+        assert!(matches!(joined, CmdResult::Ok { .. }), "{joined:?}");
+        rig.browser_sends(100, 25).await;
+        assert!(rig.caller_hears_loud(Duration::from_millis(500)).await);
+    });
+}
+
+/// The same release on a joined host leaves the relay carrying audio.
+#[test]
+fn a_release_on_a_joined_host_leaves_the_relay_carrying_audio() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        rig.join_ok().await;
+        for reason in [PromotionReason::AudioRecording, PromotionReason::WsTee] {
+            rig.engine.release_userspace_hold(CALLER_CALL, reason).await;
+            rig.engine
+                .release_userspace_hold(BROWSER_CALL, reason)
+                .await;
+        }
+        assert_eq!(rig.kinds(), (PipelineKind::Joined, PipelineKind::Lent));
+        assert!(rig.engine.media().is_media_call(CALLER_CALL));
+        rig.browser_sends(100, 25).await;
+        assert!(rig.caller_hears_loud(Duration::from_millis(500)).await);
+    });
+}
+
+/// A hold held open in its awaits keeps a join off the call (busy), and the join goes through after.
+#[test]
+fn a_join_over_a_call_with_a_hold_in_flight_is_busy() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let (reached, resume) = rig.engine.join_pause.arm(JoinPoint::InHold);
+        let hold = rig.engine.hold_in_userspace(
+            CALLER_CALL,
+            PromotionReason::MediaOp,
+            PromoteMode::Processing,
+        );
+        let during = async {
+            reached.notified().await;
+            let busy = rig.join().await;
+            resume.notify_one();
+            busy
+        };
+        let (held, busy) = tokio::time::timeout(LONG, async { tokio::join!(hold, during) })
+            .await
+            .expect("the hold and the join answer");
+        assert!(held.is_ok(), "{held:?}");
+        assert!(reason_of(&busy).contains("join-leg-busy"), "{busy:?}");
+        rig.join_ok().await;
+    });
+}
+
+/// A call re-created under the host's id while the join is made (the host mismatch is found in
+/// the record) leaves the lender unmarked: the lender is put back before the join unwinds.
+#[test]
+fn a_host_replaced_before_the_join_is_recorded_does_not_leave_the_lender_lent() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let joined = join_at(&rig, JoinPoint::BeforeRecord, async {
+            if let Some(mut call) = rig.engine.calls.get_mut(CALLER_CALL) {
+                call.instance += 1;
+            }
+        })
+        .await;
+        assert!(reason_of(&joined).contains(CALLER_CALL), "{joined:?}");
+        assert_ne!(kind_of(&rig, BROWSER_CALL), PipelineKind::Lent);
+        assert_ne!(kind_of(&rig, CALLER_CALL), PipelineKind::Joined);
+        assert!(rig.engine.joins.is_empty());
+    });
+}
+
+/// What a kept callee that came out of a join is, once the join is over: the leg that stayed is the
+/// call's one leg, a warrant naming the released leg is refused and one naming the kept leg
+/// delivers what that party sends, as from the target.
+#[test]
+fn a_kept_leg_after_the_unjoin_maps_target_leg_and_delivers() {
+    on_big_stack(async {
+        for (kept_tag, kept, released) in [
+            (CALLEE_TAG, "callee", "caller"),
+            (CALLER_TAG, "caller", "callee"),
+        ] {
+            let mut rig = two_leg_rig().await;
+            let _config = with_x3_config(&mut rig);
+            let joined = rig
+                .engine
+                .handle(
+                    CLIENT,
+                    Command::JoinLeg {
+                        call_id: CALLER_CALL.into(),
+                        from_tag: kept_tag.into(),
+                        leg: JoinedLeg {
+                            call_id: BROWSER_CALL.into(),
+                            from_tag: BROWSER_TAG.into(),
+                        },
+                    },
+                )
+                .await;
+            assert!(matches!(joined, CmdResult::Ok { .. }), "{joined:?}");
+            let unjoined = rig
+                .engine
+                .handle(
+                    CLIENT,
+                    Command::UnjoinLeg {
+                        call_id: CALLER_CALL.into(),
+                        from_tag: kept_tag.into(),
+                    },
+                )
+                .await;
+            assert!(matches!(unjoined, CmdResult::Ok { .. }), "{unjoined:?}");
+            let refused = rig
+                .engine
+                .handle(CLIENT, attach_command(CALLER_CALL, xid_of(1), released))
+                .await;
+            assert!(
+                reason_of(&refused).contains("x3-target-not-on-call"),
+                "kept {kept}: {refused:?}"
+            );
+            attach_for_real(&rig, CALLER_CALL, xid_of(2), kept).await;
+            // The surviving party is the call's one leg: the warrant reads "the target is that leg".
+            let flags: Vec<bool> = rig
+                .engine
+                .x3_sessions
+                .get(CALLER_CALL)
+                .map(|sessions| sessions.iter().map(|s| s.target_is_caller).collect())
+                .unwrap_or_default();
+            assert_eq!(flags, vec![true], "kept {kept}");
+            let before = delivered_of(&rig, CALLER_CALL);
+            // The surviving party talks to the engine.
+            if kept == "caller" {
+                rig.caller_sends(300, 10).await;
+            } else {
+                let (callee, toward) = rig.callee.as_ref().expect("callee");
+                for sequence in 0..10u16 {
+                    let _ = callee
+                        .send_to(
+                            &ulaw_rtp_packet(sequence, 0x0D0D_0D0D, ulaw_byte(9000)),
+                            *toward,
+                        )
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                delivered_of(&rig, CALLER_CALL) > before,
+                "kept {kept}: the party's audio is delivered"
+            );
+        }
     });
 }

@@ -132,6 +132,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let source_call = request.source.call_id.clone();
         let named = super::super::scope::Key(&source_call);
         let tag = format!("{}+{source_call}", request.recording_id);
+        // Held against a join from before the sinks attach to the end of the add; a join that has
+        // the call already, or that lands first, refuses this `call-joined`.
+        let _verb_hold = match self.join_verb_guard(&source_call) {
+            Ok(hold) => hold,
+            Err(reason) => return refused(reason),
+        };
 
         // Every sink is built before anything is touched, so a rate this engine cannot serve is a
         // refusal on calls as they were.
@@ -371,6 +377,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 )
             })
             .ok_or_else(|| format!("unknown call: {}", super::super::scope::Key(source_call)))?;
+        self.joined_source_refusal(source_call)?;
         if pipeline == PipelineKind::Seated {
             return Err(format!(
                 "call {named} is seated in a conference room, whose audio is the room's"

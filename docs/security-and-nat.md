@@ -2147,6 +2147,15 @@ only who owns them, never what each leg accepts.
   multi-source) holds the call from before its dial to its end: a join over it is `join-leg-busy`,
   and a call that is joined or claimed is refused `call-joined`, so the dial's long await can never
   end with the verb moving a lent leg's flow off the relay.
+  The hold covers every call the verb names: the sources of a multi-source tee or recording and the
+  source of `add_recording_source` are held (in sorted order) before the dial or the file opens, and a
+  source that is joined or claimed is refused `call-joined`.
+- **Who owns a call's pipeline.** A call a join has claimed or joined belongs to the join's relay. Every
+  hold (`hold_in_userspace`, except the interception's) takes the same guard and is refused
+  `call-joined`; every release (`demote_if_idle`) takes it too and, on a call that is claimed or
+  joined, only drops its reason and leaves the media alone. The join settles the call itself when it
+  puts it back. One choke point, so no verb or internal release can promote, demote, deregister or
+  re-register an actor under a join.
 - **An interception's hold does not change a failed join.** A kernel-relayed host held in userspace
   only for an interception is restored like an unintercepted one: its flows are installed again and
   its interceptions take their hold again. The released peer's flows drop from the redirect until the
@@ -2167,7 +2176,7 @@ only who owns them, never what each leg accepts.
   which the warrant does not name, so the browser's audio is never attributed to the departed target
   (ETSI TS 103 221-2 section 5.2.6 is target-relative). A warrant on the kept leg is restated
   relative to that leg when the join is recorded, so its directions do not change; a join that fails
-  does not restate it, and does not bring an ended warrant back.
+  does not restate it and ends nothing.
 - **Ending.** `unjoin_leg`, a delete or a reap of either call ends the join first: the survivor goes
   back to a local pipeline of its own, with the gate and latch the relay had in force carried back and
   its association untouched.
