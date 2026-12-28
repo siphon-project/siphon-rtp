@@ -41,6 +41,8 @@ pub(super) struct Rig {
     pub(super) caller_media: SocketAddr,
     /// A two-leg host's far party: its socket and the engine address it sends to.
     pub(super) callee: Option<(UdpSocket, SocketAddr)>,
+    /// The host's call id (`CALLER_CALL` unless the rig was built to collide).
+    pub(super) caller_call: String,
 }
 
 pub(super) fn join_command() -> Command {
@@ -62,15 +64,20 @@ pub(super) fn unjoin_command() -> Command {
 }
 
 pub(super) async fn rig(keying: HostKeying) -> Rig {
-    build_rig(keying, false).await
+    build_rig(keying, false, false).await
+}
+
+/// The host's call id lands in the call table's shard of the browser's.
+pub(super) async fn colliding_rig() -> Rig {
+    build_rig(HostKeying::Plain, false, true).await
 }
 
 /// The host is a relayed two-leg call (caller to callee, plain PCMU), not an answered one.
 pub(super) async fn two_leg_rig() -> Rig {
-    build_rig(HostKeying::Plain, true).await
+    build_rig(HostKeying::Plain, true, false).await
 }
 
-async fn build_rig(keying: HostKeying, two_leg: bool) -> Rig {
+async fn build_rig(keying: HostKeying, two_leg: bool, collide: bool) -> Rig {
     let engine = lite_engine();
     let events = engine.register_client(CLIENT);
     let browser = Browser::new().await;
@@ -113,6 +120,22 @@ async fn build_rig(keying: HostKeying, two_leg: bool) -> Rig {
     )
     .await;
 
+    // With `collide`, the caller's call id is one the engine's call table stores in the same shard as
+    // the browser's, so a guard held on one call blocks a lookup of the other.
+    let caller_id = if collide {
+        (0..100_000)
+            .map(|n| format!("caller-call-{n}"))
+            .find(|candidate| {
+                let _held = engine.calls.get_mut(BROWSER_CALL);
+                matches!(
+                    engine.calls.try_get(candidate.as_str()),
+                    dashmap::try_result::TryResult::Locked
+                )
+            })
+            .expect("a colliding call id")
+    } else {
+        CALLER_CALL.to_string()
+    };
     let (caller, caller_addr) = bound_on(5).await;
     let (offer, caller_key) = match keying {
         HostKeying::Plain => (sdp_for(caller_addr, true), None),
@@ -128,7 +151,7 @@ async fn build_rig(keying: HostKeying, two_leg: bool) -> Rig {
             .handle(
                 CLIENT,
                 Command::Offer {
-                    call_id: CALLER_CALL.into(),
+                    call_id: caller_id.clone(),
                     from_tag: CALLER_TAG.into(),
                     sdp: offer,
                     profile: Default::default(),
@@ -144,7 +167,7 @@ async fn build_rig(keying: HostKeying, two_leg: bool) -> Rig {
             .handle(
                 CLIENT,
                 Command::Answer {
-                    call_id: CALLER_CALL.into(),
+                    call_id: caller_id.clone(),
                     from_tag: CALLER_TAG.into(),
                     to_tag: CALLEE_TAG.into(),
                     sdp: sdp_for(callee_addr, true),
@@ -158,7 +181,7 @@ async fn build_rig(keying: HostKeying, two_leg: bool) -> Rig {
             .handle(
                 CLIENT,
                 Command::AnswerLocal {
-                    call_id: CALLER_CALL.into(),
+                    call_id: caller_id.clone(),
                     from_tag: CALLER_TAG.into(),
                     sdp: offer,
                     profile: Default::default(),
@@ -178,12 +201,24 @@ async fn build_rig(keying: HostKeying, two_leg: bool) -> Rig {
         caller_leg,
         caller_media: answered.remote_rtp,
         callee,
+        caller_call: caller_id,
     }
 }
 
 impl Rig {
+    pub(super) fn join_cmd(&self) -> Command {
+        Command::JoinLeg {
+            call_id: self.caller_call.clone(),
+            from_tag: CALLER_TAG.into(),
+            leg: JoinedLeg {
+                call_id: BROWSER_CALL.into(),
+                from_tag: BROWSER_TAG.into(),
+            },
+        }
+    }
+
     pub(super) async fn join(&self) -> CmdResult {
-        self.engine.handle(CLIENT, join_command()).await
+        self.engine.handle(CLIENT, self.join_cmd()).await
     }
 
     pub(super) async fn join_ok(&self) {
@@ -313,7 +348,7 @@ impl Rig {
 
     pub(super) fn kinds(&self) -> (PipelineKind, PipelineKind) {
         let kind = |id: &str| self.engine.calls.get(id).expect("call").pipeline;
-        (kind(CALLER_CALL), kind(BROWSER_CALL))
+        (kind(&self.caller_call), kind(BROWSER_CALL))
     }
 
     pub(super) fn events_of(&mut self) -> Vec<Event> {
@@ -497,4 +532,27 @@ fn the_browsers_replay_window_continues_across_the_join() {
             "fresh audio still flows"
         );
     });
+}
+
+/// Aborts the process if a test is still running after `seconds`: a join that deadlocks on a std lock
+/// blocks its thread, which no async timeout can interrupt.
+pub(super) struct Watchdog(Arc<std::sync::atomic::AtomicBool>);
+
+pub(super) fn watchdog(seconds: u64) -> Watchdog {
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = done.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(seconds));
+        if !seen.load(std::sync::atomic::Ordering::SeqCst) {
+            eprintln!("WATCHDOG: the test deadlocked");
+            std::process::abort();
+        }
+    });
+    Watchdog(done)
+}
+
+impl Drop for Watchdog {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }

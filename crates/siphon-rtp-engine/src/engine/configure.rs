@@ -108,6 +108,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             #[cfg(test)]
             join_retarget_fault: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            join_pause: Arc::default(),
+            #[cfg(test)]
             redirect_fault: std::sync::Mutex::new(None),
             #[cfg(test)]
             dtls_actor_registered: std::sync::Mutex::new(None),

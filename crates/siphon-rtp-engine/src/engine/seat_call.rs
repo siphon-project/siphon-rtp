@@ -465,6 +465,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// A seat that failed after the call's media path was stopped leaves nothing to intercept. End
     /// the interception loudly (`x3_ended` with `transport_error`, the nearest reason there is)
     /// rather than leave it attached and silent. A no-op on a call that is not intercepted.
+    pub(super) async fn end_x3_of_stopped_call_locked(&self, call_id: &str) {
+        if !self.x3_sessions.contains_key(call_id) {
+            return;
+        }
+        tracing::error!(
+            target: "siphon_rtp::li",
+            call_id,
+            "the call's media path was stopped by a failed join_leg; ending the lawful interception \
+             rather than leaving it silently deaf"
+        );
+        self.end_x3_where(
+            call_id,
+            |_| true,
+            |_| siphon_rtp_proto::X3EndReason::TransportError,
+        )
+        .await;
+    }
+
+    /// [`Self::end_x3_of_stopped_call_locked`] for a caller that does not hold the sessions lock.
     pub(super) async fn end_x3_of_stopped_call(&self, call_id: &str) {
         if !self.x3_sessions.contains_key(call_id) {
             return;
@@ -496,6 +515,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         if call.seating {
             return refuse("another conference_seat is moving this call's leg");
+        }
+        if self.join_claimed(call_id) {
+            return refuse(
+                "a join_leg is working on the call's media (call-joined); retry when it ends",
+            );
         }
         // A leg taken back out by `conference_leave` may be seated again; it is the call's near leg.
         if let Some(seat) = call.seat.clone() {

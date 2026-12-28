@@ -304,7 +304,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // leg that is offered but not answered yet is a warrant that can match at the INVITE, and
         // content (early media included) flows from the first answer on. What is left without any
         // far leg is not a call the engine answered, so there is nothing to tap.
-        if !has_far_leg && !in_room && !single_leg && !ws_call && !awaiting_answer {
+        let joined = matches!(pipeline, PipelineKind::Joined | PipelineKind::Lent);
+        if !x3_has_tap_site(
+            pipeline,
+            has_far_leg,
+            in_room,
+            single_leg,
+            ws_call,
+            awaiting_answer,
+        ) {
             return Err("the call has no second leg to intercept".to_string());
         }
 
@@ -339,7 +347,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // every answer, the first one included, puts the taps onto whatever it installed
         // ([`Self::carry_x3_across_answer`]), so a 183's early media and the final answer share one
         // delivery.
-        let bridged_endpoints = if answered || in_room || single_leg || ws_call {
+        let bridged_endpoints = if answered || in_room || single_leg || ws_call || joined {
             let mut sources = others.clone();
             sources.push(X3TapSource {
                 factory: factory.clone(),
@@ -553,6 +561,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     .to_string(),
             );
         }
+        // A joined call's relay is one actor that owns both calls' media. Every delivery of both
+        // calls rides it, each keeping its own call, Correlation ID and sequence, so an interception
+        // follows its leg into the join and back out of it. Before the single-leg shape: the lent
+        // call is a single-leg one, and the host's collapsed call may be, but neither is tapped on
+        // a pipeline of its own while joined.
+        if matches!(pipeline, PipelineKind::Joined | PipelineKind::Lent) {
+            self.install_joined_x3_boxed(call_id, sources).await?;
+            return Ok(Vec::new());
+        }
         // An engine-answered caller with no far party answering (yet): its own pipeline carries the
         // media, with an ingress and an egress tap on the one party.
         if single_leg && pipeline != PipelineKind::Ws {
@@ -570,11 +587,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             PipelineKind::DataOnly => {
                 Err("a data-only call carries no media to intercept".to_string())
             }
-            // A joined call's relay is one actor that owns both calls' media. Every delivery of
-            // both calls rides it, each keeping its own call, Correlation ID and sequence, so an
-            // interception follows its leg into the join and back out of it.
+            // Handled above, before the single-leg shape is looked at.
             PipelineKind::Joined | PipelineKind::Lent => {
-                self.install_joined_x3_boxed(call_id).await?;
+                self.install_joined_x3_boxed(call_id, sources).await?;
                 Ok(Vec::new())
             }
             PipelineKind::Seated => {
@@ -942,6 +957,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// channels, which is what lets each delivery task finish sending what is still buffered
     /// instead of losing it.
     async fn clear_x3_taps(&self, call_id: &str, bridged: &[EndpointId]) {
+        if self.clear_joined_x3_boxed(call_id).await {
+            return;
+        }
         for endpoint in bridged {
             self.bridge.clear_x3_tap(*endpoint);
         }
@@ -1092,6 +1110,25 @@ pub(super) fn emit_x3_ended(
             dropped,
         });
     }
+}
+
+/// Whether a call has somewhere to tap. A call joined with another's (`join_leg`) is one leg of a
+/// relay whose media owner is the host's: its interception rides that relay, whichever shape the call
+/// had before (a collapsed two-leg host has no far leg, a lent call is a single-leg one).
+pub(super) fn x3_has_tap_site(
+    pipeline: PipelineKind,
+    has_far_leg: bool,
+    in_room: bool,
+    single_leg: bool,
+    ws_call: bool,
+    awaiting_answer: bool,
+) -> bool {
+    has_far_leg
+        || in_room
+        || single_leg
+        || ws_call
+        || awaiting_answer
+        || matches!(pipeline, PipelineKind::Joined | PipelineKind::Lent)
 }
 
 /// The two tap positions of a call for every delivery in `sources`: the first at `first` carrying

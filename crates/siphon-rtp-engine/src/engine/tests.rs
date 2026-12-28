@@ -100,6 +100,7 @@ mod ice_force_plain_caller;
 mod ice_lite_local;
 mod ice_lite_nat_media;
 mod join_leg;
+mod join_leg_commit;
 mod join_leg_lifecycle;
 mod join_leg_refusals;
 mod join_leg_security;

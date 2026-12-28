@@ -61,7 +61,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     pub(in crate::engine) fn install_joined_x3_boxed<'a>(
         &'a self,
         call_id: &'a str,
+        own: &'a [super::super::intercept::X3TapSource],
     ) -> Boxed<'a, Result<(), String>> {
-        Box::pin(self.install_joined_x3(call_id))
+        Box::pin(self.install_joined_x3(call_id, own))
+    }
+
+    #[inline(never)]
+    pub(in crate::engine) fn clear_joined_x3_boxed<'a>(
+        &'a self,
+        call_id: &'a str,
+    ) -> Boxed<'a, bool> {
+        Box::pin(self.clear_joined_x3(call_id))
     }
 }

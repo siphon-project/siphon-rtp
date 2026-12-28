@@ -1,0 +1,945 @@
+#![cfg(test)]
+
+//! The commit of `join_leg` and the end of a join under races and failures: a call that ends while
+//! the join moves, a failed handover, the interception lock, interceptions on joined calls, and the
+//! target of a warrant leaving in a join. Each race is held open at a named point
+//! ([`JoinPoint`]) so the test acts exactly where the window is.
+
+use super::dtls_sdes_transcrypt::on_big_stack;
+use super::join_leg::{
+    colliding_rig, rig, two_leg_rig, unjoin_command, watchdog, HostKeying, Rig, BROWSER_CALL,
+    BROWSER_TAG, CALLEE_TAG, CALLER_CALL, CALLER_TAG,
+};
+use super::*;
+use crate::engine::intercept::{X3Session, X3TapSource};
+use crate::engine::join_leg::JoinPoint;
+use crate::x3::X3Delivery;
+use siphon_rtp_li::PayloadDirection;
+use siphon_rtp_proto::{JoinEndReason, JoinedLeg, X3EndReason, Xid};
+
+const LONG: Duration = Duration::from_secs(30);
+
+fn delete(call_id: &str, tag: &str) -> Command {
+    Command::Delete {
+        call_id: call_id.into(),
+        from_tag: tag.into(),
+        to_tag: None,
+    }
+}
+
+fn reason_of(result: &CmdResult) -> String {
+    match result {
+        CmdResult::Error { reason } => reason.clone(),
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+/// Run `join` and, once it reaches `point`, `act`; the join goes on when `act` is done.
+async fn join_at<F>(rig: &Rig, point: JoinPoint, act: F) -> CmdResult
+where
+    F: std::future::Future<Output = ()>,
+{
+    let (reached, resume) = rig.engine.join_pause.arm(point);
+    let driver = async {
+        reached.notified().await;
+        act.await;
+        resume.notify_one();
+    };
+    let (result, ()) = tokio::join!(rig.join(), driver);
+    result
+}
+
+/// Like [`join_at`], for an `act` that cannot finish until the join does (a command that waits for
+/// the interception lock): it gets a moment to start, then the join is let go.
+async fn join_at_with_waiter(
+    rig: &Rig,
+    point: JoinPoint,
+    waiter: impl std::future::Future<Output = CmdResult>,
+) -> (CmdResult, CmdResult) {
+    let (reached, resume) = rig.engine.join_pause.arm(point);
+    let driver = async {
+        reached.notified().await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        resume.notify_one();
+    };
+    let (result, waited, ()) = tokio::join!(rig.join(), waiter, driver);
+    (result, waited)
+}
+
+fn x3_ends(rig: &mut Rig) -> Vec<(String, X3EndReason)> {
+    rig.events_of()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::X3Ended {
+                call_id, reason, ..
+            } => Some((call_id, reason)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn join_ends(rig: &mut Rig) -> Vec<(String, JoinEndReason)> {
+    let mut ended: Vec<_> = rig
+        .events_of()
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::JoinEnded {
+                call_id, reason, ..
+            } => Some((call_id, reason)),
+            _ => None,
+        })
+        .collect();
+    ended.sort_by(|a, b| a.0.cmp(&b.0));
+    ended
+}
+
+fn kind_of(rig: &Rig, call_id: &str) -> PipelineKind {
+    rig.engine.calls.get(call_id).expect("call").pipeline
+}
+
+fn on_own_pipeline(rig: &Rig, call_id: &str) {
+    assert_eq!(kind_of(rig, call_id), PipelineKind::Media, "{call_id}");
+    assert!(rig.engine.media().is_media_call(call_id), "{call_id}");
+    assert!(rig.engine.joins.is_empty(), "the registry drains");
+}
+
+fn xid_of(byte: u8) -> Xid {
+    Xid::from_bytes([byte; 16])
+}
+
+/// A session recorded on the call with no taps installed yet (the taps follow at a join, an answer or
+/// an attach), its delivery buffer wide enough for a whole conversation.
+fn inject_session_as(
+    engine: &Engine<UdpLoopbackDatapath>,
+    call_id: &str,
+    xid: Xid,
+    delivery_address: &str,
+) -> X3Delivery {
+    session_with(engine, call_id, xid, delivery_address, true, Vec::new()).0
+}
+
+fn session_with(
+    engine: &Engine<UdpLoopbackDatapath>,
+    call_id: &str,
+    xid: Xid,
+    delivery_address: &str,
+    target_is_caller: bool,
+    bridged_endpoints: Vec<siphon_rtp_datapath::EndpointId>,
+) -> (X3Delivery, X3TapSource) {
+    let (factory, delivery) = crate::x3::x3_channel(512);
+    let counters = factory.counters().clone();
+    let source = X3TapSource {
+        factory: factory.clone(),
+        target_is_caller,
+    };
+    engine
+        .x3_sessions
+        .entry(call_id.to_string())
+        .or_default()
+        .push(X3Session {
+            xid,
+            delivery: delivery_address.to_string(),
+            correlation_id: 1,
+            from_tag: "tag-a".to_string(),
+            owner: CLIENT,
+            bridged_endpoints,
+            factory,
+            target_is_caller,
+            counters,
+            transport: tokio::spawn(std::future::pending::<()>()),
+            ended: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            joined_endpoint: None,
+            handing_over: Default::default(),
+        });
+    (delivery, source)
+}
+
+/// A delivery attached as `start_x3` does it: the taps of the call's whole set, the new one included,
+/// installed first, then the session recorded.
+async fn attach(
+    engine: &Engine<UdpLoopbackDatapath>,
+    call_id: &str,
+    xid: Xid,
+    target_is_caller: bool,
+) -> X3Delivery {
+    let _changing = engine.x3_sessions.lock.lock().await;
+    // The set the install sees: what is recorded, and the new delivery's source.
+    let (delivery, source) = session_with(
+        engine,
+        call_id,
+        xid,
+        "mdf.example.net:8090",
+        target_is_caller,
+        Vec::new(),
+    );
+    // Not recorded yet when the install runs, as in `start_x3`.
+    let recorded = engine
+        .x3_sessions
+        .get_mut(call_id)
+        .and_then(|mut sessions| sessions.pop());
+    let mut sources = engine.x3_tap_sources(call_id);
+    sources.push(source);
+    let bridged = engine
+        .install_x3_taps(call_id, &sources)
+        .await
+        .expect("the taps install on the call");
+    if let Some(mut session) = recorded {
+        session.bridged_endpoints = bridged;
+        engine
+            .x3_sessions
+            .entry(call_id.to_string())
+            .or_default()
+            .push(session);
+    }
+    delivery
+}
+
+fn detach_xid(call_id: &str, xid: Xid) -> Command {
+    Command::DetachX3 {
+        call_id: call_id.into(),
+        from_tag: "tag-a".into(),
+        xid: Some(xid),
+        delivery: None,
+        correlation_id: None,
+    }
+}
+
+/// Both parties talk for a while.
+async fn both_talk(rig: &mut Rig, first: u16) {
+    rig.browser_sends(first, 25).await;
+    rig.caller_sends(first + 400, 25).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+fn directions(delivery: &X3Delivery) -> Vec<PayloadDirection> {
+    delivery
+        .packets
+        .try_iter()
+        .map(|packet| packet.direction)
+        .collect()
+}
+
+fn delivers_both_ways(name: &str, seen: &[PayloadDirection]) {
+    assert!(
+        seen.contains(&PayloadDirection::FromTarget) && seen.contains(&PayloadDirection::ToTarget),
+        "{name}: both directions are delivered, saw {seen:?}"
+    );
+}
+
+// ----------------------------------------------------------------------------------------------
+// P1-1: the call table's shards.
+
+/// The host's id and the lender's share a shard of the call table. A guard on one call must never be
+/// held while the other is looked up, or the join deadlocks the thread for good.
+#[test]
+fn calls_sharing_a_table_shard_join_without_a_deadlock() {
+    on_big_stack(async {
+        let _watchdog = watchdog(120);
+        let rig = colliding_rig().await;
+        assert_ne!(rig.caller_call, CALLER_CALL);
+        rig.join_ok().await;
+        assert_eq!(rig.kinds(), (PipelineKind::Joined, PipelineKind::Lent));
+        let ended = rig
+            .engine
+            .handle(CLIENT, delete(BROWSER_CALL, BROWSER_TAG))
+            .await;
+        assert!(matches!(ended, CmdResult::Ok { .. }), "{ended:?}");
+    });
+}
+
+// ----------------------------------------------------------------------------------------------
+// P1-2: the interception lock is never taken twice by one task.
+
+/// A delete that arrives in the commit window waits for the join, which then finds the call gone.
+/// Neither hangs, and the other call is as it was.
+#[test]
+fn a_delete_in_the_commit_window_completes_and_leaves_the_host_as_it_was() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let (joined, deleted) = tokio::time::timeout(
+            LONG,
+            join_at_with_waiter(
+                &rig,
+                JoinPoint::AfterLock,
+                rig.engine.handle(CLIENT, delete(BROWSER_CALL, BROWSER_TAG)),
+            ),
+        )
+        .await
+        .expect("neither command hangs");
+        assert!(matches!(deleted, CmdResult::Ok { .. }), "{deleted:?}");
+        assert!(reason_of(&joined).contains(BROWSER_CALL), "{joined:?}");
+        on_own_pipeline(&rig, CALLER_CALL);
+    });
+}
+
+/// The lender's media owner does not answer the surrender on an intercepted call: the join answers
+/// (no relock of the interception lock), the lender's warrant ends loudly and the host's carries on.
+#[test]
+fn a_surrender_failure_on_an_intercepted_lender_ends_its_warrant_and_answers() {
+    on_big_stack(async {
+        let mut rig = rig(HostKeying::Plain).await;
+        let _on_host = inject_session_as(&rig.engine, CALLER_CALL, xid_of(1), "mdf.example.net:1");
+        let _on_lender =
+            inject_session_as(&rig.engine, BROWSER_CALL, xid_of(2), "mdf.example.net:2");
+        rig.engine.join_pause.fail_surrender_of(BROWSER_CALL);
+        let joined = tokio::time::timeout(LONG, rig.join())
+            .await
+            .expect("the join answers");
+        assert!(reason_of(&joined).contains("delete the call"), "{joined:?}");
+        assert_eq!(
+            x3_ends(&mut rig),
+            vec![(BROWSER_CALL.to_string(), X3EndReason::TransportError)]
+        );
+        assert!(rig.engine.x3_sessions.contains_key(CALLER_CALL));
+        assert!(!rig.engine.x3_sessions.contains_key(BROWSER_CALL));
+        assert!(rig.engine.joins.is_empty());
+    });
+}
+
+/// The host's owner does not answer after the lender's was taken: the lender goes back with its
+/// warrant, the host's warrant ends loudly, and the join answers.
+#[test]
+fn a_surrender_failure_on_an_intercepted_host_restores_the_lender_and_ends_the_hosts_warrant() {
+    on_big_stack(async {
+        let mut rig = rig(HostKeying::Plain).await;
+        let _on_host = inject_session_as(&rig.engine, CALLER_CALL, xid_of(1), "mdf.example.net:1");
+        let on_lender =
+            inject_session_as(&rig.engine, BROWSER_CALL, xid_of(2), "mdf.example.net:2");
+        rig.engine.join_pause.fail_surrender_of(CALLER_CALL);
+        let joined = tokio::time::timeout(LONG, rig.join())
+            .await
+            .expect("the join answers");
+        assert!(reason_of(&joined).contains("delete the call"), "{joined:?}");
+        assert_eq!(
+            x3_ends(&mut rig),
+            vec![(CALLER_CALL.to_string(), X3EndReason::TransportError)]
+        );
+        on_own_pipeline(&rig, BROWSER_CALL);
+        assert!(rig.engine.x3_sessions.contains_key(BROWSER_CALL));
+        drop(on_lender);
+    });
+}
+
+// ----------------------------------------------------------------------------------------------
+// P1-3: a call that ends while the join moves.
+
+/// The lender is gone (reaped, with nothing waiting on the interception lock) after the relay is
+/// registered and before the join is recorded: the host goes back on its own pipeline, and the
+/// answer names the lender.
+#[test]
+fn a_lender_gone_before_the_join_is_recorded_leaves_the_host_on_its_own_pipeline() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let joined = tokio::time::timeout(
+            LONG,
+            join_at(&rig, JoinPoint::BeforeRecord, async {
+                rig.engine.calls.remove(BROWSER_CALL);
+            }),
+        )
+        .await
+        .expect("the join answers");
+        assert!(reason_of(&joined).contains(BROWSER_CALL), "{joined:?}");
+        on_own_pipeline(&rig, CALLER_CALL);
+    });
+}
+
+/// The host is gone in the same window: the lender goes back with its association, and the answer
+/// names the host.
+#[test]
+fn a_host_gone_before_the_join_is_recorded_leaves_the_lender_on_its_own_pipeline() {
+    on_big_stack(async {
+        let mut rig = rig(HostKeying::Plain).await;
+        let joined = tokio::time::timeout(
+            LONG,
+            join_at(&rig, JoinPoint::BeforeRecord, async {
+                rig.engine.calls.remove(CALLER_CALL);
+            }),
+        )
+        .await
+        .expect("the join answers");
+        assert!(reason_of(&joined).contains(CALLER_CALL), "{joined:?}");
+        on_own_pipeline(&rig, BROWSER_CALL);
+        // The association is intact: the browser's media still reaches the restored call.
+        rig.browser_sends(900, 5).await;
+    });
+}
+
+/// A real delete of the lender that lands in the window waits for the commit and finds the host back
+/// on its own pipeline.
+#[test]
+fn a_delete_waiting_on_the_commit_leaves_the_host_relaying() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let (joined, deleted) = tokio::time::timeout(
+            LONG,
+            join_at_with_waiter(
+                &rig,
+                JoinPoint::BeforeRecord,
+                rig.engine.handle(CLIENT, delete(BROWSER_CALL, BROWSER_TAG)),
+            ),
+        )
+        .await
+        .expect("neither command hangs");
+        assert!(matches!(deleted, CmdResult::Ok { .. }), "{deleted:?}");
+        assert!(reason_of(&joined).contains(BROWSER_CALL), "{joined:?}");
+        on_own_pipeline(&rig, CALLER_CALL);
+    });
+}
+
+/// A call that ends after the join is recorded (and its end saw nothing to wait for) is found by the
+/// join itself, which ends the join as the end of that call would: the survivor goes back, is told
+/// `peer_deleted`, and the answer names the call that is gone.
+#[test]
+fn a_call_gone_after_the_join_is_recorded_ends_the_join_with_that_call_as_ended() {
+    on_big_stack(async {
+        let mut rig = rig(HostKeying::Plain).await;
+        let joined = tokio::time::timeout(
+            LONG,
+            join_at(&rig, JoinPoint::AfterRecord, async {
+                rig.engine.calls.remove(BROWSER_CALL);
+            }),
+        )
+        .await
+        .expect("the join answers");
+        assert!(reason_of(&joined).contains(BROWSER_CALL), "{joined:?}");
+        on_own_pipeline(&rig, CALLER_CALL);
+        assert_eq!(
+            join_ends(&mut rig),
+            vec![(CALLER_CALL.to_string(), JoinEndReason::PeerDeleted)]
+        );
+    });
+}
+
+// ----------------------------------------------------------------------------------------------
+// P1-4: interceptions attached to a call that is joined.
+
+/// An interception attached while the calls are joined delivers both directions, on either call, with
+/// each warrant's own target.
+#[test]
+fn an_interception_attached_on_either_joined_call_delivers_both_directions() {
+    on_big_stack(async {
+        let mut rig = rig(HostKeying::Plain).await;
+        rig.join_ok().await;
+        let on_host = attach(&rig.engine, CALLER_CALL, xid_of(1), true).await;
+        let on_lender = attach(&rig.engine, BROWSER_CALL, xid_of(2), true).await;
+        both_talk(&mut rig, 100).await;
+        delivers_both_ways("host", &directions(&on_host));
+        delivers_both_ways("lender", &directions(&on_lender));
+    });
+}
+
+/// Detaching one of two deliveries keeps the other delivering, and detaching the last of a call
+/// leaves the other call's alone; after the unjoin the warrant keeps delivering on the restored call.
+#[test]
+fn a_detach_on_a_joined_call_keeps_the_other_deliveries_and_the_unjoin_keeps_the_warrant() {
+    on_big_stack(async {
+        let mut rig = rig(HostKeying::Plain).await;
+        rig.join_ok().await;
+        let first = attach(&rig.engine, CALLER_CALL, xid_of(1), true).await;
+        let second = attach(&rig.engine, CALLER_CALL, xid_of(2), true).await;
+        let lender = attach(&rig.engine, BROWSER_CALL, xid_of(3), true).await;
+        let detached = rig
+            .engine
+            .handle(CLIENT, detach_xid(CALLER_CALL, xid_of(1)))
+            .await;
+        assert!(matches!(detached, CmdResult::Ok { .. }), "{detached:?}");
+        let _ = directions(&first);
+        both_talk(&mut rig, 200).await;
+        assert!(directions(&first).is_empty(), "the detached one is silent");
+        delivers_both_ways("the remaining host delivery", &directions(&second));
+        delivers_both_ways("the lender's delivery", &directions(&lender));
+        // The host's last delivery goes: the lender's is untouched.
+        rig.engine
+            .handle(CLIENT, detach_xid(CALLER_CALL, xid_of(2)))
+            .await;
+        let _ = directions(&lender);
+        both_talk(&mut rig, 300).await;
+        delivers_both_ways(
+            "the lender's delivery after the host's detach",
+            &directions(&lender),
+        );
+        // The unjoin: the warrant is carried onto the restored call and delivers there.
+        rig.engine.handle(CLIENT, unjoin_command()).await;
+        let _ = directions(&lender);
+        rig.browser_sends(500, 25).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !directions(&lender).is_empty(),
+            "the warrant delivers on the restored call"
+        );
+    });
+}
+
+/// A joined call, a lent call and a collapsed host all have somewhere to tap; a plain one-leg call
+/// with no answer does not.
+#[test]
+fn a_joined_or_lent_call_is_never_refused_for_having_no_second_leg() {
+    use crate::engine::intercept::x3_has_tap_site;
+    for kind in [PipelineKind::Joined, PipelineKind::Lent] {
+        assert!(
+            x3_has_tap_site(kind, false, false, false, false, false),
+            "{kind:?}"
+        );
+    }
+    assert!(!x3_has_tap_site(
+        PipelineKind::Passthrough,
+        false,
+        false,
+        false,
+        false,
+        false
+    ));
+}
+
+// ----------------------------------------------------------------------------------------------
+// P1-5: verbs that land while a join works on a call.
+
+/// While the join holds the calls, a verb that would rebuild a call's media is refused by name, on
+/// either call; so is a second join, a conference seat and a bot's takeover.
+#[test]
+fn verbs_landing_in_the_commit_window_are_refused_call_joined() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let joined = join_at(&rig, JoinPoint::AfterLock, async {
+            for (call_id, tag) in [(CALLER_CALL, CALLER_TAG), (BROWSER_CALL, BROWSER_TAG)] {
+                let (_socket, address) = super::ice_lite_local::bound_on(9).await;
+                for command in [
+                    Command::Reoffer {
+                        call_id: call_id.into(),
+                        from_tag: tag.into(),
+                        sdp: sdp_for(address, true),
+                        profile: Default::default(),
+                    },
+                    Command::AnswerLocal {
+                        call_id: call_id.into(),
+                        from_tag: tag.into(),
+                        sdp: sdp_for(address, true),
+                        profile: Default::default(),
+                    },
+                    Command::BlockDtmf {
+                        call_id: call_id.into(),
+                        from_tag: tag.into(),
+                        to_tag: None,
+                    },
+                    Command::ConferenceSeat {
+                        conference_id: "room".into(),
+                        call_id: call_id.into(),
+                        from_tag: tag.into(),
+                        role: siphon_rtp_proto::ConferenceRole::Talker,
+                        dtmf: siphon_rtp_proto::ConferenceDtmf::Events,
+                    },
+                ] {
+                    let name = format!("{command:?}");
+                    let answered = rig.engine.handle(CLIENT, command).await;
+                    assert!(
+                        reason_of(&answered).contains("call-joined"),
+                        "{call_id}: {name}: {answered:?}"
+                    );
+                }
+                let takeover = rig.engine.ws_takeover_refusal(call_id);
+                assert!(
+                    takeover.is_err_and(|reason| reason.contains("join")),
+                    "{call_id}: a bot's takeover waits"
+                );
+            }
+            // Delete and query stay available, and a second join is busy.
+            let again = rig.join().await;
+            assert!(reason_of(&again).contains("join-leg-busy"), "{again:?}");
+        })
+        .await;
+        assert!(matches!(joined, CmdResult::Ok { .. }), "{joined:?}");
+        assert_eq!(rig.kinds(), (PipelineKind::Joined, PipelineKind::Lent));
+    });
+}
+
+/// A call re-answered (a new instance under the same id) while the join waits makes the join fail
+/// cleanly: the new call is never marked lent, nothing is moved.
+#[test]
+fn a_call_replaced_in_the_commit_window_fails_the_join_before_anything_moves() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let joined = join_at(&rig, JoinPoint::AfterLock, async {
+            if let Some(mut call) = rig.engine.calls.get_mut(BROWSER_CALL) {
+                call.instance += 1;
+            }
+        })
+        .await;
+        assert!(reason_of(&joined).contains("call-replaced"), "{joined:?}");
+        on_own_pipeline(&rig, CALLER_CALL);
+        assert_eq!(kind_of(&rig, BROWSER_CALL), PipelineKind::Media);
+    });
+}
+
+/// A call replaced after the relay is registered: nothing is recorded, nothing is marked lent, and
+/// both calls go back.
+#[test]
+fn a_call_replaced_before_the_join_is_recorded_is_never_marked_lent() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let joined = join_at(&rig, JoinPoint::BeforeRecord, async {
+            if let Some(mut call) = rig.engine.calls.get_mut(BROWSER_CALL) {
+                call.instance += 1;
+            }
+        })
+        .await;
+        assert!(reason_of(&joined).contains(BROWSER_CALL), "{joined:?}");
+        assert_ne!(kind_of(&rig, BROWSER_CALL), PipelineKind::Lent);
+        assert_ne!(kind_of(&rig, CALLER_CALL), PipelineKind::Joined);
+        assert!(rig.engine.joins.is_empty());
+    });
+}
+
+// ----------------------------------------------------------------------------------------------
+// P2: the end of a join.
+
+/// A call deleted while its pipeline is built for the end of a join leaves no media actor behind.
+#[test]
+fn a_call_deleted_while_the_join_ends_leaves_no_orphan_actor() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        rig.join_ok().await;
+        let (reached, resume) = rig.engine.join_pause.arm(JoinPoint::BeforeHold);
+        let driver = async {
+            reached.notified().await;
+            rig.engine.calls.remove(CALLER_CALL);
+            resume.notify_one();
+        };
+        let (unjoined, ()) = tokio::time::timeout(LONG, async {
+            tokio::join!(rig.engine.handle(CLIENT, unjoin_command()), driver)
+        })
+        .await
+        .expect("the unjoin answers");
+        assert!(reason_of(&unjoined).contains(CALLER_CALL), "{unjoined:?}");
+        assert!(
+            !rig.engine.media().is_media_call(CALLER_CALL),
+            "no actor is left for a call that is gone"
+        );
+        assert_eq!(kind_of(&rig, BROWSER_CALL), PipelineKind::Media);
+    });
+}
+
+/// A delete that races the end of a join waits for it, so the call's teardown comes after the pipeline
+/// was put back and takes it down.
+#[test]
+fn a_delete_racing_an_unjoin_leaves_no_actor_for_the_deleted_call() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        rig.join_ok().await;
+        let (reached, resume) = rig.engine.join_pause.arm(JoinPoint::BeforeRestore);
+        let unjoin = rig.engine.handle(CLIENT, unjoin_command());
+        let race = rig.engine.handle(CLIENT, delete(CALLER_CALL, CALLER_TAG));
+        let driver = async {
+            reached.notified().await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            resume.notify_one();
+        };
+        let ((), ()) = tokio::time::timeout(LONG, async {
+            let (_, _, ()) = tokio::join!(unjoin, race, driver);
+        })
+        .await
+        .map(|()| ((), ()))
+        .expect("neither command hangs");
+        assert!(rig.engine.calls.get(CALLER_CALL).is_none());
+        assert!(!rig.engine.media().is_media_call(CALLER_CALL));
+        on_own_pipeline(&rig, BROWSER_CALL);
+    });
+}
+
+/// An unjoin whose relay cannot hand the legs back says so and names the calls to delete; each call
+/// is left on the kind that relays nothing, neither joined nor lent.
+#[test]
+fn an_unjoin_that_cannot_restore_says_so_and_leaves_a_coherent_state() {
+    on_big_stack(async {
+        let mut rig = rig(HostKeying::Plain).await;
+        rig.join_ok().await;
+        rig.events_of();
+        // The relay's actor is gone: there is nothing to take the legs back from.
+        rig.engine.media().stop(CALLER_CALL).await;
+        let unjoined = rig.engine.handle(CLIENT, unjoin_command()).await;
+        let reason = reason_of(&unjoined);
+        assert!(
+            reason.contains(CALLER_CALL)
+                && reason.contains(BROWSER_CALL)
+                && reason.contains("delete"),
+            "{reason}"
+        );
+        assert_eq!(
+            rig.kinds(),
+            (PipelineKind::Passthrough, PipelineKind::Passthrough)
+        );
+        assert!(rig.engine.joins.is_empty());
+        assert_eq!(
+            join_ends(&mut rig),
+            vec![
+                (BROWSER_CALL.to_string(), JoinEndReason::Error),
+                (CALLER_CALL.to_string(), JoinEndReason::Error)
+            ]
+        );
+    });
+}
+
+// ----------------------------------------------------------------------------------------------
+// P2: a two-leg host.
+
+/// The join fails after the host's endpoint was redirected: a kernel-relayed host takes its flows
+/// back and relays caller to callee again.
+#[test]
+fn a_kernel_relayed_host_relays_again_after_a_failed_join() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        rig.engine
+            .join_retarget_fault
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let joined = rig.join().await;
+        assert!(reason_of(&joined).contains("retarget"), "{joined:?}");
+        assert!(
+            !reason_of(&joined).contains("delete call caller"),
+            "{joined:?}: the host is not asked to be deleted"
+        );
+        assert!(rig
+            .engine
+            .calls
+            .get(CALLER_CALL)
+            .expect("host")
+            .far
+            .is_some());
+        rig.caller_sends(60, 5).await;
+        let (callee, _) = rig.callee.as_ref().expect("callee");
+        let mut buffer = [0u8; 2048];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), callee.recv_from(&mut buffer))
+                .await
+                .is_ok(),
+            "caller to callee relays again"
+        );
+    });
+}
+
+/// A two-leg host that cannot be restored (its media runs in an actor) loses its interceptions
+/// loudly, and the answer names the call to delete.
+#[test]
+fn an_unrestorable_two_leg_host_ends_its_interceptions_loudly() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        rig.engine
+            .hold_in_userspace(
+                CALLER_CALL,
+                PromotionReason::MediaOp,
+                PromoteMode::Processing,
+            )
+            .await
+            .expect("hold");
+        let _on_host = inject_session_as(&rig.engine, CALLER_CALL, xid_of(1), "mdf.example.net:1");
+        rig.engine
+            .join_retarget_fault
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let joined = rig.join().await;
+        assert!(reason_of(&joined).contains("delete call"), "{joined:?}");
+        assert_eq!(
+            x3_ends(&mut rig),
+            vec![(CALLER_CALL.to_string(), X3EndReason::TransportError)]
+        );
+        assert!(!rig.engine.x3_sessions.contains_key(CALLER_CALL));
+    });
+}
+
+/// A join that fails leaves the warrants as they were attached: the kept leg's are restated only when
+/// the join is recorded.
+#[test]
+fn a_failed_join_does_not_restate_the_hosts_warrants() {
+    on_big_stack(async {
+        let rig = two_leg_rig().await;
+        // The callee's leg is kept: a warrant on it reads `target_is_caller: false` until recorded.
+        let _kept = inject_session_as(&rig.engine, CALLER_CALL, xid_of(1), "mdf.example.net:1");
+        if let Some(mut sessions) = rig.engine.x3_sessions.get_mut(CALLER_CALL) {
+            for session in sessions.iter_mut() {
+                session.target_is_caller = false;
+            }
+        }
+        rig.engine
+            .join_retarget_fault
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let joined = rig
+            .engine
+            .handle(
+                CLIENT,
+                Command::JoinLeg {
+                    call_id: CALLER_CALL.into(),
+                    from_tag: CALLEE_TAG.into(),
+                    leg: JoinedLeg {
+                        call_id: BROWSER_CALL.into(),
+                        from_tag: BROWSER_TAG.into(),
+                    },
+                },
+            )
+            .await;
+        assert!(matches!(joined, CmdResult::Error { .. }), "{joined:?}");
+        let flags: Vec<bool> = rig
+            .engine
+            .x3_sessions
+            .get(CALLER_CALL)
+            .map(|sessions| {
+                sessions
+                    .iter()
+                    .map(|session| session.target_is_caller)
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(flags, vec![false], "the warrant is as it was attached");
+    });
+}
+
+/// ICE belongs to a leg. A two-leg host whose released leg ran ICE (the call carries credentials)
+/// while the kept leg is plain joins, and the kept call no longer carries ICE credentials.
+#[test]
+fn a_host_whose_released_leg_ran_ice_joins_on_its_plain_kept_leg() {
+    on_big_stack(async {
+        let rig = two_leg_rig().await;
+        if let Some(mut call) = rig.engine.calls.get_mut(CALLER_CALL) {
+            call.ice = Some(crate::ice::IceCredentials {
+                ufrag: "ufrag".into(),
+                pwd: "passwordpasswordpassword".into(),
+            });
+        }
+        rig.join_ok().await;
+        assert!(rig
+            .engine
+            .calls
+            .get(CALLER_CALL)
+            .expect("host")
+            .ice
+            .is_none());
+    });
+}
+
+// ----------------------------------------------------------------------------------------------
+// The target of a warrant leaves in the join.
+
+/// A warrant whose target is the leg the join releases ends once with `target_left` and delivers
+/// nothing after; a warrant on the kept leg delivers both directions through the join, its
+/// directions unchanged relative to the kept leg.
+#[test]
+fn a_warrant_on_the_released_leg_ends_target_left_and_one_on_the_kept_leg_delivers() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        let kept = inject_session_as(&rig.engine, CALLER_CALL, xid_of(1), "mdf.example.net:1");
+        let released = inject_session_as(&rig.engine, CALLER_CALL, xid_of(2), "mdf.example.net:2");
+        if let Some(mut sessions) = rig.engine.x3_sessions.get_mut(CALLER_CALL) {
+            // The second warrant names the callee, whose leg the join releases.
+            sessions[1].target_is_caller = false;
+        }
+        rig.events_of();
+        rig.join_ok().await;
+        assert_eq!(
+            x3_ends(&mut rig),
+            vec![(CALLER_CALL.to_string(), X3EndReason::TargetLeft)],
+            "exactly one end, for the released target"
+        );
+        both_talk(&mut rig, 100).await;
+        delivers_both_ways("the kept leg's warrant", &directions(&kept));
+        assert!(
+            directions(&released).is_empty(),
+            "nothing is delivered for the departed target"
+        );
+        // The call itself is unaffected: the browser and the caller hear each other.
+        rig.browser_sends(400, 30).await;
+        assert!(rig.caller_hears_loud(Duration::from_millis(500)).await);
+    });
+}
+
+/// A warrant on the kept leg of a callee-kept host: the kept leg is the callee's, and the warrant keeps
+/// its meaning (the callee's audio is `from_target`).
+#[test]
+fn a_warrant_on_a_kept_callee_leg_keeps_its_directions_through_the_join() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        let kept = inject_session_as(&rig.engine, CALLER_CALL, xid_of(1), "mdf.example.net:1");
+        if let Some(mut sessions) = rig.engine.x3_sessions.get_mut(CALLER_CALL) {
+            sessions[0].target_is_caller = false;
+        }
+        rig.events_of();
+        let joined = rig
+            .engine
+            .handle(
+                CLIENT,
+                Command::JoinLeg {
+                    call_id: CALLER_CALL.into(),
+                    from_tag: CALLEE_TAG.into(),
+                    leg: JoinedLeg {
+                        call_id: BROWSER_CALL.into(),
+                        from_tag: BROWSER_TAG.into(),
+                    },
+                },
+            )
+            .await;
+        assert!(matches!(joined, CmdResult::Ok { .. }), "{joined:?}");
+        assert!(x3_ends(&mut rig).is_empty(), "the kept leg's warrant stays");
+        rig.browser_sends(100, 25).await;
+        let (callee, toward) = rig.callee.as_ref().expect("callee");
+        for sequence in 0..25u16 {
+            let _ = callee
+                .send_to(
+                    &ulaw_rtp_packet(sequence, 0x0D0D_0D0D, ulaw_byte(9000)),
+                    *toward,
+                )
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let seen = directions(&kept);
+        delivers_both_ways("the callee-kept warrant", &seen);
+    });
+}
+
+/// A join that is refused before the commit ends nothing.
+#[test]
+fn a_refused_join_ends_no_warrant() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        let _released = inject_session_as(&rig.engine, CALLER_CALL, xid_of(2), "mdf.example.net:2");
+        if let Some(mut sessions) = rig.engine.x3_sessions.get_mut(CALLER_CALL) {
+            sessions[0].target_is_caller = false;
+        }
+        rig.events_of();
+        let refused = rig
+            .engine
+            .handle(
+                CLIENT,
+                Command::JoinLeg {
+                    call_id: CALLER_CALL.into(),
+                    from_tag: CALLER_TAG.into(),
+                    leg: JoinedLeg {
+                        call_id: BROWSER_CALL.into(),
+                        from_tag: "not-the-browsers-tag".into(),
+                    },
+                },
+            )
+            .await;
+        assert!(matches!(refused, CmdResult::Error { .. }), "{refused:?}");
+        assert!(x3_ends(&mut rig).is_empty());
+        assert!(rig.engine.x3_sessions.contains_key(CALLER_CALL));
+    });
+}
+
+/// A join that fails after the commit leaves the ended warrant ended: it is not brought back.
+#[test]
+fn a_failed_join_does_not_resurrect_an_ended_warrant() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        let _released = inject_session_as(&rig.engine, CALLER_CALL, xid_of(2), "mdf.example.net:2");
+        if let Some(mut sessions) = rig.engine.x3_sessions.get_mut(CALLER_CALL) {
+            sessions[0].target_is_caller = false;
+        }
+        rig.events_of();
+        rig.engine
+            .join_retarget_fault
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let joined = rig.join().await;
+        assert!(matches!(joined, CmdResult::Error { .. }), "{joined:?}");
+        assert_eq!(
+            x3_ends(&mut rig),
+            vec![(CALLER_CALL.to_string(), X3EndReason::TargetLeft)]
+        );
+        assert!(!rig.engine.x3_sessions.contains_key(CALLER_CALL));
+    });
+}

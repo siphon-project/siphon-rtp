@@ -41,6 +41,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         processing: WsBridgeProcessing,
         metadata: Option<serde_json::Value>,
     ) -> Result<(), String> {
+        // A join_leg that is moving the call's media owner (or putting it back) gets the call whole.
+        self.join_claim_refusal(call_id)?;
         let Some((codec, caller, signalled, received_from, posture, secure, others)) = self
             .owned_call_internal(call_id, |call| {
                 (
@@ -114,6 +116,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
         // Nothing has changed yet, so a dial failure is a clean refusal on a call still anchored.
         let socket = self.dial_ws(call_id, ws_uri).await?;
+        // The dial took time: a join_leg may have claimed the call meanwhile, and this is the last
+        // point at which nothing has changed.
+        self.join_claim_refusal(call_id)?;
 
         // A decoded recording's sinks come off the actor before it stops — taken, not dropped, so
         // the file stays open — and go onto the bridge once it is up: one recording across the

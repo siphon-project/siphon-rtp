@@ -78,16 +78,36 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 &"join-leg-not-joined: the call is not the host of a join",
             );
         };
-        self.dissolve_locked(&host, &lender, None, JoinEndReason::Unjoined)
+        let stopped = self
+            .dissolve_locked(&host, &lender, None, JoinEndReason::Unjoined)
             .await;
-        ok_empty()
+        if stopped.is_empty() {
+            return ok_empty();
+        }
+        // The join is over, and each owner has been told (`join_ended` with `error`); a call that
+        // could not go back to a media path of its own carries nothing until it is deleted.
+        error_result(
+            "unjoin_leg",
+            &format!(
+                "internal: the join ended but {} could not be put back on its own media path, \
+                 delete {}",
+                stopped.join(" and "),
+                if stopped.len() == 1 {
+                    "that call"
+                } else {
+                    "those calls"
+                }
+            ),
+        )
     }
 
     /// The call `call_id` ends (deleted, or reaped): end the join it is part of first, so the other
     /// call goes back to its own pipeline before this one is freed, and tell its owner why. A call
     /// that is not joined is a no-op, so the hook is safe in every teardown path.
     pub(in crate::engine) async fn end_join_of(&self, call_id: &str, reason: JoinEndReason) {
-        if self.joins.peer_of(call_id).is_none() {
+        // A call a join is working on (being made, or being put back) waits for it: its end is then
+        // seen by the join's own end, instead of racing the media paths that are being set up.
+        if self.joins.peer_of(call_id).is_none() && !self.joins.is_claimed(call_id) {
             return;
         }
         let _changing = self.x3_sessions.lock.lock().await;
@@ -101,18 +121,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// End the join of `host_id` and `lender_id`, whose registry entries the caller has taken. The
     /// caller holds the interception sessions lock. `ended` names the call that is going away (it is
     /// not restored); every other call goes back to a local pipeline.
+    ///
+    /// Returns the calls that could not be put back on a media path of their own: each is left on
+    /// the `Passthrough` kind relaying nothing, its interceptions ended (`transport_error`), and its
+    /// owner told `join_ended` with `error`; the controller deletes it.
     pub(super) async fn dissolve_locked(
         &self,
         host_id: &str,
         lender_id: &str,
         ended: Option<&str>,
         reason: JoinEndReason,
-    ) {
+    ) -> Vec<String> {
+        let mut stopped = Vec::new();
         // Held until the end, so a second join cannot start on either call while they are put back.
         let _hold = (
             self.joins.claims.insert(host_id.to_string(), ()),
             self.joins.claims.insert(lender_id.to_string(), ()),
         );
+        #[cfg(test)]
+        self.join_pause.at(super::JoinPoint::BeforeRestore).await;
         let surrendered = self.media.surrender(host_id).await;
         for (call_id, peer_id, is_host) in [(host_id, lender_id, true), (lender_id, host_id, false)]
         {
@@ -137,7 +164,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     "the end of a join could not put the call back on its own media path; the call \
                      carries no media until it is deleted"
                 );
-                self.end_x3_of_stopped_call(call_id).await;
+                // Neither Joined nor Lent any more (the registry no longer says so), and no
+                // pipeline of its own: the kind that relays nothing.
+                if let Some(mut call) = self.calls.get_mut(call_id) {
+                    call.pipeline = PipelineKind::Passthrough;
+                }
+                self.end_x3_of_stopped_call_locked(call_id).await;
+                stopped.push(call_id.to_string());
             }
             let reported = if restored {
                 reason
@@ -156,6 +189,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         self.joins.claims.remove(host_id);
         self.joins.claims.remove(lender_id);
+        stopped
     }
 
     /// Put `call_id` back on a pipeline of its own from what the join's relay surrendered.
@@ -212,14 +246,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         restored: Restored,
     ) -> bool {
         let endpoint = leg.rtp.id;
-        let Some(ice) = self.calls.get_mut(call_id).map(|mut call| {
+        let Some(instance) = self.calls.get_mut(call_id).map(|mut call| {
             call.pipeline = PipelineKind::Passthrough;
             // A single-leg pipeline is built from a call with no far codec, and records it after.
             call.far_codec = None;
-            call.ice.is_some()
+            call.instance
         }) else {
             return false;
         };
+        // ICE runs per leg (RFC 8445): the leg's own endpoint says, not the call's credentials.
+        let ice = self.runs_ice(endpoint);
         self.join_carry.insert(
             call_id.to_string(),
             CarriedIngress {
@@ -234,6 +270,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .await;
         // Never left behind for a later build to pick up.
         self.join_carry.remove(call_id);
+        #[cfg(test)]
+        self.join_pause.at(super::JoinPoint::BeforeHold).await;
+        // The call may have been deleted while its pipeline was built (its teardown found no actor
+        // yet): the actor just built belongs to nothing, so it stops here.
+        if self
+            .calls
+            .get(call_id)
+            .is_none_or(|call| call.instance != instance)
+        {
+            self.media.stop(call_id).await;
+            return false;
+        }
         if let Err(reason) = held {
             tracing::error!(target: "siphon_rtp::media", call_id, %reason, "a call leaving a join could not be given a pipeline");
             return false;

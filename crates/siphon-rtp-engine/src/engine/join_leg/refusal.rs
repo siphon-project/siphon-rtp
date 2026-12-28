@@ -10,8 +10,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// The refusal for a verb a joined call (host or lender) cannot take, or `None` when the command
     /// is not addressed to such a call or is one it answers: `delete`, `query`, `ice_candidate`,
     /// `attach_x3` / `detach_x3` (an interception follows the leg), the join verbs themselves (which
-    /// answer their own refusals), `checkpoint` (refused by the call's kind, which names it) and the
-    /// `stop_*` verbs that only end something.
+    /// answer their own refusals) and `checkpoint` (refused by the call's kind, which names it). The
+    /// `stop_*` verbs are refused with the rest: the recordings, tees and prompts they would stop
+    /// were released by the join, so there is nothing of the call's own left for them to end.
+    ///
+    /// A call a join is working on (being made, or being put back) is refused the same way, since
+    /// its media owner is changing under it; the refusal then says to retry.
     ///
     /// Every other verb would rebuild the media path the join's relay owns, so it answers
     /// `<verb>: call-joined: ... (joined with <peer call id>)`. `answer_local` and `reoffer` are in
@@ -26,7 +30,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if command.is_conference() {
             return None;
         }
-        let peer = self.joins.peer_of(call_id)?.peer;
+        let peer = self.joins.peer_of(call_id).map(|joined| joined.peer);
+        if peer.is_none() && !self.joins.is_claimed(call_id) {
+            return None;
+        }
         if !self
             .calls
             .get(call_id)
@@ -50,10 +57,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         Some(error_result(
             command_name(command),
-            &format!(
-                "call-joined: the call's leg is joined with another call's in one relay, which \
-                 owns its media; unjoin_leg first (joined with {peer})"
-            ),
+            &match peer {
+                Some(peer) => format!(
+                    "call-joined: the call's leg is joined with another call's in one relay, \
+                     which owns its media; unjoin_leg first (joined with {peer})"
+                ),
+                None => "call-joined: a join_leg is working on the call's media; retry when it \
+                         ends"
+                    .to_string(),
+            },
         ))
     }
 }

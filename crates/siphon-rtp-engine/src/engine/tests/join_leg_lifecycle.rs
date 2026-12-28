@@ -204,15 +204,50 @@ fn an_interception_on_either_call_follows_its_leg_through_the_join() {
         let on_caller = inject_session(&rig.engine, CALLER_CALL);
         let on_browser = inject_session(&rig.engine, BROWSER_CALL);
         rig.join_ok().await;
-        rig.browser_sends(100, 30).await;
-        rig.caller_sends(300, 30).await;
+        let seen = |delivery: &crate::x3::X3Delivery| -> Vec<siphon_rtp_li::PayloadDirection> {
+            delivery
+                .packets
+                .try_iter()
+                .map(|packet| packet.direction)
+                .collect()
+        };
+        // What the browser sends: the caller's warrant sees it going to its target, the browser's
+        // own warrant sees it coming from its target.
+        rig.browser_sends(100, 5).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
-        for (name, delivery) in [("caller", &on_caller), ("browser", &on_browser)] {
-            assert!(
-                delivery.packets.try_iter().count() > 0,
-                "the {name} warrant delivers across the join"
-            );
-        }
+        let (caller_saw, browser_saw) = (seen(&on_caller), seen(&on_browser));
+        assert!(
+            !caller_saw.is_empty()
+                && caller_saw
+                    .iter()
+                    .all(|direction| *direction == siphon_rtp_li::PayloadDirection::ToTarget),
+            "{caller_saw:?}"
+        );
+        assert!(
+            !browser_saw.is_empty()
+                && browser_saw
+                    .iter()
+                    .all(|direction| *direction == siphon_rtp_li::PayloadDirection::FromTarget),
+            "{browser_saw:?}"
+        );
+        // What the caller sends, the other way round.
+        rig.caller_sends(300, 5).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (caller_saw, browser_saw) = (seen(&on_caller), seen(&on_browser));
+        assert!(
+            !caller_saw.is_empty()
+                && caller_saw
+                    .iter()
+                    .all(|direction| *direction == siphon_rtp_li::PayloadDirection::FromTarget),
+            "{caller_saw:?}"
+        );
+        assert!(
+            !browser_saw.is_empty()
+                && browser_saw
+                    .iter()
+                    .all(|direction| *direction == siphon_rtp_li::PayloadDirection::ToTarget),
+            "{browser_saw:?}"
+        );
         // Unjoined, both are still delivered from the calls' own pipelines.
         rig.engine.handle(CLIENT, unjoin_command()).await;
         assert!(rig.engine.x3_sessions.contains_key(CALLER_CALL));

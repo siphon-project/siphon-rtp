@@ -44,6 +44,9 @@ pub(super) struct LegRead {
     pub(super) receives: bool,
     /// The kept leg is its call's near (caller) leg.
     pub(super) kept_is_caller: bool,
+    /// The call is a two-leg relay in the kernel (or XDP) datapath, owned by no media actor: its
+    /// flows can be installed again, so a commit that fails can still hand it back.
+    pub(super) kernel_relay: bool,
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
@@ -289,7 +292,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 "a decoded recording (start_recording) is attached to the call; stop it first",
             ));
         }
-        let ice = call.ice.is_some();
+        // ICE runs per leg, not per call (RFC 8445): a call carries one set of credentials, but only
+        // the leg the engine gates on ICE waits for a validated pair. The released leg's ICE never
+        // blocks a join of the kept leg.
+        let ice = self.runs_ice(leg.rtp.id);
         if ice && self.datapath.ice_validated_source(leg.rtp.id).is_none() {
             return Err(refused(
                 "ice-pending",
@@ -306,6 +312,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             ice,
             receives: direction.receives(),
             kept_is_caller,
+            kernel_relay: !single
+                && call.pipeline == PipelineKind::Passthrough
+                && !call.relay_flows.is_empty()
+                && !self.media.is_media_call(call_id),
             seat: SeatPlan {
                 owner: call.owner,
                 leg,

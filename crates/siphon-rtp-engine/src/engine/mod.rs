@@ -1116,6 +1116,9 @@ pub struct Engine<D: Datapath> {
     /// Test hook: the next join's retarget of the lent leg's DTLS flow fails.
     #[cfg(test)]
     join_retarget_fault: std::sync::atomic::AtomicBool,
+    /// Test hook: holds a join or its end open at a named point (see `join_leg::JoinPause`).
+    #[cfg(test)]
+    join_pause: Arc<join_leg::JoinPause>,
     /// Test hook: the datapath refuses the redirect of this endpoint, so an install fails after it
     /// registered its owners.
     #[cfg(test)]

@@ -156,9 +156,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     fn bridge_hold_refusal(&self, call_id: &str, family: &str) -> Result<(), String> {
+        let claimed = self.join_claimed(call_id);
         let refused = self
             .owned_call_internal(call_id, |call| {
-                if matches!(call.pipeline, PipelineKind::Joined | PipelineKind::Lent) {
+                if matches!(call.pipeline, PipelineKind::Joined | PipelineKind::Lent) || claimed {
                     Some((
                         "joined",
                         "the call's leg is joined with another call's in one relay (join_leg); \

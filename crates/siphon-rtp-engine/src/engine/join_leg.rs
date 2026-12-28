@@ -94,6 +94,11 @@ impl Joins {
         Some(claim)
     }
 
+    /// Whether a `join_leg`, or the end of a join, is working on the call right now.
+    pub(super) fn is_claimed(&self, call_id: &str) -> bool {
+        self.claims.contains_key(call_id)
+    }
+
     pub(super) fn peer_of(&self, call_id: &str) -> Option<JoinPeer> {
         self.by_call.get(call_id).map(|entry| entry.value().clone())
     }
@@ -117,7 +122,14 @@ impl Joins {
 
     /// End the join `call_id` is part of, returning `(host, lender)`. Only the first of two racing
     /// callers gets it, which is what makes the end of a join happen once.
+    ///
+    /// Both calls are claimed first, so an end of either call that looks while the pair is being
+    /// put back waits for it (`end_join_of`) and a verb on either is refused. The caller holds the
+    /// interception sessions lock and ends the join with `dissolve_locked`, which frees the claims.
     fn take_pair(&self, call_id: &str) -> Option<(String, String)> {
+        let peer = self.by_call.get(call_id)?.peer.clone();
+        self.claims.insert(call_id.to_string(), ());
+        self.claims.insert(peer, ());
         let (_, own) = self.by_call.remove(call_id)?;
         self.by_call.remove(&own.peer);
         Some(match own.role {
@@ -147,6 +159,90 @@ impl Joins {
     }
 }
 
+/// Where a test holds a join (or the end of one) open.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum JoinPoint {
+    /// The commit window is open: the interception lock is held, nothing has been stopped.
+    AfterLock,
+    /// The relay is registered and the lender retargeted; the join is not recorded yet.
+    BeforeRecord,
+    /// The join is recorded and the host's former peer released; nothing has re-checked the calls.
+    AfterRecord,
+    /// A join's end has taken its pair and holds the claims; nothing is restored yet.
+    BeforeRestore,
+    /// A call put back on its own pipeline has its media actor, and is about to be checked.
+    BeforeHold,
+}
+
+/// An armed pause: the point, the signal that it was reached, and the signal to go on.
+#[cfg(test)]
+type ArmedPause = (
+    JoinPoint,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+);
+
+/// A test hook: arm a point, and the join reaching it reports `reached` and waits for `resume`.
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct JoinPause {
+    armed: Mutex<Option<ArmedPause>>,
+    /// The call whose media owner does not answer a surrender, once.
+    surrender_fault: Mutex<Option<String>>,
+}
+
+#[cfg(test)]
+impl JoinPause {
+    /// Arm `point`; returns `(reached, resume)`.
+    pub(super) fn arm(
+        &self,
+        point: JoinPoint,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let (reached, resume) = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        if let Ok(mut armed) = self.armed.lock() {
+            *armed = Some((point, reached.clone(), resume.clone()));
+        }
+        (reached, resume)
+    }
+
+    /// Make the next surrender of `call_id` fail, once.
+    pub(super) fn fail_surrender_of(&self, call_id: &str) {
+        if let Ok(mut fault) = self.surrender_fault.lock() {
+            *fault = Some(call_id.to_string());
+        }
+    }
+
+    pub(super) fn take_surrender_fault(&self, call_id: &str) -> bool {
+        self.surrender_fault.lock().is_ok_and(|mut fault| {
+            if fault.as_deref() == Some(call_id) {
+                fault.take();
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    pub(super) async fn at(&self, point: JoinPoint) {
+        let hit = self
+            .armed
+            .lock()
+            .ok()
+            .and_then(|mut armed| match armed.as_ref() {
+                Some((armed_at, ..)) if *armed_at == point => armed.take(),
+                _ => None,
+            });
+        if let Some((_, reached, resume)) = hit {
+            reached.notify_one();
+            resume.notified().await;
+        }
+    }
+}
+
 /// What one party's previous media owner left for the relay.
 struct Surrendered {
     secure: Option<SecureLeg>,
@@ -154,6 +250,37 @@ struct Surrendered {
     latch: SymmetricLatch,
     /// The stream the party was receiving, for its RTCP `BYE` (RFC 3550 §6.3.7).
     relayed_ssrc: Option<u32>,
+}
+
+impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Whether a join is working on the call. Never inlined: the callers sit deep in the takeover
+    /// and seating paths, whose debug frames are close to a test thread's stack.
+    #[inline(never)]
+    pub(super) fn join_claimed(&self, call_id: &str) -> bool {
+        self.joins.is_claimed(call_id)
+    }
+
+    /// `Err` with the `joined` reason while a `join_leg` (or the end of a join) is working on the
+    /// call. The verbs that rebuild a call's media path check this at their own commit point, which
+    /// the dispatcher's refusal cannot reach once the verb has begun.
+    #[inline(never)]
+    pub(super) fn join_claim_refusal(&self, call_id: &str) -> Result<(), String> {
+        if self.join_claimed(call_id) {
+            return Err(
+                "a join_leg is working on the call's media (call-joined); retry when it ends"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// A party's leg as a commit holds it, to put it back with.
+struct HeldLeg<'a> {
+    read: &'a LegRead,
+    key: Option<Arc<Mutex<SecureLeg>>>,
+    taken: &'a Surrendered,
+    remote: std::net::SocketAddr,
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
@@ -187,18 +314,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let Some(_claim) = self.joins.claim(call_id, lender_id) else {
             return *refused("busy", "another join_leg is working on one of the calls");
         };
-        let host = match self.read_join_leg(client, call_id, from_tag, JoinRole::Host) {
+        let host_first = match self.read_join_leg(client, call_id, from_tag, JoinRole::Host) {
             Ok(read) => read,
             Err(result) => return *result,
         };
-        let lent = match self.read_join_leg(client, lender_id, &lender.from_tag, JoinRole::Lender) {
-            Ok(read) => read,
-            Err(result) => return *result,
-        };
+        let lent_first =
+            match self.read_join_leg(client, lender_id, &lender.from_tag, JoinRole::Lender) {
+                Ok(read) => read,
+                Err(result) => return *result,
+            };
         // RFC 5764 §4.2: no SRTP key before the DTLS handshake completes. A join that arrives while it
-        // runs waits for it (bounded); both calls are read again afterwards, since either can be
-        // deleted, or created again under the same id, while this command waits.
-        if self.await_dtls_key(lent.seat.leg.rtp.id).await != crate::dtls_bridge::KeyWait::Keyed {
+        // runs waits for it (bounded).
+        if self.await_dtls_key(lent_first.seat.leg.rtp.id).await
+            != crate::dtls_bridge::KeyWait::Keyed
+        {
             if let Some(gone) = [call_id, lender_id]
                 .into_iter()
                 .find(|id| !self.calls.contains_key(*id))
@@ -210,18 +339,26 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 "the lent leg's DTLS-SRTP handshake has not completed",
             );
         }
+        // The calls' lawful interceptions follow their legs (ETSI TS 103 221-2): a warrant is never
+        // refused, since a refusal would tell the target. The set cannot change under the join.
+        let _changing = self.x3_sessions.lock.lock().await;
+        #[cfg(test)]
+        self.join_pause.at(JoinPoint::AfterLock).await;
+        // Both calls are read again now, with the lock held and nothing changed: either can have been
+        // deleted, or created again under the same id, while this command waited, and what the relay
+        // is built from must be what the calls are now.
         let (host, lent) = match (
             self.read_join_leg(client, call_id, from_tag, JoinRole::Host),
             self.read_join_leg(client, lender_id, &lender.from_tag, JoinRole::Lender),
         ) {
-            (Ok(host_again), Ok(lent_again)) => {
-                if host_again.instance != host.instance || lent_again.instance != lent.instance {
+            (Ok(host), Ok(lent)) => {
+                if host.instance != host_first.instance || lent.instance != lent_first.instance {
                     return *refused(
                         "call-replaced",
                         "a call was deleted and created again while the join waited",
                     );
                 }
-                (host_again, lent_again)
+                (host, lent)
             }
             (Err(result), _) | (_, Err(result)) => return *result,
         };
@@ -245,38 +382,36 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Err(reason) => return *refused("no-transcode", &reason),
         };
 
-        // The calls' lawful interceptions follow their legs (ETSI TS 103 221-2): a warrant is never
-        // refused, since a refusal would tell the target. The set cannot change under the join.
-        let _changing = self.x3_sessions.lock.lock().await;
-        // A recording either call was added to cannot follow it into the relay.
+        // From here on nothing refuses. A recording either call was added to cannot follow it into the
+        // relay; each call's own media owner stops and its taps come off.
         for id in [call_id, lender_id] {
             self.release_added_sources_for_call(
                 id,
                 siphon_rtp_proto::RecordingSourceRemovedReason::SourceReleased,
             )
             .await;
+            self.cancel_pending_fetches_for_call(id, siphon_rtp_proto::PlayEndReason::Stopped);
+            self.media.control(id, MediaControl::StopPlay);
+            self.stop_x3_call_taps(id).await;
         }
-        self.normalise_host_warrants(call_id, host.kept_is_caller);
+        // A warrant whose target is the leg the join releases ends here, and the leg that stays is
+        // never attributed to it (ETSI TS 103 221-2 §5.2.6 is target-relative).
+        self.end_departed_warrants(call_id, &host).await;
         let taps = self.join_x3_taps(
             call_id,
             lender_id,
             host_remote_local(&host),
             host_remote_local(&lent),
+            (!host.seat.single_leg).then_some(host.kept_is_caller),
         );
 
-        // From here on nothing refuses. Stop each call's own media owner and take its legs' state.
-        for id in [call_id, lender_id] {
-            self.cancel_pending_fetches_for_call(id, siphon_rtp_proto::PlayEndReason::Stopped);
-            self.media.control(id, MediaControl::StopPlay);
-            self.stop_x3_call_taps(id).await;
-        }
         let lent_taken = match self.surrender_leg(lender_id, &lent).await {
             Ok(taken) => taken,
             Err(reason) => {
                 // The lender's owner did not answer: nothing else was touched.
                 tracing::error!(target: "siphon_rtp::media", call_id = lender_id, reason, "join_leg: the lender's media owner did not hand its leg over");
                 self.carry_x3_across_answer_locked(call_id).await;
-                self.end_x3_of_stopped_call(lender_id).await;
+                self.end_x3_of_stopped_call_locked(lender_id).await;
                 return error_result(
                     "join_leg",
                     &format!("internal: {reason}; the lent call's media path is stopped, delete the call"),
@@ -290,7 +425,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 let restored = self
                     .restore_lent_after_failure(lender_id, &lent, lent_taken, lent_remote)
                     .await;
-                self.end_x3_of_stopped_call(call_id).await;
+                self.end_x3_of_stopped_call_locked(call_id).await;
                 return error_result(
                     "join_leg",
                     &format!(
@@ -327,12 +462,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .secure
             .take()
             .map(|leg| Arc::new(Mutex::new(leg)));
+        let held_host = |key: Option<Arc<Mutex<SecureLeg>>>| HeldLeg {
+            read: &host,
+            key,
+            taken: &host_taken,
+            remote: host_remote,
+        };
+        let held_lent = |key: Option<Arc<Mutex<SecureLeg>>>| HeldLeg {
+            read: &lent,
+            key,
+            taken: &lent_taken,
+            remote: lent_remote,
+        };
         let Some(lent_key) = lent_key else {
             return self
-                .fail_commit(
+                .unwind_commit(
                     "the lent leg's keys were not handed over",
-                    (&host, host_key, &host_taken, host_remote),
-                    (&lent, None, &lent_taken, lent_remote),
+                    held_host(host_key),
+                    held_lent(None),
+                    None,
                 )
                 .await;
         };
@@ -365,12 +513,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .install_flow(host.seat.leg.rtp.id, FlowAction::Redirect)
         {
             tracing::error!(target: "siphon_rtp::media", call_id, %error, "join_leg: redirect the host leg");
-            self.media.deregister(call_id);
             return self
-                .fail_commit(
+                .unwind_commit(
                     "the host leg could not be redirected to the relay",
-                    (&host, host_key, &host_taken, host_remote),
-                    (&lent, Some(lent_key), &lent_taken, lent_remote),
+                    held_host(host_key),
+                    held_lent(Some(lent_key)),
+                    None,
                 )
                 .await;
         }
@@ -379,13 +527,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let retargeted = self.retarget_lent_flow(call_id, &lent, lent_key.clone());
         if let Err(reason) = retargeted {
             tracing::error!(target: "siphon_rtp::media", call_id, reason, "join_leg: retarget the lent leg");
-            self.media.deregister(call_id);
             return self
-                .fail_commit(
-                    reason,
-                    (&host, host_key, &host_taken, host_remote),
-                    (&lent, Some(lent_key), &lent_taken, lent_remote),
-                )
+                .unwind_commit(reason, held_host(host_key), held_lent(Some(lent_key)), None)
                 .await;
         }
         // Each leg with an ICE agent keeps following the pair it selects, now into the relay.
@@ -396,17 +539,46 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.follow_ice_selection(lent.seat.leg.rtp.id);
         }
 
-        // Only now, with the join in, is the host's former peer released.
+        #[cfg(test)]
+        self.join_pause.at(JoinPoint::BeforeRecord).await;
+        if let Err(gone) = self.record_join(&host, &lent, host_key.clone()) {
+            // A call was deleted, or created again, while the join moved: the survivor goes back.
+            return self
+                .unwind_commit(
+                    "a call ended while the join was being made",
+                    held_host(host_key),
+                    held_lent(Some(lent_key)),
+                    Some(&gone),
+                )
+                .await;
+        }
+        // Only now, with the join recorded, is the host's former peer released: a join that failed
+        // before this point leaves a kernel-relayed host able to take its flows back.
         if let Some(peer) = host.seat.peer {
             self.release_peer_leg(&peer).await;
         }
-        let recorded = self.record_join(&host, &lent, host_key);
-        if !recorded {
-            // A call was deleted while the join moved: end the join so the survivor goes back.
-            self.joins.record(call_id, lender_id);
-            self.end_join_of(call_id, siphon_rtp_proto::JoinEndReason::PeerDeleted)
+        #[cfg(test)]
+        self.join_pause.at(JoinPoint::AfterRecord).await;
+        if let Some(gone) = [&host, &lent]
+            .into_iter()
+            .find(|read| {
+                self.calls
+                    .get(&read.call_id)
+                    .is_none_or(|call| call.instance != read.instance)
+            })
+            .map(|read| read.call_id.clone())
+        {
+            // A call ended after it was recorded: end the join as its end would have.
+            if let Some((host_id, lender_id)) = self.joins.take_pair(call_id) {
+                self.dissolve_locked(
+                    &host_id,
+                    &lender_id,
+                    Some(&gone),
+                    siphon_rtp_proto::JoinEndReason::PeerDeleted,
+                )
                 .await;
-            return unknown_call(call_id);
+            }
+            return unknown_call(&gone);
         }
         tracing::info!(target: "siphon_rtp::media", call_id, lender = lender_id, "call legs joined");
         ok_empty()
@@ -489,6 +661,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// in force (an ICE selection narrows it inside the actor), the reply latch it learned, and the
     /// SSRC of the stream the party was receiving.
     async fn surrender_leg(&self, call_id: &str, read: &LegRead) -> Result<Surrendered, String> {
+        #[cfg(test)]
+        if self.join_pause.take_surrender_fault(call_id) {
+            return Err("the media owner did not answer (injected)".to_string());
+        }
         let taken = self
             .take_over_leg(call_id, Handover::Join, &read.seat)
             .await?;
@@ -523,91 +699,135 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .retarget(lent.seat.leg.rtp.id, target, Some(key))
     }
 
-    /// Record the join on both calls. `false` when a call is gone.
+    /// Record the join on both calls. `Err` names the call that is gone, or was created again under
+    /// its id, and nothing is changed then. Neither call's guard is held while the other is looked up
+    /// (the calls can share a shard of the table).
     fn record_join(
         &self,
         host: &LegRead,
         lent: &LegRead,
         host_key: Option<Arc<Mutex<SecureLeg>>>,
-    ) -> bool {
-        let Some(mut host_call) = self.calls.get_mut(&host.call_id) else {
-            return false;
-        };
-        if !self.calls.contains_key(&lent.call_id) {
-            return false;
+    ) -> Result<(), String> {
+        for read in [host, lent] {
+            let alive = self
+                .calls
+                .get(&read.call_id)
+                .is_some_and(|call| call.instance == read.instance);
+            if !alive {
+                return Err(read.call_id.clone());
+            }
         }
-        collapse_to_kept_leg(&mut host_call, host);
-        host_call.near_secure_key = host_key.map(NearSecureKey);
-        host_call.pipeline = PipelineKind::Joined;
-        drop(host_call);
-        let Some(mut lent_call) = self.calls.get_mut(&lent.call_id) else {
-            return false;
-        };
-        lent_call.pipeline = PipelineKind::Lent;
-        drop(lent_call);
+        if let Some(mut host_call) = self.calls.get_mut(&host.call_id) {
+            collapse_to_kept_leg(&mut host_call, host);
+            host_call.near_secure_key = host_key.map(NearSecureKey);
+            host_call.pipeline = PipelineKind::Joined;
+        }
+        if let Some(mut lent_call) = self.calls.get_mut(&lent.call_id) {
+            lent_call.pipeline = PipelineKind::Lent;
+        }
+        // The host's remaining warrants read "the target is the kept leg" from here on, which is the
+        // one party of the call once the other is released.
+        if !host.seat.single_leg {
+            self.normalise_host_warrants(&host.call_id, host.kept_is_caller);
+        }
         self.joins.record(&host.call_id, &lent.call_id);
-        true
+        Ok(())
     }
 
-    /// An internal failure after the commit point: put the calls back on their own pipelines from the
-    /// legs already held, or say plainly which call has to be deleted.
-    async fn fail_commit(
+    /// An internal failure after the commit point: stop the relay, put each call back on its own
+    /// media path from the legs already held, or say plainly which call has to be deleted. `gone` is
+    /// a call that no longer exists: nothing is put back for it. A call that cannot be put back loses
+    /// its interceptions loudly, never silently.
+    async fn unwind_commit(
         &self,
         reason: &str,
-        host: (
-            &LegRead,
-            Option<Arc<Mutex<SecureLeg>>>,
-            &Surrendered,
-            std::net::SocketAddr,
-        ),
-        lent: (
-            &LegRead,
-            Option<Arc<Mutex<SecureLeg>>>,
-            &Surrendered,
-            std::net::SocketAddr,
-        ),
+        host: HeldLeg<'_>,
+        lent: HeldLeg<'_>,
+        gone: Option<&str>,
     ) -> CmdResult {
-        let (host_read, host_key, host_taken, host_remote) = host;
-        let (lent_read, lent_key, lent_taken, lent_remote) = lent;
-        let lent_back = self
-            .put_back_on_local_pipeline(
-                &lent_read.call_id,
-                &lent_read.seat.leg,
+        // Nothing may run beside the pipelines that go back.
+        self.media.stop(&host.read.call_id).await;
+        let lent_back = if gone == Some(lent.read.call_id.as_str()) {
+            true
+        } else {
+            self.put_back_on_local_pipeline(
+                &lent.read.call_id,
+                &lent.read.seat.leg,
                 unjoin::Restored {
-                    secure: lent_key,
-                    gate: lent_taken.gate,
-                    latch: lent_taken.latch.clone(),
-                    destination: lent_remote,
+                    secure: lent.key,
+                    gate: lent.taken.gate,
+                    latch: lent.taken.latch.clone(),
+                    destination: lent.remote,
                 },
             )
-            .await;
-        // A two-leg host's relay cannot be rebuilt from one leg: the call is deleted instead.
-        let host_back = host_read.seat.single_leg
-            && self
-                .put_back_on_local_pipeline(
-                    &host_read.call_id,
-                    &host_read.seat.leg,
-                    unjoin::Restored {
-                        secure: host_key,
-                        gate: host_taken.gate,
-                        latch: host_taken.latch.clone(),
-                        destination: host_remote,
-                    },
+            .await
+        };
+        let host_back = if gone == Some(host.read.call_id.as_str()) {
+            true
+        } else if host.read.seat.single_leg {
+            self.put_back_on_local_pipeline(
+                &host.read.call_id,
+                &host.read.seat.leg,
+                unjoin::Restored {
+                    secure: host.key,
+                    gate: host.taken.gate,
+                    latch: host.taken.latch.clone(),
+                    destination: host.remote,
+                },
+            )
+            .await
+        } else if host.read.kernel_relay {
+            // The peer was not released, and the flows the call relayed with are known: take them back.
+            self.reinstall_kernel_relay(host.read)
+        } else {
+            // A relay between two actors-owned or bridge-owned legs cannot be rebuilt from the legs
+            // held: its bridge flows are gone.
+            false
+        };
+        for (read, back) in [(host.read, host_back), (lent.read, lent_back)] {
+            if !back {
+                self.end_x3_of_stopped_call_locked(&read.call_id).await;
+            }
+        }
+        if let Some(gone) = gone {
+            tracing::warn!(target: "siphon_rtp::media", call_id = gone, reason, "join_leg: a call ended during the join");
+            return if host_back && lent_back {
+                unknown_call(gone)
+            } else {
+                error_result(
+                    "join_leg",
+                    &format!(
+                        "internal: call {gone} ended during the join and the other call's media path is stopped, delete it"
+                    ),
                 )
-                .await;
+            };
+        }
         let undone = match (host_back, lent_back) {
             (true, true) => "both calls are back on their own pipelines".to_string(),
             (false, true) => format!(
                 "the host call's media path is stopped, delete call {}",
-                host_read.call_id
+                host.read.call_id
             ),
             (true, false) => format!(
                 "the lent call's media path is stopped, delete call {}",
-                lent_read.call_id
+                lent.read.call_id
             ),
             (false, false) => "both calls' media paths are stopped, delete both calls".to_string(),
         };
         error_result("join_leg", &format!("internal: {reason}; {undone}"))
+    }
+
+    /// Install the flows a kernel-relayed call had before the join took its endpoint, so its two
+    /// legs relay as they did. `false` when one cannot be installed.
+    fn reinstall_kernel_relay(&self, read: &LegRead) -> bool {
+        let mut all = true;
+        for (endpoint, action) in &read.seat.relay_flows {
+            if let Err(error) = self.datapath.install_flow(*endpoint, *action) {
+                tracing::error!(target: "siphon_rtp::media", call_id = read.call_id, %error, "join_leg: a kernel relay flow could not be installed again");
+                all = false;
+            }
+        }
+        all
     }
 
     /// The lender after the host's owner failed to answer: back on its own pipeline from the leg held.
@@ -631,29 +851,59 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         .await
     }
 
+    /// End the host's warrants whose target is the leg a two-leg host's join releases, with
+    /// `target_left`: the call goes on with the other leg, which the warrant does not name, and the
+    /// browser's audio must never be attributed to the departed target. A warrant on the kept leg is
+    /// untouched. Ended for good: a join that fails later does not bring them back. The caller holds
+    /// the interception sessions lock, and the host's taps are already off.
+    async fn end_departed_warrants(&self, host_id: &str, host: &LegRead) {
+        if host.seat.single_leg {
+            return;
+        }
+        let departed: Vec<super::intercept::X3Session> = {
+            let Some(mut sessions) = self.x3_sessions.get_mut(host_id) else {
+                return;
+            };
+            let (departed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *sessions)
+                .into_iter()
+                .partition(|session| session.target_is_caller != host.kept_is_caller);
+            *sessions = kept;
+            departed
+        };
+        self.x3_sessions
+            .remove_if(host_id, |_, sessions| sessions.is_empty());
+        for session in departed {
+            tracing::info!(target: "siphon_rtp::li", call_id = host_id, "the target's leg left the call in a join_leg; ending its delivery");
+            self.finish_x3_session(host_id, session, siphon_rtp_proto::X3EndReason::TargetLeft)
+                .await;
+        }
+        self.pump_all_events();
+    }
+
     /// Every delivery of both calls, as the taps of the join's relay: party A's ingress, party B's.
-    /// Each delivery keeps its own channel, Correlation ID and sequence.
+    /// Each delivery keeps its own channel, Correlation ID and sequence. `host_kept_is_caller` states
+    /// the host's warrants relative to the leg that stays when the join released the other (a copy:
+    /// the sessions themselves are restated once the join is recorded).
     fn join_x3_taps(
         &self,
         host_id: &str,
         lender_id: &str,
         host_local: std::net::SocketAddr,
         lender_local: std::net::SocketAddr,
+        host_kept_is_caller: Option<bool>,
     ) -> Option<(X3Taps, X3Taps)> {
-        let host_sources: Vec<X3TapSource> = self.x3_tap_sources(host_id);
-        let lender_sources: Vec<X3TapSource> = self.x3_tap_sources(lender_id);
-        if host_sources.is_empty() && lender_sources.is_empty() {
-            return None;
+        let mut host_sources = self.x3_tap_sources(host_id);
+        if let Some(kept_is_caller) = host_kept_is_caller {
+            for source in &mut host_sources {
+                source.target_is_caller = source.target_is_caller == kept_is_caller;
+            }
         }
-        // §5.2.6 is target-relative: a warrant of the host's call names its target by that call's
-        // legs, so A's ingress is the target's own for it, and B's ingress is the target's own for
-        // the lender's warrants.
-        let (host_at_a, host_at_b) = tap_pairs(&host_sources, host_local, lender_local);
-        let (lender_at_b, lender_at_a) = tap_pairs(&lender_sources, lender_local, host_local);
-        Some((
-            host_at_a.merged(&lender_at_a),
-            host_at_b.merged(&lender_at_b),
-        ))
+        join_taps_of(
+            &host_sources,
+            &self.x3_tap_sources(lender_id),
+            host_local,
+            lender_local,
+        )
     }
 
     /// Re-state the host's warrants relative to the leg that stays, which is the one party of the
@@ -665,6 +915,26 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
         }
     }
+}
+
+/// The taps of a join's relay for the two calls' sources: §5.2.6 is target-relative, so a warrant of
+/// the host's call names its target by that call's legs (A's ingress is the target's own for it), and
+/// B's ingress is the target's own for the lender's warrants.
+fn join_taps_of(
+    host_sources: &[X3TapSource],
+    lender_sources: &[X3TapSource],
+    host_local: std::net::SocketAddr,
+    lender_local: std::net::SocketAddr,
+) -> Option<(X3Taps, X3Taps)> {
+    if host_sources.is_empty() && lender_sources.is_empty() {
+        return None;
+    }
+    let (host_at_a, host_at_b) = tap_pairs(host_sources, host_local, lender_local);
+    let (lender_at_b, lender_at_a) = tap_pairs(lender_sources, lender_local, host_local);
+    Some((
+        host_at_a.merged(&lender_at_a),
+        host_at_b.merged(&lender_at_b),
+    ))
 }
 
 /// The engine-local address a leg's party talks to, for an interception's stamp.
@@ -709,22 +979,72 @@ fn collapse_to_kept_leg(call: &mut Call, host: &LegRead) {
     call.far_dtls = false;
     call.near_secure = plan.keying.is_secure();
     call.local_answer = None;
+    // The call's ICE credentials are one set for both legs; the kept leg keeps them only if it runs
+    // ICE itself (RFC 8445 is per leg), else the credentials would outlive the leg they belong to.
+    if !host.ice {
+        call.ice = None;
+    }
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// The taps of a joined call's last delivery going: they sit on the host's relay with the other
+    /// call's, so nothing is cleared while the other has a delivery (they are installed again
+    /// without this call's), and the relay's taps come off when none is left. `false` when the call
+    /// is not joined. The caller holds the interception sessions lock.
+    pub(super) async fn clear_joined_x3(&self, call_id: &str) -> bool {
+        let Some((host_id, lender_id)) = self.joins.pair_of(call_id) else {
+            return false;
+        };
+        let peer = if call_id == host_id {
+            &lender_id
+        } else {
+            &host_id
+        };
+        if self.x3_sessions.contains_key(peer.as_str()) {
+            if let Err(reason) = self.install_joined_x3(call_id, &[]).await {
+                tracing::error!(target: "siphon_rtp::li", call_id, reason, "the other call's deliveries could not be installed again on the join's relay");
+                Box::pin(self.end_x3_where(
+                    peer,
+                    |_| true,
+                    |_| siphon_rtp_proto::X3EndReason::TransportError,
+                ))
+                .await;
+                self.stop_actor_x3(&host_id).await;
+            }
+        } else {
+            self.stop_actor_x3(&host_id).await;
+        }
+        true
+    }
+
     /// Install every delivery of both calls of a join on the host's relay, as `attach_x3`, a
-    /// detach and the carry across a rebuild do. The caller holds the interception sessions lock.
-    pub(super) async fn install_joined_x3(&self, call_id: &str) -> Result<(), String> {
+    /// detach and the carry across a rebuild do. `own` is the whole set of `call_id`'s deliveries
+    /// as the caller is installing it (an attach is not in the sessions map yet, a detach is already
+    /// out of it); the other call's come from its sessions. The caller holds the interception
+    /// sessions lock.
+    pub(super) async fn install_joined_x3(
+        &self,
+        call_id: &str,
+        own: &[X3TapSource],
+    ) -> Result<(), String> {
         let Some((host_id, lender_id)) = self.joins.pair_of(call_id) else {
             return Err("the call is not joined".to_string());
         };
-        let local_of = |id: &str| self.calls.get(id).map(|call| call.near.rtp.local_addr);
+        let local_of = |id: &str| {
+            self.calls
+                .get(id)
+                .map(|call| call.caller_leg().rtp.local_addr)
+        };
         let (Some(host_local), Some(lender_local)) = (local_of(&host_id), local_of(&lender_id))
         else {
             return Err("call no longer exists".to_string());
         };
-        let taps = self
-            .join_x3_taps(&host_id, &lender_id, host_local, lender_local)
+        let (host_sources, lender_sources) = if call_id == host_id {
+            (own.to_vec(), self.x3_tap_sources(&lender_id))
+        } else {
+            (self.x3_tap_sources(&host_id), own.to_vec())
+        };
+        let taps = join_taps_of(&host_sources, &lender_sources, host_local, lender_local)
             .unwrap_or_default();
         self.media
             .control_confirmed(&host_id, vec![MediaControl::StartX3(Box::new(taps))])
