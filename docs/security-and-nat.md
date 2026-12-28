@@ -2126,14 +2126,40 @@ only who owns them, never what each leg accepts.
   (RFC 3550 section 8.2), after an RTCP `BYE` for the stream the party had been receiving (section
   6.3.7). The engine signals no `a=ssrc`, so no signalled SSRC is contradicted.
 - **Refusals first.** Every refusal (`join-leg-*`) is settled while both calls relay as they did; the
-  two calls' media owners are stopped only after the last one. A failure after that puts both calls
-  back from the legs already held. A two-leg host's released peer is freed only once the join is in.
+  two calls' media owners are stopped only after the last one. Both calls are read again with the
+  interception lock held and nothing changed, so a call deleted or created again while the join waited
+  (a DTLS handshake, the lock) refuses it as `join-leg-call-replaced` before anything moves. A failure
+  after that stops the relay and puts each call back from the legs already held, and the answer says
+  exactly what could not be: a single-leg host and the lender are always put back; a two-leg host whose
+  relay is in the kernel datapath is put back by installing the flows it had (its released peer is
+  freed only once the join is recorded, so they are still valid); a two-leg host whose media ran in an
+  actor or on a crypto bridge cannot be rebuilt from the one leg held (the bridge flows are gone), so
+  the answer names it as the call to delete and its interceptions end `transport_error`. A call that
+  ends while the join moves is never recorded as joined: the survivor goes back, and the answer names
+  the call that is gone.
+- **The commit window is closed to verbs.** While a join works on a call (and while the end of a join
+  puts it back) both calls are claimed: the dispatcher answers every verb that would rebuild the
+  media path `call-joined` (retry when it ends), a second join is `join-leg-busy`, and the verbs that
+  commit later than the dispatcher (a conference seat, a bot's takeover, an anchor takeover after its
+  dial) check the claim at their own commit point. The end of a call that is claimed waits for the
+  join, so its teardown always comes after the pipelines that were put back.
+- **ICE belongs to a leg.** A leg waits for a validated pair only if it runs ICE itself (RFC 8445
+  section 12), not because the call carries credentials: the released leg's ICE does not refuse a join
+  of the kept leg (`join-leg-ice-pending`), and the kept call carries ICE credentials afterwards only
+  if its kept leg runs ICE.
 - **Both ways with a bot.** A call held by a WebSocket takeover, split, joined bot or bridge is refused
   `join-leg-ws-takeover`; `attach_ws_bridge` (any mode) on a joined or lent call is refused
   `call-joined`. The relay and a bot would otherwise both claim the actor.
 - **Lawful interception follows the leg.** A warrant on either call is carried into the relay
   (never refused, so a refusal cannot reveal it) and keeps its connection, correlation id and
-  sequence; the join changes no answer the target's call gives.
+  sequence; the join changes no answer the target's call gives, and an interception never changes
+  the call's behaviour. A warrant attached while the calls are joined (`attach_x3`, `detach_x3`) rides
+  the same relay, on either call. A warrant whose target is the leg a two-leg host's join releases is
+  ended at the commit with `x3_ended` reason `target_left`: the call goes on with the other leg,
+  which the warrant does not name, so the browser's audio is never attributed to the departed target
+  (ETSI TS 103 221-2 section 5.2.6 is target-relative). A warrant on the kept leg is restated
+  relative to that leg when the join is recorded, so its directions do not change; a join that fails
+  does not restate it, and does not bring an ended warrant back.
 - **Ending.** `unjoin_leg`, a delete or a reap of either call ends the join first: the survivor goes
   back to a local pipeline of its own, with the gate and latch the relay had in force carried back and
   its association untouched.

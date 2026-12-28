@@ -23,6 +23,11 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `peer_deleted`, `peer_media_timeout` or `error`) and puts the survivor back on its own pipeline. Not
   carried yet: both legs DTLS, and a pcap, tee, SIPREC, DTMF block or decoded recording on either call
   (refused by name). A joined or lent call is not checkpointed.
+  A warrant whose target is the leg a two-leg host's join releases ends there with `x3_ended` reason
+  `target_left` (new), so the browser's audio is never attributed to the departed target; a warrant
+  on the kept leg keeps its directions, and `attach_x3` / `detach_x3` work while the calls are joined.
+  A call that ends while the join moves, a failed handover and a join whose end cannot restore a call
+  are answered by name, and the commit window is closed to verbs (`call-joined`, retry).
 
 ### Fixed
 
