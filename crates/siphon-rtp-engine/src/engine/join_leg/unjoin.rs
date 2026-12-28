@@ -114,8 +114,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// call goes back to its own pipeline before this one is freed, and tell its owner why. A call
     /// that is not joined is a no-op, so the hook is safe in every teardown path.
     pub(in crate::engine) async fn end_join_of(&self, call_id: &str, reason: JoinEndReason) {
-        // A call a join is working on (being made, or being put back) waits for it: its end is then
-        // seen by the join's own end, instead of racing the media paths that are being set up.
+        // A call a join is working on (being made, or being put back) is ended through the join's
+        // own end (`end_pair` retries until the claim is free), instead of racing the media paths
+        // that are being set up.
         if self.joins.peer_of(call_id).is_none() && !self.joins.is_claimed(call_id) {
             return;
         }
@@ -147,7 +148,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 let _changing = self.x3_sessions.lock.lock().await;
                 let last = attempt == TRIES;
                 if let Some((host, lender, claim)) = self.joins.take_pair(call_id, last && force) {
-                    if last {
+                    if claim.tokens.contains(&0) {
                         tracing::error!(target: "siphon_rtp::media", call_id, "the end of a call found its join claimed by another owner and ended the join regardless");
                     }
                     let stopped = self.dissolve_locked(&host, &lender, ended, reason).await;
@@ -159,7 +160,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     return None;
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            // The bound is 200 tries; a test shortens the wait, not the bound.
+            tokio::time::sleep(std::time::Duration::from_millis(if cfg!(test) {
+                1
+            } else {
+                5
+            }))
+            .await;
         }
         None
     }

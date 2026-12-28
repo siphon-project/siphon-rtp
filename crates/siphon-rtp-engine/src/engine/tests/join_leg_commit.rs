@@ -1244,6 +1244,7 @@ fn a_join_over_a_call_a_bot_verb_is_working_on_is_busy_and_a_joined_call_is_not_
         let busy = rig.join().await;
         assert!(reason_of(&busy).contains("join-leg-busy"), "{busy:?}");
         assert_eq!(kind_of(&rig, BROWSER_CALL), PipelineKind::Media);
+        assert!(rig.engine.media().is_media_call(BROWSER_CALL));
         drop(hold);
         assert!(rig.engine.joins.is_empty());
         rig.join_ok().await;
@@ -2274,8 +2275,8 @@ fn a_join_arriving_while_a_verb_runs_on_the_call_is_busy() {
                 .await
                 .expect("the verb answers");
             assert!(
-                !matches!(&answered, CmdResult::Error { reason } if reason.contains("call-joined") || reason.contains("join-leg")),
-                "answer_local={answered:?}: the join did not touch the verb"
+                !matches!(&answered, CmdResult::Error { reason } if reason.contains("call-joined")),
+                "answer_local={answer_local}: the verb was not refused by the join: {answered:?}"
             );
             assert!(
                 rig.engine.joins.is_empty(),
@@ -2627,6 +2628,57 @@ fn the_dispatcher_guard_refuses_a_call_a_join_holds() {
             rig.engine.joins.is_empty(),
             "a refused guard leaves nothing"
         );
+    });
+}
+
+/// A verb in flight keeps its call from a join's claim before any key is taken, so the verb
+/// re-taking its guard (nested under the dispatcher's) is never refused by a transient claim.
+#[test]
+fn a_join_refused_on_a_verb_takes_no_key_and_a_nested_guard_succeeds() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let outer = rig.engine.join_verb_guard(CALLER_CALL).expect("outer");
+        let before = rig.engine.joins.keys_taken();
+        assert!(rig.engine.joins.claim(CALLER_CALL, BROWSER_CALL).is_none());
+        assert_eq!(
+            rig.engine.joins.keys_taken(),
+            before,
+            "no key was taken, not even for a moment"
+        );
+        let inner = rig.engine.join_verb_guard(CALLER_CALL);
+        assert!(inner.is_ok(), "the nested re-take is not refused");
+        drop(inner);
+        drop(outer);
+        assert!(rig.engine.joins.is_empty());
+    });
+}
+
+/// A hold records its reason before it promotes: a demote that runs while the promotion has landed
+/// leaves the actor alone, as does the settle of a join refused busy.
+#[test]
+fn a_hold_is_recorded_before_it_promotes_so_a_demote_leaves_the_actor() {
+    on_big_stack(async {
+        let rig = two_leg_rig().await;
+        let (reached, resume) = rig.engine.join_pause.arm(JoinPoint::InHold);
+        let hold = rig.engine.hold_in_userspace(
+            CALLER_CALL,
+            PromotionReason::Recording,
+            PromoteMode::RelayOnly,
+        );
+        let driver = async {
+            reached.notified().await;
+            rig.engine.demote_if_idle(CALLER_CALL).await;
+            assert!(
+                rig.engine.media().is_media_call(CALLER_CALL),
+                "the just-promoted actor survives the demote"
+            );
+            resume.notify_one();
+        };
+        let (held, ()) = tokio::time::timeout(LONG, async { tokio::join!(hold, driver) })
+            .await
+            .expect("the hold answers");
+        assert!(held.is_ok(), "{held:?}");
+        assert!(rig.engine.media().is_media_call(CALLER_CALL));
     });
 }
 

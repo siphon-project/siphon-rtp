@@ -178,6 +178,11 @@ impl Joins {
         if keys.iter().any(|key| self.by_call.contains_key(key)) {
             return None;
         }
+        // A verb in flight keeps its call: refused before any key is taken, so a verb re-taking its
+        // guard (nested under the dispatcher's) never meets a transient claim of this join.
+        if keys.iter().any(|key| self.verbs.contains_key(key)) {
+            return None;
+        }
         let tokens = [self.take_key(&keys[0]), 0];
         let mut claim = JoinClaim {
             joins: self,
@@ -209,6 +214,12 @@ impl Joins {
     #[cfg(test)]
     pub(super) fn hold_foreign(&self, call_id: &str) {
         self.claims.insert(call_id.to_string(), self.token());
+    }
+
+    /// How many claim keys were ever taken (each take draws a token).
+    #[cfg(test)]
+    pub(super) fn keys_taken(&self) -> u64 {
+        self.next_token.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Let go of what [`Self::hold_foreign`] held.
@@ -321,7 +332,7 @@ pub(super) enum JoinPoint {
     BeforeRestore,
     /// A call put back on its own pipeline has its media actor, and is about to be checked.
     BeforeHold,
-    /// A hold on a call has done its awaits and is about to record its reason.
+    /// A hold on a call has recorded its reason and done its promotion; it has not returned yet.
     InHold,
     /// A verb holds its call's guard and has not begun.
     InVerb,

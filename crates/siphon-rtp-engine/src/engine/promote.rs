@@ -576,6 +576,32 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     .to_string(),
             );
         }
+        // Recorded before the promotion, so a demote that looks meanwhile sees the hold and leaves
+        // the actor alone; taken back if the promotion fails and the hold was not there before.
+        let was_held = self
+            .calls
+            .get_mut(call_id)
+            .is_none_or(|mut call| !call.promotion_reasons.insert(reason));
+        let promoted = self.promote_for_hold(call_id, reason, mode, pipeline).await;
+        if promoted.is_err() && !was_held {
+            if let Some(mut call) = self.calls.get_mut(call_id) {
+                call.promotion_reasons.remove(&reason);
+            }
+        }
+        promoted?;
+        #[cfg(test)]
+        self.join_pause.at(super::join_leg::JoinPoint::InHold).await;
+        Ok(())
+    }
+
+    /// The promotion a hold calls for (see [`Self::hold_in_userspace_owned`]).
+    async fn promote_for_hold(
+        &self,
+        call_id: &str,
+        reason: PromotionReason,
+        mode: PromoteMode,
+        pipeline: PipelineKind,
+    ) -> Result<(), String> {
         // Mirror `subscribe_request`'s guard: promote only a plain relay not already in the pipeline.
         // After promotion the call's pipeline is `Media`, so a second hold skips this and just records.
         if matches!(
@@ -600,11 +626,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // Rebuild it as a processing actor, carrying everything attached to it.
             self.upgrade_relay_to_processing(call_id, matches!(reason, PromotionReason::Echo))
                 .await?;
-        }
-        #[cfg(test)]
-        self.join_pause.at(super::join_leg::JoinPoint::InHold).await;
-        if let Some(mut call) = self.calls.get_mut(call_id) {
-            call.promotion_reasons.insert(reason);
         }
         Ok(())
     }
