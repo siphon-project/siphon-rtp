@@ -2945,6 +2945,9 @@ pub enum X3EndReason {
     MediationClosed,
     /// The delivery connection failed and could not be re-established.
     TransportError,
+    /// The warrant's target is the leg a `join_leg` released: the call carries on with the other
+    /// leg, which is not the target, so the delivery ends there (`target_left`).
+    TargetLeft,
     /// A reason this build does not know: what a newer engine's reason decodes to here, so the event
     /// still arrives and still means "delivery stopped". This engine never sends it.
     #[serde(other)]
