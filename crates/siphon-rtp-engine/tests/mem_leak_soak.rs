@@ -1846,14 +1846,26 @@ async fn tee_sink_server() -> (String, Arc<AtomicUsize>) {
 }
 
 /// Wait until the tee server has finished tearing down every connection it accepted, so a following
-/// `allocated` sample measures the engine and not the harness. Bounded, so a genuine hang fails the
-/// test on its assertion rather than spinning forever.
+/// `allocated` sample measures the engine and not the harness.
+///
+/// The engine ends a bridge or tee stream *in the background*: it sends the Close and leaves the
+/// task to finish the handshake, aborted past `STREAM_END_BOUND` (three seconds), so a bot that
+/// never answers cannot hold a detach or a delete up. The task, its socket buffers and codec state
+/// are therefore freed a few loopback round trips after the command returns, in real time. A wait
+/// counted in scheduler yields gives up before those round trips complete under CPU contention
+/// and samples `allocated` with a batch of closing streams still alive (a spike in multiples of one
+/// stream's footprint that falls back to the exact baseline once they finish), so this waits in
+/// real time, past the engine's own bound, and fails loudly if a connection outlives it.
 async fn drain_tee_server(live: &Arc<AtomicUsize>) {
-    for _ in 0..2_000 {
-        if live.load(Ordering::SeqCst) == 0 {
-            break;
-        }
-        tokio::task::yield_now().await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while live.load(Ordering::SeqCst) != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} stream(s) still open ten seconds after their calls ended: the engine's bounded \
+             background close did not finish",
+            live.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
     quiesce().await;
 }

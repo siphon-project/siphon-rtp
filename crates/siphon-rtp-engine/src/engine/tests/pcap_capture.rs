@@ -229,11 +229,14 @@ pub(super) fn read_pcap(path: &Path) -> Vec<Record> {
 pub(super) async fn next_finalized(
     events: &mut crate::engine::event_router::ConnectionEvents,
 ) -> siphon_rtp_proto::PcapFinalized {
+    // A quiet interval is not the end: the writer releases a record after up to a reorder window
+    // and a half, then flushes, syncs and renames the file before it reports, and a sync on a
+    // loaded disk can take longer than one interval. Only a closed channel ends the wait early.
     for _ in 0..50 {
         match timeout(Duration::from_millis(200), events.recv_async()).await {
             Ok(Ok(Event::PcapFinalized(report))) => return report,
-            Ok(Ok(_)) => continue,
-            _ => break,
+            Ok(Ok(_)) | Err(_) => continue,
+            Ok(Err(_)) => break,
         }
     }
     panic!("a pcap_finalized event arrives");
