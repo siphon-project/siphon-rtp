@@ -71,13 +71,21 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
             _ => return unknown_call(call_id),
         }
-        let Some((host, lender, stopped, claim)) =
-            self.end_pair(call_id, None, JoinEndReason::Unjoined).await
+        let Some((host, lender, stopped, claim)) = self
+            .end_pair(call_id, None, JoinEndReason::Unjoined, false)
+            .await
         else {
-            return error_result(
-                "unjoin_leg",
-                &"join-leg-not-joined: the call is not the host of a join",
-            );
+            return if self.joins.peer_of(call_id).is_some() {
+                error_result(
+                    "unjoin_leg",
+                    &"join-leg-busy: another operation holds one of the calls; retry",
+                )
+            } else {
+                error_result(
+                    "unjoin_leg",
+                    &"join-leg-not-joined: the call is not the host of a join",
+                )
+            };
         };
         // The claim goes, then what a release left alone while the join held the calls is settled.
         drop(claim);
@@ -112,7 +120,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return;
         }
         let Some((host, lender, stopped, claim)) =
-            self.end_pair(call_id, Some(call_id), reason).await
+            self.end_pair(call_id, Some(call_id), reason, true).await
         else {
             return;
         };
@@ -123,26 +131,36 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Take the pair `call_id` is part of and dissolve it, under the interception lock. The claim is
     /// handed back to the caller, who drops it after the lock is gone. A pair another owner still
     /// holds the claim of is not ended from under it: the lock is let go and the take tried again
-    /// (bounded), so the end of a call is never lost to it. `None` when the call is not joined.
+    /// (bounded). When the tries run out, `force` (the end of a call that is going away) takes the
+    /// pair regardless, so the join never outlives a deleted call; otherwise the join stands and
+    /// the caller answers busy. `None` when the call is not joined, or the join stands.
     async fn end_pair(
         &self,
         call_id: &str,
         ended: Option<&str>,
         reason: JoinEndReason,
+        force: bool,
     ) -> Option<(String, String, Vec<String>, super::JoinClaim<'_>)> {
         const TRIES: usize = 200;
-        for _ in 0..TRIES {
+        for attempt in 0..=TRIES {
             {
                 let _changing = self.x3_sessions.lock.lock().await;
-                if let Some((host, lender, claim)) = self.joins.take_pair(call_id) {
+                let last = attempt == TRIES;
+                if let Some((host, lender, claim)) = self.joins.take_pair(call_id, last && force) {
+                    if last {
+                        tracing::error!(target: "siphon_rtp::media", call_id, "the end of a call found its join claimed by another owner and ended the join regardless");
+                    }
                     let stopped = self.dissolve_locked(&host, &lender, ended, reason).await;
                     return Some((host, lender, stopped, claim));
                 }
                 self.joins.peer_of(call_id)?;
+                if last {
+                    tracing::error!(target: "siphon_rtp::media", call_id, "the end of a join found its claim held by another owner and gave up; the join stands");
+                    return None;
+                }
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        tracing::error!(target: "siphon_rtp::media", call_id, "the end of a join found its claim held by another owner and gave up; the join stands");
         None
     }
 

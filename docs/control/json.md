@@ -581,7 +581,7 @@ tap that cannot be given its view is refused, never left on the wrong channel.
 | Token | When |
 |---|---|
 | `same-call` | Host and lender are one call. |
-| `busy` | Either call is already joined, lent, seated in a room, or another `join_leg` is working on it. |
+| `busy` | Either call is already joined, lent, seated in a room, or another `join_leg` is working on it. It also means a verb is in flight on either call (an answer, a re-offer, a recording, and the verbs that finish off the loop such as `stop_recording` or `detach_ws_bridge`): await its reply and retry. `unjoin_leg` answers it too when another operation holds one of the calls. |
 | `leg-unknown` | `from_tag` names no leg of the call. |
 | `not-single-leg` | The lender is a relayed two-leg call, or a call with an offer still waiting for its answer. |
 | `lender-not-dtls` | The lent leg is not a keyed DTLS-SRTP leg. |

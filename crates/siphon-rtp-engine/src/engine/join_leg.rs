@@ -26,22 +26,29 @@
 //! | joined (recorded) | the join's relay | none (dropped under the lock at the record's success) | free | refused `call-joined`; holds and releases are no-ops on the pipeline |
 //! | dissolving | the join | held by `take_pair` | held | as claimed |
 //!
-//! The guard is taken once, in the dispatcher (`Engine::join_dispatch_guard`), for every verb that
-//! addresses a call: offer, answer, reoffer, answer_local, offer_local, offer_far, the media verbs
-//! (play, record, tee, fork, anchor, block, echo and the like) and the rest. It is held through the
-//! verb's last install. Not guarded: delete, query, ICE candidates, attach and detach of an
-//! interception, join and unjoin themselves, checkpoint, and the conference verbs (they have their
-//! own seat claim). A join and a guarded verb therefore never overlap: a join arriving during a
-//! verb is `join-leg-busy`, a verb arriving on a claimed or joined call is `call-joined`. So the
-//! carry an answer runs can never meet a claim (it logs an error if it does).
+//! The guard is taken in the dispatcher (`Engine::join_dispatch_guard`) for every verb that
+//! addresses a call and held through the verb's last install; the verbs that dial or open files
+//! re-take it (the guard is counted, so two holds on one call proceed together). Guarded: offer,
+//! answer, reoffer, answer_local, offer_local, offer_far, `conference_seat`, the media verbs (play,
+//! record, tee, fork, anchor, block, echo and the like) and the rest. Not guarded: delete, query,
+//! ICE candidates, attach and detach of an interception, join and unjoin themselves, checkpoint,
+//! and the other conference verbs (they have their own seat claim). A caller that is not the
+//! call's owner is passed on unguarded and answered `unknown call`; it holds no guard. A join and a
+//! guarded verb therefore never overlap: a join arriving during a verb is `join-leg-busy`, a verb
+//! arriving on a claimed or joined call is `call-joined`. A claim that fails on a verb is only
+//! transient (it took the keys, saw the verb and gave way), so the checks inside a verb look at
+//! joined calls only, and the failed claim settles its calls. The carry an answer runs never meets
+//! a join (it logs an error if it finds the call joined).
 //!
 //! After the claim is dropped the join settles every call it leaves un-joined
 //! ([`Engine::settle_unjoined`]) through the ordinary guarded demote. A call the join reported
 //! stopped is not settled (its state matches the reply); the ids travel as locals. The paths that
-//! run with neither the guard nor the claim are: the dispatcher's refusal (read-only), the
-//! interception's attach and release (ordered by the interception lock and `join_claimed`), and the
-//! non-verb internal paths (ICE and DTLS events, reaps), which end a join only through
-//! `end_join_of`, which takes the claim.
+//! run with neither the guard nor the claim are: the dispatcher's refusal (read-only); the
+//! interception's attach and release (ordered by the interception lock and `join_claimed`); the
+//! restore of a failed or ended join (it runs under the join's own claim, the owner of the pipeline,
+//! so no other writer can reach the call); the sweeper's latch refresh (it skips a call that is
+//! claimed or joined); and the non-verb internal paths (ICE and DTLS events, reaps), which end a
+//! join only through `end_join_of`, which takes the claim.
 
 use std::sync::{Arc, Mutex};
 
@@ -242,7 +249,11 @@ impl Joins {
     /// Both calls are claimed first, so an end of either call that looks while the pair is being
     /// put back waits for it (`end_join_of`) and a verb on either is refused. The caller holds the
     /// interception sessions lock and ends the join with `dissolve_locked`, which frees the claims.
-    pub(super) fn take_pair(&self, call_id: &str) -> Option<(String, String, JoinClaim<'_>)> {
+    pub(super) fn take_pair(
+        &self,
+        call_id: &str,
+        force: bool,
+    ) -> Option<(String, String, JoinClaim<'_>)> {
         let peer = self.by_call.get(call_id)?.peer.clone();
         // Freed when the caller drops it, however its end of the join goes (a dropped future
         // included), never by hand. A key someone else holds stays theirs: this claim owns only
@@ -253,10 +264,11 @@ impl Joins {
             keys: [call_id.to_string(), peer],
             tokens,
         };
-        // Impossible: the caller holds the interception lock, and a join frees its claim under it
-        // before it returns. If it ever happens the join is not ended (it is not ours to end).
-        if tokens.contains(&0) {
-            tracing::error!(target: "siphon_rtp::media", call_id, "a join's end found another owner on the claim; the join is left as it is");
+        // A key held by another owner: a stranger's transient claim, which its owner frees under the
+        // interception lock or when its refused join returns. Not ended from under it unless
+        // `force` (the end of a call that is going away, which must not leak the join); the caller
+        // retries and logs.
+        if tokens.contains(&0) && !force {
             return None;
         }
         let (host, lender) = self.take_pair_claimed(call_id)?;
@@ -285,7 +297,7 @@ impl Joins {
 
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
-        self.by_call.is_empty() && self.claims.is_empty()
+        self.by_call.is_empty() && self.claims.is_empty() && self.verbs.is_empty()
     }
 
     /// How many calls are in a join (two for each join).
@@ -449,7 +461,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// the dispatcher's refusal cannot reach once the verb has begun.
     #[inline(never)]
     pub(super) fn join_claim_refusal(&self, call_id: &str) -> Result<(), String> {
-        if self.join_claimed(call_id) {
+        // Called from verbs under the dispatcher guard, so no join can commit meanwhile and a
+        // transient claim is not a reason to refuse: only a call already joined is.
+        if self.joins.peer_of(call_id).is_some() {
             return Err(
                 "a join_leg is working on the call's media (call-joined); retry when it ends"
                     .to_string(),
@@ -496,10 +510,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return *refused("same-call", "a call cannot be joined with itself");
         }
         let Some(claim) = self.joins.claim(call_id, lender_id) else {
+            let joined =
+                self.joins.peer_of(call_id).is_some() || self.joins.peer_of(lender_id).is_some();
+            // A claim that failed on a verb held the keys for a moment: a release that skipped its
+            // demote meanwhile is redone, as for a join that is refused later.
+            if !joined {
+                self.settle_unjoined(&[call_id, lender_id], &[]).await;
+            }
             return *refused(
                 "busy",
-                if self.joins.peer_of(call_id).is_some() || self.joins.peer_of(lender_id).is_some()
-                {
+                if joined {
                     "the call is already joined, lent, or seated in a conference room"
                 } else {
                     "another operation is working on one of the calls"

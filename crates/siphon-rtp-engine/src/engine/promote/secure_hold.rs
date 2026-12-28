@@ -156,7 +156,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     fn bridge_hold_refusal(&self, call_id: &str, family: &str) -> Result<(), String> {
-        let claimed = self.join_claimed(call_id);
+        // A transient claim of a join refused on a verb is not a join; the dispatcher guard (or the
+        // hold's own) keeps a join from committing meanwhile.
+        let claimed = self.joins.peer_of(call_id).is_some();
         let refused = self
             .owned_call_internal(call_id, |call| {
                 if matches!(call.pipeline, PipelineKind::Joined | PipelineKind::Lent) || claimed {

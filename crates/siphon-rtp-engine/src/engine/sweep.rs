@@ -583,6 +583,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// synchronous work (`install_flow` is sync), so no map guard is ever held across an `.await`.
     pub async fn refresh_latched_destinations(&self) {
         for mut entry in self.calls.iter_mut() {
+            // A call a join is working on or has joined is the join's: its stored `Forward` rules
+            // are the unwind's to install (the host keeps them from its surrender to the record),
+            // and writing one now would overwrite the join relay's `Redirect`.
+            if self.join_claimed(entry.key()) {
+                continue;
+            }
             let call = entry.value_mut();
             // Media/SRTP/transcode calls take the Redirect+userspace path (which latches in userspace
             // already), so their `relay_flows` is empty and they are naturally skipped.

@@ -2155,8 +2155,9 @@ only who owns them, never what each leg accepts.
   `call-joined`; every release (`demote_if_idle`) takes it too and, on a call that is claimed or
   joined, only drops its reason and leaves the media alone. The join settles the call itself when it
   puts it back (every exit that leaves a call un-joined settles it once the interception lock is free
-  and before the claim is). An interception's own release runs under the interception lock, which
-  already orders it against a join, so it takes no guard and a join arriving meanwhile waits on the
+  and after the claim is dropped, through the ordinary guarded demote; a join refused on a verb is
+  settled too). An interception's own release runs under the interception lock, which already orders
+  it against a join, so it takes no guard and a join arriving meanwhile waits on the
   lock exactly as it would with no interception. Also guarded: the SIPREC promotion, the carry of
   holds across an answer, and the single-call recording (before its file opens). A claim frees only
   the keys it took, and a call that is already joined cannot be claimed.

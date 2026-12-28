@@ -550,11 +550,6 @@ fn verbs_landing_in_the_commit_window_are_refused_call_joined() {
                         "{call_id}: {name}: {answered:?}"
                     );
                 }
-                let takeover = rig.engine.ws_takeover_refusal(call_id);
-                assert!(
-                    takeover.is_err_and(|reason| reason.contains("join")),
-                    "{call_id}: a bot's takeover waits"
-                );
             }
             // Query stays available, and a second join is busy.
             for (call_id, tag) in [(CALLER_CALL, CALLER_TAG), (BROWSER_CALL, BROWSER_TAG)] {
@@ -1248,8 +1243,9 @@ fn a_join_over_a_call_a_bot_verb_is_working_on_is_busy_and_a_joined_call_is_not_
         let hold = rig.engine.join_verb_guard(BROWSER_CALL).expect("hold");
         let busy = rig.join().await;
         assert!(reason_of(&busy).contains("join-leg-busy"), "{busy:?}");
-        on_own_pipeline(&rig, BROWSER_CALL);
+        assert_eq!(kind_of(&rig, BROWSER_CALL), PipelineKind::Media);
         drop(hold);
+        assert!(rig.engine.joins.is_empty());
         rig.join_ok().await;
         let refused = rig.engine.join_verb_guard(BROWSER_CALL).err();
         assert!(
@@ -1908,7 +1904,7 @@ fn a_claim_frees_only_what_it_took() {
     );
     joins.record("a", "b");
     assert!(
-        joins.take_pair("a").is_none(),
+        joins.take_pair("a", false).is_none(),
         "another owner holds the keys: the join is not ended from under it"
     );
     assert!(
@@ -1917,7 +1913,7 @@ fn a_claim_frees_only_what_it_took() {
     );
     assert!(joins.peer_of("a").is_some(), "the join stands");
     drop(first);
-    let (_, _, taken) = joins.take_pair("a").expect("the keys are free now");
+    let (_, _, taken) = joins.take_pair("a", false).expect("the keys are free now");
     assert!(joins.is_claimed("a"), "the end of the join claims the pair");
     drop(taken);
     assert!(joins.is_empty());
@@ -2166,11 +2162,18 @@ fn what_an_answer_carried_survives_a_refused_join() {
         if let Some(mut call) = rig.engine.calls.get_mut(CALLER_CALL) {
             call.pipeline = PipelineKind::Passthrough;
         }
-        rig.engine.carry_holds_across_answer(CALLER_CALL).await;
-        rig.engine.carry_x3_across_answer(CALLER_CALL).await;
-        drop(pinned);
+        {
+            // As the answer runs it: under the verb guard the dispatcher took.
+            let _hold = rig.engine.join_verb_guard(CALLER_CALL).expect("guard");
+            rig.engine.carry_holds_across_answer(CALLER_CALL).await;
+            rig.engine.carry_x3_across_answer(CALLER_CALL).await;
+            drop(pinned);
+        }
         let refused = rig.join().await;
-        assert!(matches!(refused, CmdResult::Error { .. }), "{refused:?}");
+        assert!(
+            reason_of(&refused).contains("join-leg-attachment"),
+            "{refused:?}"
+        );
         let before = delivered_of(&rig, CALLER_CALL);
         while frames.try_recv().is_ok() {}
         rig.caller_sends(60, 10).await;
@@ -2267,10 +2270,17 @@ fn a_join_arriving_while_a_verb_runs_on_the_call_is_busy() {
                 );
                 resume.notify_one();
             };
-            let (_answered, ()) = tokio::time::timeout(LONG, async { tokio::join!(verb, driver) })
+            let (answered, ()) = tokio::time::timeout(LONG, async { tokio::join!(verb, driver) })
                 .await
                 .expect("the verb answers");
-            assert!(rig.engine.joins.is_empty(), "the guard is let go");
+            assert!(
+                !matches!(&answered, CmdResult::Error { reason } if reason.contains("call-joined") || reason.contains("join-leg")),
+                "answer_local={answered:?}: the join did not touch the verb"
+            );
+            assert!(
+                rig.engine.joins.is_empty(),
+                "the guard and the claims are let go"
+            );
         }
     });
 }
@@ -2385,6 +2395,238 @@ fn the_end_of_a_join_retries_while_a_stranger_holds_the_call() {
         assert!(matches!(ended, CmdResult::Ok { .. }), "{ended:?}");
         assert!(rig.engine.joins.is_empty(), "the join is gone");
         assert_ne!(kind_of(&rig, CALLER_CALL), PipelineKind::Joined);
+    });
+}
+
+/// A transient claim (a join that took the keys and is about to answer busy on the verb) does not
+/// stop the carry of the answer that holds the verb guard.
+#[test]
+fn a_transient_claim_does_not_skip_the_carry_of_an_answer() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        let _config = with_x3_config(&mut rig);
+        attach_for_real(&rig, CALLER_CALL, xid_of(1), "callee").await;
+        let flows = rig
+            .engine
+            .calls
+            .get(CALLER_CALL)
+            .map(|call| call.relay_flows.clone())
+            .expect("host");
+        for (endpoint, action) in &flows {
+            rig.engine
+                .datapath()
+                .install_flow(*endpoint, *action)
+                .expect("reinstall the forward flows");
+        }
+        if let Some(mut call) = rig.engine.calls.get_mut(CALLER_CALL) {
+            call.pipeline = PipelineKind::Passthrough;
+        }
+        {
+            let _hold = rig.engine.join_verb_guard(CALLER_CALL).expect("guard");
+            // A join's claim() took the key and has not yet seen the guard.
+            rig.engine.joins.hold_foreign(CALLER_CALL);
+            rig.engine.carry_holds_across_answer(CALLER_CALL).await;
+            rig.engine.carry_x3_across_answer(CALLER_CALL).await;
+            rig.engine.joins.release_foreign(CALLER_CALL);
+        }
+        let before = delivered_of(&rig, CALLER_CALL);
+        rig.caller_sends(60, 10).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            delivered_of(&rig, CALLER_CALL) > before,
+            "the warrant still delivers: the carry ran"
+        );
+    });
+}
+
+/// A join refused on a verb held the keys for a moment: a release that skipped its demote meanwhile
+/// is redone by that refusal.
+#[test]
+fn a_join_refused_busy_settles_the_calls() {
+    on_big_stack(async {
+        let mut rig = two_leg_rig().await;
+        let _config = with_x3_config(&mut rig);
+        attach_for_real(&rig, CALLER_CALL, xid_of(1), "callee").await;
+        assert!(rig.engine.media().is_media_call(CALLER_CALL));
+        let hold = rig.engine.join_verb_guard(CALLER_CALL).expect("guard");
+        // The release landed while a transient claim held the key, so it left the media alone.
+        rig.engine.joins.hold_foreign(CALLER_CALL);
+        rig.engine
+            .release_userspace_hold(CALLER_CALL, PromotionReason::X3)
+            .await;
+        rig.engine.joins.release_foreign(CALLER_CALL);
+        assert!(rig.engine.media().is_media_call(CALLER_CALL), "skipped");
+        // The join finds the verb guard and answers busy, then settles.
+        let busy = rig.join().await;
+        assert!(reason_of(&busy).contains("join-leg-busy"), "{busy:?}");
+        drop(hold);
+        assert_eq!(kind_of(&rig, CALLER_CALL), PipelineKind::Passthrough);
+        assert!(!rig.engine.media().is_media_call(CALLER_CALL));
+        assert!(rig.engine.joins.is_empty());
+    });
+}
+
+/// `unjoin_leg` that finds a call held by a stranger answers busy (not "not joined") and the join
+/// stands; once the stranger is gone it ends.
+#[test]
+fn unjoin_under_a_foreign_claim_is_busy_and_the_join_stands() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        rig.join_ok().await;
+        rig.engine.joins.hold_foreign(CALLER_CALL);
+        let busy = rig.engine.handle(CLIENT, unjoin_command()).await;
+        assert!(reason_of(&busy).contains("join-leg-busy"), "{busy:?}");
+        assert!(rig.engine.joins.peer_of(CALLER_CALL).is_some());
+        rig.engine.joins.release_foreign(CALLER_CALL);
+        let ended = rig.engine.handle(CLIENT, unjoin_command()).await;
+        assert!(matches!(ended, CmdResult::Ok { .. }), "{ended:?}");
+    });
+}
+
+/// The end of a call that is going away does not leak its join when a stranger holds the claim: the
+/// join is ended regardless.
+#[test]
+fn deleting_a_joined_call_ends_the_join_under_a_foreign_claim() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        rig.join_ok().await;
+        rig.engine.joins.hold_foreign(CALLER_CALL);
+        let deleted = tokio::time::timeout(
+            LONG,
+            rig.engine.handle(CLIENT, delete(BROWSER_CALL, BROWSER_TAG)),
+        )
+        .await
+        .expect("the delete answers");
+        assert!(matches!(deleted, CmdResult::Ok { .. }), "{deleted:?}");
+        assert!(rig.engine.joins.peer_of(CALLER_CALL).is_none());
+        assert!(rig.engine.joins.peer_of(BROWSER_CALL).is_none());
+        rig.engine.joins.release_foreign(CALLER_CALL);
+        assert!(rig.engine.joins.is_empty());
+    });
+}
+
+/// The sweep leaves a call a join works on alone: its stored `Forward` rules are not written over
+/// the join relay's `Redirect`.
+#[test]
+fn the_latch_sweep_skips_a_call_a_join_holds() {
+    on_big_stack(async {
+        let datapath = super::LatchLearningDatapath::new();
+        let engine = Engine::new(datapath.clone());
+        let (_phone_a, addr_a) = super::phone().await;
+        let (_phone_b, addr_b) = super::phone().await;
+        for command in [
+            Command::Offer {
+                call_id: "nat-call".into(),
+                from_tag: "tag-a".into(),
+                sdp: super::sdp_for(addr_a, true),
+                profile: Default::default(),
+                association: None,
+            },
+            Command::Answer {
+                call_id: "nat-call".into(),
+                from_tag: "tag-a".into(),
+                to_tag: "tag-b".into(),
+                sdp: super::sdp_for(addr_b, true),
+                profile: Default::default(),
+                association: None,
+            },
+        ] {
+            engine.handle(CLIENT, command).await;
+        }
+        let far_rtp = engine.calls.get("nat-call").expect("call").far_leg().rtp.id;
+        let learned: std::net::SocketAddr = "203.0.113.7:40004".parse().expect("addr");
+        datapath.set_learned(far_rtp, learned);
+        engine.joins.hold_foreign("nat-call");
+        let _ = datapath.take_installs();
+        engine.refresh_latched_destinations().await;
+        assert!(
+            datapath.take_installs().is_empty(),
+            "a claimed call is not reprogrammed"
+        );
+        engine.joins.release_foreign("nat-call");
+        engine.refresh_latched_destinations().await;
+        assert_eq!(datapath.take_installs().len(), 1, "a free call still is");
+    });
+}
+
+/// Two dispatcher guards on one call both proceed (the guard is counted); the guard of a verb on the
+/// call goes when the verb does.
+#[test]
+fn two_guards_on_one_call_both_proceed_and_both_let_go() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let command = delete(CALLER_CALL, CALLER_TAG);
+        let play = |call: &str, tag: &str| Command::StopMedia {
+            call_id: call.into(),
+            from_tag: tag.into(),
+            play_id: None,
+        };
+        let first = rig
+            .engine
+            .join_dispatch_guard(CLIENT, &play(CALLER_CALL, CALLER_TAG))
+            .expect("first");
+        let second = rig
+            .engine
+            .join_dispatch_guard(CLIENT, &play(CALLER_CALL, CALLER_TAG))
+            .expect("second");
+        assert!(first.is_some() && second.is_some());
+        assert!(!rig.engine.joins.is_empty());
+        drop(first);
+        assert!(!rig.engine.joins.is_empty(), "one is still held");
+        drop(second);
+        assert!(rig.engine.joins.is_empty());
+        // Delete is answered by a joined call, so it takes no guard.
+        let none = rig.engine.join_dispatch_guard(CLIENT, &command);
+        assert!(none.is_ok_and(|hold| hold.is_none()));
+    });
+}
+
+/// A caller that does not own the call is passed on unguarded and answered `unknown call`; it holds
+/// no guard.
+#[test]
+fn a_caller_that_does_not_own_the_call_holds_no_guard() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let stranger = ClientId(99);
+        let _events = rig.engine.register_client(stranger);
+        let command = Command::StopMedia {
+            call_id: CALLER_CALL.into(),
+            from_tag: CALLER_TAG.into(),
+            play_id: None,
+        };
+        let guard = rig.engine.join_dispatch_guard(stranger, &command);
+        assert!(guard.is_ok_and(|hold| hold.is_none()));
+        assert!(rig.engine.joins.is_empty(), "no guard is held");
+        let answered = rig.engine.handle(stranger, command).await;
+        assert!(
+            reason_of(&answered).contains("unknown call"),
+            "{answered:?}"
+        );
+        assert!(rig.engine.joins.is_empty());
+    });
+}
+
+/// The dispatcher's guard refuses `call-joined` when a claim is there at the moment it is taken.
+#[test]
+fn the_dispatcher_guard_refuses_a_call_a_join_holds() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        rig.engine.joins.hold_foreign(CALLER_CALL);
+        let command = Command::StopMedia {
+            call_id: CALLER_CALL.into(),
+            from_tag: CALLER_TAG.into(),
+            play_id: None,
+        };
+        let refused = rig.engine.join_dispatch_guard(CLIENT, &command);
+        assert!(
+            refused.is_err_and(|reason| reason.starts_with("call-joined:")),
+            "refused"
+        );
+        rig.engine.joins.release_foreign(CALLER_CALL);
+        assert!(
+            rig.engine.joins.is_empty(),
+            "a refused guard leaves nothing"
+        );
     });
 }
 

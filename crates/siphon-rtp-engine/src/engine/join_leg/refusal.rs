@@ -10,8 +10,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// The hold every verb that can rebuild a call's media path keeps on its call, from the top of
     /// the dispatch to its end (through every install and the carry that follows): every verb that
     /// names a call except the ones a joined call answers (`delete`, `query`, `ice_candidate`,
-    /// `attach_x3`, `detach_x3`, the join verbs and `checkpoint`) and the conference verbs, which
-    /// have their own seat claim. A join and such a verb can therefore never overlap: a join that
+    /// `attach_x3`, `detach_x3`, the join verbs and `checkpoint`) and the conference verbs other than
+    /// `conference_seat`, which have their own seat claim. A join and such a verb can therefore never overlap: a join that
     /// arrives meanwhile answers `join-leg-busy`, and a verb that arrives on a claimed or joined
     /// call is refused `call-joined` before it changes anything. A caller that is not the call's
     /// owner is passed on unguarded: the verb answers it `unknown call`, as for any call. The error

@@ -516,7 +516,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if call.seating {
             return refuse("another conference_seat is moving this call's leg");
         }
-        if self.join_claimed(call_id) {
+        // Under the dispatcher guard no join can commit: only a call already joined is refused (a
+        // join's transient claim, refused on this verb, is not a reason).
+        if self.joins.peer_of(call_id).is_some() {
             return refuse(
                 "a join_leg is working on the call's media (call-joined); retry when it ends",
             );

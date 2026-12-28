@@ -465,10 +465,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// — on any install error the call is left redirected (still relaying through the actor), which is
     /// correct if slower, and logged.
     async fn demote_to_passthrough(&self, call_id: &str) {
-        let Some(relay_flows) = self.owned_call_internal(call_id, |call| call.relay_flows.clone())
-        else {
+        if !self.calls.contains_key(call_id) {
             return;
-        };
+        }
         #[cfg(test)]
         self.join_pause
             .at(super::join_leg::JoinPoint::BeforeDeregister)
@@ -488,7 +487,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return;
         }
         self.media.deregister(call_id);
-        for (endpoint, action) in &relay_flows {
+        for (endpoint, action) in &call.relay_flows {
             if let Err(error) = self.datapath.install_flow(*endpoint, *action) {
                 tracing::warn!(%error, call_id, "demote: failed to reinstall Forward rule; leg stays redirected");
                 return;
@@ -825,13 +824,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// carrying the call, and the WebSocket tee is re-tapped onto the new path.
     ///
     /// The caller is an answer, which holds the call's join verb guard from the dispatcher to its
-    /// end (see the table in `join_leg.rs`), so a join can neither claim nor have joined the call
-    /// here. Finding it so is a bug: it is logged with its context and the carry is skipped.
+    /// end (see the table in `join_leg.rs`), so no join can commit on the call here. A transient
+    /// claim (a join that took the keys and is about to find the verb guard and answer busy) is
+    /// not a join and does not stop the carry. A call found joined is a bug: it is logged with its
+    /// context and the carry is skipped.
     pub(super) async fn carry_holds_across_answer(&self, call_id: &str) {
-        if self.joins.peer_of(call_id).is_some() || self.joins.is_claimed(call_id) {
+        if self.joins.peer_of(call_id).is_some() {
             tracing::error!(
                 call_id,
-                "carry across an answer reached a claimed or joined call; the verb guard should have excluded it"
+                "carry across an answer reached a joined call; the verb guard should have excluded it"
             );
             return;
         }
