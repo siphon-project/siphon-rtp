@@ -25,7 +25,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         request: DecodedRecordingRequest,
     ) -> Result<String, String> {
         use siphon_rtp_media::bridge::protocol::{Encoding, Endianness, MediaFormat};
-        use siphon_rtp_media::bridge::tee::{plan_ws_tee, TeeChannel, WsTeeSink};
+        use siphon_rtp_media::bridge::tee::{plan_recording_tee, TeeChannel, WsTeeSink};
 
         let (conference_id, tag) = self
             .seated_room(call_id)
@@ -76,7 +76,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             request.recording_dir,
         )
         .await?;
-        let plan = plan_ws_tee(format, two_sources, callee_only);
+        let plan = plan_recording_tee(format, two_sources, callee_only);
         let mixer = Arc::downgrade(&plan.mixer);
         for (source, channel) in &layout {
             let sink = WsTeeSink::new(*channel, plan.mixer.clone(), recording_id.clone(), None);

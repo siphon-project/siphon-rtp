@@ -50,6 +50,13 @@ pub use overlay::{mute_channel, overlay_sink, TeeMute, TeeOverlaySink};
 /// drops frames rather than growing a queue (late media is worthless).
 const CHANNEL_DEPTH: usize = 16;
 
+/// How much audio a **recording** may have queued between the media path and its file writer before
+/// the media path starts dropping. A file has no playout deadline, so unlike a socket tee its audio
+/// is not worthless when late: a writer held up by a disk stall or a starved worker thread for a
+/// few hundred milliseconds must not cost the file the audio that arrived meanwhile. Still bounded,
+/// so a wedged disk cannot grow the queue without limit.
+const RECORDING_BACKLOG_MS: usize = 30_000;
+
 /// Headroom on the resample scratch for the polyphase filter's fractional remainder, which can put
 /// one extra sample in a frame when the rate ratio is not an integer.
 const RESAMPLE_SLACK_SAMPLES: usize = 8;
@@ -220,6 +227,7 @@ impl TeeMixer {
         channels: u8,
         stereo_source: bool,
         callee_only: bool,
+        depth: usize,
     ) -> (Self, flume::Receiver<Vec<u8>>, flume::Sender<Vec<u8>>) {
         // The ceiling is 48 kHz × the engine's ptime cap, shared with the takeover bridge so the two
         // shells around the same PCM core cannot disagree about "the longest frame". It bounds the
@@ -230,7 +238,7 @@ impl TeeMixer {
         let frame_samples = frame_samples.clamp(1, MAX_FRAME_SAMPLES);
         let channels = channels.clamp(1, 2);
         let frame_bytes = frame_samples * usize::from(channels) * 2;
-        let (out, frames) = flume::bounded(CHANNEL_DEPTH);
+        let (out, frames) = flume::bounded(depth);
         let (recycle_tx, recycle) = flume::unbounded();
         // Prime the pool with one buffer per queued slot plus a couple in flight, so the steady-state
         // acquire always pops a recycled buffer and `write_pcm` never allocates.
@@ -565,9 +573,37 @@ pub struct WsTeePlan {
 /// does.
 #[must_use]
 pub fn plan_ws_tee(format: MediaFormat, stereo_source: bool, callee_only: bool) -> WsTeePlan {
+    plan_tee_with_depth(format, stereo_source, callee_only, CHANNEL_DEPTH)
+}
+
+/// [`plan_ws_tee`] for a **file recording**: the same frame assembler, but the queue to the writer
+/// holds `RECORDING_BACKLOG_MS` of audio instead of a socket tee's `CHANNEL_DEPTH` frames, so a
+/// briefly stalled writer does not lose audio that reached the engine. Buffers are still pooled at
+/// the small size; a backlog allocates only while it lasts.
+#[must_use]
+pub fn plan_recording_tee(
+    format: MediaFormat,
+    stereo_source: bool,
+    callee_only: bool,
+) -> WsTeePlan {
+    let depth = (RECORDING_BACKLOG_MS / usize::from(format.ptime.max(1))).max(CHANNEL_DEPTH);
+    plan_tee_with_depth(format, stereo_source, callee_only, depth)
+}
+
+fn plan_tee_with_depth(
+    format: MediaFormat,
+    stereo_source: bool,
+    callee_only: bool,
+    depth: usize,
+) -> WsTeePlan {
     let frame_samples = (format.sample_rate as usize / 1000) * usize::from(format.ptime.max(1));
-    let (mixer, frames, recycle) =
-        TeeMixer::new(frame_samples, format.channels, stereo_source, callee_only);
+    let (mixer, frames, recycle) = TeeMixer::new(
+        frame_samples,
+        format.channels,
+        stereo_source,
+        callee_only,
+        depth,
+    );
     let tracks = if stereo_source {
         vec!["inbound".to_string(), "outbound".to_string()]
     } else if callee_only {
@@ -794,6 +830,40 @@ mod tests {
             i16::MAX,
             "saturating sum, never wrapping"
         );
+    }
+
+    #[test]
+    fn a_recording_queue_holds_a_burst_a_socket_tee_would_drop() {
+        // A writer starved for 30 frames (600 ms) loses nothing: the audio is queued, in order.
+        let plan = plan_recording_tee(format(8000, 1), false, false);
+        let mut sink = WsTeeSink::new(TeeChannel::Caller, plan.mixer.clone(), "rec-1", None);
+        let burst = CHANNEL_DEPTH * 2;
+        for frame in 0..burst {
+            sink.write_pcm(&[frame as i16 + 1; 160]);
+        }
+        {
+            let mixer = plan.mixer.lock().expect("lock");
+            assert_eq!(mixer.forwarded() as usize, burst);
+            assert_eq!(mixer.dropped(), 0, "no recorded audio was dropped");
+        }
+        let queued: Vec<Vec<u8>> = plan.frames.try_iter().collect();
+        assert_eq!(queued.len(), burst);
+        for (index, frame) in queued.iter().enumerate() {
+            assert_eq!(samples(frame)[0], index as i16 + 1, "in order");
+        }
+    }
+
+    #[test]
+    fn a_recording_queue_is_still_bounded() {
+        let plan = plan_recording_tee(format(8000, 1), false, false);
+        let mut sink = WsTeeSink::new(TeeChannel::Caller, plan.mixer.clone(), "rec-1", None);
+        let depth = RECORDING_BACKLOG_MS / 20;
+        for _ in 0..(depth + 10) {
+            sink.write_pcm(&[1i16; 160]);
+        }
+        let mixer = plan.mixer.lock().expect("lock");
+        assert_eq!(mixer.forwarded() as usize, depth);
+        assert_eq!(mixer.dropped(), 10, "a wedged writer cannot grow the queue");
     }
 
     #[test]

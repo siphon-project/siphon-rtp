@@ -751,7 +751,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         stand_up: StandUp,
     ) -> Result<(), String> {
         use siphon_rtp_media::bridge::protocol::{Encoding, Endianness, MediaFormat};
-        use siphon_rtp_media::bridge::tee::{plan_ws_tee, TeeChannel, WsTeeSink};
+        use siphon_rtp_media::bridge::tee::{plan_recording_tee, TeeChannel, WsTeeSink};
         let StandUp {
             recording_id,
             from_tag,
@@ -799,7 +799,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .await?;
         }
 
-        let plan = plan_ws_tee(format, two_sources, callee_only);
+        let plan = plan_recording_tee(format, two_sources, callee_only);
         let layout: Vec<(TapSource, TeeChannel)> = taps
             .iter()
             .map(|(is_ingress, source_a, channel, _)| {
@@ -966,7 +966,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         request: DecodedRecordingRequest,
     ) -> Result<String, String> {
         use siphon_rtp_media::bridge::protocol::{Encoding, Endianness, MediaFormat};
-        use siphon_rtp_media::bridge::tee::{plan_ws_tee, TeeChannel, WsTeeSink};
+        use siphon_rtp_media::bridge::tee::{plan_recording_tee, TeeChannel, WsTeeSink};
         use siphon_rtp_media::bridge::wire_rate::wire_resampler;
 
         let (near_codec, far_codec, near_endpoint, far_endpoint, to_tag, owner) = self
@@ -1049,7 +1049,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         )
         .await?;
 
-        let plan = plan_ws_tee(format, two_parties, !record_caller);
+        let plan = plan_recording_tee(format, two_parties, !record_caller);
         let layout: Vec<(TapSource, TeeChannel)> = taps
             .iter()
             .map(|(channel, ..)| {
