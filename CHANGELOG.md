@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.13.0] — 2026-12-29
+
 ### Added
 
 - **`join_leg` / `unjoin_leg`: a browser's leg joins another call's relay in place.** The lender is a
