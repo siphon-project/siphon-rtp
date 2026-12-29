@@ -26,6 +26,10 @@ proptest = { workspace = true }
 name = "udptl_codec"
 harness = false
 
+[[bench]]
+name = "t4_codec"
+harness = false
+
 # Deterministic instruction-count gate (valgrind/callgrind) for the CI perf-regression gate.
 [[bench]]
 name = "fax_iai"

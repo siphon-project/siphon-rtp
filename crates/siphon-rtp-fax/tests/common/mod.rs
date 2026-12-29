@@ -1,12 +1,16 @@
 //! Shared by the tests that replay the spandsp T.38 fixture sessions.
 #![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
+pub mod tiff;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
 use siphon_rtp_fax::t30::{FcdFrame, Fcf, Frame, PartialPageSignal};
-use siphon_rtp_fax::{HdlcAssembler, HdlcEvent, IfpPacket, Indicator, MessageType, Syntax};
+use siphon_rtp_fax::{
+    FieldType, HdlcAssembler, HdlcEvent, IfpPacket, Indicator, MessageType, Syntax,
+};
 
 /// One logged IFP packet. Side `A` is spandsp's sender, `B` its receiver, and `a` a packet of the
 /// sender's that the session lost on the way.
@@ -201,4 +205,27 @@ pub fn spandsp_trainings(packets: &[Packet], syntax: Syntax) -> Vec<Indicator> {
             },
         )
         .collect()
+}
+
+/// The non-ECM data of each high-speed signal the sender sent, in order: the training check after
+/// each DCS, then the pages. A signal ends at its `t4-non-ecm-sig-end` field (T.38 §7.4).
+pub fn sender_non_ecm_signals(packets: &[Packet], syntax: Syntax) -> Vec<Vec<u8>> {
+    let mut signals = Vec::new();
+    let mut current = Vec::new();
+    for packet in packets.iter().filter(|packet| sent_by_sender(packet)) {
+        let decoded = IfpPacket::decode(&packet.ifp, syntax).unwrap();
+        for field in decoded.fields() {
+            match field.field_type {
+                FieldType::T4NonEcmData => {
+                    current.extend_from_slice(field.data.unwrap_or_default())
+                }
+                FieldType::T4NonEcmSignalEnd => {
+                    current.extend_from_slice(field.data.unwrap_or_default());
+                    signals.push(std::mem::take(&mut current));
+                }
+                _ => {}
+            }
+        }
+    }
+    signals
 }

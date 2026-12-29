@@ -9,7 +9,9 @@
 //! - [`hdlc`]: reassembly of T.30 HDLC frames from the IFP data fields that carry them;
 //! - [`t30`]: the T.30 frames themselves: signals, the DIS/DCS capability field, identifications and
 //!   the error correction mode frames, the called terminal's procedure and the sending one;
-//! - [`terminal`]: both procedures bound to a T.38 session: UDPTL datagrams in and out.
+//! - [`terminal`]: both procedures bound to a T.38 session: UDPTL datagrams in and out;
+//! - [`t4`]: the page data the procedures carry, T.4 MH and MR and T.6 MMR, decoded into rows (with
+//!   the copy quality a receiver answers with) and coded from them.
 //!
 //! All of them parse untrusted bytes off the network: decoding never panics, validates what it hands
 //! out, and borrows from the input rather than allocating.
@@ -22,6 +24,7 @@ pub mod hdlc;
 pub mod ifp;
 mod per;
 pub mod t30;
+pub mod t4;
 pub mod terminal;
 pub mod udptl;
 

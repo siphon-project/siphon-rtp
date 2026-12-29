@@ -9,8 +9,10 @@
 //! one ECM frame. Last, the receiving terminal taking one such datagram end to end (UDPTL, IFP,
 //! HDLC, the ECM block store). On the sending side, the transmitter cutting one full ECM block into
 //! its 256 FCD frames and handing them out, and the sending terminal putting one datagram of a
-//! partial page on the wire (an FCD frame's `hdlc-data` part with two secondaries). Building the input runs in the `setup` fn and is not
-//! counted. See the CI `perf-gate` job.
+//! partial page on the wire (an FCD frame's `hdlc-data` part with two secondaries). For the page
+//! data, an A4 fine page (the first fixture page, 2200 lines) decoded from MMR in ECM-frame pieces,
+//! and the same page's rows coded MR. Building the input runs in the `setup` fn and is not counted.
+//! See the CI `perf-gate` job.
 
 #![allow(
     clippy::unwrap_used,
@@ -23,10 +25,14 @@ use iai_callgrind::{
 };
 use std::hint::black_box;
 
+#[path = "../tests/common/tiff.rs"]
+mod tiff;
+
 use siphon_rtp_fax::t30::{
-    FcdFrame, Fcf, Frame, ImageData, Receiver, ReceiverConfig, Transmitter, TransmitterConfig,
-    TransmitterOutput,
+    Coding, FcdFrame, Fcf, Frame, ImageData, Receiver, ReceiverConfig, Transmitter,
+    TransmitterConfig, TransmitterOutput,
 };
+use siphon_rtp_fax::t4::{EncoderConfig, PageDecoder, PageEncoder};
 use siphon_rtp_fax::terminal::{
     LinkConfig, ReceivingConfig, ReceivingTerminal, SendingConfig, SendingEvent, SendingTerminal,
     T38Link,
@@ -517,6 +523,70 @@ fn terminal_send(input: (SendingTerminal, u64)) -> SendingTerminal {
     terminal
 }
 
+fn fixture_page() -> Vec<u8> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t38/source.tif");
+    tiff::strips(&std::fs::read(path).unwrap()).swap_remove(0)
+}
+
+fn page_decode_setup() -> (PageDecoder, Vec<u8>) {
+    let data = fixture_page();
+    let mut decoder = PageDecoder::new(Coding::Mmr, 1728).unwrap();
+    // Warm up: the decoder's buffers grow to the page's needs once.
+    decoder.push(&data, &mut |_| {}).unwrap();
+    decoder.finish(&mut |_| {}).unwrap();
+    decoder.reset();
+    (decoder, data)
+}
+
+/// The rows a page decode hands out, ignored. A named `fn`, not a closure in the benchmark: the
+/// decoder is generic over the row sink, and an instance specialised on a closure of the measured
+/// function carries that function's name, which callgrind's collection toggle then matches too and
+/// stops collecting in (the whole page measured 6456 instructions that way).
+fn ignore_row(_row: &[u8]) {}
+
+#[library_benchmark]
+#[bench::mmr_a4_fine(setup = page_decode_setup)]
+fn t4_decode_page(input: (PageDecoder, Vec<u8>)) -> (PageDecoder, Vec<u8>) {
+    let (mut decoder, data) = input;
+    for piece in black_box(&data).chunks(256) {
+        decoder.push(piece, &mut ignore_row).unwrap();
+    }
+    let stats = decoder.finish(&mut ignore_row).unwrap();
+    assert_eq!(stats.lines, 2200, "the whole page decoded");
+    (decoder, data)
+}
+
+fn page_encode_setup() -> (PageEncoder, Vec<Vec<u8>>, Vec<u8>) {
+    let (mut decoder, data) = page_decode_setup();
+    let mut rows = Vec::new();
+    decoder
+        .push(&data, &mut |row| rows.push(row.to_vec()))
+        .unwrap();
+    decoder.finish(&mut |row| rows.push(row.to_vec())).unwrap();
+    let encoder = PageEncoder::new(EncoderConfig {
+        coding: Coding::Mr,
+        width: 1728,
+        one_dimensional_interval: 4,
+        minimum_line_bits: 0,
+    })
+    .unwrap();
+    (encoder, rows, Vec::with_capacity(256 * 1024))
+}
+
+#[library_benchmark]
+#[bench::mr_a4_fine(setup = page_encode_setup)]
+fn t4_encode_page(
+    input: (PageEncoder, Vec<Vec<u8>>, Vec<u8>),
+) -> (PageEncoder, Vec<Vec<u8>>, Vec<u8>) {
+    let (mut encoder, rows, mut out) = input;
+    for row in black_box(&rows) {
+        encoder.encode_row(row, &mut out).unwrap();
+    }
+    encoder.finish_page(&mut out);
+    black_box(&out);
+    (encoder, rows, out)
+}
+
 library_benchmark_group!(
     name = fax;
     benchmarks = udptl_receive,
@@ -526,7 +596,9 @@ library_benchmark_group!(
         t30_receiver_ecm_frame,
         t30_transmitter_ecm_block,
         terminal_receive,
-        terminal_send
+        terminal_send,
+        t4_decode_page,
+        t4_encode_page
 );
 
 main!(
