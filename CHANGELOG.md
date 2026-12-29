@@ -7,6 +7,21 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **`reoffer` on a joined call.** The host's and the lender's `reoffer` are answered as that call's own
+  (own `o=` with the version raised, own ICE credentials, the lender's DTLS fingerprint, setup and
+  `a=tls-id` of its keyed association, the negotiated codec alone, the complement of an offered
+  direction) and leave the join standing, with no new handshake. A hold or direction change of one
+  party stops the egress toward that party only (RFC 3264 section 6.1). An ICE restart of the lent
+  leg moves the relay to the new validated pair alone; an SDES host's rekey is taken in place. A
+  re-offer that changes the codec, adds text or image, or asks the lent leg for a new association is
+  refused by name (`join-leg-codec-changed`, `join-leg-media-kinds`, `join-leg-dtls-changed`,
+  `join-leg-address-changed`, `join-leg-keying-changed`) with both calls and the relay untouched, an
+  added video section is declined, and `answer_local` stays `call-joined`. A re-offer holds both calls
+  while it runs, so an unjoin waits for it; a delete that outlasts the wait ends the join and the
+  re-offer answers `join-leg-ended` having written nothing.
+
 ## [1.13.0] — 2026-12-29
 
 ### Added

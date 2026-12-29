@@ -477,6 +477,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         profile: &ProfileFlags,
         answering: bool,
     ) -> VideoOutcome {
+        // RFC 3264 §6: a joined call's relay carries audio alone, so a video section a re-offer adds
+        // is declined (port 0) and the call's video state is left as it was. Without this a
+        // pass-through call would echo the offered section, with the other party's own address and
+        // keying, back as the answer.
+        if self.joins.peer_of(call_id).is_some() {
+            return VideoOutcome {
+                rewrite: VideoRewrite::Decline,
+                declined: None,
+            };
+        }
         let Some((stored_mode, near, far)) = self
             .calls
             .get(call_id)
@@ -746,11 +756,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         sdp: &str,
         profile: &ProfileFlags,
         presentation: super::negotiate::LegPresentation<'_>,
-    ) -> siphon_rtp_proto::CmdResult {
+        defer_numbers: bool,
+    ) -> (siphon_rtp_proto::CmdResult, Vec<(u8, u8)>) {
         let video = self
             .negotiate_call_video(call_id, party, sdp, profile, false)
             .await;
         let advertised = presentation.engine.advertised_ip;
+        let mut deferred = Vec::new();
         let reply = match super::negotiate::present_leg_in_receiver_numbers(
             sdp,
             presentation,
@@ -758,8 +770,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             call_id,
         ) {
             Ok((presented, changes)) => {
-                if let Err(refusal) = self.record_reoffer_numbers(call_id, party, &changes) {
-                    return *refusal;
+                // A caller that has not committed yet (a joined call) records the numbers itself,
+                // once nothing can refuse any more.
+                if defer_numbers {
+                    deferred = changes;
+                } else if let Err(refusal) = self.record_reoffer_numbers(call_id, party, &changes) {
+                    return (*refusal, Vec::new());
                 }
                 with_video_declined(
                     super::key_mgmt::ok_sdp_keyed_in_place(
@@ -772,7 +788,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Err(error) => super::error_result("re-offer rewrite", &error),
         };
         // The description of a call with no far party is the engine's own (RFC 4566 §5.2).
-        self.with_local_origin(call_id, reply, advertised)
+        (self.with_local_origin(call_id, reply, advertised), deferred)
     }
 
     /// The datapath counters of `leg`'s video endpoints, or `None` when the leg carries no video.

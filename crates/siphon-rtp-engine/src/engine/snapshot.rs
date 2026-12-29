@@ -940,6 +940,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 local_offer: None,
                 ws_drops: Vec::new(),
                 local_origin: None,
+                relayed_origins: Default::default(),
                 payload_type_map,
                 instance: super::next_call_instance(),
             }),

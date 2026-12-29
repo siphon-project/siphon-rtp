@@ -766,6 +766,26 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
             .map(|association| association.tls_ids.clone())
     }
 
+    /// The identity of the association running on `secure_endpoint`, if one does: the peer
+    /// certificate it authenticated, the role the engine took and the negotiated `a=tls-id` values
+    /// (RFC 8842 §3.1). A renegotiation that restates any of them asks for a new association.
+    #[must_use]
+    pub fn association_identity(
+        &self,
+        secure_endpoint: EndpointId,
+    ) -> Option<(Fingerprint, DtlsRole, SessionTlsIds)> {
+        self.associations.get(&secure_endpoint).map(|association| {
+            (
+                Fingerprint::new(
+                    association.peer_fingerprint.hash_function.clone(),
+                    association.peer_fingerprint.bytes.clone(),
+                ),
+                association.role,
+                association.tls_ids.clone(),
+            )
+        })
+    }
+
     /// Register a call's DTLS-SRTP bridge: install the two endpoint flows and spawn the handshake +
     /// outbound-record drain tasks. The caller installs `FlowAction::Redirect` on both endpoints and
     /// tears them down on delete via [`Self::deregister`].

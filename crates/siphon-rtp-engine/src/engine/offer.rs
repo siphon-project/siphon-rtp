@@ -1159,6 +1159,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 local_offer: None,
                 ws_drops: Vec::new(),
                 local_origin: None,
+                relayed_origins: Default::default(),
                 // B was shown its own numbers where it had agreed some; A's stay A's.
                 payload_type_map: PayloadTypeMap::from_presentation(Party::Far, &presented_changes),
                 instance: super::next_call_instance(),

@@ -310,7 +310,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             instance: call.instance,
             ingress: call.local_ingress(),
             ice,
-            receives: direction.receives(),
+            receives: self.leg_receives(direction, leg.remote_rtp, leg.rtp.id),
             kept_is_caller,
             kernel_relay: !single
                 && matches!(call.pipeline, PipelineKind::Passthrough | PipelineKind::Media)

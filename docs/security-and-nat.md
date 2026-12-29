@@ -2137,6 +2137,22 @@ only who owns them, never what each leg accepts.
   the answer names it as the call to delete and its interceptions end `transport_error`. A call that
   ends while the join moves is never recorded as joined: the survivor goes back, and the answer names
   the call that is gone.
+- **A re-offer of a joined leg restates it, it never reopens it.** A `reoffer` of the lent or the host
+  call is answered as that call's own (RFC 3264 section 8) and is refused, before anything is written,
+  when it would move what the relay is keyed for: another codec, another certificate fingerprint,
+  swapped DTLS roles or another `a=tls-id` (a new association, RFC 8842 section 3.1, which the relay
+  would never be keyed for). The association, replay window, gate and latch carry on untouched; a
+  hold changes only the egress gate toward the party that held. An **ICE restart** of the lent leg
+  (RFC 8445 section 9) installs the new credentials on the leg's responder or rebuilds its agent;
+  the relay follows the selection by endpoint as it did the first: media stays on the pair in force
+  (section 9.3) until the restarted session nominates one, and the relay's gate then narrows to that
+  validated source alone. A leg that runs no ICE keeps the address the join was made with, so a
+  re-offer naming another one is refused (`join-leg-address-changed`) rather than answered while the
+  relay sends elsewhere; the host's keying (plain or SDES) is likewise fixed. A refusal is decided
+  before the first write, and the relay is told the new direction (delivered, not offered) before
+  the calls are written, so no refusal leaves a half-applied call.
+  The superseded pair and any stranger are dropped; nothing is re-latched and no gate is derived from
+  the signalled address. An SDES host's rekey goes through the key the relay shares, in place.
 - **The commit window is closed to verbs.** While a join works on a call (and while the end of a join
   puts it back) both calls are claimed: the dispatcher answers every verb that would rebuild the
   media path `call-joined` (retry when it ends), a second join is `join-leg-busy`, and the verbs that
