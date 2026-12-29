@@ -222,7 +222,11 @@ jobs:
         target: ${{ fromJson(needs.fuzz-targets.outputs.targets) }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@nightly
+      # Pinned: nightly 2026-12-28 (543beefeb) rejects asn1-rs 0.6.2 (E0308 in oid.rs), a transitive
+      # dependency the fuzz crate builds. Move the date forward once a later nightly builds it again.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-27
       - uses: Swatinem/rust-cache@v2
         with:
           # One cache across the matrix instead of one per leg: the legs share a dependency graph
@@ -232,7 +236,7 @@ jobs:
       - name: Install cargo-fuzz (pinned)
         run: cargo install cargo-fuzz --version 0.13.2 --locked
       - name: Fuzz ${{ matrix.target }} (30s smoke)
-        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=30
+        run: cargo +nightly-2026-12-27 fuzz run ${{ matrix.target }} -- -max_total_time=30
 
   # ── Docker image builds (musl/distroless runtime target — no push, no privileged run) ────
   # GitHub runners can't grant the NET_ADMIN/BPF caps the compose profiles need, so we only prove
