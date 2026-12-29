@@ -95,7 +95,59 @@ impl LocalOrigin {
     }
 }
 
+/// The `o=` of the last description each party of a relayed call was handed.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct RelayedOrigins {
+    pub(super) near: Option<LocalOrigin>,
+    pub(super) far: Option<LocalOrigin>,
+}
+
+/// Which party a verb's reply is for.
+#[derive(Debug, Clone)]
+pub(super) enum RelayedTo {
+    /// An offer is delivered to B.
+    Far,
+    /// An answer from the party with this tag: delivered to A when the tag is the call's `from_tag`
+    /// (the answer to A's offer), to B otherwise (A's answer to B's re-offer arrives with the tags
+    /// reversed).
+    AnswerFrom(String),
+    /// A re-offer by the party with this tag is delivered to the other party.
+    OtherThan(String),
+}
+
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Remember the `o=` of the description `result` hands `to` on the relayed call `call_id`, for
+    /// [`Self::join_leg`] to continue when a two-leg host is left with one leg. A call with no far leg
+    /// writes its own descriptions ([`Call::local_origin`]) and records nothing here.
+    pub(super) fn note_relayed_origin(&self, call_id: &str, to: &RelayedTo, result: &CmdResult) {
+        let CmdResult::Ok {
+            sdp: Some(description),
+            ..
+        } = result
+        else {
+            return;
+        };
+        let Some(origin) = LocalOrigin::of(description) else {
+            return;
+        };
+        if let Some(mut call) = self
+            .calls
+            .get_mut(call_id)
+            .filter(|call| call.far.is_some())
+        {
+            let near = match to {
+                RelayedTo::Far => false,
+                RelayedTo::AnswerFrom(tag) => call.from_tag == *tag,
+                RelayedTo::OtherThan(tag) => call.from_tag != *tag,
+            };
+            if near {
+                call.relayed_origins.near = Some(origin);
+            } else {
+                call.relayed_origins.far = Some(origin);
+            }
+        }
+    }
+
     /// The origin of the last description the controller received for `call_id`, when `replacing`
     /// says the call already holds one, so the next description continues it.
     pub(super) fn last_local_origin(&self, call_id: &str, replacing: bool) -> Option<LocalOrigin> {

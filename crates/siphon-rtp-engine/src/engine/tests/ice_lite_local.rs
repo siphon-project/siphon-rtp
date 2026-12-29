@@ -55,7 +55,7 @@ impl Browser {
 
     /// As [`Browser::offer`], under credentials of the caller's choosing (an ICE restart carries
     /// new ones).
-    fn offer_with(&self, ufrag: &str, pwd: &str, media: &str) -> String {
+    pub(super) fn offer_with(&self, ufrag: &str, pwd: &str, media: &str) -> String {
         format!(
             "v=0\r\no=- 1 1 IN IP4 {ip}\r\ns=-\r\nc=IN IP4 {ip}\r\nt=0 0\r\n\
              a=ice-ufrag:{ufrag}\r\na=ice-pwd:{pwd}\r\n\
@@ -139,7 +139,7 @@ pub(super) async fn nominate(
 
 /// Send a nominating check naming the browser's own `ufrag`, and report whether the engine answered
 /// it within a short wait.
-async fn try_nominate(
+pub(super) async fn try_nominate(
     socket: &UdpSocket,
     answer: &sdp::MediaInfo,
     browser_ufrag: &str,

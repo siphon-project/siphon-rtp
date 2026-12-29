@@ -389,11 +389,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // actor's first playout tick fires the moment it is registered, so a control message sent
             // after the promotion can lose the race and let one comfort-noise frame out: the actor
             // starts in the withheld state instead.
-            if self
-                .calls
-                .get(call_id)
-                .is_some_and(|stored| !stored.near_direction.receives())
-            {
+            if self.calls.get(call_id).is_some_and(|stored| {
+                !self.leg_receives(
+                    stored.near_direction,
+                    stored.caller_leg().remote_rtp,
+                    stored.caller_leg().rtp.id,
+                )
+            }) {
                 call.set_peer_receives(false);
             }
             self.pretap_single_leg(call_id, &mut call);

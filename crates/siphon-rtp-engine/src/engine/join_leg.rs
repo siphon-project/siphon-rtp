@@ -24,6 +24,7 @@
 //! | free | the call (its own actor or kernel flows) | none | none | run; each holds the verb guard (`join_verb_guard`) from the dispatcher to its end, so a join answers busy meanwhile; the interception's own release takes no guard (it takes the lock) |
 //! | claimed (a `join_leg` before its record, or an end of a join) | the join | held | taken after the release loop, held to the end of the commit (a dissolve holds it throughout) | refused `call-joined` before they change anything; a release drops its reason and leaves the media alone |
 //! | joined (recorded) | the join's relay | none (dropped under the lock at the record's success) | free | refused `call-joined`; holds and releases are no-ops on the pipeline |
+//! | joined, a `reoffer` in flight | the join's relay | held by the verb (`Joins::claim_joined`, both calls), dropped at the verb's end | free | an unjoin or a reap waits for the verb (200 tries, 5 ms apart) and answers `join-leg-busy` if it outlasts the wait; the end of a deleted call ends the join regardless once the wait is out, and the verb, which holds the interception lock from its last check that the join stands to its last write (the end of a join takes the same lock to take the pair, so the two are exclusive), then answers `join-leg-ended` having written nothing; any other verb is refused `call-joined`; the verb writes only the two calls' own state and the relay's egress gates, the gates before the calls |
 //! | dissolving | the join | held by `take_pair` | held | as claimed |
 //!
 //! The guard is taken in the dispatcher (`Engine::join_dispatch_guard`) for every verb that
@@ -35,7 +36,9 @@
 //! and the other conference verbs (they have their own seat claim). A caller that is not the
 //! call's owner is passed on unguarded and answered `unknown call`; it holds no guard. A join and a
 //! guarded verb therefore never overlap: a join arriving during a verb is `join-leg-busy`, a verb
-//! arriving on a claimed or joined call is `call-joined`. A claim that fails on a verb is only
+//! arriving on a claimed or joined call is `call-joined`. The one verb a joined call answers that
+//! is guarded is `reoffer` (restricted form, `join_leg/reoffer.rs`): it takes the join's own claim
+//! on both calls instead of a verb guard, so the end of the join cannot run under it. A claim that fails on a verb is only
 //! transient (it took the keys, saw the verb and gave way), so the checks inside a verb look at
 //! joined calls only, and the failed claim settles its calls. The carry an answer runs never meets
 //! a join (it logs an error if it finds the call joined).
@@ -73,6 +76,7 @@ use super::{
 mod boxed;
 mod plan;
 mod refusal;
+pub(in crate::engine) mod reoffer;
 pub(in crate::engine) mod unjoin;
 
 pub(super) use plan::JoinRole;
@@ -118,6 +122,23 @@ impl Drop for JoinClaim<'_> {
             }
         }
     }
+}
+
+/// What [`Joins::claim_joined`] found.
+pub(super) enum JoinedClaim<'a> {
+    /// The call is not joined (any more): the verb is an ordinary one.
+    NotJoined,
+    /// Another operation holds one of the two calls.
+    Busy,
+    Held(JoinClaim<'a>),
+}
+
+/// What a verb holds on its call from the dispatcher to its end (see
+/// [`Engine::join_dispatch_guard`]): the verb guard of a call that is not joined, or the join's own
+/// claim for the `reoffer` a joined call answers.
+pub(super) enum DispatchHold<'a> {
+    Verb(#[allow(dead_code)] VerbGuard<'a>),
+    Joined(#[allow(dead_code)] JoinClaim<'a>),
 }
 
 /// Held by a verb that dials a bot and then rebuilds the call's media, from before the dial to the
@@ -208,6 +229,38 @@ impl Joins {
             return None;
         }
         Some(claim)
+    }
+
+    /// Hold both calls of the join `call_id` is part of for the length of one `reoffer`: the join's
+    /// own claim, so the end of the join (an unjoin, a delete, a reap) waits for the verb, and a
+    /// second verb on either call is refused. The verb then reads and writes both calls and tells
+    /// the relay's actor of a direction change with the join certain to be standing.
+    pub(super) fn claim_joined(&self, call_id: &str) -> JoinedClaim<'_> {
+        let Some(peer) = self.by_call.get(call_id).map(|joined| joined.peer.clone()) else {
+            return JoinedClaim::NotJoined;
+        };
+        let mut keys = [call_id.to_string(), peer.clone()];
+        keys.sort();
+        let tokens = [self.take_key(&keys[0]), self.take_key(&keys[1])];
+        let claim = JoinClaim {
+            joins: self,
+            keys,
+            tokens,
+        };
+        // A key another owner holds is theirs; the claim frees only what it took.
+        if claim.tokens.contains(&0) {
+            return JoinedClaim::Busy;
+        }
+        // The join may have ended between the look and the claim.
+        if self
+            .by_call
+            .get(call_id)
+            .is_some_and(|joined| joined.peer == peer)
+        {
+            JoinedClaim::Held(claim)
+        } else {
+            JoinedClaim::NotJoined
+        }
     }
 
     /// Hold `call_id` as a stranger would (a test of the end of a join meeting a foreign claim).
@@ -336,6 +389,11 @@ pub(super) enum JoinPoint {
     InHold,
     /// A verb holds its call's guard and has not begun.
     InVerb,
+    /// A re-offer of a joined call holds the join's claim and has not begun.
+    InJoinedReoffer,
+    /// A re-offer of a joined call has answered everything it can refuse and is about to tell the
+    /// relay and write.
+    JoinedReofferCommit,
     /// A release is about to demote a call that nothing holds any more.
     InDemote,
     /// A demote has decided and is about to re-check the call's holds before it deregisters.
@@ -1347,6 +1405,13 @@ fn collapse_to_kept_leg(call: &mut Call, host: &LegRead) {
     call.far_dtls = false;
     call.near_secure = plan.keying.is_secure();
     call.local_answer = None;
+    // The call's descriptions are the engine's own from here on. The session continues the one the
+    // kept party was last handed (the other party's, which the relay passed through): the same
+    // session id, the version raised by its next description (RFC 3264 §8).
+    call.local_origin = match plan.party {
+        Party::Near => call.relayed_origins.near,
+        Party::Far => call.relayed_origins.far,
+    };
     // The call's ICE credentials are one set for both legs; the kept leg keeps them only if it runs
     // ICE itself (RFC 8445 is per leg), else the credentials would outlive the leg they belong to.
     if !host.ice {

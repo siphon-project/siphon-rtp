@@ -226,6 +226,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
     }
 
+    /// Whether the party of a leg receives media: its direction lets it (RFC 3264 §5.1), and, on a
+    /// leg that runs no ICE, its media address is not the all-zeros one, the older way to hold
+    /// (RFC 3264 §8.4). On a leg that runs ICE `0.0.0.0` with port 9 is the trickle placeholder
+    /// (RFC 8840 §4.1.1, RFC 8839 §4.3.1 and §4.2.5), which says nothing about direction, so the
+    /// address is not read. The one rule every gate of a leg is derived from (the join, a joined re-offer and the
+    /// end of a join).
+    pub(in crate::engine) fn leg_receives(
+        &self,
+        direction: crate::sdp::MediaDirection,
+        remote_rtp: Option<std::net::SocketAddr>,
+        endpoint: EndpointId,
+    ) -> bool {
+        direction.receives()
+            && (self.runs_ice(endpoint)
+                || remote_rtp
+                    .is_none_or(|address| super::super::reoffer::is_real_address(&address)))
+    }
+
     /// Whether a responder or an agent runs ICE on a single-leg call's endpoint: what decides that a
     /// pipeline or bridge built for it starts withheld until a source is validated (RFC 8445 §12).
     pub(in crate::engine) fn runs_ice(&self, endpoint: EndpointId) -> bool {

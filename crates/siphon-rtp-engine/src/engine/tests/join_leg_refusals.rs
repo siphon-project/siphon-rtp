@@ -260,8 +260,9 @@ fn an_injected_retarget_failure_puts_both_calls_back() {
     });
 }
 
-/// A controller tests against `call-joined`: `answer_local`, `reoffer` and the verbs that rebuild
-/// the media path answer it on both calls, naming the peer.
+/// A controller tests against `call-joined`: `answer_local` and the verbs that rebuild the media path
+/// answer it on both calls, naming the peer (`reoffer` is answered in its restricted form, see
+/// `join_leg_reoffer.rs`).
 #[test]
 fn verbs_that_would_rebuild_a_joined_calls_media_answer_call_joined() {
     on_big_stack(async {
@@ -274,12 +275,6 @@ fn verbs_that_would_rebuild_a_joined_calls_media_answer_call_joined() {
             let (_socket, address) = bound_on(9).await;
             for command in [
                 Command::AnswerLocal {
-                    call_id: call_id.into(),
-                    from_tag: tag.into(),
-                    sdp: sdp_for(address, true),
-                    profile: Default::default(),
-                },
-                Command::Reoffer {
                     call_id: call_id.into(),
                     from_tag: tag.into(),
                     sdp: sdp_for(address, true),

@@ -43,6 +43,13 @@ pub(super) struct Rig {
     pub(super) callee: Option<(UdpSocket, SocketAddr)>,
     /// The host's call id (`CALLER_CALL` unless the rig was built to collide).
     pub(super) caller_call: String,
+    /// The browser's `a=fingerprint` value (hash function and hex), as it signalled it.
+    pub(super) browser_fingerprint: String,
+    /// What the engine answered each party the first time.
+    pub(super) browser_answer: String,
+    pub(super) caller_answer: String,
+    /// What the callee of a two-leg host was offered (the last description it received).
+    pub(super) callee_offer: Option<String>,
 }
 
 pub(super) fn join_command() -> Command {
@@ -107,6 +114,7 @@ async fn build_rig(keying: HostKeying, two_leg: bool, collide: bool) -> Rig {
             },
         )
         .await;
+    let browser_answer = ok_sdp_text(&result);
     let answer = lite_answer(&result);
     let browser_media = answer.remote_rtp;
     let engine_fingerprint = answer.fingerprint.clone().expect("engine fingerprint");
@@ -145,6 +153,7 @@ async fn build_rig(keying: HostKeying, two_leg: bool, collide: bool) -> Rig {
         }
     };
     let mut callee = None;
+    let mut callee_offer = None;
     let result = if two_leg {
         let (callee_socket, callee_addr) = bound_on(6).await;
         let offered = engine
@@ -163,6 +172,7 @@ async fn build_rig(keying: HostKeying, two_leg: bool, collide: bool) -> Rig {
             .expect("offer")
             .remote_rtp;
         callee = Some((callee_socket, toward_callee));
+        callee_offer = Some(ok_sdp_text(&offered));
         engine
             .handle(
                 CLIENT,
@@ -202,6 +212,10 @@ async fn build_rig(keying: HostKeying, two_leg: bool, collide: bool) -> Rig {
         caller_media: answered.remote_rtp,
         callee,
         caller_call: caller_id,
+        browser_fingerprint: format!("{} {hex}", fingerprint.hash_function),
+        browser_answer,
+        caller_answer: ok_sdp_text(&result),
+        callee_offer,
     }
 }
 
@@ -229,6 +243,12 @@ impl Rig {
     /// The browser sends `count` 20 ms Opus frames from `first` on, sealed under its own keys, to the
     /// engine endpoint of its call.
     pub(super) async fn browser_sends(&mut self, first: u16, count: u16) {
+        let from = self.browser.reflexive.clone();
+        self.browser_sends_from(&from, first, count).await;
+    }
+
+    /// [`Rig::browser_sends`] from the browser's socket `from`.
+    pub(super) async fn browser_sends_from(&mut self, from: &UdpSocket, first: u16, count: u16) {
         let mut encoder = encoder_for(&opus()).expect("opus encoder");
         for sequence in first..first + count {
             let packet = opus_packet(&mut encoder, sequence, BROWSER_SSRC);
@@ -236,9 +256,7 @@ impl Rig {
             self.browser_leg
                 .protect(&packet, &mut sealed)
                 .expect("browser SRTP");
-            self.browser
-                .reflexive
-                .send_to(&sealed, self.browser_media)
+            from.send_to(&sealed, self.browser_media)
                 .await
                 .expect("browser send");
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -308,12 +326,24 @@ impl Rig {
         window: Duration,
         dtls_records: &mut usize,
     ) -> Option<bool> {
+        let socket = self.browser.reflexive.clone();
+        self.browser_hears_loud_on(&socket, window, dtls_records)
+            .await
+    }
+
+    /// [`Rig::browser_hears_loud`] on the browser's socket `socket`.
+    pub(super) async fn browser_hears_loud_on(
+        &mut self,
+        socket: &UdpSocket,
+        window: Duration,
+        dtls_records: &mut usize,
+    ) -> Option<bool> {
         let deadline = tokio::time::Instant::now() + window;
         let mut buffer = [0u8; 2048];
         let mut decoder = decoder_for(&opus()).expect("opus decoder");
         let mut heard = None;
         while let Ok(Ok((length, _))) =
-            tokio::time::timeout_at(deadline, self.browser.reflexive.recv_from(&mut buffer)).await
+            tokio::time::timeout_at(deadline, socket.recv_from(&mut buffer)).await
         {
             // RFC 7983 §7: 20..=63 is DTLS.
             if (20..=63).contains(&buffer[0]) {

@@ -4439,6 +4439,10 @@ pub enum MediaControl {
     /// Whether the single-leg caller will receive media at all (`false` for a `sendonly` or
     /// `inactive` offer) — see [`MediaCall::set_peer_receives`].
     PeerReceives(bool),
+    /// Whether the party at each side of a two-party relay will receive media at all, each
+    /// direction on its own (RFC 3264 §6.1): a hold or a direction change on one party of a joined
+    /// call must not stop the other party's stream. See [`MediaCall::set_egress_gates`].
+    SetEgressGates { toward_a: bool, toward_b: bool },
     /// Echo each party's ingress audio back to itself (`true`) or resume normal forwarding (`false`).
     Echo(bool),
     /// Block (`blocked = true`) or resume (`false`) relaying one leg's RFC 4733 telephone-events

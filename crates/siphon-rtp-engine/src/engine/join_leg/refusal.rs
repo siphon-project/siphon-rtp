@@ -13,14 +13,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// `attach_x3`, `detach_x3`, the join verbs and `checkpoint`) and the conference verbs other than
     /// `conference_seat`, which have their own seat claim. A join and such a verb can therefore never overlap: a join that
     /// arrives meanwhile answers `join-leg-busy`, and a verb that arrives on a claimed or joined
-    /// call is refused `call-joined` before it changes anything. A caller that is not the call's
+    /// call is refused `call-joined` before it changes anything. A `reoffer` of a joined call holds
+    /// the join's claim on both calls instead (it is answered, see [`Self::joined_call_refusal`]).
+    /// A caller that is not the call's
     /// owner is passed on unguarded: the verb answers it `unknown call`, as for any call. The error
     /// is the refusal's reason.
     pub(in crate::engine) fn join_dispatch_guard(
         &self,
         client: ClientId,
         command: &Command,
-    ) -> Result<Option<super::VerbGuard<'_>>, String> {
+    ) -> Result<Option<super::DispatchHold<'_>>, String> {
         let Some(call_id) = command_call_id(command) else {
             return Ok(None);
         };
@@ -34,7 +36,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         {
             return Ok(None);
         }
-        self.join_verb_guard(call_id).map(Some)
+        // The one verb a joined call answers that rebuilds nothing but still writes both calls and
+        // tells the relay: it holds the join's own claim, so the end of the join waits for it.
+        if matches!(command, Command::Reoffer { .. }) {
+            match self.joins.claim_joined(call_id) {
+                super::JoinedClaim::Held(claim) => {
+                    return Ok(Some(super::DispatchHold::Joined(claim)))
+                }
+                super::JoinedClaim::Busy => {
+                    return Err(
+                        "join-leg-busy: another operation holds one of the joined calls; \
+                                retry"
+                            .to_string(),
+                    )
+                }
+                super::JoinedClaim::NotJoined => {}
+            }
+        }
+        self.join_verb_guard(call_id)
+            .map(|guard| Some(super::DispatchHold::Verb(guard)))
     }
 
     /// The verbs a joined or claimed call answers (see [`Self::joined_call_refusal`]).
@@ -62,9 +82,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// A call a join is working on (being made, or being put back) is refused the same way, since
     /// its media owner is changing under it; the refusal then says to retry.
     ///
-    /// Every other verb would rebuild the media path the join's relay owns, so it answers
-    /// `<verb>: call-joined: ... (joined with <peer call id>)`. `answer_local` and `reoffer` are in
-    /// that set: a controller tests against this token (a re-answer of a lent call would free the
+    /// A `reoffer` of a joined call is answered in its restricted form (RFC 3264 §8: it answers its
+    /// own party, keeps its own `o=`, ICE and DTLS identity, and changes neither the codec nor the
+    /// association). Every other verb would rebuild the media path the join's relay owns, so it
+    /// answers `<verb>: call-joined: ... (joined with <peer call id>)`. `answer_local` is in that
+    /// set: a controller tests against this token (a re-answer of a lent call would free the
     /// endpoint the join uses).
     pub(in crate::engine) fn joined_call_refusal(
         &self,
@@ -93,6 +115,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
         }
         if Self::answers_when_joined(command) {
+            return None;
+        }
+        // A re-offer of a joined call is answered in its restricted form (`reoffer.rs`); the claim it
+        // takes at the dispatcher refuses it `join-leg-busy` while another operation holds the pair.
+        if peer.is_some() && matches!(command, Command::Reoffer { .. }) {
             return None;
         }
         Some(error_result(

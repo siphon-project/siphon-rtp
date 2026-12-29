@@ -96,6 +96,9 @@ pub(super) async fn run_media_call<D>(
                     MediaInput::Control(MediaControl::PeerReceives(receives)) => {
                         call.set_peer_receives(receives);
                     }
+                    MediaInput::Control(MediaControl::SetEgressGates { toward_a, toward_b }) => {
+                        call.set_egress_gates(toward_a, toward_b);
+                    }
                     MediaInput::Control(MediaControl::Echo(on)) => call.set_echo(on),
                     MediaInput::Control(MediaControl::BlockDtmf { source_a, blocked }) => {
                         call.set_dtmf_blocked(source_a, blocked);

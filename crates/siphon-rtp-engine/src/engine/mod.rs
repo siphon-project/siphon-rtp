@@ -801,6 +801,10 @@ struct Call {
     /// of this single-leg call, so the next one continues it (RFC 3264 §8). `None` on a call whose
     /// descriptions are the parties' own.
     local_origin: Option<local_origin::LocalOrigin>,
+    /// The `o=` of the last description each party of a relayed call was handed (the other party's
+    /// own, which a relay passes through), so a join that leaves one of them the call's only leg
+    /// continues its session (RFC 3264 §8).
+    relayed_origins: local_origin::RelayedOrigins,
     /// Where the two parties' payload-type numbers differ (RFC 3264 §8.3.2); empty when they agree.
     payload_type_map: payload_type_map::PayloadTypeMap,
     /// Which creation of this call-id this is, so a command that awaited knows it is still the one.

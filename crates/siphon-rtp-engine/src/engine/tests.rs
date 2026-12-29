@@ -103,6 +103,7 @@ mod join_leg;
 mod join_leg_commit;
 mod join_leg_lifecycle;
 mod join_leg_refusals;
+mod join_leg_reoffer;
 mod join_leg_security;
 mod joined_seat_owner;
 mod live_recording_source;

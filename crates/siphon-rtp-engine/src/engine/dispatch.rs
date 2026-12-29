@@ -396,6 +396,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     .to_string(),
             };
         }
+        #[cfg(test)]
+        if self.joins.peer_of(call_id).is_some() {
+            self.join_pause
+                .at(super::join_leg::JoinPoint::InJoinedReoffer)
+                .await;
+        }
         let result = self.reoffer(client, call_id, from_tag, sdp, profile).await;
         self.commit_local_description(call_id, &result);
         self.sync_ws_peer_receives(call_id);
@@ -492,8 +498,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         .as_deref()
                         .filter(|_| claim.is_some() && !creates)
                         .and_then(|key| self.calls.get(key).map(|call| call.instance));
+                    let relayed = relayed_to(&command);
                     let (result, created) =
                         self.dispatch_noting_instance(client, scope, command).await;
+                    if let (Some(key), Some(relayed)) = (key.as_deref(), relayed.as_ref()) {
+                        self.note_relayed_origin(key, relayed, &result);
+                    }
                     if let (Some((call_id, _, _)), true) = (&flagged, is_error(&result)) {
                         self.forget_capture_flag(call_id);
                     }
@@ -1229,6 +1239,19 @@ fn key_command<'a>(
 
 fn is_error(result: &CmdResult) -> bool {
     matches!(result, CmdResult::Error { .. })
+}
+
+/// Which party a relayed call's description is for, when the command produces one.
+fn relayed_to(command: &Command) -> Option<super::local_origin::RelayedTo> {
+    use super::local_origin::RelayedTo;
+    match command {
+        Command::Offer { .. } => Some(RelayedTo::Far),
+        // An answer to A's offer goes to A; the reversed one (`from_tag` is B's, an answer to B's
+        // re-offer) goes to B, so the party is resolved against the call's tags.
+        Command::Answer { from_tag, .. } => Some(RelayedTo::AnswerFrom(from_tag.clone())),
+        Command::Reoffer { from_tag, .. } => Some(RelayedTo::OtherThan(from_tag.clone())),
+        _ => None,
+    }
 }
 
 pub(super) fn command_name(command: &Command) -> &'static str {

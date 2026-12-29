@@ -397,13 +397,13 @@ fn peer_moved(state: &ReofferState, info: &sdp::MediaInfo) -> bool {
 /// Whether `new` is another media address than `previous`. An address that names no place (`0.0.0.0`,
 /// the old-style hold of RFC 3264 §8.4, or port 0) is not a move in either direction: a hold and its
 /// unhold carry no sender address to compare.
-fn moved_between(previous: Option<SocketAddr>, new: SocketAddr) -> bool {
+pub(super) fn moved_between(previous: Option<SocketAddr>, new: SocketAddr) -> bool {
     previous.is_some_and(|previous| {
         is_real_address(&previous) && is_real_address(&new) && previous != new
     })
 }
 
-fn is_real_address(address: &SocketAddr) -> bool {
+pub(super) fn is_real_address(address: &SocketAddr) -> bool {
     !address.ip().is_unspecified() && address.port() != 0
 }
 
@@ -589,6 +589,173 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 }
 
+/// What a re-offer writes on its call once it is certain to be answered.
+struct ReofferRecord<'a> {
+    party: Party,
+    info: &'a sdp::MediaInfo,
+    sdp: &'a str,
+    profile: &'a ProfileFlags,
+    reoffered_codecs: Vec<CodecSpec>,
+    new_remote_ice: Option<IceCredentials>,
+    ice_creds: Option<IceCredentials>,
+    far_ice_removed: bool,
+    /// The offering leg's candidates, and the presented leg's.
+    candidates: (
+        &'a Vec<siphon_rtp_ice::Candidate>,
+        &'a Vec<siphon_rtp_ice::Candidate>,
+    ),
+}
+
+impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    fn record_reoffer(&self, call_id: &str, record: ReofferRecord<'_>) {
+        let ReofferRecord {
+            party,
+            info,
+            sdp,
+            profile,
+            reoffered_codecs,
+            new_remote_ice,
+            ice_creds,
+            far_ice_removed,
+            candidates: (offering_candidates, presented_candidates),
+        } = record;
+        // Record the offering party's new state on its own leg. Its `received-from` hint moves with
+        // it when the re-offer carries one (an app that switched network re-INVITEs from a new public
+        // address) and is kept when it carries none: one proxy-observed address replaces another, and
+        // the latch still governs from the first accepted packet (docs/security-and-nat.md §4 layer 2).
+        // The media path itself is re-wired by the answer that completes this exchange.
+        if let Some(mut call) = self.calls.get_mut(call_id) {
+            match party {
+                Party::Near => {
+                    call.set_near_remote_rtp(info.remote_rtp);
+                    call.near.remote_rtcp = Some(info.remote_rtcp);
+                    move_text_address(&mut call.near, info);
+                    // A re-offer restates A's codec list, so a later `answer` negotiates against it
+                    // (the guard above refused a list that drops the negotiated codec); one that
+                    // resolves no codec leaves the stored set alone.
+                    if !reoffered_codecs.is_empty() {
+                        call.near_offered_codecs = reoffered_codecs;
+                        call.record_near_offered_events(info);
+                    }
+                    call.near_remote_ice = new_remote_ice;
+                    call.near_remote_candidates = info.candidates.clone();
+                    call.near_peer_is_lite = info.ice_lite;
+                    // A's re-offer restates its DTLS keying. A changed certificate or `a=tls-id` starts
+                    // a new association, which the answer settles afresh (RFC 8842 §3.1, §5.5).
+                    call.near_dtls
+                        .iter_mut()
+                        .for_each(|near_dtls| near_dtls.restate(info));
+                    if profile.received_from.is_some() {
+                        call.offer_received_from = profile.received_from;
+                    }
+                    // A re-offer from A supersedes any from B still waiting for an answer.
+                    call.pending_far_reoffer = None;
+                    // A re-offer restates the offering party's own direction, so this is where hold is
+                    // applied *and* where the unhold re-arms the dead-path timer (RFC 3264 §8 — a
+                    // subsequent offer modifies the session, and §8.4 makes hold/unhold exactly such an
+                    // offer). Taken unconditionally: `sendrecv` is the meaning of an absent attribute,
+                    // so "no direction line in this re-offer" genuinely means the party is active again.
+                    call.near_direction = info.direction;
+                }
+                Party::Far => {
+                    if let Some(far) = call.far.as_mut() {
+                        far.remote_rtp = Some(info.remote_rtp);
+                        far.remote_rtcp = Some(info.remote_rtcp);
+                        move_text_address(far, info);
+                    }
+                    call.far_remote_ice = new_remote_ice;
+                    if profile.received_from.is_some() {
+                        call.far_received_from = profile.received_from;
+                    }
+                    // Held for A's answer, which re-wires the media path against it.
+                    call.pending_far_reoffer = Some(sdp.to_string());
+                    // As above, for a re-offer the answering party initiated.
+                    call.far_direction = info.direction;
+                }
+            }
+            call.ice = ice_creds.clone();
+            // A far leg still awaiting its first answer answers early checks under the credentials
+            // the offer advertised (`arm_early_ice`): when they rotate, so do those, and what the old
+            // pair authenticated is forgotten.
+            if let (Some(creds), Some(far)) = (ice_creds.as_ref(), call.far.as_ref()) {
+                for endpoint in far.endpoint_ids() {
+                    self.early_ice
+                        .rekey_early(endpoint, &creds.ufrag, &creds.pwd);
+                }
+            }
+            // Kept for the answer that completes this exchange, which must not arm B's leg either.
+            call.far_ice_removed = far_ice_removed;
+            // Both legs' candidates, as now advertised or about to be: the presented leg's are what its
+            // party is being told, the offering leg's what its rebuilt agent runs on.
+            if ice_creds.is_some() {
+                let (near_candidates, far_candidates) = match party {
+                    Party::Near => (offering_candidates, presented_candidates),
+                    Party::Far => (presented_candidates, offering_candidates),
+                };
+                call.near_local_candidates = near_candidates.clone();
+                if call.far.is_some() {
+                    call.far_local_candidates = far_candidates.clone();
+                }
+            }
+        }
+    }
+}
+
+impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Rebuild the offering leg's agent against the restarted session. Crucially the datapath's
+    /// adopted source is left alone: under the layer-4 gate media keeps flowing on the previously
+    /// selected pair until the new agent selects one and calls `adopt_source` again (RFC 8445 §9.3 —
+    /// an agent continues using the old session's pair until the new one completes).
+    ///
+    /// A restart always replaces the agent, with or without candidates (RFC 8839 §4.4.1.1): a
+    /// candidate-less one starts a fresh wait (RFC 8838), not the old exchange's deadline. A no-op
+    /// without `--ice-full` or without credentials on both sides.
+    fn rebuild_ice_agents(
+        &self,
+        call_id: &str,
+        offering_leg: Leg,
+        (local, remote): (Option<&IceCredentials>, Option<&IceCredentials>),
+        (info, offering_candidates): (&sdp::MediaInfo, &[siphon_rtp_ice::Candidate]),
+    ) {
+        let (Some(agents), Some(creds), Some(remote)) = (self.ice_agents.as_ref(), local, remote)
+        else {
+            return;
+        };
+        let config = IceConfig {
+            local_ufrag: creds.ufrag.clone(),
+            local_pwd: creds.pwd.clone(),
+        };
+        for endpoint in offering_leg.endpoint_ids() {
+            let Some(local_addr) = self.endpoint_address(endpoint) else {
+                continue;
+            };
+            // RFC 5245 §4.1.2.1 component id: 1 = RTP, 2 = RTCP.
+            let component = 1 + u16::from(endpoint != offering_leg.rtp.id);
+            let agent_config = siphon_rtp_ice::agent::AgentConfig::new(
+                siphon_rtp_ice::agent::Credentials::new(creds.ufrag.clone(), creds.pwd.clone()),
+                siphon_rtp_ice::agent::Credentials::new(remote.ufrag.clone(), remote.pwd.clone()),
+                // §6.1.1: the offerer controls, and here the peer re-offered — unless it is a lite
+                // agent, which can never control.
+                info.ice_lite,
+                ice_tie_breaker(),
+            )
+            .with_candidates(
+                filter_component(offering_candidates, component),
+                filter_component(&info.candidates, component),
+            )
+            .awaiting_candidates(info.candidates.is_empty());
+            self.datapath.set_ice_agent(
+                endpoint,
+                config.clone(),
+                IceAgentMode::ForwardOnly,
+                agents.events(),
+            );
+            let session = self.datapath.ice_generation(endpoint);
+            agents.register(endpoint, call_id, local_addr, agent_config, 0, session);
+        }
+    }
+}
+
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Handle a **re-offer** on a live call (RFC 3264 §8 — a SIP re-INVITE): renegotiate on the
     /// *existing* media ports, and restart ICE if the peer's credentials changed (RFC 8445 §9).
@@ -637,6 +804,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(refusal) = self.lite_reoffer_ice_refusal(client, call_id, from_tag, sdp) {
             return refusal;
         }
+        // A joined call answers a re-offer that leaves its codec and DTLS association alone; asked
+        // before anything is reserved or written.
+        if let Some(refusal) = self.joined_reoffer_refusal(client, call_id, from_tag, sdp) {
+            return refusal;
+        }
         // Floor keys the re-offer carries are installed in the SRTCP ledger before anything changes.
         if let Err(reason) = self.reserve_floor_keys(profile) {
             return CmdResult::Error {
@@ -682,6 +854,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return unknown_call(call_id);
         };
         let party = state.party;
+        // A call whose leg is joined with another's: its re-offer is answered as the call's own
+        // (RFC 3264 §8) and moves nothing under the join's relay (`join_leg/reoffer.rs`).
+        let joined = self.joins.peer_of(call_id).map(|joined| joined.role);
         // The leg the re-offering party talks to, and the one the rewritten SDP presents. A call the
         // engine answered itself (`answer_local`) has no far leg: its caller reaches the near socket,
         // and that is the only leg there is to present.
@@ -769,145 +944,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             None => (Vec::new(), Vec::new()),
         };
 
-        // Rebuild the offering leg's agent against the new session. Crucially the datapath's adopted
-        // source is left alone: under the layer-4 gate media keeps flowing on the previously selected
-        // pair until the new agent selects one and calls `adopt_source` again (RFC 8445 §9.3 — an
-        // agent continues using the old session's pair until the new one completes).
-        if let (Some(agents), Some(creds), Some(remote)) = (
-            self.ice_agents.as_ref(),
-            ice_creds.as_ref(),
-            new_remote_ice.as_ref(),
-        ) {
-            // A restart always replaces the agent, with or without candidates (RFC 8839 §4.4.1.1): a
-            // candidate-less one starts a fresh wait (RFC 8838), not the old exchange's deadline.
-            if ice_restart {
-                let config = IceConfig {
-                    local_ufrag: creds.ufrag.clone(),
-                    local_pwd: creds.pwd.clone(),
-                };
-                for endpoint in offering_leg.endpoint_ids() {
-                    let Some(local_addr) = self.endpoint_address(endpoint) else {
-                        continue;
-                    };
-                    // RFC 5245 §4.1.2.1 component id: 1 = RTP, 2 = RTCP.
-                    let component = 1 + u16::from(endpoint != offering_leg.rtp.id);
-                    let agent_config = siphon_rtp_ice::agent::AgentConfig::new(
-                        siphon_rtp_ice::agent::Credentials::new(
-                            creds.ufrag.clone(),
-                            creds.pwd.clone(),
-                        ),
-                        siphon_rtp_ice::agent::Credentials::new(
-                            remote.ufrag.clone(),
-                            remote.pwd.clone(),
-                        ),
-                        // §6.1.1: the offerer controls, and here the peer re-offered — unless it is a
-                        // lite agent, which can never control.
-                        info.ice_lite,
-                        ice_tie_breaker(),
-                    )
-                    .with_candidates(
-                        filter_component(&offering_candidates, component),
-                        filter_component(&info.candidates, component),
-                    )
-                    .awaiting_candidates(info.candidates.is_empty());
-                    self.datapath.set_ice_agent(
-                        endpoint,
-                        config.clone(),
-                        IceAgentMode::ForwardOnly,
-                        agents.events(),
-                    );
-                    let session = self.datapath.ice_generation(endpoint);
-                    agents.register(endpoint, call_id, local_addr, agent_config, 0, session);
-                }
-            }
-        }
-
-        self.restart_lite_responder(
-            state.far.is_none() && ice_restart,
-            offering_leg.endpoint_ids(),
-            ice_creds.as_ref(),
-        );
-
-        // Record the offering party's new state on its own leg. Its `received-from` hint moves with
-        // it when the re-offer carries one (an app that switched network re-INVITEs from a new public
-        // address) and is kept when it carries none: one proxy-observed address replaces another, and
-        // the latch still governs from the first accepted packet (docs/security-and-nat.md §4 layer 2).
-        // The media path itself is re-wired by the answer that completes this exchange.
-        if let Some(mut call) = self.calls.get_mut(call_id) {
-            match party {
-                Party::Near => {
-                    call.set_near_remote_rtp(info.remote_rtp);
-                    call.near.remote_rtcp = Some(info.remote_rtcp);
-                    move_text_address(&mut call.near, &info);
-                    // A re-offer restates A's codec list, so a later `answer` negotiates against it
-                    // (the guard above refused a list that drops the negotiated codec); one that
-                    // resolves no codec leaves the stored set alone.
-                    if !reoffered_codecs.is_empty() {
-                        call.near_offered_codecs = reoffered_codecs;
-                        call.record_near_offered_events(&info);
-                    }
-                    call.near_remote_ice = new_remote_ice;
-                    call.near_remote_candidates = info.candidates.clone();
-                    call.near_peer_is_lite = info.ice_lite;
-                    // A's re-offer restates its DTLS keying. A changed certificate or `a=tls-id` starts
-                    // a new association, which the answer settles afresh (RFC 8842 §3.1, §5.5).
-                    call.near_dtls
-                        .iter_mut()
-                        .for_each(|near_dtls| near_dtls.restate(&info));
-                    if profile.received_from.is_some() {
-                        call.offer_received_from = profile.received_from;
-                    }
-                    // A re-offer from A supersedes any from B still waiting for an answer.
-                    call.pending_far_reoffer = None;
-                    // A re-offer restates the offering party's own direction, so this is where hold is
-                    // applied *and* where the unhold re-arms the dead-path timer (RFC 3264 §8 — a
-                    // subsequent offer modifies the session, and §8.4 makes hold/unhold exactly such an
-                    // offer). Taken unconditionally: `sendrecv` is the meaning of an absent attribute,
-                    // so "no direction line in this re-offer" genuinely means the party is active again.
-                    call.near_direction = info.direction;
-                }
-                Party::Far => {
-                    if let Some(far) = call.far.as_mut() {
-                        far.remote_rtp = Some(info.remote_rtp);
-                        far.remote_rtcp = Some(info.remote_rtcp);
-                        move_text_address(far, &info);
-                    }
-                    call.far_remote_ice = new_remote_ice;
-                    if profile.received_from.is_some() {
-                        call.far_received_from = profile.received_from;
-                    }
-                    // Held for A's answer, which re-wires the media path against it.
-                    call.pending_far_reoffer = Some(sdp.to_string());
-                    // As above, for a re-offer the answering party initiated.
-                    call.far_direction = info.direction;
-                }
-            }
-            call.ice = ice_creds.clone();
-            // A far leg still awaiting its first answer answers early checks under the credentials
-            // the offer advertised (`arm_early_ice`): when they rotate, so do those, and what the old
-            // pair authenticated is forgotten.
-            if let (Some(creds), Some(far)) = (ice_creds.as_ref(), call.far.as_ref()) {
-                for endpoint in far.endpoint_ids() {
-                    self.early_ice
-                        .rekey_early(endpoint, &creds.ufrag, &creds.pwd);
-                }
-            }
-            // Kept for the answer that completes this exchange, which must not arm B's leg either.
-            call.far_ice_removed = far_ice_removed;
-            // Both legs' candidates, as now advertised or about to be: the presented leg's are what its
-            // party is being told, the offering leg's what its rebuilt agent runs on.
-            if ice_creds.is_some() {
-                let (near_candidates, far_candidates) = match party {
-                    Party::Near => (&offering_candidates, &presented_candidates),
-                    Party::Far => (&presented_candidates, &offering_candidates),
-                };
-                call.near_local_candidates = near_candidates.clone();
-                if call.far.is_some() {
-                    call.far_local_candidates = far_candidates.clone();
-                }
-            }
-        }
-
         // A secure (SDES-SRTP) text stream is re-presented with the engine's own stored key for the
         // presented leg — the key that party already holds (RFC 4568: a re-offer re-presents the key,
         // it never mints one). That key always exists once the secure text leg registered at answer;
@@ -919,6 +955,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 &"secure text stream has no stored engine a=crypto to re-present",
             );
         }
+        // The lent leg answers with the engine's own DTLS identity, as its answer to the first offer
+        // did, so the association is kept (RFC 8842 §5.5).
+        let lent_dtls = match self.lent_dtls_for(call_id, joined) {
+            Ok(advertisement) => advertisement,
+            Err(refusal) => return *refusal,
+        };
         let presented_media = presented_leg.engine_media();
         let mux_override = reoffer_mux_override(&presented_leg, &info, profile);
         let codec_policy = parse_codec_flags(&profile.flags);
@@ -1008,11 +1050,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         // A terminated DTLS offerer is offered the engine's own fingerprint again
                         // with `actpass` and the `a=tls-id` already assigned to it, which is how a
                         // subsequent offer keeps the association (RFC 8842 §5.5).
-                        state.near_dtls.as_ref().zip(self.engine_fingerprint()).map(
-                            |(near, fingerprint)| {
+                        state
+                            .near_dtls
+                            .as_ref()
+                            .zip(self.engine_fingerprint())
+                            .map(|(near, fingerprint)| {
                                 (fingerprint, sdp::Setup::Actpass, near.local_tls_id.clone())
-                            },
-                        ),
+                            })
+                            .or(lent_dtls),
                         state.far_local_crypto.is_some() || state.far_dtls,
                     ),
                     mux_override,
@@ -1020,8 +1065,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     // A transcoding call sends A its own codec whatever B uses (RFC 3264 §6). A
                     // single-leg call's re-offer keeps the codec list it was sent: the engine is the
                     // far side there, and choosing for it is `answer_local`'s job.
+                    // A joined call's relay runs its negotiated codec, so its answer carries that
+                    // codec alone: the party cannot move to another the relay would not decode.
                     codec: match state.near_codec.as_ref() {
-                        Some(codec) if state.far.is_some() && state.transcoding => {
+                        Some(codec)
+                            if (state.far.is_some() && state.transcoding) || joined.is_some() =>
+                        {
                             CodecPresentation::Own {
                                 codec,
                                 telephone_event: state.near_telephone_event,
@@ -1032,23 +1081,114 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }
             }
         };
-        // Media-plane lifecycle: which party re-offered and what the other one is being shown — the
-        // single line that tells an operator where each side has been told to send.
-        tracing::info!(
-            target: "siphon_rtp::media",
-            call_id = %call_id,
-            offered_by = party.label(),
-            offerer = %info.remote_rtp,
-            presented_leg = presented_party.label(),
-            presented = %SocketAddr::new(presented_media.advertised_ip, presented_media.rtp.port()),
-            ice_restart,
-            "re-offer"
+        // A joined call answers before it writes anything: its answer is built, its relay's gates
+        // are delivered and the join is checked still standing, so every refusal left both calls as
+        // they were (the gates are the only thing the relay is told, and they come last).
+        // The guard (the interception lock) is held to the end of the function, which does not
+        // await again for a joined call: the end of a join takes the same lock to take the pair, so
+        // it cannot run between the check that the join stands and the writes.
+        let (early_reply, presentation, _joined_commit) = if joined.is_some() {
+            let (reply, numbers) = self
+                .reoffer_video_reply(call_id, party, sdp, profile, presentation, true)
+                .await;
+            if matches!(reply, CmdResult::Error { .. }) {
+                return reply;
+            }
+            let held = match self.commit_joined_reoffer(call_id, &info).await {
+                Ok(held) => held,
+                Err(refusal) => return *refusal,
+            };
+            // Only now that nothing can refuse: the numbers the re-offer presented (a joined call is
+            // never SRTP end to end between two parties, so this records and does not refuse).
+            if let Err(refusal) = self.record_reoffer_numbers(call_id, party, &numbers) {
+                return *refusal;
+            }
+            (Some(reply), None, Some(held))
+        } else {
+            (None, Some(presentation), None)
+        };
+
+        if ice_restart {
+            self.rebuild_ice_agents(
+                call_id,
+                offering_leg,
+                (ice_creds.as_ref(), new_remote_ice.as_ref()),
+                (&info, &offering_candidates),
+            );
+        }
+
+        self.restart_lite_responder(
+            state.far.is_none() && ice_restart,
+            offering_leg.endpoint_ids(),
+            ice_creds.as_ref(),
         );
-        let reply = self
-            .reoffer_video_reply(call_id, party, sdp, profile, presentation)
-            .await;
+        self.record_reoffer(
+            call_id,
+            ReofferRecord {
+                party,
+                info: &info,
+                sdp,
+                profile,
+                reoffered_codecs,
+                new_remote_ice,
+                ice_creds: ice_creds.clone(),
+                far_ice_removed,
+                candidates: (&offering_candidates, &presented_candidates),
+            },
+        );
+
+        log_reoffer(
+            call_id,
+            (party, presented_party),
+            (info.remote_rtp, &presented_media),
+            ice_restart,
+        );
+        let reply = match (early_reply, presentation) {
+            (Some(reply), _) => reply,
+            (None, Some(presentation)) => {
+                self.reoffer_video_reply(call_id, party, sdp, profile, presentation, false)
+                    .await
+                    .0
+            }
+            (None, None) => error_result("re-offer", &"no answer was built"),
+        };
+        // RFC 3264 §6.1: the answer's direction is the complement of the offered one, so a hold
+        // offered `sendonly` is answered `recvonly` and the party reads its own hold back.
+        let reply = if joined.is_some() {
+            let reply = super::join_leg::reoffer::with_bare_declined_video(
+                super::join_leg::reoffer::with_answered_direction(reply, info.direction),
+            );
+            if joined == Some(super::join_leg::JoinRole::Host) && state.near_local_crypto.is_none()
+            {
+                super::join_leg::reoffer::without_crypto(reply)
+            } else {
+                reply
+            }
+        } else {
+            reply
+        };
         self.commit_near_sdes(call_id, (&state, &info), near_sdes, reply)
     }
+}
+
+/// Media-plane lifecycle: which party re-offered and what the other one is being shown — the single
+/// line that tells an operator where each side has been told to send.
+fn log_reoffer(
+    call_id: &str,
+    (party, presented_party): (Party, Party),
+    (offerer, presented_media): (SocketAddr, &sdp::EngineMedia),
+    ice_restart: bool,
+) {
+    tracing::info!(
+        target: "siphon_rtp::media",
+        call_id = %call_id,
+        offered_by = party.label(),
+        offerer = %offerer,
+        presented_leg = presented_party.label(),
+        presented = %SocketAddr::new(presented_media.advertised_ip, presented_media.rtp.port()),
+        ice_restart,
+        "re-offer"
+    );
 }
 
 #[cfg(test)]
