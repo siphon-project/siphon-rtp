@@ -24,7 +24,17 @@ pub(in crate::engine) struct CarriedIngress {
     pub(in crate::engine) gate: SourceFilter,
     pub(in crate::engine) latch: SymmetricLatch,
     pub(in crate::engine) destination: std::net::SocketAddr,
+    /// The leg's telephone-events stay blocked from its peer (`block_dtmf`).
+    pub(in crate::engine) dtmf_blocked: bool,
+    /// The other party's block, for the relay of a two-party host put back (`false` for a single leg).
+    pub(in crate::engine) peer_dtmf_blocked: bool,
+    /// The call's recording sinks (`is_ingress`, party, sink), for the actor to start with. Behind a
+    /// mutex only because a sink is `Send` but not `Sync`, and the table is shared.
+    pub(in crate::engine) sinks: Mutex<Vec<CarriedSink>>,
 }
+
+/// One recording sink to carry: `(is_ingress, party A, sink)`.
+pub(in crate::engine) type CarriedSink = (bool, bool, Box<dyn siphon_rtp_media::fanout::MediaSink>);
 
 /// A call's leg as the join's relay (or a failed commit) hands it back.
 pub(super) struct Restored {
@@ -33,6 +43,8 @@ pub(super) struct Restored {
     pub(super) gate: SourceFilter,
     pub(super) latch: SymmetricLatch,
     pub(super) destination: std::net::SocketAddr,
+    /// The leg's telephone-events stay blocked from its peer (`block_dtmf`).
+    pub(super) dtmf_blocked: bool,
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
@@ -188,7 +200,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let mut stopped = Vec::new();
         #[cfg(test)]
         self.join_pause.at(super::JoinPoint::BeforeRestore).await;
+        // The calls' recordings stay open from the relay's surrender to the sinks standing again on
+        // each call's own pipeline.
+        let _pinned = self.pin_pair_recordings(host_id, lender_id);
         let surrendered = self.media.surrender(host_id).await;
+        // The relay is gone: each call's controls are its own again before its pipeline is rebuilt.
+        self.media.unroute_joined(host_id);
+        self.media.unroute_joined(lender_id);
         for (call_id, peer_id, is_host) in [(host_id, lender_id, true), (lender_id, host_id, false)]
         {
             if ended == Some(call_id) {
@@ -288,6 +306,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 gate: surrendered.gates[gate_index].1,
                 latch: held.taps.latch.clone(),
                 destination,
+                dtmf_blocked: surrendered.dtmf_blocked[gate_index],
             },
         )
         .await
@@ -315,6 +334,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         // ICE runs per leg (RFC 8445): the leg's own endpoint says, not the call's credentials.
         let ice = self.runs_ice(endpoint);
+        // The call's decoded recordings (the same files) go on the actor as it is built, before its
+        // first packet, as the gate, the latch and the DTMF block do.
+        let sinks = self.recording_sinks_to_carry(call_id).await;
+        let recorded = !sinks.is_empty();
         self.join_carry.insert(
             call_id.to_string(),
             CarriedIngress {
@@ -322,6 +345,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 gate: restored.gate,
                 latch: restored.latch,
                 destination: restored.destination,
+                dtmf_blocked: restored.dtmf_blocked,
+                peer_dtmf_blocked: false,
+                sinks: Mutex::new(sinks),
             },
         );
         let held = self
@@ -358,6 +384,19 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         if ice {
             self.follow_ice_selection(endpoint);
+        }
+        // What the call carried through the join: the block was installed with the actor, the
+        // decoded recordings (the same files) are put on it.
+        if restored.dtmf_blocked {
+            if let Some(mut call) = self.calls.get_mut(call_id) {
+                call.promotion_reasons.insert(PromotionReason::DtmfBlock);
+            }
+        }
+        if recorded {
+            if let Some(mut call) = self.calls.get_mut(call_id) {
+                call.promotion_reasons
+                    .insert(PromotionReason::AudioRecording);
+            }
         }
         self.carry_x3_across_answer_locked(call_id).await;
         true

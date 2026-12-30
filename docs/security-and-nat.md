@@ -2143,8 +2143,17 @@ only who owns them, never what each leg accepts.
   exactly what could not be: a single-leg host and the lender are always put back; a two-leg host whose
   relay is in the kernel datapath is put back by installing the flows it had (its released peer is
   freed only once the join is recorded, so they are still valid); a two-leg host whose media ran in an
-  actor or on a crypto bridge cannot be rebuilt from the one leg held (the bridge flows are gone), so
-  the answer names it as the call to delete and its interceptions end `transport_error`. A call that
+  actor with nothing but a DTMF block (`block_dtmf`) or an interception on it is put back as a
+  relay-only actor built from the flows it had: its RTP endpoints drop first, the actor registers
+  with each party's block, the kept leg's gate and learned latch (the kept party, if NATed, keeps
+  its reply address; the host's other party latches afresh inside its unchanged gate and is sent to
+  its signalled address until its next packet, as on any promotion) and the interception taps
+  already on it, and only then do the
+  endpoints redirect to it, so no `Forward` rule ever relays a blocked RFC 4733 telephone-event or an
+  untapped packet verbatim; when that cannot be done the endpoints stay `Drop` and the answer names
+  the call to delete. A two-leg host whose media ran in an actor with anything else on it, or on a
+  crypto bridge, cannot be rebuilt from the one leg held (the bridge flows are gone), so the answer
+  names it as the call to delete and its interceptions end `transport_error`. A call that
   ends while the join moves is never recorded as joined: the survivor goes back, and the answer names
   the call that is gone.
 - **A re-offer of a joined leg restates it, it never reopens it.** A `reoffer` of the lent or the host

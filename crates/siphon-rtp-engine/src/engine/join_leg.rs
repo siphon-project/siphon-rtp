@@ -24,7 +24,7 @@
 //! | free | the call (its own actor or kernel flows) | none | none | run; each holds the verb guard (`join_verb_guard`) from the dispatcher to its end, so a join answers busy meanwhile; the interception's own release takes no guard (it takes the lock) |
 //! | claimed (a `join_leg` before its record, or an end of a join) | the join | held | taken after the release loop, held to the end of the commit (a dissolve holds it throughout) | refused `call-joined` before they change anything; a release drops its reason and leaves the media alone |
 //! | joined (recorded) | the join's relay | none (dropped under the lock at the record's success) | free | refused `call-joined`; holds and releases are no-ops on the pipeline |
-//! | joined, a `reoffer` in flight | the join's relay | held by the verb (`Joins::claim_joined`, both calls), dropped at the verb's end | free | an unjoin or a reap waits for the verb (200 tries, 5 ms apart) and answers `join-leg-busy` if it outlasts the wait; the end of a deleted call ends the join regardless once the wait is out, and the verb, which holds the interception lock from its last check that the join stands to its last write (the end of a join takes the same lock to take the pair, so the two are exclusive), then answers `join-leg-ended` having written nothing; any other verb is refused `call-joined`; the verb writes only the two calls' own state and the relay's egress gates, the gates before the calls |
+//! | joined, a `reoffer` or a carried verb in flight (a decoded `start_recording`, `stop_recording`, `block_dtmf`, `unblock_dtmf`) | the join's relay | held by the verb (`Joins::claim_joined`, both calls), dropped at the verb's end | free | an unjoin or a reap waits for the verb (200 tries, 5 ms apart) and answers `join-leg-busy` if it outlasts the wait; the end of a deleted call ends the join regardless once the wait is out; a `reoffer` holds the interception lock from its last check that the join stands to its last write (the end of a join takes the same lock to take the pair, so the two are exclusive) and then answers `join-leg-ended` having written nothing; a carried verb does not hold that lock, and a `start_recording` whose join ended while its file was opening answers `call-joined: the join ended while the recording was being started; retry` and removes the file; any other verb is refused `call-joined`; the verb writes only the two calls' own state and the relay's egress gates, the gates before the calls |
 //! | dissolving | the join | held by `take_pair` | held | as claimed |
 //!
 //! The guard is taken in the dispatcher (`Engine::join_dispatch_guard`) for every verb that
@@ -36,9 +36,11 @@
 //! and the other conference verbs (they have their own seat claim). A caller that is not the
 //! call's owner is passed on unguarded and answered `unknown call`; it holds no guard. A join and a
 //! guarded verb therefore never overlap: a join arriving during a verb is `join-leg-busy`, a verb
-//! arriving on a claimed or joined call is `call-joined`. The one verb a joined call answers that
-//! is guarded is `reoffer` (restricted form, `join_leg/reoffer.rs`): it takes the join's own claim
-//! on both calls instead of a verb guard, so the end of the join cannot run under it. A claim that fails on a verb is only
+//! arriving on a claimed or joined call is `call-joined`. The verbs a joined call answers that are
+//! guarded are `reoffer` (restricted form, `join_leg/reoffer.rs`) and the carried verbs (a decoded
+//! `start_recording`, `stop_recording`, `block_dtmf`, `unblock_dtmf`, `join_leg/refusal.rs`): they
+//! take the join's own claim on both calls instead of a verb guard, so the end of the join cannot
+//! run under them, and a second such verb meanwhile answers `join-leg-busy`. A claim that fails on a verb is only
 //! transient (it took the keys, saw the verb and gave way), so the checks inside a verb look at
 //! joined calls only, and the failed claim settles its calls. The carry an answer runs never meets
 //! a join (it logs an error if it finds the call joined).
@@ -74,13 +76,16 @@ use super::{
 };
 
 mod boxed;
+pub(in crate::engine) mod carry;
 mod plan;
 mod refusal;
 pub(in crate::engine) mod reoffer;
+mod restore;
 pub(in crate::engine) mod unjoin;
 
 pub(super) use plan::JoinRole;
 use plan::{refused, LegRead};
+use restore::HeldLeg;
 
 /// Where a call stands in a join.
 #[derive(Clone, Debug)]
@@ -135,7 +140,8 @@ pub(super) enum JoinedClaim<'a> {
 
 /// What a verb holds on its call from the dispatcher to its end (see
 /// [`Engine::join_dispatch_guard`]): the verb guard of a call that is not joined, or the join's own
-/// claim for the `reoffer` a joined call answers.
+/// claim for the `reoffer` and the carried verbs (`Engine::carried_while_joined`) a joined call
+/// answers.
 pub(super) enum DispatchHold<'a> {
     Verb(#[allow(dead_code)] VerbGuard<'a>),
     Joined(#[allow(dead_code)] JoinClaim<'a>),
@@ -471,12 +477,17 @@ impl JoinPause {
 }
 
 /// What one party's previous media owner left for the relay.
-struct Surrendered {
+pub(super) struct Surrendered {
     secure: Option<SecureLeg>,
     gate: SourceFilter,
     latch: SymmetricLatch,
     /// The stream the party was receiving, for its RTCP `BYE` (RFC 3550 §6.3.7).
     relayed_ssrc: Option<u32>,
+    /// The party's telephone-events were blocked from its peer (`block_dtmf`): the block goes with
+    /// the leg, into the relay and back out of it.
+    dtmf_blocked: bool,
+    /// Both parties' blocks of the actor the call came from, for restoring a two-party host.
+    dtmf_blocked_legs: [bool; 2],
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
@@ -540,14 +551,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         Ok(())
     }
-}
-
-/// A party's leg as a commit holds it, to put it back with.
-struct HeldLeg<'a> {
-    read: &'a LegRead,
-    key: Option<Arc<Mutex<SecureLeg>>>,
-    taken: &'a Surrendered,
-    remote: std::net::SocketAddr,
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
@@ -755,6 +758,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             (!host.seat.single_leg).then_some(host.kept_is_caller),
         );
 
+        // Each call's decoded recordings stay open while their sinks are off the actors that are
+        // surrendered, until they stand again (on the relay, or on the calls' own pipelines when
+        // the join is undone).
+        let _pinned = self.pin_pair_recordings(call_id, lender_id);
         let lent_taken = match self.surrender_leg(lender_id, &lent).await {
             Ok(taken) => taken,
             Err(reason) => {
@@ -857,9 +864,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(key) = &host_key {
             media_call = media_call.with_near_secure_leg(key.clone());
         }
+        // A block of a party's telephone-events (`block_dtmf`) is in force from the relay's first
+        // packet: party A is the host's leg, party B the lender's.
+        media_call.set_dtmf_blocked(true, host_taken.dtmf_blocked);
+        media_call.set_dtmf_blocked(false, lent_taken.dtmf_blocked);
         if let Some((taps_a, taps_b)) = taps {
             media_call.start_x3((taps_a, taps_b));
         }
+        self.carry_recordings_onto(&mut media_call, call_id, lender_id)
+            .await;
         let owner_events = self.event_sink(host.seat.owner);
         // This join's actor, by identity: an unwind stops it and never a later call's.
         let registration = Some(self.media.register(
@@ -936,6 +949,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 )
                 .await;
         }
+        // The calls' recordings and DTMF blocks go on, on the relay.
+        self.route_into_join(
+            call_id,
+            lender_id,
+            host_taken.dtmf_blocked,
+            lent_taken.dtmf_blocked,
+        );
         self.end_departed_warrants(call_id, &host).await;
         if !host.seat.single_leg {
             self.normalise_host_warrants(call_id, host.kept_is_caller);
@@ -1066,6 +1086,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             gate: taken.accepted_source,
             latch: taken.latch,
             relayed_ssrc: taken.relayed_ssrc,
+            dtmf_blocked: taken.attached.dtmf_blocked,
+            dtmf_blocked_legs: taken.attached.dtmf_blocked_legs,
         })
     }
 
@@ -1132,145 +1154,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         self.joins.record(&host.call_id, &lent.call_id);
         Ok(())
-    }
-
-    /// An internal failure after the commit point: stop the relay, put each call back on its own
-    /// media path from the legs already held, or say plainly which call has to be deleted. `gone` is
-    /// a call that no longer exists: nothing is put back for it. A call that cannot be put back loses
-    /// its interceptions loudly, never silently.
-    async fn unwind_commit(
-        &self,
-        reason: &str,
-        host: HeldLeg<'_>,
-        lent: HeldLeg<'_>,
-        gone: Option<&str>,
-        registration: Option<tokio::task::Id>,
-        stopped: &mut Vec<String>,
-    ) -> CmdResult {
-        // Nothing may run beside the pipelines that go back.
-        // Only the actor this join registered, by identity: a call deleted and created again under
-        // the same id owns its own actor, which is not ours to stop.
-        if let Some(registration) = registration {
-            self.media
-                .stop_registration(&host.read.call_id, registration)
-                .await;
-        }
-        let lent_back = if gone == Some(lent.read.call_id.as_str()) {
-            true
-        } else {
-            self.put_back_on_local_pipeline(
-                &lent.read.call_id,
-                &lent.read.seat.leg,
-                unjoin::Restored {
-                    secure: lent.key,
-                    gate: lent.taken.gate,
-                    latch: lent.taken.latch.clone(),
-                    destination: lent.remote,
-                },
-            )
-            .await
-        };
-        let host_back = if gone == Some(host.read.call_id.as_str()) {
-            true
-        } else if host.read.seat.single_leg {
-            self.put_back_on_local_pipeline(
-                &host.read.call_id,
-                &host.read.seat.leg,
-                unjoin::Restored {
-                    secure: host.key,
-                    gate: host.taken.gate,
-                    latch: host.taken.latch.clone(),
-                    destination: host.remote,
-                },
-            )
-            .await
-        } else if host.read.kernel_relay {
-            // The peer was not released, and the flows the call relayed with are known: take them back.
-            self.reinstall_kernel_relay(host.read).await
-        } else {
-            // A relay between two actors-owned or bridge-owned legs cannot be rebuilt from the legs
-            // held: its bridge flows are gone.
-            false
-        };
-        for (read, back) in [(host.read, host_back), (lent.read, lent_back)] {
-            if !back {
-                stopped.push(read.call_id.clone());
-                self.end_x3_of_stopped_call_locked(&read.call_id).await;
-            }
-        }
-        if let Some(gone) = gone {
-            tracing::warn!(target: "siphon_rtp::media", call_id = gone, reason, "join_leg: a call ended during the join");
-            return if host_back && lent_back {
-                unknown_call(gone)
-            } else {
-                error_result(
-                    "join_leg",
-                    &format!(
-                        "internal: call {gone} ended during the join and the other call's media path is stopped, delete it"
-                    ),
-                )
-            };
-        }
-        let undone = match (host_back, lent_back) {
-            (true, true) => "both calls are back on their own pipelines".to_string(),
-            (false, true) => format!(
-                "the host call's media path is stopped, delete call {}",
-                host.read.call_id
-            ),
-            (true, false) => format!(
-                "the lent call's media path is stopped, delete call {}",
-                lent.read.call_id
-            ),
-            (false, false) => "both calls' media paths are stopped, delete both calls".to_string(),
-        };
-        error_result("join_leg", &format!("internal: {reason}; {undone}"))
-    }
-
-    /// Install the flows a kernel-relayed call had before the join took its endpoint, so its two
-    /// legs relay as they did. `false` when one cannot be installed.
-    async fn reinstall_kernel_relay(&self, read: &LegRead) -> bool {
-        let mut all = true;
-        for (endpoint, action) in &read.seat.relay_flows {
-            if let Err(error) = self.datapath.install_flow(*endpoint, *action) {
-                tracing::error!(target: "siphon_rtp::media", call_id = read.call_id, %error, "join_leg: a kernel relay flow could not be installed again");
-                all = false;
-            }
-        }
-        // An interception the host carried is given its hold and taps again.
-        if all && self.x3_sessions.contains_key(read.call_id.as_str()) {
-            // The relay that held the call for the interception is gone: the hold is taken again.
-            if let Some(mut call) = self.calls.get_mut(&read.call_id) {
-                call.promotion_reasons
-                    .retain(|reason| *reason != super::PromotionReason::X3);
-                call.pipeline = PipelineKind::Passthrough;
-            }
-            self.carry_x3_across_answer_locked(&read.call_id).await;
-            // A release that ended an interception while the claim was held left the pipeline to this
-            // join (`demote_if_idle`): settle it now that the call is its own again.
-            self.demote_if_idle_owned(&read.call_id).await;
-        }
-        all
-    }
-
-    /// The lender after the host's owner failed to answer: back on its own pipeline from the leg held.
-    async fn restore_lent_after_failure(
-        &self,
-        lender_id: &str,
-        lent: &LegRead,
-        taken: Surrendered,
-        remote: std::net::SocketAddr,
-    ) -> bool {
-        self.put_back_on_local_pipeline(
-            lender_id,
-            &lent.seat.leg,
-            unjoin::Restored {
-                secure: taken.secure.map(|leg| Arc::new(Mutex::new(leg))),
-                gate: taken.gate,
-                latch: taken.latch,
-                destination: remote,
-            },
-        )
-        .await
     }
 
     /// End the host's warrants whose target is the leg a two-leg host's join releases, with

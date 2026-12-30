@@ -15,6 +15,7 @@ use siphon_rtp_datapath::Datapath;
 use siphon_rtp_media::bridge::taps::TakenRecordingTaps;
 use siphon_rtp_media::bridge::tee::{TeeChannel, TeeMixer, WsTeeSink};
 use siphon_rtp_media::bridge::wire_rate::wire_resampler;
+use siphon_rtp_media::fanout::MediaSink;
 use siphon_rtp_proto::{RecordingEndReason, RecordingSourceRemovedReason};
 
 use super::record::{pcm_rate_of, StandUp};
@@ -41,6 +42,16 @@ const PARTIES: [Party; 2] = [
         suffix: "b",
     },
 ];
+
+/// How a re-tapped recording's call is held in userspace, which depends on who owns its media.
+#[derive(Clone, Copy)]
+pub(super) enum RetapHold {
+    /// An answer's carry: the verb holds the call against a join and promotes it.
+    Verb,
+    /// A join carries the call onto media that decodes already: nothing is held here, and the caller
+    /// records the reason.
+    Carried,
+}
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Start the `record_call` streams for an answered call, one per party, into the profile's
@@ -165,7 +176,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         answered_before: bool,
     ) -> Option<PinnedRecordings> {
         answered_before.then(|| {
-            self.recordings
+            let mut pinned: PinnedRecordings = self
+                .recordings
                 .iter()
                 .filter(|entry| entry.value().call_id == call_id)
                 .filter(|entry| entry.value().on_media_actor())
@@ -176,7 +188,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         .as_ref()
                         .and_then(|taps| taps.mixer.upgrade())
                 })
-                .collect()
+                .collect();
+            // A recording still being stood up holds its assembler the same way.
+            if let Some(pending) = self.pending_recordings.get(call_id) {
+                pinned.extend(pending.iter().map(|recording| recording.mixer.clone()));
+            }
+            pinned
         })
     }
 
@@ -188,6 +205,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// no decode fan-out — is ended as `call_ended`, and says why in the log, the way a tee that
     /// cannot follow is.
     pub(super) async fn retap_call_recordings(&self, call_id: &str) {
+        self.retap_call_recordings_held(call_id, RetapHold::Verb)
+            .await;
+    }
+
+    async fn retap_call_recordings_held(&self, call_id: &str, hold: RetapHold) {
         let running: Vec<String> = self
             .recordings
             .iter()
@@ -195,7 +217,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .map(|entry| entry.key().clone())
             .collect();
         for recording_id in running {
-            if let Err(reason) = self.retap_recording(call_id, &recording_id).await {
+            if let Err(reason) = self.retap_recording(call_id, &recording_id, hold).await {
                 tracing::warn!(
                     target: "siphon_rtp::media",
                     call_id,
@@ -209,7 +231,45 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
     }
 
-    async fn retap_recording(&self, call_id: &str, recording_id: &str) -> Result<(), String> {
+    async fn retap_recording(
+        &self,
+        call_id: &str,
+        recording_id: &str,
+        hold: RetapHold,
+    ) -> Result<(), String> {
+        let Some(plan) = self.plan_retap(call_id, recording_id, hold).await? else {
+            return Ok(());
+        };
+        // Off whichever actor still holds them first — the answer may have kept the old one — so
+        // a re-tap never leaves two sinks on one ring (the mailbox keeps the order).
+        self.detach_recording_sinks(call_id, recording_id, &plan.ingress_legs, &plan.egress_legs)
+            .await;
+        for (is_ingress, source_a, sink) in plan.sinks {
+            if !self
+                .attach_recording_sink(call_id, is_ingress, source_a, sink)
+                .await
+            {
+                return Err("media actor unavailable".to_string());
+            }
+        }
+        tracing::info!(
+            target: "siphon_rtp::media",
+            call_id,
+            recording_id,
+            "recording re-tapped after renegotiation"
+        );
+        Ok(())
+    }
+
+    /// The sinks of a running recording as they are now needed on `call_id`'s media, every
+    /// conversion built before anything is touched. `None` when there is nothing to move (the
+    /// writer finished, or a bot's bridge holds the sinks).
+    async fn plan_retap(
+        &self,
+        call_id: &str,
+        recording_id: &str,
+        hold: RetapHold,
+    ) -> Result<Option<RetapPlan>, String> {
         let Some((mixer, rate, taps, ingress_legs, egress_legs)) =
             self.recordings.get(recording_id).and_then(|recording| {
                 let taps = recording.taps.as_ref()?;
@@ -222,16 +282,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 ))
             })
         else {
-            return Ok(());
+            return Ok(None);
         };
         // The writer already finished (a limit was reached): nothing left to carry.
         let Some(mixer) = mixer else {
-            return Ok(());
+            return Ok(None);
         };
         // A bot has the leg: the recording's sinks are on its bridge session, which an answer does
         // not replace, so they are still where they were.
         if self.bridge_recording_target(call_id).is_some() {
-            return Ok(());
+            return Ok(None);
         }
         let (pipeline, near_codec, far_codec) = self
             .owned_call_internal(call_id, |call| {
@@ -248,12 +308,19 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // A relay the answer turned back into an in-kernel forward has already been promoted again
         // by `carry_holds_across_answer`, on the strength of this recording's hold; this only
         // asserts it, and promotes when nothing else had.
-        self.hold_in_userspace(
-            call_id,
-            PromotionReason::AudioRecording,
-            PromoteMode::RelayOnly,
-        )
-        .await?;
+        match hold {
+            RetapHold::Verb => {
+                self.hold_in_userspace(
+                    call_id,
+                    PromotionReason::AudioRecording,
+                    PromoteMode::RelayOnly,
+                )
+                .await?;
+            }
+            // The caller carries the sinks onto media that decodes already and records the reason
+            // itself.
+            RetapHold::Carried => {}
+        }
         let caller_rate = near_codec.as_ref().map(pcm_rate_of).transpose()?;
         let callee_rate = far_codec.as_ref().map(pcm_rate_of).transpose()?;
 
@@ -272,10 +339,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 })
             })
             .collect();
-        // Off whichever actor still holds them first — the answer may have kept the old one — so
-        // a re-tap never leaves two sinks on one ring (the mailbox keeps the order).
-        self.detach_recording_sinks(call_id, recording_id, &ingress_legs, &egress_legs)
-            .await;
+        let mut sinks: Vec<(bool, bool, Box<dyn MediaSink>)> = Vec::new();
         for (source, channel) in taps {
             let (is_ingress, source_a) = source.parts();
             // The callee's own ingress is the only tap fed at the callee's rate; the caller's
@@ -289,21 +353,65 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .ok_or_else(|| "a recorded leg has no negotiated codec any more".to_string())?;
             let resampler = wire_resampler(leg_rate, rate).map_err(|error| error.to_string())?;
             let sink = WsTeeSink::new(channel, mixer.clone(), recording_id.to_string(), resampler);
-            if !self
-                .attach_recording_sink(call_id, is_ingress, source_a, Box::new(sink))
+            sinks.push((is_ingress, source_a, Box::new(sink)));
+        }
+        Ok(Some(RetapPlan {
+            ingress_legs,
+            egress_legs,
+            sinks,
+        }))
+    }
+
+    /// The sinks of every decoded recording running on `call_id`, built for the media the call is
+    /// being carried onto, as `(is_ingress, party, sink)` in the call's own single-leg terms. A
+    /// recording that cannot follow is ended as `call_ended`, loudly, and carries nothing.
+    pub(super) async fn recording_sinks_to_carry(
+        &self,
+        call_id: &str,
+    ) -> Vec<(bool, bool, Box<dyn MediaSink>)> {
+        let running: Vec<String> = self
+            .recordings
+            .iter()
+            .filter(|entry| entry.value().call_id == call_id && entry.value().on_media_actor())
+            .map(|entry| entry.key().clone())
+            .collect();
+        let mut carried = Vec::new();
+        for recording_id in running {
+            match self
+                .plan_retap(call_id, &recording_id, RetapHold::Carried)
                 .await
             {
-                return Err("media actor unavailable".to_string());
+                Ok(Some(plan)) => carried.extend(plan.sinks),
+                Ok(None) => {}
+                Err(reason) => {
+                    tracing::warn!(
+                        target: "siphon_rtp::media",
+                        call_id,
+                        recording_id,
+                        reason,
+                        "recording cannot follow the call onto its new media path; ending it"
+                    );
+                    self.stop_wav_recording(&recording_id, RecordingEndReason::CallEnded)
+                        .await;
+                }
             }
         }
-        tracing::info!(
-            target: "siphon_rtp::media",
-            call_id,
-            recording_id,
-            "recording re-tapped after renegotiation"
-        );
-        Ok(())
+        carried
     }
+
+    /// Whether a decoded recording is running on `call_id`'s media actor.
+    pub(super) fn has_actor_recording(&self, call_id: &str) -> bool {
+        self.recordings
+            .iter()
+            .any(|entry| entry.value().call_id == call_id && entry.value().on_media_actor())
+    }
+}
+
+/// A running recording's sinks, built for a media path, and the legs to take its old sinks off.
+struct RetapPlan {
+    ingress_legs: Vec<bool>,
+    egress_legs: Vec<bool>,
+    sinks: Vec<(bool, bool, Box<dyn MediaSink>)>,
 }
 
 // ---- carrying recordings across a hand-over to and from a voice bot ----

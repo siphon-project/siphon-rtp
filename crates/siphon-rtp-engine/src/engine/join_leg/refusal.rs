@@ -7,6 +7,23 @@ use super::super::dispatch::{command_call_id, command_name};
 use super::super::{error_result, ClientId, Engine};
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// [`Self::join_verb_guard`] for a verb that a joined call answers ([`Self::carried_while_joined`]):
+    /// the join's claim is the hold when the verb arrives on a joined call (the dispatcher took it),
+    /// so there is no verb guard to take, and `None` is returned. Any other claim or join refuses.
+    #[inline(never)]
+    pub(in crate::engine) fn carried_verb_guard(
+        &self,
+        call_id: &str,
+    ) -> Result<Option<super::VerbGuard<'_>>, String> {
+        match self.join_verb_guard(call_id) {
+            Ok(guard) => Ok(Some(guard)),
+            Err(_) if self.joins.peer_of(call_id).is_some() && self.joins.is_claimed(call_id) => {
+                Ok(None)
+            }
+            Err(reason) => Err(reason),
+        }
+    }
+
     /// The hold every verb that can rebuild a call's media path keeps on its call, from the top of
     /// the dispatch to its end (through every install and the carry that follows): every verb that
     /// names a call except the ones a joined call answers (`delete`, `query`, `ice_candidate`,
@@ -38,7 +55,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         // The one verb a joined call answers that rebuilds nothing but still writes both calls and
         // tells the relay: it holds the join's own claim, so the end of the join waits for it.
-        if matches!(command, Command::Reoffer { .. }) {
+        if matches!(command, Command::Reoffer { .. }) || Self::carried_while_joined(command) {
             match self.joins.claim_joined(call_id) {
                 super::JoinedClaim::Held(claim) => {
                     return Ok(Some(super::DispatchHold::Joined(claim)))
@@ -55,6 +72,34 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         self.join_verb_guard(call_id)
             .map(|guard| Some(super::DispatchHold::Verb(guard)))
+    }
+
+    /// The verbs that start, stop or change what a join carries (a decoded recording, the DTMF
+    /// block): a joined call answers them on the host's relay, where the carried attachments sit,
+    /// holding the join's claim like `reoffer` does. A pcap recording, a multi-source recording and
+    /// every other tap stay `call-joined`.
+    fn carried_while_joined(command: &Command) -> bool {
+        match command {
+            Command::StopRecording { .. }
+            | Command::BlockDtmf { .. }
+            | Command::UnblockDtmf { .. } => true,
+            Command::StartRecording {
+                format,
+                bitrate_bps,
+                additional_sources,
+                ..
+            } => {
+                additional_sources.is_empty()
+                    && matches!(
+                        super::super::record::decoded_format(
+                            format.unwrap_or_default(),
+                            *bitrate_bps
+                        ),
+                        Ok(Some(_))
+                    )
+            }
+            _ => false,
+        }
     }
 
     /// The verbs a joined or claimed call answers (see [`Self::joined_call_refusal`]).
@@ -76,11 +121,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// is not addressed to such a call or is one it answers: `delete`, `query`, `ice_candidate`,
     /// `attach_x3` / `detach_x3` (an interception follows the leg), the join verbs themselves (which
     /// answer their own refusals) and `checkpoint` (refused by the call's kind, which names it). The
-    /// `stop_*` verbs are refused with the rest: the recordings, tees and prompts they would stop
-    /// were released by the join, so there is nothing of the call's own left for them to end.
+    /// other `stop_*` verbs are refused with the rest: the tees and prompts they would stop were
+    /// released by the join, so there is nothing of the call's own left for them to end.
     ///
     /// A call a join is working on (being made, or being put back) is refused the same way, since
     /// its media owner is changing under it; the refusal then says to retry.
+    ///
+    /// A decoded `start_recording`, `stop_recording`, `block_dtmf` and `unblock_dtmf` of a joined call
+    /// are answered on the host's relay ([`Self::carried_while_joined`]).
     ///
     /// A `reoffer` of a joined call is answered in its restricted form (RFC 3264 §8: it answers its
     /// own party, keeps its own `o=`, ICE and DTLS identity, and changes neither the codec nor the
@@ -119,7 +167,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         // A re-offer of a joined call is answered in its restricted form (`reoffer.rs`); the claim it
         // takes at the dispatcher refuses it `join-leg-busy` while another operation holds the pair.
-        if peer.is_some() && matches!(command, Command::Reoffer { .. }) {
+        if peer.is_some()
+            && (matches!(command, Command::Reoffer { .. }) || Self::carried_while_joined(command))
+        {
             return None;
         }
         Some(error_result(

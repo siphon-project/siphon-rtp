@@ -9,6 +9,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Added
 
+- **A join carries decoded recordings and DTMF blocks.** A decoded recording (`wav` or `ogg_opus`) of a
+  single-leg call (the lender, or a host with one leg) goes on into the same file across `join_leg`
+  and `unjoin_leg`, each party staying on its own channel, and a `block_dtmf` goes with its call into
+  the relay and back. `start_recording` (decoded), `stop_recording`, `block_dtmf` and `unblock_dtmf`
+  are answered on a joined call, on the host's relay, instead of `call-joined`. A failed or refused
+  join leaves the file and the block as they were. A two-party host's decoded recording, a recording
+  on a secure bridge, pcap, WebSocket tees and subscriptions stay refused `join-leg-attachment`
+  (`call-joined` while joined).
 - **`reoffer` on a joined call.** The host's and the lender's `reoffer` are answered as that call's own
   (own `o=` with the version raised, own ICE credentials, the lender's DTLS fingerprint, setup and
   `a=tls-id` of its keyed association, the negotiated codec alone, the complement of an offered

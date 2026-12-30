@@ -411,6 +411,16 @@ A recording on a call a bot takes over (`attach_ws_bridge`) runs on: one file, o
 records the bot (the caller's own channel stays the caller's voice, and the other party
 its own); after the detach it is the other party again.
 
+### Recording a call whose leg is joined (`join_leg`)
+
+A decoded recording of a single-leg call (a browser's call, or a host with one leg) runs on
+through `join_leg` and `unjoin_leg`: one file, one `recording_finished`, the call's own party on
+the channel that carried its voice and what it hears on the other (the joined call's audio, while
+joined). `start_recording` and `stop_recording` work while the calls are joined, on either call,
+and a recording started then goes on after the unjoin. A two-party host's recording names both
+parties and the join keeps one, so that join is refused `join-leg-attachment` until the recording
+is stopped.
+
 ### Adding a call to a running recording (warm transfer)
 
 A bot that puts the caller on hold and dials a consult wants the consult in the

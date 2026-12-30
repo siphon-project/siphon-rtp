@@ -62,6 +62,7 @@ mod dtls_keys;
 mod heard;
 mod ingress_clock;
 mod join;
+mod joined_route;
 mod payload_type_relay;
 mod per_ssrc;
 mod prompt_decode;
@@ -4673,6 +4674,9 @@ pub struct MediaRegistry {
     /// The calls whose split is a takeover, with the labels of the taps that stand for the other
     /// party's voice in it (see [`MediaRegistry::ensure_takeover_view`]).
     takeover_views: DashMap<String, TakeoverView>,
+    /// The calls whose single leg a `join_leg` relay carries: the relay's actor and which party of it
+    /// the call's leg is (`true`: A). Their attachment controls follow it (see [`joined_route`]).
+    joined_routes: DashMap<String, (String, bool)>,
     /// Test probe: whether each call's actor was registered with its egress already withheld, which is
     /// the state it takes its first playout tick in.
     #[cfg(test)]
@@ -4847,7 +4851,9 @@ impl MediaRegistry {
 
     /// Send a control op to a call's actor, returning `false` if there is no such media call.
     pub fn control(&self, call_id: &str, control: MediaControl) -> bool {
-        match self.calls.get(call_id) {
+        // A joined call's attachment controls reach the relay that carries its leg.
+        let (call_id, control) = self.resolve(call_id, control);
+        match self.calls.get(&*call_id) {
             Some(handle) => handle
                 .mailbox
                 .try_send(MediaInput::Control(control))
