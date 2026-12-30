@@ -34,6 +34,18 @@ pub(in crate::engine) const JOIN_ENDED: &str = "join-leg-ended";
 /// The joined relay could not be told the new direction in time.
 pub(in crate::engine) const GATE_UNDELIVERED: &str = "join-leg-gate-undelivered";
 
+/// What [`Engine::dtls_association_refusal`] names when it refuses.
+pub(in crate::engine) struct AssociationRefusal<'a> {
+    /// The refusal's token, the first word of the error reason.
+    pub token: &'a str,
+    /// The leg as the reason words it ("the lent leg").
+    pub leg: &'a str,
+    /// Whether the re-offer's `a=tls-id` must be the one the association was keyed under.
+    pub compare_tls_id: bool,
+    /// Whether a leg with no association is itself a refusal.
+    pub require_association: bool,
+}
+
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Why a re-offer of a joined call cannot be taken, or `None` (the call is not joined, the
     /// re-offer is not for its leg, or it restates the leg as it is). Asked before anything is
@@ -129,30 +141,48 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             );
         }
         if joined.role == JoinRole::Lender {
-            return self.lent_dtls_refusal(endpoint, &info);
+            return self.dtls_association_refusal(
+                endpoint,
+                &info,
+                AssociationRefusal {
+                    token: DTLS_CHANGED,
+                    leg: "the lent leg",
+                    compare_tls_id: true,
+                    require_association: true,
+                },
+            );
         }
         None
     }
 
-    /// The refusal of a lent leg's re-offer that is not the association the leg is keyed under.
-    fn lent_dtls_refusal(
+    /// The refusal of a re-offer that is not the association the leg is keyed under: a lent leg's
+    /// (`join-leg-dtls-changed`) or a single-leg call's (`reoffer-dtls-changed`). `None` when the
+    /// re-offer restates the association, or, for a leg that need not have one, when it has none.
+    pub(in crate::engine) fn dtls_association_refusal(
         &self,
         endpoint: siphon_rtp_datapath::EndpointId,
         info: &sdp::MediaInfo,
+        context: AssociationRefusal<'_>,
     ) -> Option<CmdResult> {
-        let refuse = |reason: &str| {
-            Some(error_result(
-                "reoffer",
-                &format!("{DTLS_CHANGED}: {reason}"),
-            ))
-        };
+        let AssociationRefusal {
+            token,
+            leg,
+            compare_tls_id,
+            require_association,
+        } = context;
+        let refuse = |reason: &str| Some(error_result("reoffer", &format!("{token}: {reason}")));
         let Some((peer, role, tls_ids)) = self.dtls_bridge().association_identity(endpoint) else {
-            return refuse("the lent leg has no DTLS association to restate");
+            return require_association.then(|| {
+                error_result(
+                    "reoffer",
+                    &format!("{token}: {leg} has no DTLS association to restate"),
+                )
+            });
         };
         let Some(fingerprint) = info.fingerprint.as_ref().filter(|_| info.dtls) else {
-            return refuse(
-                "the lent leg is DTLS-SRTP (RFC 5764) and the re-offer carries no fingerprint",
-            );
+            return refuse(&format!(
+                "{leg} is DTLS-SRTP (RFC 5764) and the re-offer carries no fingerprint"
+            ));
         };
         if !fingerprint
             .hash_function
@@ -161,7 +191,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         {
             return refuse("the re-offer carries another certificate fingerprint (RFC 8842 §3.1)");
         }
-        if info.tls_id != tls_ids.peer {
+        if compare_tls_id && info.tls_id != tls_ids.peer {
             return refuse("the re-offer carries another a=tls-id (RFC 8842 §3.1)");
         }
         // RFC 5763 §5: an existing association keeps its roles. `actpass` (and `holdconn`) leave the
@@ -176,10 +206,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         None
     }
 
-    /// The engine's own DTLS identity toward a lent leg, as a re-offer's answer restates it: its
-    /// certificate fingerprint, the `a=setup` of the role the association runs and the `a=tls-id` it
-    /// answered with (RFC 8842 §5.5: a subsequent exchange keeps the association).
-    pub(in crate::engine) fn lent_dtls_advertisement(
+    /// The engine's own DTLS identity toward the caller leg of a call, as a re-offer's answer
+    /// restates it: its certificate fingerprint, the `a=setup` of the role the association runs
+    /// (RFC 5763 §5: an existing association keeps its roles) and the `a=tls-id` it answered with
+    /// (RFC 8842 §5.5: a subsequent exchange keeps the association). `None` when the leg runs no
+    /// association.
+    pub(in crate::engine) fn association_dtls_advertisement(
         &self,
         call_id: &str,
     ) -> Option<DtlsAdvertisement> {
@@ -192,8 +224,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         ))
     }
 
-    /// [`Self::lent_dtls_advertisement`] for a re-offer of a call in `joined`'s role: `None` unless
-    /// it is the lender, the refusal when the lender has no association to restate.
+    /// [`Self::association_dtls_advertisement`] for a re-offer of a call in `joined`'s role: `None`
+    /// unless it is the lender, the refusal when the lender has no association to restate.
     pub(in crate::engine) fn lent_dtls_for(
         &self,
         call_id: &str,
@@ -202,7 +234,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if joined != Some(JoinRole::Lender) {
             return Ok(None);
         }
-        self.lent_dtls_advertisement(call_id)
+        self.association_dtls_advertisement(call_id)
             .map(Some)
             .ok_or_else(|| {
                 Box::new(error_result(
