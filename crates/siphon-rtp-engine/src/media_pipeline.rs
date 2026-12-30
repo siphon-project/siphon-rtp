@@ -64,6 +64,7 @@ mod ingress_clock;
 mod join;
 mod payload_type_relay;
 mod per_ssrc;
+mod prompt_decode;
 mod relay_tap;
 mod secure_hold;
 mod split;
@@ -1968,9 +1969,11 @@ impl Direction {
     /// sequence, and the audio that follows must continue at the stream's clock, not where the burst
     /// began (RFC 4733 §2.5.1.2, RFC 3550 §5.1).
     fn advance_timestamp_past_burst(&mut self, ticks: u32) {
-        self.egress_timestamp = self
-            .egress_timestamp
-            .wrapping_add(self.egress_timestamp_increment.wrapping_mul(ticks));
+        let before = self.egress_timestamp;
+        self.egress_timestamp =
+            before.wrapping_add(self.egress_timestamp_increment.wrapping_mul(ticks));
+        // The party's clock must not count these ticks again when its audio resumes (join.rs).
+        self.note_spent_ticks(before);
     }
 
     /// Advance an active injection by one tick, emitting at most one egress packet. Clears the
@@ -2648,12 +2651,6 @@ impl Direction {
         if self.blocked {
             return Ok(admitted);
         }
-        // While a prompt / DTMF burst plays toward this party, suppress the transcoded audio so the
-        // injection is heard cleanly (the playout clock drives the egress instead — see `tick_injection`).
-        if self.ingress_yields_to_injection() {
-            return Ok(admitted);
-        }
-
         // Decode → fold to mono → (noise suppression) → echo cancel → record/fork → (silence) →
         // resample → encode → transmit, on this direction's preallocated decode scratch. The buffer is
         // moved out of `self` for the frame so the pipeline below can borrow `self` mutably, and put
@@ -2789,7 +2786,7 @@ impl Direction {
         // How much of the sender's clock passed with no packet before this one (DTX, loss). Taken
         // before any early return below so the ingress clock always follows the stream; spent on the
         // egress clock only where this frame is actually re-encoded.
-        let carried_gap = self.ingress_clock.advance(
+        let carried_gap = self.advance_ingress_clock(
             stream_ssrc,
             parsed.timestamp.wrapping_add(skipped_ticks),
             samples,
@@ -8632,6 +8629,96 @@ mod tests {
             })
             .expect("a beep event on the A leg");
         assert_eq!(found, ("tag-a".to_string(), Some("tag-b".to_string())));
+    }
+
+    /// The answering-machine case: the machine's tone reaches the party a prompt is being played
+    /// to, and the detector on that party's leg still hears it.
+    #[test]
+    fn a_record_tone_is_detected_while_a_prompt_plays_toward_the_other_party() {
+        let mut call = beep_armed_call(Some(320));
+        // A prompt toward B withholds what A says from B; A's leg is the one the tone arrives on.
+        call.start_prompt(false, prompt_player(200), 1, &mut Vec::new());
+        assert!(call.has_injection());
+        let mut out = Vec::new();
+        let mut events = Vec::new();
+        for (sequence, frame) in beep_frames(200, 1400.0, 400, 900).into_iter().enumerate() {
+            call.process(
+                &rx(
+                    1,
+                    A_ADDR,
+                    ulaw_rtp_pcm(sequence as u16, 0x0A0A_0A0A, &frame),
+                ),
+                &mut out,
+                &mut events,
+            );
+        }
+        assert!(call.has_injection(), "the prompt was still playing");
+        assert!(out.is_empty(), "none of A's audio was transcoded to B");
+        let heard: Vec<&Event> = events
+            .iter()
+            .filter(|event| matches!(event, Event::BeepDetected { .. }))
+            .collect();
+        assert_eq!(heard.len(), 1, "the tone is reported once: {events:?}");
+    }
+
+    /// The far-end reference the canceller of A's uplink reads is what B's audio sent toward A. A
+    /// prompt toward B must not stop A's uplink being decoded, or the reference is never drained.
+    #[test]
+    fn the_echo_reference_is_drained_while_a_prompt_plays_toward_the_other_party() {
+        let direction =
+            |ingress: u64, source: &str, egress: u64, destination: &str, cancels: bool| {
+                DirectionConfig {
+                    ingress_endpoint: endpoint(ingress),
+                    accepted_source: SourceFilter::Exact(addr(source).ip()),
+                    egress_endpoint: endpoint(egress),
+                    egress_dst: addr(destination),
+                    decoder: Box::new(G711::ulaw()),
+                    encoder: Box::new(G711::ulaw()),
+                    egress_ssrc: 0xB000_0EC0,
+                    egress_payload_type: 0,
+                    telephone_event_in: None,
+                    comfort_noise_in: None,
+                    telephone_event_out: None,
+                    noise_suppression: false,
+                    echo: EchoProfile {
+                        enabled: cancels,
+                        ..EchoProfile::default()
+                    },
+                    beep_detection: false,
+                    beep_cadence_guard_ms: None,
+                    produce_echo_reference: !cancels,
+                    ingress_mos_codec: siphon_rtp_hep::mos::Codec::G711,
+                    ingress_codec: None,
+                }
+            };
+        // A's uplink (a_to_b) cancels against b_to_a's egress, which is what A hears.
+        let mut call = MediaCall::new(
+            "call-echo",
+            "tag-a",
+            Some("tag-b".into()),
+            direction(1, A_ADDR, 2, B_ADDR, true),
+            direction(2, B_ADDR, 1, A_ADDR, false),
+            true,
+        );
+        assert!(call.a_to_b.echo_canceller.is_some(), "A's uplink cancels");
+        call.start_prompt(false, prompt_player(200), 1, &mut Vec::new());
+        let level = |call: &MediaCall| call.b_to_a.echo_reference.as_ref().map(|r| r.length);
+        let mut out = Vec::new();
+        for sequence in 0..40u16 {
+            let frame = vec![1000i16; 160];
+            call.process(
+                &rx(2, B_ADDR, ulaw_rtp_pcm(sequence, 0x0B0B_0B0B, &frame)),
+                &mut out,
+                &mut Vec::new(),
+            );
+            assert_eq!(level(&call), Some(160), "B's frame is the reference");
+            call.process(
+                &rx(1, A_ADDR, ulaw_rtp_pcm(sequence, 0x0A0A_0A0A, &frame)),
+                &mut out,
+                &mut Vec::new(),
+            );
+            assert_eq!(level(&call), Some(0), "A's uplink decoded and drained it");
+        }
     }
 
     #[test]

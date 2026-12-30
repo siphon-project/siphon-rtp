@@ -1115,6 +1115,71 @@ mod tests {
         );
     }
 
+    /// A prompt of `frames` 20 ms frames, constant level, for the tests that play one toward B.
+    fn prompt_toward_b(frames: usize) -> siphon_rtp_media::player::PcmPlayer {
+        use siphon_rtp_media::fanout::MediaSink as _;
+        use siphon_rtp_media::player::{PcmPlayer, PcmRepeat, WavSource};
+        let mut recorder = siphon_rtp_media::wav::WavRecorder::new(8000, 1);
+        recorder.write_pcm(&vec![2000i16; 160 * frames]);
+        let wav = recorder.into_wav();
+        let source = WavSource::parse(&wav).expect("wav");
+        PcmPlayer::new(&source, PcmRepeat::Times(1), 0)
+    }
+
+    /// A party that speaks through a 5 s prompt played to B, pauses 2 s, then speaks again: the
+    /// egress clock stays on wall time in either phase of the tick against the party's packets.
+    #[test]
+    fn the_egress_clock_follows_wall_time_through_a_prompt_the_party_talks_over() {
+        for phase in [0u64, 1, 5, 10, 15, 19] {
+            let mut sim = Sim::new(ulaw_to_alaw_egress_ptime(20), None, phase);
+            sim.party_sends((0..300).chain(400..500), 0, 3);
+            sim.run_until(1_000);
+            sim.call
+                .start_prompt(false, prompt_toward_b(250), 1, &mut Vec::new());
+            sim.run_until(10_300);
+            assert!(!sim.call.has_injection(), "the prompt drained");
+            assert!(
+                sim.worst_clock_error_ms() <= 20,
+                "phase {phase}: the egress clock is {} ms off wall time",
+                sim.worst_clock_error_ms()
+            );
+        }
+    }
+
+    /// The same for a DTMF burst, with the party sending through it and silent through it.
+    #[test]
+    fn the_egress_clock_follows_wall_time_through_a_dtmf_burst() {
+        for (phase, party_talks) in [
+            (0u64, true),
+            (7, true),
+            (19, true),
+            (0, false),
+            (7, false),
+            (19, false),
+        ] {
+            let mut sim = Sim::new(ulaw_to_alaw_egress_ptime(20), None, phase);
+            sim.call.a_to_b.telephone_event_out = Some(TELEPHONE_EVENT);
+            if party_talks {
+                sim.party_sends((0..400).chain(450..500), 0, 3);
+            } else {
+                sim.party_sends((0..50).chain(200..400), 0, 3);
+            }
+            sim.run_until(1_000);
+            assert_eq!(
+                sim.call
+                    .start_play_dtmf(false, "1234", 200, 10, 100, &mut Vec::new()),
+                crate::media_pipeline::PlayDtmfOutcome::Started
+            );
+            sim.run_until(8_300);
+            assert!(!sim.call.has_injection(), "the burst drained");
+            assert!(
+                sim.worst_clock_error_ms() <= 20,
+                "phase {phase} talking {party_talks}: the egress clock is {} ms off wall time",
+                sim.worst_clock_error_ms()
+            );
+        }
+    }
+
     #[test]
     fn the_egress_clock_follows_wall_time_across_a_single_loss() {
         let mut sim = whisper_sim(20, 9);

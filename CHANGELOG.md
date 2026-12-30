@@ -37,6 +37,15 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   pipeline. A pipeline that cannot take the direction fails the verb `reoffer-gate-undelivered`, and
   a re-offer refused after its direction was recorded puts the direction back.
 
+- **A prompt or DTMF burst no longer cuts the other party out of recordings, forks and detectors.**
+  While `play_media` or `play_dtmf` played toward a party, the ingress that would have been
+  transcoded to it was dropped before the decode, so a decoded recording, the forks, a decoded
+  WebSocket tee, record-tone detection and the echo canceller saw nothing for the prompt's length. The
+  decode and everything fed from it now run as usual; only the transcoded transmit toward the party
+  is withheld, as before, and the transcode resumes right after the prompt. The egress timestamp
+  stays on the stream's clock across the injection, and a DTMF burst no longer counts its own length
+  twice.
+
 ## [1.13.0] — 2026-12-29
 
 ### Added

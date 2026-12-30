@@ -536,10 +536,11 @@ impl Direction {
         }
     }
 
-    /// Whether this direction's ingress is dropped undecoded because a prompt or burst plays toward
-    /// its party. An isolated direction (a split or a takeover) transcodes nothing toward its party
-    /// anyway, but its decode still has to run: it feeds the bot, the forks and the recordings with
-    /// what the other party says, and a prompt played to the parked party must not cut that off.
+    /// Whether this direction's transcoded audio is withheld from its party because a prompt or
+    /// burst plays toward it. Its ingress is still decoded: the recordings, forks, tees and detectors
+    /// keep what the other party says, and only the encode and transmit toward the party stand
+    /// aside. An isolated direction (a split or a takeover) transcodes nothing toward its party
+    /// anyway and has its own taps (`feed_split_taps`), so it is not asked to yield.
     pub(super) fn ingress_yields_to_injection(&self) -> bool {
         self.injection.is_some() && self.split.is_none()
     }
