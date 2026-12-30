@@ -413,6 +413,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // Switch the RTP endpoint(s) to Redirect so the dispatcher routes them to the media actor,
         // which is registered first: the first redirected datagram must find it, not be dropped.
         for endpoint in &redirect_endpoints {
+            #[cfg(test)]
+            if *self
+                .redirect_fault
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                == Some(*endpoint)
+            {
+                self.media.deregister(call_id);
+                return Err("install processing redirect: the datapath refused (test)".to_string());
+            }
             if let Err(error) = self.datapath.install_flow(*endpoint, FlowAction::Redirect) {
                 self.media.deregister(call_id);
                 return Err(format!("install processing redirect: {error}"));
@@ -1356,6 +1366,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // …and the SIPREC raw tees, from the same first packet.
             for (source_a, tee) in carried.raw_tees {
                 call.add_raw_tee(source_a, tee);
+            }
+            // …and the pcap capture, into the same files.
+            let capture = carried
+                .capture
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(capture) = capture {
+                call.start_capture(capture);
             }
         }
     }

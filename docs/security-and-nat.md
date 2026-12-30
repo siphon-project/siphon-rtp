@@ -2143,15 +2143,16 @@ only who owns them, never what each leg accepts.
   exactly what could not be: a single-leg host and the lender are always put back; a two-leg host whose
   relay is in the kernel datapath is put back by installing the flows it had (its released peer is
   freed only once the join is recorded, so they are still valid); a two-leg host whose media ran in an
-  actor with nothing but a DTMF block (`block_dtmf`) or an interception on it is put back as a
+  actor with nothing but a DTMF block (`block_dtmf`), an interception, a decoded recording, a tee, a
+  SIPREC subscription or a pcap capture (its audio taps alone) on it is put back as a
   relay-only actor built from the flows it had: its RTP endpoints drop first, the actor registers
   with each party's block, the kept leg's gate and learned latch (the kept party, if NATed, keeps
   its reply address; the host's other party latches afresh inside its unchanged gate and is sent to
-  its signalled address until its next packet, as on any promotion) and the interception taps
-  already on it, and only then do the
-  endpoints redirect to it, so no `Forward` rule ever relays a blocked RFC 4733 telephone-event or an
-  untapped packet verbatim; when that cannot be done the endpoints stay `Drop` and the answer names
-  the call to delete. A two-leg host whose media ran in an actor with anything else on it, or on a
+  its signalled address until its next packet, as on any promotion), the interception taps and the
+  capture's taps (the same files, both parties, as before the join) already on it, and only then do the
+  endpoints redirect to it, so no `Forward` rule ever relays a blocked RFC 4733 telephone-event, an
+  untapped packet or an uncaptured one verbatim; when that cannot be done (the capture cannot be put
+  back included) the endpoints stay `Drop` and the answer names the call to delete. A two-leg host whose media ran in an actor with anything else on it, or on a
   crypto bridge, cannot be rebuilt from the one leg held (the bridge flows are gone), so the answer
   names it as the call to delete and its interceptions end `transport_error`. A call that
   ends while the join moves is never recorded as joined: the survivor goes back, and the answer names
@@ -2172,6 +2173,18 @@ only who owns them, never what each leg accepts.
   the calls are written, so no refusal leaves a half-applied call.
   The superseded pair and any stranger are dropped; nothing is re-latched and no gate is derived from
   the signalled address. An SDES host's rekey goes through the key the relay shares, in place.
+- **A capture follows its leg; it opens nothing.** A pcap capture (the spool, Layer 11) of either call goes on
+  into the same file: the relay is built with each call's capture taps on its own party, so a file holds the
+  datagrams that party sent after the gate and decryption (RFC 3711 section 3.3) and what the relay sent it
+  before protection, and a packet the gate refused is in no file. The other call's packets are never in a
+  call's file, and a capture on a secure bridge, which the join replaces, refuses the join. A two-party
+  host's join keeps one leg: that leg's file is the call's one leg file, from then on the party's packets
+  and the engine's own toward it (on the relay and on the call's own actor after the unjoin), and the
+  released leg's file is finalized at the join, as if that leg's call had ended (it holds nothing of
+  what happens after the release, and no later single-leg actor can take it as a second party and
+  write the kept party's traffic into it; it also holds no capture hold on the collapsed call).
+  A failed join puts a captured two-party host back on an actor that already carries its taps, before any
+  flow redirects to it.
 - **The commit window is closed to verbs.** While a join works on a call (and while the end of a join
   puts it back) both calls are claimed: the dispatcher answers every verb that would rebuild the
   media path `call-joined` (retry when it ends), a second join is `join-leg-busy`, and the verbs that

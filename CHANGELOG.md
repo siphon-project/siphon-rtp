@@ -14,7 +14,7 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   and `unjoin_leg`, each party staying on its own channel, and a `block_dtmf` goes with its call into
   the relay and back. `start_recording` (decoded), `stop_recording`, `block_dtmf` and `unblock_dtmf`
   are answered on a joined call, on the host's relay, instead of `call-joined`. A failed or refused
-  join leaves the file and the block as they were. A recording on a secure bridge and pcap stay
+  join leaves the file and the block as they were. A recording on a secure bridge and a pcap recording stay
   refused `join-leg-attachment` (`call-joined` while joined).
 - **A join carries WebSocket tees, SIPREC subscriptions and a two-party host's recording.** A tee
   (`attach_ws_tee`) goes on over the same connection across `join_leg`, `unjoin_leg` and a failed or
@@ -24,8 +24,20 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   host's relay, instead of `call-joined`. A two-party host's recording and tee keep the kept leg on
   its channel; the other channel carries the lender while joined and is silent after the unjoin, and
   the released leg's subscription stream stops. A `subscribe_request` naming the leg a join
-  released is refused. A WebSocket bridge or split, a tee on a secure bridge, a multi-source tee and
-  pcap stay refused.
+  released is refused. A WebSocket bridge or split, a tee on a secure bridge and a multi-source tee
+  stay refused.
+- **A join carries pcap captures; `join_leg` is advertised.** A running capture (`start_capture`, the
+  offer's `capture` flag) of either call goes on into the same file across `join_leg`, `unjoin_leg`
+  and a failed or refused join: the relay is built with each call's taps on its own party, so a file
+  holds only its own leg's packets (accepted ingress after the gate and decryption, and what is sent
+  the party before SRTP), before, during and after the join. `start_capture` and `stop_capture` are
+  answered on a joined call, a stop ends exactly that call's file, and a two-party host's capture
+  follows the leg the join keeps, whose file takes the engine's own packets toward it after the
+  unjoin, while the released leg's file is finalized at the join as if that leg's call had ended
+  (`pcap_finalized` `call_deleted`), so it holds no writer or hold and blocks no later capture. `start_capture`
+  is also accepted on a call a join collapsed to one leg. A two-party host with a capture is restored
+  by a failed join, its capture on the actor that takes it back. A capture on a secure bridge refuses the join
+  (`join-leg-attachment`). `node_info` now lists the `join_leg` feature.
 - **`reoffer` on a joined call.** The host's and the lender's `reoffer` are answered as that call's own
   (own `o=` with the version raised, own ICE credentials, the lender's DTLS fingerprint, setup and
   `a=tls-id` of its keyed association, the negotiated codec alone, the complement of an offered

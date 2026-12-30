@@ -24,7 +24,7 @@
 //! | free | the call (its own actor or kernel flows) | none | none | run; each holds the verb guard (`join_verb_guard`) from the dispatcher to its end, so a join answers busy meanwhile; the interception's own release takes no guard (it takes the lock) |
 //! | claimed (a `join_leg` before its record, or an end of a join) | the join | held | taken after the release loop, held to the end of the commit (a dissolve holds it throughout) | refused `call-joined` before they change anything; a release drops its reason and leaves the media alone |
 //! | joined (recorded) | the join's relay | none (dropped under the lock at the record's success) | free | refused `call-joined`; holds and releases are no-ops on the pipeline |
-//! | joined, a `reoffer` or a carried verb in flight (a decoded `start_recording`, `stop_recording`, `block_dtmf`, `unblock_dtmf`, `attach_ws_tee`, `detach_ws_tee`, `subscribe_request`, `subscribe_answer`, `unsubscribe`) | the join's relay | held by the verb (`Joins::claim_joined`, both calls), dropped at the verb's end | free | an unjoin or a reap waits for the verb (200 tries, 5 ms apart) and answers `join-leg-busy` if it outlasts the wait; the end of a deleted call ends the join regardless once the wait is out; a `reoffer` holds the interception lock from its last check that the join stands to its last write (the end of a join takes the same lock to take the pair, so the two are exclusive) and then answers `join-leg-ended` having written nothing; a carried verb does not hold that lock, and a `start_recording` whose join ended while its file was opening answers `call-joined: the join ended while the recording was being started; retry` and removes the file; any other verb is refused `call-joined`; the verb writes only the two calls' own state and the relay's egress gates, the gates before the calls |
+//! | joined, a `reoffer` or a carried verb in flight (a decoded `start_recording`, `stop_recording`, `block_dtmf`, `unblock_dtmf`, `attach_ws_tee`, `detach_ws_tee`, `subscribe_request`, `subscribe_answer`, `unsubscribe`, `start_capture`, `stop_capture`) | the join's relay | held by the verb (`Joins::claim_joined`, both calls), dropped at the verb's end | free | an unjoin or a reap waits for the verb (200 tries, 5 ms apart) and answers `join-leg-busy` if it outlasts the wait; the end of a deleted call ends the join regardless once the wait is out; a `reoffer` holds the interception lock from its last check that the join stands to its last write (the end of a join takes the same lock to take the pair, so the two are exclusive) and then answers `join-leg-ended` having written nothing; a carried verb does not hold that lock, and a `start_recording` whose join ended while its file was opening answers `call-joined: the join ended while the recording was being started; retry` and removes the file; any other verb is refused `call-joined`; the verb writes only the two calls' own state and the relay's egress gates, the gates before the calls |
 //! | dissolving | the join | held by `take_pair` | held | as claimed |
 //!
 //! The guard is taken in the dispatcher (`Engine::join_dispatch_guard`) for every verb that
@@ -38,7 +38,7 @@
 //! guarded verb therefore never overlap: a join arriving during a verb is `join-leg-busy`, a verb
 //! arriving on a claimed or joined call is `call-joined`. The verbs a joined call answers that are
 //! guarded are `reoffer` (restricted form, `join_leg/reoffer.rs`) and the carried verbs (a decoded
-//! `start_recording`, `stop_recording`, `block_dtmf`, `unblock_dtmf`, the tee and subscription verbs, `join_leg/refusal.rs`): they
+//! `start_recording`, `stop_recording`, `block_dtmf`, `unblock_dtmf`, the tee and subscription verbs and the two capture verbs, `join_leg/refusal.rs`): they
 //! take the join's own claim on both calls instead of a verb guard, so the end of the join cannot
 //! run under them, and a second such verb meanwhile answers `join-leg-busy`. A claim that fails on a verb is only
 //! transient (it took the keys, saw the verb and gave way), so the checks inside a verb look at
@@ -424,6 +424,8 @@ pub(super) struct JoinPause {
     armed: Mutex<Option<ArmedPause>>,
     /// The call whose media owner does not answer a surrender, once.
     surrender_fault: Mutex<Option<String>>,
+    /// The next restore of a captured two-party host cannot put its capture back, once.
+    capture_restore_fault: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -448,6 +450,17 @@ impl JoinPause {
         if let Ok(mut fault) = self.surrender_fault.lock() {
             *fault = Some(call_id.to_string());
         }
+    }
+
+    /// Make the next restore of a captured two-party host fail to put its capture back, once.
+    pub(super) fn fail_capture_restore(&self) {
+        self.capture_restore_fault
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) fn take_capture_restore_fault(&self) -> bool {
+        self.capture_restore_fault
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(super) fn take_surrender_fault(&self, call_id: &str) -> bool {
@@ -774,7 +787,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Err(reason) => {
                 // The lender's owner did not answer: nothing else was touched.
                 tracing::error!(target: "siphon_rtp::media", call_id = lender_id, reason, "join_leg: the lender's media owner did not hand its leg over");
-                self.carry_x3_across_answer_locked(call_id).await;
+                // The host was not touched: its actor still carries its capture.
+                self.carry_x3_keeping_capture_locked(call_id).await;
                 stopped.push(lender_id.to_string());
                 self.end_x3_of_stopped_call_locked(lender_id).await;
                 return error_result(
@@ -882,6 +896,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .await;
         self.carry_taps_onto(&mut media_call, lender_id, &lent_placement)
             .await;
+        // …and so do the pcap captures: the same files, from the relay's first packet.
+        if let Some(capture) = self.relay_capture_of_join(&host, &lent) {
+            media_call.start_capture(capture);
+        }
         let owner_events = self.event_sink(host.seat.owner);
         // This join's actor, by identity: an unwind stops it and never a later call's.
         let registration = Some(self.media.register(
@@ -956,6 +974,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     registration,
                     stopped,
                 )
+                .await;
+        }
+        // A two-party host's captures are the collapsed call's: the released leg's file ends here.
+        if !host.seat.single_leg {
+            self.restate_captures_after_collapse(call_id, host.kept_is_caller)
                 .await;
         }
         // The calls' recordings and DTMF blocks go on, on the relay.

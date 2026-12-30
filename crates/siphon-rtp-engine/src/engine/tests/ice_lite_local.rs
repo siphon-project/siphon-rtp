@@ -106,6 +106,20 @@ pub(super) fn lite_engine() -> Engine<UdpLoopbackDatapath> {
     engine
 }
 
+/// [`lite_engine`] with a pcap spool in `spool` (a capture can be started on its calls).
+pub(super) fn lite_spool_engine(spool: &std::path::Path) -> Engine<UdpLoopbackDatapath> {
+    let engine = super::pcap_capture::engine_with_spool(spool);
+    tokio::spawn(run_redirect_dispatcher(
+        engine.datapath().rx(),
+        engine.bridge(),
+        engine.media(),
+        engine.ws(),
+        engine.conference(),
+        None,
+    ));
+    engine
+}
+
 /// The engine's answer, checked to be an ICE-lite one with credentials of its own.
 pub(super) fn lite_answer(result: &CmdResult) -> sdp::MediaInfo {
     let text = ok_sdp_text(result);

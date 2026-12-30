@@ -34,19 +34,52 @@ fn reason_of(result: &CmdResult) -> String {
     }
 }
 
+/// Wait for `reached` (a join's arrival at `point`), or fail the test naming it.
+async fn arrival_at(reached: &tokio::sync::Notify, point: JoinPoint, wait: Duration) {
+    // A join refused before the point (or that never gets there) fails the test, it does not hang CI.
+    let arrived = tokio::time::timeout(wait, reached.notified()).await.is_ok();
+    assert!(
+        arrived,
+        "the join never reached {point:?} within {wait:?}: it was refused or ended before that point"
+    );
+}
+
 /// Run `join` and, once it reaches `point`, `act`; the join goes on when `act` is done.
 pub(super) async fn join_at<F>(rig: &Rig, point: JoinPoint, act: F) -> CmdResult
 where
     F: std::future::Future<Output = ()>,
 {
+    join_at_within(rig, point, act, LONG).await
+}
+
+/// [`join_at`] with the time the driver waits for the join to arrive, and again for the join and
+/// `act` to finish, given.
+pub(super) async fn join_at_within<F>(
+    rig: &Rig,
+    point: JoinPoint,
+    act: F,
+    wait: Duration,
+) -> CmdResult
+where
+    F: std::future::Future<Output = ()>,
+{
     let (reached, resume) = rig.engine.join_pause.arm(point);
     let driver = async {
-        reached.notified().await;
-        act.await;
+        arrival_at(&reached, point, wait).await;
+        let acted = tokio::time::timeout(wait, act).await.is_ok();
+        assert!(
+            acted,
+            "the action at {point:?} did not finish within {wait:?}"
+        );
         resume.notify_one();
     };
-    let (result, ()) = tokio::join!(rig.join(), driver);
-    result
+    match tokio::time::timeout(wait * 2, async { tokio::join!(rig.join(), driver) }).await {
+        Ok((result, ())) => result,
+        Err(_) => panic!(
+            "the join held at {point:?} did not answer within {:?}",
+            wait * 2
+        ),
+    }
 }
 
 /// Like [`join_at`], for an `act` that cannot finish until the join does (a command that waits for
@@ -58,12 +91,14 @@ async fn join_at_with_waiter(
 ) -> (CmdResult, CmdResult) {
     let (reached, resume) = rig.engine.join_pause.arm(point);
     let driver = async {
-        reached.notified().await;
+        arrival_at(&reached, point, LONG).await;
         tokio::time::sleep(Duration::from_millis(150)).await;
         resume.notify_one();
     };
-    let (result, waited, ()) = tokio::join!(rig.join(), waiter, driver);
-    (result, waited)
+    match tokio::time::timeout(LONG * 2, async { tokio::join!(rig.join(), waiter, driver) }).await {
+        Ok((result, waited, ())) => (result, waited),
+        Err(_) => panic!("the join held at {point:?} and its waiter did not answer"),
+    }
 }
 
 fn x3_ends(rig: &mut Rig) -> Vec<(String, X3EndReason)> {

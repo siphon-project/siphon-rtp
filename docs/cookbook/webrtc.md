@@ -574,6 +574,26 @@ the engine only accepts media consistent with the signalled/validated source
 than its media will be gated. The [Security & NAT](../security-and-nat.md) doc
 walks the accept path packet by packet.
 
+## Warm transfer: hand a browser to a caller already on the line
+
+A bot (a voice-AI takeover) talks to a browser on one call while a phone caller waits on
+another. To put the two through to each other without a new handshake for the browser,
+join the browser's leg into the caller's relay, then drop the bot's call:
+
+1. `attach_ws_bridge` is detached first (`detach_ws_bridge`); a call held by a bot is refused
+   `join-leg-ws-takeover`.
+2. `join_leg` with the caller's call as the host (`call_id`, `from_tag`) and the browser's call as
+   `leg`. The browser keeps its DTLS association, ICE pair and SRTP state, so it never handshakes
+   again (RFC 8842 section 5.5); the relay transcodes between its codec and the caller's.
+3. `delete` the bot's call if it has one of its own. Deleting either joined call ends the join and
+   leaves the other on its own pipeline (`join_ended`).
+
+Recordings, DTMF blocks, WebSocket tees, SIPREC subscriptions, lawful interception and pcap
+captures of either call keep running through the join (the same file, the same connection), and
+`start_capture`, `stop_capture` and the other carried verbs work while joined. Echo mode, a
+WebSocket bridge, a secure-bridge tap, a multi-source tee and a DTLS leg on both sides are refused by
+name; see `join_leg` in [the control reference](../control/json.md).
+
 ## See also
 
 - [Forwarding rooms](forwarding.md#a-browser-dispatcher): MCPTT floor control over a WebRTC data

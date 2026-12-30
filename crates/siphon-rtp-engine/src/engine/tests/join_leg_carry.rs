@@ -3,8 +3,8 @@
 //! What a call has attached rides a join: a decoded recording and a DTMF block keep running on the
 //! same file or actor state across the join, while the calls are joined and after they are unjoined,
 //! on the host and on the lender alike, and each can be asked for and stopped while joined. (A pcap
-//! recording or capture is refused by name; tees, subscriptions and a two-party host's recording are
-//! in `join_leg_taps`.)
+//! recording is refused by name; tees, subscriptions and a two-party host's recording are in
+//! `join_leg_taps`, a pcap capture in `join_leg_capture`.)
 
 use super::dtls_sdes_transcrypt::on_big_stack;
 use super::join_leg::{
