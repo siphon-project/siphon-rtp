@@ -323,35 +323,136 @@ fn a_neural_detector_that_cannot_be_built_fails_the_bridge_rather_than_downgradi
     );
 }
 
+/// Ports per window slot; the last port of a slot is the reservation padding, never handed out.
+const PORT_WINDOW_STRIDE: u32 = 64;
+
+/// Reserves one window of `span` + 1 ports in a slot of `base..base + slots * PORT_WINDOW_STRIDE`.
+///
+/// A window is an exclusive reservation, not a probe: before a slot is probed, a guard socket is bound
+/// on its padding port (`min + STRIDE - 1`, outside every span a slot hands out) and pushed into
+/// `guards`, which the caller keeps alive. A slot whose padding is already bound (another window of
+/// this process, or of another test process on the host, holds it) is skipped, so two users never
+/// walk the same slot, and the window stays theirs between the probe and the engine's first bind.
+fn reserve_port_window(
+    base: u32,
+    slots: u32,
+    start: u32,
+    span: u16,
+    guards: &mut Vec<std::net::UdpSocket>,
+) -> Option<(u16, u16)> {
+    assert!(
+        u32::from(span) < PORT_WINDOW_STRIDE - 1,
+        "span {span} must leave the padding port of the slot free"
+    );
+    for offset in 0..slots {
+        let min = base + ((start + offset) % slots) * PORT_WINDOW_STRIDE;
+        let max = min + u32::from(span);
+        let (Ok(min), Ok(max), Ok(padding)) = (
+            u16::try_from(min),
+            u16::try_from(max),
+            u16::try_from(min + PORT_WINDOW_STRIDE - 1),
+        ) else {
+            continue;
+        };
+        let Ok(guard) = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, padding)) else {
+            continue;
+        };
+        let free =
+            (min..=max).all(|port| std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok());
+        if free {
+            guards.push(guard);
+            return Some((min, max));
+        }
+    }
+    None
+}
+
 /// A media-port window of `span` + 1 consecutive loopback ports that nothing is bound on, for a test
 /// that needs a fixed range (an HA restore re-binds the exact ports the first node advertised).
 ///
 /// The windows are carved from 20 000..31 000, below the ephemeral range the phones bind in, and
-/// handed out per process (the process id and a counter pick the slot), so neither the tests of this
-/// process nor another run of the suite on the same host (another worktree, another session) holds
-/// the ports a restore is about to re-bind. A window with any port already in use is skipped.
+/// reserved exclusively (see [`reserve_port_window`]): the guard sockets live for the process, so
+/// neither another test of this process nor another run of the suite on the same host (another
+/// worktree, another session) is handed a window of a slot this process holds. A window with any port
+/// already in use is skipped.
 fn free_port_window(span: u16) -> (u16, u16) {
     use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Mutex;
     static NEXT: AtomicU32 = AtomicU32::new(0);
+    static GUARDS: Mutex<Vec<std::net::UdpSocket>> = Mutex::new(Vec::new());
     const BASE: u32 = 20_000;
-    const STRIDE: u32 = 64;
     const SLOTS: u32 = 170;
     let start = std::process::id().wrapping_mul(7) + NEXT.fetch_add(1, Ordering::Relaxed);
-    for offset in 0..SLOTS {
-        let min = BASE + ((start + offset) % SLOTS) * STRIDE;
-        let max = min + u32::from(span);
-        let free = (min..=max).all(|port| {
-            u16::try_from(port)
-                .ok()
-                .is_some_and(|port| std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok())
-        });
-        if free {
-            if let (Ok(min), Ok(max)) = (u16::try_from(min), u16::try_from(max)) {
-                return (min, max);
-            }
+    let mut guards = GUARDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reserve_port_window(BASE, SLOTS, start, span, &mut guards)
+        .unwrap_or_else(|| panic!("no free {span}-port window on loopback between 20000 and 31000"))
+}
+
+#[test]
+fn a_reserved_port_window_is_never_handed_out_twice() {
+    // Private range, so this test cannot disturb the shared one. The same start slot every time:
+    // an unguarded probe would hand the same window out again.
+    let mut guards = Vec::new();
+    let mut windows = Vec::new();
+    for _ in 0..4 {
+        windows.push(
+            reserve_port_window(46_000, 4, 0, 40, &mut guards).expect("a slot is still free"),
+        );
+    }
+    for (index, first) in windows.iter().enumerate() {
+        for second in &windows[index + 1..] {
+            assert!(
+                first.1 < second.0 || second.1 < first.0,
+                "windows overlap: {first:?} {second:?}"
+            );
         }
     }
-    panic!("no free {span}-port window on loopback between 20000 and 31000");
+    assert!(
+        reserve_port_window(46_000, 4, 0, 40, &mut guards).is_none(),
+        "every slot is reserved"
+    );
+}
+
+#[test]
+fn a_reserved_port_window_stays_held_after_the_probe_sockets_drop() {
+    let mut guards = Vec::new();
+    let (min, _max) = reserve_port_window(46_400, 2, 0, 40, &mut guards).expect("slot");
+    let padding = min + u16::try_from(PORT_WINDOW_STRIDE - 1).expect("stride fits");
+    assert!(
+        std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, padding)).is_err(),
+        "the slot padding is held, so no other prober can claim the slot"
+    );
+    drop(guards);
+    assert!(
+        std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, padding)).is_ok(),
+        "dropping the guards releases the slot"
+    );
+}
+
+#[test]
+fn concurrent_callers_get_disjoint_port_windows() {
+    let handles: Vec<_> = (0..8)
+        .map(|_| std::thread::spawn(|| free_port_window(40)))
+        .collect();
+    let windows: Vec<(u16, u16)> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("thread"))
+        .collect();
+    for (index, first) in windows.iter().enumerate() {
+        for second in &windows[index + 1..] {
+            assert!(
+                first.1 < second.0 || second.1 < first.0,
+                "windows overlap: {first:?} {second:?}"
+            );
+        }
+        let padding = first.0 + u16::try_from(PORT_WINDOW_STRIDE - 1).expect("stride fits");
+        assert!(
+            std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, padding)).is_err(),
+            "window {first:?} is not reserved"
+        );
+    }
 }
 
 /// Waits until every port of `min..=max` can be bound again, for the restore half of an HA test.
@@ -2144,10 +2245,11 @@ async fn restore_resumes_a_plain_relay_on_a_standby_at_the_same_ports() {
 #[tokio::test]
 async fn restore_rejects_a_stale_or_duplicate_call() {
     // A blob for a call that is already live is refused (no clobbering a live call).
+    let (min, max) = free_port_window(20);
     let engine = Engine::new(UdpLoopbackDatapath::with_port_range(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
-        27_000,
-        27_020,
+        min,
+        max,
     ));
     let (_phone_a, addr_a) = phone().await;
     engine
