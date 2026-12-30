@@ -17,6 +17,8 @@ use super::negotiate::{
 };
 use super::{error_result, unknown_call, Call, ClientId, Engine, Leg, Party};
 
+mod single_leg;
+
 /// What a re-offer needs from its call, copied out from under the registry guard: which party is
 /// re-offering, both legs, and everything either leg has already been presented with — a re-offer
 /// re-presents a leg, it never re-decides it.
@@ -42,6 +44,8 @@ struct ReofferState {
     /// A's own SDES key as last settled.
     near_remote_crypto: Option<CryptoAttribute>,
     near_last_real_remote: Option<SocketAddr>,
+    /// A's direction before this re-offer, put back when the re-offer is refused after it was recorded.
+    near_direction: sdp::MediaDirection,
     /// A terminated DTLS-SRTP offerer, re-presented to A with the engine's own fingerprint.
     near_dtls: Option<super::NearDtls>,
     far_dtls: bool,
@@ -109,6 +113,7 @@ impl ReofferState {
             near_local_crypto: call.near_local_crypto,
             near_remote_crypto: call.near_remote_crypto,
             near_last_real_remote: call.near_last_real_remote,
+            near_direction: call.near_direction,
             near_dtls: call.near_dtls.clone(),
             far_dtls: call.far_dtls,
             far_downgraded_to_plain: call.far_downgraded_to_plain,
@@ -271,6 +276,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 call.near.remote_rtp = state.near.remote_rtp;
                 call.near_last_real_remote = state.near_last_real_remote;
             }
+            self.restore_single_leg_direction(call_id, state);
         }
         committed
     }
@@ -809,6 +815,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(refusal) = self.joined_reoffer_refusal(client, call_id, from_tag, sdp) {
             return refusal;
         }
+        // A single-leg call keeps the DTLS association its caller leg is keyed under.
+        if let Some(refusal) = self.single_leg_dtls_refusal(client, call_id, from_tag, sdp) {
+            return refusal;
+        }
         // Floor keys the re-offer carries are installed in the SRTCP ledger before anything changes.
         if let Err(reason) = self.reserve_floor_keys(profile) {
             return CmdResult::Error {
@@ -961,6 +971,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Ok(advertisement) => advertisement,
             Err(refusal) => return *refusal,
         };
+        // A call the engine answered itself is answered by the engine again: its caller is shown
+        // the engine's own DTLS identity, never its own echoed back (RFC 8842 §5.5, RFC 5763 §5).
+        // The single-leg association lives in the DTLS bridge, so it is read from there.
+        let lent_dtls = lent_dtls.or_else(|| {
+            (state.far.is_none() && state.near_dtls.is_none() && presented_party == Party::Near)
+                .then(|| self.association_dtls_advertisement(call_id))
+                .flatten()
+        });
         let presented_media = presented_leg.engine_media();
         let mux_override = reoffer_mux_override(&presented_leg, &info, profile);
         let codec_policy = parse_codec_flags(&profile.flags);
@@ -1108,6 +1126,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             (None, Some(presentation), None)
         };
 
+        // Before the first write (the ICE agent rebuild below is one): a pipeline that cannot take
+        // the direction fails the verb, so a refused re-offer leaves the call as it was.
+        if let Err(refusal) = self.deliver_single_leg_gate(call_id, &state, &info).await {
+            return *refusal;
+        }
         if ice_restart {
             self.rebuild_ice_agents(
                 call_id,
@@ -1116,7 +1139,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 (&info, &offering_candidates),
             );
         }
-
         self.restart_lite_responder(
             state.far.is_none() && ice_restart,
             offering_leg.endpoint_ids(),
@@ -1154,7 +1176,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         // RFC 3264 §6.1: the answer's direction is the complement of the offered one, so a hold
         // offered `sendonly` is answered `recvonly` and the party reads its own hold back.
-        let reply = if joined.is_some() {
+        // The same holds for a call the engine answered itself: the engine is the answerer of every
+        // re-offer there, so a hold is never echoed back, and a declined video section carries
+        // none of the offerer's transport or keying lines.
+        let reply = if joined.is_none() && state.far.is_none() && party == Party::Near {
+            super::join_leg::reoffer::with_bare_declined_video(
+                super::join_leg::reoffer::with_answered_direction(reply, info.direction),
+            )
+        } else if joined.is_some() {
             let reply = super::join_leg::reoffer::with_bare_declined_video(
                 super::join_leg::reoffer::with_answered_direction(reply, info.direction),
             );

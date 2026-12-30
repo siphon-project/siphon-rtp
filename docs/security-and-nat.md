@@ -170,6 +170,16 @@ Only **accept** (and only latch from) media whose source matches the address lea
   re-answer from B with no hint gated B on its RFC 1918 `c=`. Neither case widens what the engine
   accepts: one proxy-observed address replaces another, and the latch still governs from the first
   accepted packet.
+- **A single-leg re-offer is answered by the engine as itself.** A call with no far leg (answered
+  with `answer_local`, not joined) has its caller's re-offer answered with the engine's own
+  certificate fingerprint and the `a=setup` of the role the association runs (RFC 8842 §5.5, RFC 5763
+  §5: the association and its keys are kept, no new handshake), never the caller's own keying echoed
+  back, and with the complement of the offered direction (RFC 3264 §6.1). A re-offer that would need
+  another association is refused `reoffer-dtls-changed` first: another certificate fingerprint (RFC
+  8842 §3.1), swapped roles (RFC 4145 §4.1 allows no active/active or passive/passive) or a plain RTP
+  or SDES offer on the DTLS leg. On a call served by the media pipeline the direction (or a zero
+  address on a leg without ICE, RFC 3264 §8.4) also gates the egress toward a held caller; a seat in a
+  room has no such gate yet.
 - **A re-offer presents the leg facing its recipient, never the offerer's.** A re-offer from A is
   delivered to B, so it carries the far leg's endpoints, candidates and keying exactly as the original
   offer did; one from B is delivered to A and carries the near leg (RFC 3264 §8 — a subsequent offer

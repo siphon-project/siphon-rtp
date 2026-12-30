@@ -22,6 +22,21 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   while it runs, so an unjoin waits for it; a delete that outlasts the wait ends the join and the
   re-offer answers `join-leg-ended` having written nothing.
 
+### Fixed
+
+- **`reoffer` of a call the engine answered itself.** A browser on DTLS-SRTP that re-offered a
+  call with no far leg (`answer_local`) was shown its own certificate fingerprint and `a=setup`
+  again instead of the engine's, and its offered direction echoed back. The answer now restates the
+  engine's fingerprint and the `a=setup` of the role the association runs, so the association and
+  its keys are kept (RFC 8842 section 5.5, RFC 5763 section 5), answers the complement of the
+  offered direction (RFC 3264 section 6.1) and leaves a declined video section bare. A re-offer
+  that would need another association (another fingerprint, swapped roles, or plain RTP or SDES on
+  the DTLS leg) is refused `reoffer-dtls-changed` before anything is written. A hold (`sendonly`,
+  `inactive`, or a zero address on a leg without ICE) now also stops the egress toward the caller
+  and the unhold resumes it; before, only the first answer applied the direction to the media
+  pipeline. A pipeline that cannot take the direction fails the verb `reoffer-gate-undelivered`, and
+  a re-offer refused after its direction was recorded puts the direction back.
+
 ## [1.13.0] — 2026-12-29
 
 ### Added

@@ -140,6 +140,7 @@ pub(super) fn sender_info() -> [u8; 20] {
 }
 
 mod secure_hold;
+mod single_leg_dtls_reoffer;
 mod siprec_per_leg;
 mod split_recording_teardown;
 mod srtcp_ledger;

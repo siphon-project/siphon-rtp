@@ -66,14 +66,18 @@ impl Browser {
         )
     }
 
-    fn plain_offer(&self) -> String {
+    pub(super) fn plain_offer(&self) -> String {
         self.offer(&format!(
             "m=audio {} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=rtcp-mux\r\n",
             self.signalled_address.port()
         ))
     }
 
-    fn dtls_offer(&self, fingerprint: &siphon_rtp_dtls::Fingerprint, setup: &str) -> String {
+    pub(super) fn dtls_offer(
+        &self,
+        fingerprint: &siphon_rtp_dtls::Fingerprint,
+        setup: &str,
+    ) -> String {
         let hex = fingerprint
             .bytes
             .iter()
@@ -222,7 +226,7 @@ fn prompt() -> PlayMediaSource {
     }
 }
 
-async fn play_prompt(engine: &Engine<UdpLoopbackDatapath>, call_id: &str) {
+pub(super) async fn play_prompt(engine: &Engine<UdpLoopbackDatapath>, call_id: &str) {
     let played = engine
         .handle(
             CLIENT,
@@ -245,7 +249,7 @@ async fn play_prompt(engine: &Engine<UdpLoopbackDatapath>, call_id: &str) {
     );
 }
 
-async fn answer_local_plain(
+pub(super) async fn answer_local_plain(
     engine: &Engine<UdpLoopbackDatapath>,
     call_id: &str,
     offer: String,
