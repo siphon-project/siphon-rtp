@@ -34,6 +34,9 @@ pub(in crate::engine) struct CarriedIngress {
     /// The SIPREC raw tees of the call's subscriptions (`party A`, tee), on the actor from its first
     /// packet like the sinks.
     pub(in crate::engine) raw_tees: Vec<(bool, crate::media_pipeline::RawTee)>,
+    /// The call's pcap capture (the same files), as the taps of the actor it starts with. Behind a
+    /// mutex for the same reason as the sinks.
+    pub(in crate::engine) capture: Mutex<Option<crate::media_pipeline::ActorCapture>>,
 }
 
 /// One recording sink to carry: `(is_ingress, party A, sink)`.
@@ -345,6 +348,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let (tee_sinks, raw_tees) = self.native_tee_taps(call_id).await;
         let teed = !tee_sinks.is_empty();
         sinks.extend(tee_sinks);
+        // The call's pcap capture goes on the actor the same way: the same files from its first packet.
+        let captured = self.capture_to_carry(call_id).await;
+        let captured_on_actor = captured.is_some();
         self.join_carry.insert(
             call_id.to_string(),
             CarriedIngress {
@@ -356,6 +362,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 peer_dtmf_blocked: false,
                 sinks: Mutex::new(sinks),
                 raw_tees,
+                capture: Mutex::new(captured),
             },
         );
         let held = self
@@ -411,7 +418,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 call.promotion_reasons.insert(PromotionReason::WsTee);
             }
         }
+        if captured_on_actor {
+            if let Some(mut call) = self.calls.get_mut(call_id) {
+                call.promotion_reasons.insert(PromotionReason::Capture);
+            }
+            // Already on the actor: the answer carry below leaves it there instead of taking the
+            // taps off and putting them on again.
+            self.note_capture_carried(call_id);
+        }
         self.carry_x3_across_answer_locked(call_id).await;
+        self.forget_capture_carried(call_id);
         true
     }
 

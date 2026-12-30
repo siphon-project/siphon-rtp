@@ -40,7 +40,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         client: ClientId,
         command: &Command,
     ) -> Result<Option<super::DispatchHold<'_>>, String> {
-        let Some(call_id) = command_call_id(command) else {
+        let Some(call_id) = Self::joined_call_id(command) else {
             return Ok(None);
         };
         if command.is_conference() || Self::answers_when_joined(command) {
@@ -74,12 +74,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .map(|guard| Some(super::DispatchHold::Verb(guard)))
     }
 
+    /// The call a command addresses for the join's gates: [`command_call_id`], and the call of the
+    /// two capture verbs, which the other gates leave to the capture's own refusals.
+    fn joined_call_id(command: &Command) -> Option<&str> {
+        match command {
+            Command::StartCapture(start) => Some(&start.call_id),
+            Command::StopCapture(stop) => Some(&stop.call_id),
+            other => command_call_id(other),
+        }
+    }
+
     /// The verbs that start, stop or change what a join carries (a decoded recording, the DTMF
-    /// block, a WebSocket tee, a SIPREC subscription): a joined call answers them on the host's
-    /// relay, where the carried attachments sit, holding the join's claim like `reoffer` does. A pcap
-    /// recording, a multi-source recording or tee, a bridge and every other tap stay `call-joined`.
+    /// block, a WebSocket tee, a SIPREC subscription, a pcap capture): a joined call answers them on
+    /// the host's relay, where the carried attachments sit, holding the join's claim like `reoffer`
+    /// does. A pcap recording, a multi-source recording or tee, a bridge and every other tap stay
+    /// `call-joined`.
     fn carried_while_joined(command: &Command) -> bool {
         match command {
+            Command::StartCapture(_) | Command::StopCapture(_) => true,
             Command::StopRecording { .. }
             | Command::BlockDtmf { .. }
             | Command::UnblockDtmf { .. }
@@ -136,8 +148,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// its media owner is changing under it; the refusal then says to retry.
     ///
     /// A decoded `start_recording`, `stop_recording`, `block_dtmf` and `unblock_dtmf` of a joined call
-    /// are answered on the host's relay ([`Self::carried_while_joined`]), and so are a WebSocket tee
-    /// and a SIPREC subscription.
+    /// are answered on the host's relay ([`Self::carried_while_joined`]), and so are a WebSocket tee,
+    /// a SIPREC subscription and a pcap capture (`start_capture`, `stop_capture`).
     ///
     /// A `reoffer` of a joined call is answered in its restricted form (RFC 3264 §8: it answers its
     /// own party, keeps its own `o=`, ICE and DTLS identity, and changes neither the codec nor the
@@ -150,7 +162,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         client: ClientId,
         command: &Command,
     ) -> Option<CmdResult> {
-        let call_id = command_call_id(command)?;
+        let call_id = Self::joined_call_id(command)?;
         if command.is_conference() {
             return None;
         }

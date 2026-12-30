@@ -415,5 +415,14 @@ fn build_features() -> Vec<String> {
         // (`ws_bridge_ended` `restored`). An engine without it ignores both fields and takes over
         // the offerer, so a controller sends a mode other than `takeover` only when this is listed.
         "ws_bridge_join".to_string(),
+        // `join_leg` / `unjoin_leg`: a browser's keyed DTLS-SRTP leg joined with another call's leg
+        // in one relay, with no handshake and no re-INVITE. Advertised only once everything a call
+        // can carry follows its leg through the join: a hold or re-offer of either call, decoded
+        // recordings, DTMF blocks, lawful interception, WebSocket tees and SIPREC subscriptions, a
+        // two-party host's recording, and a pcap capture (the same file). A controller gates sending
+        // the verb on this entry; what is still refused is named in docs/control/json.md (among it a
+        // pcap recording, `start_recording` with `format: pcap`, a WebSocket bridge or split, echo,
+        // text and a DTLS leg on both sides).
+        "join_leg".to_string(),
     ]
 }

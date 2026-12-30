@@ -127,13 +127,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let read = host.read;
         let blocked = host.taken.dtmf_blocked_legs;
         let intercepted = self.x3_sessions.contains_key(read.call_id.as_str());
-        // A recording, a tee or a SIPREC subscription was fed by the relay-only actor the call had,
-        // and goes on a new one the same way (`carry_relay_restore`).
+        // A recording, a tee, a capture or a SIPREC subscription was fed by the relay-only actor the
+        // call had, and goes on a new one the same way (`carry_relay_restore`).
         let attached = self.calls.get(read.call_id.as_str()).is_some_and(|call| {
             call.promotion_reasons.iter().any(|reason| {
                 matches!(
                     reason,
-                    PromotionReason::AudioRecording | PromotionReason::WsTee
+                    PromotionReason::AudioRecording
+                        | PromotionReason::WsTee
+                        | PromotionReason::Capture
                 )
             })
         }) || self
@@ -176,7 +178,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return false;
         }
         if intercepted {
-            self.carry_x3_across_answer_locked(&read.call_id).await;
+            // The capture is already on the actor the call was put back on.
+            self.carry_x3_keeping_capture_locked(&read.call_id).await;
         }
         // A release that ended an interception while the claim was held left the pipeline to this
         // join (`demote_if_idle`): settle it now that the call is its own again.
@@ -185,7 +188,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     /// The relay-only actor of a held two-party host, built from its stored flows with its holds on it
-    /// before it registers.
+    /// before it registers. `false` when a hold cannot be put on it (its capture), in which case no
+    /// actor is built and no endpoint is redirected.
     async fn restore_held_relay(
         &self,
         host: &HeldLeg<'_>,
@@ -207,7 +211,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         } else {
             return false;
         }
-        self.carry_relay_restore(&read.call_id, host, blocked).await;
+        if !self.carry_relay_restore(&read.call_id, host, blocked).await {
+            tracing::error!(target: "siphon_rtp::media", call_id = read.call_id, "join_leg: a two-party host's capture could not be put back");
+            return false;
+        }
         let promoted = self.promote_passthrough(&read.call_id).await;
         self.join_carry.remove(read.call_id.as_str());
         if let Err(reason) = promoted {

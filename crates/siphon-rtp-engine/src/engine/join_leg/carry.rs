@@ -52,6 +52,35 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         Ok((host_placement, Placement::single(false, lent_rate)))
     }
 
+    /// The pcap captures of both calls as the taps of the relay about to stand: the host's kept leg is
+    /// party A, the lender's party B, each feeding its own call's file (see `capture_session/joined.rs`).
+    pub(super) fn relay_capture_of_join(
+        &self,
+        host: &LegRead,
+        lent: &LegRead,
+    ) -> Option<crate::media_pipeline::ActorCapture> {
+        use crate::media_pipeline::Party as RelayParty;
+        // A single-leg host's one party is A; a two-party host's is the one it keeps.
+        let host_party = if host.seat.single_leg || host.kept_is_caller {
+            RelayParty::A
+        } else {
+            RelayParty::B
+        };
+        self.join_relay_capture(
+            (
+                &host.call_id,
+                host_party,
+                host.seat.leg.rtp.id,
+                host.seat.leg.rtp.local_addr,
+            ),
+            (
+                &lent.call_id,
+                lent.seat.leg.rtp.id,
+                lent.seat.leg.rtp.local_addr,
+            ),
+        )
+    }
+
     /// Route both calls' attachment controls to the relay and note what each call carries. Run once
     /// the join is recorded, with the claim held. `host_blocked` / `lender_blocked` say whose DTMF
     /// block the relay was built with.
@@ -84,6 +113,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 if self.has_live_tee(call_id) {
                     call.promotion_reasons.insert(PromotionReason::WsTee);
                 }
+                if self.is_capturing(call_id) {
+                    call.promotion_reasons.insert(PromotionReason::Capture);
+                }
             }
         }
     }
@@ -92,14 +124,29 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// What the relay-only actor of a restored two-party host starts with (`blocked`: party A, then
     /// B): the kept leg's gate, learned latch and destination, each party's DTMF block, and its
-    /// recordings, tees and SIPREC raw tees. Taken by the promotion before the actor registers, so no
-    /// telephone-event crosses unblocked and no audio crosses unheard.
+    /// recordings, tees, SIPREC raw tees and pcap capture. Taken by the promotion before the actor
+    /// registers, so no telephone-event crosses unblocked and no audio crosses unheard or uncaptured.
+    /// `false` when the call's capture cannot be put on it: nothing is carried then, and the caller
+    /// reports the host stopped.
     pub(super) async fn carry_relay_restore(
         &self,
         call_id: &str,
         host: &super::restore::HeldLeg<'_>,
         blocked: [bool; 2],
-    ) {
+    ) -> bool {
+        // The capture's taps, in the host's own two-party terms, on the same files.
+        let capture = if self.is_capturing(call_id) {
+            match self.capture_to_carry(call_id).await {
+                Some(capture) => Some(capture),
+                None => return false,
+            }
+        } else {
+            None
+        };
+        #[cfg(test)]
+        if capture.is_some() && self.join_pause.take_capture_restore_fault() {
+            return false;
+        }
         // The host's own attachments, in its own two-party terms (the actor is the relay it had).
         let mut sinks = self.recording_sinks_to_carry(call_id).await;
         let (tee_sinks, raw_tees) = self.native_tee_taps(call_id).await;
@@ -115,8 +162,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 peer_dtmf_blocked: blocked[1],
                 sinks: std::sync::Mutex::new(sinks),
                 raw_tees,
+                capture: std::sync::Mutex::new(capture),
             },
         );
+        true
     }
 }
 

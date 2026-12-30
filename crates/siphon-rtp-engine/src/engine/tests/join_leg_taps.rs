@@ -112,7 +112,7 @@ fn assert_one_connection(server: &TeeServer, name: &str) {
 /// Both parties talk in every phase, so every call's own tee has frames to show who was heard:
 /// before the join both speak, then (joined) the host alone, the browser alone, both, then after the
 /// unjoin both again.
-async fn conversation(rig: &mut Rig) {
+pub(super) async fn conversation(rig: &mut Rig) {
     rig.both_send((0, 0), BEFORE, (true, true)).await;
     rig.join_ok().await;
     rig.events_of();

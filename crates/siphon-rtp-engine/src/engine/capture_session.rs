@@ -16,6 +16,8 @@
 //!
 //! [`media_pipeline`]: crate::media_pipeline
 
+mod joined;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -48,9 +50,22 @@ struct PendingCapture {
     request: CaptureRequest,
 }
 
+/// What a capture file is to a call whose join collapsed it to one leg (see [`joined`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LegRole {
+    /// The file as it was asked for: its party's, or the whole call's.
+    #[default]
+    Standard,
+    /// The file of the leg a join kept: the call's one leg now, so it holds that party's packets and
+    /// what the engine itself sends it, both ways.
+    Kept,
+}
+
 /// One capture file of a call: one party's leg, or the whole call.
 struct LegCapture {
     coverage: CaptureCoverage,
+    /// See [`LegRole`].
+    role: LegRole,
     /// The party the capture was asked for. A whole-call capture covers both; this is the one whose
     /// tag it was started with.
     party: Party,
@@ -81,14 +96,19 @@ struct CallCapture {
 struct PartySinks {
     a: Option<Arc<CaptureSink>>,
     b: Option<Arc<CaptureSink>>,
+    /// The file of the leg a join kept, which takes the engine's own packets toward that leg too.
+    kept: Option<Arc<CaptureSink>>,
 }
 
 impl PartySinks {
     fn of<'a>(
-        entries: impl Iterator<Item = (CaptureCoverage, Party, &'a Arc<CaptureSink>)>,
+        entries: impl Iterator<Item = (CaptureCoverage, Party, LegRole, &'a Arc<CaptureSink>)>,
     ) -> Self {
         let mut sinks = Self::default();
-        for (coverage, party, sink) in entries {
+        for (coverage, party, role, sink) in entries {
+            if role == LegRole::Kept {
+                sinks.kept = Some(sink.clone());
+            }
             if coverage == CaptureCoverage::Call || party == Party::A {
                 sinks.a = Some(sink.clone());
             }
@@ -100,7 +120,10 @@ impl PartySinks {
     }
 
     fn of_legs(legs: &[LegCapture]) -> Self {
-        Self::of(legs.iter().map(|leg| (leg.coverage, leg.party, &leg.sink)))
+        Self::of(
+            legs.iter()
+                .map(|leg| (leg.coverage, leg.party, leg.role, &leg.sink)),
+        )
     }
 }
 
@@ -129,6 +152,9 @@ pub(super) struct Captures {
     pub(super) totals: Arc<PcapTotals>,
     sessions: dashmap::DashMap<String, CallCapture>,
     pending: dashmap::DashMap<String, Vec<PendingCapture>>,
+    /// Calls whose running capture an ended join has just put on the actor it built for them (see
+    /// [`joined`]): the answer carry that follows must not take it off and put it on again.
+    carried_by_join: dashmap::DashSet<String>,
     pacer: Arc<pcap_spool::SweepPacer>,
     /// Serialises starting, carrying and ending captures, so a carry never races a stop.
     ///
@@ -146,6 +172,7 @@ impl Default for Captures {
             totals: Arc::default(),
             sessions: dashmap::DashMap::new(),
             pending: dashmap::DashMap::new(),
+            carried_by_join: dashmap::DashSet::new(),
             pacer: Arc::default(),
             change: tokio::sync::Mutex::new(()),
         }
@@ -538,7 +565,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return;
         }
         if self.captures.sessions.contains_key(call_id) {
-            self.reinstall_capture(call_id).await;
+            // The actor an ended join built already carries the capture, from its first packet.
+            if self.captures.carried_by_join.remove(call_id).is_none() {
+                self.reinstall_capture(call_id).await;
+            }
         }
         let Some((_, pending)) = self.captures.pending.remove(call_id) else {
             return;
@@ -647,8 +677,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         let sinks = PartySinks::of(
             legs.iter()
-                .map(|leg| (leg.coverage, leg.party, &leg.sink))
-                .chain(std::iter::once((coverage, party, &sink))),
+                .map(|leg| (leg.coverage, leg.party, leg.role, &leg.sink))
+                .chain(std::iter::once((coverage, party, LegRole::Standard, &sink))),
         );
         let installed = match self.install_capture_taps(call_id, &sinks).await {
             Ok(installed) => installed,
@@ -689,6 +719,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         );
         legs.push(LegCapture {
             coverage,
+            role: LegRole::Standard,
             party,
             request,
             sink,
@@ -829,7 +860,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             text,
             audio_held,
         } = installed;
-        self.media.control(call_id, MediaControl::StopCapture);
+        // A joined call's taps sit on the host's relay beside the other call's: only its own go.
+        if !self.restamp_joined_capture(call_id) {
+            self.media.control(call_id, MediaControl::StopCapture);
+        }
         self.text.control(call_id, TextControl::StopCapture);
         if !rtcp.is_empty() {
             // The kernel relays the RTCP again before the actor stops being sent it.
@@ -864,6 +898,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let Some(facts) = self.owned_call_internal(call_id, CallFacts::of) else {
             return Err("the call no longer exists".to_string());
         };
+        // A joined call's leg is a party of the host's relay, which carries both calls' captures.
+        if let Some((host_id, lender_id)) = self.joins.pair_of(call_id) {
+            return self
+                .tap_joined_relay(call_id, &host_id, &lender_id, sinks)
+                .await;
+        }
         match facts.pipeline {
             PipelineKind::DataOnly => Err(
                 "a data-only call carries no media to capture (it has data channels only)"
@@ -895,15 +935,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             ..Installed::default()
         };
         let plan = companion_rtcp(facts);
+        let (leg_a, leg_b) = audio_taps(sinks, facts);
         let capture = ActorCapture {
-            leg_a: sinks
-                .a
-                .as_ref()
-                .map(|sink| CaptureTap::audio(sink.clone(), facts.a_local)),
-            leg_b: sinks
-                .b
-                .as_ref()
-                .map(|sink| CaptureTap::audio(sink.clone(), facts.b_local)),
+            leg_a,
+            leg_b,
             companion_relays: plan.relays,
             companion_parties: plan.parties,
             endpoint_locals: endpoint_locals(facts),
@@ -1287,6 +1322,25 @@ fn companion_rtcp(facts: &CallFacts) -> CompanionRtcpPlan {
     plan
 }
 
+/// The audio taps of a call's two parties, each stamped with the engine address its party reaches.
+///
+/// A call a join collapsed to one leg has a second tap only for the file of the leg that was kept: the
+/// engine's own packets toward that leg (a single-leg actor sends them as its second party) go in the
+/// kept file, never in the file of the leg that was released.
+fn audio_taps(sinks: &PartySinks, facts: &CallFacts) -> (Option<CaptureTap>, Option<CaptureTap>) {
+    let second = sinks
+        .b
+        .as_ref()
+        .or_else(|| sinks.kept.as_ref().filter(|_| facts.far_endpoint.is_none()));
+    (
+        sinks
+            .a
+            .as_ref()
+            .map(|sink| CaptureTap::audio(sink.clone(), facts.a_local)),
+        second.map(|sink| CaptureTap::audio(sink.clone(), facts.b_local)),
+    )
+}
+
 /// The engine-local address of each endpoint of the call, for stamping what the actor sends.
 fn endpoint_locals(facts: &CallFacts) -> Vec<(EndpointId, std::net::SocketAddr)> {
     let mut locals = vec![(facts.near_endpoint, facts.a_local)];
@@ -1299,7 +1353,13 @@ fn endpoint_locals(facts: &CallFacts) -> Vec<(EndpointId, std::net::SocketAddr)>
     locals
 }
 
-/// Whether the call has something to tap: answered, or answered by the engine itself.
+/// Whether the call has something to tap: answered, answered by the engine itself, or a two-party
+/// call a join collapsed to its kept leg while it is still joined (it keeps no far codec nor local
+/// answer, but the leg's media runs on the join's relay). After the unjoin the call's own actor gives
+/// it a far codec again; a host whose restore failed is left on `Passthrough` with none, its media
+/// path stopped, so it is not ready.
 fn media_path_ready(call: &super::Call) -> bool {
-    call.far_codec.is_some() || call.is_single_leg_answer()
+    call.far_codec.is_some()
+        || call.is_single_leg_answer()
+        || (call.collapsed_kept_is_caller.is_some() && call.pipeline == PipelineKind::Joined)
 }

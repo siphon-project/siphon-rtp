@@ -582,3 +582,7 @@ arrives**, because that is emitted after the WAV header is finalized and flushed
 The file is pinned to 16 kHz for its lifetime. A room that starts narrowband and goes
 wideband mid-recording would otherwise change sample rate inside one WAV, which no player
 handles; the room converts into the recording's rate instead.
+
+A call that only needs to talk to one other call (a browser put through to a caller already on
+the line) does not need a room: `join_leg` relays the two legs directly, with no mixing and no
+handshake for the browser. See the [warm transfer recipe](webrtc.md#warm-transfer-hand-a-browser-to-a-caller-already-on-the-line).

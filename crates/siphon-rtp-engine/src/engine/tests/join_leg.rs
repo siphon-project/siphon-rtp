@@ -71,23 +71,28 @@ pub(super) fn unjoin_command() -> Command {
 }
 
 pub(super) async fn rig(keying: HostKeying) -> Rig {
-    build_rig(keying, false, false, false).await
+    build_rig(keying, false, false, false, None).await
+}
+
+/// [`rig`] on an engine with a pcap spool in `spool`, or [`two_leg_rig`] when `two_leg`.
+pub(super) async fn spool_rig(keying: HostKeying, two_leg: bool, spool: &std::path::Path) -> Rig {
+    build_rig(keying, two_leg, false, false, Some(spool)).await
 }
 
 /// The host's call id lands in the call table's shard of the browser's.
 pub(super) async fn colliding_rig() -> Rig {
-    build_rig(HostKeying::Plain, false, true, false).await
+    build_rig(HostKeying::Plain, false, true, false, None).await
 }
 
 /// The host is a relayed two-leg call (caller to callee, plain PCMU), not an answered one.
 pub(super) async fn two_leg_rig() -> Rig {
-    build_rig(HostKeying::Plain, true, false, false).await
+    build_rig(HostKeying::Plain, true, false, false, None).await
 }
 
 /// [`two_leg_rig`] whose caller and callee both negotiate `telephone-event` (RFC 4733) as payload
 /// type 101, so a DTMF block has events to hold back.
 pub(super) async fn two_leg_rig_with_events() -> Rig {
-    build_rig(HostKeying::Plain, true, false, true).await
+    build_rig(HostKeying::Plain, true, false, true, None).await
 }
 
 /// A party's description, with the telephone-event payload type when `events`.
@@ -104,11 +109,20 @@ fn host_sdp(address: SocketAddr, events: bool) -> String {
 /// [`two_leg_rig`] with the caller on SDES-SRTP: a relayed pair of calls the engine bridges without
 /// decoding.
 pub(super) async fn two_leg_sdes_rig() -> Rig {
-    build_rig(HostKeying::Sdes, true, false, false).await
+    build_rig(HostKeying::Sdes, true, false, false, None).await
 }
 
-async fn build_rig(keying: HostKeying, two_leg: bool, collide: bool, with_events: bool) -> Rig {
-    let engine = lite_engine();
+async fn build_rig(
+    keying: HostKeying,
+    two_leg: bool,
+    collide: bool,
+    with_events: bool,
+    spool: Option<&std::path::Path>,
+) -> Rig {
+    let engine = match spool {
+        Some(spool) => super::ice_lite_local::lite_spool_engine(spool),
+        None => lite_engine(),
+    };
     let events = engine.register_client(CLIENT);
     let browser = Browser::new().await;
     let certificate = siphon_rtp_dtls::DtlsCertificate::generate().expect("browser certificate");

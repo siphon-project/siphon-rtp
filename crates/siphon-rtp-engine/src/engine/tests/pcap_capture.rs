@@ -185,6 +185,7 @@ pub(super) fn sender_report(ssrc: u32) -> Vec<u8> {
 #[derive(Debug)]
 pub(super) struct Record {
     pub(super) seconds: u32,
+    pub(super) microseconds: u32,
     pub(super) included: usize,
     pub(super) original: usize,
     pub(super) frame: Vec<u8>,
@@ -217,6 +218,7 @@ pub(super) fn read_pcap(path: &Path) -> Vec<Record> {
         let included = field(offset + 8) as usize;
         records.push(Record {
             seconds: field(offset),
+            microseconds: field(offset + 4),
             included,
             original: field(offset + 12) as usize,
             frame: bytes[offset + 16..offset + 16 + included].to_vec(),

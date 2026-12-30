@@ -54,11 +54,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// named for the refusal. What it carries (and so what is not named here): the call's decoded
     /// recordings, which go on into the same file (a two-party host's with the layout rule in
     /// [`super::taps`]), its WebSocket tees, which go on over the same connection, its SIPREC
-    /// subscriptions, its DTMF block, its interceptions (`join_x3_taps`) and the holds that only say a
-    /// prompt played.
+    /// subscriptions, its DTMF block, its pcap capture (the same file, see `capture_session/joined.rs`),
+    /// its interceptions (`join_x3_taps`) and the holds that only say a prompt played.
     ///
-    /// A recording or a tee that taps a crypto bridge sits on the bridge, which the join replaces, so
-    /// it cannot follow either.
+    /// A recording, a tee or a capture that taps a crypto bridge sits on the bridge, which the join
+    /// replaces, so none of them can follow.
     fn join_blocking_attachment(
         &self,
         call_id: &str,
@@ -69,6 +69,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         if self.tee_on_bridge(call_id) {
             return Some("a WebSocket tee on a secure bridge (attach_ws_tee)");
+        }
+        if self.capture_on_bridge(call_id) {
+            return Some("a pcap capture on a secure bridge (start_capture)");
         }
         self.recordings
             .iter()
@@ -335,7 +338,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // interception (the engine's own hold, which never changes the outcome), a DTMF
                 // block (restored from the actor's own state), and the attachments a relay-only
                 // actor is built with again (decoded recordings, WebSocket tees, SIPREC
-                // subscriptions: `carry_relay_restore`). None depends on another.
+                // subscriptions, a pcap capture of the audio: `carry_relay_restore`). None depends
+                // on another.
                 && (!self.media.is_media_call(call_id)
                     || ((!call.promotion_reasons.is_empty()
                         || self.subscriptions.get(call_id).is_some_and(|list| !list.is_empty()))
@@ -346,7 +350,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                                     | PromotionReason::DtmfBlock
                                     | PromotionReason::AudioRecording
                                     | PromotionReason::WsTee
-                            )
+                            ) || (*reason == PromotionReason::Capture
+                                && self.capture_restorable(call_id))
                         }))),
             seat: SeatPlan {
                 owner: call.owner,
