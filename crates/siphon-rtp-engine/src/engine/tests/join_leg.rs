@@ -71,20 +71,43 @@ pub(super) fn unjoin_command() -> Command {
 }
 
 pub(super) async fn rig(keying: HostKeying) -> Rig {
-    build_rig(keying, false, false).await
+    build_rig(keying, false, false, false).await
 }
 
 /// The host's call id lands in the call table's shard of the browser's.
 pub(super) async fn colliding_rig() -> Rig {
-    build_rig(HostKeying::Plain, false, true).await
+    build_rig(HostKeying::Plain, false, true, false).await
 }
 
 /// The host is a relayed two-leg call (caller to callee, plain PCMU), not an answered one.
 pub(super) async fn two_leg_rig() -> Rig {
-    build_rig(HostKeying::Plain, true, false).await
+    build_rig(HostKeying::Plain, true, false, false).await
 }
 
-async fn build_rig(keying: HostKeying, two_leg: bool, collide: bool) -> Rig {
+/// [`two_leg_rig`] whose caller and callee both negotiate `telephone-event` (RFC 4733) as payload
+/// type 101, so a DTMF block has events to hold back.
+pub(super) async fn two_leg_rig_with_events() -> Rig {
+    build_rig(HostKeying::Plain, true, false, true).await
+}
+
+/// A party's description, with the telephone-event payload type when `events`.
+fn host_sdp(address: SocketAddr, events: bool) -> String {
+    let base = sdp_for(address, true);
+    if events {
+        let with_type = base.replacen("RTP/AVP 0 8", "RTP/AVP 0 8 101", 1);
+        format!("{with_type}a=rtpmap:101 telephone-event/8000\r\n")
+    } else {
+        base
+    }
+}
+
+/// [`two_leg_rig`] with the caller on SDES-SRTP: a relayed pair of calls the engine bridges without
+/// decoding.
+pub(super) async fn two_leg_sdes_rig() -> Rig {
+    build_rig(HostKeying::Sdes, true, false, false).await
+}
+
+async fn build_rig(keying: HostKeying, two_leg: bool, collide: bool, with_events: bool) -> Rig {
     let engine = lite_engine();
     let events = engine.register_client(CLIENT);
     let browser = Browser::new().await;
@@ -146,7 +169,7 @@ async fn build_rig(keying: HostKeying, two_leg: bool, collide: bool) -> Rig {
     };
     let (caller, caller_addr) = bound_on(5).await;
     let (offer, caller_key) = match keying {
-        HostKeying::Plain => (sdp_for(caller_addr, true), None),
+        HostKeying::Plain => (host_sdp(caller_addr, with_events), None),
         HostKeying::Sdes => {
             let key = CryptoAttribute::generate(1, CryptoSuite::AesCm128HmacSha1_80).expect("key");
             (savp_answer_sdp(caller_addr, &key), Some(key))
@@ -180,7 +203,7 @@ async fn build_rig(keying: HostKeying, two_leg: bool, collide: bool) -> Rig {
                     call_id: caller_id.clone(),
                     from_tag: CALLER_TAG.into(),
                     to_tag: CALLEE_TAG.into(),
-                    sdp: sdp_for(callee_addr, true),
+                    sdp: host_sdp(callee_addr, with_events),
                     profile: Default::default(),
                     association: None,
                 },
@@ -251,39 +274,88 @@ impl Rig {
     pub(super) async fn browser_sends_from(&mut self, from: &UdpSocket, first: u16, count: u16) {
         let mut encoder = encoder_for(&opus()).expect("opus encoder");
         for sequence in first..first + count {
-            let packet = opus_packet(&mut encoder, sequence, BROWSER_SSRC);
-            let mut sealed = Vec::new();
-            self.browser_leg
-                .protect(&packet, &mut sealed)
-                .expect("browser SRTP");
-            from.send_to(&sealed, self.browser_media)
-                .await
-                .expect("browser send");
+            self.send_browser_frame(from, &mut encoder, sequence, true)
+                .await;
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// One 20 ms Opus frame of the browser: its tone, or `loud` false its silence.
+    async fn send_browser_frame(
+        &mut self,
+        from: &UdpSocket,
+        encoder: &mut Box<dyn siphon_rtp_codec::Encoder>,
+        sequence: u16,
+        loud: bool,
+    ) {
+        let packet = if loud {
+            opus_packet(encoder, sequence, BROWSER_SSRC)
+        } else {
+            let mut payload = [0u8; 512];
+            let silence = vec![0i16; encoder.frame_samples()];
+            let written = encoder.encode(&silence, &mut payload).expect("encode opus");
+            let mut packet = vec![0x80, 111];
+            packet.extend_from_slice(&sequence.to_be_bytes());
+            packet.extend_from_slice(&(u32::from(sequence) * 960).to_be_bytes());
+            packet.extend_from_slice(&BROWSER_SSRC.to_be_bytes());
+            packet.extend_from_slice(&payload[..written]);
+            packet
+        };
+        let mut sealed = Vec::new();
+        self.browser_leg
+            .protect(&packet, &mut sealed)
+            .expect("browser SRTP");
+        from.send_to(&sealed, self.browser_media)
+            .await
+            .expect("browser send");
     }
 
     /// The caller sends `count` loud 20 ms PCMU frames from `first` on.
     pub(super) async fn caller_sends(&mut self, first: u16, count: u16) {
         for sequence in first..first + count {
-            // A 500 Hz square wave: Opus high-passes a constant level away.
-            let (high, low) = (ulaw_byte(LOUD), ulaw_byte(-LOUD));
-            let mut packet = ulaw_rtp_packet(sequence, CALLER_SSRC, high);
-            for (index, byte) in packet[12..].iter_mut().enumerate() {
-                *byte = if (index / 8) % 2 == 0 { high } else { low };
+            self.send_caller_frame(sequence, true).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// One 20 ms PCMU frame of the caller: a loud square wave, or `loud` false silence.
+    async fn send_caller_frame(&mut self, sequence: u16, loud: bool) {
+        // A 500 Hz square wave: Opus high-passes a constant level away.
+        let level = if loud { LOUD } else { 0 };
+        let (high, low) = (ulaw_byte(level), ulaw_byte(-level));
+        let mut packet = ulaw_rtp_packet(sequence, CALLER_SSRC, high);
+        for (index, byte) in packet[12..].iter_mut().enumerate() {
+            *byte = if (index / 8) % 2 == 0 { high } else { low };
+        }
+        let wire = match self.caller_leg.as_mut() {
+            Some(leg) => {
+                let mut sealed = Vec::new();
+                leg.protect(&packet, &mut sealed).expect("caller SRTP");
+                sealed
             }
-            let wire = match self.caller_leg.as_mut() {
-                Some(leg) => {
-                    let mut sealed = Vec::new();
-                    leg.protect(&packet, &mut sealed).expect("caller SRTP");
-                    sealed
-                }
-                None => packet,
-            };
-            self.caller
-                .send_to(&wire, self.caller_media)
-                .await
-                .expect("caller send");
+            None => packet,
+        };
+        self.caller
+            .send_to(&wire, self.caller_media)
+            .await
+            .expect("caller send");
+    }
+
+    /// Both parties send in the same 20 ms ticks, as live parties do, `count` ticks: a frame from the
+    /// caller (sequence from `caller_first`) and one from the browser (from `browser_first`), each
+    /// the party's tone when it is `speaks` and silence when not.
+    pub(super) async fn both_send(
+        &mut self,
+        (caller_first, browser_first): (u16, u16),
+        count: u16,
+        speaks: (bool, bool),
+    ) {
+        let from = self.browser.reflexive.clone();
+        let mut encoder = encoder_for(&opus()).expect("opus encoder");
+        for tick in 0..count {
+            self.send_caller_frame(caller_first + tick, speaks.0).await;
+            self.send_browser_frame(&from, &mut encoder, browser_first + tick, speaks.1)
+                .await;
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     }

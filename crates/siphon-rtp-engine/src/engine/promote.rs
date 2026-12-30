@@ -93,6 +93,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let mut call = call.with_app_events(self.call_app_queue(call_id));
         // An intercepted relay is tapped before it can take its first packet.
         self.pretap_relay(call_id, &mut call);
+        // What a join put back carries (a two-party host's blocks, gate and latch) is on it too.
+        self.apply_join_carry(call_id, &mut call);
         self.media.register(call, self.datapath.clone(), None);
         // Switch both RTP endpoints to Redirect so the dispatcher routes them to the media actor,
         // which is registered first: the first redirected datagram must find it, not be dropped.
@@ -535,6 +537,21 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }
             }
             return held;
+        }
+        // A call a join carries is held by the relay, which decodes already and is never demoted
+        // while the join stands: the verbs a joined call answers (a decoded recording, a DTMF
+        // block) only record why, under the join's claim that the dispatcher holds.
+        if matches!(
+            reason,
+            PromotionReason::AudioRecording | PromotionReason::DtmfBlock
+        ) && self.joins.peer_of(call_id).is_some()
+            && self.joins.is_claimed(call_id)
+        {
+            if let Some(mut call) = self.calls.get_mut(call_id) {
+                call.promotion_reasons.insert(reason);
+                return Ok(());
+            }
+            return Err("call no longer exists".to_string());
         }
         let _join_hold = self.join_verb_guard(call_id)?;
         Box::pin(self.hold_in_userspace_owned(call_id, reason, mode)).await
@@ -1318,6 +1335,24 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 &carried.latch,
                 Some(carried.destination),
             );
+            // A block of the leg's telephone-events (`block_dtmf`) is in force from the actor's
+            // first packet: the party's ingress is party A of a single-leg pipeline.
+            call.set_dtmf_blocked(true, carried.dtmf_blocked);
+            if carried.peer_dtmf_blocked {
+                call.set_dtmf_blocked(false, true);
+            }
+            // The recordings of the call go on: the sinks are on the actor from its first packet.
+            let sinks = carried
+                .sinks
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (is_ingress, source_a, sink) in sinks {
+                if is_ingress {
+                    call.add_fork(source_a, sink);
+                } else {
+                    call.add_egress_fork(source_a, sink);
+                }
+            }
         }
     }
 }

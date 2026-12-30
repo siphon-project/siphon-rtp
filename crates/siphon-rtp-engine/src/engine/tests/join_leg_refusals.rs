@@ -113,28 +113,30 @@ fn every_refusal_is_named_and_leaves_both_calls_as_they_were() {
             reason.contains("no-such-call") && !reason.contains("join-leg-"),
             "{reason}"
         );
-        // A decoded recording or a DTMF block would be dropped by the relay: named, never silent.
-        let blocked = rig
+        // Echo mode would be dropped by the relay (a DTMF block and a decoded recording are carried): named, never silent.
+        let echoing = rig
             .engine
             .handle(
                 CLIENT,
-                Command::BlockDtmf {
+                Command::Echo {
                     call_id: CALLER_CALL.into(),
                     from_tag: CALLER_TAG.into(),
                     to_tag: None,
+                    enabled: true,
                 },
             )
             .await;
-        assert!(matches!(blocked, CmdResult::Ok { .. }), "{blocked:?}");
+        assert!(matches!(echoing, CmdResult::Ok { .. }), "{echoing:?}");
         refuses(&rig, join_command(), "attachment").await;
         // Nothing above stopped a join that is allowed.
         rig.engine
             .handle(
                 CLIENT,
-                Command::UnblockDtmf {
+                Command::Echo {
                     call_id: CALLER_CALL.into(),
                     from_tag: CALLER_TAG.into(),
                     to_tag: None,
+                    enabled: false,
                 },
             )
             .await;
@@ -280,10 +282,11 @@ fn verbs_that_would_rebuild_a_joined_calls_media_answer_call_joined() {
                     sdp: sdp_for(address, true),
                     profile: Default::default(),
                 },
-                Command::BlockDtmf {
+                Command::Echo {
                     call_id: call_id.into(),
                     from_tag: tag.into(),
                     to_tag: None,
+                    enabled: true,
                 },
             ] {
                 let name = format!("{command:?}");
@@ -362,19 +365,20 @@ fn a_two_leg_host_is_released_only_after_the_join_commits() {
                 .is_ok(),
             "the call relays caller to callee"
         );
-        // A refused join (the lender carries a DTMF block the relay would drop) changes nothing.
-        let blocked = rig
+        // A refused join (the lender is in echo mode, which the relay would drop) changes nothing.
+        let echoing = rig
             .engine
             .handle(
                 CLIENT,
-                Command::BlockDtmf {
+                Command::Echo {
                     call_id: BROWSER_CALL.into(),
                     from_tag: BROWSER_TAG.into(),
                     to_tag: None,
+                    enabled: true,
                 },
             )
             .await;
-        assert!(matches!(blocked, CmdResult::Ok { .. }), "{blocked:?}");
+        assert!(matches!(echoing, CmdResult::Ok { .. }), "{echoing:?}");
         refuses(&rig, join_command(), "attachment").await;
         assert!(rig
             .engine
@@ -399,10 +403,11 @@ fn a_two_leg_host_is_released_only_after_the_join_commits() {
         rig.engine
             .handle(
                 CLIENT,
-                Command::UnblockDtmf {
+                Command::Echo {
                     call_id: BROWSER_CALL.into(),
                     from_tag: BROWSER_TAG.into(),
                     to_tag: None,
+                    enabled: false,
                 },
             )
             .await;

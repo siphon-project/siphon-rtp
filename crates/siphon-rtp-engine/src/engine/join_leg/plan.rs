@@ -50,6 +50,41 @@ pub(super) struct LegRead {
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// The first feature attached to the call's media owner that the join's relay cannot carry,
+    /// named for the refusal. What it carries (and so what is not named here): the call's decoded
+    /// recordings, which go on into the same file with each party on its own channel, its DTMF block,
+    /// its interceptions (`join_x3_taps`) and the holds that only say a prompt played.
+    ///
+    /// A recording is carried for a single-leg call (the lender, or a host that has only one leg),
+    /// whose one party the relay keeps in its own channels; a recording of a two-party host names
+    /// both parties, and the join keeps one. A recording that taps a crypto bridge sits on the bridge,
+    /// which the join replaces, so it cannot follow either.
+    fn join_blocking_attachment(
+        &self,
+        call_id: &str,
+        promotion_reasons: &std::collections::HashSet<PromotionReason>,
+        single_leg: bool,
+    ) -> Option<&'static str> {
+        if let Some(attached) = self.blocking_attachment(call_id, promotion_reasons, true) {
+            return Some(attached);
+        }
+        let mut recorded = false;
+        for entry in self.recordings.iter() {
+            let recording = entry.value();
+            if recording.call_id != call_id {
+                continue;
+            }
+            if !recording.on_media_actor() {
+                return Some("a decoded recording on a secure bridge (start_recording)");
+            }
+            recorded = true;
+        }
+        if recorded && !single_leg {
+            return Some("a decoded recording of a two-party call (start_recording)");
+        }
+        None
+    }
+
     /// Read call `call_id` as the `role` of a join, naming its leg `from_tag`, refusing a call that
     /// cannot take part in one.
     #[allow(clippy::too_many_lines)]
@@ -274,22 +309,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 "the leg has no negotiated codec to decode",
             ));
         };
-        if let Some(attached) = self.seat_blocking_attachment(call_id, &call.promotion_reasons) {
+        if let Some(attached) =
+            self.join_blocking_attachment(call_id, &call.promotion_reasons, single)
+        {
             return Err(refused(
                 "attachment",
                 &format!(
                     "{attached} is attached to the call; stop it first (the relay would drop it)"
                 ),
-            ));
-        }
-        if self
-            .recordings
-            .iter()
-            .any(|entry| entry.value().call_id == call_id)
-        {
-            return Err(refused(
-                "attachment",
-                "a decoded recording (start_recording) is attached to the call; stop it first",
             ));
         }
         // ICE runs per leg, not per call (RFC 8445): a call carries one set of credentials, but only
@@ -315,14 +342,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             kernel_relay: !single
                 && matches!(call.pipeline, PipelineKind::Passthrough | PipelineKind::Media)
                 && !call.relay_flows.is_empty()
-                // Held in userspace only for an interception: that hold is the engine's own and is
-                // given again after the flows are back (an interception never changes the outcome).
+                // Held in userspace only for what is given again after the flows are back: an
+                // interception (the engine's own hold, which never changes the outcome) and a DTMF
+                // block (restored from the actor's own state). Neither depends on the other.
                 && (!self.media.is_media_call(call_id)
                     || (!call.promotion_reasons.is_empty()
-                        && call
-                            .promotion_reasons
-                            .iter()
-                            .all(|reason| *reason == PromotionReason::X3))),
+                        && call.promotion_reasons.iter().all(|reason| {
+                            matches!(reason, PromotionReason::X3 | PromotionReason::DtmfBlock)
+                        }))),
             seat: SeatPlan {
                 owner: call.owner,
                 leg,

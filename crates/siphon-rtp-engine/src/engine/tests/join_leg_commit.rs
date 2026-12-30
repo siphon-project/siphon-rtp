@@ -35,7 +35,7 @@ fn reason_of(result: &CmdResult) -> String {
 }
 
 /// Run `join` and, once it reaches `point`, `act`; the join goes on when `act` is done.
-async fn join_at<F>(rig: &Rig, point: JoinPoint, act: F) -> CmdResult
+pub(super) async fn join_at<F>(rig: &Rig, point: JoinPoint, act: F) -> CmdResult
 where
     F: std::future::Future<Output = ()>,
 {
@@ -953,7 +953,7 @@ fn a_failed_join_ends_no_warrant_and_the_warrant_still_delivers() {
 // (the delivery counters count what the taps hand to the transport).
 
 /// The delivery PKI of a test engine, written out as the PEM files the engine config names.
-fn with_x3_config(rig: &mut Rig) -> tempfile::TempDir {
+pub(super) fn with_x3_config(rig: &mut Rig) -> tempfile::TempDir {
     siphon_rtp_turn::tls::install_crypto_provider();
     let ca_key = rcgen::KeyPair::generate().expect("ca key");
     let mut ca_params = rcgen::CertificateParams::new(Vec::new()).expect("ca params");

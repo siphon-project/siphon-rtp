@@ -713,8 +713,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
 
         let encoding = request.format.encoding(rate, channels)?;
-        // Held against a join from before the file opens: a refused hold leaves no file behind.
-        let _join_hold = self.join_verb_guard(call_id)?;
+        // Held against a join from before the file opens: a refused hold leaves no file behind. A
+        // joined call holds the join's claim already (the dispatcher took it), and the recording is
+        // put on the relay that carries its leg.
+        let _join_hold = self.carried_verb_guard(call_id)?;
+        let on_join_claim = _join_hold.is_none();
         let recording_id = self.next_recording_id();
         let (path, file) = open_recording_output(
             call_id,
@@ -724,6 +727,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             request.recording_dir,
         )
         .await?;
+        let file = self
+            .file_of_live_join(call_id, on_join_claim, &path, file)
+            .await?;
         self.stand_up_recording(
             call_id,
             StandUp {

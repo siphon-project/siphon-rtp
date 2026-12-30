@@ -1,0 +1,129 @@
+//! What a join carries beside the media itself: the decoded recordings and the DTMF block of each
+//! call, which sit on the media actors the join replaces with one relay.
+//!
+//! A call's decoded recordings are held by the engine (the file, its frame assembler and the layout
+//! of what each channel taps), and a recording's sinks are the only strong references to its
+//! assembler. The join therefore pins the assemblers before either actor is surrendered and builds the
+//! sinks again on the relay before it registers, so they take its first packet: the same file, the
+//! same channels, no second header. Once the relay stands the calls are routed to it
+//! ([`crate::media_pipeline::MediaRegistry::route_joined`]). The end of the join does the same the
+//! other way, on each call's own restored actor.
+
+use siphon_rtp_datapath::Datapath;
+
+use super::super::record_call::PinnedRecordings;
+use super::super::{Engine, PromotionReason};
+use crate::media_pipeline::MediaCall;
+
+/// The assemblers of both calls' recordings, held open until the sinks are built again.
+pub(in crate::engine) struct PinnedPair {
+    _host: Option<PinnedRecordings>,
+    _lender: Option<PinnedRecordings>,
+}
+
+impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Hold both calls' decoded recordings open across the hand-over of their media. Drop the result
+    /// once the sinks stand again.
+    pub(super) fn pin_pair_recordings(&self, host_id: &str, lender_id: &str) -> PinnedPair {
+        PinnedPair {
+            _host: self.pin_call_recordings(host_id, true),
+            _lender: self.pin_call_recordings(lender_id, true),
+        }
+    }
+
+    /// Put each call's decoded recordings on the relay about to stand: the sinks go on the pending
+    /// relay before it is registered, as the interception taps and the DTMF block are, so there is
+    /// no moment the relay carries audio the recordings do not hear. A single-leg call's one party
+    /// is the relay's party A for the host and B for the lender; a recording's sinks name that leg.
+    pub(super) async fn carry_recordings_onto(
+        &self,
+        relay: &mut MediaCall,
+        host_id: &str,
+        lender_id: &str,
+    ) {
+        for (call_id, party_a) in [(host_id, true), (lender_id, false)] {
+            for (is_ingress, _, sink) in self.recording_sinks_to_carry(call_id).await {
+                if is_ingress {
+                    relay.add_fork(party_a, sink);
+                } else {
+                    relay.add_egress_fork(party_a, sink);
+                }
+            }
+        }
+    }
+
+    /// Route both calls' attachment controls to the relay and note what each call carries. Run once
+    /// the join is recorded, with the claim held. `host_blocked` / `lender_blocked` say whose DTMF
+    /// block the relay was built with.
+    pub(super) fn route_into_join(
+        &self,
+        host_id: &str,
+        lender_id: &str,
+        host_blocked: bool,
+        lender_blocked: bool,
+    ) {
+        // Party A is the host's leg, party B the lender's.
+        self.media.route_joined(host_id, host_id, true);
+        self.media.route_joined(lender_id, host_id, false);
+        for (call_id, blocked) in [(host_id, host_blocked), (lender_id, lender_blocked)] {
+            // The record of the join cleared the host's holds: the call says what it carries again.
+            if let Some(mut call) = self.calls.get_mut(call_id) {
+                if blocked {
+                    call.promotion_reasons.insert(PromotionReason::DtmfBlock);
+                }
+                if self.has_actor_recording(call_id) {
+                    call.promotion_reasons
+                        .insert(PromotionReason::AudioRecording);
+                }
+            }
+        }
+    }
+}
+
+impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// What the relay-only actor of a restored two-party host starts with (`blocked`: party A, then
+    /// B): the kept leg's gate, learned latch and destination, and each party's DTMF block. Taken by
+    /// the promotion before the actor registers, so no telephone-event crosses unblocked.
+    pub(super) fn carry_relay_restore(
+        &self,
+        call_id: &str,
+        host: &super::restore::HeldLeg<'_>,
+        blocked: [bool; 2],
+    ) {
+        self.join_carry.insert(
+            call_id.to_string(),
+            super::unjoin::CarriedIngress {
+                endpoint: host.read.seat.leg.rtp.id,
+                gate: host.taken.gate,
+                latch: host.taken.latch.clone(),
+                destination: host.remote,
+                dtmf_blocked: blocked[0],
+                peer_dtmf_blocked: blocked[1],
+                sinks: std::sync::Mutex::new(Vec::new()),
+            },
+        );
+    }
+}
+
+impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// A recording's file, once opened, for a call that answered the verb on its join's claim
+    /// (`on_join_claim`): the open can take a while, and the end of a call forces its join to end
+    /// whatever holds the claim, so a recording asked for on a join that is gone is refused and its
+    /// file removed, never registered on a pipeline the claim did not cover.
+    pub(in crate::engine) async fn file_of_live_join(
+        &self,
+        call_id: &str,
+        on_join_claim: bool,
+        path: &std::path::Path,
+        file: tokio::fs::File,
+    ) -> Result<tokio::fs::File, String> {
+        if !on_join_claim || self.joins.peer_of(call_id).is_some() {
+            return Ok(file);
+        }
+        drop(file);
+        if let Err(error) = tokio::fs::remove_file(path).await {
+            tracing::warn!(target: "siphon_rtp::media", call_id, %error, path = %path.display(), "could not remove the file of a refused recording");
+        }
+        Err("call-joined: the join ended while the recording was being started; retry".to_string())
+    }
+}

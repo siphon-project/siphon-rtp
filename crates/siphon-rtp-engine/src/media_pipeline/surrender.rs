@@ -33,6 +33,8 @@ pub struct SurrenderedCall {
     pub held: [HeldBack; 2],
     /// The companion RTCP relays: ingress endpoint, the gate in force on it and where it forwards.
     pub rtcp: Vec<(EndpointId, SourceFilter, std::net::SocketAddr)>,
+    /// Whether each party's telephone-events are blocked from the peer: A's ingress, then B's.
+    pub dtmf_blocked: [bool; 2],
 }
 
 impl MediaCall {
@@ -62,6 +64,7 @@ impl MediaCall {
             quality,
             held: self.held_back(),
             rtcp,
+            dtmf_blocked: [self.a_to_b.dtmf_blocked, self.b_to_a.dtmf_blocked],
         }
     }
 }

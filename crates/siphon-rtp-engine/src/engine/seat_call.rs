@@ -116,6 +116,20 @@ pub(super) struct TakenOver {
     pub(super) relayed_ssrc: Option<u32>,
     /// The reply latch the party's previous owner had learned, for the seat to go on from.
     pub(super) latch: SymmetricLatch,
+    /// What the party's previous media actor had attached that a join carries to its relay: only a
+    /// media actor has any, so every other owner leaves it empty.
+    pub(super) attached: LegAttachments,
+}
+
+/// What a media actor holds for one party that is not a media-path fact (the key, the gate, the latch)
+/// but a control verb's doing, and that a `join_leg` has to put on the relay that replaces the actor.
+#[derive(Clone, Default)]
+pub(super) struct LegAttachments {
+    /// The party's telephone-events are blocked from its peer (`block_dtmf`).
+    pub(super) dtmf_blocked: bool,
+    /// Whether each party of the actor's call (A, then B) had its telephone-events blocked: what a
+    /// two-party host's restore needs, whose block may be on the leg that was not taken.
+    pub(super) dtmf_blocked_legs: [bool; 2],
 }
 
 /// Clears a call's `seating` flag however the move ends, so a refused or failed seat never leaves the
@@ -687,12 +701,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         call_id: &str,
         promotion_reasons: &std::collections::HashSet<super::PromotionReason>,
     ) -> Option<&'static str> {
+        self.blocking_attachment(call_id, promotion_reasons, false)
+    }
+
+    /// [`Self::seat_blocking_attachment`], for a move that carries a DTMF block with the leg when
+    /// `carries_dtmf_block` (a `join_leg`: the relay gates the party's telephone-events as its actor
+    /// did) and ends it otherwise (a room has no per-party gate).
+    pub(super) fn blocking_attachment(
+        &self,
+        call_id: &str,
+        promotion_reasons: &std::collections::HashSet<super::PromotionReason>,
+        carries_dtmf_block: bool,
+    ) -> Option<&'static str> {
         use super::PromotionReason;
         // A decoded recording carries over to the seat, and a prompt hold only says the call once
         // played one (a prompt still playing ends, reported `stopped`). What is left is named.
         let blocking = |reason: &PromotionReason| match reason {
             PromotionReason::AudioRecording | PromotionReason::MediaOp => None,
             PromotionReason::Recording => Some("a pcap recording (start_recording format pcap)"),
+            PromotionReason::DtmfBlock if carries_dtmf_block => None,
             PromotionReason::DtmfBlock => Some("a DTMF block (block_dtmf)"),
             // The room mixes decoded audio and stamps its own numbers, so there is nothing to carry.
             PromotionReason::PayloadTypeMap => None,
@@ -890,6 +917,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 accepted_source: seat.accepted_source,
                 relayed_ssrc: None,
                 latch: seat.latch.clone(),
+                attached: LegAttachments::default(),
             });
         }
         let peer_endpoint = plan.peer.map(|peer| peer.rtp.id);
@@ -956,11 +984,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 Some(leg) => Some(owned_leg(leg)?),
                 None => None,
             };
+            // A control verb's doing on the party's ingress, for a join to put on its relay.
+            let attached = LegAttachments {
+                dtmf_blocked: surrendered.dtmf_blocked[gate_index],
+                dtmf_blocked_legs: surrendered.dtmf_blocked,
+            };
             return Ok(TakenOver {
                 secure,
                 accepted_source,
                 relayed_ssrc,
                 latch,
+                attached,
             });
         }
         match plan.pipeline {
@@ -986,6 +1020,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     accepted_source,
                     relayed_ssrc,
                     latch: SymmetricLatch::default(),
+                    attached: LegAttachments::default(),
                 })
             }
             PipelineKind::Dtls
@@ -1007,6 +1042,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         accepted_source,
                         relayed_ssrc: None,
                         latch: SymmetricLatch::default(),
+                        attached: LegAttachments::default(),
                     })
                 } else {
                     // The plain party: the DTLS side is the peer and leaves with its association. A
@@ -1031,6 +1067,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         accepted_source,
                         relayed_ssrc: None,
                         latch: SymmetricLatch::default(),
+                        attached: LegAttachments::default(),
                     })
                 }
             }
@@ -1056,6 +1093,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     accepted_source,
                     relayed_ssrc,
                     latch: SymmetricLatch::default(),
+                    attached: LegAttachments::default(),
                 })
             }
         }
