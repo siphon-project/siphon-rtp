@@ -44,6 +44,9 @@ pub(super) struct SubscriptionLeg {
     /// The SRS's RTP address for this stream, learned from `subscribe_answer`. `None` while pending,
     /// and for a stream the SRS declined (port 0, RFC 3264 §6): that leg is not tee'd.
     pub(super) srs_rtp: Option<SocketAddr>,
+    /// The leg is not part of the call any more: a two-party host's join released it. Nothing is
+    /// tee'd on this stream from then on; its endpoint is freed with the subscription.
+    pub(super) source_gone: bool,
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
@@ -78,7 +81,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         // Held from before the call is read to after the subscription is recorded: a call a join
         // owns is refused, and a join that arrives meanwhile is busy, whether or not this promotes.
-        let _join_hold = match self.join_verb_guard(call_id) {
+        // A joined call holds the join's claim already (the dispatcher took it): the subscription is
+        // recorded on the call and its raw tees go to the relay that carries the leg.
+        let _join_hold = match self.carried_verb_guard(call_id) {
             Ok(hold) => hold,
             Err(reason) => {
                 return if self.owned_call(client, call_id, |_| ()).is_none() {
@@ -89,8 +94,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
         };
         // Snapshot the leg identity/codecs/pipeline under the ownership guard (A3 — docs §5).
-        let Some((call_to, near_codec, far_codec, pipeline, family)) =
-            self.owned_call(client, call_id, |call| {
+        let Some((call_to, near_codec, far_codec, pipeline, family, collapsed_to)) = self
+            .owned_call(client, call_id, |call| {
                 (
                     call.to_tag.clone(),
                     call.near_codec.clone(),
@@ -99,6 +104,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     // The subscriber endpoints bind the call's address family (RFC 4566 §5.7), so a
                     // v6 call's SIPREC tee is offered to the SRS on v6 endpoints (`c=IN IP6`).
                     AddressFamily::of(call.near.rtp.local_addr.ip()),
+                    // A host a join left with one leg: that leg's tag is the only one it answers to.
+                    call.collapsed_kept_is_caller
+                        .is_some()
+                        .then(|| call.from_tag.clone()),
                 )
             })
         else {
@@ -115,6 +124,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             );
         }
 
+        // A tag naming the leg a join released is not a tag of this call: unknown tags read as leg A
+        // below, which would copy the kept leg's media under the released leg's name.
+        if let Some(kept_tag) = &collapsed_to {
+            if from_tags.iter().any(|tag| tag != kept_tag) {
+                return error_result(
+                    "subscribe_request",
+                    &"the named leg is not on this call (a join released it)",
+                );
+            }
+        }
         // Resolve each named leg to a tap selector (`true` ⇒ leg A, `false` ⇒ leg B), one per tag
         // and in order: the order is the order of the offered `m=` lines, which the SRS answers
         // positionally (RFC 3264 §6). An empty `from_tags` defaults to leg A. The call's to_tag
@@ -189,6 +208,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 source_a,
                 endpoint,
                 srs_rtp: None,
+                source_gone: false,
             })
             .collect();
         self.subscriptions
@@ -277,7 +297,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .legs
                 .iter()
                 .zip(&addresses)
-                .map(|(leg, address)| (leg.source_a, leg.endpoint, *address))
+                // A stream of a leg a join released has nothing to tee, as a declined one has not.
+                .map(|(leg, address)| {
+                    (
+                        leg.source_a,
+                        leg.endpoint,
+                        address.filter(|_| !leg.source_gone),
+                    )
+                })
                 .collect()
         };
 

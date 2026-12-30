@@ -540,10 +540,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         // A call a join carries is held by the relay, which decodes already and is never demoted
         // while the join stands: the verbs a joined call answers (a decoded recording, a DTMF
-        // block) only record why, under the join's claim that the dispatcher holds.
+        // block, a WebSocket tee) only record why, under the join's claim that the dispatcher holds.
         if matches!(
             reason,
-            PromotionReason::AudioRecording | PromotionReason::DtmfBlock
+            PromotionReason::AudioRecording | PromotionReason::DtmfBlock | PromotionReason::WsTee
         ) && self.joins.peer_of(call_id).is_some()
             && self.joins.is_claimed(call_id)
         {
@@ -1352,6 +1352,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 } else {
                     call.add_egress_fork(source_a, sink);
                 }
+            }
+            // …and the SIPREC raw tees, from the same first packet.
+            for (source_a, tee) in carried.raw_tees {
+                call.add_raw_tee(source_a, tee);
             }
         }
     }

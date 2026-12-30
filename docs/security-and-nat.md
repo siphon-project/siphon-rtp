@@ -2227,8 +2227,20 @@ only who owns them, never what each leg accepts.
 - **Ending.** `unjoin_leg`, a delete or a reap of either call ends the join first: the survivor goes
   back to a local pipeline of its own, with the gate and latch the relay had in force carried back and
   its association untouched.
-- **Not carried.** Both legs DTLS (`join-leg-dtls-both`), a pcap, tee, SIPREC, DTMF block or decoded
-  recording on either call, and a checkpoint of a joined call are refused by name.
+- **Taps are fed after the gate, never around it.** A decoded recording, a WebSocket tee and a SIPREC
+  raw copy ride the relay's parties: each is installed on the pending relay before it registers (never
+  by a control after), and is fed from what the party's source gate, latch and decrypt already
+  admitted (RFC 7866 section 6 for the copy), so a join opens no path to media the leg would have
+  dropped. Nothing is re-derived: the copy and the tee follow the gate and latch the relay carries. A
+  two-party host's taps keep the kept leg and put the lender in the released leg's place; the released
+  leg's SIPREC stream stops, and the lender's media is never copied onto it. A failed join restores
+  the host as it was, recordings, tees and subscriptions included: a two-leg kernel-relayed host
+  that must get taps back is never left on the plain forward flows while they must come back, and a
+  host that cannot be restored is dropped (never forwarding without them). A tee's connection is
+  held by the registry, so swapping its sinks never reconnects it or sends a second start.
+- **Not carried.** Both legs DTLS (`join-leg-dtls-both`), a WebSocket bridge or split, a pcap, echo
+  mode, text, a multi-source recording or tee, a recording or tee on a secure bridge, and a checkpoint
+  of a joined call are refused by name.
 
 ### Layer 5c — The conference (MCU) Redirect path
 The N-party conference mixer (`engine/src/conference.rs`) is another `FlowAction::Redirect` consumer,

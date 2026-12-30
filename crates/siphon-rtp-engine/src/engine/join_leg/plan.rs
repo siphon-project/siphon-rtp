@@ -52,37 +52,28 @@ pub(super) struct LegRead {
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// The first feature attached to the call's media owner that the join's relay cannot carry,
     /// named for the refusal. What it carries (and so what is not named here): the call's decoded
-    /// recordings, which go on into the same file with each party on its own channel, its DTMF block,
-    /// its interceptions (`join_x3_taps`) and the holds that only say a prompt played.
+    /// recordings, which go on into the same file (a two-party host's with the layout rule in
+    /// [`super::taps`]), its WebSocket tees, which go on over the same connection, its SIPREC
+    /// subscriptions, its DTMF block, its interceptions (`join_x3_taps`) and the holds that only say a
+    /// prompt played.
     ///
-    /// A recording is carried for a single-leg call (the lender, or a host that has only one leg),
-    /// whose one party the relay keeps in its own channels; a recording of a two-party host names
-    /// both parties, and the join keeps one. A recording that taps a crypto bridge sits on the bridge,
-    /// which the join replaces, so it cannot follow either.
+    /// A recording or a tee that taps a crypto bridge sits on the bridge, which the join replaces, so
+    /// it cannot follow either.
     fn join_blocking_attachment(
         &self,
         call_id: &str,
         promotion_reasons: &std::collections::HashSet<PromotionReason>,
-        single_leg: bool,
     ) -> Option<&'static str> {
-        if let Some(attached) = self.blocking_attachment(call_id, promotion_reasons, true) {
+        if let Some(attached) = self.blocking_attachment(call_id, promotion_reasons, true, true) {
             return Some(attached);
         }
-        let mut recorded = false;
-        for entry in self.recordings.iter() {
-            let recording = entry.value();
-            if recording.call_id != call_id {
-                continue;
-            }
-            if !recording.on_media_actor() {
-                return Some("a decoded recording on a secure bridge (start_recording)");
-            }
-            recorded = true;
+        if self.tee_on_bridge(call_id) {
+            return Some("a WebSocket tee on a secure bridge (attach_ws_tee)");
         }
-        if recorded && !single_leg {
-            return Some("a decoded recording of a two-party call (start_recording)");
-        }
-        None
+        self.recordings
+            .iter()
+            .any(|entry| entry.value().call_id == call_id && !entry.value().on_media_actor())
+            .then_some("a decoded recording on a secure bridge (start_recording)")
     }
 
     /// Read call `call_id` as the `role` of a join, naming its leg `from_tag`, refusing a call that
@@ -309,9 +300,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 "the leg has no negotiated codec to decode",
             ));
         };
-        if let Some(attached) =
-            self.join_blocking_attachment(call_id, &call.promotion_reasons, single)
-        {
+        if let Some(attached) = self.join_blocking_attachment(call_id, &call.promotion_reasons) {
             return Err(refused(
                 "attachment",
                 &format!(
@@ -343,12 +332,21 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 && matches!(call.pipeline, PipelineKind::Passthrough | PipelineKind::Media)
                 && !call.relay_flows.is_empty()
                 // Held in userspace only for what is given again after the flows are back: an
-                // interception (the engine's own hold, which never changes the outcome) and a DTMF
-                // block (restored from the actor's own state). Neither depends on the other.
+                // interception (the engine's own hold, which never changes the outcome), a DTMF
+                // block (restored from the actor's own state), and the attachments a relay-only
+                // actor is built with again (decoded recordings, WebSocket tees, SIPREC
+                // subscriptions: `carry_relay_restore`). None depends on another.
                 && (!self.media.is_media_call(call_id)
-                    || (!call.promotion_reasons.is_empty()
+                    || ((!call.promotion_reasons.is_empty()
+                        || self.subscriptions.get(call_id).is_some_and(|list| !list.is_empty()))
                         && call.promotion_reasons.iter().all(|reason| {
-                            matches!(reason, PromotionReason::X3 | PromotionReason::DtmfBlock)
+                            matches!(
+                                reason,
+                                PromotionReason::X3
+                                    | PromotionReason::DtmfBlock
+                                    | PromotionReason::AudioRecording
+                                    | PromotionReason::WsTee
+                            )
                         }))),
             seat: SeatPlan {
                 owner: call.owner,

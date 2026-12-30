@@ -418,8 +418,21 @@ through `join_leg` and `unjoin_leg`: one file, one `recording_finished`, the cal
 the channel that carried its voice and what it hears on the other (the joined call's audio, while
 joined). `start_recording` and `stop_recording` work while the calls are joined, on either call,
 and a recording started then goes on after the unjoin. A two-party host's recording names both
-parties and the join keeps one, so that join is refused `join-leg-attachment` until the recording
-is stopped.
+parties and the join keeps one, so the kept party stays on its channel, the other channel carries
+the lender while joined, and after `unjoin_leg` it carries nothing of the released party (the same
+file throughout, mono or stereo). A recording that kept the caller still taps what the caller is
+sent, so comfort noise or a prompt toward the caller lands on the callee's channel afterwards; one
+that kept the callee does not. A recording whose every source was the released party ends
+`call_ended` shortly after the unjoin, its file complete. As with any stereo recording or tee, the
+two channels are paired by arrival: while one party sends nothing, the other's channel can run ahead
+by up to 8 frames. A multi-source recording and a recording on a secure bridge stay refused
+`join-leg-attachment`.
+
+A WebSocket tee (`attach_ws_tee`) rides the join the same way, over the **same connection**: no
+reconnect and no second `start` frame, on the host and on the lender, and a tee started or
+detached while joined works. A SIPREC subscription goes on to the same recorder, and
+`subscribe_request`, `subscribe_answer` and `unsubscribe` work while joined; on a two-party host the
+stream of the leg the join released stops.
 
 ### Adding a call to a running recording (warm transfer)
 

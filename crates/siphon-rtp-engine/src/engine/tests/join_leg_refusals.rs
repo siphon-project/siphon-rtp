@@ -148,7 +148,11 @@ fn every_refusal_is_named_and_leaves_both_calls_as_they_were() {
 #[test]
 fn a_call_held_by_a_ws_join_or_takeover_is_refused_by_name() {
     on_big_stack(async {
-        for reason in [PromotionReason::WsJoin, PromotionReason::WsTakeover] {
+        for reason in [
+            PromotionReason::WsJoin,
+            PromotionReason::WsTakeover,
+            PromotionReason::WsSplit,
+        ] {
             let rig = rig(HostKeying::Plain).await;
             rig.engine
                 .calls
@@ -189,7 +193,11 @@ fn a_ws_attach_or_takeover_on_a_joined_or_lent_call_is_refused() {
             );
         }
         // Through the front door, the dispatch chain answers first.
-        for mode in [None, Some(siphon_rtp_proto::WsBridgeMode::Join)] {
+        for mode in [
+            None,
+            Some(siphon_rtp_proto::WsBridgeMode::Join),
+            Some(siphon_rtp_proto::WsBridgeMode::Whisper),
+        ] {
             for call_id in [CALLER_CALL, BROWSER_CALL] {
                 let tag = if call_id == CALLER_CALL {
                     CALLER_TAG

@@ -116,17 +116,31 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     /// Put a kernel-relayed call back as the join found it. Without a hold the flows it had go back
-    /// into the kernel. A call that was held in userspace (a DTMF block, an interception) never gets
+    /// into the kernel. A call that was held in userspace (a DTMF block, an interception, a recording, a tee, a
+    /// subscription) never gets
     /// a `Forward` rule, which would relay a blocked telephone-event (RFC 4733) or an untapped packet
     /// verbatim: its RTP endpoints are dropped first, the relay-only actor is built from the stored
-    /// flows with the block, the gate, the learned latch (`taken`) and the interception taps already
-    /// on it, and only then do the endpoints redirect to it (docs/security-and-nat.md). `false` when
+    /// flows with the block, the gate, the learned latch (`taken`), the interception taps and the
+    /// attachments already on it, and only then do the endpoints redirect to it (docs/security-and-nat.md). `false` when
     /// that cannot be done; every RTP endpoint of the call then drops, nothing is relayed.
     pub(super) async fn reinstall_kernel_relay(&self, host: &HeldLeg<'_>) -> bool {
         let read = host.read;
         let blocked = host.taken.dtmf_blocked_legs;
         let intercepted = self.x3_sessions.contains_key(read.call_id.as_str());
-        let held = intercepted || blocked.contains(&true);
+        // A recording, a tee or a SIPREC subscription was fed by the relay-only actor the call had,
+        // and goes on a new one the same way (`carry_relay_restore`).
+        let attached = self.calls.get(read.call_id.as_str()).is_some_and(|call| {
+            call.promotion_reasons.iter().any(|reason| {
+                matches!(
+                    reason,
+                    PromotionReason::AudioRecording | PromotionReason::WsTee
+                )
+            })
+        }) || self
+            .subscriptions
+            .get(read.call_id.as_str())
+            .is_some_and(|list| !list.is_empty());
+        let held = intercepted || blocked.contains(&true) || attached;
         let flows = &read.seat.relay_flows;
         let mut all = true;
         if held {
@@ -193,7 +207,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         } else {
             return false;
         }
-        self.carry_relay_restore(&read.call_id, host, blocked);
+        self.carry_relay_restore(&read.call_id, host, blocked).await;
         let promoted = self.promote_passthrough(&read.call_id).await;
         self.join_carry.remove(read.call_id.as_str());
         if let Err(reason) = promoted {

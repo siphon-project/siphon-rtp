@@ -24,7 +24,7 @@
 //! | free | the call (its own actor or kernel flows) | none | none | run; each holds the verb guard (`join_verb_guard`) from the dispatcher to its end, so a join answers busy meanwhile; the interception's own release takes no guard (it takes the lock) |
 //! | claimed (a `join_leg` before its record, or an end of a join) | the join | held | taken after the release loop, held to the end of the commit (a dissolve holds it throughout) | refused `call-joined` before they change anything; a release drops its reason and leaves the media alone |
 //! | joined (recorded) | the join's relay | none (dropped under the lock at the record's success) | free | refused `call-joined`; holds and releases are no-ops on the pipeline |
-//! | joined, a `reoffer` or a carried verb in flight (a decoded `start_recording`, `stop_recording`, `block_dtmf`, `unblock_dtmf`) | the join's relay | held by the verb (`Joins::claim_joined`, both calls), dropped at the verb's end | free | an unjoin or a reap waits for the verb (200 tries, 5 ms apart) and answers `join-leg-busy` if it outlasts the wait; the end of a deleted call ends the join regardless once the wait is out; a `reoffer` holds the interception lock from its last check that the join stands to its last write (the end of a join takes the same lock to take the pair, so the two are exclusive) and then answers `join-leg-ended` having written nothing; a carried verb does not hold that lock, and a `start_recording` whose join ended while its file was opening answers `call-joined: the join ended while the recording was being started; retry` and removes the file; any other verb is refused `call-joined`; the verb writes only the two calls' own state and the relay's egress gates, the gates before the calls |
+//! | joined, a `reoffer` or a carried verb in flight (a decoded `start_recording`, `stop_recording`, `block_dtmf`, `unblock_dtmf`, `attach_ws_tee`, `detach_ws_tee`, `subscribe_request`, `subscribe_answer`, `unsubscribe`) | the join's relay | held by the verb (`Joins::claim_joined`, both calls), dropped at the verb's end | free | an unjoin or a reap waits for the verb (200 tries, 5 ms apart) and answers `join-leg-busy` if it outlasts the wait; the end of a deleted call ends the join regardless once the wait is out; a `reoffer` holds the interception lock from its last check that the join stands to its last write (the end of a join takes the same lock to take the pair, so the two are exclusive) and then answers `join-leg-ended` having written nothing; a carried verb does not hold that lock, and a `start_recording` whose join ended while its file was opening answers `call-joined: the join ended while the recording was being started; retry` and removes the file; any other verb is refused `call-joined`; the verb writes only the two calls' own state and the relay's egress gates, the gates before the calls |
 //! | dissolving | the join | held by `take_pair` | held | as claimed |
 //!
 //! The guard is taken in the dispatcher (`Engine::join_dispatch_guard`) for every verb that
@@ -38,7 +38,7 @@
 //! guarded verb therefore never overlap: a join arriving during a verb is `join-leg-busy`, a verb
 //! arriving on a claimed or joined call is `call-joined`. The verbs a joined call answers that are
 //! guarded are `reoffer` (restricted form, `join_leg/reoffer.rs`) and the carried verbs (a decoded
-//! `start_recording`, `stop_recording`, `block_dtmf`, `unblock_dtmf`, `join_leg/refusal.rs`): they
+//! `start_recording`, `stop_recording`, `block_dtmf`, `unblock_dtmf`, the tee and subscription verbs, `join_leg/refusal.rs`): they
 //! take the join's own claim on both calls instead of a verb guard, so the end of the join cannot
 //! run under them, and a second such verb meanwhile answers `join-leg-busy`. A claim that fails on a verb is only
 //! transient (it took the keys, saw the verb and gave way), so the checks inside a verb look at
@@ -81,6 +81,7 @@ mod plan;
 mod refusal;
 pub(in crate::engine) mod reoffer;
 mod restore;
+pub(in crate::engine) mod taps;
 pub(in crate::engine) mod unjoin;
 
 pub(super) use plan::JoinRole;
@@ -741,6 +742,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Err(reason) => return *refused("no-transcode", &reason),
         };
 
+        // Where each call's attachments sit on the relay, settled with the other refusals.
+        let (host_placement, lent_placement) = match self.join_placements(&host, &lent) {
+            Ok(placements) => placements,
+            Err(reason) => return *refused("no-transcode", &reason),
+        };
+
         // From here on nothing refuses. Each call's own media owner stops and its taps come off.
         for id in [call_id, lender_id] {
             self.cancel_pending_fetches_for_call(id, siphon_rtp_proto::PlayEndReason::Stopped);
@@ -871,7 +878,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some((taps_a, taps_b)) = taps {
             media_call.start_x3((taps_a, taps_b));
         }
-        self.carry_recordings_onto(&mut media_call, call_id, lender_id)
+        self.carry_taps_onto(&mut media_call, call_id, &host_placement)
+            .await;
+        self.carry_taps_onto(&mut media_call, lender_id, &lent_placement)
             .await;
         let owner_events = self.event_sink(host.seat.owner);
         // This join's actor, by identity: an unwind stops it and never a later call's.
@@ -953,8 +962,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.route_into_join(
             call_id,
             lender_id,
-            host_taken.dtmf_blocked,
-            lent_taken.dtmf_blocked,
+            (host_taken.dtmf_blocked, lent_taken.dtmf_blocked),
+            (!host.seat.single_leg).then_some(host.kept_is_caller),
         );
         self.end_departed_warrants(call_id, &host).await;
         if !host.seat.single_leg {

@@ -1,5 +1,6 @@
-//! What a join carries beside the media itself: the decoded recordings and the DTMF block of each
-//! call, which sit on the media actors the join replaces with one relay.
+//! What a join carries beside the media itself: the decoded recordings, WebSocket tees, SIPREC raw
+//! tees and the DTMF block of each call, which sit on the media actors the join replaces with one
+//! relay.
 //!
 //! A call's decoded recordings are held by the engine (the file, its frame assembler and the layout
 //! of what each channel taps), and a recording's sinks are the only strong references to its
@@ -11,9 +12,11 @@
 
 use siphon_rtp_datapath::Datapath;
 
+use super::super::record::pcm_rate_of;
 use super::super::record_call::PinnedRecordings;
 use super::super::{Engine, PromotionReason};
-use crate::media_pipeline::MediaCall;
+use super::plan::LegRead;
+use super::taps::Placement;
 
 /// The assemblers of both calls' recordings, held open until the sinks are built again.
 pub(in crate::engine) struct PinnedPair {
@@ -31,25 +34,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
     }
 
-    /// Put each call's decoded recordings on the relay about to stand: the sinks go on the pending
-    /// relay before it is registered, as the interception taps and the DTMF block are, so there is
-    /// no moment the relay carries audio the recordings do not hear. A single-leg call's one party
-    /// is the relay's party A for the host and B for the lender; a recording's sinks name that leg.
-    pub(super) async fn carry_recordings_onto(
+    /// Where each call's attachments sit on the relay about to stand (see [`Placement`]): the
+    /// host's leg is the relay's party A, the lender's party B. An error (a codec with no PCM rate)
+    /// is settled before anything is stopped.
+    pub(super) fn join_placements(
         &self,
-        relay: &mut MediaCall,
-        host_id: &str,
-        lender_id: &str,
-    ) {
-        for (call_id, party_a) in [(host_id, true), (lender_id, false)] {
-            for (is_ingress, _, sink) in self.recording_sinks_to_carry(call_id).await {
-                if is_ingress {
-                    relay.add_fork(party_a, sink);
-                } else {
-                    relay.add_egress_fork(party_a, sink);
-                }
-            }
-        }
+        host: &LegRead,
+        lent: &LegRead,
+    ) -> Result<(Placement, Placement), String> {
+        let host_rate = pcm_rate_of(&host.seat.codec)?;
+        let lent_rate = pcm_rate_of(&lent.seat.codec)?;
+        let host_placement = if host.seat.single_leg {
+            Placement::single(true, host_rate)
+        } else {
+            Placement::two_party_host(host.kept_is_caller, host_rate, lent_rate)
+        };
+        Ok((host_placement, Placement::single(false, lent_rate)))
     }
 
     /// Route both calls' attachment controls to the relay and note what each call carries. Run once
@@ -59,9 +59,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         &self,
         host_id: &str,
         lender_id: &str,
-        host_blocked: bool,
-        lender_blocked: bool,
+        (host_blocked, lender_blocked): (bool, bool),
+        host_kept_is_caller: Option<bool>,
     ) {
+        // A two-party host is one leg now: its attachments are restated as the collapsed call's.
+        if let Some(kept_is_caller) = host_kept_is_caller {
+            self.restate_recordings_after_collapse(host_id, kept_is_caller);
+            self.restate_tees_after_collapse(host_id, kept_is_caller);
+            self.restate_subscriptions_after_collapse(host_id, kept_is_caller);
+        }
         // Party A is the host's leg, party B the lender's.
         self.media.route_joined(host_id, host_id, true);
         self.media.route_joined(lender_id, host_id, false);
@@ -75,6 +81,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     call.promotion_reasons
                         .insert(PromotionReason::AudioRecording);
                 }
+                if self.has_live_tee(call_id) {
+                    call.promotion_reasons.insert(PromotionReason::WsTee);
+                }
             }
         }
     }
@@ -82,14 +91,19 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// What the relay-only actor of a restored two-party host starts with (`blocked`: party A, then
-    /// B): the kept leg's gate, learned latch and destination, and each party's DTMF block. Taken by
-    /// the promotion before the actor registers, so no telephone-event crosses unblocked.
-    pub(super) fn carry_relay_restore(
+    /// B): the kept leg's gate, learned latch and destination, each party's DTMF block, and its
+    /// recordings, tees and SIPREC raw tees. Taken by the promotion before the actor registers, so no
+    /// telephone-event crosses unblocked and no audio crosses unheard.
+    pub(super) async fn carry_relay_restore(
         &self,
         call_id: &str,
         host: &super::restore::HeldLeg<'_>,
         blocked: [bool; 2],
     ) {
+        // The host's own attachments, in its own two-party terms (the actor is the relay it had).
+        let mut sinks = self.recording_sinks_to_carry(call_id).await;
+        let (tee_sinks, raw_tees) = self.native_tee_taps(call_id).await;
+        sinks.extend(tee_sinks);
         self.join_carry.insert(
             call_id.to_string(),
             super::unjoin::CarriedIngress {
@@ -99,7 +113,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 destination: host.remote,
                 dtmf_blocked: blocked[0],
                 peer_dtmf_blocked: blocked[1],
-                sinks: std::sync::Mutex::new(Vec::new()),
+                sinks: std::sync::Mutex::new(sinks),
+                raw_tees,
             },
         );
     }
