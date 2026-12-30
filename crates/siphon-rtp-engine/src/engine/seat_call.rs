@@ -701,17 +701,19 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         call_id: &str,
         promotion_reasons: &std::collections::HashSet<super::PromotionReason>,
     ) -> Option<&'static str> {
-        self.blocking_attachment(call_id, promotion_reasons, false)
+        self.blocking_attachment(call_id, promotion_reasons, false, false)
     }
 
     /// [`Self::seat_blocking_attachment`], for a move that carries a DTMF block with the leg when
     /// `carries_dtmf_block` (a `join_leg`: the relay gates the party's telephone-events as its actor
-    /// did) and ends it otherwise (a room has no per-party gate).
+    /// did) and ends it otherwise (a room has no per-party gate). `carries_taps` likewise says the
+    /// move puts the call's WebSocket tees and SIPREC subscriptions on the media that takes the leg.
     pub(super) fn blocking_attachment(
         &self,
         call_id: &str,
         promotion_reasons: &std::collections::HashSet<super::PromotionReason>,
         carries_dtmf_block: bool,
+        carries_taps: bool,
     ) -> Option<&'static str> {
         use super::PromotionReason;
         // A decoded recording carries over to the seat, and a prompt hold only says the call once
@@ -724,6 +726,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // The room mixes decoded audio and stamps its own numbers, so there is nothing to carry.
             PromotionReason::PayloadTypeMap => None,
             PromotionReason::Echo => Some("echo mode (echo)"),
+            PromotionReason::WsTee if carries_taps => None,
             PromotionReason::WsTee => Some("a WebSocket tee (attach_ws_tee)"),
             // A split holds both legs in the actor, which a room cannot take from it.
             PromotionReason::WsSplit => Some("a split bridge (ws split)"),
@@ -739,14 +742,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         if let Some(multi) = self.multi_source_attachment(call_id) {
             Some(multi)
-        } else if self.ws_tees.contains_key(call_id) {
+        } else if !carries_taps && self.ws_tees.contains_key(call_id) {
             Some("a WebSocket tee (attach_ws_tee)")
         } else if self.ws_bridges.contains_key(call_id) {
             Some("a WebSocket bridge (attach_ws_bridge)")
-        } else if self
-            .subscriptions
-            .get(call_id)
-            .is_some_and(|subscriptions| !subscriptions.is_empty())
+        } else if !carries_taps
+            && self
+                .subscriptions
+                .get(call_id)
+                .is_some_and(|subscriptions| !subscriptions.is_empty())
         {
             Some("a media subscription (subscribe_request)")
         } else {

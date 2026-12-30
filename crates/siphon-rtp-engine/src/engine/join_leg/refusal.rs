@@ -75,14 +75,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     /// The verbs that start, stop or change what a join carries (a decoded recording, the DTMF
-    /// block): a joined call answers them on the host's relay, where the carried attachments sit,
-    /// holding the join's claim like `reoffer` does. A pcap recording, a multi-source recording and
-    /// every other tap stay `call-joined`.
+    /// block, a WebSocket tee, a SIPREC subscription): a joined call answers them on the host's
+    /// relay, where the carried attachments sit, holding the join's claim like `reoffer` does. A pcap
+    /// recording, a multi-source recording or tee, a bridge and every other tap stay `call-joined`.
     fn carried_while_joined(command: &Command) -> bool {
         match command {
             Command::StopRecording { .. }
             | Command::BlockDtmf { .. }
-            | Command::UnblockDtmf { .. } => true,
+            | Command::UnblockDtmf { .. }
+            | Command::DetachWsTee { .. }
+            | Command::SubscribeRequest { .. }
+            | Command::SubscribeAnswer { .. }
+            | Command::Unsubscribe { .. } => true,
+            // A tee fed by several calls holds each of them; a joined call is not a source.
+            Command::AttachWsTee {
+                additional_sources, ..
+            } => additional_sources.is_empty(),
             Command::StartRecording {
                 format,
                 bitrate_bps,
@@ -128,7 +136,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// its media owner is changing under it; the refusal then says to retry.
     ///
     /// A decoded `start_recording`, `stop_recording`, `block_dtmf` and `unblock_dtmf` of a joined call
-    /// are answered on the host's relay ([`Self::carried_while_joined`]).
+    /// are answered on the host's relay ([`Self::carried_while_joined`]), and so are a WebSocket tee
+    /// and a SIPREC subscription.
     ///
     /// A `reoffer` of a joined call is answered in its restricted form (RFC 3264 §8: it answers its
     /// own party, keeps its own `o=`, ICE and DTLS identity, and changes neither the codec nor the

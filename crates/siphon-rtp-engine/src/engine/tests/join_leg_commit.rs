@@ -2170,9 +2170,23 @@ fn what_an_answer_carried_survives_a_refused_join() {
             rig.engine.carry_x3_across_answer(CALLER_CALL).await;
             drop(pinned);
         }
-        let refused = rig.join().await;
+        // The attachments carry now, so what refuses is a lender tag that is not the call's leg.
+        let refused = rig
+            .engine
+            .handle(
+                CLIENT,
+                Command::JoinLeg {
+                    call_id: CALLER_CALL.into(),
+                    from_tag: CALLER_TAG.into(),
+                    leg: siphon_rtp_proto::JoinedLeg {
+                        call_id: BROWSER_CALL.into(),
+                        from_tag: "not-the-leg".into(),
+                    },
+                },
+            )
+            .await;
         assert!(
-            reason_of(&refused).contains("join-leg-attachment"),
+            reason_of(&refused).contains("join-leg-leg-unknown"),
             "{refused:?}"
         );
         let before = delivered_of(&rig, CALLER_CALL);

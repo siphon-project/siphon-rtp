@@ -14,9 +14,18 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   and `unjoin_leg`, each party staying on its own channel, and a `block_dtmf` goes with its call into
   the relay and back. `start_recording` (decoded), `stop_recording`, `block_dtmf` and `unblock_dtmf`
   are answered on a joined call, on the host's relay, instead of `call-joined`. A failed or refused
-  join leaves the file and the block as they were. A two-party host's decoded recording, a recording
-  on a secure bridge, pcap, WebSocket tees and subscriptions stay refused `join-leg-attachment`
-  (`call-joined` while joined).
+  join leaves the file and the block as they were. A recording on a secure bridge and pcap stay
+  refused `join-leg-attachment` (`call-joined` while joined).
+- **A join carries WebSocket tees, SIPREC subscriptions and a two-party host's recording.** A tee
+  (`attach_ws_tee`) goes on over the same connection across `join_leg`, `unjoin_leg` and a failed or
+  refused join, on the host and on the lender, with no reconnect and no second `start` frame. A
+  subscription's raw ingress copy goes on to the same recorder. `attach_ws_tee`, `detach_ws_tee`,
+  `subscribe_request`, `subscribe_answer` and `unsubscribe` are answered on a joined call, on the
+  host's relay, instead of `call-joined`. A two-party host's recording and tee keep the kept leg on
+  its channel; the other channel carries the lender while joined and is silent after the unjoin, and
+  the released leg's subscription stream stops. A `subscribe_request` naming the leg a join
+  released is refused. A WebSocket bridge or split, a tee on a secure bridge, a multi-source tee and
+  pcap stay refused.
 - **`reoffer` on a joined call.** The host's and the lender's `reoffer` are answered as that call's own
   (own `o=` with the version raised, own ICE credentials, the lender's DTLS fingerprint, setup and
   `a=tls-id` of its keyed association, the negotiated codec alone, the complement of an offered

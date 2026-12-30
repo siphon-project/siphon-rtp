@@ -31,6 +31,9 @@ pub(in crate::engine) struct CarriedIngress {
     /// The call's recording sinks (`is_ingress`, party, sink), for the actor to start with. Behind a
     /// mutex only because a sink is `Send` but not `Sync`, and the table is shared.
     pub(in crate::engine) sinks: Mutex<Vec<CarriedSink>>,
+    /// The SIPREC raw tees of the call's subscriptions (`party A`, tee), on the actor from its first
+    /// packet like the sinks.
+    pub(in crate::engine) raw_tees: Vec<(bool, crate::media_pipeline::RawTee)>,
 }
 
 /// One recording sink to carry: `(is_ingress, party A, sink)`.
@@ -336,8 +339,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let ice = self.runs_ice(endpoint);
         // The call's decoded recordings (the same files) go on the actor as it is built, before its
         // first packet, as the gate, the latch and the DTMF block do.
-        let sinks = self.recording_sinks_to_carry(call_id).await;
+        let mut sinks = self.recording_sinks_to_carry(call_id).await;
         let recorded = !sinks.is_empty();
+        // The WebSocket tees (the same connections) and the SIPREC raw tees go on it the same way.
+        let (tee_sinks, raw_tees) = self.native_tee_taps(call_id).await;
+        let teed = !tee_sinks.is_empty();
+        sinks.extend(tee_sinks);
         self.join_carry.insert(
             call_id.to_string(),
             CarriedIngress {
@@ -348,6 +355,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 dtmf_blocked: restored.dtmf_blocked,
                 peer_dtmf_blocked: false,
                 sinks: Mutex::new(sinks),
+                raw_tees,
             },
         );
         let held = self
@@ -396,6 +404,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             if let Some(mut call) = self.calls.get_mut(call_id) {
                 call.promotion_reasons
                     .insert(PromotionReason::AudioRecording);
+            }
+        }
+        if teed {
+            if let Some(mut call) = self.calls.get_mut(call_id) {
+                call.promotion_reasons.insert(PromotionReason::WsTee);
             }
         }
         self.carry_x3_across_answer_locked(call_id).await;

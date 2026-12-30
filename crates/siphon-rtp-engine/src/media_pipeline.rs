@@ -4849,19 +4849,6 @@ impl MediaRegistry {
         registration
     }
 
-    /// Send a control op to a call's actor, returning `false` if there is no such media call.
-    pub fn control(&self, call_id: &str, control: MediaControl) -> bool {
-        // A joined call's attachment controls reach the relay that carries its leg.
-        let (call_id, control) = self.resolve(call_id, control);
-        match self.calls.get(&*call_id) {
-            Some(handle) => handle
-                .mailbox
-                .try_send(MediaInput::Control(control))
-                .is_ok(),
-            None => false,
-        }
-    }
-
     /// Whether `call_id` is registered in the media slow path at all (transcoding **or** a promoted
     /// relay-only call). A SIPREC raw tee can attach to either, so `subscribe_request` checks this.
     #[must_use]

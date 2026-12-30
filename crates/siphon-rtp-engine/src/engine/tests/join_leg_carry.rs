@@ -3,8 +3,8 @@
 //! What a call has attached rides a join: a decoded recording and a DTMF block keep running on the
 //! same file or actor state across the join, while the calls are joined and after they are unjoined,
 //! on the host and on the lender alike, and each can be asked for and stopped while joined. (A pcap
-//! recording or capture, a WebSocket tee and a SIPREC subscription are refused by name in this
-//! change.)
+//! recording or capture is refused by name; tees, subscriptions and a two-party host's recording are
+//! in `join_leg_taps`.)
 
 use super::dtls_sdes_transcrypt::on_big_stack;
 use super::join_leg::{
@@ -17,7 +17,7 @@ use crate::engine::join_leg::JoinPoint;
 use siphon_rtp_proto::{RecordingChannels, RecordingDirection, RecordingEndReason};
 
 /// A decoded stereo recording of both directions on `call_id`, into `directory`.
-fn start_wav(
+pub(super) fn start_wav(
     call_id: &str,
     tag: &str,
     directory: &std::path::Path,
@@ -50,7 +50,7 @@ fn extension_of(format: RecordingFormat) -> &'static str {
     }
 }
 
-fn stop_recording(call_id: &str, tag: &str, recording_id: Option<&str>) -> Command {
+pub(super) fn stop_recording(call_id: &str, tag: &str, recording_id: Option<&str>) -> Command {
     Command::StopRecording {
         call_id: call_id.into(),
         from_tag: tag.into(),
@@ -58,7 +58,7 @@ fn stop_recording(call_id: &str, tag: &str, recording_id: Option<&str>) -> Comma
     }
 }
 
-async fn started(rig: &Rig, command: Command) -> String {
+pub(super) async fn started(rig: &Rig, command: Command) -> String {
     match rig.engine.handle(CLIENT, command).await {
         CmdResult::Ok {
             recording_id: Some(id),
@@ -69,7 +69,7 @@ async fn started(rig: &Rig, command: Command) -> String {
 }
 
 /// Every `recording_finished` the owner has been sent so far: call, recording, path, reason.
-fn finished(rig: &mut Rig) -> Vec<(String, String, Option<String>, RecordingEndReason)> {
+pub(super) fn finished(rig: &mut Rig) -> Vec<(String, String, Option<String>, RecordingEndReason)> {
     rig.events_of()
         .into_iter()
         .filter_map(|event| match event {
@@ -134,19 +134,19 @@ fn loud_windows(samples: &[i16], rate: u32) -> Vec<(bool, bool)> {
 
 /// The recording's stereo file, after it was stopped: whether each 20 ms window of each channel is
 /// loud, in order, read at the file's own rate.
-fn file_windows(path: &str) -> Vec<(bool, bool)> {
+pub(super) fn file_windows(path: &str) -> Vec<(bool, bool)> {
     let (channels, rate, samples) = read_wav(path);
     assert_eq!(channels, 2, "one stereo file");
     loud_windows(&samples, rate)
 }
 
-async fn unjoin_ok(rig: &Rig) {
+pub(super) async fn unjoin_ok(rig: &Rig) {
     let unjoined = rig.engine.handle(CLIENT, unjoin_command()).await;
     assert!(matches!(unjoined, CmdResult::Ok { .. }), "{unjoined:?}");
 }
 
 /// A recording that stopped: its call, the file and why, asserting it ended once.
-async fn stopped_file(rig: &mut Rig, call_id: &str, tag: &str, id: &str) -> String {
+pub(super) async fn stopped_file(rig: &mut Rig, call_id: &str, tag: &str, id: &str) -> String {
     let stopped = rig
         .engine
         .handle(CLIENT, stop_recording(call_id, tag, Some(id)))
@@ -162,14 +162,14 @@ async fn stopped_file(rig: &mut Rig, call_id: &str, tag: &str, id: &str) -> Stri
 // ---- the conversation every recording test replays ----
 
 /// Frames of each phase of the conversation, 20 ms each.
-const BEFORE: u16 = 40;
-const SOLO: u16 = 25;
-const AFTER: u16 = 40;
+pub(super) const BEFORE: u16 = 40;
+pub(super) const SOLO: u16 = 25;
+pub(super) const AFTER: u16 = 40;
 /// What the file may differ from what was sent, in 20 ms windows.
-const TOLERANCE: usize = 3;
+pub(super) const TOLERANCE: usize = 3;
 
 /// The recorded call's party speaks alone.
-async fn solo(rig: &mut Rig, own_is_host: bool, first: u16, count: u16) {
+pub(super) async fn solo(rig: &mut Rig, own_is_host: bool, first: u16, count: u16) {
     if own_is_host {
         rig.caller_sends(first, count).await;
     } else {
@@ -182,7 +182,7 @@ async fn solo(rig: &mut Rig, own_is_host: bool, first: u16, count: u16) {
 /// then the browser alone, then both, every tick carrying a frame from each party (silence when it
 /// does not speak, as a live party sends), so the file is one window per frame
 /// sent.
-async fn converse(rig: &mut Rig, own_is_host: bool) {
+pub(super) async fn converse(rig: &mut Rig, own_is_host: bool) {
     solo(rig, own_is_host, 0, BEFORE).await;
     rig.join_ok().await;
     rig.events_of();
@@ -195,7 +195,7 @@ async fn converse(rig: &mut Rig, own_is_host: bool) {
 
 /// The file as runs of windows: `L` the recorded party's own voice alone, `R` what it heard alone,
 /// `B` both, `.` neither, each with its length.
-fn runs(windows: &[(bool, bool)]) -> Vec<(char, usize)> {
+pub(super) fn runs(windows: &[(bool, bool)]) -> Vec<(char, usize)> {
     let mut runs: Vec<(char, usize)> = Vec::new();
     for window in windows {
         let symbol = match window {
@@ -214,7 +214,7 @@ fn runs(windows: &[(bool, bool)]) -> Vec<(char, usize)> {
 
 /// The voice runs of a file, silence dropped and runs of one voice either side of it merged: silence
 /// between two runs of one voice is the join, not a break of it.
-fn voice_runs(windows: &[(bool, bool)]) -> Vec<(char, usize)> {
+pub(super) fn voice_runs(windows: &[(bool, bool)]) -> Vec<(char, usize)> {
     let mut voice: Vec<(char, usize)> = Vec::new();
     for (symbol, length) in runs(windows)
         .into_iter()
@@ -229,7 +229,7 @@ fn voice_runs(windows: &[(bool, bool)]) -> Vec<(char, usize)> {
 }
 
 /// The file's voice runs are `expected`, each as long as what was sent within [`TOLERANCE`] windows.
-fn assert_voice(windows: &[(bool, bool)], expected: &[(char, usize)], name: &str) {
+pub(super) fn assert_voice(windows: &[(bool, bool)], expected: &[(char, usize)], name: &str) {
     let voice = voice_runs(windows);
     assert!(
         voice.len() == expected.len()
@@ -611,36 +611,6 @@ fn a_refused_join_leaves_a_recording_writing_the_same_file() {
         let path = stopped_file(&mut rig, CALLER_CALL, CALLER_TAG, &id).await;
         let windows = file_windows(&path);
         assert_voice(&windows, &[('L', 50)], "before and after the refusal");
-    });
-}
-
-/// A recording of a two-party host names both parties, which the join keeps one of: refused by name,
-/// the recording untouched.
-#[test]
-fn a_recording_of_a_two_party_host_is_refused_by_name_and_goes_on() {
-    on_big_stack(async {
-        let mut rig = two_leg_rig().await;
-        let directory = tempfile::tempdir().expect("tempdir");
-        let id = started(
-            &rig,
-            start_wav(
-                CALLER_CALL,
-                CALLER_TAG,
-                directory.path(),
-                RecordingFormat::Wav,
-            ),
-        )
-        .await;
-        let refused = rig.engine.handle(CLIENT, join_command()).await;
-        assert!(
-            matches!(&refused, CmdResult::Error { reason }
-                if reason.contains("join-leg-attachment") && reason.contains("two-party")),
-            "{refused:?}"
-        );
-        assert!(rig.engine.recordings.contains_key(&id));
-        rig.caller_sends(0, 10).await;
-        rig.events_of();
-        let _ = stopped_file(&mut rig, CALLER_CALL, CALLER_TAG, &id).await;
     });
 }
 

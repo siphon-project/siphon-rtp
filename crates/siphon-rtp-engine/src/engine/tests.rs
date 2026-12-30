@@ -106,6 +106,7 @@ mod join_leg_lifecycle;
 mod join_leg_refusals;
 mod join_leg_reoffer;
 mod join_leg_security;
+mod join_leg_taps;
 mod joined_seat_owner;
 mod live_recording_source;
 mod local_origin;

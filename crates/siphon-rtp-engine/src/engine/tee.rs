@@ -19,6 +19,8 @@ use super::{
 
 pub(super) mod bridge_tap;
 
+mod join_carry;
+
 pub(super) use bridge_tap::BridgeTap;
 
 pub(super) struct WsTee {
@@ -45,6 +47,8 @@ pub(super) struct WsTee {
     pub(super) multi: Option<super::multi_source::MultiSourceFeed>,
     /// Which legs carry a sink for this tee (`true` = leg A / caller), so detach targets exactly them.
     tapped_legs: Vec<bool>,
+    /// What a join of a two-party host did to this tee's sinks (`join_carry`).
+    joined: join_carry::JoinedTee,
     /// The L16 rate the tee announced in `start`. Every re-tap converts into this one, whatever the
     /// legs negotiate afterwards: the consumer was told a format, and the stream keeps it.
     wire_rate: u32,
@@ -65,6 +69,17 @@ pub(super) struct WsTee {
 }
 
 impl WsTee {
+    /// The legs a removal of this tee's sinks addresses: the ones it taps, and one more removal when
+    /// only the lender's party of a join's relay carries a sink of it (the host's route reaches both
+    /// parties with any tagged removal).
+    fn removal_legs(&self) -> Vec<bool> {
+        let mut legs = self.tapped_legs.clone();
+        if legs.is_empty() && self.joined.lent {
+            legs.push(true);
+        }
+        legs
+    }
+
     /// Whether the tee's transport already ended on its own (the server closed, stopped or failed)
     /// and reported it. Such a tee streams nothing and is only waiting to be reaped
     /// ([`Engine::reap_ended_ws_tees`]), so the bound, the gauge and the hold ignore it.
@@ -527,8 +542,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
         // Dial before attaching anything, so a bad URI or a server that never answers fails
         // cleanly with nothing to unwind. Bounded: see `ws_dial`.
-        let _verb_hold = self.join_verb_guard(call_id)?;
+        // A joined call holds the join's claim already (the dispatcher took it): the tee's sinks go
+        // to the relay that carries the leg.
+        let _verb_hold = self.carried_verb_guard(call_id)?;
+        let on_join_claim = _verb_hold.is_none();
         let socket = self.dial_ws(call_id, ws_uri).await?;
+        // The dial can take seconds, and the end of a call forces its join to end whatever holds the
+        // claim: a tee asked for on a join that is gone is refused and its connection closed, never
+        // put on a pipeline the claim did not cover.
+        if on_join_claim && self.joins.peer_of(call_id).is_none() {
+            drop(socket);
+            return Err(
+                "call-joined: the join ended while the tee was being started; retry".to_string(),
+            );
+        }
 
         // While the party is taken, the tee's callee channel is the bot from its first frame. The
         // record goes first, then the look at the call's mark; a takeover marks first, then reads the
@@ -761,6 +788,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     return None;
                 };
                 let mixer = mixer.clone();
+                tee.joined.lent = false;
                 Some((
                     tee.tap_tag.clone(),
                     tee.wire_rate,
@@ -789,7 +817,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         let wanted = (legs.contains(&true), legs.contains(&false));
         let attached = match self.tee_taps(call_id, wanted, wire_rate) {
-            Ok(taps) => self.attach_tee_taps(call_id, &tap_tag, &mixer, taps).await,
+            Ok(taps) => {
+                let taps = self.rechannelled(call_id, slot, taps);
+                self.attach_tee_taps(call_id, &tap_tag, &mixer, taps).await
+            }
             Err(reason) => Err(reason),
         };
         match attached {
@@ -1029,6 +1060,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 counters: plan.counters,
                 multi: plan.multi,
                 tapped_legs,
+                joined: Default::default(),
                 wire_rate,
                 transport,
                 stop: Some(stop),
@@ -1058,6 +1090,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .map(|list| {
                 list.iter()
                     .flat_map(|subscription| subscription.legs.iter())
+                    .filter(|leg| !leg.source_gone)
                     .filter_map(|leg| {
                         let srs_dst = leg.srs_rtp?;
                         Some((
@@ -1237,13 +1270,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // drops each decoder's feed, and wait for the decoders to drain and finish. No hold was
         // taken, so none is released below.
         let bridged = !tee.bridge_taps.is_empty();
+        let removal_legs = tee.removal_legs();
         self.remove_bridge_taps(call_id, &tee.tap_tag, tee.bridge_taps)
             .await;
-        for source_a in &tee.tapped_legs {
+        for source_a in removal_legs {
             self.media.control(
                 call_id,
                 MediaControl::RemoveForkTagged {
-                    source_a: *source_a,
+                    source_a,
                     tag: tee.tap_tag.clone(),
                 },
             );
