@@ -996,6 +996,25 @@ async fn a_shared_call_reports_to_the_instance_that_offered_it() {
         other => panic!("unexpected event: {other:?}"),
     }
 
+    // Advance the logical clock only once the relay has read all three event packets. The digit is
+    // reported on the first of them, and a datagram read after the clock moves is stamped with the
+    // moved clock (the datapath's `last_activity`), which would make the call look alive to the
+    // sweep below. This engine carries only this call, so its endpoints' receive counts are its own.
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let received: u64 = (0..64)
+                .filter_map(|id| engine.datapath().stats(siphon_rtp_datapath::EndpointId(id)))
+                .map(|stats| stats.packets_in)
+                .sum();
+            if received >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the relay reads the three event packets");
+
     // The path dies: the timeout and the summary reach the offering instance too.
     engine.datapath().advance_clock(40);
     assert_eq!(engine.reap_idle(30, 0, 30).await.len(), 1);
