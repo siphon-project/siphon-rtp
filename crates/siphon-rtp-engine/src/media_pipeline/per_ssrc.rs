@@ -95,6 +95,21 @@ impl Direction {
         self.source_mix = Some(mix);
     }
 
+    /// Move the ingress clock on by a decoded frame and return the gap it left, except while a
+    /// prompt / DTMF burst withholds this frame: the clock then stands still, so the first frame
+    /// after the injection measures the whole stretch the injection spent on the egress clock.
+    pub(super) fn advance_ingress_clock(
+        &mut self,
+        ssrc: u32,
+        timestamp: u32,
+        samples: usize,
+    ) -> Option<u32> {
+        if self.ingress_yields_to_injection() {
+            return None;
+        }
+        self.ingress_clock.advance(ssrc, timestamp, samples)
+    }
+
     /// An ingress frame that failed to decode is a real loss of audio, not a no-op: log it (first
     /// occurrence at `error!`, the rest at `debug!` so a hostile stream cannot flood the log) and
     /// count it. Still an authentic stream member, so the latch still applies.
@@ -205,6 +220,17 @@ impl Direction {
         // A split bridge isolates the parties the same way: what was decoded fed the forks above and
         // goes no further; the party hears the bot on the playout tick (media_pipeline/split.rs).
         if self.comfort.is_some() {
+            return;
+        }
+        // While a prompt / DTMF burst plays toward this party, its transcoded audio is withheld so
+        // the injection is heard cleanly (the playout clock drives the egress instead — see
+        // `tick_injection`). Only the transmit is withheld: everything above (noise suppression,
+        // echo cancel, record-tone detection, the forks, recordings and tees) saw what the other
+        // party said. Nothing below runs, so the resampler and repacketizer keep the state they had
+        // when the prompt began. The egress clock is not touched either: the ingress clock stood
+        // still (see `transcode_frame`), what the injection spends accumulates, and the first frame
+        // after it settles the whole stretch in `net_carried_gap`, as it always has.
+        if self.ingress_yields_to_injection() {
             return;
         }
         if self.split.is_some() {
