@@ -478,20 +478,7 @@ impl Metrics {
             live.srtcp_ledger_install_refused,
         );
         render_pcap(&mut output, live.pcap);
-        metric(
-            &mut output,
-            "siphon_rtp_ice_move_refusals_total",
-            "Later ICE nominations not followed under the ICE rule (lower priority, or a full agent's).",
-            "counter",
-            live.ice_moves.refusals,
-        );
-        metric(
-            &mut output,
-            "siphon_rtp_ice_move_probes_capped_total",
-            "Datagrams from a proposed ICE source not probed: one in flight, or the proposal's probes used.",
-            "counter",
-            live.ice_moves.probes_capped,
-        );
+        render_ice_moves(&mut output, live.ice_moves);
         metric(
             &mut output,
             "siphon_rtp_jemalloc_allocated_bytes",
@@ -727,6 +714,24 @@ fn labeled_series<const N: usize>(
 }
 
 /// The per-call pcap capture series.
+/// What the datapath did not follow of later ICE nominations (docs/security-and-nat.md §4 layer 4).
+fn render_ice_moves(output: &mut String, ice_moves: siphon_rtp_datapath::IceMoveCounters) {
+    metric(
+        output,
+        "siphon_rtp_ice_move_refusals_total",
+        "Later ICE nominations not followed under the ICE rule (lower priority, or a full agent's).",
+        "counter",
+        ice_moves.refusals,
+    );
+    metric(
+        output,
+        "siphon_rtp_ice_move_probes_capped_total",
+        "Datagrams from a proposed ICE source not probed: one in flight, or the proposal's probes used.",
+        "counter",
+        ice_moves.probes_capped,
+    );
+}
+
 fn render_pcap(output: &mut String, pcap: crate::engine::PcapGauges) {
     metric(
         output,
