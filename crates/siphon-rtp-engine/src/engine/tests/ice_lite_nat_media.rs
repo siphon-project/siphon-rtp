@@ -294,6 +294,27 @@ async fn dtls_offerer_rig(
     (rig, engine_near, (username, pwd))
 }
 
+/// Signal `moved` as one more of A's candidates, as a browser with a second interface would have in
+/// its offer: a later nomination moves the path only to a signalled candidate (docs/security-and-nat.md
+/// §4 layer 4, "a later nomination").
+fn signal_second_interface(rig: &Rig, moved: SocketAddr) {
+    let near = rig
+        .engine
+        .calls
+        .get(rig.call_id)
+        .map(|call| call.near.rtp.id)
+        .expect("the call");
+    let signalled: SocketAddr = SIGNALLED.parse().expect("signalled");
+    let current = rig
+        .engine
+        .datapath()
+        .ice_validated_source(near)
+        .expect("a validated source");
+    rig.engine
+        .datapath()
+        .set_ice_remote_candidates(near, vec![current, signalled, moved]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_natted_dtls_caller_is_heard_through_the_media_actor_and_followed_when_it_moves() {
     let (mut rig, near, (username, pwd)) = dtls_offerer_rig("nat-dtls-media", decoding()).await;
@@ -301,12 +322,13 @@ async fn a_natted_dtls_caller_is_heard_through_the_media_actor_and_followed_when
     assert_heard_both_ways(&mut rig, "DTLS offerer media").await;
     assert_stranger_dropped(&mut rig, near, true).await;
 
-    // A nominates a better pair from another transport (RFC 8445 §8.1.1): the actor moves with it.
+    // A nominates its other signalled pair and sends from there: the actor moves with it.
     let moved = Arc::new(
         UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 5), 0))
             .await
             .expect("bind moved"),
     );
+    signal_second_interface(&rig, moved.local_addr().expect("moved address"));
     nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 9).await;
     let _ = rig.a.listen(Duration::from_millis(100)).await;
     rig.a.socket = moved;
@@ -330,6 +352,7 @@ async fn a_held_dtls_caller_follows_a_later_nomination() {
             .await
             .expect("bind moved"),
     );
+    signal_second_interface(&rig, moved.local_addr().expect("moved address"));
     nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 9).await;
     let _ = rig.a.listen(Duration::from_millis(100)).await;
     rig.a.socket = moved;

@@ -10,11 +10,102 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::Ordering;
 
+use super::route::Route;
 use super::{Inner, StatsAtomic};
 use crate::udp_relay::{emit_now, relay_egress, RelayEgress};
-use crate::{EndpointId, IceConfig, SourceLatch};
+use crate::{EndpointId, IceConfig, IceMoveVerdict, SourceLatch};
+
+/// The STUN transaction ID of `datagram` (RFC 8489 §5, bytes 8..20), for a datagram long enough to
+/// hold the header; a check the responder authenticated always is.
+pub(super) fn transaction_of(datagram: &[u8]) -> Option<[u8; 12]> {
+    datagram.get(8..20)?.try_into().ok()
+}
+
+/// Verdict of the layer-4 ICE gate for one datagram (`docs/security-and-nat.md` §4 layer 4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IceGate {
+    /// The endpoint carries no ICE credentials — layers 2 and 3 apply instead.
+    NotIce,
+    /// An ICE endpoint whose source a connectivity check validated.
+    Accept,
+    /// An ICE endpoint, and this is not the validated source (or nothing is validated yet).
+    Reject,
+}
+
+/// The layer-4 ICE verdict for one datagram arriving on `endpoint` from `source`
+/// (docs/security-and-nat.md §4 layer 4; RFC 8445 §7).
+///
+/// On an endpoint carrying ICE credentials the connectivity-check responder ([`handle_stun`]) —
+/// or, for a full RFC 8445 agent, the engine through [`Datapath::adopt_source`] — is the **only**
+/// thing that adopts a media source. Traffic is accepted only from that adopted source: nothing
+/// before a check has validated one, and nothing from a different source afterwards, so an ICE
+/// leg never blind-latches its first sender the way a plain relay's layer 3 may. The signalled
+/// address is deliberately not consulted; a peer-reflexive candidate legitimately sends from a
+/// transport the SDP never carried (RFC 8445 §7.3.1.3).
+///
+/// One definition, consulted by both delivery paths — the in-kernel-style relay
+/// ([`FlowAction::Forward`]) and the userspace slow path ([`FlowAction::Redirect`]) — so the two
+/// cannot drift on what an ICE leg is allowed to receive. Read from the receive task's [`Route`].
+pub(super) fn ice_gate(route: &Route, source: SocketAddr) -> IceGate {
+    if !route.ice {
+        return IceGate::NotIce;
+    }
+    if route.latch.is_some_and(|latch| latch.source == source) {
+        IceGate::Accept
+    } else {
+        IceGate::Reject
+    }
+}
 
 impl Inner {
+    /// [`ice_gate`] plus what a later nomination adds to it (docs/security-and-nat.md §4 layer 4, "a
+    /// later nomination"): a datagram the gate refuses from the source a move is proposed to may be
+    /// the peer's media that commits it, and the first media the gate accepts on a path teaches the
+    /// path its stream's SSRC, which a move must continue. Both are off the common path: the first
+    /// only for the proposed source, the second once per path.
+    pub(super) fn ice_verdict(
+        &self,
+        endpoint: EndpointId,
+        route: &Route,
+        source: SocketAddr,
+        payload: &[u8],
+    ) -> IceGate {
+        match ice_gate(route, source) {
+            IceGate::Reject if route.pending == Some(source) => {
+                if self.commit_move(endpoint, source, payload) {
+                    IceGate::Accept
+                } else {
+                    IceGate::Reject
+                }
+            }
+            IceGate::Accept => {
+                if route.latch.is_some_and(|latch| latch.ssrc.is_none()) {
+                    if let Some(ssrc) = crate::rtp_media_ssrc(payload) {
+                        self.learn_stream(endpoint, source, ssrc);
+                    }
+                }
+                IceGate::Accept
+            }
+            verdict => verdict,
+        }
+    }
+
+    /// Publish `endpoint`'s ICE-validated source to its subscribers, if it has any. The source is read
+    /// inside the publisher's own lock, so a check validated while a subscription is being set up can
+    /// never be overwritten by an older reading.
+    pub(super) fn publish_ice_validated(&self, endpoint: EndpointId) {
+        if let Some(publisher) = self.ice_validated.get(&endpoint) {
+            publisher.send_if_modified(|published| {
+                let validated = self.latched.get(&endpoint).map(|latch| latch.source);
+                if *published == validated {
+                    return false;
+                }
+                *published = validated;
+                true
+            });
+        }
+    }
+
     /// The endpoint's current ICE session generation (`0` before any credentials were installed).
     /// Read it **before** the credentials a check is validated against: a swap installs the
     /// credentials first and bumps the generation second, so a generation read first can only be
@@ -23,26 +114,30 @@ impl Inner {
         self.ice_generation.get(&endpoint).map_or(0, |entry| *entry)
     }
 
-    /// Commit the nomination of a check validated under session `generation`: select `source` as the
-    /// endpoint's media path if that session is still the current one (RFC 8445 §9.1.1.1: a
-    /// restart's new credentials are a new session, and a check of the old one must neither select a
-    /// source in it nor set the priority later nominations are ordered by). Returns whether the
-    /// source was selected.
+    /// Commit the nomination of a check validated under session `generation`, if that session is
+    /// still the current one (RFC 8445 §9.1.1.1: a restart's new credentials are a new session, and a
+    /// check of the old one must not touch the path in it). The first nomination of a session selects
+    /// `source` as the endpoint's media path. A later one from another source is a later nomination,
+    /// which RFC 8445 §8.1.1 forbids and browsers send anyway; it is followed only within bounds
+    /// (docs/security-and-nat.md §4 layer 4, "a later nomination"): from a signalled candidate, in a
+    /// check not seen before (`transaction`, `None` for one the engine authenticated and answered
+    /// itself), it proposes a move, which the peer's own media then has to confirm. Returns whether
+    /// the source was selected.
     pub(super) fn commit_nomination(
         &self,
         endpoint: EndpointId,
         source: SocketAddr,
-        priority: u32,
+        (priority, transaction): (u32, Option<[u8; 12]>),
         generation: u64,
     ) -> bool {
-        self.commit_nomination_between(endpoint, source, priority, generation, || {})
+        self.commit_nomination_between(endpoint, source, (priority, transaction), generation, || {})
     }
 
-    /// [`Self::commit_nomination`] with `between` run after the session is checked and the priority
-    /// recorded, and before the source is written. Production passes nothing; a test passes a
+    /// [`Self::commit_nomination`] with `between` run after the session is checked, and before the
+    /// source is written or the move proposed. Production passes nothing; a test passes a
     /// closure that races a restart against exactly that window.
     ///
-    /// The generation check, the priority update and the source write all happen while the
+    /// The generation check and the source write or proposal all happen while the
     /// endpoint's nomination entry is held, the lock [`Self::install_ice`] takes to swap
     /// credentials. A check validated under the old session therefore either commits whole before
     /// the swap (and the swap then clears its nomination) or finds the new generation and drops.
@@ -50,22 +145,22 @@ impl Inner {
         &self,
         endpoint: EndpointId,
         source: SocketAddr,
-        priority: u32,
+        (priority, transaction): (u32, Option<[u8; 12]>),
         generation: u64,
         between: impl FnOnce(),
     ) -> bool {
         match self.ice_nominated.entry(endpoint) {
-            dashmap::mapref::entry::Entry::Occupied(mut selected) => {
+            dashmap::mapref::entry::Entry::Occupied(_held) => {
                 if !self.session_is(endpoint, generation) {
                     return false;
                 }
-                let supersedes = crate::nomination_supersedes(Some(*selected.get()), priority);
-                if supersedes {
-                    selected.insert(priority);
+                let fresh =
+                    transaction.is_none_or(|transaction| self.first_sight(endpoint, transaction));
+                if fresh && self.is_signalled(endpoint, source) {
                     between();
-                    self.select_source(endpoint, source);
+                    self.propose_held(endpoint, source, generation);
                 }
-                supersedes
+                false
             }
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
                 if !self.session_is(endpoint, generation) {
@@ -73,6 +168,9 @@ impl Inner {
                 }
                 // Held to the end of the arm: dropping it would release the lock before the write.
                 let _held = vacant.insert(priority);
+                if let Some(transaction) = transaction {
+                    self.first_sight(endpoint, transaction);
+                }
                 between();
                 self.select_source(endpoint, source);
                 true
@@ -86,7 +184,140 @@ impl Inner {
     /// write. The generation is read first, as the receive loop does (see [`Self::session_generation`]).
     pub(super) fn adopt_nominated(&self, endpoint: EndpointId, source: SocketAddr, priority: u32) {
         let generation = self.session_generation(endpoint);
-        self.commit_nomination(endpoint, source, priority, generation);
+        self.commit_nomination(endpoint, source, (priority, None), generation);
+    }
+
+    /// Record `transaction` as a nominating check of `endpoint`; returns whether it is new.
+    fn first_sight(&self, endpoint: EndpointId, transaction: [u8; 12]) -> bool {
+        self.ice_moves
+            .entry(endpoint)
+            .or_default()
+            .first_sight_of(transaction)
+    }
+
+    /// Whether `source` is one of the peer's signalled candidates on this ice-lite endpoint.
+    fn is_signalled(&self, endpoint: EndpointId, source: SocketAddr) -> bool {
+        self.ice_remote_candidates
+            .get(&endpoint)
+            .is_some_and(|candidates| candidates.contains(&source))
+    }
+
+    /// [`Datapath::propose_ice_move`](crate::Datapath::propose_ice_move), taken under the
+    /// endpoint's nomination entry like every write to its path.
+    pub(super) fn propose_move(
+        &self,
+        endpoint: EndpointId,
+        source: SocketAddr,
+        generation: u64,
+    ) -> bool {
+        let _held = self.ice_nominated.entry(endpoint);
+        self.session_is(endpoint, generation) && self.propose_held(endpoint, source, generation)
+    }
+
+    /// [`Datapath::withdraw_ice_move`](crate::Datapath::withdraw_ice_move), under the endpoint's
+    /// nomination entry like every write to its path, so it cannot interleave with a commit.
+    pub(super) fn withdraw_move(&self, endpoint: EndpointId, source: SocketAddr) -> bool {
+        let _held = self.ice_nominated.entry(endpoint);
+        let withdrawn = self
+            .ice_moves
+            .get_mut(&endpoint)
+            .is_some_and(|mut state| state.withdraw(source));
+        if withdrawn {
+            // The receive path stops looking for it.
+            self.touch(endpoint);
+        }
+        withdrawn
+    }
+
+    /// Record the proposal, with the nomination entry held and the session checked. Not for the
+    /// source the path already is, nor before the session selected any path.
+    fn propose_held(&self, endpoint: EndpointId, source: SocketAddr, generation: u64) -> bool {
+        match self.latched.get(&endpoint).map(|latch| latch.source) {
+            Some(current) if current != source => {}
+            _ => return false,
+        }
+        let now = self.micros();
+        self.ice_moves
+            .entry(endpoint)
+            .or_default()
+            .propose(source, generation, now);
+        // The receive path reads the proposal from its cached route.
+        self.touch(endpoint);
+        true
+    }
+
+    /// Commit the proposed move of `endpoint`'s path if `datagram`, refused by the layer-4 gate as
+    /// coming from `source`, confirms it ([`ice_move_confirmed`]). A committed move makes `source`
+    /// the path, keeps the stream's SSRC, starts the hold-down and queues the move for the engine.
+    /// A proposal that can no longer be confirmed (lapsed, or of an earlier session) is dropped.
+    /// Returns whether the move was committed.
+    pub(super) fn commit_move(
+        &self,
+        endpoint: EndpointId,
+        source: SocketAddr,
+        datagram: &[u8],
+    ) -> bool {
+        let _held = self.ice_nominated.entry(endpoint);
+        // No credentials is no session: `0` matches no proposal, so it is withdrawn.
+        let generation = if self.ice.contains_key(&endpoint) {
+            self.session_generation(endpoint)
+        } else {
+            0
+        };
+        let now = self.micros();
+        let stream_ssrc = self.latched.get(&endpoint).and_then(|latch| latch.ssrc);
+        let verdict = match self.ice_moves.get_mut(&endpoint) {
+            Some(mut state) => state.try_commit((source, datagram), generation, now, stream_ssrc),
+            None => IceMoveVerdict::None,
+        };
+        match verdict {
+            IceMoveVerdict::Committed => {}
+            IceMoveVerdict::Withdrawn => {
+                // The receive path stops looking for it.
+                self.touch(endpoint);
+                return false;
+            }
+            IceMoveVerdict::Pending | IceMoveVerdict::None => return false,
+        }
+        self.latched.insert(
+            endpoint,
+            SourceLatch {
+                source,
+                ssrc: stream_ssrc,
+            },
+        );
+        self.touch(endpoint);
+        self.publish_ice_validated(endpoint);
+        match self.ice_moves_committed.lock() {
+            Ok(mut committed) => committed.push((endpoint, source)),
+            Err(poisoned) => poisoned.into_inner().push((endpoint, source)),
+        }
+        true
+    }
+
+    /// [`Datapath::take_ice_moves`](crate::Datapath::take_ice_moves).
+    pub(super) fn take_moves(&self) -> Vec<(EndpointId, SocketAddr)> {
+        match self.ice_moves_committed.lock() {
+            Ok(mut committed) => std::mem::take(&mut *committed),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+        }
+    }
+
+    /// Learn the RTP SSRC of the stream the selected path of `endpoint` carries, from the first
+    /// media datagram the layer-4 gate accepted from it: the stream a move must continue (RFC 3550
+    /// §8). Once per path; the route then carries it and stops asking.
+    pub(super) fn learn_stream(&self, endpoint: EndpointId, source: SocketAddr, ssrc: u32) {
+        let _held = self.ice_nominated.entry(endpoint);
+        let learned = match self.latched.get_mut(&endpoint) {
+            Some(mut latch) if latch.source == source && latch.ssrc.is_none() => {
+                latch.ssrc = Some(ssrc);
+                true
+            }
+            _ => false,
+        };
+        if learned {
+            self.touch(endpoint);
+        }
     }
 
     /// Whether `generation` is the endpoint's current session and it still has credentials.
@@ -151,6 +382,9 @@ impl Inner {
                     if let dashmap::mapref::entry::Entry::Occupied(nominated) = entry {
                         nominated.remove();
                     }
+                    // A new session follows its own nominations: the old one's proposal, hold-down
+                    // and remembered checks go with it.
+                    self.ice_moves.remove(&endpoint);
                 }
             }
             None => {
@@ -158,6 +392,7 @@ impl Inner {
                 if let dashmap::mapref::entry::Entry::Occupied(nominated) = entry {
                     nominated.remove();
                 }
+                self.ice_moves.remove(&endpoint);
             }
         }
         if changed {
@@ -194,11 +429,12 @@ pub(super) fn handle_stun(
         }
     };
     // Valid check: answered (RFC 8445 §7.3), but a lite agent selects a pair only on a USE-CANDIDATE
-    // check (§7.3.1.5 / §6.1.3.2), and among several nominations the highest PRIORITY wins (§8.1.1) —
-    // so a browser checking from every interface moves the path only for the pair it nominates, and a
-    // lower-priority later nomination never moves an established one.
+    // check (§7.3.1.5 / §6.1.3.2), so a browser checking from every interface moves the path only for
+    // the pair it nominates. A later nomination of another pair only proposes a move, which the peer's
+    // media must confirm (docs/security-and-nat.md §4 layer 4, "a later nomination").
     if let Some(priority) = nomination {
-        inner.commit_nomination(endpoint, source, priority, generation);
+        let transaction = transaction_of(datagram);
+        inner.commit_nomination(endpoint, source, (priority, transaction), generation);
     }
     // The check also counts as activity so the media-timeout sweep treats the path as alive.
     let now = inner.clock.load(Ordering::Relaxed);

@@ -471,16 +471,39 @@ async fn a_later_nomination_on_another_pair_moves_where_the_association_sends() 
         .ice_validated_source(near_endpoint(&engine));
     assert_eq!(first, Some(socket.local_addr().expect("address")));
 
-    // The app renominates a better pair (the `renomination` ice-option, RFC 8445 §8.1.1): the
-    // validated source moves, and so does where the association's records go.
-    assert!(nominate(&moved, &answer.info, PEER_UFRAG, 200, 2).await);
+    // The app renominates another of its signalled candidates (the `renomination` ice-option, RFC
+    // 8445 §8.1.1) and its records come from there: the validated source moves, and so does where
+    // the association's records go (docs/security-and-nat.md §4 layer 4, "a later nomination").
     let moved_address = moved.local_addr().expect("address");
+    engine.datapath().set_ice_remote_candidates(
+        near_endpoint(&engine),
+        vec![socket.local_addr().expect("address"), moved_address],
+    );
+    assert!(nominate(&moved, &answer.info, PEER_UFRAG, 200, 2).await);
     assert_eq!(
         engine
             .datapath()
             .ice_validated_source(near_endpoint(&engine)),
-        Some(moved_address)
+        first,
+        "a nomination alone moves nothing"
     );
+    // A DTLS record from the new pair: an association's media (it carries no RTP).
+    moved
+        .send_to(
+            &[23, 0xfe, 0xfd, 0, 1, 0, 0, 0, 0, 0, 9, 0, 1, 0],
+            answer.info.remote_rtp,
+        )
+        .await
+        .expect("record");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while engine
+        .datapath()
+        .ice_validated_source(near_endpoint(&engine))
+        != Some(moved_address)
+    {
+        assert!(tokio::time::Instant::now() < deadline, "the move commits");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     // What was already in flight toward the old pair is drained first.
     let _ = datagrams_within(&socket, Duration::from_millis(200)).await;
     let sent = engine

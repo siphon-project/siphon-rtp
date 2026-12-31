@@ -116,7 +116,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     );
                     ice_pending = true;
                 }
-                None => self.datapath.set_ice(endpoint.id, Some(config.clone())),
+                None => {
+                    self.datapath.set_ice(endpoint.id, Some(config.clone()));
+                    self.signal_lite_candidates(endpoint.id, [endpoint.id], &info.candidates);
+                }
             }
         }
         ice_pending
