@@ -395,12 +395,14 @@ fn free_port_window(span: u16) -> (u16, u16) {
 #[test]
 fn a_reserved_port_window_is_never_handed_out_twice() {
     // Private range, so this test cannot disturb the shared one. The same start slot every time:
-    // an unguarded probe would hand the same window out again.
+    // an unguarded probe would hand the same window out again. The range sits below the kernel's
+    // ephemeral ports (32768 and up on Linux): a port the kernel hands to any `bind(0)` on the host
+    // must never land in a slot this test expects to be free.
     let mut guards = Vec::new();
     let mut windows = Vec::new();
     for _ in 0..4 {
         windows.push(
-            reserve_port_window(46_000, 4, 0, 40, &mut guards).expect("a slot is still free"),
+            reserve_port_window(31_000, 4, 0, 40, &mut guards).expect("a slot is still free"),
         );
     }
     for (index, first) in windows.iter().enumerate() {
@@ -412,7 +414,7 @@ fn a_reserved_port_window_is_never_handed_out_twice() {
         }
     }
     assert!(
-        reserve_port_window(46_000, 4, 0, 40, &mut guards).is_none(),
+        reserve_port_window(31_000, 4, 0, 40, &mut guards).is_none(),
         "every slot is reserved"
     );
 }
@@ -420,7 +422,8 @@ fn a_reserved_port_window_is_never_handed_out_twice() {
 #[test]
 fn a_reserved_port_window_stays_held_after_the_probe_sockets_drop() {
     let mut guards = Vec::new();
-    let (min, _max) = reserve_port_window(46_400, 2, 0, 40, &mut guards).expect("slot");
+    // Below the ephemeral ports, as above, and apart from that test's slots.
+    let (min, _max) = reserve_port_window(31_400, 2, 0, 40, &mut guards).expect("slot");
     let padding = min + u16::try_from(PORT_WINDOW_STRIDE - 1).expect("stride fits");
     assert!(
         std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, padding)).is_err(),
