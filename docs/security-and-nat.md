@@ -552,8 +552,8 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
   - **After completion a nomination selects nothing by itself.** At selection the agent drops its
     triggered queue and cancels the checks in flight (§8.1.2), keeping the pairs. Before selection, a
     cancelled nominating check of our own (a peer check of the pair landed while it was outstanding,
-    §7.3.1.4) is sent again rather than lost. A peer that nominates another pair later (§8.1.1 forbids
-    it; browsers do it) gets a fresh check of that pair (§7.3.1.4: a check of it in progress is
+    §7.3.1.4) is sent again on the same pair rather than lost, never on another. A peer that
+    nominates another pair later (§8.1.1 forbids it; browsers do it) gets a fresh check of that pair (§7.3.1.4: a check of it in progress is
     cancelled and queued again, its late answer still counting until 16 RTO), and the agent proposes a
     move (`AgentAction::MoveProposed`) only when all of these hold: the pair is built from a signalled
     candidate, never a peer-reflexive one (a trickled candidate that matches one upgrades every pair to

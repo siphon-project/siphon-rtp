@@ -256,6 +256,9 @@ pub struct IceAgent {
     selected: Option<usize>,
     /// Set while we have nominated a pair and are awaiting its check (controlling side).
     nomination_sent: bool,
+    /// The pair our nomination went out on (controlling side), so a check of it that is cancelled
+    /// (§7.3.1.4) is sent again nominating that same pair, never another.
+    nominating_pair: Option<usize>,
     /// Cancelled checks by transaction id, whose late answers still count until they expire.
     cancelled: HashMap<[u8; 12], CancelledCheck>,
     /// After completion: the pair the peer last nominated in place of the selected one, and how many
@@ -301,6 +304,7 @@ impl IceAgent {
             next_check_ms: now_ms,
             selected: None,
             nomination_sent: false,
+            nominating_pair: None,
             cancelled: HashMap::new(),
             later_nomination: None,
             checks_started: 0,
@@ -406,16 +410,7 @@ impl IceAgent {
                 TransactionAction::Failed => {
                     self.checks.remove(&index);
                     self.transactions.remove(transaction_id.as_bytes());
-                    self.checklist.pairs_mut()[index].state = PairState::Failed;
-                    if self.proposed == Some(index) {
-                        self.withdraw(&mut actions);
-                    }
-                    if self
-                        .later_nomination
-                        .is_some_and(|(pending, _)| pending == index)
-                    {
-                        self.later_nomination = None;
-                    }
+                    self.fail_pair(index, &mut actions);
                     self.recompute_state(&mut actions);
                 }
                 TransactionAction::Wait => {}
@@ -428,6 +423,11 @@ impl IceAgent {
         {
             if let Some(&best) = self.checklist.valid().first() {
                 self.nomination_sent = true;
+                self.nominating_pair = Some(best);
+                // A plain check of the pair still in flight is superseded by the nominating one.
+                if let Some(check) = self.checks.remove(&best) {
+                    self.cancel(best, check, now_ms);
+                }
                 if let Some(action) = self.start_check(best, now_ms, true) {
                     actions.push(action);
                     return actions;
@@ -448,7 +448,9 @@ impl IceAgent {
             }
         });
         if let Some(index) = next {
-            if let Some(action) = self.start_check(index, now_ms, false) {
+            // Our cancelled nomination goes out again on its own pair (§8.1.1).
+            let nominating = self.selected.is_none() && self.nominating_pair == Some(index);
+            if let Some(action) = self.start_check(index, now_ms, nominating) {
                 self.next_check_ms = now_ms.saturating_add(self.config.pacing_ms.max(1));
                 actions.push(action);
             }
@@ -744,8 +746,10 @@ impl IceAgent {
         // (§7.2.5.3.2). Marking the checked pair instead would leave a NATed controlled agent
         // nominated-but-never-selected.
         let nominate = self.generated_valid.get(&index).copied().unwrap_or(index);
-        // A replayed nomination (a transaction seen before) changes nothing; it was answered above.
-        if nominating && !self.first_sight_of(message.transaction_id) {
+        // Every nominating transaction is remembered; after completion a replayed one (seen before)
+        // changes nothing, and was answered above.
+        let fresh = !nominating || self.first_sight_of(message.transaction_id);
+        if nominating && self.selected.is_some() && !fresh {
             return;
         }
         if nominating && self.selected.is_some() {
@@ -758,9 +762,13 @@ impl IceAgent {
             if self.selected == Some(nominate) {
                 self.later_nomination = None;
                 self.withdraw(actions);
-            } else if self.may_move_to(nominate) {
+            } else {
                 if self.proposed.is_some_and(|proposed| proposed != nominate) {
                     self.withdraw(actions);
+                }
+                if !self.may_move_to(nominate) {
+                    self.later_nomination = None;
+                    return;
                 }
                 self.later_nomination = Some((nominate, self.checks_started));
                 self.queue_triggered(index, now_ms);
@@ -798,12 +806,6 @@ impl IceAgent {
 
     /// Cancel an outstanding `check` of `index` (RFC 8445 §7.3.1.4, §8.1.2).
     fn cancel(&mut self, index: usize, check: OutstandingCheck, now_ms: u64) {
-        // Our own nominating check cancelled before anything was selected: nominate again (§8.1.1),
-        // or a lost nomination leaves a controlling agent Connected for good. Its late answer still
-        // selects if it comes.
-        if check.nominating && self.selected.is_none() {
-            self.nomination_sent = false;
-        }
         // RFC 8489 §6.2.1: the last wait of a transaction is Rm (16) times the RTO.
         let expires_ms = now_ms.saturating_add(self.config.rto_ms.max(1).saturating_mul(16));
         self.cancelled.insert(
@@ -950,12 +952,6 @@ impl IceAgent {
                 let checked = pending == valid_index || pending == index;
                 if checked && started_seq > started_before && self.selected != Some(valid_index) {
                     self.later_nomination = None;
-                    if self
-                        .proposed
-                        .is_some_and(|proposed| proposed != valid_index)
-                    {
-                        self.withdraw(actions);
-                    }
                     self.proposed = Some(valid_index);
                     let pair = &self.checklist.pairs()[valid_index];
                     actions.push(AgentAction::MoveProposed {
@@ -1006,10 +1002,11 @@ impl IceAgent {
             }
             // A conflict invalidates any nomination we had in flight.
             self.nomination_sent = false;
+            self.nominating_pair = None;
             let _ = now_ms;
             return;
         }
-        self.checklist.pairs_mut()[index].state = PairState::Failed;
+        self.fail_pair(index, actions);
         self.recompute_state(actions);
     }
 
@@ -1024,8 +1021,23 @@ impl IceAgent {
             self.checks.remove(&index);
         }
         self.transactions.remove(&message.transaction_id);
-        self.checklist.pairs_mut()[index].state = PairState::Failed;
+        self.fail_pair(index, actions);
         self.recompute_state(actions);
+    }
+
+    /// Mark `index` Failed. A move proposed to it, or a later nomination of it awaiting its check,
+    /// no longer stands. The one place a pair fails, so no path can leave a failed pair proposed.
+    fn fail_pair(&mut self, index: usize, actions: &mut Vec<AgentAction>) {
+        self.checklist.pairs_mut()[index].state = PairState::Failed;
+        if self.proposed == Some(index) {
+            self.withdraw(actions);
+        }
+        if self
+            .later_nomination
+            .is_some_and(|(pending, _)| pending == index)
+        {
+            self.later_nomination = None;
+        }
     }
 
     /// §7.2.5.3.1: build the pair for a newly discovered peer-reflexive local candidate.
@@ -2167,6 +2179,29 @@ mod tests {
     }
 
     #[test]
+    fn a_proposal_superseded_by_a_pair_we_refuse_is_withdrawn_too() {
+        // The peer's latest nomination names an address it never signalled: we follow neither it
+        // (peer-reflexive) nor the pair it replaced.
+        let mut right = completed_controlled();
+        let moved = address(MOVED_ADDR);
+        right.add_remote_candidate(&host(MOVED_ADDR, "second-interface"));
+        assert_eq!(
+            proposed(&nominate_and_answer(&mut right, moved, 9, 2_000)),
+            Some(moved)
+        );
+        let unsignalled = address("192.0.2.9:43000");
+        let actions = right.on_datagram(
+            address(RIGHT_ADDR),
+            unsignalled,
+            &later_nomination(10, b"rightpasswordrightpassw"),
+            2_300,
+        );
+        assert_eq!(withdrawn(&actions), Some(moved), "{actions:?}");
+        assert!(!right.confirm_move(moved));
+        assert!(check_to(&right.poll(2_400), unsignalled).is_none());
+    }
+
+    #[test]
     fn a_proposal_whose_pair_then_fails_is_withdrawn() {
         let mut right = completed_controlled();
         let moved = address(MOVED_ADDR);
@@ -2318,6 +2353,307 @@ mod tests {
             client::ice_controlling(&message),
             Some(0xAAAA_AAAA_AAAA_AAAA),
             "and the check carries our role + tie-breaker (RFC 8445 §7.1.2)"
+        );
+    }
+    const RIGHT2_ADDR: &str = "198.51.100.2:50002";
+    const LEFT2_ADDR: &str = "192.0.2.2:40002";
+
+    fn multi_agents(two_left: bool, two_right: bool) -> (IceAgent, IceAgent) {
+        let left_credentials = Credentials::new("LEFTUF", "leftpasswordleftpassword");
+        let right_credentials = Credentials::new("RIGHTUF", "rightpasswordrightpassw");
+        let mut lefts = vec![host(LEFT_ADDR, "l1")];
+        if two_left {
+            lefts.push(Candidate {
+                foundation: "l2".into(),
+                ..Candidate::new(
+                    String::new(),
+                    1,
+                    address(LEFT2_ADDR),
+                    CandidateKind::Host,
+                    65000,
+                )
+            });
+        }
+        let mut rights = vec![host(RIGHT_ADDR, "r1")];
+        if two_right {
+            rights.push(Candidate {
+                foundation: "r2".into(),
+                ..Candidate::new(
+                    String::new(),
+                    1,
+                    address(RIGHT2_ADDR),
+                    CandidateKind::Host,
+                    65000,
+                )
+            });
+        }
+        let left = IceAgent::new(
+            AgentConfig::new(
+                left_credentials.clone(),
+                right_credentials.clone(),
+                true,
+                0xAAAA_AAAA_AAAA_AAAA,
+            )
+            .with_candidates(lefts.clone(), rights.clone()),
+            0,
+        );
+        let right = IceAgent::new(
+            AgentConfig::new(
+                right_credentials,
+                left_credentials,
+                false,
+                0x1111_1111_1111_1111,
+            )
+            .with_candidates(rights, lefts),
+            0,
+        );
+        (left, right)
+    }
+
+    /// Whether `agent` shows a pair InProgress with no check of it in flight (a check cancelled at
+    /// selection and never put back), which the public checklist would misreport.
+    fn reports_a_check_it_is_not_running(agent: &IceAgent) -> bool {
+        agent
+            .checklist()
+            .pairs()
+            .iter()
+            .enumerate()
+            .any(|(index, pair)| {
+                pair.state == PairState::InProgress && !agent.checks.contains_key(&index)
+            })
+    }
+
+    /// One run of two real agents over a wire with one-way `delay`, the controlled side starting
+    /// `right_offset` late, and `drop_mode` 1 losing the answer to the first nomination, 2 the first
+    /// nomination itself, 3 every answer once both sides have selected (so a check cut off by the
+    /// selection is never answered). Returns whether anything went wrong, and the trace.
+    #[allow(clippy::too_many_lines)]
+    fn run_repro(
+        two_left: bool,
+        two_right: bool,
+        drop_mode: u8,
+        delay: u64,
+        right_offset: u64,
+    ) -> (bool, String) {
+        let (left, right) = multi_agents(two_left, two_right);
+        let mut wire: DirectWire = Wire::new(left, right, direct);
+        let mut first_nomination: Option<[u8; 12]> = None;
+        let mut dropped = false;
+        let mut nominated_pairs: Vec<(SocketAddr, SocketAddr)> = Vec::new();
+        let mut selected = [0usize; 2];
+        let mut proposals = 0usize;
+        let mut log = String::new();
+        let mut in_flight: Vec<(u64, Side, SocketAddr, SocketAddr, Vec<u8>)> = Vec::new();
+        let mut now = 0u64;
+        while now <= 20_000 {
+            let mut produced: Vec<(Side, Vec<AgentAction>)> = Vec::new();
+            // deliver due
+            let mut due = Vec::new();
+            in_flight.retain(|item| {
+                if item.0 <= now {
+                    due.push(item.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for (_, side, local, source, datagram) in due {
+                let actions = wire.agent(side).on_datagram(local, source, &datagram, now);
+                produced.push((side, actions));
+            }
+            for side in [Side::Left, Side::Right] {
+                if side == Side::Right && now < right_offset {
+                    continue;
+                }
+                let actions = wire.agent(side).poll(now);
+                produced.push((side, actions));
+            }
+            for (side, actions) in produced {
+                for action in actions {
+                    match action {
+                        AgentAction::Send { from, to, datagram } => {
+                            let message = stun::parse(&datagram).expect("stun");
+                            let nominating = side == Side::Left
+                                && message.is_binding_request()
+                                && client::has_use_candidate(&message);
+                            if nominating {
+                                if first_nomination.is_none() {
+                                    first_nomination = Some(message.transaction_id);
+                                    if drop_mode == 2 {
+                                        dropped = true;
+                                        log.push_str(&format!(
+                                            "t={now} DROPPED first nomination request\n"
+                                        ));
+                                        continue;
+                                    }
+                                }
+                                if !nominated_pairs.contains(&(from, to)) {
+                                    nominated_pairs.push((from, to));
+                                }
+                                log.push_str(&format!("t={now} left USE-CANDIDATE {from}->{to}\n"));
+                            }
+                            if drop_mode == 1
+                                && !dropped
+                                && side == Side::Right
+                                && is_success(&datagram)
+                                && Some(message.transaction_id) == first_nomination
+                            {
+                                dropped = true;
+                                log.push_str(&format!(
+                                    "t={now} DROPPED answer to first nomination\n"
+                                ));
+                                continue;
+                            }
+                            if drop_mode == 3 && selected == [1, 1] && is_success(&datagram) {
+                                continue;
+                            }
+                            in_flight.push((now + delay, side.other(), to, from, datagram));
+                        }
+                        AgentAction::Selected { local, remote } => {
+                            selected[side as usize] += 1;
+                            log.push_str(&format!("t={now} {side:?} Selected {local}->{remote}\n"));
+                        }
+                        AgentAction::MoveProposed { remote, .. } => {
+                            proposals += 1;
+                            log.push_str(&format!("t={now} {side:?} MoveProposed {remote}\n"));
+                        }
+                        AgentAction::MoveWithdrawn { remote } => {
+                            log.push_str(&format!("t={now} {side:?} MoveWithdrawn {remote}\n"));
+                        }
+                        AgentAction::StateChanged(state) => {
+                            log.push_str(&format!("t={now} {side:?} {state:?}\n"));
+                        }
+                    }
+                }
+            }
+            now += 10;
+        }
+        let left_selected = wire.left.selected_pair();
+        let right_selected = wire.right.selected_pair().map(|(a, b)| (b, a));
+        let anomaly = left_selected != right_selected
+            || wire.left.state() != IceState::Completed
+            || wire.right.state() != IceState::Completed
+            || nominated_pairs.len() != 1
+            || selected != [1, 1]
+            || proposals != 0
+            || reports_a_check_it_is_not_running(&wire.left)
+            || reports_a_check_it_is_not_running(&wire.right);
+        (anomaly, format!(
+            "two_left={two_left} two_right={two_right} drop={drop_mode} delay={delay} right_offset={right_offset}\n{log}left={:?} {:?}\nright={:?} {:?}\nselected counts={selected:?} proposals={proposals} nominated_pairs={} left_tx={} left_cancelled={}\n",
+            wire.left.state(), wire.left.selected_pair(), wire.right.state(), wire.right.selected_pair(),
+            nominated_pairs.len(), wire.left.transactions.len(), wire.left.cancelled.len()
+        ))
+    }
+
+    #[test]
+    fn a_proposal_whose_check_is_answered_from_another_address_is_withdrawn() {
+        // A non-symmetric answer fails the pair (RFC 8445 §7.2.5.2.1); a move to it no longer stands.
+        let mut right = completed_controlled();
+        let moved = address(MOVED_ADDR);
+        right.add_remote_candidate(&host(MOVED_ADDR, "second-interface"));
+        assert_eq!(
+            proposed(&nominate_and_answer(&mut right, moved, 9, 2_000)),
+            Some(moved)
+        );
+        right.on_datagram(
+            address(RIGHT_ADDR),
+            moved,
+            &later_nomination(10, b"rightpasswordrightpassw"),
+            2_300,
+        );
+        let request = check_to(&right.poll(2_400), moved).expect("check");
+        let elsewhere = address("192.0.2.99:41000");
+        let actions = right.on_datagram(address(RIGHT_ADDR), elsewhere, &answer(&request), 2_420);
+        assert_eq!(withdrawn(&actions), Some(moved), "{actions:?}");
+        assert!(!right.confirm_move(moved));
+    }
+
+    /// A plain check from `source` to our `local`, as the controlling left agent signs it.
+    fn check_from(right: &mut IceAgent, local: &str, source: SocketAddr, transaction: u8) {
+        right.on_datagram(
+            address(local),
+            source,
+            &binding_request_ice(
+                &[transaction; 12],
+                "RIGHTUF:LEFTUF",
+                b"rightpasswordrightpassw",
+                1_862_270_975,
+                IceRole::Controlling(0xAAAA_AAAA_AAAA_AAAA),
+                false,
+            ),
+            0,
+        );
+    }
+
+    #[test]
+    fn the_peer_reflexive_cap_counts_addresses_not_pairs() {
+        // One source reaching two local candidates is one remote and two pairs.
+        let (_, mut right) = multi_agents(false, true);
+        let source_at = |octet: u8| SocketAddr::from(([203, 0, 113, octet], 40_000));
+        check_from(&mut right, RIGHT_ADDR, source_at(1), 1);
+        check_from(&mut right, RIGHT2_ADDR, source_at(1), 2);
+        for octet in 2..(MAX_PEER_REFLEXIVE_REMOTES as u8 + 6) {
+            check_from(&mut right, RIGHT_ADDR, source_at(octet), octet + 1);
+        }
+        let remotes: std::collections::HashSet<SocketAddr> = right
+            .checklist()
+            .pairs()
+            .iter()
+            .filter(|pair| pair.remote.kind == CandidateKind::PeerReflexive)
+            .map(|pair| pair.remote.address)
+            .collect();
+        assert_eq!(remotes.len(), MAX_PEER_REFLEXIVE_REMOTES);
+    }
+
+    #[test]
+    fn a_trickled_candidate_upgrades_every_pair_learned_to_its_address() {
+        let (_, mut right) = multi_agents(false, true);
+        let moved = address(MOVED_ADDR);
+        check_from(&mut right, RIGHT_ADDR, moved, 1);
+        check_from(&mut right, RIGHT2_ADDR, moved, 2);
+        let signalled = host(MOVED_ADDR, "second-interface");
+        right.add_remote_candidate(&signalled);
+        let to_moved: Vec<&CandidatePair> = right
+            .checklist()
+            .pairs()
+            .iter()
+            .filter(|pair| pair.remote.address == moved)
+            .collect();
+        assert_eq!(to_moved.len(), 2, "one pair per local candidate");
+        for pair in to_moved {
+            assert_eq!(pair.remote.kind, CandidateKind::Host);
+            assert_eq!(pair.remote.foundation, "second-interface");
+            assert_eq!(
+                pair.priority,
+                crate::checklist::pair_priority(pair.local.priority, signalled.priority, false),
+                "the pair is ordered as the signalled candidate's"
+            );
+        }
+    }
+
+    #[test]
+    fn several_candidates_nominate_one_pair_and_agree_over_a_delayed_lossy_wire() {
+        // A cancelled nomination must be sent again on its own pair: nominating another while the
+        // first is on the wire lets the two sides select different pairs (dead or one-way audio).
+        let mut anomalies = Vec::new();
+        for (two_left, two_right) in [(false, false), (false, true), (true, false), (true, true)] {
+            for drop in [0u8, 1, 2, 3] {
+                for delay in [0u64, 10, 20, 30, 40, 50, 60, 80, 100, 150, 240] {
+                    for right_offset in [0u64, 10, 20, 30, 50, 70, 100, 200] {
+                        let (anomaly, trace) =
+                            run_repro(two_left, two_right, drop, delay, right_offset);
+                        if anomaly {
+                            anomalies.push(trace);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            anomalies.is_empty(),
+            "{} of 1408 runs went wrong; the first:\n{}",
+            anomalies.len(),
+            anomalies.first().map_or("", String::as_str)
         );
     }
 }
