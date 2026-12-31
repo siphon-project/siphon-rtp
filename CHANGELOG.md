@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.15.0] — 2026-12-31
+
 ### Added
 
 - **`join_leg` joins a DTLS host with a DTLS lender.** A browser's call (single-leg `answer_local` or
