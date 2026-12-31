@@ -589,6 +589,46 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recording_id: Option<String>,
     },
+    /// Arm the engine as the fax receiver on an answered single-leg call (`answer_local`). The
+    /// session runs once the call is on T.38: the controller forwards the remote's image-only
+    /// re-INVITE as another `answer_local`, which then switches the call to T.38 instead of
+    /// replacing it. Arming stops any `play_media` or decoded recording on the call
+    /// ([`PlayEndReason::Fax`], [`RecordingEndReason::Fax`]), and neither is accepted again while the
+    /// fax is armed or running.
+    ///
+    /// Accepted with a `fax_id`; every `Fax*` event carries it. The document lands in `path` only
+    /// when complete ([`Event::FaxCompleted`]): pages are written to a temporary file beside it,
+    /// synced, then renamed into place. On failure ([`Event::FaxFailed`]) the pages kept so far are
+    /// renamed into place as `partial_path`, or nothing is left when there were none.
+    ///
+    /// Refusals: `fax_receive: fax-<token>: detail` with `bad-path` (`path` not absolute, its
+    /// directory missing, or the file not creatable), `not-single-leg`, `not-answered`,
+    /// `already-armed`, `call-joined`, or `bad-rate` (`max_rate_bps` below [`FAX_MIN_RATE_BPS`]).
+    FaxReceive {
+        call_id: String,
+        from_tag: String,
+        /// Absolute path of the TIFF Class F file to write. Its directory must exist.
+        path: String,
+        /// Our CSI number sent to the sender (T.30 Table 3 characters: digits, `+` and space, at
+        /// most 20). Absent sends none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_station_id: Option<String>,
+        /// Offer error correction mode (T.30 Annex A). Absent ⇒ offered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ecm: Option<bool>,
+        /// The fastest rate to receive at, in bit/s; absent for no cap. A cap between two T.30 rates
+        /// allows the slower; below [`FAX_MIN_RATE_BPS`] the verb is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_rate_bps: Option<u32>,
+    },
+    /// Stop an armed or running fax: the session ends with DCN, and [`Event::FaxFailed`] follows
+    /// with [`FaxFailReason::Stopped`] and whatever pages were kept. Refused `fax_stop:
+    /// fax-unknown-id` when `fax_id` is not the call's armed fax.
+    FaxStop {
+        call_id: String,
+        from_tag: String,
+        fax_id: String,
+    },
     /// Sum another call's audio into a running decoded recording of this call (see
     /// [`RecordingInput`]); [`Event::RecordingSourceRemoved`] when it comes off again.
     AddRecordingSource {
@@ -2161,6 +2201,12 @@ pub enum CmdResult {
         /// The SCTP stream identifier of the channel a [`Command::OpenDataChannel`] opened.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stream_id: Option<u16>,
+        /// The armed fax's identifier (`fax_receive`); every `Fax*` event carries it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fax_id: Option<String>,
+        /// The call's fax while one is armed or running (`query`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fax: Option<FaxStatus>,
     },
     /// Answer to [`Command::Ping`].
     Pong,
@@ -2322,6 +2368,8 @@ pub enum PlayEndReason {
     Superseded,
     /// Playback aborted — a decode / source error, or the leg was torn down mid-play.
     Error,
+    /// A fax was armed on the call ([`Command::FaxReceive`]): the fax terminal takes the leg.
+    Fax,
     /// A reason this build does not know: what a newer engine's reason decodes to here, so the event
     /// still arrives and still means "not completed". This engine never sends it.
     #[serde(other)]
@@ -2702,6 +2750,60 @@ pub enum Event {
         /// cadence guard (`ProfileFlags::beep_cadence_guard_ms`) has elapsed.
         offset_ms: u64,
     },
+    /// The armed fax moved to another transport: to `t38` when the remote's image-only re-offer
+    /// was answered and the session starts on the image stream.
+    FaxTransportChanged {
+        call_id: String,
+        from_tag: String,
+        fax_id: String,
+        transport: FaxTransport,
+    },
+    /// One page was received and answered (receive), or answered by the remote receiver (send).
+    FaxPage {
+        call_id: String,
+        from_tag: String,
+        fax_id: String,
+        direction: FaxDirection,
+        #[serde(flatten)]
+        page: FaxPageReport,
+    },
+    /// The whole document went through. On receive it fires only once the file at `path` is
+    /// complete: written, synced and renamed into place.
+    FaxCompleted {
+        call_id: String,
+        from_tag: String,
+        fax_id: String,
+        direction: FaxDirection,
+        path: String,
+        /// Every page kept (receive) or confirmed (send), in order.
+        pages: Vec<FaxPageReport>,
+        /// The remote terminal's TSI (receive) or CSI (send), if it sent one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote_station_id: Option<String>,
+        transport: FaxTransport,
+        /// The rate of the last page, in bit/s.
+        rate_bps: u32,
+        /// Whether the session ran with error correction mode.
+        ecm: bool,
+    },
+    /// The fax ended without the whole document. Exactly one of this and [`Event::FaxCompleted`]
+    /// ends every accepted `fax_receive`.
+    FaxFailed {
+        call_id: String,
+        from_tag: String,
+        fax_id: String,
+        direction: FaxDirection,
+        reason: FaxFailReason,
+        /// What went wrong in words, where the reason has more to say (`incompatible`,
+        /// `file_error`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        /// Pages kept (receive) or confirmed (send) before it ended.
+        pages_transferred: u32,
+        /// The file holding the pages kept, when there were any (receive): complete pages only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partial_path: Option<String>,
+    },
     /// A WebSocket tee stopped. Emitted exactly once per started tee — including when the *server*
     /// ends it — so a controller learns the stream died rather than silently losing audio.
     ///
@@ -3031,6 +3133,7 @@ pub mod frame {
 mod base64;
 mod data_channel;
 mod echo_limits;
+mod fax;
 mod floor_key;
 mod forward_list;
 mod receiver_formats;
@@ -3048,6 +3151,10 @@ pub use data_channel::{
 pub use echo_limits::{
     ECHO_DELAY_SEARCH_MS_MAX, ECHO_DELAY_SEARCH_MS_MIN, ECHO_LONG_TAIL_MS_MAX,
     ECHO_LONG_TAIL_MS_MIN,
+};
+pub use fax::{
+    FaxCompression, FaxDirection, FaxFailReason, FaxPageReport, FaxPageResult, FaxStatus,
+    FaxTransport, FAX_MIN_RATE_BPS,
 };
 use floor_key::deserialize_floor_keys;
 pub use floor_key::{
@@ -4714,6 +4821,19 @@ mod tests {
     #[test]
     fn all_commands_roundtrip() {
         let commands = vec![
+            Command::FaxReceive {
+                call_id: "c".into(),
+                from_tag: "f".into(),
+                path: "/tmp/fax.tif".into(),
+                local_station_id: Some("0002".into()),
+                ecm: Some(true),
+                max_rate_bps: Some(14_400),
+            },
+            Command::FaxStop {
+                call_id: "c".into(),
+                from_tag: "f".into(),
+                fax_id: "fax-1".into(),
+            },
             Command::Answer {
                 call_id: "c".into(),
                 from_tag: "f".into(),
@@ -5480,6 +5600,8 @@ mod tests {
             streams: Vec::new(),
             video_declined: None,
             stream_id: Some(3),
+            fax_id: None,
+            fax: None,
         };
         assert_eq!(
             serde_json::to_string(&result).expect("serialize"),
@@ -6142,6 +6264,8 @@ mod tests {
                 streams: Vec::new(),
                 video_declined: None,
                 stream_id: None,
+                fax_id: None,
+                fax: None,
             },
         };
         roundtrip(&response);
@@ -6160,6 +6284,8 @@ mod tests {
             streams: Vec::new(),
             video_declined: None,
             stream_id: None,
+            fax_id: None,
+            fax: None,
         })
         .expect("to_value");
         assert!(
@@ -6182,6 +6308,8 @@ mod tests {
                 streams: Vec::new(),
                 video_declined: None,
                 stream_id: None,
+                fax_id: None,
+                fax: None,
             },
         });
         roundtrip(&Response {
@@ -6290,6 +6418,8 @@ mod tests {
                 streams: Vec::new(),
                 video_declined: None,
                 stream_id: None,
+                fax_id: None,
+                fax: None,
             },
         });
     }

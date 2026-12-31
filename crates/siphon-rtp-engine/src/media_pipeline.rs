@@ -4123,6 +4123,11 @@ impl MediaCall {
         self.end_all_plays(PlayEndReason::Stopped, events);
     }
 
+    /// End every playback as [`Self::stop_play`] does, reporting `reason`.
+    pub fn end_play(&mut self, reason: PlayEndReason, events: &mut Vec<Event>) {
+        self.end_all_plays(reason, events);
+    }
+
     /// Report every in-flight `play_media` prompt as ended by the leg's teardown
     /// (`PlayFinished{Error}`), draining the injections. Called when the actor exits (leg torn down /
     /// mailbox closed) so a controller awaiting a prompt that will never finish is released.
@@ -4490,6 +4495,9 @@ pub enum MediaControl {
     },
     /// Stop every prompt / DTMF injection **and every overlay** on both directions.
     StopPlay,
+    /// End every prompt, injection and overlay as [`Self::StopPlay`] does, reporting each
+    /// `play_media` playback with this reason (`fax` when a fax is armed on the call).
+    EndPlay(PlayEndReason),
     /// Stop exactly one playback by its `play_id` (a superseding prompt or a single overlay),
     /// leaving the rest running. `reply` carries whether any playback held that id, so the control
     /// plane can answer an unknown id with an error rather than a hollow success.

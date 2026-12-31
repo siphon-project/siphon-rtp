@@ -943,6 +943,8 @@ fn seated_with(streams: &[&str]) -> CmdResult {
         streams: streams.iter().map(|stream| (*stream).to_string()).collect(),
         video_declined: None,
         stream_id: None,
+        fax_id: None,
+        fax: None,
     }
 }
 

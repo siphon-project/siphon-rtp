@@ -29,6 +29,7 @@ pub mod dtls_bridge;
 mod dtls_session;
 pub mod egress_track;
 pub mod engine;
+pub mod fax_terminal;
 pub mod floor_channel;
 pub mod floor_srtcp;
 pub mod forward;

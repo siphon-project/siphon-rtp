@@ -891,6 +891,8 @@ mod tests {
             streams: Vec::new(),
             video_declined: None,
             stream_id: None,
+            fax_id: None,
+            fax: None,
         };
         assert_eq!(
             media_address(&result),

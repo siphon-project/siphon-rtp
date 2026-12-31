@@ -154,6 +154,8 @@ async fn a_re_read_never_rebinds_a_tag_to_a_replacement_of_the_call() {
         .await;
     let ok = CmdResult::Ok {
         stream_id: None,
+        fax_id: None,
+        fax: None,
         sdp: None,
         duration_ms: None,
         play_id: None,

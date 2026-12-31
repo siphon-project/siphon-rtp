@@ -1874,6 +1874,7 @@ dependencies = [
  "siphon-rtp-datapath",
  "siphon-rtp-dsp",
  "siphon-rtp-dtls",
+ "siphon-rtp-fax",
  "siphon-rtp-hep",
  "siphon-rtp-ice",
  "siphon-rtp-li",

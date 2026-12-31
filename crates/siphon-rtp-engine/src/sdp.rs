@@ -31,6 +31,7 @@ mod offer;
 mod origin;
 mod receiver_formats;
 mod stream_identity;
+pub mod t38;
 pub use local_offer::{local_audio_offer, LocalOffer, LocalOfferIce, LocalOfferKeying};
 pub use offer::{
     conference_seat_offer, webrtc_seat_offer, WebrtcOffer, WebrtcVideoOffer, WEBRTC_AUDIO_MID,

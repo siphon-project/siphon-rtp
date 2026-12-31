@@ -38,6 +38,7 @@ mod latch_policy;
 pub use capture_session::PcapGauges;
 pub use event_router::ConnectionEvents;
 mod fax;
+mod fax_control;
 mod floor;
 mod floor_keys;
 mod fork;
@@ -809,6 +810,8 @@ struct Call {
     payload_type_map: payload_type_map::PayloadTypeMap,
     /// Which creation of this call-id this is, so a command that awaited knows it is still the one.
     instance: u64,
+    /// The fax armed on the call (`fax_receive`), and its terminal once the peer switched to T.38.
+    fax: Option<fax_control::FaxArm>,
 }
 
 use turn_tag::next_call_instance;
@@ -1295,6 +1298,8 @@ pub struct Engine<D: Datapath> {
     recordings: DashMap<String, AudioRecording>,
     /// Monotonic source for `recording_id`, so two recordings on one call never collide.
     next_recording_id: std::sync::atomic::AtomicU64,
+    /// Monotonic source for `fax_id` (`fax_receive`).
+    next_fax_id: std::sync::atomic::AtomicU64,
     /// How long, in milliseconds, a seat or hold waits for a DTLS leg's handshake
     /// (`DTLS_KEY_WAIT`); a field only so a test can shorten it.
     dtls_key_wait_millis: std::sync::atomic::AtomicU64,

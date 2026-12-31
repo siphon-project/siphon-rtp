@@ -54,6 +54,7 @@ siphon-rtp-ngcompat = { path = "../siphon-rtp-ngcompat", version = "1.15.0" }
 siphon-rtp-codec = { path = "../siphon-rtp-codec", version = "1.15.0" }
 siphon-rtp-media = { path = "../siphon-rtp-media", version = "1.15.0" }
 siphon-rtp-dsp = { path = "../siphon-rtp-dsp", version = "1.15.0" }
+siphon-rtp-fax = { path = "../siphon-rtp-fax", version = "1.15.0" }
 tokio = { workspace = true }
 # `rustls-tls-webpki-roots` gives the WebSocket bridge a `wss://` client (RFC 6455 over RFC 8446).
 # Pure Rust: it pulls tokio-rustls/rustls with `default-features = false`, so no aws-lc-rs — the
@@ -243,6 +244,11 @@ harness = false
 
 [[bench]]
 name = "udptl_relay_bench"
+harness = false
+
+# The fax receiving terminal: a captured T.38 session replayed per datagram, and the gate's drop.
+[[bench]]
+name = "fax_terminal_bench"
 harness = false
 
 # Reading a `play_media` blob off a control frame, in the base64 form and the earlier array form.

@@ -166,6 +166,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             )),
             recordings: DashMap::new(),
             next_recording_id: std::sync::atomic::AtomicU64::new(1),
+            next_fax_id: std::sync::atomic::AtomicU64::new(1),
             dtls_key_wait_millis: std::sync::atomic::AtomicU64::new(
                 DTLS_KEY_WAIT.as_millis() as u64
             ),

@@ -55,6 +55,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             streams: Vec::new(),
             video_declined: None,
             stream_id: None,
+            fax_id: None,
+            // Armed or running, so a controller that reconnects can pick the fax up again.
+            fax: call
+                .fax
+                .as_ref()
+                .and_then(super::fax_control::FaxArm::status),
         }
     }
 

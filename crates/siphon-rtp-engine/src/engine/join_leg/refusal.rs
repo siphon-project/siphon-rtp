@@ -193,6 +193,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         {
             return None;
         }
+        // The fax verbs name the refusal in their own `fax-` namespace, which their controller tests.
+        if matches!(
+            command,
+            Command::FaxReceive { .. } | Command::FaxStop { .. }
+        ) {
+            return Some(error_result(
+                command_name(command),
+                &"fax-call-joined: the call's leg is joined with another call's in one relay; \
+                  unjoin_leg first",
+            ));
+        }
         Some(error_result(
             command_name(command),
             &match peer {
