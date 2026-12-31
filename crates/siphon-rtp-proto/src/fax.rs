@@ -175,13 +175,15 @@ mod tests {
             local_station_id: Some("+1 555 0100".into()),
             ecm: Some(false),
             max_rate_bps: Some(9_600),
+            sip_call_id: Some("a84b4c76e66710@pc33.example.com".into()),
         };
         assert_eq!(
             json(&full),
             concat!(
                 r#"{"command":"fax_receive","call_id":"c","from_tag":"f","#,
                 r#""path":"/var/spool/fax/in.tif","local_station_id":"+1 555 0100","#,
-                r#""ecm":false,"max_rate_bps":9600}"#
+                r#""ecm":false,"max_rate_bps":9600,"#,
+                r#""sip_call_id":"a84b4c76e66710@pc33.example.com"}"#
             )
         );
         let minimal = concat!(
@@ -198,6 +200,7 @@ mod tests {
                 local_station_id: None,
                 ecm: None,
                 max_rate_bps: None,
+                sip_call_id: None,
             }
         );
         assert_eq!(json(&decoded), minimal);
@@ -250,11 +253,13 @@ mod tests {
             call_id: "c".into(),
             from_tag: "f".into(),
             fax_id: "fax-1".into(),
+            sip_call_id: Some("a84b4c76e66710@pc33.example.com".into()),
             direction: FaxDirection::Receive,
             page: page_one(),
         };
         let wire = concat!(
             r#"{"event":"fax_page","call_id":"c","from_tag":"f","fax_id":"fax-1","#,
+            r#""sip_call_id":"a84b4c76e66710@pc33.example.com","#,
             r#""direction":"receive","page":1,"width_px":1728,"x_resolution":204,"#,
             r#""y_resolution":196,"compression":"mr","lines":2200,"bad_lines":3,"#,
             r#""result":"confirmed"}"#
@@ -269,6 +274,7 @@ mod tests {
             call_id: "c".into(),
             from_tag: "f".into(),
             fax_id: "fax-1".into(),
+            sip_call_id: None,
             direction: FaxDirection::Receive,
             path: "/tmp/in.tif".into(),
             pages: vec![page_one()],
@@ -294,6 +300,7 @@ mod tests {
             call_id: "c".into(),
             from_tag: "f".into(),
             fax_id: "fax-1".into(),
+            sip_call_id: Some("a84b4c76e66710@pc33.example.com".into()),
             direction: FaxDirection::Receive,
             reason: FaxFailReason::CallEnded,
             detail: None,
@@ -304,6 +311,7 @@ mod tests {
             json(&failed),
             concat!(
                 r#"{"event":"fax_failed","call_id":"c","from_tag":"f","fax_id":"fax-1","#,
+                r#""sip_call_id":"a84b4c76e66710@pc33.example.com","#,
                 r#""direction":"receive","reason":"call_ended","pages_transferred":1,"#,
                 r#""partial_path":"/tmp/in.tif"}"#
             )
@@ -312,13 +320,15 @@ mod tests {
             call_id: "c".into(),
             from_tag: "f".into(),
             fax_id: "fax-1".into(),
+            sip_call_id: Some("a84b4c76e66710@pc33.example.com".into()),
             transport: FaxTransport::T38,
         };
         assert_eq!(
             json(&changed),
             concat!(
                 r#"{"event":"fax_transport_changed","call_id":"c","from_tag":"f","#,
-                r#""fax_id":"fax-1","transport":"t38"}"#
+                r#""fax_id":"fax-1","sip_call_id":"a84b4c76e66710@pc33.example.com","#,
+                r#""transport":"t38"}"#
             )
         );
     }

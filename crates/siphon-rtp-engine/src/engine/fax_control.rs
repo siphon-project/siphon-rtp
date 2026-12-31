@@ -34,6 +34,8 @@ pub(super) struct FaxArm {
     pub(super) fax_id: String,
     /// The tag the verb named, for every event.
     pub(super) from_tag: String,
+    /// The SIP `Call-ID` for every event: the verb's, else the call's own.
+    pub(super) sip_call_id: Option<String>,
     pub(super) path: PathBuf,
     /// `<path>.partial`, created when the fax was armed; the pages are written there first.
     pub(super) partial: PathBuf,
@@ -90,6 +92,7 @@ pub(super) struct FaxReceiveRequest {
     pub(super) local_station_id: Option<String>,
     pub(super) ecm: Option<bool>,
     pub(super) max_rate_bps: Option<u32>,
+    pub(super) sip_call_id: Option<String>,
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
@@ -115,6 +118,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 "bad-rate",
                 &format!("max_rate_bps is below the slowest T.30 rate, {FAX_MIN_RATE_BPS} bit/s"),
             );
+        }
+        if let Some(Err(reason)) = request
+            .sip_call_id
+            .as_deref()
+            .map(super::validate_sip_call_id_value)
+        {
+            return fax_refusal(VERB, "bad-sip-call-id", &reason);
         }
         let path = PathBuf::from(&request.path);
         if !path.is_absolute() {
@@ -182,9 +192,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             let _ = tokio::fs::remove_file(&partial).await;
             return fax_refusal(VERB, "already-armed", "a fax is already armed on the call");
         }
+        let sip_call_id = request
+            .sip_call_id
+            .or_else(|| call.near_sip_call_id.clone());
         call.fax = Some(FaxArm {
             fax_id: fax_id.clone(),
             from_tag: from_tag.to_string(),
+            sip_call_id,
             path,
             partial,
             local_station_id: request.local_station_id,
@@ -287,6 +301,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 call_id: call_id.to_string(),
                 from_tag: arm.from_tag.clone(),
                 fax_id: arm.fax_id.clone(),
+                sip_call_id: arm.sip_call_id.clone(),
                 direction: FaxDirection::Receive,
                 reason,
                 detail: None,
@@ -379,6 +394,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     (
                         arm.fax_id.clone(),
                         arm.from_tag.clone(),
+                        arm.sip_call_id.clone(),
                         arm.local_station_id.clone(),
                         arm.ecm,
                         arm.max_rate_bps,
@@ -389,7 +405,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 }),
             )
         })?;
-        let Some((fax_id, from_tag, station, ecm, max_rate, path, partial, session)) = arm else {
+        let Some((fax_id, from_tag, sip_call_id, station, ecm, max_rate, path, partial, session)) =
+            arm
+        else {
             return Some(fax_refusal(
                 verb,
                 "not-armed",
@@ -469,6 +487,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             call_id: call_id.to_string(),
             from_tag: from_tag.clone(),
             fax_id: fax_id.clone(),
+            sip_call_id: sip_call_id.clone(),
             endpoint: endpoint.id,
             accepted_source: bridge_source_filter(profile, gate, latch_off.near),
             learns: !latch_off.near,
@@ -534,6 +553,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 call_id: call_id.to_string(),
                 from_tag,
                 fax_id: fax_id.clone(),
+                sip_call_id,
                 transport: FaxTransport::T38,
             });
         }

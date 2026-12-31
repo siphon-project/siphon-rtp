@@ -145,7 +145,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   relay. Pages go into a TIFF Class F file, written at the end to `<path>.partial`, synced and
   renamed, so `fax_completed` only ever names a whole file; a failed fax keeps its whole pages and
   names them in `fax_failed`. Events `fax_transport_changed`, `fax_page`, `fax_completed` and
-  `fax_failed`; `query` reports an armed or running fax; prompts and recordings end with reason `fax`
+  `fax_failed`, each carrying the `sip_call_id` given to `fax_receive` (else the call's own) so a
+  controller files them under its dialog; `query` reports an armed or running fax; prompts and recordings end with reason `fax`
   when a fax is armed, and verbs that would talk over it or move its media are refused
   `fax-active`. Refusals are `<verb>: fax-<token>: ...`. An image-only re-offer on a call with no
   fax armed is refused `fax-not-armed` rather than failing to parse. Proto: new commands, events,

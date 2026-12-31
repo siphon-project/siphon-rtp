@@ -29,6 +29,7 @@ fn config(ecm: bool) -> FaxReceiveConfig {
         call_id: "fax-call".into(),
         from_tag: "caller".into(),
         fax_id: "fax-1".into(),
+        sip_call_id: Some("a84b4c76e66710@pc33.example.com".into()),
         endpoint: EndpointId(7),
         accepted_source: SourceFilter::Exact(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))),
         learns: true,
@@ -193,8 +194,13 @@ fn receive(ecm: bool) {
             ecm: ran_ecm,
             transport,
             path,
+            sip_call_id,
             ..
         } => {
+            assert_eq!(
+                sip_call_id.as_deref(),
+                Some("a84b4c76e66710@pc33.example.com")
+            );
             assert_eq!(pages.len(), source.pages().len());
             assert_eq!(remote_station_id.as_deref(), Some("0001"));
             assert_eq!(rate_bps, 14_400);

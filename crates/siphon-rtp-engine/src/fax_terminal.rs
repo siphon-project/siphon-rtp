@@ -49,6 +49,8 @@ pub struct FaxReceiveConfig {
     pub call_id: String,
     pub from_tag: String,
     pub fax_id: String,
+    /// The SIP `Call-ID` every event carries, if the controller gave one.
+    pub sip_call_id: Option<String>,
     /// The image endpoint the caller's T.38 stream arrives on and the answers leave from.
     pub endpoint: EndpointId,
     /// The layer-2 signalled-source gate for that stream.
@@ -177,6 +179,7 @@ pub struct ReceiveCore {
     call_id: String,
     from_tag: String,
     fax_id: String,
+    sip_call_id: Option<String>,
     path: PathBuf,
     endpoint: EndpointId,
     accepted_source: SourceFilter,
@@ -232,6 +235,7 @@ impl ReceiveCore {
             call_id: config.call_id.clone(),
             from_tag: config.from_tag.clone(),
             fax_id: config.fax_id.clone(),
+            sip_call_id: config.sip_call_id.clone(),
             path: config.path.clone(),
             endpoint: config.endpoint,
             accepted_source: config.accepted_source,
@@ -506,6 +510,7 @@ impl ReceiveCore {
                 call_id: self.call_id.clone(),
                 from_tag: self.from_tag.clone(),
                 fax_id: self.fax_id.clone(),
+                sip_call_id: self.sip_call_id.clone(),
                 direction: FaxDirection::Receive,
                 path: self.path.display().to_string(),
                 pages: self.pages.clone(),
@@ -519,6 +524,7 @@ impl ReceiveCore {
                 call_id: self.call_id.clone(),
                 from_tag: self.from_tag.clone(),
                 fax_id: self.fax_id.clone(),
+                sip_call_id: self.sip_call_id.clone(),
                 direction: FaxDirection::Receive,
                 reason,
                 detail,
@@ -637,6 +643,7 @@ impl ReceiveCore {
             call_id: self.call_id.clone(),
             from_tag: self.from_tag.clone(),
             fax_id: self.fax_id.clone(),
+            sip_call_id: self.sip_call_id.clone(),
             direction: FaxDirection::Receive,
             page: report,
         });

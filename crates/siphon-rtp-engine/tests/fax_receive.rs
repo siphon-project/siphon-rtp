@@ -36,6 +36,8 @@ type Datapath = siphon_rtp_datapath::udp::UdpLoopbackDatapath;
 const CLIENT: ClientId = ClientId(1);
 const CALL: &str = "fax-call";
 const FROM_TAG: &str = "caller";
+/// The SIP `Call-ID` a controller hands `fax_receive` (RFC 3261 §20.8 example form).
+const SIP_CALL_ID: &str = "a84b4c76e66710@pc33.example.com";
 const WIDTH: u16 = 1728;
 const LINES: u32 = 120;
 
@@ -75,11 +77,15 @@ impl Rig {
     }
 
     async fn answer_local(&self, sdp: String) -> CmdResult {
+        self.answer_local_with(sdp, ProfileFlags::default()).await
+    }
+
+    async fn answer_local_with(&self, sdp: String, profile: ProfileFlags) -> CmdResult {
         self.send(Command::AnswerLocal {
             call_id: CALL.into(),
             from_tag: FROM_TAG.into(),
             sdp,
-            profile: ProfileFlags::default(),
+            profile,
         })
         .await
     }
@@ -97,7 +103,12 @@ impl Rig {
         audio
     }
 
+    /// Arm with the verb's own `sip_call_id` ([`SIP_CALL_ID`]).
     async fn arm(&self, path: &Path) -> String {
+        self.arm_with(path, Some(SIP_CALL_ID)).await
+    }
+
+    async fn arm_with(&self, path: &Path, sip_call_id: Option<&str>) -> String {
         match self
             .send(Command::FaxReceive {
                 call_id: CALL.into(),
@@ -106,6 +117,7 @@ impl Rig {
                 local_station_id: Some("0002".into()),
                 ecm: None,
                 max_rate_bps: None,
+                sip_call_id: sip_call_id.map(str::to_string),
             })
             .await
         {
@@ -331,10 +343,12 @@ async fn receive_over_t38(ecm: bool) {
     match rig.next_fax_event().await {
         Event::FaxTransportChanged {
             fax_id: id,
+            sip_call_id,
             transport,
             ..
         } => {
             assert_eq!(id, fax_id);
+            assert_eq!(sip_call_id.as_deref(), Some(SIP_CALL_ID));
             assert_eq!(transport, FaxTransport::T38);
         }
         other => panic!("expected the switch, got {other:?}"),
@@ -342,7 +356,12 @@ async fn receive_over_t38(ecm: bool) {
     let rows = source_rows();
     send_fax(&fax, engine_image, &source_document(&rows), ecm).await;
     let page = match rig.next_fax_event().await {
-        Event::FaxPage { page, .. } => page,
+        Event::FaxPage {
+            page, sip_call_id, ..
+        } => {
+            assert_eq!(sip_call_id.as_deref(), Some(SIP_CALL_ID));
+            page
+        }
         other => panic!("expected the page, got {other:?}"),
     };
     assert_eq!(page.page, 1);
@@ -365,9 +384,11 @@ async fn receive_over_t38(ecm: bool) {
             transport,
             rate_bps,
             ecm: ran_ecm,
+            sip_call_id,
             ..
         } => {
             assert_eq!(id, fax_id);
+            assert_eq!(sip_call_id.as_deref(), Some(SIP_CALL_ID));
             assert_eq!(written, path.display().to_string());
             assert_eq!(pages, [page]);
             assert_eq!(remote_station_id.as_deref(), Some("0001"));
@@ -455,6 +476,7 @@ async fn a_bad_path_or_rate_is_refused_and_a_second_arm_too() {
         local_station_id: None,
         ecm: None,
         max_rate_bps,
+        sip_call_id: None,
     };
     let reason = refusal(rig.send(receive("relative.tif".into(), None)).await);
     assert!(reason.starts_with("fax_receive: fax-bad-path:"), "{reason}");
@@ -464,6 +486,17 @@ async fn a_bad_path_or_rate_is_refused_and_a_second_arm_too() {
     let path = rig.directory.join("in.tif").display().to_string();
     let reason = refusal(rig.send(receive(path.clone(), Some(2_399))).await);
     assert!(reason.starts_with("fax_receive: fax-bad-rate:"), "{reason}");
+    for bad in [String::new(), "has space".into(), "x".repeat(257)] {
+        let mut command = receive(path.clone(), None);
+        if let Command::FaxReceive { sip_call_id, .. } = &mut command {
+            *sip_call_id = Some(bad);
+        }
+        let reason = refusal(rig.send(command).await);
+        assert!(
+            reason.starts_with("fax_receive: fax-bad-sip-call-id:"),
+            "{reason}"
+        );
+    }
     let _ = rig.arm(Path::new(&path)).await;
     let reason = refusal(rig.send(receive(path, None)).await);
     assert!(
@@ -653,4 +686,53 @@ async fn a_controller_that_re_offers_switches_the_armed_call_the_same_way() {
     );
     let refreshed = rig.send(reoffer(t38_sdp(fax.local_addr().unwrap()))).await;
     assert_eq!(image_answer(&refreshed).0, engine_image);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fax_armed_without_a_sip_call_id_reports_the_calls_own() {
+    let mut rig = Rig::new("call-id").await;
+    let audio = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let profile = ProfileFlags {
+        sip_call_id: Some("f81d4fae7dec11d0@pc33.example.com".into()),
+        ..ProfileFlags::default()
+    };
+    let answered = rig
+        .answer_local_with(audio_sdp(audio.local_addr().unwrap()), profile)
+        .await;
+    assert!(matches!(answered, CmdResult::Ok { .. }), "{answered:?}");
+    let fax_id = rig.arm_with(&rig.directory.join("own.tif"), None).await;
+    let stopped = rig
+        .send(Command::FaxStop {
+            call_id: CALL.into(),
+            from_tag: FROM_TAG.into(),
+            fax_id,
+        })
+        .await;
+    assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
+    match rig.next_fax_event().await {
+        Event::FaxFailed { sip_call_id, .. } => assert_eq!(
+            sip_call_id.as_deref(),
+            Some("f81d4fae7dec11d0@pc33.example.com")
+        ),
+        other => panic!("expected the failure, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fax_with_no_sip_call_id_anywhere_reports_none() {
+    let mut rig = Rig::new("no-call-id").await;
+    let _audio = rig.answered_call().await;
+    let fax_id = rig.arm_with(&rig.directory.join("none.tif"), None).await;
+    let stopped = rig
+        .send(Command::FaxStop {
+            call_id: CALL.into(),
+            from_tag: FROM_TAG.into(),
+            fax_id,
+        })
+        .await;
+    assert!(matches!(stopped, CmdResult::Ok { .. }), "{stopped:?}");
+    match rig.next_fax_event().await {
+        Event::FaxFailed { sip_call_id, .. } => assert_eq!(sip_call_id, None),
+        other => panic!("expected the failure, got {other:?}"),
+    }
 }

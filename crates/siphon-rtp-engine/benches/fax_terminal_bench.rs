@@ -46,6 +46,7 @@ fn config(ecm: bool) -> FaxReceiveConfig {
         call_id: "fax-bench".into(),
         from_tag: "caller".into(),
         fax_id: "fax-1".into(),
+        sip_call_id: None,
         endpoint: ENDPOINT,
         accepted_source: SourceFilter::Exact(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))),
         learns: true,

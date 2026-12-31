@@ -658,6 +658,7 @@ async fn fax_receive_switch_delete(
                 local_station_id: None,
                 ecm: None,
                 max_rate_bps: None,
+                sip_call_id: Some(format!("{call_id}@soak.example.com")),
             },
         )
         .await;

@@ -109,7 +109,7 @@ pub use ws_dial::DEFAULT_WS_CONNECT_TIMEOUT;
 
 #[cfg(test)]
 pub(crate) use record::{BRIDGE_REQUEST_TIMEOUT, WRITER_CLOSE_TIMEOUT};
-pub(crate) use telemetry::validate_sip_call_id;
+pub(crate) use telemetry::{validate_sip_call_id, validate_sip_call_id_value};
 
 use dashmap::DashMap;
 use siphon_rtp_codec::factory::CodecSpec;

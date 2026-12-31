@@ -603,7 +603,8 @@ pub enum Command {
     ///
     /// Refusals: `fax_receive: fax-<token>: detail` with `bad-path` (`path` not absolute, its
     /// directory missing, or the file not creatable), `not-single-leg`, `not-answered`,
-    /// `already-armed`, `call-joined`, or `bad-rate` (`max_rate_bps` below [`FAX_MIN_RATE_BPS`]).
+    /// `already-armed`, `call-joined`, `bad-rate` (`max_rate_bps` below [`FAX_MIN_RATE_BPS`]), or
+    /// `bad-sip-call-id`.
     FaxReceive {
         call_id: String,
         from_tag: String,
@@ -620,6 +621,12 @@ pub enum Command {
         /// allows the slower; below [`FAX_MIN_RATE_BPS`] the verb is refused.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_rate_bps: Option<u32>,
+        /// The SIP `Call-ID` of the dialog carrying the fax, echoed on every `Fax*` event so the
+        /// controller can file them under its dialog. Absent ⇒ the call's own
+        /// [`ProfileFlags::sip_call_id`], if it has one. Visible ASCII, at most
+        /// [`MAX_SIP_CALL_ID_LEN`] bytes, else refused `fax-bad-sip-call-id`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sip_call_id: Option<String>,
     },
     /// Stop an armed or running fax: the session ends with DCN, and [`Event::FaxFailed`] follows
     /// with [`FaxFailReason::Stopped`] and whatever pages were kept. Refused `fax_stop:
@@ -2756,6 +2763,9 @@ pub enum Event {
         call_id: String,
         from_tag: String,
         fax_id: String,
+        /// The SIP `Call-ID` given to the verb that armed the fax, or the call's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sip_call_id: Option<String>,
         transport: FaxTransport,
     },
     /// One page was received and answered (receive), or answered by the remote receiver (send).
@@ -2763,6 +2773,9 @@ pub enum Event {
         call_id: String,
         from_tag: String,
         fax_id: String,
+        /// The SIP `Call-ID` given to the verb that armed the fax, or the call's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sip_call_id: Option<String>,
         direction: FaxDirection,
         #[serde(flatten)]
         page: FaxPageReport,
@@ -2773,6 +2786,9 @@ pub enum Event {
         call_id: String,
         from_tag: String,
         fax_id: String,
+        /// The SIP `Call-ID` given to the verb that armed the fax, or the call's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sip_call_id: Option<String>,
         direction: FaxDirection,
         path: String,
         /// Every page kept (receive) or confirmed (send), in order.
@@ -2792,6 +2808,9 @@ pub enum Event {
         call_id: String,
         from_tag: String,
         fax_id: String,
+        /// The SIP `Call-ID` given to the verb that armed the fax, or the call's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sip_call_id: Option<String>,
         direction: FaxDirection,
         reason: FaxFailReason,
         /// What went wrong in words, where the reason has more to say (`incompatible`,
@@ -4828,6 +4847,7 @@ mod tests {
                 local_station_id: Some("0002".into()),
                 ecm: Some(true),
                 max_rate_bps: Some(14_400),
+                sip_call_id: Some("a84b4c76e66710@pc33.example.com".into()),
             },
             Command::FaxStop {
                 call_id: "c".into(),
