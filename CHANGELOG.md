@@ -7,6 +7,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+## [1.14.0] — 2026-12-31
+
 ### Added
 
 - **A join carries decoded recordings and DTMF blocks.** A decoded recording (`wav` or `ogg_opus`) of a
