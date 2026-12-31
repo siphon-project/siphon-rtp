@@ -7,6 +7,21 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A browser that moves its media to a later nomination is followed, by proof its leg can give.**
+  A peer that nominates another pair after completion (browsers do, on a network change or a second
+  interface) used to keep sending into a path the engine no longer accepted. The media path now
+  moves, full agent or ice-lite, to a signalled candidate only: a plain RTP leg on the peer's media
+  from that source, carrying a stream the path already carried; a leg the engine keys (SDES or
+  DTLS-SRTP in its media path, or a DTLS party of a crypto bridge) only on a packet its key
+  authenticates, checked read-only so a replay of what the old path received never moves it. A leg
+  whose SRTP is relayed end to end, an SDES or plain party of a crypto bridge (which sends where it
+  was signalled), a seat, a takeover, a data-only association and a joined or lent leg stay where
+  they are, the refusal counted. A proposal the agent takes back is withdrawn. A data-only
+  association no longer moves on a nomination alone, which anyone holding a captured check could
+  replay: it stays on its pair, the refusal counted.
+
 ## [1.15.0] — 2026-12-31
 
 ### Added
@@ -36,8 +51,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   A completed `--ice-full` agent answered a later nomination but started no check of the pair, so it
   could never confirm it. It now runs the fresh check RFC 8445 §7.3.1.4 asks for (cancelling and
   requeueing a check in progress, and re-sending its own nomination on the same pair if that is
-  what was cancelled), drops its triggered queue and in-flight checks at selection (§8.1.2), learns
-  at most 16 peer-reflexive remotes, and refuses a replayed nomination (the last 256 transaction IDs, about ten
+  what was cancelled), drops its triggered queue and in-flight checks at selection (§8.1.2), learns at most 16
+  peer-reflexive remotes, and refuses a replayed nomination (the last 256 transaction IDs, about ten
   minutes of a browser's consent checks). A later nomination of a pair built from a signalled
   candidate is reported as a proposed move, withdrawn if the peer takes it back; the media path does
   not follow it yet.

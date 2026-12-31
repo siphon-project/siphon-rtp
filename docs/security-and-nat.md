@@ -569,6 +569,45 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
     nomination replayed from a signalled address triggers no check. A browser that nominates on every
     consent check of the selected pair (every ~2.5 s) cycles the cache in about ten minutes; a capture
     older than that can propose a move again, which still has to be committed before anything moves.
+  - **A later nomination moves the path only on proof the leg can give** ("a later nomination"). A
+    proposal (the full agent's `MoveProposed`, or an ice-lite responder's nominating check from a
+    signalled candidate) is recorded by the datapath and committed only as the leg's move authority
+    allows. The engine classifies both legs of a call every time the call's pipeline is set
+    (`Engine::set_pipeline`, the one writer, which a test enforces), and an endpoint it never
+    classified refuses every move:
+
+    | Leg | Authority | What commits the move |
+    |---|---|---|
+    | Plain RTP the engine relays or decodes (`Passthrough`, `Media`, the plain party of a media-actor kind) | `Media` | the peer's RTP from the proposed source whose SSRC the path carried (up to 8 streams), or any RTP/DTLS on a path that carried none yet |
+    | A party the engine keys in the media actor (SDES, RFC 4568, or DTLS-SRTP, RFC 5764), or a DTLS party of a crypto bridge | `Authenticated` | a datagram from the proposed source that the leg's inbound key authenticates |
+    | SRTP or DTLS-SRTP relayed end to end (the engine holds no key), the SDES or plain party of a crypto bridge, a conference seat, a WebSocket takeover, a data-only association, a joined or lent leg | `Refused` | nothing: the path stays, the refusal is counted and logged once per source |
+
+    On an `Authenticated` leg the gate never commits. It copies a datagram from the proposed source as
+    a probe (one in flight, at most 8 per proposal, the excess counted as `probes_capped`) and drops
+    it, so no consumer sees it: no latch, egress, activity, consent, SSRC learning, tee, recording or
+    X3 delivery. The ICE driver tick hands each probe to the key's owner (the DTLS bridge's flow or
+    the key it retained for an actor, or the media actor's leg) and
+    checks it read-only (`SecureLeg::authenticates`: the tag and the replay window, nothing recorded),
+    then settles it while that key is still locked, so a re-key in place cannot land between the check
+    and the commit. Setting a leg's authority starts a new epoch and drops the proposal and its
+    probes, and the datapath commits a probe only under the epoch it was taken in, so nothing verified
+    under the keys of before ever commits. **A packet the peer already sent on the old path, replayed
+    from the proposed source, never commits:** it authenticates only once, and the old path received
+    it first, so the replay window refuses it. A probe whose key the engine does not hold (a handshake
+    still running) settles as unauthenticated and frees the next datagram to try.
+    **Residual risk on a `Media` leg:** plain RTP carries no proof of origin, so an attacker who can
+    see the stream, and get a signalled candidate of the peer nominated, can confirm a move with a
+    copied SSRC. That is the trust plain RTP always had on its path; the move still needs a nomination
+    under the peer's ICE credentials. **Known non-follow:** a data-only DTLS association (a browser's
+    data channel with no media) is `Refused`, because the DTLS stack cannot verify an epoch-1 record
+    without receiving it; its refusals are counted (`IceMoveCounters::refusals`). So is every SDES or
+    plain party of a crypto bridge: the SDES bridge sends to the signalled address and follows no ICE
+    selection, so a committed move would leave its replies on the old path. These rows lift once the
+    SDES bridge gates on and sends to the pair ICE selected, as the DTLS bridge does. Enforcement:
+    `datapath::ice_move` (`IceMoveState`, `ice_move_confirmed`), `udp/ice.rs` (`ice_verdict`,
+    `offer_probe`, `settle_probe`), `engine/sweep/ice_move.rs` (`ice_move_authority`,
+    `settle_ice_move_probes`), `dtls_bridge/ice_probe.rs`. Tests: `udp.rs` (the gate), the per-owner
+    engine tests in `tests/ice_lite_nat_media.rs` (forged, replayed and genuine probes on each owner).
   - **Media therefore does not start until ICE has chosen.** Under the layer-4 gate an ICE endpoint
     forwards media only from the adopted source, so with nothing adopted, nothing flows. An early
     media sender cannot pre-empt the choice, and neither can an attacker who simply sends first.
@@ -3040,8 +3079,9 @@ DTLS driver and no media actor. The enforcement points are the ones above, and t
 
 - **The leg is gated like any ICE leg.** Under the lite responder the handshake is held until a
   connectivity check validates a source (RFC 8445 §12) and the association's records go to it
-  (§12.1.1); a later nomination of another pair moves them (§8.1.1, the later-nomination handling),
-  and the old pair is sent nothing more. Under `--ice-full` the agent's selection does the same. An
+  (§12.1.1). A later nomination of another pair does not move them: a data-only association is
+  `Refused` (§4 layer 4, "a later nomination"), its refusals counted, while a phone call riding it
+  classifies the endpoint for its own keys for as long as it lives. Under `--ice-full` the agent's selection does the same. An
   offer with no usable ICE runs on the signalled address, behind the source gate the profile draws.
   The bridge flow's own source gate is open under ICE, as for every ICE leg, because the datapath's
   layer-4 gate admits only the validated pair.
