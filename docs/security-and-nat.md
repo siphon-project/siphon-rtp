@@ -545,6 +545,21 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
     is called when ICE selects a pair (§8.1.1), and only for a pair whose check the agent
     authenticated with the negotiated credentials — the same authority the responder had, relocated
     to the component that owns the checklist.
+  - **Peer-reflexive remotes are capped** at `MAX_PEER_REFLEXIVE_REMOTES` (16) per agent. Each valid
+    check from an unknown source would otherwise add a pair (§7.3.1.3), and a party holding the
+    credentials could grow the checklist without bound. Checks from further sources are still answered
+    (§7.3) but pair with nothing.
+  - **After completion a nomination selects nothing by itself.** At selection the agent drops its
+    triggered queue and cancels the checks in flight (§8.1.2), keeping the pairs. A peer that nominates
+    another pair later (§8.1.1 forbids it; browsers do it) gets a fresh check of that pair (§7.3.1.4:
+    a check of it in progress is cancelled and queued again, its late answer still counting), and the
+    agent proposes a move (`AgentAction::MoveProposed`) only when all of these hold: the pair is built
+    from a signalled candidate, never a peer-reflexive one (a trickled candidate that matches one
+    upgrades it); the nominating request's transaction ID is new to the agent, which remembers the last
+    `REMEMBERED_NOMINATIONS` (256), so a captured nomination replayed from a signalled address
+    triggers no check; and the success answers a check started after the nomination, so a stale
+    Succeeded state is no evidence. A proposal moves nothing: the media path stays on the pair first
+    selected, and `IceAgent::confirm_move` is how the selection follows a move the datapath commits.
   - **Media therefore does not start until ICE has chosen.** Under the layer-4 gate an ICE endpoint
     forwards media only from the adopted source, so with nothing adopted, nothing flows. An early
     media sender cannot pre-empt the choice, and neither can an attacker who simply sends first.
