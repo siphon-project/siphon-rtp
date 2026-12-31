@@ -435,8 +435,11 @@ async fn an_ice_lite_leg_holds_its_handshake_until_a_check_validates_a_source() 
     );
 }
 
+/// A data-only association does not follow a later nomination (docs/security-and-nat.md §4 layer 4):
+/// its media is DTLS records, which the engine cannot authenticate without receiving them. The
+/// proposal is refused and counted, and the association keeps working on the pair it was on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_later_nomination_on_another_pair_moves_where_the_association_sends() {
+async fn a_later_nomination_of_a_data_only_association_is_refused_and_counted() {
     let engine = engine_with_dispatcher();
     let _events = engine.register_client(CLIENT);
     let inbox = engine.data_event_receiver(CLIENT).expect("data queue");
@@ -466,28 +469,19 @@ async fn a_later_nomination_on_another_pair_moves_where_the_association_sends() 
     connected(&browser).await;
     opened(&browser, "chat").await;
     chat_both_ways(&engine, &browser, &inbox, "first pair").await;
-    let first = engine
-        .datapath()
-        .ice_validated_source(near_endpoint(&engine));
+    let endpoint = near_endpoint(&engine);
+    let first = engine.datapath().ice_validated_source(endpoint);
     assert_eq!(first, Some(socket.local_addr().expect("address")));
+    assert_eq!(engine.datapath().ice_move_counters(endpoint).refusals, 0);
 
     // The app renominates another of its signalled candidates (the `renomination` ice-option, RFC
-    // 8445 §8.1.1) and its records come from there: the validated source moves, and so does where
-    // the association's records go (docs/security-and-nat.md §4 layer 4, "a later nomination").
+    // 8445 §8.1.1) and sends a record from there.
     let moved_address = moved.local_addr().expect("address");
     engine.datapath().set_ice_remote_candidates(
-        near_endpoint(&engine),
+        endpoint,
         vec![socket.local_addr().expect("address"), moved_address],
     );
     assert!(nominate(&moved, &answer.info, PEER_UFRAG, 200, 2).await);
-    assert_eq!(
-        engine
-            .datapath()
-            .ice_validated_source(near_endpoint(&engine)),
-        first,
-        "a nomination alone moves nothing"
-    );
-    // A DTLS record from the new pair: an association's media (it carries no RTP).
     moved
         .send_to(
             &[23, 0xfe, 0xfd, 0, 1, 0, 0, 0, 0, 0, 9, 0, 1, 0],
@@ -495,29 +489,23 @@ async fn a_later_nomination_on_another_pair_moves_where_the_association_sends() 
         )
         .await
         .expect("record");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while engine
-        .datapath()
-        .ice_validated_source(near_endpoint(&engine))
-        != Some(moved_address)
-    {
-        assert!(tokio::time::Instant::now() < deadline, "the move commits");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    // What was already in flight toward the old pair is drained first.
-    let _ = datagrams_within(&socket, Duration::from_millis(200)).await;
-    let sent = engine
-        .handle(CLIENT, send(Some("chat"), None, false, "after the move"))
-        .await;
-    assert!(matches!(sent, CmdResult::Ok { .. }), "{sent:?}");
-    let to_moved = datagrams_within(&moved, Duration::from_secs(2)).await;
-    assert!(
-        to_moved.contains(&23),
-        "a DTLS application data record (content type 23) reaches the new pair: {to_moved:?}"
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    engine.drive_ice_agents(0).await;
+    assert_eq!(
+        engine.datapath().ice_validated_source(endpoint),
+        first,
+        "the association stays on its pair"
     );
+    assert_eq!(
+        engine.datapath().ice_move_counters(endpoint).refusals,
+        1,
+        "the refused proposal is counted"
+    );
+    // The association still works, on the pair it was on, and nothing goes to the new one.
+    chat_both_ways(&engine, &browser, &inbox, "after the refused move").await;
     assert!(
-        !datagrams_within(&socket, QUIET).await.contains(&23),
-        "and none reaches the old one"
+        !datagrams_within(&moved, QUIET).await.contains(&23),
+        "no record reaches the pair that was not followed"
     );
     drop(signalled);
 }

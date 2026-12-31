@@ -26,7 +26,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
 use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
 use siphon_rtp_datapath::{
-    Datapath, Endpoint, FlowAction, ForwardRule, IceConfig, LatchPolicy, SourceFilter,
+    Datapath, Endpoint, FlowAction, ForwardRule, IceConfig, IceMoveAuthority, LatchPolicy,
+    SourceFilter,
 };
 use tokio::net::UdpSocket;
 use tokio::runtime::Runtime;
@@ -121,6 +122,47 @@ fn bench_dispatch(criterion: &mut Criterion) {
                 }
                 for _ in 0..BURST {
                     black_box(ice_receiver.recv_async().await.expect("redirected packet"));
+                }
+            });
+        });
+    });
+
+    // --- The same path with a later nomination standing on the endpoint (docs/security-and-nat.md
+    // §4 layer 4, "a later nomination"): a plain leg, its peer's media still arriving on the old pair.
+    // What a standing proposal adds per packet is the authority read from the cached route and the
+    // check of a stream the path already carries; set against `redirect_ice_validated_160`.
+    let (pending_datapath, pending_endpoint, pending_peer) = runtime.block_on(async {
+        let datapath = UdpLoopbackDatapath::new();
+        let endpoint = datapath.alloc_endpoint().await.expect("alloc");
+        datapath
+            .install_flow(endpoint.id, FlowAction::Redirect)
+            .expect("redirect flow");
+        let (peer, peer_addr) = phone().await;
+        arm_ice(&datapath, &endpoint, peer_addr);
+        let moved: SocketAddr = (Ipv4Addr::LOCALHOST, 9).into();
+        datapath.set_ice_remote_candidates(endpoint.id, vec![peer_addr, moved]);
+        datapath.set_ice_move_authority(endpoint.id, IceMoveAuthority::Media);
+        let generation = datapath.ice_generation(endpoint.id);
+        assert!(datapath.propose_ice_move(endpoint.id, moved, generation));
+        (datapath, endpoint, peer)
+    });
+    let pending_receiver = pending_datapath.rx();
+    group.bench_function("redirect_ice_validated_pending_move_160", |bencher| {
+        bencher.iter(|| {
+            runtime.block_on(async {
+                for _ in 0..BURST {
+                    pending_peer
+                        .send_to(black_box(&packet), pending_endpoint.local_addr)
+                        .await
+                        .expect("send");
+                }
+                for _ in 0..BURST {
+                    black_box(
+                        pending_receiver
+                            .recv_async()
+                            .await
+                            .expect("redirected packet"),
+                    );
                 }
             });
         });

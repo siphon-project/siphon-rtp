@@ -1160,22 +1160,31 @@ async fn a_renomination_moves_the_audio_to_the_new_pair_and_a_stranger_is_droppe
         Some(session.address),
         "a nomination alone moves nothing"
     );
-    // The app's audio from the new pair, in its stream, commits the move.
+    // The app's audio from the new pair, which the association's key authenticates, commits the move
+    // once the engine has checked it (the leg is keyed: the datapath only copies it as a probe).
     let wire = session
         .browser
         .protect_rtp(&rtp_packet(0xA11C, 150, PAYLOAD_TYPE, 0x70))
         .expect("protected");
     moved.send_to(&wire, engine_port).await.expect("send");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while session
-        .engine
-        .datapath()
-        .ice_validated_source(near_endpoint(&session.engine))
-        != Some(moved_address)
-    {
-        assert!(tokio::time::Instant::now() < deadline, "the move commits");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        session
+            .engine
+            .datapath()
+            .ice_validated_source(near_endpoint(&session.engine)),
+        Some(session.address),
+        "the probe waits for the engine"
+    );
+    session.engine.drive_ice_agents(0).await;
+    assert_eq!(
+        session
+            .engine
+            .datapath()
+            .ice_validated_source(near_endpoint(&session.engine)),
+        Some(moved_address),
+        "the move commits once the association's key authenticated the probe"
+    );
 
     // The desk's audio now goes to the new pair, and the app unprotects it with its own context.
     let mut arrived = None;

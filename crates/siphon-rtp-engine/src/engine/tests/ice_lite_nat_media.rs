@@ -185,14 +185,18 @@ async fn a_rebuilt_media_actor_is_seeded_with_the_validated_source() {
     assert_heard_both_ways(&mut rig, "after the re-offer").await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_natted_sdes_ice_caller_is_heard_through_the_media_actor() {
+/// A NATed SDES-SRTP caller with ICE toward a plain callee, with `profile` at the answer: decoded
+/// (`SrtpOffererMedia`) or bridged (`SrtpOfferer`). Returns the rig, A's engine address and the
+/// credentials A's checks are signed with.
+async fn sdes_offerer_rig(
+    call_id: &'static str,
+    profile: ProfileFlags,
+) -> (Rig, SocketAddr, (String, String)) {
     let engine = engine_with_dispatcher();
     let (phone_a, addr_a) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
     let (phone_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
     let signalled: SocketAddr = SIGNALLED.parse().expect("signalled");
     let key_a = sdes_key();
-    let call_id = "nat-sdes-media";
     let offered = offer_from_a(
         &engine,
         call_id,
@@ -206,16 +210,18 @@ async fn a_natted_sdes_ice_caller_is_heard_through_the_media_actor() {
         plain_far_leg(),
     )
     .await;
-    let answered = answer_from_b(&engine, call_id, sdp_for(addr_b, true), decoding()).await;
+    let answered = answer_from_b(&engine, call_id, sdp_for(addr_b, true), profile).await;
     let engine_key = *answered.crypto.first().expect("engine key toward A");
+    let username = format!(
+        "{}:{A_UFRAG}",
+        answered.ice_ufrag.clone().expect("engine ufrag")
+    );
+    let pwd = answered.ice_pwd.clone().expect("engine pwd");
     nominate(
         &phone_a,
         answered.remote_rtp,
-        &format!(
-            "{}:{A_UFRAG}",
-            answered.ice_ufrag.clone().expect("engine ufrag")
-        ),
-        &answered.ice_pwd.clone().expect("engine pwd"),
+        &username,
+        &pwd,
         0x7E00_00FF,
         7,
     )
@@ -227,18 +233,24 @@ async fn a_natted_sdes_ice_caller_is_heard_through_the_media_actor() {
         0x0A0A_0A0A,
     );
     a.sdes_suite = true;
-    let mut rig = Rig {
+    let rig = Rig {
         engine,
         call_id,
         a,
         b: Phone::new(Arc::new(phone_b), offered.remote_rtp, None, 0x0B0B_0B0B),
-        original: PipelineKind::SrtpOffererMedia,
+        original: PipelineKind::SrtpOfferer,
         held: PipelineKind::SrtpOffererMedia,
         reoffer: None,
     };
+    (rig, answered.remote_rtp, (username, pwd))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_natted_sdes_ice_caller_is_heard_through_the_media_actor() {
+    let (mut rig, near, _) = sdes_offerer_rig("nat-sdes-media", decoding()).await;
     assert_eq!(rig.kind(), PipelineKind::SrtpOffererMedia);
     assert_heard_both_ways(&mut rig, "SDES media").await;
-    assert_stranger_dropped(&mut rig, answered.remote_rtp, true).await;
+    assert_stranger_dropped(&mut rig, near, true).await;
 }
 
 /// A NATed DTLS-SRTP caller with ICE toward a plain callee, with `profile` at the answer: decoded
@@ -332,6 +344,7 @@ async fn a_natted_dtls_caller_is_heard_through_the_media_actor_and_followed_when
     nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 9).await;
     let _ = rig.a.listen(Duration::from_millis(100)).await;
     rig.a.socket = moved;
+    assert_moved_only_once_settled(&mut rig, "the actor's key").await;
     assert_heard_both_ways(&mut rig, "after a later nomination").await;
 }
 
@@ -356,6 +369,7 @@ async fn a_held_dtls_caller_follows_a_later_nomination() {
     nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 9).await;
     let _ = rig.a.listen(Duration::from_millis(100)).await;
     rig.a.socket = moved;
+    assert_moved_only_once_settled(&mut rig, "the held leg's key").await;
     assert_heard_both_ways(&mut rig, "held, after a later nomination").await;
 }
 
@@ -918,4 +932,211 @@ async fn a_selection_that_lands_while_a_rebuilt_actor_is_seeded_is_the_one_kept(
     };
     assert_eq!(rig.kind(), PipelineKind::Media);
     assert_heard_both_ways(&mut rig, "on the newer pair").await;
+}
+
+/// A's engine-side RTP endpoint and the source its path is on now.
+fn near_path(rig: &Rig) -> (EndpointId, Option<SocketAddr>) {
+    let near = rig
+        .engine
+        .calls
+        .get(rig.call_id)
+        .map(|call| call.near.rtp.id)
+        .expect("the call");
+    (near, rig.engine.datapath().ice_validated_source(near))
+}
+
+/// One tick of the ICE driver, which verifies every probe the datapath copied with its leg's key and
+/// settles it.
+async fn settle(rig: &Rig) {
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    rig.engine.drive_ice_agents(0).await;
+}
+
+/// A, having nominated a pair from its new socket, sends a frame from it: until the engine verifies
+/// it, the datapath delivers none of it (B hears nothing, the path stays, the actor learns nothing),
+/// and once the driver settles it with A's key the path moves to the new socket.
+async fn assert_moved_only_once_settled(rig: &mut Rig, key: &str) {
+    let (endpoint, before) = near_path(rig);
+    let moved = rig.a.socket.local_addr().expect("moved address");
+    assert_ne!(before, Some(moved));
+    let _ = rig.b.listen(Duration::from_millis(150)).await;
+    rig.a.send_frame(LOUD, 0).await;
+    let heard = rig.b.listen(Duration::from_millis(200)).await;
+    assert!(
+        heard.media.is_empty(),
+        "a probe is never delivered before the engine confirms it, B heard {}",
+        heard.media.len()
+    );
+    assert_eq!(near_path(rig).1, before, "the path waits for the engine");
+    settle(rig).await;
+    assert_eq!(
+        near_path(rig).1,
+        Some(moved),
+        "a probe {key} authenticates moves the path"
+    );
+    let counters = rig.engine.datapath().ice_move_counters(endpoint);
+    assert_eq!((counters.refusals, counters.probes_capped), (0, 0));
+}
+
+/// `datagrams` from A's new socket, each settled by the engine: none of them moves the path or reaches B.
+async fn assert_not_moved_by(rig: &mut Rig, moved: &UdpSocket, datagrams: &[Vec<u8>], what: &str) {
+    let (_, before) = near_path(rig);
+    let _ = rig.b.listen(Duration::from_millis(150)).await;
+    for datagram in datagrams {
+        moved.send_to(datagram, rig.a.engine).await.expect("send");
+        settle(rig).await;
+    }
+    let heard = rig.b.listen(Duration::from_millis(200)).await;
+    assert!(
+        heard.media.is_empty(),
+        "{what} reached B: {}",
+        heard.media.len()
+    );
+    assert_eq!(near_path(rig).1, before, "{what} moved the path");
+}
+
+/// A frame of A's sealed as A seals it, with its tag broken: the SSRC, the sequence and the length of
+/// A's own media, which is all a forger on the path can copy.
+fn forged(rig: &mut Rig) -> Vec<u8> {
+    let packet = g711_rtp(0, rig.a.next_sequence, rig.a.ssrc, LOUD);
+    // Its own index, as a forger copying A's next frame would use: A's own next frame is sealed fresh.
+    rig.a.next_sequence = rig.a.next_sequence.wrapping_add(1);
+    let mut sealed = rig.a.seal(&packet);
+    let last = sealed.len() - 1;
+    sealed[last] ^= 0xFF;
+    sealed
+}
+
+/// A keyed caller nominates a pair from a new socket. A forged frame and a frame A already sent on its
+/// old path, replayed from the new socket, are both settled without moving it (the replay fails the
+/// leg's replay check, RFC 3711 §3.3.2); A's next genuine frame moves it.
+async fn assert_moves_only_on_an_authenticated_probe(
+    mut rig: Rig,
+    near: SocketAddr,
+    (username, pwd): (String, String),
+    key: &str,
+) {
+    assert_heard_both_ways(&mut rig, key).await;
+    let replay = rig.a.last_sent.clone();
+    let moved = Arc::new(
+        UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 5), 0))
+            .await
+            .expect("bind moved"),
+    );
+    signal_second_interface(&rig, moved.local_addr().expect("moved address"));
+    nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 11).await;
+    let _ = rig.a.listen(Duration::from_millis(100)).await;
+    let forgery = forged(&mut rig);
+    let mut plain = g711_rtp(0, rig.a.next_sequence, rig.a.ssrc, LOUD);
+    rig.a.next_sequence = rig.a.next_sequence.wrapping_add(1);
+    plain.extend_from_slice(&[0; 10]);
+    assert_not_moved_by(&mut rig, &moved, &[forgery, plain], "a forged frame").await;
+    assert_not_moved_by(&mut rig, &moved, &[replay], "a replayed frame").await;
+    rig.a.socket = moved;
+    assert_moved_only_once_settled(&mut rig, key).await;
+    assert_heard_both_ways(&mut rig, "after the move").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dtls_caller_on_the_bridge_moves_only_on_a_probe_its_association_authenticates() {
+    let (rig, near, credentials) =
+        dtls_offerer_rig("move-dtls-bridge", ProfileFlags::default()).await;
+    assert_eq!(rig.kind(), PipelineKind::DtlsOfferer);
+    assert_moves_only_on_an_authenticated_probe(rig, near, credentials, "the association's key")
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dtls_caller_on_the_media_actor_moves_only_on_a_probe_its_key_authenticates() {
+    let (rig, near, credentials) = dtls_offerer_rig("move-dtls-actor", decoding()).await;
+    assert_eq!(rig.kind(), PipelineKind::DtlsOffererMedia);
+    assert_moves_only_on_an_authenticated_probe(rig, near, credentials, "the actor's key").await;
+}
+
+/// The SDES bridge sends to the address its caller signalled and never follows the pair ICE selected,
+/// so a later nomination of a caller on it is refused and counted: a committed move would carry the
+/// caller's media from the new pair while the bridge went on answering the old address. The caller's
+/// genuine frames from the nominated socket still reach B (the `symmetric` gate admits them: the bridge
+/// gates on the signalled address whether or not the leg runs ICE), so the refusal is not silence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_sdes_caller_on_the_bridge_is_not_moved_by_a_later_nomination() {
+    let profile = ProfileFlags {
+        flags: vec!["symmetric".to_owned()],
+        ..ProfileFlags::default()
+    };
+    let (mut rig, near, (username, pwd)) = sdes_offerer_rig("move-sdes-bridge", profile).await;
+    assert_eq!(rig.kind(), PipelineKind::SrtpOfferer);
+    // The bridge selects A's pair on A's first frame.
+    rig.a.send_frame(LOUD, 0).await;
+    settle(&rig).await;
+    let (endpoint, before) = near_path(&rig);
+    assert!(before.is_some(), "A's pair is selected");
+    let moved = Arc::new(
+        UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 5), 0))
+            .await
+            .expect("bind moved"),
+    );
+    signal_second_interface(&rig, moved.local_addr().expect("moved address"));
+    nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 12).await;
+    let _ = rig.a.listen(Duration::from_millis(100)).await;
+    rig.a.socket = moved.clone();
+    let mut heard = 0;
+    for _ in 0..10 {
+        rig.a.send_frame(LOUD, 0).await;
+        settle(&rig).await;
+        heard += rig.b.listen(Duration::from_millis(20)).await.media.len();
+    }
+    assert!(
+        heard > 0,
+        "the caller's frames from the nominated socket reach B"
+    );
+    assert_ne!(near_path(&rig).1, Some(moved.local_addr().expect("moved")));
+    assert_eq!(near_path(&rig).1, before, "the path stays where it was");
+    assert!(
+        rig.engine.datapath().ice_move_counters(endpoint).refusals >= 1,
+        "the refused nomination is counted"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_sdes_caller_on_the_media_actor_moves_only_on_a_probe_its_key_authenticates() {
+    let (rig, near, credentials) = sdes_offerer_rig("move-sdes-actor", decoding()).await;
+    assert_eq!(rig.kind(), PipelineKind::SrtpOffererMedia);
+    assert_moves_only_on_an_authenticated_probe(rig, near, credentials, "the actor's key").await;
+}
+
+/// A probe taken under a leg's keys never commits once the keys changed hands (the call held in the
+/// actor between the copy and the engine's check): the hold sets the leg's pipeline, which starts a
+/// new authority epoch and drops the proposal. A nomination made after it moves the path as usual.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probe_taken_before_the_leg_changes_hands_never_moves_it() {
+    let (mut rig, near, (username, pwd)) =
+        dtls_offerer_rig("move-rekey", ProfileFlags::default()).await;
+    assert_eq!(rig.kind(), PipelineKind::DtlsOfferer);
+    assert_heard_both_ways(&mut rig, "on the bridge").await;
+    let moved = Arc::new(
+        UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 5), 0))
+            .await
+            .expect("bind moved"),
+    );
+    signal_second_interface(&rig, moved.local_addr().expect("moved address"));
+    nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 13).await;
+    let _ = rig.a.listen(Duration::from_millis(100)).await;
+    let (_, before) = near_path(&rig);
+    // A genuine frame from the new socket, copied as a probe and not yet checked by the engine.
+    rig.a.socket = moved.clone();
+    rig.a.send_frame(LOUD, 0).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    rig.hold().await.expect("held");
+    assert_eq!(rig.kind(), PipelineKind::DtlsOffererMedia);
+    settle(&rig).await;
+    assert_eq!(
+        near_path(&rig).1,
+        before,
+        "a probe taken under the keys of before never commits"
+    );
+    // The peer nominates again under the held leg's authority, and its next frame moves the path.
+    nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 14).await;
+    let _ = rig.a.listen(Duration::from_millis(100)).await;
+    assert_moved_only_once_settled(&mut rig, "the held leg's key").await;
 }
