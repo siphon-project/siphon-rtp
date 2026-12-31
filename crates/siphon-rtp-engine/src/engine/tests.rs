@@ -100,6 +100,7 @@ mod held_dtls_rebuild;
 mod ice_force_plain_caller;
 mod ice_lite_local;
 mod ice_lite_nat_media;
+mod ice_move_kinds;
 mod join_leg;
 mod join_leg_capture;
 mod join_leg_carry;
