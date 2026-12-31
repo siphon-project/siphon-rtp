@@ -16,6 +16,10 @@
 //! against the signalled certificate fingerprint (RFC 5763 §5). Refusing to follow there instead
 //! would strand a browser that switches pair before its handshake, whose DTLS flights from the new
 //! pair the gate would drop.
+//!
+//! The window is one tick: a keyed leg moves on the ICE rule until the tick after its first key lands,
+//! at most one tick (20 ms in the daemon). The key-install points deliberately do not classify again:
+//! the tick is the one place an awaiting leg is upgraded, so no install path can be missed.
 
 use siphon_rtp_datapath::{Datapath, EndpointId, IceMoveAuthority};
 
@@ -81,7 +85,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     /// Classify one leg: a keyed leg whose key is not installed yet stays on the ICE rule and is
-    /// remembered, to be classified again once it is. Returns whether it waits for its key.
+    /// remembered, to be classified again once it is: a keyed leg moves on the ICE rule until the tick
+    /// after its first key lands, at most one tick. Returns whether it waits for its key.
     fn classify_ice_leg(&self, call: &Call, party: Party, endpoint: EndpointId) -> bool {
         let mut authority = ice_move_authority(call.pipeline, call.near_secure, party);
         let awaiting = authority == IceMoveAuthority::Authenticated
