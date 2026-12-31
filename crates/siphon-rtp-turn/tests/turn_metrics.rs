@@ -292,7 +292,10 @@ async fn relayed_payload_bytes_are_counted_per_direction() {
     peer.send_to(&[0xCD; 90], relay).await.expect("send");
     received(&session.client).await;
 
-    let snapshot = server.snapshot();
+    // The actor counts a datagram only once its send returned, so the receiver can see it first.
+    let snapshot = server
+        .until(|snapshot| snapshot.relayed_bytes(RelayDirection::PeerToClient) == 90)
+        .await;
     assert_eq!(snapshot.relayed_bytes(RelayDirection::ClientToPeer), 160);
     assert_eq!(snapshot.relayed_bytes(RelayDirection::PeerToClient), 90);
 }
@@ -549,7 +552,9 @@ async fn a_forbidden_peer_and_a_dropped_packet_count_as_peer_denied() {
     // The live endpoint still relays, and counts bytes, not a refusal.
     session.send(engine_addr, &[4; 30]).await;
     assert_eq!(received(&engine_media).await.len(), 30);
-    let snapshot = server.snapshot();
+    let snapshot = server
+        .until(|snapshot| snapshot.relayed_bytes(RelayDirection::ClientToPeer) == 30)
+        .await;
     assert_eq!(snapshot.relayed_bytes(RelayDirection::ClientToPeer), 30);
     assert_eq!(snapshot.refused(RefusalReason::PeerDenied), 3);
 }
