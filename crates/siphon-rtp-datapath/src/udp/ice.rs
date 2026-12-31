@@ -8,12 +8,46 @@
 //! (A, then B, then A again) can let a check of an earlier session through.
 
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use bytes::Bytes;
+use dashmap::DashMap;
 
 use super::route::Route;
 use super::{Inner, StatsAtomic};
 use crate::udp_relay::{emit_now, relay_egress, RelayEgress};
-use crate::{EndpointId, IceConfig, IceMoveVerdict, SourceLatch};
+use crate::{
+    EndpointId, IceConfig, IceMoveAuthority, IceMoveProbe, IceMoveProbeAdmission, IceMoveState,
+    IceMoveVerdict, SourceLatch, ICE_MOVE_STREAMS,
+};
+
+/// Everything the backend keeps to follow a later nomination (docs/security-and-nat.md §4 layer 4, "a
+/// later nomination"). Per-endpoint writes are taken under the endpoint's `ice_nominated` entry, like
+/// every other write to the selected path.
+#[derive(Default)]
+pub(super) struct IceMoveTable {
+    /// The move waiting for the peer's media, the hold-down, the nominating checks already seen, the
+    /// path's streams and the probe and refusal accounting.
+    pub(super) state: DashMap<EndpointId, IceMoveState>,
+    /// What may commit a move, with the epoch it was set in ([`IceMoveProbe::epoch`]).
+    pub(super) authority: DashMap<EndpointId, (IceMoveAuthority, u64)>,
+    /// The last epoch handed out; never repeats, so a probe of an earlier keying never matches.
+    epoch: AtomicU64,
+    /// Moves committed and not yet taken by the engine ([`Datapath::take_ice_moves`](crate::Datapath::take_ice_moves)).
+    committed: Mutex<Vec<(EndpointId, SocketAddr)>>,
+    /// Probes waiting for the engine ([`Datapath::take_ice_move_probes`](crate::Datapath::take_ice_move_probes)).
+    probes: Mutex<Vec<IceMoveProbe>>,
+}
+
+/// Lock `mutex`, taking the value of a poisoned one: these queues hold plain data a panicking holder
+/// cannot have left half-written.
+fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
 
 /// The STUN transaction ID of `datagram` (RFC 8489 §5, bytes 8..20), for a datagram long enough to
 /// hold the header; a check the responder authenticated always is.
@@ -71,18 +105,29 @@ impl Inner {
         payload: &[u8],
     ) -> IceGate {
         match ice_gate(route, source) {
-            IceGate::Reject if route.pending == Some(source) => {
-                if self.commit_move(endpoint, source, payload) {
+            IceGate::Reject if route.pending == Some(source) => match route.authority {
+                IceMoveAuthority::Media if self.commit_move(endpoint, source, payload) => {
                     IceGate::Accept
-                } else {
+                }
+                // Never delivered: copied for the engine to authenticate, and refused here.
+                IceMoveAuthority::Authenticated => {
+                    self.offer_probe(endpoint, source, payload);
                     IceGate::Reject
                 }
-            }
+                _ => IceGate::Reject,
+            },
             IceGate::Accept => {
-                if route.latch.is_some_and(|latch| latch.ssrc.is_none()) {
-                    if let Some(ssrc) = crate::rtp_media_ssrc(payload) {
-                        self.learn_stream(endpoint, source, ssrc);
-                    }
+                let ssrc = crate::rtp_media_ssrc(payload);
+                if let Some(ssrc) = ssrc.filter(|_| route.latch.is_some_and(|l| l.ssrc.is_none())) {
+                    self.learn_stream(endpoint, source, ssrc);
+                }
+                let streams = &route.streams[..route.stream_count];
+                if let Some(ssrc) = ssrc.filter(|ssrc| {
+                    route.authority == IceMoveAuthority::Media
+                        && route.stream_count < ICE_MOVE_STREAMS
+                        && !streams.contains(ssrc)
+                }) {
+                    self.learn_move_stream(endpoint, source, ssrc);
                 }
                 IceGate::Accept
             }
@@ -190,9 +235,154 @@ impl Inner {
     /// Record `transaction` as a nominating check of `endpoint`; returns whether it is new.
     fn first_sight(&self, endpoint: EndpointId, transaction: [u8; 12]) -> bool {
         self.ice_moves
+            .state
             .entry(endpoint)
             .or_default()
             .first_sight_of(transaction)
+    }
+
+    /// Record that the path of a [`IceMoveAuthority::Media`] endpoint carries stream `ssrc`, from a
+    /// datagram the gate accepted from `source`, which must still be the path.
+    fn learn_move_stream(&self, endpoint: EndpointId, source: SocketAddr, ssrc: u32) {
+        let _held = self.ice_nominated.entry(endpoint);
+        if self
+            .latched
+            .get(&endpoint)
+            .is_none_or(|latch| latch.source != source)
+        {
+            return;
+        }
+        if self
+            .ice_moves
+            .state
+            .entry(endpoint)
+            .or_default()
+            .learn_stream(ssrc)
+        {
+            self.touch(endpoint);
+        }
+    }
+
+    /// [`Datapath::set_ice_move_authority`](crate::Datapath::set_ice_move_authority). A new epoch
+    /// every time, and whatever was proposed or probed under the old authority is dropped: a keying
+    /// change resets the authority, so nothing verified under the old keys can commit after it.
+    pub(super) fn set_move_authority(&self, endpoint: EndpointId, authority: IceMoveAuthority) {
+        let _held = self.ice_nominated.entry(endpoint);
+        let epoch = self.ice_moves.epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        self.ice_moves
+            .authority
+            .insert(endpoint, (authority, epoch));
+        if let Some(mut state) = self.ice_moves.state.get_mut(&endpoint) {
+            state.clear_streams();
+            state.withdraw_any();
+        }
+        locked(&self.ice_moves.probes).retain(|probe| probe.endpoint != endpoint);
+        self.touch(endpoint);
+    }
+
+    /// The endpoint's move authority and its epoch (`Refused`, `0` when never set).
+    pub(super) fn move_authority(&self, endpoint: EndpointId) -> (IceMoveAuthority, u64) {
+        self.ice_moves
+            .authority
+            .get(&endpoint)
+            .map_or((IceMoveAuthority::Refused, 0), |entry| *entry)
+    }
+
+    /// Copy a datagram from the proposed source of an [`IceMoveAuthority::Authenticated`] endpoint
+    /// for the engine to verify, if the proposal admits a probe now ([`IceMoveState::offer_probe`]).
+    fn offer_probe(&self, endpoint: EndpointId, source: SocketAddr, payload: &[u8]) {
+        let _held = self.ice_nominated.entry(endpoint);
+        let (authority, epoch) = self.move_authority(endpoint);
+        if authority != IceMoveAuthority::Authenticated {
+            return;
+        }
+        let generation = self.live_generation(endpoint);
+        let now = self.micros();
+        let admission = match self.ice_moves.state.get_mut(&endpoint) {
+            Some(mut state) => state.offer_probe(source, generation, now),
+            None => IceMoveProbeAdmission::None,
+        };
+        match admission {
+            IceMoveProbeAdmission::Probe => locked(&self.ice_moves.probes).push(IceMoveProbe {
+                endpoint,
+                source,
+                epoch,
+                data: Bytes::copy_from_slice(payload),
+            }),
+            // The receive path stops looking for it.
+            IceMoveProbeAdmission::Withdrawn => self.touch(endpoint),
+            IceMoveProbeAdmission::Capped | IceMoveProbeAdmission::None => {}
+        }
+    }
+
+    /// [`Datapath::take_ice_move_probes`](crate::Datapath::take_ice_move_probes).
+    pub(super) fn take_probes(&self) -> Vec<IceMoveProbe> {
+        std::mem::take(&mut *locked(&self.ice_moves.probes))
+    }
+
+    /// [`Datapath::settle_ice_move_probe`](crate::Datapath::settle_ice_move_probe): taken under the
+    /// endpoint's nomination entry, so the epoch, the session, the proposal and the hold-down are read
+    /// and the path written in one step, never against a restart, a re-key or a newer proposal.
+    pub(super) fn settle_probe(&self, probe: &IceMoveProbe, authenticated: bool) -> bool {
+        let endpoint = probe.endpoint;
+        let _held = self.ice_nominated.entry(endpoint);
+        let (authority, epoch) = self.move_authority(endpoint);
+        let current = authority == IceMoveAuthority::Authenticated && epoch == probe.epoch;
+        let generation = self.live_generation(endpoint);
+        let now = self.micros();
+        let verdict = match self.ice_moves.state.get_mut(&endpoint) {
+            Some(mut state) => {
+                state.settle_probe(probe.source, generation, now, authenticated && current)
+            }
+            None => IceMoveVerdict::None,
+        };
+        match verdict {
+            IceMoveVerdict::Committed => {
+                self.move_path(endpoint, probe.source, None);
+                true
+            }
+            IceMoveVerdict::Withdrawn => {
+                self.touch(endpoint);
+                false
+            }
+            IceMoveVerdict::Pending | IceMoveVerdict::None => false,
+        }
+    }
+
+    /// The endpoint's session generation, or `0` with no credentials (no session: `0` matches no
+    /// proposal, so one is withdrawn).
+    fn live_generation(&self, endpoint: EndpointId) -> u64 {
+        if self.ice.contains_key(&endpoint) {
+            self.session_generation(endpoint)
+        } else {
+            0
+        }
+    }
+
+    /// Make `source` the endpoint's path after a committed move, keeping `ssrc` as the stream it
+    /// carries, and queue the move for the engine. Called with the nomination entry held.
+    fn move_path(&self, endpoint: EndpointId, source: SocketAddr, ssrc: Option<u32>) {
+        self.latched.insert(endpoint, SourceLatch { source, ssrc });
+        self.touch(endpoint);
+        self.publish_ice_validated(endpoint);
+        locked(&self.ice_moves.committed).push((endpoint, source));
+    }
+
+    /// [`Datapath::ice_move_counters`](crate::Datapath::ice_move_counters).
+    pub(super) fn move_counters(&self, endpoint: EndpointId) -> crate::IceMoveCounters {
+        self.ice_moves
+            .state
+            .get(&endpoint)
+            .map(|state| state.counters())
+            .unwrap_or_default()
+    }
+
+    /// Drop everything kept to follow a later nomination on `endpoint`, as it goes.
+    pub(super) fn forget_moves(&self, endpoint: EndpointId) {
+        self.ice_moves.state.remove(&endpoint);
+        self.ice_moves.authority.remove(&endpoint);
+        self.ice_remote_candidates.remove(&endpoint);
+        locked(&self.ice_moves.probes).retain(|probe| probe.endpoint != endpoint);
     }
 
     /// Whether `source` is one of the peer's signalled candidates on this ice-lite endpoint.
@@ -220,6 +410,7 @@ impl Inner {
         let _held = self.ice_nominated.entry(endpoint);
         let withdrawn = self
             .ice_moves
+            .state
             .get_mut(&endpoint)
             .is_some_and(|mut state| state.withdraw(source));
         if withdrawn {
@@ -236,11 +427,21 @@ impl Inner {
             Some(current) if current != source => {}
             _ => return false,
         }
+        let mut state = self.ice_moves.state.entry(endpoint).or_default();
+        if self.move_authority(endpoint).0 == IceMoveAuthority::Refused {
+            // Fail closed: a leg the engine cannot authenticate, or has not classified, stays put.
+            if state.refuse(source) {
+                tracing::info!(
+                    target: "siphon_rtp::ice",
+                    ?endpoint, %source, refusals = state.refusals(),
+                    "later ICE nomination not followed: this leg's media cannot confirm a move"
+                );
+            }
+            return false;
+        }
         let now = self.micros();
-        self.ice_moves
-            .entry(endpoint)
-            .or_default()
-            .propose(source, generation, now);
+        state.propose(source, generation, now);
+        drop(state);
         // The receive path reads the proposal from its cached route.
         self.touch(endpoint);
         true
@@ -258,16 +459,11 @@ impl Inner {
         datagram: &[u8],
     ) -> bool {
         let _held = self.ice_nominated.entry(endpoint);
-        // No credentials is no session: `0` matches no proposal, so it is withdrawn.
-        let generation = if self.ice.contains_key(&endpoint) {
-            self.session_generation(endpoint)
-        } else {
-            0
-        };
+        let generation = self.live_generation(endpoint);
         let now = self.micros();
         let stream_ssrc = self.latched.get(&endpoint).and_then(|latch| latch.ssrc);
-        let verdict = match self.ice_moves.get_mut(&endpoint) {
-            Some(mut state) => state.try_commit((source, datagram), generation, now, stream_ssrc),
+        let verdict = match self.ice_moves.state.get_mut(&endpoint) {
+            Some(mut state) => state.try_commit((source, datagram), generation, now),
             None => IceMoveVerdict::None,
         };
         match verdict {
@@ -279,28 +475,13 @@ impl Inner {
             }
             IceMoveVerdict::Pending | IceMoveVerdict::None => return false,
         }
-        self.latched.insert(
-            endpoint,
-            SourceLatch {
-                source,
-                ssrc: stream_ssrc,
-            },
-        );
-        self.touch(endpoint);
-        self.publish_ice_validated(endpoint);
-        match self.ice_moves_committed.lock() {
-            Ok(mut committed) => committed.push((endpoint, source)),
-            Err(poisoned) => poisoned.into_inner().push((endpoint, source)),
-        }
+        self.move_path(endpoint, source, stream_ssrc);
         true
     }
 
     /// [`Datapath::take_ice_moves`](crate::Datapath::take_ice_moves).
     pub(super) fn take_moves(&self) -> Vec<(EndpointId, SocketAddr)> {
-        match self.ice_moves_committed.lock() {
-            Ok(mut committed) => std::mem::take(&mut *committed),
-            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-        }
+        std::mem::take(&mut *locked(&self.ice_moves.committed))
     }
 
     /// Learn the RTP SSRC of the stream the selected path of `endpoint` carries, from the first
@@ -384,7 +565,7 @@ impl Inner {
                     }
                     // A new session follows its own nominations: the old one's proposal, hold-down
                     // and remembered checks go with it.
-                    self.ice_moves.remove(&endpoint);
+                    self.ice_moves.state.remove(&endpoint);
                 }
             }
             None => {
@@ -392,7 +573,7 @@ impl Inner {
                 if let dashmap::mapref::entry::Entry::Occupied(nominated) = entry {
                     nominated.remove();
                 }
-                self.ice_moves.remove(&endpoint);
+                self.ice_moves.state.remove(&endpoint);
             }
         }
         if changed {

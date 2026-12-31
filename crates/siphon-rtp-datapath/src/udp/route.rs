@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 use super::{Inner, MediaSocket, StatsAtomic};
-use crate::{EndpointId, FlowAction, SourceLatch};
+use crate::{EndpointId, FlowAction, IceMoveAuthority, SourceLatch, ICE_MOVE_STREAMS};
 
 /// What a forwarded packet needs from the leg it leaves through.
 pub(super) struct OutLeg {
@@ -47,6 +47,11 @@ pub(super) struct Route {
     /// The source an ICE endpoint's path is proposed to move to, waiting for the peer's media
     /// (`Inner::commit_move`). The gate consults it only for what it would otherwise refuse.
     pub(super) pending: Option<SocketAddr>,
+    /// What may commit that move ([`IceMoveAuthority`]).
+    pub(super) authority: IceMoveAuthority,
+    /// The streams the path is known to carry, the first `stream_count` (a `Media` leg learns them).
+    pub(super) streams: [u32; ICE_MOVE_STREAMS],
+    pub(super) stream_count: usize,
     /// The out leg of a `Forward` flow, when it exists.
     pub(super) out: Option<OutLeg>,
 }
@@ -62,16 +67,25 @@ impl Route {
             Some(FlowAction::Forward(rule)) => OutLeg::resolve(inner, rule.out_endpoint),
             _ => None,
         };
+        let (pending, streams, stream_count) = match inner.ice_moves.state.get(&endpoint) {
+            Some(state) => {
+                let mut streams = [0; ICE_MOVE_STREAMS];
+                streams[..state.streams().len()].copy_from_slice(state.streams());
+                let pending = state.proposal().map(|proposal| proposal.source);
+                (pending, streams, state.streams().len())
+            }
+            None => (None, [0; ICE_MOVE_STREAMS], 0),
+        };
         Self {
             generation,
             flow,
             ice: inner.ice.contains_key(&endpoint),
             turn: has_turn_relay(inner, endpoint),
             latch: inner.latched.get(&endpoint).map(|latch| *latch),
-            pending: inner
-                .ice_moves
-                .get(&endpoint)
-                .and_then(|state| state.proposal().map(|proposal| proposal.source)),
+            pending,
+            authority: inner.move_authority(endpoint).0,
+            streams,
+            stream_count,
             out,
         }
     }

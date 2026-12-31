@@ -1,0 +1,412 @@
+//! Following a later ICE nomination (docs/security-and-nat.md §4 layer 4, "a later nomination"): the
+//! one rule both backends move an endpoint's path by, and the per-endpoint state it keeps.
+
+use std::net::SocketAddr;
+
+use bytes::Bytes;
+
+use crate::{classify, rtp_media_ssrc, EndpointId, PacketClass};
+
+/// What may commit a later nomination's move on one ICE endpoint, set by the engine from how the leg is
+/// keyed ([`Datapath::set_ice_move_authority`](crate::Datapath::set_ice_move_authority)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IceMoveAuthority {
+    /// Nothing moves the path; a proposal is refused and counted. The default, so an endpoint the
+    /// engine has not classified (or whose keying just changed) fails closed: an opaque SRTP leg the
+    /// engine holds no key for, or a leg whose authentication the engine cannot check.
+    #[default]
+    Refused,
+    /// A plain RTP leg: the peer's media from the proposed source commits the move at the gate
+    /// ([`ice_move_confirmed`]). A packet spoofed from a signalled candidate of the peer right after a
+    /// fresh nomination can steer the path there; that residual risk is declared in
+    /// docs/security-and-nat.md.
+    Media,
+    /// A leg whose media the engine authenticates (SRTP it holds the keys of): the gate never commits.
+    /// A datagram from the proposed source becomes an [`IceMoveProbe`], and only the engine's
+    /// verification of its authentication tag confirms the move
+    /// ([`Datapath::settle_ice_move_probe`](crate::Datapath::settle_ice_move_probe)).
+    Authenticated,
+}
+
+/// A datagram from the source an [`IceMoveAuthority::Authenticated`] endpoint's path is proposed to
+/// move to, copied for the engine to verify. It was not delivered: nothing about the leg changed on its
+/// account. `epoch` is the endpoint's authority epoch when it was taken; a keying change since (which
+/// resets the authority) makes the datapath refuse to commit on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IceMoveProbe {
+    /// The endpoint whose path may move.
+    pub endpoint: EndpointId,
+    /// The proposed source the datagram came from.
+    pub source: SocketAddr,
+    /// The endpoint's authority epoch when the probe was taken.
+    pub epoch: u64,
+    /// The datagram, as received.
+    pub data: Bytes,
+}
+
+/// What an endpoint did not follow ([`Datapath::ice_move_counters`](crate::Datapath::ice_move_counters)),
+/// since its current ICE session began.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IceMoveCounters {
+    /// Later nominations refused because the leg's media cannot confirm a move
+    /// ([`IceMoveAuthority::Refused`]).
+    pub refusals: u64,
+    /// Datagrams from a proposed source not handed to the engine because a probe was in flight or the
+    /// proposal had used its [`ICE_MOVE_PROBES_PER_PROPOSAL`].
+    pub probes_capped: u64,
+}
+
+/// How many probes one proposal may hand the engine to verify, so a spray from a proposed source costs
+/// at most this many authentication checks per proposal, not one per packet. A peer that moved sends
+/// media every packet time, so the first or second probe normally confirms; the rest absorb loss and
+/// reordering at the move.
+pub const ICE_MOVE_PROBES_PER_PROPOSAL: u8 = 8;
+
+/// How many distinct RTP streams (SSRCs, RFC 3550 §8) the current path of a
+/// [`IceMoveAuthority::Media`] endpoint remembers, so a move continues any of them: audio, video, its
+/// retransmission stream, a probe stream (BUNDLE, RFC 9143). Learned from what the gate accepted on the
+/// path; once full, no more are learned.
+pub const ICE_MOVE_STREAMS: usize = 8;
+
+/// How many distinct proposed sources a refused endpoint logs; refusals past them are only counted.
+pub const ICE_MOVE_LOGGED_REFUSALS: usize = 8;
+
+/// How long an ICE endpoint's path stays where a move put it before another move may be committed, in
+/// microseconds on [`Datapath::now_micros`].
+///
+/// docs/security-and-nat.md §4 layer 4, "a later nomination": RFC 8445 §8.1.1 forbids a controlling agent
+/// to nominate a second pair, and deployed browsers do it anyway, so the engine follows one with bounds
+/// rather than refuse it. This is the hysteresis bound: five seconds is the mean interval of RFC 7675 §5.1
+/// consent checks, so a path a peer moves to is kept for at least one consent interval, in which the peer
+/// either keeps refreshing it or lets it lapse, and peers that alternate between pairs move the gate at most
+/// once per interval instead of once per check.
+pub const ICE_MOVE_HOLD_DOWN_MICROS: u64 = 5_000_000;
+
+/// How long a proposed move of an ICE endpoint's path waits for the peer's media from the proposed source
+/// before it lapses, in microseconds on [`Datapath::now_micros`]. A peer that nominated a pair and moved
+/// to it sends its next packet within a packet time; one that nominated and stayed (an RFC 5245
+/// aggressive nominator checking a pair it does not use) never does, and its proposal lapses with no
+/// effect. The same five seconds as [`ICE_MOVE_HOLD_DOWN_MICROS`], one consent interval.
+pub const ICE_MOVE_PENDING_MICROS: u64 = 5_000_000;
+
+/// A move of an ICE endpoint's path to `source`, proposed under ICE session `generation` at `proposed_at`
+/// (microseconds on [`Datapath::now_micros`]) and waiting for the peer's media from `source` to commit it.
+/// See [`Datapath::propose_ice_move`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IceMoveProposal {
+    /// The peer's address the path would move to.
+    pub source: SocketAddr,
+    /// The ICE session generation the nomination was made in; a restart voids the proposal.
+    pub generation: u64,
+    /// When it was proposed, in the backend's microsecond clock; the pending window runs from here.
+    pub proposed_at: u64,
+}
+
+/// How many nominating checks' transaction IDs an endpoint remembers to refuse a replay of one
+/// (RFC 8489 §6: a new request carries a new transaction ID, a retransmission the same one). A peer
+/// nominates once per check; at the ~5 s consent cadence (RFC 7675 §5.1) this covers some twenty
+/// minutes of checks, and a capture older than that still has to come from a signalled candidate's
+/// address and be followed by the peer's own media stream from it to move anything.
+pub const ICE_REMEMBERED_NOMINATIONS: usize = 256;
+
+/// One ICE endpoint's state for following a later nomination (docs/security-and-nat.md §4 layer 4,
+/// "a later nomination"), the same in both backends: the move waiting for the peer's media, when the
+/// last one was committed, and the nominating checks already seen.
+#[derive(Debug, Default, Clone)]
+pub struct IceMoveState {
+    proposal: Option<IceMoveProposal>,
+    last_move: Option<u64>,
+    nominations_seen: std::collections::VecDeque<[u8; 12]>,
+    /// The streams the current path carries ([`ICE_MOVE_STREAMS`]), the first `stream_count` slots.
+    streams: [u32; ICE_MOVE_STREAMS],
+    stream_count: usize,
+    /// Probes handed to the engine for the standing proposal.
+    probes: u8,
+    /// Whether one of them is still being verified.
+    probe_in_flight: bool,
+    /// Datagrams from a proposed source not probed because a probe was in flight or the proposal had
+    /// used its [`ICE_MOVE_PROBES_PER_PROPOSAL`].
+    probes_capped: u64,
+    /// Proposals refused on an [`IceMoveAuthority::Refused`] endpoint.
+    refusals: u64,
+    /// The proposed sources already logged as refused ([`ICE_MOVE_LOGGED_REFUSALS`]).
+    refused_logged: Vec<SocketAddr>,
+}
+
+/// What [`IceMoveState::offer_probe`] decided about a datagram from the proposed source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IceMoveProbeAdmission {
+    /// Hand it to the engine to verify.
+    Probe,
+    /// Not this one: a probe is in flight, or the proposal used its probes. Counted.
+    Capped,
+    /// The proposal can no longer be confirmed and is gone.
+    Withdrawn,
+    /// There is no proposal from this source.
+    None,
+}
+
+/// What [`IceMoveState::try_commit`] decided about a datagram from the proposed source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IceMoveVerdict {
+    /// The move is committed: the datagram's source is the path from now on.
+    Committed,
+    /// Not this datagram; the proposal still stands.
+    Pending,
+    /// The proposal can no longer be confirmed (it lapsed, or belongs to an earlier session) and is
+    /// gone: the caller stops looking for it.
+    Withdrawn,
+    /// There was no proposal.
+    None,
+}
+
+impl IceMoveState {
+    /// Remember a nominating check's `transaction`; returns whether it is new (not a replay or a
+    /// retransmission).
+    pub fn first_sight_of(&mut self, transaction: [u8; 12]) -> bool {
+        if self.nominations_seen.contains(&transaction) {
+            return false;
+        }
+        if self.nominations_seen.len() == ICE_REMEMBERED_NOMINATIONS {
+            self.nominations_seen.pop_front();
+        }
+        self.nominations_seen.push_back(transaction);
+        true
+    }
+
+    /// The move waiting for the peer's media, if any.
+    #[must_use]
+    pub fn proposal(&self) -> Option<IceMoveProposal> {
+        self.proposal
+    }
+
+    /// Propose moving to `source` under session `generation` at `now`, replacing an earlier proposal.
+    /// The new proposal starts with all its probes.
+    pub fn propose(&mut self, source: SocketAddr, generation: u64, now: u64) {
+        self.proposal = Some(IceMoveProposal {
+            source,
+            generation,
+            proposed_at: now,
+        });
+        self.probes = 0;
+        self.probe_in_flight = false;
+    }
+
+    /// Drop the standing proposal, whatever it names, and any probe of it in flight.
+    pub fn withdraw_any(&mut self) {
+        self.proposal = None;
+        self.probe_in_flight = false;
+    }
+
+    /// Learn that the current path carries RTP stream `ssrc`. Returns whether it was new and kept.
+    pub fn learn_stream(&mut self, ssrc: u32) -> bool {
+        if self.streams().contains(&ssrc) || self.stream_count == ICE_MOVE_STREAMS {
+            return false;
+        }
+        self.streams[self.stream_count] = ssrc;
+        self.stream_count += 1;
+        true
+    }
+
+    /// The RTP streams the current path is known to carry.
+    #[must_use]
+    pub fn streams(&self) -> &[u32] {
+        &self.streams[..self.stream_count]
+    }
+
+    /// Forget the streams of the path: a new ICE session's path, or a moved one, learns its own.
+    pub fn clear_streams(&mut self) {
+        self.stream_count = 0;
+    }
+
+    /// Count a proposal of `source` refused on an [`IceMoveAuthority::Refused`] endpoint. Returns
+    /// whether this source was not refused before, so the caller logs it once.
+    pub fn refuse(&mut self, source: SocketAddr) -> bool {
+        self.refusals += 1;
+        if self.refused_logged.contains(&source)
+            || self.refused_logged.len() == ICE_MOVE_LOGGED_REFUSALS
+        {
+            return false;
+        }
+        self.refused_logged.push(source);
+        true
+    }
+
+    /// Proposals refused on this endpoint.
+    #[must_use]
+    pub fn refusals(&self) -> u64 {
+        self.refusals
+    }
+
+    /// Both counters, as [`IceMoveCounters`].
+    #[must_use]
+    pub fn counters(&self) -> IceMoveCounters {
+        IceMoveCounters {
+            refusals: self.refusals,
+            probes_capped: self.probes_capped,
+        }
+    }
+
+    /// Datagrams from a proposed source that were not probed ([`IceMoveProbeAdmission::Capped`]).
+    #[must_use]
+    pub fn probes_capped(&self) -> u64 {
+        self.probes_capped
+    }
+
+    /// Whether a datagram from `source`, arriving at `now` while the session is `generation`, is
+    /// handed to the engine as a probe of the proposal: one at a time, at most
+    /// [`ICE_MOVE_PROBES_PER_PROPOSAL`] per proposal. A proposal that can no longer be confirmed is
+    /// dropped here.
+    pub fn offer_probe(
+        &mut self,
+        source: SocketAddr,
+        generation: u64,
+        now: u64,
+    ) -> IceMoveProbeAdmission {
+        let Some(proposal) = self.proposal.filter(|proposal| proposal.source == source) else {
+            return IceMoveProbeAdmission::None;
+        };
+        if proposal.generation != generation || ice_move_lapsed(&proposal, self.last_move, now) {
+            self.proposal = None;
+            self.probe_in_flight = false;
+            return IceMoveProbeAdmission::Withdrawn;
+        }
+        if self.probe_in_flight || self.probes >= ICE_MOVE_PROBES_PER_PROPOSAL {
+            self.probes_capped += 1;
+            return IceMoveProbeAdmission::Capped;
+        }
+        self.probes += 1;
+        self.probe_in_flight = true;
+        IceMoveProbeAdmission::Probe
+    }
+
+    /// The engine's verdict on the probe from `source`: `authenticated` when its tag verified under the
+    /// leg's key. The in-flight probe is settled either way, so the next datagram may probe again
+    /// while the proposal stands. Commits when the probe authenticated, `source` is still the proposal
+    /// under session `generation`, and the move is outside the hold-down of the last one and before
+    /// the proposal lapsed. No stream continuity is asked: the tag is the proof.
+    pub fn settle_probe(
+        &mut self,
+        source: SocketAddr,
+        generation: u64,
+        now: u64,
+        authenticated: bool,
+    ) -> IceMoveVerdict {
+        self.probe_in_flight = false;
+        let Some(proposal) = self.proposal.filter(|proposal| proposal.source == source) else {
+            return IceMoveVerdict::None;
+        };
+        if proposal.generation != generation || ice_move_lapsed(&proposal, self.last_move, now) {
+            self.proposal = None;
+            return IceMoveVerdict::Withdrawn;
+        }
+        if !authenticated || !ice_move_allowed(self.last_move, now) {
+            return IceMoveVerdict::Pending;
+        }
+        self.proposal = None;
+        self.last_move = Some(now);
+        self.clear_streams();
+        IceMoveVerdict::Committed
+    }
+
+    /// Drop the proposal if it names `source`; returns whether it did.
+    pub fn withdraw(&mut self, source: SocketAddr) -> bool {
+        if self
+            .proposal
+            .is_some_and(|proposal| proposal.source == source)
+        {
+            self.proposal = None;
+            return true;
+        }
+        false
+    }
+
+    /// Decide whether `datagram` from `source`, arriving at `now` while the endpoint's session is
+    /// `generation`, commits the proposal ([`ice_move_confirmed`]) against the streams the path carries;
+    /// a committed move starts the hold-down, and the moved path keeps the stream that committed it and
+    /// learns the others again.
+    pub fn try_commit(
+        &mut self,
+        (source, datagram): (SocketAddr, &[u8]),
+        generation: u64,
+        now: u64,
+    ) -> IceMoveVerdict {
+        let Some(proposal) = self.proposal else {
+            return IceMoveVerdict::None;
+        };
+        if proposal.generation != generation || ice_move_lapsed(&proposal, self.last_move, now) {
+            self.proposal = None;
+            return IceMoveVerdict::Withdrawn;
+        }
+        if !ice_move_confirmed(
+            &proposal,
+            (source, datagram),
+            generation,
+            self.last_move,
+            now,
+            self.streams(),
+        ) {
+            return IceMoveVerdict::Pending;
+        }
+        self.proposal = None;
+        self.last_move = Some(now);
+        self.clear_streams();
+        if let Some(ssrc) = rtp_media_ssrc(datagram) {
+            self.learn_stream(ssrc);
+        }
+        IceMoveVerdict::Committed
+    }
+}
+
+/// Whether a move of an ICE endpoint's path may be proposed or committed at `now`, given when the last one
+/// was committed (`None` for never): the hold-down of [`ICE_MOVE_HOLD_DOWN_MICROS`].
+#[must_use]
+pub fn ice_move_allowed(last_move: Option<u64>, now: u64) -> bool {
+    last_move.is_none_or(|at| now.saturating_sub(at) >= ICE_MOVE_HOLD_DOWN_MICROS)
+}
+
+/// Whether `proposal` has lapsed at `now`: [`ICE_MOVE_PENDING_MICROS`] after it was made, or after the
+/// hold-down of the last move ended if it was made inside it, so a peer that moves during the hold-down
+/// is still followed once it ends.
+#[must_use]
+pub fn ice_move_lapsed(proposal: &IceMoveProposal, last_move: Option<u64>, now: u64) -> bool {
+    let hold_down_end = last_move.map_or(0, |at| at.saturating_add(ICE_MOVE_HOLD_DOWN_MICROS));
+    let waits_from = proposal.proposed_at.max(hold_down_end);
+    now.saturating_sub(waits_from) > ICE_MOVE_PENDING_MICROS
+}
+
+/// Whether `datagram`, arriving from `source` at `now` on an ICE endpoint whose current session is
+/// `generation`, commits `proposal`: the one rule both backends commit a move by
+/// (docs/security-and-nat.md §4 layer 4, "a later nomination").
+///
+/// It commits only when it comes from the proposed source, under the session the move was proposed in,
+/// before the proposal lapsed ([`ICE_MOVE_PENDING_MICROS`]) and outside the hold-down of the last move
+/// ([`ice_move_allowed`]), and it is the peer's media: RTP whose SSRC is one of the streams the current
+/// path carries (`streams`, RFC 3550 §8); on a path that has carried no RTP yet, any RTP or a DTLS record
+/// (a data-channel-only association's media). A nomination alone, or a datagram of any other kind
+/// (STUN, RTCP), never moves the gate.
+#[must_use]
+pub fn ice_move_confirmed(
+    proposal: &IceMoveProposal,
+    (source, datagram): (SocketAddr, &[u8]),
+    generation: u64,
+    last_move: Option<u64>,
+    now: u64,
+    streams: &[u32],
+) -> bool {
+    if source != proposal.source
+        || generation != proposal.generation
+        || ice_move_lapsed(proposal, last_move, now)
+        || !ice_move_allowed(last_move, now)
+    {
+        return false;
+    }
+    // `rtp_media_ssrc` is `None` for RTCP and anything that is not RTP (RFC 5761 §4).
+    match (streams.is_empty(), rtp_media_ssrc(datagram)) {
+        (false, ssrc) => ssrc.is_some_and(|ssrc| streams.contains(&ssrc)),
+        (true, Some(_)) => true,
+        // A path that has carried no RTP: a data-channel-only association (RFC 8831), whose media is
+        // its DTLS records (RFC 8261), or a DTLS-SRTP leg still keying.
+        (true, None) => classify(datagram) == PacketClass::Dtls,
+    }
+}
