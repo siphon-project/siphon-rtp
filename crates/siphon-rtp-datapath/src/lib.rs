@@ -468,6 +468,23 @@ pub enum StunCheckOutcome {
     },
 }
 
+/// Whether a nomination of PRIORITY `candidate` may replace the pair already selected with
+/// `current` (`None` = nothing selected yet).
+///
+/// An ice-lite agent has one host candidate per component, so the pair priority is decided by the
+/// remote candidate and the check's PRIORITY attribute orders the pairs (RFC 8445 §6.1.2.3, §8.1.1:
+/// the highest-priority nominated pair is selected). A lower-priority later nomination never moves
+/// an established path; an equal-or-higher one may, which keeps RFC 5245 aggressive nomination
+/// (USE-CANDIDATE on every check) working.
+///
+/// Only the XDP backend still adopts on this rule alone; the loopback backend proposes a move the
+/// peer's media must confirm ([`IceMoveState`]). The XDP backend moves to the proposal next, and this
+/// goes with it.
+#[must_use]
+pub fn nomination_supersedes(current: Option<u32>, candidate: u32) -> bool {
+    current.is_none_or(|selected| candidate >= selected)
+}
+
 /// The ice-lite STUN responder (RFC 8445 §7.3, RFC 5389), as a pure function of the datagram and the
 /// endpoint's credentials — no socket, no state.
 ///
@@ -1439,6 +1456,16 @@ mod tests {
             generation: 7,
             proposed_at: 10_000_000,
         }
+    }
+
+    #[test]
+    fn a_nomination_supersedes_nothing_lower_and_everything_equal_or_higher() {
+        // RFC 8445 §8.1.1: the highest-priority nominated pair wins; equal may move (aggressive
+        // nomination re-nominates on every check).
+        assert!(nomination_supersedes(None, 0));
+        assert!(nomination_supersedes(Some(100), 101));
+        assert!(nomination_supersedes(Some(100), 100));
+        assert!(!nomination_supersedes(Some(100), 99));
     }
 
     #[test]

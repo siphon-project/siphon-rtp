@@ -72,7 +72,7 @@ pub const ICE_MOVE_STREAMS: usize = 8;
 pub const ICE_MOVE_LOGGED_REFUSALS: usize = 8;
 
 /// How long an ICE endpoint's path stays where a move put it before another move may be committed, in
-/// microseconds on [`Datapath::now_micros`].
+/// microseconds on [`Datapath::now_micros`](crate::Datapath::now_micros).
 ///
 /// docs/security-and-nat.md §4 layer 4, "a later nomination": RFC 8445 §8.1.1 forbids a controlling agent
 /// to nominate a second pair, and deployed browsers do it anyway, so the engine follows one with bounds
@@ -83,15 +83,15 @@ pub const ICE_MOVE_LOGGED_REFUSALS: usize = 8;
 pub const ICE_MOVE_HOLD_DOWN_MICROS: u64 = 5_000_000;
 
 /// How long a proposed move of an ICE endpoint's path waits for the peer's media from the proposed source
-/// before it lapses, in microseconds on [`Datapath::now_micros`]. A peer that nominated a pair and moved
+/// before it lapses, in microseconds on [`Datapath::now_micros`](crate::Datapath::now_micros). A peer that nominated a pair and moved
 /// to it sends its next packet within a packet time; one that nominated and stayed (an RFC 5245
 /// aggressive nominator checking a pair it does not use) never does, and its proposal lapses with no
 /// effect. The same five seconds as [`ICE_MOVE_HOLD_DOWN_MICROS`], one consent interval.
 pub const ICE_MOVE_PENDING_MICROS: u64 = 5_000_000;
 
 /// A move of an ICE endpoint's path to `source`, proposed under ICE session `generation` at `proposed_at`
-/// (microseconds on [`Datapath::now_micros`]) and waiting for the peer's media from `source` to commit it.
-/// See [`Datapath::propose_ice_move`].
+/// (microseconds on [`Datapath::now_micros`](crate::Datapath::now_micros)) and waiting for the peer's media from `source` to commit it.
+/// See [`Datapath::propose_ice_move`](crate::Datapath::propose_ice_move).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IceMoveProposal {
     /// The peer's address the path would move to.
