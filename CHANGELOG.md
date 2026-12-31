@@ -32,6 +32,15 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Fixed
 
+- **The full ICE agent checks a pair the peer nominates after completion, and refuses what it must.**
+  A completed `--ice-full` agent answered a later nomination but started no check of the pair, so it
+  could never confirm it. It now runs the fresh check RFC 8445 §7.3.1.4 asks for (cancelling and
+  requeueing a check in progress, and re-sending its own nomination on the same pair if that is
+  what was cancelled), drops its triggered queue and in-flight checks at selection (§8.1.2), learns at most 16
+  peer-reflexive remotes, and refuses a replayed nomination (the last 256 transaction IDs, about ten
+  minutes of a browser's consent checks). A later nomination of a pair built from a signalled
+  candidate is reported as a proposed move, withdrawn if the peer takes it back; the media path does
+  not follow it yet.
 - **Two crossed `join_leg`s of the same calls no longer both answer `join-leg-busy`.** The join
   that lost the claim settled the calls itself on the way out, and the hold it took for that could
   be seen by the winning join's last check, which then gave way too, so neither join was made. The
