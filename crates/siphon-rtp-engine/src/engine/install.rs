@@ -1098,24 +1098,21 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 self.datapath.set_ice(endpoint, None);
             }
         }
+        // Per side: check endpoints, peer credentials, (RTP endpoint, remote candidates).
         let sides = [
             (
-                if near_uses_ice {
-                    near.endpoint_ids().collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                },
+                near.endpoint_ids()
+                    .filter(|_| near_uses_ice)
+                    .collect::<Vec<_>>(),
                 near_remote_ice,
-                near_remote_candidates,
+                (near.rtp.id, near_remote_candidates),
             ),
             (
-                if far_uses_ice {
-                    far.endpoint_ids().collect::<Vec<_>>()
-                } else {
-                    Vec::new()
-                },
+                far.endpoint_ids()
+                    .filter(|_| far_uses_ice)
+                    .collect::<Vec<_>>(),
                 &far_remote_ice,
-                &info.candidates,
+                (far.rtp.id, &info.candidates),
             ),
         ];
         // RFC 8445 §6.1.1: the offerer of the exchange controls, unless it is a lite agent, which
@@ -1235,16 +1232,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
         }
 
-        for (endpoints, remote, remote_candidates) in sides {
+        for (endpoints, remote, (rtp, remote_candidates)) in sides {
             for endpoint in endpoints {
                 if agent_endpoints.contains(&endpoint) {
                     continue; // a full agent already owns this endpoint
                 }
-                let rtp = if near.endpoint_ids().any(|id| id == endpoint) {
-                    near.rtp.id
-                } else {
-                    far.rtp.id
-                };
                 self.signal_lite_candidates(rtp, [endpoint], remote_candidates);
                 match (&self.consent, remote) {
                     (Some(consent), Some(remote)) => {

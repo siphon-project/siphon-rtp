@@ -950,6 +950,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(mut call) = self.calls.get_mut(&snapshot.call_id) {
             call.video.flows = video_flows.flows;
             call.video.bridged = video_flows.bridged;
+            self.classify_ice_moves(&call);
         }
         // The audio RTCP relay reports to the controller that now owns the call, so it comes up after
         // the call is registered.

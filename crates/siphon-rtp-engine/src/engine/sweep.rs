@@ -10,6 +10,8 @@ use crate::ice::driver::{AgentOutcome, ConsentOutcome};
 
 use super::{Engine, PromotionReason};
 
+mod ice_move;
+
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Reap calls whose media has been idle for at least `idle_ticks`, freeing their ports/FDs and
     /// registry/quota slots, and return the reaped call ids. Deterministic: it reads the datapath's
@@ -184,7 +186,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// 50 ms and its initial RTO 500 ms — far finer than the 1 Hz media sweep), which is why it takes
     /// an explicit millisecond rather than reading the datapath's logical tick.
     pub async fn drive_ice_agents(&self, now_ms: u64) -> Vec<String> {
-        // Moves the datapath committed since the last tick, an ice-lite leg's as much as an agent's.
+        // Probes of a keyed leg's proposed move, verified with its key, then the moves the datapath
+        // committed since the last tick, an ice-lite leg's as much as an agent's.
+        self.settle_ice_move_probes();
         self.follow_ice_moves(now_ms);
         // The checks an offered leg receives before its answer are answered under ICE-lite too.
         let Some(agents) = self.ice_agents.clone() else {

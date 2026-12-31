@@ -183,7 +183,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let inputs = self.hold_inputs(call_id)?;
         self.move_dtls_both_to_actor(call_id, &inputs).await?;
         if let Some(mut call) = self.calls.get_mut(call_id) {
-            call.pipeline = PipelineKind::DtlsBothMedia;
+            self.set_pipeline(&mut call, PipelineKind::DtlsBothMedia);
         }
         Ok(())
     }
