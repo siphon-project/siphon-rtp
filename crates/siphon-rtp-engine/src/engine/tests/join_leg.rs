@@ -69,6 +69,25 @@ pub(super) struct Rig {
     pub(super) callee_offer: Option<String>,
     /// The host's own browser, when the host is keyed by DTLS-SRTP (`HostKeying::Dtls`).
     pub(super) host_browser: Option<HostBrowser>,
+    /// The caller's separate RTCP port (RFC 3605 `a=rtcp`), when the rig was built with one.
+    pub(super) caller_rtcp: Option<RtcpPort>,
+    /// A two-leg host's callee's separate RTCP port, when the rig was built with one.
+    pub(super) callee_rtcp: Option<RtcpPort>,
+}
+
+/// A party's RTCP port that is not its RTP port: its socket, and the engine address its RTCP is sent to.
+pub(super) struct RtcpPort {
+    pub(super) socket: UdpSocket,
+    pub(super) engine: SocketAddr,
+}
+
+/// `text` with its `a=rtcp-mux` line replaced by an explicit RTCP port (RFC 3605).
+fn with_rtcp_port(text: &str, port: u16) -> String {
+    text.replace("a=rtcp-mux\r\n", &format!("a=rtcp:{port}\r\n"))
+}
+
+pub(super) async fn separate_rtcp_rig(keying: HostKeying, two_leg: bool) -> Rig {
+    build_rig(keying, two_leg, false, false, None, true).await
 }
 
 pub(super) fn join_command() -> Command {
@@ -98,28 +117,28 @@ pub(super) fn unjoin_command_of(call_id: &str, from_tag: &str) -> Command {
 }
 
 pub(super) async fn rig(keying: HostKeying) -> Rig {
-    build_rig(keying, false, false, false, None).await
+    build_rig(keying, false, false, false, None, false).await
 }
 
 /// [`rig`] on an engine with a pcap spool in `spool`, or [`two_leg_rig`] when `two_leg`.
 pub(super) async fn spool_rig(keying: HostKeying, two_leg: bool, spool: &std::path::Path) -> Rig {
-    build_rig(keying, two_leg, false, false, Some(spool)).await
+    build_rig(keying, two_leg, false, false, Some(spool), false).await
 }
 
 /// The host's call id lands in the call table's shard of the browser's.
 pub(super) async fn colliding_rig() -> Rig {
-    build_rig(HostKeying::Plain, false, true, false, None).await
+    build_rig(HostKeying::Plain, false, true, false, None, false).await
 }
 
 /// The host is a relayed two-leg call (caller to callee, plain PCMU), not an answered one.
 pub(super) async fn two_leg_rig() -> Rig {
-    build_rig(HostKeying::Plain, true, false, false, None).await
+    build_rig(HostKeying::Plain, true, false, false, None, false).await
 }
 
 /// [`two_leg_rig`] whose caller and callee both negotiate `telephone-event` (RFC 4733) as payload
 /// type 101, so a DTMF block has events to hold back.
 pub(super) async fn two_leg_rig_with_events() -> Rig {
-    build_rig(HostKeying::Plain, true, false, true, None).await
+    build_rig(HostKeying::Plain, true, false, true, None, false).await
 }
 
 /// A party's description, with the telephone-event payload type when `events`.
@@ -136,7 +155,7 @@ fn host_sdp(address: SocketAddr, events: bool) -> String {
 /// [`two_leg_rig`] with the caller on SDES-SRTP: a relayed pair of calls the engine bridges without
 /// decoding.
 pub(super) async fn two_leg_sdes_rig() -> Rig {
-    build_rig(HostKeying::Sdes, true, false, false, None).await
+    build_rig(HostKeying::Sdes, true, false, false, None, false).await
 }
 
 /// A browser on a keyed DTLS-SRTP Opus leg of an `answer_local` call (ICE-lite, nominated, the
@@ -232,6 +251,7 @@ async fn build_rig(
     collide: bool,
     with_events: bool,
     spool: Option<&std::path::Path>,
+    separate_rtcp: bool,
 ) -> Rig {
     let engine = match spool {
         Some(spool) => super::ice_lite_local::lite_spool_engine(spool),
@@ -283,8 +303,16 @@ async fn build_rig(
                 leg,
                 fingerprint,
             }),
+            caller_rtcp: None,
+            callee_rtcp: None,
         };
     }
+    // A separate RTCP port of the caller's (RFC 3605), on the same address as its RTP port.
+    let caller_rtcp_socket = if separate_rtcp {
+        Some(bound_on(5).await)
+    } else {
+        None
+    };
     let (offer, caller_key) = match keying {
         HostKeying::Plain | HostKeying::Dtls => (host_sdp(caller_addr, with_events), None),
         HostKeying::Sdes => {
@@ -292,10 +320,20 @@ async fn build_rig(
             (savp_answer_sdp(caller_addr, &key), Some(key))
         }
     };
+    let offer = match &caller_rtcp_socket {
+        Some((_, address)) => with_rtcp_port(&offer, address.port()),
+        None => offer,
+    };
     let mut callee = None;
     let mut callee_offer = None;
+    let mut callee_rtcp = None;
     let result = if two_leg {
         let (callee_socket, callee_addr) = bound_on(6).await;
+        let callee_rtcp_socket = if separate_rtcp {
+            Some(bound_on(6).await)
+        } else {
+            None
+        };
         let offered = engine
             .handle(
                 CLIENT,
@@ -313,19 +351,35 @@ async fn build_rig(
             .remote_rtp;
         callee = Some((callee_socket, toward_callee));
         callee_offer = Some(ok_sdp_text(&offered));
-        engine
+        let callee_description = host_sdp(callee_addr, with_events);
+        let callee_description = match &callee_rtcp_socket {
+            Some((_, address)) => with_rtcp_port(&callee_description, address.port()),
+            None => callee_description,
+        };
+        let answered = engine
             .handle(
                 CLIENT,
                 Command::Answer {
                     call_id: caller_id.clone(),
                     from_tag: CALLER_TAG.into(),
                     to_tag: CALLEE_TAG.into(),
-                    sdp: host_sdp(callee_addr, with_events),
+                    sdp: callee_description,
                     profile: Default::default(),
                     association: None,
                 },
             )
-            .await
+            .await;
+        if let Some((socket, address)) = callee_rtcp_socket {
+            let engine_rtcp = sdp::parse(&ok_sdp_text(&offered))
+                .expect("offer")
+                .remote_rtcp;
+            let _ = address;
+            callee_rtcp = Some(RtcpPort {
+                socket,
+                engine: engine_rtcp,
+            });
+        }
+        answered
     } else {
         engine
             .handle(
@@ -341,6 +395,10 @@ async fn build_rig(
     };
     let answered = sdp::parse(&ok_sdp_text(&result)).expect("caller answer");
     let caller_leg = caller_key.map(|key| SecureLeg::new(&key.key, &answered.crypto[0].key));
+    let caller_rtcp = caller_rtcp_socket.map(|(socket, _)| RtcpPort {
+        socket,
+        engine: answered.remote_rtcp,
+    });
     Rig {
         engine,
         events,
@@ -357,6 +415,8 @@ async fn build_rig(
         caller_answer: ok_sdp_text(&result),
         callee_offer,
         host_browser: None,
+        caller_rtcp,
+        callee_rtcp,
     }
 }
 

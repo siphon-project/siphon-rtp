@@ -345,6 +345,16 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let bridge_dtls = single && self.dtls_bridge().awaits_handshake(leg.rtp.id);
         let keying = if bridge_dtls { Keying::Dtls } else { keying };
         match (role, keying) {
+            // RFC 8834 §5.1.1 / RFC 5761: a browser multiplexes its RTCP onto its RTP port, so the
+            // lent leg is refused if it is found with a port of its own. (The relay carries it to
+            // the browser as SRTCP on the one port.)
+            (JoinRole::Lender, Keying::Dtls) if leg.rtcp.is_some() => {
+                return Err(refused(
+                    "rtcp-not-muxed",
+                    "the lent leg keeps a separate RTCP port, but a browser multiplexes RTCP onto \
+                     its RTP port (RFC 8834 §5.1.1)",
+                ))
+            }
             (JoinRole::Lender, Keying::Dtls) => {}
             (JoinRole::Lender, _) => {
                 return Err(refused(
@@ -353,7 +363,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 ))
             }
             // A host whose kept leg is DTLS-SRTP too: the relay keys each party from its own
-            // association (RFC 5764 §4.2), and neither association is touched by the join.
+            // association (RFC 5764 §4.2), and neither association is touched by the join. A host
+            // that does not multiplex keeps its RTCP on the port it signalled (RFC 5761 §5.1.1),
+            // which the relay carries as its RTCP translator (RFC 3550 §7, `host_rtcp_relay`).
             (JoinRole::Host, _) => {}
         }
         // An SRTP the engine relays end to end without a key could only be mixed as ciphertext.
@@ -367,12 +379,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 "attachment",
                 "the call's SRTP runs end to end between the parties; the engine holds no key to \
                  decrypt the leg",
-            ));
-        }
-        if leg.rtcp.is_some() {
-            return Err(refused(
-                "rtcp-not-muxed",
-                "the leg keeps a separate RTCP port, which the join's relay does not carry",
             ));
         }
         let Some(codec) = codec else {

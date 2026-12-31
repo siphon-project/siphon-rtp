@@ -44,6 +44,14 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `ice_move_refusals_total` and `ice_move_probes_capped_total` count what was not followed, and
   `ice_sessions_fail_closed_total` the sessions that forgot a check.
 
+- **`join_leg` joins a host whose kept leg keeps a separate RTCP port.** A desk phone or trunk caller
+  without `a=rtcp-mux` was refused `join-leg-rtcp-not-muxed` even as the host, so no browser could be
+  joined to it. The relay now carries the host's RTCP port both ways (RFC 3550 section 7.1): its
+  reports go to the browser as SRTCP, the browser's go to the host's RTCP port rather than its RTP
+  port, behind the same source gate as the RTP port. The refusal stays for the lender only (RFC 8834
+  section 5.1.1). A failed join gives a two-party host its kernel RTCP rules back, and an unjoin parks
+  the port. An ICE selection of a leg a companion RTCP relay sends to now moves that relay too.
+
 ## [1.15.0] — 2026-12-31
 
 ### Added

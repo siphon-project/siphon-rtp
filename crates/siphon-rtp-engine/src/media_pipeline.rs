@@ -3347,6 +3347,12 @@ impl MediaCall {
             if relay.ingress_endpoint == endpoint {
                 relay.accepted_source = SourceFilter::Exact(remote.ip());
             }
+            // A relay that sends toward the selected leg (a plain party's RTCP port carried to a
+            // multiplexed ICE leg) follows the pair too: RFC 8445 §8.1.1 sends everything on the
+            // component to the selected remote.
+            if relay.egress_endpoint == endpoint {
+                relay.egress_dst = remote;
+            }
         }
         self.note_observed(endpoint, remote);
     }
@@ -5272,6 +5278,32 @@ mod tests {
             call.a_to_b.accepted_source,
             SourceFilter::Exact(selected.ip()),
             "the pipeline's gate narrows to the selected remote"
+        );
+    }
+
+    #[test]
+    fn an_ice_selection_moves_the_companion_rtcp_relay_that_sends_toward_the_leg() {
+        // RFC 8445 §8.1.1: everything on the component goes to the selected remote, so a plain
+        // party's RTCP port carried to an ICE leg follows the pair with the media.
+        let (plain_rtcp, secure_rtp) = (endpoint(3), endpoint(2));
+        let signalled = addr("203.0.113.9:6001");
+        let relay = RtcpRelay::new(
+            plain_rtcp,
+            SourceFilter::Exact(addr("127.0.0.2:5001").ip()),
+            secure_rtp,
+            signalled,
+        );
+        let mut call = ulaw_alaw_call().with_rtcp_relays(vec![relay]);
+        let selected = addr("198.51.100.7:40000");
+        call.ice_selected(secure_rtp, selected);
+        assert_eq!(
+            call.rtcp[0].egress_dst, selected,
+            "the relay follows the pair"
+        );
+        call.ice_selected(endpoint(1), addr("198.51.100.8:40002"));
+        assert_eq!(
+            call.rtcp[0].egress_dst, selected,
+            "a selection on another endpoint leaves it alone"
         );
     }
 

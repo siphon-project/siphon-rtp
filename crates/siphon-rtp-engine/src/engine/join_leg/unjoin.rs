@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use siphon_rtp_datapath::{Datapath, EndpointId, SourceFilter};
+use siphon_rtp_datapath::{Datapath, EndpointId, FlowAction, SourceFilter};
 use siphon_rtp_proto::{CmdResult, Event, JoinEndReason};
 use siphon_rtp_srtp::leg::SecureLeg;
 
@@ -330,6 +330,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         restored: Restored,
     ) -> bool {
         let endpoint = leg.rtp.id;
+        // The relay carried a leg's separate RTCP port (`join_leg/host_rtcp.rs`); the actor that
+        // did is gone, so the port is parked as a seat parks it, before anything is built on the
+        // leg, and the pipeline built below owns it as it does on any one-legged call.
+        if let Some(rtcp) = leg.rtcp {
+            if let Err(error) = self.datapath.install_flow(rtcp.id, FlowAction::Drop) {
+                tracing::warn!(target: "siphon_rtp::media", call_id, %error, "a call leaving a join could not park its RTCP port");
+            }
+        }
         let Some(instance) = self.calls.get_mut(call_id).map(|mut call| {
             self.set_pipeline(&mut call, PipelineKind::Passthrough);
             // A single-leg pipeline is built from a call with no far codec, and records it after.

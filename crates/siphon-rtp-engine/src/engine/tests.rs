@@ -108,6 +108,7 @@ mod join_leg_commit;
 mod join_leg_dtls_both;
 mod join_leg_dtls_host;
 mod join_leg_dtls_shapes;
+mod join_leg_host_rtcp;
 mod join_leg_lifecycle;
 mod join_leg_refusals;
 mod join_leg_reoffer;
