@@ -111,7 +111,28 @@ struct Call {
 
 impl Call {
     async fn selected_on_loopback(call_id: &str) -> Self {
-        let engine = Engine::new(UdpLoopbackDatapath::new()).with_full_ice();
+        let call = Self::selected_with(call_id, None).await;
+        assert_eq!(
+            heard_through(
+                &call,
+                &call.loopback,
+                call.engine_near,
+                &call.phone_b,
+                STREAM
+            )
+            .await,
+            Some(rtp(STREAM)),
+            "media from the first selected pair reaches B"
+        );
+        call
+    }
+
+    /// The call with its first pair selected; with `sdes`, the browser offers SDES under that key and
+    /// the answer needs the decoded audio, so the media actor keys the browser's leg.
+    async fn selected_with(call_id: &str, sdes: Option<&CryptoAttribute>) -> Self {
+        let engine = super::secure_hold::engine_with_dispatcher_of(
+            Engine::new(UdpLoopbackDatapath::new()).with_full_ice(),
+        );
         let (loopback, addr_loopback) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
         let (interface, addr_interface) = phone_at(Ipv4Addr::new(127, 0, 0, 5)).await;
         let (phone_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
@@ -121,7 +142,20 @@ impl Call {
                 Command::Offer {
                     call_id: call_id.into(),
                     from_tag: "a".into(),
-                    sdp: offer_with_two_hosts(addr_loopback, addr_interface),
+                    sdp: sdes.map_or_else(
+                        || offer_with_two_hosts(addr_loopback, addr_interface),
+                        |key| {
+                            offer_with_two_hosts(addr_loopback, addr_interface)
+                                .replace("RTP/AVP", "RTP/SAVP")
+                                .replace(
+                                    "a=rtpmap:0 PCMU/8000\r\n",
+                                    &format!(
+                                        "a=rtpmap:0 PCMU/8000\r\na={}\r\n",
+                                        key.to_attribute_value()
+                                    ),
+                                )
+                        },
+                    ),
                     profile: Default::default(),
                     association: None,
                 },
@@ -135,7 +169,10 @@ impl Call {
                     from_tag: "a".into(),
                     to_tag: "b".into(),
                     sdp: sdp_for(addr_b, false),
-                    profile: Default::default(),
+                    profile: ProfileFlags {
+                        noise_suppression: sdes.is_some(),
+                        ..Default::default()
+                    },
                     association: None,
                 },
             )
@@ -155,7 +192,7 @@ impl Call {
             run_ice(&engine, &mut first, &loopback, addr_loopback, near_rtp).await,
             "the first pair is selected"
         );
-        let call = Self {
+        Self {
             engine,
             near,
             near_rtp,
@@ -167,13 +204,7 @@ impl Call {
             addr_interface,
             phone_b,
             clock: std::sync::atomic::AtomicU64::new(10_000),
-        };
-        assert_eq!(
-            heard_through(&call, &call.loopback, engine_near, &call.phone_b, STREAM).await,
-            Some(rtp(STREAM)),
-            "media from the first selected pair reaches B"
-        );
-        call
+        }
     }
 
     /// The next ICE tick, 50 ms on.
@@ -522,4 +553,130 @@ async fn nominations_that_alternate_do_not_churn_the_path() {
         assert_eq!(call.selected(), Some(call.addr_interface));
         transaction += 2;
     }
+}
+
+/// The browser's next frame of its stream, sealed under its SDES key.
+fn sealed(leg: &mut SecureLeg, sequence: &mut u16) -> Vec<u8> {
+    let packet = g711_rtp(0, *sequence, STREAM, 0x00);
+    *sequence = sequence.wrapping_add(1);
+    let mut datagram = Vec::new();
+    leg.protect(&packet, &mut datagram)
+        .expect("the browser seals");
+    datagram
+}
+
+/// A leg the engine keys, under the full agent: the agent's proposal moves nothing, nor does a forged
+/// frame or a frame the old pair already carried replayed from the new one; the browser's next genuine
+/// frame from there, verified with the leg's key on the ICE tick, commits the move, and the engine
+/// follows it end to end (the sweep confirms it with the agent and re-points the leg's egress).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keyed_leg_follows_the_full_agents_move_only_on_a_probe_its_key_authenticates() {
+    let key = CryptoAttribute::generate(1, CryptoSuite::AesCm128HmacSha1_80).expect("key");
+    let call = Call::selected_with("renominate-keyed", Some(&key)).await;
+    assert_eq!(
+        call.engine
+            .calls
+            .get("renominate-keyed")
+            .expect("call")
+            .pipeline,
+        PipelineKind::SrtpOffererMedia
+    );
+    let engines = call.near.crypto.first().expect("the engine's key toward A");
+    let mut leg = SecureLeg::new(&key.key, &engines.key);
+    let mut sequence = 1000u16;
+    for _ in 0..5 {
+        let datagram = sealed(&mut leg, &mut sequence);
+        call.loopback
+            .send_to(&datagram, call.engine_near)
+            .await
+            .expect("media");
+        call.engine.drive_ice_agents(call.tick()).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        b_reaches(&call, &call.loopback, &mut leg, &mut sequence).await,
+        "control: B's media reaches the browser on its first pair"
+    );
+    let replay = sealed(&mut leg, &mut sequence);
+    call.loopback
+        .send_to(&replay, call.engine_near)
+        .await
+        .expect("media");
+    call.drive(&call.loopback, true, 3).await;
+
+    // The browser renominates its other interface's pair: the agent proposes, nothing moves.
+    let mut moved = browser_on(&call.near, call.addr_interface, 32767);
+    let _ = run_ice(
+        &call.engine,
+        &mut moved,
+        &call.interface,
+        call.addr_interface,
+        call.near_rtp,
+    )
+    .await;
+    call.drive(&call.interface, true, 10).await;
+    assert_eq!(
+        call.selected(),
+        Some(call.addr_loopback),
+        "the proposal alone"
+    );
+
+    let mut forged = sealed(&mut leg, &mut sequence);
+    let last = forged.len() - 1;
+    forged[last] ^= 0xFF;
+    for (datagram, what) in [(&forged, "a forged frame"), (&replay, "a replayed frame")] {
+        call.interface
+            .send_to(datagram, call.engine_near)
+            .await
+            .expect("send");
+        call.drive(&call.interface, true, 3).await;
+        assert_eq!(call.selected(), Some(call.addr_loopback), "{what}");
+    }
+
+    let genuine = sealed(&mut leg, &mut sequence);
+    call.interface
+        .send_to(&genuine, call.engine_near)
+        .await
+        .expect("send");
+    call.drive(&call.interface, true, 3).await;
+    assert_eq!(
+        call.selected(),
+        Some(call.addr_interface),
+        "a frame the leg's key authenticates commits the move"
+    );
+    let counters = call.engine.datapath().ice_move_counters(call.near_rtp);
+    assert_eq!((counters.refusals, counters.probes_capped), (0, 0));
+
+    // Followed, not reverted: B's media reaches the browser on its new pair.
+    assert!(
+        b_reaches(&call, &call.interface, &mut leg, &mut sequence).await,
+        "the leg's egress follows the move"
+    );
+    assert_eq!(call.selected(), Some(call.addr_interface));
+}
+
+/// Whether B's media, through the media actor, reaches the browser's `socket` while the browser keeps
+/// sending from it.
+async fn b_reaches(
+    call: &Call,
+    socket: &UdpSocket,
+    leg: &mut SecureLeg,
+    sequence: &mut u16,
+) -> bool {
+    for frame in 0..25u16 {
+        call.phone_b
+            .send_to(&g711_rtp(0, frame, 0x0B0B_0B0B, 0x00), call.engine_far)
+            .await
+            .expect("b media");
+        let datagram = sealed(leg, sequence);
+        socket
+            .send_to(&datagram, call.engine_near)
+            .await
+            .expect("a media");
+        call.engine.drive_ice_agents(call.tick()).await;
+        if super::ice_move_kinds::receives_rtp(socket, Duration::from_millis(20)).await {
+            return true;
+        }
+    }
+    false
 }
