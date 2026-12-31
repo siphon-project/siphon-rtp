@@ -1059,9 +1059,10 @@ async fn a_dtls_caller_on_the_media_actor_moves_only_on_a_probe_its_key_authenti
 
 /// An SDES bridge party's media is relayed with keys the datapath cannot use to check a probe, so a
 /// later nomination moves its path on the ICE rule alone: the caller's frames from the nominated
-/// socket reach B once its check moved the path. (The bridge's own egress does not follow the selected
-/// pair yet; in this rig it never reaches the caller's host candidate at all, before or after a move,
-/// since it sends to the transport it learned or the signalled address, so it is not asserted here.)
+/// socket reach B once its check moved the path. The bridge's own egress is not asserted: on an ICE leg
+/// the SDES bridge has no latch and sends to the signalled `out_dst` (TEST-NET here), so A hears nothing
+/// of B even before a move. That is the bridge's egress gap, which a later change closes by sending to
+/// the pair ICE selected.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_sdes_caller_on_the_bridge_moves_on_the_ice_rule() {
     let profile = ProfileFlags {
