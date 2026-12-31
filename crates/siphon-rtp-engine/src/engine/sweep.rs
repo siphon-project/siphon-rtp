@@ -6,7 +6,7 @@ use siphon_rtp_proto::{Event, MediaTimeoutReason};
 use siphon_rtp_stun::turn_client::TurnAction;
 use std::net::SocketAddr;
 
-use crate::ice::driver::{AgentOutcome, ConsentOutcome};
+use crate::ice::driver::{AgentOutcome, CommittedMove, ConsentOutcome};
 
 use super::{Engine, PromotionReason};
 
@@ -157,24 +157,41 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     /// Act on the moves the datapath committed (docs/security-and-nat.md §4 layer 4, "a later
-    /// nomination"): the gate already admits the new source and refuses the old one. A full agent is
-    /// told, so its selection and consent clock move with it, and the rest of its path is re-pointed
-    /// as on its selection.
+    /// nomination"): the gate already admits the new source and refuses the old one. An ice-lite
+    /// endpoint's followers watch its validated source, which the commit already published
+    /// (`Datapath::watch_ice_validated`), as they do for its first nomination. A full agent is told,
+    /// and is the one source of truth for its endpoint's path: when it follows, the rest of its path is
+    /// re-pointed as on its selection; when it no longer stood behind the move (it withdrew or replaced
+    /// the proposal while the commit was in flight), the datapath is put back on the pair the agent
+    /// has selected, which publishes that source again, and nothing is reported as moved.
     fn follow_ice_moves(&self, now_ms: u64) {
         for (endpoint, remote) in self.datapath.take_ice_moves() {
-            // An ice-lite endpoint's followers watch its validated source, which the commit already
-            // published (`Datapath::watch_ice_validated`), as they do for its first nomination.
-            if self
+            let outcome = self
                 .ice_agents
                 .as_ref()
-                .is_some_and(|agents| agents.confirm_move(endpoint, remote, now_ms))
-            {
-                self.follow_ice_path(endpoint, remote);
+                .map_or(CommittedMove::NoAgent, |agents| {
+                    agents.confirm_move(endpoint, remote, now_ms)
+                });
+            match outcome {
+                CommittedMove::Followed => self.follow_ice_path(endpoint, remote),
+                CommittedMove::NoAgent => {}
+                CommittedMove::Revert { to, session } => {
+                    let restored = to.is_some_and(|selected| {
+                        self.datapath
+                            .adopt_source_in_session(endpoint, selected, session)
+                    });
+                    tracing::info!(
+                        target: "siphon_rtp::media",
+                        ?endpoint, %remote, ?to, restored,
+                        "ICE move not followed: the agent no longer stood behind it"
+                    );
+                    continue;
+                }
             }
             tracing::info!(
                 target: "siphon_rtp::media",
                 ?endpoint, %remote,
-                "ICE media path moved to a later nomination, the peer's media confirming it"
+                "ICE media path moved to a later nomination"
             );
         }
     }

@@ -516,6 +516,23 @@ pub fn is_binding_success(datagram: &[u8]) -> bool {
         && datagram[4..8] == [0x21, 0x12, 0xA4, 0x42]
 }
 
+/// What a full agent made of a move the datapath committed ([`AgentSupervisor::confirm_move`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommittedMove {
+    /// The agent followed: its selection and consent are on the moved pair.
+    Followed,
+    /// The agent no longer stood behind the move: the datapath goes back to `to`, the pair the agent
+    /// still has selected, under its datapath ICE `session` (`None` if it has none).
+    Revert {
+        /// The pair the agent has selected.
+        to: Option<SocketAddr>,
+        /// The datapath ICE session the agent runs in.
+        session: u64,
+    },
+    /// No agent runs on the endpoint: an ice-lite endpoint's move has no one to tell.
+    NoAgent,
+}
+
 /// What [`AgentSupervisor::poll`] asks the engine to do for one endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentOutcome {
@@ -979,18 +996,30 @@ impl AgentSupervisor {
     /// The datapath moved `endpoint`'s media path to `remote` (its `take_ice_moves`): the agent's
     /// selection follows, and so does consent (RFC 7675 §5.1), whose clock restarts on the new pair at
     /// `now_ms`: the move was confirmed by a fresh authenticated check of it and the peer's media from
-    /// it, which is the consent the old pair's clock no longer measures. Returns whether `endpoint`
-    /// runs an agent that knew the pair (a lite endpoint's move has none to tell).
-    pub fn confirm_move(&self, endpoint: EndpointId, remote: SocketAddr, now_ms: u64) -> bool {
+    /// it, which is the consent the old pair's clock no longer measures.
+    ///
+    /// The agent is the one source of truth for the path of an endpoint it runs: the datapath commits
+    /// only what the agent proposed, but the agent may have withdrawn or replaced the proposal while
+    /// the commit was in flight. Then it does not follow, and [`CommittedMove::Revert`] names the pair
+    /// it still stands behind, for the caller to put the datapath back on.
+    pub fn confirm_move(
+        &self,
+        endpoint: EndpointId,
+        remote: SocketAddr,
+        now_ms: u64,
+    ) -> CommittedMove {
         let Some(mut entry) = self.agents.get_mut(&endpoint) else {
-            return false;
+            return CommittedMove::NoAgent;
         };
         if !entry.agent.confirm_move(remote) {
-            return false;
+            return CommittedMove::Revert {
+                to: entry.announced,
+                session: entry.session,
+            };
         }
         entry.announced = Some(remote);
         entry.last_consent_ms = Some(now_ms);
-        true
+        CommittedMove::Followed
     }
 
     /// Start the consent clock the first time `entry` is seen with a pair selected.
@@ -1403,7 +1432,14 @@ mod agent_supervisor_tests {
             }
         }
         assert_eq!(selected, Some(first));
-        assert!(!supervisor.confirm_move(endpoint, address("192.0.2.99:1"), 2_000));
+        assert_eq!(
+            supervisor.confirm_move(endpoint, address("192.0.2.99:1"), 2_000),
+            CommittedMove::Revert {
+                to: Some(first),
+                session: 5
+            },
+            "a move the agent never proposed is reverted to its selection"
+        );
 
         // The peer nominates its second candidate; the engine checks it and proposes the move.
         deliver(
@@ -1452,7 +1488,10 @@ mod agent_supervisor_tests {
 
         // Confirmed at 40 s: consent restarts there, so it has not expired at 60 s (30 s timeout)
         // although the first pair's clock would have.
-        assert!(supervisor.confirm_move(endpoint, moved, 40_000));
+        assert_eq!(
+            supervisor.confirm_move(endpoint, moved, 40_000),
+            CommittedMove::Followed
+        );
         assert!(supervisor.consent_expired(60_000, 30_000).is_empty());
         assert_eq!(supervisor.consent_expired(70_000, 30_000), vec![endpoint]);
         assert_eq!(
