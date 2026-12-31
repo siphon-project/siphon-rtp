@@ -253,76 +253,83 @@ fn wireshark_rtp(path: &str, ports: [u16; 2]) -> Vec<(u16, u32)> {
 #[test]
 fn each_call_keeps_one_file_with_only_its_own_packets_through_join_and_unjoin() {
     on_big_stack(async {
-        let spool = tempfile::tempdir().expect("spool");
-        let mut rig = spool_rig(HostKeying::Plain, false, spool.path()).await;
-        start(&rig, CALLER_CALL, CALLER_TAG, "host").await;
-        start(&rig, BROWSER_CALL, BROWSER_TAG, "lent").await;
-        conversation(&mut rig).await;
-        // Still writing the files they started with, nothing was finished by the join.
-        assert_eq!(rig.engine.capture_file_count(CALLER_CALL), 1);
-        assert_eq!(rig.engine.capture_file_count(BROWSER_CALL), 1);
-        assert!(stop(&rig, CALLER_CALL, CALLER_TAG).await.is_ok_result());
-        assert!(stop(&rig, BROWSER_CALL, BROWSER_TAG).await.is_ok_result());
-        let reports = finalized(&mut rig, 2).await;
-        for report in &reports {
-            assert_eq!(report.reason, CaptureEndReason::Stopped);
-            assert_eq!(report.dropped, 0);
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            let host_ssrc = if keying == HostKeying::Dtls {
+                super::join_leg::HOST_BROWSER_SSRC
+            } else {
+                CALLER_SSRC
+            };
+            let spool = tempfile::tempdir().expect("spool");
+            let mut rig = spool_rig(keying, false, spool.path()).await;
+            start(&rig, CALLER_CALL, CALLER_TAG, "host").await;
+            start(&rig, BROWSER_CALL, BROWSER_TAG, "lent").await;
+            conversation(&mut rig).await;
+            // Still writing the files they started with, nothing was finished by the join.
+            assert_eq!(rig.engine.capture_file_count(CALLER_CALL), 1);
+            assert_eq!(rig.engine.capture_file_count(BROWSER_CALL), 1);
+            assert!(stop(&rig, CALLER_CALL, CALLER_TAG).await.is_ok_result());
+            assert!(stop(&rig, BROWSER_CALL, BROWSER_TAG).await.is_ok_result());
+            let reports = finalized(&mut rig, 2).await;
+            for report in &reports {
+                assert_eq!(report.reason, CaptureEndReason::Stopped);
+                assert_eq!(report.dropped, 0);
+            }
+
+            let (caller, browser) = (caller_ends(&rig), browser_ends(&rig));
+            let host_report = report_of(&reports, CALLER_CALL);
+            let lent_report = report_of(&reports, BROWSER_CALL);
+            let host = packets(&host_report.path);
+            let lent = packets(&lent_report.path);
+            caller.assert_only(&host, "host file");
+            browser.assert_only(&lent, "lender file");
+            assert_eq!(host.len() as u64, host_report.packets);
+            assert_eq!(lent.len() as u64, lent_report.packets);
+
+            // What each party sent is in its own file in every phase: before the join, in each of the
+            // three stretches of it, and after the unjoin.
+            let slack = 3;
+            let host_sent = caller.sent_by_party(&host, host_ssrc);
+            for (first, count) in [
+                (0, BEFORE),
+                (1000, SOLO),
+                (2000, SOLO),
+                (3000, SOLO),
+                (5000, AFTER),
+            ] {
+                assert_sent(&host_sent, first, count, slack, "the host's file");
+            }
+            let lent_sent = browser.sent_by_party(&lent, super::join_leg::BROWSER_SSRC);
+            for (first, count) in [
+                (0, BEFORE),
+                (1000, SOLO),
+                (2000, SOLO),
+                (3000, SOLO),
+                (5000, AFTER),
+            ] {
+                assert_sent(&lent_sent, first, count, slack, "the lender's file");
+            }
+
+            // Neither file holds the other call's stream.
+            assert!(!lent
+                .iter()
+                .any(|packet| packet.rtp.is_some_and(|(_, ssrc)| ssrc == host_ssrc)));
+            assert!(!host.iter().any(|packet| packet
+                .rtp
+                .is_some_and(|(_, ssrc)| ssrc == super::join_leg::BROWSER_SSRC)));
+
+            // What the engine sent each party is in its file too, from the streams of the three
+            // stretches (the call's own, the relay's, the call's own again): more than one SSRC.
+            assert!(
+                caller.ssrcs_sent_to_party(&host).len() >= 2,
+                "{:?}",
+                caller.ssrcs_sent_to_party(&host)
+            );
+            assert!(
+                browser.ssrcs_sent_to_party(&lent).len() >= 2,
+                "{:?}",
+                browser.ssrcs_sent_to_party(&lent)
+            );
         }
-
-        let (caller, browser) = (caller_ends(&rig), browser_ends(&rig));
-        let host_report = report_of(&reports, CALLER_CALL);
-        let lent_report = report_of(&reports, BROWSER_CALL);
-        let host = packets(&host_report.path);
-        let lent = packets(&lent_report.path);
-        caller.assert_only(&host, "host file");
-        browser.assert_only(&lent, "lender file");
-        assert_eq!(host.len() as u64, host_report.packets);
-        assert_eq!(lent.len() as u64, lent_report.packets);
-
-        // What each party sent is in its own file in every phase: before the join, in each of the
-        // three stretches of it, and after the unjoin.
-        let slack = 3;
-        let host_sent = caller.sent_by_party(&host, CALLER_SSRC);
-        for (first, count) in [
-            (0, BEFORE),
-            (1000, SOLO),
-            (2000, SOLO),
-            (3000, SOLO),
-            (5000, AFTER),
-        ] {
-            assert_sent(&host_sent, first, count, slack, "the host's file");
-        }
-        let lent_sent = browser.sent_by_party(&lent, super::join_leg::BROWSER_SSRC);
-        for (first, count) in [
-            (0, BEFORE),
-            (1000, SOLO),
-            (2000, SOLO),
-            (3000, SOLO),
-            (5000, AFTER),
-        ] {
-            assert_sent(&lent_sent, first, count, slack, "the lender's file");
-        }
-
-        // Neither file holds the other call's stream.
-        assert!(!lent
-            .iter()
-            .any(|packet| packet.rtp.is_some_and(|(_, ssrc)| ssrc == CALLER_SSRC)));
-        assert!(!host.iter().any(|packet| packet
-            .rtp
-            .is_some_and(|(_, ssrc)| ssrc == super::join_leg::BROWSER_SSRC)));
-
-        // What the engine sent each party is in its file too, from the streams of the three
-        // stretches (the call's own, the relay's, the call's own again): more than one SSRC.
-        assert!(
-            caller.ssrcs_sent_to_party(&host).len() >= 2,
-            "{:?}",
-            caller.ssrcs_sent_to_party(&host)
-        );
-        assert!(
-            browser.ssrcs_sent_to_party(&lent).len() >= 2,
-            "{:?}",
-            browser.ssrcs_sent_to_party(&lent)
-        );
     });
 }
 

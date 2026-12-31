@@ -81,7 +81,8 @@ fn every_refusal_is_named_and_leaves_both_calls_as_they_were() {
         refuses(
             &rig,
             join(BROWSER_CALL, BROWSER_TAG, CALLER_CALL, CALLER_TAG),
-            "dtls-both",
+            // The browser may host now (both legs DTLS is a join); the plain caller cannot be lent.
+            "lender-not-dtls",
         )
         .await;
         refuses(
@@ -350,7 +351,7 @@ fn crossed_joins_leave_exactly_one_join() {
             })
             .expect("the other is refused");
         assert!(
-            refused.contains("join-leg-busy") || refused.contains("join-leg-dtls-both"),
+            refused.contains("join-leg-busy") || refused.contains("join-leg-lender-not-dtls"),
             "{refused}"
         );
         assert_eq!(rig.engine.joins.len(), 1);

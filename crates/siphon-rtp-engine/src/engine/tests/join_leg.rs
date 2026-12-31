@@ -26,7 +26,23 @@ const LOUD: i16 = 9000;
 pub(super) enum HostKeying {
     Plain,
     Sdes,
+    /// A browser of its own on a keyed DTLS-SRTP Opus leg (`DtlsBothMedia`-shaped once joined).
+    Dtls,
 }
+
+/// A DTLS host's browser: its sockets, its keyed leg and the stream it sends.
+pub(super) struct HostBrowser {
+    pub(super) browser: Browser,
+    pub(super) leg: SecureLeg,
+    /// The browser's `a=fingerprint` value, as it signalled it.
+    pub(super) fingerprint: String,
+}
+
+/// The host keyings a carried feature is proven on: the plain RTP caller of the first join, and a
+/// DTLS-SRTP browser (both legs DTLS).
+pub(super) const PLAIN_AND_DTLS: [HostKeying; 2] = [HostKeying::Plain, HostKeying::Dtls];
+
+pub(super) const HOST_BROWSER_SSRC: u32 = 0x0D0D_0D0D;
 
 /// A browser with a keyed DTLS-SRTP Opus leg, and a caller on plain or SDES PCMU, each on a call
 /// of its own.
@@ -36,7 +52,8 @@ pub(super) struct Rig {
     pub(super) browser: Browser,
     pub(super) browser_leg: SecureLeg,
     pub(super) browser_media: SocketAddr,
-    pub(super) caller: UdpSocket,
+    /// The host's socket: a plain or SDES caller's own, a DTLS host's browser's selected one.
+    pub(super) caller: Arc<UdpSocket>,
     pub(super) caller_leg: Option<SecureLeg>,
     pub(super) caller_media: SocketAddr,
     /// A two-leg host's far party: its socket and the engine address it sends to.
@@ -50,6 +67,8 @@ pub(super) struct Rig {
     pub(super) caller_answer: String,
     /// What the callee of a two-leg host was offered (the last description it received).
     pub(super) callee_offer: Option<String>,
+    /// The host's own browser, when the host is keyed by DTLS-SRTP (`HostKeying::Dtls`).
+    pub(super) host_browser: Option<HostBrowser>,
 }
 
 pub(super) fn join_command() -> Command {
@@ -67,6 +86,14 @@ pub(super) fn unjoin_command() -> Command {
     Command::UnjoinLeg {
         call_id: CALLER_CALL.into(),
         from_tag: CALLER_TAG.into(),
+    }
+}
+
+/// An `unjoin_leg` of `from_tag`, the kept leg of host call `call_id`.
+pub(super) fn unjoin_command_of(call_id: &str, from_tag: &str) -> Command {
+    Command::UnjoinLeg {
+        call_id: call_id.into(),
+        from_tag: from_tag.into(),
     }
 }
 
@@ -112,18 +139,57 @@ pub(super) async fn two_leg_sdes_rig() -> Rig {
     build_rig(HostKeying::Sdes, true, false, false, None).await
 }
 
-async fn build_rig(
-    keying: HostKeying,
-    two_leg: bool,
-    collide: bool,
-    with_events: bool,
-    spool: Option<&std::path::Path>,
-) -> Rig {
-    let engine = match spool {
-        Some(spool) => super::ice_lite_local::lite_spool_engine(spool),
-        None => lite_engine(),
-    };
-    let events = engine.register_client(CLIENT);
+/// A browser on a keyed DTLS-SRTP Opus leg of an `answer_local` call (ICE-lite, nominated, the
+/// browser the DTLS server): the browser, its leg, the engine address it sends to, the engine's
+/// answer and the browser's own fingerprint as signalled.
+pub(super) async fn dtls_browser(
+    engine: &Engine<UdpLoopbackDatapath>,
+    call_id: &str,
+    tag: &str,
+) -> (Browser, SecureLeg, SocketAddr, String, String) {
+    dtls_browser_offered(engine, call_id, tag).await.key().await
+}
+
+/// A browser whose offer the engine has answered and whose handshake has not run: the engine waits
+/// for its ICE check and its DTLS flights, as for a browser that connects late.
+pub(super) struct PendingBrowser {
+    browser: Browser,
+    certificate: siphon_rtp_dtls::DtlsCertificate,
+    answer: sdp::MediaInfo,
+    answer_text: String,
+    fingerprint: String,
+}
+
+impl PendingBrowser {
+    /// The browser's connectivity check alone (RFC 8445 §7.3.1.5): the leg is validated, its DTLS
+    /// handshake has not run.
+    pub(super) async fn validate_ice(&self) {
+        nominate(&self.browser.reflexive, &self.answer, 100, 1).await;
+    }
+
+    /// Connect now (ICE nomination, then the DTLS handshake), as [`dtls_browser`] returns it.
+    pub(super) async fn key(self) -> (Browser, SecureLeg, SocketAddr, String, String) {
+        let media = self.answer.remote_rtp;
+        let engine_fingerprint = self.answer.fingerprint.clone().expect("engine fingerprint");
+        nominate(&self.browser.reflexive, &self.answer, 100, 1).await;
+        let leg = peer_dtls_handshake_server(
+            self.browser.reflexive.clone(),
+            self.browser.reflexive_address,
+            media,
+            &self.certificate,
+            &engine_fingerprint,
+        )
+        .await;
+        (self.browser, leg, media, self.answer_text, self.fingerprint)
+    }
+}
+
+/// [`dtls_browser`] up to the engine's answer: the browser has not connected.
+pub(super) async fn dtls_browser_offered(
+    engine: &Engine<UdpLoopbackDatapath>,
+    call_id: &str,
+    tag: &str,
+) -> PendingBrowser {
     let browser = Browser::new().await;
     let certificate = siphon_rtp_dtls::DtlsCertificate::generate().expect("browser certificate");
     let fingerprint = certificate.fingerprint();
@@ -144,26 +210,36 @@ async fn build_rig(
         .handle(
             CLIENT,
             Command::AnswerLocal {
-                call_id: BROWSER_CALL.into(),
-                from_tag: BROWSER_TAG.into(),
+                call_id: call_id.into(),
+                from_tag: tag.into(),
                 sdp: offer,
                 profile: Default::default(),
             },
         )
         .await;
-    let browser_answer = ok_sdp_text(&result);
-    let answer = lite_answer(&result);
-    let browser_media = answer.remote_rtp;
-    let engine_fingerprint = answer.fingerprint.clone().expect("engine fingerprint");
-    nominate(&browser.reflexive, &answer, 100, 1).await;
-    let browser_leg = peer_dtls_handshake_server(
-        browser.reflexive.clone(),
-        browser.reflexive_address,
-        browser_media,
-        &certificate,
-        &engine_fingerprint,
-    )
-    .await;
+    PendingBrowser {
+        answer_text: ok_sdp_text(&result),
+        answer: lite_answer(&result),
+        fingerprint: format!("{} {hex}", fingerprint.hash_function),
+        browser,
+        certificate,
+    }
+}
+
+async fn build_rig(
+    keying: HostKeying,
+    two_leg: bool,
+    collide: bool,
+    with_events: bool,
+    spool: Option<&std::path::Path>,
+) -> Rig {
+    let engine = match spool {
+        Some(spool) => super::ice_lite_local::lite_spool_engine(spool),
+        None => lite_engine(),
+    };
+    let events = engine.register_client(CLIENT);
+    let (browser, browser_leg, browser_media, browser_answer, browser_fingerprint) =
+        dtls_browser(&engine, BROWSER_CALL, BROWSER_TAG).await;
 
     // With `collide`, the caller's call id is one the engine's call table stores in the same shard as
     // the browser's, so a guard held on one call blocks a lookup of the other.
@@ -182,8 +258,35 @@ async fn build_rig(
         CALLER_CALL.to_string()
     };
     let (caller, caller_addr) = bound_on(5).await;
+    let caller = Arc::new(caller);
+    if keying == HostKeying::Dtls {
+        assert!(!two_leg, "a two-leg DTLS host is built by its own rig");
+        let (host, leg, media, answer, fingerprint) =
+            dtls_browser(&engine, &caller_id, CALLER_TAG).await;
+        return Rig {
+            engine,
+            events,
+            browser,
+            browser_leg,
+            browser_media,
+            caller: host.reflexive.clone(),
+            caller_leg: None,
+            caller_media: media,
+            callee: None,
+            caller_call: caller_id,
+            browser_fingerprint,
+            browser_answer,
+            caller_answer: answer.clone(),
+            callee_offer: None,
+            host_browser: Some(HostBrowser {
+                browser: host,
+                leg,
+                fingerprint,
+            }),
+        };
+    }
     let (offer, caller_key) = match keying {
-        HostKeying::Plain => (host_sdp(caller_addr, with_events), None),
+        HostKeying::Plain | HostKeying::Dtls => (host_sdp(caller_addr, with_events), None),
         HostKeying::Sdes => {
             let key = CryptoAttribute::generate(1, CryptoSuite::AesCm128HmacSha1_80).expect("key");
             (savp_answer_sdp(caller_addr, &key), Some(key))
@@ -249,11 +352,74 @@ async fn build_rig(
         caller_media: answered.remote_rtp,
         callee,
         caller_call: caller_id,
-        browser_fingerprint: format!("{} {hex}", fingerprint.hash_function),
+        browser_fingerprint,
         browser_answer,
         caller_answer: ok_sdp_text(&result),
         callee_offer,
+        host_browser: None,
     }
+}
+
+/// One 20 ms Opus RTP packet (payload type 111) of `ssrc`: its tone, or `loud` false its silence.
+pub(super) fn opus_frame(
+    encoder: &mut Box<dyn siphon_rtp_codec::Encoder>,
+    sequence: u16,
+    ssrc: u32,
+    loud: bool,
+) -> Vec<u8> {
+    if loud {
+        return opus_packet(encoder, sequence, ssrc);
+    }
+    let mut payload = [0u8; 512];
+    let silence = vec![0i16; encoder.frame_samples()];
+    let written = encoder.encode(&silence, &mut payload).expect("encode opus");
+    let mut packet = vec![0x80, 111];
+    packet.extend_from_slice(&sequence.to_be_bytes());
+    packet.extend_from_slice(&(u32::from(sequence) * 960).to_be_bytes());
+    packet.extend_from_slice(&ssrc.to_be_bytes());
+    packet.extend_from_slice(&payload[..written]);
+    packet
+}
+
+/// The first Opus frame `leg` opens within `window` on `socket`, decoded; whether it is loud. `None`
+/// when none arrived. Counts the DTLS records seen (RFC 7983 §7: first byte 20..=63) in `dtls_records`.
+pub(super) async fn opus_loud_within(
+    socket: &UdpSocket,
+    leg: &mut SecureLeg,
+    window: Duration,
+    dtls_records: &mut usize,
+) -> Option<bool> {
+    let deadline = tokio::time::Instant::now() + window;
+    let mut buffer = [0u8; 2048];
+    let mut decoder = decoder_for(&opus()).expect("opus decoder");
+    let mut heard = None;
+    while let Ok(Ok((length, _))) =
+        tokio::time::timeout_at(deadline, socket.recv_from(&mut buffer)).await
+    {
+        if (20..=63).contains(&buffer[0]) {
+            *dtls_records += 1;
+            continue;
+        }
+        if !(128..=191).contains(&buffer[0]) || (192..=223).contains(&buffer[1]) {
+            continue;
+        }
+        let mut clear = Vec::new();
+        if leg.unprotect(&buffer[..length], &mut clear).is_err() {
+            continue;
+        }
+        if clear.len() > 12 && (clear[1] & 0x7F) == 111 {
+            let mut pcm = vec![0i16; 5760];
+            if let Ok(count) = decoder.decode(&clear[12..], &mut pcm) {
+                let energy: i64 = pcm[..count].iter().map(|&s| i64::from(s).abs()).sum();
+                let loud = count > 0 && energy / (count as i64) > 1500;
+                heard = Some(heard.unwrap_or(false) || loud);
+                if loud {
+                    return heard;
+                }
+            }
+        }
+    }
+    heard
 }
 
 impl Rig {
@@ -302,19 +468,7 @@ impl Rig {
         sequence: u16,
         loud: bool,
     ) {
-        let packet = if loud {
-            opus_packet(encoder, sequence, BROWSER_SSRC)
-        } else {
-            let mut payload = [0u8; 512];
-            let silence = vec![0i16; encoder.frame_samples()];
-            let written = encoder.encode(&silence, &mut payload).expect("encode opus");
-            let mut packet = vec![0x80, 111];
-            packet.extend_from_slice(&sequence.to_be_bytes());
-            packet.extend_from_slice(&(u32::from(sequence) * 960).to_be_bytes());
-            packet.extend_from_slice(&BROWSER_SSRC.to_be_bytes());
-            packet.extend_from_slice(&payload[..written]);
-            packet
-        };
+        let packet = opus_frame(encoder, sequence, BROWSER_SSRC, loud);
         let mut sealed = Vec::new();
         self.browser_leg
             .protect(&packet, &mut sealed)
@@ -334,6 +488,18 @@ impl Rig {
 
     /// One 20 ms PCMU frame of the caller: a loud square wave, or `loud` false silence.
     async fn send_caller_frame(&mut self, sequence: u16, loud: bool) {
+        if let Some(host) = self.host_browser.as_mut() {
+            let mut encoder = encoder_for(&opus()).expect("opus encoder");
+            let packet = opus_frame(&mut encoder, sequence, HOST_BROWSER_SSRC, loud);
+            let mut sealed = Vec::new();
+            host.leg.protect(&packet, &mut sealed).expect("host SRTP");
+            host.browser
+                .reflexive
+                .send_to(&sealed, self.caller_media)
+                .await
+                .expect("host browser send");
+            return;
+        }
         // A 500 Hz square wave: Opus high-passes a constant level away.
         let level = if loud { LOUD } else { 0 };
         let (high, low) = (ulaw_byte(level), ulaw_byte(-level));
@@ -377,6 +543,20 @@ impl Rig {
     /// Whether a PCMU packet with loud audio reaches the caller within `window`: the browser's Opus
     /// transcoded (comfort noise is quiet).
     pub(super) async fn caller_hears_loud(&mut self, window: Duration) -> bool {
+        let mut records = 0;
+        self.caller_hears_loud_counting(window, &mut records).await
+    }
+
+    /// [`Rig::caller_hears_loud`], counting the DTLS records a DTLS host's socket is sent.
+    pub(super) async fn caller_hears_loud_counting(
+        &mut self,
+        window: Duration,
+        records: &mut usize,
+    ) -> bool {
+        if let Some(host) = self.host_browser.as_mut() {
+            return opus_loud_within(&host.browser.reflexive, &mut host.leg, window, records).await
+                == Some(true);
+        }
         let deadline = tokio::time::Instant::now() + window;
         let mut buffer = [0u8; 2048];
         while let Ok(Ok((length, from))) =
@@ -424,42 +604,57 @@ impl Rig {
         window: Duration,
         dtls_records: &mut usize,
     ) -> Option<bool> {
-        let deadline = tokio::time::Instant::now() + window;
-        let mut buffer = [0u8; 2048];
-        let mut decoder = decoder_for(&opus()).expect("opus decoder");
-        let mut heard = None;
-        while let Ok(Ok((length, _))) =
-            tokio::time::timeout_at(deadline, socket.recv_from(&mut buffer)).await
-        {
-            // RFC 7983 §7: 20..=63 is DTLS.
-            if (20..=63).contains(&buffer[0]) {
-                *dtls_records += 1;
-                continue;
-            }
-            if !(128..=191).contains(&buffer[0]) || (192..=223).contains(&buffer[1]) {
-                continue;
-            }
-            let mut clear = Vec::new();
-            if self
-                .browser_leg
-                .unprotect(&buffer[..length], &mut clear)
-                .is_err()
-            {
-                continue;
-            }
-            if clear.len() > 12 && (clear[1] & 0x7F) == 111 {
-                let mut pcm = vec![0i16; 5760];
-                if let Ok(count) = decoder.decode(&clear[12..], &mut pcm) {
-                    let energy: i64 = pcm[..count].iter().map(|&s| i64::from(s).abs()).sum();
-                    let loud = count > 0 && energy / (count as i64) > 1500;
-                    heard = Some(heard.unwrap_or(false) || loud);
-                    if loud {
-                        return heard;
-                    }
-                }
-            }
+        opus_loud_within(socket, &mut self.browser_leg, window, dtls_records).await
+    }
+
+    /// A lender of the same ids as the one that ended: a new browser with its own association, on a
+    /// call of its own, which the host can join as the first did.
+    pub(super) async fn replace_lender(&mut self) {
+        let (browser, leg, media, answer, fingerprint) =
+            dtls_browser(&self.engine, BROWSER_CALL, BROWSER_TAG).await;
+        self.browser = browser;
+        self.browser_leg = leg;
+        self.browser_media = media;
+        self.browser_answer = answer;
+        self.browser_fingerprint = fingerprint;
+    }
+
+    /// A host of the same ids as the one that ended, keyed as `keying` says (plain or DTLS): a new
+    /// caller on a call of its own, which can join the lender.
+    pub(super) async fn replace_host(&mut self, keying: HostKeying) {
+        self.caller_call = CALLER_CALL.to_string();
+        if keying == HostKeying::Dtls {
+            let (host, leg, media, answer, fingerprint) =
+                dtls_browser(&self.engine, CALLER_CALL, CALLER_TAG).await;
+            self.caller = host.reflexive.clone();
+            self.caller_media = media;
+            self.caller_answer = answer;
+            self.host_browser = Some(HostBrowser {
+                browser: host,
+                leg,
+                fingerprint,
+            });
+            return;
         }
-        heard
+        assert_eq!(keying, HostKeying::Plain, "a plain or DTLS host");
+        let (caller, address) = bound_on(5).await;
+        let result = self
+            .engine
+            .handle(
+                CLIENT,
+                Command::AnswerLocal {
+                    call_id: CALLER_CALL.into(),
+                    from_tag: CALLER_TAG.into(),
+                    sdp: host_sdp(address, false),
+                    profile: Default::default(),
+                },
+            )
+            .await;
+        let answered = sdp::parse(&ok_sdp_text(&result)).expect("caller answer");
+        self.caller = Arc::new(caller);
+        self.caller_media = answered.remote_rtp;
+        self.caller_answer = ok_sdp_text(&result);
+        self.host_browser = None;
     }
 
     pub(super) fn kinds(&self) -> (PipelineKind, PipelineKind) {

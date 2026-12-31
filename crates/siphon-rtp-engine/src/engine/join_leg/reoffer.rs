@@ -27,7 +27,7 @@ pub(in crate::engine) const DTLS_CHANGED: &str = "join-leg-dtls-changed";
 pub(in crate::engine) const MEDIA_KINDS: &str = "join-leg-media-kinds";
 /// A re-offer of a non-ICE joined leg names another media address.
 pub(in crate::engine) const ADDRESS_CHANGED: &str = "join-leg-address-changed";
-/// A re-offer of the host leg changes how it is keyed.
+/// A re-offer of the host leg changes how it is keyed (plain, SDES or DTLS-SRTP).
 pub(in crate::engine) const KEYING_CHANGED: &str = "join-leg-keying-changed";
 /// A re-offer outlasted the wait of the end of its join, which ended the join.
 pub(in crate::engine) const JOIN_ENDED: &str = "join-leg-ended";
@@ -103,7 +103,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 );
             }
         }
-        if joined.role == JoinRole::Host {
+        // A host whose kept leg is DTLS-SRTP keeps the association it is keyed under, as a lent leg does.
+        let dtls_host = joined.role == JoinRole::Host
+            && self.dtls_bridge().association_identity(endpoint).is_some();
+        if joined.role == JoinRole::Host && dtls_host {
+            if !info.dtls {
+                return refuse(
+                    KEYING_CHANGED,
+                    "the re-offer changes how the host leg is keyed (DTLS-SRTP, RFC 5764); \
+                     the keying cannot change while the call is joined",
+                );
+            }
+        } else if joined.role == JoinRole::Host {
             // RFC 3264 §8.3: the keying of a stream is part of what a re-offer restates. The relay
             // runs the host's transport as negotiated (plain RTP, or SDES-SRTP under the keys the
             // engine holds), so a re-offer that changes the profile or drops the key is refused
@@ -140,13 +151,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                  while the call is joined",
             );
         }
-        if joined.role == JoinRole::Lender {
+        if joined.role == JoinRole::Lender || dtls_host {
             return self.dtls_association_refusal(
                 endpoint,
                 &info,
                 AssociationRefusal {
                     token: DTLS_CHANGED,
-                    leg: "the lent leg",
+                    leg: if dtls_host {
+                        "the host leg"
+                    } else {
+                        "the lent leg"
+                    },
                     compare_tls_id: true,
                     require_association: true,
                 },

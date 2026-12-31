@@ -47,100 +47,125 @@ fn not_joined(rig: &Rig) {
 #[test]
 fn unjoin_leg_puts_both_calls_back_and_tells_each_owner() {
     on_big_stack(async {
-        let mut rig = rig(HostKeying::Plain).await;
-        rig.join_ok().await;
-        rig.events_of();
-        let unjoined = rig.engine.handle(CLIENT, unjoin_command()).await;
-        assert!(matches!(unjoined, CmdResult::Ok { .. }), "{unjoined:?}");
-        not_joined(&rig);
-        assert_eq!(
-            join_ends(&mut rig),
-            vec![
-                (
-                    BROWSER_CALL.into(),
-                    CALLER_CALL.into(),
-                    JoinEndReason::Unjoined
-                ),
-                (
-                    CALLER_CALL.into(),
-                    BROWSER_CALL.into(),
-                    JoinEndReason::Unjoined
-                ),
-            ]
-        );
-        // A second unjoin is refused by name, and the pair can join again: nothing was lost.
-        let again = rig.engine.handle(CLIENT, unjoin_command()).await;
-        assert!(
-            matches!(&again, CmdResult::Error { reason } if reason.contains("join-leg-not-joined")),
-            "{again:?}"
-        );
-        rig.join_ok().await;
-        rig.browser_sends(700, 40).await;
-        assert!(rig.caller_hears_loud(Duration::from_millis(500)).await);
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            let mut rig = rig(keying).await;
+            rig.join_ok().await;
+            rig.events_of();
+            let unjoined = rig.engine.handle(CLIENT, unjoin_command()).await;
+            assert!(matches!(unjoined, CmdResult::Ok { .. }), "{unjoined:?}");
+            not_joined(&rig);
+            assert_eq!(
+                join_ends(&mut rig),
+                vec![
+                    (
+                        BROWSER_CALL.into(),
+                        CALLER_CALL.into(),
+                        JoinEndReason::Unjoined
+                    ),
+                    (
+                        CALLER_CALL.into(),
+                        BROWSER_CALL.into(),
+                        JoinEndReason::Unjoined
+                    ),
+                ]
+            );
+            // A second unjoin is refused by name, and the pair can join again: nothing was lost.
+            let again = rig.engine.handle(CLIENT, unjoin_command()).await;
+            assert!(
+                matches!(&again, CmdResult::Error { reason } if reason.contains("join-leg-not-joined")),
+                "{again:?}"
+            );
+            rig.join_ok().await;
+            rig.browser_sends(700, 40).await;
+            assert!(rig.caller_hears_loud(Duration::from_millis(500)).await);
+        }
     });
 }
 
 #[test]
 fn deleting_the_host_puts_the_lender_back_and_reports_peer_deleted() {
     on_big_stack(async {
-        let mut rig = rig(HostKeying::Plain).await;
-        rig.join_ok().await;
-        rig.events_of();
-        rig.engine
-            .handle(CLIENT, delete(CALLER_CALL, CALLER_TAG))
-            .await;
-        assert!(rig.engine.calls.get(CALLER_CALL).is_none());
-        assert_eq!(
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            let mut rig = rig(keying).await;
+            rig.join_ok().await;
+            rig.events_of();
             rig.engine
-                .calls
-                .get(BROWSER_CALL)
-                .expect("survivor")
-                .pipeline,
-            PipelineKind::Media
-        );
-        assert!(rig.engine.joins.is_empty());
-        assert_eq!(
-            join_ends(&mut rig),
-            vec![(
-                BROWSER_CALL.into(),
-                CALLER_CALL.into(),
-                JoinEndReason::PeerDeleted
-            )],
-            "the survivor is told; the deleted call is not"
-        );
-        // The survivor is a working call: its association still keys media (no new handshake).
-        assert!(rig.engine.media().is_media_call(BROWSER_CALL));
+                .handle(CLIENT, delete(CALLER_CALL, CALLER_TAG))
+                .await;
+            assert!(rig.engine.calls.get(CALLER_CALL).is_none());
+            assert_eq!(
+                rig.engine
+                    .calls
+                    .get(BROWSER_CALL)
+                    .expect("survivor")
+                    .pipeline,
+                PipelineKind::Media
+            );
+            assert!(rig.engine.joins.is_empty());
+            assert_eq!(
+                join_ends(&mut rig),
+                vec![(
+                    BROWSER_CALL.into(),
+                    CALLER_CALL.into(),
+                    JoinEndReason::PeerDeleted
+                )],
+                "the survivor is told; the deleted call is not"
+            );
+            // The survivor is a working call: its association still keys media (no new handshake),
+            // so a new host joins it and audio crosses both ways.
+            assert!(rig.engine.media().is_media_call(BROWSER_CALL));
+            rig.replace_host(keying).await;
+            rig.join_ok().await;
+            let mut records = 0;
+            assert!(
+                super::join_leg_dtls_both::talk(&mut rig, (100, 300), &mut records).await,
+                "{keying:?}: the surviving lender carries media both ways"
+            );
+            assert_eq!(records, 0, "{keying:?}: no handshake");
+        }
     });
 }
 
 #[test]
 fn deleting_the_lender_puts_the_host_back_and_reports_peer_deleted() {
     on_big_stack(async {
-        let mut rig = rig(HostKeying::Plain).await;
-        rig.join_ok().await;
-        rig.events_of();
-        rig.engine
-            .handle(CLIENT, delete(BROWSER_CALL, BROWSER_TAG))
-            .await;
-        assert!(rig.engine.calls.get(BROWSER_CALL).is_none());
-        assert_eq!(
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            let mut rig = rig(keying).await;
+            rig.join_ok().await;
+            rig.events_of();
             rig.engine
-                .calls
-                .get(CALLER_CALL)
-                .expect("survivor")
-                .pipeline,
-            PipelineKind::Media
-        );
-        assert!(rig.engine.joins.is_empty());
-        assert_eq!(
-            join_ends(&mut rig),
-            vec![(
-                CALLER_CALL.into(),
-                BROWSER_CALL.into(),
-                JoinEndReason::PeerDeleted
-            )]
-        );
-        assert!(rig.engine.media().is_media_call(CALLER_CALL));
+                .handle(CLIENT, delete(BROWSER_CALL, BROWSER_TAG))
+                .await;
+            assert!(rig.engine.calls.get(BROWSER_CALL).is_none());
+            assert_eq!(
+                rig.engine
+                    .calls
+                    .get(CALLER_CALL)
+                    .expect("survivor")
+                    .pipeline,
+                PipelineKind::Media
+            );
+            assert!(rig.engine.joins.is_empty());
+            assert_eq!(
+                join_ends(&mut rig),
+                vec![(
+                    CALLER_CALL.into(),
+                    BROWSER_CALL.into(),
+                    JoinEndReason::PeerDeleted
+                )]
+            );
+            assert!(rig.engine.media().is_media_call(CALLER_CALL));
+            // The surviving host's association (or plain leg) carries media: a new browser joins it
+            // and audio crosses both ways.
+            rig.replace_lender().await;
+            rig.join_ok().await;
+            let mut records = 0;
+            assert!(
+                super::join_leg_dtls_both::talk(&mut rig, (100, 300), &mut records).await,
+                "{keying:?}: the surviving host carries media both ways"
+            );
+            assert_eq!(records, 0, "{keying:?}: no handshake");
+        }
     });
 }
 
@@ -200,58 +225,110 @@ fn each_call_summarises_its_own_leg() {
 #[test]
 fn an_interception_on_either_call_follows_its_leg_through_the_join() {
     on_big_stack(async {
-        let mut rig = rig(HostKeying::Plain).await;
-        let on_caller = inject_session(&rig.engine, CALLER_CALL);
-        let on_browser = inject_session(&rig.engine, BROWSER_CALL);
-        rig.join_ok().await;
-        let seen = |delivery: &crate::x3::X3Delivery| -> Vec<siphon_rtp_li::PayloadDirection> {
-            delivery
-                .packets
-                .try_iter()
-                .map(|packet| packet.direction)
-                .collect()
-        };
-        // What the browser sends: the caller's warrant sees it going to its target, the browser's
-        // own warrant sees it coming from its target.
-        rig.browser_sends(100, 5).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let (caller_saw, browser_saw) = (seen(&on_caller), seen(&on_browser));
-        assert!(
-            !caller_saw.is_empty()
-                && caller_saw
-                    .iter()
-                    .all(|direction| *direction == siphon_rtp_li::PayloadDirection::ToTarget),
-            "{caller_saw:?}"
-        );
-        assert!(
-            !browser_saw.is_empty()
-                && browser_saw
-                    .iter()
-                    .all(|direction| *direction == siphon_rtp_li::PayloadDirection::FromTarget),
-            "{browser_saw:?}"
-        );
-        // What the caller sends, the other way round.
-        rig.caller_sends(300, 5).await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let (caller_saw, browser_saw) = (seen(&on_caller), seen(&on_browser));
-        assert!(
-            !caller_saw.is_empty()
-                && caller_saw
-                    .iter()
-                    .all(|direction| *direction == siphon_rtp_li::PayloadDirection::FromTarget),
-            "{caller_saw:?}"
-        );
-        assert!(
-            !browser_saw.is_empty()
-                && browser_saw
-                    .iter()
-                    .all(|direction| *direction == siphon_rtp_li::PayloadDirection::ToTarget),
-            "{browser_saw:?}"
-        );
-        // Unjoined, both are still delivered from the calls' own pipelines.
-        rig.engine.handle(CLIENT, unjoin_command()).await;
-        assert!(rig.engine.x3_sessions.contains_key(CALLER_CALL));
-        assert!(rig.engine.x3_sessions.contains_key(BROWSER_CALL));
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            let mut rig = rig(keying).await;
+            let on_caller = inject_session(&rig.engine, CALLER_CALL);
+            let on_browser = inject_session(&rig.engine, BROWSER_CALL);
+            rig.join_ok().await;
+            let drain = |delivery: &crate::x3::X3Delivery| -> Vec<crate::x3::X3Packet> {
+                delivery.packets.try_iter().collect()
+            };
+            let directions =
+                |packets: &[crate::x3::X3Packet]| -> Vec<siphon_rtp_li::PayloadDirection> {
+                    packets.iter().map(|packet| packet.direction).collect()
+                };
+            // What a DTLS party sends, as the plaintext RTP the tap must deliver: an interception
+            // sees the packet after it is opened (ETSI TS 103 221-2), never its SRTP.
+            let sent_by_browser = |first: u16, count: u16| -> Vec<Vec<u8>> {
+                let mut encoder = siphon_rtp_codec::factory::encoder_for(&super::dtls_both::opus())
+                    .expect("encoder");
+                (first..first + count)
+                    .map(|sequence| {
+                        super::join_leg::opus_frame(
+                            &mut encoder,
+                            sequence,
+                            super::join_leg::BROWSER_SSRC,
+                            true,
+                        )
+                    })
+                    .collect()
+            };
+            let sent_by_host = |first: u16, count: u16| -> Vec<Vec<u8>> {
+                (first..first + count)
+                    .map(|sequence| {
+                        let mut encoder =
+                            siphon_rtp_codec::factory::encoder_for(&super::dtls_both::opus())
+                                .expect("encoder");
+                        super::join_leg::opus_frame(
+                            &mut encoder,
+                            sequence,
+                            super::join_leg::HOST_BROWSER_SSRC,
+                            true,
+                        )
+                    })
+                    .collect()
+            };
+            let plaintext_of = |packets: &[crate::x3::X3Packet], sent: &[Vec<u8>], who: &str| {
+                if keying != HostKeying::Dtls {
+                    return;
+                }
+                for packet in packets {
+                    assert!(
+                        sent.contains(&packet.payload),
+                        "{who}: a delivered packet is not the plaintext RTP its sender sent \
+                         ({} bytes)",
+                        packet.payload.len()
+                    );
+                }
+            };
+            // What the browser sends: the caller's warrant sees it going to its target, the browser's
+            // own warrant sees it coming from its target.
+            rig.browser_sends(100, 5).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (caller_saw, browser_saw) = (drain(&on_caller), drain(&on_browser));
+            plaintext_of(&caller_saw, &sent_by_browser(100, 5), "caller's warrant");
+            plaintext_of(&browser_saw, &sent_by_browser(100, 5), "browser's warrant");
+            let (caller_saw, browser_saw) = (directions(&caller_saw), directions(&browser_saw));
+            assert!(
+                !caller_saw.is_empty()
+                    && caller_saw
+                        .iter()
+                        .all(|direction| *direction == siphon_rtp_li::PayloadDirection::ToTarget),
+                "{caller_saw:?}"
+            );
+            assert!(
+                !browser_saw.is_empty()
+                    && browser_saw
+                        .iter()
+                        .all(|direction| *direction == siphon_rtp_li::PayloadDirection::FromTarget),
+                "{browser_saw:?}"
+            );
+            // What the caller sends, the other way round.
+            rig.caller_sends(300, 5).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (caller_saw, browser_saw) = (drain(&on_caller), drain(&on_browser));
+            plaintext_of(&caller_saw, &sent_by_host(300, 5), "caller's warrant");
+            plaintext_of(&browser_saw, &sent_by_host(300, 5), "browser's warrant");
+            let (caller_saw, browser_saw) = (directions(&caller_saw), directions(&browser_saw));
+            assert!(
+                !caller_saw.is_empty()
+                    && caller_saw
+                        .iter()
+                        .all(|direction| *direction == siphon_rtp_li::PayloadDirection::FromTarget),
+                "{caller_saw:?}"
+            );
+            assert!(
+                !browser_saw.is_empty()
+                    && browser_saw
+                        .iter()
+                        .all(|direction| *direction == siphon_rtp_li::PayloadDirection::ToTarget),
+                "{browser_saw:?}"
+            );
+            // Unjoined, both are still delivered from the calls' own pipelines.
+            rig.engine.handle(CLIENT, unjoin_command()).await;
+            assert!(rig.engine.x3_sessions.contains_key(CALLER_CALL));
+            assert!(rig.engine.x3_sessions.contains_key(BROWSER_CALL));
+        }
     });
 }
 
@@ -260,33 +337,35 @@ fn an_interception_on_either_call_follows_its_leg_through_the_join() {
 #[test]
 fn a_reaped_call_ends_the_join_with_peer_media_timeout() {
     on_big_stack(async {
-        for (reaped, survivor) in [(BROWSER_CALL, CALLER_CALL), (CALLER_CALL, BROWSER_CALL)] {
-            let mut rig = rig(HostKeying::Plain).await;
-            rig.join_ok().await;
-            rig.events_of();
-            assert!(
-                rig.engine
-                    .reap_call(
-                        reaped,
-                        "consent_failed",
-                        siphon_rtp_proto::MediaTimeoutReason::NoMedia
-                    )
-                    .await
-            );
-            assert!(rig.engine.calls.get(reaped).is_none());
-            assert_eq!(
-                rig.engine.calls.get(survivor).expect("survivor").pipeline,
-                PipelineKind::Media
-            );
-            assert!(rig.engine.joins.is_empty());
-            assert_eq!(
-                join_ends(&mut rig),
-                vec![(
-                    survivor.into(),
-                    reaped.into(),
-                    JoinEndReason::PeerMediaTimeout
-                )]
-            );
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            for (reaped, survivor) in [(BROWSER_CALL, CALLER_CALL), (CALLER_CALL, BROWSER_CALL)] {
+                let mut rig = rig(keying).await;
+                rig.join_ok().await;
+                rig.events_of();
+                assert!(
+                    rig.engine
+                        .reap_call(
+                            reaped,
+                            "consent_failed",
+                            siphon_rtp_proto::MediaTimeoutReason::NoMedia
+                        )
+                        .await
+                );
+                assert!(rig.engine.calls.get(reaped).is_none());
+                assert_eq!(
+                    rig.engine.calls.get(survivor).expect("survivor").pipeline,
+                    PipelineKind::Media
+                );
+                assert!(rig.engine.joins.is_empty());
+                assert_eq!(
+                    join_ends(&mut rig),
+                    vec![(
+                        survivor.into(),
+                        reaped.into(),
+                        JoinEndReason::PeerMediaTimeout
+                    )]
+                );
+            }
         }
     });
 }
@@ -295,26 +374,28 @@ fn a_reaped_call_ends_the_join_with_peer_media_timeout() {
 #[test]
 fn a_joined_or_lent_call_refuses_a_checkpoint_by_name() {
     on_big_stack(async {
-        let rig = rig(HostKeying::Plain).await;
-        rig.join_ok().await;
-        for (call_id, tag, token) in [
-            (CALLER_CALL, CALLER_TAG, "call-joined"),
-            (BROWSER_CALL, BROWSER_TAG, "call-leg-lent"),
-        ] {
-            let result = rig
-                .engine
-                .handle(
-                    CLIENT,
-                    Command::Checkpoint {
-                        call_id: call_id.into(),
-                        from_tag: tag.into(),
-                    },
-                )
-                .await;
-            assert!(
-                matches!(&result, CmdResult::Error { reason } if reason.contains(token)),
-                "{call_id}: {result:?}"
-            );
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            let rig = rig(keying).await;
+            rig.join_ok().await;
+            for (call_id, tag, token) in [
+                (CALLER_CALL, CALLER_TAG, "call-joined"),
+                (BROWSER_CALL, BROWSER_TAG, "call-leg-lent"),
+            ] {
+                let result = rig
+                    .engine
+                    .handle(
+                        CLIENT,
+                        Command::Checkpoint {
+                            call_id: call_id.into(),
+                            from_tag: tag.into(),
+                        },
+                    )
+                    .await;
+                assert!(
+                    matches!(&result, CmdResult::Error { reason } if reason.contains(token)),
+                    "{call_id}: {result:?}"
+                );
+            }
         }
     });
 }

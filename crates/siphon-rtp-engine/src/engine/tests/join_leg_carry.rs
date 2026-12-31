@@ -268,21 +268,23 @@ fn assert_conversation(windows: &[(bool, bool)], own_is_host: bool) {
 #[test]
 fn a_recording_of_the_host_is_one_file_across_the_join_and_the_unjoin() {
     on_big_stack(async {
-        let mut rig = rig(HostKeying::Plain).await;
-        let directory = tempfile::tempdir().expect("tempdir");
-        let id = started(
-            &rig,
-            start_wav(
-                CALLER_CALL,
-                CALLER_TAG,
-                directory.path(),
-                RecordingFormat::Wav,
-            ),
-        )
-        .await;
-        converse(&mut rig, true).await;
-        let path = stopped_file(&mut rig, CALLER_CALL, CALLER_TAG, &id).await;
-        assert_conversation(&file_windows(&path), true);
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            let mut rig = rig(keying).await;
+            let directory = tempfile::tempdir().expect("tempdir");
+            let id = started(
+                &rig,
+                start_wav(
+                    CALLER_CALL,
+                    CALLER_TAG,
+                    directory.path(),
+                    RecordingFormat::Wav,
+                ),
+            )
+            .await;
+            converse(&mut rig, true).await;
+            let path = stopped_file(&mut rig, CALLER_CALL, CALLER_TAG, &id).await;
+            assert_conversation(&file_windows(&path), true);
+        }
     });
 }
 
@@ -291,21 +293,23 @@ fn a_recording_of_the_host_is_one_file_across_the_join_and_the_unjoin() {
 #[test]
 fn a_recording_of_the_lender_is_one_file_across_the_join_and_the_unjoin() {
     on_big_stack(async {
-        let mut rig = rig(HostKeying::Plain).await;
-        let directory = tempfile::tempdir().expect("tempdir");
-        let id = started(
-            &rig,
-            start_wav(
-                BROWSER_CALL,
-                BROWSER_TAG,
-                directory.path(),
-                RecordingFormat::Wav,
-            ),
-        )
-        .await;
-        converse(&mut rig, false).await;
-        let path = stopped_file(&mut rig, BROWSER_CALL, BROWSER_TAG, &id).await;
-        assert_conversation(&file_windows(&path), false);
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            let mut rig = rig(keying).await;
+            let directory = tempfile::tempdir().expect("tempdir");
+            let id = started(
+                &rig,
+                start_wav(
+                    BROWSER_CALL,
+                    BROWSER_TAG,
+                    directory.path(),
+                    RecordingFormat::Wav,
+                ),
+            )
+            .await;
+            converse(&mut rig, false).await;
+            let path = stopped_file(&mut rig, BROWSER_CALL, BROWSER_TAG, &id).await;
+            assert_conversation(&file_windows(&path), false);
+        }
     });
 }
 
@@ -825,17 +829,19 @@ async fn dtmf(rig: &Rig, call_id: &str, tag: &str, blocked: bool) {
 #[test]
 fn a_dtmf_block_on_either_call_stands_in_the_relay() {
     on_big_stack(async {
-        for (call_id, tag, expected) in [
-            (CALLER_CALL, CALLER_TAG, [true, false]),
-            (BROWSER_CALL, BROWSER_TAG, [false, true]),
+        for (call_id, tag, expected, keying) in [
+            (CALLER_CALL, CALLER_TAG, [true, false], HostKeying::Plain),
+            (BROWSER_CALL, BROWSER_TAG, [false, true], HostKeying::Plain),
+            (CALLER_CALL, CALLER_TAG, [true, false], HostKeying::Dtls),
+            (BROWSER_CALL, BROWSER_TAG, [false, true], HostKeying::Dtls),
         ] {
-            let rig = rig(HostKeying::Plain).await;
+            let rig = rig(keying).await;
             dtmf(&rig, call_id, tag, true).await;
             rig.join_ok().await;
             assert_eq!(
                 blocks_in_force(&rig, CALLER_CALL).await,
                 expected,
-                "{call_id}"
+                "{call_id} {keying:?}"
             );
         }
     });
@@ -845,23 +851,25 @@ fn a_dtmf_block_on_either_call_stands_in_the_relay() {
 #[test]
 fn a_dtmf_block_is_set_and_cleared_while_joined() {
     on_big_stack(async {
-        let rig = rig(HostKeying::Plain).await;
-        rig.join_ok().await;
-        dtmf(&rig, CALLER_CALL, CALLER_TAG, true).await;
-        dtmf(&rig, BROWSER_CALL, BROWSER_TAG, true).await;
-        assert!(rig
-            .engine
-            .calls
-            .get(CALLER_CALL)
-            .expect("host")
-            .promotion_reasons
-            .contains(&PromotionReason::DtmfBlock));
-        dtmf(&rig, BROWSER_CALL, BROWSER_TAG, false).await;
-        assert_eq!(
-            blocks_in_force(&rig, CALLER_CALL).await,
-            [true, false],
-            "only the host's stays"
-        );
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            let rig = rig(keying).await;
+            rig.join_ok().await;
+            dtmf(&rig, CALLER_CALL, CALLER_TAG, true).await;
+            dtmf(&rig, BROWSER_CALL, BROWSER_TAG, true).await;
+            assert!(rig
+                .engine
+                .calls
+                .get(CALLER_CALL)
+                .expect("host")
+                .promotion_reasons
+                .contains(&PromotionReason::DtmfBlock));
+            dtmf(&rig, BROWSER_CALL, BROWSER_TAG, false).await;
+            assert_eq!(
+                blocks_in_force(&rig, CALLER_CALL).await,
+                [true, false],
+                "only the host's stays"
+            );
+        }
     });
 }
 
@@ -869,21 +877,23 @@ fn a_dtmf_block_is_set_and_cleared_while_joined() {
 #[test]
 fn a_dtmf_block_is_back_on_each_call_after_the_unjoin() {
     on_big_stack(async {
-        let rig = rig(HostKeying::Plain).await;
-        dtmf(&rig, BROWSER_CALL, BROWSER_TAG, true).await;
-        dtmf(&rig, CALLER_CALL, CALLER_TAG, true).await;
-        rig.join_ok().await;
-        dtmf(&rig, CALLER_CALL, CALLER_TAG, false).await;
-        unjoin_ok(&rig).await;
-        assert_eq!(blocks_in_force(&rig, CALLER_CALL).await, [false, false]);
-        assert_eq!(blocks_in_force(&rig, BROWSER_CALL).await, [true, false]);
-        assert!(rig
-            .engine
-            .calls
-            .get(BROWSER_CALL)
-            .expect("lender")
-            .promotion_reasons
-            .contains(&PromotionReason::DtmfBlock));
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            let rig = rig(keying).await;
+            dtmf(&rig, BROWSER_CALL, BROWSER_TAG, true).await;
+            dtmf(&rig, CALLER_CALL, CALLER_TAG, true).await;
+            rig.join_ok().await;
+            dtmf(&rig, CALLER_CALL, CALLER_TAG, false).await;
+            unjoin_ok(&rig).await;
+            assert_eq!(blocks_in_force(&rig, CALLER_CALL).await, [false, false]);
+            assert_eq!(blocks_in_force(&rig, BROWSER_CALL).await, [true, false]);
+            assert!(rig
+                .engine
+                .calls
+                .get(BROWSER_CALL)
+                .expect("lender")
+                .promotion_reasons
+                .contains(&PromotionReason::DtmfBlock));
+        }
     });
 }
 
@@ -959,54 +969,56 @@ async fn traffic(rig: &mut Rig, first: u16) {
 #[test]
 fn an_interception_is_one_delivery_through_the_join_and_the_unjoin() {
     on_big_stack(async {
-        let mut rig = rig(HostKeying::Plain).await;
-        let _config = with_x3_config(&mut rig);
-        for (call_id, byte, correlation) in [(CALLER_CALL, 1, 11), (BROWSER_CALL, 2, 22)] {
-            let attached = rig
-                .engine
-                .handle(CLIENT, attach_with_correlation(call_id, byte, correlation))
-                .await;
-            assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            let mut rig = rig(keying).await;
+            let _config = with_x3_config(&mut rig);
+            for (call_id, byte, correlation) in [(CALLER_CALL, 1, 11), (BROWSER_CALL, 2, 22)] {
+                let attached = rig
+                    .engine
+                    .handle(CLIENT, attach_with_correlation(call_id, byte, correlation))
+                    .await;
+                assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+            }
+            let before = (
+                sessions_of(&rig, CALLER_CALL),
+                sessions_of(&rig, BROWSER_CALL),
+            );
+            assert_eq!(before.0.len() + before.1.len(), 2);
+            traffic(&mut rig, 0).await;
+            let mut seen = (queued(&rig, CALLER_CALL), queued(&rig, BROWSER_CALL));
+            assert!(seen.0 > 0 && seen.1 > 0, "before the join: {seen:?}");
+
+            rig.join_ok().await;
+            traffic(&mut rig, 100).await;
+            let now = (queued(&rig, CALLER_CALL), queued(&rig, BROWSER_CALL));
+            assert!(now.0 > seen.0 && now.1 > seen.1, "joined: {seen:?} {now:?}");
+            seen = now;
+            assert_eq!(
+                (
+                    sessions_of(&rig, CALLER_CALL),
+                    sessions_of(&rig, BROWSER_CALL)
+                ),
+                before,
+                "the same sessions, correlations and delivery tasks while joined"
+            );
+
+            unjoin_ok(&rig).await;
+            traffic(&mut rig, 200).await;
+            let now = (queued(&rig, CALLER_CALL), queued(&rig, BROWSER_CALL));
+            assert!(
+                now.0 > seen.0 && now.1 > seen.1,
+                "unjoined: {seen:?} {now:?}"
+            );
+            assert_eq!(
+                (
+                    sessions_of(&rig, CALLER_CALL),
+                    sessions_of(&rig, BROWSER_CALL)
+                ),
+                before,
+                "the same sessions, correlations and delivery tasks after the unjoin"
+            );
+            let _ = rig.events_of();
         }
-        let before = (
-            sessions_of(&rig, CALLER_CALL),
-            sessions_of(&rig, BROWSER_CALL),
-        );
-        assert_eq!(before.0.len() + before.1.len(), 2);
-        traffic(&mut rig, 0).await;
-        let mut seen = (queued(&rig, CALLER_CALL), queued(&rig, BROWSER_CALL));
-        assert!(seen.0 > 0 && seen.1 > 0, "before the join: {seen:?}");
-
-        rig.join_ok().await;
-        traffic(&mut rig, 100).await;
-        let now = (queued(&rig, CALLER_CALL), queued(&rig, BROWSER_CALL));
-        assert!(now.0 > seen.0 && now.1 > seen.1, "joined: {seen:?} {now:?}");
-        seen = now;
-        assert_eq!(
-            (
-                sessions_of(&rig, CALLER_CALL),
-                sessions_of(&rig, BROWSER_CALL)
-            ),
-            before,
-            "the same sessions, correlations and delivery tasks while joined"
-        );
-
-        unjoin_ok(&rig).await;
-        traffic(&mut rig, 200).await;
-        let now = (queued(&rig, CALLER_CALL), queued(&rig, BROWSER_CALL));
-        assert!(
-            now.0 > seen.0 && now.1 > seen.1,
-            "unjoined: {seen:?} {now:?}"
-        );
-        assert_eq!(
-            (
-                sessions_of(&rig, CALLER_CALL),
-                sessions_of(&rig, BROWSER_CALL)
-            ),
-            before,
-            "the same sessions, correlations and delivery tasks after the unjoin"
-        );
-        let _ = rig.events_of();
     });
 }
 
@@ -1053,41 +1065,43 @@ fn a_refused_join_leaves_an_interception_delivering_on_the_same_session() {
 #[test]
 fn an_interception_attached_while_joined_goes_on_after_the_unjoin() {
     on_big_stack(async {
-        let mut rig = rig(HostKeying::Plain).await;
-        let _config = with_x3_config(&mut rig);
-        rig.join_ok().await;
-        for (call_id, byte) in [(CALLER_CALL, 1), (BROWSER_CALL, 2)] {
-            let attached = rig
-                .engine
-                .handle(
-                    CLIENT,
-                    attach_with_correlation(call_id, byte, 30 + u64::from(byte)),
-                )
-                .await;
-            assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
-        }
-        let before = (
-            sessions_of(&rig, CALLER_CALL),
-            sessions_of(&rig, BROWSER_CALL),
-        );
-        traffic(&mut rig, 0).await;
-        let seen = (queued(&rig, CALLER_CALL), queued(&rig, BROWSER_CALL));
-        assert!(seen.0 > 0 && seen.1 > 0, "while joined: {seen:?}");
-        unjoin_ok(&rig).await;
-        traffic(&mut rig, 100).await;
-        let now = (queued(&rig, CALLER_CALL), queued(&rig, BROWSER_CALL));
-        assert!(
-            now.0 > seen.0 && now.1 > seen.1,
-            "after the unjoin: {seen:?} {now:?}"
-        );
-        assert_eq!(
-            (
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            let mut rig = rig(keying).await;
+            let _config = with_x3_config(&mut rig);
+            rig.join_ok().await;
+            for (call_id, byte) in [(CALLER_CALL, 1), (BROWSER_CALL, 2)] {
+                let attached = rig
+                    .engine
+                    .handle(
+                        CLIENT,
+                        attach_with_correlation(call_id, byte, 30 + u64::from(byte)),
+                    )
+                    .await;
+                assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
+            }
+            let before = (
                 sessions_of(&rig, CALLER_CALL),
-                sessions_of(&rig, BROWSER_CALL)
-            ),
-            before
-        );
-        let _ = rig.events_of();
+                sessions_of(&rig, BROWSER_CALL),
+            );
+            traffic(&mut rig, 0).await;
+            let seen = (queued(&rig, CALLER_CALL), queued(&rig, BROWSER_CALL));
+            assert!(seen.0 > 0 && seen.1 > 0, "while joined: {seen:?}");
+            unjoin_ok(&rig).await;
+            traffic(&mut rig, 100).await;
+            let now = (queued(&rig, CALLER_CALL), queued(&rig, BROWSER_CALL));
+            assert!(
+                now.0 > seen.0 && now.1 > seen.1,
+                "after the unjoin: {seen:?} {now:?}"
+            );
+            assert_eq!(
+                (
+                    sessions_of(&rig, CALLER_CALL),
+                    sessions_of(&rig, BROWSER_CALL)
+                ),
+                before
+            );
+            let _ = rig.events_of();
+        }
     });
 }
 

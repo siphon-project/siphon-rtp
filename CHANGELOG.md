@@ -7,6 +7,34 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- **`join_leg` joins a DTLS host with a DTLS lender.** A browser's call (single-leg `answer_local` or
+  `offer_local`, or the kept leg of a relayed call) can now be the host of a join as well as the
+  lender, so two browsers talk through one relay, transcoding between their codecs, with neither
+  association touched: no handshake and no re-key (the SRTP replay window and rollover continue),
+  each call keeps its own fingerprint, `a=setup`, `a=tls-id`, ICE credentials and source gate, and
+  its reply latch (a host that ran on a crypto bridge restarts its latch inside the bridge flow's
+  unchanged accepted source). Each flow is pointed at the relay as its own party and back at its own
+  call, keyed, at an unjoin, a delete, a reap or a failed join, and the relay opens only once both
+  keys have landed. Every handshake the join depends on (the lender's, the host's kept leg and, for
+  a host bridged between two associations, the leg it releases) must key within one shared 5 s
+  budget, and whatever the host's take-over could refuse for after the lender was taken (a released
+  leg not yet keyed, a leg with no peer address) is decided before the commit:
+  `join-leg-dtls-pending`, nothing changed. A `reoffer` of a DTLS host restates its association, and
+  one that changes it is refused `join-leg-dtls-changed`. Everything a join carries (recordings,
+  DTMF blocks, tees, subscriptions, interceptions, captures, holds) works on this shape. The
+  `join-leg-dtls-both` refusal is gone; a plain or SDES lender is still refused
+  `join-leg-lender-not-dtls`. A relayed host whose kept leg ran on a DTLS bridge now takes its key
+  out of the bridge flow for the relay.
+
+### Fixed
+
+- **Two crossed `join_leg`s of the same calls no longer both answer `join-leg-busy`.** The join
+  that lost the claim settled the calls itself on the way out, and the hold it took for that could
+  be seen by the winning join's last check, which then gave way too, so neither join was made. The
+  losing join now leaves the calls to the winner and holds nothing.
+
 ## [1.14.0] — 2026-12-31
 
 ### Added

@@ -2116,7 +2116,7 @@ secure latch, the SRTP/DTLS keys and ICE selection are the call's own and are no
 ### Layer 5d-vi — A leg lent to another call's relay
 
 `join_leg` puts a browser's keyed DTLS-SRTP leg (the **lender**, a single-leg call) into the relay of
-a plain RTP or SDES call (the **host**), so the two parties talk with no new handshake. The relay's
+a plain RTP, SDES or DTLS-SRTP call (the **host**), so the two parties talk with no new handshake. The relay's
 actor owns both legs afterwards (single owner, as everywhere in this document); what changes is
 only who owns them, never what each leg accepts.
 
@@ -2135,7 +2135,9 @@ only who owns them, never what each leg accepts.
 - **A new stream toward each party.** The relay sends its own SSRC, sequence and timestamp base
   (RFC 3550 section 8.2), after an RTCP `BYE` for the stream the party had been receiving (section
   6.3.7). The engine signals no `a=ssrc`, so no signalled SSRC is contradicted.
-- **Refusals first.** Every refusal (`join-leg-*`) is settled while both calls relay as they did; the
+- **Refusals first.** Every refusal (`join-leg-*`) is settled while both calls relay as they did; every
+  DTLS handshake the join depends on is waited for within one shared 5 s budget (RFC 5764 section 4.2),
+  then `join-leg-dtls-pending`; the
   two calls' media owners are stopped only after the last one. Both calls are read again with the
   interception lock held and nothing changed, so a call deleted or created again while the join waited
   (a DTLS handshake, the lock) refuses it as `join-leg-call-replaced` before anything moves. A failure
@@ -2168,7 +2170,7 @@ only who owns them, never what each leg accepts.
   (section 9.3) until the restarted session nominates one, and the relay's gate then narrows to that
   validated source alone. A leg that runs no ICE keeps the address the join was made with, so a
   re-offer naming another one is refused (`join-leg-address-changed`) rather than answered while the
-  relay sends elsewhere; the host's keying (plain or SDES) is likewise fixed. A refusal is decided
+  relay sends elsewhere; the host's keying (plain, SDES or DTLS) is likewise fixed. A refusal is decided
   before the first write, and the relay is told the new direction (delivered, not offered) before
   the calls are written, so no refusal leaves a half-applied call.
   The superseded pair and any stranger are dropped; nothing is re-latched and no gate is derived from
@@ -2251,9 +2253,34 @@ only who owns them, never what each leg accepts.
   that must get taps back is never left on the plain forward flows while they must come back, and a
   host that cannot be restored is dropped (never forwarding without them). A tee's connection is
   held by the registry, so swapping its sinks never reconnects it or sends a second start.
-- **Not carried.** Both legs DTLS (`join-leg-dtls-both`), a WebSocket bridge or split, a pcap, echo
+- **Both legs DTLS-SRTP: two associations, one owner.** A DTLS host and a DTLS lender run in one
+  actor shaped like `DtlsBothMedia`: each party's `SecureLeg` is the one its own association keyed
+  (RFC 5764 section 4.2), crossed between the two directions as RFC 3711 asks (each direction opens
+  under one party's key and seals under the other's), and the actor opens a direction only once
+  **both** keys have landed, so nothing crosses while either association is still waiting for its
+  key, and nothing is taken for plaintext. The join never handshakes, never re-keys and never calls
+  `renegotiate` for either flow: each flow's owner is changed (`retarget`, the owner change plus a
+  re-key of the actor with the key the association already holds) and nothing else. What keeps each
+  leg safe is what kept it safe before: the flow's source gate (the ICE-selected pair for a leg that
+  runs ICE, never re-derived from the signalled address), its reply latch, the association's
+  accepted source and each call's own certificate verdict (each handshake was judged against that
+  party's own fingerprint, RFC 5763 section 5; neither fingerprint, `a=setup` or `a=tls-id` is ever
+  shown to the other party, RFC 8842 section 3.1). A stranger's datagram on either endpoint is dropped
+  by that leg's own gate and, failing that, by the association's authentication. At an unjoin, a
+  delete, a reap or a failed join each flow is pointed back at its own call and re-keyed with the
+  same key, with the gate and latch the relay had in force. A host whose kept leg ran on a bridge
+  (`Dtls` and `DtlsTranscrypt` keeping the DTLS callee, `DtlsOfferer` and `DtlsOffererTranscrypt`
+  keeping the DTLS caller, or `DtlsBoth` after it is moved into the actor) has its key taken out of
+  the bridge flow for the relay by the same owner-change rule, and a latch the bridge held starts
+  again inside the unchanged gate. Everything that host's own take-over can refuse for is decided
+  before the lender is surrendered, while both calls still relay: a DTLS leg not yet keyed (the leg a
+  `DtlsBoth` host releases among them, which its move into the actor needs), a leg with no peer
+  address and a codec pair the actor cannot build refuse the join by name and change nothing. **A re-offer of a DTLS host** restates its association as
+  the lender's does (another fingerprint, swapped roles or another `a=tls-id` is a new association,
+  refused `join-leg-dtls-changed`).
+- **Not carried.** A WebSocket bridge or split, echo
   mode, text, a multi-source recording or tee, a recording or tee on a secure bridge, and a checkpoint
-  of a joined call are refused by name.
+  of a joined call are refused by name. A plain or SDES lender is refused `join-leg-lender-not-dtls`.
 
 ### Layer 5c — The conference (MCU) Redirect path
 The N-party conference mixer (`engine/src/conference.rs`) is another `FlowAction::Redirect` consumer,

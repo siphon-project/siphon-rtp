@@ -12,7 +12,7 @@ use super::join_leg::{
 };
 use super::*;
 use crate::engine::intercept::{X3Session, X3TapSource};
-use crate::engine::join_leg::JoinPoint;
+use crate::engine::join_leg::{ClaimRefused, JoinPoint};
 use crate::x3::X3Delivery;
 use siphon_rtp_li::PayloadDirection;
 use siphon_rtp_proto::{JoinEndReason, JoinedLeg, X3EndReason, Xid};
@@ -1933,7 +1933,11 @@ fn a_join_during_an_interception_release_waits_for_the_lock_and_is_not_busy() {
 fn a_claim_frees_only_what_it_took() {
     let joins = crate::engine::join_leg::Joins::default();
     let first = joins.claim("a", "b").expect("claim");
-    assert!(joins.claim("b", "c").is_none(), "b is held");
+    assert_eq!(
+        joins.claim("b", "c").err(),
+        Some(ClaimRefused::Held),
+        "b is held"
+    );
     assert!(
         !joins.is_claimed("c"),
         "the failed claim freed what it took"
@@ -1955,8 +1959,29 @@ fn a_claim_frees_only_what_it_took() {
     assert!(joins.is_empty());
     // A join recorded and not claimed: a claim over it fails and leaves no claim behind.
     joins.record("x", "y");
-    assert!(joins.claim("x", "z").is_none());
+    assert_eq!(joins.claim("x", "z").err(), Some(ClaimRefused::Joined));
     assert!(!joins.is_claimed("x") && !joins.is_claimed("z"));
+}
+
+/// A claim says why it was refused, and a refusal takes no verb guard: a join that lost to another
+/// join's claim leaves `verbs` empty, so the winner's last look at the verbs never sees it.
+#[test]
+fn a_claim_refused_by_another_claim_takes_no_verb_guard() {
+    let joins = crate::engine::join_leg::Joins::default();
+    let _winner = joins.claim("a", "b").expect("claim");
+    assert_eq!(
+        joins.claim("b", "a").err(),
+        Some(ClaimRefused::Held),
+        "the crossed join lost to the claim"
+    );
+    assert!(!joins.verbs_held("a") && !joins.verbs_held("b"));
+    let held = joins.verb_guard("c").expect("guard");
+    assert_eq!(
+        joins.claim("c", "d").err(),
+        Some(ClaimRefused::Verb),
+        "a verb holds c"
+    );
+    drop(held);
 }
 
 /// The single-call recording takes the hold before it opens its file: on a call a join has claimed
@@ -2688,7 +2713,7 @@ fn a_join_refused_on_a_verb_takes_no_key_and_a_nested_guard_succeeds() {
         let rig = rig(HostKeying::Plain).await;
         let outer = rig.engine.join_verb_guard(CALLER_CALL).expect("outer");
         let before = rig.engine.joins.keys_taken();
-        assert!(rig.engine.joins.claim(CALLER_CALL, BROWSER_CALL).is_none());
+        assert!(rig.engine.joins.claim(CALLER_CALL, BROWSER_CALL).is_err());
         assert_eq!(
             rig.engine.joins.keys_taken(),
             before,
@@ -2698,6 +2723,43 @@ fn a_join_refused_on_a_verb_takes_no_key_and_a_nested_guard_succeeds() {
         assert!(inner.is_ok(), "the nested re-take is not refused");
         drop(inner);
         drop(outer);
+        assert!(rig.engine.joins.is_empty());
+    });
+}
+
+/// A join that lost to another join's claim takes no verb guard and settles nothing: the winner's
+/// last look at the verbs must not see the loser, or both joins answer busy.
+#[test]
+fn a_join_refused_by_another_join_takes_no_verb_guard() {
+    on_big_stack(async {
+        let rig = rig(HostKeying::Plain).await;
+        let winner = rig
+            .engine
+            .joins
+            .claim(CALLER_CALL, BROWSER_CALL)
+            .expect("claim");
+        let before = rig.engine.joins.guards_taken();
+        let refused = rig
+            .engine
+            .handle(
+                CLIENT,
+                Command::JoinLeg {
+                    call_id: BROWSER_CALL.into(),
+                    from_tag: BROWSER_TAG.into(),
+                    leg: JoinedLeg {
+                        call_id: CALLER_CALL.into(),
+                        from_tag: CALLER_TAG.into(),
+                    },
+                },
+            )
+            .await;
+        assert!(reason_of(&refused).contains("join-leg-busy"), "{refused:?}");
+        assert_eq!(
+            rig.engine.joins.guards_taken(),
+            before,
+            "the loser took no verb guard, not even for a moment"
+        );
+        drop(winner);
         assert!(rig.engine.joins.is_empty());
     });
 }

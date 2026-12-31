@@ -31,7 +31,7 @@ pub(super) fn refused(token: &str, reason: &str) -> Box<CmdResult> {
 }
 
 /// Everything read off one call before anything changes.
-pub(super) struct LegRead {
+pub(in crate::engine) struct LegRead {
     pub(super) call_id: String,
     pub(super) tag: String,
     pub(super) instance: u64,
@@ -79,10 +79,92 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .then_some("a decoded recording on a secure bridge (start_recording)")
     }
 
+    /// Wait for every DTLS handshake the join depends on (RFC 5764 §4.2: no SRTP key before it
+    /// completes): the lent leg, a host's kept leg when it is DTLS, and the leg a host bridged between
+    /// two DTLS associations releases (its move into the decoding actor takes both legs whole,
+    /// `promote/dtls_both_hold.rs`). All of them share ONE DTLS key wait, started here, so a join
+    /// never holds its command longer than a single-leg command would. `false` when one is not keyed
+    /// within it (or its call went away).
+    pub(super) async fn await_join_keys(&self, host: &LegRead, lent: &LegRead) -> bool {
+        let deadline = tokio::time::Instant::now() + self.dtls_key_wait();
+        let mut endpoints = vec![lent.seat.leg.rtp.id];
+        if host.seat.keying.is_dtls() {
+            endpoints.push(host.seat.leg.rtp.id);
+        }
+        if host.seat.pipeline == PipelineKind::DtlsBoth {
+            endpoints.extend(host.seat.peer.map(|peer| peer.rtp.id));
+        }
+        for endpoint in endpoints {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if self.dtls_bridge().wait_for_key(endpoint, remaining).await
+                != crate::dtls_bridge::KeyWait::Keyed
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Why the host's own take-over would refuse, as a `join_leg` token and reason, decided while
+    /// both calls still relay: the host's leg is taken over after the lender has been surrendered
+    /// (`take_over_leg`), where a refusal can no longer leave both calls as they were. A host whose
+    /// media actor already owns its legs is asked at the commit instead (it answers or it does not).
+    /// What this cannot decide is what a concurrent teardown does.
+    pub(in crate::engine) fn host_takeover_refusal(
+        &self,
+        host: &LegRead,
+    ) -> Option<(&'static str, String)> {
+        let plan = &host.seat;
+        if plan.single_leg || self.media.is_media_call(&host.call_id) {
+            return None;
+        }
+        let dtls = self.dtls_bridge();
+        match plan.pipeline {
+            // Moved into the actor with both legs whole, the released one included.
+            PipelineKind::DtlsBoth => self.dtls_both_join_refusal(&host.call_id),
+            PipelineKind::Dtls
+            | PipelineKind::DtlsOfferer
+            | PipelineKind::DtlsOffererTranscrypt
+            | PipelineKind::DtlsTranscrypt => {
+                if dtls.accepted_source(plan.leg.rtp.id).is_none() {
+                    return Some((
+                        "busy",
+                        "the call's DTLS bridge has no flow on the kept leg".to_string(),
+                    ));
+                }
+                if plan.keying.is_dtls() {
+                    // The DTLS party's key moves out of its flow into the relay.
+                    return dtls
+                        .hand_over_refusal(plan.leg.rtp.id)
+                        .map(|reason| ("dtls-pending", reason.to_string()));
+                }
+                // The kept SDES party of a transcrypted call takes its own leg with it, read off the
+                // released DTLS party's flow.
+                let needs_sdes_leg = matches!(
+                    plan.pipeline,
+                    PipelineKind::DtlsOffererTranscrypt | PipelineKind::DtlsTranscrypt
+                );
+                (needs_sdes_leg
+                    && plan
+                        .peer
+                        .and_then(|peer| dtls.plain_leg(peer.rtp.id))
+                        .is_none())
+                .then(|| {
+                    (
+                        "busy",
+                        "the transcrypted call's bridge holds no SDES leg for the kept party"
+                            .to_string(),
+                    )
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// Read call `call_id` as the `role` of a join, naming its leg `from_tag`, refusing a call that
     /// cannot take part in one.
     #[allow(clippy::too_many_lines)]
-    pub(super) fn read_join_leg(
+    pub(in crate::engine) fn read_join_leg(
         &self,
         client: ClientId,
         call_id: &str,
@@ -270,12 +352,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     "the lent leg must be a DTLS-SRTP leg (a browser's)",
                 ))
             }
-            (JoinRole::Host, Keying::Dtls) => {
-                return Err(refused(
-                    "dtls-both",
-                    "both legs are DTLS-SRTP, which join_leg does not join yet",
-                ))
-            }
+            // A host whose kept leg is DTLS-SRTP too: the relay keys each party from its own
+            // association (RFC 5764 §4.2), and neither association is touched by the join.
             (JoinRole::Host, _) => {}
         }
         // An SRTP the engine relays end to end without a key could only be mixed as ciphertext.

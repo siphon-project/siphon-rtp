@@ -1040,7 +1040,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 if plan.keying.is_dtls() {
                     // The DTLS party: its key moves out of the relaying flow, which becomes the
                     // seat's (the association is untouched), and the plain side goes with the peer.
-                    let secure = hand_flow(endpoint)?;
+                    // A join takes the key the same way, the flow pointing at the relay it will
+                    // register under this call's id; the join's retarget then keys it (RFC 5764
+                    // §4.2) and nothing reaches an actor that does not exist yet.
+                    let secure = match handover {
+                        Handover::Join => dtls
+                            .hand_to_conference(
+                                endpoint,
+                                PipelineTarget::Call {
+                                    media: self.media.clone(),
+                                    call_id: call_id.to_string(),
+                                    party: crate::dtls_bridge::KeyedParty::Caller,
+                                },
+                            )
+                            .map_err(str::to_string)?,
+                        Handover::Conference { .. } => hand_flow(endpoint)?,
+                    };
                     self.bridge
                         .deregister(plan.peer.iter().flat_map(Leg::endpoint_ids));
                     Ok(TakenOver {
