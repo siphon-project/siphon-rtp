@@ -11,16 +11,21 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 - **A browser that moves its media to a later nomination is followed, by proof its leg can give.**
   A peer that nominates another pair after completion (browsers do, on a network change or a second
-  interface) used to keep sending into a path the engine no longer accepted. The media path now
-  moves, full agent or ice-lite, to a signalled candidate only: a plain RTP leg on the peer's media
-  from that source, carrying a stream the path already carried; a leg the engine keys (SDES or
-  DTLS-SRTP in its media path, or a DTLS party of a crypto bridge) only on a packet its key
-  authenticates, checked read-only so a replay of what the old path received never moves it. A leg
-  whose SRTP is relayed end to end, an SDES or plain party of a crypto bridge (which sends where it
-  was signalled), a seat, a takeover, a data-only association and a joined or lent leg stay where
-  they are, the refusal counted. A proposal the agent takes back is withdrawn. A data-only
-  association no longer moves on a nomination alone, which anyone holding a captured check could
-  replay: it stays on its pair, the refusal counted.
+  interface) used to keep sending into a path the engine no longer accepted. On the loopback backend
+  the media path now moves, full agent or ice-lite: a plain RTP leg on the peer's media from a
+  signalled candidate, carrying a stream the path already carried; a leg the engine keys (SDES or
+  DTLS-SRTP in its media path or in a single-leg call it answers or offers itself, or a DTLS party of
+  a crypto bridge) only on a packet its key authenticates, checked read-only so a replay of what the
+  old path received never moves it, from a signalled or a peer-reflexive candidate. Every other leg (SRTP
+  relayed end to end, an SDES or plain party of a crypto bridge, a seat, a takeover, a data-only
+  association, a joined or lent leg) and a keyed leg before its first key follow the ICE rule they
+  had, hardened: a fresh nominating check of equal or higher priority moves the path, a replayed or
+  retransmitted one never does, a lower one is counted. A DTLS caller that switches pair before its
+  handshake now keys on the new pair instead of having its flights refused. A proposal the agent takes
+  back is withdrawn, and a move the agent no longer stands behind puts the path back on its selection.
+  The SDES bridge's replies do not follow a move yet. The XDP backend still follows any
+  equal-or-higher nomination on every leg, with no replay or signalled check.
+  `ice_move_refusals_total` and `ice_move_probes_capped_total` count what was not followed.
 
 ## [1.15.0] — 2026-12-31
 
