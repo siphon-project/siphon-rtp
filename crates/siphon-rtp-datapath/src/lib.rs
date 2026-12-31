@@ -744,7 +744,10 @@ impl IceMoveState {
 
     /// Drop the proposal if it names `source`; returns whether it did.
     pub fn withdraw(&mut self, source: SocketAddr) -> bool {
-        if self.proposal.is_some_and(|proposal| proposal.source == source) {
+        if self
+            .proposal
+            .is_some_and(|proposal| proposal.source == source)
+        {
             self.proposal = None;
             return true;
         }

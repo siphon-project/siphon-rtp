@@ -657,6 +657,9 @@ impl IceAgent {
                     return;
                 }
                 self.switch_role(false);
+                // As on a 487: a controlled agent has no nomination of its own in flight.
+                self.nomination_sent = false;
+                self.nominating_pair = None;
             }
         } else if let Some(theirs) = client::ice_controlled(message) {
             if !self.config.controlling {
@@ -747,7 +750,10 @@ impl IceAgent {
         // nominated-but-never-selected.
         let nominate = self.generated_valid.get(&index).copied().unwrap_or(index);
         // Every nominating transaction is remembered; after completion a replayed one (seen before)
-        // changes nothing, and was answered above.
+        // changes nothing, and was answered above. Before selection a replay goes on as a first
+        // sight would, and that is equivalent: the first sight already marked the pair nominated,
+        // and the valid pair its check generates inherits the flag on success (§7.2.5.3.4), so a
+        // replay has nothing left to change. Returning early there is a mutant with no effect.
         let fresh = !nominating || self.first_sight_of(message.transaction_id);
         if nominating && self.selected.is_some() && !fresh {
             return;
@@ -1026,15 +1032,19 @@ impl IceAgent {
     }
 
     /// Mark `index` Failed. A move proposed to it, or a later nomination of it awaiting its check,
-    /// no longer stands. The one place a pair fails, so no path can leave a failed pair proposed.
+    /// no longer stands; nor does one on the valid pair its check generated (§7.2.5.3.2, a
+    /// peer-reflexive local behind a port-remapping NAT), which is only as good as that check. The
+    /// one place a pair fails, so no path can leave a failed pair proposed.
     fn fail_pair(&mut self, index: usize, actions: &mut Vec<AgentAction>) {
         self.checklist.pairs_mut()[index].state = PairState::Failed;
-        if self.proposed == Some(index) {
+        let generated = self.generated_valid.get(&index).copied();
+        let rests_on_it = |pair: usize| pair == index || Some(pair) == generated;
+        if self.proposed.is_some_and(rests_on_it) {
             self.withdraw(actions);
         }
         if self
             .later_nomination
-            .is_some_and(|(pending, _)| pending == index)
+            .is_some_and(|(pending, _)| rests_on_it(pending))
         {
             self.later_nomination = None;
         }
@@ -2423,6 +2433,19 @@ mod tests {
             })
     }
 
+    /// Whether `agent` still maps a transaction to a pair although no check of it runs under that
+    /// transaction and none was cancelled with it: a check overwritten instead of cancelled, whose
+    /// late answer would then be taken for the check that replaced it.
+    fn keeps_a_transaction_it_is_not_running(agent: &IceAgent) -> bool {
+        agent.transactions.iter().any(|(transaction, index)| {
+            let running = agent
+                .checks
+                .get(index)
+                .is_some_and(|check| check.transaction.id().as_bytes() == transaction);
+            !running && !agent.cancelled.contains_key(transaction)
+        })
+    }
+
     /// One run of two real agents over a wire with one-way `delay`, the controlled side starting
     /// `right_offset` late, and `drop_mode` 1 losing the answer to the first nomination, 2 the first
     /// nomination itself, 3 every answer once both sides have selected (so a check cut off by the
@@ -2537,7 +2560,9 @@ mod tests {
             || selected != [1, 1]
             || proposals != 0
             || reports_a_check_it_is_not_running(&wire.left)
-            || reports_a_check_it_is_not_running(&wire.right);
+            || reports_a_check_it_is_not_running(&wire.right)
+            || keeps_a_transaction_it_is_not_running(&wire.left)
+            || keeps_a_transaction_it_is_not_running(&wire.right);
         (anomaly, format!(
             "two_left={two_left} two_right={two_right} drop={drop_mode} delay={delay} right_offset={right_offset}\n{log}left={:?} {:?}\nright={:?} {:?}\nselected counts={selected:?} proposals={proposals} nominated_pairs={} left_tx={} left_cancelled={}\n",
             wire.left.state(), wire.left.selected_pair(), wire.right.state(), wire.right.selected_pair(),
@@ -2629,6 +2654,153 @@ mod tests {
                 "the pair is ordered as the signalled candidate's"
             );
         }
+    }
+
+    /// The left peer's answer to `request` reporting `mapped` as the address it saw us at, signed
+    /// with its password: an address none of our candidates has is a port-remapping NAT (§7.2.5.3.1).
+    fn answer_mapped(request: &stun::StunMessage, mapped: SocketAddr) -> Vec<u8> {
+        stun::binding_success_response(
+            &request.transaction_id,
+            mapped,
+            Some(b"leftpasswordleftpassword"),
+        )
+    }
+
+    /// The left peer's signed error `code` to `request`.
+    fn answer_error(request: &stun::StunMessage, code: u16) -> Vec<u8> {
+        binding_error_response(
+            &request.transaction_id,
+            code,
+            "Bad Request",
+            Some(b"leftpasswordleftpassword"),
+        )
+    }
+
+    #[test]
+    fn a_proposal_on_a_generated_pair_is_withdrawn_when_the_checked_pair_fails() {
+        // Behind a port-remapping NAT the success produces another valid pair (a peer-reflexive
+        // local, §7.2.5.3.2), and the move is proposed on that one. It is only as good as the pair
+        // checked: when that pair fails, the move goes with it.
+        let mut right = completed_controlled();
+        let moved = address(MOVED_ADDR);
+        right.add_remote_candidate(&host(MOVED_ADDR, "second-interface"));
+        right.on_datagram(
+            address(RIGHT_ADDR),
+            moved,
+            &later_nomination(9, b"rightpasswordrightpassw"),
+            2_000,
+        );
+        let request = check_to(&right.poll(2_100), moved).expect("check");
+        let remapped = address("203.0.113.40:62000");
+        let actions = right.on_datagram(
+            address(RIGHT_ADDR),
+            moved,
+            &answer_mapped(&request, remapped),
+            2_120,
+        );
+        assert_eq!(proposed(&actions), Some(moved), "{actions:?}");
+        right.on_datagram(
+            address(RIGHT_ADDR),
+            moved,
+            &later_nomination(10, b"rightpasswordrightpassw"),
+            2_300,
+        );
+        let request = check_to(&right.poll(2_400), moved).expect("check");
+        let actions = right.on_datagram(
+            address(RIGHT_ADDR),
+            moved,
+            &answer_error(&request, 400),
+            2_420,
+        );
+        assert_eq!(withdrawn(&actions), Some(moved), "{actions:?}");
+        assert!(!right.confirm_move(moved));
+    }
+
+    #[test]
+    fn a_proposal_whose_check_is_answered_with_an_error_is_withdrawn() {
+        let mut right = completed_controlled();
+        let moved = address(MOVED_ADDR);
+        right.add_remote_candidate(&host(MOVED_ADDR, "second-interface"));
+        assert_eq!(
+            proposed(&nominate_and_answer(&mut right, moved, 9, 2_000)),
+            Some(moved)
+        );
+        right.on_datagram(
+            address(RIGHT_ADDR),
+            moved,
+            &later_nomination(10, b"rightpasswordrightpassw"),
+            2_300,
+        );
+        let request = check_to(&right.poll(2_400), moved).expect("check");
+        let actions = right.on_datagram(
+            address(RIGHT_ADDR),
+            moved,
+            &answer_error(&request, 400),
+            2_420,
+        );
+        assert_eq!(withdrawn(&actions), Some(moved), "{actions:?}");
+        assert!(!right.confirm_move(moved));
+    }
+
+    /// After a later nomination of `moved` was dropped, a plain check of the pair (no USE-CANDIDATE)
+    /// and its success: what that produced. It must propose nothing, as nothing nominates the pair.
+    fn plain_check_and_success(
+        right: &mut IceAgent,
+        moved: SocketAddr,
+        now_ms: u64,
+    ) -> Vec<AgentAction> {
+        check_from(right, RIGHT_ADDR, moved, 30);
+        let request = check_to(&right.poll(now_ms), moved).expect("a triggered check of the pair");
+        right.on_datagram(address(RIGHT_ADDR), moved, &answer(&request), now_ms + 20)
+    }
+
+    #[test]
+    fn a_later_nomination_of_a_pair_that_fails_is_forgotten() {
+        let mut right = completed_controlled();
+        let moved = address(MOVED_ADDR);
+        right.add_remote_candidate(&host(MOVED_ADDR, "second-interface"));
+        right.on_datagram(
+            address(RIGHT_ADDR),
+            moved,
+            &later_nomination(9, b"rightpasswordrightpassw"),
+            2_000,
+        );
+        let request = check_to(&right.poll(2_100), moved).expect("check");
+        right.on_datagram(
+            address(RIGHT_ADDR),
+            moved,
+            &answer_error(&request, 400),
+            2_120,
+        );
+        let actions = plain_check_and_success(&mut right, moved, 2_500);
+        assert_eq!(proposed(&actions), None, "{actions:?}");
+    }
+
+    #[test]
+    fn a_later_nomination_superseded_by_a_refused_one_is_forgotten() {
+        let mut right = completed_controlled();
+        let moved = address(MOVED_ADDR);
+        right.add_remote_candidate(&host(MOVED_ADDR, "second-interface"));
+        right.on_datagram(
+            address(RIGHT_ADDR),
+            moved,
+            &later_nomination(9, b"rightpasswordrightpassw"),
+            2_000,
+        );
+        // The peer nominates an address it never signalled before the check of `moved` is answered.
+        right.on_datagram(
+            address(RIGHT_ADDR),
+            address("192.0.2.9:43000"),
+            &later_nomination(10, b"rightpasswordrightpassw"),
+            2_050,
+        );
+        let request = check_to(&right.poll(2_100), moved).expect("check");
+        let actions = right.on_datagram(address(RIGHT_ADDR), moved, &answer(&request), 2_120);
+        assert_eq!(
+            proposed(&actions),
+            None,
+            "the check answered was for a nomination the peer replaced: {actions:?}"
+        );
     }
 
     #[test]
