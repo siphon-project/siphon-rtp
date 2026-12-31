@@ -242,6 +242,8 @@ async fn sdes_offerer_rig(
         held: PipelineKind::SrtpOffererMedia,
         reoffer: None,
     };
+    // One ICE tick, as the driver runs every 20 ms: a keyed leg found keyed moves onto the probe.
+    settle(&rig).await;
     (rig, answered.remote_rtp, (username, pwd))
 }
 
@@ -303,6 +305,8 @@ async fn dtls_offerer_rig(
         held: PipelineKind::DtlsOffererMedia,
         reoffer: None,
     };
+    // One ICE tick, as the driver runs every 20 ms: the leg keyed, it moves onto the probe.
+    settle(&rig).await;
     (rig, engine_near, (username, pwd))
 }
 
@@ -1053,13 +1057,13 @@ async fn a_dtls_caller_on_the_media_actor_moves_only_on_a_probe_its_key_authenti
     assert_moves_only_on_an_authenticated_probe(rig, near, credentials, "the actor's key").await;
 }
 
-/// The SDES bridge sends to the address its caller signalled and never follows the pair ICE selected,
-/// so a later nomination of a caller on it is refused and counted: a committed move would carry the
-/// caller's media from the new pair while the bridge went on answering the old address. The caller's
-/// genuine frames from the nominated socket still reach B (the `symmetric` gate admits them: the bridge
-/// gates on the signalled address whether or not the leg runs ICE), so the refusal is not silence.
+/// An SDES bridge party's media is relayed with keys the datapath cannot use to check a probe, so a
+/// later nomination moves its path on the ICE rule alone: the caller's frames from the nominated
+/// socket reach B once its check moved the path. (The bridge's own egress does not follow the selected
+/// pair yet; in this rig it never reaches the caller's host candidate at all, before or after a move,
+/// since it sends to the transport it learned or the signalled address, so it is not asserted here.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_sdes_caller_on_the_bridge_is_not_moved_by_a_later_nomination() {
+async fn an_sdes_caller_on_the_bridge_moves_on_the_ice_rule() {
     let profile = ProfileFlags {
         flags: vec!["symmetric".to_owned()],
         ..ProfileFlags::default()
@@ -1076,25 +1080,31 @@ async fn an_sdes_caller_on_the_bridge_is_not_moved_by_a_later_nomination() {
             .await
             .expect("bind moved"),
     );
-    signal_second_interface(&rig, moved.local_addr().expect("moved address"));
+    let moved_addr = moved.local_addr().expect("moved address");
+    signal_second_interface(&rig, moved_addr);
     nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 12).await;
     let _ = rig.a.listen(Duration::from_millis(100)).await;
+    // Drained, so only what A sends from the moved socket is counted.
+    let _ = rig.b.listen(Duration::from_millis(150)).await;
     rig.a.socket = moved.clone();
-    let mut heard = 0;
+    let mut heard_from_moved = 0;
     for _ in 0..10 {
         rig.a.send_frame(LOUD, 0).await;
         settle(&rig).await;
-        heard += rig.b.listen(Duration::from_millis(20)).await.media.len();
+        heard_from_moved += rig.b.listen(Duration::from_millis(20)).await.media.len();
     }
     assert!(
-        heard > 0,
-        "the caller's frames from the nominated socket reach B"
+        heard_from_moved >= 8,
+        "the caller's frames from the moved socket reach B, {heard_from_moved} of 10"
     );
-    assert_ne!(near_path(&rig).1, Some(moved.local_addr().expect("moved")));
-    assert_eq!(near_path(&rig).1, before, "the path stays where it was");
-    assert!(
-        rig.engine.datapath().ice_move_counters(endpoint).refusals >= 1,
-        "the refused nomination is counted"
+    assert_eq!(
+        near_path(&rig).1,
+        Some(moved_addr),
+        "the path follows on the ICE rule"
+    );
+    assert_eq!(
+        rig.engine.datapath().ice_move_counters(endpoint).refusals,
+        0
     );
 }
 
@@ -1139,4 +1149,166 @@ async fn a_probe_taken_before_the_leg_changes_hands_never_moves_it() {
     nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 14).await;
     let _ = rig.a.listen(Duration::from_millis(100)).await;
     assert_moved_only_once_settled(&mut rig, "the held leg's key").await;
+}
+
+/// A browser's DTLS peer as the network sees it across a pair switch: the session has one transport,
+/// this shim, which hands it every DTLS record the engine sends to either of the browser's pairs and
+/// sends what the session writes from the pair `sends_from`. Returns the session's socket, the
+/// address it takes for the engine, and the relay tasks, to be aborted once the handshake is done.
+async fn dtls_across_pairs(
+    pairs: [Arc<UdpSocket>; 2],
+    sends_from: usize,
+    engine: SocketAddr,
+) -> (Arc<UdpSocket>, SocketAddr, Vec<tokio::task::JoinHandle<()>>) {
+    let session = Arc::new(
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind session"),
+    );
+    let relay = Arc::new(
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind relay"),
+    );
+    let session_addr = session.local_addr().expect("session addr");
+    let relay_addr = relay.local_addr().expect("relay addr");
+    let mut tasks = Vec::new();
+    let (out_relay, sender) = (relay.clone(), pairs[sends_from].clone());
+    tasks.push(tokio::spawn(async move {
+        let mut buffer = [0u8; 2048];
+        while let Ok((length, from)) = out_relay.recv_from(&mut buffer).await {
+            if from == session_addr {
+                let _ = sender.send_to(&buffer[..length], engine).await;
+            }
+        }
+    }));
+    for pair in pairs {
+        let back = relay.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            while let Ok((length, from)) = pair.recv_from(&mut buffer).await {
+                // DTLS records only (RFC 7983 §7: first byte 20..=63); STUN answers stay behind.
+                if from == engine && (20..=63).contains(&buffer[0]) {
+                    let _ = back.send_to(&buffer[..length], session_addr).await;
+                }
+            }
+        }));
+    }
+    (session, relay_addr, tasks)
+}
+
+/// A NATed DTLS-SRTP caller nominates its first pair, then (with `switch`) nominates a second one of
+/// higher priority before its handshake, and runs the whole handshake from the pair it is on, as a
+/// browser does. Returns the call's rig once the handshake keyed, or `None` if it did not in time.
+async fn dtls_caller_switching_before_its_handshake(
+    call_id: &'static str,
+    switch: bool,
+) -> Option<Rig> {
+    let engine = engine_with_dispatcher();
+    let bind = |octet| async move {
+        Arc::new(
+            UdpSocket::bind((Ipv4Addr::new(127, 0, 0, octet), 0))
+                .await
+                .expect("bind pair"),
+        )
+    };
+    let (first, second) = (bind(2).await, bind(5).await);
+    let signalled: SocketAddr = SIGNALLED.parse().expect("signalled");
+    let (phone_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+    let caller = DtlsCertificate::generate().expect("caller cert");
+    let first_addr = first.local_addr().expect("first addr");
+    let offered = offer_from_a(
+        &engine,
+        call_id,
+        nated_ice_dtls_offerer_sdp(signalled, first_addr, &caller.fingerprint()),
+        plain_far_leg(),
+    )
+    .await;
+    let answered = answer_from_b(
+        &engine,
+        call_id,
+        sdp_for(addr_b, true),
+        ProfileFlags::default(),
+    )
+    .await;
+    let engine_near = answered.remote_rtp;
+    let engine_fingerprint = answered.fingerprint.clone().expect("engine fingerprint");
+    let username = format!(
+        "{}:{A_UFRAG}",
+        answered.ice_ufrag.clone().expect("engine ufrag")
+    );
+    let pwd = answered.ice_pwd.clone().expect("engine pwd");
+    let near = engine
+        .calls
+        .get(call_id)
+        .map(|call| call.near.rtp.id)
+        .expect("the call");
+    // Both pairs signalled, so the switch is refused for nothing but how the leg is keyed.
+    engine.datapath().set_ice_remote_candidates(
+        near,
+        vec![
+            first_addr,
+            signalled,
+            second.local_addr().expect("second addr"),
+        ],
+    );
+    nominate(&first, engine_near, &username, &pwd, 0x7E00_00FF, 7).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        engine.datapath().ice_validated_source(near),
+        Some(first_addr)
+    );
+    let sends_from = usize::from(switch);
+    if switch {
+        nominate(&second, engine_near, &username, &pwd, 0x7F00_00FF, 9).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let sending = [first.clone(), second.clone()][sends_from].clone();
+    let (session, relay, tasks) = dtls_across_pairs([first, second], sends_from, engine_near).await;
+    let handshake = tokio::time::timeout(
+        Duration::from_secs(5),
+        peer_dtls_handshake_server(session, relay, relay, &caller, &engine_fingerprint),
+    )
+    .await;
+    for task in tasks {
+        task.abort();
+    }
+    let leg = handshake.ok()?;
+    Some(Rig {
+        engine,
+        call_id,
+        a: Phone::new(sending, engine_near, Some(leg), 0x0A0A_0A0A),
+        b: Phone::new(Arc::new(phone_b), offered.remote_rtp, None, 0x0B0B_0B0B),
+        original: PipelineKind::DtlsOfferer,
+        held: PipelineKind::DtlsOffererMedia,
+        reoffer: None,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dtls_caller_that_stays_on_its_pair_keys_through_the_shim() {
+    // Control for the switch below: the same rig and shim, no switch.
+    let mut rig = dtls_caller_switching_before_its_handshake("dtls-no-switch", false)
+        .await
+        .expect("the handshake keys on the pair the caller nominated");
+    assert_eq!(rig.kind(), PipelineKind::DtlsOfferer);
+    assert_heard_both_ways(&mut rig, "no switch").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dtls_caller_that_switches_pair_before_its_handshake_keys_on_the_new_pair() {
+    // Before the leg is keyed there is nothing to authenticate a probe with, so the move follows the
+    // ICE rule at once; the handshake's flights from the new pair are then not refused as probes, and
+    // DTLS checks the caller's certificate against the signalled fingerprint on the moved path.
+    let mut rig = dtls_caller_switching_before_its_handshake("dtls-switch", true)
+        .await
+        .expect("the handshake keys on the pair the caller switched to");
+    let moved = rig.a.socket.local_addr().expect("moved addr");
+    assert_eq!(near_path(&rig).1, Some(moved));
+    assert_heard_both_ways(&mut rig, "after the switch").await;
+    // Keyed now: the next tick puts the leg on the probe.
+    settle(&rig).await;
+    let near = near_path(&rig).0;
+    assert!(rig.engine.ice_awaiting_keys.is_empty());
+    assert_eq!(rig.engine.datapath().ice_move_counters(near).refusals, 0);
 }

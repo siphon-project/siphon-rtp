@@ -1169,6 +1169,8 @@ pub struct Engine<D: Datapath> {
     /// an ICE seat has one, and it is aborted wherever the seat is dropped (leave, ICE failure, idle
     /// reap), so it never outlives the participant.
     seat_ice_followers: DashMap<EndpointId, tokio::task::JoinHandle<()>>,
+    /// Keyed legs on the ICE rule until their first key is installed (`sweep/ice_move.rs`).
+    ice_awaiting_keys: dashmap::DashSet<EndpointId>,
     /// Per single-leg ice-lite endpoint, the turn its followers take their deliveries in: the number
     /// of the follower currently entitled to deliver (`answer_local/ice_lite.rs`).
     lite_follow_turns: DashMap<EndpointId, Arc<std::sync::Mutex<u64>>>,

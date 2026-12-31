@@ -477,9 +477,9 @@ pub enum StunCheckOutcome {
 /// an established path; an equal-or-higher one may, which keeps RFC 5245 aggressive nomination
 /// (USE-CANDIDATE on every check) working.
 ///
-/// Only the XDP backend still adopts on this rule alone; the loopback backend proposes a move the
-/// peer's media must confirm ([`IceMoveState`]). The XDP backend moves to the proposal next, and this
-/// goes with it.
+/// The ICE rule ([`IceMoveAuthority::IceRule`]). The loopback backend applies it hardened (once per
+/// nominating check, never on a replay or retransmission of one) and only to the legs whose media
+/// cannot confirm a move; the XDP backend still applies it unhardened to every leg.
 #[must_use]
 pub fn nomination_supersedes(current: Option<u32>, candidate: u32) -> bool {
     current.is_none_or(|selected| candidate >= selected)
@@ -926,7 +926,9 @@ pub trait Datapath: Send + Sync {
     /// own media arrives from `source` outside the hold-down of the last move
     /// ([`ice_move_confirmed`]). A proposal changes nothing on its own. A newer one replaces it.
     /// Returns whether it was recorded: not when the session has moved on, the endpoint has no ICE
-    /// credentials or no selected path yet, or `source` already is the path.
+    /// credentials or no selected path yet, `source` already is the path, or the endpoint is
+    /// [`IceMoveAuthority::IceRule`] (a full agent's later nomination is not followed there; the
+    /// refusal is counted).
     ///
     /// Default: refuses, for a backend with no ICE support at all.
     fn propose_ice_move(
@@ -947,12 +949,12 @@ pub trait Datapath: Send + Sync {
         false
     }
 
-    /// Set what may commit a later nomination's move on `endpoint` ([`IceMoveAuthority`]), from how
-    /// the leg is keyed. Every call starts a new authority epoch and drops what was proposed or probed
-    /// before, so the engine calls it whenever the leg's keying changes: first with
-    /// [`IceMoveAuthority::Refused`], then with the new classification once the new keys are in place.
-    /// An endpoint never set is `Refused`. Default: ignored, for a backend that follows no later
-    /// nomination.
+    /// Set what may move `endpoint`'s path to a later nomination ([`IceMoveAuthority`]), from how the
+    /// leg is keyed. Every call starts a new authority epoch and drops what was proposed or probed
+    /// before, so the engine calls it whenever the leg's keying changes, and a keyed leg goes from
+    /// [`IceMoveAuthority::IceRule`] to [`IceMoveAuthority::Authenticated`] once its first key is
+    /// installed. An endpoint never set is `IceRule`. Default: ignored, for a backend that follows no
+    /// later nomination.
     fn set_ice_move_authority(&self, _endpoint: EndpointId, _authority: IceMoveAuthority) {}
 
     /// The datagrams copied from the proposed source of an [`IceMoveAuthority::Authenticated`]
@@ -978,6 +980,13 @@ pub trait Datapath: Send + Sync {
         IceMoveCounters::default()
     }
 
+    /// What every endpoint did not follow over this backend's lifetime, the sum of what
+    /// [`ice_move_counters`](Self::ice_move_counters) counted, kept across sessions and endpoints.
+    /// Default: none.
+    fn ice_move_totals(&self) -> IceMoveCounters {
+        IceMoveCounters::default()
+    }
+
     /// The moves committed since the last call, oldest first, each `(endpoint, new source)`: the
     /// endpoint's layer-4 gate already admits the new source and refuses the old one; the caller
     /// re-points whatever else follows the path (consent, egress of the legs it bridges). Default:
@@ -987,9 +996,9 @@ pub trait Datapath: Send + Sync {
     }
 
     /// The transport addresses of the signalled remote candidates of an ice-lite `endpoint` (RFC 8839
-    /// `a=candidate`), replacing any earlier set: a later nomination from any other source (a
-    /// peer-reflexive one included) never moves its path. Default: ignored, for a backend that follows
-    /// no later nomination.
+    /// `a=candidate`), replacing any earlier set: on an [`IceMoveAuthority::Media`] endpoint a later
+    /// nomination from any other source (a peer-reflexive one included) never moves its path. Default:
+    /// ignored, for a backend that follows no later nomination.
     fn set_ice_remote_candidates(&self, _endpoint: EndpointId, _candidates: Vec<SocketAddr>) {}
 
     /// The endpoint's ICE session generation: it changes whenever the endpoint's responder
@@ -1556,24 +1565,18 @@ mod tests {
             now,
             &[]
         ));
-        // A DTLS record moves only a path that has carried no RTP stream (a data channel).
+        // A DTLS record never confirms: a leg whose media is DTLS is not a Media leg.
         let dtls = [23u8, 0xfe, 0xfd, 0, 1, 0, 0, 0, 0, 0, 5, 0, 1, 0];
-        assert!(!ice_move_confirmed(
-            &proposal,
-            (moved, &dtls),
-            7,
-            None,
-            now,
-            &[0x1234]
-        ));
-        assert!(ice_move_confirmed(
-            &proposal,
-            (moved, &dtls),
-            7,
-            None,
-            now,
-            &[]
-        ));
+        for streams in [&[0x1234][..], &[]] {
+            assert!(!ice_move_confirmed(
+                &proposal,
+                (moved, &dtls),
+                7,
+                None,
+                now,
+                streams
+            ));
+        }
         // A restart since the proposal.
         assert!(!ice_move_confirmed(
             &proposal,

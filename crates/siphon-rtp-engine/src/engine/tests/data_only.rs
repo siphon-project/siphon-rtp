@@ -435,11 +435,12 @@ async fn an_ice_lite_leg_holds_its_handshake_until_a_check_validates_a_source() 
     );
 }
 
-/// A data-only association does not follow a later nomination (docs/security-and-nat.md §4 layer 4):
-/// its media is DTLS records, which the engine cannot authenticate without receiving them. The
-/// proposal is refused and counted, and the association keeps working on the pair it was on.
+/// A data-only association follows a later nomination on the ICE rule alone (docs/security-and-nat.md
+/// §4 layer 4): its media is DTLS records, which the engine cannot authenticate without receiving
+/// them. A fresh nominating check of equal or higher priority moves the path at once; a lower one or a
+/// replayed one does not, and the association works on whichever pair it is on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_later_nomination_of_a_data_only_association_is_refused_and_counted() {
+async fn a_later_nomination_of_a_data_only_association_follows_the_ice_rule() {
     let engine = engine_with_dispatcher();
     let _events = engine.register_client(CLIENT);
     let inbox = engine.data_event_receiver(CLIENT).expect("data queue");
@@ -459,12 +460,15 @@ async fn a_later_nomination_of_a_data_only_association_is_refused_and_counted() 
     .await;
     assert!(nominate(&socket, &answer.info, PEER_UFRAG, 100, 1).await);
     let fingerprint = engine_fingerprint(&answer);
-    let browser = Browser::start(
+    let (stun_sink, stun) = flume::unbounded();
+    let browser = Browser::start_with(
         socket.clone(),
         answer.info.remote_rtp,
-        certificate,
-        &fingerprint,
-        DtlsRole::Server,
+        (certificate, &fingerprint, DtlsRole::Server),
+        BrowserOptions {
+            stun: Some(stun_sink),
+            ..Default::default()
+        },
     );
     connected(&browser).await;
     opened(&browser, "chat").await;
@@ -474,39 +478,38 @@ async fn a_later_nomination_of_a_data_only_association_is_refused_and_counted() 
     assert_eq!(first, Some(socket.local_addr().expect("address")));
     assert_eq!(engine.datapath().ice_move_counters(endpoint).refusals, 0);
 
-    // The app renominates another of its signalled candidates (the `renomination` ice-option, RFC
-    // 8445 §8.1.1) and sends a record from there.
+    // The app renominates another of its candidates (the `renomination` ice-option, RFC 8445
+    // §8.1.1): below the selected priority first, which is not followed and is counted.
     let moved_address = moved.local_addr().expect("address");
-    engine.datapath().set_ice_remote_candidates(
-        endpoint,
-        vec![socket.local_addr().expect("address"), moved_address],
-    );
-    assert!(nominate(&moved, &answer.info, PEER_UFRAG, 200, 2).await);
-    moved
-        .send_to(
-            &[23, 0xfe, 0xfd, 0, 1, 0, 0, 0, 0, 0, 9, 0, 1, 0],
-            answer.info.remote_rtp,
-        )
-        .await
-        .expect("record");
+    assert!(nominate(&moved, &answer.info, PEER_UFRAG, 50, 2).await);
     tokio::time::sleep(Duration::from_millis(50)).await;
-    engine.drive_ice_agents(0).await;
-    assert_eq!(
-        engine.datapath().ice_validated_source(endpoint),
-        first,
-        "the association stays on its pair"
-    );
+    assert_eq!(engine.datapath().ice_validated_source(endpoint), first);
     assert_eq!(
         engine.datapath().ice_move_counters(endpoint).refusals,
         1,
-        "the refused proposal is counted"
+        "the lower nomination is counted"
     );
-    // The association still works, on the pair it was on, and nothing goes to the new one.
-    chat_both_ways(&engine, &browser, &inbox, "after the refused move").await;
-    assert!(
-        !datagrams_within(&moved, QUIET).await.contains(&23),
-        "no record reaches the pair that was not followed"
+    // Then above it: the path moves on the check, before any record from there.
+    assert!(nominate(&moved, &answer.info, PEER_UFRAG, 200, 3).await);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        engine.datapath().ice_validated_source(endpoint),
+        Some(moved_address),
+        "the association follows the higher nomination"
     );
+    // A replay of the first pair's check moves nothing back; a fresh one of higher priority does,
+    // and the association works on it again.
+    assert!(nominate_via(&browser, &stun, &answer.info, PEER_UFRAG, (300, 1)).await);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        engine.datapath().ice_validated_source(endpoint),
+        Some(moved_address),
+        "a replayed check moves nothing"
+    );
+    assert!(nominate_via(&browser, &stun, &answer.info, PEER_UFRAG, (300, 4)).await);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(engine.datapath().ice_validated_source(endpoint), first);
+    chat_both_ways(&engine, &browser, &inbox, "back on the first pair").await;
     drop(signalled);
 }
 

@@ -893,11 +893,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     /// The data-only call has its endpoint's media back: the phone call that borrowed it classified it
-    /// for its own keys, and a data-only association does not follow a later nomination
-    /// (docs/security-and-nat.md §4 layer 4).
+    /// for its own keys, and a data-only association follows a later nomination on the ICE rule alone
+    /// (docs/security-and-nat.md §4 layer 4), its DTLS records being no media the datapath can check.
     fn data_only_holds_its_endpoint(&self, endpoint: EndpointId) {
+        self.ice_awaiting_keys.remove(&endpoint);
         self.datapath
-            .set_ice_move_authority(endpoint, siphon_rtp_datapath::IceMoveAuthority::Refused);
+            .set_ice_move_authority(endpoint, siphon_rtp_datapath::IceMoveAuthority::IceRule);
     }
 
     /// The phone call riding the association of data-only call `call_id`, as the controller that owns

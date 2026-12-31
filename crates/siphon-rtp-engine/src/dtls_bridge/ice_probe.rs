@@ -17,6 +17,15 @@ pub(crate) enum IceProbeKey {
 }
 
 impl IceProbeKey {
+    /// Whether the key is installed: a DTLS leg's once its handshake keyed it, any other at once. A
+    /// poisoned lock counts as not keyed, so the leg stays on the ICE rule.
+    pub(crate) fn is_keyed(&self) -> bool {
+        match self {
+            Self::Leg(_) => true,
+            Self::Handshake(leg) => leg.lock().is_ok_and(|leg| leg.is_some()),
+        }
+    }
+
     /// Verify `probe` with this key and settle it while the key is still locked, so a re-key in
     /// place cannot land between the check and the commit. A poisoned key settles as unauthenticated.
     pub(crate) fn settle(&self, datapath: &impl Datapath, probe: &IceMoveProbe) -> bool {

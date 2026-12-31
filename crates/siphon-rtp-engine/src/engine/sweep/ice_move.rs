@@ -1,13 +1,21 @@
 //! What may move an ICE leg's media path to a later nomination, per leg, and how the engine verifies
 //! the probes of a leg it keys (docs/security-and-nat.md §4 layer 4, "a later nomination").
 //!
-//! The datapath refuses every move on an endpoint the engine has not classified. The engine
-//! classifies each leg of a call every time the call's pipeline is set ([`Engine::set_pipeline`]),
-//! which is also every time the keys of a leg can change hands: a plain leg moves on its peer's media,
-//! a leg the engine keys moves only on a datagram it authenticates with that leg's inbound key, and
-//! every other leg (one whose SRTP the engine relays without holding a key, a seat, a takeover, a
-//! data-only association, a joined or lent leg) stays where it is. Setting the authority starts a new
-//! epoch, so a probe taken or verified under the keys of before never commits after.
+//! The engine classifies each leg of a call every time the call's pipeline is set
+//! ([`Engine::set_pipeline`]), which is also every time the keys of a leg can change hands: a plain leg
+//! moves on its peer's media, a leg the engine keys moves only on a datagram it authenticates with
+//! that leg's inbound key, and every other leg (one whose SRTP the engine relays without holding a
+//! key, a seat, a takeover, a data-only association, a joined or lent leg, an SDES bridge party)
+//! follows on the hardened ICE rule alone ([`IceMoveAuthority::IceRule`]). Setting the authority
+//! starts a new epoch, so a probe taken or verified under the keys of before never commits after.
+//!
+//! A keyed leg whose key is not installed yet (a DTLS handshake still running, an actor not yet handed
+//! its leg) is on the ICE rule too, and moves to [`IceMoveAuthority::Authenticated`] on the first ICE
+//! tick that finds its key ([`Engine::settle_ice_move_probes`]). Before keys exist there is no SRTP to
+//! steal, and DTLS checks the fingerprint: a handshake on a path an attacker steered it to fails
+//! against the signalled certificate fingerprint (RFC 5763 §5). Refusing to follow there instead
+//! would strand a browser that switches pair before its handshake, whose DTLS flights from the new
+//! pair the gate would drop.
 
 use siphon_rtp_datapath::{Datapath, EndpointId, IceMoveAuthority};
 
@@ -15,9 +23,11 @@ use crate::dtls_bridge::IceProbeKey as ProbeKey;
 
 use super::super::{Call, Engine, Party, PipelineKind};
 
-/// What may move `party`'s leg of a call on `kind` to a later nomination. `near_secure` is whether
-/// the offerer's own transport was secure: on a kind that keys no one, that is SRTP (or DTLS-SRTP)
-/// relayed end to end, which the engine cannot authenticate and whose SSRC anyone can copy.
+/// What may move `party`'s leg of a call on `kind` to a later nomination once the leg is keyed.
+/// `near_secure` is whether the offerer's own transport was secure: on a relay that keys no one, that
+/// is SRTP (or DTLS-SRTP) relayed end to end, which the engine cannot authenticate and whose SSRC
+/// anyone can copy; on a single-leg call the engine answers or offers itself (`answer_local`,
+/// `offer_local`), it is the sole party's SRTP, which the engine keys (`AttachNearSecureLeg`).
 pub(in crate::engine) fn ice_move_authority(
     kind: PipelineKind,
     near_secure: bool,
@@ -25,21 +35,20 @@ pub(in crate::engine) fn ice_move_authority(
 ) -> IceMoveAuthority {
     match kind.party_keying() {
         // A crypto bridge sends each party's media where it was signalled; only the DTLS bridge
-        // follows the pair ICE selected, so only its DTLS-keyed parties can be moved.
+        // follows the pair ICE selected, so only its DTLS-keyed parties can be moved by probe.
         Some(keying) if kind.is_crypto_bridge() => {
             if keying.of(party).is_dtls() {
                 IceMoveAuthority::Authenticated
             } else {
-                IceMoveAuthority::Refused
+                IceMoveAuthority::IceRule
             }
         }
         Some(keying) if keying.of(party).is_secure() => IceMoveAuthority::Authenticated,
         Some(_) => IceMoveAuthority::Media,
-        None => match kind {
-            PipelineKind::Passthrough | PipelineKind::Media if !near_secure => {
-                IceMoveAuthority::Media
-            }
-            _ => IceMoveAuthority::Refused,
+        None => match (kind, near_secure, party) {
+            (PipelineKind::Passthrough | PipelineKind::Media, false, _) => IceMoveAuthority::Media,
+            (PipelineKind::Media, true, Party::Near) => IceMoveAuthority::Authenticated,
+            _ => IceMoveAuthority::IceRule,
         },
     }
 }
@@ -54,20 +63,80 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// Classify both legs of `call` as its pipeline stands (see the module).
     pub(in crate::engine) fn classify_ice_moves(&self, call: &Call) {
-        let legs = [
-            Some((Party::Near, call.near.rtp.id)),
-            call.far.as_ref().map(|far| (Party::Far, far.rtp.id)),
-        ];
-        for (party, endpoint) in legs.into_iter().flatten() {
-            let authority = ice_move_authority(call.pipeline, call.near_secure, party);
-            self.datapath.set_ice_move_authority(endpoint, authority);
+        for (party, endpoint) in Self::ice_legs(call) {
+            self.classify_ice_leg(call, party, endpoint);
         }
     }
 
-    /// Verify and settle every probe the datapath copied since the last tick. A probe on an endpoint
-    /// whose key the engine does not hold (a handshake still running, a leg gone) settles as
-    /// unauthenticated, which frees the next datagram from the source to probe again.
+    /// The RTP endpoint of each leg of `call`. RTCP, video and text endpoints are not classified and
+    /// stay on the default rule ([`IceMoveAuthority::IceRule`]); the audio leg is the one a later
+    /// nomination's probe or media can be checked on.
+    fn ice_legs(call: &Call) -> impl Iterator<Item = (Party, EndpointId)> {
+        [
+            Some((Party::Near, call.near.rtp.id)),
+            call.far.as_ref().map(|far| (Party::Far, far.rtp.id)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// Classify one leg: a keyed leg whose key is not installed yet stays on the ICE rule and is
+    /// remembered, to be classified again once it is. Returns whether it waits for its key.
+    fn classify_ice_leg(&self, call: &Call, party: Party, endpoint: EndpointId) -> bool {
+        let mut authority = ice_move_authority(call.pipeline, call.near_secure, party);
+        let awaiting = authority == IceMoveAuthority::Authenticated
+            && !self
+                .call_probe_key(call, party, endpoint)
+                .is_some_and(|key| key.is_keyed());
+        if awaiting {
+            authority = IceMoveAuthority::IceRule;
+            self.ice_awaiting_keys.insert(endpoint);
+        } else {
+            self.ice_awaiting_keys.remove(&endpoint);
+        }
+        self.datapath.set_ice_move_authority(endpoint, authority);
+        awaiting
+    }
+
+    /// Classify again each keyed leg that was waiting for its first key, now that it may have it; a
+    /// leg whose call has gone is forgotten.
+    fn classify_awaiting_keys(&self) {
+        if self.ice_awaiting_keys.is_empty() {
+            return;
+        }
+        let waiting: Vec<EndpointId> = self.ice_awaiting_keys.iter().map(|entry| *entry).collect();
+        for endpoint in waiting {
+            let call = self
+                .endpoint_calls
+                .get(&endpoint)
+                .map(|call_id| call_id.value().clone())
+                .and_then(|call_id| self.calls.get(&call_id));
+            let leg = call.as_ref().and_then(|call| {
+                Self::ice_legs(call).find(|(_, leg_endpoint)| *leg_endpoint == endpoint)
+            });
+            match (call, leg) {
+                (Some(call), Some((party, _))) => {
+                    if !self.classify_ice_leg(&call, party, endpoint) {
+                        tracing::debug!(
+                            target: "siphon_rtp::ice",
+                            ?endpoint,
+                            "keyed ICE leg's first key installed: later nominations now need a probe"
+                        );
+                    }
+                }
+                _ => {
+                    self.ice_awaiting_keys.remove(&endpoint);
+                }
+            }
+        }
+    }
+
+    /// Verify and settle every probe the datapath copied since the last tick, after moving each keyed
+    /// leg whose first key has been installed onto the probe. A probe on an endpoint whose key the
+    /// engine does not hold (a handshake still running, a leg gone) settles as unauthenticated, which
+    /// frees the next datagram from the source to probe again.
     pub(in crate::engine) fn settle_ice_move_probes(&self) {
+        self.classify_awaiting_keys();
         for probe in self.datapath.take_ice_move_probes() {
             let committed = match self.ice_probe_key(probe.endpoint) {
                 Some(key) => key.settle(&self.datapath, &probe),
@@ -81,26 +150,34 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
     }
 
-    /// The inbound key of `endpoint`, from whichever owner holds it: its DTLS association or the media
-    /// actor of its call. (No SDES bridge party is ever `Authenticated`: see [`ice_move_authority`].)
+    /// The inbound key of `endpoint`, from whichever owner holds it (see [`Self::call_probe_key`]).
     fn ice_probe_key(&self, endpoint: EndpointId) -> Option<ProbeKey> {
         if let Some(key) = self.dtls_bridge().ice_probe_key(endpoint) {
             return Some(key);
         }
         let call_id = self.endpoint_calls.get(&endpoint)?.value().clone();
-        let party = self.calls.get(&call_id).and_then(|call| {
-            if call.near.rtp.id == endpoint {
-                Some(Party::Near)
-            } else {
-                call.far
-                    .as_ref()
-                    .is_some_and(|far| far.rtp.id == endpoint)
-                    .then_some(Party::Far)
-            }
-        })?;
-        let (near, far) = self.media.secure_legs(&call_id);
+        let call = self.calls.get(&call_id)?;
+        let (party, _) = Self::ice_legs(&call).find(|(_, leg)| *leg == endpoint)?;
+        self.call_probe_key(&call, party, endpoint)
+    }
+
+    /// The inbound key of `party`'s leg of `call` on `endpoint`, from whichever owner holds it: its
+    /// DTLS association, the media actor of its call, or the call itself for a single-leg call keyed
+    /// from the SDP (`near_secure_key`). Reads no engine map but `endpoint_calls` and the owners', so
+    /// it can run while the caller holds the call. (No SDES bridge party is ever `Authenticated`: see
+    /// [`ice_move_authority`].)
+    fn call_probe_key(&self, call: &Call, party: Party, endpoint: EndpointId) -> Option<ProbeKey> {
+        if let Some(key) = self.dtls_bridge().ice_probe_key(endpoint) {
+            return Some(key);
+        }
+        let (near, far) = self
+            .endpoint_calls
+            .get(&endpoint)
+            .map_or((None, None), |call_id| {
+                self.media.secure_legs(call_id.value())
+            });
         match party {
-            Party::Near => near,
+            Party::Near => near.or_else(|| call.near_secure_key.as_ref().map(|key| key.0.clone())),
             Party::Far => far,
         }
         .map(ProbeKey::Leg)
@@ -140,9 +217,9 @@ mod tests {
     }
 
     /// A crypto bridge sends to the signalled address; the DTLS bridge alone follows the selected
-    /// pair, so its DTLS parties move and every other party of a bridge stays.
+    /// pair, so its DTLS parties move by probe and every other party of a bridge on the ICE rule.
     #[test]
-    fn on_a_crypto_bridge_only_a_dtls_party_moves() {
+    fn on_a_crypto_bridge_only_a_dtls_party_moves_by_probe() {
         for (kind, party) in [
             (PipelineKind::Dtls, Party::Far),
             (PipelineKind::DtlsOfferer, Party::Near),
@@ -169,14 +246,15 @@ mod tests {
         ] {
             assert_eq!(
                 ice_move_authority(kind, true, party),
-                IceMoveAuthority::Refused,
+                IceMoveAuthority::IceRule,
                 "{kind:?} {party:?}"
             );
         }
     }
 
     #[test]
-    fn srtp_relayed_end_to_end_is_never_moved_while_the_same_relay_in_the_clear_is() {
+    fn srtp_relayed_end_to_end_follows_the_ice_rule_while_the_same_relay_in_the_clear_moves_on_media(
+    ) {
         for kind in [PipelineKind::Passthrough, PipelineKind::Media] {
             assert_eq!(
                 ice_move_authority(kind, false, Party::Near),
@@ -186,16 +264,30 @@ mod tests {
         }
         assert_eq!(
             ice_move_authority(PipelineKind::Passthrough, true, Party::Near),
-            IceMoveAuthority::Refused
+            IceMoveAuthority::IceRule
         );
         assert_eq!(
             ice_move_authority(PipelineKind::Passthrough, true, Party::Far),
-            IceMoveAuthority::Refused
+            IceMoveAuthority::IceRule
+        );
+    }
+
+    /// `answer_local` and `offer_local` key their sole party's SRTP themselves (`AttachNearSecureLeg`):
+    /// that leg moves on a probe its key authenticates, not on the ICE rule of a relayed one.
+    #[test]
+    fn a_secure_single_leg_call_the_engine_keys_moves_only_on_an_authenticated_probe() {
+        assert_eq!(
+            ice_move_authority(PipelineKind::Media, true, Party::Near),
+            IceMoveAuthority::Authenticated
+        );
+        assert_eq!(
+            ice_move_authority(PipelineKind::Media, true, Party::Far),
+            IceMoveAuthority::IceRule
         );
     }
 
     #[test]
-    fn a_leg_the_engine_does_not_carry_itself_stays_where_it_is() {
+    fn a_leg_the_engine_does_not_carry_itself_follows_the_ice_rule() {
         for kind in [
             PipelineKind::Ws,
             PipelineKind::Seated,
@@ -206,7 +298,7 @@ mod tests {
             for party in [Party::Near, Party::Far] {
                 assert_eq!(
                     ice_move_authority(kind, false, party),
-                    IceMoveAuthority::Refused,
+                    IceMoveAuthority::IceRule,
                     "{kind:?} {party:?}"
                 );
             }

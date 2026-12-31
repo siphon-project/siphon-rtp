@@ -38,6 +38,9 @@ pub(super) struct IceMoveTable {
     committed: Mutex<Vec<(EndpointId, SocketAddr)>>,
     /// Probes waiting for the engine ([`Datapath::take_ice_move_probes`](crate::Datapath::take_ice_move_probes)).
     probes: Mutex<Vec<IceMoveProbe>>,
+    /// Refusals and capped probes over the backend's lifetime ([`Datapath::ice_move_totals`](crate::Datapath::ice_move_totals)).
+    refusals_total: AtomicU64,
+    probes_capped_total: AtomicU64,
 }
 
 /// Lock `mutex`, taking the value of a poisoned one: these queues hold plain data a panicking holder
@@ -162,12 +165,14 @@ impl Inner {
     /// Commit the nomination of a check validated under session `generation`, if that session is
     /// still the current one (RFC 8445 §9.1.1.1: a restart's new credentials are a new session, and a
     /// check of the old one must not touch the path in it). The first nomination of a session selects
-    /// `source` as the endpoint's media path. A later one from another source is a later nomination,
-    /// which RFC 8445 §8.1.1 forbids and browsers send anyway; it is followed only within bounds
-    /// (docs/security-and-nat.md §4 layer 4, "a later nomination"): from a signalled candidate, in a
-    /// check not seen before (`transaction`, `None` for one the engine authenticated and answered
-    /// itself), it proposes a move, which the peer's own media then has to confirm. Returns whether
-    /// the source was selected.
+    /// `source` as the endpoint's media path. A later one is a later nomination, which RFC 8445 §8.1.1
+    /// forbids and browsers send anyway; it is followed only within bounds (docs/security-and-nat.md
+    /// §4 layer 4, "a later nomination"), and only in a check not seen before (`transaction`, `None`
+    /// for one the engine authenticated and answered itself). How depends on the endpoint's
+    /// [`IceMoveAuthority`]: under the ICE rule it moves the path at once if its priority is at least
+    /// the selected one's; otherwise it proposes a move (from a signalled candidate, or for a keyed leg
+    /// a peer-reflexive one too), which the peer's own media then has to confirm. Returns whether the
+    /// source was selected.
     pub(super) fn commit_nomination(
         &self,
         endpoint: EndpointId,
@@ -195,17 +200,41 @@ impl Inner {
         between: impl FnOnce(),
     ) -> bool {
         match self.ice_nominated.entry(endpoint) {
-            dashmap::mapref::entry::Entry::Occupied(_held) => {
+            dashmap::mapref::entry::Entry::Occupied(mut selected) => {
                 if !self.session_is(endpoint, generation) {
                     return false;
                 }
                 let fresh =
                     transaction.is_none_or(|transaction| self.first_sight(endpoint, transaction));
-                if fresh && self.is_signalled(endpoint, source) {
-                    between();
-                    self.propose_held(endpoint, source, generation);
+                if !fresh {
+                    return false;
                 }
-                false
+                match self.move_authority(endpoint).0 {
+                    IceMoveAuthority::IceRule => {
+                        if !crate::nomination_supersedes(Some(*selected.get()), priority) {
+                            self.refuse_move(endpoint, source, "of lower priority");
+                            return false;
+                        }
+                        selected.insert(priority);
+                        between();
+                        self.move_by_rule(endpoint, source);
+                        true
+                    }
+                    // A keyed leg's probe authenticates a peer-reflexive source as well as a
+                    // signalled one; a plain leg's media cannot, so it moves only to a signalled one.
+                    IceMoveAuthority::Authenticated => {
+                        between();
+                        self.propose_held(endpoint, source, generation);
+                        false
+                    }
+                    IceMoveAuthority::Media => {
+                        if self.is_signalled(endpoint, source) {
+                            between();
+                            self.propose_held(endpoint, source, generation);
+                        }
+                        false
+                    }
+                }
             }
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
                 if !self.session_is(endpoint, generation) {
@@ -280,12 +309,12 @@ impl Inner {
         self.touch(endpoint);
     }
 
-    /// The endpoint's move authority and its epoch (`Refused`, `0` when never set).
+    /// The endpoint's move authority and its epoch (`IceRule`, `0` when never set).
     pub(super) fn move_authority(&self, endpoint: EndpointId) -> (IceMoveAuthority, u64) {
         self.ice_moves
             .authority
             .get(&endpoint)
-            .map_or((IceMoveAuthority::Refused, 0), |entry| *entry)
+            .map_or((IceMoveAuthority::IceRule, 0), |entry| *entry)
     }
 
     /// Copy a datagram from the proposed source of an [`IceMoveAuthority::Authenticated`] endpoint
@@ -298,20 +327,29 @@ impl Inner {
         }
         let generation = self.live_generation(endpoint);
         let now = self.micros();
-        let admission = match self.ice_moves.state.get_mut(&endpoint) {
-            Some(mut state) => state.offer_probe(source, generation, now),
-            None => IceMoveProbeAdmission::None,
+        let (admission, proposal) = match self.ice_moves.state.get_mut(&endpoint) {
+            Some(mut state) => (
+                state.offer_probe(source, generation, now),
+                state.proposal_number(),
+            ),
+            None => (IceMoveProbeAdmission::None, 0),
         };
         match admission {
             IceMoveProbeAdmission::Probe => locked(&self.ice_moves.probes).push(IceMoveProbe {
                 endpoint,
                 source,
                 epoch,
+                proposal,
                 data: Bytes::copy_from_slice(payload),
             }),
             // The receive path stops looking for it.
             IceMoveProbeAdmission::Withdrawn => self.touch(endpoint),
-            IceMoveProbeAdmission::Capped | IceMoveProbeAdmission::None => {}
+            IceMoveProbeAdmission::Capped => {
+                self.ice_moves
+                    .probes_capped_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            IceMoveProbeAdmission::None => {}
         }
     }
 
@@ -331,9 +369,12 @@ impl Inner {
         let generation = self.live_generation(endpoint);
         let now = self.micros();
         let verdict = match self.ice_moves.state.get_mut(&endpoint) {
-            Some(mut state) => {
-                state.settle_probe(probe.source, generation, now, authenticated && current)
-            }
+            Some(mut state) => state.settle_probe(
+                (probe.source, probe.proposal),
+                generation,
+                now,
+                authenticated && current,
+            ),
             None => IceMoveVerdict::None,
         };
         match verdict {
@@ -377,12 +418,31 @@ impl Inner {
             .unwrap_or_default()
     }
 
-    /// Drop everything kept to follow a later nomination on `endpoint`, as it goes.
-    pub(super) fn forget_moves(&self, endpoint: EndpointId) {
+    /// [`Datapath::ice_move_totals`](crate::Datapath::ice_move_totals).
+    pub(super) fn move_totals(&self) -> crate::IceMoveCounters {
+        crate::IceMoveCounters {
+            refusals: self.ice_moves.refusals_total.load(Ordering::Relaxed),
+            probes_capped: self.ice_moves.probes_capped_total.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Drop `endpoint`'s ICE session and everything kept to follow a later nomination on it, as it
+    /// goes: its credentials, generation and path, then the nomination entry itself. All under that
+    /// entry, so a nomination, move or probe settling against the endpoint either completes before
+    /// the removal (and is removed with it) or finds no session and writes nothing back.
+    pub(super) fn forget_ice(&self, endpoint: EndpointId) {
+        let entry = self.ice_nominated.entry(endpoint);
+        self.ice.remove(&endpoint);
+        self.ice_generation.remove(&endpoint);
+        self.latched.remove(&endpoint);
         self.ice_moves.state.remove(&endpoint);
         self.ice_moves.authority.remove(&endpoint);
         self.ice_remote_candidates.remove(&endpoint);
         locked(&self.ice_moves.probes).retain(|probe| probe.endpoint != endpoint);
+        locked(&self.ice_moves.committed).retain(|(moved, _)| *moved != endpoint);
+        if let dashmap::mapref::entry::Entry::Occupied(nominated) = entry {
+            nominated.remove();
+        }
     }
 
     /// Whether `source` is one of the peer's signalled candidates on this ice-lite endpoint.
@@ -427,24 +487,54 @@ impl Inner {
             Some(current) if current != source => {}
             _ => return false,
         }
-        let mut state = self.ice_moves.state.entry(endpoint).or_default();
-        if self.move_authority(endpoint).0 == IceMoveAuthority::Refused {
-            // Fail closed: a leg the engine cannot authenticate, or has not classified, stays put.
-            if state.refuse(source) {
-                tracing::info!(
-                    target: "siphon_rtp::ice",
-                    ?endpoint, %source, refusals = state.refusals(),
-                    "later ICE nomination not followed: this leg's media cannot confirm a move"
-                );
-            }
+        if self.move_authority(endpoint).0 == IceMoveAuthority::IceRule {
+            // Only a full agent proposes here: under the ICE rule a later nomination moves on its
+            // priority as the responder sees it, and a full agent's never moves (as before the rule
+            // was hardened).
+            self.refuse_move(endpoint, source, "proposed by a full agent");
             return false;
         }
+        let mut state = self.ice_moves.state.entry(endpoint).or_default();
         let now = self.micros();
         state.propose(source, generation, now);
         drop(state);
         // The receive path reads the proposal from its cached route.
         self.touch(endpoint);
         true
+    }
+
+    /// Count, and log once per source, a later nomination of `source` an
+    /// [`IceMoveAuthority::IceRule`] endpoint does not follow, for `why`. Called with the nomination
+    /// entry held.
+    fn refuse_move(&self, endpoint: EndpointId, source: SocketAddr, why: &'static str) {
+        self.ice_moves
+            .refusals_total
+            .fetch_add(1, Ordering::Relaxed);
+        let mut state = self.ice_moves.state.entry(endpoint).or_default();
+        if state.refuse(source) {
+            tracing::info!(
+                target: "siphon_rtp::ice",
+                ?endpoint, %source, refusals = state.refusals(), why,
+                "later ICE nomination not followed under the ICE rule"
+            );
+        }
+    }
+
+    /// Move `endpoint`'s path to `source` on a later nomination the ICE rule follows. A nomination of
+    /// the pair already selected (a peer that sets USE-CANDIDATE on every check of it) moves nothing.
+    /// Called with the nomination entry held.
+    fn move_by_rule(&self, endpoint: EndpointId, source: SocketAddr) {
+        if self
+            .latched
+            .get(&endpoint)
+            .is_some_and(|latch| latch.source == source)
+        {
+            return;
+        }
+        if let Some(mut state) = self.ice_moves.state.get_mut(&endpoint) {
+            state.moved_by_rule();
+        }
+        self.move_path(endpoint, source, None);
     }
 
     /// Commit the proposed move of `endpoint`'s path if `datagram`, refused by the layer-4 gate as
@@ -459,6 +549,10 @@ impl Inner {
         datagram: &[u8],
     ) -> bool {
         let _held = self.ice_nominated.entry(endpoint);
+        // The route the receive path read may predate a re-keying: only a plain leg's media commits.
+        if self.move_authority(endpoint).0 != IceMoveAuthority::Media {
+            return false;
+        }
         let generation = self.live_generation(endpoint);
         let now = self.micros();
         let stream_ssrc = self.latched.get(&endpoint).and_then(|latch| latch.ssrc);

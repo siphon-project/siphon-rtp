@@ -3,6 +3,8 @@
 //! while one stands must do **zero heap allocation**: the media that does not confirm it, the probes a
 //! capped proposal refuses, the engine's verdicts on probes that did not authenticate, and the streams
 //! the path already carries. A counting global allocator proves a tight loop of them allocates nothing.
+//! This covers the shared state machine; the loopback backend's own receive-path calls into it are
+//! measured the same way in its unit tests (`udp/ice_alloc_tests.rs`).
 
 #![allow(
     clippy::unwrap_used,
@@ -70,11 +72,12 @@ fn a_standing_proposal_costs_no_allocation_per_datagram() {
             IceMoveProbeAdmission::Probe
         );
         assert_eq!(
-            state.settle_probe(pending, 1, 10, false),
+            state.settle_probe((pending, state.proposal_number()), 1, 10, false),
             IceMoveVerdict::Pending
         );
     }
 
+    let proposal = state.proposal_number();
     ARMED.with(|armed| armed.set(true));
     for now in 0..10_000u64 {
         assert_eq!(
@@ -86,7 +89,7 @@ fn a_standing_proposal_costs_no_allocation_per_datagram() {
             IceMoveProbeAdmission::Capped
         );
         assert_eq!(
-            state.settle_probe(pending, 1, now, false),
+            state.settle_probe((pending, proposal), 1, now, false),
             IceMoveVerdict::Pending
         );
         assert!(!state.learn_stream(carried));
