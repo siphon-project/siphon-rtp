@@ -591,8 +591,16 @@ join the browser's leg into the caller's relay, then drop the bot's call:
 Recordings, DTMF blocks, WebSocket tees, SIPREC subscriptions, lawful interception and pcap
 captures of either call keep running through the join (the same file, the same connection), and
 `start_capture`, `stop_capture` and the other carried verbs work while joined. Echo mode, a
-WebSocket bridge, a secure-bridge tap, a multi-source tee and a DTLS leg on both sides are refused by
-name; see `join_leg` in [the control reference](../control/json.md).
+WebSocket bridge, a secure-bridge tap and a multi-source tee are refused by name; see `join_leg` in
+[the control reference](../control/json.md).
+
+The same works browser to browser. When the caller's call is itself a browser on DTLS-SRTP (an
+`answer_local` or `offer_local` call, or the kept leg of a relayed call whose other leg is released
+by the join), both associations stay as they are: neither browser handshakes again, each keeps its
+own fingerprint, ICE session and SRTP state, and the relay decrypts under one association and
+encrypts under the other. `unjoin_leg` hands each browser back to its own call without a handshake.
+A plain or SDES leg cannot be lent: only a DTLS-SRTP leg, the one a browser keeps, is
+(`join-leg-lender-not-dtls`).
 
 ## See also
 

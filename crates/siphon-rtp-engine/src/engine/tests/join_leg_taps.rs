@@ -150,12 +150,14 @@ fn browser_runs() -> Vec<(bool, usize)> {
 #[test]
 fn a_ws_tee_of_the_host_streams_its_party_on_one_connection_through_the_join() {
     on_big_stack(async {
-        let mut rig = rig(HostKeying::Plain).await;
-        let server = tee_on(&rig, CALLER_CALL, CALLER_TAG, false).await;
-        conversation(&mut rig).await;
-        assert_runs(&server, 1, 0, &host_runs());
-        assert_one_connection(&server, "the host's tee");
-        assert!(rig.engine.ws_tees.contains_key(CALLER_CALL));
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            let mut rig = rig(keying).await;
+            let server = tee_on(&rig, CALLER_CALL, CALLER_TAG, false).await;
+            conversation(&mut rig).await;
+            assert_runs(&server, 1, 0, &host_runs());
+            assert_one_connection(&server, "the host's tee");
+            assert!(rig.engine.ws_tees.contains_key(CALLER_CALL));
+        }
     });
 }
 
@@ -163,11 +165,13 @@ fn a_ws_tee_of_the_host_streams_its_party_on_one_connection_through_the_join() {
 #[test]
 fn a_ws_tee_of_the_lender_streams_its_party_on_one_connection_through_the_join() {
     on_big_stack(async {
-        let mut rig = rig(HostKeying::Plain).await;
-        let server = tee_on(&rig, BROWSER_CALL, BROWSER_TAG, false).await;
-        conversation(&mut rig).await;
-        assert_runs(&server, 1, 0, &browser_runs());
-        assert_one_connection(&server, "the lender's tee");
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            let mut rig = rig(keying).await;
+            let server = tee_on(&rig, BROWSER_CALL, BROWSER_TAG, false).await;
+            conversation(&mut rig).await;
+            assert_runs(&server, 1, 0, &browser_runs());
+            assert_one_connection(&server, "the lender's tee");
+        }
     });
 }
 
@@ -175,14 +179,16 @@ fn a_ws_tee_of_the_lender_streams_its_party_on_one_connection_through_the_join()
 #[test]
 fn tees_on_both_calls_each_carry_their_own_party_through_the_join() {
     on_big_stack(async {
-        let mut rig = rig(HostKeying::Plain).await;
-        let host = tee_on(&rig, CALLER_CALL, CALLER_TAG, false).await;
-        let lender = tee_on(&rig, BROWSER_CALL, BROWSER_TAG, false).await;
-        conversation(&mut rig).await;
-        assert_runs(&host, 1, 0, &host_runs());
-        assert_runs(&lender, 1, 0, &browser_runs());
-        assert_one_connection(&host, "host");
-        assert_one_connection(&lender, "lender");
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            let mut rig = rig(keying).await;
+            let host = tee_on(&rig, CALLER_CALL, CALLER_TAG, false).await;
+            let lender = tee_on(&rig, BROWSER_CALL, BROWSER_TAG, false).await;
+            conversation(&mut rig).await;
+            assert_runs(&host, 1, 0, &host_runs());
+            assert_runs(&lender, 1, 0, &browser_runs());
+            assert_one_connection(&host, "host");
+            assert_one_connection(&lender, "lender");
+        }
     });
 }
 
@@ -666,20 +672,27 @@ fn count_of(collected: &Collected, payload_type: u8, ssrc: u32) -> usize {
 #[test]
 fn a_siprec_subscription_on_each_call_keeps_copying_its_own_party_through_the_join() {
     on_big_stack(async {
-        let mut rig = rig(HostKeying::Plain).await;
-        let (host_srs, host_address) = bound_on(31).await;
-        let (lender_srs, lender_address) = bound_on(32).await;
-        let (host_seen, lender_seen) = (collect(host_srs), collect(lender_srs));
-        subscribe_and_answer(&rig, CALLER_CALL, CALLER_TAG, host_address).await;
-        subscribe_and_answer(&rig, BROWSER_CALL, BROWSER_TAG, lender_address).await;
-        conversation(&mut rig).await;
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let sent = n(BEFORE) * 2 + n(SOLO) * 3;
-        let (host_count, lender_count) = (
-            count_of(&host_seen, 0, 0x0C0C_0C0C),
-            count_of(&lender_seen, 111, super::join_leg::BROWSER_SSRC),
-        );
-        assert!(
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            // The payload type and SSRC the host sends: PCMU from a plain caller, Opus from a browser.
+            let host_stream = if keying == HostKeying::Dtls {
+                (111, super::join_leg::HOST_BROWSER_SSRC)
+            } else {
+                (0, 0x0C0C_0C0C)
+            };
+            let mut rig = rig(keying).await;
+            let (host_srs, host_address) = bound_on(31).await;
+            let (lender_srs, lender_address) = bound_on(32).await;
+            let (host_seen, lender_seen) = (collect(host_srs), collect(lender_srs));
+            subscribe_and_answer(&rig, CALLER_CALL, CALLER_TAG, host_address).await;
+            subscribe_and_answer(&rig, BROWSER_CALL, BROWSER_TAG, lender_address).await;
+            conversation(&mut rig).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let sent = n(BEFORE) * 2 + n(SOLO) * 3;
+            let (host_count, lender_count) = (
+                count_of(&host_seen, host_stream.0, host_stream.1),
+                count_of(&lender_seen, 111, super::join_leg::BROWSER_SSRC),
+            );
+            assert!(
             host_count.abs_diff(sent) <= 3 && lender_count.abs_diff(sent) <= 3,
             "every packet is copied: {host_count} and {lender_count} of {sent}; lender saw {:?}",
             lender_seen
@@ -689,16 +702,17 @@ fn a_siprec_subscription_on_each_call_keeps_copying_its_own_party_through_the_jo
                 .take(3)
                 .collect::<Vec<_>>()
         );
-        for seen in [&host_seen, &lender_seen] {
-            assert_eq!(
-                seen.lock().expect("recorder").len(),
-                if Arc::ptr_eq(seen, &host_seen) {
-                    host_count
-                } else {
-                    lender_count
-                },
-                "nothing but the call's own stream reaches its recorder"
-            );
+            for seen in [&host_seen, &lender_seen] {
+                assert_eq!(
+                    seen.lock().expect("recorder").len(),
+                    if Arc::ptr_eq(seen, &host_seen) {
+                        host_count
+                    } else {
+                        lender_count
+                    },
+                    "nothing but the call's own stream reaches its recorder"
+                );
+            }
         }
     });
 }

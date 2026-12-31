@@ -1,6 +1,7 @@
 //! `join_leg`: join the single leg of one call (the **lender**, a browser's DTLS-SRTP `answer_local`
-//! or `offer_local` call) with a leg of another (the **host**, a plain RTP or SDES call) in one
-//! relay, without moving either call.
+//! or `offer_local` call) with a leg of another (the **host**: a plain RTP, SDES or DTLS-SRTP call)
+//! in one relay, without moving either call. A DTLS host is keyed the way the lender is, by its own
+//! association (the relay is `DtlsBothMedia`-shaped); neither association is touched.
 //!
 //! Neither call is signalled and neither changes its dialog state (SDP origin, ICE credentials, DTLS
 //! identity, TURN tag, owner). Only the media owner of the lender's endpoint changes: the relay runs
@@ -84,8 +85,8 @@ mod restore;
 pub(in crate::engine) mod taps;
 pub(in crate::engine) mod unjoin;
 
-pub(super) use plan::JoinRole;
-use plan::{refused, LegRead};
+use plan::refused;
+pub(super) use plan::{JoinRole, LegRead};
 use restore::HeldLeg;
 
 /// Where a call stands in a join.
@@ -426,6 +427,8 @@ pub(super) struct JoinPause {
     surrender_fault: Mutex<Option<String>>,
     /// The next restore of a captured two-party host cannot put its capture back, once.
     capture_restore_fault: std::sync::atomic::AtomicBool,
+    /// The next retarget of a DTLS host's flow fails, once.
+    host_retarget_fault: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -456,6 +459,18 @@ impl JoinPause {
     pub(super) fn fail_capture_restore(&self) {
         self.capture_restore_fault
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Make the next retarget of a DTLS host's flow fail, once.
+    pub(super) fn fail_host_retarget(&self) {
+        self.host_retarget_fault
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the injected failure of a DTLS host's retarget is armed (and consume it).
+    pub(super) fn take_host_retarget_fault(&self) -> bool {
+        self.host_retarget_fault
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(super) fn take_capture_restore_fault(&self) -> bool {
@@ -659,9 +674,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             };
         // RFC 5764 §4.2: no SRTP key before the DTLS handshake completes. A join that arrives while it
         // runs waits for it (bounded).
-        if self.await_dtls_key(lent_first.seat.leg.rtp.id).await
-            != crate::dtls_bridge::KeyWait::Keyed
-        {
+        // A host's DTLS legs are waited for the same way, each on its own association.
+        let unkeyed = !self.await_join_keys(&host_first, &lent_first).await;
+        if unkeyed {
             if let Some(gone) = [call_id, lender_id]
                 .into_iter()
                 .find(|id| !self.calls.contains_key(*id))
@@ -670,7 +685,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
             return *refused(
                 "dtls-pending",
-                "the lent leg's DTLS-SRTP handshake has not completed",
+                "a DTLS-SRTP leg's handshake has not completed",
             );
         }
         // Everything that refuses on what the calls are now is decided before a recording is
@@ -691,6 +706,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 self.build_join_relay(&host_first, &lent_first, host_remote, lent_remote)
             {
                 return *refused("no-transcode", &reason);
+            }
+            if let Some((token, reason)) = self.host_takeover_refusal(&host_first) {
+                return *refused(token, &reason);
             }
         }
         #[cfg(test)]
@@ -754,6 +772,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Ok(media_call) => media_call,
             Err(reason) => return *refused("no-transcode", &reason),
         };
+
+        // What the host's own take-over refuses for, with the lock held and the calls as they are.
+        if let Some((token, reason)) = self.host_takeover_refusal(&host) {
+            return *refused(token, &reason);
+        }
 
         // Where each call's attachments sit on the relay, settled with the other refusals.
         let (host_placement, lent_placement) = match self.join_placements(&host, &lent) {
@@ -869,6 +892,21 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 )
                 .await;
         };
+        // A DTLS host is keyed by the retarget below, as the lender is; an SDES host's key is the
+        // call's own and goes in now. Checked before anything is registered or redirected.
+        let host_dtls = host.seat.keying.is_dtls();
+        if host_dtls && host_key.is_none() {
+            return self
+                .unwind_commit(
+                    "the host leg's keys were not handed over",
+                    held_host(None),
+                    held_lent(Some(lent_key)),
+                    None,
+                    None,
+                    stopped,
+                )
+                .await;
+        }
         let mut media_call = media_call;
         media_call.carry_ingress(
             host.seat.leg.rtp.id,
@@ -882,7 +920,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             &lent_taken.latch,
             Some(lent_remote),
         );
-        if let Some(key) = &host_key {
+        if let Some(key) = host_key.as_ref().filter(|_| !host_dtls) {
             media_call = media_call.with_near_secure_leg(key.clone());
         }
         // A block of a party's telephone-events (`block_dtmf`) is in force from the relay's first
@@ -939,9 +977,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         // The lender's association keeps its flow; only the owner it keys and feeds changes. Never
         // `renegotiate`: that re-derives the gate from the signalled address (docs/security-and-nat.md).
-        let retargeted = self.retarget_lent_flow(call_id, &lent, lent_key.clone());
+        let retargeted = match host_key.as_ref().filter(|_| host_dtls) {
+            Some(key) => self.retarget_host_flow(call_id, &host, key.clone()),
+            None => Ok(()),
+        }
+        .and_then(|()| self.retarget_lent_flow(call_id, &lent, lent_key.clone()));
         if let Err(reason) = retargeted {
-            tracing::error!(target: "siphon_rtp::media", call_id, reason, "join_leg: retarget the lent leg");
+            tracing::error!(target: "siphon_rtp::media", call_id, reason, "join_leg: retarget a DTLS leg's flow");
             return self
                 .unwind_commit(
                     reason,
@@ -963,7 +1005,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
         #[cfg(test)]
         self.join_pause.at(JoinPoint::BeforeRecord).await;
-        if let Err(gone) = self.record_join(&host, &lent, host_key.clone()) {
+        // A DTLS host's key stays with its association on the bridge (retained for a re-offer); only
+        // an SDES host's is the call's own to re-key in place.
+        let recorded_key = host_key.clone().filter(|_| !host_dtls);
+        if let Err(gone) = self.record_join(&host, &lent, recorded_key) {
             // A call was deleted, or created again, while the join moved: the survivor goes back.
             return self
                 .unwind_commit(
@@ -1085,6 +1130,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // The lent leg's key comes from its handshake's retained copy, once the flow is retargeted.
         .with_far_secure_pending()
         .with_egress_gates(host.receives, lent.receives);
+        // A host keyed by its own DTLS handshake (RFC 5764 §4.2) is a second awaited key: the relay
+        // opens only once both associations have delivered theirs (`PipelineKind::DtlsBothMedia`).
+        if host.seat.keying.is_dtls() {
+            call = call.with_caller_secure_pending();
+        }
         // An ICE leg sends nowhere until a pair is selected (RFC 8445 §12).
         for read in [host, lent] {
             if read.ice {
@@ -1121,6 +1171,27 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             dtmf_blocked: taken.attached.dtmf_blocked,
             dtmf_blocked_legs: taken.attached.dtmf_blocked_legs,
         })
+    }
+
+    /// Point the host's DTLS flow at the relay as its caller party A, delivering its key
+    /// (RFC 5764 §4.2). Like the lender's, the association, gate and latch stay.
+    fn retarget_host_flow(
+        &self,
+        host_call_id: &str,
+        host: &LegRead,
+        key: Arc<Mutex<SecureLeg>>,
+    ) -> Result<(), &'static str> {
+        #[cfg(test)]
+        if self.join_pause.take_host_retarget_fault() {
+            return Err("the host leg's DTLS flow could not be retargeted (injected)");
+        }
+        let target = PipelineTarget::Call {
+            media: self.media.clone(),
+            call_id: host_call_id.to_string(),
+            party: KeyedParty::Caller,
+        };
+        self.dtls_bridge()
+            .retarget(host.seat.leg.rtp.id, target, Some(key))
     }
 
     /// Point the lent leg's DTLS flow at the relay, delivering its key (RFC 5764 §4.2).

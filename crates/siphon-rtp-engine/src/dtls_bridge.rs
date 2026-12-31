@@ -1338,18 +1338,13 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
         let Some(mut flow) = self.flows.get_mut(&endpoint) else {
             return Err("no DTLS flow on the endpoint");
         };
-        if flow.bridges_dtls() {
-            return Err("the DTLS leg is bridged to a second DTLS association");
+        if let Some(reason) = Self::hand_over_flow_refusal(&flow) {
+            return Err(reason);
         }
         match &mut flow.direction {
             Direction::Pipeline {
-                target: current,
-                keyed,
-                ..
+                target: current, ..
             } => {
-                if !keyed.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err("the DTLS handshake has not completed");
-                }
                 *current = target;
                 drop(flow);
                 self.pipeline_keys.remove(&endpoint);
@@ -1380,6 +1375,37 @@ impl<D: Datapath + Clone + 'static> DtlsBridge<D> {
                 Ok(Some(leg))
             }
             Direction::Encrypt => Err("the endpoint faces the plain party, not the DTLS one"),
+        }
+    }
+
+    /// Why [`Self::hand_to_conference`] would refuse `endpoint` now, without moving anything: the
+    /// check a `join_leg` makes before it surrenders the lender, since the host's hand-over runs
+    /// after. `None` when the hand-over would go through.
+    #[must_use]
+    pub fn hand_over_refusal(&self, endpoint: EndpointId) -> Option<&'static str> {
+        match self.flows.get(&endpoint) {
+            Some(flow) => Self::hand_over_flow_refusal(&flow),
+            None => Some("no DTLS flow on the endpoint"),
+        }
+    }
+
+    /// The reasons a flow's key cannot be handed to a new owner, shared by the hand-over and by the
+    /// check that precedes it.
+    fn hand_over_flow_refusal(flow: &Flow) -> Option<&'static str> {
+        if flow.bridges_dtls() {
+            return Some("the DTLS leg is bridged to a second DTLS association");
+        }
+        match &flow.direction {
+            Direction::Pipeline { keyed, .. } => (!keyed
+                .load(std::sync::atomic::Ordering::Acquire))
+            .then_some("the DTLS handshake has not completed"),
+            Direction::Decrypt { .. } => match flow.secure.lock() {
+                Ok(guard) => guard
+                    .is_none()
+                    .then_some("the DTLS handshake has not completed"),
+                Err(_) => Some("the DTLS leg's key is poisoned"),
+            },
+            Direction::Encrypt => Some("the endpoint faces the plain party, not the DTLS one"),
         }
     }
 
@@ -3706,6 +3732,95 @@ mod tests {
             .sessions
             .iter()
             .for_each(|entry| entry.value().abort());
+    }
+
+    fn hand_over_plan(secure: &Endpoint, plain: &Endpoint) -> DtlsCallPlan {
+        let peer = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 40000));
+        DtlsCallPlan {
+            tls_ids: crate::dtls_bridge::SessionTlsIds::default(),
+            plain_endpoint: plain.id,
+            plain_source: SourceFilter::Any,
+            plain_dst: peer,
+            secure_endpoint: secure.id,
+            secure_source: SourceFilter::Exact(peer.ip()),
+            secure_dst: peer,
+            secure_local: secure.local_addr,
+            certificate: DtlsCertificate::generate().expect("cert"),
+            role: DtlsRole::Server,
+            peer_fingerprint: DtlsCertificate::generate().expect("cert").fingerprint(),
+            gate_on_ice: false,
+            latch_off: false,
+            ice_validated: None,
+            plain_rtcp: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pipeline_flow_hands_over_only_once_keyed() {
+        // What a join_leg asks before it surrenders the lender: the answer is the one the hand-over
+        // itself would give, so a host whose key is not there yet is refused up front.
+        let datapath = UdpLoopbackDatapath::new();
+        let secure = datapath.alloc_endpoint().await.expect("alloc secure");
+        let plain = datapath.alloc_endpoint().await.expect("alloc plain");
+        let bridge = DtlsBridge::new(datapath.clone());
+        let media = Arc::new(crate::media_pipeline::MediaRegistry::default());
+        bridge.register_for_pipeline(
+            hand_over_plan(&secure, &plain),
+            PipelineTarget::Call {
+                media,
+                call_id: "call".to_string(),
+                party: KeyedParty::SoleParty,
+            },
+        );
+        assert_eq!(
+            bridge.hand_over_refusal(secure.id),
+            Some("the DTLS handshake has not completed")
+        );
+        let keyed = match bridge
+            .flows
+            .get(&secure.id)
+            .map(|flow| match &flow.direction {
+                Direction::Pipeline { keyed, .. } => keyed.clone(),
+                _ => panic!("a pipeline flow"),
+            }) {
+            Some(keyed) => keyed,
+            None => panic!("the flow is registered"),
+        };
+        keyed.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(bridge.hand_over_refusal(secure.id), None, "keyed: it goes");
+        assert_eq!(
+            bridge.hand_over_refusal(plain.id),
+            Some("no DTLS flow on the endpoint"),
+            "a pipeline flow owns only the secure endpoint"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relaying_flow_hands_over_by_the_key_it_holds_and_the_plain_side_never() {
+        let datapath = UdpLoopbackDatapath::new();
+        let secure = datapath.alloc_endpoint().await.expect("alloc secure");
+        let plain = datapath.alloc_endpoint().await.expect("alloc plain");
+        let bridge = DtlsBridge::new(datapath.clone());
+        bridge.register(hand_over_plan(&secure, &plain));
+        assert_eq!(
+            bridge.hand_over_refusal(secure.id),
+            Some("the DTLS handshake has not completed"),
+            "a decrypting flow with no key"
+        );
+        assert_eq!(
+            bridge.hand_over_refusal(plain.id),
+            Some("the endpoint faces the plain party, not the DTLS one"),
+            "the encrypting direction"
+        );
+        assert_eq!(
+            bridge.hand_over_refusal(EndpointId(u64::MAX)),
+            Some("no DTLS flow on the endpoint")
+        );
+        if let Some(flow) = bridge.flows.get(&secure.id) {
+            let key = || siphon_rtp_srtp::sdes::SrtpKeyMaterial::generate().expect("key");
+            *flow.secure.lock().expect("lock") = Some(SecureLeg::new(&key(), &key()));
+        }
+        assert_eq!(bridge.hand_over_refusal(secure.id), None, "keyed: it goes");
     }
 
     /// What RTCP does across a bridge that renumbers its RTP (RFC 3550 §7.1).

@@ -16,7 +16,7 @@
 
 use siphon_rtp_datapath::{Datapath, EndpointId};
 
-use crate::dtls_bridge::both_hold::{BothLegGiveBack, BothLegHeld};
+use crate::dtls_bridge::both_hold::{BothLegGiveBack, BothLegHeld, BothLegView};
 use crate::dtls_bridge::{KeyWait, KeyedParty, PipelineTarget};
 use crate::media_pipeline::{HeldTaps, MediaControl};
 
@@ -44,19 +44,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 return Err("call no longer exists".to_string());
             }
         }
-        let (near_view, far_view) = dtls
-            .hold_both_view(near.rtp.id, far.rtp.id)
-            .map_err(str::to_string)?;
-        let destination = |view: Option<std::net::SocketAddr>, leg: &Leg| {
-            view.or(leg.remote_rtp)
-                .ok_or_else(|| "a DTLS leg has no destination yet".to_string())
-        };
-        let directions = HeldDirections {
-            near_gate: near_view.gate,
-            far_gate: far_view.gate,
-            near_dst: destination(near_view.destination, &near)?,
-            far_dst: destination(far_view.destination, &far)?,
-        };
+        let (near_view, far_view, directions) = self
+            .dtls_both_hold_plan(inputs)
+            .map_err(|(_, reason)| reason)?;
         // Both parties are keyed by the controls that follow the resume, one at a time: the call
         // opens on the second (RFC 5764 §4.2), never on the first.
         let call = gated_for_held_dtls(
@@ -131,6 +121,57 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
         }
         Ok(())
+    }
+
+    /// What holding a `DtlsBoth` call needs from its two legs, read without changing anything: each
+    /// leg as the bridge relays it, and where each party is now. The refusal is a `join_leg` token
+    /// and the reason: a leg that is not keyed or has no destination yet is `dtls-pending`.
+    fn dtls_both_hold_plan(
+        &self,
+        inputs: &HoldInputs,
+    ) -> Result<(BothLegView, BothLegView, HeldDirections), (&'static str, String)> {
+        let (near, far) = (inputs.near, inputs.far);
+        let (near_view, far_view) = self
+            .dtls_bridge()
+            .hold_both_view(near.rtp.id, far.rtp.id)
+            .map_err(|reason| ("dtls-pending", reason.to_string()))?;
+        let destination = |view: Option<std::net::SocketAddr>, leg: &Leg| {
+            view.or(leg.remote_rtp).ok_or_else(|| {
+                (
+                    "dtls-pending",
+                    "a DTLS leg has no destination yet".to_string(),
+                )
+            })
+        };
+        let directions = HeldDirections {
+            near_gate: near_view.gate,
+            far_gate: far_view.gate,
+            near_dst: destination(near_view.destination, &near)?,
+            far_dst: destination(far_view.destination, &far)?,
+        };
+        Ok((near_view, far_view, directions))
+    }
+
+    /// Why moving the `DtlsBoth` call `call_id` into the decoding actor would refuse, as a
+    /// `join_leg` token and reason, decided without changing anything: a join runs this while both
+    /// calls still relay, so a host that is a bridge between two associations is never left stopped
+    /// by a refusal found after the lender was surrendered. The moves that can still fail then
+    /// (the actor going away, a concurrent teardown) are not decidable here.
+    pub(in crate::engine) fn dtls_both_join_refusal(
+        &self,
+        call_id: &str,
+    ) -> Option<(&'static str, String)> {
+        let inputs = match self.hold_inputs(call_id) {
+            Ok(inputs) => inputs,
+            Err(reason) => return Some(("busy", reason)),
+        };
+        let (_, _, directions) = match self.dtls_both_hold_plan(&inputs) {
+            Ok(plan) => plan,
+            Err(refusal) => return Some(refusal),
+        };
+        self.held_media_call(call_id, &inputs, &directions, true)
+            .err()
+            .map(|reason| ("no-transcode", reason))
     }
 
     /// Move a `DtlsBoth` call into the decoding actor for good, as the media twin it would have

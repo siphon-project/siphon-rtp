@@ -62,6 +62,15 @@ impl Rig {
 
     /// The caller's re-offer: plain PCMU, `direction`, from the address it first signalled.
     fn caller_reoffer(&self, direction: &str) -> Command {
+        // A DTLS host restates its own association, as the browser does.
+        if let Some(host) = &self.host_browser {
+            return super::join_leg_dtls_both::host_reoffer(
+                self,
+                direction,
+                &host.fingerprint,
+                "passive",
+            );
+        }
         let address = self.caller.local_addr().expect("caller address");
         reoffer(
             &self.caller_call,
@@ -314,36 +323,38 @@ fn a_reoffer_of_the_host_answers_the_caller_as_its_own_call_and_keeps_the_join()
 #[test]
 fn a_browser_hold_stops_the_media_toward_it_and_the_unhold_resumes_it() {
     on_big_stack(async {
-        let mut rig = rig(HostKeying::Plain).await;
-        rig.join_ok().await;
-        assert!(rig.talks_both_ways(100).await);
-        let held = rig.answered(rig.browser_reoffer("sendonly")).await;
-        assert_eq!(
-            held.direction,
-            sdp::MediaDirection::RecvOnly,
-            "RFC 3264 §6.1: a hold offered sendonly is answered recvonly"
-        );
-        // What was in flight before the hold is drained, then nothing more may arrive.
-        rig.drain().await;
-        rig.caller_sends(400, 40).await;
-        assert_eq!(
-            rig.media_toward_browser(Duration::from_millis(300)).await,
-            0,
-            "no RTP at all is sent toward a party that does not receive"
-        );
-        // The browser still sends, and the caller still hears it.
-        rig.browser_sends(500, 40).await;
-        assert!(
-            rig.caller_hears_loud(Duration::from_millis(400)).await,
-            "the other direction is unaffected throughout"
-        );
-        let resumed = rig.answered(rig.browser_reoffer("sendrecv")).await;
-        assert_eq!(resumed.direction, sdp::MediaDirection::SendRecv);
-        assert!(
-            rig.talks_both_ways(600).await,
-            "media resumes after the unhold"
-        );
-        assert_eq!(rig.kinds(), (PipelineKind::Joined, PipelineKind::Lent));
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            let mut rig = rig(keying).await;
+            rig.join_ok().await;
+            assert!(rig.talks_both_ways(100).await);
+            let held = rig.answered(rig.browser_reoffer("sendonly")).await;
+            assert_eq!(
+                held.direction,
+                sdp::MediaDirection::RecvOnly,
+                "RFC 3264 §6.1: a hold offered sendonly is answered recvonly"
+            );
+            // What was in flight before the hold is drained, then nothing more may arrive.
+            rig.drain().await;
+            rig.caller_sends(400, 40).await;
+            assert_eq!(
+                rig.media_toward_browser(Duration::from_millis(300)).await,
+                0,
+                "no RTP at all is sent toward a party that does not receive"
+            );
+            // The browser still sends, and the caller still hears it.
+            rig.browser_sends(500, 40).await;
+            assert!(
+                rig.caller_hears_loud(Duration::from_millis(400)).await,
+                "the other direction is unaffected throughout"
+            );
+            let resumed = rig.answered(rig.browser_reoffer("sendrecv")).await;
+            assert_eq!(resumed.direction, sdp::MediaDirection::SendRecv);
+            assert!(
+                rig.talks_both_ways(600).await,
+                "media resumes after the unhold"
+            );
+            assert_eq!(rig.kinds(), (PipelineKind::Joined, PipelineKind::Lent));
+        }
     });
 }
 
@@ -352,28 +363,30 @@ fn a_browser_hold_stops_the_media_toward_it_and_the_unhold_resumes_it() {
 #[test]
 fn a_caller_hold_stops_the_media_toward_the_caller_only() {
     on_big_stack(async {
-        let mut rig = rig(HostKeying::Plain).await;
-        rig.join_ok().await;
-        assert!(rig.talks_both_ways(100).await);
-        let held = rig.answered(rig.caller_reoffer("sendonly")).await;
-        assert_eq!(held.direction, sdp::MediaDirection::RecvOnly);
-        rig.drain().await;
-        rig.browser_sends(400, 40).await;
-        assert_eq!(
-            rig.media_toward_caller(Duration::from_millis(300)).await,
-            0,
-            "no RTP at all is sent toward the held caller"
-        );
-        let mut dtls_records = 0;
-        rig.caller_sends(500, 40).await;
-        assert_eq!(
-            rig.browser_hears_loud(Duration::from_millis(500), &mut dtls_records)
-                .await,
-            Some(true),
-            "the browser still hears the caller"
-        );
-        rig.answered(rig.caller_reoffer("sendrecv")).await;
-        assert!(rig.talks_both_ways(600).await);
+        for keying in super::join_leg::PLAIN_AND_DTLS {
+            let mut rig = rig(keying).await;
+            rig.join_ok().await;
+            assert!(rig.talks_both_ways(100).await);
+            let held = rig.answered(rig.caller_reoffer("sendonly")).await;
+            assert_eq!(held.direction, sdp::MediaDirection::RecvOnly);
+            rig.drain().await;
+            rig.browser_sends(400, 40).await;
+            assert_eq!(
+                rig.media_toward_caller(Duration::from_millis(300)).await,
+                0,
+                "no RTP at all is sent toward the held caller"
+            );
+            let mut dtls_records = 0;
+            rig.caller_sends(500, 40).await;
+            assert_eq!(
+                rig.browser_hears_loud(Duration::from_millis(500), &mut dtls_records)
+                    .await,
+                Some(true),
+                "the browser still hears the caller"
+            );
+            rig.answered(rig.caller_reoffer("sendrecv")).await;
+            assert!(rig.talks_both_ways(600).await);
+        }
     });
 }
 

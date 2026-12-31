@@ -245,6 +245,41 @@ pub(super) async fn dtls_both_on(
     twin: Twin,
     caller_ice: Option<CallerIce>,
 ) -> DtlsBoth {
+    dtls_both_on_keyed(engine, call_id, twin, caller_ice, true)
+        .await
+        .0
+}
+
+/// The handshake B has not run yet, from a call built with [`dtls_both_on_keyed`] and `key_b` false.
+pub(super) struct PendingKey {
+    engine_far: SocketAddr,
+    toward_b: sdp::Fingerprint,
+}
+
+impl DtlsBoth {
+    /// Run B's handshake now: the browser that connected late. B's phone is keyed afterwards.
+    pub(super) async fn key_b(&mut self, pending: PendingKey) {
+        let leg = peer_dtls_handshake(
+            self.rig.b.socket.clone(),
+            self.addr_b,
+            pending.engine_far,
+            &self.callee,
+            &pending.toward_b,
+        )
+        .await;
+        self.rig.b.leg = Some(leg);
+    }
+}
+
+/// [`dtls_both_on`], with B's handshake left to [`DtlsBoth::key_b`] when `key_b` is false: B has
+/// not connected yet (the engine waits for its ClientHello as the DTLS server).
+pub(super) async fn dtls_both_on_keyed(
+    engine: Engine<UdpLoopbackDatapath>,
+    call_id: &'static str,
+    twin: Twin,
+    caller_ice: Option<CallerIce>,
+    key_b: bool,
+) -> (DtlsBoth, PendingKey) {
     let events = engine.register_client(CLIENT);
     let socket_a = Arc::new(
         UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0))
@@ -292,22 +327,29 @@ pub(super) async fn dtls_both_on(
     }
     // A answers the engine's handshake as the DTLS server (the engine answered its `actpass`
     // active); B opens its own as the client.
-    let (leg_a, leg_b) = tokio::join!(
-        peer_dtls_handshake_server(socket_a.clone(), addr_a, engine_near, &caller, &toward_a),
-        peer_dtls_handshake(
+    let (leg_a, leg_b) = {
+        let handshake_a =
+            peer_dtls_handshake_server(socket_a.clone(), addr_a, engine_near, &caller, &toward_a);
+        let handshake_b = peer_dtls_handshake(
             socket_b.clone(),
             addr_b,
             offered.remote_rtp,
             &callee,
-            &toward_b
-        ),
-    );
+            &toward_b,
+        );
+        if key_b {
+            let (leg_a, leg_b) = tokio::join!(handshake_a, handshake_b);
+            (leg_a, Some(leg_b))
+        } else {
+            (handshake_a.await, None)
+        }
+    };
     let mut both = DtlsBoth {
         rig: Rig {
             engine,
             call_id,
             a: Phone::new(socket_a, engine_near, Some(leg_a), 0x0A0A_0A0A),
-            b: Phone::new(socket_b, offered.remote_rtp, Some(leg_b), 0x0B0B_0B0B),
+            b: Phone::new(socket_b, offered.remote_rtp, leg_b, 0x0B0B_0B0B),
             original: twin.kind(),
             held: PipelineKind::DtlsBothMedia,
             reoffer: None,
@@ -327,7 +369,11 @@ pub(super) async fn dtls_both_on(
         far_addr: addr_b,
         answer_profile: twin.answer_profile(),
     });
-    both
+    let pending = PendingKey {
+        engine_far: offered.remote_rtp,
+        toward_b,
+    };
+    (both, pending)
 }
 
 /// The rig of [`dtls_both`], for the shared hold and split suites.

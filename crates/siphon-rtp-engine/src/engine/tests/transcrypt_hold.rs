@@ -80,17 +80,17 @@ fn savpf_profile() -> ProfileFlags {
 
 /// What a rig is built as.
 #[derive(Clone, Copy, Default)]
-struct Shape {
+pub(super) struct Shape {
     /// The call needs the decoded audio from the start (`record_call`), so it resolves to the
     /// transcode twin of its bridge kind.
-    twin: bool,
+    pub(super) twin: bool,
     /// The desk phone keeps RTCP on a port of its own (no `a=rtcp-mux`).
-    desk_rtcp: bool,
+    pub(super) desk_rtcp: bool,
 }
 
 /// A rig and the desk phone's separate RTCP port, when it has one.
-struct Built {
-    rig: Rig,
+pub(super) struct Built {
+    pub(super) rig: Rig,
     /// The desk phone's RTCP socket and the engine's RTCP address it talks to.
     desk_rtcp: Option<(UdpSocket, SocketAddr)>,
 }
@@ -103,7 +103,7 @@ async fn desk_rtcp_socket(shape: Shape) -> Option<(UdpSocket, SocketAddr)> {
 }
 
 /// A DTLS-SRTP browser calling an SDES-SRTP desk phone (`PipelineKind::DtlsOffererTranscrypt`).
-async fn dtls_offerer_transcrypt(call_id: &'static str, shape: Shape) -> Built {
+pub(super) async fn dtls_offerer_transcrypt(call_id: &'static str, shape: Shape) -> Built {
     let engine = engine_with_dispatcher();
     let browser = Arc::new(
         UdpSocket::bind((BROWSER_ADDRESS, 0))
@@ -205,7 +205,7 @@ async fn dtls_offerer_transcrypt(call_id: &'static str, shape: Shape) -> Built {
 }
 
 /// An SDES-SRTP desk phone calling a DTLS-SRTP browser (`PipelineKind::DtlsTranscrypt`).
-async fn dtls_transcrypt(call_id: &'static str, shape: Shape) -> Built {
+pub(super) async fn dtls_transcrypt(call_id: &'static str, shape: Shape) -> Built {
     let engine = engine_with_dispatcher();
     let (desk, addr_a) = phone_at(DESK_ADDRESS).await;
     let desk_rtcp = desk_rtcp_socket(shape).await;

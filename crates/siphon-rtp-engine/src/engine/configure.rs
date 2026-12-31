@@ -430,11 +430,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// [`DTLS_KEY_WAIT`] for it rather than being refused. Awaits the bridge's key signal; holds no
     /// lock; blocks only this command.
     pub(super) async fn await_dtls_key(&self, endpoint: EndpointId) -> crate::dtls_bridge::KeyWait {
-        let bound = std::time::Duration::from_millis(
+        self.dtls_bridge()
+            .wait_for_key(endpoint, self.dtls_key_wait())
+            .await
+    }
+
+    /// The bound one command waits for DTLS keys ([`DTLS_KEY_WAIT`], shortened only by a test).
+    pub(super) fn dtls_key_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(
             self.dtls_key_wait_millis
                 .load(std::sync::atomic::Ordering::Relaxed),
-        );
-        self.dtls_bridge().wait_for_key(endpoint, bound).await
+        )
     }
 
     /// Shorten the DTLS key wait, for a test that lets it run out.

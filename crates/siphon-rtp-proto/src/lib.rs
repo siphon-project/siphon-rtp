@@ -717,9 +717,9 @@ pub enum Command {
     /// DTLS identity, owner). Only the media owner of the lender's endpoint changes: its DTLS
     /// association, its selected ICE pair, its source gate and its reply latch all stay, so the
     /// browser sees no new handshake and no new path (RFC 5764 §4.2, RFC 8842 §5.5, RFC 8445 §12).
-    /// The host is a plain RTP or SDES call, single-leg or two-leg; on a two-leg host the leg `from_tag`
-    /// names stays and the other is released once the join is in, so a refusal leaves the host relaying
-    /// as it was. Codecs are bridged by the engine's transcoder (Opus to G.711, AMR-WB, ...).
+    /// The host is a plain RTP, SDES or DTLS-SRTP call (a DTLS host keeps its association too), single-
+    /// or two-leg; on a two-leg host the leg `from_tag` names stays and the other is released once the
+    /// join is in, so a refusal leaves the host relaying as it was. The engine's transcoder bridges codecs.
     ///
     /// Reply: `ok`, with no SDP. Every refusal is a named token, `join_leg: join-leg-<token>: ...`,
     /// and is answered before anything changes. A call that is joined answers most verbs with
