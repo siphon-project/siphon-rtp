@@ -1949,7 +1949,7 @@ version = "1.15.0"
 
 [[package]]
 name = "siphon-rtp-fax"
-version = "1.10.1"
+version = "1.15.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
