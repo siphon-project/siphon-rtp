@@ -28,6 +28,13 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   `join-leg-lender-not-dtls`. A relayed host whose kept leg ran on a DTLS bridge now takes its key
   out of the bridge flow for the relay.
 
+### Fixed
+
+- **Two crossed `join_leg`s of the same calls no longer both answer `join-leg-busy`.** The join
+  that lost the claim settled the calls itself on the way out, and the hold it took for that could
+  be seen by the winning join's last check, which then gave way too, so neither join was made. The
+  losing join now leaves the calls to the winner and holds nothing.
+
 ## [1.14.0] — 2026-12-31
 
 ### Added

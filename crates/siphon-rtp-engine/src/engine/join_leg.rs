@@ -110,6 +110,9 @@ pub(super) struct Joins {
     /// refused `join-leg-busy`, so the verb's commit cannot interleave with a join's.
     verbs: Box<DashMap<String, usize>>,
     by_call: Box<DashMap<String, JoinPeer>>,
+    /// How many verb guards were ever taken (tests).
+    #[cfg(test)]
+    guards_taken: std::sync::atomic::AtomicU64,
 }
 
 /// Holds both calls of a join in progress; frees them however the join ends.
@@ -129,6 +132,17 @@ impl Drop for JoinClaim<'_> {
             }
         }
     }
+}
+
+/// Why [`Joins::claim`] refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClaimRefused {
+    /// One of the calls is joined already.
+    Joined,
+    /// Another join's claim holds a key; that join settles the calls when it ends.
+    Held,
+    /// A verb that dials a bot holds a call (or held it for a moment).
+    Verb,
 }
 
 /// What [`Joins::claim_joined`] found.
@@ -167,7 +181,10 @@ impl Drop for VerbGuard<'_> {
 
 impl Joins {
     /// A verb's hold on `call_id`; `None` when a join works on the call or has joined it.
-    fn verb_guard<'a>(&'a self, call_id: &str) -> Option<VerbGuard<'a>> {
+    pub(super) fn verb_guard<'a>(&'a self, call_id: &str) -> Option<VerbGuard<'a>> {
+        #[cfg(test)]
+        self.guards_taken
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *self.verbs.entry(call_id.to_string()).or_insert(0) += 1;
         let guard = VerbGuard {
             joins: self,
@@ -199,18 +216,22 @@ impl Joins {
     }
 
     /// Claim both calls, the lexically smaller key first, so two crossed joins contend on the same
-    /// key and exactly one wins. `None` when either is already claimed or joined, or a verb that
-    /// dials a bot holds either.
-    pub(super) fn claim<'a>(&'a self, first: &str, second: &str) -> Option<JoinClaim<'a>> {
+    /// key and exactly one wins. Refused when either is already claimed or joined, or a verb that
+    /// dials a bot holds either; the refusal says which.
+    pub(super) fn claim<'a>(
+        &'a self,
+        first: &str,
+        second: &str,
+    ) -> Result<JoinClaim<'a>, ClaimRefused> {
         let mut keys = [first.to_string(), second.to_string()];
         keys.sort();
         if keys.iter().any(|key| self.by_call.contains_key(key)) {
-            return None;
+            return Err(ClaimRefused::Joined);
         }
         // A verb in flight keeps its call: refused before any key is taken, so a verb re-taking its
         // guard (nested under the dispatcher's) never meets a transient claim of this join.
         if keys.iter().any(|key| self.verbs.contains_key(key)) {
-            return None;
+            return Err(ClaimRefused::Verb);
         }
         let tokens = [self.take_key(&keys[0]), 0];
         let mut claim = JoinClaim {
@@ -220,23 +241,23 @@ impl Joins {
         };
         // The first key is ours now: a failure on the second drops the claim and frees it.
         if claim.tokens[0] == 0 {
-            return None;
+            return Err(ClaimRefused::Held);
         }
         claim.tokens[1] = self.take_key(&claim.keys[1]);
         if claim.tokens[1] == 0 {
-            return None;
+            return Err(ClaimRefused::Held);
         }
         // A verb that dials a bot on either call keeps it: the claims are already ours, so a verb
         // arriving now sees them and gives way.
         if claim.keys.iter().any(|key| self.verbs.contains_key(key)) {
-            return None;
+            return Err(ClaimRefused::Verb);
         }
         // A join recorded between the first look and the claim (it holds no claim once it is
         // recorded) is not ours to work on.
         if claim.keys.iter().any(|key| self.by_call.contains_key(key)) {
-            return None;
+            return Err(ClaimRefused::Joined);
         }
-        Some(claim)
+        Ok(claim)
     }
 
     /// Hold both calls of the join `call_id` is part of for the length of one `reoffer`: the join's
@@ -283,10 +304,22 @@ impl Joins {
         self.next_token.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// How many verb guards were ever taken, refused ones included.
+    #[cfg(test)]
+    pub(super) fn guards_taken(&self) -> u64 {
+        self.guards_taken.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Let go of what [`Self::hold_foreign`] held.
     #[cfg(test)]
     pub(super) fn release_foreign(&self, call_id: &str) {
         self.claims.remove(call_id);
+    }
+
+    /// Whether a verb's count stands on `call_id` (tests).
+    #[cfg(test)]
+    pub(super) fn verbs_held(&self, call_id: &str) -> bool {
+        self.verbs.contains_key(call_id)
     }
 
     /// Whether a `join_leg`, or the end of a join, is working on the call right now.
@@ -610,22 +643,27 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if call_id == lender_id {
             return *refused("same-call", "a call cannot be joined with itself");
         }
-        let Some(claim) = self.joins.claim(call_id, lender_id) else {
-            let joined =
-                self.joins.peer_of(call_id).is_some() || self.joins.peer_of(lender_id).is_some();
-            // A claim that failed on a verb held the keys for a moment: a release that skipped its
-            // demote meanwhile is redone, as for a join that is refused later.
-            if !joined {
-                self.settle_unjoined(&[call_id, lender_id], &[]).await;
+        let claim = match self.joins.claim(call_id, lender_id) {
+            Ok(claim) => claim,
+            Err(refusal) => {
+                let joined = self.joins.peer_of(call_id).is_some()
+                    || self.joins.peer_of(lender_id).is_some();
+                // A claim that failed on a verb held the keys for a moment: a release that skipped its
+                // demote meanwhile is redone, as for a join that is refused later. A join that lost to
+                // another join's claim leaves that to the winner: a demote here would take a verb guard
+                // whose count the winner's last look at the verbs can see, and refuse the winner too.
+                if refusal == ClaimRefused::Verb && !joined {
+                    self.settle_unjoined(&[call_id, lender_id], &[]).await;
+                }
+                return *refused(
+                    "busy",
+                    if joined {
+                        "the call is already joined, lent, or seated in a conference room"
+                    } else {
+                        "another operation is working on one of the calls"
+                    },
+                );
             }
-            return *refused(
-                "busy",
-                if joined {
-                    "the call is already joined, lent, or seated in a conference room"
-                } else {
-                    "another operation is working on one of the calls"
-                },
-            );
         };
         let mut claim = Some(claim);
         let mut stopped = Vec::new();
