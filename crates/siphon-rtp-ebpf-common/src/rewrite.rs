@@ -321,6 +321,34 @@ pub fn ice_media_allowed(current: Option<Latched>, source_ipv4: u32, source_port
     }
 }
 
+/// Layer 4, a later nomination (docs/security-and-nat.md §4 layer 4): whether an ICE flow hands a
+/// datagram that [`ice_media_allowed`] refused up to userspace rather than dropping it. Only one from
+/// the source a move is proposed to (`pending`, host order), because only the peer's media from there
+/// can commit the move, and userspace judges that (`siphon_rtp_datapath::ice_move_confirmed`). Every
+/// other refused source is still dropped in-kernel.
+#[inline(always)]
+#[must_use]
+pub fn ice_move_pending_from(
+    pending: Option<(u32, u16)>,
+    source_ipv4: u32,
+    source_port: u16,
+) -> bool {
+    pending.is_some_and(|(ipv4, port)| ipv4 == source_ipv4 && port == source_port)
+}
+
+/// The RTP SSRC an ICE flow learns for the stream its adopted path carries, from a datagram the
+/// layer-4 gate accepted: the datagram's [`rtp_media_ssrc`] when the flow has not learned one yet
+/// (`known == false`), else nothing to write. Once per path, so the kernel writes the flow once.
+#[inline(always)]
+#[must_use]
+pub fn ice_stream_to_learn(known: bool, ssrc: Option<u32>) -> Option<u32> {
+    if known {
+        None
+    } else {
+        ssrc
+    }
+}
+
 /// The in-kernel form of [`source_latch_verdict`]: the same state machine over the kernel's host-order
 /// IPv4 address and port (the kernel reads the wire fields with `from_be_bytes` before calling), with
 /// `ssrc` the [`rtp_media_ssrc`] of the payload, returning the [`LatchVerdict`] the program acts on.
@@ -1081,6 +1109,26 @@ mod tests {
         // arrive must NOT become the media path. Nothing is forwarded at all.
         assert!(!ice_media_allowed(None, 0xC000_0201, 40000));
         assert!(!ice_media_allowed(None, 0x0A00_0001, 1));
+    }
+
+    #[test]
+    fn a_refused_ice_datagram_goes_up_only_from_the_proposed_source() {
+        let pending = Some((0xC000_0205, 41000));
+        assert!(ice_move_pending_from(pending, 0xC000_0205, 41000));
+        assert!(!ice_move_pending_from(pending, 0xC000_0205, 41001));
+        assert!(!ice_move_pending_from(pending, 0xC000_0206, 41000));
+        assert!(!ice_move_pending_from(None, 0xC000_0205, 41000));
+    }
+
+    #[test]
+    fn an_ice_flow_learns_its_stream_once() {
+        assert_eq!(ice_stream_to_learn(false, Some(0x1234)), Some(0x1234));
+        assert_eq!(ice_stream_to_learn(true, Some(0x9999)), None);
+        assert_eq!(
+            ice_stream_to_learn(false, None),
+            None,
+            "RTCP teaches nothing"
+        );
     }
 
     /// An SSRC that matches the adopted latch buys a foreign transport nothing on an ICE flow — the

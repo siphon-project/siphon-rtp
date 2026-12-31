@@ -9,7 +9,9 @@ use std::sync::Mutex;
 
 use bytes::Bytes;
 use dashmap::DashMap;
-use siphon_rtp_datapath::{EndpointId, IceAgentMode, IceConfig, IceDatapathEvent};
+use siphon_rtp_datapath::{
+    EndpointId, IceAgentMode, IceConfig, IceDatapathEvent, IceMoveState, IceMoveVerdict,
+};
 
 use crate::{EndpointRecord, IceAgentRegistration, Loader};
 
@@ -36,6 +38,185 @@ pub(crate) struct IceDemux {
     pub(crate) consent: Arc<DashMap<EndpointId, u64>>,
     /// Subscribers to `adopted` — see `Inner::ice_validated`.
     pub(crate) validated: Arc<DashMap<EndpointId, tokio::sync::watch::Sender<Option<SocketAddr>>>>,
+    /// Later nominations being followed — see [`IceMoves`].
+    pub(crate) moves: IceMoves,
+}
+
+/// The state behind following a later nomination (docs/security-and-nat.md §4 layer 4, "a later
+/// nomination"), shared by the control plane and the datapath thread like the rest of the ICE maps.
+#[derive(Clone, Default)]
+pub(crate) struct IceMoves {
+    /// Per endpoint: the move waiting for the peer's media, the last move, the nominations seen.
+    /// Written under the endpoint's `nominated` entry, like every write to the adopted source.
+    pub(crate) state: Arc<DashMap<EndpointId, IceMoveState>>,
+    /// The peer's signalled candidates per ice-lite endpoint, the only addresses a move may go to.
+    pub(crate) candidates: Arc<DashMap<EndpointId, Box<[SocketAddr]>>>,
+    /// Moves committed and not yet taken by the engine (`Datapath::take_ice_moves`).
+    pub(crate) committed: Arc<Mutex<Vec<(EndpointId, SocketAddr)>>>,
+}
+
+impl IceMoves {
+    fn push_committed(&self, endpoint: EndpointId, source: SocketAddr) {
+        self.committed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((endpoint, source));
+    }
+
+    /// The committed moves, oldest first, emptying the queue.
+    pub(crate) fn take_committed(&self) -> Vec<(EndpointId, SocketAddr)> {
+        std::mem::take(
+            &mut *self
+                .committed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+/// Read-modify-write `endpoint`'s kernel flow with `change`. Best-effort like
+/// [`adopt_source_in_kernel`]: no flow, nothing to write; a map error is logged. Returns the flow as
+/// read, before `change`, when there was one.
+fn update_kernel_flow(
+    loader: &Mutex<Loader>,
+    endpoints: &DashMap<EndpointId, EndpointRecord>,
+    endpoint: EndpointId,
+    change: impl FnOnce(&mut siphon_rtp_ebpf_common::FlowAction),
+) -> Option<siphon_rtp_ebpf_common::FlowAction> {
+    let key = endpoints.get(&endpoint).map(|record| record.flow_key)?;
+    let mut loader = loader
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let existing = match loader.flow(key) {
+        Ok(Some(action)) => action,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(target: "siphon_rtp::datapath", ?endpoint, %error, "reading the flow for an ICE move failed");
+            return None;
+        }
+    };
+    let mut updated = existing;
+    change(&mut updated);
+    if updated != existing {
+        if let Err(error) = loader.set_flow(key, updated) {
+            tracing::warn!(target: "siphon_rtp::datapath", ?endpoint, %error, "writing an ICE move into the kernel flow failed");
+        }
+    }
+    Some(existing)
+}
+
+/// Write the source a move is proposed to into `endpoint`'s kernel flow (or clear it with `None`), so
+/// the classifier hands that source's datagrams up instead of dropping them
+/// (`rewrite::ice_move_pending_from`). An IPv6 source cannot be expressed and is never proposed.
+pub(crate) fn set_pending_in_kernel(
+    loader: &Mutex<Loader>,
+    endpoints: &DashMap<EndpointId, EndpointRecord>,
+    endpoint: EndpointId,
+    pending: Option<SocketAddr>,
+) {
+    update_kernel_flow(loader, endpoints, endpoint, |flow| match pending {
+        Some(SocketAddr::V4(source)) => {
+            flow.ice_pending_ipv4 = u32::from_be_bytes(source.ip().octets());
+            flow.ice_pending_port = source.port();
+            flow.ice_pending = 1;
+        }
+        _ => {
+            flow.ice_pending_ipv4 = 0;
+            flow.ice_pending_port = 0;
+            flow.ice_pending = 0;
+        }
+    });
+}
+
+/// The ICE state and the kernel the datapath thread writes it into.
+pub(crate) type Kernel<'a> = (
+    &'a IceDemux,
+    &'a Mutex<Loader>,
+    &'a DashMap<EndpointId, EndpointRecord>,
+);
+
+/// [`IceDemux::classify_with`] for the datapath thread: an adoption is written into the kernel latch
+/// and published, a proposed move into the kernel's pending fields, both under the lock a restart
+/// takes, so a source of an earlier session never lands in a new one.
+pub(crate) fn classify_into_kernel(
+    (ice, loader, endpoints): Kernel<'_>,
+    (endpoint, source): (EndpointId, SocketAddr),
+    payload: &[u8],
+    arrival: u64,
+) -> StunDisposition {
+    ice.classify_with(
+        endpoint,
+        source,
+        payload,
+        arrival,
+        (
+            |adopted| {
+                adopt_source_in_kernel(loader, endpoints, endpoint, adopted);
+                publish_adopted(&ice.adopted, &ice.validated, endpoint);
+            },
+            |pending| set_pending_in_kernel(loader, endpoints, endpoint, Some(pending)),
+        ),
+    )
+}
+
+/// Whether a non-STUN datagram the classifier handed up from `source` goes on to the consumer. On an
+/// ICE endpoint the classifier hands up a source ICE has not adopted only when a later nomination
+/// proposed it (`rewrite::ice_move_pending_from`): the peer's media from there commits the move
+/// ([`IceDemux::commit_move`]) or the datagram is dropped. A committed datagram reaches a `Redirect`
+/// consumer like any accepted media; on a `Forward` flow the kernel relays the next one, and this one
+/// is dropped. Every other datagram goes on.
+pub(crate) fn admit_unadopted(
+    (ice, loader, endpoints): Kernel<'_>,
+    (endpoint, source): (EndpointId, SocketAddr),
+    payload: &[u8],
+    arrival: u64,
+) -> bool {
+    if !ice.ice.contains_key(&endpoint)
+        || ice.adopted.get(&endpoint).map(|adopted| *adopted) == Some(source)
+    {
+        return true;
+    }
+    let flow = endpoints
+        .get(&endpoint)
+        .map(|record| record.flow_key)
+        .and_then(|key| {
+            let loader = loader
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loader.flow(key).ok().flatten()
+        });
+    let stream = flow
+        .filter(|flow| flow.ice_stream_known != 0)
+        .map(|flow| flow.latched_ssrc);
+    let committed = ice.commit_move(
+        (endpoint, source),
+        payload,
+        (arrival, stream),
+        |moved| latch_move_in_kernel(loader, endpoints, endpoint, moved),
+        || set_pending_in_kernel(loader, endpoints, endpoint, None),
+    );
+    committed && flow.is_some_and(|flow| flow.kind == siphon_rtp_ebpf_common::action::REDIRECT)
+}
+
+/// Write a committed move into `endpoint`'s kernel flow: latch `source`, keeping the learned stream,
+/// and clear the pending fields.
+pub(crate) fn latch_move_in_kernel(
+    loader: &Mutex<Loader>,
+    endpoints: &DashMap<EndpointId, EndpointRecord>,
+    endpoint: EndpointId,
+    source: SocketAddr,
+) {
+    let SocketAddr::V4(source) = source else {
+        return;
+    };
+    update_kernel_flow(loader, endpoints, endpoint, |flow| {
+        flow.latched_ipv4 = u32::from_be_bytes(source.ip().octets());
+        flow.latched_port = source.port();
+        flow.latch_valid = 1;
+        flow.ice_pending_ipv4 = 0;
+        flow.ice_pending_port = 0;
+        flow.ice_pending = 0;
+    });
 }
 
 /// Publish `endpoint`'s adopted source to its `Datapath::watch_ice_validated` subscribers, if it has
@@ -101,8 +282,14 @@ pub(crate) fn adopt_source_in_kernel(
     // `siphon-rtp-ebpf::forward_in_kernel`).
     updated.latched_ipv4 = u32::from_be_bytes(source.ip().octets());
     updated.latched_port = source.port();
-    updated.latched_ssrc = 0; // Unused on an ICE flow: authentication, not SSRC continuity, gates it.
+    // A selected path's stream is learned afresh by the kernel (`ice_stream_known`); authentication,
+    // not SSRC continuity, gates the selection itself. Any proposed move is void.
+    updated.latched_ssrc = 0;
     updated.latch_valid = 1;
+    updated.ice_stream_known = 0;
+    updated.ice_pending_ipv4 = 0;
+    updated.ice_pending_port = 0;
+    updated.ice_pending = 0;
     if let Err(error) = loader.set_flow(key, updated) {
         tracing::warn!(target: "siphon_rtp::datapath", ?endpoint, %error, "writing the ICE-adopted source into the kernel flow failed");
     }
@@ -120,7 +307,7 @@ pub(crate) fn session_generation(
 }
 
 /// Install (or clear with `None`) an endpoint's responder credentials. New credentials are a new ICE
-/// session (RFC 8445 §9.1.1.1): the old session's nomination priority no longer orders it, while the
+/// session (RFC 8445 §9.1.1.1): it selects afresh and follows its own nominations, while the
 /// adopted source stays, since media continues on the old pair until the new session nominates one
 /// (§9.3). Every change of credentials also starts a new **session generation**, so a check or a
 /// full agent's selection made under an earlier session cannot commit even if the credentials come
@@ -138,6 +325,7 @@ pub(crate) fn swap_credentials(
         nominated,
         generation,
         consent,
+        moves,
     } = maps;
     let entry = nominated.entry(endpoint);
     let changed = ice.get(&endpoint).map(|installed| installed.clone()) != config;
@@ -150,12 +338,15 @@ pub(crate) fn swap_credentials(
             if restarted {
                 rebase_consent(consent, endpoint, now_tick);
                 nominated.remove();
+                // A new session follows its own nominations.
+                moves.remove(&endpoint);
             }
         }
         (Entry::Occupied(nominated), None) => {
             ice.remove(&endpoint);
             consent.remove(&endpoint);
             nominated.remove();
+            moves.remove(&endpoint);
         }
         (Entry::Vacant(_vacant), Some(config)) => {
             let restarted = ice
@@ -169,6 +360,7 @@ pub(crate) fn swap_credentials(
         (Entry::Vacant(_vacant), None) => {
             ice.remove(&endpoint);
             consent.remove(&endpoint);
+            moves.remove(&endpoint);
         }
     }
     if changed {
@@ -182,6 +374,7 @@ pub(crate) struct Maps<'a> {
     pub(crate) nominated: &'a DashMap<EndpointId, u32>,
     pub(crate) generation: &'a DashMap<EndpointId, u64>,
     pub(crate) consent: &'a DashMap<EndpointId, u64>,
+    pub(crate) moves: &'a DashMap<EndpointId, IceMoveState>,
 }
 
 /// RFC 7675 §5.1 consent is a property of the ICE session: a restart starts its window at `now_tick`
@@ -253,34 +446,54 @@ pub(crate) enum StunDisposition {
 }
 
 impl IceDemux {
-    /// Commit the nomination of a check validated under session `session`: adopt `source` when it
-    /// supersedes the nominated pair, but only while that session is still the endpoint's current one
-    /// (RFC 8445 §9.1.1.1: a check of a restarted session's predecessor selects nothing in it, and
-    /// must not set the priority later nominations are ordered by). The session check, the priority,
-    /// the adoption and `write_adopted` (the kernel flow write and the publication) all run while the
-    /// nomination entry `Datapath::set_ice` swaps credentials under is held. Returns whether the
-    /// adopted source *changed*, so the kernel map is written once per path.
+    /// Commit the nomination of a check validated under session `session`, while that session is still
+    /// the endpoint's current one (RFC 8445 §9.1.1.1). The first nomination of a session adopts `source`.
+    /// A later one from another source proposes a move, as the loopback backend's responder does
+    /// (docs/security-and-nat.md §4 layer 4, "a later nomination"): only from a signalled candidate and
+    /// in a check not seen before (`transaction`), handing `write_pending` the proposed source for the
+    /// kernel flow; the peer's media then commits it ([`commit_move`]). The session check, the adoption
+    /// and both writes run while the nomination entry `Datapath::set_ice` swaps credentials under is
+    /// held. Returns whether the adopted source *changed*, so the kernel map is written once per path.
     pub(crate) fn commit_nomination(
         &self,
         endpoint: EndpointId,
-        (source, priority): (SocketAddr, u32),
-        session: u64,
+        (source, priority, transaction): (SocketAddr, u32, Option<[u8; 12]>),
+        (session, now_micros): (u64, u64),
         write_adopted: impl FnOnce(SocketAddr),
+        write_pending: impl FnOnce(SocketAddr),
     ) -> bool {
         let current = || {
             self.ice.contains_key(&endpoint)
                 && session_generation(&self.generation, endpoint) == session
         };
         match self.nominated.entry(endpoint) {
-            dashmap::mapref::entry::Entry::Occupied(mut selected) => {
+            dashmap::mapref::entry::Entry::Occupied(_held) => {
                 if !current() {
                     return false;
                 }
-                let supersedes =
-                    siphon_rtp_datapath::nomination_supersedes(Some(*selected.get()), priority);
-                if supersedes {
-                    selected.insert(priority);
-                    return self.adopt(endpoint, source, write_adopted);
+                let fresh = transaction.is_none_or(|transaction| {
+                    self.moves
+                        .state
+                        .entry(endpoint)
+                        .or_default()
+                        .first_sight_of(transaction)
+                });
+                let signalled = self
+                    .moves
+                    .candidates
+                    .get(&endpoint)
+                    .is_some_and(|candidates| candidates.contains(&source));
+                let elsewhere = self
+                    .adopted
+                    .get(&endpoint)
+                    .is_some_and(|adopted| *adopted != source);
+                if fresh && signalled && elsewhere && source.is_ipv4() {
+                    self.moves
+                        .state
+                        .entry(endpoint)
+                        .or_default()
+                        .propose(source, session, now_micros);
+                    write_pending(source);
                 }
                 false
             }
@@ -290,9 +503,89 @@ impl IceDemux {
                 }
                 // Held to the end of the arm: dropping it would release the lock before the writes.
                 let _held = vacant.insert(priority);
+                if let Some(transaction) = transaction {
+                    self.moves
+                        .state
+                        .entry(endpoint)
+                        .or_default()
+                        .first_sight_of(transaction);
+                }
                 self.adopt(endpoint, source, write_adopted)
             }
         }
+    }
+
+    /// Commit the proposed move of `endpoint`'s path if `datagram`, which the classifier handed up from
+    /// `source` (the proposed source: every other refused one is dropped in-kernel), confirms it
+    /// ([`IceMoveState::try_commit`]) as the continuation of `stream_ssrc`, the stream the kernel
+    /// learned on the current path. A committed move is handed to `write_latch` for the kernel flow,
+    /// becomes the adopted source, is published and queued for the engine; a withdrawn proposal is
+    /// handed to `clear_pending`. Taken under the nomination entry a restart and a selection take.
+    /// Returns whether the move was committed.
+    pub(crate) fn commit_move(
+        &self,
+        (endpoint, source): (EndpointId, SocketAddr),
+        datagram: &[u8],
+        (now_micros, stream_ssrc): (u64, Option<u32>),
+        write_latch: impl FnOnce(SocketAddr),
+        clear_pending: impl FnOnce(),
+    ) -> bool {
+        let _held = self.nominated.entry(endpoint);
+        // No credentials is no session: `0` matches no proposal, so it is withdrawn.
+        let generation = if self.ice.contains_key(&endpoint) {
+            session_generation(&self.generation, endpoint)
+        } else {
+            0
+        };
+        let verdict = match self.moves.state.get_mut(&endpoint) {
+            Some(mut state) => {
+                state.try_commit((source, datagram), generation, now_micros, stream_ssrc)
+            }
+            None => IceMoveVerdict::None,
+        };
+        match verdict {
+            IceMoveVerdict::Committed => {
+                self.adopted.insert(endpoint, source);
+                write_latch(source);
+                publish_adopted(&self.adopted, &self.validated, endpoint);
+                self.moves.push_committed(endpoint, source);
+                true
+            }
+            IceMoveVerdict::Withdrawn => {
+                clear_pending();
+                false
+            }
+            IceMoveVerdict::Pending | IceMoveVerdict::None => false,
+        }
+    }
+
+    /// `Datapath::propose_ice_move`: record a move a full agent proposed for session `session`, under
+    /// the nomination entry, and hand `write_pending` the source for the kernel flow. Not when the
+    /// session has moved on, nothing is adopted yet, `source` already is the path, or it is IPv6 (the
+    /// kernel ABI cannot express it).
+    pub(crate) fn propose_move(
+        &self,
+        (endpoint, source): (EndpointId, SocketAddr),
+        (session, now_micros): (u64, u64),
+        write_pending: impl FnOnce(SocketAddr),
+    ) -> bool {
+        let _held = self.nominated.entry(endpoint);
+        let current = self.ice.contains_key(&endpoint)
+            && session_generation(&self.generation, endpoint) == session;
+        let elsewhere = self
+            .adopted
+            .get(&endpoint)
+            .is_some_and(|adopted| *adopted != source);
+        if !current || !elsewhere || !source.is_ipv4() {
+            return false;
+        }
+        self.moves
+            .state
+            .entry(endpoint)
+            .or_default()
+            .propose(source, session, now_micros);
+        write_pending(source);
+        true
     }
 
     /// Record `source` as the endpoint's adopted one and, if that moved it, hand it to
@@ -329,7 +622,7 @@ impl IceDemux {
         datagram: &[u8],
         tick: u64,
     ) -> StunDisposition {
-        self.classify_with(endpoint, source, datagram, tick, |_| {})
+        self.classify_with(endpoint, source, datagram, tick, (|_| {}, |_| {}))
     }
 
     /// [`Self::classify`] with `write_adopted` run, under the lock a restart takes, when the check
@@ -340,7 +633,7 @@ impl IceDemux {
         source: SocketAddr,
         datagram: &[u8],
         tick: u64,
-        write_adopted: impl FnOnce(SocketAddr),
+        (write_adopted, write_pending): (impl FnOnce(SocketAddr), impl FnOnce(SocketAddr)),
     ) -> StunDisposition {
         let registration = self.ice_agents.get(&endpoint).map(|entry| entry.clone());
         if let Some(registration) = registration.as_ref() {
@@ -382,12 +675,21 @@ impl IceDemux {
                 // still establishing (or held, exchanging only consent checks) would be reaped.
                 self.last_check.insert(endpoint, tick_of_arrival(tick));
                 // Every authenticated check is answered (RFC 8445 §7.3), but a lite agent selects a
-                // pair only on a USE-CANDIDATE check (§7.3.1.5 / §6.1.3.2), and the highest
-                // nominated PRIORITY wins (§8.1.1): a peer checking from every interface moves the
-                // path only for the pair it nominates. Report the adoption only when it *changes*,
+                // pair only on a USE-CANDIDATE check (§7.3.1.5 / §6.1.3.2): a peer checking from every
+                // interface moves the path only for the pair it nominates, and a later nomination
+                // only proposes a move the peer's media must confirm. Report the adoption only when it *changes*,
                 // so the kernel map is written once per path rather than on every repeated check.
+                let transaction = datagram
+                    .get(8..20)
+                    .and_then(|id| <[u8; 12]>::try_from(id).ok());
                 let changed = nomination.is_some_and(|priority| {
-                    self.commit_nomination(endpoint, (source, priority), session, write_adopted)
+                    self.commit_nomination(
+                        endpoint,
+                        (source, priority, transaction),
+                        (session, tick),
+                        write_adopted,
+                        write_pending,
+                    )
                 });
                 // RFC 7675 §5.1: a valid check from the source ICE validated is the peer's consent
                 // to keep sending; one from any other source is answered but proves nothing about

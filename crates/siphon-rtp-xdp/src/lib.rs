@@ -101,7 +101,7 @@ pub mod neighbor;
 mod supersede;
 pub mod xsk;
 
-use ice_demux::{adopt_source_in_kernel, publish_adopted, IceDemux, StunDisposition};
+use ice_demux::{adopt_source_in_kernel, publish_adopted, IceDemux, IceMoves, StunDisposition};
 use neighbor::{NeighborResolver, Resolution, ResolverConfig};
 
 /// `#[repr(transparent)]` POD wrappers so the shared ABI types can key/value aya maps.
@@ -424,8 +424,9 @@ struct Inner {
     /// The source ICE adopted per endpoint (see [`Datapath::ice_validated_source`]). Shared with the
     /// datapath thread, which writes it when the ice-lite responder validates a check.
     ice_adopted: Arc<DashMap<EndpointId, SocketAddr>>,
-    /// PRIORITY of the pair the ice-lite responder selected per endpoint (RFC 8445 §7.3.1.5, §8.1.1):
-    /// shared with the datapath thread, cleared with the credentials (an ICE restart, §9.1.1.1).
+    /// PRIORITY of the pair the ice-lite responder selected per endpoint (RFC 8445 §7.3.1.5); its
+    /// presence marks the session as having selected, so a later nomination only proposes a move.
+    /// Shared with the datapath thread, cleared with the credentials (an ICE restart, §9.1.1.1).
     ice_nominated: Arc<DashMap<EndpointId, u32>>,
     /// The ICE session generation per endpoint (see `ice_demux::swap_credentials`).
     ice_generation: Arc<DashMap<EndpointId, u64>>,
@@ -449,6 +450,8 @@ struct Inner {
     /// [`Datapath::watch_ice_validated`]. Shared with the datapath thread, which publishes when the
     /// ice-lite responder adopts a source; [`Datapath::adopt_source`] publishes on the control plane.
     ice_validated: Arc<DashMap<EndpointId, tokio::sync::watch::Sender<Option<SocketAddr>>>>,
+    /// The ICE maps above as the datapath thread holds them, for the moves a full agent proposes.
+    ice_demux: IceDemux,
     next_id: AtomicU64,
     next_port: AtomicU64,
     /// Real-time monotonic origin for **arrival** timestamps and `now_micros` (RTCP interarrival
@@ -547,6 +550,17 @@ impl XdpDatapath {
         let ice_validated: Arc<
             DashMap<EndpointId, tokio::sync::watch::Sender<Option<SocketAddr>>>,
         > = Arc::new(DashMap::new());
+        let demux = IceDemux {
+            ice: ice.clone(),
+            ice_agents: ice_agents.clone(),
+            adopted: ice_adopted.clone(),
+            nominated: ice_nominated.clone(),
+            generation: ice_generation.clone(),
+            last_check: ice_last_check.clone(),
+            consent: ice_consent.clone(),
+            validated: ice_validated.clone(),
+            moves: IceMoves::default(),
+        };
         let shared_loader = Arc::new(Mutex::new(loader));
         let start = std::time::Instant::now();
         // Same-instant CLOCK_MONOTONIC reading (the domain of the kernel's bpf_ktime_get_ns per-flow
@@ -571,6 +585,7 @@ impl XdpDatapath {
             userspace_dropped: DashMap::new(),
             supersede: supersede::Supersede::default(),
             ice_validated: ice_validated.clone(),
+            ice_demux: demux.clone(),
             next_id: AtomicU64::new(0),
             next_port: AtomicU64::new(0),
             start,
@@ -607,16 +622,7 @@ impl XdpDatapath {
                     thread_resolver,
                     tap_ring,
                     observe_tx,
-                    IceDemux {
-                        ice,
-                        ice_agents,
-                        adopted: ice_adopted,
-                        nominated: ice_nominated,
-                        generation: ice_generation,
-                        last_check: ice_last_check,
-                        consent: ice_consent,
-                        validated: ice_validated,
-                    },
+                    demux,
                     thread_loader,
                     tos,
                 );
@@ -859,6 +865,10 @@ fn to_kernel_action(
         rtcp_to_userspace: 0,
         reserved: [0; 3],
         superseded_until_ns: 0,
+        ice_pending_ipv4: 0,
+        ice_pending_port: 0,
+        ice_pending: 0,
+        ice_stream_known: 0,
     };
     match action {
         DpFlowAction::Drop => kernel,
@@ -1015,11 +1025,12 @@ fn datapath_loop(
             if classify(payload) == PacketClass::Stun {
                 // The kernel flow write and the publication happen inside the classification, under
                 // the lock a restart takes, so a source of an earlier session never lands in a new one.
-                let disposition =
-                    ice.classify_with(endpoint, source, payload, arrival, |adopted| {
-                        adopt_source_in_kernel(&loader, &endpoints, endpoint, adopted);
-                        publish_adopted(&ice.adopted, &ice.validated, endpoint);
-                    });
+                let disposition = ice_demux::classify_into_kernel(
+                    (&ice, &loader, &endpoints),
+                    (endpoint, source),
+                    payload,
+                    arrival,
+                );
                 match disposition {
                     StunDisposition::Consumed { respond, adopt: _ } => {
                         if let Some(response) = respond {
@@ -1031,6 +1042,17 @@ fn datapath_loop(
                     // flow legitimately receives STUN-shaped bytes and must still get them.
                     StunDisposition::NotIce => {}
                 }
+            }
+
+            // A source the classifier handed up that ICE has not adopted: a proposed move's
+            // (docs/security-and-nat.md §4 layer 4, `ice_demux::admit_unadopted`).
+            if !ice_demux::admit_unadopted(
+                (&ice, &loader, &endpoints),
+                (endpoint, source),
+                payload,
+                arrival,
+            ) {
+                continue;
             }
 
             let rx_packet = RxPacket {
@@ -1329,6 +1351,8 @@ impl Datapath for XdpDatapath {
         self.inner.ice_last_check.remove(&endpoint);
         self.inner.ice_consent.remove(&endpoint);
         self.inner.ice_validated.remove(&endpoint);
+        self.inner.ice_demux.moves.state.remove(&endpoint);
+        self.inner.ice_demux.moves.candidates.remove(&endpoint);
     }
 
     async fn send(
@@ -1465,6 +1489,7 @@ impl Datapath for XdpDatapath {
                 nominated: &inner.ice_nominated,
                 generation: &inner.ice_generation,
                 consent: &inner.ice_consent,
+                moves: &inner.ice_demux.moves.state,
             },
             endpoint,
             config,
@@ -1507,6 +1532,34 @@ impl Datapath for XdpDatapath {
 
     fn ice_generation(&self, endpoint: EndpointId) -> u64 {
         ice_demux::session_generation(&self.inner.ice_generation, endpoint)
+    }
+
+    fn propose_ice_move(&self, endpoint: EndpointId, source: SocketAddr, generation: u64) -> bool {
+        let inner = &self.inner;
+        inner.ice_demux.propose_move(
+            (endpoint, source),
+            (generation, self.now_micros()),
+            |pending| {
+                ice_demux::set_pending_in_kernel(
+                    &inner.loader,
+                    &inner.endpoints,
+                    endpoint,
+                    Some(pending),
+                );
+            },
+        )
+    }
+
+    fn take_ice_moves(&self) -> Vec<(EndpointId, SocketAddr)> {
+        self.inner.ice_demux.moves.take_committed()
+    }
+
+    fn set_ice_remote_candidates(&self, endpoint: EndpointId, candidates: Vec<SocketAddr>) {
+        self.inner
+            .ice_demux
+            .moves
+            .candidates
+            .insert(endpoint, candidates.into_boxed_slice());
     }
 
     fn adopt_source_in_session(
@@ -1916,6 +1969,10 @@ mod tests {
             rtcp_to_userspace: 0,
             reserved: [0; 3],
             superseded_until_ns: 0,
+            ice_pending_ipv4: 0,
+            ice_pending_port: 0,
+            ice_pending: 0,
+            ice_stream_known: 0,
         }
     }
 
@@ -1973,8 +2030,17 @@ mod tests {
     /// A signed check carrying PRIORITY, with or without USE-CANDIDATE (RFC 8445 §7.1.1). Only the
     /// nominating one selects a pair on an ice-lite endpoint.
     fn nomination_check(config: &IceConfig, priority: u32, use_candidate: bool) -> Vec<u8> {
+        nomination_check_in(config, (priority, use_candidate), [1u8; 12])
+    }
+
+    /// [`nomination_check`] in transaction `transaction`: each check a peer sends is a new one.
+    fn nomination_check_in(
+        config: &IceConfig,
+        (priority, use_candidate): (u32, bool),
+        transaction: [u8; 12],
+    ) -> Vec<u8> {
         siphon_rtp_stun::client::binding_request_ice(
-            &[1u8; 12],
+            &transaction,
             &format!("{}:peerUfrag", config.local_ufrag),
             config.local_pwd.as_bytes(),
             priority,
@@ -1993,6 +2059,7 @@ mod tests {
             last_check: Arc::new(DashMap::new()),
             consent: Arc::new(DashMap::new()),
             validated: Arc::new(DashMap::new()),
+            moves: IceMoves::default(),
         }
     }
 
@@ -2045,6 +2112,7 @@ mod tests {
                     nominated: &demux.nominated,
                     generation: &demux.generation,
                     consent: &demux.consent,
+                    moves: &demux.moves.state,
                 },
                 ICE_ENDPOINT,
                 Some(config.clone()),
@@ -2061,9 +2129,13 @@ mod tests {
 
         let mut written = Vec::new();
         assert!(
-            !demux.commit_nomination(ICE_ENDPOINT, (peer(), 900), session, |source| {
-                written.push(source)
-            }),
+            !demux.commit_nomination(
+                ICE_ENDPOINT,
+                (peer(), 900, None),
+                (session, 0),
+                |source| written.push(source),
+                |_| {}
+            ),
             "a check of the old session selects nothing in the new one"
         );
         assert!(written.is_empty(), "and writes nothing to the kernel");
@@ -2075,9 +2147,13 @@ mod tests {
         );
         let current = ice_demux::session_generation(&demux.generation, ICE_ENDPOINT);
         assert!(
-            demux.commit_nomination(ICE_ENDPOINT, (peer(), 100), current, |source| {
-                written.push(source)
-            }),
+            demux.commit_nomination(
+                ICE_ENDPOINT,
+                (peer(), 100, None),
+                (current, 0),
+                |source| written.push(source),
+                |_| {}
+            ),
             "the current session commits, at a lower priority than the stale check had"
         );
         assert_eq!(
@@ -2091,7 +2167,13 @@ mod tests {
         swap(&old);
         swap(&restarted);
         assert!(
-            !demux.commit_nomination(ICE_ENDPOINT, (source_at(9), 900), current, |_| {}),
+            !demux.commit_nomination(
+                ICE_ENDPOINT,
+                (source_at(9), 900, None),
+                (current, 0),
+                |_| {},
+                |_| {}
+            ),
             "a check of an earlier session does not commit into its namesake"
         );
         // A full agent's selection of that session is refused the same way.
@@ -2150,26 +2232,164 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_highest_priority_nomination_wins_and_equal_priority_may_move() {
-        // RFC 8445 §8.1.1; equal priority keeps RFC 5245 aggressive nomination working.
+    /// An ice-lite endpoint that selected `source_at(1)` in transaction `[1; 12]`, with the peer's
+    /// signalled candidates `source_at(1)` and `source_at(2)`.
+    fn lite_selected_with_two_candidates() -> (IceDemux, IceConfig) {
         let demux = demux();
         let config = ice_config();
         demux.ice.insert(ICE_ENDPOINT, config.clone());
-        let at = |priority| nomination_check(&config, priority, true);
+        demux.moves.candidates.insert(
+            ICE_ENDPOINT,
+            vec![source_at(1), source_at(2)].into_boxed_slice(),
+        );
+        demux.classify(
+            ICE_ENDPOINT,
+            source_at(1),
+            &nomination_check_in(&config, (500, true), [1; 12]),
+            0,
+        );
+        assert_eq!(
+            demux.adopted.get(&ICE_ENDPOINT).map(|e| *e),
+            Some(source_at(1))
+        );
+        (demux, config)
+    }
 
-        demux.classify(ICE_ENDPOINT, source_at(1), &at(500), 0);
-        demux.classify(ICE_ENDPOINT, source_at(2), &at(100), 1);
+    /// A later nomination from `source`, returning the source handed to the kernel's pending fields.
+    fn nominate_later(
+        demux: &IceDemux,
+        config: &IceConfig,
+        source: SocketAddr,
+        transaction: [u8; 12],
+    ) -> Option<SocketAddr> {
+        let mut pending = None;
+        demux.classify_with(
+            ICE_ENDPOINT,
+            source,
+            &nomination_check_in(config, (100, true), transaction),
+            1_000,
+            (
+                |_| panic!("a later nomination never adopts directly"),
+                |source| pending = Some(source),
+            ),
+        );
+        pending
+    }
+
+    /// One RTP packet of stream `ssrc` (RFC 3550 §5.1), PCMU.
+    fn rtp(ssrc: u32) -> Vec<u8> {
+        let mut packet = vec![0x80, 0x00, 0x00, 0x01, 0, 0, 0, 160];
+        packet.extend_from_slice(&ssrc.to_be_bytes());
+        packet.extend_from_slice(&[0xff; 160]);
+        packet
+    }
+
+    /// Commit check of `datagram` from `source`, returning what reached the kernel latch.
+    fn heard(
+        demux: &IceDemux,
+        source: SocketAddr,
+        datagram: &[u8],
+        now_micros: u64,
+    ) -> Option<SocketAddr> {
+        let mut latched = None;
+        demux.commit_move(
+            (ICE_ENDPOINT, source),
+            datagram,
+            (now_micros, None),
+            |moved| latched = Some(moved),
+            || {},
+        );
+        latched
+    }
+
+    #[test]
+    fn a_later_nomination_moves_the_path_when_the_peers_media_follows_it() {
+        // docs/security-and-nat.md §4 layer 4: a signalled pair, a fresh check, then the peer's media.
+        let (demux, config) = lite_selected_with_two_candidates();
+        assert_eq!(
+            nominate_later(&demux, &config, source_at(2), [2; 12]),
+            Some(source_at(2)),
+            "the classifier is told to hand the proposed source up"
+        );
         assert_eq!(
             demux.adopted.get(&ICE_ENDPOINT).map(|e| *e),
             Some(source_at(1)),
-            "a lower-priority nomination never moves an established path"
+            "a nomination alone moves nothing"
         );
-        demux.classify(ICE_ENDPOINT, source_at(3), &at(500), 2);
+        assert_eq!(
+            heard(&demux, source_at(3), &rtp(7), 2_000),
+            None,
+            "a stranger commits nothing"
+        );
+        assert_eq!(
+            heard(&demux, source_at(2), &rtp(7), 2_000),
+            Some(source_at(2))
+        );
         assert_eq!(
             demux.adopted.get(&ICE_ENDPOINT).map(|e| *e),
-            Some(source_at(3))
+            Some(source_at(2))
         );
+        assert_eq!(
+            demux.moves.take_committed(),
+            vec![(ICE_ENDPOINT, source_at(2))],
+            "the engine is told so the rest of the call follows"
+        );
+    }
+
+    #[test]
+    fn a_later_nomination_from_an_unsignalled_source_moves_nothing() {
+        let (demux, config) = lite_selected_with_two_candidates();
+        assert_eq!(nominate_later(&demux, &config, source_at(3), [2; 12]), None);
+        assert_eq!(heard(&demux, source_at(3), &rtp(7), 2_000), None);
+        assert_eq!(
+            demux.adopted.get(&ICE_ENDPOINT).map(|e| *e),
+            Some(source_at(1))
+        );
+    }
+
+    #[test]
+    fn a_replayed_nomination_moves_nothing() {
+        // The selecting check's transaction, replayed from the other signalled address.
+        let (demux, config) = lite_selected_with_two_candidates();
+        assert_eq!(nominate_later(&demux, &config, source_at(2), [1; 12]), None);
+        assert_eq!(heard(&demux, source_at(2), &rtp(7), 2_000), None);
+        assert_eq!(
+            demux.adopted.get(&ICE_ENDPOINT).map(|e| *e),
+            Some(source_at(1))
+        );
+    }
+
+    #[test]
+    fn a_nomination_signed_with_the_wrong_password_moves_nothing() {
+        let (demux, config) = lite_selected_with_two_candidates();
+        let forged = IceConfig {
+            local_ufrag: config.local_ufrag.clone(),
+            local_pwd: "anotherPasswordThatIsLongEnough".to_string(),
+        };
+        assert_eq!(nominate_later(&demux, &forged, source_at(2), [2; 12]), None);
+        assert_eq!(heard(&demux, source_at(2), &rtp(7), 2_000), None);
+    }
+
+    #[test]
+    fn a_restart_drops_a_proposed_move() {
+        let (demux, config) = lite_selected_with_two_candidates();
+        nominate_later(&demux, &config, source_at(2), [2; 12]);
+        ice_demux::swap_credentials(
+            ice_demux::Maps {
+                ice: &demux.ice,
+                nominated: &demux.nominated,
+                generation: &demux.generation,
+                consent: &demux.consent,
+                moves: &demux.moves.state,
+            },
+            ICE_ENDPOINT,
+            Some(IceConfig {
+                local_ufrag: format!("{}2", config.local_ufrag),
+                local_pwd: config.local_pwd.clone(),
+            }),
+            1,
+        );
+        assert_eq!(heard(&demux, source_at(2), &rtp(7), 2_000), None);
     }
 
     #[test]
@@ -2378,6 +2598,7 @@ mod tests {
                 nominated: &demux.nominated,
                 generation: &demux.generation,
                 consent: &demux.consent,
+                moves: &demux.moves.state,
             },
             ICE_ENDPOINT,
             Some(restarted),
@@ -2540,6 +2761,7 @@ mod tests {
                 nominated: &demux.nominated,
                 generation: &demux.generation,
                 consent: &demux.consent,
+                moves: &demux.moves.state,
             },
             ICE_ENDPOINT,
             None,

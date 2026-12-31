@@ -134,6 +134,22 @@ pub struct FlowAction {
     /// (docs/security-and-nat.md §4 layer 3). Zero otherwise. Appended, so every earlier offset is
     /// unchanged; it makes the value 8-aligned.
     pub superseded_until_ns: u64,
+    /// On an ICE flow with `ice_pending != 0`: the source (host order, like `latched_ipv4`) a later
+    /// nomination proposed moving the path to (docs/security-and-nat.md §4 layer 4, "a later
+    /// nomination"). A datagram from it that the layer-4 gate refuses is handed to userspace instead
+    /// of dropped, because only its media can commit the move; userspace judges it and, on commit,
+    /// rewrites the latch fields and clears this. Written only by userspace.
+    pub ice_pending_ipv4: u32,
+    /// The proposed source's port in host order, with `ice_pending_ipv4`.
+    pub ice_pending_port: u16,
+    /// Non-zero while a move is proposed (`ice_pending_*` hold its source).
+    pub ice_pending: u8,
+    /// Non-zero on an ICE flow once the kernel has stored, in `latched_ssrc`, the RTP SSRC of the
+    /// stream the adopted path carries: the stream a move must continue (RFC 3550 §8). Learned
+    /// in-kernel from the first RTP the layer-4 gate accepts, cleared by userspace whenever it writes
+    /// a new adoption from a selection. Appended with the pending fields, so every earlier offset is
+    /// unchanged and the value stays 8-aligned.
+    pub ice_stream_known: u8,
 }
 
 // --- TURN channel-relay fast path (docs/security-and-nat.md §11, M-T8) -----------------------
@@ -338,7 +354,8 @@ mod tests {
 
     #[test]
     fn flow_action_abi_is_stable() {
-        assert_eq!(size_of::<FlowAction>(), 48);
+        // The later-nomination fields appended 8 bytes: size 48 -> 56, every earlier offset kept.
+        assert_eq!(size_of::<FlowAction>(), 56);
         assert_eq!(align_of::<FlowAction>(), 8);
         assert_eq!(offset_of!(FlowAction, kind), 0);
         assert_eq!(offset_of!(FlowAction, source_ipv4), 4);
@@ -353,6 +370,10 @@ mod tests {
         assert_eq!(offset_of!(FlowAction, rtcp_to_userspace), 36);
         assert_eq!(offset_of!(FlowAction, reserved), 37);
         assert_eq!(offset_of!(FlowAction, superseded_until_ns), 40);
+        assert_eq!(offset_of!(FlowAction, ice_pending_ipv4), 48);
+        assert_eq!(offset_of!(FlowAction, ice_pending_port), 52);
+        assert_eq!(offset_of!(FlowAction, ice_pending), 54);
+        assert_eq!(offset_of!(FlowAction, ice_stream_known), 55);
     }
 
     #[test]

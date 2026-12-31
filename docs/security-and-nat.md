@@ -500,18 +500,62 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
   answers every authenticated Binding request (§7.3) but a request moves the path only when it carries
   `USE-CANDIDATE`. A browser with several interfaces checks from every local address and nominates one;
   following each check sent the DTLS handshake and the seat egress to whichever address checked last,
-  often one the engine cannot reach. When several pairs are nominated the highest pair priority wins
-  (§8.1.1); a lite agent has one host candidate per component, so the request's `PRIORITY` orders them.
-  A lower-priority later nomination never moves an established path, an equal-or-higher one may (RFC
-  5245 aggressive nomination sets `USE-CANDIDATE` on every check, and keeps working). A peer that never
+  often one the engine cannot reach. The first nomination of a session selects the path. A peer that never
   nominates gets no path: nothing is forwarded to or accepted from it and the DTLS handshake stays
   held, which is strict per RFC and what every browser's controlling agent does. An ICE restart (new
-  local credentials through `set_ice`) clears the stored nomination, so the new session's first
-  nomination is taken whatever its priority, while the old path keeps carrying media until then (§9.3).
-  **Enforcement:** `datapath::respond_to_stun_check` reads the attribute and returns the priority as
-  `StunCheckOutcome::Respond { nomination }`, `datapath::nomination_supersedes` is the one ordering
-  rule, `handle_stun` (UDP) and `IceDemux::classify` (XDP) are the only callers that move the latch
-  or the adopted source, and both keep the per-endpoint nominated priority.
+  local credentials through `set_ice`) clears the stored nomination and any proposed move, so the new
+  session's first nomination is taken whatever its priority, while the old path keeps carrying media
+  until then (§9.3). **Enforcement:** `datapath::respond_to_stun_check` reads the attribute and returns
+  it as `StunCheckOutcome::Respond { nomination }`; `handle_stun` (UDP) and `IceDemux::classify` (XDP)
+  are the only callers that move the latch or the adopted source.
+- **A later nomination: a cited deviation from RFC 8445 §8.1.1.** §8.1.1 lets a controlling agent
+  nominate one pair per component and says the highest-priority nominated pair wins. Deployed browsers
+  break both halves: after the first selection they nominate another pair, ranked by their own measure
+  (network cost, RTT), often at a *lower* PRIORITY, and send every later packet from there. Holding the
+  gate on the first pair gives one-way audio; letting the last nomination win hands the gate to whatever
+  sent the most recent `USE-CANDIDATE` (an RFC 5245 aggressive nominator nominates every pair it checks,
+  and a captured check can be replayed). So the engine follows a later nomination only within bounds, the
+  same rule on an ice-lite leg and under the full agent, on both backends. The path moves to the new pair
+  only when **all** of these hold:
+  1. **The pair is built from a signalled candidate** (the peer's SDP or trickled `a=candidate`). A
+     peer-reflexive remote (§7.3.1.3) never qualifies: only the check itself vouches for its address. The
+     full agent learns at most `MAX_PEER_REFLEXIVE_REMOTES` (16) peer-reflexive remotes; checks from more
+     sources are answered and pair with nothing. Lite legs get the signalled set through
+     `Datapath::set_ice_remote_candidates`, refreshed on every re-offer.
+  2. **A fresh check of that pair succeeded after the nomination**, authenticated under the call's ICE
+     password. Full agent: the nomination re-queues a triggered check even on a pair already Succeeded, and
+     only the success of a check *started after* the nomination proposes the move (a stale Succeeded state
+     does not), signed with the peer's password and answered from the pair's address. Lite: the nominating
+     request itself, `MESSAGE-INTEGRITY` under our password, and not a replay: its transaction ID must be
+     new (RFC 8489 §6), and the last `ICE_REMEMBERED_NOMINATIONS` (256) are remembered per session.
+  3. **Hysteresis**: one move, then none within `ICE_MOVE_HOLD_DOWN_MICROS` (5 s), the mean RFC 7675 §5.1
+     consent interval, so a peer that alternates between pairs moves the gate at most once per consent
+     interval. A move proposed during the hold-down can still commit after it ends.
+  4. **The peer is sending media from that pair.** Steps 1 and 2 only *propose* the move
+     (`Datapath::propose_ice_move`, `AgentAction::MoveProposed`); the datapath commits it on the first
+     datagram from the proposed source that the layer-4 gate would otherwise refuse and that is the peer's
+     media: RTP continuing the SSRC of the stream the current path carries (RFC 3550 §8), any RTP if the
+     path has carried none yet, or on a path with no RTP (a data-channel-only association, RFC 8831) a DTLS
+     record. STUN and RTCP never commit. A proposal lapses `ICE_MOVE_PENDING_MICROS` (5 s) after it was
+     made, or after the hold-down ended. A nomination alone never moves the gate, so an aggressive
+     nominator stays on the pair its media is on.
+
+  The committed move rewrites the latch (layer 4 then admits only the new source; the old one and every
+  stranger are refused), publishes the new validated source, and is queued for the engine
+  (`Datapath::take_ice_moves`): a full agent's selection moves (`IceAgent::confirm_move`, which also moves
+  the nominated flag) and so does its RFC 7675 consent clock, restarted on the new pair; conference,
+  WebSocket, pipeline and DTLS egress are re-pointed as on a selection. Also per RFC 8445: an In-Progress
+  pair the peer checks is cancelled and re-queued (§7.3.1.4; a cancelled check's late answer still counts),
+  and at selection the agent drops its triggered queue and cancels checks in flight (§8.1.2), keeping the
+  pairs, which a later nomination is checked on. **Enforcement:** `datapath::ice_move_confirmed`,
+  `ice_move_lapsed` and `IceMoveState` are the one rule; the UDP backend commits in `Inner::ice_verdict`;
+  the XDP classifier hands a datagram from the proposed source (`FlowAction::ice_pending_*`,
+  `rewrite::ice_move_pending_from`) up to userspace instead of dropping it, and learns the stream SSRC
+  in-kernel (`ice_stream_known`), and userspace commits in `IceDemux::commit_move`, rewriting the
+  kernel latch. RTPbleed tests: `udp::tests::a_later_nomination_*`, `a_replayed_nomination_*`,
+  `an_aggressive_nominator_*`, `nominations_that_alternate_*`, the XDP loader's `a_later_nomination_*`,
+  `a_replayed_nomination_*` and `a_restart_drops_a_proposed_move`, and
+  `engine::tests::full_ice_renomination`.
 - **Candidate gathering** (RFC 8445 §5.1.1) decides what we advertise as reachable, so it is part of
   the same story:
   - **Host** candidates come from the leg's own endpoints — one per component (RTP, plus RTCP when the
@@ -3371,8 +3415,8 @@ A flow that has received no *accepted* packet for `T` ticks is torn down and rep
   ICE-validated source (`Datapath::ice_consent_tick`, written in `handle_stun` beside the nomination).
   A valid check from any other source is answered, as RFC 8445 §7.3 requires, but is not stamped: it
   proves nothing about the pair the engine sends on, so a stranger who holds the credentials from the
-  SDP can neither keep a dead association alive nor, below the nominated PRIORITY (RFC 8445 §8.1.1),
-  move the path. The stamp feeds only the liveness sweep (`Engine::drive_association_liveness`),
+  SDP can neither keep a dead association alive nor move the path (a later nomination moves it only
+  on the conditions of §4 layer 4, "A later nomination"). The stamp feeds only the liveness sweep (`Engine::drive_association_liveness`),
   never the source gate or the latch: it adopts nothing and widens nothing. A leg judged this way is
   ended once the stamp is `--data-channel-liveness-timeout-secs` old (default 30). The `--ice-full`
   agent applies the same rule to its selected pair; a DTLS `close_notify`, alert or unreadable record

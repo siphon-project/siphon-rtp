@@ -541,6 +541,20 @@ pub enum AgentOutcome {
         /// carries the old one, and the datapath refuses to adopt it.
         session: u64,
     },
+    /// After completion the peer nominated another pair built from its signalled candidates, and a
+    /// fresh check of it succeeded (docs/security-and-nat.md §4 layer 4, "a later nomination"). The
+    /// engine proposes the move to the datapath, which commits it only when the peer's media arrives
+    /// from `remote`; nothing moves before.
+    MoveProposed {
+        /// The endpoint whose path may move.
+        endpoint: EndpointId,
+        /// The call that owns it.
+        call_id: String,
+        /// The peer transport address the path may move to.
+        remote: SocketAddr,
+        /// The datapath's ICE session generation the agent was started under, as on `Selected`.
+        session: u64,
+    },
     /// A datagram from this endpoint's TURN server (RFC 5766), not from an ICE peer. The allocation
     /// shares the endpoint's 5-tuple with the checks, so the two are told apart by source: only the
     /// server's own address lands here, and it goes to the `TurnClient` rather than the checklist —
@@ -616,11 +630,9 @@ struct AgentEntry {
     /// The local transport address the agent's checks egress from.
     local: SocketAddr,
     agent: IceAgent,
-    /// The remote of the last `Selected` outcome reported, so each selection is reported once and a
-    /// selection that moves to another pair is reported again. A controlling browser may nominate a
-    /// second pair after the first (its own ranking, not PRIORITY, decides) and send from there; the
-    /// agent follows it (RFC 8445 §7.3.1.5), and the engine must too, or its gate stays on the old
-    /// address and drops the media the browser now sends (§12.2).
+    /// The remote of the media path as last reported: the `Selected` outcome, then each move the
+    /// datapath committed ([`AgentSupervisor::confirm_move`]). The selection is reported once; a later
+    /// nomination is a `MoveProposed`, and the path it moves to is recorded here when it is confirmed.
     announced: Option<SocketAddr>,
     /// The datapath ICE session this agent runs in, carried on its `Selected` outcome.
     session: u64,
@@ -953,6 +965,23 @@ impl AgentSupervisor {
         outcomes
     }
 
+    /// The datapath moved `endpoint`'s media path to `remote` (its `take_ice_moves`): the agent's
+    /// selection follows, and so does consent (RFC 7675 §5.1), whose clock restarts on the new pair at
+    /// `now_ms`: the move was confirmed by a fresh authenticated check of it and the peer's media from
+    /// it, which is the consent the old pair's clock no longer measures. Returns whether `endpoint`
+    /// runs an agent that knew the pair (a lite endpoint's move has none to tell).
+    pub fn confirm_move(&self, endpoint: EndpointId, remote: SocketAddr, now_ms: u64) -> bool {
+        let Some(mut entry) = self.agents.get_mut(&endpoint) else {
+            return false;
+        };
+        if !entry.agent.confirm_move(remote) {
+            return false;
+        }
+        entry.announced = Some(remote);
+        entry.last_consent_ms = Some(now_ms);
+        true
+    }
+
     /// Start the consent clock the first time `entry` is seen with a pair selected.
     fn note_selection(entry: &mut AgentEntry, now_ms: u64) {
         if entry.announced.is_some() && entry.last_consent_ms.is_none() {
@@ -1102,6 +1131,14 @@ impl AgentSupervisor {
                     dst: to,
                     datagram,
                 }),
+                AgentAction::MoveProposed { remote, .. } => {
+                    outcomes.push(AgentOutcome::MoveProposed {
+                        endpoint,
+                        call_id: entry.call_id.clone(),
+                        remote,
+                        session: entry.session,
+                    });
+                }
                 AgentAction::Selected { remote, .. } => {
                     if entry.announced != Some(remote) {
                         entry.announced = Some(remote);
@@ -1213,6 +1250,200 @@ mod agent_supervisor_tests {
                 AgentOutcome::Send { dst, .. } if *dst == address(peer_address)
             )),
             "the check is answered: {outcomes:?}"
+        );
+    }
+
+    fn entry(call_id: &str) -> AgentEntry {
+        AgentEntry {
+            call_id: call_id.to_string(),
+            local: address("203.0.113.7:40000"),
+            agent: IceAgent::new(
+                agent_config(
+                    "203.0.113.7:40000",
+                    "ENGINE",
+                    "198.51.100.9:50000",
+                    "PEER",
+                    false,
+                ),
+                0,
+            ),
+            announced: None,
+            session: 3,
+            turn_server: None,
+            last_consent_ms: None,
+        }
+    }
+
+    #[test]
+    fn a_selection_is_announced_once_and_a_later_nomination_is_only_proposed() {
+        let mut entry = entry("call");
+        let endpoint = EndpointId(9);
+        let first = address("198.51.100.9:50000");
+        let moved = address("198.51.100.9:50002");
+        let local = address("203.0.113.7:40000");
+        let mut outcomes = Vec::new();
+        AgentSupervisor::translate(
+            &mut entry,
+            endpoint,
+            vec![
+                AgentAction::Selected {
+                    local,
+                    remote: first,
+                },
+                AgentAction::Selected {
+                    local,
+                    remote: first,
+                },
+            ],
+            &mut outcomes,
+        );
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert!(matches!(
+            outcomes[0],
+            AgentOutcome::Selected { remote, session: 3, .. } if remote == first
+        ));
+        assert_eq!(entry.announced, Some(first));
+
+        outcomes.clear();
+        AgentSupervisor::translate(
+            &mut entry,
+            endpoint,
+            vec![AgentAction::MoveProposed {
+                local,
+                remote: moved,
+            }],
+            &mut outcomes,
+        );
+        assert!(matches!(
+            outcomes.as_slice(),
+            [AgentOutcome::MoveProposed { remote, session: 3, .. }] if *remote == moved
+        ));
+        assert_eq!(
+            entry.announced,
+            Some(first),
+            "a proposal is not the path: only a confirmed move updates what was announced"
+        );
+    }
+
+    #[test]
+    fn a_confirmed_move_takes_the_selection_and_the_consent_clock_with_it() {
+        // The engine's agent (controlled) completes against a controlling peer with two host
+        // candidates, then the peer nominates its second one, the datapath confirms the move.
+        let supervisor = AgentSupervisor::new();
+        let endpoint = EndpointId(7);
+        let engine = "203.0.113.7:40000";
+        let first = address("198.51.100.9:50000");
+        let moved = address("198.51.100.9:50002");
+        let config = agent_config(engine, "ENGINE", "198.51.100.9:50000", "PEER", false);
+        let mut remote_candidates = config.remote_candidates.clone();
+        remote_candidates.push(Candidate::new(
+            "h2".to_string(),
+            1,
+            moved,
+            CandidateKind::Host,
+            65000,
+        ));
+        let local_candidates = config.local_candidates.clone();
+        let config = config.with_candidates(local_candidates, remote_candidates);
+        supervisor.register(endpoint, "call", address(engine), config, 0, 5);
+        let mut peer = IceAgent::new(
+            agent_config("198.51.100.9:50000", "PEER", engine, "ENGINE", true),
+            0,
+        );
+        let deliver = |source: SocketAddr, datagram: Vec<u8>| {
+            supervisor
+                .events()
+                .send(IceDatapathEvent {
+                    endpoint,
+                    source,
+                    arrival_tick: 0,
+                    datagram: datagram.into(),
+                })
+                .expect("queue");
+        };
+        let mut selected = None;
+        for now in (0..2_000).step_by(10) {
+            for action in peer.poll(now) {
+                if let AgentAction::Send { from, datagram, .. } = action {
+                    deliver(from, datagram);
+                }
+            }
+            let mut outcomes = supervisor.drain_events(now);
+            outcomes.extend(supervisor.poll(now));
+            for outcome in outcomes {
+                match outcome {
+                    AgentOutcome::Send { dst, datagram, .. } if dst == first => {
+                        for action in peer.on_datagram(first, address(engine), &datagram, now) {
+                            if let AgentAction::Send { from, datagram, .. } = action {
+                                deliver(from, datagram);
+                            }
+                        }
+                    }
+                    AgentOutcome::Selected { remote, .. } => selected = Some(remote),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(selected, Some(first));
+        assert!(!supervisor.confirm_move(endpoint, address("192.0.2.99:1"), 2_000));
+
+        // The peer nominates its second candidate; the engine checks it and proposes the move.
+        deliver(
+            moved,
+            siphon_rtp_stun::client::binding_request_ice(
+                &[9u8; 12],
+                "ENGINE:PEER",
+                b"ENGINEpasswordpasswordpw",
+                1_000,
+                siphon_rtp_stun::client::IceRole::Controlling(1),
+                true,
+            ),
+        );
+        let mut proposal = None;
+        for now in (2_000..3_000).step_by(10) {
+            let mut outcomes = supervisor.drain_events(now);
+            outcomes.extend(supervisor.poll(now));
+            for outcome in outcomes {
+                match outcome {
+                    AgentOutcome::Send { dst, datagram, .. } if dst == moved => {
+                        let Ok(message) = siphon_rtp_stun::parse(&datagram) else {
+                            continue;
+                        };
+                        if message.is_binding_request() {
+                            deliver(
+                                moved,
+                                siphon_rtp_stun::binding_success_response(
+                                    &message.transaction_id,
+                                    address(engine),
+                                    Some(b"PEERpasswordpasswordpw"),
+                                ),
+                            );
+                        }
+                    }
+                    AgentOutcome::MoveProposed {
+                        remote, session, ..
+                    } => proposal = Some((remote, session)),
+                    AgentOutcome::Selected { .. } => {
+                        panic!("a later nomination is not a selection")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(proposal, Some((moved, 5)));
+
+        // Confirmed at 40 s: consent restarts there, so it has not expired at 60 s (30 s timeout)
+        // although the first pair's clock would have.
+        assert!(supervisor.confirm_move(endpoint, moved, 40_000));
+        assert!(supervisor.consent_expired(60_000, 30_000).is_empty());
+        assert_eq!(supervisor.consent_expired(70_000, 30_000), vec![endpoint]);
+        assert_eq!(
+            supervisor
+                .agents
+                .get(&endpoint)
+                .and_then(|entry| entry.agent.selected_pair())
+                .map(|(_, remote)| remote),
+            Some(moved)
         );
     }
 }

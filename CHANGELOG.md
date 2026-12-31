@@ -7,6 +7,19 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ## [Unreleased]
 
+### Fixed
+
+- **An ICE leg follows a peer that moves to another pair after the first selection, within bounds.**
+  A controlling browser with more than one host candidate may nominate a second pair after the first
+  (it ranks pairs by network cost, not by PRIORITY alone) and send every later packet from there. The
+  path stayed on the first pair and dropped the browser's media from the new one: a WebRTC caller
+  answered locally into a WebSocket bridge lost its uplink after about 180 ms. Full and ice-lite legs,
+  on the UDP and XDP datapaths, now move the path once a later nomination is of a pair built from a
+  signalled candidate (never a peer-reflexive one), arrives in a fresh check authenticated under the
+  call's password (a replayed nomination moves nothing), and is followed by the peer's own media
+  stream from that pair. A move is followed by a 5 s hold-down, so alternating nominations cannot
+  churn the path. This deviates from RFC 8445 §8.1.1, see docs/security-and-nat.md.
+
 ## [1.14.0] — 2026-12-31
 
 ### Added
@@ -55,15 +68,6 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Fixed
 
-- **A full-ICE leg follows a browser that moves to another pair after the first selection.** A
-  controlling browser with more than one host candidate may nominate a second pair after the first
-  (it ranks pairs by network cost, not by PRIORITY alone) and send every later packet from there. The
-  agent stopped sending checks once it had completed, so it never ran the triggered check that
-  selects the new pair (RFC 8445 §7.3.1.5), and the engine passed on only the first selection, so its
-  gate stayed on the old address and dropped the browser's media from the new one (§12.2). A WebRTC
-  caller answered locally into a WebSocket bridge lost its uplink this way after about 180 ms. A
-  completed agent now still sends triggered checks, and a selection that moves is applied again. A
-  source that never passed a check is still refused.
 - **`reoffer` of a call the engine answered itself.** A browser on DTLS-SRTP that re-offered a
   call with no far leg (`answer_local`) was shown its own certificate fingerprint and `a=setup`
   again instead of the engine's, and its offered direction echoed back. The answer now restates the

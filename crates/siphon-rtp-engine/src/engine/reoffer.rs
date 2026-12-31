@@ -1144,6 +1144,14 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             offering_leg.endpoint_ids(),
             ice_creds.as_ref(),
         );
+        // The re-offer's candidates are what the peer now signals, restart or not.
+        if new_remote_ice.is_some() {
+            self.signal_lite_candidates(
+                offering_leg.rtp.id,
+                offering_leg.endpoint_ids(),
+                &info.candidates,
+            );
+        }
         self.record_reoffer(
             call_id,
             ReofferRecord {

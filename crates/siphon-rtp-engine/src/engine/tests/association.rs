@@ -1136,8 +1136,13 @@ async fn a_renomination_moves_the_audio_to_the_new_pair_and_a_stranger_is_droppe
         "and the desk's audio does not go to it"
     );
 
-    // The app renominates another pair (the renomination ice-option, RFC 8445 §8.1.1).
+    // The app renominates another of its signalled candidates (the renomination ice-option, RFC
+    // 8445 §8.1.1) and sends from there (docs/security-and-nat.md §4 layer 4, "a later nomination").
     let (moved, moved_address) = bound().await;
+    session.engine.datapath().set_ice_remote_candidates(
+        near_endpoint(&session.engine),
+        vec![session.address, moved_address],
+    );
     let check = check_for(&session.answer.info, PEER_UFRAG, 500, 9);
     moved.send_to(&check, engine_port).await.expect("check");
     let mut response = [0u8; 2048];
@@ -1152,8 +1157,25 @@ async fn a_renomination_moves_the_audio_to_the_new_pair_and_a_stranger_is_droppe
             .engine
             .datapath()
             .ice_validated_source(near_endpoint(&session.engine)),
-        Some(moved_address)
+        Some(session.address),
+        "a nomination alone moves nothing"
     );
+    // The app's audio from the new pair, in its stream, commits the move.
+    let wire = session
+        .browser
+        .protect_rtp(&rtp_packet(0xA11C, 150, PAYLOAD_TYPE, 0x70))
+        .expect("protected");
+    moved.send_to(&wire, engine_port).await.expect("send");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while session
+        .engine
+        .datapath()
+        .ice_validated_source(near_endpoint(&session.engine))
+        != Some(moved_address)
+    {
+        assert!(tokio::time::Instant::now() < deadline, "the move commits");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // The desk's audio now goes to the new pair, and the app unprotects it with its own context.
     let mut arrived = None;

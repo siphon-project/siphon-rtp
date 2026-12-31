@@ -242,6 +242,10 @@ fn run_smoke() -> Result<SmokeOutcome, String> {
         rtcp_to_userspace: 0,
         reserved: [0; 3],
         superseded_until_ns: 0,
+        ice_pending_ipv4: 0,
+        ice_pending_port: 0,
+        ice_pending: 0,
+        ice_stream_known: 0,
     };
     loader
         .set_flow(key, flow)
@@ -587,6 +591,10 @@ fn superseded_flow(out_dst_port: u16, until_ns: u64) -> FlowAction {
         rtcp_to_userspace: 0,
         reserved: [0; 3],
         superseded_until_ns: until_ns,
+        ice_pending_ipv4: 0,
+        ice_pending_port: 0,
+        ice_pending: 0,
+        ice_stream_known: 0,
     }
 }
 

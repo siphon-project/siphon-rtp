@@ -64,9 +64,10 @@ use siphon_rtp_ebpf_common::{
     action, latch, latch_state,
     loss::{rtp_loss_update, RTP_SEQ_NONE},
     rewrite::{
-        ice_media_allowed, ipv4_checksum_after_addr_rewrite, ipv4_checksum_after_tos_rewrite,
-        is_rtp_or_rtcp, is_stun, rtp_media_ssrc, stored_latch_decision, udp_checksum_after_rewrite,
-        LatchVerdict, Latched, SupersededBar,
+        ice_media_allowed, ice_move_pending_from, ice_stream_to_learn,
+        ipv4_checksum_after_addr_rewrite, ipv4_checksum_after_tos_rewrite, is_rtp_or_rtcp, is_stun,
+        rtp_media_ssrc, stored_latch_decision, udp_checksum_after_rewrite, LatchVerdict, Latched,
+        SupersededBar,
     },
     source, FlowAction, FlowKey, FlowStats, RtcpTapRecord, RTCP_TAP_MAX_PAYLOAD,
 };
@@ -407,10 +408,16 @@ fn try_classify(ctx: &XdpContext) -> Result<u32, ()> {
                     };
                     let src_ip_host = load_be_u32(ctx, ip_offset + 12)?;
                     let src_port_host = load_be_u16_udp(ctx, udp, 0)?;
-                    if !ice_media_allowed(adopted, src_ip_host, src_port_host) {
+                    if ice_media_allowed(adopted, src_ip_host, src_port_host) {
+                        learn_ice_stream(ctx, &rule, rule_ptr, udp);
+                    } else if !ice_move_pending_from(ice_pending(&rule), src_ip_host, src_port_host)
+                    {
                         account(stats_entry, |s| s.packets_dropped += 1);
                         return Ok(xdp_action::XDP_DROP);
                     }
+                    // A datagram from the source a later nomination proposed goes up like accepted
+                    // media: userspace commits the move on it or drops it (docs/security-and-nat.md
+                    // §4 layer 4, "a later nomination").
                 }
             } else if !source_allowed(&rule, source_ipv4) {
                 // --- Layer 2: RTPBleed gate — a source the SDP did not signal never reaches userspace.
@@ -597,9 +604,22 @@ fn forward_in_kernel(
             None
         };
         if !ice_media_allowed(adopted, src_ip_host, src_port_host) {
+            // Only the peer's media from the source a later nomination proposed can commit the move,
+            // and userspace judges it: that one datagram goes up, every other refused source is
+            // dropped here (docs/security-and-nat.md §4 layer 4, "a later nomination").
+            if ice_move_pending_from(ice_pending(rule), src_ip_host, src_port_host) {
+                return match XSKS.redirect(rule.redirect_queue, 0) {
+                    Ok(redirect) => Ok(redirect),
+                    Err(_) => {
+                        account(stats_entry, |s| s.packets_dropped += 1);
+                        Ok(xdp_action::XDP_DROP)
+                    }
+                };
+            }
             account(stats_entry, |s| s.packets_dropped += 1);
             return Ok(xdp_action::XDP_DROP);
         }
+        learn_ice_stream(ctx, rule, rule_ptr, udp);
     }
 
     // --- Layer 2: signalled-source gate (RTPBleed, RFC 3264). ----------------------------------
@@ -864,4 +884,35 @@ fn forward_in_kernel(
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     loop {}
+}
+
+/// The source a later nomination proposed moving an ICE flow to, when there is one (host order).
+#[inline(always)]
+fn ice_pending(rule: &FlowAction) -> Option<(u32, u16)> {
+    if rule.ice_pending != 0 {
+        Some((rule.ice_pending_ipv4, rule.ice_pending_port))
+    } else {
+        None
+    }
+}
+
+/// Learn, once per adopted path, the RTP SSRC of the stream an ICE flow carries from a datagram the
+/// layer-4 gate accepted: the stream a later nomination's move must continue (RFC 3550 §8). One
+/// in-place write of the flow value, on the first RTP of a path; RTCP and short datagrams teach
+/// nothing.
+#[inline(always)]
+fn learn_ice_stream(ctx: &XdpContext, rule: &FlowAction, rule_ptr: *mut FlowAction, udp: usize) {
+    if rule.ice_stream_known != 0 {
+        return;
+    }
+    let ssrc = match load_udp::<[u8; 12]>(ctx, udp, 8) {
+        Ok(rtp_header) => rtp_media_ssrc(&rtp_header),
+        Err(()) => None,
+    };
+    if let Some(ssrc) = ice_stream_to_learn(false, ssrc) {
+        unsafe {
+            (*rule_ptr).latched_ssrc = ssrc;
+            (*rule_ptr).ice_stream_known = 1;
+        }
+    }
 }

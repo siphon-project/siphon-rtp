@@ -44,6 +44,9 @@ pub(super) struct Route {
     pub(super) turn: bool,
     /// The endpoint's own latch: the ICE-validated source, or the symmetric-RTP latch.
     pub(super) latch: Option<SourceLatch<SocketAddr>>,
+    /// The source an ICE endpoint's path is proposed to move to, waiting for the peer's media
+    /// (`Inner::commit_move`). The gate consults it only for what it would otherwise refuse.
+    pub(super) pending: Option<SocketAddr>,
     /// The out leg of a `Forward` flow, when it exists.
     pub(super) out: Option<OutLeg>,
 }
@@ -65,6 +68,10 @@ impl Route {
             ice: inner.ice.contains_key(&endpoint),
             turn: has_turn_relay(inner, endpoint),
             latch: inner.latched.get(&endpoint).map(|latch| *latch),
+            pending: inner
+                .ice_moves
+                .get(&endpoint)
+                .and_then(|state| state.proposal().map(|proposal| proposal.source)),
             out,
         }
     }

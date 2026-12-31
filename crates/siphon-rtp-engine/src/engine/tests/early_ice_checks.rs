@@ -727,7 +727,7 @@ async fn an_early_nomination_under_rotated_credentials_is_not_adopted() {
 /// answer has installed the session, the single nomination path then orders it by PRIORITY (§8.1.1),
 /// and a stranger's check never reaches it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_follower_sees_an_early_nomination_only_at_the_answer_and_only_in_priority_order() {
+async fn a_follower_sees_an_early_nomination_only_at_the_answer_and_a_later_one_only_with_media() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let (phone_a, addr_a) = phone().await;
     let (_phone_b, addr_b) = phone().await;
@@ -782,19 +782,31 @@ async fn a_follower_sees_an_early_nomination_only_at_the_answer_and_only_in_prio
         "the answer publishes the source whose check claimed it"
     );
 
-    // A later nomination of a lower PRIORITY moves nothing and so wakes nobody.
-    check_with_priority(&engine, &lower, &far, B_UFRAG, true, 22, 1_000).await;
+    // A later nomination from a source the answer did not signal moves nothing and so wakes
+    // nobody, whatever its PRIORITY (docs/security-and-nat.md §4 layer 4, "a later nomination").
+    check_with_priority(&engine, &lower, &far, B_UFRAG, true, 22, 9_000).await;
     assert!(
         response_to(&lower).await.is_some(),
         "answered like any check"
     );
     assert_eq!(*follower.borrow_and_update(), Some(first_addr));
-    // A higher one is the lite responder's own commit and moves the follower.
-    check_with_priority(&engine, &higher, &far, B_UFRAG, true, 23, 3_000).await;
+    // One from a signalled candidate moves the follower once the browser's media comes from it.
+    engine
+        .datapath()
+        .set_ice_remote_candidates(far_endpoint, vec![first_addr, higher_addr]);
+    check_with_priority(&engine, &higher, &far, B_UFRAG, true, 23, 1_000).await;
     assert!(response_to(&higher).await.is_some());
-    assert_eq!(*follower.borrow_and_update(), Some(higher_addr));
-    assert_ne!(
-        engine.datapath().ice_validated_source(far_endpoint),
-        Some(first_addr)
+    assert_eq!(
+        *follower.borrow_and_update(),
+        Some(first_addr),
+        "a nomination alone moves nothing"
     );
+    let mut media = vec![0x80, 0, 0, 1, 0, 0, 0, 0, 0x0B, 0x0B, 0x0B, 0x0B];
+    media.extend_from_slice(&[0u8; 20]);
+    higher.send_to(&media, far.remote_rtp).await.expect("media");
+    tokio::time::timeout(std::time::Duration::from_secs(2), follower.changed())
+        .await
+        .expect("the move is published")
+        .expect("publisher alive");
+    assert_eq!(*follower.borrow_and_update(), Some(higher_addr));
 }
