@@ -421,6 +421,23 @@ impl T38Link {
         self.finish(first + line_time(line, bit_rate), Some(Signal::Block));
     }
 
+    /// Drop everything not yet sent, for a session the caller ends: a signal already on the line
+    /// ends at once with `no-signal` (T.38 §7.3.1: the gateway receiving it ends its analogue
+    /// signal), and the
+    /// next signal may start now. Copies of the datagram sent last still go.
+    pub fn abandon(&mut self, now: Millis) {
+        let on_line = !self.schedule.is_empty() || self.tone_on;
+        self.schedule.clear();
+        self.image.clear();
+        self.image_items = 0;
+        self.signals = 0;
+        self.tone_on = false;
+        self.busy_until = now;
+        if on_line {
+            self.push(now, Item::Indicator(Indicator::NoSignal));
+        }
+    }
+
     /// When [`Self::poll_transmit`] next has a datagram, if anything is scheduled.
     #[must_use]
     pub fn next_deadline(&self) -> Option<Millis> {
@@ -1519,5 +1536,54 @@ mod tests {
         assert!(link.poll_transmit(0, &mut out).is_err());
         assert!(out.is_empty());
         assert!(link.idle());
+    }
+
+    #[test]
+    fn abandon_drops_what_has_not_gone_out_and_ends_the_signal_at_once() {
+        let mut link = T38Link::new(CONFIG);
+        link.send_page(SignallingRate::V29At9600, &[0x55; 1_000], 1_000);
+        let before = carried(&mut link, 1_300);
+        assert_eq!(
+            before[0],
+            (1_000, Carried::Indicator(Indicator::V29Training9600), None)
+        );
+        assert!(before.len() > 1, "some page data went out");
+        link.abandon(1_300);
+        assert_eq!(link.signals_queued(), 0);
+        assert_eq!(
+            carried(&mut link, 120_000),
+            [(1_300, Carried::Indicator(Indicator::NoSignal), None)]
+        );
+        assert!(link.idle());
+        // The next signal starts after the gap from now, not from where the page would have ended.
+        link.send_frames(&[vec![0xFF, 0xC8, 0x5F]], 1_300);
+        assert_eq!(
+            carried(&mut link, 120_000)[0],
+            (
+                1_300 + MODULATION_GAP,
+                Carried::Indicator(Indicator::V21Preamble),
+                None
+            )
+        );
+    }
+
+    #[test]
+    fn abandon_ends_cng() {
+        let mut link = T38Link::new(CONFIG);
+        link.send_cng(0);
+        carried(&mut link, 100);
+        link.abandon(500);
+        assert_eq!(
+            carried(&mut link, 120_000),
+            [(500, Carried::Indicator(Indicator::NoSignal), None)]
+        );
+    }
+
+    #[test]
+    fn abandon_with_nothing_on_the_line_sends_nothing() {
+        let mut link = T38Link::new(CONFIG);
+        link.abandon(10);
+        assert!(link.idle());
+        assert_eq!(link.next_deadline(), None);
     }
 }

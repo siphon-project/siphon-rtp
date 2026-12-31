@@ -129,6 +129,13 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   decodes to the rows Pillow reads) and with Pillow and ImageMagick reading a file our writer wrote,
   which the tests then hold the writer to byte for byte. Fuzzed (`tiff_fuzz`), and no allocation per
   page once warm.
+- **`siphon-rtp-fax`: a rate cap and a clean stop for both terminals.** `max_bit_rate` on the
+  receiver and transmitter configuration caps the rate (2400 bit/s at least). The transmitter never
+  selects a faster rate; the receiver offers the smallest modem class in its DIS that reaches the cap
+  and answers a training check above it with FTT, so the transmitter steps down (a DIS names modems,
+  not rates). `stop` ends a session from either side: what has not gone out is dropped, a signal on
+  the line ends with `no-signal`, DCN follows, and the session fails as `Stopped`. `FailReason` gains
+  a stable `code()` and a `Display` with its detail, and both terminals expose `negotiated()`.
 
 ## [1.15.0] — 2026-12-31
 
