@@ -4992,30 +4992,70 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_authenticated_leg_probes_a_peer_reflexive_source_and_a_plain_leg_ignores_it() {
+    async fn a_plain_leg_follows_a_peer_reflexive_later_nomination_on_the_ice_rule() {
+        // Its media cannot vouch for a source the SDP never carried (a NAT rebind behind symmetric
+        // NAT), so the nomination falls back to the ICE rule: a fresh check of equal or higher
+        // priority moves the path, a replayed or lower-priority one does not.
         let datapath = UdpLoopbackDatapath::new();
         let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
         let (rebound, rebound_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 4)).await;
         let (leg_a, _leg_b, callee) =
             lite_call_selected_with(&datapath, &first, vec![first_addr], IceMoveAuthority::Media)
                 .await;
+        // Lower priority than the selected nomination (500): not followed, and counted.
         rebound
-            .send_to(&nominating_check(&[2u8; 12], 900), leg_a.local_addr)
+            .send_to(&nominating_check(&[2u8; 12], 100), leg_a.local_addr)
             .await
-            .expect("nominate rebound");
+            .expect("nominate rebound low");
         let _ = recv(&rebound).await;
         assert!(!heard(&rebound, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
         assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
-        // The same leg keyed: the probe authenticates the source the SDP never carried.
-        datapath.set_ice_move_authority(leg_a.id, IceMoveAuthority::Authenticated);
+        assert_eq!(datapath.ice_move_counters(leg_a.id).refusals, 1);
+        // A replay of the check already seen, from the new source, moves nothing though it would
+        // supersede.
+        rebound
+            .send_to(&nominating_check(&[1u8; 12], 900), leg_a.local_addr)
+            .await
+            .expect("replay from rebound");
+        let _ = recv(&rebound).await;
+        assert!(!heard(&rebound, &leg_a, &callee, &rtp(0xABCD_0001, 3)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+        // A fresh check of equal priority moves it on the check itself, without a probe.
+        rebound
+            .send_to(&nominating_check(&[3u8; 12], 500), leg_a.local_addr)
+            .await
+            .expect("nominate rebound");
+        let _ = recv(&rebound).await;
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(rebound_addr));
+        assert_eq!(datapath.take_ice_moves(), vec![(leg_a.id, rebound_addr)]);
+        assert!(heard(&rebound, &leg_a, &callee, &rtp(0xABCD_0001, 4)).await);
+        assert!(!heard(&first, &leg_a, &callee, &rtp(0xABCD_0001, 5)).await);
+        assert!(datapath.take_ice_move_probes().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_authenticated_leg_moves_to_a_peer_reflexive_source_only_on_its_verified_probe() {
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (rebound, rebound_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 4)).await;
+        let (leg_a, _leg_b, callee) = lite_call_selected_with(
+            &datapath,
+            &first,
+            vec![first_addr],
+            IceMoveAuthority::Authenticated,
+        )
+        .await;
+        // The nomination alone, which would move a plain leg, does not: it is only proposed.
         rebound
             .send_to(&nominating_check(&[3u8; 12], 900), leg_a.local_addr)
             .await
-            .expect("nominate rebound again");
+            .expect("nominate rebound");
         let _ = recv(&rebound).await;
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
         assert!(!heard(&rebound, &leg_a, &callee, &rtp(0xABCD_0001, 3)).await);
         let probes = datapath.take_ice_move_probes();
         assert_eq!(probes.len(), 1, "{probes:?}");
+        // The probe authenticates the source the SDP never carried.
         assert!(datapath.settle_ice_move_probe(&probes[0], true));
         assert_eq!(datapath.ice_validated_source(leg_a.id), Some(rebound_addr));
     }

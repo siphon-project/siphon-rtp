@@ -13,7 +13,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   A peer that nominates another pair after completion (browsers do, on a network change or a second
   interface) used to keep sending into a path the engine no longer accepted. On the loopback backend
   the media path now moves, full agent or ice-lite: a plain RTP leg on the peer's media from a
-  signalled candidate, carrying a stream the path already carried; a leg the engine keys (SDES or
+  signalled candidate, carrying a stream the path already carried, and on the ICE rule below from a
+  peer-reflexive one (a NAT rebind); a leg the engine keys (SDES or
   DTLS-SRTP in its media path or in a single-leg call it answers or offers itself, or a DTLS party of
   a crypto bridge) only on a packet its key authenticates, checked read-only so a replay of what the
   old path received never moves it, from a signalled or a peer-reflexive candidate. Every other leg (SRTP

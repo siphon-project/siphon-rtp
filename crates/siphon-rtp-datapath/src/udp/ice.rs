@@ -209,32 +209,29 @@ impl Inner {
                 if !fresh {
                     return false;
                 }
-                match self.move_authority(endpoint).0 {
-                    IceMoveAuthority::IceRule => {
-                        if !crate::nomination_supersedes(Some(*selected.get()), priority) {
-                            self.refuse_move(endpoint, source, "of lower priority");
-                            return false;
-                        }
-                        selected.insert(priority);
-                        between();
-                        self.move_by_rule(endpoint, source);
-                        true
-                    }
-                    // A keyed leg's probe authenticates a peer-reflexive source as well as a
-                    // signalled one; a plain leg's media cannot, so it moves only to a signalled one.
-                    IceMoveAuthority::Authenticated => {
-                        between();
-                        self.propose_held(endpoint, source, generation);
-                        false
-                    }
-                    IceMoveAuthority::Media => {
-                        if self.is_signalled(endpoint, source) {
-                            between();
-                            self.propose_held(endpoint, source, generation);
-                        }
-                        false
-                    }
+                // A keyed leg's probe authenticates a peer-reflexive source as well as a signalled
+                // one. A plain leg's media can only confirm a signalled candidate: a peer-reflexive
+                // nomination (a NAT rebind behind symmetric NAT) falls back to the ICE rule, as it did
+                // before the hardening: a fresh check of equal or higher priority moves it, exactly as
+                // it would move an IceRule leg, and a replayed or lower-priority one does not.
+                let proposes = match self.move_authority(endpoint).0 {
+                    IceMoveAuthority::IceRule => false,
+                    IceMoveAuthority::Authenticated => true,
+                    IceMoveAuthority::Media => self.is_signalled(endpoint, source),
+                };
+                if proposes {
+                    between();
+                    self.propose_held(endpoint, source, generation);
+                    return false;
                 }
+                if !crate::nomination_supersedes(Some(*selected.get()), priority) {
+                    self.refuse_move(endpoint, source, "of lower priority");
+                    return false;
+                }
+                selected.insert(priority);
+                between();
+                self.move_by_rule(endpoint, source);
+                true
             }
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
                 if !self.session_is(endpoint, generation) {

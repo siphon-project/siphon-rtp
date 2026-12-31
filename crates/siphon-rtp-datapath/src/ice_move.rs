@@ -26,9 +26,12 @@ pub enum IceMoveAuthority {
     #[default]
     IceRule,
     /// A plain RTP leg: the peer's media from the proposed source commits the move at the gate
-    /// ([`ice_move_confirmed`]). Only a signalled candidate is proposed. A packet spoofed from a
-    /// signalled candidate of the peer right after a fresh nomination can steer the path there; that
-    /// residual risk is declared in docs/security-and-nat.md.
+    /// ([`ice_move_confirmed`]) when the source is a signalled candidate. Media cannot vouch for a
+    /// peer-reflexive source (a NAT rebind behind symmetric NAT), so its nomination falls back to the
+    /// [`IceRule`](Self::IceRule): a fresh check of equal or higher PRIORITY moves the path, a replayed
+    /// or lower-priority one does not. A packet spoofed from a signalled candidate of the peer right
+    /// after a fresh nomination can steer the path there; that residual risk is declared in
+    /// docs/security-and-nat.md.
     Media,
     /// A leg whose media the engine authenticates (SRTP it holds the keys of): the gate never commits.
     /// A datagram from the proposed source, signalled or peer-reflexive, becomes an [`IceMoveProbe`],

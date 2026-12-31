@@ -584,9 +584,9 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
 
     | Leg | Authority | What moves the path |
     |---|---|---|
-    | Plain RTP the engine relays or decodes (`Passthrough`, `Media`, the plain party of a media-actor kind) | `Media` | a proposal (the full agent's `MoveProposed`, or a fresh nominating check from a signalled candidate), committed by the peer's RTP from the proposed source whose SSRC the path carried (up to 8 streams), or any RTP on a path that carried none yet |
+    | Plain RTP the engine relays or decodes (`Passthrough`, `Media`, the plain party of a media-actor kind) | `Media` | a proposal (the full agent's `MoveProposed`, or a fresh nominating check from a signalled candidate), committed by the peer's RTP from the proposed source whose SSRC the path carried (up to 8 streams), or any RTP on a path that carried none yet; a fresh nominating check from a peer-reflexive source (a NAT rebind behind symmetric NAT), which media cannot vouch for, falls back to the `IceRule` row: equal or higher priority moves the path at once, a replayed or lower one does not |
     | A party the engine keys (SDES, RFC 4568, or DTLS-SRTP, RFC 5764) in the media actor or in a single-leg call it answers or offers itself (`answer_local`, `offer_local`), or a DTLS party of a crypto bridge, once its first key is installed | `Authenticated` | a proposal (the full agent's, or a fresh nominating check from a signalled or a peer-reflexive candidate), committed by a datagram from the proposed source that the leg's inbound key authenticates |
-    | SRTP or DTLS-SRTP relayed end to end (the engine holds no key), the SDES or plain party of a crypto bridge, a conference seat, a WebSocket takeover, a data-only association, a joined or lent leg, and a keyed leg before its first key is installed | `IceRule` | a fresh nominating check of equal or higher priority than the selected one, from any authenticated source (a peer-reflexive one included, for a NAT rebind), at once; a lower one is counted (`IceMoveCounters::refusals`) and logged once per source, and a full agent's proposal is not followed |
+    | SRTP or DTLS-SRTP relayed end to end (the engine holds no key), the SDES or plain party of a crypto bridge, a conference seat, a WebSocket takeover, a data-only association, a joined or lent leg, and a keyed leg before its first key is installed (a keyed leg moves on the ICE rule until the tick after its first key lands, at most one tick) | `IceRule` | a fresh nominating check of equal or higher priority than the selected one, from any authenticated source (a peer-reflexive one included, for a NAT rebind), at once; a lower one is counted (`IceMoveCounters::refusals`) and logged once per source, and a full agent's proposal is not followed |
 
     On an `Authenticated` leg the gate never commits. It copies a datagram from the proposed source as
     a probe (one in flight, at most 8 per proposal, the excess counted as `probes_capped`; a verdict on
@@ -611,7 +611,9 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
     **Residual risk on a `Media` leg:** plain RTP carries no proof of origin, so an attacker who can
     see the stream, and get a signalled candidate of the peer nominated, can confirm a move with a
     copied SSRC. That is the trust plain RTP always had on its path; the move still needs a nomination
-    under the peer's ICE credentials. **Residual risk on an `IceRule` leg:** the move needs a fresh
+    under the peer's ICE credentials. A peer-reflexive nomination on a `Media` leg carries the
+    `IceRule` risk below instead, which is what ice-lite allowed a plain leg before this hardening.
+    **Residual risk on an `IceRule` leg:** the move needs a fresh
     nominating check authenticated with the peer's ICE credentials and nothing more, the trust ice-lite
     gave every leg before; a replay of a check already seen moves nothing (the last 256 transaction IDs
     are remembered), and a lower priority never wins. A data-only DTLS association is on it because the

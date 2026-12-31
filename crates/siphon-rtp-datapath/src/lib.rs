@@ -997,8 +997,9 @@ pub trait Datapath: Send + Sync {
 
     /// The transport addresses of the signalled remote candidates of an ice-lite `endpoint` (RFC 8839
     /// `a=candidate`), replacing any earlier set: on an [`IceMoveAuthority::Media`] endpoint a later
-    /// nomination from any other source (a peer-reflexive one included) never moves its path. Default:
-    /// ignored, for a backend that follows no later nomination.
+    /// nomination from one of them is confirmed by the peer's media, and one from any other source (a
+    /// peer-reflexive one) follows the ICE rule instead. Default: ignored, for a backend that follows
+    /// no later nomination.
     fn set_ice_remote_candidates(&self, _endpoint: EndpointId, _candidates: Vec<SocketAddr>) {}
 
     /// The endpoint's ICE session generation: it changes whenever the endpoint's responder
