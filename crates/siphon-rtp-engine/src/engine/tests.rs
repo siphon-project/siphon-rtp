@@ -94,6 +94,7 @@ mod forward_seat_owner;
 mod forward_stream_identity;
 mod forward_video;
 mod forward_video_webrtc;
+mod full_ice_renomination;
 mod full_ice_roles;
 mod held_dtls_rebuild;
 mod ice_force_plain_caller;

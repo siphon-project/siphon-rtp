@@ -297,14 +297,20 @@ impl IceAgent {
     /// when we are controlling and have something valid to nominate.
     pub fn poll(&mut self, now_ms: u64) -> Vec<AgentAction> {
         let mut actions = Vec::new();
-        if matches!(self.state, IceState::Failed | IceState::Completed) {
+        if self.state == IceState::Failed {
             return actions;
         }
+        // A completed agent starts no ordinary check and nominates nothing more, but it still sends
+        // the triggered checks the peer's own checks queue, and retransmits them: a controlling peer
+        // may nominate another pair after the first, and a controlled agent selects it only once its
+        // triggered check on that pair succeeds (RFC 8445 §7.3.1.4, §7.3.1.5).
+        let completed = self.state == IceState::Completed;
         // An agent with no pair to check is waiting for a candidate (trickle, or a peer-reflexive one
         // from the peer's own check). It does not wait forever: a peer that never delivers either has
         // no reachable path, which is a failure like every pair failing (RFC 8445 §8.1.2).
         let first_poll = *self.first_poll_ms.get_or_insert(now_ms);
-        if self.config.awaits_candidates
+        if !completed
+            && self.config.awaits_candidates
             && self.checklist.is_empty()
             && now_ms.saturating_sub(first_poll) >= self.config.establishment_timeout_ms
         {
@@ -336,7 +342,8 @@ impl IceAgent {
 
         // 2. Nominate (RFC 8445 §8.1.1, regular nomination): the controlling agent picks the
         //    highest-priority valid pair and re-checks it with USE-CANDIDATE.
-        if self.config.controlling && !self.nomination_sent && self.selected.is_none() {
+        if !completed && self.config.controlling && !self.nomination_sent && self.selected.is_none()
+        {
             if let Some(&best) = self.checklist.valid().first() {
                 self.nomination_sent = true;
                 if let Some(action) = self.start_check(best, now_ms, true) {
@@ -351,9 +358,13 @@ impl IceAgent {
             return actions;
         }
         // Triggered checks take precedence over the ordinary list.
-        let next = self
-            .take_triggered()
-            .or_else(|| self.checklist.next_waiting());
+        let next = self.take_triggered().or_else(|| {
+            if completed {
+                None
+            } else {
+                self.checklist.next_waiting()
+            }
+        });
         if let Some(index) = next {
             if let Some(action) = self.start_check(index, now_ms, false) {
                 self.next_check_ms = now_ms.saturating_add(self.config.pacing_ms.max(1));
@@ -1298,6 +1309,76 @@ mod tests {
         let mut wire = Wire::new(agents(true, false).0, right, direct);
         wire.run(2_000);
         assert_eq!(wire.right.state(), IceState::Completed);
+    }
+
+    #[test]
+    fn a_completed_controlled_agent_follows_a_later_nomination_from_another_source() {
+        // A browser, controlling, may nominate a second pair after the first (it ranks pairs by its
+        // own measure) and send from there. The controlled agent marks the pair nominated and selects
+        // it once its triggered check succeeds (RFC 8445 §7.3.1.4, §7.3.1.5), so a completed agent
+        // must still send that check.
+        let (left, right) = agents(true, false);
+        let mut wire = Wire::new(left, right, direct);
+        wire.run(2_000);
+        let mut right = wire.right;
+        assert_eq!(right.state(), IceState::Completed);
+        assert_eq!(
+            right.selected_pair().map(|(_, remote)| remote),
+            Some(address(LEFT_ADDR))
+        );
+
+        // The peer nominates from another of its addresses, at a lower PRIORITY.
+        let moved = address("192.0.2.7:41000");
+        let check = binding_request_ice(
+            &[9u8; 12],
+            "RIGHTUF:LEFTUF",
+            b"rightpasswordrightpassw",
+            1_862_270_975,
+            IceRole::Controlling(0xAAAA_AAAA_AAAA_AAAA),
+            true,
+        );
+        right.on_datagram(address(RIGHT_ADDR), moved, &check, 2_000);
+
+        // The triggered check goes out although the agent completed, and its success moves the
+        // selection to the nominated pair.
+        let actions = right.poll(2_100);
+        let Some(datagram) = actions.iter().find_map(|action| match action {
+            AgentAction::Send { to, datagram, .. } if *to == moved => Some(datagram.clone()),
+            _ => None,
+        }) else {
+            panic!("a completed agent sends the triggered check: {actions:?}");
+        };
+        let request = stun::parse(&datagram).expect("parse check");
+        let response = stun::binding_success_response(
+            &request.transaction_id,
+            address(RIGHT_ADDR),
+            Some(b"leftpasswordleftpassword"),
+        );
+        let actions = right.on_datagram(address(RIGHT_ADDR), moved, &response, 2_120);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                AgentAction::Selected { remote, .. } if *remote == moved
+            )),
+            "the later nomination is selected: {actions:?}"
+        );
+        assert_eq!(right.selected_pair().map(|(_, remote)| remote), Some(moved));
+    }
+
+    #[test]
+    fn a_completed_agent_starts_no_ordinary_check() {
+        // The control beside the test above: with nothing triggered, a completed agent stays quiet.
+        let (left, right) = agents(true, false);
+        let mut wire = Wire::new(left, right, direct);
+        wire.run(2_000);
+        let mut right = wire.right;
+        assert_eq!(right.state(), IceState::Completed);
+        right.add_remote_candidate(&host("192.0.2.8:42000", "late-after-completion"));
+        let _ = right.take_triggered();
+        assert!(
+            right.poll(4_000).is_empty(),
+            "no ordinary check after completion"
+        );
     }
 
     #[test]

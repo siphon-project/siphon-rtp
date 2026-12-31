@@ -616,8 +616,12 @@ struct AgentEntry {
     /// The local transport address the agent's checks egress from.
     local: SocketAddr,
     agent: IceAgent,
-    /// Whether a `Selected` outcome has already been reported (so it is reported exactly once).
-    announced: bool,
+    /// The remote of the last `Selected` outcome reported, so each selection is reported once and a
+    /// selection that moves to another pair is reported again. A controlling browser may nominate a
+    /// second pair after the first (its own ranking, not PRIORITY, decides) and send from there; the
+    /// agent follows it (RFC 8445 §7.3.1.5), and the engine must too, or its gate stays on the old
+    /// address and drops the media the browser now sends (§12.2).
+    announced: Option<SocketAddr>,
     /// The datapath ICE session this agent runs in, carried on its `Selected` outcome.
     session: u64,
     /// The TURN server this endpoint relays through, when it gathered a relayed candidate. Traffic
@@ -722,7 +726,7 @@ impl AgentSupervisor {
                 call_id: call_id.to_string(),
                 local,
                 agent: IceAgent::new(config, now_ms),
-                announced: false,
+                announced: None,
                 session,
                 turn_server,
                 last_consent_ms: None,
@@ -951,7 +955,7 @@ impl AgentSupervisor {
 
     /// Start the consent clock the first time `entry` is seen with a pair selected.
     fn note_selection(entry: &mut AgentEntry, now_ms: u64) {
-        if entry.announced && entry.last_consent_ms.is_none() {
+        if entry.announced.is_some() && entry.last_consent_ms.is_none() {
             entry.last_consent_ms = Some(now_ms);
         }
     }
@@ -1083,7 +1087,8 @@ impl AgentSupervisor {
         outcomes
     }
 
-    /// Convert the agent's actions into engine outcomes, reporting a selection exactly once.
+    /// Convert the agent's actions into engine outcomes, reporting each selection once: the first,
+    /// and again whenever it moves to a pair with another remote.
     fn translate(
         entry: &mut AgentEntry,
         endpoint: EndpointId,
@@ -1098,8 +1103,8 @@ impl AgentSupervisor {
                     datagram,
                 }),
                 AgentAction::Selected { remote, .. } => {
-                    if !entry.announced {
-                        entry.announced = true;
+                    if entry.announced != Some(remote) {
+                        entry.announced = Some(remote);
                         outcomes.push(AgentOutcome::Selected {
                             endpoint,
                             call_id: entry.call_id.clone(),
