@@ -105,15 +105,22 @@ pub enum AgentAction {
         /// The peer's side.
         remote: SocketAddr,
     },
-    /// After completion, the peer nominated another pair built from its signalled candidates and a
-    /// check of that pair started after the nomination succeeded: the pair the media path may move
-    /// to (docs/security-and-nat.md §4 layer 4, "a later nomination"). Not a selection: the move
-    /// happens only once the datapath sees the peer's media arrive from `remote`, and the caller then
-    /// reports it with [`IceAgent::confirm_move`].
+    /// After completion, the peer nominated another pair built from its signalled candidates, in a
+    /// request not seen before, and a check of that pair started after the nomination succeeded: the
+    /// pair the media path may move to (docs/security-and-nat.md, "After completion a nomination
+    /// selects nothing by itself"). Not a selection: the agent's selection follows only when the
+    /// caller reports a committed move with [`IceAgent::confirm_move`].
     MoveProposed {
         /// Our side of the proposed pair.
         local: SocketAddr,
         /// The peer's side.
+        remote: SocketAddr,
+    },
+    /// The last [`AgentAction::MoveProposed`] no longer stands: the peer nominated the selected pair
+    /// again or another pair instead, or a check of the proposed pair failed. A move to `remote` that
+    /// was not committed yet must not be.
+    MoveWithdrawn {
+        /// The peer's side of the withdrawn pair.
         remote: SocketAddr,
     },
 }
@@ -127,10 +134,11 @@ pub const MAX_PEER_REFLEXIVE_REMOTES: usize = 16;
 /// How many nominating requests' transaction IDs one agent remembers, to refuse a replay of one
 /// (RFC 8489 §6: a new request carries a new transaction ID, a retransmission the same one). Without
 /// it a captured nomination, replayed from a signalled address, makes the agent check that pair, the
-/// real peer answers, and the move is proposed with no password in the attacker's hands. A peer
-/// nominates at most once per check; at the ~5 s consent cadence (RFC 7675 §5.1) this covers some
-/// twenty minutes of nominations. An older capture can propose a move again, which still commits
-/// only on the peer's media (docs/security-and-nat.md §4 layer 4, "a later nomination").
+/// real peer answers, and the move is proposed with no password in the attacker's hands. The peer's
+/// nominations of the selected pair take slots too: a browser that nominates on every consent check
+/// (about every 2.5 s) cycles the cache in about ten minutes. An older capture can propose a move
+/// again, which moves nothing until it is committed (docs/security-and-nat.md, "The replay cache is
+/// bounded").
 pub const REMEMBERED_NOMINATIONS: usize = 256;
 
 /// How to build an [`IceAgent`].
@@ -211,8 +219,9 @@ struct OutstandingCheck {
     transaction: Transaction,
     /// Whether this check carried USE-CANDIDATE (so a success nominates the pair, §7.2.5.3.4).
     nominating: bool,
-    /// When it was started: only a check started after a later nomination can confirm it.
-    started_ms: u64,
+    /// Its place in the order checks were started: only a check started after a later nomination
+    /// can confirm it (a millisecond clock cannot order a nomination and a check in the same tick).
+    started_seq: u64,
 }
 
 /// A check cancelled by RFC 8445 §7.3.1.4 or §8.1.2: never retransmitted and never failed for want of
@@ -221,7 +230,7 @@ struct OutstandingCheck {
 struct CancelledCheck {
     index: usize,
     nominating: bool,
-    started_ms: u64,
+    started_seq: u64,
     expires_ms: u64,
 }
 
@@ -249,9 +258,11 @@ pub struct IceAgent {
     nomination_sent: bool,
     /// Cancelled checks by transaction id, whose late answers still count until they expire.
     cancelled: HashMap<[u8; 12], CancelledCheck>,
-    /// After completion: the pair the peer last nominated in place of the selected one, and when.
-    /// A success of a check of it started at or after that moment proposes the move.
+    /// After completion: the pair the peer last nominated in place of the selected one, and how many
+    /// checks had been started by then. A success of a check of it started later proposes the move.
     later_nomination: Option<(usize, u64)>,
+    /// How many checks this agent has started, which orders checks against nominations.
+    checks_started: u64,
     /// The pair the last [`AgentAction::MoveProposed`] named, which [`IceAgent::confirm_move`] takes
     /// whatever check of it is in flight by then.
     proposed: Option<usize>,
@@ -292,6 +303,7 @@ impl IceAgent {
             nomination_sent: false,
             cancelled: HashMap::new(),
             later_nomination: None,
+            checks_started: 0,
             proposed: None,
             nominations_seen: VecDeque::new(),
             first_poll_ms: None,
@@ -395,6 +407,15 @@ impl IceAgent {
                     self.checks.remove(&index);
                     self.transactions.remove(transaction_id.as_bytes());
                     self.checklist.pairs_mut()[index].state = PairState::Failed;
+                    if self.proposed == Some(index) {
+                        self.withdraw(&mut actions);
+                    }
+                    if self
+                        .later_nomination
+                        .is_some_and(|(pending, _)| pending == index)
+                    {
+                        self.later_nomination = None;
+                    }
                     self.recompute_state(&mut actions);
                 }
                 TransactionAction::Wait => {}
@@ -452,13 +473,14 @@ impl IceAgent {
     /// Begin a check on `index`, optionally nominating.
     fn start_check(&mut self, index: usize, now_ms: u64, nominating: bool) -> Option<AgentAction> {
         let transaction_id = TransactionId::new()?;
+        self.checks_started += 1;
         let schedule = RetransmitSchedule::new(self.config.rto_ms.max(1));
         self.checks.insert(
             index,
             OutstandingCheck {
                 transaction: Transaction::start(transaction_id, schedule, now_ms),
                 nominating,
-                started_ms: now_ms,
+                started_seq: self.checks_started,
             },
         );
         self.transactions.insert(*transaction_id.as_bytes(), index);
@@ -516,6 +538,25 @@ impl IceAgent {
         if !remote.transport.is_supported() {
             return 0;
         }
+        // A remote first learned from the peer's own check, now signalled: it is no longer only the
+        // check's word for the address (RFC 8445 §7.3.1.3), so a later nomination may move to it. Every
+        // pair to it takes the signalled candidate, including one built on a peer-reflexive local.
+        let controlling = self.config.controlling;
+        for pair in self.checklist.pairs_mut() {
+            if pair.remote.address == remote.address
+                && pair.remote.component == remote.component
+                && pair.remote.kind == CandidateKind::PeerReflexive
+            {
+                pair.remote.kind = remote.kind;
+                pair.remote.foundation.clone_from(&remote.foundation);
+                pair.remote.priority = remote.priority;
+                pair.priority = crate::checklist::pair_priority(
+                    pair.local.priority,
+                    remote.priority,
+                    controlling,
+                );
+            }
+        }
         let mut added = 0;
         // Pair against our own candidates, honouring the same §6.1.2.2 rules the initial checklist
         // used — same component, same address family.
@@ -526,15 +567,8 @@ impl IceAgent {
             {
                 continue;
             }
-            if let Some(known) = self.checklist.find(local.address, remote.address) {
-                // Known from the peer's own check: now signalled, it is no longer only the check's
-                // word for the address (RFC 8445 §7.3.1.3), so a later nomination may move to it.
-                let pair = &mut self.checklist.pairs_mut()[known];
-                if pair.remote.kind == CandidateKind::PeerReflexive {
-                    pair.remote.kind = remote.kind;
-                    pair.remote.foundation.clone_from(&remote.foundation);
-                }
-                continue;
+            if self.checklist.find(local.address, remote.address).is_some() {
+                continue; // already known
             }
             let mut pair =
                 CandidatePair::new(local.clone(), remote.clone(), self.config.controlling);
@@ -651,7 +685,9 @@ impl IceAgent {
                 .pairs()
                 .iter()
                 .filter(|pair| pair.remote.kind == CandidateKind::PeerReflexive)
-                .count()
+                .map(|pair| pair.remote.address)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
                 >= MAX_PEER_REFLEXIVE_REMOTES =>
             {
                 // Answered (§7.3.1.4 still applies to a valid check), but it pairs with nothing.
@@ -721,8 +757,12 @@ impl IceAgent {
             // itself waits for the peer's media.
             if self.selected == Some(nominate) {
                 self.later_nomination = None;
+                self.withdraw(actions);
             } else if self.may_move_to(nominate) {
-                self.later_nomination = Some((nominate, now_ms));
+                if self.proposed.is_some_and(|proposed| proposed != nominate) {
+                    self.withdraw(actions);
+                }
+                self.later_nomination = Some((nominate, self.checks_started));
                 self.queue_triggered(index, now_ms);
             }
             return;
@@ -750,11 +790,7 @@ impl IceAgent {
         if let Some(check) = self.checks.remove(&index) {
             self.cancel(index, check, now_ms);
         }
-        // A pair that succeeded is checked again only for a later nomination, and stays valid while
-        // it is (§7.2.5.3.3 gives no transition back).
-        if self.checklist.pairs()[index].state != PairState::Succeeded {
-            self.checklist.pairs_mut()[index].state = PairState::Waiting;
-        }
+        self.checklist.pairs_mut()[index].state = PairState::Waiting;
         if !self.triggered.contains(&index) {
             self.triggered.push(index);
         }
@@ -762,6 +798,12 @@ impl IceAgent {
 
     /// Cancel an outstanding `check` of `index` (RFC 8445 §7.3.1.4, §8.1.2).
     fn cancel(&mut self, index: usize, check: OutstandingCheck, now_ms: u64) {
+        // Our own nominating check cancelled before anything was selected: nominate again (§8.1.1),
+        // or a lost nomination leaves a controlling agent Connected for good. Its late answer still
+        // selects if it comes.
+        if check.nominating && self.selected.is_none() {
+            self.nomination_sent = false;
+        }
         // RFC 8489 §6.2.1: the last wait of a transaction is Rm (16) times the RTO.
         let expires_ms = now_ms.saturating_add(self.config.rto_ms.max(1).saturating_mul(16));
         self.cancelled.insert(
@@ -769,10 +811,19 @@ impl IceAgent {
             CancelledCheck {
                 index,
                 nominating: check.nominating,
-                started_ms: check.started_ms,
+                started_seq: check.started_seq,
                 expires_ms,
             },
         );
+    }
+
+    /// Withdraw the standing proposal, if any ([`AgentAction::MoveWithdrawn`]).
+    fn withdraw(&mut self, actions: &mut Vec<AgentAction>) {
+        if let Some(index) = self.proposed.take() {
+            actions.push(AgentAction::MoveWithdrawn {
+                remote: self.checklist.pairs()[index].remote.address,
+            });
+        }
     }
 
     /// Record `transaction` as a nominating request; returns whether it is new.
@@ -797,25 +848,13 @@ impl IceAgent {
     /// The datapath moved the media path to `remote` after this agent proposed it
     /// ([`AgentAction::MoveProposed`]) and the peer's media followed: the selection follows too, and
     /// with it the pair consent is judged on. The nominated flag moves with it. Returns whether a
-    /// pair to `remote` that may be moved to was found: the proposed pair, whatever check of it the
-    /// peer's next nomination put in flight since, or else a valid pair to `remote`.
+    /// move to `remote` was standing: only the pair of the last [`AgentAction::MoveProposed`], not
+    /// withdrawn since, whatever check of it the peer's next nomination put in flight.
     pub fn confirm_move(&mut self, remote: SocketAddr) -> bool {
-        let proposed = self
+        let Some(index) = self
             .proposed
-            .filter(|index| self.checklist.pairs()[*index].remote.address == remote);
-        let Some(index) = proposed.or_else(|| {
-            self.checklist
-                .pairs()
-                .iter()
-                .enumerate()
-                .filter(|(index, pair)| {
-                    pair.remote.address == remote
-                        && pair.state == PairState::Succeeded
-                        && self.may_move_to(*index)
-                })
-                .max_by_key(|(_, pair)| pair.priority)
-                .map(|(index, _)| index)
-        }) else {
+            .filter(|index| self.checklist.pairs()[*index].remote.address == remote)
+        else {
             return false;
         };
         self.proposed = None;
@@ -860,11 +899,11 @@ impl IceAgent {
             .checks
             .get(&index)
             .is_some_and(|check| check.transaction.id().as_bytes() == &message.transaction_id);
-        let (nominating, started_ms) = if in_flight {
+        let (nominating, started_seq) = if in_flight {
             let Some(check) = self.checks.remove(&index) else {
                 return;
             };
-            (check.nominating, check.started_ms)
+            (check.nominating, check.started_seq)
         } else {
             // The answer must be to the pair the cancelled transaction checked.
             match self.cancelled.get(&message.transaction_id) {
@@ -874,7 +913,7 @@ impl IceAgent {
             let Some(cancelled) = self.cancelled.remove(&message.transaction_id) else {
                 return;
             };
-            (cancelled.nominating, cancelled.started_ms)
+            (cancelled.nominating, cancelled.started_seq)
         };
         self.transactions.remove(&message.transaction_id);
 
@@ -907,10 +946,16 @@ impl IceAgent {
         // After completion a success selects nothing: it may confirm a later nomination, if this
         // check of the nominated pair was started after it (docs/security-and-nat.md §4 layer 4).
         if self.selected.is_some() {
-            if let Some((pending, nominated_at)) = self.later_nomination {
+            if let Some((pending, started_before)) = self.later_nomination {
                 let checked = pending == valid_index || pending == index;
-                if checked && started_ms >= nominated_at && self.selected != Some(valid_index) {
+                if checked && started_seq > started_before && self.selected != Some(valid_index) {
                     self.later_nomination = None;
+                    if self
+                        .proposed
+                        .is_some_and(|proposed| proposed != valid_index)
+                    {
+                        self.withdraw(actions);
+                    }
                     self.proposed = Some(valid_index);
                     let pair = &self.checklist.pairs()[valid_index];
                     actions.push(AgentAction::MoveProposed {
@@ -1043,6 +1088,9 @@ impl IceAgent {
         let in_flight: Vec<(usize, OutstandingCheck)> = self.checks.drain().collect();
         for (pending, check) in in_flight {
             self.cancel(pending, check, now_ms);
+            if self.checklist.pairs()[pending].state == PairState::InProgress {
+                self.checklist.pairs_mut()[pending].state = PairState::Waiting;
+            }
         }
         let pair = &self.checklist.pairs()[index];
         actions.push(AgentAction::Selected {
@@ -1920,6 +1968,227 @@ mod tests {
             !retransmitted.contains(&first.transaction_id),
             "{retransmitted:?}"
         );
+        assert!(
+            right.cancelled.contains_key(&first.transaction_id),
+            "the old transaction is kept as cancelled"
+        );
+        // Its late answer still counts (§7.3.1.4)...
+        let late = stun::binding_success_response(
+            &first.transaction_id,
+            address(RIGHT_ADDR),
+            Some(b"leftpasswordleftpassword"),
+        );
+        right.on_datagram(address(RIGHT_ADDR), address(LEFT_ADDR), &late, 620);
+        assert!(
+            right.checklist().valid().iter().any(|&index| {
+                right.checklist().pairs()[index].remote.address == address(LEFT_ADDR)
+            }),
+            "the late answer of the cancelled check validates the pair"
+        );
+        // ...and a cancelled transaction that is never answered is retired after Rm x RTO.
+        let (_, mut other) = agents(true, false);
+        let first = check_to(&other.poll(0), address(LEFT_ADDR)).expect("ordinary check");
+        other.on_datagram(
+            address(RIGHT_ADDR),
+            address(LEFT_ADDR),
+            &binding_request_ice(
+                &[7u8; 12],
+                "RIGHTUF:LEFTUF",
+                b"rightpasswordrightpassw",
+                1_862_270_975,
+                IceRole::Controlling(0xAAAA_AAAA_AAAA_AAAA),
+                false,
+            ),
+            10,
+        );
+        assert!(other.transactions.contains_key(&first.transaction_id));
+        other.poll(10 + other.config.rto_ms * 16 + 1);
+        assert!(!other.cancelled.contains_key(&first.transaction_id));
+        assert!(
+            !other.transactions.contains_key(&first.transaction_id),
+            "the retired transaction is forgotten"
+        );
+    }
+
+    /// A wire whose path is a plain function, as [`direct`].
+    type DirectWire = Wire<fn(Side, SocketAddr, SocketAddr) -> Option<(SocketAddr, SocketAddr)>>;
+
+    /// Run two real agents to `limit_ms`, dropping the first datagram `drop` matches on its way.
+    fn run_dropping_first(
+        wire: &mut DirectWire,
+        drop: impl Fn(Side, &[u8]) -> bool,
+        limit_ms: u64,
+    ) {
+        let mut dropped = false;
+        let mut now = 0;
+        while now <= limit_ms {
+            for side in [Side::Left, Side::Right] {
+                let actions: Vec<AgentAction> = wire
+                    .agent(side)
+                    .poll(now)
+                    .into_iter()
+                    .filter(|action| match action {
+                        AgentAction::Send { datagram, .. } if !dropped && drop(side, datagram) => {
+                            dropped = true;
+                            false
+                        }
+                        _ => true,
+                    })
+                    .collect();
+                wire.emit(side, actions);
+            }
+            let mut guard = 0;
+            while let Some((side, local, source, datagram)) = wire.queue.pop_front() {
+                let actions = wire.agent(side).on_datagram(local, source, &datagram, now);
+                wire.emit(side, actions);
+                guard += 1;
+                assert!(guard < 500, "the exchange is not converging");
+            }
+            if wire.left.state() == IceState::Completed && wire.right.state() == IceState::Completed
+            {
+                return;
+            }
+            now += 10;
+        }
+    }
+
+    #[test]
+    fn a_lost_nomination_is_sent_again_although_a_peer_check_cancelled_it() {
+        // The controlling agent's first USE-CANDIDATE is lost; the peer's own check of the pair lands
+        // while it is outstanding and cancels it (RFC 8445 §7.3.1.4). The agent must nominate again,
+        // not stay Connected with nothing selected.
+        let (left, right) = agents(true, false);
+        let mut wire: DirectWire = Wire::new(left, right, direct);
+        let nomination = |side: Side, datagram: &[u8]| {
+            side == Side::Left
+                && stun::parse(datagram).is_ok_and(|message| {
+                    message.is_binding_request() && client::has_use_candidate(&message)
+                })
+        };
+        run_dropping_first(&mut wire, nomination, 10_000);
+        assert_eq!(wire.left.state(), IceState::Completed, "controlling side");
+        assert_eq!(wire.right.state(), IceState::Completed, "controlled side");
+    }
+
+    #[test]
+    fn only_a_standing_proposal_is_confirmed() {
+        // A pair to the address that merely succeeded (a peer check and our triggered check, with no
+        // later nomination) is no proposal.
+        let mut right = completed_controlled();
+        let moved = address(MOVED_ADDR);
+        right.add_remote_candidate(&host(MOVED_ADDR, "second-interface"));
+        right.on_datagram(
+            address(RIGHT_ADDR),
+            moved,
+            &binding_request_ice(
+                &[8u8; 12],
+                "RIGHTUF:LEFTUF",
+                b"rightpasswordrightpassw",
+                1_862_270_975,
+                IceRole::Controlling(0xAAAA_AAAA_AAAA_AAAA),
+                false,
+            ),
+            2_000,
+        );
+        if let Some(request) = check_to(&right.poll(2_100), moved) {
+            right.on_datagram(address(RIGHT_ADDR), moved, &answer(&request), 2_120);
+        }
+        assert!(
+            !right.confirm_move(moved),
+            "no proposal, nothing to confirm"
+        );
+
+        // The control: proposed, then confirmed.
+        assert_eq!(
+            proposed(&nominate_and_answer(&mut right, moved, 9, 3_000)),
+            Some(moved)
+        );
+        assert!(right.confirm_move(moved));
+    }
+
+    fn withdrawn(actions: &[AgentAction]) -> Option<SocketAddr> {
+        actions.iter().find_map(|action| match action {
+            AgentAction::MoveWithdrawn { remote } => Some(*remote),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_proposal_the_peer_takes_back_is_withdrawn_and_cannot_be_confirmed() {
+        let mut right = completed_controlled();
+        let moved = address(MOVED_ADDR);
+        right.add_remote_candidate(&host(MOVED_ADDR, "second-interface"));
+        assert_eq!(
+            proposed(&nominate_and_answer(&mut right, moved, 9, 2_000)),
+            Some(moved)
+        );
+        // The peer nominates the selected pair again.
+        let actions = right.on_datagram(
+            address(RIGHT_ADDR),
+            address(LEFT_ADDR),
+            &later_nomination(10, b"rightpasswordrightpassw"),
+            2_300,
+        );
+        assert_eq!(withdrawn(&actions), Some(moved), "{actions:?}");
+        assert!(!right.confirm_move(moved));
+        assert_eq!(
+            right.selected_pair().map(|(_, remote)| remote),
+            Some(address(LEFT_ADDR))
+        );
+    }
+
+    #[test]
+    fn a_proposal_superseded_by_another_pair_is_withdrawn() {
+        const THIRD_ADDR: &str = "192.0.2.8:42000";
+        let mut right = completed_controlled();
+        let moved = address(MOVED_ADDR);
+        let third = address(THIRD_ADDR);
+        right.add_remote_candidate(&host(MOVED_ADDR, "second-interface"));
+        right.add_remote_candidate(&host(THIRD_ADDR, "third-interface"));
+        assert_eq!(
+            proposed(&nominate_and_answer(&mut right, moved, 9, 2_000)),
+            Some(moved)
+        );
+        let actions = right.on_datagram(
+            address(RIGHT_ADDR),
+            third,
+            &later_nomination(10, b"rightpasswordrightpassw"),
+            2_300,
+        );
+        assert_eq!(withdrawn(&actions), Some(moved), "{actions:?}");
+        assert!(
+            !right.confirm_move(moved),
+            "the superseded pair cannot be confirmed"
+        );
+        let request = check_to(&right.poll(2_400), third).expect("check of the new pair");
+        let actions = right.on_datagram(address(RIGHT_ADDR), third, &answer(&request), 2_420);
+        assert_eq!(proposed(&actions), Some(third));
+        assert!(right.confirm_move(third));
+    }
+
+    #[test]
+    fn a_proposal_whose_pair_then_fails_is_withdrawn() {
+        let mut right = completed_controlled();
+        let moved = address(MOVED_ADDR);
+        right.add_remote_candidate(&host(MOVED_ADDR, "second-interface"));
+        assert_eq!(
+            proposed(&nominate_and_answer(&mut right, moved, 9, 2_000)),
+            Some(moved)
+        );
+        // The peer nominates it once more; this check is never answered.
+        right.on_datagram(
+            address(RIGHT_ADDR),
+            moved,
+            &later_nomination(10, b"rightpasswordrightpassw"),
+            2_300,
+        );
+        assert!(check_to(&right.poll(2_400), moved).is_some());
+        let mut actions = Vec::new();
+        for now in (2_400..60_000).step_by(100) {
+            actions.extend(right.poll(now));
+        }
+        assert_eq!(withdrawn(&actions), Some(moved), "{actions:?}");
+        assert!(!right.confirm_move(moved));
     }
 
     #[test]

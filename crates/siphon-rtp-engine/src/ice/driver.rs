@@ -1115,9 +1115,8 @@ impl AgentSupervisor {
                     });
                 }
                 AgentAction::StateChanged(_) => {}
-                // The datapath has no rule yet for committing a move on the peer's media
-                // (docs/security-and-nat.md §4 layer 4), so the path stays on the pair first
-                // selected, as it always has; the proposal is only recorded.
+                // The datapath has no rule yet for committing a move, so the path stays on the pair
+                // first selected, as it always has; a proposal and its withdrawal are only logged.
                 AgentAction::MoveProposed { remote, .. } => {
                     tracing::debug!(
                         target: "siphon_rtp::ice",
@@ -1125,6 +1124,15 @@ impl AgentSupervisor {
                         ?endpoint,
                         %remote,
                         "later ICE nomination proposes a move; the path is not moved"
+                    );
+                }
+                AgentAction::MoveWithdrawn { remote } => {
+                    tracing::debug!(
+                        target: "siphon_rtp::ice",
+                        call_id = %entry.call_id,
+                        ?endpoint,
+                        %remote,
+                        "proposed ICE move withdrawn"
                     );
                 }
             }

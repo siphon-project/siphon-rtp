@@ -550,16 +550,23 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
     credentials could grow the checklist without bound. Checks from further sources are still answered
     (§7.3) but pair with nothing.
   - **After completion a nomination selects nothing by itself.** At selection the agent drops its
-    triggered queue and cancels the checks in flight (§8.1.2), keeping the pairs. A peer that nominates
-    another pair later (§8.1.1 forbids it; browsers do it) gets a fresh check of that pair (§7.3.1.4:
-    a check of it in progress is cancelled and queued again, its late answer still counting), and the
-    agent proposes a move (`AgentAction::MoveProposed`) only when all of these hold: the pair is built
-    from a signalled candidate, never a peer-reflexive one (a trickled candidate that matches one
-    upgrades it); the nominating request's transaction ID is new to the agent, which remembers the last
-    `REMEMBERED_NOMINATIONS` (256), so a captured nomination replayed from a signalled address
-    triggers no check; and the success answers a check started after the nomination, so a stale
-    Succeeded state is no evidence. A proposal moves nothing: the media path stays on the pair first
-    selected, and `IceAgent::confirm_move` is how the selection follows a move the datapath commits.
+    triggered queue and cancels the checks in flight (§8.1.2), keeping the pairs. Before selection, a
+    cancelled nominating check of our own (a peer check of the pair landed while it was outstanding,
+    §7.3.1.4) is sent again rather than lost. A peer that nominates another pair later (§8.1.1 forbids
+    it; browsers do it) gets a fresh check of that pair (§7.3.1.4: a check of it in progress is
+    cancelled and queued again, its late answer still counting until 16 RTO), and the agent proposes a
+    move (`AgentAction::MoveProposed`) only when all of these hold: the pair is built from a signalled
+    candidate, never a peer-reflexive one (a trickled candidate that matches one upgrades every pair to
+    it); the nominating request's transaction ID is new to the agent; and the success answers a check
+    started after the nomination, so a stale Succeeded state is no evidence. A proposal is withdrawn
+    (`AgentAction::MoveWithdrawn`) when the peer nominates the selected pair or another pair instead,
+    or when a check of the proposed pair fails, and `IceAgent::confirm_move` confirms only the standing
+    proposal. A proposal moves nothing: the media path stays on the pair first selected.
+  - **The replay cache is bounded.** The agent remembers the last `REMEMBERED_NOMINATIONS` (256)
+    nominating transaction IDs, the peer's nominations of the selected pair included, so a captured
+    nomination replayed from a signalled address triggers no check. A browser that nominates on every
+    consent check of the selected pair (every ~2.5 s) cycles the cache in about ten minutes; a capture
+    older than that can propose a move again, which still has to be committed before anything moves.
   - **Media therefore does not start until ICE has chosen.** Under the layer-4 gate an ICE endpoint
     forwards media only from the adopted source, so with nothing adopted, nothing flows. An early
     media sender cannot pre-empt the choice, and neither can an attacker who simply sends first.
