@@ -11,7 +11,9 @@
 //! its 256 FCD frames and handing them out, and the sending terminal putting one datagram of a
 //! partial page on the wire (an FCD frame's `hdlc-data` part with two secondaries). For the page
 //! data, an A4 fine page (the first fixture page, 2200 lines) decoded from MMR in ECM-frame pieces,
-//! and the same page's rows coded MR. Building the input runs in the `setup` fn and is not counted.
+//! and the same page's rows coded MR. For TIFF Class F, that page of the source file prepared for
+//! sending as MR (decoded from the file's MMR, coded again), and the page received MR without ECM
+//! collected and written into a file. Building the input runs in the `setup` fn and is not counted.
 //! See the CI `perf-gate` job.
 
 #![allow(
@@ -29,14 +31,15 @@ use std::hint::black_box;
 mod tiff;
 
 use siphon_rtp_fax::t30::{
-    Coding, FcdFrame, Fcf, Frame, ImageData, Receiver, ReceiverConfig, Transmitter,
-    TransmitterConfig, TransmitterOutput,
+    Coding, FcdFrame, Fcf, Frame, ImageData, Negotiated, Receiver, ReceiverConfig, SignallingRate,
+    Transmitter, TransmitterConfig, TransmitterOutput,
 };
 use siphon_rtp_fax::t4::{EncoderConfig, PageDecoder, PageEncoder};
 use siphon_rtp_fax::terminal::{
     LinkConfig, ReceivingConfig, ReceivingTerminal, SendingConfig, SendingEvent, SendingTerminal,
     T38Link,
 };
+use siphon_rtp_fax::tiff::{Document, PageCollector, PagePreparer, TiffWriter};
 use siphon_rtp_fax::{
     DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, Indicator, MessageType,
     Syntax, UdptlPacket, UdptlReceiver, UdptlSender,
@@ -587,6 +590,90 @@ fn t4_encode_page(
     (encoder, rows, out)
 }
 
+fn source_file() -> Vec<u8> {
+    std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/t38/source.tif"
+    ))
+    .unwrap()
+}
+
+fn mr_fine() -> Negotiated {
+    Negotiated {
+        rate: SignallingRate::V17At14400,
+        fine: true,
+        coding: Coding::Mr,
+        ecm_frame_size: None,
+        recording_length: 0,
+        minimum_scan_line_ms: 0,
+        remote_ident: None,
+    }
+}
+
+fn prepare_setup() -> (Vec<u8>, PagePreparer, Vec<u8>) {
+    let file = source_file();
+    let mut preparer = PagePreparer::new().unwrap();
+    let mut out = Vec::new();
+    // Warm up: the buffers grow to the page's needs and the encoder is kept.
+    let document = Document::parse(&file).unwrap();
+    preparer
+        .prepare(&document, &document.pages()[0], &mr_fine(), &mut out)
+        .unwrap();
+    (file, preparer, out)
+}
+
+#[library_benchmark]
+#[bench::mmr_to_mr_a4_fine(setup = prepare_setup)]
+fn tiff_prepare_page(input: (Vec<u8>, PagePreparer, Vec<u8>)) -> (Vec<u8>, PagePreparer, Vec<u8>) {
+    let (file, mut preparer, mut out) = input;
+    {
+        let document = Document::parse(&file).unwrap();
+        let prepared = preparer
+            .prepare(
+                &document,
+                &document.pages()[0],
+                black_box(&mr_fine()),
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(prepared.lines, 2200, "the whole page prepared");
+    }
+    (file, preparer, out)
+}
+
+fn collect_setup() -> (PageCollector, Vec<u8>, Vec<u8>) {
+    // The page as a non-ECM receiver gets it: MR at fine, no fill.
+    let (_, _, data) = prepare_setup();
+    let mut collector = PageCollector::new(1728).unwrap();
+    let mut written = Vec::with_capacity(512 * 1024);
+    // Warm up, as for the decoder.
+    collector.start(Coding::Mr, true);
+    collector.push(&data).unwrap();
+    let collected = collector.finish().unwrap();
+    TiffWriter::new(&mut written)
+        .add_page(&mut written, &collected.page)
+        .unwrap();
+    (collector, data, written)
+}
+
+#[library_benchmark]
+#[bench::mr_received_a4_fine(setup = collect_setup)]
+fn tiff_collect_page(
+    input: (PageCollector, Vec<u8>, Vec<u8>),
+) -> (PageCollector, Vec<u8>, Vec<u8>) {
+    let (mut collector, data, mut written) = input;
+    let mut writer = TiffWriter::new(&mut written);
+    collector.start(Coding::Mr, true);
+    for piece in black_box(&data).chunks(300) {
+        collector.push(piece).unwrap();
+    }
+    let collected = collector.finish().unwrap();
+    assert_eq!(collected.page.lines, 2200, "the whole page collected");
+    writer.add_page(&mut written, &collected.page).unwrap();
+    black_box(&written);
+    (collector, data, written)
+}
+
 library_benchmark_group!(
     name = fax;
     benchmarks = udptl_receive,
@@ -598,7 +685,9 @@ library_benchmark_group!(
         terminal_receive,
         terminal_send,
         t4_decode_page,
-        t4_encode_page
+        t4_encode_page,
+        tiff_prepare_page,
+        tiff_collect_page
 );
 
 main!(

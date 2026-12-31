@@ -4,7 +4,8 @@
 //! T.30 parsers borrow from the frame, and the sender reuses its redundancy history buffers once they
 //! have grown to the largest IFP packet sent, and the T.38 link reuses its schedule and image buffer
 //! once they have held the largest signal. The T.4/T.6 page decoder and encoder reuse their line
-//! and input buffers from one page to the next. A counting global allocator proves a tight loop over
+//! and input buffers from one page to the next, and so do the TIFF page preparer, the received-page
+//! collector and the file writer. A counting global allocator proves a tight loop over
 //! both paths allocates nothing after warm-up. Mirrors the dsp crate's `tone_detect_zero_alloc`.
 
 #![allow(
@@ -20,14 +21,16 @@ use std::cell::Cell;
 mod tiff;
 
 use siphon_rtp_fax::t30::{
-    Coding, FcdFrame, Fcf, Frame, ImageData, Output, PartialPageRequest, Receiver, ReceiverConfig,
-    ReceiverEvent, Transmitter, TransmitterConfig, TransmitterOutput,
+    Coding, FcdFrame, Fcf, Frame, ImageData, Negotiated, Output, PartialPageRequest, Receiver,
+    ReceiverConfig, ReceiverEvent, SignallingRate, Transmitter, TransmitterConfig,
+    TransmitterOutput,
 };
 use siphon_rtp_fax::t4::{EncoderConfig, PageDecoder, PageEncoder};
 use siphon_rtp_fax::terminal::{
     LinkConfig, PageData, ReceivingConfig, ReceivingTerminal, SendingConfig, SendingEvent,
     SendingTerminal, T38Link,
 };
+use siphon_rtp_fax::tiff::{Document, PageCollector, PagePreparer, TiffWriter};
 use siphon_rtp_fax::{
     DataField, DataRate, FieldType, HdlcAssembler, HdlcEvent, IfpPacket, Indicator, MessageType,
     Syntax, UdptlPacket, UdptlReceiver, UdptlSender,
@@ -621,4 +624,43 @@ fn decoding_and_encoding_a_page_makes_no_heap_allocation() {
     assert_eq!(out.capacity(), capacity);
     assert_eq!(decoding, 0, "page decode allocated");
     assert_eq!(encoding, 0, "page encode allocated");
+}
+
+#[test]
+fn preparing_collecting_and_writing_a_page_makes_no_heap_allocation() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/t38/source.tif");
+    let file = std::fs::read(path).unwrap();
+    let document = Document::parse(&file).unwrap();
+    let negotiated = Negotiated {
+        rate: SignallingRate::V17At14400,
+        fine: true,
+        coding: Coding::Mr,
+        ecm_frame_size: None,
+        recording_length: 0,
+        minimum_scan_line_ms: 0,
+        remote_ident: None,
+    };
+    let mut preparer = PagePreparer::new().unwrap();
+    let mut data = Vec::new();
+    let mut collector = PageCollector::new(1728).unwrap();
+    let mut written = Vec::new();
+    // The first pass grows every buffer: the page prepared as MR, then received and written.
+    let mut run = |data: &mut Vec<u8>, written: &mut Vec<u8>| {
+        preparer
+            .prepare(&document, &document.pages()[0], &negotiated, data)
+            .unwrap();
+        let mut writer = TiffWriter::new(written);
+        collector.start(Coding::Mr, true);
+        for piece in data.chunks(300) {
+            collector.push(piece).unwrap();
+        }
+        let collected = collector.finish().unwrap();
+        assert_eq!(collected.page.lines, 2200);
+        writer.add_page(written, &collected.page).unwrap();
+    };
+    run(&mut data, &mut written);
+    let length = written.len();
+    let allocations = allocations_in(|| run(&mut data, &mut written));
+    assert_eq!(written.len(), length);
+    assert_eq!(allocations, 0, "prepare, collect and write allocated");
 }

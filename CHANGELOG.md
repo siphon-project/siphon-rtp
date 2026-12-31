@@ -115,6 +115,20 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   bit apart from fill (spandsp's MR page with no fill due, fill and all). A damaged line costs
   that line alone. Fuzzed, including a differential check that whatever rows the decoder hands
   out the encoder codes back to the same rows, and no allocation per page once warm.
+- **`siphon-rtp-fax`: TIFF Class F.** `TiffWriter` writes received pages into a file one strip per
+  page (`RowsPerStrip` = `ImageLength`), MH and MR as `Compression` 3 with `T4Options`, MMR as
+  `Compression` 4, with `PageNumber` and the fax quality fields. `PageCollector` puts a received
+  page together as it arrives: its copy quality, and the data to store, which is the data as
+  received unless lines were bad, in which case the repaired rows are coded again so that every
+  strip decodes cleanly (`BadFaxLines` and `ConsecutiveBadFaxLines` still record the reception,
+  `CleanFaxData` 1). `Document` reads a file to send under a strict profile (1728 wide, 204 x 98 or
+  196 dpi or the metric equivalent, MH, MR or MMR, one strip per page, either byte order, either
+  `FillOrder`) and refuses anything else with the reason; it bounds every offset and caps the page
+  count. `PagePreparer` decodes a page and codes it the way the DCS settled on, every second line
+  for a receiver without fine. Checked against files libtiff and spandsp wrote (each page sent
+  decodes to the rows Pillow reads) and with Pillow and ImageMagick reading a file our writer wrote,
+  which the tests then hold the writer to byte for byte. Fuzzed (`tiff_fuzz`), and no allocation per
+  page once warm.
 
 ## [1.15.0] — 2026-12-31
 
