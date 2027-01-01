@@ -581,13 +581,20 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
     credentials and shared by every endpoint that carries them (the RTP, RTCP and far endpoints of a
     call answer checks signed with the same password, so a check captured on one verifies on all of
     them). It holds `ICE_REMEMBERED_NOMINATIONS` (2048) 64-bit keyed hashes of nominating transaction
-    IDs, the selected pair's included: 16 KiB per session, about 85 minutes of a browser's checks
-    every ~2.5 s. The hash key is random per session, so a collision is a false "seen" that can only
+    IDs, the selected pair's included: 16 KiB per session, about 85 minutes of one endpoint's checks
+    every ~2.5 s. That is per session, not per endpoint: a session's RTP and RTCP endpoints, or two
+    legs offered with one credential set, fill it two to four times faster (about 21 to 42 minutes).
+    The hash key is random per session, so a collision is a false "seen" that can only
     refuse a check, never admit one. An ICE restart (new credentials) starts a new, empty memory.
     Once a session's memory is full and has forgotten a check, a replay of that check would look
     fresh: from then on no later nomination in the session moves a path without proof. A plain leg
     still moves on its peer's stream and a keyed leg on its authenticated probe, as always; a leg on
-    the ICE rule refuses every later nomination, counted, until an ICE restart.
+    the ICE rule refuses every later nomination, counted, until an ICE restart. The crossing is logged
+    once per session and counted (`ice_sessions_fail_closed_total`). A session whose checks the
+    datapath never saw starts in that state: one restored from an HA snapshot, whose memory did not
+    travel, and one whose early checks the engine answered before the credentials were installed.
+    Clearing the credentials and installing the same ones again (a local offer re-armed) keeps the
+    memory; removing the endpoint drops it.
   - **A later nomination moves the path only on the proof the leg can give** ("a later nomination").
     The engine classifies both legs of a call every time the call's pipeline is set
     (`Engine::set_pipeline`, the one writer, which a test enforces). Only the audio (RTP) endpoint of
@@ -596,9 +603,9 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
 
     | Leg | Authority | What moves the path |
     |---|---|---|
-    | Plain RTP the engine relays or decodes (`Passthrough`, `Media`, the plain party of a media-actor kind) | `Media` | a proposal (the full agent's `MoveProposed`, or a fresh nominating check from any source, signalled or peer-reflexive, whatever its priority), committed by the peer's RTP from the proposed source whose SSRC the path carried (up to 8 streams), or any RTP on a path that carried none yet; the check alone never moves the path |
+    | Plain RTP the engine relays or decodes (`Passthrough`, `Media`, the plain party of a media-actor kind) | `Media` | a proposal (the full agent's `MoveProposed`, or a fresh nominating check from any source, signalled or peer-reflexive, whatever its priority), committed by the peer's RTP from the proposed source continuing a stream the path carried (up to 8 streams): the same SSRC, and a sequence number at most 3000 (RFC 3550 §A.1 `MAX_DROPOUT`) ahead of the last one the path carried on it; the check alone never moves the path, and a path that has carried no stream has nothing to continue and follows the `IceRule` row instead (so a peer whose first pair never carried media is not locked out, and every nomination after the session forgot a check is refused); a full agent's proposal is not followed there |
     | A party the engine keys (SDES, RFC 4568, or DTLS-SRTP, RFC 5764) in the media actor or in a single-leg call it answers or offers itself (`answer_local`, `offer_local`), or a DTLS party of a crypto bridge, once its first key is installed | `Authenticated` | a proposal (the full agent's, or a fresh nominating check from a signalled or a peer-reflexive candidate), committed by a datagram from the proposed source that the leg's inbound key authenticates |
-    | SRTP or DTLS-SRTP relayed end to end (the engine holds no key), the SDES or plain party of a crypto bridge, a conference seat, a WebSocket takeover, a data-only association, a joined or lent leg, and a keyed leg before its first key is installed (a keyed leg moves on the ICE rule until the tick after its first key lands, at most one tick, and again whenever a re-classification finds no key installed at that moment) | `IceRule` | a fresh nominating check of equal or higher priority than the selected one, from any authenticated source (a peer-reflexive one included, for a NAT rebind), at once, while the session's replay memory has forgotten nothing and outside the 5 s hold-down of the last move; a lower one, one inside the hold-down and every one after the memory forgot a check are counted (`IceMoveCounters::refusals`) and logged once per source, and a full agent's proposal is not followed |
+    | SRTP or DTLS-SRTP relayed end to end (the engine holds no key), the SDES or plain party of a crypto bridge, a conference seat, a WebSocket takeover, a data-only association, a joined or lent leg, and a keyed leg before its first key is installed (a keyed leg moves on the ICE rule until the tick after its first key lands: one 20 ms tick while it has waited under 30 s, up to one second after that, and again whenever a re-classification finds no key installed at that moment) | `IceRule` | a fresh nominating check of equal or higher priority than the selected one, from any authenticated source (a peer-reflexive one included, for a NAT rebind), at once, while the session's replay memory has forgotten nothing and outside the 5 s hold-down of the last move; a lower one, one inside the hold-down and every one after the memory forgot a check are counted (`IceMoveCounters::refusals`) and logged once per source, and a full agent's proposal is not followed |
 
     On an `Authenticated` leg the gate never commits. It copies a datagram from the proposed source as
     a probe (one in flight, at most 8 per proposal, the excess counted as `probes_capped`; a verdict on
@@ -623,15 +630,19 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
     **Residual risk on a `Media` leg:** plain RTP carries no proof of origin, so an attacker who can
     see the stream and holds a fresh nominating check (one it can sign, or a capture the session has
     forgotten) can confirm a move with a copied SSRC. That is the trust plain RTP always had on its
-    path; the check alone moves nothing, and a replay the session remembers proposes nothing.
+    path; the check alone moves nothing, and a replay the session remembers proposes nothing. Once
+    the session has forgotten a check, a replay of one can replace a standing proposal on a `Media`
+    or `Authenticated` leg; the path still moves only on the stream or the probe. A `Media` leg whose
+    path has carried no stream carries the `IceRule` risk below until it carries one.
     **Residual risk on an `IceRule` leg:** until its session forgets a check, the move needs a fresh
     nominating check authenticated with the peer's ICE credentials and nothing more, and it happens at
     once, the trust ice-lite gave every leg before; a replay of a check the session saw moves nothing,
     on any endpoint of the session, a lower priority never wins, and a move starts a 5 s hold-down in
-    which no rule move follows. After the session's memory forgot a check (about 85 minutes of a
-    browser's checks), the leg fails closed: it refuses every later nomination until an ICE restart,
+    which no rule move follows. After the session's memory forgot a check (about 85 minutes of one
+    endpoint's checks, 21 to 42 when RTCP or a second leg shares the session), the leg fails closed: it refuses every later nomination until an ICE restart,
     and a peer that changes network then keeps its old path until it restarts ICE, as RFC 8445 §9
-    asks of it anyway. A data-only DTLS association is on it because the
+    asks of it anyway. A nomination inside the hold-down is refused, not deferred: a peer that
+    nominates only once there keeps its old path until it nominates again. A data-only DTLS association is on it because the
     DTLS stack cannot verify an epoch-1 record without receiving it, and every SDES or plain party of a
     crypto bridge because its keys sit in a relay the datapath cannot consult. **Known gap:** the SDES
     bridge sends to the transport it learned and follows no ICE selection, so after a move its replies
@@ -645,7 +656,8 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
     selected (as after it was rebuilt) has nothing to put back, so the datapath stays on the moved pair,
     which the leg's proof committed, until the agent's own selection replaces it.
     **Cost when nothing is proposed:** a datagram the gate accepts on an ICE leg costs an SSRC parse
-    and up to 8 compares against the streams the path carries, with no allocation (`udp/ice_alloc_tests.rs`;
+    and up to 8 compares against the streams the path carries, plus on a `Media` leg one relaxed
+    store of its sequence number, with no allocation (`udp/ice_alloc_tests.rs`;
     `srtp_authenticates_160` and `redirect_ice_validated_pending_probe_capped_160` bench the probe
     path). Enforcement:
     `datapath::ice_move` (`IceMoveState`, `ice_move_confirmed`), `udp/ice.rs` (`ice_verdict`,
