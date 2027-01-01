@@ -343,8 +343,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // rather than a silent SSRC change.
         let mut secure = taken.secure;
         if plan.reseat.is_none() {
-            self.send_goodbye(&plan.leg, remote, taken.relayed_ssrc, secure.as_mut())
-                .await;
+            self.send_goodbye(
+                &plan.leg,
+                (remote, plan.leg.remote_rtcp),
+                taken.relayed_ssrc,
+                secure.as_mut(),
+            )
+            .await;
         }
 
         let activated = self.conference.activate_call_seat(
@@ -1124,24 +1129,36 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// Send the RTCP compound that says `ssrc` is leaving toward the seated party: on its RTCP port
     /// when it does not multiplex, else on its RTP port, SRTCP-protected on a secure leg.
+    ///
+    /// `rtcp` is where the party's own RTCP port is, for a leg that keeps one (see
+    /// [`Self::send_goodbye_wire`]).
     pub(super) async fn send_goodbye(
         &self,
         leg: &Leg,
-        remote: SocketAddr,
+        (remote, rtcp): (SocketAddr, Option<SocketAddr>),
         ssrc: Option<u32>,
         secure: Option<&mut SecureLeg>,
     ) {
         let Some(wire) = goodbye_wire(ssrc, secure) else {
             return;
         };
-        self.send_goodbye_wire(leg, remote, &wire).await;
+        self.send_goodbye_wire(leg, (remote, rtcp), &wire).await;
     }
 
-    /// Send a compound [`goodbye_wire`] built, toward the party of `leg`.
-    pub(super) async fn send_goodbye_wire(&self, leg: &Leg, remote: SocketAddr, wire: &[u8]) {
-        let (endpoint, dst) = match (leg.rtcp, leg.remote_rtcp) {
-            (Some(rtcp), Some(remote_rtcp)) => (rtcp.id, remote_rtcp),
-            _ => (leg.rtp.id, remote),
+    /// Send a compound [`goodbye_wire`] built, toward the party of `leg`: on its RTCP port at `rtcp`
+    /// when it keeps one (RFC 5761 §5.1.1), else on its RTP port at `remote`. A leg with a port of
+    /// its own and no address for it that names a place is sent nothing: a `BYE` never goes to its
+    /// RTP port, and never to an address a hold left at `0.0.0.0` (RFC 3264 §8.4).
+    pub(super) async fn send_goodbye_wire(
+        &self,
+        leg: &Leg,
+        (remote, rtcp): (SocketAddr, Option<SocketAddr>),
+        wire: &[u8],
+    ) {
+        let (endpoint, dst) = match (leg.rtcp, rtcp.filter(super::reoffer::is_real_address)) {
+            (Some(own), Some(rtcp)) => (own.id, rtcp),
+            (Some(_), None) => return,
+            (None, _) => (leg.rtp.id, remote),
         };
         if let Err(error) = self.datapath.send(endpoint, dst, wire).await {
             tracing::debug!(target: "siphon_rtp::media", %error, "RTCP BYE for the relayed stream not sent");

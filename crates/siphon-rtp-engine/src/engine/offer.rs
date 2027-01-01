@@ -1099,6 +1099,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 near_local_crypto,
                 near_remote_crypto,
                 near_last_real_remote: None,
+                near_last_real_remote_rtcp: None,
                 // A's DTLS keying when the engine terminates it; the role and the engine's `a=tls-id`
                 // are settled by the answer.
                 near_dtls,

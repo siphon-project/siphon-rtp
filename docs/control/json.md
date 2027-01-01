@@ -592,6 +592,7 @@ tap that cannot be given its view is refused, never left on the wrong channel.
 | `fax`, `media-kinds` | `fax_passthrough` or T.38, or text, video, floor or data channels beside the audio. |
 | `attachment` | A pcap recording, WebSocket tee, media subscription (SIPREC), echo, a capture, a decoded recording of a two-party host or one that taps a secure bridge, a multi-source recording, or SRTP the engine holds no key for is attached to the call (stop it first). A lawful interception, a DTMF block and a decoded recording of a single-leg call (the lender, or a host with one leg) are **not** one: they are carried. |
 | `rtcp-not-muxed` | The **lent** leg keeps a separate RTCP port: a browser multiplexes RTCP onto its RTP port (RFC 8834 section 5.1.1, RFC 5761). Never answered for the host: a host whose kept leg has no `a=rtcp-mux` (plain or SDES) is joined, and its RTCP port is carried by the relay (the host's reports reach the browser as SRTCP, the browser's reach the host's RTCP port). |
+| `dtls-rtcp-not-muxed` | The **host** is a DTLS-SRTP leg that keeps a separate RTCP port: a DTLS association carries RTCP multiplexed (RFC 5764, RFC 8842). |
 | `no-transcode` | The leg has no negotiated codec, or this build cannot convert between the two. |
 | `ice-pending` | The leg runs ICE and no pair has been validated yet. |
 | `no-peer-address` | A leg has no known peer address. |
