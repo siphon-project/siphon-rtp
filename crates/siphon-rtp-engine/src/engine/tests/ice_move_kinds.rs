@@ -43,6 +43,9 @@ pub(super) enum Moves {
     OnIceRule,
 }
 
+/// The hold-down between two committed moves, in the loopback datapath's 20 ms ticks, and one more.
+const ICE_MOVE_HOLD_DOWN_TICKS: u64 = siphon_rtp_datapath::ICE_MOVE_HOLD_DOWN_MICROS / 20_000 + 1;
+
 const ICE_PWD: &str = "ppasswordppasswordppas";
 
 /// One party of the call: its socket, its keys and, once negotiated, how it reaches the engine.
@@ -227,6 +230,10 @@ pub(super) struct Call {
     pub(super) call_id: &'static str,
     pub(super) caller: Party,
     pub(super) callee: Party,
+    offer_profile: ProfileFlags,
+    answer_profile: ProfileFlags,
+    /// The next nominating transaction of a move; the first nominations used 1 and 2.
+    transactions: std::sync::atomic::AtomicU8,
 }
 
 /// Which party of the call.
@@ -243,25 +250,27 @@ impl Call {
             Party::bind(Ipv4Addr::new(127, 0, 0, 2), row.caller, "AAAA", 0x0A0A_0A0A).await;
         let mut callee =
             Party::bind(Ipv4Addr::new(127, 0, 0, 3), row.callee, "BBBB", 0x0B0B_0B0B).await;
+        let offer_profile = ProfileFlags {
+            transport_protocol: Some(row.callee.transport().into()),
+            ice: callee.keyed().then(|| "force".to_owned()),
+            ..Default::default()
+        };
+        let answer_profile = ProfileFlags {
+            noise_suppression: row.decoding,
+            ..Default::default()
+        };
         let offered = offer_from_a(
             &engine,
             row.call_id,
             caller.sdp("actpass"),
-            ProfileFlags {
-                transport_protocol: Some(row.callee.transport().into()),
-                ice: callee.keyed().then(|| "force".to_owned()),
-                ..Default::default()
-            },
+            offer_profile.clone(),
         )
         .await;
         let answered = answer_from_b(
             &engine,
             row.call_id,
             callee.sdp("active"),
-            ProfileFlags {
-                noise_suppression: row.decoding,
-                ..Default::default()
-            },
+            answer_profile.clone(),
         )
         .await;
         caller.negotiated(&answered);
@@ -271,6 +280,9 @@ impl Call {
             call_id: row.call_id,
             caller,
             callee,
+            offer_profile,
+            answer_profile,
+            transactions: std::sync::atomic::AtomicU8::new(10),
         };
         assert_eq!(call.kind(), row.kind, "{}: the kind", row.call_id);
         // The engine answered the caller's `actpass` with `active`, so the caller is the DTLS server;
@@ -314,6 +326,30 @@ impl Call {
         call.settle().await;
         call.settle().await;
         call
+    }
+
+    /// The caller re-offers and the callee answers again, each with what it signals now: a new SDES
+    /// key or certificate of the callee's is renegotiated, and an unchanged one is not.
+    async fn renegotiate(&mut self) -> sdp::MediaInfo {
+        let reoffered = reoffer_from(
+            &self.engine,
+            self.call_id,
+            "a",
+            self.caller.sdp("actpass"),
+            self.offer_profile.clone(),
+        )
+        .await;
+        let offered = sdp::parse(&ok_sdp_text(&reoffered)).expect("the re-offer B receives");
+        let answered = answer_from_b(
+            &self.engine,
+            self.call_id,
+            self.callee.sdp("active"),
+            self.answer_profile.clone(),
+        )
+        .await;
+        self.caller.negotiated(&answered);
+        self.callee.negotiated(&offered);
+        offered
     }
 
     pub(super) fn kind(&self) -> PipelineKind {
@@ -366,8 +402,12 @@ impl Call {
         )
     }
 
-    /// The party nominates a pair from `moved`.
-    pub(super) async fn nominate_moved(&self, side: Side, moved: &UdpSocket, transaction: u8) {
+    /// The party nominates a pair from `moved`, in a transaction of its own: the engine remembers
+    /// the nominations of a session and moves nothing on one it has seen (RFC 8489 §6).
+    pub(super) async fn nominate_moved(&self, side: Side, moved: &UdpSocket) {
+        let transaction = self
+            .transactions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let party = match side {
             Side::Caller => &self.caller,
             Side::Callee => &self.callee,
@@ -436,7 +476,10 @@ impl Call {
         assert_eq!(
             self.path(side),
             Some(moved_addr),
-            "{call_id}: a probe its key authenticates moves the path"
+            "{call_id}: a probe its key authenticates moves the path ({:?})",
+            self.engine
+                .datapath()
+                .ice_move_counters(self.endpoint(side))
         );
         let counters = self
             .engine
@@ -453,7 +496,7 @@ impl Call {
     }
 
     /// The other party's media reaches `side` where it is now.
-    pub(super) async fn assert_reached(&mut self, side: Side) {
+    pub(super) async fn assert_reached(&mut self, side: Side, what: &str) {
         let call_id = self.call_id;
         let other = match side {
             Side::Caller => Side::Callee,
@@ -472,7 +515,8 @@ impl Call {
         }
         assert!(
             reached,
-            "{call_id}: the other party's media follows {side:?} to its new socket"
+            "{call_id} on {:?}: the other party's media reaches {side:?} {what}",
+            self.kind()
         );
     }
 }
@@ -484,7 +528,7 @@ pub(super) async fn assert_moves_only_on_an_authenticated_probe(call: &mut Call,
     let call_id = call.call_id;
     let replay = call.sent_on_old_path(side).await;
     let moved = Call::new_socket().await;
-    call.nominate_moved(side, &moved, 11).await;
+    call.nominate_moved(side, &moved).await;
     let address = call.party_mut(side).address;
     assert_eq!(
         call.path(side),
@@ -499,14 +543,14 @@ pub(super) async fn assert_moves_only_on_an_authenticated_probe(call: &mut Call,
     call.assert_not_moved_by(side, &moved, &replay, "a replayed frame")
         .await;
     call.assert_moved_only_once_settled(side, &moved).await;
-    call.assert_reached(side).await;
+    call.assert_reached(side, "at its new socket").await;
 }
 
 /// A keyed party on the ICE rule: a fresh nominating check from a new socket moves its path at once.
 async fn assert_moves_on_the_ice_rule(call: &mut Call, side: Side) {
     let moved = Call::new_socket().await;
     let moved_addr = moved.local_addr().expect("moved address");
-    call.nominate_moved(side, &moved, 12).await;
+    call.nominate_moved(side, &moved).await;
     assert_eq!(
         call.path(side),
         Some(moved_addr),
@@ -679,4 +723,376 @@ async fn both_parties_of_a_transcoded_sdes_to_dtls_call_move_only_on_an_authenti
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn both_parties_of_a_transcoded_sdes_call_move_only_on_an_authenticated_probe() {
     run_row(row("kinds-sdes-to-sdes-media")).await;
+}
+
+// ----------------------------------------------------------------------------------------------
+// A probe taken before the leg's keying or owner changes never commits after it (C5).
+// ----------------------------------------------------------------------------------------------
+
+/// `side` nominates a pair from `moved` and sends a genuine frame from there, which the datapath holds
+/// as a probe; nothing settles it yet. Returns the path it stands on.
+async fn probe_unsettled(call: &mut Call, side: Side, moved: &UdpSocket) -> Option<SocketAddr> {
+    let before = call.path(side);
+    call.nominate_moved(side, moved).await;
+    let party = call.party_mut(side);
+    let genuine = party.next_datagram();
+    moved.send_to(&genuine, party.toward).await.expect("send");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(call.path(side), before, "{}: unsettled", call.call_id);
+    before
+}
+
+/// The ICE ticks after a change: the probe taken before it settles without moving the path, and the
+/// leg, keyed again, is classified for what comes next.
+async fn assert_probe_settles_without_moving(call: &Call, side: Side, before: Option<SocketAddr>) {
+    call.settle().await;
+    call.settle().await;
+    assert_eq!(
+        call.path(side),
+        before,
+        "{}: a probe taken before the change committed after it",
+        call.call_id
+    );
+}
+
+/// A re-offer that keeps every key still sets the call's pipeline, which starts a new epoch: the probe
+/// taken before it would authenticate under the same key, and still does not commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probe_taken_before_a_reoffer_that_keeps_the_key_does_not_commit_after_it() {
+    let mut call = Call::build(row("kinds-sdes-callee-media")).await;
+    let moved = Call::new_socket().await;
+    let before = probe_unsettled(&mut call, Side::Callee, &moved).await;
+    call.renegotiate().await;
+    assert_eq!(call.kind(), PipelineKind::SrtpMedia);
+    assert_probe_settles_without_moving(&call, Side::Callee, before).await;
+    assert_moves_only_on_an_authenticated_probe(&mut call, Side::Callee).await;
+}
+
+/// An SDES re-key between the probe and its verdict: the probe does not commit, and a probe under the
+/// new key does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probe_taken_before_an_sdes_rekey_does_not_commit_and_one_under_the_new_key_does() {
+    let mut call = Call::build(row("kinds-sdes-callee-media")).await;
+    let moved = Call::new_socket().await;
+    let before = probe_unsettled(&mut call, Side::Callee, &moved).await;
+    call.callee.own_key =
+        CryptoAttribute::generate(1, CryptoSuite::AesCm128HmacSha1_80).expect("new key");
+    call.renegotiate().await;
+    assert_probe_settles_without_moving(&call, Side::Callee, before).await;
+    assert_moves_only_on_an_authenticated_probe(&mut call, Side::Callee).await;
+}
+
+/// A DTLS renegotiation (a new certificate, so a new association, RFC 8842 §3.1) between the probe and
+/// its verdict: the probe does not commit, and a probe under the new association's keys does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probe_taken_before_a_dtls_renegotiation_does_not_commit_and_one_under_the_new_keys_does()
+{
+    let mut call = Call::build(row("kinds-dtls-callee-media")).await;
+    let moved = Call::new_socket().await;
+    let before = probe_unsettled(&mut call, Side::Callee, &moved).await;
+    call.callee.certificate = DtlsCertificate::generate().expect("new certificate");
+    let offered = call.renegotiate().await;
+    let leg = drive_peer_dtls(
+        call.callee.socket.clone(),
+        call.callee.toward,
+        &call.callee.certificate,
+        &offered
+            .fingerprint
+            .clone()
+            .expect("the engine's fingerprint"),
+        DtlsRole::Client,
+    )
+    .await;
+    call.callee.leg = Some(leg);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_probe_settles_without_moving(&call, Side::Callee, before).await;
+    assert_moves_only_on_an_authenticated_probe(&mut call, Side::Callee).await;
+}
+
+/// A hold between the probe and its verdict hands the keys to the media actor, and the restore hands
+/// them back: neither lets the probe of before commit, though the key is the same throughout, and a
+/// probe after each does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probe_taken_before_a_hold_or_its_restore_does_not_commit_after_it() {
+    let mut call = Call::build(row("kinds-dtls-both")).await;
+    // Control: the held call and the restored one each carry the callee's media to the caller.
+    call.engine
+        .hold_in_userspace(
+            call.call_id,
+            PromotionReason::WsSplit,
+            PromoteMode::Processing,
+        )
+        .await
+        .expect("held");
+    call.assert_reached(Side::Caller, "while held").await;
+    call.engine
+        .release_userspace_hold(call.call_id, PromotionReason::WsSplit)
+        .await;
+    call.assert_reached(Side::Caller, "once restored").await;
+    let moved = Call::new_socket().await;
+    let before = probe_unsettled(&mut call, Side::Caller, &moved).await;
+    call.engine
+        .hold_in_userspace(
+            call.call_id,
+            PromotionReason::WsSplit,
+            PromoteMode::Processing,
+        )
+        .await
+        .expect("held");
+    assert_eq!(call.kind(), PipelineKind::DtlsBothMedia);
+    assert_probe_settles_without_moving(&call, Side::Caller, before).await;
+    assert_moves_only_on_an_authenticated_probe(&mut call, Side::Caller).await;
+
+    // Past the hold-down of that move, so only the restore can keep the next probe from committing.
+    call.engine
+        .datapath()
+        .advance_clock(ICE_MOVE_HOLD_DOWN_TICKS);
+    let moved = Call::new_socket().await;
+    let before = probe_unsettled(&mut call, Side::Caller, &moved).await;
+    call.engine
+        .release_userspace_hold(call.call_id, PromotionReason::WsSplit)
+        .await;
+    assert_eq!(call.kind(), PipelineKind::DtlsBoth);
+    assert_probe_settles_without_moving(&call, Side::Caller, before).await;
+    assert_moves_only_on_an_authenticated_probe(&mut call, Side::Caller).await;
+}
+
+/// Seating the leg in a conference between the probe and its verdict puts it on the ICE rule: the
+/// probe of before does not commit, and the next fresh nomination moves it at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probe_taken_before_a_seat_does_not_commit_and_the_seat_follows_the_ice_rule() {
+    let mut call = Call::build(row("kinds-dtls-both")).await;
+    let moved = Call::new_socket().await;
+    let before = probe_unsettled(&mut call, Side::Caller, &moved).await;
+    let seated = call
+        .engine
+        .handle(
+            CLIENT,
+            Command::ConferenceSeat {
+                call_id: call.call_id.into(),
+                from_tag: "a".into(),
+                conference_id: "room".into(),
+                role: siphon_rtp_proto::ConferenceRole::Talker,
+                dtmf: siphon_rtp_proto::ConferenceDtmf::Events,
+            },
+        )
+        .await;
+    assert!(matches!(seated, CmdResult::Ok { .. }), "{seated:?}");
+    assert_probe_settles_without_moving(&call, Side::Caller, before).await;
+    assert_moves_on_the_ice_rule(&mut call, Side::Caller).await;
+}
+
+// ----------------------------------------------------------------------------------------------
+// A probe is delivered to nothing (C2).
+// ----------------------------------------------------------------------------------------------
+
+/// Until the engine confirms it, a probe reaches no consumer of the leg: it stamps no activity (the
+/// media-timeout sweep), refreshes no consent, latches nothing, and neither the other party nor an X3
+/// delivery sees it. Once confirmed, the same consumers see the party's media from its new socket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_probe_reaches_no_consumer_of_the_leg_until_the_engine_confirms_it() {
+    let mut call = Call::build(row("kinds-dtls-both")).await;
+    let delivery = super::x3_hand_over::inject_session(&call.engine, call.call_id);
+    let sources = call.engine.x3_tap_sources(call.call_id);
+    call.engine
+        .install_x3_taps(call.call_id, &sources)
+        .await
+        .expect("X3 attaches to the call");
+    let endpoint = call.endpoint(Side::Caller);
+    let datapath = call.engine.datapath();
+    // Control: the caller's media from its pair reaches X3 and stamps activity.
+    let mut x3_saw_the_caller = false;
+    for _ in 0..25 {
+        call.caller.send().await;
+        if let Ok(Ok(packet)) =
+            tokio::time::timeout(Duration::from_millis(20), delivery.packets.recv_async()).await
+        {
+            x3_saw_the_caller |= packet.direction == siphon_rtp_li::PayloadDirection::FromTarget;
+        }
+        if x3_saw_the_caller {
+            break;
+        }
+    }
+    assert!(x3_saw_the_caller, "control: X3 sees the caller's media");
+
+    let moved = Call::new_socket().await;
+    let moved_addr = moved.local_addr().expect("moved address");
+    call.nominate_moved(Side::Caller, &moved).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    while delivery.packets.try_recv().is_ok() {}
+    while receives_rtp(&call.callee.socket, Duration::from_millis(20)).await {}
+    datapath.advance_clock(5);
+    let activity = datapath.last_activity(endpoint);
+    let consent = datapath.ice_consent_tick(endpoint);
+    let learned = datapath.learned_source(endpoint);
+
+    // Probes: genuine frames from the new socket, none of them settled.
+    for _ in 0..3 {
+        let datagram = call.caller.next_datagram();
+        moved
+            .send_to(&datagram, call.caller.toward)
+            .await
+            .expect("probe");
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(datapath.last_activity(endpoint), activity, "activity");
+    assert_eq!(datapath.ice_consent_tick(endpoint), consent, "consent");
+    assert_eq!(datapath.learned_source(endpoint), learned, "latch");
+    assert_eq!(call.path(Side::Caller), Some(call.caller.address), "path");
+    assert!(
+        delivery.packets.try_recv().is_err(),
+        "an X3 delivery saw a probe"
+    );
+    assert!(
+        !receives_rtp(&call.callee.socket, Duration::from_millis(50)).await,
+        "the other party heard a probe"
+    );
+
+    // Confirmed: the same consumers see the party's media from where it moved.
+    call.settle().await;
+    assert_eq!(call.path(Side::Caller), Some(moved_addr));
+    call.caller.socket = moved;
+    call.caller.address = moved_addr;
+    let mut x3_saw_the_move = false;
+    for _ in 0..25 {
+        call.caller.send().await;
+        if let Ok(Ok(packet)) =
+            tokio::time::timeout(Duration::from_millis(20), delivery.packets.recv_async()).await
+        {
+            x3_saw_the_move |= packet.direction == siphon_rtp_li::PayloadDirection::FromTarget;
+        }
+        if x3_saw_the_move {
+            break;
+        }
+    }
+    assert!(x3_saw_the_move, "X3 sees the caller's media after the move");
+    assert!(
+        datapath.last_activity(endpoint) > activity,
+        "the confirmed media stamps activity"
+    );
+}
+
+/// Joining a browser's leg to another call between the probe and its verdict: the probe does not
+/// commit, the lent leg follows the ICE rule while it is joined, and once unjoined it is back on the
+/// probe gate. An unjoin cannot itself fall between a probe and its verdict: a joined leg is on the ICE
+/// rule, which takes no probes.
+#[test]
+fn a_probe_taken_before_a_join_does_not_commit_and_an_unjoined_leg_is_back_on_the_probe_gate() {
+    super::dtls_sdes_transcrypt::on_big_stack(probe_across_a_join());
+}
+
+async fn probe_across_a_join() {
+    use super::ice_lite_local::nominate;
+    use super::join_leg::{rig, unjoin_command, HostKeying, BROWSER_CALL};
+    let mut rig = rig(HostKeying::Plain).await;
+    let answer = sdp::parse(&rig.browser_answer).expect("the browser's answer");
+    let endpoint = rig
+        .engine
+        .calls
+        .get(BROWSER_CALL)
+        .expect("the browser's call")
+        .near
+        .rtp
+        .id;
+    let first = rig.browser.reflexive_address;
+    let second = rig.browser.moved_address;
+    let reflexive = rig.browser.reflexive.clone();
+    let moved = rig.browser.moved.clone();
+    let path =
+        |engine: &Engine<UdpLoopbackDatapath>| engine.datapath().ice_validated_source(endpoint);
+    async fn settle(engine: &Engine<UdpLoopbackDatapath>) {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        engine.drive_ice_agents(0).await;
+    }
+    settle(&rig.engine).await;
+    settle(&rig.engine).await;
+    assert_eq!(path(&rig.engine), Some(first));
+
+    nominate(&moved, &answer, 100, 21).await;
+    rig.browser_sends_from(&moved, 500, 1).await;
+    assert_eq!(path(&rig.engine), Some(first), "unsettled");
+    rig.join_ok().await;
+    assert_eq!(rig.kinds(), (PipelineKind::Joined, PipelineKind::Lent));
+    settle(&rig.engine).await;
+    settle(&rig.engine).await;
+    assert_eq!(
+        path(&rig.engine),
+        Some(first),
+        "a probe taken before the join committed after it"
+    );
+    nominate(&moved, &answer, 100, 22).await;
+    assert_eq!(path(&rig.engine), Some(second), "joined: the ICE rule");
+
+    let unjoined = rig.engine.handle(CLIENT, unjoin_command()).await;
+    assert!(matches!(unjoined, CmdResult::Ok { .. }), "{unjoined:?}");
+    settle(&rig.engine).await;
+    settle(&rig.engine).await;
+    nominate(&reflexive, &answer, 100, 23).await;
+    assert_eq!(path(&rig.engine), Some(second), "unjoined: only proposed");
+    rig.browser_sends_from(&reflexive, 600, 1).await;
+    assert_eq!(
+        path(&rig.engine),
+        Some(second),
+        "unjoined: waits for the engine"
+    );
+    settle(&rig.engine).await;
+    assert_eq!(
+        path(&rig.engine),
+        Some(first),
+        "unjoined: a probe the browser's key authenticates moves it"
+    );
+}
+
+/// A call held in the media actor follows a later nomination of its keyed party like one built on
+/// that kind: the move commits on an authenticated probe, and the actor sends to the new pair.
+async fn assert_held_call_follows(call_id: &str, side: Side, held: PipelineKind) {
+    let mut call = Call::build(row(call_id)).await;
+    call.engine
+        .hold_in_userspace(
+            call.call_id,
+            PromotionReason::WsSplit,
+            PromoteMode::Processing,
+        )
+        .await
+        .expect("held");
+    assert_eq!(call.kind(), held);
+    call.assert_reached(side, "while held").await;
+    call.settle().await;
+    call.settle().await;
+    assert_moves_only_on_an_authenticated_probe(&mut call, side).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_dtls_callee_follows_a_later_nomination() {
+    assert_held_call_follows("kinds-dtls-callee", Side::Callee, PipelineKind::DtlsMedia).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_dtls_both_caller_follows_a_later_nomination() {
+    assert_held_call_follows("kinds-dtls-both", Side::Caller, PipelineKind::DtlsBothMedia).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_dtls_both_callee_follows_a_later_nomination() {
+    assert_held_call_follows("kinds-dtls-both", Side::Callee, PipelineKind::DtlsBothMedia).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_dtls_caller_toward_sdes_follows_a_later_nomination() {
+    assert_held_call_follows(
+        "kinds-dtls-to-sdes",
+        Side::Caller,
+        PipelineKind::DtlsOffererTranscryptMedia,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_dtls_callee_of_an_sdes_caller_follows_a_later_nomination() {
+    assert_held_call_follows(
+        "kinds-sdes-to-dtls",
+        Side::Callee,
+        PipelineKind::DtlsTranscryptMedia,
+    )
+    .await;
 }
