@@ -18,7 +18,7 @@ use siphon_rtp_datapath::{Datapath, EndpointId};
 
 use crate::dtls_bridge::both_hold::{BothLegGiveBack, BothLegHeld, BothLegView};
 use crate::dtls_bridge::{KeyWait, KeyedParty, PipelineTarget};
-use crate::media_pipeline::{HeldTaps, MediaControl};
+use crate::media_pipeline::HeldTaps;
 
 use super::super::{Engine, Leg, Party, PipelineKind};
 use super::held_parties::{gated_for_held_dtls, held_resume, HeldSide};
@@ -44,7 +44,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 return Err("call no longer exists".to_string());
             }
         }
-        let (near_view, far_view, directions) = self
+        let (_, _, directions) = self
             .dtls_both_hold_plan(inputs)
             .map_err(|(_, reason)| reason)?;
         // Both parties are keyed by the controls that follow the resume, one at a time: the call
@@ -105,21 +105,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
             return Err("media actor unavailable".to_string());
         }
-        // An ICE leg follows the pair its agent selected (RFC 8445 §8.1.1).
-        for (leg, view) in [(near, near_view), (far, far_view)] {
-            if let Some(selected) = view
-                .destination
-                .filter(|_| self.datapath.watch_ice_validated(leg.rtp.id).is_some())
-            {
-                self.media.control(
-                    call_id,
-                    MediaControl::IceSelected {
-                        endpoint: leg.rtp.id,
-                        remote: selected,
-                    },
-                );
-            }
-        }
+        // An ICE leg follows the pair ICE selected, and a later nomination after it (RFC 8445
+        // §8.1.1, §12.1.1), for as long as the actor holds the call: a seed of the current pair alone
+        // would leave the actor sending to the old pair after the party moved.
+        self.follow_actor_ice(call_id, [near.rtp.id, far.rtp.id]);
         Ok(())
     }
 

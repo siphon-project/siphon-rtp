@@ -24,6 +24,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   retransmitted one never does, a lower one is counted. A DTLS caller that switches pair before its
   handshake now keys on the new pair instead of having its flights refused. A proposal the agent takes
   back is withdrawn, and a move the agent no longer stands behind puts the path back on its selection.
+  A DTLS-SRTP call on both legs that is held in the media actor now follows a later nomination too;
+  the actor kept sending to the pair selected when the call was held.
   The SDES bridge's replies do not follow a move yet. The XDP backend still follows any
   equal-or-higher nomination on every leg, with no replay or signalled check.
   `ice_move_refusals_total` and `ice_move_probes_capped_total` count what was not followed.
