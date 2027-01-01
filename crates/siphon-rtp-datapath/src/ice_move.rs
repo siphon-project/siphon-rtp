@@ -235,8 +235,8 @@ impl IceNominationMemory {
     }
 
     /// Treat the session as having forgotten checks: nominating checks of it were answered where this
-    /// memory never saw them (by the engine before the answer, or by the node a call was restored
-    /// from), so a replay of one would look fresh. Returns whether it had not already forgotten.
+    /// memory never saw them (by the node a call was restored from, or by the engine before the
+    /// answer, more than it could hand over), so a replay of one would look fresh. Returns whether it had not already forgotten.
     pub fn forget_unseen(&mut self) -> bool {
         !std::mem::replace(&mut self.forgotten, true)
     }

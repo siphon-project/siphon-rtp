@@ -147,7 +147,10 @@ impl Inner {
                 {
                     let streams = &route.streams[..route.stream_count];
                     match streams.iter().position(|carried| *carried == ssrc) {
-                        // Where the stream is now, for a move to continue.
+                        // Where the stream is now, for a move to continue. Right after a move a
+                        // route cached before it can still accept one packet from the old path and
+                        // write its sequence here; harmless, as the next packet on the new path
+                        // overwrites it, and a later move only needs a sequence ahead of it.
                         Some(slot) => {
                             if let Some(sequences) = &route.sequences {
                                 sequences[slot].store(u32::from(sequence), Ordering::Relaxed);
@@ -280,9 +283,13 @@ impl Inner {
                 }
                 // A check the session already saw (on this endpoint or another carrying the same
                 // credentials) selects nothing: replayed to an endpoint not nominated yet (an RTCP
-                // endpoint, the other leg), it would hand a stranger the path. One the engine
-                // authenticated and answered itself (`None`) is exempt.
-                if transaction.is_some_and(|transaction| !self.first_sight(endpoint, transaction)) {
+                // endpoint, the other leg), it would hand a stranger the path. Nor does any check
+                // once the session has forgotten one, since a replay of that would look fresh. One
+                // the engine authenticated and answered itself (`None`) is exempt, and an ICE
+                // restart's new session selects on the wire again.
+                if transaction.is_some_and(|transaction| {
+                    self.session_forgot(endpoint) || !self.first_sight(endpoint, transaction)
+                }) {
                     return false;
                 }
                 // Held to the end of the arm: dropping it would release the lock before the write.
@@ -379,15 +386,56 @@ impl Inner {
     /// `config` names, on `endpoint`, had nominating checks this backend never saw, so its memory is
     /// made fail-closed now, and kept on the endpoint for when the credentials are installed.
     pub(super) fn mark_checks_unseen(&self, endpoint: EndpointId, config: &IceConfig) {
+        self.with_session_memory(
+            endpoint,
+            config,
+            IceNominationMemory::forget_unseen,
+            "nominating checks of it were answered elsewhere",
+        );
+    }
+
+    /// [`Datapath::seed_ice_checks`](crate::Datapath::seed_ice_checks): the session `config` names,
+    /// on `endpoint`, had these nominating checks answered before this backend saw them; each is
+    /// entered into its memory as seen, so a replay of one is refused as if it had been seen here.
+    pub(super) fn seed_checks(
+        &self,
+        endpoint: EndpointId,
+        config: &IceConfig,
+        transactions: &[[u8; 12]],
+    ) {
+        self.with_session_memory(
+            endpoint,
+            config,
+            |memory| {
+                let before = memory.has_forgotten();
+                for transaction in transactions {
+                    memory.first_sight_of(*transaction);
+                }
+                !before && memory.has_forgotten()
+            },
+            "its replay memory forgot its oldest check",
+        );
+    }
+
+    /// Apply `update` to the memory of the session `config` names, counting the session fail-closed
+    /// when `update` reports it crossed, and keep that memory on `endpoint` for when the credentials
+    /// are installed (they may not be yet, or may be cleared for now).
+    fn with_session_memory(
+        &self,
+        endpoint: EndpointId,
+        config: &IceConfig,
+        update: impl FnOnce(&mut IceNominationMemory) -> bool,
+        why: &'static str,
+    ) {
         let _held = self.ice_nominated.entry(endpoint);
         if !self.endpoints.contains_key(&endpoint) {
             return;
         }
         let credentials = (config.local_ufrag.clone(), config.local_pwd.clone());
         let memory = self.session_memory(&credentials);
-        let crossed = locked(&memory).forget_unseen();
+        let crossed = update(&mut locked(&memory));
         if crossed {
-            self.session_failed_closed(endpoint, "nominating checks of it were answered elsewhere");
+            self.session_failed_closed(endpoint, why);
         }
         let carried = self
             .ice_moves

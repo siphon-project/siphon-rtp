@@ -1373,6 +1373,10 @@ impl Datapath for UdpLoopbackDatapath {
         self.inner.mark_checks_unseen(endpoint, config);
     }
 
+    fn seed_ice_checks(&self, endpoint: EndpointId, config: &IceConfig, transactions: &[[u8; 12]]) {
+        self.inner.seed_checks(endpoint, config, transactions);
+    }
+
     fn take_ice_move_probes(&self) -> Vec<crate::IceMoveProbe> {
         self.inner.take_probes()
     }
@@ -5771,13 +5775,17 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_session_whose_checks_were_answered_elsewhere_starts_fail_closed() {
-        // Restored from another node, or answered by the engine before the answer: the backend's
-        // memory never saw those checks, so the session refuses later nominations on the ICE rule
-        // from the start, and an ICE restart's new session follows again.
+    async fn a_fail_closed_session_takes_a_first_nomination_only_from_the_engine_until_an_ice_restart(
+    ) {
+        // Restored from another node, or with more early checks than the engine could carry: the
+        // backend's memory never saw those checks, so a replay of one would look fresh. No check on
+        // the wire selects an endpoint of such a session, even as its first nomination (an RTCP
+        // endpoint, a restored one re-armed later); one the engine authenticated does, later
+        // nominations on the ICE rule are refused, and an ICE restart's new session follows again.
         let datapath = UdpLoopbackDatapath::new();
         let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
         let (second, second_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (stranger, _) = phone_at(Ipv4Addr::new(127, 0, 0, 66)).await;
         let leg = datapath.alloc_endpoint().await.expect("alloc");
         let config = |ufrag: &str| IceConfig {
             local_ufrag: ufrag.into(),
@@ -5787,12 +5795,15 @@ mod tests {
         assert_eq!(datapath.ice_move_totals().sessions_fail_closed, 1);
         datapath.set_ice(leg.id, Some(config("ENG")));
         datapath.set_ice_move_authority(leg.id, IceMoveAuthority::IceRule);
-        // Its first nomination still selects (a fresh check).
-        first
+        // A check on the wire, perhaps a replay of one the memory never saw, selects nothing.
+        stranger
             .send_to(&nominating_check(&[0x70; 12], 500), leg.local_addr)
             .await
-            .expect("nominate");
-        let _ = recv(&first).await;
+            .expect("replay");
+        let _ = recv(&stranger).await;
+        assert_eq!(datapath.ice_validated_source(leg.id), None);
+        // The nomination the engine authenticated itself selects.
+        datapath.adopt_nominated_source(leg.id, first_addr, 500);
         assert_eq!(datapath.ice_validated_source(leg.id), Some(first_addr));
         second
             .send_to(&nominating_check(&[0x71; 12], 900), leg.local_addr)
@@ -5825,6 +5836,37 @@ mod tests {
             .expect("later nomination after restart");
         let _ = recv(&second).await;
         assert_eq!(datapath.ice_validated_source(leg.id), Some(second_addr));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn checks_answered_before_the_credentials_were_installed_are_replays_after() {
+        // The engine answered nominating checks before the answer and hands their transactions over:
+        // a replay of one is refused as if seen here, and the session stays open (a fresh check
+        // selects), where marking it fail-closed would refuse the genuine peer too.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (stranger, _) = phone_at(Ipv4Addr::new(127, 0, 0, 66)).await;
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        let config = IceConfig {
+            local_ufrag: "ENG".into(),
+            local_pwd: "engpass".into(),
+        };
+        datapath.seed_ice_checks(leg.id, &config, &[[0x70; 12], [0x71; 12]]);
+        datapath.set_ice(leg.id, Some(config));
+        datapath.set_ice_move_authority(leg.id, IceMoveAuthority::IceRule);
+        stranger
+            .send_to(&nominating_check(&[0x71; 12], 500), leg.local_addr)
+            .await
+            .expect("replay");
+        let _ = recv(&stranger).await;
+        assert_eq!(datapath.ice_validated_source(leg.id), None);
+        first
+            .send_to(&nominating_check(&[0x72; 12], 500), leg.local_addr)
+            .await
+            .expect("fresh");
+        let _ = recv(&first).await;
+        assert_eq!(datapath.ice_validated_source(leg.id), Some(first_addr));
+        assert_eq!(datapath.ice_move_totals().sessions_fail_closed, 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

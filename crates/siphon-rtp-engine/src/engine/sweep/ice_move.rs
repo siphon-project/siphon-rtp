@@ -29,7 +29,7 @@
 use siphon_rtp_datapath::{Datapath, EndpointId, IceConfig, IceMoveAuthority};
 
 use crate::dtls_bridge::IceProbeKey as ProbeKey;
-use crate::ice::driver::EarlyCheck;
+use crate::ice::driver::EarlyHeld;
 
 use super::super::{Call, Engine, Party, PipelineKind};
 
@@ -72,21 +72,28 @@ pub(in crate::engine) fn ice_move_authority(
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Hand an endpoint armed at offer to answer early checks back to the lite or consent path:
-    /// clear the forward-only state the arming left. The engine answered `held` itself, so the
-    /// datapath's replay memory never saw them; when any was answered under the credentials now
-    /// installed, a replay of one would look fresh, and the session starts fail-closed.
+    /// clear the forward-only state the arming left. The engine answered its nominating checks
+    /// itself, so the datapath's replay memory never saw them: when they were answered under the
+    /// credentials now installed, they are seeded into it, so a replay of one is refused and the
+    /// session stays open to its peer; only when more arrived than were kept does it start
+    /// fail-closed. Cleared first, so parking the arming's memory cannot drop what is seeded.
     pub(in crate::engine) fn release_early_arming(
         &self,
         endpoint: EndpointId,
-        held: &[EarlyCheck],
+        held: &EarlyHeld,
         config: &IceConfig,
     ) {
-        if held.iter().any(|check| {
-            check.local.ufrag == config.local_ufrag && check.local.pwd == config.local_pwd
-        }) {
-            self.datapath.mark_ice_checks_unseen(endpoint, config);
-        }
         self.datapath.set_ice(endpoint, None);
+        if held.local.ufrag != config.local_ufrag || held.local.pwd != config.local_pwd {
+            return;
+        }
+        let nominations = &held.nominations;
+        if nominations.overflowed {
+            self.datapath.mark_ice_checks_unseen(endpoint, config);
+        } else if !nominations.transactions.is_empty() {
+            self.datapath
+                .seed_ice_checks(endpoint, config, &nominations.transactions);
+        }
     }
 
     /// Set `call`'s pipeline to `kind` and classify what may move each of its legs (see the module).

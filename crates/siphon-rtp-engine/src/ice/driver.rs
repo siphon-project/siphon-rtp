@@ -607,6 +607,50 @@ pub enum AgentOutcome {
 /// handful of candidate pairs before its answer; the cap only bounds a peer that sprays sources.
 const EARLY_SOURCE_CAP: usize = 16;
 
+/// How many nominating checks' transaction IDs an endpoint keeps from before its answer, to hand to
+/// the datapath's replay memory at the answer ([`EarlyNominations`]). A browser nominates a handful
+/// of times before its answer; past the cap the session starts fail-closed instead.
+const EARLY_NOMINATION_CAP: usize = 16;
+
+/// The nominating checks an endpoint answered before its answer, under the credentials it was armed
+/// with: each authenticated with the engine's password, so only its holder could have sent one, and
+/// each a check the datapath's replay memory never saw. Seeded into that memory at the answer, so a
+/// replay of one is refused; when more arrived than it keeps (16), one could
+/// not be handed over and the session starts fail-closed. A non-nominating check is not kept: it
+/// cannot be replayed as a nomination (USE-CANDIDATE sits under MESSAGE-INTEGRITY, RFC 8445 §7.1.2).
+#[derive(Debug, Clone, Default)]
+pub struct EarlyNominations {
+    /// Their transaction IDs (RFC 8489 §5), each once: a retransmission carries the same ID.
+    pub transactions: Vec<[u8; 12]>,
+    /// More arrived than it keeps (16).
+    pub overflowed: bool,
+}
+
+impl EarlyNominations {
+    fn note(&mut self, transaction: [u8; 12]) {
+        if self.transactions.contains(&transaction) {
+            return;
+        }
+        if self.transactions.len() == EARLY_NOMINATION_CAP {
+            self.overflowed = true;
+        } else {
+            self.transactions.push(transaction);
+        }
+    }
+}
+
+/// What an endpoint armed for early checks remembered, handed back at its answer
+/// ([`AgentSupervisor::take_early`]).
+#[derive(Debug, Clone)]
+pub struct EarlyHeld {
+    /// One check per source, the latest winning, oldest source first.
+    pub checks: Vec<EarlyCheck>,
+    /// The credentials the checks were answered under.
+    pub local: siphon_rtp_ice::agent::Credentials,
+    /// The nominating checks answered under them.
+    pub nominations: EarlyNominations,
+}
+
 /// RFC 8445 §7.3.1.1 / RFC 8489 §14.8: the error code of a role conflict.
 const ERROR_ROLE_CONFLICT: u16 = 487;
 
@@ -649,6 +693,8 @@ struct EarlyEntry {
     engine_controls: bool,
     /// One entry per source, the latest check winning, oldest source first.
     held: Vec<EarlyCheck>,
+    /// Every nominating check answered under `local`, for the datapath's replay memory.
+    nominations: EarlyNominations,
 }
 
 /// One endpoint's registered agent.
@@ -811,6 +857,7 @@ impl AgentSupervisor {
                 local: siphon_rtp_ice::agent::Credentials::new(ufrag, pwd),
                 engine_controls,
                 held: Vec::new(),
+                nominations: EarlyNominations::default(),
             },
         );
     }
@@ -823,14 +870,19 @@ impl AgentSupervisor {
             if early.local.ufrag != ufrag || early.local.pwd != pwd {
                 early.local = siphon_rtp_ice::agent::Credentials::new(ufrag, pwd);
                 early.held.clear();
+                early.nominations = EarlyNominations::default();
             }
         }
     }
 
     /// Stop answering early checks on `endpoint` and hand back what it remembered, or `None` when it
     /// was not armed (an agent already took it over, or it never was).
-    pub fn take_early(&self, endpoint: EndpointId) -> Option<Vec<EarlyCheck>> {
-        self.early.remove(&endpoint).map(|(_, early)| early.held)
+    pub fn take_early(&self, endpoint: EndpointId) -> Option<EarlyHeld> {
+        self.early.remove(&endpoint).map(|(_, early)| EarlyHeld {
+            checks: early.held,
+            local: early.local,
+            nominations: early.nominations,
+        })
     }
 
     /// How many endpoints are answering early checks (the leak assertion's hook).
@@ -1117,6 +1169,9 @@ impl AgentSupervisor {
             priority: siphon_rtp_stun::client::priority(&message).unwrap_or(0),
             datagram: event.datagram.clone(),
         };
+        if check.nominating {
+            early.nominations.note(message.transaction_id);
+        }
         // One entry per source, the latest check winning, so a replayed check cannot push another
         // source out; the number of distinct sources is bounded, the oldest source going first. A
         // later check of the same session only refreshes what the earlier one nominated: it keeps

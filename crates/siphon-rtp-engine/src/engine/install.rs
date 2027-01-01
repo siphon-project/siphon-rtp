@@ -1267,7 +1267,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let (true, Some(remote)) = (far_uses_ice, &far_remote_ice) {
             for (endpoint, held) in &early_held {
                 if let Some((source, priority)) =
-                    Self::early_nominated_source(held, creds, &remote.ufrag)
+                    Self::early_nominated_source(&held.checks, creds, &remote.ufrag)
                 {
                     // With its nomination priority, so a delayed lower one cannot move the path.
                     self.datapath

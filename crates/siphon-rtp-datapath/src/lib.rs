@@ -958,12 +958,26 @@ pub trait Datapath: Send + Sync {
     fn set_ice_move_authority(&self, _endpoint: EndpointId, _authority: IceMoveAuthority) {}
 
     /// The ICE session `config` names had nominating checks on `endpoint` that this backend never
-    /// saw: the engine answered them before the answer, or the call was restored from a node that
-    /// answered them. A replay of one would look fresh, so the session goes fail-closed at once (no
-    /// later nomination moves a path on the ICE rule until an ICE restart), whether or not the
-    /// credentials are installed yet. Default: ignored, for a backend that follows no later
-    /// nomination.
+    /// saw and cannot be handed: the call was restored from a node that answered them, or the engine
+    /// answered more before the answer than it keeps (otherwise it hands them over with
+    /// [`seed_ice_checks`](Self::seed_ice_checks)). A replay of one would look fresh, so the session
+    /// goes fail-closed at once (no later nomination moves a path on the ICE rule until an ICE
+    /// restart), whether or not the credentials are installed yet. Default: ignored, for a backend
+    /// that follows no later nomination.
     fn mark_ice_checks_unseen(&self, _endpoint: EndpointId, _config: &IceConfig) {}
+
+    /// The ICE session `config` names had these nominating checks (their transaction IDs) on
+    /// `endpoint` answered before this backend saw them: the engine answered them before the
+    /// answer. Each is entered into the session's replay memory as seen, whether or not the
+    /// credentials are installed yet, so a replay of one later is refused. Default: ignored, for a
+    /// backend that follows no later nomination.
+    fn seed_ice_checks(
+        &self,
+        _endpoint: EndpointId,
+        _config: &IceConfig,
+        _transactions: &[[u8; 12]],
+    ) {
+    }
 
     /// The datagrams copied from the proposed source of an [`IceMoveAuthority::Authenticated`]
     /// endpoint since the last call ([`IceMoveProbe`]), each for the engine to verify with the leg's

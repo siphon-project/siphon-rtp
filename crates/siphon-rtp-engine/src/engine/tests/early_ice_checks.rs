@@ -573,9 +573,13 @@ async fn replays_of_one_early_check_do_not_push_another_source_out() {
         }
         settle_then_drive(&engine).await;
         let held = engine.early_ice.take_early(far_endpoint).expect("armed");
-        assert_eq!(held.len(), 2, "one entry per source");
-        assert!(held.iter().any(|check| check.source == first_addr));
-        assert!(held.iter().any(|check| check.source == flooder_addr));
+        assert_eq!(held.checks.len(), 2, "one entry per source");
+        assert!(held.checks.iter().any(|check| check.source == first_addr));
+        assert!(held.checks.iter().any(|check| check.source == flooder_addr));
+        assert!(
+            held.nominations.transactions.is_empty() && !held.nominations.overflowed,
+            "a check that nominates nothing is not kept for the replay memory"
+        );
     }
 }
 
@@ -825,4 +829,134 @@ async fn a_follower_sees_an_early_nomination_only_at_the_answer_and_a_later_one_
         .expect("the move is published")
         .expect("publisher alive");
     assert_eq!(*follower.borrow_and_update(), Some(higher_addr));
+}
+
+/// A browser callee checks, and nominates, before its answer reaches the engine. Those checks the
+/// engine answered itself are handed to the datapath's replay memory, so a replay of one is refused,
+/// but the session stays open to its peer: a later nomination of another pair, before any media,
+/// is followed on the ICE rule. `non_nominating` checks come first; they are never kept.
+async fn early_nomination_then_answer(
+    call_id: &str,
+    non_nominating: u8,
+    nominations: u8,
+) -> (
+    Engine<UdpLoopbackDatapath>,
+    sdp::MediaInfo,
+    EndpointId,
+    UdpSocket,
+    SocketAddr,
+) {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let (_phone_a, addr_a) = phone().await;
+    let (_phone_b, addr_b) = phone().await;
+    let (first, first_addr) = phone().await;
+    let far = offer_ice(&engine, call_id, addr_a).await;
+    let far_endpoint = far_rtp(&engine, call_id);
+    for transaction in 0..non_nominating {
+        check_with_priority(
+            &engine,
+            &first,
+            &far,
+            B_UFRAG,
+            false,
+            0x80 + transaction,
+            1_000,
+        )
+        .await;
+        settle_then_drive(&engine).await;
+        assert!(response_to(&first).await.is_some());
+    }
+    for transaction in 0..nominations {
+        check_with_priority(
+            &engine,
+            &first,
+            &far,
+            B_UFRAG,
+            true,
+            0x20 + transaction,
+            1_000,
+        )
+        .await;
+        settle_then_drive(&engine).await;
+        assert!(response_to(&first).await.is_some());
+    }
+    settle_then_drive(&engine).await;
+    answer(&engine, call_id, browser_ice_answer(addr_b)).await;
+    assert_eq!(
+        engine.datapath().ice_validated_source(far_endpoint),
+        Some(first_addr),
+        "the early nomination is adopted at the answer"
+    );
+    (engine, far, far_endpoint, first, first_addr)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_browser_that_nominated_before_its_answer_is_followed_to_a_later_pair() {
+    let (engine, far, far_endpoint, _first, _) =
+        early_nomination_then_answer("early-then-move", 20, 1).await;
+    let (second, second_addr) = phone().await;
+    check_with_priority(&engine, &second, &far, B_UFRAG, true, 0x40, 2_000).await;
+    assert!(response_to(&second).await.is_some());
+    assert_eq!(
+        engine.datapath().ice_validated_source(far_endpoint),
+        Some(second_addr),
+        "a later nomination before any media is followed"
+    );
+    let totals = engine.datapath().ice_move_totals();
+    assert_eq!((totals.refusals, totals.sessions_fail_closed), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_of_a_check_answered_before_the_answer_moves_nothing() {
+    let (engine, far, far_endpoint, _first, first_addr) =
+        early_nomination_then_answer("early-replayed", 0, 1).await;
+    // A stranger replays the browser's early nomination byte for byte, at its own priority.
+    let (stranger, stranger_addr) = phone().await;
+    check_with_priority(&engine, &stranger, &far, B_UFRAG, true, 0x20, 1_000).await;
+    let _ = response_to(&stranger).await;
+    assert_eq!(
+        engine.datapath().ice_validated_source(far_endpoint),
+        Some(first_addr),
+        "the replay moves nothing"
+    );
+    // Control: a fresh nomination from the same address, at the same priority, is followed.
+    check_with_priority(&engine, &stranger, &far, B_UFRAG, true, 0x41, 1_000).await;
+    assert!(response_to(&stranger).await.is_some());
+    assert_eq!(
+        engine.datapath().ice_validated_source(far_endpoint),
+        Some(stranger_addr)
+    );
+    assert_eq!(engine.datapath().ice_move_totals().sessions_fail_closed, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn more_early_nominations_than_are_kept_start_the_session_fail_closed() {
+    // Seventeen nominations before the answer: one could not be handed to the replay memory, so a
+    // replay of it would look fresh, and the session refuses later nominations on the ICE rule.
+    // Sixteen (the control) still leave it open.
+    let (engine, far, far_endpoint, _first, first_addr) =
+        early_nomination_then_answer("early-overflow", 0, 17).await;
+    assert_eq!(engine.datapath().ice_move_totals().sessions_fail_closed, 1);
+    let (second, _) = phone().await;
+    check_with_priority(&engine, &second, &far, B_UFRAG, true, 0x40, 2_000).await;
+    let _ = response_to(&second).await;
+    assert_eq!(
+        engine.datapath().ice_validated_source(far_endpoint),
+        Some(first_addr)
+    );
+    assert_eq!(
+        engine.datapath().ice_move_counters(far_endpoint).refusals,
+        1
+    );
+
+    let (engine, far, far_endpoint, _first, _) =
+        early_nomination_then_answer("early-at-cap", 0, 16).await;
+    let (second, second_addr) = phone().await;
+    check_with_priority(&engine, &second, &far, B_UFRAG, true, 0x40, 2_000).await;
+    assert!(response_to(&second).await.is_some());
+    assert_eq!(
+        engine.datapath().ice_validated_source(far_endpoint),
+        Some(second_addr)
+    );
+    assert_eq!(engine.datapath().ice_move_totals().sessions_fail_closed, 0);
 }
