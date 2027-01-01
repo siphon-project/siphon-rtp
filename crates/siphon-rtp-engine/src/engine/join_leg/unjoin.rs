@@ -252,7 +252,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 // Neither Joined nor Lent any more (the registry no longer says so), and no
                 // pipeline of its own: the kind that relays nothing.
                 if let Some(mut call) = self.calls.get_mut(call_id) {
-                    call.pipeline = PipelineKind::Passthrough;
+                    self.set_pipeline(&mut call, PipelineKind::Passthrough);
                 }
                 self.end_x3_of_stopped_call_locked(call_id).await;
                 stopped.push(call_id.to_string());
@@ -331,7 +331,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     ) -> bool {
         let endpoint = leg.rtp.id;
         let Some(instance) = self.calls.get_mut(call_id).map(|mut call| {
-            call.pipeline = PipelineKind::Passthrough;
+            self.set_pipeline(&mut call, PipelineKind::Passthrough);
             // A single-leg pipeline is built from a call with no far codec, and records it after.
             call.far_codec = None;
             call.instance
@@ -389,7 +389,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         if let Some(mut call) = self.calls.get_mut(call_id) {
             call.far_codec = call.near_codec.clone();
-            call.pipeline = PipelineKind::Media;
+            self.set_pipeline(&mut call, PipelineKind::Media);
         }
         if let Some(secure) = restored.secure {
             if let Err(reason) = self.key_anchor(call_id, endpoint, secure) {

@@ -254,6 +254,80 @@ async fn a_full_agent_answering_a_browser_offer_advertises_no_ice_lite_and_is_co
     );
 }
 
+/// The agent is the one source of truth for a full-agent endpoint's path: a move the datapath
+/// committed that the agent does not stand behind (it withdrew or replaced the proposal while the
+/// commit was in flight; here it never proposed it) is undone, the path going back to the agent's
+/// selection, and nothing downstream is re-pointed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_committed_move_the_agent_no_longer_stands_behind_is_reverted_to_its_selection() {
+    let engine = Engine::new(UdpLoopbackDatapath::new()).with_full_ice();
+    let (browser, addr_a) = phone().await;
+    let (stray, stray_addr) = phone().await;
+    let (_phone_b, addr_b) = phone().await;
+    engine
+        .handle(
+            CLIENT,
+            Command::Offer {
+                call_id: "full-revert".into(),
+                from_tag: "a".into(),
+                sdp: ice_offer_with_candidate(addr_a),
+                profile: Default::default(),
+                association: None,
+            },
+        )
+        .await;
+    let answer = engine
+        .handle(
+            CLIENT,
+            Command::Answer {
+                call_id: "full-revert".into(),
+                from_tag: "a".into(),
+                to_tag: "b".into(),
+                sdp: sdp_for(addr_b, false),
+                profile: Default::default(),
+                association: None,
+            },
+        )
+        .await;
+    let near = sdp::parse(&ok_sdp_text(&answer)).expect("parse answer");
+    let near_rtp = engine
+        .calls
+        .get("full-revert")
+        .map(|call| call.near.rtp.id)
+        .expect("call");
+    let mut peer = browser_agent(&near, addr_a, (A_UFRAG, A_PWD), true);
+    assert!(run_ice(&engine, &mut peer, &browser, addr_a, near_rtp).await);
+    // The selected path carries a stream first: a plain leg's move must continue one.
+    browser
+        .send_to(&rtp_packet(1, 0x0A0A_0A0A), near.remote_rtp)
+        .await
+        .expect("media on the selected path");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The datapath commits a move the agent never proposed: the interleaving where the agent
+    // withdrew its proposal after the peer's media had already committed it.
+    let generation = engine.datapath().ice_generation(near_rtp);
+    assert!(engine
+        .datapath()
+        .propose_ice_move(near_rtp, stray_addr, generation));
+    stray
+        .send_to(&rtp_packet(2, 0x0A0A_0A0A), near.remote_rtp)
+        .await
+        .expect("media from the proposed source");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        engine.datapath().ice_validated_source(near_rtp),
+        Some(stray_addr),
+        "the datapath committed the move"
+    );
+    engine.drive_ice_agents(7_000).await;
+    assert_eq!(
+        engine.datapath().ice_validated_source(near_rtp),
+        Some(addr_a),
+        "the path is back on the agent's selection"
+    );
+    assert!(engine.datapath().take_ice_moves().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_the_full_agent_the_engine_still_advertises_lite() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
