@@ -289,7 +289,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .filter(|call| call.instance == instance)
         {
             call.near_codec = Some(chosen.clone());
-            call.pipeline = PipelineKind::Ws;
+            self.set_pipeline(&mut call, PipelineKind::Ws);
         }
         // The takeover leg's SRTP state (RFC 3711). SDES is keyed right here — the answer above
         // carries the engine's own key and the offer carried the peer's, so both halves are known
@@ -1155,7 +1155,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // codec the caller will send).
         if let Some(mut call) = self.calls.get_mut(call_id) {
             call.far_codec = Some(chosen);
-            call.pipeline = PipelineKind::Media;
+            self.set_pipeline(&mut call, PipelineKind::Media);
             // Kept so `offer_far` can grow the call into a relay behind this very answer.
             call.keep_local_answer(kept_offer, kept_answer);
         }

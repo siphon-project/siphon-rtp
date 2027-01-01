@@ -109,7 +109,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
         // Record the promotion on the Call so demotion can restore the in-kernel Forward rules.
         if let Some(mut call) = self.calls.get_mut(call_id) {
-            call.pipeline = PipelineKind::Media;
+            self.set_pipeline(&mut call, PipelineKind::Media);
         }
         Ok(())
     }
@@ -437,7 +437,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // 2-leg case keeps its answer-installed `Forward` rules (already in `relay_flows`); the
         // single-leg case records a `Drop` restore for its lone caller-facing endpoint.
         if let Some(mut call) = self.calls.get_mut(call_id) {
-            call.pipeline = PipelineKind::Media;
+            self.set_pipeline(&mut call, PipelineKind::Media);
             if let Some(restore) = offer_only_restore {
                 call.relay_flows = restore;
             }
@@ -507,7 +507,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 return;
             }
         }
-        call.pipeline = PipelineKind::Passthrough;
+        self.set_pipeline(&mut call, PipelineKind::Passthrough);
     }
 
     /// Ensure `call_id` runs in the userspace media pipeline so a per-packet feature (pcap recording,
