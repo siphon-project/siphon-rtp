@@ -416,6 +416,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         let recorded = self.calls.get_mut(call_id).map(|mut call| {
             record_seat(&mut call, &plan, seat);
+            // A seated leg is the room's: it does not follow a later nomination.
+            self.classify_ice_moves(&call);
         });
         if recorded.is_none() {
             // Deleted while it moved: `delete` freed the endpoints; take the seat back out too.
