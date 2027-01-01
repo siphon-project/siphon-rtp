@@ -132,8 +132,9 @@ impl DtlsCaller {
     }
 
     /// Wait until the engine is keyed too: an SRTP packet from it that this side can unprotect
-    /// proves the engine holds its egress key. The engine installs the key before it marks the leg
-    /// keyed, so its ingress is keyed by then as well. It needs the engine to send something: a leg
+    /// proves the engine holds its egress key, and no more: on a takeover leg the key is installed
+    /// before the leg is marked keyed, so a packet can be sealed in between and the ingress flag
+    /// follows a moment later. It needs the engine to send something: a leg
     /// that is silent until told to play has to be told first. Meanwhile the handshake is kept
     /// answering, so a lost final flight is sent again when the engine retransmits its own (RFC 6347
     /// §4.2.4).

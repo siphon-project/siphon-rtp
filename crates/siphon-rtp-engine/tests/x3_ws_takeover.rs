@@ -684,10 +684,12 @@ async fn a_dtls_packet_sent_before_the_engine_is_keyed_is_counted_dropped_and_ne
             .all(|party| party.dropped_by_reason.is_empty()),
         "dropped before the takeover leg, which refused nothing: {counted:?}"
     );
+    // packets_in counts every datagram the reactor read, the handshake included, so it only shows
+    // the engine was reading; the four tapped and the one dropped are what prove all five arrived.
     let received: u64 = counted.iter().map(|party| party.packets_in).sum();
     assert!(
         received >= 5,
-        "all five caller packets reached the engine: {counted:?}"
+        "the engine read fewer datagrams than the caller sent packets: {counted:?}"
     );
 }
 
