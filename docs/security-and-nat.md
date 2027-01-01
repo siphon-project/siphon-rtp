@@ -591,14 +591,21 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
     still moves on its peer's stream and a keyed leg on its authenticated probe, as always; a leg on
     the ICE rule refuses every later nomination, counted, until an ICE restart, and no check on the
     wire selects an endpoint not nominated yet (only a nomination the engine authenticated itself
-    does). The crossing is logged once per session and counted (`ice_sessions_fail_closed_total`). A
+    does). Because the memory is the session's, that includes the other leg of a call offered with
+    one credential set: a leg the engine adopted no nomination for at that moment (a browser
+    caller's leg, whose first nomination only arrives later) gets no path, its peer's checks are
+    still answered, and the call stays without media until an ICE restart. The crossing is logged once per session and counted (`ice_sessions_fail_closed_total`). A
     session restored from an HA snapshot starts in that state, since its memory did not travel. The
     nominating checks the engine answered itself before the answer (a browser callee checks before
-    its answer arrives) are handed over instead: up to 16 transaction IDs per endpoint are entered
+    its answer arrives) are handed over instead: up to 256 transaction IDs per endpoint are entered
     into the memory at the answer, so a replay of one is refused and the session stays open; only
-    when more arrived does it start fail-closed. A check that nominates nothing is not kept, since
-    it cannot be replayed as a nomination (USE-CANDIDATE sits under MESSAGE-INTEGRITY). Clearing the credentials and installing the same ones again (a local offer re-armed) keeps the
-    memory; removing the endpoint drops it.
+    when more arrived does it start fail-closed, with the consequence above for the caller's leg.
+    The cap is sized for a callee that gathers for seconds before answering and nominates all the
+    while in its fast ping phase (a retransmission counts once, only the holder of the engine's
+    password adds to the list, and it is 3 KiB per endpoint, dropped at the answer). A check that
+    nominates nothing is not kept, since it cannot be replayed as a nomination (USE-CANDIDATE sits
+    under MESSAGE-INTEGRITY). Clearing the credentials and installing the same ones again (a local
+    offer re-armed) keeps the memory; removing the endpoint drops it.
   - **A later nomination moves the path only on the proof the leg can give** ("a later nomination").
     The engine classifies both legs of a call every time the call's pipeline is set
     (`Engine::set_pipeline`, the one writer, which a test enforces). Only the audio (RTP) endpoint of

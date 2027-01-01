@@ -29,8 +29,9 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   restart. That is about 85 minutes of one browser's checks, but a session's RTP and RTCP endpoints,
   or two legs offered with one credential set, fill it two to four times faster (about 21 to 42
   minutes). A session restored from an HA snapshot starts in that fail-closed state; the nominating
-  checks the engine answered before the answer are entered into the memory instead (up to 16 per
-  endpoint, fail-closed past that); clearing and reinstalling the same credentials keeps the memory.
+  checks the engine answered before the answer are entered into the memory instead (up to 256 per
+  endpoint, fail-closed past that, which leaves a browser caller's leg of such a call without a path
+  until an ICE restart); clearing and reinstalling the same credentials keeps the memory.
   A replayed check no longer selects an endpoint of the session that was not nominated yet, and on a
   fail-closed session no check on the wire does. Under `--ice-full` those rule legs, and keyed legs before
   their first key, never follow a later nomination, as in 1.15.0. A DTLS caller that switches pair
