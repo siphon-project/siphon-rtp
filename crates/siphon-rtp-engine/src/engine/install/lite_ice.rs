@@ -29,13 +29,48 @@ tokio::task_local! {
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
-    /// Take ICE off `endpoint`, whose connectivity check no longer gates it. A flow the SDES bridge
-    /// already holds on it was drawn open on the strength of that check, so it is narrowed to the
-    /// address its peer signalled first (`SrtpBridge::ice_disarmed`): were the install that follows to
-    /// fail, the old flow would otherwise keep an open gate on an endpoint nothing gates any more.
-    pub(in crate::engine) fn disarm_ice(&self, endpoint: EndpointId) {
+    /// Take ICE off `endpoint` of `call_id`, whose connectivity check no longer gates it. A flow the SDES
+    /// bridge holds on it was drawn open on the strength of that check, so it is narrowed to the address
+    /// its flow was registered toward (what the peer signalled) first (`SrtpBridge::ice_disarmed`): were
+    /// the install that follows to fail, the old flow would otherwise keep an open gate on an endpoint
+    /// nothing gates any more. A held call's bridge flows are parked in its hold record, so the same
+    /// narrowing is applied there, and remembered for a held actor rebuilt after a failed answer.
+    pub(in crate::engine) fn disarm_ice(&self, call_id: &str, endpoint: EndpointId) {
+        let was_ice = self.datapath.watch_ice_validated(endpoint).is_some();
         self.bridge.ice_disarmed(endpoint);
+        if was_ice {
+            self.narrow_held_plans(call_id, endpoint);
+        }
         self.datapath.set_ice(endpoint, None);
+    }
+
+    /// The held plans of `call_id` on `endpoint`, narrowed from open to the address they send toward.
+    fn narrow_held_plans(&self, call_id: &str, endpoint: EndpointId) {
+        let Some(mut call) = self.calls.get_mut(call_id) else {
+            return;
+        };
+        let Some(hold) = call.secure_hold.as_mut() else {
+            return;
+        };
+        let signalled = hold
+            .plans
+            .iter()
+            .find(|plan| plan.out_endpoint == endpoint)
+            .map(|plan| plan.out_dst);
+        let narrowed =
+            signalled.map_or(SourceFilter::Closed, |addr| SourceFilter::Exact(addr.ip()));
+        let mut changed = false;
+        for plan in hold
+            .plans
+            .iter_mut()
+            .filter(|plan| plan.endpoint == endpoint && plan.accepted_source == SourceFilter::Any)
+        {
+            plan.accepted_source = narrowed;
+            changed = true;
+        }
+        if changed {
+            hold.narrowed.push((endpoint, narrowed));
+        }
     }
 
     /// The source gate of one SDES-bridge flow's ingress endpoint. An endpoint an ICE check gates is

@@ -738,7 +738,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
     }
 
-    async fn rebuild_held_actor(&self, call_id: &str) -> Result<(), String> {
+    pub(in crate::engine) async fn rebuild_held_actor(&self, call_id: &str) -> Result<(), String> {
         let hold = self
             .owned_call_internal(call_id, |call| call.secure_hold.clone())
             .flatten()
@@ -753,9 +753,17 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .clone()
             .ok_or_else(|| "the old actor reported no state".to_string())?;
         let inputs = self.hold_inputs(call_id)?;
+        // A leg whose ICE was taken off while held restarts on its narrowed gate, never the open one.
+        let narrowed = |endpoint: EndpointId, gate: SourceFilter| {
+            hold.narrowed
+                .iter()
+                .find(|(narrowed, _)| *narrowed == endpoint)
+                .filter(|_| gate == SourceFilter::Any)
+                .map_or(gate, |(_, narrowed)| *narrowed)
+        };
         let directions = HeldDirections {
-            near_gate: a_to_b.ingress.1,
-            far_gate: b_to_a.ingress.1,
+            near_gate: narrowed(inputs.near.rtp.id, a_to_b.ingress.1),
+            far_gate: narrowed(inputs.far.rtp.id, b_to_a.ingress.1),
             near_dst: b_to_a.destination,
             far_dst: a_to_b.destination,
         };
@@ -786,9 +794,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 };
                 let rtcp: Option<SdesRtcp> = relay(inputs.near.rtcp.map(|rtcp| rtcp.id))
                     .zip(relay(inputs.far.rtcp.map(|rtcp| rtcp.id)));
+                // The actor keys the legs of the bridge kind the call held (passed alongside), not of the transcoding
+                // twin it is now (an `Srtp` call keys its far leg only).
                 let call = self.sdes_actor(
                     call_id,
-                    &inputs,
+                    (&inputs, hold.original),
                     &directions,
                     hold.latch.0 || hold.latch.1,
                     (carry.near_leg.clone(), carry.far_leg.clone()),

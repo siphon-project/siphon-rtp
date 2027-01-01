@@ -1248,11 +1248,18 @@ is wrong, and encryption defeats A2 eavesdrop.
   credentials), never from the SDP, so a leg whose ICE the answer cleared (a non-ICE or
   `a=ice-mismatch` peer, `ice: remove`) keeps its signalled-source gate. **An open gate is never kept
   on an endpoint the datapath does not gate:** a re-answer that takes ICE off an endpoint narrows its
-  SDES bridge flow to the signalled address before the install that follows (`SrtpBridge::ice_disarmed`),
-  so a failed install leaves no open gate behind, and an HA restore draws the gate of a call that ran
-  ICE from the signalled address, because the standby arms no ICE on a restored endpoint
-  (`restored_gate`, for the plain relay and the SDES bridge alike): the call is then gated and aimed as
-  a non-ICE one until the peer restarts ICE. A hold carries the open gate to the actor only together
+  SDES bridge flow to the address the bridge sends toward that peer (what it signalled; a validated pair
+  is followed per datagram and never written back) before the install that follows
+  (`SrtpBridge::ice_disarmed`), so a failed install leaves no open gate behind. On a held call the
+  parked plans are narrowed the same way and remembered (`SecureHold::narrowed`), so neither a release
+  that finds the actor gone nor a held actor rebuilt after a failed answer (`restore_held_actor`) starts
+  from the open gate. An HA restore draws the gate of a call that ran ICE from the signalled address,
+  because the standby arms no ICE on a restored endpoint (`restored_gate`): the call is then gated and
+  aimed as a non-ICE one until the peer restarts ICE. A plain relay flow carries its latch policy, and
+  only an ICE rule (no latch) is narrowed, so a `symmetric` leg that runs no ICE keeps its open gate and
+  its latch on the standby. An SDES bridge flow carries no per-flow latch in the record, so every open
+  gate of a call that ran ICE is narrowed there, and a symmetric non-ICE leg of such a bridge is gated
+  on its signalled address until it is re-answered. A hold carries the open gate to the actor only together
   with the follower that keeps its egress on the validated pair (Layer 5d-ii), and a release keeps it
   open, because the actor narrowed its own to the pair it followed. SRTP auth (HMAC-SHA1-80) is
   the second line: a forged packet from the

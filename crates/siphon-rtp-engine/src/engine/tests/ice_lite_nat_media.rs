@@ -1769,3 +1769,73 @@ async fn an_ice_restart_on_the_sdes_bridge_keeps_the_old_pair_until_the_new_sess
     assert_heard_both_ways(&mut rig, "after the new session nominated").await;
     assert_stranger_dropped(&mut rig, near, true).await;
 }
+
+// ---- ICE taken off a held SDES bridge call ----
+
+/// Taking ICE off a leg of a held call (a re-answer that clears it) narrows the parked bridge flows to
+/// the signalled address and remembers it, so a release that finds the actor gone rebuilds them closed.
+/// State-level: the hold record is what the release registers again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disarming_ice_on_a_held_sdes_bridge_narrows_its_parked_flows() {
+    let (rig, _, _) = sdes_offerer_rig("nat-sdes-held-disarm", ProfileFlags::default()).await;
+    rig.hold().await.expect("held");
+    let near = near_endpoint(&rig);
+    let open = |rig: &Rig| {
+        rig.engine
+            .calls
+            .get(rig.call_id)
+            .and_then(|call| {
+                call.secure_hold.as_ref().map(|hold| {
+                    hold.plans
+                        .iter()
+                        .find(|plan| plan.endpoint == near)
+                        .map(|plan| plan.accepted_source)
+                })
+            })
+            .flatten()
+    };
+    assert_eq!(open(&rig), Some(siphon_rtp_datapath::SourceFilter::Any));
+    rig.engine.disarm_ice(rig.call_id, near);
+    let signalled: SocketAddr = SIGNALLED.parse().expect("signalled");
+    assert_eq!(
+        open(&rig),
+        Some(siphon_rtp_datapath::SourceFilter::Exact(signalled.ip())),
+        "the parked plan is gated on the signalled address"
+    );
+    let remembered = rig
+        .engine
+        .calls
+        .get(rig.call_id)
+        .and_then(|call| call.secure_hold.as_ref().map(|hold| hold.narrowed.clone()))
+        .expect("hold");
+    assert_eq!(remembered.len(), 1);
+}
+
+/// A held call whose answer failed gets its actor back (`restore_held_actor`) with the gate it had; an
+/// ICE leg of it that was disarmed meanwhile starts on the narrowed one, so a stranger holding A's key
+/// is refused by the actor and not relayed to B. Red when the rebuilt actor keeps the open gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_actor_rebuilt_after_a_failed_answer_does_not_keep_an_open_ice_gate() {
+    // No check has validated a pair, so the actor has not narrowed its gate to one: its ICE gate is open.
+    let (mut rig, near, _) =
+        sdes_offerer_rig_validating("nat-sdes-held-rebuild", ProfileFlags::default(), false).await;
+    rig.hold().await.expect("held");
+    // The answer stops the actor, then its install fails: ICE was taken off the near leg on the way.
+    rig.engine.carry_held_actor(rig.call_id).await;
+    rig.engine.disarm_ice(rig.call_id, near_endpoint(&rig));
+    rig.engine
+        .rebuild_held_actor(rig.call_id)
+        .await
+        .expect("the held actor is rebuilt");
+    for _ in 0..40 {
+        if rig.engine.media.is_media_call(rig.call_id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        rig.engine.media.is_media_call(rig.call_id),
+        "the held call has an actor again"
+    );
+    assert_stranger_dropped(&mut rig, near, true).await;
+}

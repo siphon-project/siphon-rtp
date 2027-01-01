@@ -56,7 +56,11 @@ pub(in crate::engine) struct SecureHold {
     pub(super) latch: (bool, bool),
     /// An SDES bridge's flows as they were, which release registers again (their gate and destination
     /// are corrected from the actor once it has stopped).
-    pub(super) plans: Vec<BridgeFlowPlan>,
+    pub(in crate::engine) plans: Vec<BridgeFlowPlan>,
+    /// Endpoints whose ICE was taken off while the call was held, with the gate each was narrowed to
+    /// (the address its peer signalled): what a held actor rebuilt after a failed answer starts from,
+    /// so an ICE leg's open gate never outlives the check that gated it.
+    pub(in crate::engine) narrowed: Vec<(EndpointId, SourceFilter)>,
     /// A DTLS bridge's plain side as it was: its gate, where decrypted media went, and its separate
     /// RTCP port when it has one.
     pub(in crate::engine) plain: Option<(SourceFilter, SocketAddr, Option<PlainRtcp>)>,
@@ -307,13 +311,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     pub(super) fn sdes_actor(
         &self,
         call_id: &str,
-        inputs: &HoldInputs,
+        (inputs, kind): (&HoldInputs, PipelineKind),
         directions: &HeldDirections,
         latch: bool,
         legs: SecureLegs,
         rtcp: Option<SdesRtcp>,
     ) -> Result<MediaCall, String> {
-        let kind = inputs.pipeline;
         let missing = |party: &str| format!("the call's bridge holds no {party} SRTP leg");
         let (near_leg, far_leg) = legs;
         let call = self.held_media_call(call_id, inputs, directions, latch)?;
@@ -401,7 +404,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         };
         let call = self.sdes_actor(
             call_id,
-            &inputs,
+            (&inputs, inputs.pipeline),
             &directions,
             latch.0 || latch.1,
             (view.near_leg.clone(), view.far_leg.clone()),
@@ -477,6 +480,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 original: inputs.pipeline,
                 latch,
                 plans: view.plans,
+                narrowed: Vec::new(),
                 plain: None,
                 carry: None,
                 releasing: false,
@@ -644,6 +648,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 original: kind,
                 latch: (false, false),
                 plans: Vec::new(),
+                narrowed: Vec::new(),
                 plain: Some((view.plain_gate, view.plain_dst, view.plain_rtcp)),
                 carry: None,
                 releasing: false,

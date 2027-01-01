@@ -248,13 +248,22 @@ pub(super) fn restore_source_filter(filter: crate::ha::SourceFilterSnapshot) -> 
 /// does), so there nothing would admit the pair and an open gate would take a datagram from anyone
 /// (docs/security-and-nat.md §4 layer 2). Until the endpoint carries ICE again, a call that ran ICE
 /// is gated on the address its peer signalled (`signalled`), `Closed` when the record has none.
+///
+/// `ice_rule` says the flow is an ICE leg's rule and not merely an open one: `Any` is also the gate of
+/// a `symmetric` leg that runs no ICE, which latches and must stay open. A relay flow carries its latch
+/// policy, and an ICE rule is the one with no latch (`ingress_rule`), so only that is narrowed. A
+/// bridge flow carries no latch, so every open bridge gate of a call that ran ICE is narrowed.
 fn restored_gate<D: Datapath>(
     datapath: &D,
     (endpoint, gate): (EndpointId, SourceFilter),
-    ran_ice: bool,
+    (ran_ice, ice_rule): (bool, bool),
     signalled: Option<SocketAddr>,
 ) -> SourceFilter {
-    if gate != SourceFilter::Any || !ran_ice || datapath.watch_ice_validated(endpoint).is_some() {
+    if gate != SourceFilter::Any
+        || !ran_ice
+        || !ice_rule
+        || datapath.watch_ice_validated(endpoint).is_some()
+    {
         return gate;
     }
     signalled.map_or(SourceFilter::Closed, |addr| SourceFilter::Exact(addr.ip()))
@@ -1032,7 +1041,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 accepted_source: restored_gate(
                     &self.datapath,
                     (installed_on.id, restore_source_filter(flow.accepted_source)),
-                    snapshot.ice.is_some(),
+                    (
+                        snapshot.ice.is_some(),
+                        matches!(restore_latch(flow.latch), LatchPolicy::Off),
+                    ),
                     snapshot
                         .flows
                         .iter()
@@ -1093,7 +1105,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 accepted_source: restored_gate(
                     &self.datapath,
                     (endpoint.id, restore_source_filter(plan.accepted_source)),
-                    snapshot.ice.is_some(),
+                    (snapshot.ice.is_some(), true),
                     secure
                         .bridge_flows
                         .iter()

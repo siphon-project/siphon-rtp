@@ -191,6 +191,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 original: PipelineKind::DtlsBoth,
                 latch: (false, false),
                 plans: Vec::new(),
+                narrowed: Vec::new(),
                 plain: None,
                 carry: None,
                 releasing: false,

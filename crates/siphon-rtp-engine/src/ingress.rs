@@ -576,6 +576,8 @@ mod tests {
             Refusal::NotAuthenticated,
             Refusal::NotSrtp,
             Refusal::UnknownMki,
+            Refusal::MailboxFull,
+            Refusal::IcePending,
         ];
         let combined = all.iter().fold(0u16, |bits, refusal| bits | refusal.bit());
         assert_eq!(combined.count_ones() as usize, all.len());
