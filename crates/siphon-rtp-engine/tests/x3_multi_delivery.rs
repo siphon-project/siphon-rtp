@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use common::x3_mdf::{
     acceptor, from_target, pdu_sequence, pki, plain_sdp, rtp_from, rtp_sequence, to_target,
-    DecodedPdu, PduStream, Phone, Pki, Tls, SHORT,
+    DecodedPdu, PduStream, Phone, Pki, ReadShort, Tls, READ_UNTIL_DEADLINE, SHORT,
 };
 use siphon_rtp_datapath::Datapath as _;
 use siphon_rtp_engine::srtp_bridge::run_redirect_dispatcher;
@@ -136,9 +136,15 @@ impl Mdf {
     /// Read until `done` is satisfied by what has been read since the call, checking every PDU.
     async fn read_until(&mut self, expected_xid: Xid, done: impl Fn(&[(u16, Vec<u8>)]) -> bool) {
         let start = self.seen.len();
+        let deadline = tokio::time::Instant::now() + READ_UNTIL_DEADLINE;
         while !done(&self.seen[start..]) {
             let stream = self.stream.as_mut().expect("connected");
-            let pdu = stream.next().await;
+            let Ok(pdu) = tokio::time::timeout_at(deadline, stream.next()).await else {
+                panic!(
+                    "{}",
+                    ReadShort::of(&self.seen[start..], READ_UNTIL_DEADLINE)
+                );
+            };
             self.check(&pdu, expected_xid);
         }
     }
