@@ -183,6 +183,15 @@ impl SecureLeg {
         }
     }
 
+    /// Whether `packet` is SRTP media from the peer that [`Self::unprotect`] would accept now, its tag
+    /// valid under the inbound key and its index not yet received ([`SrtpContext::authenticates`]).
+    /// Nothing is recorded. SRTCP never counts: a report says nothing about where the peer's media
+    /// now comes from.
+    #[must_use]
+    pub fn authenticates(&self, packet: &[u8]) -> bool {
+        !is_rtcp(packet) && self.inbound_rtp.authenticates(packet)
+    }
+
     /// [`Self::protect`] into the leg's own reusable buffer, returned borrowed: the caller copies what
     /// it must own (one allocation of the exact size) and the sealing itself allocates nothing once
     /// the buffer has grown to the largest packet.
@@ -255,6 +264,48 @@ mod tests {
         packet.extend_from_slice(&ssrc.to_be_bytes());
         packet.extend_from_slice(&[0x77; 16]);
         packet
+    }
+
+    #[test]
+    fn a_leg_authenticates_the_peers_media_without_receiving_it() {
+        let mut engine = SecureLeg::new(&key(1), &key(2));
+        let mut peer = SecureLeg::new(&key(2), &key(1));
+        let (mut sealed, mut clear) = (Vec::new(), Vec::new());
+        peer.protect(&rtp(100, 7), &mut sealed).expect("sent");
+        assert!(engine.authenticates(&sealed));
+        assert!(engine.authenticates(&sealed), "the check received nothing");
+        engine
+            .unprotect(&sealed, &mut clear)
+            .expect("still received once");
+        assert!(
+            !engine.authenticates(&sealed),
+            "a copy of what was received is a replay"
+        );
+
+        peer.protect(&rtp(101, 7), &mut sealed).expect("sent");
+        let mut forged_next = sealed.clone();
+        *forged_next.last_mut().expect("tag") ^= 1;
+        assert!(!engine.authenticates(&forged_next), "a forged tag");
+        assert!(
+            !SecureLeg::new(&key(1), &key(3)).authenticates(&sealed),
+            "media under another key"
+        );
+    }
+
+    #[test]
+    fn srtcp_never_authenticates_as_media() {
+        let engine = SecureLeg::new(&key(1), &key(2));
+        let mut peer = SecureLeg::new(&key(2), &key(1));
+        let mut report = vec![0x80, 200, 0x00, 0x06];
+        report.extend_from_slice(&7u32.to_be_bytes());
+        report.extend_from_slice(&[0u8; 20]);
+        let mut sealed = Vec::new();
+        assert_eq!(
+            peer.protect(&report, &mut sealed),
+            Ok(PacketKind::Rtcp),
+            "a genuine SRTCP report"
+        );
+        assert!(!engine.authenticates(&sealed));
     }
 
     #[test]

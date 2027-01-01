@@ -95,11 +95,13 @@ mod forward_seat_owner;
 mod forward_stream_identity;
 mod forward_video;
 mod forward_video_webrtc;
+mod full_ice_renomination;
 mod full_ice_roles;
 mod held_dtls_rebuild;
 mod ice_force_plain_caller;
 mod ice_lite_local;
 mod ice_lite_nat_media;
+mod ice_move_kinds;
 mod join_leg;
 mod join_leg_capture;
 mod join_leg_carry;
@@ -983,6 +985,8 @@ struct LatchLearningDatapath {
     fail_redirects: Arc<std::sync::atomic::AtomicBool>,
     /// How many of the next datagram sends fail, as a socket that refuses a datagram does.
     fail_sends: Arc<std::sync::atomic::AtomicUsize>,
+    /// Every ICE move authority set, in order. Recorded only, as the trait's default ignores it.
+    authorities: Arc<Mutex<Vec<(EndpointId, siphon_rtp_datapath::IceMoveAuthority)>>>,
 }
 
 impl LatchLearningDatapath {
@@ -1000,7 +1004,18 @@ impl LatchLearningDatapath {
             fail_drops: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_redirects: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fail_sends: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            authorities: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    /// How many times an ICE move authority has been set on `endpoint`.
+    fn authority_sets(&self, endpoint: EndpointId) -> usize {
+        self.authorities
+            .lock()
+            .expect("authority log lock")
+            .iter()
+            .filter(|(set, _)| *set == endpoint)
+            .count()
     }
 
     /// Make the next `count` datagram sends fail.
@@ -1163,6 +1178,17 @@ impl Datapath for LatchLearningDatapath {
     // The override under test: expose the injected kernel-learned source.
     fn learned_source(&self, endpoint: EndpointId) -> Option<SocketAddr> {
         self.learned.get(&endpoint).map(|entry| *entry.value())
+    }
+
+    fn set_ice_move_authority(
+        &self,
+        endpoint: EndpointId,
+        authority: siphon_rtp_datapath::IceMoveAuthority,
+    ) {
+        self.authorities
+            .lock()
+            .expect("authority log lock")
+            .push((endpoint, authority));
     }
 
     fn set_ice(&self, endpoint: EndpointId, config: Option<IceConfig>) {
@@ -19367,7 +19393,7 @@ fn candidate_addresses(info: &sdp::MediaInfo) -> Vec<(u16, SocketAddr)> {
 
 /// `offer` from A (tag `a`) and return the rewritten SDP delivered to B.
 async fn offer_from_a(
-    engine: &Engine<UdpLoopbackDatapath>,
+    engine: &Engine<impl Datapath + Clone + 'static>,
     call_id: &str,
     sdp: String,
     profile: ProfileFlags,
@@ -19389,7 +19415,7 @@ async fn offer_from_a(
 
 /// `answer` from B (tags `a` → `b`) and return the rewritten SDP delivered to A.
 async fn answer_from_b(
-    engine: &Engine<UdpLoopbackDatapath>,
+    engine: &Engine<impl Datapath + Clone + 'static>,
     call_id: &str,
     sdp: String,
     profile: ProfileFlags,
@@ -23402,13 +23428,14 @@ async fn each_ice_leg_is_probed_with_its_own_peer_credentials() {
         .await;
     let near_answer = sdp::parse(&ok_sdp_text(&answer)).expect("parse near answer");
 
-    // Both peers validate their own leg.
-    for (phone, engine_addr, ufrag) in [
-        (&phone_a, near_answer.remote_rtp, A_UFRAG),
-        (&phone_b, far_offer.remote_rtp, B_UFRAG),
+    // Both peers validate their own leg, each with its own transaction (RFC 8489 §6: both legs
+    // share the engine's credentials, so one ID on both would be a replay the session refuses).
+    for (phone, engine_addr, ufrag, transaction) in [
+        (&phone_a, near_answer.remote_rtp, A_UFRAG, [8u8; 12]),
+        (&phone_b, far_offer.remote_rtp, B_UFRAG, [9u8; 12]),
     ] {
         let check = nominating_binding_request(
-            &[8u8; 12],
+            &transaction,
             &format!("{engine_ufrag}:{ufrag}"),
             engine_pwd.as_bytes(),
         );
