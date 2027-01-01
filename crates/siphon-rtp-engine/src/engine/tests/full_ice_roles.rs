@@ -297,6 +297,12 @@ async fn a_committed_move_the_agent_no_longer_stands_behind_is_reverted_to_its_s
         .expect("call");
     let mut peer = browser_agent(&near, addr_a, (A_UFRAG, A_PWD), true);
     assert!(run_ice(&engine, &mut peer, &browser, addr_a, near_rtp).await);
+    // The selected path carries a stream first: a plain leg's move must continue one.
+    browser
+        .send_to(&rtp_packet(1, 0x0A0A_0A0A), near.remote_rtp)
+        .await
+        .expect("media on the selected path");
+    tokio::time::sleep(Duration::from_millis(50)).await;
     // The datapath commits a move the agent never proposed: the interleaving where the agent
     // withdrew its proposal after the peer's media had already committed it.
     let generation = engine.datapath().ice_generation(near_rtp);
@@ -304,7 +310,7 @@ async fn a_committed_move_the_agent_no_longer_stands_behind_is_reverted_to_its_s
         .datapath()
         .propose_ice_move(near_rtp, stray_addr, generation));
     stray
-        .send_to(&rtp(0x0A0A_0A0A), near.remote_rtp)
+        .send_to(&rtp_packet(2, 0x0A0A_0A0A), near.remote_rtp)
         .await
         .expect("media from the proposed source");
     tokio::time::sleep(Duration::from_millis(50)).await;

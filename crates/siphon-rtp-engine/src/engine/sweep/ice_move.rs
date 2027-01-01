@@ -17,17 +17,19 @@
 //! would strand a browser that switches pair before its handshake, whose DTLS flights from the new
 //! pair the gate would drop.
 //!
-//! The window is one tick: a keyed leg moves on the ICE rule until the tick after its first key lands,
-//! at most one tick (20 ms in the daemon). The key-install points deliberately do not classify again:
+//! The window is short: a keyed leg moves on the ICE rule until the tick after its first key lands,
+//! one tick (20 ms in the daemon) while it has waited under 30 s, and up to one second (the slow
+//! poll) after that. The key-install points deliberately do not classify again:
 //! the tick is the one place an awaiting leg is upgraded, so no install path can be missed. The same
 //! window opens whenever a re-classification (a hold, a re-answer, a renegotiation: anything that sets
 //! the pipeline) finds no key installed at that moment: the leg is back on the ICE rule until the next
 //! tick finds its key. A leg still waiting is left as it is on every other tick, so its authority and
 //! epoch change only when its class does.
 
-use siphon_rtp_datapath::{Datapath, EndpointId, IceMoveAuthority};
+use siphon_rtp_datapath::{Datapath, EndpointId, IceConfig, IceMoveAuthority};
 
 use crate::dtls_bridge::IceProbeKey as ProbeKey;
+use crate::ice::driver::EarlyCheck;
 
 use super::super::{Call, Engine, Party, PipelineKind};
 
@@ -69,6 +71,24 @@ pub(in crate::engine) fn ice_move_authority(
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Hand an endpoint armed at offer to answer early checks back to the lite or consent path:
+    /// clear the forward-only state the arming left. The engine answered `held` itself, so the
+    /// datapath's replay memory never saw them; when any was answered under the credentials now
+    /// installed, a replay of one would look fresh, and the session starts fail-closed.
+    pub(in crate::engine) fn release_early_arming(
+        &self,
+        endpoint: EndpointId,
+        held: &[EarlyCheck],
+        config: &IceConfig,
+    ) {
+        if held.iter().any(|check| {
+            check.local.ufrag == config.local_ufrag && check.local.pwd == config.local_pwd
+        }) {
+            self.datapath.mark_ice_checks_unseen(endpoint, config);
+        }
+        self.datapath.set_ice(endpoint, None);
+    }
+
     /// Set `call`'s pipeline to `kind` and classify what may move each of its legs (see the module).
     /// The one way a call's pipeline changes, so no change of keying leaves a leg's authority behind.
     pub(in crate::engine) fn set_pipeline(&self, call: &mut Call, kind: PipelineKind) {
@@ -107,7 +127,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
     /// Classify one leg: a keyed leg whose key is not installed yet stays on the ICE rule and is
     /// remembered, to be classified again once it is: a keyed leg moves on the ICE rule until the tick
-    /// after its first key lands, at most one tick, and so does one a re-classification finds with no
+    /// after its first key lands (one tick under 30 s of waiting, up to one second after that, the slow
+    /// poll), and so does one a re-classification finds with no
     /// key installed at that moment. Returns whether it waits for its key.
     fn classify_ice_leg(&self, call: &Call, party: Party, endpoint: EndpointId) -> bool {
         let awaiting = self.awaits_key(call, party, endpoint);

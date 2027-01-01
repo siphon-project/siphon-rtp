@@ -1227,7 +1227,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         for endpoint in far.endpoint_ids() {
             if let Some(held) = self.early_ice.take_early(endpoint) {
                 if !agent_endpoints.contains(&endpoint) {
-                    self.datapath.set_ice(endpoint, None);
+                    self.release_early_arming(endpoint, &held, &config);
                     early_held.push((endpoint, held));
                 }
             }

@@ -795,6 +795,11 @@ async fn a_follower_sees_an_early_nomination_only_at_the_answer_and_a_later_one_
         Some(first_addr),
         "the answer publishes the source whose check claimed it"
     );
+    // The browser's media flows on the pair it nominated: the stream a later move must continue.
+    let mut media = vec![0x80, 0, 0, 1, 0, 0, 0, 0, 0x0B, 0x0B, 0x0B, 0x0B];
+    media.extend_from_slice(&[0u8; 20]);
+    first.send_to(&media, far.remote_rtp).await.expect("media");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     // A later nomination from a source the answer did not signal falls back to the ICE rule, so
     // one of lower PRIORITY than the selected nomination moves nothing and wakes nobody
@@ -813,8 +818,7 @@ async fn a_follower_sees_an_early_nomination_only_at_the_answer_and_a_later_one_
         Some(first_addr),
         "a nomination alone moves nothing"
     );
-    let mut media = vec![0x80, 0, 0, 1, 0, 0, 0, 0, 0x0B, 0x0B, 0x0B, 0x0B];
-    media.extend_from_slice(&[0u8; 20]);
+    media[3] = 2;
     higher.send_to(&media, far.remote_rtp).await.expect("media");
     tokio::time::timeout(std::time::Duration::from_secs(2), follower.changed())
         .await

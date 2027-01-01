@@ -145,6 +145,11 @@ fn bench_dispatch(criterion: &mut Criterion) {
         arm_ice(&datapath, &endpoint, peer_addr);
         let moved: SocketAddr = (Ipv4Addr::LOCALHOST, 9).into();
         datapath.set_ice_move_authority(endpoint.id, IceMoveAuthority::Media);
+        // The path carries the peer's stream first: a silent plain leg refuses every move.
+        peer.send_to(&sample_packet(), endpoint.local_addr)
+            .await
+            .expect("send");
+        datapath.rx().recv_async().await.expect("the path's media");
         let generation = datapath.ice_generation(endpoint.id);
         assert!(datapath.propose_ice_move(endpoint.id, moved, generation));
         (datapath, endpoint, peer)

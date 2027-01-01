@@ -719,7 +719,7 @@ fn render_ice_moves(output: &mut String, ice_moves: siphon_rtp_datapath::IceMove
     metric(
         output,
         "siphon_rtp_ice_move_refusals_total",
-        "Later ICE nominations not followed under the ICE rule (lower priority, or a full agent's).",
+        "Later ICE nominations not followed (lower priority, inside the hold-down, after the session went fail-closed, a full agent's, or on a plain leg that carried no stream).",
         "counter",
         ice_moves.refusals,
     );
@@ -729,6 +729,13 @@ fn render_ice_moves(output: &mut String, ice_moves: siphon_rtp_datapath::IceMove
         "Datagrams from a proposed ICE source not probed: one in flight, or the proposal's probes used.",
         "counter",
         ice_moves.probes_capped,
+    );
+    metric(
+        output,
+        "siphon_rtp_ice_sessions_fail_closed_total",
+        "ICE sessions whose replay memory forgot a check or never saw them all: later nominations move a path only on proof until an ICE restart.",
+        "counter",
+        ice_moves.sessions_fail_closed,
     );
 }
 
@@ -1132,6 +1139,7 @@ mod tests {
                 ice_moves: siphon_rtp_datapath::IceMoveCounters {
                     refusals: 12,
                     probes_capped: 13,
+                    sessions_fail_closed: 14,
                 },
             },
             4096,
@@ -1141,6 +1149,9 @@ mod tests {
         ));
         assert!(body.contains(
             "# TYPE siphon_rtp_ice_move_probes_capped_total counter\nsiphon_rtp_ice_move_probes_capped_total 13\n"
+        ));
+        assert!(body.contains(
+            "# TYPE siphon_rtp_ice_sessions_fail_closed_total counter\nsiphon_rtp_ice_sessions_fail_closed_total 14\n"
         ));
 
         // Gauges reflect the arguments; counters reflect the increments.
@@ -1222,11 +1233,11 @@ mod tests {
         }
         assert!(body.contains("# TYPE siphon_rtp_scoped_offers_total counter\n"));
         assert!(body.contains("siphon_rtp_scoped_offers_total 0\n"));
-        // Every series carries a HELP + TYPE line (51 with the CPU sample present: the three data
-        // channel series, the call-bound allocation counter, the four pcap capture series, then the
-        // two later-ICE-nomination counters).
-        assert_eq!(body.matches("# HELP ").count(), 51);
-        assert_eq!(body.matches("# TYPE ").count(), 51);
+        // Every series carries a HELP + TYPE line (52 with the CPU sample present: the three data
+        // channel series, the call-bound allocation counter, the four pcap capture series, the
+        // two later-ICE-nomination counters, then the fail-closed ICE session counter).
+        assert_eq!(body.matches("# HELP ").count(), 52);
+        assert_eq!(body.matches("# TYPE ").count(), 52);
     }
 
     #[test]
@@ -1248,8 +1259,8 @@ mod tests {
         );
         assert!(body.contains("siphon_rtp_load_permille 500\n"));
         assert!(body.contains("siphon_rtp_draining 0\n"));
-        // One fewer series than the CPU-present case (50 vs 51).
-        assert_eq!(body.matches("# TYPE ").count(), 50);
+        // One fewer series than the CPU-present case (51 vs 52).
+        assert_eq!(body.matches("# TYPE ").count(), 51);
     }
 
     #[test]

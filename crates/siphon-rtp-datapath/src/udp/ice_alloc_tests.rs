@@ -75,7 +75,10 @@ async fn proposed(
     datapath.set_ice_move_authority(endpoint, authority);
     let inner = &datapath.inner;
     let generation = inner.session_generation(endpoint);
-    assert!(inner.commit_nomination(endpoint, first, (500, Some([1; 12])), generation));
+    // Fresh in the session every endpoint here shares (the same credentials): ids of its own.
+    static TRANSACTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+    let next = || TRANSACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    assert!(inner.commit_nomination(endpoint, first, (500, Some([next(); 12])), generation));
     // The path's stream, learned as the receive path learns it: from media the gate accepted.
     let stats = inner
         .endpoints
@@ -85,10 +88,7 @@ async fn proposed(
         .clone();
     let route = Route::resolve(inner, endpoint, &stats);
     assert!(inner.ice_verdict(endpoint, &route, first, &rtp(0x0A0A_0A0A, 1)) == IceGate::Accept);
-    // Fresh in the session every endpoint here shares (the same credentials): one id per call.
-    static TRANSACTION: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
-    let transaction = TRANSACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    assert!(!inner.commit_nomination(endpoint, second, (100, Some([transaction; 12])), generation));
+    assert!(!inner.commit_nomination(endpoint, second, (100, Some([next(); 12])), generation));
     endpoint
 }
 

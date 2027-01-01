@@ -1100,3 +1100,121 @@ async fn a_held_dtls_callee_of_an_sdes_caller_follows_a_later_nomination() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_restored_with_ice_starts_its_session_fail_closed() {
+    // The node the call ran on saw its nominating checks and the standby did not: a check captured
+    // before the failover would look fresh here, so the restored session refuses later nominations
+    // on the ICE rule until an ICE restart.
+    let (min, max) = free_port_window(40);
+    let bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let engine_a = Engine::new(UdpLoopbackDatapath::with_port_range(bind, min, max));
+    let (_phone_a, addr_a) = phone().await;
+    let (_phone_b, addr_b) = phone().await;
+    for command in [
+        Command::Offer {
+            call_id: "ha-ice".into(),
+            from_tag: "tag-a".into(),
+            sdp: sdp_for(addr_a, true),
+            profile: ProfileFlags::default(),
+            association: None,
+        },
+        Command::Answer {
+            call_id: "ha-ice".into(),
+            from_tag: "tag-a".into(),
+            to_tag: "tag-b".into(),
+            sdp: sdp_for(addr_b, true),
+            profile: ProfileFlags::default(),
+            association: None,
+        },
+    ] {
+        engine_a.handle(CLIENT, command).await;
+    }
+    let CmdResult::Checkpoint { snapshot } = engine_a
+        .handle(
+            CLIENT,
+            Command::Checkpoint {
+                call_id: "ha-ice".into(),
+                from_tag: "tag-a".into(),
+            },
+        )
+        .await
+    else {
+        panic!("expected a checkpoint result");
+    };
+    engine_a
+        .handle(
+            CLIENT,
+            Command::Delete {
+                call_id: "ha-ice".into(),
+                from_tag: "tag-a".into(),
+                to_tag: None,
+            },
+        )
+        .await;
+    drop(engine_a);
+    // The same call as one that negotiated ICE.
+    let mut with_ice: serde_json::Value = serde_json::from_str(&snapshot).expect("snapshot json");
+    with_ice["ice"] = serde_json::json!({"ufrag": "HAUF", "pwd": "hapasswordhapassword"});
+    let with_ice = with_ice.to_string();
+
+    wait_for_free_ports(min, max).await;
+    let standby = Engine::new(UdpLoopbackDatapath::with_port_range(bind, min, max));
+    // Control: a restore without ICE leaves no session fail-closed.
+    assert!(matches!(
+        standby
+            .handle(
+                CLIENT,
+                Command::Restore {
+                    snapshot: snapshot.clone()
+                }
+            )
+            .await,
+        CmdResult::Ok { .. }
+    ));
+    assert_eq!(standby.datapath().ice_move_totals().sessions_fail_closed, 0);
+    standby
+        .handle(
+            CLIENT,
+            Command::Delete {
+                call_id: "ha-ice".into(),
+                from_tag: "tag-a".into(),
+                to_tag: None,
+            },
+        )
+        .await;
+    drop(standby);
+
+    wait_for_free_ports(min, max).await;
+    let standby = Engine::new(UdpLoopbackDatapath::with_port_range(bind, min, max));
+    assert!(matches!(
+        standby
+            .handle(CLIENT, Command::Restore { snapshot: with_ice })
+            .await,
+        CmdResult::Ok { .. }
+    ));
+    assert_eq!(
+        standby.datapath().ice_move_totals().sessions_fail_closed,
+        1,
+        "the restored session is fail-closed"
+    );
+    // Armed again on a restored endpoint, the session refuses a later nomination on the rule.
+    let near = standby
+        .calls
+        .get("ha-ice")
+        .map(|call| call.near.rtp.id)
+        .expect("the restored call");
+    standby.datapath().set_ice(
+        near,
+        Some(IceConfig {
+            local_ufrag: "HAUF".into(),
+            local_pwd: "hapasswordhapassword".into(),
+        }),
+    );
+    let first: SocketAddr = "192.0.2.10:40000".parse().expect("first");
+    let later: SocketAddr = "192.0.2.20:40000".parse().expect("later");
+    standby.datapath().adopt_nominated_source(near, first, 500);
+    standby.datapath().adopt_nominated_source(near, later, 900);
+    assert_eq!(standby.datapath().ice_validated_source(near), Some(first));
+    assert_eq!(standby.datapath().ice_move_counters(near).refusals, 1);
+}

@@ -2,6 +2,8 @@
 //! one rule both backends move an endpoint's path by, and the per-endpoint state it keeps.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 use bytes::Bytes;
 
@@ -29,10 +31,13 @@ pub enum IceMoveAuthority {
     IceRule,
     /// A plain RTP leg: a fresh nominating check from any source, signalled or peer-reflexive, of any
     /// PRIORITY, only proposes a move, and the peer's media from the proposed source, continuing a
-    /// stream the path carried, commits it at the gate ([`ice_move_confirmed`]). The check alone never
-    /// moves the path. A packet in the stream's SSRC spoofed from the proposed source right after a
-    /// fresh nomination can steer the path there; that residual risk is declared in
-    /// docs/security-and-nat.md.
+    /// stream the path carried (its SSRC, and its sequence within [`ICE_MOVE_SEQUENCE_WINDOW`]),
+    /// commits it at the gate ([`ice_move_confirmed`]). The check alone never moves the path. A path
+    /// that has carried no stream has nothing a move could continue, so its later nominations follow
+    /// the [`IceRule`](Self::IceRule) instead (its peer is never locked out, and it refuses every one
+    /// once the session forgot a check); a full agent's proposal is not followed there. A packet in
+    /// the stream's SSRC spoofed from the proposed source right after a fresh nomination can steer the
+    /// path there; that residual risk is declared in docs/security-and-nat.md.
     Media,
     /// A leg whose media the engine authenticates (SRTP it holds the keys of): the gate never commits.
     /// A datagram from the proposed source, signalled or peer-reflexive, becomes an [`IceMoveProbe`],
@@ -64,13 +69,17 @@ pub struct IceMoveProbe {
 /// since its current ICE session began.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IceMoveCounters {
-    /// Later nominations not followed on an [`IceMoveAuthority::IceRule`] endpoint: one of lower
+    /// Later nominations not followed: on an [`IceMoveAuthority::IceRule`] endpoint one of lower
     /// priority than the selected nomination, one inside the hold-down of the last move, one after the
-    /// session forgot a check, or a full agent's proposal.
+    /// session forgot a check, or a full agent's proposal; on an [`IceMoveAuthority::Media`] endpoint
+    /// whose path has carried no stream, the same (it follows the rule until it carries one).
     pub refusals: u64,
     /// Datagrams from a proposed source not handed to the engine because a probe was in flight or the
     /// proposal had used its [`ICE_MOVE_PROBES_PER_PROPOSAL`].
     pub probes_capped: u64,
+    /// ICE sessions that went fail-closed: their replay memory forgot a check, or could not have seen
+    /// all of them ([`IceNominationMemory::forget_unseen`]). Counted in the backend's totals only.
+    pub sessions_fail_closed: u64,
 }
 
 /// How many probes one proposal may hand the engine to verify, so a spray from a proposed source costs
@@ -84,6 +93,36 @@ pub const ICE_MOVE_PROBES_PER_PROPOSAL: u8 = 8;
 /// retransmission stream, a probe stream (BUNDLE, RFC 9143). Learned from what the gate accepted on the
 /// path; once full, no more are learned.
 pub const ICE_MOVE_STREAMS: usize = 8;
+
+/// How far ahead of the last sequence number the path carried on a stream a packet may be and still
+/// continue it (RFC 3550 §A.1 `MAX_DROPOUT`): a minute of 20 ms audio. A packet behind it, or further
+/// ahead, does not continue the stream and cannot commit a move.
+pub const ICE_MOVE_SEQUENCE_WINDOW: u16 = 3_000;
+
+/// One RTP stream the current path of an [`IceMoveAuthority::Media`] endpoint carries: its SSRC and
+/// the last sequence number the path carried on it, which a move must continue (RFC 3550 §8, §A.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IceMoveStream {
+    /// The stream's SSRC.
+    pub ssrc: u32,
+    /// The last sequence number the path carried on it.
+    pub last_sequence: u16,
+}
+
+/// The SSRC and sequence number of an RTP media packet (`None` for RTCP and anything not RTP).
+#[must_use]
+pub fn rtp_media_stream(datagram: &[u8]) -> Option<(u32, u16)> {
+    let ssrc = rtp_media_ssrc(datagram)?;
+    // `rtp_media_ssrc` checked the 12-byte fixed header.
+    Some((ssrc, u16::from_be_bytes([datagram[2], datagram[3]])))
+}
+
+/// Whether sequence number `sequence` continues a stream whose last one was `last`: ahead of it by at
+/// most [`ICE_MOVE_SEQUENCE_WINDOW`], modulo 2^16.
+#[must_use]
+pub fn continues_stream(last: u16, sequence: u16) -> bool {
+    (1..=ICE_MOVE_SEQUENCE_WINDOW).contains(&sequence.wrapping_sub(last))
+}
 
 /// How many distinct sources of a refused later nomination an endpoint logs; refusals past them are
 /// only counted.
@@ -128,11 +167,12 @@ pub struct IceMoveProposal {
 /// request carries a new transaction ID, a retransmission the same one).
 ///
 /// A browser may nominate on every consent check of its selected pair (RFC 7675 §5.1: every 5 s on
-/// average, as often as every 2.5 s). 2048 checks at 2.5 s is about 85 minutes, and each is remembered
-/// as a 64-bit keyed hash of its transaction ID, so the memory costs 16 KiB per session. The memory is
-/// the session's, not an endpoint's: every endpoint that carries the session's credentials (both legs
-/// of a call offered with one set, their RTCP endpoints) shares it, so a check seen on one is a replay
-/// on all of them. Once a session has had to forget a check, a replay of it would look fresh again, so
+/// average, as often as every 2.5 s). 2048 checks at 2.5 s is about 85 minutes of one endpoint's
+/// checks, and each is remembered as a 64-bit keyed hash of its transaction ID, so the memory costs
+/// 16 KiB per session. The memory is the session's, not an endpoint's: every endpoint that carries the
+/// session's credentials (both legs of a call offered with one set, their RTCP endpoints) shares it,
+/// so a check seen on one is a replay on all of them, and RTP plus RTCP, or two legs on one set, fill
+/// it two to four times faster (about 21 to 42 minutes). Once a session has had to forget a check, a replay of it would look fresh again, so
 /// from then on no later nomination in that session moves a path without proof: see
 /// [`IceNominationMemory::has_forgotten`].
 pub const ICE_REMEMBERED_NOMINATIONS: usize = 2048;
@@ -194,6 +234,13 @@ impl IceNominationMemory {
         true
     }
 
+    /// Treat the session as having forgotten checks: nominating checks of it were answered where this
+    /// memory never saw them (by the engine before the answer, or by the node a call was restored
+    /// from), so a replay of one would look fresh. Returns whether it had not already forgotten.
+    pub fn forget_unseen(&mut self) -> bool {
+        !std::mem::replace(&mut self.forgotten, true)
+    }
+
     /// Whether this session has forgotten a check it saw, so a replay of that one would look fresh.
     /// From then on a later nomination in the session moves a path only on proof the leg gives (the
     /// peer's media stream on a plain leg, an authenticated probe on a keyed one); a leg that can give
@@ -214,6 +261,10 @@ pub struct IceMoveState {
     /// The streams the current path carries ([`ICE_MOVE_STREAMS`]), the first `stream_count` slots.
     streams: [u32; ICE_MOVE_STREAMS],
     stream_count: usize,
+    /// The last sequence number the path carried on each of those streams, slot for slot. Shared with
+    /// the receive path's cached route, which writes it for every packet the gate accepts on the path,
+    /// so a move is checked against where the stream is now.
+    sequences: Arc<[AtomicU32; ICE_MOVE_STREAMS]>,
     /// Probes handed to the engine for the standing proposal.
     probes: u8,
     /// Whether one of them is still being verified.
@@ -311,14 +362,37 @@ impl IceMoveState {
         self.probe_in_flight = false;
     }
 
-    /// Learn that the current path carries RTP stream `ssrc`. Returns whether it was new and kept.
-    pub fn learn_stream(&mut self, ssrc: u32) -> bool {
+    /// Learn that the current path carries RTP stream `ssrc`, last at `sequence`. Returns whether it
+    /// was new and kept; a known stream's sequence is the receive path's to keep current.
+    pub fn learn_stream(&mut self, ssrc: u32, sequence: u16) -> bool {
         if self.streams().contains(&ssrc) || self.stream_count == ICE_MOVE_STREAMS {
             return false;
         }
         self.streams[self.stream_count] = ssrc;
+        self.sequences[self.stream_count].store(u32::from(sequence), Ordering::Relaxed);
         self.stream_count += 1;
         true
+    }
+
+    /// The per-stream last sequence numbers, slot for slot with [`Self::streams`], for the receive
+    /// path to keep current.
+    #[must_use]
+    pub fn stream_sequences(&self) -> Arc<[AtomicU32; ICE_MOVE_STREAMS]> {
+        Arc::clone(&self.sequences)
+    }
+
+    /// The streams the current path carries, with the last sequence number of each, in the first of
+    /// the returned slots (the count).
+    #[must_use]
+    pub fn carried_streams(&self) -> ([IceMoveStream; ICE_MOVE_STREAMS], usize) {
+        let mut carried = [IceMoveStream::default(); ICE_MOVE_STREAMS];
+        for (slot, ssrc) in self.streams().iter().enumerate() {
+            carried[slot] = IceMoveStream {
+                ssrc: *ssrc,
+                last_sequence: (self.sequences[slot].load(Ordering::Relaxed) & 0xFFFF) as u16,
+            };
+        }
+        (carried, self.stream_count)
     }
 
     /// The RTP streams the current path is known to carry.
@@ -351,12 +425,13 @@ impl IceMoveState {
         self.refusals
     }
 
-    /// Both counters, as [`IceMoveCounters`].
+    /// The endpoint's counters, as [`IceMoveCounters`] (`sessions_fail_closed` is a backend total).
     #[must_use]
     pub fn counters(&self) -> IceMoveCounters {
         IceMoveCounters {
             refusals: self.refusals,
             probes_capped: self.probes_capped,
+            sessions_fail_closed: 0,
         }
     }
 
@@ -456,21 +531,22 @@ impl IceMoveState {
             self.proposal = None;
             return IceMoveVerdict::Withdrawn;
         }
+        let (carried, count) = self.carried_streams();
         if !ice_move_confirmed(
             &proposal,
             (source, datagram),
             generation,
             self.last_move,
             now,
-            self.streams(),
+            &carried[..count],
         ) {
             return IceMoveVerdict::Pending;
         }
         self.proposal = None;
         self.last_move = Some(now);
         self.clear_streams();
-        if let Some(ssrc) = rtp_media_ssrc(datagram) {
-            self.learn_stream(ssrc);
+        if let Some((ssrc, sequence)) = rtp_media_stream(datagram) {
+            self.learn_stream(ssrc, sequence);
         }
         IceMoveVerdict::Committed
     }
@@ -499,8 +575,10 @@ pub fn ice_move_lapsed(proposal: &IceMoveProposal, last_move: Option<u64>, now: 
 ///
 /// It commits only when it comes from the proposed source, under the session the move was proposed in,
 /// before the proposal lapsed ([`ICE_MOVE_PENDING_MICROS`]) and outside the hold-down of the last move
-/// ([`ice_move_allowed`]), and it is the peer's media: RTP whose SSRC is one of the streams the current
-/// path carries (`streams`, RFC 3550 §8); on a path that has carried no RTP yet, any RTP. A nomination
+/// ([`ice_move_allowed`]), and it is the peer's media: RTP continuing one of the streams the current
+/// path carries (`streams`): the same SSRC (RFC 3550 §8) and a sequence number at most
+/// [`ICE_MOVE_SEQUENCE_WINDOW`] ahead of the last one the path carried on it. A path that has carried
+/// no stream has nothing to continue, so nothing commits a move on it. A nomination
 /// alone, or a datagram of any other kind (STUN, RTCP, DTLS), never moves the gate: a leg whose media is
 /// DTLS (a data-only association, a DTLS-SRTP leg still keying) is not an [`IceMoveAuthority::Media`]
 /// leg.
@@ -511,7 +589,7 @@ pub fn ice_move_confirmed(
     generation: u64,
     last_move: Option<u64>,
     now: u64,
-    streams: &[u32],
+    streams: &[IceMoveStream],
 ) -> bool {
     if source != proposal.source
         || generation != proposal.generation
@@ -520,6 +598,10 @@ pub fn ice_move_confirmed(
     {
         return false;
     }
-    // `rtp_media_ssrc` is `None` for RTCP and anything that is not RTP (RFC 5761 §4).
-    rtp_media_ssrc(datagram).is_some_and(|ssrc| streams.is_empty() || streams.contains(&ssrc))
+    // `None` for RTCP and anything that is not RTP (RFC 5761 §4).
+    rtp_media_stream(datagram).is_some_and(|(ssrc, sequence)| {
+        streams
+            .iter()
+            .any(|stream| stream.ssrc == ssrc && continues_stream(stream.last_sequence, sequence))
+    })
 }

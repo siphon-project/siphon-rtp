@@ -755,6 +755,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
 
         // Read before the snapshot's credentials are moved into the call below.
         let restored_ice = snapshot.ice.is_some();
+        // The node this call ran on saw its nominating checks, and this one did not: a check
+        // captured before the failover would look fresh here. Whenever these credentials are armed
+        // again on a restored endpoint, the session starts fail-closed until an ICE restart.
+        if let Some(ice) = &snapshot.ice {
+            let config = siphon_rtp_datapath::IceConfig {
+                local_ufrag: ice.ufrag.clone(),
+                local_pwd: ice.pwd.clone(),
+            };
+            for (_, endpoint) in bound {
+                self.datapath.mark_ice_checks_unseen(endpoint.id, &config);
+            }
+        }
         // The audio RTCP relay of a plain-relay floor call, rebuilt from the rules that hand RTCP up.
         let rtcp_legs = restored_rtcp_relay_legs(&snapshot, &near, &media.relay_flows);
         let tags = (snapshot.from_tag.clone(), snapshot.to_tag.clone());

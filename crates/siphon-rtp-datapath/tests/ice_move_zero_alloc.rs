@@ -60,7 +60,7 @@ fn rtp(ssrc: u32, sequence: u16) -> Vec<u8> {
 fn a_standing_proposal_costs_no_allocation_per_datagram() {
     let pending: SocketAddr = "192.0.2.20:40000".parse().expect("address");
     let mut state = IceMoveState::default();
-    assert!(state.learn_stream(0x0A0A_0A0A));
+    assert!(state.learn_stream(0x0A0A_0A0A, 1));
     state.propose(pending, 1, 0, None);
     // A stream the path never carried: media that does not confirm the move.
     let stranger = rtp(0x5555_5555, 1);
@@ -92,7 +92,7 @@ fn a_standing_proposal_costs_no_allocation_per_datagram() {
             state.settle_probe((pending, proposal), 1, now, false),
             IceMoveVerdict::Pending
         );
-        assert!(!state.learn_stream(carried));
+        assert!(!state.learn_stream(carried, 2));
     }
     ARMED.with(|armed| armed.set(false));
 

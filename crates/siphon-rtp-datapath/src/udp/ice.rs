@@ -42,6 +42,9 @@ pub(super) struct IceMoveTable {
     pub(super) sessions: DashMap<SessionCredentials, Weak<Mutex<IceNominationMemory>>>,
     /// The session memory each endpoint with credentials shares, and the credentials naming it.
     pub(super) memories: DashMap<EndpointId, (SharedMemory, SessionCredentials)>,
+    /// The session memory an endpoint keeps while it carries no credentials, for the same ones
+    /// installed again; dropped with the endpoint.
+    pub(super) kept: DashMap<EndpointId, (SharedMemory, SessionCredentials)>,
     /// What may commit a move, with the epoch it was set in ([`IceMoveProbe::epoch`]).
     pub(super) authority: DashMap<EndpointId, (IceMoveAuthority, u64)>,
     /// The last epoch handed out; never repeats, so a probe of an earlier keying never matches.
@@ -53,6 +56,8 @@ pub(super) struct IceMoveTable {
     /// Refusals and capped probes over the backend's lifetime ([`Datapath::ice_move_totals`](crate::Datapath::ice_move_totals)).
     refusals_total: AtomicU64,
     probes_capped_total: AtomicU64,
+    /// Sessions that went fail-closed ([`IceMoveCounters::sessions_fail_closed`](crate::IceMoveCounters)).
+    sessions_fail_closed_total: AtomicU64,
 }
 
 /// Lock `mutex`, taking the value of a poisoned one: these queues hold plain data a panicking holder
@@ -132,17 +137,27 @@ impl Inner {
                 _ => IceGate::Reject,
             },
             IceGate::Accept => {
-                let ssrc = crate::rtp_media_ssrc(payload);
+                let stream = crate::rtp_media_stream(payload);
+                let ssrc = stream.map(|(ssrc, _)| ssrc);
                 if let Some(ssrc) = ssrc.filter(|_| route.latch.is_some_and(|l| l.ssrc.is_none())) {
                     self.learn_stream(endpoint, source, ssrc);
                 }
-                let streams = &route.streams[..route.stream_count];
-                if let Some(ssrc) = ssrc.filter(|ssrc| {
-                    route.authority == IceMoveAuthority::Media
-                        && route.stream_count < ICE_MOVE_STREAMS
-                        && !streams.contains(ssrc)
-                }) {
-                    self.learn_move_stream(endpoint, source, ssrc);
+                if let Some((ssrc, sequence)) =
+                    stream.filter(|_| route.authority == IceMoveAuthority::Media)
+                {
+                    let streams = &route.streams[..route.stream_count];
+                    match streams.iter().position(|carried| *carried == ssrc) {
+                        // Where the stream is now, for a move to continue.
+                        Some(slot) => {
+                            if let Some(sequences) = &route.sequences {
+                                sequences[slot].store(u32::from(sequence), Ordering::Relaxed);
+                            }
+                        }
+                        None if route.stream_count < ICE_MOVE_STREAMS => {
+                            self.learn_move_stream(endpoint, source, (ssrc, sequence));
+                        }
+                        None => {}
+                    }
                 }
                 IceGate::Accept
             }
@@ -231,7 +246,21 @@ impl Inner {
                     selected.insert(priority);
                     return false;
                 }
-                match self.move_authority(endpoint).0 {
+                let authority = self.move_authority(endpoint).0;
+                let silent = authority == IceMoveAuthority::Media
+                    && self
+                        .ice_moves
+                        .state
+                        .get(&endpoint)
+                        .is_none_or(|state| state.streams().is_empty());
+                match authority {
+                    // A plain leg whose path has carried no stream has none a move could continue:
+                    // its peer (a receive-only one, or one whose first pair never worked) is followed
+                    // on the ICE rule instead, so it is never locked out, and, like any leg on that
+                    // rule, it refuses every later nomination once the session forgot a check.
+                    IceMoveAuthority::Media if silent => {
+                        self.follow_ice_rule(endpoint, source, (priority, &mut selected), between)
+                    }
                     // A plain leg's later nomination, from a signalled or a peer-reflexive source, is
                     // a proposal the peer's own media stream commits; a keyed leg's, one an
                     // authenticated probe commits. Neither ever moves on the check alone.
@@ -249,11 +278,15 @@ impl Inner {
                 if !self.session_is(endpoint, generation) {
                     return false;
                 }
+                // A check the session already saw (on this endpoint or another carrying the same
+                // credentials) selects nothing: replayed to an endpoint not nominated yet (an RTCP
+                // endpoint, the other leg), it would hand a stranger the path. One the engine
+                // authenticated and answered itself (`None`) is exempt.
+                if transaction.is_some_and(|transaction| !self.first_sight(endpoint, transaction)) {
+                    return false;
+                }
                 // Held to the end of the arm: dropping it would release the lock before the write.
                 let _held = vacant.insert(priority);
-                if let Some(transaction) = transaction {
-                    self.first_sight(endpoint, transaction);
-                }
                 between();
                 self.select_source(endpoint, source);
                 true
@@ -314,10 +347,61 @@ impl Inner {
     /// carrying the same credentials shares; returns whether it is new. An endpoint with no session
     /// memory (no credentials) has nothing to check against and treats the check as seen.
     fn first_sight(&self, endpoint: EndpointId, transaction: [u8; 12]) -> bool {
+        let Some(memory) = self.ice_moves.memories.get(&endpoint) else {
+            return false;
+        };
+        let (fresh, crossed) = {
+            let mut memory = locked(&memory.0);
+            let before = memory.has_forgotten();
+            let fresh = memory.first_sight_of(transaction);
+            (fresh, !before && memory.has_forgotten())
+        };
+        if crossed {
+            self.session_failed_closed(endpoint, "its replay memory forgot its oldest check");
+        }
+        fresh
+    }
+
+    /// Count, and log once (the session crosses only once), an ICE session going fail-closed: from
+    /// now on no later nomination in it moves a path on the ICE rule until an ICE restart.
+    fn session_failed_closed(&self, endpoint: EndpointId, why: &'static str) {
         self.ice_moves
+            .sessions_fail_closed_total
+            .fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            target: "siphon_rtp::ice",
+            ?endpoint, why,
+            "ICE session fail-closed: later nominations move a path only on proof until an ICE restart"
+        );
+    }
+
+    /// [`Datapath::mark_ice_checks_unseen`](crate::Datapath::mark_ice_checks_unseen): the session
+    /// `config` names, on `endpoint`, had nominating checks this backend never saw, so its memory is
+    /// made fail-closed now, and kept on the endpoint for when the credentials are installed.
+    pub(super) fn mark_checks_unseen(&self, endpoint: EndpointId, config: &IceConfig) {
+        let _held = self.ice_nominated.entry(endpoint);
+        if !self.endpoints.contains_key(&endpoint) {
+            return;
+        }
+        let credentials = (config.local_ufrag.clone(), config.local_pwd.clone());
+        let memory = self.session_memory(&credentials);
+        let crossed = locked(&memory).forget_unseen();
+        if crossed {
+            self.session_failed_closed(endpoint, "nominating checks of it were answered elsewhere");
+        }
+        let carried = self
+            .ice_moves
             .memories
             .get(&endpoint)
-            .is_some_and(|memory| locked(&memory.0).first_sight_of(transaction))
+            .is_some_and(|carried| carried.1 == credentials);
+        if !carried {
+            if let Some((_, (previous, previous_credentials))) =
+                self.ice_moves.kept.remove(&endpoint)
+            {
+                self.release_session_memory(previous, &previous_credentials);
+            }
+            self.ice_moves.kept.insert(endpoint, (memory, credentials));
+        }
     }
 
     /// Whether `endpoint`'s session has forgotten a nominating check it saw
@@ -342,21 +426,13 @@ impl Inner {
         {
             return;
         }
-        let memory = {
-            let mut session = self
-                .ice_moves
-                .sessions
-                .entry(credentials.clone())
-                .or_default();
-            match session.upgrade() {
-                Some(memory) => memory,
-                None => {
-                    let memory = Arc::new(Mutex::new(IceNominationMemory::default()));
-                    *session = Arc::downgrade(&memory);
-                    memory
-                }
-            }
-        };
+        // The memory the endpoint kept while its credentials were cleared (or was handed before they
+        // were installed) is the session's, if the credentials are the same ones.
+        // While kept, it is still the live one the session's entry names, so this finds it.
+        let memory = self.session_memory(&credentials);
+        if let Some((_, (kept, kept_credentials))) = self.ice_moves.kept.remove(&endpoint) {
+            self.release_session_memory(kept, &kept_credentials);
+        }
         let previous = self
             .ice_moves
             .memories
@@ -376,10 +452,41 @@ impl Inner {
             .and_then(|state| state.proposal().and_then(|proposal| proposal.priority))
     }
 
-    /// `endpoint` no longer carries its session's credentials.
+    /// The live memory of the session `credentials` name, created empty for its first holder.
+    fn session_memory(&self, credentials: &SessionCredentials) -> SharedMemory {
+        let mut session = self
+            .ice_moves
+            .sessions
+            .entry(credentials.clone())
+            .or_default();
+        match session.upgrade() {
+            Some(memory) => memory,
+            None => {
+                let memory = Arc::new(Mutex::new(IceNominationMemory::default()));
+                *session = Arc::downgrade(&memory);
+                memory
+            }
+        }
+    }
+
+    /// `endpoint` no longer carries its session's credentials, for now: it keeps the memory, so the
+    /// same credentials installed again (the engine clears them between gathering and the answer, or
+    /// between early checks and the answer) resume the session's memory rather than a fresh one in
+    /// which every check it saw is new again. Other credentials, or the endpoint's removal, drop it.
+    fn park_session_memory(&self, endpoint: EndpointId) {
+        if let Some((_, carried)) = self.ice_moves.memories.remove(&endpoint) {
+            if let Some((previous, credentials)) = self.ice_moves.kept.insert(endpoint, carried) {
+                self.release_session_memory(previous, &credentials);
+            }
+        }
+    }
+
+    /// `endpoint` goes: its share of any session memory, carried or kept, goes with it.
     fn detach_session_memory(&self, endpoint: EndpointId) {
-        if let Some((_, (memory, credentials))) = self.ice_moves.memories.remove(&endpoint) {
-            self.release_session_memory(memory, &credentials);
+        for map in [&self.ice_moves.memories, &self.ice_moves.kept] {
+            if let Some((_, (memory, credentials))) = map.remove(&endpoint) {
+                self.release_session_memory(memory, &credentials);
+            }
         }
     }
 
@@ -394,7 +501,12 @@ impl Inner {
 
     /// Record that the path of a [`IceMoveAuthority::Media`] endpoint carries stream `ssrc`, from a
     /// datagram the gate accepted from `source`, which must still be the path.
-    fn learn_move_stream(&self, endpoint: EndpointId, source: SocketAddr, ssrc: u32) {
+    fn learn_move_stream(
+        &self,
+        endpoint: EndpointId,
+        source: SocketAddr,
+        (ssrc, sequence): (u32, u16),
+    ) {
         let _held = self.ice_nominated.entry(endpoint);
         if self
             .latched
@@ -408,7 +520,7 @@ impl Inner {
             .state
             .entry(endpoint)
             .or_default()
-            .learn_stream(ssrc)
+            .learn_stream(ssrc, sequence)
         {
             self.touch(endpoint);
         }
@@ -555,6 +667,10 @@ impl Inner {
         crate::IceMoveCounters {
             refusals: self.ice_moves.refusals_total.load(Ordering::Relaxed),
             probes_capped: self.ice_moves.probes_capped_total.load(Ordering::Relaxed),
+            sessions_fail_closed: self
+                .ice_moves
+                .sessions_fail_closed_total
+                .load(Ordering::Relaxed),
         }
     }
 
@@ -627,6 +743,19 @@ impl Inner {
             self.refuse_move(endpoint, source, "proposed by a full agent");
             return false;
         }
+        // A plain leg's proof is the peer's stream continuing from the new source: a path that has
+        // carried none has nothing to continue, so nothing may move it (until an ICE restart's first
+        // nomination selects afresh).
+        if self.move_authority(endpoint).0 == IceMoveAuthority::Media
+            && self
+                .ice_moves
+                .state
+                .get(&endpoint)
+                .is_none_or(|state| state.streams().is_empty())
+        {
+            self.refuse_move(endpoint, source, "before its path carried a stream");
+            return false;
+        }
         let mut state = self.ice_moves.state.entry(endpoint).or_default();
         let now = self.micros();
         state.propose(source, generation, now, priority);
@@ -636,9 +765,8 @@ impl Inner {
         true
     }
 
-    /// Count, and log once per source, a later nomination of `source` an
-    /// [`IceMoveAuthority::IceRule`] endpoint does not follow, for `why`. Called with the nomination
-    /// entry held.
+    /// Count, and log once per source, a later nomination of `source` the endpoint does not follow,
+    /// for `why`. Called with the nomination entry held.
     fn refuse_move(&self, endpoint: EndpointId, source: SocketAddr, why: &'static str) {
         self.ice_moves
             .refusals_total
@@ -648,7 +776,7 @@ impl Inner {
             tracing::info!(
                 target: "siphon_rtp::ice",
                 ?endpoint, %source, refusals = state.refusals(), why,
-                "later ICE nomination not followed under the ICE rule"
+                "later ICE nomination not followed"
             );
         }
     }
@@ -802,7 +930,7 @@ impl Inner {
             }
             None => {
                 self.ice.remove(&endpoint);
-                self.detach_session_memory(endpoint);
+                self.park_session_memory(endpoint);
                 if let dashmap::mapref::entry::Entry::Occupied(nominated) = entry {
                     nominated.remove();
                 }

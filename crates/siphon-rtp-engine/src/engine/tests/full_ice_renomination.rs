@@ -20,6 +20,17 @@ use siphon_rtp_ice::{Candidate, CandidateKind, IceAgent};
 /// The browser's stream: it keeps its SSRC when it moves.
 const STREAM: u32 = 0x0A0A_0A0A;
 
+/// The browser's next RTP packet in `ssrc`: each carries the next sequence number, as a real stream
+/// does, so a packet from a moved path continues the stream the old one carried (a plain leg commits
+/// a move only on that). Shadows the one-packet helper the other engine tests share.
+fn rtp(ssrc: u32) -> Vec<u8> {
+    static SEQUENCE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(1);
+    rtp_packet(
+        SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ssrc,
+    )
+}
+
 /// How long a refused packet is waited for.
 const QUIET: Duration = Duration::from_millis(250);
 
@@ -71,15 +82,15 @@ fn browser_on(engine_sdp: &sdp::MediaInfo, local: SocketAddr, local_preference: 
     )
 }
 
-/// Send `ssrc`'s packet from `from` to `engine` until `to` receives it (bounded), driving the
-/// engine's ICE tick between packets.
+/// Send `ssrc`'s packets from `from` to `engine` until `to` receives one (bounded), driving the
+/// engine's ICE tick between packets. Returns the SSRC of the RTP packet `to` received.
 async fn heard_through(
     call: &Call,
     from: &UdpSocket,
     engine: SocketAddr,
     to: &UdpSocket,
     ssrc: u32,
-) -> Option<Vec<u8>> {
+) -> Option<u32> {
     let mut buffer = [0u8; 2048];
     for _ in 0..20 {
         from.send_to(&rtp(ssrc), engine).await.expect("send media");
@@ -87,7 +98,10 @@ async fn heard_through(
         if let Ok(Ok((len, _))) =
             timeout(Duration::from_millis(50), to.recv_from(&mut buffer)).await
         {
-            return Some(buffer[..len].to_vec());
+            return buffer[..len]
+                .get(8..12)
+                .and_then(|bytes| bytes.try_into().ok())
+                .map(u32::from_be_bytes);
         }
     }
     None
@@ -121,7 +135,7 @@ impl Call {
                 STREAM
             )
             .await,
-            Some(rtp(STREAM)),
+            Some(STREAM),
             "media from the first selected pair reaches B"
         );
         call
@@ -314,7 +328,7 @@ async fn a_browser_that_nominates_a_lower_priority_pair_after_the_first_is_follo
             STREAM
         )
         .await,
-        Some(rtp(STREAM)),
+        Some(STREAM),
         "media from the pair the browser moved to reaches B"
     );
     assert_eq!(call.selected(), Some(call.addr_interface));
@@ -329,7 +343,7 @@ async fn a_browser_that_nominates_a_lower_priority_pair_after_the_first_is_follo
             0x0B0B_0B0B
         )
         .await,
-        Some(rtp(0x0B0B_0B0B)),
+        Some(0x0B0B_0B0B),
         "B's media follows the browser to its new pair"
     );
 }
@@ -347,7 +361,7 @@ async fn after_a_move_the_old_pair_and_a_stranger_are_refused() {
             STREAM
         )
         .await,
-        Some(rtp(STREAM))
+        Some(STREAM)
     );
     assert_eq!(
         call.selected(),
@@ -387,7 +401,7 @@ async fn a_replayed_nomination_from_the_old_pair_or_a_new_source_changes_nothing
             STREAM
         )
         .await,
-        Some(rtp(STREAM))
+        Some(STREAM)
     );
     assert_eq!(call.selected(), Some(call.addr_interface));
 
@@ -466,7 +480,7 @@ async fn a_nomination_signed_with_the_wrong_password_changes_nothing() {
             STREAM
         )
         .await,
-        Some(rtp(STREAM))
+        Some(STREAM)
     );
     assert_eq!(call.selected(), Some(call.addr_interface));
 }
@@ -496,7 +510,7 @@ async fn an_aggressive_nominator_stays_on_its_highest_priority_pair() {
                 STREAM
             )
             .await,
-            Some(rtp(STREAM)),
+            Some(STREAM),
             "the media keeps coming from the highest-priority pair and keeps reaching B"
         );
     }

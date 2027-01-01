@@ -957,6 +957,14 @@ pub trait Datapath: Send + Sync {
     /// later nomination.
     fn set_ice_move_authority(&self, _endpoint: EndpointId, _authority: IceMoveAuthority) {}
 
+    /// The ICE session `config` names had nominating checks on `endpoint` that this backend never
+    /// saw: the engine answered them before the answer, or the call was restored from a node that
+    /// answered them. A replay of one would look fresh, so the session goes fail-closed at once (no
+    /// later nomination moves a path on the ICE rule until an ICE restart), whether or not the
+    /// credentials are installed yet. Default: ignored, for a backend that follows no later
+    /// nomination.
+    fn mark_ice_checks_unseen(&self, _endpoint: EndpointId, _config: &IceConfig) {}
+
     /// The datagrams copied from the proposed source of an [`IceMoveAuthority::Authenticated`]
     /// endpoint since the last call ([`IceMoveProbe`]), each for the engine to verify with the leg's
     /// keys and settle ([`settle_ice_move_probe`](Self::settle_ice_move_probe)). None of them was
@@ -1512,10 +1520,10 @@ mod tests {
             7,
             None,
             10_020_000,
-            &[0x1234]
+            &[carried(0x1234)]
         ));
-        // No stream seen yet: any RTP from the proposed source is the peer's.
-        assert!(ice_move_confirmed(
+        // A path that carried no stream has nothing to continue: no RTP commits a move on it.
+        assert!(!ice_move_confirmed(
             &proposal,
             (moved, &media),
             7,
@@ -1523,6 +1531,51 @@ mod tests {
             10_020_000,
             &[]
         ));
+    }
+
+    /// A stream the path carried, last at sequence 0 (the test packets carry sequence 1).
+    fn carried(ssrc: u32) -> IceMoveStream {
+        IceMoveStream {
+            ssrc,
+            last_sequence: 0,
+        }
+    }
+
+    #[test]
+    fn only_a_packet_continuing_the_streams_sequence_commits_a_move() {
+        let moved: SocketAddr = "192.0.2.20:5000".parse().unwrap();
+        let proposal = proposal_from(moved);
+        let at = |sequence: u16| {
+            let mut packet = rtp_with_ssrc(0x1234);
+            packet[2..4].copy_from_slice(&sequence.to_be_bytes());
+            packet
+        };
+        let stream = |last_sequence| IceMoveStream {
+            ssrc: 0x1234,
+            last_sequence,
+        };
+        let confirms = |packet: &[u8], last: u16| {
+            ice_move_confirmed(
+                &proposal,
+                (moved, packet),
+                7,
+                None,
+                10_020_000,
+                &[stream(last)],
+            )
+        };
+        assert!(confirms(&at(101), 100), "the next packet");
+        assert!(
+            confirms(&at(100 + ICE_MOVE_SEQUENCE_WINDOW), 100),
+            "the far edge"
+        );
+        assert!(confirms(&at(4), 65_530), "across the wrap");
+        assert!(!confirms(&at(100), 100), "a repeat of the last one");
+        assert!(!confirms(&at(99), 100), "behind the stream");
+        assert!(
+            !confirms(&at(101 + ICE_MOVE_SEQUENCE_WINDOW), 100),
+            "beyond the window"
+        );
     }
 
     #[test]
@@ -1539,7 +1592,7 @@ mod tests {
             7,
             None,
             now,
-            &[0x1234]
+            &[carried(0x1234)]
         ));
         // Another stream (an injected SSRC, RFC 3550 §8).
         let foreign = rtp_with_ssrc(0x9999);
@@ -1549,7 +1602,7 @@ mod tests {
             7,
             None,
             now,
-            &[0x1234]
+            &[carried(0x1234)]
         ));
         // RTCP and STUN are not media.
         let mut rtcp = rtp_with_ssrc(0x1234);
@@ -1560,7 +1613,7 @@ mod tests {
             7,
             None,
             now,
-            &[0x1234]
+            &[carried(0x1234)]
         ));
         let stun = [
             0u8, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -1571,7 +1624,7 @@ mod tests {
             7,
             None,
             now,
-            &[0x1234]
+            &[carried(0x1234)]
         ));
         assert!(!ice_move_confirmed(
             &proposal,
@@ -1591,7 +1644,7 @@ mod tests {
         ));
         // A DTLS record never confirms: a leg whose media is DTLS is not a Media leg.
         let dtls = [23u8, 0xfe, 0xfd, 0, 1, 0, 0, 0, 0, 0, 5, 0, 1, 0];
-        for streams in [&[0x1234][..], &[]] {
+        for streams in [&[carried(0x1234)][..], &[]] {
             assert!(!ice_move_confirmed(
                 &proposal,
                 (moved, &dtls),
@@ -1608,7 +1661,7 @@ mod tests {
             8,
             None,
             now,
-            &[0x1234]
+            &[carried(0x1234)]
         ));
         // The proposal lapsed.
         let lapsed = proposal.proposed_at + ICE_MOVE_PENDING_MICROS + 1;
@@ -1618,7 +1671,7 @@ mod tests {
             7,
             None,
             lapsed,
-            &[0x1234]
+            &[carried(0x1234)]
         ));
     }
 
@@ -1636,7 +1689,7 @@ mod tests {
             7,
             last,
             now,
-            &[0x1234]
+            &[carried(0x1234)]
         ));
         let last = Some(now - ICE_MOVE_HOLD_DOWN_MICROS);
         assert!(ice_move_allowed(last, now));
@@ -1646,7 +1699,7 @@ mod tests {
             7,
             last,
             now,
-            &[0x1234]
+            &[carried(0x1234)]
         ));
     }
 

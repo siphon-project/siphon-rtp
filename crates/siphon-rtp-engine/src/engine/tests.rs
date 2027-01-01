@@ -23425,13 +23425,14 @@ async fn each_ice_leg_is_probed_with_its_own_peer_credentials() {
         .await;
     let near_answer = sdp::parse(&ok_sdp_text(&answer)).expect("parse near answer");
 
-    // Both peers validate their own leg.
-    for (phone, engine_addr, ufrag) in [
-        (&phone_a, near_answer.remote_rtp, A_UFRAG),
-        (&phone_b, far_offer.remote_rtp, B_UFRAG),
+    // Both peers validate their own leg, each with its own transaction (RFC 8489 §6: both legs
+    // share the engine's credentials, so one ID on both would be a replay the session refuses).
+    for (phone, engine_addr, ufrag, transaction) in [
+        (&phone_a, near_answer.remote_rtp, A_UFRAG, [8u8; 12]),
+        (&phone_b, far_offer.remote_rtp, B_UFRAG, [9u8; 12]),
     ] {
         let check = nominating_binding_request(
-            &[8u8; 12],
+            &transaction,
             &format!("{engine_ufrag}:{ufrag}"),
             engine_pwd.as_bytes(),
         );

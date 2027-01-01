@@ -12,7 +12,7 @@
 //! already past its lookups when a write lands is handled under the old state; the next one is not.
 
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Weak};
 
 use super::{Inner, MediaSocket, StatsAtomic};
@@ -52,6 +52,9 @@ pub(super) struct Route {
     /// The streams the path is known to carry, the first `stream_count` (a `Media` leg learns them).
     pub(super) streams: [u32; ICE_MOVE_STREAMS],
     pub(super) stream_count: usize,
+    /// The last sequence number the path carried on each of those streams, shared with the move
+    /// state: the gate writes it for every packet it accepts on a `Media` path.
+    pub(super) sequences: Option<Arc<[AtomicU32; ICE_MOVE_STREAMS]>>,
     /// The out leg of a `Forward` flow, when it exists.
     pub(super) out: Option<OutLeg>,
 }
@@ -67,14 +70,20 @@ impl Route {
             Some(FlowAction::Forward(rule)) => OutLeg::resolve(inner, rule.out_endpoint),
             _ => None,
         };
-        let (pending, streams, stream_count) = match inner.ice_moves.state.get(&endpoint) {
+        let (pending, streams, stream_count, sequences) = match inner.ice_moves.state.get(&endpoint)
+        {
             Some(state) => {
                 let mut streams = [0; ICE_MOVE_STREAMS];
                 streams[..state.streams().len()].copy_from_slice(state.streams());
                 let pending = state.proposal().map(|proposal| proposal.source);
-                (pending, streams, state.streams().len())
+                (
+                    pending,
+                    streams,
+                    state.streams().len(),
+                    Some(state.stream_sequences()),
+                )
             }
-            None => (None, [0; ICE_MOVE_STREAMS], 0),
+            None => (None, [0; ICE_MOVE_STREAMS], 0, None),
         };
         Self {
             generation,
@@ -86,6 +95,7 @@ impl Route {
             authority: inner.move_authority(endpoint).0,
             streams,
             stream_count,
+            sequences,
             out,
         }
     }
