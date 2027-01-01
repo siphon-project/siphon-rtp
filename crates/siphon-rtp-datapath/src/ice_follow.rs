@@ -759,10 +759,7 @@ impl IceFollow {
         // carried none has nothing to continue, so nothing may move it (until an ICE restart's first
         // nomination selects afresh).
         if self.move_authority(endpoint).0 == IceMoveAuthority::Media
-            && self
-                .state
-                .get(&endpoint)
-                .is_none_or(|state| state.streams().is_empty())
+            && self.carried_streams(host, endpoint).1 == 0
         {
             self.refuse_move(endpoint, source, "before its path carried a stream");
             return false;
@@ -1052,6 +1049,15 @@ mod tests {
 
     /// A plain leg selected on `path()`, whose engine table learned stream `0xA` at sequence 10.
     fn selected_plain_leg(table: Option<IceStreams>) -> (IceFollow, DatapathTableHost) {
+        let (follow, host) = selected_plain_leg_unlearned(table);
+        follow.learn_move_stream(&host, ENDPOINT, path(), (0xA, 10));
+        assert_eq!(follow.learned_streams(ENDPOINT).1, 1);
+        (follow, host)
+    }
+
+    /// A plain leg selected on `path()` whose engine table learned nothing, as on a backend whose
+    /// datapath keeps the stream table and never reports a stream to the engine.
+    fn selected_plain_leg_unlearned(table: Option<IceStreams>) -> (IceFollow, DatapathTableHost) {
         let follow = IceFollow::default();
         let host = DatapathTableHost {
             table: Mutex::new(table),
@@ -1069,9 +1075,36 @@ mod tests {
         follow.adopt_nominated(&host, ENDPOINT, path(), 100);
         assert_eq!(host.path(ENDPOINT).map(|path| path.source), Some(path()));
         follow.set_move_authority(&host, ENDPOINT, IceMoveAuthority::Media);
-        follow.learn_move_stream(&host, ENDPOINT, path(), (0xA, 10));
-        assert_eq!(follow.learned_streams(ENDPOINT).1, 1);
         (follow, host)
+    }
+
+    #[test]
+    fn a_plain_leg_proposes_and_moves_on_the_datapath_table_alone() {
+        // Nothing reports a stream to the engine: only the datapath's table says the path carries
+        // one. Every judgement of the streams (silent path, proposal, commit) asks the host.
+        let mut table = IceStreams::default();
+        ice_stream_update(&mut table, 0xA, 5_000);
+        let (follow, host) = selected_plain_leg_unlearned(Some(table));
+        assert_eq!(follow.learned_streams(ENDPOINT).1, 0);
+        let generation = IceFollow::session_generation(&host, ENDPOINT);
+        assert!(!follow.commit_nomination(
+            &host,
+            ENDPOINT,
+            moved(),
+            (50, Some([3; 12])),
+            generation
+        ));
+        assert_eq!(follow.proposal(ENDPOINT).map(|p| p.source), Some(moved()));
+        assert_eq!(follow.move_counters(ENDPOINT).refusals, 0);
+        assert!(follow.commit_move(&host, ENDPOINT, moved(), &rtp(0xA, 5_001)));
+        assert_eq!(host.path(ENDPOINT).map(|path| path.source), Some(moved()));
+
+        // Control: with an empty datapath table the same leg is silent and refuses the proposal
+        // a full agent makes (no stream a move could continue).
+        let (follow, host) = selected_plain_leg_unlearned(Some(IceStreams::default()));
+        assert!(!follow.propose_move(&host, ENDPOINT, moved(), generation));
+        assert_eq!(follow.proposal(ENDPOINT), None);
+        assert_eq!(follow.move_counters(ENDPOINT).refusals, 1);
     }
 
     #[test]

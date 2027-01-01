@@ -255,16 +255,19 @@ impl Loader {
 
     /// Install (or replace) the flow rule for `key`. A flow that tracks its ICE streams
     /// ([`FlowAction::ice_track_streams`]) gets its `ICE_STREAMS` entry first, kept across rewrites;
-    /// one that stops tracking loses it.
-    pub fn set_flow(&mut self, key: FlowKey, action: FlowAction) -> Result<(), XdpError> {
-        ice_streams_table::before_set_flow(self, key, &action)?;
-        self.flows()?
-            .insert(PodKey(key), PodAction(action), 0)
-            .map_err(|error| XdpError::Map {
-                map: "FLOWS",
-                detail: error.to_string(),
-            })?;
-        ice_streams_table::after_set_flow(self, key, &action)
+    /// one that stops tracking loses it. Never raises the pending-source budget: that takes
+    /// [`Loader::grant_ice_pending`].
+    pub fn set_flow(&mut self, key: FlowKey, mut action: FlowAction) -> Result<(), XdpError> {
+        let created = ice_streams_table::before_set_flow(self, key, &mut action)?;
+        let inserted = self.flows().and_then(|mut flows| {
+            flows
+                .insert(PodKey(key), PodAction(action), 0)
+                .map_err(|error| XdpError::Map {
+                    map: "FLOWS",
+                    detail: error.to_string(),
+                })
+        });
+        ice_streams_table::after_set_flow(self, key, &action, created, inserted)
     }
 
     /// Remove the flow rule for `key` (subsequent matching packets `XDP_PASS`), and its

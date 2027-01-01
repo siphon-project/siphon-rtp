@@ -11,7 +11,7 @@ use aya::maps::{HashMap as AyaHashMap, MapData, MapError};
 use aya::Pod;
 use siphon_rtp_ebpf_common::{ice_streams::IceStreams, FlowAction, FlowKey};
 
-use crate::{Loader, PodKey, XdpError};
+use crate::{Loader, PodAction, PodKey, XdpError};
 
 /// `#[repr(transparent)]` POD wrapper so [`IceStreams`] can value an aya map.
 /// Safety: it wraps a `#[repr(C)]` all-integer POD with explicit padding, so every bit pattern is valid.
@@ -20,8 +20,10 @@ use crate::{Loader, PodKey, XdpError};
 pub(crate) struct PodStreams(IceStreams);
 unsafe impl Pod for PodStreams {}
 
-/// The `ICE_STREAMS` map, as the lifecycle needs it.
+/// The `ICE_STREAMS` map, and the `FLOWS` entry it belongs to, as the lifecycle needs them.
 pub(crate) trait IceStreamsTable {
+    /// `key`'s flow as the kernel has it now.
+    fn flow(&self, key: FlowKey) -> Result<Option<FlowAction>, XdpError>;
     /// Whether `key` has an entry.
     fn contains(&self, key: FlowKey) -> Result<bool, XdpError>;
     /// Write `streams` as `key`'s entry, creating it if absent.
@@ -33,23 +35,74 @@ pub(crate) trait IceStreamsTable {
 /// Before `action` is written for `key`: a tracked flow gets an empty entry if it has none, so the
 /// kernel finds one from the first packet. An existing entry is kept as it is: a flow is rewritten on
 /// every adoption and rule change, and what the kernel learned on the path must survive that.
+/// Returns whether it created the entry, so a failed write can take it back ([`after_set_flow`]).
 pub(crate) fn before_set_flow(
     table: &mut impl IceStreamsTable,
     key: FlowKey,
-    action: &FlowAction,
-) -> Result<(), XdpError> {
+    action: &mut FlowAction,
+) -> Result<bool, XdpError> {
+    if action.ice_pending_budget != 0 {
+        action.ice_pending_budget = carried_budget(table.flow(key)?.as_ref(), action);
+    }
     if action.ice_track_streams != 0 && !table.contains(key)? {
         table.write(key, IceStreams::default())?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
-/// After `action` is written for `key`: a flow that no longer tracks its streams loses its entry.
+/// The pending-source budget a rewrite of a flow may carry (docs/security-and-nat.md §4 layer 4):
+/// at most what the kernel has left for the same proposed source, and nothing for any other. A
+/// rewrite (an adoption, a rule change, the ICE flag) writes back the action it read, and the kernel
+/// may have counted the budget down since; carrying the read value would hand the source fresh
+/// copies on every rewrite. Only [`Loader::grant_ice_pending`] raises it.
+pub(crate) fn carried_budget(current: Option<&FlowAction>, action: &FlowAction) -> u8 {
+    match current {
+        Some(current)
+            if current.ice_pending_ipv4 == action.ice_pending_ipv4
+                && current.ice_pending_port == action.ice_pending_port =>
+        {
+            action.ice_pending_budget.min(current.ice_pending_budget)
+        }
+        _ => 0,
+    }
+}
+
+/// `current` with its pending source set to `pending` and `budget` copies granted, or cleared with
+/// `None`. The one way a budget rises: each grant is for a proposal, which only a fresh
+/// authenticated nominating check makes.
+pub(crate) fn granted(mut current: FlowAction, pending: Option<(u32, u16)>, budget: u8) -> FlowAction {
+    match pending {
+        Some((ipv4, port)) => {
+            current.ice_pending_ipv4 = ipv4;
+            current.ice_pending_port = port;
+            current.ice_pending_budget = budget;
+        }
+        None => {
+            current.ice_pending_ipv4 = 0;
+            current.ice_pending_port = 0;
+            current.ice_pending_budget = 0;
+        }
+    }
+    current
+}
+
+/// After `action` was written for `key` (`inserted`): a flow that no longer tracks its streams loses
+/// its entry. If the write failed, an entry [`before_set_flow`] `created` for it is taken back, so no
+/// entry is left for a flow the kernel does not have; the write's error is returned.
 pub(crate) fn after_set_flow(
     table: &mut impl IceStreamsTable,
     key: FlowKey,
     action: &FlowAction,
+    created: bool,
+    inserted: Result<(), XdpError>,
 ) -> Result<(), XdpError> {
+    if let Err(error) = inserted {
+        if created {
+            table.remove(key)?;
+        }
+        return Err(error);
+    }
     if action.ice_track_streams == 0 {
         table.remove(key)?;
     }
@@ -65,6 +118,27 @@ pub(crate) fn after_remove_flow(
 }
 
 impl Loader {
+    /// Set `key`'s proposed source to `pending` (host-order IPv4 and port) with `budget` copies up to
+    /// userspace, or clear it with `None`: the only write that raises the budget
+    /// ([`carried_budget`]). `Ok(false)` when `key` has no flow.
+    pub fn grant_ice_pending(
+        &mut self,
+        key: FlowKey,
+        pending: Option<(u32, u16)>,
+        budget: u8,
+    ) -> Result<bool, XdpError> {
+        let Some(current) = self.flow(key)? else {
+            return Ok(false);
+        };
+        self.flows()?
+            .insert(PodKey(key), PodAction(granted(current, pending, budget)), 0)
+            .map_err(|error| XdpError::Map {
+                map: "FLOWS",
+                detail: error.to_string(),
+            })?;
+        Ok(true)
+    }
+
     /// The RTP streams the kernel keeps for a tracked ICE flow's path (`ICE_STREAMS`), or `Ok(None)`
     /// when `key` has no entry. Read when a later nomination's move is judged.
     pub fn ice_streams(&self, key: FlowKey) -> Result<Option<IceStreams>, XdpError> {
@@ -108,6 +182,10 @@ impl Loader {
 }
 
 impl IceStreamsTable for Loader {
+    fn flow(&self, key: FlowKey) -> Result<Option<FlowAction>, XdpError> {
+        Loader::flow(self, key)
+    }
+
     fn contains(&self, key: FlowKey) -> Result<bool, XdpError> {
         Ok(self.ice_streams(key)?.is_some())
     }
@@ -155,6 +233,9 @@ mod tests {
     }
 
     impl IceStreamsTable for Maps {
+        fn flow(&self, key: FlowKey) -> Result<Option<FlowAction>, XdpError> {
+            Ok(self.flows.get(&(key.local_ipv4, key.local_port)).copied())
+        }
         fn contains(&self, key: FlowKey) -> Result<bool, XdpError> {
             Ok(self.streams.contains_key(&(key.local_ipv4, key.local_port)))
         }
@@ -171,9 +252,20 @@ mod tests {
     impl Maps {
         /// What `Loader::set_flow` does.
         fn set_flow(&mut self, key: FlowKey, action: FlowAction) {
-            before_set_flow(self, key, &action).expect("before");
-            self.flows.insert((key.local_ipv4, key.local_port), action);
-            after_set_flow(self, key, &action).expect("after");
+            self.try_set_flow(key, action, Ok(())).expect("set");
+        }
+        /// What `Loader::set_flow` does when the `FLOWS` insert returns `insert`.
+        fn try_set_flow(
+            &mut self,
+            key: FlowKey,
+            mut action: FlowAction,
+            insert: Result<(), XdpError>,
+        ) -> Result<(), XdpError> {
+            let created = before_set_flow(self, key, &mut action)?;
+            if insert.is_ok() {
+                self.flows.insert((key.local_ipv4, key.local_port), action);
+            }
+            after_set_flow(self, key, &action, created, insert)
         }
         /// What `Loader::remove_flow` does.
         fn remove_flow(&mut self, key: FlowKey) {
@@ -232,6 +324,117 @@ mod tests {
             ice_pending_budget: 0,
             ice_track_streams: u8::from(tracked),
         }
+    }
+
+    /// What `Loader::grant_ice_pending` does.
+    fn grant(maps: &mut Maps, key: FlowKey, pending: Option<(u32, u16)>, budget: u8) {
+        let index = (key.local_ipv4, key.local_port);
+        let current = maps.flows[&index];
+        maps.flows.insert(index, granted(current, pending, budget));
+    }
+
+    /// What the kernel's `ice_refused` does with one refused datagram from `source`.
+    fn refused_copy(maps: &mut Maps, key: FlowKey, source: (u32, u16)) -> bool {
+        let action = maps
+            .flows
+            .get_mut(&(key.local_ipv4, key.local_port))
+            .expect("flow");
+        let pending = (action.ice_pending_budget != 0)
+            .then_some((action.ice_pending_ipv4, action.ice_pending_port));
+        if !siphon_rtp_ebpf_common::ice_streams::ice_move_pending_from(pending, source.0, source.1) {
+            return false;
+        }
+        match siphon_rtp_ebpf_common::ice_streams::ice_pending_admit(action.ice_pending_budget) {
+            Some(left) => {
+                action.ice_pending_budget = left;
+                true
+            }
+            None => false,
+        }
+    }
+
+    const PROPOSED: (u32, u16) = (u32::from_be_bytes([198, 51, 100, 20]), 41_000);
+
+    #[test]
+    fn a_rewrite_never_gives_the_proposed_source_back_copies_it_used() {
+        let mut maps = Maps::default();
+        maps.set_flow(key(30_000), action(true));
+        grant(&mut maps, key(30_000), Some(PROPOSED), 8);
+        // Userspace reads the flow (budget 8) to rewrite it, e.g. to adopt a source...
+        let read = maps.flows[&(key(30_000).local_ipv4, key(30_000).local_port)];
+        // ...while the kernel sends five copies up.
+        for _ in 0..5 {
+            assert!(refused_copy(&mut maps, key(30_000), PROPOSED));
+        }
+        maps.set_flow(key(30_000), read);
+        let left = maps.flows[&(key(30_000).local_ipv4, key(30_000).local_port)];
+        assert_eq!(left.ice_pending_budget, 3, "the rewrite keeps what the kernel left");
+        let copies = (0..100)
+            .filter(|_| refused_copy(&mut maps, key(30_000), PROPOSED))
+            .count();
+        assert_eq!(copies, 3);
+        // Positive control: a grant, and only a grant, restores the budget.
+        grant(&mut maps, key(30_000), Some(PROPOSED), 8);
+        let copies = (0..100)
+            .filter(|_| refused_copy(&mut maps, key(30_000), PROPOSED))
+            .count();
+        assert_eq!(copies, 8);
+    }
+
+    #[test]
+    fn a_rewrite_cannot_introduce_or_redirect_a_pending_source() {
+        let mut maps = Maps::default();
+        maps.set_flow(key(30_000), action(true));
+        // No grant: a rewrite carrying a budget carries none.
+        let mut forged = action(true);
+        forged.ice_pending_ipv4 = PROPOSED.0;
+        forged.ice_pending_port = PROPOSED.1;
+        forged.ice_pending_budget = 8;
+        maps.set_flow(key(30_000), forged);
+        assert!(!refused_copy(&mut maps, key(30_000), PROPOSED));
+        // A grant for one source gives another nothing through a rewrite.
+        grant(&mut maps, key(30_000), Some(PROPOSED), 8);
+        let mut other = forged;
+        other.ice_pending_port = 41_001;
+        maps.set_flow(key(30_000), other);
+        assert!(!refused_copy(&mut maps, key(30_000), (PROPOSED.0, 41_001)));
+        assert!(!refused_copy(&mut maps, key(30_000), PROPOSED));
+        // A rewrite may lower the budget, and clearing the grant ends the copies.
+        grant(&mut maps, key(30_000), Some(PROPOSED), 8);
+        let mut lowered = forged;
+        lowered.ice_pending_budget = 1;
+        maps.set_flow(key(30_000), lowered);
+        assert!(refused_copy(&mut maps, key(30_000), PROPOSED));
+        assert!(!refused_copy(&mut maps, key(30_000), PROPOSED));
+        grant(&mut maps, key(30_000), Some(PROPOSED), 8);
+        grant(&mut maps, key(30_000), None, 8);
+        assert!(!refused_copy(&mut maps, key(30_000), PROPOSED));
+    }
+
+    fn insert_failed() -> Result<(), XdpError> {
+        Err(XdpError::Map {
+            map: "FLOWS",
+            detail: "injected".to_string(),
+        })
+    }
+
+    #[test]
+    fn a_failed_flow_write_takes_back_the_stream_entry_it_created() {
+        let mut maps = Maps::default();
+        assert!(maps
+            .try_set_flow(key(30_000), action(true), insert_failed())
+            .is_err());
+        assert!(maps.flows.is_empty());
+        assert!(maps.streams.is_empty(), "no entry for a flow the kernel does not have");
+        // A failed rewrite of an installed tracked flow keeps the entry it already had, and what the
+        // kernel learned in it.
+        maps.set_flow(key(30_000), action(true));
+        maps.carry(key(30_000), 0xA, 7);
+        assert!(maps
+            .try_set_flow(key(30_000), action(true), insert_failed())
+            .is_err());
+        assert_eq!(maps.streams[&(key(30_000).local_ipv4, key(30_000).local_port)].count, 1);
+        assert!(maps.no_orphans());
     }
 
     #[test]

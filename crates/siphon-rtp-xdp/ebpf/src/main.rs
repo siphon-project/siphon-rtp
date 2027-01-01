@@ -323,8 +323,8 @@ fn track_ice_stream(rule: &FlowAction, key: &FlowKey, ssrc: u32, sequence: u16) 
 /// is counted down and the datagram goes up to userspace, where the shared engine judges whether it
 /// confirms the move. So a proposed source, hostile or not, gets at most `ice_pending_budget` copies
 /// per proposal; userspace grants a budget only with a proposal, which takes a fresh authenticated
-/// nominating check. The count-down is a plain store: one source's datagrams hash to one RX queue,
-/// so one CPU counts them.
+/// nominating check. The count-down is a plain store, exact under one RX queue per 5-tuple (RSS);
+/// see the store.
 #[inline(always)]
 fn ice_refused(
     rule: &FlowAction,
@@ -340,6 +340,13 @@ fn ice_refused(
     };
     if ice_move_pending_from(pending, src_ip_host, src_port_host) {
         if let Some(left) = ice_pending_admit(rule.ice_pending_budget) {
+            // A plain store, not an atomic: BPF atomics do not cover a `u8`. This assumes one RX
+            // queue per 5-tuple (RSS), so one source's datagrams are counted on one CPU and the
+            // count-down is exact. If RSS ever spread one 5-tuple over several queues, CPUs could
+            // interleave, and a late store could write back a higher budget than another CPU left:
+            // the count would then not be strictly bounded by the grant. The decrement itself never
+            // wraps (`ice_pending_admit` is checked), and userspace raises the budget only by a grant
+            // (`Loader::grant_ice_pending`), never by rewriting a flow.
             unsafe { (*rule_ptr).ice_pending_budget = left };
             if let Ok(redirect) = XSKS.redirect(rule.redirect_queue, 0) {
                 return redirect;
