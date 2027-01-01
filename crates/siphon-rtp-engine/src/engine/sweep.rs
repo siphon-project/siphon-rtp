@@ -160,10 +160,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// nomination"): the gate already admits the new source and refuses the old one. An ice-lite
     /// endpoint's followers watch its validated source, which the commit already published
     /// (`Datapath::watch_ice_validated`), as they do for its first nomination. A full agent is told,
-    /// and is the one source of truth for its endpoint's path: when it follows, the rest of its path is
-    /// re-pointed as on its selection; when it no longer stood behind the move (it withdrew or replaced
-    /// the proposal while the commit was in flight), the datapath is put back on the pair the agent
-    /// has selected, which publishes that source again, and nothing is reported as moved.
+    /// and is the one source of truth for its endpoint's path (see [`Self::settle_committed_move`]).
     fn follow_ice_moves(&self, now_ms: u64) {
         for (endpoint, remote) in self.datapath.take_ice_moves() {
             let outcome = self
@@ -172,28 +169,45 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .map_or(CommittedMove::NoAgent, |agents| {
                     agents.confirm_move(endpoint, remote, now_ms)
                 });
-            match outcome {
-                CommittedMove::Followed => self.follow_ice_path(endpoint, remote),
-                CommittedMove::NoAgent => {}
-                CommittedMove::Revert { to, session } => {
-                    let restored = to.is_some_and(|selected| {
-                        self.datapath
-                            .adopt_source_in_session(endpoint, selected, session)
-                    });
-                    tracing::info!(
-                        target: "siphon_rtp::media",
-                        ?endpoint, %remote, ?to, restored,
-                        "ICE move not followed: the agent no longer stood behind it"
-                    );
-                    continue;
-                }
-            }
-            tracing::info!(
-                target: "siphon_rtp::media",
-                ?endpoint, %remote,
-                "ICE media path moved to a later nomination"
-            );
+            self.settle_committed_move(endpoint, remote, outcome);
         }
+    }
+
+    /// Settle one committed move of `endpoint` to `remote` by what its full agent made of it. When the
+    /// agent follows, the rest of the path is re-pointed as on its selection. When it no longer stood
+    /// behind the move (it withdrew or replaced the proposal while the commit was in flight), the
+    /// datapath is put back on the pair the agent has selected, which publishes that source again, and
+    /// nothing is reported as moved. The revert is the engine's write, not a move of the peer's: the
+    /// hold-down the committed move started still stands. An agent with no pair selected (`to` is
+    /// `None`, as after it was rebuilt) has nothing to put back, so the datapath stays on the moved pair,
+    /// which the peer's media or an authenticated probe proved, until the agent's own selection replaces it.
+    pub(in crate::engine) fn settle_committed_move(
+        &self,
+        endpoint: EndpointId,
+        remote: SocketAddr,
+        outcome: CommittedMove,
+    ) {
+        match outcome {
+            CommittedMove::Followed => self.follow_ice_path(endpoint, remote),
+            CommittedMove::NoAgent => {}
+            CommittedMove::Revert { to, session } => {
+                let restored = to.is_some_and(|selected| {
+                    self.datapath
+                        .adopt_source_in_session(endpoint, selected, session)
+                });
+                tracing::info!(
+                    target: "siphon_rtp::media",
+                    ?endpoint, %remote, ?to, restored,
+                    "ICE move not followed: the agent no longer stood behind it"
+                );
+                return;
+            }
+        }
+        tracing::info!(
+            target: "siphon_rtp::media",
+            ?endpoint, %remote,
+            "ICE media path moved to a later nomination"
+        );
     }
 
     /// Drive the full RFC 8445 agents one tick at `now_ms`: hand them the STUN the datapath

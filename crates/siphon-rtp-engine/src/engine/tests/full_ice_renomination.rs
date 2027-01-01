@@ -680,3 +680,37 @@ async fn b_reaches(
     }
     false
 }
+
+#[tokio::test]
+async fn a_revert_puts_the_path_back_on_the_agents_pair_and_one_with_no_pair_keeps_the_move() {
+    use crate::ice::driver::CommittedMove;
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let datapath = engine.datapath();
+    let endpoint = datapath.alloc_endpoint().await.expect("alloc").id;
+    datapath.set_ice(
+        endpoint,
+        Some(IceConfig {
+            local_ufrag: "ENG".into(),
+            local_pwd: "engpass".into(),
+        }),
+    );
+    let session = datapath.ice_generation(endpoint);
+    let selected: SocketAddr = "192.0.2.10:40000".parse().expect("selected");
+    let moved: SocketAddr = "192.0.2.20:40000".parse().expect("moved");
+    // The committed move, as the datapath wrote it.
+    assert!(datapath.adopt_source_in_session(endpoint, moved, session));
+
+    // An agent with no pair selected has nothing to put back: the proven move stands.
+    engine.settle_committed_move(endpoint, moved, CommittedMove::Revert { to: None, session });
+    assert_eq!(datapath.ice_validated_source(endpoint), Some(moved));
+    // One with a pair selected puts the datapath back on it.
+    engine.settle_committed_move(
+        endpoint,
+        moved,
+        CommittedMove::Revert {
+            to: Some(selected),
+            session,
+        },
+    );
+    assert_eq!(datapath.ice_validated_source(endpoint), Some(selected));
+}
