@@ -565,13 +565,14 @@ answered `offer_local`), over T.38 (ITU-T T.38, UDPTL). Pages are written to a T
 | Verb | Fields | Purpose |
 |---|---|---|
 | `fax_receive` | `call_id`, `from_tag`, `path`, `local_station_id?`, `ecm?`, `max_rate_bps?`, `sip_call_id?` | Arm the call as a fax receiver; the result carries `fax_id`, which every fax event names. `sip_call_id` is the SIP `Call-ID` of the dialog carrying the fax, echoed on every fax event; absent, the events carry the call's own profile `sip_call_id`, if it has one (visible ASCII, at most 256 bytes, else `fax-bad-sip-call-id`). The audio goes on until the peer switches the call to T.38. `path` is the absolute path of the file to write; its directory must exist, and `<path>.partial` is created at once, so a bad path fails the verb (`fax-bad-path`). `local_station_id` is the CSI sent to the sender (digits, `+` and space, at most 20; `fax-bad-station-id`). `ecm` (default `true`) offers error correction mode (T.30 Annex A). `max_rate_bps` caps the rate: the fastest T.30 rate at or below it is the fastest allowed, below 2400 is refused (`fax-bad-rate`). Arming ends prompts and decoded recordings on the call (`play_finished` / `recording_finished` reason `fax`), and while a fax is armed or running `play_media`, `play_dtmf`, `start_recording`, `join_leg`, `conference_seat`, `attach_ws_bridge` and `attach_ws_split` are refused `fax-active`. Refused `fax-not-single-leg` (a relay, a seat, a WebSocket takeover or a secure call), `fax-not-answered` (an `offer_local` offer not answered yet), `fax-already-armed`, `fax-call-joined`. |
+| `fax_send` | `call_id`, `from_tag`, `path`, `local_station_id?`, `ecm?`, `max_rate_bps?`, `sip_call_id?` | Arm the call as a fax sender, on an `answer_local` call or an `offer_local` call once answered; the result carries `fax_id`. The audio goes on until the peer switches the call to T.38, exactly as for `fax_receive`. `path` is the absolute path of a TIFF Class F file (at most 16 MiB), read and checked when the verb arrives: a file that cannot be read is refused `fax-bad-path`, one outside the profile the engine sends `fax-bad-tiff` (one strip per page, bilevel, `ImageWidth` 1728, 204 by 98 or 196 dpi, `FillOrder` 1 or 2, Compression 3 or 4). Each page is coded the way the receiver's DIS allows (MMR, MR or MH; a fine page reduced to standard by sending every second line when the receiver lacks fine). `local_station_id` is the TSI sent to the receiver; `ecm`, `max_rate_bps` and `sip_call_id` and the other refusals as for `fax_receive`, and one fax at a time: a call armed either way refuses both verbs `fax-already-armed`. The file is only read, never moved or removed. |
 | `fax_stop` | `call_id`, `from_tag`, `fax_id` | Stop the armed or running fax: a running session ends with DCN (T.30 Phase E), and `fax_failed` reason `stopped` follows with the pages kept. Refused `fax-unknown-id` when `fax_id` is not the call's armed fax. |
 
 The switch to T.38 is the peer's re-INVITE, handed to the engine as another `answer_local` on the
 call (or a `reoffer` from the call's own party) with an SDP whose only stream is `m=image … udptl
 t38` (or whose audio is declined beside one). On an armed call this keeps the call, its CDR and its
-`fax_id`: the audio pipeline stops (its ports stay bound), one image endpoint is bound, and the
-answer states the engine's own T.38 parameters (T.38 Annex D §D.2.3.5): `T38FaxVersion` the offer's
+`fax_id`: the audio pipeline stops (its ports stay bound), one image endpoint is bound, the terminal
+armed (receiver or sender) starts on it, and the answer states the engine's own T.38 parameters (T.38 Annex D §D.2.3.5): `T38FaxVersion` the offer's
 or 3 if lower, `T38MaxBitRate` 14400 or the cap, `transferredTCF`, `T38FaxMaxBuffer:1800`,
 `T38FaxMaxDatagram:400`, and `T38FaxUdpEC` redundancy, or none when the offer has none (a FEC offer
 is answered with redundancy). `fax_transport_changed` follows. A later re-offer of the same session
@@ -579,10 +580,16 @@ is answered with redundancy). `fax_transport_changed` follows. A later re-offer 
 T.38 parameters is refused `fax-t38-unsupported`, since the running terminal cannot follow it. On a call with no fax armed the switch is refused
 `fax-not-armed`; `localTCF`, or a transport other than UDPTL, is refused `fax-t38-unsupported`.
 
-The file is written once the session ends: to `<path>.partial`, synced, then renamed to `path`, and
-only then is `fax_completed` sent. A session that fails after keeping pages leaves them, whole pages
+A received file is written once the session ends: to `<path>.partial`, synced, then renamed to
+`path`, and only then is `fax_completed` sent. A session that fails after keeping pages leaves them, whole pages
 only, at `path` (named as `partial_path`); one with no page leaves no file. A page refused for its
-copy quality (RTN) is sent again by the sender and is not kept. `query` carries `fax` (`fax_id`,
+copy quality (RTN) is sent again by the sender and is not kept. When the engine sends, `fax_page`
+(`direction: send`) follows the receiver's answer to each page: `confirmed` for MCF or PIP,
+`degraded` for RTP, `rejected` for RTN or PIN (the page goes again); `fax_completed` follows the
+receiver's confirmation of the last page and DCN, with `path` the file sent and `remote_station_id`
+the receiver's CSI, and `fax_failed` counts the pages the receiver confirmed (`page_rejected` when
+DCN went out with a page never confirmed; `file_error` when a page of the file does not decode,
+which the verb's check cannot see). `query` carries `fax` (`fax_id`,
 `direction`, `transport` once switched, `pages`) while a fax is armed or running. Fax state is not
 checkpointed: a call restored on a standby has no fax.
 

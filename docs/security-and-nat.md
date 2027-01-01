@@ -2880,11 +2880,12 @@ own copy of Layers 2–3. Layer 1 is where it differs, and that difference is th
   activity only for a datagram that cleared both gates — so a spoofed spray cannot extend a call's
   life, and a fax-only call (which by then carries no audio at all) is not reaped mid-transmission.
 
-### Layer 5g-ii — The engine as a fax terminal (`fax_receive`)
-When a single-leg call armed with `fax_receive` switches to T.38, the engine does not relay the image
-stream: it **terminates** it. The fax terminal (`fax_terminal.rs`) is the T.30 receiver, so unlike the
-relay it parses every datagram (UDPTL, then the T.38 IFP packet, then HDLC frames and page data) and
-answers on the same endpoint. The stream is the same inbound surface as Layer 5g, and it gets the same
+### Layer 5g-ii — The engine as a fax terminal (`fax_receive`, `fax_send`)
+When a single-leg call armed with `fax_receive` or `fax_send` switches to T.38, the engine does not
+relay the image stream: it **terminates** it. The fax terminal (`fax_terminal.rs`) is the T.30
+receiver or transmitter, so unlike the relay it parses every datagram (UDPTL, then the T.38 IFP
+packet, then HDLC frames and, when receiving, page data) and answers on the same endpoint. Both roles
+sit behind one `StreamGate`, so the layers below are one implementation, not two. The stream is the same inbound surface as Layer 5g, and it gets the same
 layers, in the same order, before any of those bytes are parsed:
 
 - **Layer 1:** `FlowAction::Redirect`, installed only after the terminal is registered (the first
@@ -2902,7 +2903,9 @@ layers, in the same order, before any of those bytes are parsed:
 - **Bounded.** The terminal's mailbox is bounded (256) and a full one drops the datagram, like the
   relay's. Page decode and the TIFF append run on the blocking pool, one page at a time; the file is
   written once, at the end, to `<path>.partial`, synced, then renamed, so a reader never sees a half
-  file.
+  file. A sender's pages come from a file the controller named, read once at `fax_send` (at most
+  16 MiB, parsed by the fuzzed `tiff_fuzz` reader before it is accepted) and coded on the blocking
+  pool; nothing the peer sends reaches that file.
 - **Liveness:** `Ingress::record` for every datagram, `Accepted` only past both gates, so a spoofed
   spray neither keeps the call alive nor reaches the parser. The image endpoint joins the call's
   endpoint set for the media-timeout sweep and teardown; teardown stops the terminal (`call_ended`,
@@ -3673,7 +3676,7 @@ incidental — they are the security property of each consumer:
 | SIPREC raw tee (`subscribe_*`) | in `handle`, after decrypt | plaintext, pre-transcode |
 | WebSocket tee (`attach_ws_tee`) | post-decode fan-out; on a crypto bridge, between the bridge's transforms | decoded PCM — on a bridge, decoded by the tee's own task from the plaintext RTP the engine **accepted** (after the gate, the latch and the crypto), exactly where the X3 tap sits |
 | Decoded recording (`start_recording`, `wav`) | the same two points as the tee | decoded PCM, written to disk. On a bridge it shares the tee's tap: an endpoint carries a set of plaintext taps keyed by consumer, so a tee and a recording coexist and each is removed without disturbing the other. The set moves with the endpoint when a renegotiation re-registers the bridge's flows |
-| Fax terminal (`fax_receive`) | in `FaxRegistry::dispatch`, after the source gate and the opaque latch (Layer 5g-ii) | the UDPTL the engine **accepted**, decoded into T.30 and page data, written to disk as TIFF Class F |
+| Fax terminal (`fax_receive`, `fax_send`) | in `FaxRegistry::dispatch`, after the source gate and the opaque latch (Layer 5g-ii) | the UDPTL the engine **accepted**, decoded into T.30 (and, when receiving, page data written to disk as TIFF Class F) |
 | **Lawful interception (`attach_x3`)** | in `handle` after decrypt **and** after the authentication decision; plus both crypto bridges; in a conference room, on the seat's ingress right after the shared ingress chain accepted it and on the stream the room sends the seat, built and protected successfully, before it is queued; on a WebSocket-takeover leg, in `WsRegistry::dispatch` after the gate, the SRTP authentication and the latch, and in the bridge's drain task on the plaintext packet it sent, after it was protected and before the datagram goes out | plaintext RTP the engine **accepted**, and what the engine **sent** the seat |
 
 The X3 tap is the strictest, and deliberately so. It must never deliver ciphertext (the agency has

@@ -1,4 +1,4 @@
-//! The per-datagram cost of the engine's fax receiving terminal ([`ReceiveCore`]).
+//! The per-datagram cost of the engine's fax terminals ([`ReceiveCore`], [`SendCore`]).
 //!
 //! A T.38 sender's whole session (training, one page, the post-message exchange and DCN) is
 //! captured once from the fax crate's sending terminal, then replayed into a fresh terminal per
@@ -7,6 +7,9 @@
 //! IFP decoding, the T.30 state machine and the page data pushed into the collector, plus the
 //! answers staged. The page's decode and TIFF append are counted too: the actor runs them on the
 //! blocking pool, but they are still work the box does per page.
+//!
+//! The sending terminal is measured the same way against a captured receiver's session; its
+//! per-page cost, coding the page from the TIFF for the DCS, is counted in too.
 //!
 //! All addresses are the RFC 5737 documentation range.
 
@@ -18,15 +21,19 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use siphon_rtp_datapath::{EndpointId, RxPacket, SourceFilter};
-use siphon_rtp_engine::fax_terminal::{FaxReceiveConfig, ReceiveCore};
-use siphon_rtp_fax::t30::{Coding, ReceiverConfig, TransmitterConfig};
+use siphon_rtp_engine::fax_terminal::{
+    FaxReceiveConfig, FaxRole, FaxSendConfig, ReceiveCore, SendCore,
+};
+use siphon_rtp_fax::t30::{Coding, PageQuality, ReceiverConfig, TransmitterConfig};
 use siphon_rtp_fax::t4::{EncoderConfig, PageEncoder};
 use siphon_rtp_fax::terminal::{
-    LinkConfig, ReceivingConfig, SendingConfig, SendingEvent, SendingTerminal,
+    LinkConfig, PageData, ReceivingConfig, ReceivingTerminal, SendingConfig, SendingEvent,
+    SendingTerminal,
 };
 use siphon_rtp_fax::tiff::{Document, FaxQuality, PagePreparer, TiffWriter, WrittenPage};
 
@@ -203,6 +210,122 @@ fn replay(mut core: ReceiveCore, inputs: &[(u64, Input)]) -> ReceiveCore {
     core
 }
 
+fn send_config(ecm: bool) -> FaxSendConfig {
+    FaxSendConfig {
+        call_id: "fax-bench".into(),
+        from_tag: "caller".into(),
+        fax_id: "fax-2".into(),
+        sip_call_id: None,
+        endpoint: ENDPOINT,
+        accepted_source: SourceFilter::Exact(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))),
+        learns: true,
+        egress_dst: caller(),
+        terminal: SendingConfig {
+            link: LINK,
+            transmitter: TransmitterConfig {
+                local_ident: "0001".into(),
+                pages: 1,
+                ecm,
+                ..TransmitterConfig::default()
+            },
+        },
+        path: PathBuf::from("/nonexistent/out.tif"),
+        document: Arc::from(document()),
+        events: None,
+    }
+}
+
+/// One session of a receiving terminal against a sending core, every input to the core recorded.
+fn capture_send(ecm: bool) -> Vec<(u64, Input)> {
+    let mut far = ReceivingTerminal::new(ReceivingConfig {
+        link: LINK,
+        receiver: ReceiverConfig {
+            local_ident: "0002".into(),
+            ecm,
+            ..ReceiverConfig::default()
+        },
+    })
+    .unwrap();
+    let mut core = SendCore::new(&send_config(ecm)).unwrap();
+    let mut inputs = Vec::new();
+    let mut out = Vec::new();
+    let mut now = 0;
+    core.start(0);
+    far.start(0);
+    loop {
+        if let Some(work) = core.take_work() {
+            core.prepare_done(work.run(), now);
+        }
+        if core.ending().is_some() {
+            return inputs;
+        }
+        let Some(next) = [core.next_deadline(), far.next_deadline()]
+            .into_iter()
+            .flatten()
+            .min()
+        else {
+            return inputs;
+        };
+        now = now.max(next);
+        core.tick(now);
+        inputs.push((now, Input::Tick));
+        loop {
+            out.clear();
+            if core.poll_transmit(now, &mut out).is_none() {
+                break;
+            }
+            let mut ended = false;
+            far.receive(&out, now, |data| {
+                if matches!(data, PageData::PageEnded) {
+                    ended = true;
+                }
+            })
+            .unwrap();
+            if ended {
+                far.page_complete(PageQuality::Good, now);
+            }
+        }
+        far.tick(now);
+        while far.poll_event().is_some() {}
+        loop {
+            out.clear();
+            if !far.poll_transmit(now, &mut out).unwrap() {
+                break;
+            }
+            let packet = RxPacket {
+                endpoint: ENDPOINT,
+                source: caller(),
+                arrival: 0,
+                data: Bytes::copy_from_slice(&out),
+            };
+            core.datagram(&packet, now);
+            inputs.push((now, Input::Datagram(packet)));
+        }
+    }
+}
+
+/// Replay `inputs` into a sending `core`, as the actor would drive it.
+fn replay_send(mut core: SendCore, inputs: &[(u64, Input)]) -> SendCore {
+    let mut out = Vec::with_capacity(512);
+    for (now, input) in inputs {
+        match input {
+            Input::Datagram(packet) => {
+                black_box(core.datagram(packet, *now));
+            }
+            Input::Tick => core.tick(*now),
+        }
+        while core.poll_transmit(*now, &mut out).is_some() {
+            out.clear();
+        }
+        if let Some(work) = core.take_work() {
+            core.prepare_done(work.run(), *now);
+        }
+        core.take_events().for_each(drop);
+    }
+    assert!(core.ending().is_some(), "the replayed session ends");
+    core
+}
+
 fn benches(criterion: &mut Criterion) {
     let mut group = criterion.benchmark_group("fax_terminal");
     for (label, ecm) in [
@@ -223,6 +346,26 @@ fn benches(criterion: &mut Criterion) {
                     core
                 },
                 |core| replay(core, &inputs),
+                BatchSize::SmallInput,
+            );
+        });
+    }
+
+    for (label, ecm) in [("send_session_ecm", true), ("send_session_no_ecm", false)] {
+        let inputs = capture_send(ecm);
+        let datagrams = inputs
+            .iter()
+            .filter(|(_, input)| matches!(input, Input::Datagram(_)))
+            .count();
+        group.throughput(Throughput::Elements(u64::try_from(datagrams).unwrap()));
+        group.bench_function(label, |bencher| {
+            bencher.iter_batched(
+                || {
+                    let mut core = SendCore::new(&send_config(ecm)).unwrap();
+                    core.start(0);
+                    core
+                },
+                |core| replay_send(core, &inputs),
                 BatchSize::SmallInput,
             );
         });

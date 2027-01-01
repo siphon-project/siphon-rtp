@@ -753,7 +753,30 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                     client,
                     &call_id,
                     &from_tag,
-                    super::fax_control::FaxReceiveRequest {
+                    super::fax_control::FaxRequest {
+                        path,
+                        local_station_id,
+                        ecm,
+                        max_rate_bps,
+                        sip_call_id,
+                    },
+                )
+                .await
+            }
+            Command::FaxSend {
+                call_id,
+                from_tag,
+                path,
+                local_station_id,
+                ecm,
+                max_rate_bps,
+                sip_call_id,
+            } => {
+                self.fax_send(
+                    client,
+                    &call_id,
+                    &from_tag,
+                    super::fax_control::FaxRequest {
                         path,
                         local_station_id,
                         ecm,
@@ -1360,6 +1383,7 @@ pub(super) fn command_name(command: &Command) -> &'static str {
         Command::OpenDataChannel { .. } => "open_data_channel",
         Command::SetFloorKeys { .. } => "set_floor_keys",
         Command::FaxReceive { .. } => "fax_receive",
+        Command::FaxSend { .. } => "fax_send",
         Command::FaxStop { .. } => "fax_stop",
         // [`Command`] is `#[non_exhaustive]`. A verb this engine has no arm for still has to be
         // *named* in the log line and in the `unsupported command: …` error the dispatch returns,
@@ -1414,6 +1438,7 @@ pub(super) fn command_call_id(command: &Command) -> Option<&str> {
         | Command::JoinLeg { call_id, .. }
         | Command::UnjoinLeg { call_id, .. }
         | Command::FaxReceive { call_id, .. }
+        | Command::FaxSend { call_id, .. }
         | Command::FaxStop { call_id, .. } => Some(call_id),
         Command::AttachWsSplit(attach) => Some(&attach.call_id),
         Command::DetachWsSplit(detach) => Some(&detach.call_id),

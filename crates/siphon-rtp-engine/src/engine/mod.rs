@@ -810,7 +810,7 @@ struct Call {
     payload_type_map: payload_type_map::PayloadTypeMap,
     /// Which creation of this call-id this is, so a command that awaited knows it is still the one.
     instance: u64,
-    /// The fax armed on the call (`fax_receive`), and its terminal once the peer switched to T.38.
+    /// The fax armed on the call (`fax_receive` or `fax_send`), and its terminal once the peer switched to T.38.
     fax: Option<fax_control::FaxArm>,
 }
 
@@ -1298,7 +1298,7 @@ pub struct Engine<D: Datapath> {
     recordings: DashMap<String, AudioRecording>,
     /// Monotonic source for `recording_id`, so two recordings on one call never collide.
     next_recording_id: std::sync::atomic::AtomicU64,
-    /// Monotonic source for `fax_id` (`fax_receive`).
+    /// Monotonic source for `fax_id` (`fax_receive`, `fax_send`).
     next_fax_id: std::sync::atomic::AtomicU64,
     /// How long, in milliseconds, a seat or hold waits for a DTLS leg's handshake
     /// (`DTLS_KEY_WAIT`); a field only so a test can shorten it.

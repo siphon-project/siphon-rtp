@@ -137,6 +137,7 @@ impl Command {
             | Command::StartRecording { call_id, .. }
             | Command::StopRecording { call_id, .. }
             | Command::FaxReceive { call_id, .. }
+            | Command::FaxSend { call_id, .. }
             | Command::FaxStop { call_id, .. }
             | Command::AddRecordingSource { call_id, .. }
             | Command::RemoveRecordingSource { call_id, .. }

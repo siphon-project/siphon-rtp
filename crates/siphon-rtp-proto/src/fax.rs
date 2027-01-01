@@ -1,5 +1,5 @@
-//! Fax termination: the shapes [`crate::Command::FaxReceive`], [`crate::Command::FaxStop`] and the
-//! `Fax*` events share.
+//! Fax termination: the shapes [`crate::Command::FaxReceive`], [`crate::Command::FaxSend`],
+//! [`crate::Command::FaxStop`] and the `Fax*` events share.
 //!
 //! The engine is the fax terminal (ITU-T T.30 over T.38, ITU-T T.38 Annex D UDPTL) on a single-leg
 //! call: it answers or calls the remote fax machine and reads or writes a TIFF Class F file
@@ -197,6 +197,46 @@ mod tests {
                 call_id: "c".into(),
                 from_tag: "f".into(),
                 path: "/tmp/in.tif".into(),
+                local_station_id: None,
+                ecm: None,
+                max_rate_bps: None,
+                sip_call_id: None,
+            }
+        );
+        assert_eq!(json(&decoded), minimal);
+    }
+
+    #[test]
+    fn fax_send_wire_shape_and_its_minimal_form() {
+        let full = Command::FaxSend {
+            call_id: "c".into(),
+            from_tag: "f".into(),
+            path: "/var/spool/fax/out.tif".into(),
+            local_station_id: Some("+1 555 0100".into()),
+            ecm: Some(false),
+            max_rate_bps: Some(9_600),
+            sip_call_id: Some("a84b4c76e66710@pc33.example.com".into()),
+        };
+        assert_eq!(
+            json(&full),
+            concat!(
+                r#"{"command":"fax_send","call_id":"c","from_tag":"f","#,
+                r#""path":"/var/spool/fax/out.tif","local_station_id":"+1 555 0100","#,
+                r#""ecm":false,"max_rate_bps":9600,"#,
+                r#""sip_call_id":"a84b4c76e66710@pc33.example.com"}"#
+            )
+        );
+        let minimal = concat!(
+            r#"{"command":"fax_send","call_id":"c","from_tag":"f","#,
+            r#""path":"/tmp/out.tif"}"#
+        );
+        let decoded: Command = serde_json::from_str(minimal).expect("decodes");
+        assert_eq!(
+            decoded,
+            Command::FaxSend {
+                call_id: "c".into(),
+                from_tag: "f".into(),
+                path: "/tmp/out.tif".into(),
                 local_station_id: None,
                 ecm: None,
                 max_rate_bps: None,
