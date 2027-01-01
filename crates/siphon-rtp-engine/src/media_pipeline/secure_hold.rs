@@ -219,23 +219,24 @@ impl Direction {
 
     /// RFC 4961 symmetric RTCP: the party this direction sends to keeps its RTCP port at `source`,
     /// where an RTCP datagram of its own came from. The caller has checked the proof. Learned once
-    /// for as long as the party's RTP stays on the IP it had then (`rtp_ip`, the IP its RTP latched
-    /// on; the RTCP source's own when RTP has not latched): a later source moves nothing, and an RTP
-    /// latch that moved to another IP (a NAT rebind the RTP latch followed on the same SSRC) frees the
-    /// port to be learned again under the same proof (docs/security-and-nat.md §4 layer 3). A
+    /// for as long as the party's RTP stays on the address it had then (`rtp_source`, the address its
+    /// RTP latched on; the RTCP source's own when RTP has not latched): a later source moves nothing,
+    /// and an RTP latch that moved to another address (a NAT rebind of the IP or only of the port,
+    /// which the RTP latch followed on the same SSRC) frees the port to be learned again under the
+    /// same proof (docs/security-and-nat.md §4 layer 3). A
     /// direction with no RTCP port of its own to send to keeps none, and a source that names no
     /// place moves nothing.
     pub(super) fn follow_rtcp_source(
         &mut self,
         source: SocketAddr,
-        rtp_ip: Option<std::net::IpAddr>,
+        rtp_source: Option<SocketAddr>,
     ) {
         if self.rtcp_learned_for.is_some() || !is_real_address(&source) {
             return;
         }
         if let Some((_, destination)) = self.rtcp_out.as_mut() {
             *destination = source;
-            self.rtcp_learned_for = Some(rtp_ip.unwrap_or(source.ip()));
+            self.rtcp_learned_for = Some(rtp_source.unwrap_or(source));
         }
     }
 
@@ -449,13 +450,15 @@ impl MediaCall {
         if !is_rtcp_datagram(&packet.data) {
             return Ingress::DroppedFromPeer;
         }
-        // A party learned on one IP and since moved to another by the RTP latch (same SSRC) may
-        // have its RTCP port learned again.
-        let rtp_ip = lock.and_then(|lock| lock.locked);
-        if let (Some(toward), Some(rtp_ip)) = (toward.as_deref_mut(), rtp_ip) {
+        // A party learned at one RTP address and since moved to another by the RTP latch (same SSRC:
+        // a NAT rebind of the IP or of the port) may have its RTCP port learned again.
+        let rtp_source = direction
+            .as_ref()
+            .and_then(|direction| direction.source_latch.source());
+        if let (Some(toward), Some(rtp_source)) = (toward.as_deref_mut(), rtp_source) {
             if toward
                 .rtcp_learned_for
-                .is_some_and(|learned| learned != rtp_ip)
+                .is_some_and(|learned| learned != rtp_source)
             {
                 toward.rtcp_learned_for = None;
             }
@@ -496,7 +499,7 @@ impl MediaCall {
             };
             if !admitted {
                 relay.refusals.log(
-                    Refusal::NotAuthenticated,
+                    Refusal::NewSource,
                     RefusalContext {
                         component: "media-pipeline rtcp",
                         call_id: &self.call_id,
@@ -544,7 +547,7 @@ impl MediaCall {
         // RTCP port is. The reverse direction's RTCP follows it, on the port the party keeps it on.
         if verdict == Ingress::Accepted && proven {
             if let Some(toward) = toward {
-                toward.follow_rtcp_source(packet.source, rtp_ip);
+                toward.follow_rtcp_source(packet.source, rtp_source);
             }
         }
         verdict

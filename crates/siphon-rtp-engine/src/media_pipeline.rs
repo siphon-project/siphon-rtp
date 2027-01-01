@@ -844,7 +844,7 @@ pub struct Direction {
     /// [`Direction::handle`]). RTCP is rare next to RTP, but it is still per-call traffic and this
     /// keeps the relay allocation-free; it grows once to the largest compound the leg has seen.
     rtcp_scratch: Vec<u8>,
-    rtcp_learned_for: Option<std::net::IpAddr>,
+    rtcp_learned_for: Option<SocketAddr>,
     /// Sample-rate converter when the ingress codec rate differs from the egress codec rate.
     resampler: Option<Resampler>,
     /// Single-channel noise suppression on this direction's decoded ingress audio, applied in place
@@ -5614,27 +5614,33 @@ mod tests {
             &mut out,
             &mut events,
         );
-        call.process(
-            &rx(1, "127.0.0.7:5000", ulaw_rtp(2, 0xFF)),
-            &mut out,
-            &mut events,
-        );
-        out.clear();
-        assert_eq!(
-            call.process(&rx(3, "127.0.0.7:5777", right), &mut out, &mut events),
-            Ingress::Accepted,
-            "the rebound party's RTCP, of its SSRC, is learned from its new address"
-        );
-        out.clear();
-        call.process(
-            &rx(2, B_ADDR, receiver_report_of(0x0B0B_0B0B)),
-            &mut out,
-            &mut events,
-        );
-        assert_eq!(
-            out.first().map(|datagram| datagram.dst),
-            Some(addr("127.0.0.7:5777"))
-        );
+        // The same SSRC, first from another port of the same IP, then from another IP.
+        for (sequence, rtp_from, rtcp_from) in [
+            (2, "127.0.0.2:5100", "127.0.0.2:5777"),
+            (3, "127.0.0.7:5000", "127.0.0.7:5888"),
+        ] {
+            call.process(
+                &rx(1, rtp_from, ulaw_rtp(sequence, 0xFF)),
+                &mut out,
+                &mut events,
+            );
+            out.clear();
+            assert_eq!(
+                call.process(&rx(3, rtcp_from, right.clone()), &mut out, &mut events),
+                Ingress::Accepted,
+                "the rebound party's RTCP, of its SSRC, is learned from its new address"
+            );
+            out.clear();
+            call.process(
+                &rx(2, B_ADDR, receiver_report_of(0x0B0B_0B0B)),
+                &mut out,
+                &mut events,
+            );
+            assert_eq!(
+                out.first().map(|datagram| datagram.dst),
+                Some(addr(rtcp_from))
+            );
+        }
     }
 
     /// RFC 3550 §6.1, §6.4.1: a Sender Report with its SDES relayed beside a transcoding direction

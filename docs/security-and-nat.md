@@ -2300,9 +2300,10 @@ only who owns them, never what each leg accepts.
   The port of the party the browser's RTCP goes to is the signalled RTCP address (the last real one
   across a hold's `0.0.0.0`, received-from applied) until it is learned, and then the address the
   party's own RTCP came from (symmetric RTCP, RFC 4961), on the proof above and only for a party that
-  learns at all. It is learned once for as long as the party's RTP stays on the IP it had then: a
-  second source moves nothing, and an RTP latch that follows a same-SSRC rebind to another IP frees the
-  port to be learned again under the same proof. With no real address the direction drops: nothing is
+  learns at all. It is learned once for as long as the party's RTP stays on the address it had then: a
+  second source moves nothing, and an RTP latch that follows a same-SSRC rebind to another address (the
+  IP, or only the port) frees the port to be learned again under the same proof. With no real address
+  the direction drops: nothing is
   guessed, and never to the RTP port. The `BYE` the end of the join sends goes to that same address. A
   DTLS host with a separate RTCP port is refused `join-leg-dtls-rtcp-not-muxed` (RFC 5764, RFC 8842),
   and a re-offer of a joined host that moves its RTCP address, or drops the port for `a=rtcp-mux`, is

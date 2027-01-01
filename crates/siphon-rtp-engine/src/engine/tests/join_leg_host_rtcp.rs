@@ -616,10 +616,35 @@ fn a_failed_join_gives_a_two_party_host_its_rtcp_relay_back_both_ways() {
 
 /// A two-leg SDES host is a bridge between two actors: a failed join cannot rebuild it (its bridge
 /// flows are gone), so the failure says so, names the host to delete, and no RTCP crosses it any more.
+/// A control before the join shows RTCP does cross it in the callee-to-host direction, so the zero
+/// after is meaningful there; the host's own SRTCP does not cross this rig before the join either, so
+/// the error text is the carrier for that direction.
 #[test]
 fn a_failed_join_stops_a_bridged_two_leg_sdes_host_and_names_it() {
     on_big_stack(async {
         let mut rig = separate_rtcp_rig(HostKeying::Sdes, true).await;
+        let callee = rig.callee_rtcp.take().expect("callee RTCP port");
+        let toward_host = receiver_report(BROWSER_SSRC);
+        // Positive control: before the join the callee's RTCP reaches the host's RTCP port (the
+        // host's own SRTCP does not cross in this rig whichever way it is sent, so that direction
+        // carries no control and only the callee's is asserted after).
+        let mut crossed = false;
+        for _ in 0..10 {
+            callee
+                .socket
+                .send_to(&toward_host, callee.engine)
+                .await
+                .expect("send");
+            let port = rig.caller_rtcp.as_ref().expect("port");
+            if datagrams_within(&port.socket, Duration::from_millis(100)).await > 0 {
+                crossed = true;
+                break;
+            }
+        }
+        assert!(
+            crossed,
+            "the callee's RTCP reaches the host before the join"
+        );
         rig.engine
             .join_retarget_fault
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -634,8 +659,20 @@ fn a_failed_join_stops_a_bridged_two_leg_sdes_host_and_names_it() {
                 )),
             "{reason}"
         );
-        // Nothing of the host's RTCP crosses to the callee any more.
-        let callee = rig.callee_rtcp.take().expect("callee RTCP port");
+        // Nothing crosses the stopped host any more, in either direction.
+        for _ in 0..5 {
+            callee
+                .socket
+                .send_to(&toward_host, callee.engine)
+                .await
+                .expect("send");
+        }
+        let port = rig.caller_rtcp.as_ref().expect("port");
+        assert_eq!(
+            datagrams_within(&port.socket, Duration::from_millis(300)).await,
+            0,
+            "a stopped host relays no RTCP to the host"
+        );
         let report = receiver_report(HOST_REPORT_SSRC);
         for _ in 0..5 {
             let wire = rig.sealed_for_host_port(&report);
@@ -645,7 +682,7 @@ fn a_failed_join_stops_a_bridged_two_leg_sdes_host_and_names_it() {
         assert_eq!(
             datagrams_within(&callee.socket, Duration::from_millis(300)).await,
             0,
-            "a stopped host relays no RTCP"
+            "and none to the callee"
         );
     });
 }
