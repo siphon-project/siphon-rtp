@@ -162,6 +162,11 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   standard for a receiver without fine. `fax_page` follows the receiver's answer to each page,
   `fax_completed` its confirmation of the last one. Both terminals now share one source gate, actor
   and registry. Tested end to end against a live T.38 receiver whose decoded rows match the file.
+- **An armed `fax_send` calls with CNG.** Until the far end switches to T.38, the engine plays the
+  calling tone toward it on the audio (T.30 §4.2: 1100 Hz, on 0.5 s, off 3 s), so a gateway that
+  listens for it re-offers T.38, which is how an outbound fax call gets switched. CNG ends at the
+  switch, at `fax_stop` or with the call, and is never reported as a `play_finished`. While a fax
+  is armed, `stop_media` and `set_play_gain` are refused `fax-active` as well.
 
 ## [1.15.0] — 2026-12-31
 

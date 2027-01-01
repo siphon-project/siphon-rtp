@@ -7,6 +7,9 @@
 //! until the peer re-offers, so a caller that never switches is still on its call. What arming does
 //! change at once is everything else that would talk over the fax: prompts and recordings stop
 //! (`PlayFinished` / `RecordingFinished` reason `fax`), and new ones are refused `fax-active`.
+//! An armed sender calls with CNG (T.30 §4.2) on the audio until the switch, the tone a far
+//! gateway listens for before it re-offers T.38; the engine plays it for itself, so no
+//! `PlayFinished` is ever sent for it, and the playback verbs cannot reach it.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,6 +18,7 @@ use siphon_rtp_datapath::{AddressFamily, Datapath, Endpoint, FlowAction};
 use siphon_rtp_fax::t30::{ReceiverConfig, TransmitterConfig};
 use siphon_rtp_fax::terminal::{LinkConfig, ReceivingConfig, SendingConfig};
 use siphon_rtp_fax::tiff::Document;
+use siphon_rtp_media::tone::{ToneRepeat, ToneSegment, ToneSpec, ToneSpecError};
 use siphon_rtp_proto::{
     CmdResult, Command, Event, FaxDirection, FaxFailReason, FaxStatus, FaxTransport, PlayEndReason,
     ProfileFlags, RecordingEndReason, FAX_MIN_RATE_BPS,
@@ -32,6 +36,15 @@ use super::{error_result, ok_empty, ok_sdp, ClientId, Engine, LegBind, PipelineK
 /// The largest file `fax_send` reads. A fine A4 page coded MMR is tens of kilobytes, so this is
 /// hundreds of pages; it bounds what the engine holds for the life of the fax.
 const MAX_SEND_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// CNG, the calling tone of a fax terminal that places a call (T.30 §4.2, Figure 9): 1100 Hz,
+/// on 0.5 s, off 3 s, repeated until the call switches or the fax ends.
+fn calling_tone() -> Result<ToneSpec, ToneSpecError> {
+    ToneSpec::new(
+        &[ToneSegment::single(1100, 500), ToneSegment::silence(3000)],
+        ToneRepeat::Forever,
+    )
+}
 
 /// What the armed fax does with its document.
 #[derive(Debug, Clone)]
@@ -101,6 +114,8 @@ pub(super) struct FaxArm {
     /// The peer's image address and the T.38 parameters the running session was answered with: a
     /// later re-offer is only a refresh if it changes neither.
     pub(super) session: Option<(std::net::SocketAddr, t38::T38Negotiation)>,
+    /// A sender's CNG on the audio: the engine play id it runs under until the switch.
+    pub(super) calling_tone: Option<u64>,
 }
 
 impl FaxArm {
@@ -315,11 +330,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 );
             }
         }
-        let fax_id = format!(
-            "fax-{}",
-            self.next_fax_id
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
+        let fax_number = self
+            .next_fax_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let fax_id = format!("fax-{fax_number}");
         // Nothing may talk over the fax: prompts and recordings end, reason `fax`.
         self.cancel_pending_fetches_for_call(call_id, PlayEndReason::Fax);
         self.media
@@ -347,6 +361,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .sip_call_id
             .or_else(|| call.near_sip_call_id.clone());
         let direction = role.direction();
+        // A sender calls with CNG until the far end switches (T.30 §4.2), under an engine play id
+        // of this arm's own, so a stop for an earlier arm cannot end it.
+        let calling = (direction == FaxDirection::Send).then(|| {
+            (
+                crate::media_pipeline::ENGINE_PLAY_IDS
+                    + fax_number % crate::media_pipeline::ENGINE_PLAY_IDS,
+                super::play::play_toward_a(from_tag, call.to_tag.as_deref(), None),
+            )
+        });
         call.fax = Some(FaxArm {
             fax_id: fax_id.clone(),
             from_tag: from_tag.to_string(),
@@ -358,14 +381,48 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             max_rate_bps: request.max_rate_bps,
             progress: None,
             session: None,
+            calling_tone: calling.map(|(play_id, _)| play_id),
         });
         drop(call);
         tracing::info!(target: "siphon_rtp::fax", %call_id, %fax_id, ?direction, "fax armed");
+        if let Some((play_id, toward_a)) = calling {
+            self.start_calling_tone(call_id, &fax_id, play_id, toward_a)
+                .await;
+        }
         let mut result = ok_empty();
         if let CmdResult::Ok { fax_id: slot, .. } = &mut result {
             *slot = Some(fax_id);
         }
         result
+    }
+
+    /// Start an armed sender's CNG on the audio, then make sure it does not outlive the arm: a
+    /// `fax_stop`, a switch or the call's end may have come first, and its stop may have reached
+    /// the pipeline before this start did, so the arm is read again after the start and the tone
+    /// stopped if the arm is gone or already switched.
+    async fn start_calling_tone(&self, call_id: &str, fax_id: &str, play_id: u64, toward_a: bool) {
+        let started = match calling_tone() {
+            Ok(tone) => {
+                self.start_engine_tone(call_id, toward_a, play_id, tone)
+                    .await
+            }
+            Err(error) => {
+                tracing::error!(target: "siphon_rtp::fax", %call_id, %error, "the CNG cadence does not build");
+                false
+            }
+        };
+        if !started {
+            tracing::warn!(target: "siphon_rtp::fax", %call_id, %fax_id, "CNG did not start: the far end is not called as a fax, and must switch on its own");
+            return;
+        }
+        let still_calling = self.calls.get(call_id).is_some_and(|call| {
+            call.fax
+                .as_ref()
+                .is_some_and(|arm| arm.fax_id == fax_id && arm.session.is_none() && !arm.finished())
+        });
+        if !still_calling {
+            self.stop_engine_tone(call_id, play_id).await;
+        }
     }
 
     /// Whether `verb` may arm `call_id`: a single-leg call on the engine's own media pipeline,
@@ -431,6 +488,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return;
         }
         arm.role.discard().await;
+        // Still on audio: an armed sender's CNG ends with the fax.
+        if let Some(play_id) = arm.calling_tone {
+            self.stop_engine_tone(call_id, play_id).await;
+        }
         if let Some(events) = self.event_sink(owner) {
             let _ = events.try_send(Event::FaxFailed {
                 call_id: call_id.to_string(),
@@ -467,7 +528,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     }
 
     /// The refusal for a verb an armed call must not take, or `None`: a prompt or recording would
-    /// talk over the fax, and a join, a seat or a takeover would move the media the fax is on.
+    /// talk over the fax, a playback verb would reach an armed sender's CNG (the only playback an
+    /// armed call has), and a join, a seat or a takeover would move the media the fax is on.
     pub(super) fn fax_active_refusal(
         &self,
         client: ClientId,
@@ -476,6 +538,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let refused = matches!(
             command,
             Command::PlayMedia { .. }
+                | Command::StopMedia { .. }
+                | Command::SetPlayGain { .. }
                 | Command::PlayDtmf { .. }
                 | Command::StartRecording { .. }
                 | Command::JoinLeg { .. }
