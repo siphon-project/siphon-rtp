@@ -248,7 +248,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(mut call) = self.calls.get_mut(call_id) {
             // The WS server is the far side now, as on a negotiated takeover.
             call.far_codec = None;
-            call.pipeline = PipelineKind::Ws;
+            self.set_pipeline(&mut call, PipelineKind::Ws);
         }
         // The interception follows the leg onto the bridge (already tapped at registration; this is
         // the locked pass that settles a concurrent attach and ends the deliveries if it fails).
@@ -294,7 +294,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let Some(mut call) = self.calls.get_mut(call_id) {
             // The state `promote_to_processing` builds a single-leg anchor from: no far codec (a
             // far codec selects its two-leg branch) and a passthrough pipeline to promote.
-            call.pipeline = PipelineKind::Passthrough;
+            self.set_pipeline(&mut call, PipelineKind::Passthrough);
             call.far_codec = None;
         }
         let restored = self
@@ -303,7 +303,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .and_then(|()| {
                 if let Some(mut call) = self.calls.get_mut(call_id) {
                     call.far_codec = call.near_codec.clone();
-                    call.pipeline = PipelineKind::Media;
+                    self.set_pipeline(&mut call, PipelineKind::Media);
                 }
                 if has_ice {
                     self.follow_ice_selection(endpoint);
@@ -404,7 +404,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             return Err("ws-bridge-detach-anchor: the DTLS leg's key was not held".to_string());
         }
         if let Some(mut call) = self.calls.get_mut(call_id) {
-            call.pipeline = PipelineKind::Passthrough;
+            self.set_pipeline(&mut call, PipelineKind::Passthrough);
             if has_ice {
                 call.caller_source_posture = super::super::negotiate::SourcePosture::Ice;
             }
@@ -426,7 +426,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // A single-leg pipeline encodes back into the codec the caller sends, as `answer_local`
             // records it.
             call.far_codec = call.near_codec.clone();
-            call.pipeline = PipelineKind::Media;
+            self.set_pipeline(&mut call, PipelineKind::Media);
         }
         self.give_pipeline_recordings(call_id, recordings);
         if let Some(key) = key {
@@ -462,7 +462,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .owned_call_internal(call_id, |call| call.caller_source_posture)
             .ok_or_else(|| "call no longer exists".to_string())?;
         if let Some(mut call) = self.calls.get_mut(call_id) {
-            call.pipeline = PipelineKind::Passthrough;
+            self.set_pipeline(&mut call, PipelineKind::Passthrough);
             if has_ice {
                 call.caller_source_posture = super::super::negotiate::SourcePosture::Ice;
             }
@@ -472,7 +472,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .await
         {
             if let Some(mut call) = self.calls.get_mut(call_id) {
-                call.pipeline = PipelineKind::Ws;
+                self.set_pipeline(&mut call, PipelineKind::Ws);
                 call.caller_source_posture = posture;
             }
             self.give_bridge_recordings(call_id, recordings).await;
@@ -482,7 +482,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // A single-leg pipeline encodes back into the codec the caller sends, as `answer_local`
             // records it.
             call.far_codec = call.near_codec.clone();
-            call.pipeline = PipelineKind::Media;
+            self.set_pipeline(&mut call, PipelineKind::Media);
         }
         self.stop_ws_bridge(call_id, WsBridgeEndReason::Detached)
             .await;

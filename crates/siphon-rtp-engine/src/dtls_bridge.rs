@@ -45,6 +45,8 @@ use crate::x3::X3Taps;
 mod both;
 pub(crate) mod both_hold;
 mod handle;
+mod ice_probe;
+pub(crate) use ice_probe::IceProbeKey;
 pub(crate) mod hold;
 mod latch;
 mod pipeline;
