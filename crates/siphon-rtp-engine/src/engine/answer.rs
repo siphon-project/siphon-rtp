@@ -927,7 +927,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // call: A offers `sendonly` and B answers `recvonly` (RFC 3264 §8.4), so neither party is
             // expected to send and the call is held rather than dead.
             call.far_direction = info.direction;
-            call.pipeline = pipeline;
+            self.set_pipeline(&mut call, pipeline);
             call.relay_flows = relay_flows;
             // The in-kernel text `Forward` flows, kept so text observability can promote/demote the
             // text stream while the audio relay stays on its own fast path. Empty for a secure text

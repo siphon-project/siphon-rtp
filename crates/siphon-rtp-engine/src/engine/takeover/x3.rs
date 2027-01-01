@@ -100,7 +100,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// deliveries end loudly, never left attached and deaf.
     pub(super) async fn rehold_relay_for_x3(&self, call_id: &str) {
         if let Some(mut call) = self.calls.get_mut(call_id) {
-            call.pipeline = PipelineKind::Passthrough;
+            self.set_pipeline(&mut call, PipelineKind::Passthrough);
         }
         self.carry_x3_across_answer(call_id).await;
     }
