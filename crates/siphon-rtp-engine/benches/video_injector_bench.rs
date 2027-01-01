@@ -5,11 +5,13 @@
 )]
 
 //! The per-datagram cost the first-IDR injector (RFC 6184 §8.1, `answer_local` far video) adds to a
-//! plain bridge flow. Four arms through the same `SrtpBridge::handle` over the UDP loopback datapath:
+//! plain bridge flow. Five arms through the same `SrtpBridge::handle` over the UDP loopback datapath:
 //! the plain flow with no injector (the baseline the others are held to), the injector settled (what
 //! the flow costs for the few hundred milliseconds between the IDR and the sweep that returns the
 //! stream to the kernel), the injector armed and dropping a non-IDR slice (no send), and the
-//! injector's own `admit` on a settled and on an armed flow with no sockets.
+//! injector's own `admit` on a settled and on an armed flow with no sockets. A fifth arm,
+//! `bridge_plain_ice_followed`, is the baseline flow whose egress endpoint runs ICE: the same
+//! datagram sent to the validated pair read from the bridge's `ice_paths` instead of the latch map.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -17,7 +19,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
-use siphon_rtp_datapath::{Datapath, EndpointId, RxPacket, SourceFilter};
+use siphon_rtp_datapath::{Datapath, EndpointId, IceConfig, RxPacket, SourceFilter};
 use siphon_rtp_engine::srtp_bridge::{BridgeCallPlan, BridgeFlowPlan, SrtpBridge};
 use siphon_rtp_engine::video_injector::VideoInjector;
 use siphon_rtp_media::h264::ParameterSets;
@@ -44,10 +46,12 @@ fn video_packet(sequence: u16, marker: bool, nal: u8) -> Vec<u8> {
     packet
 }
 
-/// A plain flow, with `injector` on it when given, and the sink its datagrams go to.
+/// A plain flow, with `injector` on it when given, and the sink its datagrams go to. With `ice` the
+/// egress endpoint runs ICE and the sink is its validated pair.
 fn flow(
     runtime: &Runtime,
     injector: Option<Arc<VideoInjector>>,
+    ice: bool,
 ) -> (SrtpBridge<UdpLoopbackDatapath>, EndpointId, UdpSocket) {
     runtime.block_on(async {
         let datapath = UdpLoopbackDatapath::new();
@@ -56,6 +60,16 @@ fn flow(
         let sink = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
+        if ice {
+            datapath.set_ice(
+                egress,
+                Some(IceConfig {
+                    local_ufrag: "AAAAAA".to_string(),
+                    local_pwd: "apasswordapasswordapas".to_string(),
+                }),
+            );
+            datapath.adopt_source(egress, sink.local_addr().unwrap());
+        }
         let bridge = SrtpBridge::new(datapath);
         bridge.register(BridgeCallPlan {
             near_leg: None,
@@ -93,15 +107,17 @@ fn injector_benches(criterion: &mut Criterion) {
     };
 
     let mut group = criterion.benchmark_group("video_injector");
-    for (name, injector) in [
-        ("bridge_plain_baseline", None),
-        ("bridge_settled_injector", Some(settled())),
+    for (name, injector, ice) in [
+        ("bridge_plain_baseline", None, false),
+        ("bridge_plain_ice_followed", None, true),
+        ("bridge_settled_injector", Some(settled()), false),
         (
             "bridge_armed_drops_a_slice",
             Some(Arc::new(VideoInjector::new(sets()))),
+            false,
         ),
     ] {
-        let (bridge, ingress, _sink) = flow(&runtime, injector);
+        let (bridge, ingress, _sink) = flow(&runtime, injector, ice);
         let packet = RxPacket {
             endpoint: ingress,
             source,

@@ -29,6 +29,15 @@ tokio::task_local! {
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// Take ICE off `endpoint`, whose connectivity check no longer gates it. A flow the SDES bridge
+    /// already holds on it was drawn open on the strength of that check, so it is narrowed to the
+    /// address its peer signalled first (`SrtpBridge::ice_disarmed`): were the install that follows to
+    /// fail, the old flow would otherwise keep an open gate on an endpoint nothing gates any more.
+    pub(in crate::engine) fn disarm_ice(&self, endpoint: EndpointId) {
+        self.bridge.ice_disarmed(endpoint);
+        self.datapath.set_ice(endpoint, None);
+    }
+
     /// The source gate of one SDES-bridge flow's ingress endpoint. An endpoint an ICE check gates is
     /// [`SourcePosture::Ice`]: the bridge's own gate runs open because the datapath's layer-4 gate
     /// already admits only the pair a connectivity check validated, and that pair legitimately need not

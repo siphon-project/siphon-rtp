@@ -227,11 +227,16 @@ Only **accept** (and only latch from) media whose source matches the address lea
   flags said, which made `symmetric` and `subnet-source` inert on exactly the leg shape a NATed
   caller reaching an IVR or a mailbox uses: every packet refused, a recording with no audio, and
   nothing the controller could set to fix it but `received_from`.
-- **An ICE leg is the exception on every userspace bridge.** The signalled address is not what gates a
+- **An ICE leg is the exception, on exactly these flows.** The signalled address is not what gates a
   leg whose transport a connectivity check owns (RFC 8445 §7.3.1.3): the datapath's layer-4 gate admits
   only the validated pair, and the bridge's own gate runs open (`SourcePosture::Ice`) so it does not
-  drop that pair for not being the `c=` address. The SDES bridge is drawn this way per endpoint
-  (Layer 4, "The SDES bridge gates on and sends to the validated pair"), as the DTLS bridges are.
+  drop that pair for not being the `c=` address. That applies to (1) the SDES bridge's RTP and RTCP
+  flows, per endpoint and only where the datapath says the endpoint carries ICE
+  (`Engine::bridge_gate`), and (2) the DTLS bridges' **secure** endpoint (`ice_bridge_source`). It
+  does **not** apply to the plain side of a DTLS bridge, nor to its plain RTCP flow, which keep
+  `bridge_source_filter` (`install/dtls.rs`): an ICE party on that side is gated by the datapath's
+  layer 4 and by that signalled-source filter both. Layer 4, "The SDES bridge gates on and sends to
+  the validated pair", has the rest.
 - **Effect on A1:** with `SignalledOnly`, a blind attacker must *also* spoof the signalled source IP
   to land a packet — collapses the off-path attack for non-NAT and full-cone-NAT peers.
 
@@ -623,6 +628,11 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
     | A party the engine keys (SDES, RFC 4568, or DTLS-SRTP, RFC 5764) in the media actor or in a single-leg call it answers or offers itself (`answer_local`, `offer_local`), a DTLS party of a crypto bridge, or an SDES party of the SDES bridge (`Srtp`, `SrtpOfferer`, `SrtpTranscrypt`), once its first key is installed | `Authenticated` | a proposal (the full agent's, or a fresh nominating check from a signalled or a peer-reflexive candidate), committed by a datagram from the proposed source that the leg's inbound key authenticates |
     | SRTP or DTLS-SRTP relayed end to end (the engine holds no key), the plain party of a crypto bridge, an SDES party the DTLS bridge carries on its plain side (`DtlsOffererTranscrypt`, `DtlsTranscrypt`), a conference seat, a WebSocket takeover, a data-only association, a joined or lent leg, and a keyed leg before its first key is installed (a keyed leg moves on the ICE rule until the tick after its first key lands: one 20 ms tick while it has waited under 30 s, up to one second after that, and again whenever a re-classification finds no key installed at that moment) | `IceRule` | a fresh nominating check of equal or higher priority than the selected one, from any authenticated source (a peer-reflexive one included, for a NAT rebind), at once, while the session's replay memory has forgotten nothing and outside the 5 s hold-down of the last move; a lower one, one inside the hold-down and every one after the memory forgot a check are counted (`IceMoveCounters::refusals`) and logged once per source, and a full agent's proposal is not followed |
 
+    **On XDP none of this holds yet:** the `Authenticated` and `Media` rows are the UDP backend's. XDP
+    follows any equal-or-higher nomination on every leg (§4 layer 4, the XDP note above), so there a
+    replayed nominating check of the peer's can re-point an SDES bridge party's ingress and, because
+    the bridge now sends to the validated pair, its egress too. It closes with the XDP part of the
+    later-nomination work.
     On an `Authenticated` leg the gate never commits. It copies a datagram from the proposed source as
     a probe (one in flight, at most 8 per proposal, the excess counted as `probes_capped`; a verdict on
     a probe of an earlier proposal settles nothing) and drops
@@ -718,6 +728,13 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
     `an_sdes_bridge_never_admits_or_answers_a_source_no_check_validated`,
     `an_sdes_caller_on_the_bridge_moves_only_on_a_probe_its_key_authenticates`,
     `a_replayed_check_does_not_move_an_sdes_bridge_party`, `a_non_ice_sdes_caller_keeps_the_exact_source_gate`).
+  - **A held SDES bridge keeps following the pair.** Holding a call in the decoding actor
+    (Layer 5d-ii) builds the actor with each ICE leg's egress held until the pair is delivered (on an
+    engine with no full agent), and starts the same follower a `*Media` answer does
+    (`Engine::follow_actor_ice`), so media reaches the party at its validated pair while held and a
+    later nomination is followed under the authority rules above. A release rebuilds the bridge flows,
+    which subscribe to the pair again, and keeps their gate open. Tests: `tests/ice_lite_nat_media.rs`
+    (`a_held_sdes_bridge_follows_the_validated_pair_and_a_later_nomination`).
   - **The engine's own pipeline follows the selection too.** A call `answer_local` terminates itself
     (IVR, announcement, echo, voicemail) runs the agent on its one leg when the engine runs agents.
     Its pipeline starts with the layer-2 gate open (the datapath's layer-4 gate admits only the
@@ -1220,14 +1237,24 @@ is wrong, and encryption defeats A2 eavesdrop.
   `FlowAction::Redirect` slow path, which **bypasses** the datapath's Forward-path layer-2 gate. The
   bridge therefore **re-enforces** the signalled-source gate itself (`bridge_source_filter`, the same
   `Exact`/`Subnet`/`Any` policy as `ingress_rule`) before any crypto — an off-path spray is dropped at
-  the bridge, not decrypted. **On an ICE-gated DTLS leg the filter on the secure endpoint is
-  `SourceFilter::Any`**, as on an ICE conference seat (Layer 5c): the peer's checks, records and media
+  the bridge, not decrypted. **On an endpoint that carries ICE, the SDES bridge's filter and the DTLS
+  bridge's secure-endpoint filter are `SourceFilter::Any`** (`Engine::bridge_gate`,
+  `ice_bridge_source`), as on an ICE conference seat (Layer 5c): the peer's checks, records and media
   legitimately come from a transport the SDP never carried (RFC 8445 §7.3.1.3), and the datapath's
   layer-4 gate on the redirected path already admits only the source a MESSAGE-INTEGRITY-authenticated
-  check adopted, so an address gate as well would drop a NATed peer's handshake. Which posture applies
+  check adopted, so an address gate as well would drop a NATed peer's media. The plain side of a DTLS
+  bridge keeps `bridge_source_filter`. Which posture applies
   is read from the datapath (`Datapath::watch_ice_validated` is `Some` only for an endpoint carrying ICE
   credentials), never from the SDP, so a leg whose ICE the answer cleared (a non-ICE or
-  `a=ice-mismatch` peer, `ice: remove`) keeps its signalled-source gate. SRTP auth (HMAC-SHA1-80) is
+  `a=ice-mismatch` peer, `ice: remove`) keeps its signalled-source gate. **An open gate is never kept
+  on an endpoint the datapath does not gate:** a re-answer that takes ICE off an endpoint narrows its
+  SDES bridge flow to the signalled address before the install that follows (`SrtpBridge::ice_disarmed`),
+  so a failed install leaves no open gate behind, and an HA restore draws the gate of a call that ran
+  ICE from the signalled address, because the standby arms no ICE on a restored endpoint
+  (`restored_gate`, for the plain relay and the SDES bridge alike): the call is then gated and aimed as
+  a non-ICE one until the peer restarts ICE. A hold carries the open gate to the actor only together
+  with the follower that keeps its egress on the validated pair (Layer 5d-ii), and a release keeps it
+  open, because the actor narrowed its own to the pair it followed. SRTP auth (HMAC-SHA1-80) is
   the second line: a forged packet from the
   gated address still fails authentication and is dropped (the rollover counter advances only after
   auth succeeds). **Anti-replay is the third line** (RFC 3711 §3.3.2, enforced in

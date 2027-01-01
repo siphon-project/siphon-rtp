@@ -407,6 +407,20 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             (view.near_leg.clone(), view.far_leg.clone()),
             sdes_rtcp,
         )?;
+        // An ICE leg's egress waits for the pair ICE validated and then follows it, as the bridge did
+        // (RFC 8445 §12.1.1): on an engine without a full agent the actor is built with that leg's
+        // egress held, and a follower hands it the validated source once it has taken the call.
+        let ice_legs: Vec<EndpointId> = [near.rtp.id, far.rtp.id]
+            .into_iter()
+            .filter(|endpoint| self.datapath.watch_ice_validated(*endpoint).is_some())
+            .collect();
+        let call = if self.ice_agents.is_some() {
+            call
+        } else {
+            ice_legs.iter().fold(call, |call, endpoint| {
+                call.with_egress_awaiting_ice(*endpoint)
+            })
+        };
         // Registered first: the endpoints are still the bridge's, so nothing reaches the actor yet,
         // and the instant the bridge lets go the actor is there to take the next datagram.
         self.media
@@ -456,6 +470,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             });
             return Err("media actor unavailable".to_string());
         }
+        self.follow_actor_ice(call_id, ice_legs);
         self.record_hold(
             call_id,
             SecureHold {

@@ -46,6 +46,8 @@ pub struct Registries {
     pub srtp_flows: usize,
     /// SRTP crypto-bridge endpoints with a latched source.
     pub srtp_latched: usize,
+    /// SRTP crypto-bridge endpoints whose egress follows a validated ICE pair.
+    pub srtp_ice_paths: usize,
     /// DTLS driver tasks (one per live association).
     pub dtls_sessions: usize,
     /// DTLS legs holding a data-channel plan.
@@ -74,6 +76,7 @@ impl Registries {
             media_routes: media.route_count(),
             srtp_flows: bridge.flow_count(),
             srtp_latched: bridge.latched_count(),
+            srtp_ice_paths: bridge.ice_path_count(),
             dtls_sessions: dtls.session_count(),
             dtls_floor_channels: dtls.floor_channel_count(),
         }
@@ -81,7 +84,7 @@ impl Registries {
 
     /// Every registry as `(name, live count)`, in a stable order, for the report.
     #[must_use]
-    pub fn entries(&self) -> [(&'static str, usize); 15] {
+    pub fn entries(&self) -> [(&'static str, usize); 16] {
         [
             ("sessions", self.sessions),
             ("controllers", self.controllers),
@@ -96,6 +99,7 @@ impl Registries {
             ("media_routes", self.media_routes),
             ("srtp_flows", self.srtp_flows),
             ("srtp_latched", self.srtp_latched),
+            ("srtp_ice_paths", self.srtp_ice_paths),
             ("dtls_sessions", self.dtls_sessions),
             ("dtls_floor_channels", self.dtls_floor_channels),
         ]
@@ -115,7 +119,7 @@ impl Registries {
     pub fn peak_with(&self, other: &Self) -> Self {
         let (mine, theirs) = (self.entries(), other.entries());
         let mut peak = Self::default();
-        let fields: [&mut usize; 15] = [
+        let fields: [&mut usize; 16] = [
             &mut peak.sessions,
             &mut peak.controllers,
             &mut peak.conference_rooms,
@@ -129,6 +133,7 @@ impl Registries {
             &mut peak.media_routes,
             &mut peak.srtp_flows,
             &mut peak.srtp_latched,
+            &mut peak.srtp_ice_paths,
             &mut peak.dtls_sessions,
             &mut peak.dtls_floor_channels,
         ];
@@ -341,6 +346,7 @@ mod tests {
             media_routes: 1,
             srtp_flows: 1,
             srtp_latched: 1,
+            srtp_ice_paths: 1,
             dtls_sessions: 1,
             dtls_floor_channels: 1,
         };
@@ -442,6 +448,7 @@ mod tests {
             media_routes: 1,
             srtp_flows: 1,
             srtp_latched: 1,
+            srtp_ice_paths: 1,
             dtls_sessions: 1,
             dtls_floor_channels: 1,
         };

@@ -15,11 +15,15 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   replies went to the signalled address, which is nobody (RFC 8445 §7.3.1.3). An ICE leg of the SDES
   bridge (`Srtp`, `SrtpOfferer`, `SrtpTranscrypt`) now leaves admission to the datapath's layer-4
   gate, which takes only the pair a connectivity check validated, and sends only to that pair
-  (§12.1.1), as the DTLS bridge does. With no pair validated the datagram is dropped and counted,
-  never sent to the signalled address, and the bridge never latches an ICE endpoint to its media. A
-  leg without ICE keeps the exact gate and the latch. Because the bridge now follows the pair, an SDES
-  party of it moves to a later nomination on a frame its own key authenticates, ingress and egress
-  together, instead of on the ICE rule with its replies left on the old pair.
+  (§12.1.1), as the DTLS bridge does. With no pair validated the datagram is dropped, counted and
+  logged once, never sent to the signalled address, and the bridge never latches an ICE endpoint to
+  its media. A leg without ICE keeps the exact gate and the latch. Because the bridge now follows the
+  pair, an SDES party of it moves to a later nomination on a frame its own key authenticates, ingress
+  and egress together, instead of on the ICE rule with its replies left on the old pair. A call held
+  in the decoding actor keeps following the pair, and the flows a release rebuilds do too. An HA
+  restore of a call that ran ICE, and a re-answer that takes ICE off a leg, no longer leave an open
+  source gate on an endpoint nothing gates: the flow is gated on the signalled address until ICE
+  runs again. On the XDP backend a later nomination is still followed without proof.
 
 - **A browser that moves its media to a later nomination is followed, by proof its leg can give.**
   A peer that nominates another pair after completion (browsers do, on a network change or a second
@@ -29,8 +33,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   any candidate (a NAT rebind's peer-reflexive one included); a plain leg whose path has carried no
   stream yet has nothing to continue and follows the hardened ice-lite rule below instead;
   a leg the engine keys (SDES or DTLS-SRTP in its media path or in a single-leg call it answers or
-  offers itself, a DTLS party of a crypto bridge, or an SDES party of the SDES bridge) only on a packet its key authenticates, checked
-  read-only so a replay of what the old path received never moves it. On either, the nominating check
+  offers itself, a DTLS party of a crypto bridge, or an SDES party of the SDES bridge) only on a
+  packet its key authenticates, checked read-only so a replay of what the old path received never moves it. On either, the nominating check
   alone moves nothing. Every other leg (SRTP relayed end to end, a plain party of a crypto
   bridge, a seat, a takeover, a data-only association, a joined or lent leg) and a keyed leg before
   its first key follow the ice-lite rule they had, hardened: a fresh nominating check of equal or

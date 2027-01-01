@@ -1083,7 +1083,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             // source — on a leg that will never send a check, blackholing B's media. Clear it, so
             // the far leg falls back to the signalled-source gate like any non-ICE leg.
             for endpoint in far.endpoint_ids() {
-                self.datapath.set_ice(endpoint, None);
+                self.disarm_ice(endpoint);
             }
         }
         // A's leg uses ICE only when A itself offered it: the engine mints credentials for the call
@@ -1093,7 +1093,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let near_uses_ice = near_remote_ice.is_some() && self.checks_run_against(near_peer_is_lite);
         if !near_uses_ice {
             for endpoint in near.endpoint_ids() {
-                self.datapath.set_ice(endpoint, None);
+                self.disarm_ice(endpoint);
             }
         }
         let sides = [
