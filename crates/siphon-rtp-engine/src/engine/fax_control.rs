@@ -425,6 +425,40 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
     }
 
+    /// The refusal of `fax_detection` on the `answer` that completes the `offer_local` call
+    /// `call_id`, if it is refused: the answer may arm the call it completes, unless that call is a
+    /// `ws_uri` takeover. An answer that completes no local offer is checked by `answer` itself.
+    pub(super) fn local_answer_fax_detection_refusal(
+        &self,
+        call_id: &str,
+        profile: &ProfileFlags,
+    ) -> Option<CmdResult> {
+        let takeover = self.calls.get(call_id).and_then(|call| {
+            call.pending_local_offer()
+                .map(|pending| pending.profile.ws_uri.is_some())
+        })?;
+        let mut checked = profile.clone();
+        checked.ws_uri = takeover.then(String::new);
+        fax_detection_refusal("answer", &checked, true)
+    }
+
+    /// Arm fax tone detection on a single-leg call's pipeline (`ProfileFlags::fax_detection`),
+    /// waiting for room in a full mailbox. Whether the pipeline took it.
+    pub(super) async fn arm_fax_detection(&self, call_id: &str) -> bool {
+        const DELIVERY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+        let sip_call_id = self
+            .calls
+            .get(call_id)
+            .and_then(|call| call.near_sip_call_id.clone());
+        self.media
+            .control_within(
+                call_id,
+                MediaControl::ArmFaxDetection { sip_call_id },
+                DELIVERY_WAIT,
+            )
+            .await
+    }
+
     /// Whether `verb` may arm `call_id`: a single-leg call on the engine's own media pipeline,
     /// answered, not joined and not already armed. The call's creation instance when it may.
     fn fax_armable(
@@ -841,6 +875,36 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .pop()
             .ok_or_else(|| "no image endpoint was bound".to_string())
     }
+}
+
+/// Why `verb` may not carry `profile.fax_detection`, if it may not. The detector listens on the
+/// engine's own pipeline of a call the engine terminates: `local` says `verb` makes or completes
+/// such a call (`answer_local`, `offer_local`, the answer to an `offer_local`). A relayed call is
+/// refused, its audio being the two parties' own, and so is a `ws_uri` takeover, whose caller's
+/// audio goes to the WebSocket with no pipeline of the engine's to listen on.
+pub(super) fn fax_detection_refusal(
+    verb: &str,
+    profile: &ProfileFlags,
+    local: bool,
+) -> Option<CmdResult> {
+    if !profile.fax_detection {
+        return None;
+    }
+    if !local {
+        return Some(error_result(
+            verb,
+            &"fax-detection-needs-a-local-call: fax_detection listens on a call the engine \
+              terminates (answer_local, offer_local); a relayed call is not one",
+        ));
+    }
+    if profile.ws_uri.is_some() {
+        return Some(error_result(
+            verb,
+            &"fax-detection-needs-the-engine-pipeline: a ws_uri takeover hands the caller's \
+              audio to the WebSocket, with no pipeline of the engine's to listen on",
+        ));
+    }
+    None
 }
 
 /// Why `verb` may not arm `call`, if it may not: a fax needs a single-leg call on the engine's own

@@ -17,6 +17,8 @@
 //!     beep") detector: the √Hann WOLA analysis FFT per 16 ms hop plus the per-hop concentration /
 //!     second-tone / peak-interpolation scan over the 200…3400 Hz band. Measured on a steady in-band
 //!     tone, the worst case (every rule runs to completion instead of returning early).
+//!   - `fax_tone_8k_20ms` / `fax_tone_16k_20ms` — the same analysis run as the CNG/CED detector on a
+//!     steady 2100 Hz tone: what a leg armed with `fax_detection` pays per frame.
 //!   - `aec_8k_20ms` / `aec_16k_20ms` — one NLMS echo-cancel frame (L=256): per sample a SIMD
 //!     estimate dot (`siphon_rtp_simd::fir_dot_f32`) + a scalar NLMS weight update.
 //!   - `aec_twopath_8k_20ms` — one two-path/NCC echo-cancel frame (L=256): two SIMD estimate dots per
@@ -40,8 +42,8 @@
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use siphon_rtp_dsp::{
-    EchoCanceller, EnergyVad, NeuralVad, NeuralVadStream, NoiseSuppressor, RecordToneDetector,
-    Resampler, NEURAL_VAD_WINDOW_SAMPLES,
+    EchoCanceller, EnergyVad, FaxToneDetector, NeuralVad, NeuralVadStream, NoiseSuppressor,
+    RecordToneDetector, Resampler, NEURAL_VAD_WINDOW_SAMPLES,
 };
 
 fn bench_resampler(criterion: &mut Criterion) {
@@ -170,6 +172,26 @@ fn bench_record_tone_detection(criterion: &mut Criterion) {
     let wideband_frame = make_tone(320, 16_000.0);
     criterion.bench_function("beep_16k_20ms", |bencher| {
         bencher.iter(|| black_box(wideband.process(black_box(&wideband_frame))));
+    });
+
+    // The fax tone detector on a steady in-band tone (the CED case: every rule runs and the run
+    // keeps tracking), what a leg armed with `fax_detection` pays per frame.
+    let make_ced = |frame_len: usize, rate: f32| -> Vec<i16> {
+        (0..frame_len)
+            .map(|index| {
+                (8000.0 * (2.0 * std::f32::consts::PI * 2100.0 * index as f32 / rate).sin()) as i16
+            })
+            .collect()
+    };
+    let mut fax_narrowband = FaxToneDetector::new(8_000).expect("build");
+    let fax_narrowband_frame = make_ced(160, 8_000.0);
+    criterion.bench_function("fax_tone_8k_20ms", |bencher| {
+        bencher.iter(|| black_box(fax_narrowband.process(black_box(&fax_narrowband_frame))));
+    });
+    let mut fax_wideband = FaxToneDetector::new(16_000).expect("build");
+    let fax_wideband_frame = make_ced(320, 16_000.0);
+    criterion.bench_function("fax_tone_16k_20ms", |bencher| {
+        bencher.iter(|| black_box(fax_wideband.process(black_box(&fax_wideband_frame))));
     });
 }
 

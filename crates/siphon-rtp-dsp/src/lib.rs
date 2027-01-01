@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod aec;
+pub mod fax_tone;
 pub mod fft;
 pub mod ns;
 pub mod res;
@@ -32,6 +33,7 @@ pub use aec::{
     delay_estimation_counters, AecError, DelayEstimationCounters, DelayLock, DelayReport,
     EchoCanceller, WEAK_DELAY_LOCK_CONFIDENCE,
 };
+pub use fax_tone::{FaxTone, FaxToneDetection, FaxToneDetector};
 pub use fft::{Complex, RealFft};
 pub use ns::NoiseSuppressor;
 pub use res::ResidualEchoSuppressor;

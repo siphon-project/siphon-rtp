@@ -1899,6 +1899,17 @@ pub struct ProfileFlags {
     /// cadence robustness for latency. Inert without `beep_detection`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beep_cadence_guard_ms: Option<u32>,
+    /// Watch the caller's decoded audio for a fax machine's tones, CNG (it is calling, ITU-T T.30
+    /// §4.2) and CED or ANSam (it answered, §4.1), and report each as [`Event::FaxDetected`], once
+    /// per tone per call. What a controller waits on before arming `fax_receive` or `fax_send` and
+    /// moving the call to T.38.
+    ///
+    /// Honoured on a call the engine terminates on its own media pipeline: `answer_local`, and an
+    /// `offer_local` call (on the offer's profile or the answer's). Refused on a relayed call and on
+    /// a `ws_uri` takeover. Inert on a codec whose native rate is neither 8 nor 16 kHz. A native
+    /// siphon-rtp extension — the NG/bencode front-end does not set it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fax_detection: bool,
     /// Pin this call to opaque relay: the engine forwards the payload it receives, byte for byte, and
     /// refuses anything that would decode the audio. Set it on a call carrying T.30 fax — either as
     /// G.711 passthrough or alongside a relayed T.38 stream.
@@ -2790,6 +2801,23 @@ pub enum Event {
         /// cadence guard (`ProfileFlags::beep_cadence_guard_ms`) has elapsed.
         offset_ms: u64,
     },
+    /// A fax tone was heard on a call armed with `ProfileFlags::fax_detection`: `cng`, a fax
+    /// machine calling (ITU-T T.30 §4.2), or `ced`, one answering (§4.1). Once per tone per call.
+    /// `from_tag` names the leg it was heard on, as for [`Event::BeepDetected`].
+    FaxDetected {
+        call_id: String,
+        from_tag: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_tag: Option<String>,
+        /// The call's SIP `Call-ID`, from its profile, when it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sip_call_id: Option<String>,
+        signal: FaxSignal,
+        /// Measured tone frequency in Hz (sub-bin accurate).
+        frequency_hz: f32,
+        /// Milliseconds of decoded audio seen on the leg before the tone started.
+        offset_ms: u64,
+    },
     /// The armed fax moved to another transport: to `t38` when the remote's image-only re-offer
     /// was answered and the session starts on the image stream.
     FaxTransportChanged {
@@ -3205,8 +3233,8 @@ pub use echo_limits::{
     ECHO_LONG_TAIL_MS_MIN,
 };
 pub use fax::{
-    FaxCompression, FaxDirection, FaxFailReason, FaxPageReport, FaxPageResult, FaxStatus,
-    FaxTransport, FAX_MIN_RATE_BPS,
+    FaxCompression, FaxDirection, FaxFailReason, FaxPageReport, FaxPageResult, FaxSignal,
+    FaxStatus, FaxTransport, FAX_MIN_RATE_BPS,
 };
 use floor_key::deserialize_floor_keys;
 pub use floor_key::{

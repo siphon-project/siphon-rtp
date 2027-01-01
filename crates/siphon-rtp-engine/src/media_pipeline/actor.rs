@@ -100,6 +100,9 @@ pub(super) async fn run_media_call<D>(
                         call.set_egress_gates(toward_a, toward_b);
                     }
                     MediaInput::Control(MediaControl::Echo(on)) => call.set_echo(on),
+                    MediaInput::Control(MediaControl::ArmFaxDetection { sip_call_id }) => {
+                        call.arm_fax_detection(sip_call_id);
+                    }
                     MediaInput::Control(MediaControl::BlockDtmf { source_a, blocked }) => {
                         call.set_dtmf_blocked(source_a, blocked);
                     }

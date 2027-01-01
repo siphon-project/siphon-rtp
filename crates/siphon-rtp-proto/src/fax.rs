@@ -1,5 +1,6 @@
 //! Fax termination: the shapes [`crate::Command::FaxReceive`], [`crate::Command::FaxSend`],
-//! [`crate::Command::FaxStop`] and the `Fax*` events share.
+//! [`crate::Command::FaxStop`] and the `Fax*` events share, and the tone detection a profile arms
+//! with `fax_detection` ([`crate::Event::FaxDetected`]).
 //!
 //! The engine is the fax terminal (ITU-T T.30 over T.38, ITU-T T.38 Annex D UDPTL) on a single-leg
 //! call: it answers or calls the remote fax machine and reads or writes a TIFF Class F file
@@ -22,6 +23,20 @@ pub enum FaxDirection {
     /// The engine sends the armed file.
     Send,
     /// A direction this build does not know. This engine never sends it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Which fax tone [`crate::Event::FaxDetected`] reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum FaxSignal {
+    /// CNG, the calling tone (ITU-T T.30 §4.2): a fax machine is calling.
+    Cng,
+    /// CED or ANSam, the answer tone (ITU-T T.30 §4.1): a fax machine answered.
+    Ced,
+    /// A signal this build does not know. This engine never sends it.
     #[serde(other)]
     Unknown,
 }
@@ -374,8 +389,60 @@ mod tests {
     }
 
     #[test]
+    fn fax_detected_wire_shape_and_its_minimal_form() {
+        let detected = Event::FaxDetected {
+            call_id: "c".into(),
+            from_tag: "f".into(),
+            to_tag: Some("t".into()),
+            sip_call_id: Some("a84b4c76e66710@pc33.example.com".into()),
+            signal: FaxSignal::Cng,
+            frequency_hz: 1100.5,
+            offset_ms: 200,
+        };
+        assert_eq!(
+            json(&detected),
+            concat!(
+                r#"{"event":"fax_detected","call_id":"c","from_tag":"f","to_tag":"t","#,
+                r#""sip_call_id":"a84b4c76e66710@pc33.example.com","signal":"cng","#,
+                r#""frequency_hz":1100.5,"offset_ms":200}"#
+            )
+        );
+        let minimal = Event::FaxDetected {
+            call_id: "c".into(),
+            from_tag: "f".into(),
+            to_tag: None,
+            sip_call_id: None,
+            signal: FaxSignal::Ced,
+            frequency_hz: 2100.0,
+            offset_ms: 0,
+        };
+        let wire = json(&minimal);
+        assert_eq!(
+            wire,
+            concat!(
+                r#"{"event":"fax_detected","call_id":"c","from_tag":"f","signal":"ced","#,
+                r#""frequency_hz":2100.0,"offset_ms":0}"#
+            )
+        );
+        assert_eq!(serde_json::from_str::<Event>(&wire).unwrap(), minimal);
+    }
+
+    #[test]
+    fn fax_detection_is_a_profile_flag_omitted_when_unset() {
+        let profile: crate::ProfileFlags =
+            serde_json::from_str(r#"{"fax_detection":true}"#).unwrap();
+        assert!(profile.fax_detection);
+        assert_eq!(json(&profile), r#"{"fax_detection":true}"#);
+        assert_eq!(json(&crate::ProfileFlags::default()), "{}");
+    }
+
+    #[test]
     fn every_fax_enum_decodes_a_value_it_does_not_know() {
         let future = r#""added_by_a_newer_engine""#;
+        assert_eq!(
+            serde_json::from_str::<FaxSignal>(future).unwrap(),
+            FaxSignal::Unknown
+        );
         assert_eq!(
             serde_json::from_str::<FaxDirection>(future).unwrap(),
             FaxDirection::Unknown

@@ -474,6 +474,8 @@ fn parse_profile(request: &Value) -> ProfileFlags {
         // rtpengine's NG dictionary has no equivalent directive, so it is never armed from here.
         beep_detection: false,
         beep_cadence_guard_ms: None,
+        // A native extension: the NG front-end does not arm fax tone detection.
+        fax_detection: false,
         // The opaque-relay pin is a native siphon-rtp (JSON control) extension; rtpengine's NG
         // dictionary has no equivalent, and inventing a flag string for it would put a siphon-rtp
         // word in a vocabulary that is meant to be rtpengine's. An NG-controlled fax call still
