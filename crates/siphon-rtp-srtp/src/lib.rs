@@ -466,6 +466,48 @@ impl SrtpContext {
     /// key that signalled an MKI expects it in every packet, and a packet naming another is
     /// [`SrtpError::UnknownMki`].
     pub fn unprotect(&mut self, srtp: &[u8], out: &mut Vec<u8>) -> Result<(), SrtpError> {
+        let Verified {
+            authenticated,
+            header_len,
+            ssrc,
+            index,
+            mut state,
+        } = self.verify(srtp)?;
+        state.replay.record(index); // mark the index received — only now, post-authentication
+        self.streams.insert(ssrc, state); // commit rollover + replay window only after auth succeeds
+
+        out.clear();
+        out.extend_from_slice(authenticated);
+        let iv = cipher_iv(&self.session_salt, ssrc, index);
+        AesCm::new(&self.session_key.into(), &iv.into()).apply_keystream(&mut out[header_len..]);
+        Ok(())
+    }
+}
+
+/// A packet [`SrtpContext::verify`] authenticated, with what decrypting and committing it needs.
+struct Verified<'packet> {
+    /// The authenticated portion (header and encrypted payload), MKI and tag stripped.
+    authenticated: &'packet [u8],
+    header_len: usize,
+    ssrc: u32,
+    index: u64,
+    /// The stream's state with this packet's rollover applied, not yet committed.
+    state: StreamState,
+}
+
+impl SrtpContext {
+    /// Whether `srtp` would be accepted by [`Self::unprotect`] now: not replayed, its tag valid under
+    /// this key. Nothing is recorded or decrypted, so the packet can still be unprotected (or never
+    /// be) afterwards. For telling whether a datagram from an address the leg does not use yet comes
+    /// from the peer that holds the key, before anything about the leg changes on its account.
+    #[must_use]
+    pub fn authenticates(&self, srtp: &[u8]) -> bool {
+        self.verify(srtp).is_ok()
+    }
+
+    /// The receiver's checks of RFC 3711 §3.3 up to and including authentication, on a copy of the
+    /// stream state so a refused packet never advances it, and nothing committed either way.
+    fn verify<'packet>(&self, srtp: &'packet [u8]) -> Result<Verified<'packet>, SrtpError> {
         let mki_len = self.mki.as_ref().map_or(0, Mki::len);
         if srtp.len() < 12 + mki_len + AUTH_TAG_LEN {
             return Err(SrtpError::TooShort);
@@ -480,7 +522,7 @@ impl SrtpContext {
 
         // Replay filter before spending the HMAC: a duplicated or too-old index is discarded without
         // authenticating it (RFC 3711 §3.3.2, in the receiver step order of §3.3). The window itself is
-        // recorded only *after* auth (below), so a forged packet can never advance or poison it.
+        // recorded only by the caller that commits, so a forged packet can never advance or poison it.
         if state.replay.is_replay(index) {
             return Err(SrtpError::Replayed);
         }
@@ -489,14 +531,13 @@ impl SrtpContext {
         if expected.ct_eq(tag).unwrap_u8() != 1 {
             return Err(SrtpError::AuthFailed);
         }
-        state.replay.record(index); // mark the index received — only now, post-authentication
-        self.streams.insert(ssrc, state); // commit rollover + replay window only after auth succeeds
-
-        out.clear();
-        out.extend_from_slice(authenticated);
-        let iv = cipher_iv(&self.session_salt, ssrc, index);
-        AesCm::new(&self.session_key.into(), &iv.into()).apply_keystream(&mut out[header_len..]);
-        Ok(())
+        Ok(Verified {
+            authenticated,
+            header_len,
+            ssrc,
+            index,
+            state,
+        })
     }
 }
 
@@ -593,6 +634,72 @@ mod tests {
         packet.extend_from_slice(&ssrc.to_be_bytes());
         packet.extend_from_slice(&[payload; 16]);
         packet
+    }
+
+    fn hex(text: &str) -> Vec<u8> {
+        let text: String = text.chars().filter(char::is_ascii_hexdigit).collect();
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    /// libsrtp's reference packet for AES_CM_128_HMAC_SHA1_80 (test/srtp_driver.c): an independent
+    /// implementation's output, so a check that agreed only with our own `protect` cannot pass it.
+    fn libsrtp_reference() -> (SrtpContext, Vec<u8>, Vec<u8>) {
+        let master = hex("e1f97a0d3e018be0d64fa32c06de41390ec675ad498afeebb6960b3aabe6");
+        let key: [u8; 16] = master[..16].try_into().expect("key");
+        let salt: [u8; MASTER_SALT_LEN] = master[16..].try_into().expect("salt");
+        let plain = hex("800f1234decafbadcafebabeabababababababababababababababab");
+        let protected =
+            hex("800f1234decafbadcafebabe4e55dc4ce79978d88ca4d215949d24 02b78d6acc99ea179b8dbb");
+        (SrtpContext::new(&key, &salt), plain, protected)
+    }
+
+    #[test]
+    fn the_libsrtp_reference_packet_authenticates_and_decrypts() {
+        let (mut receiver, plain, protected) = libsrtp_reference();
+        assert!(receiver.authenticates(&protected));
+        let mut out = Vec::new();
+        receiver
+            .unprotect(&protected, &mut out)
+            .expect("libsrtp's packet");
+        assert_eq!(out, plain);
+    }
+
+    #[test]
+    fn authenticating_a_packet_changes_nothing() {
+        let (mut receiver, _, protected) = libsrtp_reference();
+        for _ in 0..3 {
+            assert!(
+                receiver.authenticates(&protected),
+                "not consumed by a check"
+            );
+        }
+        let mut out = Vec::new();
+        receiver
+            .unprotect(&protected, &mut out)
+            .expect("still accepted once");
+        assert!(
+            !receiver.authenticates(&protected),
+            "once received, a copy of it is a replay"
+        );
+    }
+
+    #[test]
+    fn authenticates_refuses_what_unprotect_refuses() {
+        let (receiver, _, protected) = libsrtp_reference();
+        let mut forged = protected.clone();
+        *forged.last_mut().expect("tag") ^= 1;
+        assert!(!receiver.authenticates(&forged), "a forged tag");
+        let mut tampered = protected.clone();
+        tampered[12] ^= 1;
+        assert!(!receiver.authenticates(&tampered), "a changed payload");
+        assert!(
+            !context().authenticates(&protected),
+            "a packet under another key"
+        );
+        assert!(!receiver.authenticates(&protected[..20]), "too short");
     }
 
     #[test]

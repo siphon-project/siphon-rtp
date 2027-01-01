@@ -229,6 +229,8 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             agents.unregister(endpoint);
         }
         self.early_ice.unregister(endpoint);
+        // Nor does it wait for a first key to be put on the probe (`sweep/ice_move.rs`).
+        self.ice_awaiting_keys.remove(&endpoint);
         self.release_turn_allocation(endpoint).await;
         self.datapath.remove_endpoint(endpoint).await;
     }

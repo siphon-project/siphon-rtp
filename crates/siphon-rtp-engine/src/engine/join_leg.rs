@@ -1273,13 +1273,15 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             if lent_call.instance != lent.instance {
                 return Err(lent.call_id.clone());
             }
-            std::mem::replace(&mut lent_call.pipeline, PipelineKind::Lent)
+            let previous = lent_call.pipeline;
+            self.set_pipeline(&mut lent_call, PipelineKind::Lent);
+            previous
         };
         let host_marked = match self.calls.get_mut(&host.call_id) {
             Some(mut host_call) if host_call.instance == host.instance => {
                 collapse_to_kept_leg(&mut host_call, host);
                 host_call.near_secure_key = host_key.map(NearSecureKey);
-                host_call.pipeline = PipelineKind::Joined;
+                self.set_pipeline(&mut host_call, PipelineKind::Joined);
                 true
             }
             _ => false,
@@ -1288,7 +1290,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if !host_marked {
             if let Some(mut lent_call) = self.calls.get_mut(&lent.call_id) {
                 if lent_call.instance == lent.instance {
-                    lent_call.pipeline = previous;
+                    self.set_pipeline(&mut lent_call, previous);
                 }
             }
             return Err(host.call_id.clone());
