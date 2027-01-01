@@ -47,16 +47,23 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 - **`join_leg` joins a host whose kept leg keeps a separate RTCP port.** A desk phone or trunk caller
   without `a=rtcp-mux` was refused `join-leg-rtcp-not-muxed` even as the host, so no browser could be
   joined to it. The relay now carries the host's RTCP port both ways (RFC 3550 section 7.1): its
-  reports go to the browser as SRTCP, the browser's go to the host's RTCP port rather than its RTP
-  port, behind the same source gate as the RTP port. The refusal stays for the lender only (RFC 8834
+  reports go to the browser as SRTCP under the relay's own sender SSRC (section 6.4.1), the browser's
+  go to the host's RTCP port rather than its RTP port. The refusal stays for the lender only (RFC 8834
   section 5.1.1). A failed join gives a two-party host its kernel RTCP rules back, and an unjoin parks
   the port. An ICE selection of a leg a companion RTCP relay sends to now moves that relay too.
-- **A host's separate RTCP port is gated by its RTP.** RTCP is accepted only from the IP the host's
-  RTP is locked to (a symmetric or ICE host no longer takes a stranger's datagram on the port), is
-  carried under the relay's own sender SSRC (RFC 3550 section 6.4.1), and follows where the host's RTCP
-  comes from (RFC 4961). A hold never aims it at `0.0.0.0`, a re-offer that moves only the RTCP
-  address is refused `join-leg-address-changed`, and a DTLS host with a separate RTCP port is refused
-  `join-leg-dtls-rtcp-not-muxed`.
+  The port is gated by the host's RTP: RTCP is admitted only from the IP the RTP has locked to (a
+  symmetric or ICE host no longer takes a stranger's datagram on the port; a subnet gate narrows to
+  the locked IP once RTP has latched), and the host's port is learned once, from an RTCP datagram
+  whose first report carries the SSRC the RTP latched on (SRTCP authentication for a keyed host, RFC
+  4961), never for an `asymmetric` host. A hold never aims it at `0.0.0.0`, a re-offer that moves
+  only the RTCP address or drops the port for `a=rtcp-mux` is refused `join-leg-address-changed`,
+  and a DTLS host with a separate RTCP port is refused `join-leg-dtls-rtcp-not-muxed`.
+- **A companion RTCP relay carries RTCP only.** A datagram that is not RTCP (RFC 5761 section 4) on
+  the RTCP port of a party is dropped and counted, where it was sealed under the other leg's key as
+  RTP. This also applies to calls that are not joined: the RTCP of a symmetric SrtpMedia or
+  held-DTLS party is dropped until its RTP has locked, the plain peer of a held or released secure
+  party learns its RTCP port once, on the proof above, and the DTLS offerer's plain RTCP port drops
+  non-RTCP.
 
 ## [1.15.0] — 2026-12-31
 

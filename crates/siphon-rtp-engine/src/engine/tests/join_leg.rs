@@ -18,7 +18,7 @@ pub(super) const CALLER_CALL: &str = "caller-call";
 pub(super) const CALLER_TAG: &str = "caller-tag";
 pub(super) const CALLEE_TAG: &str = "callee-tag";
 pub(super) const BROWSER_SSRC: u32 = 0x0B0B_0B0B;
-const CALLER_SSRC: u32 = 0x0C0C_0C0C;
+pub(super) const CALLER_SSRC: u32 = 0x0C0C_0C0C;
 const LOUD: i16 = 9000;
 
 /// How the caller (the host) is keyed.
@@ -96,6 +96,8 @@ pub(super) struct HostShape {
     pub(super) symmetric: bool,
     /// The caller signals a private address (RFC 5737 TEST-NET-1) it does not send from.
     pub(super) nat: bool,
+    /// The `asymmetric` profile flag: the leg replies to its signalled address only, learning nothing.
+    pub(super) asymmetric: bool,
 }
 
 pub(super) async fn separate_rtcp_rig(keying: HostKeying, two_leg: bool) -> Rig {
@@ -116,12 +118,15 @@ pub(super) async fn shaped_rig(keying: HostKeying, two_leg: bool, shape: HostSha
 
 /// The profile the host's answered or offered call is made with.
 fn host_profile(shape: HostShape) -> ProfileFlags {
+    let mut flags = Vec::new();
+    if shape.symmetric {
+        flags.push("symmetric".to_string());
+    }
+    if shape.asymmetric {
+        flags.push("asymmetric".to_string());
+    }
     ProfileFlags {
-        flags: if shape.symmetric {
-            vec!["symmetric".to_string()]
-        } else {
-            Vec::new()
-        },
+        flags,
         ..ProfileFlags::default()
     }
 }

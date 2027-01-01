@@ -2270,26 +2270,61 @@ only who owns them, never what each leg accepts.
 - **A new stream toward each party.** The relay sends its own SSRC, sequence and timestamp base
   (RFC 3550 section 8.2), after an RTCP `BYE` for the stream the party had been receiving (section
   6.3.7). The engine signals no `a=ssrc`, so no signalled SSRC is contradicted.
-- **A host's separate RTCP port is gated by its RTP.** A host that declined `a=rtcp-mux` (RFC 5761
-  section 5.1.1) keeps its RTCP on the port it signalled. RTCP carries no SSRC to latch on, so the
-  port never latches a source of its own and is never wider than the host's RTP: a datagram is
-  accepted only from the IP the host's RTP is locked to (the ICE-validated pair, else the symmetric
-  latch's source, else the exact signalled address; an open gate with nothing locked yet drops), so a
-  stranger spraying the port beside the media is never sealed to the browser. The check sits in the
-  relay itself (`RtpLock`), so every companion relay under an open gate has it. The relay carries the
-  reports to the browser as SRTCP on the browser's own key (RFC 3550 section 7.1, RFC 3711 section 3.4
-  for a host keyed by SDES) under the relay's egress SSRC as sender, as the muxed path does (section
-  6.4.1; a sender report's RTP timestamp and counts are left as received, as there, section 7.2), and
-  drops until the browser's key has landed (RFC 5764 section 4.2). The browser's RTCP, multiplexed on
-  its RTP port, goes to the host's RTCP port, never to its RTP port: to the signalled RTCP address
-  (the last real one across a `0.0.0.0` hold, received-from applied) until an admitted RTCP datagram
-  arrives, then to where that comes from (symmetric RTCP, RFC 4961). Nothing is guessed: with no real
-  RTCP address the direction drops (no RTP+1). The `BYE` at unjoin goes to that same address. A DTLS
-  host with a separate RTCP port is refused `join-leg-dtls-rtcp-not-muxed` (RFC 5764, RFC 8842), and a
-  re-offer of a joined host that moves only its RTCP address is refused `join-leg-address-changed`
-  like an RTP move. An ICE selection of the browser moves the relay's destination with its media. When
-  the join ends, or a commit fails, the port goes back with the leg: the kernel's rules again for a
-  two-party host that failed to join, parked (`Drop`) for a leg that returns to a pipeline of its own.
+- **A separate RTCP port is gated by its RTP.** A host that declined `a=rtcp-mux` (RFC 5761 section
+  5.1.1) keeps its RTCP on the port it signalled, and the join carries it through the companion RTCP
+  relay that a party with a port of its own already has. The relay's checks, in order:
+  - **RTCP only.** A datagram whose second byte is not an RTCP packet type (RFC 5761 section 4, RFC
+    7983) is dropped and counted as dropped from the peer: RTP sent to the RTCP port is never sealed
+    under the browser's key, which would step round the RTP latch, the transcode, the DTMF block and
+    the taps.
+  - **The RTP lock.** RTCP is admitted no wider than the party's RTP. Under an open gate (`symmetric`,
+    or an ICE leg before its selection) it is admitted only from the IP the RTP has locked to, and
+    from nowhere before RTP has locked. A subnet gate admits the block until the RTP has latched, then
+    only the locked IP. The signalled `Exact` address and the pair an ICE agent selected apply to RTCP
+    as to RTP. The RTCP port does not latch a source of its own at the RTP latch (RFC 3550 section 8).
+  - **The same source gate** the RTP port has, then, for an SDES or DTLS party, SRTCP authentication
+    (RFC 3711 section 3.4).
+  - **The sender SSRC** of each report leaves as the relay's egress SSRC, as on the multiplexed port
+    (RFC 3550 section 6.4.1), and nothing else of the compound changes: a sender report's RTP
+    timestamp and packet and octet counts are left as received there too (section 7.2).
+
+  The port of the party the browser's RTCP goes to is the signalled RTCP address (the last real one
+  across a hold's `0.0.0.0`, received-from applied) until it is learned, and then the address the
+  party's own RTCP came from (symmetric RTCP, RFC 4961). It is learned **once**, as the RTP latch
+  is, and only when the party learns at all (an `asymmetric` party never moves it): for a plain party
+  when the first report of the compound carries the SSRC the party's RTP latched on (RFC 3550 section
+  6.4.1, a sender SSRC that another source of the same IP cannot offer unseen), for an SDES or DTLS
+  party on the authentication of the SRTCP. A second source, or a report of another SSRC, moves
+  nothing. With no real address the direction drops: nothing is guessed, and never to the RTP port.
+  The `BYE` the end of the join sends goes to that same address. A DTLS host with a separate RTCP
+  port is refused `join-leg-dtls-rtcp-not-muxed` (RFC 5764, RFC 8842), and a re-offer of a joined
+  host that moves its RTCP address, or drops the port for `a=rtcp-mux`, is refused
+  `join-leg-address-changed` as an RTP move is. A host that was held (`0.0.0.0`) before it was joined,
+  on the far leg of a relayed call, has no last real RTCP address to carry and its RTCP is dropped
+  until its own arrives. An ICE selection of the browser moves the relay's destination with its
+  media. When the join ends, or a commit fails, the port goes back with the leg: the kernel's rules
+  again for a two-party host that failed to join, parked (`Drop`) for a leg that returns to a
+  pipeline of its own.
+
+  The RTCP-only check, the RTP lock and the follow latch sit in the shared companion relay of a
+  `MediaCall`, so they are not specific to a join. Which relays have what:
+  - Relays built with a party (`from_party`): the RTP lock, the rename and, where the opposite
+    direction keeps a port of its own (`rtcp_out`), the follow latch. These are the join's host relay
+    and the plain peer of a held or released secure party (`plain_rtcp_relay`), and both relays of a
+    transcoding call whose far party is secure (`secure_rtcp_relays`, symmetric SrtpMedia).
+  - The DTLS offerer's plain RTCP port (`install/dtls.rs`): no party, so no RTP lock (its RTCP is
+    SRTCP-authenticated, RFC 3711 section 3.4), and it does not follow a source; it has the RTCP-only
+    check.
+  - The capture-owned relays (`capture_session.rs`): no party, no RTP lock and no latch, so on a
+    `symmetric` call the port beside the media is gated by the source gate alone. This predates the
+    join and is a known gap, tracked apart from this change; they have the RTCP-only check.
+  - The floor call's relays (`rtcp_relay.rs`): not a `MediaCall` relay, they have their own RTCP-only
+    check and the gate of their kernel rule.
+
+  This changes calls that are not joined: the RTCP of a symmetric SrtpMedia or held-DTLS party is
+  dropped until its RTP has locked, a non-RTCP datagram on any companion relay is dropped, and a held
+  or released secure party's plain peer learns its RTCP port once, on the proof above, instead of
+  staying on the signalled one.
 - **Refusals first.** Every refusal (`join-leg-*`) is settled while both calls relay as they did; every
   DTLS handshake the join depends on is waited for within one shared 5 s budget (RFC 5764 section 4.2),
   then `join-leg-dtls-pending`; the

@@ -12,7 +12,7 @@ use super::dtls_sdes_transcrypt::{on_big_stack, receiver_report};
 use super::ice_lite_local::{bound_on, datagrams_within};
 use super::join_leg::{
     join_command, separate_rtcp_rig, shaped_rig, unjoin_command, HostKeying, HostShape, Rig,
-    BROWSER_CALL, BROWSER_SSRC, CALLER_CALL, CALLER_TAG,
+    BROWSER_CALL, BROWSER_SSRC, CALLER_CALL, CALLER_SSRC, CALLER_TAG,
 };
 use super::join_leg_commit::join_at;
 use super::*;
@@ -233,6 +233,18 @@ impl Rig {
         self.engine.datapath().flow_action(endpoint.id)
     }
 
+    /// The flow on the RTCP port of each party of the two-party host: the caller's, then the callee's.
+    fn two_party_rtcp_flows(&self) -> (Option<FlowAction>, Option<FlowAction>) {
+        let call = self.engine.calls.get(&self.caller_call).expect("host call");
+        let flow = |endpoint: Option<&Endpoint>| {
+            endpoint.and_then(|endpoint| self.engine.datapath().flow_action(endpoint.id))
+        };
+        (
+            flow(call.near.rtcp.as_ref()),
+            flow(call.far.as_ref().and_then(|far| far.rtcp.as_ref())),
+        )
+    }
+
     /// Where the host's own RTCP port is, as a stranger would address a datagram from.
     fn host_rtcp_engine(&self) -> SocketAddr {
         self.caller_rtcp.as_ref().expect("port").engine
@@ -362,7 +374,7 @@ fn a_symmetric_hosts_rtcp_is_admitted_only_from_where_its_rtp_locked() {
             HostShape {
                 separate_rtcp: true,
                 symmetric: true,
-                nat: false,
+                ..HostShape::default()
             },
         )
         .await;
@@ -417,13 +429,14 @@ fn a_natted_hosts_rtcp_port_is_where_its_rtcp_comes_from_not_where_it_signalled(
                 separate_rtcp: true,
                 symmetric: true,
                 nat: true,
+                ..HostShape::default()
             },
         )
         .await;
         rig.join_ok().await;
         audio_both_ways(&mut rig).await;
         let stream = rig.browser_stream_ssrc().await;
-        let host = receiver_report(HOST_REPORT_SSRC);
+        let host = receiver_report(CALLER_SSRC);
         assert!(rig.host_report_reaches_browser(&host, stream).await);
         let browser = receiver_report(BROWSER_SSRC);
         assert!(
@@ -577,19 +590,41 @@ fn a_hold_before_the_join_leaves_the_last_real_rtcp_address_to_the_relay() {
 /// parties again, both ways (the kernel's own rules, reinstalled), and the same join then goes through.
 #[test]
 fn a_failed_join_gives_a_two_party_host_its_rtcp_relay_back_both_ways() {
-    on_big_stack(async {
-        let mut rig = separate_rtcp_rig(HostKeying::Plain, true).await;
-        rig.engine
-            .join_retarget_fault
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let result = rig.engine.handle(CLIENT, join_command()).await;
-        assert!(
-            matches!(&result, CmdResult::Error { reason } if reason.contains("injected")),
-            "{result:?}"
-        );
+    on_big_stack(a_failed_join_restores_the_rtcp_relay_of(HostKeying::Plain));
+}
+
+#[test]
+fn a_failed_join_gives_a_two_party_sdes_host_its_rtcp_relay_back_both_ways() {
+    on_big_stack(a_failed_join_restores_the_rtcp_relay_of(HostKeying::Sdes));
+}
+
+async fn a_failed_join_restores_the_rtcp_relay_of(keying: HostKeying) {
+    let mut rig = separate_rtcp_rig(keying, true).await;
+    // What the datapath does with each RTCP port of the two-party host, and whether its RTCP crosses.
+    let before = rig.two_party_rtcp_flows();
+    assert!(before.0.is_some() && before.1.is_some(), "{before:?}");
+    if keying == HostKeying::Plain {
+        assert_two_party_rtcp_relayed(&mut rig).await;
+    }
+    rig.engine
+        .join_retarget_fault
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = rig.engine.handle(CLIENT, join_command()).await;
+    assert!(
+        matches!(&result, CmdResult::Error { reason } if reason.contains("injected")),
+        "{result:?}"
+    );
+    assert_eq!(
+        rig.two_party_rtcp_flows(),
+        before,
+        "both RTCP ports are routed as the join found them"
+    );
+    // A two-leg SDES host cannot be joined again after a failed join, with or without a separate RTCP
+    // port (its SRTP bridge has no flow on the leg afterwards); that is not what this covers.
+    if keying == HostKeying::Plain {
         assert_two_party_rtcp_relayed(&mut rig).await;
         rig.join_ok().await;
-    });
+    }
 }
 
 /// The same when the failure is the redirect of the host's RTCP port itself.
@@ -636,11 +671,13 @@ async fn assert_two_party_rtcp_relayed(rig: &mut Rig) {
     let callee_engine = rig.callee_rtcp.as_ref().expect("callee RTCP port").engine;
     let mut relayed = false;
     for _ in 0..10 {
+        // An SDES host's RTCP is SRTCP: the restored call opens it before it sends it on.
+        let wire = rig.sealed_for_host_port(&report);
         rig.caller_rtcp
             .as_ref()
             .expect("port")
             .socket
-            .send_to(&report, host_to)
+            .send_to(&wire, host_to)
             .await
             .expect("send");
         if datagrams_within(
@@ -836,5 +873,200 @@ fn a_lender_with_a_separate_rtcp_port_is_still_refused_with_rtcp_not_muxed() {
         );
         assert_eq!(rig.kinds(), before, "a refused join changes nothing");
         assert!(rig.engine.joins.is_empty());
+    });
+}
+
+/// RFC 5761 §4, RFC 7983: the host's RTCP port carries RTCP only. An RTP-shaped datagram sent to it
+/// from the host's own address is dropped, never sealed as SRTP under the browser's key with a
+/// source-chosen SSRC, payload type and payload (which would step round the RTP latch and every tap).
+#[test]
+fn rtp_sent_to_the_hosts_rtcp_port_never_reaches_the_browser() {
+    on_big_stack(async {
+        for keying in [HostKeying::Plain, HostKeying::Sdes] {
+            let mut rig = separate_rtcp_rig(keying, false).await;
+            rig.join_ok().await;
+            audio_both_ways(&mut rig).await;
+            let smuggled = 0x0DEA_D001;
+            let port = rig.caller_rtcp.as_ref().expect("port");
+            for sequence in 0..10u16 {
+                let packet = ulaw_rtp_packet(sequence, smuggled, 0x20);
+                let wire = match rig.caller_leg.as_mut() {
+                    Some(leg) => {
+                        let mut sealed = Vec::new();
+                        leg.protect(&packet, &mut sealed).expect("seal");
+                        sealed
+                    }
+                    None => packet,
+                };
+                port.socket.send_to(&wire, port.engine).await.expect("send");
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            let mut buffer = [0u8; 2048];
+            while let Ok(Ok((length, _))) =
+                tokio::time::timeout_at(deadline, rig.browser.reflexive.recv_from(&mut buffer))
+                    .await
+            {
+                let mut opened = Vec::new();
+                if !is_rtcp(&buffer[..length])
+                    && rig
+                        .browser_leg
+                        .unprotect(&buffer[..length], &mut opened)
+                        .is_ok()
+                    && opened.len() >= 12
+                {
+                    let ssrc = u32::from_be_bytes([opened[8], opened[9], opened[10], opened[11]]);
+                    assert_ne!(
+                        ssrc, smuggled,
+                        "RTP on the RTCP port was sealed to the browser"
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Where the browser's report lands: the index of the socket that receives it, trying again while the
+/// relay's keys land. Every socket is drained first and after, so one report is counted once.
+async fn browser_report_lands_on(rig: &mut Rig, sockets: &[&UdpSocket]) -> Option<usize> {
+    let report = receiver_report(BROWSER_SSRC);
+    for _ in 0..20 {
+        rig.browser_sends_rtcp(&report).await;
+        for (index, socket) in sockets.iter().enumerate() {
+            let mut buffer = [0u8; 2048];
+            if let Ok(Ok(_)) =
+                tokio::time::timeout(Duration::from_millis(100), socket.recv_from(&mut buffer))
+                    .await
+            {
+                for other in sockets {
+                    let _ = datagrams_within(other, Duration::from_millis(100)).await;
+                }
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
+/// RFC 4961, RFC 3550 §6.4.1: a symmetric host's RTCP port is learned once, from an RTCP datagram
+/// whose first report carries the SSRC the host's RTP latched on. Another port on the same IP with
+/// another SSRC teaches nothing, a matching one is followed, and a second source moves nothing.
+#[test]
+fn a_symmetric_hosts_rtcp_port_is_learned_once_and_only_on_its_own_ssrc() {
+    on_big_stack(async {
+        let mut rig = shaped_rig(
+            HostKeying::Plain,
+            false,
+            HostShape {
+                separate_rtcp: true,
+                symmetric: true,
+                ..HostShape::default()
+            },
+        )
+        .await;
+        rig.join_ok().await;
+        audio_both_ways(&mut rig).await;
+        let (second, _) = bound_on(5).await;
+        let (third, _) = bound_on(5).await;
+        let engine = rig.host_rtcp_engine();
+        let signalled = rig.caller_rtcp.take().expect("port");
+        // Another SSRC from another port of the host's IP: nothing is learned from it.
+        second
+            .send_to(&receiver_report(HOST_REPORT_SSRC), engine)
+            .await
+            .expect("send");
+        assert_eq!(
+            browser_report_lands_on(&mut rig, &[&signalled.socket, &second]).await,
+            Some(0),
+            "the signalled port still gets the browser's RTCP"
+        );
+        // The SSRC the host's RTP latched on: followed.
+        second
+            .send_to(&receiver_report(CALLER_SSRC), engine)
+            .await
+            .expect("send");
+        assert_eq!(
+            browser_report_lands_on(&mut rig, &[&signalled.socket, &second, &third]).await,
+            Some(1),
+            "the browser's RTCP follows the port the host's own RTCP came from"
+        );
+        // A third port, same SSRC and IP, after the latch: nothing moves.
+        third
+            .send_to(&receiver_report(CALLER_SSRC), engine)
+            .await
+            .expect("send");
+        assert_eq!(
+            browser_report_lands_on(&mut rig, &[&signalled.socket, &second, &third]).await,
+            Some(1),
+            "a later source does not take the port"
+        );
+    });
+}
+
+/// An `asymmetric` host learns nothing: its RTCP, and the `BYE` the end of the join sends, stay on
+/// the port it signalled, whatever another port of its IP sends (RFC 4961 is what the flag turns off).
+#[test]
+fn an_asymmetric_hosts_rtcp_and_bye_stay_on_its_signalled_port() {
+    on_big_stack(async {
+        let mut rig = shaped_rig(
+            HostKeying::Plain,
+            false,
+            HostShape {
+                separate_rtcp: true,
+                asymmetric: true,
+                ..HostShape::default()
+            },
+        )
+        .await;
+        rig.join_ok().await;
+        audio_both_ways(&mut rig).await;
+        let (second, _) = bound_on(5).await;
+        second
+            .send_to(&receiver_report(CALLER_SSRC), rig.host_rtcp_engine())
+            .await
+            .expect("send");
+        let signalled = rig.caller_rtcp.take().expect("port");
+        assert_eq!(
+            browser_report_lands_on(&mut rig, &[&signalled.socket, &second]).await,
+            Some(0),
+            "the browser's RTCP stays on the signalled port"
+        );
+        let ended = rig.engine.handle(CLIENT, unjoin_command()).await;
+        assert!(matches!(ended, CmdResult::Ok { .. }), "{ended:?}");
+        let mut buffer = [0u8; 2048];
+        let mut goodbye = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while let Ok(Ok((length, _))) =
+            tokio::time::timeout_at(deadline, signalled.socket.recv_from(&mut buffer)).await
+        {
+            goodbye |= length >= 16 && buffer[9] == BYE;
+        }
+        assert!(goodbye, "the BYE goes to the signalled RTCP port");
+        assert_eq!(
+            datagrams_within(&second, Duration::from_millis(200)).await,
+            0,
+            "nothing is sent to the port that merely spoke"
+        );
+    });
+}
+
+/// A host that drops its separate RTCP port for `a=rtcp-mux` moves its RTCP address onto the RTP
+/// port: the relay keeps sending to the old one, so the re-offer is refused like any address move.
+#[test]
+fn a_host_reoffer_that_switches_to_rtcp_mux_is_refused() {
+    on_big_stack(async {
+        let rig = separate_rtcp_rig(HostKeying::Plain, false).await;
+        rig.join_ok().await;
+        let own = rig.caller.local_addr().expect("address");
+        let result = rig
+            .engine
+            .handle(CLIENT, reoffer_of(&rig.caller_call, sdp_for(own, true)))
+            .await;
+        let CmdResult::Error { reason } = result else {
+            panic!("expected a refusal, got {result:?}");
+        };
+        assert!(
+            reason.starts_with("reoffer: join-leg-address-changed:"),
+            "{reason}"
+        );
     });
 }

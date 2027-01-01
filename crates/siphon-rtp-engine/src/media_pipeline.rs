@@ -80,7 +80,7 @@ use ingress_clock::IngressClock;
 pub use join::{egress_frame_shape, JoinAttach};
 pub use relay_tap::CarriedAttachments;
 use relay_tap::TapDecode;
-pub(crate) use secure_hold::{is_real_address, RtpLock};
+pub(crate) use secure_hold::is_real_address;
 pub use secure_hold::{HeldBack, HeldEgress, HeldResume, HeldTaps};
 pub use split::{
     ConfirmError, DetachOutcome, HeardSinks, IsolationTaps, PlayoutSource, SplitAttach,
@@ -844,6 +844,7 @@ pub struct Direction {
     /// [`Direction::handle`]). RTCP is rare next to RTP, but it is still per-call traffic and this
     /// keeps the relay allocation-free; it grows once to the largest compound the leg has seen.
     rtcp_scratch: Vec<u8>,
+    rtcp_followed: bool,
     /// Sample-rate converter when the ingress codec rate differs from the egress codec rate.
     resampler: Option<Resampler>,
     /// Single-channel noise suppression on this direction's decoded ingress audio, applied in place
@@ -1467,9 +1468,6 @@ impl RtcpRelay {
     /// Gate `packet`'s source against the signalled one (RTPBleed, docs/security-and-nat.md §4
     /// layer 2; RFC 3264) and, when admitted, [`RtcpRelay::relay_to`] `destination`. A refused source
     /// is logged and reported as [`Ingress::Refused`], never relayed.
-    ///
-    /// `rtp` is the gate and lock of the stream this RTCP port belongs to, when the caller knows it:
-    /// RTCP is then admitted only from where that party's RTP is (see [`RtpLock`]).
     pub(crate) fn relay_gated(
         &self,
         destination: SocketAddr,
@@ -1477,21 +1475,7 @@ impl RtcpRelay {
         call_id: &str,
         out: &mut Vec<Outbound>,
         reports: Option<secure_hold::HeldRelay<'_>>,
-        rtp: Option<RtpLock>,
     ) -> Ingress {
-        if let Some(rtp) = rtp.filter(|rtp| !rtp.admits(packet.source.ip())) {
-            self.refusals.log(
-                Refusal::UnsignalledSource,
-                RefusalContext {
-                    component: "media-pipeline rtcp",
-                    call_id,
-                    endpoint: self.ingress_endpoint,
-                    source: packet.source,
-                    expected: rtp.gate,
-                },
-            );
-            return Ingress::Refused;
-        }
         if !self.accepted_source.accepts(packet.source.ip()) {
             self.refusals.log(
                 Refusal::UnsignalledSource,
@@ -1799,6 +1783,7 @@ impl Direction {
             },
             egress_scratch: vec![0i16; egress_frame_samples as usize],
             rtcp_scratch: Vec::new(),
+            rtcp_followed: false,
             resampler,
             noise_suppressor,
             echo_canceller,
@@ -1894,6 +1879,7 @@ impl Direction {
             echo_scratch: Vec::new(),
             egress_scratch: Vec::new(),
             rtcp_scratch: Vec::new(),
+            rtcp_followed: false,
             resampler: None,
             // A relay-only leg forwards verbatim (never decodes), so there is nothing to suppress,
             // cancel or listen to for a record tone, and it produces no reference for the opposite
@@ -2871,13 +2857,8 @@ impl Direction {
         if !self.peer_receives && !siphon_rtp_srtp::leg::is_rtcp(plaintext) {
             return;
         }
-        // A party that keeps RTCP on a port of its own is sent RTCP there or nowhere: never to its
-        // RTP port (RFC 5761 §5.1.1), and never to an address that names no place (a hold's
-        // `0.0.0.0`, RFC 3264 §8.4) or has not been learned yet.
-        if let Some((_, destination)) = self.rtcp_out {
-            if (64..=95).contains(&(plaintext[1] & 0x7f)) && !is_real_address(&destination) {
-                return;
-            }
+        if self.rtcp_has_no_place(plaintext) {
+            return;
         }
         let data = if let Some(leg) = self.secure_egress.as_ref() {
             let Ok(mut guard) = leg.lock() else { return };
@@ -5414,35 +5395,158 @@ mod tests {
         assert_eq!(out.len(), 1);
     }
 
-    /// RFC 4961: an admitted RTCP datagram says where the party's RTCP port is, and the reverse
-    /// direction's RTCP goes there; until one has, a destination that names no place gets nothing.
+    /// RFC 4961, RFC 3550 §6.4.1: the party's RTCP port is learned once, from an admitted datagram
+    /// whose first report carries the SSRC its RTP latched on; until then a destination that names no
+    /// place gets nothing, a report of another SSRC teaches nothing, and a later source moves nothing.
     #[test]
-    fn a_partys_rtcp_port_is_followed_once_its_own_rtcp_is_admitted() {
-        let own = "127.0.0.2:5555";
+    fn a_partys_rtcp_port_is_learned_once_from_its_own_ssrc() {
         let unknown = addr("0.0.0.0:0");
         let mut call = symmetric_party_with_rtcp_port()
             .with_plain_rtcp_port(false, Some((endpoint(3), unknown)));
         let (mut out, mut events) = (Vec::new(), Vec::new());
-        let report = receiver_report_of(0x0B0B_0B0B);
-        call.process(&rx(2, B_ADDR, report.clone()), &mut out, &mut events);
+        let towards_a = receiver_report_of(0x0B0B_0B0B);
+        call.process(&rx(2, B_ADDR, towards_a.clone()), &mut out, &mut events);
         assert!(
             out.is_empty(),
             "B's RTCP is not sent to a port nobody has named"
         );
         call.process(&rx(1, A_ADDR, ulaw_rtp(1, 0xFF)), &mut out, &mut events);
         out.clear();
+        let mut towards = |from: &str, ssrc: u32| {
+            let mut out = Vec::new();
+            call.process(
+                &rx(3, from, receiver_report_of(ssrc)),
+                &mut out,
+                &mut events,
+            );
+            out.clear();
+            call.process(&rx(2, B_ADDR, towards_a.clone()), &mut out, &mut events);
+            out.first().map(|datagram| datagram.dst)
+        };
+        assert_eq!(
+            towards("127.0.0.2:5555", 0x0A0A_0A0A),
+            None,
+            "a report of another SSRC is no proof the port is the party's"
+        );
+        assert_eq!(
+            towards("127.0.0.2:5555", 0x1234_5678),
+            Some(addr("127.0.0.2:5555")),
+            "B's RTCP goes to the port A's own RTCP came from"
+        );
+        assert_eq!(
+            towards("127.0.0.2:6666", 0x1234_5678),
+            Some(addr("127.0.0.2:5555")),
+            "a later source, even of the same SSRC and IP, moves nothing"
+        );
+    }
+
+    /// A party that does not learn (`asymmetric`) keeps its RTCP on the port it signalled.
+    #[test]
+    fn a_party_that_does_not_learn_keeps_its_rtcp_port() {
+        let signalled = addr("127.0.0.2:5001");
+        let mut call = symmetric_party_with_rtcp_port()
+            .with_leg_latch(false, true)
+            .with_plain_rtcp_port(false, Some((endpoint(3), signalled)));
+        // It learns nothing, so its RTP gate is the signalled address.
+        call.a_to_b.accepted_source = SourceFilter::Exact(addr(A_ADDR).ip());
+        let (mut out, mut events) = (Vec::new(), Vec::new());
+        call.process(&rx(1, A_ADDR, ulaw_rtp(1, 0xFF)), &mut out, &mut events);
         call.process(
-            &rx(3, own, receiver_report_of(0x0A0A_0A0A)),
+            &rx(3, "127.0.0.2:5555", receiver_report_of(0x1234_5678)),
             &mut out,
             &mut events,
         );
         out.clear();
-        call.process(&rx(2, B_ADDR, report), &mut out, &mut events);
-        assert_eq!(out.len(), 1);
+        call.process(
+            &rx(2, B_ADDR, receiver_report_of(0x0B0B_0B0B)),
+            &mut out,
+            &mut events,
+        );
+        assert_eq!(out.first().map(|datagram| datagram.dst), Some(signalled));
+    }
+
+    /// RFC 5761 §4, RFC 7983: a companion RTCP relay carries RTCP and nothing else. An RTP-shaped
+    /// datagram from the locked source is dropped and counted, never sealed or forwarded.
+    #[test]
+    fn a_companion_rtcp_relay_drops_a_datagram_that_is_not_rtcp() {
+        let mut call = symmetric_party_with_rtcp_port();
+        let (mut out, mut events) = (Vec::new(), Vec::new());
+        call.process(&rx(1, A_ADDR, ulaw_rtp(1, 0xFF)), &mut out, &mut events);
+        out.clear();
         assert_eq!(
-            (out[0].endpoint, out[0].dst),
-            (endpoint(3), addr(own)),
-            "B's RTCP goes to the port A's own RTCP came from"
+            call.process(
+                &rx(3, "127.0.0.2:5555", ulaw_rtp(2, 0xFF)),
+                &mut out,
+                &mut events
+            ),
+            Ingress::DroppedFromPeer
+        );
+        assert!(out.is_empty());
+    }
+
+    /// A subnet gate admits the block until the party's RTP has latched, then only the locked IP.
+    #[test]
+    fn a_subnet_gate_admits_a_partys_rtcp_only_from_the_locked_ip_once_rtp_latched() {
+        let mut call = symmetric_party_with_rtcp_port();
+        call.a_to_b.accepted_source = SourceFilter::Subnet(addr("127.0.0.0:0").ip(), 24);
+        let (mut out, mut events) = (Vec::new(), Vec::new());
+        let report = receiver_report_of(0x1234_5678);
+        assert_eq!(
+            call.process(
+                &rx(3, "127.0.0.9:5555", report.clone()),
+                &mut out,
+                &mut events
+            ),
+            Ingress::Accepted,
+            "before RTP latched the block is the gate"
+        );
+        call.process(&rx(1, A_ADDR, ulaw_rtp(1, 0xFF)), &mut out, &mut events);
+        assert_eq!(
+            call.process(
+                &rx(3, "127.0.0.9:5555", report.clone()),
+                &mut out,
+                &mut events
+            ),
+            Ingress::Refused,
+            "a neighbour in the block is not the stream once it has latched"
+        );
+        assert_eq!(
+            call.process(&rx(3, "127.0.0.2:5555", report), &mut out, &mut events),
+            Ingress::Accepted
+        );
+    }
+
+    /// RFC 3550 §6.1, §6.4.1: a Sender Report with its SDES relayed beside a transcoding direction
+    /// leaves under the egress SSRC and is otherwise as it came, as on the multiplexed port.
+    #[test]
+    fn a_sender_report_with_sdes_is_renamed_and_otherwise_intact_on_a_companion_relay() {
+        let mut call = symmetric_party_with_rtcp_port();
+        let (mut out, mut events) = (Vec::new(), Vec::new());
+        call.process(&rx(1, A_ADDR, ulaw_rtp(1, 0xFF)), &mut out, &mut events);
+        out.clear();
+        let mut compound = vec![0x80, 200, 0, 6];
+        compound.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+        compound.extend_from_slice(&[7u8; 20]);
+        compound.extend_from_slice(&[0x81, 202, 0, 3]);
+        compound.extend_from_slice(&0x1234_5678u32.to_be_bytes());
+        compound.extend_from_slice(&[1, 3, b'a', b'b', b'c', 0, 0, 0]);
+        assert_eq!(
+            call.process(
+                &rx(3, "127.0.0.2:5555", compound.clone()),
+                &mut out,
+                &mut events
+            ),
+            Ingress::Accepted
+        );
+        assert_eq!(out.len(), 1);
+        let sent = &out[0].data;
+        assert_eq!(sent.len(), compound.len());
+        assert_eq!(sent[..4], compound[..4]);
+        assert_eq!(word(sent, 4), 0xB000_0001, "the SR is of the egress stream");
+        assert_eq!(
+            sent[8..],
+            compound[8..],
+            "report blocks and SDES as received"
         );
     }
 

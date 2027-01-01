@@ -11,9 +11,10 @@
 //! first (RFC 3711 §3.4).
 //!
 //! Where the host's RTCP port is: the last real RTCP address it signalled (a hold's `0.0.0.0` names
-//! none), with the call's `received-from` hint applied as the kernel's RTCP rule applies it; and once
-//! a datagram of its own RTCP has been admitted, where that came from (symmetric RTCP, RFC 4961, in
-//! the actor). A host that signalled no such address is sent no RTCP before it has sent some: the
+//! none), with the call's `received-from` hint applied as the kernel's RTCP rule applies it; and then,
+//! once, where its own RTCP came from (symmetric RTCP, RFC 4961, in the actor): the first admitted
+//! report of the SSRC its RTP latched on, or any SRTCP that authenticates, and never for an
+//! `asymmetric` host. A host that signalled no such address is sent no RTCP before it has sent some: the
 //! relay drops toward it, it never aims at the RTP port or guesses a port.
 
 use std::net::{Ipv4Addr, SocketAddr};

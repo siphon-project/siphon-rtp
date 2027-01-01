@@ -426,6 +426,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 .filter(super::super::reoffer::is_real_address)
                 .or(call.near_last_real_remote_rtcp)
                 .map(|address| (address, call.offer_received_from)),
+            // The far leg of a relayed call keeps no last real address: a host held at `0.0.0.0`
+            // before the join has no RTCP destination until its own RTCP arrives, and its RTCP
+            // direction drops meanwhile (nothing is guessed). The kernel's latched RTCP source is
+            // not carried over.
             Party::Far => leg
                 .remote_rtcp
                 .filter(super::super::reoffer::is_real_address)
