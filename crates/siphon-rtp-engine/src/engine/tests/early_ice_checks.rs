@@ -831,14 +831,59 @@ async fn a_follower_sees_an_early_nomination_only_at_the_answer_and_a_later_one_
     assert_eq!(*follower.borrow_and_update(), Some(higher_addr));
 }
 
+/// A check from `socket` to the far leg as a browser callee sends it before its answer, numbered
+/// `number` within `kind` (its transaction ID), so a test can send hundreds of distinct ones.
+fn early_check_numbered(
+    engine: &Engine<UdpLoopbackDatapath>,
+    far: &sdp::MediaInfo,
+    nominating: bool,
+    (kind, number): (u8, u16),
+    priority: u32,
+) -> Vec<u8> {
+    let mut transaction = [kind; 12];
+    transaction[10..].copy_from_slice(&number.to_be_bytes());
+    siphon_rtp_stun::client::binding_request_ice(
+        &transaction,
+        &format!("{}:{B_UFRAG}", far.ice_ufrag.clone().expect("ufrag")),
+        far.ice_pwd.clone().expect("pwd").as_bytes(),
+        priority,
+        if engine.ice_agents.is_some() {
+            siphon_rtp_stun::client::IceRole::Controlled(1)
+        } else {
+            siphon_rtp_stun::client::IceRole::Controlling(1)
+        },
+        nominating,
+    )
+}
+
+/// Send `count` distinct early checks of `kind` from `socket` to the far leg, running the engine's
+/// tick every 64 (well inside its event queue) and after the last, so each is answered and held.
+async fn early_checks(
+    engine: &Engine<UdpLoopbackDatapath>,
+    socket: &UdpSocket,
+    far: &sdp::MediaInfo,
+    nominating: bool,
+    kind: u8,
+    count: u16,
+) {
+    for number in 0..count {
+        let check = early_check_numbered(engine, far, nominating, (kind, number), 1_000);
+        socket.send_to(&check, far.remote_rtp).await.expect("check");
+        if number % 64 == 63 {
+            settle_then_drive(engine).await;
+        }
+    }
+    settle_then_drive(engine).await;
+}
+
 /// A browser callee checks, and nominates, before its answer reaches the engine. Those checks the
 /// engine answered itself are handed to the datapath's replay memory, so a replay of one is refused,
 /// but the session stays open to its peer: a later nomination of another pair, before any media,
 /// is followed on the ICE rule. `non_nominating` checks come first; they are never kept.
 async fn early_nomination_then_answer(
     call_id: &str,
-    non_nominating: u8,
-    nominations: u8,
+    non_nominating: u16,
+    nominations: u16,
 ) -> (
     Engine<UdpLoopbackDatapath>,
     sdp::MediaInfo,
@@ -852,35 +897,12 @@ async fn early_nomination_then_answer(
     let (first, first_addr) = phone().await;
     let far = offer_ice(&engine, call_id, addr_a).await;
     let far_endpoint = far_rtp(&engine, call_id);
-    for transaction in 0..non_nominating {
-        check_with_priority(
-            &engine,
-            &first,
-            &far,
-            B_UFRAG,
-            false,
-            0x80 + transaction,
-            1_000,
-        )
-        .await;
-        settle_then_drive(&engine).await;
-        assert!(response_to(&first).await.is_some());
-    }
-    for transaction in 0..nominations {
-        check_with_priority(
-            &engine,
-            &first,
-            &far,
-            B_UFRAG,
-            true,
-            0x20 + transaction,
-            1_000,
-        )
-        .await;
-        settle_then_drive(&engine).await;
-        assert!(response_to(&first).await.is_some());
-    }
-    settle_then_drive(&engine).await;
+    early_checks(&engine, &first, &far, false, 0x80, non_nominating).await;
+    early_checks(&engine, &first, &far, true, 0x20, nominations).await;
+    assert!(
+        response_to(&first).await.is_some(),
+        "the checks are answered"
+    );
     answer(&engine, call_id, browser_ice_answer(addr_b)).await;
     assert_eq!(
         engine.datapath().ice_validated_source(far_endpoint),
@@ -912,7 +934,11 @@ async fn a_replay_of_a_check_answered_before_the_answer_moves_nothing() {
         early_nomination_then_answer("early-replayed", 0, 1).await;
     // A stranger replays the browser's early nomination byte for byte, at its own priority.
     let (stranger, stranger_addr) = phone().await;
-    check_with_priority(&engine, &stranger, &far, B_UFRAG, true, 0x20, 1_000).await;
+    let replay = early_check_numbered(&engine, &far, true, (0x20, 0), 1_000);
+    stranger
+        .send_to(&replay, far.remote_rtp)
+        .await
+        .expect("replay");
     let _ = response_to(&stranger).await;
     assert_eq!(
         engine.datapath().ice_validated_source(far_endpoint),
@@ -931,11 +957,11 @@ async fn a_replay_of_a_check_answered_before_the_answer_moves_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn more_early_nominations_than_are_kept_start_the_session_fail_closed() {
-    // Seventeen nominations before the answer: one could not be handed to the replay memory, so a
-    // replay of it would look fresh, and the session refuses later nominations on the ICE rule.
-    // Sixteen (the control) still leave it open.
+    // 257 nominations before the answer: one could not be handed to the replay memory, so a replay
+    // of it would look fresh, and the session refuses later nominations on the ICE rule. 256 (the
+    // control) still leave it open.
     let (engine, far, far_endpoint, _first, first_addr) =
-        early_nomination_then_answer("early-overflow", 0, 17).await;
+        early_nomination_then_answer("early-overflow", 0, 257).await;
     assert_eq!(engine.datapath().ice_move_totals().sessions_fail_closed, 1);
     let (second, _) = phone().await;
     check_with_priority(&engine, &second, &far, B_UFRAG, true, 0x40, 2_000).await;
@@ -950,7 +976,7 @@ async fn more_early_nominations_than_are_kept_start_the_session_fail_closed() {
     );
 
     let (engine, far, far_endpoint, _first, _) =
-        early_nomination_then_answer("early-at-cap", 0, 16).await;
+        early_nomination_then_answer("early-at-cap", 0, 256).await;
     let (second, second_addr) = phone().await;
     check_with_priority(&engine, &second, &far, B_UFRAG, true, 0x40, 2_000).await;
     assert!(response_to(&second).await.is_some());
@@ -959,4 +985,98 @@ async fn more_early_nominations_than_are_kept_start_the_session_fail_closed() {
         Some(second_addr)
     );
     assert_eq!(engine.datapath().ice_move_totals().sessions_fail_closed, 0);
+}
+
+/// Both legs offered with ICE on one credential set (a browser calling a browser): `early` distinct
+/// nominating checks from the callee before its answer, then the caller's first nomination on the
+/// near leg. Returns whether that nomination selected the near leg, and the sessions gone
+/// fail-closed.
+async fn callers_first_nomination_after_early_checks(call_id: &str, early: u16) -> (bool, u64) {
+    let engine = Engine::new(UdpLoopbackDatapath::new());
+    let (caller, caller_addr) = phone().await;
+    let (callee, callee_addr) = phone().await;
+    let offer = engine
+        .handle(
+            CLIENT,
+            Command::Offer {
+                call_id: call_id.into(),
+                from_tag: "a".into(),
+                sdp: ice_offer_from(caller_addr),
+                profile: force(),
+                association: None,
+            },
+        )
+        .await;
+    let far = sdp::parse(&ok_sdp_text(&offer)).expect("far offer");
+    early_checks(&engine, &callee, &far, true, 0x20, early).await;
+    assert!(
+        response_to(&callee).await.is_some(),
+        "the checks are answered"
+    );
+    let answered = engine
+        .handle(
+            CLIENT,
+            Command::Answer {
+                call_id: call_id.into(),
+                from_tag: "a".into(),
+                to_tag: "b".into(),
+                sdp: browser_ice_answer(callee_addr),
+                profile: force(),
+                association: None,
+            },
+        )
+        .await;
+    let near = sdp::parse(&ok_sdp_text(&answered)).expect("near answer");
+    let near_endpoint = engine
+        .calls
+        .get(call_id)
+        .map(|call| call.near.rtp.id)
+        .expect("call");
+    // The caller's first nomination of its only pair, signed with the engine's password: both legs
+    // carry the same engine credentials.
+    let check = nominating_binding_request(
+        &[0x55; 12],
+        &format!(
+            "{}:{A_UFRAG}",
+            near.ice_ufrag.clone().expect("engine ufrag")
+        ),
+        near.ice_pwd.clone().expect("engine pwd").as_bytes(),
+    );
+    caller
+        .send_to(&check, near.remote_rtp)
+        .await
+        .expect("caller check");
+    assert!(
+        response_to(&caller).await.is_some(),
+        "the caller's check is answered"
+    );
+    (
+        engine.datapath().ice_validated_source(near_endpoint) == Some(caller_addr),
+        engine.datapath().ice_move_totals().sessions_fail_closed,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_callee_that_nominated_many_times_before_answering_leaves_the_caller_its_path() {
+    // A callee that gathers for seconds before it answers keeps nominating in its fast ping phase;
+    // those checks are handed to the session's replay memory, and the caller's first nomination on
+    // the other leg still selects it.
+    for (call_id, early) in [
+        ("b2b-3", 3),
+        ("b2b-17", 17),
+        ("b2b-200", 200),
+        ("b2b-256", 256),
+    ] {
+        assert_eq!(
+            callers_first_nomination_after_early_checks(call_id, early).await,
+            (true, 0),
+            "{early} early nominations"
+        );
+    }
+    // Past the cap the shared session starts fail-closed (docs/security-and-nat.md §4 layer 4):
+    // no check on the wire selects the caller's leg, which then has no path until an ICE restart.
+    assert_eq!(
+        callers_first_nomination_after_early_checks("b2b-257", 257).await,
+        (false, 1)
+    );
 }

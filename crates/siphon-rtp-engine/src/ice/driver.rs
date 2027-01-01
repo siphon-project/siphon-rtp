@@ -608,21 +608,28 @@ pub enum AgentOutcome {
 const EARLY_SOURCE_CAP: usize = 16;
 
 /// How many nominating checks' transaction IDs an endpoint keeps from before its answer, to hand to
-/// the datapath's replay memory at the answer ([`EarlyNominations`]). A browser nominates a handful
-/// of times before its answer; past the cap the session starts fail-closed instead.
-const EARLY_NOMINATION_CAP: usize = 16;
+/// the datapath's replay memory at the answer ([`EarlyNominations`]). Past it the session starts
+/// fail-closed, and since the memory is shared by every endpoint with the session's credentials, the
+/// other leg of the call then takes no first nomination from the wire: its call has no path. So the
+/// cap is sized for the slowest honest peer, not the typical one: a callee that gathers for seconds
+/// before it answers (a slow STUN or TURN server) keeps checking, and nominating, in its fast ping
+/// phase meanwhile, easily past a few dozen. It is cheap to be generous: the list is transient (it
+/// lives from the offer to the answer or the reap), only the holder of the engine's password can
+/// add to it (each check is authenticated first), a retransmission counts once, and 256 IDs are
+/// 3 KiB per endpoint armed for early checks.
+const EARLY_NOMINATION_CAP: usize = 256;
 
 /// The nominating checks an endpoint answered before its answer, under the credentials it was armed
 /// with: each authenticated with the engine's password, so only its holder could have sent one, and
 /// each a check the datapath's replay memory never saw. Seeded into that memory at the answer, so a
-/// replay of one is refused; when more arrived than it keeps (16), one could
+/// replay of one is refused; when more arrived than it keeps (256), one could
 /// not be handed over and the session starts fail-closed. A non-nominating check is not kept: it
 /// cannot be replayed as a nomination (USE-CANDIDATE sits under MESSAGE-INTEGRITY, RFC 8445 §7.1.2).
 #[derive(Debug, Clone, Default)]
 pub struct EarlyNominations {
     /// Their transaction IDs (RFC 8489 §5), each once: a retransmission carries the same ID.
     pub transactions: Vec<[u8; 12]>,
-    /// More arrived than it keeps (16).
+    /// More arrived than it keeps (256).
     pub overflowed: bool,
 }
 
