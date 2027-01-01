@@ -625,7 +625,7 @@ async fn a_consent_check_after_an_early_nomination_keeps_the_nomination() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_adopted_early_nomination_is_not_moved_by_a_later_lower_priority_one() {
+async fn an_adopted_early_nomination_is_not_moved_by_a_later_one_without_its_stream() {
     let engine = Engine::new(UdpLoopbackDatapath::new());
     let (phone_a, addr_a) = phone().await;
     let (_phone_b, addr_b) = phone().await;
@@ -642,20 +642,34 @@ async fn an_adopted_early_nomination_is_not_moved_by_a_later_lower_priority_one(
         engine.datapath().ice_validated_source(far_endpoint),
         Some(high_addr)
     );
-    // A nomination of another candidate arrives late, with a lower PRIORITY (§8.1.1).
+    // The path carries the browser's stream.
+    high.send_to(&rtp(0x0E0E_0E0E), far.remote_rtp)
+        .await
+        .expect("media");
+    let mut buffer = [0u8; 2048];
+    timeout(Duration::from_secs(1), phone_a.recv_from(&mut buffer))
+        .await
+        .expect("the nominated source carries media")
+        .expect("recv");
+    // A nomination of another candidate arrives late, with a lower PRIORITY (§8.1.1). On this plain
+    // leg it only proposes a move, which the browser's own stream would have to confirm.
     check_with_priority(&engine, &low, &far, B_UFRAG, true, 14, 1_000).await;
     assert!(response_to(&low).await.is_some(), "answered like any check");
     assert_eq!(
         engine.datapath().ice_validated_source(far_endpoint),
         Some(high_addr),
-        "the lower-priority nomination does not move the path"
+        "the nomination alone does not move the path"
     );
     low.send_to(&rtp(0x0BAD_0BAD), far.remote_rtp)
         .await
         .expect("media");
     assert!(
         no_datagram(&phone_a).await,
-        "the lower-priority source carries nothing"
+        "another stream from the nominated source carries nothing"
+    );
+    assert_eq!(
+        engine.datapath().ice_validated_source(far_endpoint),
+        Some(high_addr)
     );
 }
 
@@ -791,10 +805,7 @@ async fn a_follower_sees_an_early_nomination_only_at_the_answer_and_a_later_one_
         "answered like any check"
     );
     assert_eq!(*follower.borrow_and_update(), Some(first_addr));
-    // One from a signalled candidate moves the follower once the browser's media comes from it.
-    engine
-        .datapath()
-        .set_ice_remote_candidates(far_endpoint, vec![first_addr, higher_addr]);
+    // One from another candidate moves the follower once the browser's media comes from it.
     check_with_priority(&engine, &higher, &far, B_UFRAG, true, 23, 1_000).await;
     assert!(response_to(&higher).await.is_some());
     assert_eq!(

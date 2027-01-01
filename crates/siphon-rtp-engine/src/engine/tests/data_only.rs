@@ -506,7 +506,19 @@ async fn a_later_nomination_of_a_data_only_association_follows_the_ice_rule() {
         Some(moved_address),
         "a replayed check moves nothing"
     );
+    // Inside the 5 s hold-down of the last move even a fresh one is refused, and counted.
     assert!(nominate_via(&browser, &stun, &answer.info, PEER_UFRAG, (300, 4)).await);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        engine.datapath().ice_validated_source(endpoint),
+        Some(moved_address),
+        "inside the hold-down"
+    );
+    assert_eq!(engine.datapath().ice_move_counters(endpoint).refusals, 2);
+    engine
+        .datapath()
+        .advance_clock(siphon_rtp_datapath::ICE_MOVE_HOLD_DOWN_MICROS / 20_000 + 1);
+    assert!(nominate_via(&browser, &stun, &answer.info, PEER_UFRAG, (300, 5)).await);
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(engine.datapath().ice_validated_source(endpoint), first);
     chat_both_ways(&engine, &browser, &inbox, "back on the first pair").await;

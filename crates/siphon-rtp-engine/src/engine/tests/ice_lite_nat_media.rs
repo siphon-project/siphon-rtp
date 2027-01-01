@@ -310,27 +310,6 @@ async fn dtls_offerer_rig(
     (rig, engine_near, (username, pwd))
 }
 
-/// Signal `moved` as one more of A's candidates, as a browser with a second interface would have in
-/// its offer: a later nomination moves the path only to a signalled candidate (docs/security-and-nat.md
-/// §4 layer 4, "a later nomination").
-fn signal_second_interface(rig: &Rig, moved: SocketAddr) {
-    let near = rig
-        .engine
-        .calls
-        .get(rig.call_id)
-        .map(|call| call.near.rtp.id)
-        .expect("the call");
-    let signalled: SocketAddr = SIGNALLED.parse().expect("signalled");
-    let current = rig
-        .engine
-        .datapath()
-        .ice_validated_source(near)
-        .expect("a validated source");
-    rig.engine
-        .datapath()
-        .set_ice_remote_candidates(near, vec![current, signalled, moved]);
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_natted_dtls_caller_is_heard_through_the_media_actor_and_followed_when_it_moves() {
     let (mut rig, near, (username, pwd)) = dtls_offerer_rig("nat-dtls-media", decoding()).await;
@@ -344,7 +323,6 @@ async fn a_natted_dtls_caller_is_heard_through_the_media_actor_and_followed_when
             .await
             .expect("bind moved"),
     );
-    signal_second_interface(&rig, moved.local_addr().expect("moved address"));
     nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 9).await;
     let _ = rig.a.listen(Duration::from_millis(100)).await;
     rig.a.socket = moved;
@@ -369,7 +347,6 @@ async fn a_held_dtls_caller_follows_a_later_nomination() {
             .await
             .expect("bind moved"),
     );
-    signal_second_interface(&rig, moved.local_addr().expect("moved address"));
     nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 9).await;
     let _ = rig.a.listen(Duration::from_millis(100)).await;
     rig.a.socket = moved;
@@ -1027,7 +1004,6 @@ async fn assert_moves_only_on_an_authenticated_probe(
             .await
             .expect("bind moved"),
     );
-    signal_second_interface(&rig, moved.local_addr().expect("moved address"));
     nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 11).await;
     let _ = rig.a.listen(Duration::from_millis(100)).await;
     let forgery = forged(&mut rig);
@@ -1082,7 +1058,6 @@ async fn an_sdes_caller_on_the_bridge_moves_on_the_ice_rule() {
             .expect("bind moved"),
     );
     let moved_addr = moved.local_addr().expect("moved address");
-    signal_second_interface(&rig, moved_addr);
     nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 12).await;
     let _ = rig.a.listen(Duration::from_millis(100)).await;
     // Drained, so only what A sends from the moved socket is counted.
@@ -1130,7 +1105,6 @@ async fn a_probe_taken_before_the_leg_changes_hands_never_moves_it() {
             .await
             .expect("bind moved"),
     );
-    signal_second_interface(&rig, moved.local_addr().expect("moved address"));
     nominate(&moved, near, &username, &pwd, 0x7F00_00FF, 13).await;
     let _ = rig.a.listen(Duration::from_millis(100)).await;
     let (_, before) = near_path(&rig);
@@ -1244,15 +1218,6 @@ async fn dtls_caller_switching_before_its_handshake(
         .get(call_id)
         .map(|call| call.near.rtp.id)
         .expect("the call");
-    // Both pairs signalled, so the switch is refused for nothing but how the leg is keyed.
-    engine.datapath().set_ice_remote_candidates(
-        near,
-        vec![
-            first_addr,
-            signalled,
-            second.local_addr().expect("second addr"),
-        ],
-    );
     nominate(&first, engine_near, &username, &pwd, 0x7E00_00FF, 7).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
@@ -1294,6 +1259,52 @@ async fn a_dtls_caller_that_stays_on_its_pair_keys_through_the_shim() {
         .expect("the handshake keys on the pair the caller nominated");
     assert_eq!(rig.kind(), PipelineKind::DtlsOfferer);
     assert_heard_both_ways(&mut rig, "no switch").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyed_leg_waiting_for_its_key_is_not_classified_again_every_tick() {
+    // Setting the authority starts a new epoch and drops what the leg proposed: a leg whose key has
+    // not landed is left as it is until it does (the test above shows the tick that finds the key
+    // does classify it).
+    let datapath = LatchLearningDatapath::new();
+    let engine = Engine::new(datapath.clone());
+    let signalled: SocketAddr = SIGNALLED.parse().expect("signalled");
+    let (_phone_a, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+    let (_phone_b, addr_b) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+    let caller = DtlsCertificate::generate().expect("caller cert");
+    offer_from_a(
+        &engine,
+        "awaiting-key",
+        nated_ice_dtls_offerer_sdp(signalled, first_addr, &caller.fingerprint()),
+        plain_far_leg(),
+    )
+    .await;
+    answer_from_b(
+        &engine,
+        "awaiting-key",
+        sdp_for(addr_b, true),
+        ProfileFlags::default(),
+    )
+    .await;
+    let near = engine
+        .calls
+        .get("awaiting-key")
+        .map(|call| call.near.rtp.id)
+        .expect("the call");
+    assert!(
+        engine.ice_awaiting_keys.contains_key(&near),
+        "the DTLS leg waits for the key its handshake has not made"
+    );
+    let sets = datapath.authority_sets(near);
+    assert!(sets > 0, "the leg was classified");
+    for _ in 0..10 {
+        engine.settle_ice_move_probes();
+    }
+    assert_eq!(datapath.authority_sets(near), sets);
+    assert_eq!(
+        engine.ice_awaiting_keys.get(&near).map(|waited| *waited),
+        Some(10)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

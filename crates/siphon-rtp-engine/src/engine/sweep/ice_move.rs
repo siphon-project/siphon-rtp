@@ -19,13 +19,24 @@
 //!
 //! The window is one tick: a keyed leg moves on the ICE rule until the tick after its first key lands,
 //! at most one tick (20 ms in the daemon). The key-install points deliberately do not classify again:
-//! the tick is the one place an awaiting leg is upgraded, so no install path can be missed.
+//! the tick is the one place an awaiting leg is upgraded, so no install path can be missed. The same
+//! window opens whenever a re-classification (a hold, a re-answer, a renegotiation: anything that sets
+//! the pipeline) finds no key installed at that moment: the leg is back on the ICE rule until the next
+//! tick finds its key. A leg still waiting is left as it is on every other tick, so its authority and
+//! epoch change only when its class does.
 
 use siphon_rtp_datapath::{Datapath, EndpointId, IceMoveAuthority};
 
 use crate::dtls_bridge::IceProbeKey as ProbeKey;
 
 use super::super::{Call, Engine, Party, PipelineKind};
+
+/// The ICE ticks (20 ms each in the daemon, so 30 s) a keyed leg waiting for its first key is looked at
+/// every tick; a DTLS handshake or an actor hand-over takes far less.
+pub(in crate::engine) const ICE_AWAITING_KEY_TICKS: u32 = 1_500;
+
+/// How often, in ICE ticks (1 s), a leg still waiting past [`ICE_AWAITING_KEY_TICKS`] is looked at.
+pub(in crate::engine) const ICE_AWAITING_KEY_SLOW_TICKS: u32 = 50;
 
 /// What may move `party`'s leg of a call on `kind` to a later nomination once the leg is keyed.
 /// `near_secure` is whether the offerer's own transport was secure: on a relay that keys no one, that
@@ -84,18 +95,26 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         .flatten()
     }
 
-    /// Classify one leg: a keyed leg whose key is not installed yet stays on the ICE rule and is
-    /// remembered, to be classified again once it is: a keyed leg moves on the ICE rule until the tick
-    /// after its first key lands, at most one tick. Returns whether it waits for its key.
-    fn classify_ice_leg(&self, call: &Call, party: Party, endpoint: EndpointId) -> bool {
-        let mut authority = ice_move_authority(call.pipeline, call.near_secure, party);
-        let awaiting = authority == IceMoveAuthority::Authenticated
+    /// Whether `party`'s leg of `call` would be keyed (put on the probe) if classified now, but its key
+    /// is not installed yet: whether classifying it again would change nothing.
+    fn awaits_key(&self, call: &Call, party: Party, endpoint: EndpointId) -> bool {
+        ice_move_authority(call.pipeline, call.near_secure, party)
+            == IceMoveAuthority::Authenticated
             && !self
                 .call_probe_key(call, party, endpoint)
-                .is_some_and(|key| key.is_keyed());
+                .is_some_and(|key| key.is_keyed())
+    }
+
+    /// Classify one leg: a keyed leg whose key is not installed yet stays on the ICE rule and is
+    /// remembered, to be classified again once it is: a keyed leg moves on the ICE rule until the tick
+    /// after its first key lands, at most one tick, and so does one a re-classification finds with no
+    /// key installed at that moment. Returns whether it waits for its key.
+    fn classify_ice_leg(&self, call: &Call, party: Party, endpoint: EndpointId) -> bool {
+        let awaiting = self.awaits_key(call, party, endpoint);
+        let mut authority = ice_move_authority(call.pipeline, call.near_secure, party);
         if awaiting {
             authority = IceMoveAuthority::IceRule;
-            self.ice_awaiting_keys.insert(endpoint);
+            self.ice_awaiting_keys.entry(endpoint).or_insert(0);
         } else {
             self.ice_awaiting_keys.remove(&endpoint);
         }
@@ -103,13 +122,25 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         awaiting
     }
 
-    /// Classify again each keyed leg that was waiting for its first key, now that it may have it; a
-    /// leg whose call has gone is forgotten.
+    /// Classify again each keyed leg that was waiting for its first key and now has it; a leg whose
+    /// call has gone is forgotten. A leg still waiting keeps its authority untouched: setting it again
+    /// would start a new epoch and drop the leg's standing proposal every tick. One waiting longer than
+    /// [`ICE_AWAITING_KEY_TICKS`] (a handshake that stalled) is looked at once every
+    /// [`ICE_AWAITING_KEY_SLOW_TICKS`] from then on, until its key lands or its call goes.
     fn classify_awaiting_keys(&self) {
         if self.ice_awaiting_keys.is_empty() {
             return;
         }
-        let waiting: Vec<EndpointId> = self.ice_awaiting_keys.iter().map(|entry| *entry).collect();
+        let waiting: Vec<EndpointId> = self
+            .ice_awaiting_keys
+            .iter_mut()
+            .filter_map(|mut entry| {
+                let waited = *entry.value();
+                *entry.value_mut() = waited.saturating_add(1);
+                (waited < ICE_AWAITING_KEY_TICKS || waited % ICE_AWAITING_KEY_SLOW_TICKS == 0)
+                    .then_some(*entry.key())
+            })
+            .collect();
         for endpoint in waiting {
             let call = self
                 .endpoint_calls
@@ -121,6 +152,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             });
             match (call, leg) {
                 (Some(call), Some((party, _))) => {
+                    if self.awaits_key(&call, party, endpoint) {
+                        continue;
+                    }
                     if !self.classify_ice_leg(&call, party, endpoint) {
                         tracing::debug!(
                             target: "siphon_rtp::ice",

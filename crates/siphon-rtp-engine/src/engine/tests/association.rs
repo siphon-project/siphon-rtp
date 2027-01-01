@@ -1139,10 +1139,6 @@ async fn a_renomination_moves_the_audio_to_the_new_pair_and_a_stranger_is_droppe
     // The app renominates another of its signalled candidates (the renomination ice-option, RFC
     // 8445 §8.1.1) and sends from there (docs/security-and-nat.md §4 layer 4, "a later nomination").
     let (moved, moved_address) = bound().await;
-    session.engine.datapath().set_ice_remote_candidates(
-        near_endpoint(&session.engine),
-        vec![session.address, moved_address],
-    );
     let check = check_for(&session.answer.info, PEER_UFRAG, 500, 9);
     moved.send_to(&check, engine_port).await.expect("check");
     let mut response = [0u8; 2048];

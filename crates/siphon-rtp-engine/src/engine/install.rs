@@ -1098,21 +1098,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 self.datapath.set_ice(endpoint, None);
             }
         }
-        // Per side: check endpoints, peer credentials, (RTP endpoint, remote candidates).
         let sides = [
             (
-                near.endpoint_ids()
-                    .filter(|_| near_uses_ice)
-                    .collect::<Vec<_>>(),
+                if near_uses_ice {
+                    near.endpoint_ids().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                },
                 near_remote_ice,
-                (near.rtp.id, near_remote_candidates),
             ),
             (
-                far.endpoint_ids()
-                    .filter(|_| far_uses_ice)
-                    .collect::<Vec<_>>(),
+                if far_uses_ice {
+                    far.endpoint_ids().collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                },
                 &far_remote_ice,
-                (far.rtp.id, &info.candidates),
             ),
         ];
         // RFC 8445 §6.1.1: the offerer of the exchange controls, unless it is a lite agent, which
@@ -1232,12 +1233,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             }
         }
 
-        for (endpoints, remote, (rtp, remote_candidates)) in sides {
+        for (endpoints, remote) in sides {
             for endpoint in endpoints {
                 if agent_endpoints.contains(&endpoint) {
                     continue; // a full agent already owns this endpoint
                 }
-                self.signal_lite_candidates(rtp, [endpoint], remote_candidates);
                 match (&self.consent, remote) {
                     (Some(consent), Some(remote)) => {
                         self.datapath.set_ice_agent(

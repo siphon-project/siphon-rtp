@@ -125,7 +125,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             ws: Arc::new(WsRegistry::default()),
             conference,
             seat_ice_followers: DashMap::new(),
-            ice_awaiting_keys: dashmap::DashSet::new(),
+            ice_awaiting_keys: DashMap::new(),
             lite_follow_turns: DashMap::new(),
             pending_seats: DashMap::new(),
             pending_forward_seats: DashMap::new(),

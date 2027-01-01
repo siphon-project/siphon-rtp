@@ -14,9 +14,11 @@ pub enum IceMoveAuthority {
     /// The hardened ICE rule only: a later nomination moves the path at once when it is a nominating
     /// check of equal or higher PRIORITY than the selected one (RFC 8445 §8.1.1, the ice-lite rule of
     /// before), from any authenticated source, a peer-reflexive one included (a NAT that rebinds puts
-    /// the peer on a transport no SDP carried, RFC 8445 §7.3.1.3), and never twice on one check: a
-    /// replay or retransmission of a check already seen (RFC 8489 §6) moves nothing. No media has to
-    /// confirm it. The default, so an endpoint the engine has not classified (or whose keying just
+    /// the peer on a transport no SDP carried, RFC 8445 §7.3.1.3), outside the
+    /// [`ICE_MOVE_HOLD_DOWN_MICROS`] of the last move, and never twice on one check: a replay or
+    /// retransmission of a check the session saw (RFC 8489 §6), on any of its endpoints, moves nothing.
+    /// No media has to confirm it, so once the session has forgotten a check
+    /// ([`IceNominationMemory::has_forgotten`]) every later nomination is refused until an ICE restart. The default, so an endpoint the engine has not classified (or whose keying just
     /// changed) still follows its peer the way ICE alone allows: a leg whose media the engine cannot
     /// read (SRTP relayed end to end, a seat, a takeover, a data-only association, a joined or lent
     /// leg, an SDES bridge party), and a keyed leg before its first key is installed. Before keys exist
@@ -25,12 +27,11 @@ pub enum IceMoveAuthority {
     /// nomination is not followed under this rule (docs/security-and-nat.md §4 layer 4).
     #[default]
     IceRule,
-    /// A plain RTP leg: the peer's media from the proposed source commits the move at the gate
-    /// ([`ice_move_confirmed`]) when the source is a signalled candidate. Media cannot vouch for a
-    /// peer-reflexive source (a NAT rebind behind symmetric NAT), so its nomination falls back to the
-    /// [`IceRule`](Self::IceRule): a fresh check of equal or higher PRIORITY moves the path, a replayed
-    /// or lower-priority one does not. A packet spoofed from a signalled candidate of the peer right
-    /// after a fresh nomination can steer the path there; that residual risk is declared in
+    /// A plain RTP leg: a fresh nominating check from any source, signalled or peer-reflexive, of any
+    /// PRIORITY, only proposes a move, and the peer's media from the proposed source, continuing a
+    /// stream the path carried, commits it at the gate ([`ice_move_confirmed`]). The check alone never
+    /// moves the path. A packet in the stream's SSRC spoofed from the proposed source right after a
+    /// fresh nomination can steer the path there; that residual risk is declared in
     /// docs/security-and-nat.md.
     Media,
     /// A leg whose media the engine authenticates (SRTP it holds the keys of): the gate never commits.
@@ -64,7 +65,8 @@ pub struct IceMoveProbe {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IceMoveCounters {
     /// Later nominations not followed on an [`IceMoveAuthority::IceRule`] endpoint: one of lower
-    /// priority than the selected nomination, or a full agent's proposal.
+    /// priority than the selected nomination, one inside the hold-down of the last move, one after the
+    /// session forgot a check, or a full agent's proposal.
     pub refusals: u64,
     /// Datagrams from a proposed source not handed to the engine because a probe was in flight or the
     /// proposal had used its [`ICE_MOVE_PROBES_PER_PROPOSAL`].
@@ -116,23 +118,99 @@ pub struct IceMoveProposal {
     pub generation: u64,
     /// When it was proposed, in the backend's microsecond clock; the pending window runs from here.
     pub proposed_at: u64,
+    /// The PRIORITY of the nominating check that proposed it (`None` for a full agent's proposal): a
+    /// committed move makes it the selected nomination's, so the peer's checks of the pair it now uses
+    /// are not refused as lower than the pair it left.
+    pub priority: Option<u32>,
 }
 
-/// How many nominating checks' transaction IDs an endpoint remembers to refuse a replay of one
-/// (RFC 8489 §6: a new request carries a new transaction ID, a retransmission the same one). A peer
-/// nominates once per check; at the ~5 s consent cadence (RFC 7675 §5.1) this covers some twenty
-/// minutes of checks, and a capture older than that still has to come from a signalled candidate's
-/// address and be followed by the peer's own media stream from it to move anything.
-pub const ICE_REMEMBERED_NOMINATIONS: usize = 256;
+/// How many nominating checks one ICE session remembers, to refuse a replay of one (RFC 8489 §6: a new
+/// request carries a new transaction ID, a retransmission the same one).
+///
+/// A browser may nominate on every consent check of its selected pair (RFC 7675 §5.1: every 5 s on
+/// average, as often as every 2.5 s). 2048 checks at 2.5 s is about 85 minutes, and each is remembered
+/// as a 64-bit keyed hash of its transaction ID, so the memory costs 16 KiB per session. The memory is
+/// the session's, not an endpoint's: every endpoint that carries the session's credentials (both legs
+/// of a call offered with one set, their RTCP endpoints) shares it, so a check seen on one is a replay
+/// on all of them. Once a session has had to forget a check, a replay of it would look fresh again, so
+/// from then on no later nomination in that session moves a path without proof: see
+/// [`IceNominationMemory::has_forgotten`].
+pub const ICE_REMEMBERED_NOMINATIONS: usize = 2048;
+
+/// The nominating checks one ICE session has seen ([`ICE_REMEMBERED_NOMINATIONS`]), shared by every
+/// endpoint that carries the session's credentials. A new session (an ICE restart's new credentials,
+/// RFC 8445 §9.1.1.1) starts with an empty one.
+///
+/// Each check is kept as a 64-bit hash of its transaction ID under a key drawn for this memory, so an
+/// attacker cannot choose transaction IDs that collide. A collision can only make a fresh check look
+/// like a replay, which refuses a move; it never lets a replay through.
+pub struct IceNominationMemory {
+    seen: Box<[u64]>,
+    next: usize,
+    len: usize,
+    forgotten: bool,
+    hasher: std::hash::RandomState,
+}
+
+impl Default for IceNominationMemory {
+    fn default() -> Self {
+        Self {
+            seen: vec![0; ICE_REMEMBERED_NOMINATIONS].into_boxed_slice(),
+            next: 0,
+            len: 0,
+            forgotten: false,
+            hasher: std::hash::RandomState::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for IceNominationMemory {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("IceNominationMemory")
+            .field("len", &self.len)
+            .field("forgotten", &self.forgotten)
+            .finish_non_exhaustive()
+    }
+}
+
+impl IceNominationMemory {
+    /// Remember a nominating check's `transaction`; returns whether it is new (not a replay or a
+    /// retransmission). When the memory is full the oldest check is forgotten, and the session is
+    /// marked for it ([`Self::has_forgotten`]).
+    pub fn first_sight_of(&mut self, transaction: [u8; 12]) -> bool {
+        use std::hash::BuildHasher;
+        let key = self.hasher.hash_one(transaction);
+        if self.seen[..self.len].contains(&key) {
+            return false;
+        }
+        if self.len == self.seen.len() {
+            self.forgotten = true;
+        } else {
+            self.len += 1;
+        }
+        self.seen[self.next] = key;
+        self.next = (self.next + 1) % self.seen.len();
+        true
+    }
+
+    /// Whether this session has forgotten a check it saw, so a replay of that one would look fresh.
+    /// From then on a later nomination in the session moves a path only on proof the leg gives (the
+    /// peer's media stream on a plain leg, an authenticated probe on a keyed one); a leg that can give
+    /// none refuses it, until an ICE restart starts a new session.
+    #[must_use]
+    pub fn has_forgotten(&self) -> bool {
+        self.forgotten
+    }
+}
 
 /// One ICE endpoint's state for following a later nomination (docs/security-and-nat.md §4 layer 4,
-/// "a later nomination"), the same in both backends: the move waiting for the peer's media, when the
-/// last one was committed, and the nominating checks already seen.
+/// "a later nomination"): the move waiting for the peer's media and when the last one was committed.
+/// The nominating checks already seen are the session's ([`IceNominationMemory`]).
 #[derive(Debug, Default, Clone)]
 pub struct IceMoveState {
     proposal: Option<IceMoveProposal>,
     last_move: Option<u64>,
-    nominations_seen: std::collections::VecDeque<[u8; 12]>,
     /// The streams the current path carries ([`ICE_MOVE_STREAMS`]), the first `stream_count` slots.
     streams: [u32; ICE_MOVE_STREAMS],
     stream_count: usize,
@@ -179,17 +257,11 @@ pub enum IceMoveVerdict {
 }
 
 impl IceMoveState {
-    /// Remember a nominating check's `transaction`; returns whether it is new (not a replay or a
-    /// retransmission).
-    pub fn first_sight_of(&mut self, transaction: [u8; 12]) -> bool {
-        if self.nominations_seen.contains(&transaction) {
-            return false;
-        }
-        if self.nominations_seen.len() == ICE_REMEMBERED_NOMINATIONS {
-            self.nominations_seen.pop_front();
-        }
-        self.nominations_seen.push_back(transaction);
-        true
+    /// Whether a move may be committed at `now`: outside the hold-down of the last one
+    /// ([`ice_move_allowed`]), whatever committed it.
+    #[must_use]
+    pub fn move_allowed(&self, now: u64) -> bool {
+        ice_move_allowed(self.last_move, now)
     }
 
     /// The move waiting for the peer's media, if any.
@@ -198,13 +270,21 @@ impl IceMoveState {
         self.proposal
     }
 
-    /// Propose moving to `source` under session `generation` at `now`, replacing an earlier proposal.
-    /// The new proposal starts with all its probes.
-    pub fn propose(&mut self, source: SocketAddr, generation: u64, now: u64) {
+    /// Propose moving to `source` under session `generation` at `now`, for a nominating check of
+    /// `priority` (`None` for a full agent's proposal), replacing an earlier proposal. The new
+    /// proposal starts with all its probes.
+    pub fn propose(
+        &mut self,
+        source: SocketAddr,
+        generation: u64,
+        now: u64,
+        priority: Option<u32>,
+    ) {
         self.proposal = Some(IceMoveProposal {
             source,
             generation,
             proposed_at: now,
+            priority,
         });
         self.probes = 0;
         self.probe_in_flight = false;
@@ -217,10 +297,11 @@ impl IceMoveState {
         self.proposals
     }
 
-    /// The path moved by the ICE rule ([`IceMoveAuthority::IceRule`]): whatever was proposed goes, and
-    /// the moved path learns its own streams.
-    pub fn moved_by_rule(&mut self) {
+    /// The path moved by the ICE rule ([`IceMoveAuthority::IceRule`]) at `now`: whatever was proposed
+    /// goes, the hold-down starts as after any other move, and the moved path learns its own streams.
+    pub fn moved_by_rule(&mut self, now: u64) {
         self.withdraw_any();
+        self.last_move = Some(now);
         self.clear_streams();
     }
 

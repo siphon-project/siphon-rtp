@@ -154,32 +154,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             call.near_peer_is_lite = controlling;
         }
         self.datapath.set_ice(near_rtp.id, Some(config));
-        self.signal_lite_candidates(near_rtp.id, [near_rtp.id], remote_candidates);
         self.follow_single_leg_ice(near_rtp.id)
-    }
-
-    /// Tell the datapath the peer's signalled candidates on ice-lite `endpoints` (`rtp` the RTP one,
-    /// any other RTCP), each its own component's: the only addresses a later nomination may move a
-    /// path to (docs/security-and-nat.md §4 layer 4, "a later nomination"). Harmless on an endpoint a
-    /// full agent owns: its datapath responder answers nothing, and the agent checks the candidates
-    /// itself.
-    pub(in crate::engine) fn signal_lite_candidates(
-        &self,
-        rtp: EndpointId,
-        endpoints: impl IntoIterator<Item = EndpointId>,
-        remote_candidates: &[siphon_rtp_ice::Candidate],
-    ) {
-        for endpoint in endpoints {
-            let component = if endpoint == rtp { 1 } else { 2 };
-            self.datapath.set_ice_remote_candidates(
-                endpoint,
-                remote_candidates
-                    .iter()
-                    .filter(|candidate| candidate.component == component)
-                    .map(|candidate| candidate.address)
-                    .collect(),
-            );
-        }
     }
 
     /// (Re)start following `endpoint`'s validated source. A new follower reads the current value

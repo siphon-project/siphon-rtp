@@ -9,7 +9,7 @@
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -19,17 +19,29 @@ use super::{Inner, StatsAtomic};
 use crate::udp_relay::{emit_now, relay_egress, RelayEgress};
 use crate::{
     EndpointId, IceConfig, IceMoveAuthority, IceMoveProbe, IceMoveProbeAdmission, IceMoveState,
-    IceMoveVerdict, SourceLatch, ICE_MOVE_STREAMS,
+    IceMoveVerdict, IceNominationMemory, SourceLatch, ICE_MOVE_STREAMS,
 };
+
+/// The credentials that name an ICE session: every endpoint that carries the same pair answers the
+/// same checks, so it shares one [`IceNominationMemory`].
+type SessionCredentials = (String, String);
+
+/// One session's nomination memory, shared by the endpoints that carry its credentials.
+type SharedMemory = Arc<Mutex<IceNominationMemory>>;
 
 /// Everything the backend keeps to follow a later nomination (docs/security-and-nat.md §4 layer 4, "a
 /// later nomination"). Per-endpoint writes are taken under the endpoint's `ice_nominated` entry, like
 /// every other write to the selected path.
 #[derive(Default)]
 pub(super) struct IceMoveTable {
-    /// The move waiting for the peer's media, the hold-down, the nominating checks already seen, the
-    /// path's streams and the probe and refusal accounting.
+    /// The move waiting for the peer's media, the hold-down, the path's streams and the probe and
+    /// refusal accounting.
     pub(super) state: DashMap<EndpointId, IceMoveState>,
+    /// The nomination memory of each live ICE session, by its credentials. Held weakly: the
+    /// endpoints carrying the session own it, and it goes with the last of them.
+    pub(super) sessions: DashMap<SessionCredentials, Weak<Mutex<IceNominationMemory>>>,
+    /// The session memory each endpoint with credentials shares, and the credentials naming it.
+    pub(super) memories: DashMap<EndpointId, (SharedMemory, SessionCredentials)>,
     /// What may commit a move, with the epoch it was set in ([`IceMoveProbe::epoch`]).
     pub(super) authority: DashMap<EndpointId, (IceMoveAuthority, u64)>,
     /// The last epoch handed out; never repeats, so a probe of an earlier keying never matches.
@@ -170,9 +182,9 @@ impl Inner {
     /// §4 layer 4, "a later nomination"), and only in a check not seen before (`transaction`, `None`
     /// for one the engine authenticated and answered itself). How depends on the endpoint's
     /// [`IceMoveAuthority`]: under the ICE rule it moves the path at once if its priority is at least
-    /// the selected one's; otherwise it proposes a move (from a signalled candidate, or for a keyed leg
-    /// a peer-reflexive one too), which the peer's own media then has to confirm. Returns whether the
-    /// source was selected.
+    /// the selected one's, outside the hold-down and only while the session still remembers every
+    /// check it saw; otherwise, from any source, it proposes a move, which the peer's own stream or
+    /// an authenticated probe then has to confirm. Returns whether the source was selected.
     pub(super) fn commit_nomination(
         &self,
         endpoint: EndpointId,
@@ -209,29 +221,29 @@ impl Inner {
                 if !fresh {
                     return false;
                 }
-                // A keyed leg's probe authenticates a peer-reflexive source as well as a signalled
-                // one. A plain leg's media can only confirm a signalled candidate: a peer-reflexive
-                // nomination (a NAT rebind behind symmetric NAT) falls back to the ICE rule, as it did
-                // before the hardening: a fresh check of equal or higher priority moves it, exactly as
-                // it would move an IceRule leg, and a replayed or lower-priority one does not.
-                let proposes = match self.move_authority(endpoint).0 {
-                    IceMoveAuthority::IceRule => false,
-                    IceMoveAuthority::Authenticated => true,
-                    IceMoveAuthority::Media => self.is_signalled(endpoint, source),
-                };
-                if proposes {
-                    between();
-                    self.propose_held(endpoint, source, generation);
+                // The pair the path already uses: nothing moves, and nothing is refused. Its
+                // nomination's priority becomes the selected one's, the pair it is now.
+                if self
+                    .latched
+                    .get(&endpoint)
+                    .is_some_and(|latch| latch.source == source)
+                {
+                    selected.insert(priority);
                     return false;
                 }
-                if !crate::nomination_supersedes(Some(*selected.get()), priority) {
-                    self.refuse_move(endpoint, source, "of lower priority");
-                    return false;
+                match self.move_authority(endpoint).0 {
+                    // A plain leg's later nomination, from a signalled or a peer-reflexive source, is
+                    // a proposal the peer's own media stream commits; a keyed leg's, one an
+                    // authenticated probe commits. Neither ever moves on the check alone.
+                    IceMoveAuthority::Media | IceMoveAuthority::Authenticated => {
+                        between();
+                        self.propose_held(endpoint, source, generation, Some(priority));
+                        false
+                    }
+                    IceMoveAuthority::IceRule => {
+                        self.follow_ice_rule(endpoint, source, (priority, &mut selected), between)
+                    }
                 }
-                selected.insert(priority);
-                between();
-                self.move_by_rule(endpoint, source);
-                true
             }
             dashmap::mapref::entry::Entry::Vacant(vacant) => {
                 if !self.session_is(endpoint, generation) {
@@ -249,6 +261,46 @@ impl Inner {
         }
     }
 
+    /// The hardened ICE rule, for a leg that can give no proof of its peer
+    /// ([`IceMoveAuthority::IceRule`]): a fresh nominating check of equal or higher priority than the
+    /// selected one moves the path at once, outside the hold-down of the last move. Once the session
+    /// has forgotten a check it saw, a replay of that check would look fresh, and such a leg cannot
+    /// tell it from the peer: every later nomination is refused until an ICE restart. Called with the
+    /// nomination entry held; returns whether the path moved.
+    fn follow_ice_rule(
+        &self,
+        endpoint: EndpointId,
+        source: SocketAddr,
+        (priority, selected): (
+            u32,
+            &mut dashmap::mapref::entry::OccupiedEntry<'_, EndpointId, u32>,
+        ),
+        between: impl FnOnce(),
+    ) -> bool {
+        if self.session_forgot(endpoint) {
+            self.refuse_move(endpoint, source, "after the session forgot a check it saw");
+            return false;
+        }
+        if !crate::nomination_supersedes(Some(*selected.get()), priority) {
+            self.refuse_move(endpoint, source, "of lower priority");
+            return false;
+        }
+        let now = self.micros();
+        if self
+            .ice_moves
+            .state
+            .get(&endpoint)
+            .is_some_and(|state| !state.move_allowed(now))
+        {
+            self.refuse_move(endpoint, source, "inside the hold-down of the last move");
+            return false;
+        }
+        selected.insert(priority);
+        between();
+        self.move_by_rule(endpoint, source, now);
+        true
+    }
+
     /// Adopt `source` on the strength of a nomination of PRIORITY `priority` the engine authenticated
     /// itself (a check answered before the answer, RFC 8445 §7.3.1.5). It is the commit a nominating
     /// check makes, so the early phase and the responder share one priority rule (§8.1.1) and one
@@ -258,13 +310,86 @@ impl Inner {
         self.commit_nomination(endpoint, source, (priority, None), generation);
     }
 
-    /// Record `transaction` as a nominating check of `endpoint`; returns whether it is new.
+    /// Record `transaction` as a nominating check of `endpoint`'s session, which every endpoint
+    /// carrying the same credentials shares; returns whether it is new. An endpoint with no session
+    /// memory (no credentials) has nothing to check against and treats the check as seen.
     fn first_sight(&self, endpoint: EndpointId, transaction: [u8; 12]) -> bool {
         self.ice_moves
+            .memories
+            .get(&endpoint)
+            .is_some_and(|memory| locked(&memory.0).first_sight_of(transaction))
+    }
+
+    /// Whether `endpoint`'s session has forgotten a nominating check it saw
+    /// ([`IceNominationMemory::has_forgotten`]). An endpoint with no session memory counts as having
+    /// forgotten, so it never moves on the ICE rule.
+    fn session_forgot(&self, endpoint: EndpointId) -> bool {
+        self.ice_moves
+            .memories
+            .get(&endpoint)
+            .is_none_or(|memory| locked(&memory.0).has_forgotten())
+    }
+
+    /// Share the nomination memory of the session `config` names with `endpoint`, creating it for the
+    /// session's first endpoint. A new set of credentials is a new session with an empty memory.
+    fn attach_session_memory(&self, endpoint: EndpointId, config: &IceConfig) {
+        let credentials = (config.local_ufrag.clone(), config.local_pwd.clone());
+        if self
+            .ice_moves
+            .memories
+            .get(&endpoint)
+            .is_some_and(|memory| memory.1 == credentials)
+        {
+            return;
+        }
+        let memory = {
+            let mut session = self
+                .ice_moves
+                .sessions
+                .entry(credentials.clone())
+                .or_default();
+            match session.upgrade() {
+                Some(memory) => memory,
+                None => {
+                    let memory = Arc::new(Mutex::new(IceNominationMemory::default()));
+                    *session = Arc::downgrade(&memory);
+                    memory
+                }
+            }
+        };
+        let previous = self
+            .ice_moves
+            .memories
+            .insert(endpoint, (memory, credentials));
+        if let Some((memory, credentials)) = previous {
+            self.release_session_memory(memory, &credentials);
+        }
+    }
+
+    /// The priority of the nominating check behind `endpoint`'s standing proposal, if it had one: on
+    /// a commit it becomes the selected pair's, so the peer's checks of the pair it now uses are not
+    /// counted as lower-priority refusals.
+    fn proposed_priority(&self, endpoint: EndpointId) -> Option<u32> {
+        self.ice_moves
             .state
-            .entry(endpoint)
-            .or_default()
-            .first_sight_of(transaction)
+            .get(&endpoint)
+            .and_then(|state| state.proposal().and_then(|proposal| proposal.priority))
+    }
+
+    /// `endpoint` no longer carries its session's credentials.
+    fn detach_session_memory(&self, endpoint: EndpointId) {
+        if let Some((_, (memory, credentials))) = self.ice_moves.memories.remove(&endpoint) {
+            self.release_session_memory(memory, &credentials);
+        }
+    }
+
+    /// Drop one endpoint's share of a session memory, and the session's entry once no endpoint
+    /// carries it any more.
+    fn release_session_memory(&self, memory: SharedMemory, credentials: &SessionCredentials) {
+        drop(memory);
+        self.ice_moves
+            .sessions
+            .remove_if(credentials, |_, session| session.strong_count() == 0);
     }
 
     /// Record that the path of a [`IceMoveAuthority::Media`] endpoint carries stream `ssrc`, from a
@@ -294,6 +419,10 @@ impl Inner {
     /// change resets the authority, so nothing verified under the old keys can commit after it.
     pub(super) fn set_move_authority(&self, endpoint: EndpointId, authority: IceMoveAuthority) {
         let _held = self.ice_nominated.entry(endpoint);
+        // Nothing for an endpoint already removed: its entries went with it, and none may come back.
+        if !self.endpoints.contains_key(&endpoint) {
+            return;
+        }
         let epoch = self.ice_moves.epoch.fetch_add(1, Ordering::Relaxed) + 1;
         self.ice_moves
             .authority
@@ -360,11 +489,12 @@ impl Inner {
     /// and the path written in one step, never against a restart, a re-key or a newer proposal.
     pub(super) fn settle_probe(&self, probe: &IceMoveProbe, authenticated: bool) -> bool {
         let endpoint = probe.endpoint;
-        let _held = self.ice_nominated.entry(endpoint);
+        let held = self.ice_nominated.entry(endpoint);
         let (authority, epoch) = self.move_authority(endpoint);
         let current = authority == IceMoveAuthority::Authenticated && epoch == probe.epoch;
         let generation = self.live_generation(endpoint);
         let now = self.micros();
+        let priority = self.proposed_priority(endpoint);
         let verdict = match self.ice_moves.state.get_mut(&endpoint) {
             Some(mut state) => state.settle_probe(
                 (probe.source, probe.proposal),
@@ -376,6 +506,11 @@ impl Inner {
         };
         match verdict {
             IceMoveVerdict::Committed => {
+                if let (dashmap::mapref::entry::Entry::Occupied(mut selected), Some(priority)) =
+                    (held, priority)
+                {
+                    selected.insert(priority);
+                }
                 self.move_path(endpoint, probe.source, None);
                 true
             }
@@ -434,19 +569,12 @@ impl Inner {
         self.latched.remove(&endpoint);
         self.ice_moves.state.remove(&endpoint);
         self.ice_moves.authority.remove(&endpoint);
-        self.ice_remote_candidates.remove(&endpoint);
+        self.detach_session_memory(endpoint);
         locked(&self.ice_moves.probes).retain(|probe| probe.endpoint != endpoint);
         locked(&self.ice_moves.committed).retain(|(moved, _)| *moved != endpoint);
         if let dashmap::mapref::entry::Entry::Occupied(nominated) = entry {
             nominated.remove();
         }
-    }
-
-    /// Whether `source` is one of the peer's signalled candidates on this ice-lite endpoint.
-    fn is_signalled(&self, endpoint: EndpointId, source: SocketAddr) -> bool {
-        self.ice_remote_candidates
-            .get(&endpoint)
-            .is_some_and(|candidates| candidates.contains(&source))
     }
 
     /// [`Datapath::propose_ice_move`](crate::Datapath::propose_ice_move), taken under the
@@ -458,7 +586,8 @@ impl Inner {
         generation: u64,
     ) -> bool {
         let _held = self.ice_nominated.entry(endpoint);
-        self.session_is(endpoint, generation) && self.propose_held(endpoint, source, generation)
+        self.session_is(endpoint, generation)
+            && self.propose_held(endpoint, source, generation, None)
     }
 
     /// [`Datapath::withdraw_ice_move`](crate::Datapath::withdraw_ice_move), under the endpoint's
@@ -477,9 +606,16 @@ impl Inner {
         withdrawn
     }
 
-    /// Record the proposal, with the nomination entry held and the session checked. Not for the
-    /// source the path already is, nor before the session selected any path.
-    fn propose_held(&self, endpoint: EndpointId, source: SocketAddr, generation: u64) -> bool {
+    /// Record the proposal, for a nominating check of `priority` (`None` for a full agent's), with the
+    /// nomination entry held and the session checked. Not for the source the path already is, nor
+    /// before the session selected any path.
+    fn propose_held(
+        &self,
+        endpoint: EndpointId,
+        source: SocketAddr,
+        generation: u64,
+        priority: Option<u32>,
+    ) -> bool {
         match self.latched.get(&endpoint).map(|latch| latch.source) {
             Some(current) if current != source => {}
             _ => return false,
@@ -493,7 +629,7 @@ impl Inner {
         }
         let mut state = self.ice_moves.state.entry(endpoint).or_default();
         let now = self.micros();
-        state.propose(source, generation, now);
+        state.propose(source, generation, now, priority);
         drop(state);
         // The receive path reads the proposal from its cached route.
         self.touch(endpoint);
@@ -517,20 +653,14 @@ impl Inner {
         }
     }
 
-    /// Move `endpoint`'s path to `source` on a later nomination the ICE rule follows. A nomination of
-    /// the pair already selected (a peer that sets USE-CANDIDATE on every check of it) moves nothing.
-    /// Called with the nomination entry held.
-    fn move_by_rule(&self, endpoint: EndpointId, source: SocketAddr) {
-        if self
-            .latched
-            .get(&endpoint)
-            .is_some_and(|latch| latch.source == source)
-        {
-            return;
-        }
-        if let Some(mut state) = self.ice_moves.state.get_mut(&endpoint) {
-            state.moved_by_rule();
-        }
+    /// Move `endpoint`'s path to `source` at `now` on a later nomination the ICE rule follows, which
+    /// starts the hold-down. Called with the nomination entry held, for a source that is not the path.
+    fn move_by_rule(&self, endpoint: EndpointId, source: SocketAddr, now: u64) {
+        self.ice_moves
+            .state
+            .entry(endpoint)
+            .or_default()
+            .moved_by_rule(now);
         self.move_path(endpoint, source, None);
     }
 
@@ -545,7 +675,7 @@ impl Inner {
         source: SocketAddr,
         datagram: &[u8],
     ) -> bool {
-        let _held = self.ice_nominated.entry(endpoint);
+        let held = self.ice_nominated.entry(endpoint);
         // The route the receive path read may predate a re-keying: only a plain leg's media commits.
         if self.move_authority(endpoint).0 != IceMoveAuthority::Media {
             return false;
@@ -553,12 +683,19 @@ impl Inner {
         let generation = self.live_generation(endpoint);
         let now = self.micros();
         let stream_ssrc = self.latched.get(&endpoint).and_then(|latch| latch.ssrc);
+        let priority = self.proposed_priority(endpoint);
         let verdict = match self.ice_moves.state.get_mut(&endpoint) {
             Some(mut state) => state.try_commit((source, datagram), generation, now),
             None => IceMoveVerdict::None,
         };
         match verdict {
-            IceMoveVerdict::Committed => {}
+            IceMoveVerdict::Committed => {
+                if let (dashmap::mapref::entry::Entry::Occupied(mut selected), Some(priority)) =
+                    (held, priority)
+                {
+                    selected.insert(priority);
+                }
+            }
             IceMoveVerdict::Withdrawn => {
                 // The receive path stops looking for it.
                 self.touch(endpoint);
@@ -640,6 +777,10 @@ impl Inner {
                     .ice
                     .get(&endpoint)
                     .is_some_and(|previous| previous.local_ufrag != config.local_ufrag);
+                // Not for an endpoint already removed, which nothing would detach again.
+                if self.endpoints.contains_key(&endpoint) {
+                    self.attach_session_memory(endpoint, &config);
+                }
                 self.ice.insert(endpoint, config);
                 if restarted {
                     // RFC 7675 §5.1 consent is a property of the ICE session: the new one starts
@@ -661,6 +802,7 @@ impl Inner {
             }
             None => {
                 self.ice.remove(&endpoint);
+                self.detach_session_memory(endpoint);
                 if let dashmap::mapref::entry::Entry::Occupied(nominated) = entry {
                     nominated.remove();
                 }

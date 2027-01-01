@@ -995,13 +995,6 @@ pub trait Datapath: Send + Sync {
         Vec::new()
     }
 
-    /// The transport addresses of the signalled remote candidates of an ice-lite `endpoint` (RFC 8839
-    /// `a=candidate`), replacing any earlier set: on an [`IceMoveAuthority::Media`] endpoint a later
-    /// nomination from one of them is confirmed by the peer's media, and one from any other source (a
-    /// peer-reflexive one) follows the ICE rule instead. Default: ignored, for a backend that follows
-    /// no later nomination.
-    fn set_ice_remote_candidates(&self, _endpoint: EndpointId, _candidates: Vec<SocketAddr>) {}
-
     /// The endpoint's ICE session generation: it changes whenever the endpoint's responder
     /// credentials do (an ICE restart, RFC 8445 §9.1.1.1, or the credentials being cleared), and
     /// never repeats, so a pair selected under one session can be told from one selected under
@@ -1460,11 +1453,41 @@ mod tests {
         packet
     }
 
+    #[test]
+    fn a_session_memory_refuses_a_replay_and_forgets_only_past_its_capacity() {
+        let transaction = |index: usize| {
+            let mut transaction = [0u8; 12];
+            transaction[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            transaction
+        };
+        let mut memory = IceNominationMemory::default();
+        assert!(memory.first_sight_of(transaction(0)));
+        assert!(
+            !memory.first_sight_of(transaction(0)),
+            "a retransmission or replay"
+        );
+        for index in 1..ICE_REMEMBERED_NOMINATIONS {
+            assert!(memory.first_sight_of(transaction(index)));
+        }
+        assert!(!memory.has_forgotten());
+        assert!(
+            !memory.first_sight_of(transaction(0)),
+            "at capacity the oldest is still remembered"
+        );
+        assert!(memory.first_sight_of(transaction(ICE_REMEMBERED_NOMINATIONS)));
+        assert!(memory.has_forgotten());
+        assert!(
+            memory.first_sight_of(transaction(0)),
+            "the oldest was forgotten, so its replay looks fresh: hence has_forgotten"
+        );
+    }
+
     fn proposal_from(source: SocketAddr) -> IceMoveProposal {
         IceMoveProposal {
             source,
             generation: 7,
             proposed_at: 10_000_000,
+            priority: None,
         }
     }
 

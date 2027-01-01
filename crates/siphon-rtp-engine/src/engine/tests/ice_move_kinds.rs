@@ -1022,6 +1022,10 @@ async fn probe_across_a_join() {
     );
     nominate(&moved, &answer, 100, 22).await;
     assert_eq!(path(&rig.engine), Some(second), "joined: the ICE rule");
+    // Past the hold-down that rule move started, so the unjoined probe's verdict alone decides.
+    rig.engine
+        .datapath()
+        .advance_clock(ICE_MOVE_HOLD_DOWN_TICKS);
 
     let unjoined = rig.engine.handle(CLIENT, unjoin_command()).await;
     assert!(matches!(unjoined, CmdResult::Ok { .. }), "{unjoined:?}");

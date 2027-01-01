@@ -144,7 +144,6 @@ fn bench_dispatch(criterion: &mut Criterion) {
         let (peer, peer_addr) = phone().await;
         arm_ice(&datapath, &endpoint, peer_addr);
         let moved: SocketAddr = (Ipv4Addr::LOCALHOST, 9).into();
-        datapath.set_ice_remote_candidates(endpoint.id, vec![peer_addr, moved]);
         datapath.set_ice_move_authority(endpoint.id, IceMoveAuthority::Media);
         let generation = datapath.ice_generation(endpoint.id);
         assert!(datapath.propose_ice_move(endpoint.id, moved, generation));
@@ -387,7 +386,6 @@ fn bench_probe_capped(criterion: &mut Criterion) {
         let (peer, peer_addr) = phone().await;
         let (flood, flood_addr) = phone().await;
         arm_ice(&datapath, &endpoint, peer_addr);
-        datapath.set_ice_remote_candidates(endpoint.id, vec![peer_addr, flood_addr]);
         datapath.set_ice_move_authority(endpoint.id, IceMoveAuthority::Authenticated);
         let generation = datapath.ice_generation(endpoint.id);
         assert!(datapath.propose_ice_move(endpoint.id, flood_addr, generation));

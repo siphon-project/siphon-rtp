@@ -259,7 +259,6 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             call.near_peer_is_lite = controlling;
         }
         self.datapath.set_ice(near_rtp.id, Some(config));
-        self.signal_lite_candidates(near_rtp.id, [near_rtp.id], remote_candidates);
         self.datapath.watch_ice_validated(near_rtp.id).is_some()
     }
 

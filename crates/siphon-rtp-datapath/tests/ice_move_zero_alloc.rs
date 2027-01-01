@@ -61,7 +61,7 @@ fn a_standing_proposal_costs_no_allocation_per_datagram() {
     let pending: SocketAddr = "192.0.2.20:40000".parse().expect("address");
     let mut state = IceMoveState::default();
     assert!(state.learn_stream(0x0A0A_0A0A));
-    state.propose(pending, 1, 0);
+    state.propose(pending, 1, 0, None);
     // A stream the path never carried: media that does not confirm the move.
     let stranger = rtp(0x5555_5555, 1);
     let carried = 0x0A0A_0A0A;
