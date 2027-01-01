@@ -71,7 +71,11 @@ pub(crate) fn carried_budget(current: Option<&FlowAction>, action: &FlowAction) 
 /// `current` with its pending source set to `pending` and `budget` copies granted, or cleared with
 /// `None`. The one way a budget rises: each grant is for a proposal, which only a fresh
 /// authenticated nominating check makes.
-pub(crate) fn granted(mut current: FlowAction, pending: Option<(u32, u16)>, budget: u8) -> FlowAction {
+pub(crate) fn granted(
+    mut current: FlowAction,
+    pending: Option<(u32, u16)>,
+    budget: u8,
+) -> FlowAction {
     match pending {
         Some((ipv4, port)) => {
             current.ice_pending_ipv4 = ipv4;
@@ -170,10 +174,14 @@ impl Loader {
     fn ice_streams_map(
         &mut self,
     ) -> Result<AyaHashMap<&mut MapData, PodKey, PodStreams>, XdpError> {
-        AyaHashMap::try_from(self.ebpf.map_mut("ICE_STREAMS").ok_or_else(|| XdpError::Map {
-            map: "ICE_STREAMS",
-            detail: "missing".to_string(),
-        })?)
+        AyaHashMap::try_from(
+            self.ebpf
+                .map_mut("ICE_STREAMS")
+                .ok_or_else(|| XdpError::Map {
+                    map: "ICE_STREAMS",
+                    detail: "missing".to_string(),
+                })?,
+        )
         .map_err(|error| XdpError::Map {
             map: "ICE_STREAMS",
             detail: error.to_string(),
@@ -240,7 +248,8 @@ mod tests {
             Ok(self.streams.contains_key(&(key.local_ipv4, key.local_port)))
         }
         fn write(&mut self, key: FlowKey, streams: IceStreams) -> Result<(), XdpError> {
-            self.streams.insert((key.local_ipv4, key.local_port), streams);
+            self.streams
+                .insert((key.local_ipv4, key.local_port), streams);
             Ok(())
         }
         fn remove(&mut self, key: FlowKey) -> Result<(), XdpError> {
@@ -341,7 +350,8 @@ mod tests {
             .expect("flow");
         let pending = (action.ice_pending_budget != 0)
             .then_some((action.ice_pending_ipv4, action.ice_pending_port));
-        if !siphon_rtp_ebpf_common::ice_streams::ice_move_pending_from(pending, source.0, source.1) {
+        if !siphon_rtp_ebpf_common::ice_streams::ice_move_pending_from(pending, source.0, source.1)
+        {
             return false;
         }
         match siphon_rtp_ebpf_common::ice_streams::ice_pending_admit(action.ice_pending_budget) {
@@ -368,7 +378,10 @@ mod tests {
         }
         maps.set_flow(key(30_000), read);
         let left = maps.flows[&(key(30_000).local_ipv4, key(30_000).local_port)];
-        assert_eq!(left.ice_pending_budget, 3, "the rewrite keeps what the kernel left");
+        assert_eq!(
+            left.ice_pending_budget, 3,
+            "the rewrite keeps what the kernel left"
+        );
         let copies = (0..100)
             .filter(|_| refused_copy(&mut maps, key(30_000), PROPOSED))
             .count();
@@ -425,7 +438,10 @@ mod tests {
             .try_set_flow(key(30_000), action(true), insert_failed())
             .is_err());
         assert!(maps.flows.is_empty());
-        assert!(maps.streams.is_empty(), "no entry for a flow the kernel does not have");
+        assert!(
+            maps.streams.is_empty(),
+            "no entry for a flow the kernel does not have"
+        );
         // A failed rewrite of an installed tracked flow keeps the entry it already had, and what the
         // kernel learned in it.
         maps.set_flow(key(30_000), action(true));
@@ -433,7 +449,10 @@ mod tests {
         assert!(maps
             .try_set_flow(key(30_000), action(true), insert_failed())
             .is_err());
-        assert_eq!(maps.streams[&(key(30_000).local_ipv4, key(30_000).local_port)].count, 1);
+        assert_eq!(
+            maps.streams[&(key(30_000).local_ipv4, key(30_000).local_port)].count,
+            1
+        );
         assert!(maps.no_orphans());
     }
 
@@ -460,7 +479,10 @@ mod tests {
         // An adoption or rule change rewrites the flow; the path's streams are untouched.
         maps.set_flow(key(30_000), action(true));
         let streams = maps.streams[&(key(30_000).local_ipv4, key(30_000).local_port)];
-        assert_eq!((streams.count, streams.ssrcs[0], streams.sequences[0]), (1, 0xA, 500));
+        assert_eq!(
+            (streams.count, streams.ssrcs[0], streams.sequences[0]),
+            (1, 0xA, 500)
+        );
     }
 
     #[test]
@@ -470,7 +492,11 @@ mod tests {
             maps.set_flow(key(port), action(true));
             maps.carry(key(port), 0xA, 1);
         }
-        assert_eq!(maps.streams.len(), 10, "positive control: every tracked flow has an entry");
+        assert_eq!(
+            maps.streams.len(),
+            10,
+            "positive control: every tracked flow has an entry"
+        );
         // Untracked in place (an authority change away from media), then torn down.
         maps.set_flow(key(30_000), action(false));
         assert!(!maps.contains(key(30_000)).expect("read"));
@@ -501,7 +527,11 @@ mod tests {
         after.set_flow(key(30_004), action(true));
         after.set_flow(key(30_006), action(false));
         assert!(after.no_orphans());
-        let mut kept: Vec<_> = after.streams.keys().map(|(_, port)| u16::from_be(*port)).collect();
+        let mut kept: Vec<_> = after
+            .streams
+            .keys()
+            .map(|(_, port)| u16::from_be(*port))
+            .collect();
         kept.sort_unstable();
         assert_eq!(kept, vec![30_000, 30_004]);
         // A restored path starts empty: it learns its streams again from the media that follows.

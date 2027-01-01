@@ -62,9 +62,7 @@ use aya_ebpf::{
 };
 use siphon_rtp_ebpf_common::{
     action,
-    ice_streams::{
-        ice_move_pending_from, ice_pending_admit, ice_stream_update, IceStreams,
-    },
+    ice_streams::{ice_move_pending_from, ice_pending_admit, ice_stream_update, IceStreams},
     latch, latch_state,
     loss::{rtp_loss_update, RTP_SEQ_NONE},
     rewrite::{
