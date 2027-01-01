@@ -5282,9 +5282,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_later_nomination_from_an_unsignalled_source_moves_nothing() {
+    async fn a_lower_priority_nomination_from_an_unsignalled_source_moves_nothing() {
         // A peer-reflexive source (or a stranger holding the credentials) is not a signalled
-        // candidate: a later nomination from it never qualifies.
+        // candidate, so the peer's media cannot confirm it: it falls back to the ICE rule, where a
+        // lower priority than the selected nomination never wins.
         let datapath = UdpLoopbackDatapath::new();
         let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
         let (reflexive, _) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
@@ -5293,14 +5294,15 @@ mod tests {
             lite_call_selected_from(&datapath, &first, vec![first_addr, second_addr]).await;
 
         reflexive
-            .send_to(&nominating_check(&[2u8; 12], 900), leg_a.local_addr)
+            .send_to(&nominating_check(&[2u8; 12], 100), leg_a.local_addr)
             .await
             .expect("nominate");
         let _ = recv(&reflexive).await;
         assert!(!heard(&reflexive, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
         assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+        assert_eq!(datapath.ice_move_counters(leg_a.id).refusals, 1);
 
-        // Control: the same from a signalled candidate moves.
+        // Control: a signalled candidate moves, on the peer's media.
         second
             .send_to(&nominating_check(&[3u8; 12], 900), leg_a.local_addr)
             .await

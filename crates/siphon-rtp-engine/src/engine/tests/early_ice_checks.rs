@@ -782,9 +782,10 @@ async fn a_follower_sees_an_early_nomination_only_at_the_answer_and_a_later_one_
         "the answer publishes the source whose check claimed it"
     );
 
-    // A later nomination from a source the answer did not signal moves nothing and so wakes
-    // nobody, whatever its PRIORITY (docs/security-and-nat.md §4 layer 4, "a later nomination").
-    check_with_priority(&engine, &lower, &far, B_UFRAG, true, 22, 9_000).await;
+    // A later nomination from a source the answer did not signal falls back to the ICE rule, so
+    // one of lower PRIORITY than the selected nomination moves nothing and wakes nobody
+    // (docs/security-and-nat.md §4 layer 4, "a later nomination").
+    check_with_priority(&engine, &lower, &far, B_UFRAG, true, 22, 1_500).await;
     assert!(
         response_to(&lower).await.is_some(),
         "answered like any check"
