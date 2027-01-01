@@ -10,10 +10,14 @@
 //! sweep, but only when it changes: an actor built after it (a re-answer that rebuilds it, a relay
 //! promoted into it) is seeded from the datapath instead. On a lite engine nothing reached it at all.
 
-use siphon_rtp_datapath::{Datapath, EndpointId};
+use std::net::SocketAddr;
+
+use siphon_rtp_datapath::{Datapath, EndpointId, SourceFilter};
+use siphon_rtp_proto::ProfileFlags;
 
 use crate::media_pipeline::{MediaCall, MediaControl};
 
+use super::super::negotiate::{bridge_source_filter, SourcePosture};
 use super::super::Engine;
 use super::AnswerWiring;
 
@@ -25,6 +29,26 @@ tokio::task_local! {
 }
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
+    /// The source gate of one SDES-bridge flow's ingress endpoint. An endpoint an ICE check gates is
+    /// [`SourcePosture::Ice`]: the bridge's own gate runs open because the datapath's layer-4 gate
+    /// already admits only the pair a connectivity check validated, and that pair legitimately need not
+    /// be the signalled address (RFC 8445 §7.3.1.3, §7.3.1.5), so gating on the address too would drop
+    /// a NATed peer's media (docs/security-and-nat.md §4 layers 2 and 4). Anywhere else it is the
+    /// signalled-source gate the profile asks for.
+    pub(in crate::engine) fn bridge_gate(
+        &self,
+        endpoint: EndpointId,
+        profile: &ProfileFlags,
+        addr: SocketAddr,
+        asymmetric: bool,
+    ) -> SourceFilter {
+        if self.datapath.watch_ice_validated(endpoint).is_some() {
+            SourcePosture::Ice.gate(addr)
+        } else {
+            bridge_source_filter(profile, addr, asymmetric)
+        }
+    }
+
     /// Whether connectivity checks run on a leg toward a peer that is (`peer_is_lite`) or is not a lite
     /// agent. Between a lite engine (no `--ice-full`) and a lite peer none do: neither side initiates
     /// a check, and each sends to the other's candidate, which for a lite agent is its host candidate,

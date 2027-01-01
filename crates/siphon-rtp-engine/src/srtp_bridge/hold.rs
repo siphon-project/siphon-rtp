@@ -144,6 +144,7 @@ impl<D: siphon_rtp_datapath::Datapath + Clone + 'static> SrtpBridge<D> {
                 let (_, flow) = self.flows.remove(endpoint)?;
                 // The learned source goes with the flow; the actor latches for itself while it holds.
                 self.latched.remove(endpoint);
+                self.ice_paths.remove(endpoint);
                 Some(HeldFlow {
                     endpoint: *endpoint,
                     last: flow.track.seal(),

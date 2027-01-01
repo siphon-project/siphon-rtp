@@ -186,6 +186,13 @@ pub struct SrtpBridge<D: Datapath> {
     /// SRTP `unprotect` above it succeeded, so on a secure leg a source that cannot produce a packet
     /// authenticating under that party's key can never move it.
     latched: DashMap<EndpointId, SocketAddr>,
+    /// The pair ICE validated on each endpoint an RFC 8445 agent or responder gates, read when
+    /// forwarding *out of* that endpoint: the same seam the DTLS bridge follows
+    /// ([`Datapath::watch_ice_validated`]). An endpoint listed here never latches to its media, and
+    /// sends only to the pair a check validated (§12.1.1), never to the signalled address: while no
+    /// pair is validated the datagram is dropped. Written by [`Self::register_shared`], dropped with
+    /// the flow.
+    ice_paths: DashMap<EndpointId, tokio::sync::watch::Receiver<Option<SocketAddr>>>,
     dtls: Arc<DtlsBridge<D>>,
     /// Buffers the crypto transforms write into, reused from one datagram to the next.
     scratch: ScratchPool,
@@ -262,6 +269,7 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
             datapath,
             flows: DashMap::new(),
             latched: DashMap::new(),
+            ice_paths: DashMap::new(),
             scratch: ScratchPool::default(),
         }
     }
@@ -429,6 +437,21 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                 }
             }
         }
+        // RFC 8445 §12.1.1, §8.1.1: an endpoint a check gates sends only to the pair it validated, and
+        // the bridge never learns a source from its media there (docs/security-and-nat.md §4 layer 4).
+        // Decided from the datapath at registration, so a flow rebuilt by a hold's release, a
+        // renegotiation or a re-key follows the pair exactly as the first one did.
+        for (endpoint, ..) in &resolved {
+            match self.datapath.watch_ice_validated(*endpoint) {
+                Some(validated) => {
+                    self.ice_paths.insert(*endpoint, validated);
+                    self.latched.remove(endpoint);
+                }
+                None => {
+                    self.ice_paths.remove(endpoint);
+                }
+            }
+        }
         for (endpoint, ingress_leg, egress_leg, flow) in resolved {
             // A renegotiation re-registers a live call's flows. Whatever is listening to the call
             // was attached to the call, not to one negotiation of it, so its taps move to the
@@ -488,7 +511,7 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
                     // A fresh latch per registration: a renegotiation re-points the leg, and
                     // carrying the old latch would keep replying to the pre-renegotiation source
                     // until the peer's next packet happened to re-latch it.
-                    latch: flow.latch.then(|| {
+                    latch: (flow.latch && !self.ice_paths.contains_key(&endpoint)).then(|| {
                         Arc::new(Mutex::new(match carried {
                             Some(carried) => carried.taps.latch.clone(),
                             None => superseded.get(&endpoint).map_or_else(
@@ -548,6 +571,7 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
             // The learned source outlives nothing: a re-used endpoint id must start from its own
             // signalled address, never from what the previous call's peer happened to send from.
             self.latched.remove(endpoint);
+            self.ice_paths.remove(endpoint);
         }
         self.dtls.deregister(endpoints);
     }
@@ -840,6 +864,18 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
             self.datapath.note_dropped(packet.endpoint);
             return;
         }
+        // RFC 8445 §12.1.1: toward an endpoint an ICE check gates, media goes to the validated pair
+        // and nowhere else, so with no pair validated yet the datagram is dropped here, before any
+        // crypto state is spent on it, rather than sent to the signalled address (which for a NATed
+        // peer is nobody) or to whoever sends first.
+        let ice_destination = self
+            .ice_paths
+            .get(&out_endpoint)
+            .map(|validated| *validated.borrow());
+        if ice_destination == Some(None) {
+            self.datapath.note_dropped(packet.endpoint);
+            return;
+        }
         // A flow that forwards nothing yet (a hand-over in progress) learns nothing either: a source
         // that wins the first-packet race must not become the latch of a flow that then carries on.
         // Nor does the flow of a separate RTCP port while the RTP flow it reports on forwards
@@ -1062,10 +1098,9 @@ impl<D: Datapath + Clone + 'static> SrtpBridge<D> {
         // the same precedence the datapath's `Forward` path applies, and for the same reason. An
         // injected flow's far end is a leg the datapath still relays for, which learns its own
         // symmetric source (RFC 3550 §8) that this bridge never saw.
-        let destination = self
-            .latched
-            .get(&out_endpoint)
-            .map(|latched| *latched)
+        let destination = ice_destination
+            .flatten()
+            .or_else(|| self.latched.get(&out_endpoint).map(|latched| *latched))
             .or_else(|| {
                 injector
                     .as_ref()

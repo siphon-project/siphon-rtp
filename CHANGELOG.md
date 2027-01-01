@@ -9,6 +9,18 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
 
 ### Fixed
 
+- **An SDES-SRTP caller behind a NAT that runs ICE is heard on the SDES bridge, and answered.** The
+  bridge drew its ingress gate on the signalled address whatever the leg ran, so on the default
+  profile every datagram from the caller's real pair was dropped as an unsignalled source, and its
+  replies went to the signalled address, which is nobody (RFC 8445 §7.3.1.3). An ICE leg of the SDES
+  bridge (`Srtp`, `SrtpOfferer`, `SrtpTranscrypt`) now leaves admission to the datapath's layer-4
+  gate, which takes only the pair a connectivity check validated, and sends only to that pair
+  (§12.1.1), as the DTLS bridge does. With no pair validated the datagram is dropped and counted,
+  never sent to the signalled address, and the bridge never latches an ICE endpoint to its media. A
+  leg without ICE keeps the exact gate and the latch. Because the bridge now follows the pair, an SDES
+  party of it moves to a later nomination on a frame its own key authenticates, ingress and egress
+  together, instead of on the ICE rule with its replies left on the old pair.
+
 - **A browser that moves its media to a later nomination is followed, by proof its leg can give.**
   A peer that nominates another pair after completion (browsers do, on a network change or a second
   interface) used to keep sending into a path the engine no longer accepted. On the loopback backend
@@ -17,9 +29,9 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   any candidate (a NAT rebind's peer-reflexive one included); a plain leg whose path has carried no
   stream yet has nothing to continue and follows the hardened ice-lite rule below instead;
   a leg the engine keys (SDES or DTLS-SRTP in its media path or in a single-leg call it answers or
-  offers itself, or a DTLS party of a crypto bridge) only on a packet its key authenticates, checked
+  offers itself, a DTLS party of a crypto bridge, or an SDES party of the SDES bridge) only on a packet its key authenticates, checked
   read-only so a replay of what the old path received never moves it. On either, the nominating check
-  alone moves nothing. Every other leg (SRTP relayed end to end, an SDES or plain party of a crypto
+  alone moves nothing. Every other leg (SRTP relayed end to end, a plain party of a crypto
   bridge, a seat, a takeover, a data-only association, a joined or lent leg) and a keyed leg before
   its first key follow the ice-lite rule they had, hardened: a fresh nominating check of equal or
   higher priority moves the path at once, at most once per 5 s hold-down, a lower one is counted.

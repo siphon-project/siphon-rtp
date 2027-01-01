@@ -227,6 +227,11 @@ Only **accept** (and only latch from) media whose source matches the address lea
   flags said, which made `symmetric` and `subnet-source` inert on exactly the leg shape a NATed
   caller reaching an IVR or a mailbox uses: every packet refused, a recording with no audio, and
   nothing the controller could set to fix it but `received_from`.
+- **An ICE leg is the exception on every userspace bridge.** The signalled address is not what gates a
+  leg whose transport a connectivity check owns (RFC 8445 §7.3.1.3): the datapath's layer-4 gate admits
+  only the validated pair, and the bridge's own gate runs open (`SourcePosture::Ice`) so it does not
+  drop that pair for not being the `c=` address. The SDES bridge is drawn this way per endpoint
+  (Layer 4, "The SDES bridge gates on and sends to the validated pair"), as the DTLS bridges are.
 - **Effect on A1:** with `SignalledOnly`, a blind attacker must *also* spoof the signalled source IP
   to land a packet — collapses the off-path attack for non-NAT and full-cone-NAT peers.
 
@@ -615,8 +620,8 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
     | Leg | Authority | What moves the path |
     |---|---|---|
     | Plain RTP the engine relays or decodes (`Passthrough`, `Media`, the plain party of a media-actor kind) | `Media` | a proposal (the full agent's `MoveProposed`, or a fresh nominating check from any source, signalled or peer-reflexive, whatever its priority), committed by the peer's RTP from the proposed source continuing a stream the path carried (up to 8 streams): the same SSRC, and a sequence number at most 3000 (RFC 3550 §A.1 `MAX_DROPOUT`) ahead of the last one the path carried on it; the check alone never moves the path, and a path that has carried no stream has nothing to continue and follows the `IceRule` row instead (so a peer whose first pair never carried media is not locked out, and every nomination after the session forgot a check is refused); a full agent's proposal is not followed there |
-    | A party the engine keys (SDES, RFC 4568, or DTLS-SRTP, RFC 5764) in the media actor or in a single-leg call it answers or offers itself (`answer_local`, `offer_local`), or a DTLS party of a crypto bridge, once its first key is installed | `Authenticated` | a proposal (the full agent's, or a fresh nominating check from a signalled or a peer-reflexive candidate), committed by a datagram from the proposed source that the leg's inbound key authenticates |
-    | SRTP or DTLS-SRTP relayed end to end (the engine holds no key), the SDES or plain party of a crypto bridge, a conference seat, a WebSocket takeover, a data-only association, a joined or lent leg, and a keyed leg before its first key is installed (a keyed leg moves on the ICE rule until the tick after its first key lands: one 20 ms tick while it has waited under 30 s, up to one second after that, and again whenever a re-classification finds no key installed at that moment) | `IceRule` | a fresh nominating check of equal or higher priority than the selected one, from any authenticated source (a peer-reflexive one included, for a NAT rebind), at once, while the session's replay memory has forgotten nothing and outside the 5 s hold-down of the last move; a lower one, one inside the hold-down and every one after the memory forgot a check are counted (`IceMoveCounters::refusals`) and logged once per source, and a full agent's proposal is not followed |
+    | A party the engine keys (SDES, RFC 4568, or DTLS-SRTP, RFC 5764) in the media actor or in a single-leg call it answers or offers itself (`answer_local`, `offer_local`), a DTLS party of a crypto bridge, or an SDES party of the SDES bridge (`Srtp`, `SrtpOfferer`, `SrtpTranscrypt`), once its first key is installed | `Authenticated` | a proposal (the full agent's, or a fresh nominating check from a signalled or a peer-reflexive candidate), committed by a datagram from the proposed source that the leg's inbound key authenticates |
+    | SRTP or DTLS-SRTP relayed end to end (the engine holds no key), the plain party of a crypto bridge, an SDES party the DTLS bridge carries on its plain side (`DtlsOffererTranscrypt`, `DtlsTranscrypt`), a conference seat, a WebSocket takeover, a data-only association, a joined or lent leg, and a keyed leg before its first key is installed (a keyed leg moves on the ICE rule until the tick after its first key lands: one 20 ms tick while it has waited under 30 s, up to one second after that, and again whenever a re-classification finds no key installed at that moment) | `IceRule` | a fresh nominating check of equal or higher priority than the selected one, from any authenticated source (a peer-reflexive one included, for a NAT rebind), at once, while the session's replay memory has forgotten nothing and outside the 5 s hold-down of the last move; a lower one, one inside the hold-down and every one after the memory forgot a check are counted (`IceMoveCounters::refusals`) and logged once per source, and a full agent's proposal is not followed |
 
     On an `Authenticated` leg the gate never commits. It copies a datagram from the proposed source as
     a probe (one in flight, at most 8 per proposal, the excess counted as `probes_capped`; a verdict on
@@ -658,11 +663,12 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
     and a peer that changes network then keeps its old path until it restarts ICE, as RFC 8445 §9
     asks of it anyway. A nomination inside the hold-down is refused, not deferred: a peer that
     nominates only once there keeps its old path until it nominates again. A data-only DTLS association is on it because the
-    DTLS stack cannot verify an epoch-1 record without receiving it, and every SDES or plain party of a
-    crypto bridge because its keys sit in a relay the datapath cannot consult. **Known gap:** the SDES
-    bridge sends to the transport it learned and follows no ICE selection, so after a move its replies
-    stay on the old path; it follows once that bridge gates on and sends to the pair ICE selected, as
-    the DTLS bridge does.
+    DTLS stack cannot verify an epoch-1 record without receiving it, and so is every plain party of a
+    crypto bridge, which has no key to check a probe with, and an SDES party the DTLS bridge carries
+    on its plain side, whose key that bridge does not consult for probes. An SDES party of the SDES
+    bridge is not: that bridge gates on and sends to the pair ICE validated, as the DTLS bridge does
+    (the SDES bridge bullet below), so its `SecureLeg` is the key of a probe and a move carries ingress
+    and egress together.
     **The full agent's endpoint follows its agent.** When the datapath commits a move the agent
     withdrew or replaced while the commit was in flight, `AgentSupervisor::confirm_move` returns
     `CommittedMove::Revert` and the engine puts the datapath back on the pair the agent has selected
@@ -692,6 +698,26 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
     media follow it. Gated on any ICE leg, full agent or ice-lite: under ice-lite the selection is the
     peer's USE-CANDIDATE check, published through `Datapath::watch_ice_validated`. A leg without ICE
     is not gated, since no selection is coming and waiting would hang a working leg.
+  - **The SDES bridge gates on and sends to the validated pair** (`PipelineKind::Srtp`, `SrtpOfferer`,
+    `SrtpTranscrypt`; RFC 8445 §7.3.1.5, §12, §12.1.1). A leg whose endpoint carries ICE is drawn with
+    `SourcePosture::Ice`: the bridge's own source gate runs open (`Engine::bridge_gate`), because the
+    datapath's layer-4 gate already admits only the pair a check validated and refuses everything
+    before one is (the address is not the discriminator: a NATed peer's pair is not its `c=`, RFC 8445
+    §7.3.1.3), and the SRTP authentication after it is a second, independent gate. Without this, the
+    default profile's exact signalled-IP gate dropped every datagram of a NATed ICE caller as
+    `UnsignalledSource`, and its replies went to the signalled address, which is nobody. The bridge
+    never latches an ICE endpoint to its media (`register_shared` gives it no latch) and sends out of
+    it only to the pair `Datapath::watch_ice_validated` reports, read per datagram, so a flow rebuilt
+    by a release, a renegotiation or a re-key follows the pair as the first did. With no pair
+    validated the datagram is dropped, counted, before any crypto state is spent on it (never sent to
+    the signalled address, never to whoever sent first), and a later nomination that the datapath
+    commits re-points the egress with the ingress. An endpoint without ICE keeps the exact gate and
+    its constrained latch. Enforcement: `SrtpBridge::{register_shared, handle}`, `Engine::bridge_gate`,
+    `ice_move_authority`. Tests: `tests/ice_lite_nat_media.rs` (`a_natted_sdes_ice_caller_is_heard_on_the_bridge_both_ways`,
+    `an_sdes_bridge_carries_nothing_until_a_pair_is_validated`,
+    `an_sdes_bridge_never_admits_or_answers_a_source_no_check_validated`,
+    `an_sdes_caller_on_the_bridge_moves_only_on_a_probe_its_key_authenticates`,
+    `a_replayed_check_does_not_move_an_sdes_bridge_party`, `a_non_ice_sdes_caller_keeps_the_exact_source_gate`).
   - **The engine's own pipeline follows the selection too.** A call `answer_local` terminates itself
     (IVR, announcement, echo, voicemail) runs the agent on its one leg when the engine runs agents.
     Its pipeline starts with the layer-2 gate open (the datapath's layer-4 gate admits only the
