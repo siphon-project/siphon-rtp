@@ -165,7 +165,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             anchored_before_answer: true,
             origin: Some(origin),
         });
-        call.pipeline = PipelineKind::DataOnly;
+        self.set_pipeline(&mut call, PipelineKind::DataOnly);
         call.local_offer = Some(LocalOfferState::Pending(Box::new(PendingLocalOffer {
             offer_sdp: offer_text.clone(),
             profile: profile.clone(),

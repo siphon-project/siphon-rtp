@@ -21,6 +21,43 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   are fuzzed and their vectors were checked with Wireshark's T.38 dissector. Nothing in the engine
   uses the crate yet.
 
+### Fixed
+
+- **A browser that moves its media to a later nomination is followed, by proof its leg can give.**
+  A peer that nominates another pair after completion (browsers do, on a network change or a second
+  interface) used to keep sending into a path the engine no longer accepted. On the loopback backend
+  the media path now moves, full agent or ice-lite: a plain RTP leg on the peer's media, continuing
+  a stream the path already carried (its SSRC, and a sequence at most 3000 ahead of the last), from
+  any candidate (a NAT rebind's peer-reflexive one included); a plain leg whose path has carried no
+  stream yet has nothing to continue and follows the hardened ice-lite rule below instead;
+  a leg the engine keys (SDES or DTLS-SRTP in its media path or in a single-leg call it answers or
+  offers itself, or a DTLS party of a crypto bridge) only on a packet its key authenticates, checked
+  read-only so a replay of what the old path received never moves it. On either, the nominating check
+  alone moves nothing. Every other leg (SRTP relayed end to end, an SDES or plain party of a crypto
+  bridge, a seat, a takeover, a data-only association, a joined or lent leg) and a keyed leg before
+  its first key follow the ice-lite rule they had, hardened: a fresh nominating check of equal or
+  higher priority moves the path at once, at most once per 5 s hold-down, a lower one is counted.
+  A replayed or retransmitted check never moves or proposes anything: each ICE session remembers its
+  last 2048 nominating checks (16 KiB), shared by every endpoint with the session's credentials,
+  and once it has forgotten one, a leg on the rule refuses every later nomination until an ICE
+  restart. That is about 85 minutes of one browser's checks, but a session's RTP and RTCP endpoints,
+  or two legs offered with one credential set, fill it two to four times faster (about 21 to 42
+  minutes). A session restored from an HA snapshot starts in that fail-closed state; the nominating
+  checks the engine answered before the answer are entered into the memory instead (up to 256 per
+  endpoint, fail-closed past that, which leaves a browser caller's leg of such a call without a path
+  until an ICE restart); clearing and reinstalling the same credentials keeps the memory.
+  A replayed check no longer selects an endpoint of the session that was not nominated yet, and on a
+  fail-closed session no check on the wire does. Under `--ice-full` those rule legs, and keyed legs before
+  their first key, never follow a later nomination, as in 1.15.0. A DTLS caller that switches pair
+  before its handshake now keys on the new pair instead of having its flights refused. A proposal the
+  agent takes back is withdrawn, and a move the agent no longer stands behind puts the path back on
+  its selection, keeping the move's hold-down. A DTLS-SRTP call on both legs that is held in the
+  media actor now follows a later nomination too; the actor kept sending to the pair selected when the
+  call was held. The SDES bridge's replies do not follow a move yet. The XDP backend still follows any
+  equal-or-higher nomination on every leg, with no replay memory or hold-down.
+  `ice_move_refusals_total` and `ice_move_probes_capped_total` count what was not followed, and
+  `ice_sessions_fail_closed_total` the sessions that forgot a check.
+
 ## [1.15.0] — 2026-12-31
 
 ### Added
