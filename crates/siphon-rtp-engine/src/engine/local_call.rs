@@ -203,6 +203,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             payload_type_map: super::payload_type_map::PayloadTypeMap::default(),
             instance: super::next_call_instance(),
             fax: None,
+            fax_t38: Default::default(),
         }
     }
 }

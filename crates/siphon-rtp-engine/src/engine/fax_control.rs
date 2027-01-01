@@ -120,7 +120,7 @@ pub(super) struct FaxArm {
 
 impl FaxArm {
     /// The session has ended and its last event is out: the arm no longer holds the call.
-    fn finished(&self) -> bool {
+    pub(super) fn finished(&self) -> bool {
         self.progress
             .as_ref()
             .is_some_and(|progress| progress.borrow().finished)
@@ -161,6 +161,22 @@ struct FaxStream {
     accepted_source: siphon_rtp_datapath::SourceFilter,
     learns: bool,
     egress_dst: std::net::SocketAddr,
+}
+
+/// A settled switch to T.38, for [`Engine::engage_fax_session`].
+pub(super) struct FaxSession<'a> {
+    pub(super) verb: &'static str,
+    pub(super) call_id: &'a str,
+    pub(super) owner: ClientId,
+    pub(super) arm: &'a FaxArm,
+    pub(super) endpoint: Endpoint,
+    /// The peer's image address, as its SDP signalled it.
+    pub(super) remote: std::net::SocketAddr,
+    pub(super) negotiation: t38::T38Negotiation,
+    /// `received_from` and the source flags the gate is drawn with.
+    pub(super) profile: &'a ProfileFlags,
+    /// The leg does not latch (`asymmetric`).
+    pub(super) asymmetric: bool,
 }
 
 /// The arguments of `fax_receive` and `fax_send`.
@@ -506,6 +522,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let owner = call.owner;
         let arm = call.fax.take();
         drop(call);
+        // An offer of the engine's made for this fax goes with it.
+        if let Some(withdrawn) = self.withdraw_t38_offer(call_id) {
+            self.release_endpoint(withdrawn.id).await;
+        }
         if let Some(arm) = arm {
             self.end_fax(call_id, owner, &arm, FaxFailReason::Stopped)
                 .await;
@@ -667,22 +687,79 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 &negotiation,
             ));
         }
-        let endpoint = match self.bind_fax_endpoint(&image, &near).await {
-            Ok(endpoint) => endpoint,
-            Err(reason) => return Some(error_result(verb, &format!("fax-switch: {reason}"))),
-        };
-        let answer = self.fax_answer(
+        // From here the switch awaits: the engine's own T.38 verbs are refused meanwhile, and a
+        // switch they are making refuses this one (`fax-t38-busy`).
+        if !self.begin_t38_switch(call_id) {
+            return Some(fax_refusal(
+                verb,
+                "t38-busy",
+                "the engine's own switch to T.38 is being made; retry",
+            ));
+        }
+        let result = async {
+            // An offer of the engine's still out crossed the peer's switch, which the controller
+            // answered instead: it is void, and so is its endpoint.
+            if let Some(withdrawn) = self.withdraw_t38_offer(call_id) {
+                self.release_endpoint(withdrawn.id).await;
+            }
+            let endpoint = match self.bind_fax_endpoint(&image, &near).await {
+                Ok(endpoint) => endpoint,
+                Err(reason) => return error_result(verb, &format!("fax-switch: {reason}")),
+            };
+            let answer = self.fax_answer(
+                verb,
+                call_id,
+                offer,
+                endpoint,
+                near.advertised_ip,
+                &negotiation,
+            );
+            if matches!(answer, CmdResult::Error { .. }) {
+                self.release_endpoint(endpoint.id).await;
+                return answer;
+            }
+            if let Err(result) = self
+                .engage_fax_session(FaxSession {
+                    verb,
+                    call_id,
+                    owner,
+                    arm: &arm,
+                    endpoint,
+                    remote: image.remote,
+                    negotiation,
+                    profile,
+                    asymmetric: latch_off.near,
+                })
+                .await
+            {
+                self.release_endpoint(endpoint.id).await;
+                return *result;
+            }
+            answer
+        }
+        .await;
+        self.end_t38_switch(call_id);
+        Some(result)
+    }
+
+    /// Start the armed fax on `endpoint`, the image stream the switch settled toward `remote`: the
+    /// audio stops, the terminal registers, the stream redirects to it, and
+    /// `fax_transport_changed` goes out. On `Err` the caller frees the endpoint.
+    pub(super) async fn engage_fax_session(
+        &self,
+        session: FaxSession<'_>,
+    ) -> Result<(), Box<CmdResult>> {
+        let FaxSession {
             verb,
             call_id,
-            offer,
+            owner,
+            arm,
             endpoint,
-            near.advertised_ip,
-            &negotiation,
-        );
-        if matches!(answer, CmdResult::Error { .. }) {
-            self.release_endpoint(endpoint.id).await;
-            return Some(answer);
-        }
+            remote,
+            negotiation,
+            profile,
+            asymmetric,
+        } = session;
         // The audio stops before the fax starts, so nothing else sends to the caller.
         self.stop_call_pipeline(call_id).await;
         // The binding and the stop awaited: the fax must still be the one armed, not yet switched
@@ -693,28 +770,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             })
         });
         if !still_armed {
-            self.release_endpoint(endpoint.id).await;
-            return Some(fax_refusal(
+            return Err(Box::new(fax_refusal(
                 verb,
                 "not-armed",
                 "the fax was stopped or the call changed while the switch was being made",
-            ));
+            )));
         }
-        let gate =
-            apply_received_from(Some(image.remote), profile.received_from).unwrap_or(image.remote);
+        let gate = apply_received_from(Some(remote), profile.received_from).unwrap_or(remote);
         let stream = FaxStream {
             endpoint: endpoint.id,
-            accepted_source: bridge_source_filter(profile, gate, latch_off.near),
-            learns: !latch_off.near,
+            accepted_source: bridge_source_filter(profile, gate, asymmetric),
+            learns: !asymmetric,
             egress_dst: gate,
         };
-        let progress = match self.start_fax_terminal(call_id, owner, &arm, stream, &negotiation) {
-            Ok(progress) => progress,
-            Err(reason) => {
-                self.release_endpoint(endpoint.id).await;
-                return Some(error_result(verb, &format!("fax-switch: {reason}")));
-            }
-        };
+        let progress = self
+            .start_fax_terminal(call_id, owner, arm, stream, &negotiation)
+            .map_err(|reason| Box::new(error_result(verb, &format!("fax-switch: {reason}"))))?;
         // Redirect only once the terminal is registered, so the first datagram finds it.
         if let Err(error) = self
             .datapath
@@ -728,19 +799,18 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             if let Some(mut call) = self.calls.get_mut(call_id) {
                 call.fax = None;
             }
-            self.release_endpoint(endpoint.id).await;
-            return Some(error_result(
+            return Err(Box::new(error_result(
                 verb,
                 &format!("fax-switch: redirect: {error}"),
-            ));
+            )));
         }
         self.endpoint_calls.insert(endpoint.id, call_id.to_string());
         if let Some(mut call) = self.calls.get_mut(call_id) {
             call.near.image = Some(endpoint);
-            call.near.image_remote = Some(image.remote);
+            call.near.image_remote = Some(remote);
             if let Some(arm) = call.fax.as_mut() {
                 arm.progress = Some(progress);
-                arm.session = Some((image.remote, negotiation));
+                arm.session = Some((remote, negotiation));
             }
         }
         if let Some(events) = self.event_sink(owner) {
@@ -753,7 +823,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             });
         }
         tracing::info!(target: "siphon_rtp::fax", %call_id, fax_id = %arm.fax_id, direction = ?arm.role.direction(), version = negotiation.version, "switched to T.38; the fax session starts");
-        Some(answer)
+        Ok(())
     }
 
     /// Register the terminal `arm` asks for on `stream`, with the link the T.38 answer settled.

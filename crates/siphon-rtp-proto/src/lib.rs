@@ -668,6 +668,39 @@ pub enum Command {
         from_tag: String,
         fax_id: String,
     },
+    /// Offer the peer a switch to T.38 from the engine's side, on a call armed with
+    /// [`Command::FaxReceive`] or [`Command::FaxSend`] that is still on audio. The reply's `sdp` is
+    /// the re-INVITE's offer: the audio removed (port 0) and an `m=image … udptl t38` stream with
+    /// the engine's T.38 parameters. Nothing changes on the call until [`Command::FaxT38Answer`]
+    /// brings the peer's answer; the audio, and an armed sender's CNG, go on meanwhile.
+    ///
+    /// Refusals: `fax_t38_offer: fax-<token>: detail` with `not-armed`, `t38-offer-pending` (an
+    /// offer is out: answer or cancel it first), `t38-switched` (the call is on T.38 already) or
+    /// `t38-busy` (a switch is being made: retry). [`Command::FaxStop`] withdraws the offer.
+    FaxT38Offer { call_id: String, from_tag: String },
+    /// The peer's answer to [`Command::FaxT38Offer`]: the call switches to T.38 exactly as on the
+    /// peer's own switch, and [`Event::FaxTransportChanged`] follows. `profile` carries
+    /// `received_from` and the source flags, as on `answer_local`.
+    ///
+    /// Refusals: `fax_t38_answer: fax-<token>: detail` with `t38-no-offer` (no offer is out),
+    /// `t38-no-image` (the answer has no usable `m=image … udptl t38` stream: the offer stays out
+    /// for [`Command::FaxT38Cancel`]), `t38-unsupported` (parameters that do not fit the offer) or
+    /// `t38-busy`.
+    FaxT38Answer {
+        call_id: String,
+        from_tag: String,
+        sdp: String,
+        #[serde(default)]
+        profile: ProfileFlags,
+    },
+    /// Withdraw the engine's T.38 offer, after the peer refused it (488, 606) or the re-INVITE
+    /// failed: its image endpoint is freed. The reply's `sdp` always states the call's current
+    /// audio as an offer, for a controller that has to re-offer it; with no offer out, the verb does
+    /// nothing else, so it can be repeated, and [`Command::FaxT38Offer`] may follow again.
+    ///
+    /// Refusals: `fax_t38_cancel: fax-<token>: detail` with `t38-switched` (the call is on T.38),
+    /// `not-answered` (the call has no audio description yet) or `t38-busy`.
+    FaxT38Cancel { call_id: String, from_tag: String },
     /// Sum another call's audio into a running decoded recording of this call (see
     /// [`RecordingInput`]); [`Event::RecordingSourceRemoved`] when it comes off again.
     AddRecordingSource {
@@ -4923,6 +4956,20 @@ mod tests {
                 call_id: "c".into(),
                 from_tag: "f".into(),
                 fax_id: "fax-1".into(),
+            },
+            Command::FaxT38Offer {
+                call_id: "c".into(),
+                from_tag: "f".into(),
+            },
+            Command::FaxT38Answer {
+                call_id: "c".into(),
+                from_tag: "f".into(),
+                sdp: "v=0".into(),
+                profile: ProfileFlags::default(),
+            },
+            Command::FaxT38Cancel {
+                call_id: "c".into(),
+                from_tag: "f".into(),
             },
             Command::Answer {
                 call_id: "c".into(),

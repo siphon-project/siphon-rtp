@@ -729,7 +729,11 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 call_id,
                 from_tag,
                 profile,
-            } => self.offer_local(client, &call_id, from_tag, &profile).await,
+            } => {
+                let result = self.offer_local(client, &call_id, from_tag, &profile).await;
+                self.note_audio_description(&call_id, &result);
+                result
+            }
             Command::Delete {
                 call_id,
                 to_tag: Some(to_tag),
@@ -789,6 +793,22 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             Command::FaxStop {
                 call_id, fax_id, ..
             } => self.fax_stop(client, &call_id, &fax_id).await,
+            Command::FaxT38Offer { call_id, .. } => {
+                let result = self.fax_t38_offer(client, &call_id).await;
+                self.commit_local_description(&call_id, &result);
+                result
+            }
+            Command::FaxT38Answer {
+                call_id,
+                sdp,
+                profile,
+                ..
+            } => self.fax_t38_answer(client, &call_id, &sdp, &profile).await,
+            Command::FaxT38Cancel { call_id, .. } => {
+                let result = self.fax_t38_cancel(client, &call_id).await;
+                self.commit_local_description(&call_id, &result);
+                result
+            }
             Command::BlockMedia { call_id, .. } => self.set_block(client, &call_id, true).await,
             Command::UnblockMedia { call_id, .. } => self.set_block(client, &call_id, false).await,
             Command::BlockDtmf {
@@ -1385,6 +1405,9 @@ pub(super) fn command_name(command: &Command) -> &'static str {
         Command::FaxReceive { .. } => "fax_receive",
         Command::FaxSend { .. } => "fax_send",
         Command::FaxStop { .. } => "fax_stop",
+        Command::FaxT38Offer { .. } => "fax_t38_offer",
+        Command::FaxT38Answer { .. } => "fax_t38_answer",
+        Command::FaxT38Cancel { .. } => "fax_t38_cancel",
         // [`Command`] is `#[non_exhaustive]`. A verb this engine has no arm for still has to be
         // *named* in the log line and in the `unsupported command: …` error the dispatch returns,
         // so it gets a stable placeholder rather than nothing. The dispatch refuses it; this only
@@ -1439,7 +1462,10 @@ pub(super) fn command_call_id(command: &Command) -> Option<&str> {
         | Command::UnjoinLeg { call_id, .. }
         | Command::FaxReceive { call_id, .. }
         | Command::FaxSend { call_id, .. }
-        | Command::FaxStop { call_id, .. } => Some(call_id),
+        | Command::FaxStop { call_id, .. }
+        | Command::FaxT38Offer { call_id, .. }
+        | Command::FaxT38Answer { call_id, .. }
+        | Command::FaxT38Cancel { call_id, .. } => Some(call_id),
         Command::AttachWsSplit(attach) => Some(&attach.call_id),
         Command::DetachWsSplit(detach) => Some(&detach.call_id),
         Command::ConferenceJoin { conference_id, .. }

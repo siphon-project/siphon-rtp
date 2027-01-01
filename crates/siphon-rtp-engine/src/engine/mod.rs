@@ -39,6 +39,7 @@ pub use capture_session::PcapGauges;
 pub use event_router::ConnectionEvents;
 mod fax;
 mod fax_control;
+mod fax_t38;
 mod floor;
 mod floor_keys;
 mod fork;
@@ -813,6 +814,8 @@ struct Call {
     instance: u64,
     /// The fax armed on the call (`fax_receive` or `fax_send`), and its terminal once the peer switched to T.38.
     fax: Option<fax_control::FaxArm>,
+    /// The engine's own switch to T.38: the audio it hands back and an offer still out.
+    fax_t38: fax_t38::T38Offering,
 }
 
 use turn_tag::next_call_instance;

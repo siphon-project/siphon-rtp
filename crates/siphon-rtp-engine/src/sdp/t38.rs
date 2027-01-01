@@ -97,6 +97,14 @@ pub enum T38Refusal {
         "T38FaxRateManagement:localTCF is not supported over UDPTL; transferredTCF is required"
     )]
     LocalTcf,
+    /// An answer to the engine's offer with a higher `T38FaxVersion` than offered, which
+    /// §D.2.3.5 forbids: the answer's version is the offer's or lower.
+    #[error("the answer raised T38FaxVersion to {0}, above the {ENGINE_T38_VERSION} offered")]
+    VersionRaised(u8),
+    /// An answer to the engine's offer that picks `t38UDPFEC`: the engine offered
+    /// `t38UDPRedundancy` only, since it does not recover lost datagrams from FEC.
+    #[error("the answer picked T38FaxUdpEC:t38UDPFEC; t38UDPRedundancy was offered")]
+    Fec,
 }
 
 /// What the engine answers and how its terminal then talks to the peer.
@@ -198,6 +206,85 @@ pub fn negotiate(
         redundancy,
         peer_max_datagram: offer.max_datagram,
     })
+}
+
+/// The engine's own offer to switch a call to T.38, when `audio` is the last description it gave the
+/// peer: every stream of `audio` restated at port 0, which removes it while keeping its place (RFC
+/// 3264 §8.2, where a removed stream may omit its attributes), then one `m=image … udptl t38`
+/// section at `engine`, added at the end as a new stream or in the slot of an image stream refused
+/// earlier (RFC 3264 §8.1), with the engine's T.38
+/// attributes. The rate is the terminal's, capped at `max_bit_rate` when given. The `o=` line is the
+/// caller's to set.
+#[must_use]
+pub fn offer(audio: &str, engine: EngineMedia, max_bit_rate: Option<u32>) -> String {
+    let address = engine.advertised_ip;
+    let family = if address.is_ipv4() { "IP4" } else { "IP6" };
+    let mut lines = vec![
+        "v=0".to_string(),
+        format!("o=- 0 0 IN {family} {address}"),
+        "s=-".to_string(),
+        format!("c=IN {family} {address}"),
+        "t=0 0".to_string(),
+    ];
+    let rate = max_bit_rate.map_or(ENGINE_MAX_BIT_RATE, |cap| cap.min(ENGINE_MAX_BIT_RATE));
+    let image = [
+        format!("m=image {} udptl t38", engine.rtp.port()),
+        format!("a=T38FaxVersion:{ENGINE_T38_VERSION}"),
+        format!("a=T38MaxBitRate:{rate}"),
+        "a=T38FaxRateManagement:transferredTCF".to_string(),
+        format!("a=T38FaxMaxBuffer:{ENGINE_MAX_BUFFER}"),
+        format!("a=T38FaxMaxDatagram:{ENGINE_MAX_DATAGRAM}"),
+        format!("a=T38FaxUdpEC:{}", ErrorCorrection::Redundancy.token()),
+    ];
+    let mut placed = false;
+    for media in audio
+        .split('\n')
+        .filter_map(|line| line.trim_end_matches('\r').strip_prefix("m="))
+    {
+        let mut fields = media.split(' ');
+        let (Some(kind), Some(port), Some(protocol)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        // An image stream refused earlier leaves its slot at port 0, which the new one takes (RFC
+        // 3264 §8.1), so the session never holds two image m-lines.
+        if !placed && kind == "image" && port == "0" {
+            lines.extend(image.iter().cloned());
+            placed = true;
+            continue;
+        }
+        let formats: Vec<&str> = fields.collect();
+        lines.push(format!("m={kind} 0 {protocol} {}", formats.join(" ")));
+    }
+    if !placed {
+        lines.extend(image);
+    }
+    let mut text = lines.join(CRLF);
+    text.push_str(CRLF);
+    text
+}
+
+/// How the engine's terminal talks to a peer that answered the engine's own [`offer`] with
+/// `answer`, the rate capped at `max_bit_rate` when given. The answer's values are final
+/// (§D.2.3.5): its version, its `T38FaxMaxDatagram` as the largest datagram to send, and its error
+/// correction, with as many secondaries as [`negotiate`] sends within the answer's depth.
+///
+/// # Errors
+/// [`T38Refusal::LocalTcf`], [`T38Refusal::VersionRaised`] or [`T38Refusal::Fec`] for an answer
+/// that does not fit the offer.
+pub fn accept_answer(
+    answer: &str,
+    max_bit_rate: Option<u32>,
+) -> Result<T38Negotiation, T38Refusal> {
+    let answered = parse_offer(answer);
+    if answered.version > ENGINE_T38_VERSION {
+        return Err(T38Refusal::VersionRaised(answered.version));
+    }
+    if answered.error_correction == ErrorCorrection::Fec {
+        return Err(T38Refusal::Fec);
+    }
+    negotiate(&answered, max_bit_rate)
 }
 
 /// The answer to the image-only `offer`: its image section anchored at `engine` and carrying the
@@ -493,6 +580,156 @@ mod tests {
                 "a=T38FaxVersion:9\r\n",
             )
         );
+    }
+
+    const AUDIO: &str = concat!(
+        "v=0\r\n",
+        "o=- 7 2 IN IP4 198.51.100.7\r\n",
+        "s=-\r\n",
+        "c=IN IP4 198.51.100.7\r\n",
+        "t=0 0\r\n",
+        "m=audio 30000 RTP/AVP 0 101\r\n",
+        "a=rtpmap:0 PCMU/8000\r\n",
+        "a=rtpmap:101 telephone-event/8000\r\n",
+        "a=sendrecv\r\n",
+    );
+
+    #[test]
+    fn the_offer_removes_the_audio_and_adds_an_image_stream_with_our_attributes() {
+        assert_eq!(
+            offer(AUDIO, engine(), None),
+            concat!(
+                "v=0\r\n",
+                "o=- 0 0 IN IP4 198.51.100.7\r\n",
+                "s=-\r\n",
+                "c=IN IP4 198.51.100.7\r\n",
+                "t=0 0\r\n",
+                "m=audio 0 RTP/AVP 0 101\r\n",
+                "m=image 40000 udptl t38\r\n",
+                "a=T38FaxVersion:3\r\n",
+                "a=T38MaxBitRate:14400\r\n",
+                "a=T38FaxRateManagement:transferredTCF\r\n",
+                "a=T38FaxMaxBuffer:1800\r\n",
+                "a=T38FaxMaxDatagram:400\r\n",
+                "a=T38FaxUdpEC:t38UDPRedundancy\r\n",
+            )
+        );
+    }
+
+    #[test]
+    fn the_offer_keeps_every_earlier_stream_in_place_and_caps_the_rate() {
+        let two = format!("{AUDIO}m=video 0 RTP/AVP 96\r\nm=text 30002 RTP/AVP 98\r\n");
+        let offered = offer(&two, engine(), Some(9_600));
+        let media: Vec<&str> = offered
+            .lines()
+            .filter(|line| line.starts_with("m="))
+            .collect();
+        assert_eq!(
+            media,
+            [
+                "m=audio 0 RTP/AVP 0 101",
+                "m=video 0 RTP/AVP 96",
+                "m=text 0 RTP/AVP 98",
+                "m=image 40000 udptl t38"
+            ]
+        );
+        assert!(offered.contains("a=T38MaxBitRate:9600\r\n"), "{offered}");
+        let v6 = EngineMedia::new("[2001:db8::7]:40000".parse().unwrap(), None);
+        assert!(offer(AUDIO, v6, None).contains("c=IN IP6 2001:db8::7\r\n"));
+    }
+
+    #[test]
+    fn the_offer_takes_the_slot_of_an_image_stream_refused_earlier() {
+        let refused = format!("{AUDIO}m=image 0 udptl t38\r\nm=text 0 RTP/AVP 98\r\n");
+        let offered = offer(&refused, engine(), None);
+        let media: Vec<&str> = offered
+            .lines()
+            .filter(|line| line.starts_with("m="))
+            .collect();
+        assert_eq!(
+            media,
+            [
+                "m=audio 0 RTP/AVP 0 101",
+                "m=image 40000 udptl t38",
+                "m=text 0 RTP/AVP 98"
+            ]
+        );
+        assert_eq!(
+            parse_offer(&offered).version,
+            3,
+            "the attributes follow the image line"
+        );
+    }
+
+    #[test]
+    fn the_offer_reads_back_as_an_offer_we_would_answer() {
+        let offered = offer(AUDIO, engine(), None);
+        assert_eq!(
+            parse_offer(&offered),
+            T38Offer {
+                version: 3,
+                rate_management: RateManagement::TransferredTcf,
+                max_datagram: ENGINE_MAX_DATAGRAM,
+                error_correction: ErrorCorrection::Redundancy,
+                min_redundancy: 1,
+                max_redundancy: None,
+            }
+        );
+    }
+
+    fn answer_with(attributes: &str) -> String {
+        format!(
+            "v=0\r\no=gw 1 2 IN IP4 192.0.2.10\r\ns=-\r\nc=IN IP4 192.0.2.10\r\nt=0 0\r\n\
+             m=audio 0 RTP/AVP 0\r\nm=image 5004 udptl t38\r\n{attributes}"
+        )
+    }
+
+    #[test]
+    fn an_answer_to_our_offer_settles_the_session_on_its_values() {
+        let settled = accept_answer(
+            &answer_with(
+                "a=T38FaxVersion:0\r\na=T38FaxMaxDatagram:176\r\n\
+                 a=T38FaxUdpEC:t38UDPRedundancy\r\na=T38FaxUdpECDepth:1 2\r\n",
+            ),
+            Some(9_600),
+        )
+        .expect("accepted");
+        assert_eq!(
+            settled,
+            T38Negotiation {
+                version: 0,
+                max_bit_rate: 9_600,
+                error_correction: ErrorCorrection::Redundancy,
+                redundancy: 2,
+                peer_max_datagram: 176,
+            }
+        );
+        let plain =
+            accept_answer(&answer_with("a=T38FaxUdpEC:t38UDPNoEC\r\n"), None).expect("accepted");
+        assert_eq!(plain.error_correction, ErrorCorrection::None);
+        assert_eq!(plain.redundancy, 0);
+        // Annex H Table H.2 defaults for what the answer leaves out.
+        assert_eq!(plain.peer_max_datagram, 150);
+        assert_eq!(plain.version, 0);
+    }
+
+    #[test]
+    fn an_answer_that_does_not_fit_our_offer_is_refused() {
+        assert_eq!(
+            accept_answer(&answer_with("a=T38FaxVersion:4\r\n"), None),
+            Err(T38Refusal::VersionRaised(4))
+        );
+        assert_eq!(
+            accept_answer(&answer_with("a=T38FaxUdpEC:t38UDPFEC\r\n"), None),
+            Err(T38Refusal::Fec)
+        );
+        assert_eq!(
+            accept_answer(&answer_with("a=T38FaxRateManagement:localTCF\r\n"), None),
+            Err(T38Refusal::LocalTcf)
+        );
+        assert!(T38Refusal::VersionRaised(4)
+            .to_string()
+            .contains("above the 3 offered"));
     }
 
     #[test]
