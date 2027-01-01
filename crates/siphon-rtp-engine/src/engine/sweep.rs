@@ -6,9 +6,11 @@ use siphon_rtp_proto::{Event, MediaTimeoutReason};
 use siphon_rtp_stun::turn_client::TurnAction;
 use std::net::SocketAddr;
 
-use crate::ice::driver::{AgentOutcome, ConsentOutcome};
+use crate::ice::driver::{AgentOutcome, CommittedMove, ConsentOutcome};
 
 use super::{Engine, PromotionReason};
+
+mod ice_move;
 
 impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// Reap calls whose media has been idle for at least `idle_ticks`, freeing their ports/FDs and
@@ -133,6 +135,81 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         reaped
     }
 
+    /// Point everything that follows an ICE endpoint's media path, beyond the datapath's own gate and
+    /// forward rule, at `remote`: on a selection, and on a move the datapath committed.
+    fn follow_ice_path(&self, endpoint: EndpointId, remote: SocketAddr) {
+        // A conference seat is not a relay leg — the room, not a forward rule, owns its egress — so
+        // adopting the source is not enough: the room must be told, or it would keep sending the mix
+        // to the signalled `c=` address (for a NATed ICE peer, one it cannot receive on) and keep
+        // dropping ingress on its pending gate. A no-op for the common case of a 2-party leg.
+        self.conference.ice_selected(endpoint, remote);
+        // Same for a WebSocket-takeover leg: the bridge's drain task owns its egress, so without this
+        // the downlink would keep going to the signalled `c=` while the registry's pending gate kept
+        // dropping ingress. A no-op for any other leg.
+        self.ws.ice_selected(endpoint, remote);
+        // And for a leg the engine's own pipeline carries — a locally answered call, or a transcoded
+        // one — whose egress the actor owns just as a takeover bridge owns its.
+        self.media.ice_selected(endpoint, remote);
+        // A DTLS-SRTP leg keys the path ICE chose: this releases a gated handshake and re-points its
+        // records and media at the selected pair (RFC 8445 §12). A no-op for a leg with no DTLS
+        // bridge.
+        self.dtls_bridge().set_ice_selected(endpoint, remote);
+    }
+
+    /// Act on the moves the datapath committed (docs/security-and-nat.md §4 layer 4, "a later
+    /// nomination"): the gate already admits the new source and refuses the old one. An ice-lite
+    /// endpoint's followers watch its validated source, which the commit already published
+    /// (`Datapath::watch_ice_validated`), as they do for its first nomination. A full agent is told,
+    /// and is the one source of truth for its endpoint's path (see [`Self::settle_committed_move`]).
+    fn follow_ice_moves(&self, now_ms: u64) {
+        for (endpoint, remote) in self.datapath.take_ice_moves() {
+            let outcome = self
+                .ice_agents
+                .as_ref()
+                .map_or(CommittedMove::NoAgent, |agents| {
+                    agents.confirm_move(endpoint, remote, now_ms)
+                });
+            self.settle_committed_move(endpoint, remote, outcome);
+        }
+    }
+
+    /// Settle one committed move of `endpoint` to `remote` by what its full agent made of it. When the
+    /// agent follows, the rest of the path is re-pointed as on its selection. When it no longer stood
+    /// behind the move (it withdrew or replaced the proposal while the commit was in flight), the
+    /// datapath is put back on the pair the agent has selected, which publishes that source again, and
+    /// nothing is reported as moved. The revert is the engine's write, not a move of the peer's: the
+    /// hold-down the committed move started still stands. An agent with no pair selected (`to` is
+    /// `None`, as after it was rebuilt) has nothing to put back, so the datapath stays on the moved pair,
+    /// which the peer's media or an authenticated probe proved, until the agent's own selection replaces it.
+    pub(in crate::engine) fn settle_committed_move(
+        &self,
+        endpoint: EndpointId,
+        remote: SocketAddr,
+        outcome: CommittedMove,
+    ) {
+        match outcome {
+            CommittedMove::Followed => self.follow_ice_path(endpoint, remote),
+            CommittedMove::NoAgent => {}
+            CommittedMove::Revert { to, session } => {
+                let restored = to.is_some_and(|selected| {
+                    self.datapath
+                        .adopt_source_in_session(endpoint, selected, session)
+                });
+                tracing::info!(
+                    target: "siphon_rtp::media",
+                    ?endpoint, %remote, ?to, restored,
+                    "ICE move not followed: the agent no longer stood behind it"
+                );
+                return;
+            }
+        }
+        tracing::info!(
+            target: "siphon_rtp::media",
+            ?endpoint, %remote,
+            "ICE media path moved to a later nomination"
+        );
+    }
+
     /// Drive the full RFC 8445 agents one tick at `now_ms`: hand them the STUN the datapath
     /// forwarded, let them emit checks, and act on what they decide.
     ///
@@ -140,6 +217,10 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     /// 50 ms and its initial RTO 500 ms — far finer than the 1 Hz media sweep), which is why it takes
     /// an explicit millisecond rather than reading the datapath's logical tick.
     pub async fn drive_ice_agents(&self, now_ms: u64) -> Vec<String> {
+        // Probes of a keyed leg's proposed move, verified with its key, then the moves the datapath
+        // committed since the last tick, an ice-lite leg's as much as an agent's.
+        self.settle_ice_move_probes();
+        self.follow_ice_moves(now_ms);
         // The checks an offered leg receives before its answer are answered under ICE-lite too.
         let Some(agents) = self.ice_agents.clone() else {
             self.drive_early_ice(now_ms).await;
@@ -196,27 +277,38 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         );
                         continue;
                     }
-                    // A conference seat is not a relay leg — the room, not a forward rule, owns its
-                    // egress — so adopting the source is not enough: the room must be told, or it
-                    // would keep sending the mix to the signalled `c=` address (for a NATed ICE peer,
-                    // one it cannot receive on) and keep dropping ingress on its pending gate.
-                    // A no-op for the common case of a 2-party leg.
-                    self.conference.ice_selected(endpoint, remote);
-                    // Same for a WebSocket-takeover leg: the bridge's drain task owns its egress, so
-                    // without this the downlink would keep going to the signalled `c=` while the
-                    // registry's pending gate kept dropping ingress. A no-op for any other leg.
-                    self.ws.ice_selected(endpoint, remote);
-                    // And for a leg the engine's own pipeline carries — a locally answered call, or a
-                    // transcoded one — whose egress the actor owns just as a takeover bridge owns its.
-                    self.media.ice_selected(endpoint, remote);
-                    // A DTLS-SRTP leg keys the path ICE chose: this releases a gated handshake and
-                    // re-points its records and media at the selected pair (RFC 8445 §12). A no-op
-                    // for a leg with no DTLS bridge.
-                    self.dtls_bridge().set_ice_selected(endpoint, remote);
+                    self.follow_ice_path(endpoint, remote);
                     tracing::info!(
                         target: "siphon_rtp::media",
                         %call_id, ?endpoint, %remote,
                         "ICE selected a candidate pair (RFC 8445 §8.1.1) — media path open"
+                    );
+                }
+                AgentOutcome::MoveProposed {
+                    endpoint,
+                    call_id,
+                    remote,
+                    session,
+                } => {
+                    // Nothing moves yet: the datapath commits the move when the peer's media arrives
+                    // from `remote`, and `follow_ice_moves` re-points the rest then.
+                    let recorded = self.datapath.propose_ice_move(endpoint, remote, session);
+                    tracing::debug!(
+                        target: "siphon_rtp::media",
+                        %call_id, ?endpoint, %remote, recorded,
+                        "ICE later nomination proposed, waiting for the peer's media"
+                    );
+                }
+                AgentOutcome::MoveWithdrawn {
+                    endpoint,
+                    call_id,
+                    remote,
+                } => {
+                    let withdrawn = self.datapath.withdraw_ice_move(endpoint, remote);
+                    tracing::debug!(
+                        target: "siphon_rtp::media",
+                        %call_id, ?endpoint, %remote, withdrawn,
+                        "ICE later nomination withdrawn, the path stays"
                     );
                 }
                 AgentOutcome::TurnDatagram { endpoint, datagram } => {

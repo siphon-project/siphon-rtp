@@ -207,7 +207,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             if blocked.contains(&true) {
                 call.promotion_reasons.insert(PromotionReason::DtmfBlock);
             }
-            call.pipeline = PipelineKind::Passthrough;
+            self.set_pipeline(&mut call, PipelineKind::Passthrough);
         } else {
             return false;
         }

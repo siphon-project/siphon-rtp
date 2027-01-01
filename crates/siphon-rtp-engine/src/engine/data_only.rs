@@ -555,7 +555,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // ends, loudly, with the old call.
         self.abandon_x3_hand_over(call_id).await;
         if let Some(mut call) = self.calls.get_mut(call_id) {
-            call.pipeline = PipelineKind::DataOnly;
+            self.set_pipeline(&mut call, PipelineKind::DataOnly);
             call.near_dtls = Some(NearDtls {
                 peer_fingerprint: peer_fingerprint.clone(),
                 peer_setup: info.setup,

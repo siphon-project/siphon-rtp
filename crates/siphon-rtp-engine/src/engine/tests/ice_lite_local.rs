@@ -22,7 +22,10 @@ pub(super) struct Browser {
     pub(super) signalled_address: SocketAddr,
     pub(super) reflexive: Arc<UdpSocket>,
     pub(super) reflexive_address: SocketAddr,
+    /// A second interface of the browser's, signalled as a candidate of its own: the pair a later
+    /// nomination may move to (docs/security-and-nat.md §4 layer 4, "a later nomination").
     pub(super) moved: Arc<UdpSocket>,
+    pub(super) moved_address: SocketAddr,
 }
 
 pub(super) async fn bound_on(octet: u8) -> (UdpSocket, SocketAddr) {
@@ -37,18 +40,19 @@ impl Browser {
     pub(super) async fn new() -> Self {
         let (signalled, signalled_address) = bound_on(1).await;
         let (reflexive, reflexive_address) = bound_on(2).await;
-        let (moved, _) = bound_on(3).await;
+        let (moved, moved_address) = bound_on(3).await;
         Self {
             signalled,
             signalled_address,
             reflexive: Arc::new(reflexive),
             reflexive_address,
             moved: Arc::new(moved),
+            moved_address,
         }
     }
 
-    /// The browser's offer: ICE credentials and the one candidate it signals, plus `media` (the
-    /// `m=` section and its attributes).
+    /// The browser's offer: ICE credentials and the candidates it signals (its signalled address and
+    /// its second interface), plus `media` (the `m=` section and its attributes).
     pub(super) fn offer(&self, media: &str) -> String {
         self.offer_with(BROWSER_UFRAG, BROWSER_PWD, media)
     }
@@ -60,9 +64,12 @@ impl Browser {
             "v=0\r\no=- 1 1 IN IP4 {ip}\r\ns=-\r\nc=IN IP4 {ip}\r\nt=0 0\r\n\
              a=ice-ufrag:{ufrag}\r\na=ice-pwd:{pwd}\r\n\
              {media}\
-             a=candidate:1 1 udp 2130706431 {ip} {port} typ host\r\n",
+             a=candidate:1 1 udp 2130706431 {ip} {port} typ host\r\n\
+             a=candidate:2 1 udp 2130706175 {moved_ip} {moved_port} typ host\r\n",
             ip = self.signalled_address.ip(),
             port = self.signalled_address.port(),
+            moved_ip = self.moved_address.ip(),
+            moved_port = self.moved_address.port(),
         )
     }
 
@@ -380,8 +387,14 @@ async fn a_local_leg_follows_a_later_nomination_to_the_new_source() {
         "egress goes to the first validated source"
     );
 
-    // The browser moves (a new nomination of a better pair, RFC 8445 §8.1.1): egress follows.
+    // The browser moves (a later nomination of its other signalled pair, sending from there):
+    // egress follows.
     nominate(&browser.moved, &answer, 200, 2).await;
+    browser
+        .moved
+        .send_to(&ulaw_rtp_packet(1, 0x0A0A_0A0A, 0xA0), engine_media)
+        .await
+        .expect("browser media from the new pair");
     // Whatever was already in flight toward the old source is drained first.
     let _ = datagrams_within(&browser.reflexive, Duration::from_millis(200)).await;
     assert!(
@@ -777,8 +790,13 @@ async fn a_takeover_detached_after_nomination_follows_the_validated_source() {
         "never the signalled address"
     );
 
-    // And it keeps following: a later nomination moves it.
+    // And it keeps following: a later nomination, with the browser's media behind it, moves it.
     nominate(&browser.moved, &answer, 200, 2).await;
+    browser
+        .moved
+        .send_to(&ulaw_rtp_packet(1, 0x0A0A_0A0A, 0xA0), engine_media)
+        .await
+        .expect("browser media from the new pair");
     let _ = datagrams_within(&browser.reflexive, Duration::from_millis(200)).await;
     assert!(
         rtp_from(&browser.moved, engine_media, Duration::from_secs(3))

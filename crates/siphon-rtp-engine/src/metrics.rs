@@ -63,6 +63,8 @@ pub struct LiveGauges {
     pub srtcp_ledger_install_refused: u64,
     /// The per-call pcap capture counters.
     pub pcap: crate::engine::PcapGauges,
+    /// What the datapath did not follow of later ICE nominations, over its lifetime.
+    pub ice_moves: siphon_rtp_datapath::IceMoveCounters,
 }
 
 /// Process-wide operational counters and gauges, shared via `Arc`.
@@ -476,6 +478,7 @@ impl Metrics {
             live.srtcp_ledger_install_refused,
         );
         render_pcap(&mut output, live.pcap);
+        render_ice_moves(&mut output, live.ice_moves);
         metric(
             &mut output,
             "siphon_rtp_jemalloc_allocated_bytes",
@@ -711,6 +714,31 @@ fn labeled_series<const N: usize>(
 }
 
 /// The per-call pcap capture series.
+/// What the datapath did not follow of later ICE nominations (docs/security-and-nat.md §4 layer 4).
+fn render_ice_moves(output: &mut String, ice_moves: siphon_rtp_datapath::IceMoveCounters) {
+    metric(
+        output,
+        "siphon_rtp_ice_move_refusals_total",
+        "Later ICE nominations not followed (lower priority, inside the hold-down, after the session went fail-closed, a full agent's, or on a plain leg that carried no stream).",
+        "counter",
+        ice_moves.refusals,
+    );
+    metric(
+        output,
+        "siphon_rtp_ice_move_probes_capped_total",
+        "Datagrams from a proposed ICE source not probed: one in flight, or the proposal's probes used.",
+        "counter",
+        ice_moves.probes_capped,
+    );
+    metric(
+        output,
+        "siphon_rtp_ice_sessions_fail_closed_total",
+        "ICE sessions whose replay memory forgot a check or never saw them all: later nominations move a path only on proof until an ICE restart.",
+        "counter",
+        ice_moves.sessions_fail_closed,
+    );
+}
+
 fn render_pcap(output: &mut String, pcap: crate::engine::PcapGauges) {
     metric(
         output,
@@ -1019,6 +1047,7 @@ mod tests {
             srtcp_lease_refused: 0,
             srtcp_ledger_install_refused: 0,
             pcap: crate::engine::PcapGauges::default(),
+            ice_moves: siphon_rtp_datapath::IceMoveCounters::default(),
         };
         let before = metrics.render(live(), 0);
         for label in [
@@ -1107,9 +1136,23 @@ mod tests {
                     packets_dropped: 5,
                     files_finalized: 3,
                 },
+                ice_moves: siphon_rtp_datapath::IceMoveCounters {
+                    refusals: 12,
+                    probes_capped: 13,
+                    sessions_fail_closed: 14,
+                },
             },
             4096,
         );
+        assert!(body.contains(
+            "# TYPE siphon_rtp_ice_move_refusals_total counter\nsiphon_rtp_ice_move_refusals_total 12\n"
+        ));
+        assert!(body.contains(
+            "# TYPE siphon_rtp_ice_move_probes_capped_total counter\nsiphon_rtp_ice_move_probes_capped_total 13\n"
+        ));
+        assert!(body.contains(
+            "# TYPE siphon_rtp_ice_sessions_fail_closed_total counter\nsiphon_rtp_ice_sessions_fail_closed_total 14\n"
+        ));
 
         // Gauges reflect the arguments; counters reflect the increments.
         assert!(body.contains("# TYPE siphon_rtp_sessions gauge\nsiphon_rtp_sessions 3\n"));
@@ -1190,10 +1233,11 @@ mod tests {
         }
         assert!(body.contains("# TYPE siphon_rtp_scoped_offers_total counter\n"));
         assert!(body.contains("siphon_rtp_scoped_offers_total 0\n"));
-        // Every series carries a HELP + TYPE line (49 with the CPU sample present: the three data
-        // channel series, the call-bound allocation counter, then the four pcap capture series).
-        assert_eq!(body.matches("# HELP ").count(), 49);
-        assert_eq!(body.matches("# TYPE ").count(), 49);
+        // Every series carries a HELP + TYPE line (52 with the CPU sample present: the three data
+        // channel series, the call-bound allocation counter, the four pcap capture series, the
+        // two later-ICE-nomination counters, then the fail-closed ICE session counter).
+        assert_eq!(body.matches("# HELP ").count(), 52);
+        assert_eq!(body.matches("# TYPE ").count(), 52);
     }
 
     #[test]
@@ -1215,8 +1259,8 @@ mod tests {
         );
         assert!(body.contains("siphon_rtp_load_permille 500\n"));
         assert!(body.contains("siphon_rtp_draining 0\n"));
-        // One fewer series than the CPU-present case (48 vs 49).
-        assert_eq!(body.matches("# TYPE ").count(), 48);
+        // One fewer series than the CPU-present case (51 vs 52).
+        assert_eq!(body.matches("# TYPE ").count(), 51);
     }
 
     #[test]
