@@ -562,7 +562,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             tracing::warn!(target: "siphon_rtp::media", call_id = %call_id, %reason, "could not park the call's video");
         }
         if let Some(mut call) = self.calls.get_mut(call_id) {
-            call.pipeline = PipelineKind::Passthrough;
+            self.set_pipeline(&mut call, PipelineKind::Passthrough);
             call.relay_flows.clear();
             call.promotion_reasons.clear();
             call.far_codec = None;
@@ -603,7 +603,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             call.comfort_noise_payload_type = local.comfort_noise_payload_type;
             // The single-leg arm of the promotion reads `far_codec == None`.
             call.far_codec = None;
-            call.pipeline = PipelineKind::Passthrough;
+            self.set_pipeline(&mut call, PipelineKind::Passthrough);
         }
         if let Err(reason) = self
             .hold_in_userspace(call_id, PromotionReason::MediaOp, PromoteMode::Processing)
@@ -615,7 +615,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         if let Some(mut call) = self.calls.get_mut(call_id) {
             call.far_codec = Some(local.codec.clone());
-            call.pipeline = PipelineKind::Media;
+            self.set_pipeline(&mut call, PipelineKind::Media);
         }
         // The caller is on its own pipeline again: put the interception's taps back on it.
         self.carry_x3_across_answer(call_id).await;

@@ -18,6 +18,10 @@
 //!     (RFC 7714 §9, MCPTT floor control): encrypted form, 4-octet MKI.
 //!   - `secure_leg_protect_rtp` / `secure_leg_unprotect_rtp` — the full leg path incl. the RFC 5761
 //!     RTP/RTCP demux dispatch, i.e. what the bridge adapter actually calls per packet.
+//!   - `srtp_authenticates_160` / `srtp_authenticates_160_forged` — the read-only check a later ICE
+//!     nomination's probe costs on a keyed leg (replay window and HMAC on a copy of the stream state,
+//!     nothing decrypted or recorded): what a probe from a proposed source spends, authentic or not,
+//!     at most `ICE_MOVE_PROBES_PER_PROPOSAL` times per proposal.
 //!   - `srtp_context_new` — per-leg key setup (three RFC 3711 §4.3 KDF derives); call-setup cost,
 //!     not per-packet, but tracked so a KDF regression can't hide behind the media benches.
 
@@ -152,6 +156,27 @@ fn bench_srtp(criterion: &mut Criterion) {
             index = if index + 1 == RING_LEN { 0 } else { index + 1 };
             black_box(out.len())
         });
+    });
+}
+
+fn bench_authenticates(criterion: &mut Criterion) {
+    let mut sender = srtp_context();
+    let mut sealed = Vec::with_capacity(256);
+    sender
+        .protect(&rtp_packet(0x1234, 0x0102_0304), &mut sealed)
+        .expect("protect");
+    let mut forged = sealed.clone();
+    let last = forged.len() - 1;
+    forged[last] ^= 0x01;
+    // Nothing is recorded, so the one sealed packet can be checked again and again.
+    let receiver = srtp_context();
+    assert!(receiver.authenticates(&sealed));
+    assert!(!receiver.authenticates(&forged));
+    criterion.bench_function("srtp_authenticates_160", |bencher| {
+        bencher.iter(|| black_box(receiver.authenticates(black_box(&sealed))));
+    });
+    criterion.bench_function("srtp_authenticates_160_forged", |bencher| {
+        bencher.iter(|| black_box(receiver.authenticates(black_box(&forged))));
     });
 }
 
@@ -378,6 +403,7 @@ fn bench_srtcp_gcm(criterion: &mut Criterion) {
 criterion_group!(
     benches,
     bench_srtp,
+    bench_authenticates,
     bench_srtcp,
     bench_srtcp_gcm,
     bench_secure_leg,
