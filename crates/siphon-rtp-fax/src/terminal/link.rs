@@ -266,6 +266,10 @@ impl T38Link {
     ///
     /// # Errors
     /// [`FaxCodecError`] when the datagram is not UDPTL; nothing is delivered.
+    // Inlined with `deliver`, `DataFields::next` and `HdlcAssembler::push` so the per-datagram path
+    // does not depend on how the crate is split into codegen units: left to that, an unrelated
+    // change outlined it and cost 18% more instructions per datagram (iai `terminal_receive`).
+    #[inline]
     pub fn receive(
         &mut self,
         datagram: &[u8],
@@ -692,6 +696,7 @@ fn fcs_ok(signal_end: bool) -> FieldType {
 }
 
 /// Map one received IFP packet onto T.30 (T.38 §7.3, Table 5).
+#[inline]
 fn deliver(
     assembler: &mut HdlcAssembler,
     packet: &IfpPacket<'_>,

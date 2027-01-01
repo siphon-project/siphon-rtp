@@ -78,6 +78,7 @@ impl HdlcAssembler {
     /// T.38 Table 5 gives the FCS and signal-end field types no field data. A peer that attaches
     /// some anyway can only mean the last octets of the frame, so they are appended before the frame
     /// ends rather than dropped.
+    #[inline]
     pub fn push(&mut self, field: DataField<'_>) -> Option<HdlcEvent<'_>> {
         if self.delivered {
             self.start_frame();
