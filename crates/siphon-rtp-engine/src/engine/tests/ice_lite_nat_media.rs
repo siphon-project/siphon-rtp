@@ -1134,6 +1134,7 @@ async fn dtls_across_pairs(
     pairs: [Arc<UdpSocket>; 2],
     sends_from: usize,
     engine: SocketAddr,
+    hold_final_flight: Option<Arc<tokio::sync::Notify>>,
 ) -> (Arc<UdpSocket>, SocketAddr, Vec<tokio::task::JoinHandle<()>>) {
     let session = Arc::new(
         UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
@@ -1152,9 +1153,17 @@ async fn dtls_across_pairs(
     tasks.push(tokio::spawn(async move {
         let mut buffer = [0u8; 2048];
         while let Ok((length, from)) = out_relay.recv_from(&mut buffer).await {
-            if from == session_addr {
-                let _ = sender.send_to(&buffer[..length], engine).await;
+            if from != session_addr {
+                continue;
             }
+            // The caller's final flight opens with its ChangeCipherSpec (content type 20, RFC 6347
+            // §4.2.4); held, it is forwarded only once released, as a starved forwarder would.
+            if buffer[0] == 20 {
+                if let Some(release) = &hold_final_flight {
+                    release.notified().await;
+                }
+            }
+            let _ = sender.send_to(&buffer[..length], engine).await;
         }
     }));
     for pair in pairs {
@@ -1174,10 +1183,13 @@ async fn dtls_across_pairs(
 
 /// A NATed DTLS-SRTP caller nominates its first pair, then (with `switch`) nominates a second one of
 /// higher priority before its handshake, and runs the whole handshake from the pair it is on, as a
-/// browser does. Returns the call's rig once the handshake keyed, or `None` if it did not in time.
+/// browser does. Returns the call's rig once the **engine** is keyed, or `None` if it was not in
+/// time. With `hold_final_flight` the shim forwards the caller's final flight only after the caller
+/// side has finished, the order a loaded runner produces.
 async fn dtls_caller_switching_before_its_handshake(
     call_id: &'static str,
     switch: bool,
+    hold_final_flight: bool,
 ) -> Option<Rig> {
     let engine = engine_with_dispatcher();
     let bind = |octet| async move {
@@ -1230,16 +1242,33 @@ async fn dtls_caller_switching_before_its_handshake(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let sending = [first.clone(), second.clone()][sends_from].clone();
-    let (session, relay, tasks) = dtls_across_pairs([first, second], sends_from, engine_near).await;
+    let release = hold_final_flight.then(|| Arc::new(tokio::sync::Notify::new()));
+    let (session, relay, tasks) =
+        dtls_across_pairs([first, second], sends_from, engine_near, release.clone()).await;
     let handshake = tokio::time::timeout(
         Duration::from_secs(5),
         peer_dtls_handshake_server(session, relay, relay, &caller, &engine_fingerprint),
     )
     .await;
+    if let Some(release) = release {
+        release.notify_one();
+    }
+    // The caller is the DTLS server: it is keyed on the engine's Finished, one flight before the
+    // engine, and its own final flight may still sit in the shim's relay socket. The shim stays up
+    // until the engine holds its key, or that flight is lost with the aborted forwarder and the
+    // engine never keys (it waits for the caller's Finished, as it must).
+    let engine_keyed = engine
+        .bridge()
+        .dtls()
+        .wait_for_key(near, Duration::from_secs(5))
+        .await;
     for task in tasks {
         task.abort();
     }
     let leg = handshake.ok()?;
+    if engine_keyed != crate::dtls_bridge::KeyWait::Keyed {
+        return None;
+    }
     Some(Rig {
         engine,
         call_id,
@@ -1254,11 +1283,29 @@ async fn dtls_caller_switching_before_its_handshake(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dtls_caller_that_stays_on_its_pair_keys_through_the_shim() {
     // Control for the switch below: the same rig and shim, no switch.
-    let mut rig = dtls_caller_switching_before_its_handshake("dtls-no-switch", false)
+    let mut rig = dtls_caller_switching_before_its_handshake("dtls-no-switch", false, false)
         .await
         .expect("the handshake keys on the pair the caller nominated");
     assert_eq!(rig.kind(), PipelineKind::DtlsOfferer);
     assert_heard_both_ways(&mut rig, "no switch").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dtls_caller_whose_final_flight_reaches_the_engine_after_its_own_keying_still_keys_it() {
+    // The order that made the two tests above flake under load: the caller (DTLS server) is keyed
+    // and done before its final flight has left the shim. Forced here by holding that flight until
+    // the caller's handshake has returned; the engine must still key, on the pair switched to.
+    let mut rig = dtls_caller_switching_before_its_handshake("dtls-late-flight", true, true)
+        .await
+        .expect("the engine keys once the caller's final flight reaches it");
+    let near = near_path(&rig).0;
+    assert!(
+        rig.engine.bridge().dtls().has_key(near),
+        "the engine holds its key"
+    );
+    let moved = rig.a.socket.local_addr().expect("moved addr");
+    assert_eq!(near_path(&rig).1, Some(moved));
+    assert_heard_both_ways(&mut rig, "after a late final flight").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1312,7 +1359,7 @@ async fn a_dtls_caller_that_switches_pair_before_its_handshake_keys_on_the_new_p
     // Before the leg is keyed there is nothing to authenticate a probe with, so the move follows the
     // ICE rule at once; the handshake's flights from the new pair are then not refused as probes, and
     // DTLS checks the caller's certificate against the signalled fingerprint on the moved path.
-    let mut rig = dtls_caller_switching_before_its_handshake("dtls-switch", true)
+    let mut rig = dtls_caller_switching_before_its_handshake("dtls-switch", true, false)
         .await
         .expect("the handshake keys on the pair the caller switched to");
     let moved = rig.a.socket.local_addr().expect("moved addr");
