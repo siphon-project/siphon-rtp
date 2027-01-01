@@ -97,6 +97,7 @@ use siphon_rtp_ebpf_common::{
 
 pub mod headers;
 mod ice_demux;
+mod ice_streams_table;
 pub mod neighbor;
 mod supersede;
 pub mod xsk;
@@ -252,24 +253,33 @@ impl Loader {
             })
     }
 
-    /// Install (or replace) the flow rule for `key`.
+    /// Install (or replace) the flow rule for `key`. A flow that tracks its ICE streams
+    /// ([`FlowAction::ice_track_streams`]) gets its `ICE_STREAMS` entry first, kept across rewrites;
+    /// one that stops tracking loses it.
     pub fn set_flow(&mut self, key: FlowKey, action: FlowAction) -> Result<(), XdpError> {
+        ice_streams_table::before_set_flow(self, key, &action)?;
         self.flows()?
             .insert(PodKey(key), PodAction(action), 0)
             .map_err(|error| XdpError::Map {
                 map: "FLOWS",
                 detail: error.to_string(),
-            })
+            })?;
+        ice_streams_table::after_set_flow(self, key, &action)
     }
 
-    /// Remove the flow rule for `key` (subsequent matching packets `XDP_PASS`).
+    /// Remove the flow rule for `key` (subsequent matching packets `XDP_PASS`), and its
+    /// `ICE_STREAMS` entry with it.
     pub fn remove_flow(&mut self, key: FlowKey) -> Result<(), XdpError> {
-        self.flows()?
+        let removed = self
+            .flows()?
             .remove(&PodKey(key))
             .map_err(|error| XdpError::Map {
                 map: "FLOWS",
                 detail: error.to_string(),
-            })
+            });
+        // Whatever became of the flow, its stream entry does not outlive it.
+        ice_streams_table::after_remove_flow(self, key)?;
+        removed
     }
 
     /// The program-wide aggregate: sum the per-CPU `STATS` counters across all CPUs (the totals over
@@ -840,25 +850,10 @@ fn to_kernel_action(
     local_ip: Ipv4Addr,
     redirect_queue: u32,
 ) -> FlowAction {
+    // All zeroes but the queue: `action::DROP`, `latch::OFF`, `source::ANY`, no ICE.
     let mut kernel = FlowAction {
-        kind: action::DROP,
-        latch_policy: latch::OFF,
-        source_kind: source::ANY,
-        source_prefix: 0,
-        source_ipv4: 0,
-        out_ipv4: 0,
-        out_local_ipv4: 0,
-        out_port: 0,
-        out_src_port: 0,
-        latched_ipv4: 0,
-        latched_ssrc: 0,
-        latched_port: 0,
-        latch_valid: 0,
-        ice: 0,
         redirect_queue,
-        rtcp_to_userspace: 0,
-        reserved: [0; 3],
-        superseded_until_ns: 0,
+        ..FlowAction::default()
     };
     match action {
         DpFlowAction::Drop => kernel,
@@ -1916,6 +1911,10 @@ mod tests {
             rtcp_to_userspace: 0,
             reserved: [0; 3],
             superseded_until_ns: 0,
+            ice_pending_ipv4: 0,
+            ice_pending_port: 0,
+            ice_pending_budget: 0,
+            ice_track_streams: 0,
         }
     }
 

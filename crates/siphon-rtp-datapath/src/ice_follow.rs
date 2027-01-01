@@ -22,8 +22,9 @@ use dashmap::mapref::entry::{Entry, OccupiedEntry};
 use dashmap::DashMap;
 
 use crate::{
-    EndpointId, IceConfig, IceMoveAuthority, IceMoveCounters, IceMoveProbe, IceMoveProbeAdmission,
-    IceMoveState, IceMoveVerdict, IceNominationMemory, SourceLatch,
+    ice_move_streams, EndpointId, IceConfig, IceMoveAuthority, IceMoveCounters, IceMoveProbe,
+    IceMoveProbeAdmission, IceMoveProposal, IceMoveState, IceMoveStream, IceMoveVerdict,
+    IceNominationMemory, IceStreams, SourceLatch, ICE_MOVE_STREAMS,
 };
 
 /// The credentials that name an ICE session: every endpoint that carries the same pair answers the
@@ -60,11 +61,21 @@ pub trait IceFollowHost {
     /// The endpoint's proposal, streams or authority changed: whatever the backend derived from them
     /// for its receive path is stale.
     fn refresh(&self, endpoint: EndpointId);
-    /// The backend's microsecond clock, which proposals, probes and the hold-down are timed on.
+    /// The backend's clock in **real microseconds** (monotonic), which proposals, probes and the
+    /// hold-down are timed on. Not a backend tick of another unit: the 5 s hold-down and the pending
+    /// window are counted in it, and would silently change length.
     fn now_micros(&self) -> u64;
     /// An ICE restart replaced the endpoint's credentials: RFC 7675 §5.1 consent is a property of the
     /// session, so the new one starts its own window now.
     fn session_restarted(&self, endpoint: EndpointId);
+    /// The streams the endpoint's path carries as the backend's datapath keeps them, read each time
+    /// the engine judges a move by them: the XDP kernel's `ICE_STREAMS` entry, updated on every
+    /// datagram the gate accepts. `None` when the engine's own table is the one the receive path keeps
+    /// current (UDP), the default.
+    fn path_streams(&self, endpoint: EndpointId) -> Option<IceStreams> {
+        let _ = endpoint;
+        None
+    }
 }
 
 /// Everything a backend keeps to follow a later nomination (docs/security-and-nat.md §4 layer 4, "a
@@ -153,12 +164,13 @@ impl IceFollow {
 
     /// [`Self::commit_nomination`] with `between` run after the session is checked, and before the
     /// source is written or the move proposed. Production passes nothing; a test passes a
-    /// closure that races a restart against exactly that window.
+    /// closure that races a restart against exactly that window. A test hook, hidden from the docs.
     ///
     /// The generation check and the source write or proposal all happen while the
     /// endpoint's nomination entry is held, the lock [`Self::install_ice`] takes to swap
     /// credentials. A check validated under the old session therefore either commits whole before
     /// the swap (and the swap then clears its nomination) or finds the new generation and drops.
+    #[doc(hidden)]
     pub fn commit_nomination_between(
         &self,
         host: &impl IceFollowHost,
@@ -189,10 +201,7 @@ impl IceFollow {
                 }
                 let authority = self.move_authority(endpoint).0;
                 let silent = authority == IceMoveAuthority::Media
-                    && self
-                        .state
-                        .get(&endpoint)
-                        .is_none_or(|state| state.streams().is_empty());
+                    && self.carried_streams(host, endpoint).1 == 0;
                 match authority {
                     // A plain leg whose path has carried no stream has none a move could continue:
                     // its peer (a receive-only one, or one whose first pair never worked) is followed
@@ -803,7 +812,14 @@ impl IceFollow {
         let stream_ssrc = host.path(endpoint).and_then(|path| path.ssrc);
         let priority = self.proposed_priority(endpoint);
         let verdict = match self.state.get_mut(&endpoint) {
-            Some(mut state) => state.try_commit((source, datagram), generation, now),
+            Some(mut state) => match host.path_streams(endpoint) {
+                // Where the datapath's stream table says the streams are now, read at this commit.
+                Some(kept) => {
+                    let (carried, count) = ice_move_streams(&kept);
+                    state.try_commit_against((source, datagram), generation, now, &carried[..count])
+                }
+                None => state.try_commit((source, datagram), generation, now),
+            },
             None => IceMoveVerdict::None,
         };
         match verdict {
@@ -821,6 +837,41 @@ impl IceFollow {
         }
         self.move_path(host, endpoint, source, stream_ssrc);
         true
+    }
+
+    /// The move standing for `endpoint`, waiting for its confirmation: what a backend's receive path
+    /// lets through to be judged (the XDP kernel's pending source). Read-only.
+    #[must_use]
+    pub fn proposal(&self, endpoint: EndpointId) -> Option<IceMoveProposal> {
+        self.state.get(&endpoint).and_then(|state| state.proposal())
+    }
+
+    /// The streams the engine itself holds for `endpoint`'s path, in the first of the returned slots:
+    /// after a move, only the stream that committed it. What a backend that keeps its stream table in
+    /// its datapath writes there when the engine resets it. Read-only.
+    #[must_use]
+    pub fn learned_streams(
+        &self,
+        endpoint: EndpointId,
+    ) -> ([IceMoveStream; ICE_MOVE_STREAMS], usize) {
+        self.state
+            .get(&endpoint)
+            .map_or(([IceMoveStream::default(); ICE_MOVE_STREAMS], 0), |state| {
+                state.carried_streams()
+            })
+    }
+
+    /// The streams `endpoint`'s path carries as a move is judged by them: the backend's datapath table
+    /// ([`IceFollowHost::path_streams`]) where it keeps one, the engine's own otherwise.
+    fn carried_streams(
+        &self,
+        host: &impl IceFollowHost,
+        endpoint: EndpointId,
+    ) -> ([IceMoveStream; ICE_MOVE_STREAMS], usize) {
+        match host.path_streams(endpoint) {
+            Some(kept) => ice_move_streams(&kept),
+            None => self.learned_streams(endpoint),
+        }
     }
 
     /// [`Datapath::take_ice_moves`](crate::Datapath::take_ice_moves).
@@ -914,5 +965,245 @@ impl IceFollow {
             // the credentials it read second (see `session_generation`).
             *host.generations().entry(endpoint).or_insert(0) += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use siphon_rtp_ebpf_common::ice_streams::{
+        ice_stream_update, IceStreamStep, ICE_STREAM_VECTORS,
+    };
+
+    use super::*;
+    use crate::{ice_move_confirmed, IceMoveProposal};
+
+    const ENDPOINT: EndpointId = EndpointId(7);
+
+    fn rtp(ssrc: u32, sequence: u16) -> Vec<u8> {
+        let mut packet = vec![0x80, 0x00];
+        packet.extend_from_slice(&sequence.to_be_bytes());
+        packet.extend_from_slice(&0u32.to_be_bytes());
+        packet.extend_from_slice(&ssrc.to_be_bytes());
+        packet.extend_from_slice(b"audio");
+        packet
+    }
+
+    /// A backend that keeps its stream table in its datapath, like the XDP kernel's `ICE_STREAMS`.
+    #[derive(Default)]
+    struct DatapathTableHost {
+        nominated: DashMap<EndpointId, u32>,
+        credentials: DashMap<EndpointId, IceConfig>,
+        generations: DashMap<EndpointId, u64>,
+        paths: DashMap<EndpointId, SourceLatch<SocketAddr>>,
+        table: Mutex<Option<IceStreams>>,
+        now: AtomicU64,
+    }
+
+    impl IceFollowHost for DatapathTableHost {
+        fn nominated(&self) -> &DashMap<EndpointId, u32> {
+            &self.nominated
+        }
+        fn credentials(&self) -> &DashMap<EndpointId, IceConfig> {
+            &self.credentials
+        }
+        fn generations(&self) -> &DashMap<EndpointId, u64> {
+            &self.generations
+        }
+        fn is_allocated(&self, _endpoint: EndpointId) -> bool {
+            true
+        }
+        fn path(&self, endpoint: EndpointId) -> Option<SourceLatch<SocketAddr>> {
+            self.paths.get(&endpoint).map(|path| *path)
+        }
+        fn set_path(&self, endpoint: EndpointId, path: SourceLatch<SocketAddr>) {
+            self.paths.insert(endpoint, path);
+        }
+        fn learn_path_ssrc(&self, endpoint: EndpointId, source: SocketAddr, ssrc: u32) -> bool {
+            match self.paths.get_mut(&endpoint) {
+                Some(mut path) if path.source == source && path.ssrc.is_none() => {
+                    path.ssrc = Some(ssrc);
+                    true
+                }
+                _ => false,
+            }
+        }
+        fn remove_path(&self, endpoint: EndpointId) {
+            self.paths.remove(&endpoint);
+        }
+        fn refresh(&self, _endpoint: EndpointId) {}
+        fn now_micros(&self) -> u64 {
+            self.now.load(Ordering::Relaxed)
+        }
+        fn session_restarted(&self, _endpoint: EndpointId) {}
+        fn path_streams(&self, _endpoint: EndpointId) -> Option<IceStreams> {
+            *locked(&self.table)
+        }
+    }
+
+    fn path() -> SocketAddr {
+        "192.0.2.10:40000".parse().expect("address")
+    }
+
+    fn moved() -> SocketAddr {
+        "198.51.100.20:41000".parse().expect("address")
+    }
+
+    /// A plain leg selected on `path()`, whose engine table learned stream `0xA` at sequence 10.
+    fn selected_plain_leg(table: Option<IceStreams>) -> (IceFollow, DatapathTableHost) {
+        let follow = IceFollow::default();
+        let host = DatapathTableHost {
+            table: Mutex::new(table),
+            now: AtomicU64::new(1_000_000),
+            ..DatapathTableHost::default()
+        };
+        follow.install_ice(
+            &host,
+            ENDPOINT,
+            Some(IceConfig {
+                local_ufrag: "ufrag".into(),
+                local_pwd: "password-of-24-characters".into(),
+            }),
+        );
+        follow.adopt_nominated(&host, ENDPOINT, path(), 100);
+        assert_eq!(host.path(ENDPOINT).map(|path| path.source), Some(path()));
+        follow.set_move_authority(&host, ENDPOINT, IceMoveAuthority::Media);
+        follow.learn_move_stream(&host, ENDPOINT, path(), (0xA, 10));
+        assert_eq!(follow.learned_streams(ENDPOINT).1, 1);
+        (follow, host)
+    }
+
+    #[test]
+    fn a_move_is_judged_against_the_datapath_table_read_at_commit() {
+        // The datapath carried stream 0xA on to 5000; the engine's own table still says 10.
+        let mut table = IceStreams::default();
+        ice_stream_update(&mut table, 0xA, 5_000);
+        let (follow, host) = selected_plain_leg(Some(table));
+        let generation = IceFollow::session_generation(&host, ENDPOINT);
+        assert!(!follow.commit_nomination(
+            &host,
+            ENDPOINT,
+            moved(),
+            (50, Some([1; 12])),
+            generation
+        ));
+        assert_eq!(follow.proposal(ENDPOINT).map(|p| p.source), Some(moved()));
+        // Continues the engine's stale copy, not where the stream is now: refused.
+        assert!(!follow.commit_move(&host, ENDPOINT, moved(), &rtp(0xA, 11)));
+        assert_eq!(host.path(ENDPOINT).map(|path| path.source), Some(path()));
+        // Positive control: continuing the datapath's table commits the move.
+        assert!(follow.commit_move(&host, ENDPOINT, moved(), &rtp(0xA, 5_001)));
+        assert_eq!(host.path(ENDPOINT).map(|path| path.source), Some(moved()));
+        assert_eq!(follow.proposal(ENDPOINT), None);
+    }
+
+    #[test]
+    fn a_silent_path_is_judged_by_the_datapath_table_not_the_engine_copy() {
+        // The engine learned a stream, but the datapath's table carries none: the path is silent,
+        // so a later nomination of higher priority follows the ICE rule and moves at once.
+        let (follow, host) = selected_plain_leg(Some(IceStreams::default()));
+        let generation = IceFollow::session_generation(&host, ENDPOINT);
+        assert!(follow.commit_nomination(
+            &host,
+            ENDPOINT,
+            moved(),
+            (200, Some([2; 12])),
+            generation
+        ));
+        assert_eq!(host.path(ENDPOINT).map(|path| path.source), Some(moved()));
+
+        // Positive control: with a stream in the datapath's table the same nomination only proposes.
+        let mut table = IceStreams::default();
+        ice_stream_update(&mut table, 0xA, 10);
+        let (follow, host) = selected_plain_leg(Some(table));
+        assert!(!follow.commit_nomination(
+            &host,
+            ENDPOINT,
+            moved(),
+            (200, Some([2; 12])),
+            generation
+        ));
+        assert_eq!(host.path(ENDPOINT).map(|path| path.source), Some(path()));
+        assert_eq!(follow.proposal(ENDPOINT).map(|p| p.source), Some(moved()));
+    }
+
+    #[test]
+    fn the_engine_stream_rule_passes_the_kernel_vectors() {
+        // The engine's own table, kept as the UDP receive path keeps it: a carried stream's sequence
+        // stored, a new one learned through the engine's cap.
+        let mut state = IceMoveState::default();
+        let proposal = IceMoveProposal {
+            source: moved(),
+            generation: 1,
+            proposed_at: 0,
+            priority: None,
+        };
+        for (index, step) in ICE_STREAM_VECTORS.iter().enumerate() {
+            match *step {
+                IceStreamStep::Carried {
+                    ssrc,
+                    sequence,
+                    learned,
+                } => {
+                    let slot = state.streams().iter().position(|carried| *carried == ssrc);
+                    let kept = match slot {
+                        Some(slot) => {
+                            state.stream_sequences()[slot]
+                                .store(u32::from(sequence), std::sync::atomic::Ordering::Relaxed);
+                            false
+                        }
+                        None => state.learn_stream(ssrc, sequence),
+                    };
+                    assert_eq!(kept, learned, "step {index}: {step:?}");
+                }
+                IceStreamStep::Proposed {
+                    ssrc,
+                    sequence,
+                    continues,
+                } => {
+                    let (carried, count) = state.carried_streams();
+                    assert_eq!(
+                        ice_move_confirmed(
+                            &proposal,
+                            (moved(), &rtp(ssrc, sequence)),
+                            1,
+                            None,
+                            0,
+                            &carried[..count],
+                        ),
+                        continues,
+                        "step {index}: {step:?}"
+                    );
+                }
+            }
+        }
+        // Positive control: the vectors filled the table, so the cap was exercised.
+        assert_eq!(state.streams().len(), ICE_MOVE_STREAMS);
+    }
+
+    #[test]
+    fn a_datapath_table_reads_as_the_engine_streams_capped() {
+        let mut table = IceStreams::default();
+        ice_stream_update(&mut table, 0xA, 7);
+        ice_stream_update(&mut table, 0xB, 9);
+        let (carried, count) = ice_move_streams(&table);
+        assert_eq!(count, 2);
+        assert_eq!(
+            carried[0],
+            IceMoveStream {
+                ssrc: 0xA,
+                last_sequence: 7
+            }
+        );
+        assert_eq!(
+            carried[1],
+            IceMoveStream {
+                ssrc: 0xB,
+                last_sequence: 9
+            }
+        );
+        table.count = 200;
+        assert_eq!(ice_move_streams(&table).1, ICE_MOVE_STREAMS);
     }
 }

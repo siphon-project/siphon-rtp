@@ -61,7 +61,11 @@ use aya_ebpf::{
     EbpfContext,
 };
 use siphon_rtp_ebpf_common::{
-    action, latch, latch_state,
+    action,
+    ice_streams::{
+        ice_move_pending_from, ice_pending_admit, ice_stream_update, IceStreams,
+    },
+    latch, latch_state,
     loss::{rtp_loss_update, RTP_SEQ_NONE},
     rewrite::{
         ice_media_allowed, ipv4_checksum_after_addr_rewrite, ipv4_checksum_after_tos_rewrite,
@@ -87,6 +91,14 @@ static MEDIA_TOS: u8 = 0xB8;
 /// Flow table: destination transport → relay rule. Keyed/valued by the shared ABI POD.
 #[map]
 static FLOWS: HashMap<FlowKey, FlowAction> = HashMap::with_max_entries(65_536, 0);
+
+/// The RTP streams each tracked ICE flow's current path carries (`FlowAction::ice_track_streams`),
+/// keyed like `FLOWS`: updated here on every RTP datagram the layer-4 gate accepts, so a move by the
+/// peer's media stream is judged against where the stream is now (docs/security-and-nat.md §4 layer
+/// 4, "a later nomination"). Userspace creates and removes an entry with its flow; the program never
+/// inserts one. Sized to `FLOWS`.
+#[map]
+static ICE_STREAMS: HashMap<FlowKey, IceStreams> = HashMap::with_max_entries(65_536, 0);
 
 /// AF_XDP sockets, one per RX queue; `XDP_REDIRECT` targets an entry by queue index.
 #[map]
@@ -292,6 +304,52 @@ fn source_allowed(rule: &FlowAction, source_ipv4: u32) -> bool {
     }
 }
 
+/// Record accepted RTP `(ssrc, sequence)` in a tracked ICE flow's stream table: one map lookup, then
+/// at most [`ICE_MOVE_STREAMS`](siphon_rtp_ebpf_common::ice_streams::ICE_MOVE_STREAMS) compares and a
+/// store. A flow userspace has not created an entry for is left alone.
+#[inline(always)]
+fn track_ice_stream(rule: &FlowAction, key: &FlowKey, ssrc: u32, sequence: u16) {
+    if rule.ice == 0 || rule.ice_track_streams == 0 {
+        return;
+    }
+    if let Some(streams) = ICE_STREAMS.get_ptr_mut(key) {
+        // Last-writer-wins across CPUs, like the latch: one path's stream lands on one RX queue.
+        let _ = ice_stream_update(unsafe { &mut *streams }, ssrc, sequence);
+    }
+}
+
+/// The verdict on a datagram the layer-4 gate refused on an ICE flow: dropped, unless it comes from
+/// the source a later nomination proposed and the proposal still has budget, in which case the budget
+/// is counted down and the datagram goes up to userspace, where the shared engine judges whether it
+/// confirms the move. So a proposed source, hostile or not, gets at most `ice_pending_budget` copies
+/// per proposal; userspace grants a budget only with a proposal, which takes a fresh authenticated
+/// nominating check. The count-down is a plain store: one source's datagrams hash to one RX queue,
+/// so one CPU counts them.
+#[inline(always)]
+fn ice_refused(
+    rule: &FlowAction,
+    rule_ptr: *mut FlowAction,
+    stats_entry: Option<*mut FlowStats>,
+    src_ip_host: u32,
+    src_port_host: u16,
+) -> u32 {
+    let pending = if rule.ice_pending_budget != 0 {
+        Some((rule.ice_pending_ipv4, rule.ice_pending_port))
+    } else {
+        None
+    };
+    if ice_move_pending_from(pending, src_ip_host, src_port_host) {
+        if let Some(left) = ice_pending_admit(rule.ice_pending_budget) {
+            unsafe { (*rule_ptr).ice_pending_budget = left };
+            if let Ok(redirect) = XSKS.redirect(rule.redirect_queue, 0) {
+                return redirect;
+            }
+        }
+    }
+    account(stats_entry, |s| s.packets_dropped += 1);
+    xdp_action::XDP_DROP
+}
+
 #[xdp]
 pub fn siphon_rtp_xdp(ctx: XdpContext) -> u32 {
     match try_classify(&ctx) {
@@ -361,6 +419,7 @@ fn try_classify(ctx: &XdpContext) -> Result<u32, ()> {
         }
         action::FORWARD => Ok(forward_in_kernel(
             ctx,
+            &key,
             &rule,
             rule_ptr,
             stats_entry,
@@ -408,8 +467,20 @@ fn try_classify(ctx: &XdpContext) -> Result<u32, ()> {
                     let src_ip_host = load_be_u32(ctx, ip_offset + 12)?;
                     let src_port_host = load_be_u16_udp(ctx, udp, 0)?;
                     if !ice_media_allowed(adopted, src_ip_host, src_port_host) {
-                        account(stats_entry, |s| s.packets_dropped += 1);
-                        return Ok(xdp_action::XDP_DROP);
+                        return Ok(ice_refused(
+                            &rule,
+                            rule_ptr,
+                            stats_entry,
+                            src_ip_host,
+                            src_port_host,
+                        ));
+                    }
+                    // Accepted media: keep the path's stream table current, as the FORWARD arm does.
+                    if let Ok(rtp_header) = load_udp::<[u8; 12]>(ctx, udp, 8) {
+                        if let Some(ssrc) = rtp_media_ssrc(&rtp_header) {
+                            let sequence = u16::from_be_bytes([rtp_header[2], rtp_header[3]]);
+                            track_ice_stream(&rule, &key, ssrc, sequence);
+                        }
                     }
                 }
             } else if !source_allowed(&rule, source_ipv4) {
@@ -530,6 +601,7 @@ fn tap_rtcp(
 #[allow(clippy::too_many_arguments)]
 fn forward_in_kernel(
     ctx: &XdpContext,
+    key: &FlowKey,
     rule: &FlowAction,
     rule_ptr: *mut FlowAction,
     stats_entry: Option<*mut FlowStats>,
@@ -597,8 +669,14 @@ fn forward_in_kernel(
             None
         };
         if !ice_media_allowed(adopted, src_ip_host, src_port_host) {
-            account(stats_entry, |s| s.packets_dropped += 1);
-            return Ok(xdp_action::XDP_DROP);
+            // Refused, unless it is the proposed source of a later nomination, within its budget.
+            return Ok(ice_refused(
+                rule,
+                rule_ptr,
+                stats_entry,
+                src_ip_host,
+                src_port_host,
+            ));
         }
     }
 
@@ -679,6 +757,11 @@ fn forward_in_kernel(
                 // per-flow forward-gap counter (RFC 3550 §A.1-style) so a kernelized (XDP_TX) relay
                 // still reports network loss to the CDR.
                 let seq = u16::from_be_bytes([rtp_header[2], rtp_header[3]]);
+                // A tracked ICE flow keeps the streams its path carries, for a later nomination's
+                // move to continue (no-op on any other flow).
+                if let Some(ssrc) = rtp_media_ssrc(&rtp_header) {
+                    track_ice_stream(rule, key, ssrc, seq);
+                }
                 let last =
                     stats_entry.map_or(RTP_SEQ_NONE, |entry| unsafe { (*entry).last_rtp_seq });
                 let (updated_last, lost) = rtp_loss_update(last, seq);

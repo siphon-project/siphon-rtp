@@ -9,6 +9,7 @@
 //! helpers / DMA and are measured by the veth smoke, not here.
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use siphon_rtp_ebpf_common::ice_streams::{ice_stream_update, IceStreams, ICE_MOVE_STREAMS};
 use siphon_rtp_ebpf_common::rewrite::{
     ipv4_checksum_after_addr_rewrite, latch_decision, udp_checksum_after_rewrite, LatchVerdict,
     Latched,
@@ -116,11 +117,34 @@ fn full_forward_fixup(criterion: &mut Criterion) {
     });
 }
 
+/// The stream-table update a tracked ICE flow adds per accepted RTP datagram (after its one
+/// `ICE_STREAMS` lookup): the worst case, a full table whose matching stream sits in the last slot,
+/// so all eight compares run before the store.
+fn ice_stream_tracking(criterion: &mut Criterion) {
+    let mut streams = IceStreams::default();
+    for slot in 0..ICE_MOVE_STREAMS as u32 {
+        ice_stream_update(&mut streams, 0x100 + slot, 1);
+    }
+    let last = 0x100 + ICE_MOVE_STREAMS as u32 - 1;
+    let mut sequence = 1u16;
+    criterion.bench_function("ice_stream_update_full_table_last_slot", |bencher| {
+        bencher.iter(|| {
+            sequence = sequence.wrapping_add(1);
+            black_box(ice_stream_update(
+                black_box(&mut streams),
+                black_box(last),
+                sequence,
+            ))
+        });
+    });
+}
+
 criterion_group!(
     benches,
     ipv4_checksum,
     udp_checksum,
     latch,
-    full_forward_fixup
+    full_forward_fixup,
+    ice_stream_tracking
 );
 criterion_main!(benches);
