@@ -230,11 +230,19 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         {
             return Err("the held call's actor holds no SRTP leg to give back".to_string());
         }
+        // A plan narrowed while ICE was off is reopened if ICE is on the endpoint again: the datapath
+        // gates it, and `finish_release` keeps the plan's gate for an endpoint the bridge follows.
         let plan = |endpoint: EndpointId| {
             hold.plans
                 .iter()
                 .find(|plan| plan.endpoint == endpoint)
                 .copied()
+                .map(|mut plan| {
+                    if self.held_narrowed_and_armed(hold, endpoint) {
+                        plan.accepted_source = SourceFilter::Any;
+                    }
+                    plan
+                })
         };
         // Each flow starts from the gate and destination it had; the actor's own, which a latch or an
         // ICE selection may have moved, replace them once it has stopped.
@@ -753,13 +761,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             .clone()
             .ok_or_else(|| "the old actor reported no state".to_string())?;
         let inputs = self.hold_inputs(call_id)?;
-        // A leg whose ICE was taken off while held restarts on its narrowed gate, never the open one.
+        // A leg whose ICE was taken off while held restarts on its narrowed gate, never the open one,
+        // unless ICE was put back on it since (the datapath then gates it again).
         let narrowed = |endpoint: EndpointId, gate: SourceFilter| {
-            hold.narrowed
-                .iter()
-                .find(|(narrowed, _)| *narrowed == endpoint)
+            self.held_narrowing(&hold, endpoint)
                 .filter(|_| gate == SourceFilter::Any)
-                .map_or(gate, |(_, narrowed)| *narrowed)
+                .unwrap_or(gate)
         };
         let directions = HeldDirections {
             near_gate: narrowed(inputs.near.rtp.id, a_to_b.ingress.1),
@@ -790,7 +797,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                         .rtcp
                         .iter()
                         .find(|(ingress, _, _)| Some(*ingress) == endpoint)
-                        .map(|(_, gate, destination)| (*gate, *destination))
+                        .map(|(ingress, gate, destination)| {
+                            (narrowed(*ingress, *gate), *destination)
+                        })
                 };
                 let rtcp: Option<SdesRtcp> = relay(inputs.near.rtcp.map(|rtcp| rtcp.id))
                     .zip(relay(inputs.far.rtcp.map(|rtcp| rtcp.id)));

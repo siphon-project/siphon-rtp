@@ -1248,12 +1248,16 @@ is wrong, and encryption defeats A2 eavesdrop.
   credentials), never from the SDP, so a leg whose ICE the answer cleared (a non-ICE or
   `a=ice-mismatch` peer, `ice: remove`) keeps its signalled-source gate. **An open gate is never kept
   on an endpoint the datapath does not gate:** a re-answer that takes ICE off an endpoint narrows its
-  SDES bridge flow to the address the bridge sends toward that peer (what it signalled; a validated pair
-  is followed per datagram and never written back) before the install that follows
-  (`SrtpBridge::ice_disarmed`), so a failed install leaves no open gate behind. On a held call the
-  parked plans are narrowed the same way and remembered (`SecureHold::narrowed`), so neither a release
-  that finds the actor gone nor a held actor rebuilt after a failed answer (`restore_held_actor`) starts
-  from the open gate. An HA restore draws the gate of a call that ran ICE from the signalled address,
+  SDES bridge flow to the address the bridge sends toward that peer (what it signalled at first; after
+  a release and a re-hold it is the pair the actor followed, which the parked plan carries as its
+  destination) before the install that follows (`SrtpBridge::ice_disarmed`), so a failed install leaves
+  no open gate behind. On a held call the parked plans are narrowed the same way and remembered
+  (`SecureHold::narrowed`), so neither a release that finds the actor gone nor a held actor rebuilt after
+  a failed answer (`restore_held_actor`, RTP and the companion RTCP relays alike) starts from the open
+  gate. Whether the narrowing still stands is read from the datapath at each use
+  (`Engine::held_narrowing`): if a later answer put ICE back on the endpoint, the release reopens the
+  plan and the rebuild keeps the actor's own gate, because the datapath's layer-4 gate admits only the
+  validated pair again. An HA restore draws the gate of a call that ran ICE from the signalled address,
   because the standby arms no ICE on a restored endpoint (`restored_gate`): the call is then gated and
   aimed as a non-ICE one until the peer restarts ICE. A plain relay flow carries its latch policy, and
   only an ICE rule (no latch) is narrowed, so a `symmetric` leg that runs no ICE keeps its open gate and

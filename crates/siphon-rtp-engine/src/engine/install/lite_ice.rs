@@ -44,6 +44,33 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         self.datapath.set_ice(endpoint, None);
     }
 
+    /// The gate `hold` narrowed `endpoint` to while ICE was off it, unless ICE is on the endpoint again
+    /// (the datapath then gates it, so the narrowing no longer stands). The hold's record is never
+    /// edited back: whether the endpoint carries ICE is read from the datapath at each use.
+    pub(in crate::engine) fn held_narrowing(
+        &self,
+        hold: &crate::engine::promote::secure_hold::SecureHold,
+        endpoint: EndpointId,
+    ) -> Option<SourceFilter> {
+        hold.narrowed
+            .iter()
+            .find(|(narrowed, _)| *narrowed == endpoint)
+            .filter(|_| self.datapath.watch_ice_validated(endpoint).is_none())
+            .map(|(_, gate)| *gate)
+    }
+
+    /// Whether `hold` narrowed `endpoint` and ICE has been put back on it since.
+    pub(in crate::engine) fn held_narrowed_and_armed(
+        &self,
+        hold: &crate::engine::promote::secure_hold::SecureHold,
+        endpoint: EndpointId,
+    ) -> bool {
+        hold.narrowed
+            .iter()
+            .any(|(narrowed, _)| *narrowed == endpoint)
+            && self.datapath.watch_ice_validated(endpoint).is_some()
+    }
+
     /// The held plans of `call_id` on `endpoint`, narrowed from open to the address they send toward.
     fn narrow_held_plans(&self, call_id: &str, endpoint: EndpointId) {
         let Some(mut call) = self.calls.get_mut(call_id) else {
@@ -52,13 +79,13 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let Some(hold) = call.secure_hold.as_mut() else {
             return;
         };
-        let signalled = hold
+        let sends_toward = hold
             .plans
             .iter()
             .find(|plan| plan.out_endpoint == endpoint)
             .map(|plan| plan.out_dst);
         let narrowed =
-            signalled.map_or(SourceFilter::Closed, |addr| SourceFilter::Exact(addr.ip()));
+            sends_toward.map_or(SourceFilter::Closed, |addr| SourceFilter::Exact(addr.ip()));
         let mut changed = false;
         for plan in hold
             .plans

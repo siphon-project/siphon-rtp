@@ -230,6 +230,18 @@ async fn a_restored_symmetric_callee_of_an_ice_caller_is_still_latched_and_heard
         heard.is_ok(),
         "the symmetric callee is still heard from its NAT address on the standby"
     );
+    // The latch adopted the callee's real source: it is what the engine now sends to, not the private
+    // address it signalled.
+    let far_endpoint = standby
+        .calls
+        .get("restore-mixed")
+        .and_then(|call| call.far.map(|far| far.rtp.id))
+        .expect("the restored call");
+    assert_eq!(
+        standby.datapath().latched_source(far_endpoint),
+        Some(ran.phone_b.local_addr().expect("callee address")),
+        "the callee is latched on its NAT address"
+    );
     // Toward the caller: a stranger is dropped, the genuine caller reaches the latched callee.
     let stranger = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 4), 0))
         .await

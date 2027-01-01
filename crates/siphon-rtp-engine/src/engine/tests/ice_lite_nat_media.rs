@@ -1839,3 +1839,66 @@ async fn a_held_actor_rebuilt_after_a_failed_answer_does_not_keep_an_open_ice_ga
     );
     assert_stranger_dropped(&mut rig, near, true).await;
 }
+
+/// ICE put back on an endpoint of a held call that a re-answer had taken it off (the answer is stood in
+/// for by `disarm_ice` and `set_ice`, which is what it does to the datapath): the narrowing the disarm
+/// wrote is no longer the gate, the datapath's layer-4 gate is. After the release the NATed caller is
+/// heard on the pair its new check validated and a stranger is still dropped.
+fn rearm(rig: &Rig, endpoint: EndpointId, username: &str, pwd: &str) {
+    let local_ufrag = username.split(':').next().unwrap_or_default().to_owned();
+    rig.engine.datapath().set_ice(
+        endpoint,
+        Some(siphon_rtp_datapath::IceConfig {
+            local_ufrag,
+            local_pwd: pwd.to_owned(),
+        }),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_sdes_bridge_whose_ice_was_taken_off_and_put_back_releases_open_to_its_pair() {
+    let (mut rig, near, (username, pwd)) =
+        sdes_offerer_rig("nat-sdes-held-rearm", ProfileFlags::default()).await;
+    assert_heard_both_ways(&mut rig, "on the bridge").await;
+    rig.hold().await.expect("held");
+    let endpoint = near_endpoint(&rig);
+    rig.engine.disarm_ice(rig.call_id, endpoint);
+    rearm(&rig, endpoint, &username, &pwd);
+    nominate(&rig.a.socket, near, &username, &pwd, 0x7E00_00FF, 30).await;
+    settle(&rig).await;
+    rig.release().await;
+    assert_eq!(rig.kind(), PipelineKind::SrtpOfferer);
+    assert_heard_both_ways(&mut rig, "released, ICE back on").await;
+    assert_stranger_dropped(&mut rig, near, true).await;
+}
+
+/// The rebuild variant: the held actor rebuilt after a failed answer keeps the gate it had when ICE is on
+/// its endpoint again, so the caller whose check validated a pair is not refused by a narrowed gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_actor_rebuilt_with_ice_back_on_its_leg_admits_the_validated_pair() {
+    let (mut rig, near, (username, pwd)) = sdes_offerer_rig_validating(
+        "nat-sdes-held-rebuild-rearm",
+        ProfileFlags::default(),
+        false,
+    )
+    .await;
+    rig.hold().await.expect("held");
+    rig.engine.carry_held_actor(rig.call_id).await;
+    let endpoint = near_endpoint(&rig);
+    rig.engine.disarm_ice(rig.call_id, endpoint);
+    rearm(&rig, endpoint, &username, &pwd);
+    nominate(&rig.a.socket, near, &username, &pwd, 0x7E00_00FF, 31).await;
+    settle(&rig).await;
+    rig.engine
+        .rebuild_held_actor(rig.call_id)
+        .await
+        .expect("the held actor is rebuilt");
+    let _ = rig.b.listen(Duration::from_millis(100)).await;
+    let mut heard = 0;
+    for _ in 0..20 {
+        rig.a.send_frame(LOUD, 0).await;
+        heard += rig.b.listen(Duration::from_millis(20)).await.media.len();
+    }
+    assert!(heard >= 10, "the validated caller reaches B, {heard} of 20");
+    assert_stranger_dropped(&mut rig, near, true).await;
+}

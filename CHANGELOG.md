@@ -36,8 +36,8 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   offers itself, a DTLS party of a crypto bridge, or an SDES party of the SDES bridge) only on a
   packet its key authenticates, checked read-only so a replay of what the old path received never
   moves it. On either, the nominating check alone moves nothing. Every other leg (SRTP relayed end
-  to end, a plain party of a crypto bridge, a seat, a takeover, a data-only association, a joined or lent leg) and a keyed leg before
-  its first key follow the ice-lite rule they had, hardened: a fresh nominating check of equal or
+  to end, a plain party of a crypto bridge, a seat, a takeover, a data-only association, a joined or
+  lent leg) and a keyed leg before its first key follow the ice-lite rule they had, hardened: a fresh nominating check of equal or
   higher priority moves the path at once, at most once per 5 s hold-down, a lower one is counted.
   A replayed or retransmitted check never moves or proposes anything: each ICE session remembers its
   last 2048 nominating checks (16 KiB), shared by every endpoint with the session's credentials,
