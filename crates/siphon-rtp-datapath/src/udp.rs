@@ -43,7 +43,7 @@ const FIRST_TICK: u64 = 1;
 mod epoll;
 mod ice;
 mod micros;
-use ice::handle_stun;
+use ice::{handle_stun, IceGate};
 pub use micros::{MicrosSource, MicrosecondClock};
 mod reactor;
 mod route;
@@ -188,17 +188,6 @@ enum LatchOutcome {
     Reject,
 }
 
-/// Verdict of the layer-4 ICE gate for one datagram (`docs/security-and-nat.md` §4 layer 4).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum IceGate {
-    /// The endpoint carries no ICE credentials — layers 2 and 3 apply instead.
-    NotIce,
-    /// An ICE endpoint whose source a connectivity check validated.
-    Accept,
-    /// An ICE endpoint, and this is not the validated source (or nothing is validated yet).
-    Reject,
-}
-
 /// Shared backend state. Held by the public handle (strong) and by receive tasks (weak), so the
 /// strong count reaches zero on teardown and [`Drop`] can abort the parked receive tasks.
 struct Inner {
@@ -253,13 +242,15 @@ struct Inner {
     /// Per-endpoint ICE-lite credentials; when present, STUN checks are answered and the validated
     /// source is adopted as the media path (RFC 8445).
     ice: DashMap<EndpointId, IceConfig>,
-    /// PRIORITY of the nominated pair the ice-lite responder selected per endpoint (RFC 8445
-    /// §7.3.1.5): written by a USE-CANDIDATE check that [`crate::nomination_supersedes`] the stored
-    /// one, cleared with the credentials (an ICE restart brings new ones, §9.1.1.1).
+    /// PRIORITY of the nominated pair the ice-lite responder selected first per endpoint (RFC 8445
+    /// §7.3.1.5), present once a session has selected a path; cleared with the credentials (an ICE
+    /// restart brings new ones, §9.1.1.1). Its entry is the lock every write to the path takes.
     ice_nominated: DashMap<EndpointId, u32>,
     /// The endpoint's ICE session generation: bumped whenever its responder credentials change, and
     /// what a check's commit is compared against (see `udp/ice.rs`). Kept until the endpoint goes.
     ice_generation: DashMap<EndpointId, u64>,
+    /// Following a later nomination (docs/security-and-nat.md §4 layer 4, "a later nomination").
+    ice_moves: ice::IceMoveTable,
     /// Per-endpoint **full-agent** STUN forwarding sink. Present only for endpoints promoted via
     /// [`Datapath::set_ice_agent`]; a STUN datagram on such an endpoint is forwarded here (in
     /// addition to the responder answering inbound checks) so the engine's consent checker can
@@ -308,7 +299,7 @@ impl Inner {
                 // Layer 4 — ICE supersedes blind latching (docs/security-and-nat.md §4 layer 4;
                 // RFC 8445 §7). On an ICE endpoint the signalled-source gate (layer 2) and the SSRC
                 // re-latch (layer 3) are subsumed by the authenticated connectivity check.
-                match ice_gate(route, source) {
+                match self.ice_verdict(endpoint, route, source, payload) {
                     IceGate::Reject => {
                         in_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
                         return;
@@ -449,7 +440,7 @@ impl Inner {
                 // and a TURN allocation's own STUN must reach its client (RFC 5766 §11). STUN never
                 // reaches this arm on an ICE endpoint: `recv_loop` hands it to the responder or the
                 // full agent first, which is what lets a check through and lets the latch form.
-                if ice_gate(route, source) == IceGate::Reject {
+                if self.ice_verdict(endpoint, route, source, payload) == IceGate::Reject {
                     in_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
@@ -468,22 +459,6 @@ impl Inner {
             FlowAction::Drop => {
                 in_stats.packets_dropped.fetch_add(1, Ordering::Relaxed);
             }
-        }
-    }
-
-    /// Publish `endpoint`'s ICE-validated source to its subscribers, if it has any. The source is read
-    /// inside the publisher's own lock, so a check validated while a subscription is being set up can
-    /// never be overwritten by an older reading.
-    fn publish_ice_validated(&self, endpoint: EndpointId) {
-        if let Some(publisher) = self.ice_validated.get(&endpoint) {
-            publisher.send_if_modified(|published| {
-                let validated = self.latched.get(&endpoint).map(|latch| latch.source);
-                if *published == validated {
-                    return false;
-                }
-                *published = validated;
-                true
-            });
         }
     }
 
@@ -565,31 +540,6 @@ impl Inner {
             }
             SourceLatchVerdict::Reject => LatchOutcome::Reject,
         }
-    }
-}
-
-/// The layer-4 ICE verdict for one datagram arriving on `endpoint` from `source`
-/// (docs/security-and-nat.md §4 layer 4; RFC 8445 §7).
-///
-/// On an endpoint carrying ICE credentials the connectivity-check responder ([`handle_stun`]) —
-/// or, for a full RFC 8445 agent, the engine through [`Datapath::adopt_source`] — is the **only**
-/// thing that adopts a media source. Traffic is accepted only from that adopted source: nothing
-/// before a check has validated one, and nothing from a different source afterwards, so an ICE
-/// leg never blind-latches its first sender the way a plain relay's layer 3 may. The signalled
-/// address is deliberately not consulted; a peer-reflexive candidate legitimately sends from a
-/// transport the SDP never carried (RFC 8445 §7.3.1.3).
-///
-/// One definition, consulted by both delivery paths — the in-kernel-style relay
-/// ([`FlowAction::Forward`]) and the userspace slow path ([`FlowAction::Redirect`]) — so the two
-/// cannot drift on what an ICE leg is allowed to receive. Read from the receive task's [`Route`].
-fn ice_gate(route: &Route, source: SocketAddr) -> IceGate {
-    if !route.ice {
-        return IceGate::NotIce;
-    }
-    if route.latch.is_some_and(|latch| latch.source == source) {
-        IceGate::Accept
-    } else {
-        IceGate::Reject
     }
 }
 
@@ -740,6 +690,7 @@ impl UdpLoopbackDatapath {
             ice: DashMap::new(),
             ice_nominated: DashMap::new(),
             ice_generation: DashMap::new(),
+            ice_moves: ice::IceMoveTable::default(),
             turn_relay: DashMap::new(),
             turn_relay_count: AtomicUsize::new(0),
             ice_events: DashMap::new(),
@@ -1207,11 +1158,8 @@ impl Datapath for UdpLoopbackDatapath {
             self.inner.live.fetch_sub(1, Ordering::AcqRel);
         }
         self.inner.flows.remove(&endpoint);
-        self.inner.latched.remove(&endpoint);
+        self.inner.forget_ice(endpoint);
         self.inner.superseded.remove(&endpoint);
-        self.inner.ice.remove(&endpoint);
-        self.inner.ice_nominated.remove(&endpoint);
-        self.inner.ice_generation.remove(&endpoint);
         self.inner.ice_events.remove(&endpoint);
         self.inner.ice_forward_only.remove(&endpoint);
         self.inner.ice_validated.remove(&endpoint);
@@ -1405,6 +1353,46 @@ impl Datapath for UdpLoopbackDatapath {
         self.inner.session_generation(endpoint)
     }
 
+    fn propose_ice_move(&self, endpoint: EndpointId, source: SocketAddr, generation: u64) -> bool {
+        self.inner.propose_move(endpoint, source, generation)
+    }
+
+    fn withdraw_ice_move(&self, endpoint: EndpointId, source: SocketAddr) -> bool {
+        self.inner.withdraw_move(endpoint, source)
+    }
+
+    fn take_ice_moves(&self) -> Vec<(EndpointId, SocketAddr)> {
+        self.inner.take_moves()
+    }
+
+    fn set_ice_move_authority(&self, endpoint: EndpointId, authority: crate::IceMoveAuthority) {
+        self.inner.set_move_authority(endpoint, authority);
+    }
+
+    fn mark_ice_checks_unseen(&self, endpoint: EndpointId, config: &IceConfig) {
+        self.inner.mark_checks_unseen(endpoint, config);
+    }
+
+    fn seed_ice_checks(&self, endpoint: EndpointId, config: &IceConfig, transactions: &[[u8; 12]]) {
+        self.inner.seed_checks(endpoint, config, transactions);
+    }
+
+    fn take_ice_move_probes(&self) -> Vec<crate::IceMoveProbe> {
+        self.inner.take_probes()
+    }
+
+    fn settle_ice_move_probe(&self, probe: &crate::IceMoveProbe, authenticated: bool) -> bool {
+        self.inner.settle_probe(probe, authenticated)
+    }
+
+    fn ice_move_counters(&self, endpoint: EndpointId) -> crate::IceMoveCounters {
+        self.inner.move_counters(endpoint)
+    }
+
+    fn ice_move_totals(&self) -> crate::IceMoveCounters {
+        self.inner.move_totals()
+    }
+
     fn adopt_source_in_session(
         &self,
         endpoint: EndpointId,
@@ -1491,9 +1479,12 @@ impl Datapath for UdpLoopbackDatapath {
 }
 
 #[cfg(test)]
+mod ice_alloc_tests;
+#[cfg(test)]
 mod tests {
     // The responder itself now lives in the parent module (shared with the XDP backend), so the STUN
     // codec is only needed here, to build the checks these tests feed it.
+    use crate::IceMoveAuthority;
     use siphon_rtp_stun as stun;
 
     use super::*;
@@ -2936,6 +2927,9 @@ mod tests {
 
     /// A minimal RTP packet (V=2, PT=0/PCMU) carrying `ssrc` and `sequence` — enough for the latch
     /// to read an SSRC (RFC 3550 §5.1).
+    /// [`crate::ICE_MOVE_HOLD_DOWN_MICROS`] on the logical test clock (20 ms a tick).
+    const ICE_MOVE_HOLD_DOWN_TICKS: u64 = crate::ICE_MOVE_HOLD_DOWN_MICROS / 20_000;
+
     /// PRIORITY a test's nominating check carries unless the test is about ordering.
     const NOMINATED_PRIORITY: u32 = 0x7E00_00FF;
 
@@ -4773,12 +4767,33 @@ mod tests {
             Some(peer_addr)
         );
 
-        // A higher-priority nomination from another transport re-points it (§8.1.1).
+        // A later nomination re-points it once the peer's stream continues from there
+        // (docs/security-and-nat.md §4 layer 4, "a later nomination").
+        datapath
+            .install_flow(leg.id, FlowAction::Redirect)
+            .expect("flow");
         let (moved, moved_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 4)).await;
+        datapath.set_ice_move_authority(leg.id, IceMoveAuthority::Media);
+        peer.send_to(&rtp(0x5555_5555, 1), leg.local_addr)
+            .await
+            .expect("media on the path");
+        // The redirect hands it to the consumer; the path has now carried the stream.
+        timeout(
+            std::time::Duration::from_secs(1),
+            datapath.rx().recv_async(),
+        )
+        .await
+        .expect("the path's media is delivered")
+        .expect("receiver alive");
         moved
             .send_to(&nominating_check(&[5u8; 12], 200), leg.local_addr)
             .await
             .expect("send check");
+        let _ = recv(&moved).await;
+        moved
+            .send_to(&rtp(0x5555_5555, 2), leg.local_addr)
+            .await
+            .expect("media");
         timeout(std::time::Duration::from_secs(1), validated.changed())
             .await
             .expect("re-published")
@@ -4872,49 +4887,1229 @@ mod tests {
         assert_eq!(recv(&callee).await.0, rtp(0x2222_2222, 1));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_highest_priority_nomination_wins_and_a_lower_one_never_moves_the_path() {
-        // RFC 8445 §8.1.1: with several nominated pairs the highest priority is selected. Equal
-        // priority may move (RFC 5245 aggressive nomination sets USE-CANDIDATE on every check).
-        let datapath = UdpLoopbackDatapath::new();
-        let leg = datapath.alloc_endpoint().await.expect("alloc");
+    /// An ice-lite leg `a` (credentials `ENG`/`engpass`) bridged to a plain leg `b` whose party sits
+    /// at the returned callee socket, with the peer's first pair selected from `first`: the setting
+    /// every later-nomination test starts from. Leg `a` is a plain leg ([`IceMoveAuthority::Media`]).
+    async fn lite_call_selected_from(
+        datapath: &UdpLoopbackDatapath,
+        first: &UdpSocket,
+    ) -> (Endpoint, Endpoint, UdpSocket) {
+        lite_call_selected_with(datapath, first, IceMoveAuthority::Media).await
+    }
+
+    /// [`lite_call_selected_from`] with leg `a` classified `authority`.
+    async fn lite_call_selected_with(
+        datapath: &UdpLoopbackDatapath,
+        first: &UdpSocket,
+        authority: IceMoveAuthority,
+    ) -> (Endpoint, Endpoint, UdpSocket) {
+        let (leg_a, leg_b, callee) = lite_call_silent(datapath, first, authority).await;
+        first
+            .send_to(&rtp(0xABCD_0001, 1), leg_a.local_addr)
+            .await
+            .expect("media");
+        assert_eq!(recv(&callee).await.0, rtp(0xABCD_0001, 1));
+        (leg_a, leg_b, callee)
+    }
+
+    /// [`lite_call_selected_with`] before the peer sent any media: the path carries no stream yet.
+    async fn lite_call_silent(
+        datapath: &UdpLoopbackDatapath,
+        first: &UdpSocket,
+        authority: IceMoveAuthority,
+    ) -> (Endpoint, Endpoint, UdpSocket) {
+        lite_call_nominated_by(datapath, first, authority, [1u8; 12]).await
+    }
+
+    /// A second plain call on the same datapath, whose credentials every call here shares: its first
+    /// nomination carries a transaction of its own, or the session would take it for a replay.
+    async fn another_lite_call(
+        datapath: &UdpLoopbackDatapath,
+        first: &UdpSocket,
+    ) -> (Endpoint, Endpoint, UdpSocket) {
+        let (leg_a, leg_b, callee) =
+            lite_call_nominated_by(datapath, first, IceMoveAuthority::Media, [0x61; 12]).await;
+        first
+            .send_to(&rtp(0xABCD_0001, 1), leg_a.local_addr)
+            .await
+            .expect("media");
+        assert_eq!(recv(&callee).await.0, rtp(0xABCD_0001, 1));
+        (leg_a, leg_b, callee)
+    }
+
+    /// [`lite_call_silent`] with the first nomination's `transaction`.
+    async fn lite_call_nominated_by(
+        datapath: &UdpLoopbackDatapath,
+        first: &UdpSocket,
+        authority: IceMoveAuthority,
+        transaction: [u8; 12],
+    ) -> (Endpoint, Endpoint, UdpSocket) {
+        let leg_a = datapath.alloc_endpoint().await.expect("alloc a");
+        let leg_b = datapath.alloc_endpoint().await.expect("alloc b");
         datapath.set_ice(
-            leg.id,
+            leg_a.id,
             Some(IceConfig {
                 local_ufrag: "ENG".into(),
                 local_pwd: "engpass".into(),
             }),
         );
-        let (high, high_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
-        let (low, _) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
-        let (equal, equal_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 4)).await;
-
-        high.send_to(&nominating_check(&[1u8; 12], 500), leg.local_addr)
+        datapath.set_ice_move_authority(leg_a.id, authority);
+        let (callee, callee_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 9)).await;
+        datapath
+            .install_flow(
+                leg_a.id,
+                FlowAction::Forward(ForwardRule::symmetric(leg_b.id, Some(callee_addr))),
+            )
+            .expect("flow a");
+        datapath
+            .install_flow(
+                leg_b.id,
+                FlowAction::Forward(ForwardRule::symmetric(leg_a.id, None)),
+            )
+            .expect("flow b");
+        first
+            .send_to(&nominating_check(&transaction, 500), leg_a.local_addr)
             .await
             .expect("nominate");
-        let _ = recv(&high).await;
-        assert_eq!(datapath.ice_validated_source(leg.id), Some(high_addr));
+        let _ = recv(first).await;
+        (leg_a, leg_b, callee)
+    }
 
-        low.send_to(&nominating_check(&[2u8; 12], 100), leg.local_addr)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leg_never_classified_follows_a_later_nomination_on_the_ice_rule_alone() {
+        // An endpoint the engine has not classified follows its peer the way ICE alone allows: a
+        // fresh nominating check of equal or higher priority moves the path at once, no media asked,
+        // at most once per hold-down.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, second_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        // A peer-reflexive source, as after a NAT rebind.
+        let (rebound, rebound_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 4)).await;
+        let (leg_a, _leg_b, callee) =
+            lite_call_selected_with(&datapath, &first, IceMoveAuthority::IceRule).await;
+        // Lower priority than the selected nomination (500): not followed, and counted.
+        second
+            .send_to(&nominating_check(&[2u8; 12], 100), leg_a.local_addr)
             .await
-            .expect("nominate low");
-        let _ = recv(&low).await;
+            .expect("nominate second low");
+        let _ = recv(&second).await;
+        assert!(!heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+        assert_eq!(datapath.ice_move_counters(leg_a.id).refusals, 1);
+        // Equal priority: the path moves on the check itself, before any media from there.
+        second
+            .send_to(&nominating_check(&[3u8; 12], 500), leg_a.local_addr)
+            .await
+            .expect("nominate second");
+        let _ = recv(&second).await;
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+        assert_eq!(datapath.take_ice_moves(), vec![(leg_a.id, second_addr)]);
+        assert!(heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 3)).await);
+        assert!(datapath.take_ice_move_probes().is_empty());
+        // Inside the hold-down of that move, even a fresh check of higher priority is refused.
+        rebound
+            .send_to(&nominating_check(&[4u8; 12], 900), leg_a.local_addr)
+            .await
+            .expect("nominate rebound in the hold-down");
+        let _ = recv(&rebound).await;
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+        assert_eq!(datapath.ice_move_counters(leg_a.id).refusals, 2);
+        datapath.advance_clock(ICE_MOVE_HOLD_DOWN_TICKS);
+        // A replay of a check already seen moves nothing, though it would supersede.
+        first
+            .send_to(&nominating_check(&[1u8; 12], 900), leg_a.local_addr)
+            .await
+            .expect("replay first");
+        let _ = recv(&first).await;
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+        // Control: a fresh check from a peer-reflexive source of higher priority does move it.
+        rebound
+            .send_to(&nominating_check(&[5u8; 12], 900), leg_a.local_addr)
+            .await
+            .expect("nominate rebound");
+        let _ = recv(&rebound).await;
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(rebound_addr));
+        assert!(heard(&rebound, &leg_a, &callee, &rtp(0xABCD_0001, 4)).await);
+        assert!(!heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 5)).await);
+        // A full agent's proposal is not followed under the rule, and is counted.
+        let generation = datapath.ice_generation(leg_a.id);
+        assert!(!datapath.propose_ice_move(leg_a.id, second_addr, generation));
+        assert_eq!(datapath.ice_move_counters(leg_a.id).refusals, 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plain_leg_moves_to_a_peer_reflexive_source_only_when_its_stream_follows() {
+        // A NAT rebind behind symmetric NAT: the source was never signalled. Its nomination is a
+        // proposal, whatever its priority, and the peer's own stream from there commits it. The check
+        // alone never moves the path, so a replayed one cannot.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (rebound, rebound_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 4)).await;
+        let (leg_a, _leg_b, callee) = lite_call_selected_from(&datapath, &first).await;
+        // A replay of the check already seen, from the new source, proposes nothing: the stream's
+        // media from there stays refused.
+        rebound
+            .send_to(&nominating_check(&[1u8; 12], 900), leg_a.local_addr)
+            .await
+            .expect("replay from rebound");
+        let _ = recv(&rebound).await;
+        assert!(!heard(&rebound, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+        // A fresh check of higher priority: proposed, not moved on the check itself.
+        rebound
+            .send_to(&nominating_check(&[2u8; 12], 900), leg_a.local_addr)
+            .await
+            .expect("nominate rebound");
+        let _ = recv(&rebound).await;
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+        assert!(datapath.take_ice_moves().is_empty());
+        // The peer's stream from there commits it.
+        assert!(heard(&rebound, &leg_a, &callee, &rtp(0xABCD_0001, 3)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(rebound_addr));
+        assert_eq!(datapath.take_ice_moves(), vec![(leg_a.id, rebound_addr)]);
+        assert!(!heard(&first, &leg_a, &callee, &rtp(0xABCD_0001, 4)).await);
+        assert!(datapath.take_ice_move_probes().is_empty());
+        assert_eq!(datapath.ice_move_counters(leg_a.id).refusals, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_authenticated_leg_moves_to_a_peer_reflexive_source_only_on_its_verified_probe() {
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (rebound, rebound_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 4)).await;
+        let (leg_a, _leg_b, callee) =
+            lite_call_selected_with(&datapath, &first, IceMoveAuthority::Authenticated).await;
+        // The nomination alone, which would move an unclassified leg, does not: it is only proposed.
+        rebound
+            .send_to(&nominating_check(&[3u8; 12], 900), leg_a.local_addr)
+            .await
+            .expect("nominate rebound");
+        let _ = recv(&rebound).await;
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+        assert!(!heard(&rebound, &leg_a, &callee, &rtp(0xABCD_0001, 3)).await);
+        let probes = datapath.take_ice_move_probes();
+        assert_eq!(probes.len(), 1, "{probes:?}");
+        // The probe authenticates the source the SDP never carried.
+        assert!(datapath.settle_ice_move_probe(&probes[0], true));
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(rebound_addr));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_probe_of_an_earlier_proposal_does_not_settle_the_standing_ones() {
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, _) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, _) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, _leg_b, callee) = authenticated_call_proposed(&datapath, &first, &second).await;
+        assert!(!heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
+        let stale = datapath.take_ice_move_probes();
+        assert_eq!(stale.len(), 1);
+        // The peer nominates the same pair again: a new proposal, whose own probe goes in flight.
+        second
+            .send_to(&nominating_check(&[5u8; 12], 100), leg_a.local_addr)
+            .await
+            .expect("nominate second again");
+        let _ = recv(&second).await;
+        assert!(!heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 3)).await);
+        assert_eq!(datapath.take_ice_move_probes().len(), 1);
+        // The stale verdict settles nothing: the standing probe is still in flight, so the next
+        // datagram is capped rather than probed a second time at once.
+        assert!(!datapath.settle_ice_move_probe(&stale[0], true));
+        assert!(!heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 4)).await);
+        assert!(datapath.take_ice_move_probes().is_empty());
+        assert_eq!(datapath.ice_move_counters(leg_a.id).probes_capped, 1);
+    }
+
+    /// A leg classified Authenticated with a move proposed to `second`.
+    async fn authenticated_call_proposed(
+        datapath: &UdpLoopbackDatapath,
+        first: &UdpSocket,
+        second: &UdpSocket,
+    ) -> (Endpoint, Endpoint, UdpSocket) {
+        let legs = lite_call_selected_with(datapath, first, IceMoveAuthority::Authenticated).await;
+        second
+            .send_to(&nominating_check(&[2u8; 12], 100), legs.0.local_addr)
+            .await
+            .expect("nominate second");
+        let _ = recv(second).await;
+        legs
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_authenticated_leg_moves_only_on_a_probe_the_engine_verified() {
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, second_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, leg_b, callee) = authenticated_call_proposed(&datapath, &first, &second).await;
+
+        // The peer's media from the proposed source is not delivered: it becomes a probe.
+        assert!(!heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+        let probes = datapath.take_ice_move_probes();
+        assert_eq!(probes.len(), 1, "{probes:?}");
+        assert_eq!(probes[0].source, second_addr);
+        assert_eq!(&probes[0].data[..], &rtp(0xABCD_0001, 2)[..]);
+
+        // One probe at a time: the next datagram is not copied while that one is verified.
+        assert!(!heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 3)).await);
+        assert!(datapath.take_ice_move_probes().is_empty());
+        assert_eq!(datapath.ice_move_counters(leg_a.id).probes_capped, 1);
+
+        // A probe that did not authenticate moves nothing, and the next datagram probes again.
+        assert!(!datapath.settle_ice_move_probe(&probes[0], false));
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+        assert!(!heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 4)).await);
+        let probes = datapath.take_ice_move_probes();
+        assert_eq!(probes.len(), 1);
+
+        // One that did commits the move, and the path's media both ways follows it.
+        assert!(datapath.settle_ice_move_probe(&probes[0], true));
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+        assert_eq!(datapath.take_ice_moves(), vec![(leg_a.id, second_addr)]);
+        assert!(heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 5)).await);
+        callee
+            .send_to(&rtp(0x0000_0B0B, 1), leg_b.local_addr)
+            .await
+            .expect("callee media");
+        assert_eq!(recv(&second).await.0, rtp(0x0000_0B0B, 1));
+        assert!(!heard(&first, &leg_a, &callee, &rtp(0xABCD_0001, 6)).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_probe_verified_under_keys_since_replaced_commits_nothing() {
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, _) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, _leg_b, callee) = authenticated_call_proposed(&datapath, &first, &second).await;
+        assert!(!heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
+        let probes = datapath.take_ice_move_probes();
+        assert_eq!(probes.len(), 1);
+        // The leg is re-keyed: the engine resets the authority and classifies it again.
+        datapath.set_ice_move_authority(leg_a.id, IceMoveAuthority::IceRule);
+        datapath.set_ice_move_authority(leg_a.id, IceMoveAuthority::Authenticated);
+        assert!(!datapath.settle_ice_move_probe(&probes[0], true));
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+        assert!(datapath.take_ice_moves().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_proposal_hands_the_engine_a_bounded_number_of_probes() {
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, _) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, _) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, _leg_b, callee) = authenticated_call_proposed(&datapath, &first, &second).await;
+        let mut verified = 0;
+        for sequence in 2..40u16 {
+            assert!(!heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, sequence)).await);
+            for probe in datapath.take_ice_move_probes() {
+                verified += 1;
+                assert!(!datapath.settle_ice_move_probe(&probe, false));
+            }
+        }
+        assert_eq!(verified, usize::from(crate::ICE_MOVE_PROBES_PER_PROPOSAL));
         assert_eq!(
-            datapath.ice_validated_source(leg.id),
-            Some(high_addr),
-            "a lower-priority later nomination must not move an established path"
+            datapath.ice_move_counters(leg_a.id).probes_capped,
+            38 - u64::from(crate::ICE_MOVE_PROBES_PER_PROPOSAL)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removed_endpoint_leaves_no_move_state_or_probe_behind() {
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, _) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, _) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, leg_b, callee) = authenticated_call_proposed(&datapath, &first, &second).await;
+        assert!(!heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
+        // Positive control: a probe is queued and state is held before the teardown.
+        assert!(!datapath.inner.ice_moves.state.is_empty());
+        assert!(!datapath.inner.ice_moves.authority.is_empty());
+        assert!(!datapath.inner.ice_moves.memories.is_empty());
+        assert!(!datapath.inner.ice_moves.sessions.is_empty());
+        datapath.remove_endpoint(leg_a.id).await;
+        datapath.remove_endpoint(leg_b.id).await;
+        assert!(datapath.take_ice_move_probes().is_empty());
+        assert!(datapath.inner.ice_moves.state.is_empty());
+        assert!(datapath.inner.ice_moves.authority.is_empty());
+        assert!(datapath.inner.ice_moves.memories.is_empty());
+        assert!(datapath.inner.ice_moves.sessions.is_empty());
+        // A classification arriving after the removal leaves nothing behind either.
+        datapath.set_ice_move_authority(leg_a.id, IceMoveAuthority::Authenticated);
+        assert!(datapath.inner.ice_moves.authority.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_media_leg_follows_any_stream_its_path_carried() {
+        // BUNDLE: audio and video share the path; a move continues either.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, _) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, second_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, _leg_b, callee) =
+            lite_call_selected_with(&datapath, &first, IceMoveAuthority::Media).await;
+        assert!(heard(&first, &leg_a, &callee, &rtp(0x0000_7777, 1)).await);
+        second
+            .send_to(&nominating_check(&[2u8; 12], 100), leg_a.local_addr)
+            .await
+            .expect("nominate second");
+        let _ = recv(&second).await;
+        assert!(
+            !heard(&second, &leg_a, &callee, &rtp(0x0000_5555, 2)).await,
+            "a stream the path never carried"
+        );
+        assert!(heard(&second, &leg_a, &callee, &rtp(0x0000_7777, 2)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+    }
+
+    /// Whether the callee hears `packet` sent by `from` to leg `a` within the negative window.
+    async fn heard(from: &UdpSocket, leg_a: &Endpoint, callee: &UdpSocket, packet: &[u8]) -> bool {
+        from.send_to(packet, leg_a.local_addr).await.expect("send");
+        let mut scratch = [0u8; MAX_DATAGRAM];
+        timeout(NEGATIVE, callee.recv_from(&mut scratch))
+            .await
+            .is_ok_and(|received| received.is_ok_and(|(length, _)| scratch[..length] == *packet))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_nomination_moves_the_path_when_the_peers_media_follows_it() {
+        // The browser case: it nominated one pair, then nominates another and sends from there.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, second_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (stranger, _) = phone_at(Ipv4Addr::new(127, 0, 0, 5)).await;
+        let (leg_a, leg_b, callee) = lite_call_selected_from(&datapath, &first).await;
+
+        // A lower PRIORITY than the first nomination: priority no longer decides (Chrome ranks by
+        // network cost).
+        second
+            .send_to(&nominating_check(&[2u8; 12], 100), leg_a.local_addr)
+            .await
+            .expect("nominate second");
+        let _ = recv(&second).await;
+        assert_eq!(
+            datapath.ice_validated_source(leg_a.id),
+            Some(first_addr),
+            "a nomination alone moves nothing"
+        );
+        assert!(
+            heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await,
+            "the peer's media from the nominated pair commits the move and is forwarded"
+        );
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+        assert_eq!(datapath.take_ice_moves(), vec![(leg_a.id, second_addr)]);
+
+        // Both ways: the callee's media now goes to the new pair.
+        callee
+            .send_to(&rtp(0x0000_0B0B, 1), leg_b.local_addr)
+            .await
+            .expect("callee media");
+        assert_eq!(recv(&second).await.0, rtp(0x0000_0B0B, 1));
+
+        // The old source and a stranger are refused after the move.
+        assert!(!heard(&first, &leg_a, &callee, &rtp(0xABCD_0001, 3)).await);
+        assert!(!heard(&stranger, &leg_a, &callee, &rtp(0xABCD_0001, 4)).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replayed_nomination_moves_nothing_from_an_old_pair_or_a_new_source() {
+        // An on-path attacker captured the peer's nominating checks and replays them: byte for byte,
+        // so MESSAGE-INTEGRITY still verifies, from the old pair's address (spoofed) and from
+        // another signalled address. Neither is a fresh check.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, second_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (other, _) = phone_at(Ipv4Addr::new(127, 0, 0, 4)).await;
+        let (leg_a, _leg_b, callee) = lite_call_selected_from(&datapath, &first).await;
+        let captured_first = nominating_check(&[1u8; 12], 500);
+        let captured_move = nominating_check(&[2u8; 12], 100);
+
+        // The peer moves to the second pair.
+        second
+            .send_to(&captured_move, leg_a.local_addr)
+            .await
+            .expect("nominate");
+        let _ = recv(&second).await;
+        assert!(heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+        datapath.advance_clock(ICE_MOVE_HOLD_DOWN_TICKS);
+
+        // Replayed from the old pair's address, with media in the stream's SSRC behind it.
+        first
+            .send_to(&captured_first, leg_a.local_addr)
+            .await
+            .expect("replay");
+        let _ = recv(&first).await;
+        assert!(!heard(&first, &leg_a, &callee, &rtp(0xABCD_0001, 3)).await);
+        // And the move's own check, from a new source.
+        other
+            .send_to(&captured_move, leg_a.local_addr)
+            .await
+            .expect("replay");
+        let _ = recv(&other).await;
+        assert!(!heard(&other, &leg_a, &callee, &rtp(0xABCD_0001, 4)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+        assert!(heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 5)).await);
+
+        // Control: a fresh check from the old pair does move it back.
+        first
+            .send_to(&nominating_check(&[3u8; 12], 500), leg_a.local_addr)
+            .await
+            .expect("nominate");
+        let _ = recv(&first).await;
+        assert!(heard(&first, &leg_a, &callee, &rtp(0xABCD_0001, 6)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+    }
+
+    /// A distinct nominating-check transaction id for each `index`.
+    fn transaction(index: u16) -> [u8; 12] {
+        let mut transaction = [0x80u8; 12];
+        transaction[..2].copy_from_slice(&index.to_be_bytes());
+        transaction
+    }
+
+    /// Send `count` fresh nominating checks of priority 500 from `from`, the pair leg `a`'s path
+    /// already is, starting at transaction `first`: the peer's routine re-nominations.
+    async fn renominate(from: &UdpSocket, leg_a: &Endpoint, first: u16, count: u16) {
+        for index in first..first + count {
+            from.send_to(
+                &nominating_check(&transaction(index), 500),
+                leg_a.local_addr,
+            )
+            .await
+            .expect("renominate");
+            let _ = recv(from).await;
+        }
+    }
+
+    /// Whether `to` receives `packet`, sent by the callee to leg `b`, within the negative window.
+    async fn reaches(callee: &UdpSocket, leg_b: &Endpoint, to: &UdpSocket, packet: &[u8]) -> bool {
+        callee
+            .send_to(packet, leg_b.local_addr)
+            .await
+            .expect("send");
+        let mut scratch = [0u8; MAX_DATAGRAM];
+        timeout(NEGATIVE, to.recv_from(&mut scratch))
+            .await
+            .is_ok_and(|received| received.is_ok_and(|(length, _)| scratch[..length] == *packet))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_captured_check_replayed_after_hundreds_of_later_checks_moves_nothing() {
+        // A passive attacker captures one nominating check and waits for the peer's later checks to
+        // push it out of a small replay memory, then replays it from its own address with media in
+        // the stream's SSRC. The session remembers far longer than that, so it is still a replay.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (stranger, _) = phone_at(Ipv4Addr::new(127, 0, 0, 66)).await;
+        let (moved, moved_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, leg_b, callee) = lite_call_selected_from(&datapath, &first).await;
+        let captured = nominating_check(&[0x70; 12], 900);
+        first
+            .send_to(&captured, leg_a.local_addr)
+            .await
+            .expect("check");
+        let _ = recv(&first).await;
+        renominate(&first, &leg_a, 0, 256).await;
+
+        stranger
+            .send_to(&captured, leg_a.local_addr)
+            .await
+            .expect("replay");
+        let _ = recv(&stranger).await;
+        assert!(!heard(&stranger, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+        // The callee's media still reaches the peer (read first: each packet goes to one place).
+        assert!(reaches(&callee, &leg_b, &first, &rtp(0x0000_0B0B, 1)).await);
+        assert!(!reaches(&callee, &leg_b, &stranger, &rtp(0x0000_0B0B, 2)).await);
+
+        // Control: a fresh check from another source still moves the path, on the peer's stream.
+        moved
+            .send_to(&nominating_check(&[0x71; 12], 900), leg_a.local_addr)
+            .await
+            .expect("nominate");
+        let _ = recv(&moved).await;
+        assert!(heard(&moved, &leg_a, &callee, &rtp(0xABCD_0001, 3)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(moved_addr));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_captured_on_one_endpoint_replayed_to_another_of_its_session_moves_nothing() {
+        // Every endpoint of a call carries the same credentials, so a check captured on one verifies
+        // on all of them: the session's replay memory is one, shared by all.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, _) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (other, other_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 4)).await;
+        let (stranger, _) = phone_at(Ipv4Addr::new(127, 0, 0, 66)).await;
+        let (moved, moved_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, _leg_b, _callee) = lite_call_selected_from(&datapath, &first).await;
+        let (leg_c, leg_d, callee_c) = another_lite_call(&datapath, &other).await;
+        let captured = nominating_check(&[0x70; 12], 900);
+        first
+            .send_to(&captured, leg_a.local_addr)
+            .await
+            .expect("check");
+        let _ = recv(&first).await;
+
+        stranger
+            .send_to(&captured, leg_c.local_addr)
+            .await
+            .expect("replay");
+        let _ = recv(&stranger).await;
+        assert!(!heard(&stranger, &leg_c, &callee_c, &rtp(0xABCD_0001, 2)).await);
+        assert_eq!(datapath.ice_validated_source(leg_c.id), Some(other_addr));
+        // The callee's media still reaches the peer (read first: each packet goes to one place).
+        assert!(reaches(&callee_c, &leg_d, &other, &rtp(0x0000_0B0B, 1)).await);
+        assert!(!reaches(&callee_c, &leg_d, &stranger, &rtp(0x0000_0B0B, 2)).await);
+
+        // Control: a fresh check on that endpoint still moves it, on the peer's stream.
+        moved
+            .send_to(&nominating_check(&[0x71; 12], 900), leg_c.local_addr)
+            .await
+            .expect("nominate");
+        let _ = recv(&moved).await;
+        assert!(heard(&moved, &leg_c, &callee_c, &rtp(0xABCD_0001, 3)).await);
+        assert_eq!(datapath.ice_validated_source(leg_c.id), Some(moved_addr));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unclassified_leg_refuses_every_later_nomination_once_its_session_forgot_a_check() {
+        // Past the replay memory a captured check would look fresh, and a leg with no proof of its
+        // peer cannot tell it from the peer: it fails closed until an ICE restart.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, second_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, _leg_b, callee) =
+            lite_call_selected_with(&datapath, &first, IceMoveAuthority::IceRule).await;
+        // Positive control: before the memory is full, a fresh check of higher priority moves it.
+        second
+            .send_to(&nominating_check(&[0x70; 12], 900), leg_a.local_addr)
+            .await
+            .expect("nominate second");
+        let _ = recv(&second).await;
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+        datapath.advance_clock(ICE_MOVE_HOLD_DOWN_TICKS);
+
+        // With the helper's check and the move's, all but one of what the memory holds.
+        let remaining = u16::try_from(crate::ICE_REMEMBERED_NOMINATIONS - 3).expect("fits");
+        renominate(&second, &leg_a, 0, remaining).await;
+        assert_eq!(datapath.ice_move_counters(leg_a.id).refusals, 0);
+        assert_eq!(datapath.ice_move_totals().sessions_fail_closed, 0);
+        first
+            .send_to(&nominating_check(&[0x71; 12], 900), leg_a.local_addr)
+            .await
+            .expect("nominate first while the memory is full");
+        let _ = recv(&first).await;
+        assert_eq!(
+            datapath.ice_validated_source(leg_a.id),
+            Some(first_addr),
+            "the last check the memory holds still moves it"
+        );
+        datapath.advance_clock(ICE_MOVE_HOLD_DOWN_TICKS);
+
+        // One more, and the memory forgets its oldest: that one and every later one are refused.
+        second
+            .send_to(&nominating_check(&[0x72; 12], 900), leg_a.local_addr)
+            .await
+            .expect("nominate second after the memory forgot");
+        let _ = recv(&second).await;
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+        assert!(!heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
+        assert_eq!(datapath.ice_move_counters(leg_a.id).refusals, 1);
+        assert_eq!(
+            datapath.ice_move_totals().sessions_fail_closed,
+            1,
+            "counted once, as the session crossed"
         );
 
-        equal
-            .send_to(&nominating_check(&[3u8; 12], 500), leg.local_addr)
-            .await
-            .expect("nominate equal");
-        let _ = recv(&equal).await;
-        assert_eq!(
-            datapath.ice_validated_source(leg.id),
-            Some(equal_addr),
-            "an equal-priority nomination may move the path (aggressive nomination)"
+        // An ICE restart is a new session with an empty memory: it follows nominations again.
+        let restarted = |transaction: u8, priority: u32| {
+            stun::client::binding_request_ice(
+                &[transaction; 12],
+                "ENG2:remote",
+                b"engpass",
+                priority,
+                stun::client::IceRole::Controlling(1),
+                true,
+            )
+        };
+        datapath.set_ice(
+            leg_a.id,
+            Some(IceConfig {
+                local_ufrag: "ENG2".into(),
+                local_pwd: "engpass".into(),
+            }),
         );
+        first
+            .send_to(&restarted(0x73, 500), leg_a.local_addr)
+            .await
+            .expect("nominate after restart");
+        let _ = recv(&first).await;
+        second
+            .send_to(&restarted(0x74, 900), leg_a.local_addr)
+            .await
+            .expect("later nomination after restart");
+        let _ = recv(&second).await;
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plain_leg_still_moves_on_its_stream_once_its_session_forgot_a_check() {
+        // The peer's stream is the proof a plain leg gives, forgotten checks or not.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, second_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, _leg_b, callee) = lite_call_selected_from(&datapath, &first).await;
+        let count = u16::try_from(crate::ICE_REMEMBERED_NOMINATIONS).expect("fits");
+        renominate(&first, &leg_a, 0, count).await;
+        second
+            .send_to(&nominating_check(&[0x70; 12], 100), leg_a.local_addr)
+            .await
+            .expect("nominate second");
+        let _ = recv(&second).await;
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+        // Another stream from there proves nothing.
+        assert!(!heard(&second, &leg_a, &callee, &rtp(0x0BAD_0BAD, 1)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+        assert!(heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_silent_plain_leg_refuses_a_replay_after_eviction_whatever_rtp_follows() {
+        // A plain leg whose path has carried no stream has nothing a move could continue. A check
+        // the session has forgotten, replayed from a stranger, then any RTP from the stranger: the
+        // path stays, and the refusal is counted.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (stranger, _) = phone_at(Ipv4Addr::new(127, 0, 0, 66)).await;
+        let (moved, moved_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, _leg_b, callee) =
+            lite_call_silent(&datapath, &first, IceMoveAuthority::Media).await;
+        let captured = nominating_check(&[0x70; 12], 900);
+        first
+            .send_to(&captured, leg_a.local_addr)
+            .await
+            .expect("check");
+        let _ = recv(&first).await;
+        // The helper's check and the captured one are the oldest: these push both out.
+        let count = u16::try_from(crate::ICE_REMEMBERED_NOMINATIONS).expect("fits");
+        renominate(&first, &leg_a, 0, count).await;
+
+        stranger
+            .send_to(&captured, leg_a.local_addr)
+            .await
+            .expect("replay");
+        let _ = recv(&stranger).await;
+        for sequence in 1..4 {
+            assert!(!heard(&stranger, &leg_a, &callee, &rtp(0x5A5A_5A5A, sequence)).await);
+        }
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+        assert!(datapath.take_ice_moves().is_empty());
+        assert_eq!(datapath.ice_move_counters(leg_a.id).refusals, 1);
+
+        // Control: once the path carries the peer's stream, a fresh nomination moves it on that
+        // stream continuing from the new source.
+        assert!(heard(&first, &leg_a, &callee, &rtp(0xABCD_0001, 1)).await);
+        moved
+            .send_to(&nominating_check(&[0x71; 12], 900), leg_a.local_addr)
+            .await
+            .expect("nominate");
+        let _ = recv(&moved).await;
+        assert!(heard(&moved, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(moved_addr));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_needs_the_streams_sequence_to_continue_from_where_the_path_left_it() {
+        // The path carried the stream up to sequence 50: a packet from the proposed source that is
+        // behind it, or a minute ahead of it, is no continuation.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, _) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (moved, moved_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, _leg_b, callee) = lite_call_selected_from(&datapath, &first).await;
+        for sequence in 2..=50 {
+            assert!(heard(&first, &leg_a, &callee, &rtp(0xABCD_0001, sequence)).await);
+        }
+        moved
+            .send_to(&nominating_check(&[0x70; 12], 900), leg_a.local_addr)
+            .await
+            .expect("nominate");
+        let _ = recv(&moved).await;
+        assert!(!heard(&moved, &leg_a, &callee, &rtp(0xABCD_0001, 10)).await);
+        let beyond = 51 + crate::ICE_MOVE_SEQUENCE_WINDOW;
+        assert!(!heard(&moved, &leg_a, &callee, &rtp(0xABCD_0001, beyond)).await);
+        assert_ne!(datapath.ice_validated_source(leg_a.id), Some(moved_addr));
+        assert!(heard(&moved, &leg_a, &callee, &rtp(0xABCD_0001, 51)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(moved_addr));
+    }
+
+    /// A second endpoint of leg `a`'s session (credentials `ENG`/`engpass`, as an RTCP endpoint or
+    /// the other leg carries them), forwarding to its own callee, not nominated yet.
+    async fn second_endpoint_of_the_session(
+        datapath: &UdpLoopbackDatapath,
+        authority: IceMoveAuthority,
+    ) -> (Endpoint, UdpSocket) {
+        let leg_c = datapath.alloc_endpoint().await.expect("alloc c");
+        let leg_d = datapath.alloc_endpoint().await.expect("alloc d");
+        datapath.set_ice(
+            leg_c.id,
+            Some(IceConfig {
+                local_ufrag: "ENG".into(),
+                local_pwd: "engpass".into(),
+            }),
+        );
+        datapath.set_ice_move_authority(leg_c.id, authority);
+        let (callee_c, callee_c_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 10)).await;
+        datapath
+            .install_flow(
+                leg_c.id,
+                FlowAction::Forward(ForwardRule::symmetric(leg_d.id, Some(callee_c_addr))),
+            )
+            .expect("flow c");
+        datapath
+            .install_flow(
+                leg_d.id,
+                FlowAction::Forward(ForwardRule::symmetric(leg_c.id, None)),
+            )
+            .expect("flow d");
+        let _ = leg_d;
+        (leg_c, callee_c)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_replayed_to_an_endpoint_of_the_session_not_yet_nominated_selects_nothing() {
+        // The first nomination of an endpoint selects its path, so a replay of a check seen on
+        // another endpoint of the session would hand a stranger the path outright, and its priority
+        // would then refuse the genuine peer's lower one on the ICE rule.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, _) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (peer_c, peer_c_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 4)).await;
+        let (stranger, _) = phone_at(Ipv4Addr::new(127, 0, 0, 66)).await;
+        let (leg_a, _leg_b, _callee) =
+            lite_call_selected_with(&datapath, &first, IceMoveAuthority::IceRule).await;
+        let captured = nominating_check(&[0x70; 12], 501);
+        first
+            .send_to(&captured, leg_a.local_addr)
+            .await
+            .expect("check");
+        let _ = recv(&first).await;
+        let (leg_c, callee_c) =
+            second_endpoint_of_the_session(&datapath, IceMoveAuthority::IceRule).await;
+
+        stranger
+            .send_to(&captured, leg_c.local_addr)
+            .await
+            .expect("replay");
+        let _ = recv(&stranger).await;
+        assert_eq!(datapath.ice_validated_source(leg_c.id), None);
+        assert!(!heard(&stranger, &leg_c, &callee_c, &rtp(0x5A5A_5A5A, 1)).await);
+
+        // The genuine peer's fresh check selects it, at the lower priority.
+        peer_c
+            .send_to(&nominating_check(&[0x71; 12], 500), leg_c.local_addr)
+            .await
+            .expect("nominate");
+        let _ = recv(&peer_c).await;
+        assert_eq!(datapath.ice_validated_source(leg_c.id), Some(peer_c_addr));
+        assert!(heard(&peer_c, &leg_c, &callee_c, &rtp(0x0C0C_0C0C, 1)).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plain_leg_whose_first_pair_never_carried_media_still_follows_its_peer() {
+        // The first selection carried nothing (a pair that never worked, or a receive-only peer):
+        // the silent path has no stream a move could continue, so the peer is followed on the ICE
+        // rule, and is never locked out of its own leg.
+        let datapath = UdpLoopbackDatapath::new();
+        let (wrong, wrong_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (right, right_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, leg_b, callee) =
+            lite_call_silent(&datapath, &wrong, IceMoveAuthority::Media).await;
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(wrong_addr));
+        right
+            .send_to(&nominating_check(&[0x70; 12], 500), leg_a.local_addr)
+            .await
+            .expect("nominate right");
+        let _ = recv(&right).await;
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(right_addr));
+        assert!(reaches(&callee, &leg_b, &right, &rtp(0x0B0B_0B0B, 1)).await);
+        assert!(heard(&right, &leg_a, &callee, &rtp(0xABCD_0001, 1)).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn credentials_cleared_and_installed_again_keep_the_sessions_memory() {
+        // The engine clears an endpoint's credentials between gathering and the answer, or between
+        // early checks and the answer, and installs the same ones again: the checks seen before are
+        // still replays after.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (stranger, _) = phone_at(Ipv4Addr::new(127, 0, 0, 66)).await;
+        let (leg_a, _leg_b, callee) =
+            lite_call_selected_with(&datapath, &first, IceMoveAuthority::IceRule).await;
+        let config = IceConfig {
+            local_ufrag: "ENG".into(),
+            local_pwd: "engpass".into(),
+        };
+        let captured = nominating_check(&[0x70; 12], 900);
+        first
+            .send_to(&captured, leg_a.local_addr)
+            .await
+            .expect("check");
+        let _ = recv(&first).await;
+        datapath.set_ice(leg_a.id, None);
+        datapath.set_ice(leg_a.id, Some(config));
+
+        stranger
+            .send_to(&captured, leg_a.local_addr)
+            .await
+            .expect("replay");
+        let _ = recv(&stranger).await;
+        assert_ne!(
+            datapath.ice_validated_source(leg_a.id),
+            Some(stranger.local_addr().expect("addr"))
+        );
+        assert!(!heard(&stranger, &leg_a, &callee, &rtp(0x5A5A_5A5A, 1)).await);
+        // Control: a fresh check selects.
+        first
+            .send_to(&nominating_check(&[0x71; 12], 500), leg_a.local_addr)
+            .await
+            .expect("nominate");
+        let _ = recv(&first).await;
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fail_closed_session_takes_a_first_nomination_only_from_the_engine_until_an_ice_restart(
+    ) {
+        // Restored from another node, or with more early checks than the engine could carry: the
+        // backend's memory never saw those checks, so a replay of one would look fresh. No check on
+        // the wire selects an endpoint of such a session, even as its first nomination (an RTCP
+        // endpoint, a restored one re-armed later); one the engine authenticated does, later
+        // nominations on the ICE rule are refused, and an ICE restart's new session follows again.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, second_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (stranger, _) = phone_at(Ipv4Addr::new(127, 0, 0, 66)).await;
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        let config = |ufrag: &str| IceConfig {
+            local_ufrag: ufrag.into(),
+            local_pwd: "engpass".into(),
+        };
+        datapath.mark_ice_checks_unseen(leg.id, &config("ENG"));
+        assert_eq!(datapath.ice_move_totals().sessions_fail_closed, 1);
+        datapath.set_ice(leg.id, Some(config("ENG")));
+        datapath.set_ice_move_authority(leg.id, IceMoveAuthority::IceRule);
+        // A check on the wire, perhaps a replay of one the memory never saw, selects nothing.
+        stranger
+            .send_to(&nominating_check(&[0x70; 12], 500), leg.local_addr)
+            .await
+            .expect("replay");
+        let _ = recv(&stranger).await;
+        assert_eq!(datapath.ice_validated_source(leg.id), None);
+        // The nomination the engine authenticated itself selects.
+        datapath.adopt_nominated_source(leg.id, first_addr, 500);
+        assert_eq!(datapath.ice_validated_source(leg.id), Some(first_addr));
+        second
+            .send_to(&nominating_check(&[0x71; 12], 900), leg.local_addr)
+            .await
+            .expect("later nomination");
+        let _ = recv(&second).await;
+        assert_eq!(datapath.ice_validated_source(leg.id), Some(first_addr));
+        assert_eq!(datapath.ice_move_counters(leg.id).refusals, 1);
+        assert_eq!(datapath.ice_move_totals().sessions_fail_closed, 1);
+
+        datapath.set_ice(leg.id, Some(config("ENG2")));
+        let restarted = |transaction: u8, priority: u32| {
+            stun::client::binding_request_ice(
+                &[transaction; 12],
+                "ENG2:remote",
+                b"engpass",
+                priority,
+                stun::client::IceRole::Controlling(1),
+                true,
+            )
+        };
+        first
+            .send_to(&restarted(0x72, 500), leg.local_addr)
+            .await
+            .expect("nominate after restart");
+        let _ = recv(&first).await;
+        second
+            .send_to(&restarted(0x73, 900), leg.local_addr)
+            .await
+            .expect("later nomination after restart");
+        let _ = recv(&second).await;
+        assert_eq!(datapath.ice_validated_source(leg.id), Some(second_addr));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn checks_answered_before_the_credentials_were_installed_are_replays_after() {
+        // The engine answered nominating checks before the answer and hands their transactions over:
+        // a replay of one is refused as if seen here, and the session stays open (a fresh check
+        // selects), where marking it fail-closed would refuse the genuine peer too.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (stranger, _) = phone_at(Ipv4Addr::new(127, 0, 0, 66)).await;
+        let leg = datapath.alloc_endpoint().await.expect("alloc");
+        let config = IceConfig {
+            local_ufrag: "ENG".into(),
+            local_pwd: "engpass".into(),
+        };
+        datapath.seed_ice_checks(leg.id, &config, &[[0x70; 12], [0x71; 12]]);
+        datapath.set_ice(leg.id, Some(config));
+        datapath.set_ice_move_authority(leg.id, IceMoveAuthority::IceRule);
+        stranger
+            .send_to(&nominating_check(&[0x71; 12], 500), leg.local_addr)
+            .await
+            .expect("replay");
+        let _ = recv(&stranger).await;
+        assert_eq!(datapath.ice_validated_source(leg.id), None);
+        first
+            .send_to(&nominating_check(&[0x72; 12], 500), leg.local_addr)
+            .await
+            .expect("fresh");
+        let _ = recv(&first).await;
+        assert_eq!(datapath.ice_validated_source(leg.id), Some(first_addr));
+        assert_eq!(datapath.ice_move_totals().sessions_fail_closed, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_committed_to_a_lower_priority_pair_becomes_the_selected_priority() {
+        // A plain leg follows its peer to a pair of lower priority (Chrome ranks by network cost).
+        // From then on that pair's priority is the selected one: should the leg fall back to the
+        // ICE rule, a nomination that supersedes the pair it now uses is followed.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, _) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, second_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (third, third_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 4)).await;
+        let (leg_a, _leg_b, callee) = lite_call_selected_from(&datapath, &first).await;
+        second
+            .send_to(&nominating_check(&[0x70; 12], 100), leg_a.local_addr)
+            .await
+            .expect("nominate second");
+        let _ = recv(&second).await;
+        assert!(heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+        datapath.set_ice_move_authority(leg_a.id, IceMoveAuthority::IceRule);
+        datapath.advance_clock(ICE_MOVE_HOLD_DOWN_TICKS);
+        // Below the current pair's priority: refused (the control).
+        third
+            .send_to(&nominating_check(&[0x72; 12], 50), leg_a.local_addr)
+            .await
+            .expect("nominate third low");
+        let _ = recv(&third).await;
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+        assert_eq!(datapath.ice_move_counters(leg_a.id).refusals, 1);
+        // Above it, though below the first pair's 500: followed.
+        third
+            .send_to(&nominating_check(&[0x73; 12], 300), leg_a.local_addr)
+            .await
+            .expect("nominate third");
+        let _ = recv(&third).await;
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(third_addr));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replay_never_displaces_a_keyed_legs_standing_proposal() {
+        // The keyed leg's peer proposed a move to `second`; a check captured on another endpoint of
+        // the session, replayed from a stranger, must not take the proposal's place.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, _) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, second_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (other, _) = phone_at(Ipv4Addr::new(127, 0, 0, 4)).await;
+        let (stranger, _) = phone_at(Ipv4Addr::new(127, 0, 0, 66)).await;
+        let (leg_a, _leg_b, callee) = authenticated_call_proposed(&datapath, &first, &second).await;
+        let (leg_c, _leg_d, _callee_c) = another_lite_call(&datapath, &other).await;
+        let captured = nominating_check(&[0x70; 12], 900);
+        other
+            .send_to(&captured, leg_c.local_addr)
+            .await
+            .expect("check");
+        let _ = recv(&other).await;
+
+        stranger
+            .send_to(&captured, leg_a.local_addr)
+            .await
+            .expect("replay");
+        let _ = recv(&stranger).await;
+        assert!(!heard(&stranger, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
+        assert!(
+            datapath.take_ice_move_probes().is_empty(),
+            "the stranger's media is not probed"
+        );
+        // The standing proposal still probes the peer's media, and its verified probe commits.
+        assert!(!heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 3)).await);
+        let probes = datapath.take_ice_move_probes();
+        assert_eq!(probes.len(), 1, "{probes:?}");
+        assert_eq!(probes[0].source, second_addr);
+        assert!(datapath.settle_ice_move_probe(&probes[0], true));
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_move_reverted_by_the_engine_keeps_its_hold_down() {
+        // The engine reverts a committed move to the pair its full agent announced: the revert is
+        // not a move of the peer's, and the hold-down of the move it undoes still stands.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, second_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, _leg_b, callee) = lite_call_selected_from(&datapath, &first).await;
+        second
+            .send_to(&nominating_check(&[0x70; 12], 900), leg_a.local_addr)
+            .await
+            .expect("nominate second");
+        let _ = recv(&second).await;
+        assert!(heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
+        assert_eq!(datapath.take_ice_moves(), vec![(leg_a.id, second_addr)]);
+        let generation = datapath.ice_generation(leg_a.id);
+        assert!(datapath.adopt_source_in_session(leg_a.id, first_addr, generation));
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+
+        second
+            .send_to(&nominating_check(&[0x71; 12], 900), leg_a.local_addr)
+            .await
+            .expect("nominate second again");
+        let _ = recv(&second).await;
+        assert!(!heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 3)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+        // After it, the same proposal commits on the peer's next packet.
+        datapath.advance_clock(ICE_MOVE_HOLD_DOWN_TICKS);
+        assert!(heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 4)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_nomination_signed_with_the_wrong_password_moves_nothing() {
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, second_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, _leg_b, callee) = lite_call_selected_from(&datapath, &first).await;
+
+        let forged = stun::client::binding_request_ice(
+            &[2u8; 12],
+            "ENG:remote",
+            b"guessed",
+            900,
+            stun::client::IceRole::Controlling(1),
+            true,
+        );
+        second
+            .send_to(&forged, leg_a.local_addr)
+            .await
+            .expect("forged");
+        assert!(!heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+
+        // Control: the same check signed with the password moves it.
+        second
+            .send_to(&nominating_check(&[3u8; 12], 900), leg_a.local_addr)
+            .await
+            .expect("nominate");
+        let _ = recv(&second).await;
+        assert!(heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 3)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_aggressive_nominator_stays_on_the_pair_it_sends_media_from() {
+        // RFC 5245 aggressive nomination: USE-CANDIDATE on every check, of every pair, while media
+        // stays on the highest-priority one. Nominations of the others propose; no media follows.
+        let datapath = UdpLoopbackDatapath::new();
+        let (best, best_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (worse, _) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, _leg_b, callee) = lite_call_selected_from(&datapath, &best).await;
+
+        for round in 0..4u8 {
+            worse
+                .send_to(&nominating_check(&[10 + round; 12], 100), leg_a.local_addr)
+                .await
+                .expect("nominate worse");
+            let _ = recv(&worse).await;
+            best.send_to(&nominating_check(&[20 + round; 12], 500), leg_a.local_addr)
+                .await
+                .expect("nominate best");
+            let _ = recv(&best).await;
+            assert!(
+                heard(
+                    &best,
+                    &leg_a,
+                    &callee,
+                    &rtp(0xABCD_0001, u16::from(round) + 2)
+                )
+                .await
+            );
+            datapath.advance_clock(ICE_MOVE_HOLD_DOWN_TICKS);
+        }
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(best_addr));
+        assert!(datapath.take_ice_moves().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nominations_that_alternate_move_the_path_at_most_once_per_hold_down() {
+        // A peer flapping between two pairs, sending from each as it nominates it.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, second_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, _leg_b, callee) = lite_call_selected_from(&datapath, &first).await;
+
+        let mut transaction = 2u8;
+        let mut sequence = 2u16;
+        for _ in 0..3 {
+            for (peer, ..) in [(&second, second_addr), (&first, first_addr)] {
+                peer.send_to(&nominating_check(&[transaction; 12], 300), leg_a.local_addr)
+                    .await
+                    .expect("nominate");
+                let _ = recv(peer).await;
+                let _ = heard(peer, &leg_a, &callee, &rtp(0xABCD_0001, sequence)).await;
+                transaction += 1;
+                sequence += 1;
+            }
+        }
+        assert_eq!(
+            datapath.take_ice_moves(),
+            vec![(leg_a.id, second_addr)],
+            "one move inside the hold-down, however often the peer flaps"
+        );
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+
+        // After the hold-down the pending move back commits on the peer's next packet from it.
+        datapath.advance_clock(ICE_MOVE_HOLD_DOWN_TICKS);
+        assert!(heard(&first, &leg_a, &callee, &rtp(0xABCD_0001, sequence)).await);
+        assert_eq!(datapath.take_ice_moves(), vec![(leg_a.id, first_addr)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn media_of_another_stream_from_the_nominated_pair_moves_nothing() {
+        // The move continues the stream the path carries (RFC 3550 §8): another SSRC from the
+        // proposed source is not the peer moving.
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, second_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, _leg_b, callee) = lite_call_selected_from(&datapath, &first).await;
+
+        second
+            .send_to(&nominating_check(&[2u8; 12], 900), leg_a.local_addr)
+            .await
+            .expect("nominate");
+        let _ = recv(&second).await;
+        assert!(!heard(&second, &leg_a, &callee, &rtp(0x0BAD_0BAD, 1)).await);
+        assert!(!heard(&second, &leg_a, &callee, &rtcp_sender_report(0xABCD_0001)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
+        assert!(heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(second_addr));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_proposed_move_lapses_when_no_media_follows_it() {
+        let datapath = UdpLoopbackDatapath::new();
+        let (first, first_addr) = phone_at(Ipv4Addr::new(127, 0, 0, 2)).await;
+        let (second, _) = phone_at(Ipv4Addr::new(127, 0, 0, 3)).await;
+        let (leg_a, _leg_b, callee) = lite_call_selected_from(&datapath, &first).await;
+
+        second
+            .send_to(&nominating_check(&[2u8; 12], 900), leg_a.local_addr)
+            .await
+            .expect("nominate");
+        let _ = recv(&second).await;
+        datapath.advance_clock(ICE_MOVE_HOLD_DOWN_TICKS + 1);
+        assert!(!heard(&second, &leg_a, &callee, &rtp(0xABCD_0001, 2)).await);
+        assert_eq!(datapath.ice_validated_source(leg_a.id), Some(first_addr));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5012,7 +6207,7 @@ mod tests {
         assert!(
             !datapath
                 .inner
-                .commit_nomination(leg.id, old_addr, priority, generation),
+                .commit_nomination(leg.id, old_addr, (priority, None), generation),
             "a check of the old session selects nothing in the new one"
         );
         assert_eq!(datapath.ice_validated_source(leg.id), None);
@@ -5024,12 +6219,14 @@ mod tests {
         let _ = recv(&new).await;
         assert_eq!(datapath.ice_validated_source(leg.id), Some(new_addr));
 
-        // The same split, with no restart in between, commits.
-        let current = datapath.inner.session_generation(leg.id);
+        // The same split, with no restart in between, commits (on a leg nothing selected yet).
+        let fresh = datapath.alloc_endpoint().await.expect("alloc");
+        datapath.set_ice(fresh.id, Some(config("ENG")));
+        let current = datapath.inner.session_generation(fresh.id);
         assert!(
             datapath
                 .inner
-                .commit_nomination(leg.id, new_addr, 200, current),
+                .commit_nomination(fresh.id, new_addr, (200, None), current),
             "a check of the current session commits"
         );
     }
@@ -5052,7 +6249,7 @@ mod tests {
         assert!(
             !datapath
                 .inner
-                .commit_nomination(leg.id, peer_addr, 900, generation),
+                .commit_nomination(leg.id, peer_addr, (900, None), generation),
             "the first session's check does not commit into its namesake"
         );
         assert_eq!(datapath.ice_validated_source(leg.id), None);
@@ -5098,7 +6295,7 @@ mod tests {
             let committed = datapath.inner.commit_nomination_between(
                 leg.id,
                 peer_addr,
-                900,
+                (900, None),
                 generation,
                 || {
                     // Give the restart every chance to land inside the commit.

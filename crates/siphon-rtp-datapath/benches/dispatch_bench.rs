@@ -9,6 +9,10 @@
 //!   per-packet cost, syscalls included, so it says what a dispatch change is worth *in
 //!   proportion*. It is loopback-socket bound and drifts several percent run to run — read it for
 //!   scale, not as a tight gate.
+//! * **`redirect_ice_validated_pending_probe_capped_160`** — a keyed leg with a later nomination
+//!   standing whose probes are used up, flooded from the proposed source: every datagram is refused
+//!   at the gate after the probe admission check (`docs/security-and-nat.md` §4 layer 4, "a later
+//!   nomination"). Reported per burst with one delivered datagram from the selected path closing it.
 //! * **`ice_gate_*`** — the layer-4 ICE gate's map lookups in isolation
 //!   (`docs/security-and-nat.md` §4 layer 4). [`Datapath::ice_validated_source`] performs exactly
 //!   the lookups the gate performs — `ice.contains_key`, then `latched.get` only when that hit — so
@@ -26,7 +30,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
 use siphon_rtp_datapath::udp::UdpLoopbackDatapath;
 use siphon_rtp_datapath::{
-    Datapath, Endpoint, FlowAction, ForwardRule, IceConfig, LatchPolicy, SourceFilter,
+    Datapath, Endpoint, FlowAction, ForwardRule, IceConfig, IceMoveAuthority, LatchPolicy,
+    SourceFilter,
 };
 use tokio::net::UdpSocket;
 use tokio::runtime::Runtime;
@@ -121,6 +126,51 @@ fn bench_dispatch(criterion: &mut Criterion) {
                 }
                 for _ in 0..BURST {
                     black_box(ice_receiver.recv_async().await.expect("redirected packet"));
+                }
+            });
+        });
+    });
+
+    // --- The same path with a later nomination standing on the endpoint (docs/security-and-nat.md
+    // §4 layer 4, "a later nomination"): a plain leg, its peer's media still arriving on the old pair.
+    // What a standing proposal adds per packet is the authority read from the cached route and the
+    // check of a stream the path already carries; set against `redirect_ice_validated_160`.
+    let (pending_datapath, pending_endpoint, pending_peer) = runtime.block_on(async {
+        let datapath = UdpLoopbackDatapath::new();
+        let endpoint = datapath.alloc_endpoint().await.expect("alloc");
+        datapath
+            .install_flow(endpoint.id, FlowAction::Redirect)
+            .expect("redirect flow");
+        let (peer, peer_addr) = phone().await;
+        arm_ice(&datapath, &endpoint, peer_addr);
+        let moved: SocketAddr = (Ipv4Addr::LOCALHOST, 9).into();
+        datapath.set_ice_move_authority(endpoint.id, IceMoveAuthority::Media);
+        // The path carries the peer's stream first: a silent plain leg refuses every move.
+        peer.send_to(&sample_packet(), endpoint.local_addr)
+            .await
+            .expect("send");
+        datapath.rx().recv_async().await.expect("the path's media");
+        let generation = datapath.ice_generation(endpoint.id);
+        assert!(datapath.propose_ice_move(endpoint.id, moved, generation));
+        (datapath, endpoint, peer)
+    });
+    let pending_receiver = pending_datapath.rx();
+    group.bench_function("redirect_ice_validated_pending_move_160", |bencher| {
+        bencher.iter(|| {
+            runtime.block_on(async {
+                for _ in 0..BURST {
+                    pending_peer
+                        .send_to(black_box(&packet), pending_endpoint.local_addr)
+                        .await
+                        .expect("send");
+                }
+                for _ in 0..BURST {
+                    black_box(
+                        pending_receiver
+                            .recv_async()
+                            .await
+                            .expect("redirected packet"),
+                    );
                 }
             });
         });
@@ -323,5 +373,70 @@ fn bench_dispatch(criterion: &mut Criterion) {
     }
 }
 
-criterion_group!(benches, bench_dispatch);
+/// A keyed leg with a later nomination standing and its probes used up, flooded from the proposed
+/// source: each datagram costs the gate's probe admission (capped) and is refused. One datagram from
+/// the selected path closes each burst; the socket is FIFO, so its delivery means the flood before it
+/// was handled.
+fn bench_probe_capped(criterion: &mut Criterion) {
+    let runtime = Runtime::new().expect("tokio runtime");
+    let packet = sample_packet();
+    let mut group = criterion.benchmark_group("datapath_ice_probe");
+    group.throughput(Throughput::Elements(BURST as u64));
+    let (probe_datapath, probe_endpoint, probe_peer, probe_flood) = runtime.block_on(async {
+        let datapath = UdpLoopbackDatapath::new();
+        let endpoint = datapath.alloc_endpoint().await.expect("alloc");
+        datapath
+            .install_flow(endpoint.id, FlowAction::Redirect)
+            .expect("redirect flow");
+        let (peer, peer_addr) = phone().await;
+        let (flood, flood_addr) = phone().await;
+        arm_ice(&datapath, &endpoint, peer_addr);
+        datapath.set_ice_move_authority(endpoint.id, IceMoveAuthority::Authenticated);
+        let generation = datapath.ice_generation(endpoint.id);
+        assert!(datapath.propose_ice_move(endpoint.id, flood_addr, generation));
+        let mut settled = 0;
+        while settled < siphon_rtp_datapath::ICE_MOVE_PROBES_PER_PROPOSAL {
+            flood
+                .send_to(&sample_packet(), endpoint.local_addr)
+                .await
+                .expect("send");
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            for probe in datapath.take_ice_move_probes() {
+                assert!(!datapath.settle_ice_move_probe(&probe, false));
+                settled += 1;
+            }
+        }
+        (datapath, endpoint, peer, flood)
+    });
+    let probe_receiver = probe_datapath.rx();
+    group.bench_function(
+        "redirect_ice_validated_pending_probe_capped_160",
+        |bencher| {
+            bencher.iter(|| {
+                runtime.block_on(async {
+                    for _ in 0..BURST {
+                        probe_flood
+                            .send_to(black_box(&packet), probe_endpoint.local_addr)
+                            .await
+                            .expect("send");
+                    }
+                    probe_peer
+                        .send_to(black_box(&packet), probe_endpoint.local_addr)
+                        .await
+                        .expect("send");
+                    black_box(
+                        probe_receiver
+                            .recv_async()
+                            .await
+                            .expect("redirected packet"),
+                    );
+                });
+            });
+        },
+    );
+
+    group.finish();
+}
+
+criterion_group!(benches, bench_dispatch, bench_probe_capped);
 criterion_main!(benches);

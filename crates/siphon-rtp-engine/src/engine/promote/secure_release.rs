@@ -203,7 +203,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             _ => self.release_dtls_bridge(call_id, &hold, near, far).await?,
         }
         if let Some(mut call) = self.calls.get_mut(call_id) {
-            call.pipeline = hold.original;
+            self.set_pipeline(&mut call, hold.original);
             call.secure_hold = None;
         }
         // What was attached to the call rides the path it is on now: a tee or a recording that
