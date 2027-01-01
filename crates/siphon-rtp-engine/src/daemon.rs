@@ -1374,6 +1374,7 @@ where
                 srtcp_lease_refused: conference.srtcp_ledger().lease_refused(),
                 srtcp_ledger_install_refused: conference.srtcp_ledger().install_refused(),
                 pcap: gauge_engine.pcap_gauges(),
+                ice_moves: gauge_engine.datapath().ice_move_totals(),
             }
         };
         tokio::spawn(metrics::serve_metrics(metrics_listener, metrics, live));

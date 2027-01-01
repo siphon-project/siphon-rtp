@@ -1261,7 +1261,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             self.media.stop(call_id).await;
         }
         if let Some(mut call) = self.calls.get_mut(call_id) {
-            call.pipeline = PipelineKind::Ws;
+            self.set_pipeline(&mut call, PipelineKind::Ws);
         }
         self.carry_x3_across_answer(call_id).await;
         Ok(())
@@ -1319,7 +1319,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         let to_actor = self.x3_sessions.contains_key(call_id);
         if to_actor {
             if let Some(mut call) = self.calls.get_mut(call_id) {
-                call.pipeline = takeover.restore_pipeline;
+                self.set_pipeline(&mut call, takeover.restore_pipeline);
             }
             self.carry_x3_across_answer(call_id).await;
         }
@@ -1343,7 +1343,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         }
         if owned_by_actor.is_empty() {
             if let Some(mut call) = self.calls.get_mut(call_id) {
-                call.pipeline = takeover.restore_pipeline;
+                self.set_pipeline(&mut call, takeover.restore_pipeline);
             }
             // No actor took the relay (not intercepted, or it could not be rebuilt and the
             // interception ended): an interception attached since goes onto the restored relay.
@@ -1732,7 +1732,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
                 far.remote_rtp = Some(info.remote_rtp);
                 far.remote_rtcp = Some(info.remote_rtcp);
             }
-            call.pipeline = PipelineKind::Ws;
+            self.set_pipeline(&mut call, PipelineKind::Ws);
             call.far_received_from = far_received_from;
             call.pending_far_reoffer = None;
             call.near_local_candidates = near_ice_candidates;

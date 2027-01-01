@@ -1227,7 +1227,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         for endpoint in far.endpoint_ids() {
             if let Some(held) = self.early_ice.take_early(endpoint) {
                 if !agent_endpoints.contains(&endpoint) {
-                    self.datapath.set_ice(endpoint, None);
+                    self.release_early_arming(endpoint, &held, &config);
                     early_held.push((endpoint, held));
                 }
             }
@@ -1267,7 +1267,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         if let (true, Some(remote)) = (far_uses_ice, &far_remote_ice) {
             for (endpoint, held) in &early_held {
                 if let Some((source, priority)) =
-                    Self::early_nominated_source(held, creds, &remote.ufrag)
+                    Self::early_nominated_source(&held.checks, creds, &remote.ufrag)
                 {
                     // With its nomination priority, so a delayed lower one cannot move the path.
                     self.datapath
