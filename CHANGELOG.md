@@ -28,10 +28,11 @@ workspace, driven by the git tag (see [VERSIONING.md](VERSIONING.md)).
   and once it has forgotten one, a leg on the rule refuses every later nomination until an ICE
   restart. That is about 85 minutes of one browser's checks, but a session's RTP and RTCP endpoints,
   or two legs offered with one credential set, fill it two to four times faster (about 21 to 42
-  minutes). A session restored from an HA snapshot, or one whose early checks the engine answered
-  before the datapath saw them, starts in that fail-closed state; clearing and reinstalling the same
-  credentials keeps the memory. A replayed check no longer selects an endpoint of the session that
-  was not nominated yet. Under `--ice-full` those rule legs, and keyed legs before
+  minutes). A session restored from an HA snapshot starts in that fail-closed state; the nominating
+  checks the engine answered before the answer are entered into the memory instead (up to 16 per
+  endpoint, fail-closed past that); clearing and reinstalling the same credentials keeps the memory.
+  A replayed check no longer selects an endpoint of the session that was not nominated yet, and on a
+  fail-closed session no check on the wire does. Under `--ice-full` those rule legs, and keyed legs before
   their first key, never follow a later nomination, as in 1.15.0. A DTLS caller that switches pair
   before its handshake now keys on the new pair instead of having its flights refused. A proposal the
   agent takes back is withdrawn, and a move the agent no longer stands behind puts the path back on

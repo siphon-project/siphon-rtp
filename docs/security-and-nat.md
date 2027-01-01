@@ -589,11 +589,15 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
     Once a session's memory is full and has forgotten a check, a replay of that check would look
     fresh: from then on no later nomination in the session moves a path without proof. A plain leg
     still moves on its peer's stream and a keyed leg on its authenticated probe, as always; a leg on
-    the ICE rule refuses every later nomination, counted, until an ICE restart. The crossing is logged
-    once per session and counted (`ice_sessions_fail_closed_total`). A session whose checks the
-    datapath never saw starts in that state: one restored from an HA snapshot, whose memory did not
-    travel, and one whose early checks the engine answered before the credentials were installed.
-    Clearing the credentials and installing the same ones again (a local offer re-armed) keeps the
+    the ICE rule refuses every later nomination, counted, until an ICE restart, and no check on the
+    wire selects an endpoint not nominated yet (only a nomination the engine authenticated itself
+    does). The crossing is logged once per session and counted (`ice_sessions_fail_closed_total`). A
+    session restored from an HA snapshot starts in that state, since its memory did not travel. The
+    nominating checks the engine answered itself before the answer (a browser callee checks before
+    its answer arrives) are handed over instead: up to 16 transaction IDs per endpoint are entered
+    into the memory at the answer, so a replay of one is refused and the session stays open; only
+    when more arrived does it start fail-closed. A check that nominates nothing is not kept, since
+    it cannot be replayed as a nomination (USE-CANDIDATE sits under MESSAGE-INTEGRITY). Clearing the credentials and installing the same ones again (a local offer re-armed) keeps the
     memory; removing the endpoint drops it.
   - **A later nomination moves the path only on the proof the leg can give** ("a later nomination").
     The engine classifies both legs of a call every time the call's pipeline is set
@@ -633,7 +637,11 @@ bytes before it, so a spliced `USE-CANDIDATE` or `PRIORITY` on a captured check 
     path; the check alone moves nothing, and a replay the session remembers proposes nothing. Once
     the session has forgotten a check, a replay of one can replace a standing proposal on a `Media`
     or `Authenticated` leg; the path still moves only on the stream or the probe. A `Media` leg whose
-    path has carried no stream carries the `IceRule` risk below until it carries one.
+    path has carried no stream carries the `IceRule` risk below until it carries one. A packet
+    spoofed from the current path in a known SSRC moves the sequence the path last carried, so the
+    peer's next packet from the proposed source may not continue it and the commit waits for one that
+    does (the peer's next packet on the current path resets it): such a packet can delay a move, never
+    cause one.
     **Residual risk on an `IceRule` leg:** until its session forgets a check, the move needs a fresh
     nominating check authenticated with the peer's ICE credentials and nothing more, and it happens at
     once, the trust ice-lite gave every leg before; a replay of a check the session saw moves nothing,
