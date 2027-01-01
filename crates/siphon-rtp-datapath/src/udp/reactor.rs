@@ -86,7 +86,8 @@ pub(super) struct Shard {
 }
 
 enum Command {
-    Add(Slot),
+    /// Boxed: a slot is sent once per endpoint, and inline it would size every command.
+    Add(Box<Slot>),
     /// Drop the slot, then acknowledge (when anyone waits for it).
     Remove {
         endpoint: EndpointId,
@@ -186,12 +187,12 @@ impl Reactor {
     ) -> io::Result<Arc<Shard>> {
         let shard = self.shard_for(inner, endpoint)?;
         // Queued before the socket is watched, so the slot exists before any event for it.
-        shard.command(Command::Add(Slot {
+        shard.command(Command::Add(Box::new(Slot {
             endpoint,
             socket: socket.clone(),
             stats,
             route: None,
-        }))?;
+        })))?;
         if let Err(error) = shard.epoll.add(socket.get_ref(), endpoint.0) {
             let _ = shard.command(Command::Remove {
                 endpoint,
@@ -335,7 +336,7 @@ fn run(
         while let Ok(command) = commands.try_recv() {
             match command {
                 Command::Add(slot) => {
-                    slots.insert(slot.endpoint.0, slot);
+                    slots.insert(slot.endpoint.0, *slot);
                 }
                 Command::Remove { endpoint, done } => {
                     slots.remove(&endpoint.0);

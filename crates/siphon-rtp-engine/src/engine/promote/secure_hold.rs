@@ -293,7 +293,7 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
     pub(super) fn record_hold(&self, call_id: &str, hold: SecureHold) {
         if let Some(mut call) = self.calls.get_mut(call_id) {
             if let Some(twin) = hold.original.held_twin() {
-                call.pipeline = twin;
+                self.set_pipeline(&mut call, twin);
             }
             call.secure_hold = Some(hold);
         }

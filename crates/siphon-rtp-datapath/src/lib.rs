@@ -24,11 +24,13 @@ use bytes::Bytes;
 #[cfg(any(test, feature = "conformance"))]
 pub mod conformance;
 pub mod dscp;
+mod ice_move;
 pub mod pktinfo;
 pub mod udp;
 mod udp_relay;
 
 pub use dscp::{Dscp, DscpParseError};
+pub use ice_move::*;
 /// The SSRC-consistent latch state machine (docs/security-and-nat.md §4 layer 3) and the RTP SSRC
 /// reader it keys on, re-exported so every userspace latch runs the one definition the in-kernel fast
 /// path runs.
@@ -474,6 +476,10 @@ pub enum StunCheckOutcome {
 /// the highest-priority nominated pair is selected). A lower-priority later nomination never moves
 /// an established path; an equal-or-higher one may, which keeps RFC 5245 aggressive nomination
 /// (USE-CANDIDATE on every check) working.
+///
+/// The ICE rule ([`IceMoveAuthority::IceRule`]). The loopback backend applies it hardened (once per
+/// nominating check, never on a replay or retransmission of one) and only to the legs whose media
+/// cannot confirm a move; the XDP backend still applies it unhardened to every leg.
 #[must_use]
 pub fn nomination_supersedes(current: Option<u32>, candidate: u32) -> bool {
     current.is_none_or(|selected| candidate >= selected)
@@ -484,8 +490,9 @@ pub fn nomination_supersedes(current: Option<u32>, candidate: u32) -> bool {
 ///
 /// Both backends run *this* code rather than their own copy, so the loopback and XDP datapaths can
 /// never drift on what authenticates a check or what nominates. The caller does the side-effects:
-/// transmit the response to `source`, and, only when the outcome carries a nomination that
-/// [`nomination_supersedes`] the current one, adopt `source` as the media path (RFC 8445 §7.3.1.5).
+/// transmit the response to `source`, and, when the outcome carries a nomination, adopt `source` as
+/// the media path if the session has selected none (RFC 8445 §7.3.1.5), or else propose a move the
+/// peer's media must confirm ([`IceMoveState`], docs/security-and-nat.md §4 layer 4).
 ///
 /// The check must be a Binding **request** whose USERNAME leads with our local ufrag (RFC 8445
 /// §7.3: `<local>:<remote>`) and whose MESSAGE-INTEGRITY verifies under our local password — a
@@ -910,6 +917,104 @@ pub trait Datapath: Send + Sync {
     /// backend that keeps no nomination state.
     fn adopt_nominated_source(&self, endpoint: EndpointId, source: SocketAddr, _priority: u32) {
         self.adopt_source(endpoint, source);
+    }
+
+    /// Propose moving `endpoint`'s ICE path to `source`, for a later nomination made under session
+    /// `generation` (docs/security-and-nat.md §4 layer 4, "a later nomination"). The caller has
+    /// established that the pair is built from a signalled candidate and that a fresh check
+    /// authenticated it; this records the proposal, and the datapath commits it only when the peer's
+    /// own media arrives from `source` outside the hold-down of the last move
+    /// ([`ice_move_confirmed`]). A proposal changes nothing on its own. A newer one replaces it.
+    /// Returns whether it was recorded: not when the session has moved on, the endpoint has no ICE
+    /// credentials or no selected path yet, `source` already is the path, or the endpoint is
+    /// [`IceMoveAuthority::IceRule`] (a full agent's later nomination is not followed there; the
+    /// refusal is counted).
+    ///
+    /// Default: refuses, for a backend with no ICE support at all.
+    fn propose_ice_move(
+        &self,
+        _endpoint: EndpointId,
+        _source: SocketAddr,
+        _generation: u64,
+    ) -> bool {
+        false
+    }
+
+    /// Withdraw the move of `endpoint`'s path to `source` proposed by
+    /// [`propose_ice_move`](Self::propose_ice_move), if it is still the standing proposal: the agent
+    /// no longer stands behind it (the peer took the nomination back, nominated another pair, or the
+    /// pair failed), so the peer's media from `source` must not commit it. A proposal to another
+    /// source is left alone. Returns whether one was withdrawn. Default: nothing to withdraw.
+    fn withdraw_ice_move(&self, _endpoint: EndpointId, _source: SocketAddr) -> bool {
+        false
+    }
+
+    /// Set what may move `endpoint`'s path to a later nomination ([`IceMoveAuthority`]), from how the
+    /// leg is keyed. Every call starts a new authority epoch and drops what was proposed or probed
+    /// before, so the engine calls it whenever the leg's keying changes, and a keyed leg goes from
+    /// [`IceMoveAuthority::IceRule`] to [`IceMoveAuthority::Authenticated`] once its first key is
+    /// installed. An endpoint never set is `IceRule`. Default: ignored, for a backend that follows no
+    /// later nomination.
+    fn set_ice_move_authority(&self, _endpoint: EndpointId, _authority: IceMoveAuthority) {}
+
+    /// The ICE session `config` names had nominating checks on `endpoint` that this backend never
+    /// saw and cannot be handed: the call was restored from a node that answered them, or the engine
+    /// answered more before the answer than it keeps (otherwise it hands them over with
+    /// [`seed_ice_checks`](Self::seed_ice_checks)). A replay of one would look fresh, so the session
+    /// goes fail-closed at once (no later nomination moves a path on the ICE rule until an ICE
+    /// restart), whether or not the credentials are installed yet. Default: ignored, for a backend
+    /// that follows no later nomination.
+    fn mark_ice_checks_unseen(&self, _endpoint: EndpointId, _config: &IceConfig) {}
+
+    /// The ICE session `config` names had these nominating checks (their transaction IDs) on
+    /// `endpoint` answered before this backend saw them: the engine answered them before the
+    /// answer. Each is entered into the session's replay memory as seen, whether or not the
+    /// credentials are installed yet, so a replay of one later is refused. Default: ignored, for a
+    /// backend that follows no later nomination.
+    fn seed_ice_checks(
+        &self,
+        _endpoint: EndpointId,
+        _config: &IceConfig,
+        _transactions: &[[u8; 12]],
+    ) {
+    }
+
+    /// The datagrams copied from the proposed source of an [`IceMoveAuthority::Authenticated`]
+    /// endpoint since the last call ([`IceMoveProbe`]), each for the engine to verify with the leg's
+    /// keys and settle ([`settle_ice_move_probe`](Self::settle_ice_move_probe)). None of them was
+    /// delivered. Default: none.
+    fn take_ice_move_probes(&self) -> Vec<IceMoveProbe> {
+        Vec::new()
+    }
+
+    /// The engine's verdict on `probe`: `authenticated` when its tag verified under the leg's inbound
+    /// key, read-only. Commits the move when it did, the probe's epoch is still the endpoint's
+    /// authority epoch, its source is still the proposal of the current session, and the move is
+    /// outside the hold-down and before the proposal lapsed; checked and written in one step. A probe
+    /// that does not commit only frees the next datagram from the source to probe again. Returns
+    /// whether the move was committed. Default: refuses.
+    fn settle_ice_move_probe(&self, _probe: &IceMoveProbe, _authenticated: bool) -> bool {
+        false
+    }
+
+    /// What `endpoint` did not follow in its current ICE session ([`IceMoveCounters`]). Default: none.
+    fn ice_move_counters(&self, _endpoint: EndpointId) -> IceMoveCounters {
+        IceMoveCounters::default()
+    }
+
+    /// What every endpoint did not follow over this backend's lifetime, the sum of what
+    /// [`ice_move_counters`](Self::ice_move_counters) counted, kept across sessions and endpoints.
+    /// Default: none.
+    fn ice_move_totals(&self) -> IceMoveCounters {
+        IceMoveCounters::default()
+    }
+
+    /// The moves committed since the last call, oldest first, each `(endpoint, new source)`: the
+    /// endpoint's layer-4 gate already admits the new source and refuses the old one; the caller
+    /// re-points whatever else follows the path (consent, egress of the legs it bridges). Default:
+    /// none.
+    fn take_ice_moves(&self) -> Vec<(EndpointId, SocketAddr)> {
+        Vec::new()
     }
 
     /// The endpoint's ICE session generation: it changes whenever the endpoint's responder
@@ -1363,6 +1468,51 @@ mod tests {
         );
     }
 
+    fn rtp_with_ssrc(ssrc: u32) -> Vec<u8> {
+        let mut packet = vec![0x80, 0, 0, 1, 0, 0, 0, 0];
+        packet.extend_from_slice(&ssrc.to_be_bytes());
+        packet.extend_from_slice(&[0u8; 20]);
+        packet
+    }
+
+    #[test]
+    fn a_session_memory_refuses_a_replay_and_forgets_only_past_its_capacity() {
+        let transaction = |index: usize| {
+            let mut transaction = [0u8; 12];
+            transaction[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            transaction
+        };
+        let mut memory = IceNominationMemory::default();
+        assert!(memory.first_sight_of(transaction(0)));
+        assert!(
+            !memory.first_sight_of(transaction(0)),
+            "a retransmission or replay"
+        );
+        for index in 1..ICE_REMEMBERED_NOMINATIONS {
+            assert!(memory.first_sight_of(transaction(index)));
+        }
+        assert!(!memory.has_forgotten());
+        assert!(
+            !memory.first_sight_of(transaction(0)),
+            "at capacity the oldest is still remembered"
+        );
+        assert!(memory.first_sight_of(transaction(ICE_REMEMBERED_NOMINATIONS)));
+        assert!(memory.has_forgotten());
+        assert!(
+            memory.first_sight_of(transaction(0)),
+            "the oldest was forgotten, so its replay looks fresh: hence has_forgotten"
+        );
+    }
+
+    fn proposal_from(source: SocketAddr) -> IceMoveProposal {
+        IceMoveProposal {
+            source,
+            generation: 7,
+            proposed_at: 10_000_000,
+            priority: None,
+        }
+    }
+
     #[test]
     fn a_nomination_supersedes_nothing_lower_and_everything_equal_or_higher() {
         // RFC 8445 §8.1.1: the highest-priority nominated pair wins; equal may move (aggressive
@@ -1371,6 +1521,200 @@ mod tests {
         assert!(nomination_supersedes(Some(100), 101));
         assert!(nomination_supersedes(Some(100), 100));
         assert!(!nomination_supersedes(Some(100), 99));
+    }
+
+    #[test]
+    fn media_from_the_proposed_source_on_the_same_stream_commits_a_move() {
+        let moved: SocketAddr = "192.0.2.20:5000".parse().unwrap();
+        let proposal = proposal_from(moved);
+        let media = rtp_with_ssrc(0x1234);
+        assert!(ice_move_confirmed(
+            &proposal,
+            (moved, &media),
+            7,
+            None,
+            10_020_000,
+            &[carried(0x1234)]
+        ));
+        // A path that carried no stream has nothing to continue: no RTP commits a move on it.
+        assert!(!ice_move_confirmed(
+            &proposal,
+            (moved, &media),
+            7,
+            None,
+            10_020_000,
+            &[]
+        ));
+    }
+
+    /// A stream the path carried, last at sequence 0 (the test packets carry sequence 1).
+    fn carried(ssrc: u32) -> IceMoveStream {
+        IceMoveStream {
+            ssrc,
+            last_sequence: 0,
+        }
+    }
+
+    #[test]
+    fn only_a_packet_continuing_the_streams_sequence_commits_a_move() {
+        let moved: SocketAddr = "192.0.2.20:5000".parse().unwrap();
+        let proposal = proposal_from(moved);
+        let at = |sequence: u16| {
+            let mut packet = rtp_with_ssrc(0x1234);
+            packet[2..4].copy_from_slice(&sequence.to_be_bytes());
+            packet
+        };
+        let stream = |last_sequence| IceMoveStream {
+            ssrc: 0x1234,
+            last_sequence,
+        };
+        let confirms = |packet: &[u8], last: u16| {
+            ice_move_confirmed(
+                &proposal,
+                (moved, packet),
+                7,
+                None,
+                10_020_000,
+                &[stream(last)],
+            )
+        };
+        assert!(confirms(&at(101), 100), "the next packet");
+        assert!(
+            confirms(&at(100 + ICE_MOVE_SEQUENCE_WINDOW), 100),
+            "the far edge"
+        );
+        assert!(confirms(&at(4), 65_530), "across the wrap");
+        assert!(!confirms(&at(100), 100), "a repeat of the last one");
+        assert!(!confirms(&at(99), 100), "behind the stream");
+        assert!(
+            !confirms(&at(101 + ICE_MOVE_SEQUENCE_WINDOW), 100),
+            "beyond the window"
+        );
+    }
+
+    #[test]
+    fn nothing_but_the_peers_media_from_the_proposed_source_commits_a_move() {
+        let moved: SocketAddr = "192.0.2.20:5000".parse().unwrap();
+        let stranger: SocketAddr = "203.0.113.9:5000".parse().unwrap();
+        let proposal = proposal_from(moved);
+        let media = rtp_with_ssrc(0x1234);
+        let now = 10_020_000;
+        // Another source.
+        assert!(!ice_move_confirmed(
+            &proposal,
+            (stranger, &media),
+            7,
+            None,
+            now,
+            &[carried(0x1234)]
+        ));
+        // Another stream (an injected SSRC, RFC 3550 §8).
+        let foreign = rtp_with_ssrc(0x9999);
+        assert!(!ice_move_confirmed(
+            &proposal,
+            (moved, &foreign),
+            7,
+            None,
+            now,
+            &[carried(0x1234)]
+        ));
+        // RTCP and STUN are not media.
+        let mut rtcp = rtp_with_ssrc(0x1234);
+        rtcp[1] = 200;
+        assert!(!ice_move_confirmed(
+            &proposal,
+            (moved, &rtcp),
+            7,
+            None,
+            now,
+            &[carried(0x1234)]
+        ));
+        let stun = [
+            0u8, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert!(!ice_move_confirmed(
+            &proposal,
+            (moved, &stun),
+            7,
+            None,
+            now,
+            &[carried(0x1234)]
+        ));
+        assert!(!ice_move_confirmed(
+            &proposal,
+            (moved, &stun),
+            7,
+            None,
+            now,
+            &[]
+        ));
+        assert!(!ice_move_confirmed(
+            &proposal,
+            (moved, &rtcp),
+            7,
+            None,
+            now,
+            &[]
+        ));
+        // A DTLS record never confirms: a leg whose media is DTLS is not a Media leg.
+        let dtls = [23u8, 0xfe, 0xfd, 0, 1, 0, 0, 0, 0, 0, 5, 0, 1, 0];
+        for streams in [&[carried(0x1234)][..], &[]] {
+            assert!(!ice_move_confirmed(
+                &proposal,
+                (moved, &dtls),
+                7,
+                None,
+                now,
+                streams
+            ));
+        }
+        // A restart since the proposal.
+        assert!(!ice_move_confirmed(
+            &proposal,
+            (moved, &media),
+            8,
+            None,
+            now,
+            &[carried(0x1234)]
+        ));
+        // The proposal lapsed.
+        let lapsed = proposal.proposed_at + ICE_MOVE_PENDING_MICROS + 1;
+        assert!(!ice_move_confirmed(
+            &proposal,
+            (moved, &media),
+            7,
+            None,
+            lapsed,
+            &[carried(0x1234)]
+        ));
+    }
+
+    #[test]
+    fn a_move_inside_the_hold_down_of_the_last_one_is_not_committed() {
+        let moved: SocketAddr = "192.0.2.20:5000".parse().unwrap();
+        let proposal = proposal_from(moved);
+        let media = rtp_with_ssrc(0x1234);
+        let now = 10_020_000;
+        let last = Some(now - ICE_MOVE_HOLD_DOWN_MICROS + 1);
+        assert!(!ice_move_allowed(last, now));
+        assert!(!ice_move_confirmed(
+            &proposal,
+            (moved, &media),
+            7,
+            last,
+            now,
+            &[carried(0x1234)]
+        ));
+        let last = Some(now - ICE_MOVE_HOLD_DOWN_MICROS);
+        assert!(ice_move_allowed(last, now));
+        assert!(ice_move_confirmed(
+            &proposal,
+            (moved, &media),
+            7,
+            last,
+            now,
+            &[carried(0x1234)]
+        ));
     }
 
     #[test]
