@@ -19,7 +19,8 @@ use super::*;
 use crate::engine::join_leg::JoinPoint;
 use siphon_rtp_datapath::FlowAction;
 
-const HOST_REPORT_SSRC: u32 = 0x0A0A_0A0A;
+/// The SSRC of the host's own stream, which its RTCP carries (RFC 3550 §6.4.1).
+const HOST_REPORT_SSRC: u32 = CALLER_SSRC;
 const STRANGER_REPORT_SSRC: u32 = 0x0BAD_0BAD;
 /// RFC 3550 §12.1: the RTCP packet type of a `BYE`.
 const BYE: u8 = 203;
@@ -590,41 +591,63 @@ fn a_hold_before_the_join_leaves_the_last_real_rtcp_address_to_the_relay() {
 /// parties again, both ways (the kernel's own rules, reinstalled), and the same join then goes through.
 #[test]
 fn a_failed_join_gives_a_two_party_host_its_rtcp_relay_back_both_ways() {
-    on_big_stack(a_failed_join_restores_the_rtcp_relay_of(HostKeying::Plain));
-}
-
-#[test]
-fn a_failed_join_gives_a_two_party_sdes_host_its_rtcp_relay_back_both_ways() {
-    on_big_stack(a_failed_join_restores_the_rtcp_relay_of(HostKeying::Sdes));
-}
-
-async fn a_failed_join_restores_the_rtcp_relay_of(keying: HostKeying) {
-    let mut rig = separate_rtcp_rig(keying, true).await;
-    // What the datapath does with each RTCP port of the two-party host, and whether its RTCP crosses.
-    let before = rig.two_party_rtcp_flows();
-    assert!(before.0.is_some() && before.1.is_some(), "{before:?}");
-    if keying == HostKeying::Plain {
+    on_big_stack(async {
+        let mut rig = separate_rtcp_rig(HostKeying::Plain, true).await;
+        let before = rig.two_party_rtcp_flows();
+        assert!(before.0.is_some() && before.1.is_some(), "{before:?}");
         assert_two_party_rtcp_relayed(&mut rig).await;
-    }
-    rig.engine
-        .join_retarget_fault
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let result = rig.engine.handle(CLIENT, join_command()).await;
-    assert!(
-        matches!(&result, CmdResult::Error { reason } if reason.contains("injected")),
-        "{result:?}"
-    );
-    assert_eq!(
-        rig.two_party_rtcp_flows(),
-        before,
-        "both RTCP ports are routed as the join found them"
-    );
-    // A two-leg SDES host cannot be joined again after a failed join, with or without a separate RTCP
-    // port (its SRTP bridge has no flow on the leg afterwards); that is not what this covers.
-    if keying == HostKeying::Plain {
+        rig.engine
+            .join_retarget_fault
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = rig.engine.handle(CLIENT, join_command()).await;
+        assert!(
+            matches!(&result, CmdResult::Error { reason } if reason.contains("injected")),
+            "{result:?}"
+        );
+        assert_eq!(
+            rig.two_party_rtcp_flows(),
+            before,
+            "both RTCP ports are routed as the join found them"
+        );
         assert_two_party_rtcp_relayed(&mut rig).await;
         rig.join_ok().await;
-    }
+    });
+}
+
+/// A two-leg SDES host is a bridge between two actors: a failed join cannot rebuild it (its bridge
+/// flows are gone), so the failure says so, names the host to delete, and no RTCP crosses it any more.
+#[test]
+fn a_failed_join_stops_a_bridged_two_leg_sdes_host_and_names_it() {
+    on_big_stack(async {
+        let mut rig = separate_rtcp_rig(HostKeying::Sdes, true).await;
+        rig.engine
+            .join_retarget_fault
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = rig.engine.handle(CLIENT, join_command()).await;
+        let CmdResult::Error { reason } = result else {
+            panic!("expected a failure, got {result:?}");
+        };
+        assert!(
+            reason.contains("injected")
+                && reason.contains(&format!(
+                    "the host call's media path is stopped, delete call {CALLER_CALL}"
+                )),
+            "{reason}"
+        );
+        // Nothing of the host's RTCP crosses to the callee any more.
+        let callee = rig.callee_rtcp.take().expect("callee RTCP port");
+        let report = receiver_report(HOST_REPORT_SSRC);
+        for _ in 0..5 {
+            let wire = rig.sealed_for_host_port(&report);
+            let port = rig.caller_rtcp.as_ref().expect("port");
+            port.socket.send_to(&wire, port.engine).await.expect("send");
+        }
+        assert_eq!(
+            datagrams_within(&callee.socket, Duration::from_millis(300)).await,
+            0,
+            "a stopped host relays no RTCP"
+        );
+    });
 }
 
 /// The same when the failure is the redirect of the host's RTCP port itself.
@@ -671,13 +694,11 @@ async fn assert_two_party_rtcp_relayed(rig: &mut Rig) {
     let callee_engine = rig.callee_rtcp.as_ref().expect("callee RTCP port").engine;
     let mut relayed = false;
     for _ in 0..10 {
-        // An SDES host's RTCP is SRTCP: the restored call opens it before it sends it on.
-        let wire = rig.sealed_for_host_port(&report);
         rig.caller_rtcp
             .as_ref()
             .expect("port")
             .socket
-            .send_to(&wire, host_to)
+            .send_to(&report, host_to)
             .await
             .expect("send");
         if datagrams_within(
@@ -971,7 +992,7 @@ fn a_symmetric_hosts_rtcp_port_is_learned_once_and_only_on_its_own_ssrc() {
         let signalled = rig.caller_rtcp.take().expect("port");
         // Another SSRC from another port of the host's IP: nothing is learned from it.
         second
-            .send_to(&receiver_report(HOST_REPORT_SSRC), engine)
+            .send_to(&receiver_report(STRANGER_REPORT_SSRC), engine)
             .await
             .expect("send");
         assert_eq!(
@@ -1067,6 +1088,55 @@ fn a_host_reoffer_that_switches_to_rtcp_mux_is_refused() {
         assert!(
             reason.starts_with("reoffer: join-leg-address-changed:"),
             "{reason}"
+        );
+    });
+}
+
+/// A forged report from another port of the host's IP is not the host's: before the port is learned
+/// it needs the SSRC the host's RTP latched on, and after it only the learned port is heard, so a
+/// sender report or receiver report of a forger never reaches the browser under the relay's SSRC.
+#[test]
+fn a_forged_report_from_another_port_of_the_hosts_ip_never_reaches_the_browser() {
+    on_big_stack(async {
+        let mut rig = shaped_rig(
+            HostKeying::Plain,
+            false,
+            HostShape {
+                separate_rtcp: true,
+                symmetric: true,
+                ..HostShape::default()
+            },
+        )
+        .await;
+        rig.join_ok().await;
+        audio_both_ways(&mut rig).await;
+        let stream = rig.browser_stream_ssrc().await;
+        let (forger, _) = bound_on(5).await;
+        let engine = rig.host_rtcp_engine();
+        let forged = receiver_report(STRANGER_REPORT_SSRC);
+        for _ in 0..5 {
+            forger.send_to(&forged, engine).await.expect("send");
+        }
+        assert!(
+            !rig.browser_receives_rtcp(&forged, stream, Duration::from_millis(400))
+                .await,
+            "before the port is learned, another SSRC from another port is dropped"
+        );
+        let own = receiver_report(HOST_REPORT_SSRC);
+        assert!(rig.host_report_reaches_browser(&own, stream).await);
+        // What the retries left queued is not what the forger sends.
+        let _ = datagrams_within(&rig.browser.reflexive, Duration::from_millis(300)).await;
+        for _ in 0..5 {
+            forger
+                .send_to(&receiver_report(CALLER_SSRC), engine)
+                .await
+                .expect("send");
+            forger.send_to(&forged, engine).await.expect("send");
+        }
+        assert!(
+            !rig.browser_receives_rtcp(&own, stream, Duration::from_millis(400))
+                .await,
+            "after it, another port is dropped even with the right SSRC"
         );
     });
 }

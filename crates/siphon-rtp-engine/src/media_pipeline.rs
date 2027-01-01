@@ -844,7 +844,7 @@ pub struct Direction {
     /// [`Direction::handle`]). RTCP is rare next to RTP, but it is still per-call traffic and this
     /// keeps the relay allocation-free; it grows once to the largest compound the leg has seen.
     rtcp_scratch: Vec<u8>,
-    rtcp_followed: bool,
+    rtcp_learned_for: Option<std::net::IpAddr>,
     /// Sample-rate converter when the ingress codec rate differs from the egress codec rate.
     resampler: Option<Resampler>,
     /// Single-channel noise suppression on this direction's decoded ingress audio, applied in place
@@ -1783,7 +1783,7 @@ impl Direction {
             },
             egress_scratch: vec![0i16; egress_frame_samples as usize],
             rtcp_scratch: Vec::new(),
-            rtcp_followed: false,
+            rtcp_learned_for: None,
             resampler,
             noise_suppressor,
             echo_canceller,
@@ -1879,7 +1879,7 @@ impl Direction {
             echo_scratch: Vec::new(),
             egress_scratch: Vec::new(),
             rtcp_scratch: Vec::new(),
-            rtcp_followed: false,
+            rtcp_learned_for: None,
             resampler: None,
             // A relay-only leg forwards verbatim (never decodes), so there is nothing to suppress,
             // cancel or listen to for a record tone, and it produces no reference for the opposite
@@ -5484,12 +5484,14 @@ mod tests {
         assert!(out.is_empty());
     }
 
-    /// A subnet gate admits the block until the party's RTP has latched, then only the locked IP.
+    /// A subnet gate exists for carriers that split RTP and RTCP across nearby addresses: a
+    /// neighbour in the block is admitted for RTCP after the party's RTP has latched, as before.
     #[test]
-    fn a_subnet_gate_admits_a_partys_rtcp_only_from_the_locked_ip_once_rtp_latched() {
+    fn a_subnet_gate_admits_rtcp_from_a_neighbouring_ip_after_rtp_latched() {
         let mut call = symmetric_party_with_rtcp_port();
         call.a_to_b.accepted_source = SourceFilter::Subnet(addr("127.0.0.0:0").ip(), 24);
         let (mut out, mut events) = (Vec::new(), Vec::new());
+        call.process(&rx(1, A_ADDR, ulaw_rtp(1, 0xFF)), &mut out, &mut events);
         let report = receiver_report_of(0x1234_5678);
         assert_eq!(
             call.process(
@@ -5498,21 +5500,140 @@ mod tests {
                 &mut events
             ),
             Ingress::Accepted,
-            "before RTP latched the block is the gate"
+            "a neighbour in the block is admitted once the stream has latched"
         );
+        assert_eq!(
+            call.process(&rx(3, "198.51.100.9:5555", report), &mut out, &mut events),
+            Ingress::Refused,
+            "an address outside the block is not"
+        );
+    }
+
+    /// A source that has not passed the gates is refused whatever it sends, which is no sign of
+    /// life; a datagram of an admitted source that is not RTCP is dropped and counts as live.
+    #[test]
+    fn a_strangers_non_rtcp_is_refused_and_no_sign_of_life() {
+        let mut call = symmetric_party_with_rtcp_port();
+        let (mut out, mut events) = (Vec::new(), Vec::new());
         call.process(&rx(1, A_ADDR, ulaw_rtp(1, 0xFF)), &mut out, &mut events);
+        out.clear();
+        let stranger = call.process(
+            &rx(3, "127.0.0.9:5555", ulaw_rtp(2, 0xFF)),
+            &mut out,
+            &mut events,
+        );
+        assert_eq!(stranger, Ingress::Refused);
+        assert!(
+            !stranger.is_live(),
+            "a spray must not hold an idle call open"
+        );
+        let admitted = call.process(
+            &rx(3, "127.0.0.2:5555", ulaw_rtp(3, 0xFF)),
+            &mut out,
+            &mut events,
+        );
+        assert_eq!(admitted, Ingress::DroppedFromPeer);
+        assert!(out.is_empty());
+    }
+
+    /// A plain party's RTCP from another port of its own IP is a forgery unless it carries the SSRC
+    /// its RTP latched on, and once the port is learned only that address is admitted.
+    #[test]
+    fn a_plain_partys_rtcp_is_admitted_on_its_ssrc_and_then_from_the_learned_port_only() {
+        let mut call = symmetric_party_with_rtcp_port()
+            .with_plain_rtcp_port(false, Some((endpoint(3), addr("127.0.0.2:5001"))));
+        let (mut out, mut events) = (Vec::new(), Vec::new());
+        call.process(&rx(1, A_ADDR, ulaw_rtp(1, 0xFF)), &mut out, &mut events);
+        out.clear();
+        let wrong = receiver_report_of(0x0A0A_0A0A);
+        let right = receiver_report_of(0x1234_5678);
         assert_eq!(
             call.process(
-                &rx(3, "127.0.0.9:5555", report.clone()),
+                &rx(3, "127.0.0.2:5555", wrong.clone()),
                 &mut out,
                 &mut events
             ),
             Ingress::Refused,
-            "a neighbour in the block is not the stream once it has latched"
+            "before the port is learned, another SSRC is refused"
+        );
+        assert!(out.is_empty());
+        assert_eq!(
+            call.process(
+                &rx(3, "127.0.0.2:5555", right.clone()),
+                &mut out,
+                &mut events
+            ),
+            Ingress::Accepted
+        );
+        out.clear();
+        assert_eq!(
+            call.process(&rx(3, "127.0.0.2:6666", right), &mut out, &mut events),
+            Ingress::Refused,
+            "and another port is refused whatever it carries"
+        );
+        assert!(out.is_empty());
+    }
+
+    /// A party that has sent no RTP has no SSRC to prove: its receiver reports are heard on the gates
+    /// and teach nothing, so a receive-only party keeps its RTCP flowing on the signalled port.
+    #[test]
+    fn a_plain_party_that_sends_no_rtp_is_heard_on_the_gates_and_teaches_nothing() {
+        let signalled = addr("127.0.0.2:5001");
+        let mut call = symmetric_party_with_rtcp_port()
+            .with_plain_rtcp_port(false, Some((endpoint(3), signalled)));
+        call.a_to_b.accepted_source = SourceFilter::Exact(addr(A_ADDR).ip());
+        let (mut out, mut events) = (Vec::new(), Vec::new());
+        assert_eq!(
+            call.process(
+                &rx(3, "127.0.0.2:5555", receiver_report_of(0x0A0A_0A0A)),
+                &mut out,
+                &mut events
+            ),
+            Ingress::Accepted
+        );
+        out.clear();
+        call.process(
+            &rx(2, B_ADDR, receiver_report_of(0x0B0B_0B0B)),
+            &mut out,
+            &mut events,
+        );
+        assert_eq!(out.first().map(|datagram| datagram.dst), Some(signalled));
+    }
+
+    /// The RTP latch follows a same-SSRC rebind to another IP; the RTCP port learned on the old IP
+    /// is then learned again under the same proof, and not before.
+    #[test]
+    fn a_rebind_of_the_rtp_latch_frees_the_rtcp_port_to_be_learned_again() {
+        let mut call = symmetric_party_with_rtcp_port()
+            .with_plain_rtcp_port(false, Some((endpoint(3), addr("127.0.0.2:5001"))));
+        let (mut out, mut events) = (Vec::new(), Vec::new());
+        call.process(&rx(1, A_ADDR, ulaw_rtp(1, 0xFF)), &mut out, &mut events);
+        let right = receiver_report_of(0x1234_5678);
+        call.process(
+            &rx(3, "127.0.0.2:5555", right.clone()),
+            &mut out,
+            &mut events,
+        );
+        call.process(
+            &rx(1, "127.0.0.7:5000", ulaw_rtp(2, 0xFF)),
+            &mut out,
+            &mut events,
+        );
+        out.clear();
+        assert_eq!(
+            call.process(&rx(3, "127.0.0.7:5777", right), &mut out, &mut events),
+            Ingress::Accepted,
+            "the rebound party's RTCP, of its SSRC, is learned from its new address"
+        );
+        out.clear();
+        call.process(
+            &rx(2, B_ADDR, receiver_report_of(0x0B0B_0B0B)),
+            &mut out,
+            &mut events,
         );
         assert_eq!(
-            call.process(&rx(3, "127.0.0.2:5555", report), &mut out, &mut events),
-            Ingress::Accepted
+            out.first().map(|datagram| datagram.dst),
+            Some(addr("127.0.0.7:5777"))
         );
     }
 
