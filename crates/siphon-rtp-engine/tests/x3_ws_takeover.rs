@@ -22,6 +22,7 @@ mod common;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use common::dtls_caller::DtlsCaller;
 use common::x3_mdf::{
     acceptor, assert_new_streams_delivered_from_first, from_target, pki, plain_sdp, rtp_from,
     rtp_sequence, ssrc_of, to_target, Mdf, PduStream, Phone, Pki, Tls, CORRELATION_ID,
@@ -494,149 +495,19 @@ async fn a_secure_ws_takeover_call_is_delivered_as_plaintext_never_ciphertext() 
     assert_heard_was_delivered(&heard_plaintext, &payloads(&mdf, to_target()));
 }
 
-/// A WebRTC-shaped caller (`UDP/TLS/RTP/SAVPF`) answered by the engine into the bot's WebSocket,
-/// driven through the real DTLS handshake a step at a time.
-struct DtlsCaller {
-    socket: std::sync::Arc<tokio::net::UdpSocket>,
-    toward_engine: SocketAddr,
-    session: siphon_rtp_dtls::DtlsSession,
+/// A [`DtlsCaller`] answered by the engine into the bot's WebSocket.
+async fn dtls_answered(rig: &Rig, call: &str, bot: &Bot) -> DtlsCaller {
+    DtlsCaller::answered(|sdp| async move {
+        let (toward_engine, answered) =
+            rig.answer_local_as(call, sdp, profile_for(Some(bot))).await;
+        (toward_engine, Rig::sdp_of(&answered).to_string())
+    })
+    .await
 }
 
-impl DtlsCaller {
-    /// Offer the engine the caller's fingerprint and take its answer; no DTLS record is sent yet.
-    async fn answered(rig: &Rig, call: &str, bot: &Bot) -> Self {
-        use siphon_rtp_dtls::{DtlsCertificate, DtlsRole, DtlsSession, Fingerprint};
-        let socket = std::sync::Arc::new(
-            tokio::net::UdpSocket::bind("127.0.0.1:0")
-                .await
-                .expect("bind caller"),
-        );
-        let caller = socket.local_addr().expect("caller addr");
-        let certificate = DtlsCertificate::generate().expect("caller cert");
-        let fingerprint = certificate.fingerprint();
-        let hex = fingerprint
-            .bytes
-            .iter()
-            .map(|byte| format!("{byte:02X}"))
-            .collect::<Vec<_>>()
-            .join(":");
-        let (toward_engine, answered) = rig
-            .answer_local_as(
-                call,
-                format!(
-                    "v=0\r\no=- 1 1 IN IP4 {ip}\r\ns=-\r\nc=IN IP4 {ip}\r\nt=0 0\r\n\
-                     m=audio {port} UDP/TLS/RTP/SAVPF 0\r\na=rtpmap:0 PCMU/8000\r\n\
-                     a=rtcp-mux\r\na=sendrecv\r\na=setup:actpass\r\na=fingerprint:{hash} {hex}\r\n",
-                    ip = caller.ip(),
-                    port = caller.port(),
-                    hash = fingerprint.hash_function,
-                ),
-                profile_for(Some(bot)),
-            )
-            .await;
-        let engine_fingerprint = siphon_rtp_engine::sdp::parse(Rig::sdp_of(&answered))
-            .expect("answer")
-            .fingerprint
-            .expect("the engine's fingerprint");
-        let session = DtlsSession::new(
-            &certificate,
-            DtlsRole::Server,
-            Fingerprint::new(
-                engine_fingerprint.hash_function.clone(),
-                engine_fingerprint.bytes.clone(),
-            ),
-            Duration::from_millis(200),
-        )
-        .expect("caller session");
-        Self {
-            socket,
-            toward_engine,
-            session,
-        }
-    }
-
-    /// Run the handshake until this side is keyed, and hand back its final flight **unsent**. The
-    /// caller is the DTLS server, so it is keyed on the engine's Finished, one flight before the
-    /// engine can be: until these records reach it, the engine holds no key.
-    async fn keyed_holding_final_flight(&mut self) -> Vec<bytes::Bytes> {
-        let mut buffer = [0u8; 2048];
-        let deadline = std::time::Instant::now() + SHORT;
-        while std::time::Instant::now() < deadline && !self.session.is_keyed() {
-            let now = std::time::Instant::now();
-            let remaining = deadline.saturating_duration_since(now);
-            let wait = self.session.poll_timeout().map_or(remaining, |at| {
-                at.saturating_duration_since(now).min(remaining)
-            });
-            match timeout(wait, self.socket.recv_from(&mut buffer)).await {
-                Ok(Ok((length, _))) => {
-                    self.session
-                        .handle_datagram(std::time::Instant::now(), &buffer[..length])
-                        .expect("the caller accepts the record");
-                }
-                _ => self
-                    .session
-                    .handle_timeout(std::time::Instant::now())
-                    .expect("caller timer"),
-            }
-            let flight: Vec<_> = std::iter::from_fn(|| self.session.poll_transmit()).collect();
-            if self.session.is_keyed() {
-                return flight;
-            }
-            for record in flight {
-                self.send(&record).await;
-            }
-        }
-        panic!("the DTLS handshake did not complete within {SHORT:?}");
-    }
-
-    fn leg(&self) -> siphon_rtp_srtp::leg::SecureLeg {
-        self.session
-            .keying()
-            .map(|keying| keying.to_secure_leg())
-            .expect("the DTLS handshake completed")
-    }
-
-    async fn send(&self, datagram: &[u8]) {
-        self.socket
-            .send_to(datagram, self.toward_engine)
-            .await
-            .expect("caller send");
-    }
-
-    /// Wait until the engine is keyed too, which only an SRTP packet from it that this side can
-    /// unprotect proves: the engine's takeover leg sends its downlink from the moment it holds a
-    /// key. Meanwhile the handshake is kept answering, so a lost final flight is sent again when the
-    /// engine retransmits its own (RFC 6347 §4.2.4).
-    async fn await_engine_keyed(&mut self, leg: &mut siphon_rtp_srtp::leg::SecureLeg) {
-        let mut buffer = [0u8; 2048];
-        let deadline = tokio::time::Instant::now() + SHORT;
-        loop {
-            let Ok(Ok((length, _))) =
-                tokio::time::timeout_at(deadline, self.socket.recv_from(&mut buffer)).await
-            else {
-                panic!("the engine sent no SRTP this caller can unprotect within {SHORT:?}");
-            };
-            let datagram = &buffer[..length];
-            // RFC 7983: 20..=63 is DTLS, 128..=191 RTP/RTCP.
-            if (20..=63).contains(&datagram[0]) {
-                let _ = self
-                    .session
-                    .handle_datagram(std::time::Instant::now(), datagram);
-                while let Some(record) = self.session.poll_transmit() {
-                    self.send(&record).await;
-                }
-                continue;
-            }
-            let mut clear = Vec::new();
-            if leg.unprotect(datagram, &mut clear).is_ok() {
-                return;
-            }
-        }
-    }
-}
-
-/// A [`DtlsCaller`] through the whole handshake, returned once the engine is proven keyed, so no
-/// packet it sends next can be dropped as sent before the key.
+/// A [`DtlsCaller`] through the whole handshake, returned once the engine is proven keyed (the
+/// takeover leg sends its downlink from the moment it holds a key), so no packet it sends next can
+/// be dropped as sent before the key.
 async fn dtls_caller(
     rig: &Rig,
     call: &str,
@@ -646,10 +517,8 @@ async fn dtls_caller(
     siphon_rtp_srtp::leg::SecureLeg,
     std::sync::Arc<tokio::net::UdpSocket>,
 ) {
-    let mut caller = DtlsCaller::answered(rig, call, bot).await;
-    for record in caller.keyed_holding_final_flight().await {
-        caller.send(&record).await;
-    }
+    let mut caller = dtls_answered(rig, call, bot).await;
+    caller.complete_handshake().await;
     let mut leg = caller.leg();
     caller.await_engine_keyed(&mut leg).await;
     (caller.toward_engine, leg, caller.socket)
@@ -684,7 +553,6 @@ async fn summary_at_delete(rig: &mut Rig, call: &str) -> Vec<Counted> {
 
 /// One party's counters in a [`summary_at_delete`].
 #[derive(Debug)]
-#[allow(dead_code, reason = "read through Debug in a failure message")]
 struct Counted {
     packets_in: u64,
     packets_dropped: u64,
@@ -754,7 +622,7 @@ async fn a_dtls_ws_takeover_call_is_delivered_as_plaintext_never_ciphertext() {
 async fn a_dtls_packet_sent_before_the_engine_is_keyed_is_counted_dropped_and_never_tapped() {
     let mut rig = Rig::new().await;
     let bot = bot(10).await;
-    let mut caller = DtlsCaller::answered(&rig, "early", &bot).await;
+    let mut caller = dtls_answered(&rig, "early", &bot).await;
     let attached = rig.attach("early", X3TargetLeg::Caller).await;
     assert!(matches!(attached, CmdResult::Ok { .. }), "{attached:?}");
     let mut mdf = rig.accept().await;
@@ -809,6 +677,17 @@ async fn a_dtls_packet_sent_before_the_engine_is_keyed_is_counted_dropped_and_ne
     assert_eq!(
         dropped, 1,
         "the pre-key packet is counted dropped: {counted:?}"
+    );
+    assert!(
+        counted
+            .iter()
+            .all(|party| party.dropped_by_reason.is_empty()),
+        "dropped before the takeover leg, which refused nothing: {counted:?}"
+    );
+    let received: u64 = counted.iter().map(|party| party.packets_in).sum();
+    assert!(
+        received >= 5,
+        "all five caller packets reached the engine: {counted:?}"
     );
 }
 

@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use common::x3_mdf::{
     acceptor, from_target, pdu_sequence, pki, plain_sdp, rtp_from, rtp_sequence, to_target,
-    DecodedPdu, PduStream, Phone, Pki, ReadShort, Tls, READ_UNTIL_DEADLINE, SHORT,
+    try_read_until, DecodedPdu, PduReader, PduStream, Phone, Pki, Tls, READ_UNTIL_DEADLINE, SHORT,
 };
 use siphon_rtp_datapath::Datapath as _;
 use siphon_rtp_engine::srtp_bridge::run_redirect_dispatcher;
@@ -65,6 +65,28 @@ fn savp_sdp(address: SocketAddr, crypto: &CryptoAttribute, direction: &str) -> S
         port = address.port(),
         crypto = crypto.to_attribute_value(),
     )
+}
+
+/// An [`Mdf`] read against one warrant's XID, for the shared deadline-bounded read.
+struct Checked<'a> {
+    mdf: &'a mut Mdf,
+    expected_xid: Xid,
+}
+
+impl PduReader for Checked<'_> {
+    type Stream = Tls;
+
+    fn stream(&mut self) -> &mut PduStream<Tls> {
+        self.mdf.stream.as_mut().expect("connected")
+    }
+
+    fn seen(&self) -> &[(u16, Vec<u8>)] {
+        &self.mdf.seen
+    }
+
+    fn check(&mut self, pdu: &DecodedPdu) {
+        self.mdf.check(pdu, self.expected_xid);
+    }
 }
 
 /// One stub Mediation Function: its listener and, once the engine has dialled, the connection.
@@ -133,19 +155,15 @@ impl Mdf {
             .push((pdu.header.payload_direction, pdu.payload.clone()));
     }
 
-    /// Read until `done` is satisfied by what has been read since the call, checking every PDU.
+    /// Read until `done` is satisfied by what has been read since the call, checking every PDU;
+    /// panics with the counts per direction if it is not within [`READ_UNTIL_DEADLINE`].
     async fn read_until(&mut self, expected_xid: Xid, done: impl Fn(&[(u16, Vec<u8>)]) -> bool) {
-        let start = self.seen.len();
-        let deadline = tokio::time::Instant::now() + READ_UNTIL_DEADLINE;
-        while !done(&self.seen[start..]) {
-            let stream = self.stream.as_mut().expect("connected");
-            let Ok(pdu) = tokio::time::timeout_at(deadline, stream.next()).await else {
-                panic!(
-                    "{}",
-                    ReadShort::of(&self.seen[start..], READ_UNTIL_DEADLINE)
-                );
-            };
-            self.check(&pdu, expected_xid);
+        let mut reader = Checked {
+            mdf: self,
+            expected_xid,
+        };
+        if let Err(short) = try_read_until(&mut reader, READ_UNTIL_DEADLINE, done).await {
+            panic!("{short}");
         }
     }
 
