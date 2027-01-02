@@ -196,7 +196,12 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
         // The fax verbs name the refusal in their own `fax-` namespace, which their controller tests.
         if matches!(
             command,
-            Command::FaxReceive { .. } | Command::FaxSend { .. } | Command::FaxStop { .. }
+            Command::FaxReceive { .. }
+                | Command::FaxSend { .. }
+                | Command::FaxStop { .. }
+                | Command::FaxT38Offer { .. }
+                | Command::FaxT38Answer { .. }
+                | Command::FaxT38Cancel { .. }
         ) {
             return Some(error_result(
                 command_name(command),

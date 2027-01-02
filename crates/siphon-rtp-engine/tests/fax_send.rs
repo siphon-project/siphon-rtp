@@ -741,3 +741,77 @@ async fn the_playback_verbs_cannot_reach_the_cng() {
     );
     assert_no_play_finished(&waiting_events(&mut rig).await);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_engine_originated_call_offers_t38_itself_and_calls_on_until_it_is_answered() {
+    let rig = Rig::new("send-offer-t38").await;
+    let offered = rig
+        .send(Command::OfferLocal {
+            call_id: CALL.into(),
+            from_tag: FROM_TAG.into(),
+            profile: ProfileFlags::default(),
+        })
+        .await;
+    let CmdResult::Ok {
+        sdp: Some(audio_offer),
+        ..
+    } = offered
+    else {
+        panic!("{offered:?}");
+    };
+    let callee = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let answered = rig
+        .send(Command::Answer {
+            call_id: CALL.into(),
+            from_tag: FROM_TAG.into(),
+            to_tag: "callee".into(),
+            sdp: audio_sdp(callee.local_addr().unwrap()).replace("a=rtcp-mux\r\n", ""),
+            profile: ProfileFlags::default(),
+            association: None,
+        })
+        .await;
+    assert!(matches!(answered, CmdResult::Ok { .. }), "{answered:?}");
+    let path = rig.document("out.tif");
+    let _fax_id = rig.arm_send(&path).await;
+    let t38 = rig
+        .send(Command::FaxT38Offer {
+            call_id: CALL.into(),
+            from_tag: FROM_TAG.into(),
+        })
+        .await;
+    let CmdResult::Ok { sdp: Some(t38), .. } = t38 else {
+        panic!("{t38:?}");
+    };
+    // Every stream of the engine's own audio offer stays in place at port 0.
+    let audio_line = audio_offer
+        .lines()
+        .find(|line| line.starts_with("m=audio "))
+        .unwrap();
+    let removed = format!("m=audio 0 {}", audio_line.splitn(3, ' ').nth(2).unwrap());
+    assert!(t38.lines().any(|line| line == removed), "{t38}");
+    // Nothing changes until the answer: the engine still calls with CNG.
+    assert!(
+        audio_frames(&callee, 1000)
+            .await
+            .iter()
+            .any(|frame| frame.tone),
+        "CNG goes on while the offer is out"
+    );
+    let cancelled = rig
+        .send(Command::FaxT38Cancel {
+            call_id: CALL.into(),
+            from_tag: FROM_TAG.into(),
+        })
+        .await;
+    let CmdResult::Ok {
+        sdp: Some(cancelled),
+        ..
+    } = cancelled
+    else {
+        panic!("{cancelled:?}");
+    };
+    assert!(
+        cancelled.lines().any(|line| line == audio_line),
+        "{cancelled}"
+    );
+}

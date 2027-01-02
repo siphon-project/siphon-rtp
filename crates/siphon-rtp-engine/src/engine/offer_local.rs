@@ -1061,6 +1061,9 @@ impl<D: Datapath + Clone + Send + 'static> Engine<D> {
             | Command::FaxReceive { .. }
             | Command::FaxSend { .. }
             | Command::FaxStop { .. }
+            | Command::FaxT38Offer { .. }
+            | Command::FaxT38Answer { .. }
+            | Command::FaxT38Cancel { .. }
             | Command::OfferLocal { .. } => None,
             Command::Checkpoint { .. } => Some(error_result(
                 "checkpoint",

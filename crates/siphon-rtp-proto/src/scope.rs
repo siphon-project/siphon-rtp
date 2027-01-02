@@ -139,6 +139,9 @@ impl Command {
             | Command::FaxReceive { call_id, .. }
             | Command::FaxSend { call_id, .. }
             | Command::FaxStop { call_id, .. }
+            | Command::FaxT38Offer { call_id, .. }
+            | Command::FaxT38Answer { call_id, .. }
+            | Command::FaxT38Cancel { call_id, .. }
             | Command::AddRecordingSource { call_id, .. }
             | Command::RemoveRecordingSource { call_id, .. }
             | Command::SubscribeRequest { call_id, .. }

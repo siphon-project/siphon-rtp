@@ -162,7 +162,7 @@ pub struct FaxStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CmdResult, Command, Event, PlayEndReason, RecordingEndReason};
+    use crate::{CmdResult, Command, Event, PlayEndReason, ProfileFlags, RecordingEndReason};
 
     fn page_one() -> FaxPageReport {
         FaxPageReport {
@@ -273,6 +273,41 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Command>(wire).expect("decodes"),
             stop
+        );
+    }
+
+    #[test]
+    fn the_t38_switch_verbs_wire_shapes() {
+        let offer = Command::FaxT38Offer {
+            call_id: "c".into(),
+            from_tag: "f".into(),
+        };
+        let wire = r#"{"command":"fax_t38_offer","call_id":"c","from_tag":"f"}"#;
+        assert_eq!(json(&offer), wire);
+        assert_eq!(
+            serde_json::from_str::<Command>(wire).expect("decodes"),
+            offer
+        );
+        let answer = Command::FaxT38Answer {
+            call_id: "c".into(),
+            from_tag: "f".into(),
+            sdp: "v=0".into(),
+            profile: ProfileFlags::default(),
+        };
+        let minimal = r#"{"command":"fax_t38_answer","call_id":"c","from_tag":"f","sdp":"v=0"}"#;
+        assert_eq!(
+            serde_json::from_str::<Command>(minimal).expect("decodes"),
+            answer
+        );
+        let cancel = Command::FaxT38Cancel {
+            call_id: "c".into(),
+            from_tag: "f".into(),
+        };
+        let wire = r#"{"command":"fax_t38_cancel","call_id":"c","from_tag":"f"}"#;
+        assert_eq!(json(&cancel), wire);
+        assert_eq!(
+            serde_json::from_str::<Command>(wire).expect("decodes"),
+            cancel
         );
     }
 
